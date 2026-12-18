@@ -4,12 +4,14 @@ mod capture;
 mod config;
 mod effects;
 mod fixture;
+mod form;
 mod navigation;
 mod os;
 mod services;
 mod shell;
 mod state;
 mod streamer;
+mod toast;
 mod view;
 
 use launcher_apps::{AppRoots, Apps};
@@ -40,18 +42,27 @@ fn spec() -> AppSpec<Shell> {
             ("fixture", |s| s.shown()),
             ("streamer", |s| {
                 s.shown();
-                s.seed_clipboard = true;
+                s.seed = Some(fixture::seed_clipboard);
                 s.streamer = true;
             }),
             ("clipboard", |s| {
                 s.shown();
-                s.seed_clipboard = true;
+                s.seed = Some(fixture::seed_images);
+            }),
+            ("clipboard-images-streamer", |s| {
+                s.shown();
+                s.streamer = true;
+                s.seed = Some(fixture::seed_images);
             }),
         ],
         ..AppSpec::new(
             "Launcher",
             SIZE,
-            || Shell::new(None, plugins(fixture::Fixture, Settings::default()), vec![]),
+            || {
+                let mut all = plugins(fixture::Fixture, Settings::default());
+                all.push(Arc::new(launcher_emoji::Emoji::new(Default::default())));
+                Shell::new(None, all, vec![])
+            },
             view::panel,
         )
     }
@@ -92,10 +103,19 @@ fn main() {
     rune::run_windows(|_| {
         let options = options();
         let mut config = config::Config::load();
-        let plugins = plugins(
+        let mut plugins = plugins(
             Apps::new(AppRoots::platform_default()),
             std::mem::take(&mut config.clipboard),
         );
+        if let Some(settings) = config.emoji.take() {
+            plugins.push(Arc::new(launcher_emoji::Emoji::new(settings)));
+        }
+        if let Some(settings) = config.quicklinks.take() {
+            plugins.push(Arc::new(launcher_quicklinks::Quicklinks::new(settings)));
+        }
+        if let Some(settings) = config.scripts.take() {
+            plugins.push(Arc::new(launcher_scripts::Scripts::new(settings)));
+        }
         let manifests: Vec<_> = plugins.iter().map(|p| p.manifest()).collect();
         config.validate_plugins(&manifests);
         let bindings = config.bindings(&manifests);
@@ -103,10 +123,12 @@ fn main() {
         if config.capture_enabled(&manifests) {
             app = app.on_clipboard_change(Shell::clipboard_changed);
         }
+        let toast = toast::Toast::install(&mut app);
         let handle = app.handle();
         let app = app
             .init(move || {
                 let mut shell = Shell::new(Some(handle), plugins, config.errors);
+                shell.toast = Some(toast);
                 shell.bindings = bindings;
                 shell
             })

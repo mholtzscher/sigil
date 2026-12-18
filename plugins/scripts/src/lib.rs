@@ -1,0 +1,392 @@
+mod header;
+mod runner;
+#[cfg(test)]
+mod tests;
+mod view;
+
+use header::{Header, Mode};
+use launcher_core::{
+    Action, Clip, Effect, Event, Host, Icon, ImageSrc, Item, Manifest, Outcome, Payload, Plugin,
+    Shortcut, Topic,
+};
+use runner::{Process, Runner};
+use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak, mpsc},
+    time::{Duration, Instant},
+};
+
+/// Settings for `[plugins.scripts]` in the launcher configuration.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    /// Additional directories containing trusted executable scripts.
+    pub extra_dirs: Vec<PathBuf>,
+}
+
+#[derive(PartialEq, Default)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[derive(PartialEq)]
+struct Script {
+    stamp: Stamp,
+    path: PathBuf,
+    header: Header,
+}
+
+fn icon(dir: &Path, value: Option<&str>) -> Icon {
+    match value {
+        None => Icon::Symbol("terminal"),
+        Some(s) if !s.is_ascii() && !s.contains(['/', '.']) => Icon::Emoji(s.into()),
+        Some(s) => Icon::Image(ImageSrc::File(dir.join(s))),
+    }
+}
+
+impl Script {
+    fn dir(&self) -> &Path {
+        self.path.parent().unwrap()
+    }
+    fn item(&self) -> Item {
+        let path = self.path.to_str().unwrap();
+        let mut item = Item::new(
+            path,
+            &self.header.title,
+            Action::new("Run", Payload(path.into())),
+        )
+        .icon(icon(self.dir(), self.header.icon.as_deref()))
+        .action(
+            Action::new("Show Script in Finder", Effect::Reveal(self.path.clone()))
+                .shortcut(Shortcut("cmd+enter")),
+        )
+        .action(
+            Action::new("Copy Path", Effect::Copy(Clip::text(path)))
+                .shortcut(Shortcut("cmd+shift+c")),
+        );
+        item.subtitle = self
+            .header
+            .package
+            .clone()
+            .or_else(|| self.header.description.clone());
+        item
+    }
+}
+
+fn read_script(path: PathBuf) -> Option<Script> {
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    let mut reader = BufReader::new(fs::File::open(&path).ok()?.take(256 * 1024));
+    let mut bytes = vec![];
+    for _ in 0..64 {
+        if reader.read_until(b'\n', &mut bytes).ok()? == 0 {
+            break;
+        }
+    }
+    // Never execute with a partial header: it may omit a confirmation flag.
+    if bytes.len() == 256 * 1024
+        && meta.len() > bytes.len() as u64
+        && bytes.iter().filter(|&&b| b == b'\n').count() < 64
+    {
+        eprintln!("Skipping {}: oversized header", path.display());
+        return None;
+    }
+    let header = header::parse(&String::from_utf8_lossy(&bytes))
+        .map_err(|e| eprintln!("Skipping {}: {e}", path.display()))
+        .ok()?;
+    use std::os::unix::fs::MetadataExt;
+    let stamp = Stamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    };
+    Some(Script {
+        path,
+        header,
+        stamp,
+    })
+}
+
+type TimerJob = Box<dyn FnOnce(mpsc::Receiver<()>) + Send>;
+type Schedule = Arc<dyn Fn(Duration, mpsc::Receiver<()>, TimerJob) + Send + Sync>;
+
+fn schedule(delay: Duration, rx: mpsc::Receiver<()>, job: TimerJob) {
+    std::thread::spawn(move || {
+        if rx.recv_timeout(delay) == Err(mpsc::RecvTimeoutError::Timeout) {
+            job(rx)
+        }
+    });
+}
+
+struct Entry {
+    script: Arc<Script>,
+    item: Item,
+    // Dropping the sender interrupts the timer on removal or shutdown.
+    timer: Option<mpsc::Sender<()>>,
+}
+impl Entry {
+    fn new(script: Script) -> Self {
+        Self {
+            item: script.item(),
+            script: Arc::new(script),
+            timer: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    entries: BTreeMap<String, Entry>,
+    scanning: bool,
+    last: Option<Instant>,
+}
+impl State {
+    fn publish(&self, host: &Host) {
+        host.publish(self.entries.values().map(|e| e.item.clone()).collect())
+    }
+}
+
+/// Discovers executable script commands and manages automatic inline refreshes.
+/// Only configure trusted directories: eligible inline scripts run on discovery.
+pub struct Scripts {
+    schedule: Schedule,
+    dirs: Vec<PathBuf>,
+    state: Arc<Mutex<State>>,
+    runner: Arc<dyn Runner>,
+    now: Arc<dyn Fn() -> Instant + Send + Sync>,
+}
+
+impl Scripts {
+    /// Scan the platform launcher config directory's `scripts` folder plus
+    /// [Settings::extra_dirs]. Missing directories are never created.
+    pub fn new(settings: Settings) -> Self {
+        let config = if cfg!(target_os = "macos") {
+            None
+        } else {
+            env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        }
+        .or_else(|| env::home_dir().map(|p| p.join(".config")));
+        Self::from_dirs(
+            config
+                .into_iter()
+                .map(|p| p.join("launcher/scripts"))
+                .chain(settings.extra_dirs)
+                .collect(),
+        )
+    }
+    /// Scan only these directories, without adding the platform default.
+    pub fn from_dirs(dirs: Vec<PathBuf>) -> Self {
+        Self {
+            dirs,
+            schedule: Arc::new(schedule),
+            state: Arc::default(),
+            runner: Arc::new(Process(Duration::from_secs(60))),
+            now: Arc::new(Instant::now),
+        }
+    }
+    fn refresh(&self, host: &Host) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.scanning
+                || state.last.is_some_and(|t| {
+                    (self.now)().saturating_duration_since(t) <= Duration::from_secs(30)
+                })
+            {
+                return;
+            }
+            state.scanning = true;
+        }
+        let dirs = self.dirs.clone();
+        let weak = Arc::downgrade(&self.state);
+        let runner = self.runner.clone();
+        let now = self.now.clone();
+        let schedule = self.schedule.clone();
+        let publisher = host.clone();
+        host.spawn(move || {
+            let mut entries = BTreeMap::new();
+            for dir in dirs {
+                let Ok(dir) = std::path::absolute(dir) else {
+                    continue;
+                };
+                let Ok(files) = fs::read_dir(dir) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    let path = file.path();
+                    let Some(key) = path.to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    if let Some(script) = read_script(path) {
+                        entries.insert(key, Entry::new(script));
+                    }
+                }
+            }
+            let Some(shared) = weak.upgrade() else { return };
+            let mut state = shared.lock().unwrap();
+            let mut start = vec![];
+            for (key, entry) in &mut entries {
+                let h = &entry.script.header;
+                if h.mode != Mode::Inline || !h.args.is_empty() || h.confirm {
+                    continue;
+                }
+                if let Some(old) = state
+                    .entries
+                    .remove(key)
+                    .filter(|old| old.timer.is_some() && old.script == entry.script)
+                {
+                    *entry = old;
+                } else {
+                    let (tx, rx) = mpsc::channel();
+                    entry.timer = Some(tx);
+                    start.push((entry.script.clone(), rx));
+                }
+            }
+            state.entries = entries;
+            state.last = Some(now());
+            state.scanning = false;
+            state.publish(&publisher);
+            drop(state);
+            for (script, rx) in start {
+                inline(
+                    script,
+                    rx,
+                    weak.clone(),
+                    runner.clone(),
+                    publisher.clone(),
+                    schedule.clone(),
+                );
+            }
+        });
+    }
+}
+
+fn inline(
+    script: Arc<Script>,
+    rx: mpsc::Receiver<()>,
+    state: Weak<Mutex<State>>,
+    runner: Arc<dyn Runner>,
+    host: Host,
+    schedule: Schedule,
+) {
+    let publisher = host.clone();
+    host.spawn(move || {
+        if rx
+            .try_recv()
+            .is_err_and(|e| e == mpsc::TryRecvError::Disconnected)
+        {
+            return;
+        }
+        let fresh = read_script(script.path.clone());
+        {
+            let Some(shared) = state.upgrade() else {
+                return;
+            };
+            let mut state = shared.lock().unwrap();
+            let key = script.path.to_str().unwrap();
+            if !state
+                .entries
+                .get(key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.script, &script))
+            {
+                return;
+            }
+            if fresh.as_ref() != Some(script.as_ref()) {
+                state.entries.remove(key);
+                if let Some(new) = fresh {
+                    // A replacement may only start a new timer on a fresh scan.
+                    state.entries.insert(key.to_owned(), Entry::new(new));
+                }
+                state.publish(&publisher);
+                return;
+            }
+        }
+        let mut line = Vec::new();
+        let status = runner.run(&script, &[], &mut |stderr, bytes| {
+            if !stderr && !line.ends_with(b"\n") && line.len() < 8192 {
+                let end = bytes
+                    .iter()
+                    .position(|b| *b == b'\n')
+                    .map_or(bytes.len(), |i| i + 1);
+                line.extend_from_slice(&bytes[..end]);
+            }
+        });
+        {
+            let Some(shared) = state.upgrade() else {
+                return;
+            };
+            let mut state = shared.lock().unwrap();
+            let Some(entry) = state.entries.get_mut(script.path.to_str().unwrap()) else {
+                return;
+            };
+            if !Arc::ptr_eq(&entry.script, &script) {
+                return;
+            }
+            entry.item.subtitle = Some(
+                failure(&status)
+                    .unwrap_or_else(|| String::from_utf8_lossy(&line).trim_end().to_owned()),
+            );
+            state.publish(&publisher);
+        }
+        let next = schedule.clone();
+        schedule(
+            script.header.refresh,
+            rx,
+            Box::new(move |rx| inline(script, rx, state, runner, publisher, next)),
+        );
+    });
+}
+
+fn failure(status: &Result<i32, String>) -> Option<String> {
+    match status {
+        Ok(0) => None,
+        Ok(code) => Some(format!("Script failed: {code}")),
+        Err(e) if e.starts_with("Working directory not found: ") => Some(e.clone()),
+        Err(e) => Some(format!("Script failed: {e}")),
+    }
+}
+
+impl Plugin for Scripts {
+    fn manifest(&self) -> Manifest {
+        Manifest::new("scripts", "Scripts").subscribe(Topic::PanelShown)
+    }
+    fn start(&self, host: Host) {
+        self.refresh(&host)
+    }
+    fn on_event(&self, event: &Event, host: &Host) {
+        if matches!(event, Event::PanelShown) {
+            self.refresh(host)
+        }
+    }
+    fn perform(&self, p: Payload, host: &Host) -> Outcome {
+        let script = self
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .get(p.0.as_ref())
+            .map(|e| e.script.clone());
+        match script {
+            Some(script) => view::open(script, self.runner.clone(), host),
+            None => Outcome::Done(vec![Effect::Hud("Script unavailable".into())]),
+        }
+    }
+}

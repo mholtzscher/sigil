@@ -11,7 +11,10 @@ use rune::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -65,18 +68,21 @@ impl ShortcutKey {
 
 /// UI-thread owner of the panel, plugin registry and current search generation.
 pub(crate) struct Shell {
+    pub generation: u64,
     pub streamer: bool,
     pub root_hits: Vec<Hit>,
     pub revealed_root: HashSet<ItemRef>,
     pub revealed_commands: HashMap<CommandRef, HashSet<ItemKey>>,
-    pub seed_clipboard: bool,
+    pub seed: Option<fn(&Self)>,
     pub capture: crate::capture::Capture,
     pub bindings: Vec<(CommandRef, rune::Shortcut)>,
     pub stack: Vec<crate::navigation::Frame>,
     pub input: TextEdit,
     pub list: Selection,
     pub icons: Option<ImageCache>,
+    images_changed: Arc<AtomicBool>,
     pub visible: bool,
+    pub toast: Option<rune::OverlayHandle<crate::toast::Toast>>,
     pub hud: Option<Hud>,
     pub registry: Registry,
     pub history: Option<Frecency>,
@@ -141,18 +147,21 @@ impl Shell {
             })
             .collect();
         Self {
+            generation: 0,
             root_hits: vec![],
             revealed_root: HashSet::new(),
             revealed_commands: HashMap::new(),
             streamer: crate::streamer::load(&workers.data_dir()),
-            seed_clipboard: false,
+            seed: None,
             capture: Default::default(),
             bindings: vec![],
             stack: vec![],
             input,
             list: Selection::default(),
             icons: None,
+            images_changed: Default::default(),
             visible: fixture,
+            toast: None,
             hud: None,
             registry,
             history,
@@ -166,12 +175,18 @@ impl Shell {
     }
     /// Connect the waker before any plugin can publish.
     pub fn setup(&mut self, wake: Waker) {
-        self.icons = Some(ImageCache::new(wake.clone()));
+        // Decodes can change preview aspect ratios without a plugin snapshot change.
+        let dirty = self.images_changed.clone();
+        let redraw = wake.clone();
+        self.icons = Some(ImageCache::new(Arc::new(move || {
+            dirty.store(true, Ordering::Relaxed);
+            redraw();
+        })));
         let _ = self.workers.wake.set(wake);
         self.registry.start();
         self.publish_streamer();
-        if self.seed_clipboard {
-            fixture::seed_clipboard(self);
+        if let Some(seed) = self.seed.take() {
+            seed(self);
         }
         if let Some(handle) = self.handle.clone()
             && !self.bindings.is_empty()
@@ -196,8 +211,19 @@ impl Shell {
         self.request();
         let _ = self.collect();
     }
+    /// Record a real activation before dispatch so spawned work inherits its generation.
+    pub fn begin_action(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.workers
+            .last_action
+            .store(self.generation, Ordering::Relaxed);
+    }
     /// Notify subscribers for every presentation of the panel.
     pub fn shown(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(toast) = &self.toast {
+            crate::toast::Toast::dismiss(toast);
+        }
         self.visible = true;
         self.input.focused = true;
         self.registry.dispatch(&Event::PanelShown);
@@ -221,6 +247,9 @@ impl Shell {
     fn show(&mut self, tx: &mut Tx) {
         if !self.visible {
             self.shown();
+        } else {
+            // A command hotkey can replace an already visible panel.
+            self.generation = self.generation.wrapping_add(1);
         }
         tx.focus_when_shown("query", false);
         if let Some(handle) = &self.handle {
@@ -240,8 +269,13 @@ impl Shell {
             }
         }
     }
-    /// Discard transient state and invalidate any pending search.
+    /// Escape, blur and hotkey dismissals invalidate delayed side effects.
     pub fn hide(&mut self, tx: &mut Tx) {
+        self.generation = self.generation.wrapping_add(1);
+        self.dismiss(tx);
+    }
+    /// An action's own dismissal leaves its outstanding work valid.
+    pub fn dismiss(&mut self, tx: &mut Tx) {
         self.visible = false;
         self.reset();
         tx.close_window();
@@ -339,13 +373,21 @@ impl Shell {
     }
     /// Consume completed work before a newer catalog can invalidate it.
     pub fn poll(&mut self, _: f64, tx: &mut Tx) -> bool {
+        let emitted = self.workers.drain(self.generation);
+        let changed = !emitted.is_empty();
+        for (_, plugin, effects) in emitted {
+            self.finish(plugin, Outcome::Done(effects), tx);
+        }
         let view_updated = self.stack.last_mut().is_some_and(|frame| frame.view.poll());
         if view_updated {
             self.refresh_view();
             self.scroll(tx);
         }
         let completed = self.collect();
-        let updated = completed.is_some() || view_updated;
+        let updated = self.images_changed.swap(false, Ordering::Relaxed)
+            || changed
+            || completed.is_some()
+            || view_updated;
         if let Some(pending) = completed {
             self.scroll(tx);
             match pending {
@@ -362,7 +404,7 @@ impl Shell {
         }
         if self.hud.as_ref().is_some_and(|h| tx.clock() >= h.until) {
             if self.hud.take().is_some_and(|h| h.hide == Hide::AfterHud) {
-                self.hide(tx)
+                self.dismiss(tx)
             }
             return true;
         }
@@ -370,11 +412,13 @@ impl Shell {
     }
     /// Keep keyboard navigation visible in the active list.
     pub fn scroll(&self, tx: &mut Tx) {
-        if !self.stack.is_empty() {
+        if matches!(self.layout(), crate::navigation::Layout::List) && !self.stack.is_empty() {
             tx.scroll_to_y("detail", 0.);
         }
         if let Some(action) = self.list.action {
             tx.scroll_into_view(format!("action-{action}"))
+        } else if let crate::navigation::Layout::Grid(grid) = self.layout() {
+            tx.scroll_into_view(format!("grid-{}", grid.row(self.list.index)))
         } else if self.list.selected().is_some() {
             tx.scroll_into_view(format!("hit-{}", self.list.index))
         }

@@ -6,6 +6,9 @@ pub(crate) struct Config {
     pub hotkey: String,
     pub hotkeys: HashMap<String, String>,
     pub clipboard: launcher_clipboard::Settings,
+    pub emoji: Option<launcher_emoji::Settings>,
+    pub quicklinks: Option<launcher_quicklinks::Settings>,
+    pub scripts: Option<launcher_scripts::Settings>,
     capture_off: bool,
     plugin_ids: Vec<String>,
     pub errors: Vec<String>,
@@ -16,6 +19,9 @@ impl Default for Config {
             hotkey: "alt+space".into(),
             hotkeys: HashMap::new(),
             clipboard: Default::default(),
+            emoji: Some(Default::default()),
+            quicklinks: Some(Default::default()),
+            scripts: Some(Default::default()),
             capture_off: false,
             plugin_ids: vec![],
             errors: vec![],
@@ -78,20 +84,28 @@ impl Config {
         if let Some(value) = table.remove("plugins") {
             if let toml::Value::Table(plugins) = value {
                 for (id, settings) in plugins {
-                    if id == "clipboard" && !settings.is_table() {
-                        config.disable_capture("Expected a [plugins.clipboard] table");
-                    } else if id == "clipboard" {
-                        match settings.try_into() {
+                    match id.as_str() {
+                        "emoji" => config.emoji = decode(&id, settings, &mut config.errors),
+                        "quicklinks" => {
+                            config.quicklinks = decode(&id, settings, &mut config.errors)
+                        }
+                        "scripts" => config.scripts = decode(&id, settings, &mut config.errors),
+                        "clipboard" if !settings.is_table() => {
+                            config.disable_capture("Expected a [plugins.clipboard] table");
+                        }
+                        "clipboard" => match settings.try_into() {
                             Ok(settings) => config.clipboard = settings,
                             Err(e) => config
                                 .disable_capture(&format!("[plugins.clipboard] {}", e.message())),
+                        },
+                        _ if settings.is_table() => {
+                            config.plugin_ids.push(id);
                         }
-                    } else if settings.is_table() {
-                        config.plugin_ids.push(id);
-                    } else {
-                        config
-                            .errors
-                            .push(format!("Expected a [plugins.{id}] table"));
+                        _ => {
+                            config
+                                .errors
+                                .push(format!("Expected a [plugins.{id}] table"));
+                        }
                     }
                 }
             } else {
@@ -149,6 +163,20 @@ impl Config {
         }
         bindings
     }
+}
+fn decode<T: serde::de::DeserializeOwned>(
+    id: &str,
+    value: toml::Value,
+    errors: &mut Vec<String>,
+) -> Option<T> {
+    if !value.is_table() {
+        errors.push(format!("[plugins.{id}] disabled: expected a table"));
+        return None;
+    }
+    value
+        .try_into()
+        .map_err(|e| errors.push(format!("[plugins.{id}] disabled: {}", e.message())))
+        .ok()
 }
 #[cfg(test)]
 mod tests {
@@ -211,5 +239,42 @@ mod tests {
         );
         assert!(!Config::parse("[plugins.clipboard").capture_enabled(&manifests));
         assert!(!Config::parse("[plugins]\nclipboard=[]").capture_enabled(&manifests));
+    }
+
+    #[test]
+    fn slice_three_plugin_sections_are_independent() {
+        let valid = Config::parse(
+            r#"
+            [plugins.emoji]
+            skin_tone="medium-dark"
+            [plugins.quicklinks]
+            links=[{name="Search",url="https://example.org/{query}"}]
+            [plugins.scripts]
+            extra_dirs=["/scripts"]
+        "#,
+        );
+        assert!(valid.errors.is_empty());
+        assert!(matches!(
+            valid.emoji.unwrap().skin_tone,
+            launcher_emoji::SkinTone::MediumDark
+        ));
+        assert_eq!(valid.quicklinks.unwrap().links.len(), 1);
+        assert_eq!(
+            valid.scripts.unwrap().extra_dirs,
+            [std::path::PathBuf::from("/scripts")]
+        );
+        for (index, section) in ["emoji", "quicklinks", "scripts"].into_iter().enumerate() {
+            let config = Config::parse(&format!("[plugins.{section}]\nunknown=true"));
+            assert_eq!(config.errors.len(), 1);
+            assert!(config.errors[0].contains(section));
+            assert_eq!(
+                [
+                    config.emoji.is_none(),
+                    config.quicklinks.is_none(),
+                    config.scripts.is_none()
+                ],
+                [index == 0, index == 1, index == 2]
+            );
+        }
     }
 }

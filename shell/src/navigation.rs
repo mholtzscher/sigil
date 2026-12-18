@@ -6,6 +6,7 @@ use rune::{TextEdit, Tx};
 use std::{
     collections::{HashMap, HashSet},
     mem,
+    rc::Rc,
 };
 
 /// A live view and the parent state restored when it is popped.
@@ -16,7 +17,8 @@ pub(crate) struct Frame {
     parent_input: TextEdit,
     parent_list: Selection,
     pub headers: HashMap<usize, String>,
-    pub unsupported: bool,
+    pub layout: Layout,
+    pub preview: Option<CachedDetail>,
     pub revealed: HashSet<ItemKey>,
 }
 
@@ -53,13 +55,14 @@ impl Shell {
             parent_input: mem::replace(&mut self.input, input),
             parent_list: mem::take(&mut self.list),
             headers: HashMap::new(),
-            unsupported: false,
+            layout: Layout::List,
+            preview: None,
             revealed: command
                 .and_then(|cmd| self.revealed_commands.remove(&cmd))
                 .unwrap_or_default(),
         });
         self.refresh_view();
-        tx.focus("query", false);
+        self.focus_active(tx);
         tx.scroll_to_y("viewport", 0.);
     }
 
@@ -84,7 +87,7 @@ impl Shell {
             self.refresh_view();
         }
         self.scroll(tx);
-        tx.focus("query", false);
+        self.focus_active(tx);
         true
     }
 
@@ -100,7 +103,7 @@ impl Shell {
                 .iter()
                 .flat_map(|section| &section.items)
                 .any(|item| item.sensitive.is_some()),
-            Screen::Detail(_) => false,
+            Screen::Detail(_) | Screen::Form(_) => false,
         };
         let secure =
             self.streamer && (sensitive || (self.input.is_secure() && !self.input.text.is_empty()));
@@ -109,13 +112,31 @@ impl Shell {
         }
         frame.headers.clear();
         let mut hits = Vec::new();
-        frame.unsupported = match screen {
-            Screen::List { sections } => {
+        let mut layout = Layout::List;
+        match screen {
+            Screen::List { sections } | Screen::Grid { sections, .. } => {
+                let mut grid = if let Screen::Grid { columns, .. } = screen {
+                    Some(Grid {
+                        columns: usize::from(columns.max(1)),
+                        rows: vec![],
+                    })
+                } else {
+                    None
+                };
                 for section in sections {
                     if !section.items.is_empty()
                         && let Some(title) = &section.title
                     {
                         frame.headers.insert(hits.len(), title.clone());
+                    }
+                    if let Some(grid) = &mut grid {
+                        let start = hits.len();
+                        let end = start + section.items.len();
+                        grid.rows.extend(
+                            (start..end)
+                                .step_by(grid.columns)
+                                .map(|i| i..end.min(i + grid.columns)),
+                        );
                     }
                     hits.extend(section.items.iter().map(|item| {
                         Hit {
@@ -133,10 +154,119 @@ impl Shell {
                         }
                     }));
                 }
-                false
+                if let Some(grid) = grid {
+                    layout = Layout::Grid(grid);
+                }
             }
-            Screen::Grid { .. } | Screen::Detail(_) => true,
-        };
+            Screen::Detail(detail) => layout = Layout::Detail(detail.into()),
+            Screen::Form(form) => {
+                let old = mem::take(&mut frame.layout);
+                layout = Layout::Form(crate::form::Fields::sync(form, old));
+            }
+        }
+        frame.layout = layout;
         self.list.replace(hits);
+        self.refresh_preview();
+    }
+
+    /// Recompute on a new screen snapshot or selection, never during rendering.
+    pub fn refresh_preview(&mut self) {
+        let Some(frame) = self.stack.last_mut() else {
+            return;
+        };
+        frame.preview = None;
+        if !matches!(frame.layout, Layout::List) {
+            return;
+        }
+        let Some(hit) = self.list.selected() else {
+            return;
+        };
+        let Some(mut detail) = frame.view.detail(&hit.item.key) else {
+            return;
+        };
+        if streamer::masked(
+            self.streamer,
+            &hit.data,
+            frame.revealed.contains(&hit.item.key),
+        ) {
+            detail.markdown = "Hidden in streamer mode".into();
+            detail.image = None;
+        }
+        frame.preview = Some(detail.into());
+    }
+}
+
+/// Presentation state for the latest plugin screen.
+#[derive(Default)]
+pub(crate) enum Layout {
+    #[default]
+    List,
+    Grid(Grid),
+    Detail(CachedDetail),
+    Form(crate::form::Fields),
+}
+
+/// Sections start fresh rows; each range indexes the shared flattened hit list.
+pub(crate) struct Grid {
+    pub columns: usize,
+    pub rows: Vec<std::ops::Range<usize>>,
+}
+impl Grid {
+    /// Find the virtual row containing a flattened selection.
+    pub fn row(&self, index: usize) -> usize {
+        self.rows.partition_point(|r| r.end <= index)
+    }
+    /// Wrap both axes, clamping the column when the destination row is short.
+    pub fn step(&self, index: usize, key: &rune::Key) -> usize {
+        use rune::Key;
+        let y = self.row(index);
+        let Some(row) = self.rows.get(y) else {
+            return index;
+        };
+        let x = index - row.start;
+        let n = self.rows.len();
+        let next = match key {
+            Key::Left => return row.start + (x + row.len() - 1) % row.len(),
+            Key::Right => return row.start + (x + 1) % row.len(),
+            Key::Up => &self.rows[(y + n - 1) % n],
+            Key::Down => &self.rows[(y + 1) % n],
+            _ => return index,
+        };
+        (next.start + x).min(next.end - 1)
+    }
+}
+impl Shell {
+    /// Root results use the list layout without a frame.
+    pub fn layout(&self) -> &Layout {
+        self.stack.last().map_or(&Layout::List, |f| &f.layout)
+    }
+    fn focus_active(&mut self, tx: &mut Tx) {
+        if let Layout::Form(fields) = self.layout()
+            && !fields.edits.is_empty()
+        {
+            self.focus_field(fields.active, tx);
+        } else {
+            tx.focus_when_shown("query", false);
+        }
+    }
+}
+
+/// Rune can reference shared text directly, including long script output.
+pub(crate) struct CachedDetail {
+    pub markdown: Rc<str>,
+    pub metadata: Vec<(Rc<str>, Rc<str>)>,
+    pub image: Option<ImageSrc>,
+}
+impl From<Detail> for CachedDetail {
+    fn from(detail: Detail) -> Self {
+        Self {
+            markdown: detail.markdown.into(),
+            metadata: detail
+                .metadata
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+            image: detail.image,
+        }
     }
 }

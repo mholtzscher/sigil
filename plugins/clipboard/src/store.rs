@@ -15,11 +15,12 @@ pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Clone)]
 pub(super) struct Entry {
     pub id: String,
-    hash: String,
+    pub(super) hash: String,
     pub kind: &'static str,
     pub clip: Arc<Clip>,
     pub search: Arc<str>,
     pub path: Option<PathBuf>,
+    pub thumbnail: Option<Arc<[u8]>>,
     pub image_size: u64,
     pub dimensions: Option<(u32, u32)>,
     pub created: i64,
@@ -101,7 +102,69 @@ fn write_image(path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
-fn image_identity(bytes: &[u8]) -> Result<(String, (u32, u32))> {
+// Accumulate a box filter while hashing the decoded rows. Weight RGB by
+// alpha so transparent pixels don't tint the thumbnail.
+struct Thumbnail {
+    width: u64,
+    height: u64,
+    bins: Vec<[u64; 5]>,
+}
+
+impl Thumbnail {
+    fn new(width: u32, height: u32) -> Self {
+        let longest = u64::from(width.max(height)).max(96);
+        let scale = |side| ((u64::from(side) * 96 + longest / 2) / longest).max(1);
+        let width = scale(width);
+        let height = scale(height);
+        Self {
+            width,
+            height,
+            bins: vec![[0; 5]; (width * height) as usize],
+        }
+    }
+
+    fn add_row(&mut self, rgba16: &[u8], y: u64, width: u32, height: u32) {
+        let offset = (y * self.height / u64::from(height)) * self.width;
+        for (x, p) in rgba16.as_chunks::<8>().0.iter().enumerate() {
+            let index = offset + x as u64 * self.width / u64::from(width);
+            let bin = &mut self.bins[index as usize];
+            let alpha = u64::from(p[6]);
+            for i in 0..3 {
+                bin[i] += u64::from(p[2 * i]) * alpha;
+            }
+            bin[3] += alpha;
+            bin[4] += 1;
+        }
+    }
+
+    fn encode(self) -> Result<Arc<[u8]>> {
+        let mut pixels = Vec::with_capacity(self.bins.len() * 4);
+        for [r, g, b, a, count] in self.bins {
+            let channel = |sum: u64| ((sum + a / 2) / a.max(1)) as u8;
+            pixels.extend_from_slice(&[
+                channel(r),
+                channel(g),
+                channel(b),
+                ((a + count / 2) / count.max(1)) as u8,
+            ]);
+        }
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, self.width as u32, self.height as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.write_header()?.write_image_data(&pixels)?;
+        }
+        Ok(bytes.into())
+    }
+}
+
+struct Decoded {
+    hash: String,
+    dimensions: (u32, u32),
+    thumbnail: Option<Arc<[u8]>>,
+}
+
+fn decode_image(bytes: &[u8], private: bool) -> Result<Decoded> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder.read_info()?;
@@ -115,6 +178,8 @@ fn image_identity(bytes: &[u8]) -> Result<(String, (u32, u32))> {
 
     // Normalize to RGBA16, retaining low bits and treating e.g. 8-bit 0xab
     // and 16-bit 0xabab as the same sample.
+    let mut thumbnail = private.then(|| Thumbnail::new(width, height));
+    let mut y = 0;
     let mut rgba = Vec::new();
     let mut hash_row = |row: &[u8]| -> Result<()> {
         rgba.clear();
@@ -142,6 +207,10 @@ fn image_identity(bytes: &[u8]) -> Result<(String, (u32, u32))> {
             };
             rgba.extend_from_slice(channels.as_flattened());
         }
+        if let Some(thumb) = &mut thumbnail {
+            thumb.add_row(&rgba, y, width, height);
+            y += 1;
+        }
         digest.update(&rgba);
         Ok(())
     };
@@ -162,7 +231,11 @@ fn image_identity(bytes: &[u8]) -> Result<(String, (u32, u32))> {
         }
     }
     reader.finish()?;
-    Ok((format!("{:x}", digest.finalize()), (width, height)))
+    Ok(Decoded {
+        hash: format!("{:x}", digest.finalize()),
+        dimensions: (width, height),
+        thumbnail: thumbnail.map(Thumbnail::encode).transpose()?,
+    })
 }
 
 // Build once on the worker; snapshots share the resulting allocation.
@@ -200,12 +273,14 @@ fn search_text(clip: &Clip) -> Arc<str> {
 }
 
 impl Entry {
-    fn capture(clip: Clip, now: i64) -> Result<Option<Self>> {
+    fn capture(clip: Clip, now: i64, private: bool) -> Result<Option<Self>> {
+        let mut thumbnail = None;
         let mut dimensions = None;
         let (kind, hash) = if let Some(bytes) = &clip.image_png {
-            let (hash, dims) = image_identity(bytes)?;
-            dimensions = Some(dims);
-            ("image", hash)
+            let image = decode_image(bytes, private)?;
+            dimensions = Some(image.dimensions);
+            thumbnail = image.thumbnail;
+            ("image", image.hash)
         } else if !clip.files.is_empty() {
             let mut digest = Sha256::new();
             digest.update(b"\xfffiles\0");
@@ -238,6 +313,7 @@ impl Entry {
             search: search_text(&clip),
             clip: Arc::new(clip),
             dimensions,
+            thumbnail,
             path: None,
             created: now,
             used: now,
@@ -339,6 +415,7 @@ impl Store {
                 search: search_text(&clip),
                 clip: Arc::new(clip),
                 path,
+                thumbnail: None,
                 image_size,
                 dimensions,
                 created: row.get(8)?,
@@ -377,7 +454,7 @@ impl Store {
                 self.db.execute("UPDATE settings SET incognito=?", [on])?;
             }
             Job::Capture(clip, now) => {
-                let Some(mut entry) = Entry::capture(clip, now)? else {
+                let Some(mut entry) = Entry::capture(clip, now, self.private)? else {
                     return Ok(());
                 };
                 if let Some(index) = self.active().iter().position(|e| e.hash == entry.hash) {

@@ -114,6 +114,7 @@ fn publication_is_scoped_and_snapshots_are_stable() {
 }
 #[derive(Default)]
 struct Queue {
+    emitted: Mutex<Vec<(PluginId, Vec<Effect>)>>,
     jobs: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     wakes: AtomicUsize,
 }
@@ -124,6 +125,9 @@ impl Queue {
     }
 }
 impl Services for Queue {
+    fn emit(&self, plugin: PluginId, effects: Vec<Effect>) {
+        self.emitted.lock().unwrap().push((plugin, effects));
+    }
     fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
         self.jobs.lock().unwrap().push(job)
     }
@@ -137,6 +141,52 @@ impl Services for Queue {
         unreachable!()
     }
 }
+#[test]
+fn worker_effects_keep_plugin_and_order() {
+    let services = Arc::new(Queue::default());
+    let registry = Registry::new(vec![Arc::new(Demo)], services.clone()).unwrap();
+    let host = registry.host(A);
+    std::thread::spawn(move || host.emit(vec![Effect::Hud("Done".into()), Effect::Close]))
+        .join()
+        .unwrap();
+    let emitted = services.emitted.lock().unwrap();
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(emitted[0].0, A);
+    assert!(
+        matches!(emitted[0].1.as_slice(), [Effect::Hud(message), Effect::Close] if message == "Done")
+    );
+}
+
+#[test]
+fn form_fields_preserve_values_and_validation() {
+    let options = vec![("ro".to_owned(), "Read only".to_owned())];
+    let form = Form {
+        fields: vec![
+            Field::text("name", "Name")
+                .placeholder("Account")
+                .value("a")
+                .error("Too short"),
+            Field::password("token", "Token"),
+            Field::dropdown("access", "Access", options.clone()).value("ro"),
+        ],
+        submit_title: "Save".into(),
+    };
+    let [name, token, access] = form.fields.as_slice() else {
+        panic!("expected three fields")
+    };
+    assert!(matches!(name.kind, FieldKind::Text));
+    assert_eq!(
+        (name.id, name.label.as_str(), name.value.as_str()),
+        ("name", "Name", "a")
+    );
+    assert_eq!(name.placeholder, "Account");
+    assert_eq!(name.error.as_deref(), Some("Too short"));
+    assert!(matches!(token.kind, FieldKind::Password));
+    assert!(token.value.is_empty() && token.error.is_none());
+    assert!(matches!(&access.kind, FieldKind::Dropdown(pairs) if pairs == &options));
+    assert_eq!(access.value, "ro");
+}
+
 struct Demo;
 impl Plugin for Demo {
     fn manifest(&self) -> Manifest {
@@ -184,24 +234,61 @@ fn latest_discards_stale_cancelled_and_dropped_jobs() {
     s.run_last();
     assert_eq!(s.wakes.load(Ordering::Relaxed), 1);
 }
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "launcher-core-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn atomic_write_skips_stale_temp() {
+    let dir = TestDir::new();
+    let stale = dir
+        .0
+        .join(format!(".launcher-{}-0.tmp", std::process::id()));
+    fs::write(&stale, b"stale").unwrap();
+    let path = dir.0.join("settings");
+    fs::write(&path, b"old").unwrap();
+    write_atomic(&path, b"new").unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"new");
+    assert_eq!(fs::read(stale).unwrap(), b"stale");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+}
+
+#[test]
+fn failed_rename_preserves_destination_and_removes_temp() {
+    let dir = TestDir::new();
+    let destination = dir.0.join("existing");
+    fs::create_dir(&destination).unwrap();
+    let original = destination.join("original");
+    fs::write(&original, b"original").unwrap();
+    assert!(write_atomic(&destination, b"replacement").is_err());
+    assert_eq!(fs::read(original).unwrap(), b"original");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
 #[test]
 fn history_recovers_round_trips_and_decays() {
-    let dir = std::env::temp_dir().join(format!(
-        "launcher-core-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&dir).unwrap();
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(dir.clone());
+    let temp = TestDir::new();
+    let dir = &temp.0;
     let path = dir.join("usage.json");
     assert!(Frecency::load(&path).snapshot(0).is_empty());
     fs::write(&path, b"{broken").unwrap();
@@ -224,7 +311,7 @@ fn history_recovers_round_trips_and_decays() {
     let scores = Frecency::load(&path).snapshot(now);
     assert_eq!(scores[&old], 0.5);
     assert_eq!(scores[&new], 1.);
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
 }
 
 #[test]

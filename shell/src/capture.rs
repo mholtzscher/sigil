@@ -75,6 +75,7 @@ impl Shell {
         feedback: Option<&'static str>,
         tx: &mut Tx,
     ) {
+        let generation = self.generation;
         self.capture.pending += 1;
         tx.copy_rich_then(
             content.with_type(OWN_MIME, b"1".to_vec()),
@@ -94,7 +95,7 @@ impl Shell {
                     clipboard::revision()
                 };
                 s.capture.complete(revision);
-                if s.capture.pending != 0 {
+                if s.capture.pending != 0 || s.generation != generation {
                     return;
                 }
                 if let Some(message) = feedback {

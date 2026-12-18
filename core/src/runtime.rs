@@ -94,6 +94,11 @@ impl Host {
     pub fn wake(&self) {
         self.services.wake()
     }
+    /// Send this plugin's effects from any thread. The shell executes them on
+    /// the UI thread with the normal dismissal policy.
+    pub fn emit(&self, effects: Vec<Effect>) {
+        self.services.emit(self.plugin, effects);
+    }
     /// Create an independent worker result slot. Superseded and dropped results are discarded.
     pub fn latest<T: Send + 'static>(&self) -> Latest<T> {
         Latest {

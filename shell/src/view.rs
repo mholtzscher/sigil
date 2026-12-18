@@ -1,5 +1,8 @@
-use crate::Shell;
-use launcher_core::{Accessory, Detail, Icon, ImageSrc, Item, Query};
+use crate::{
+    Shell,
+    navigation::{CachedDetail, Grid, Layout},
+};
+use launcher_core::{Accessory, Icon, ImageSrc, Item, Query};
 use rune::{
     Color, Cx, El, Key, KeyEvent, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text,
     text_input, tok::type_,
@@ -8,9 +11,23 @@ use rune::{
 const RESULT_HEIGHT: f32 = 44.;
 
 fn key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if !s.shortcut(ev, tx) {
+    if matches!(s.layout(), Layout::Form(_)) {
+        return s.form_key(0, ev, tx);
+    }
+    if s.list.action.is_none()
+        && matches!(ev.key, Key::Left | Key::Right | Key::Up | Key::Down)
+        && let Layout::Grid(grid) = s.layout()
+    {
+        s.list.index = grid.step(s.list.index, &ev.key);
+    } else if !s.shortcut(ev, tx) {
         match ev.key {
-            Key::Up | Key::Down => s.list.step(ev.key == Key::Down),
+            Key::Up | Key::Down => {
+                let old = s.list.index;
+                s.list.step(ev.key == Key::Down);
+                if s.list.index != old {
+                    s.refresh_preview();
+                }
+            }
             Key::Escape => {
                 if s.list.action.take().is_none() && !s.pop(tx) {
                     s.hide(tx)
@@ -33,7 +50,31 @@ fn muted(label: impl Into<String>) -> El {
         .truncate_fade()
 }
 
+/// Encoded images have stable content IDs, including separate thumbnail IDs.
+/// Rune namespaces caller keys separately from paths and encoded-byte hashes.
+fn image_source(s: &Shell, source: &ImageSrc, width: f32) -> Option<rune::Image> {
+    let cache = s.icons.as_ref()?;
+    let image = match source {
+        ImageSrc::File(path) => Some(cache.file_scaled(path, width, 2.)),
+        ImageSrc::Bytes { id, data } => {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&id.to_be_bytes());
+            Some(cache.load_keyed(key, data.clone()))
+        }
+        ImageSrc::Url(_) => None,
+    }?;
+    if s.workers.fixture {
+        image.wait().ok()?;
+    }
+    image.error().is_none().then_some(image)
+}
+
 fn icon(s: &Shell, item: &Item) -> El {
+    if let Icon::Emoji(glyph) = &item.icon {
+        return text(glyph.to_string())
+            .font(rune::TextStyle::new(23., 400.))
+            .color(Color::WHITE);
+    }
     if matches!(item.icon, Icon::Symbol("private")) {
         return el()
             .size(28., 28.)
@@ -45,12 +86,12 @@ fn icon(s: &Shell, item: &Item) -> El {
     let image = s.icons.as_ref().and_then(|cache| match &item.icon {
         Icon::App(path) => Some(cache.app_icon_scaled(path, 28., 2.)),
         Icon::Themed(name) => Some(cache.themed_icon(&[name], None, 28., 2.)),
-        Icon::File(path) | Icon::Image(ImageSrc::File(path)) => {
-            Some(cache.file_scaled(path, 28., 2.))
-        }
+        Icon::Image(src) => image_source(s, src, 28.),
+        Icon::File(path) => Some(cache.file_scaled(path, 28., 2.)),
         _ => None,
     });
-    if let Some(image) = image.filter(|i| i.size().is_some()) {
+    if let Some(image) = image.filter(|i| matches!(item.icon, Icon::Image(_)) || i.size().is_some())
+    {
         return el()
             .size(28., 28.)
             .pixels_fit(image.pixels(), SurfaceFit::Fit);
@@ -134,11 +175,21 @@ fn item_row(s: &Shell, i: usize) -> El {
         }
         line = line.child(spacer()).child(info);
     }
-    line.on_press(move |s: &mut Shell, tx: &mut Tx| {
-        s.list.index = i;
+    line.on_press(activate(i))
+}
+
+fn activate(index: usize) -> impl Fn(&mut Shell, &mut Tx) {
+    move |s, tx| {
+        if index >= s.list.hits.len() {
+            return;
+        }
+        if s.list.index != index {
+            s.list.index = index;
+            s.refresh_preview();
+        }
         s.list.action = None;
-        s.execute(0, tx)
-    })
+        s.execute(0, tx);
+    }
 }
 
 fn actions(item: &Item, selected: usize) -> El {
@@ -218,8 +269,36 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
                 ),
         );
     }
-    if let Some(hit) = s.list.selected() {
-        panel = panel.child(results(s, hit));
+    if let Layout::Form(fields) = s.layout() {
+        panel = panel.child(crate::form::body(fields));
+        if !fields.edits.is_empty() {
+            footer = footer.child(muted("Tab   Next field"));
+        }
+        footer = footer.child(spacer()).child(
+            row()
+                .px(12.)
+                .h(30.)
+                .radius(6.)
+                .center_y()
+                .fill(Color::srgb(0x344f79))
+                .child(
+                    text(format!("{}    ⌘ ↵", fields.form.submit_title))
+                        .font(type_::LABEL)
+                        .color(Color::WHITE),
+                )
+                .on_press(Shell::submit_form),
+        );
+    } else if let Layout::Detail(detail) = s.layout() {
+        panel = panel.child(detail_pane(s, detail).w_full());
+        footer = footer.child(muted("Esc   Back"));
+    } else if let Some(hit) = s.list.selected() {
+        let title = if let Layout::Grid(grid) = s.layout() {
+            panel = panel.child(viewport(grid.rows.len(), cell_size(grid), "grid", grid_row));
+            Some(hit.data.title.as_str())
+        } else {
+            panel = panel.child(results(s));
+            title
+        };
         footer = footer
             .child(muted(title.unwrap_or(if empty {
                 "Recently used"
@@ -241,17 +320,18 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
             panel = panel.child(actions(&hit.data, i))
         }
     } else {
-        panel = panel.child(col().grow(1.).center().child(muted(
-            if frame.is_some_and(|f| f.unsupported) {
-                "Not yet supported"
-            } else if frame.is_some() && empty {
-                "No items"
-            } else if empty {
-                "Type to find an application"
-            } else {
-                "No matches"
-            },
-        )));
+        panel = panel.child(
+            col()
+                .grow(1.)
+                .center()
+                .child(muted(if frame.is_some() && empty {
+                    "No items"
+                } else if empty {
+                    "Type to find an application"
+                } else {
+                    "No matches"
+                })),
+        );
     }
     panel = panel.child(divider()).child(footer);
     if let Some(hud) = &s.hud {
@@ -274,13 +354,21 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
 fn query_header(s: &Shell) -> El {
     let frame = s.stack.last();
     let title = frame.map(|f| f.view.title());
+    let static_header = matches!(s.layout(), Layout::Form(_) | Layout::Detail(_));
     let prompt = frame
-        .map_or("Search applications…", |f| f.view.placeholder())
+        .map_or("Search applications…", |f| {
+            if static_header {
+                ""
+            } else {
+                f.view.placeholder()
+            }
+        })
         .to_owned();
     let field = text_input(&s.input, type_::TITLE.lh(28.))
         .key("query")
         .label(prompt.clone())
         .single_line()
+        .read_only(static_header)
         .grow(1.)
         .color(Color::WHITE)
         .placeholder(prompt, Color::srgb(0x979dab))
@@ -288,6 +376,11 @@ fn query_header(s: &Shell) -> El {
         .on_input_key(key)
         .on_input_change(Shell::changed)
         .on_submit(Shell::submit);
+    let field = if static_header {
+        field.caret_color(Color::TRANSPARENT)
+    } else {
+        field
+    };
     row()
         .h(60.)
         .px(22.)
@@ -302,44 +395,26 @@ fn query_header(s: &Shell) -> El {
                         s.pop(tx);
                     }),
                 )
-                .child(field)
+                .child(
+                    if matches!(s.layout(),Layout::Form(fields) if !fields.edits.is_empty()) {
+                        spacer()
+                    } else {
+                        field
+                    },
+                )
         } else {
             field
         })
         .child(muted("Esc"))
 }
-fn results(s: &Shell, hit: &launcher_core::Hit) -> El {
-    let frame = s.stack.last();
-    let detail = frame.and_then(|f| {
-        let mut detail = f.view.detail(&hit.item.key)?;
-        if crate::streamer::masked(s.streamer, &hit.data, f.revealed.contains(&hit.item.key)) {
-            detail.markdown = "Hidden in streamer mode".into();
-            detail.image = None;
-        }
-        Some(detail)
-    });
-    let list = col().padding(8.).min_h(0.).child(
-        col()
-            .key("viewport")
-            .w_full()
-            .grow(1.)
-            .min_h(0.)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(
-                col()
-                    .w_full()
-                    .growth(rune::GrowthSpec::default())
-                    .virtual_rows(
-                        s.list.hits.len(),
-                        RESULT_HEIGHT,
-                        |_: &Shell, i| format!("hit-{i}").into(),
-                        result,
-                    ),
-            ),
-    );
-    if let Some(detail) = detail {
+fn results(s: &Shell) -> El {
+    let list = col().padding(8.).min_h(0.).child(viewport(
+        s.list.hits.len(),
+        RESULT_HEIGHT,
+        "hit",
+        result,
+    ));
+    if let Some(detail) = s.stack.last().and_then(|f| f.preview.as_ref()) {
         row()
             .w_full()
             .grow(1.)
@@ -351,7 +426,7 @@ fn results(s: &Shell, hit: &launcher_core::Hit) -> El {
         list.grow(1.)
     }
 }
-fn detail_pane(s: &Shell, detail: Detail) -> El {
+fn detail_pane(s: &Shell, detail: &CachedDetail) -> El {
     let mut pane = col()
         .key("detail")
         .grow(1.)
@@ -362,21 +437,27 @@ fn detail_pane(s: &Shell, detail: Detail) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
-    if let Some(ImageSrc::File(path)) = detail.image
-        && let Some(cache) = &s.icons
+    let width = if matches!(s.layout(), Layout::Detail(_)) {
+        674.
+    } else {
+        385.
+    };
+    if let Some(source) = &detail.image
+        && let Some(image) = image_source(s, source, width)
     {
-        let image = cache.file_scaled(path, 380., 2.);
-        if image.size().is_some() {
-            pane = pane.child(
-                el().w_full()
-                    .h(200.)
-                    .pixels_fit(image.pixels(), SurfaceFit::Fit),
-            );
-        }
+        // Keep pending pixels mounted so the cache can complete the decode and wake Rune.
+        let height = image.size().map_or(width * 0.5, |[w, h]| {
+            (width * h as f32 / w.max(1) as f32).clamp(1., 380.)
+        });
+        pane = pane.child(
+            el().w_full()
+                .h(height)
+                .pixels_fit(image.pixels(), SurfaceFit::Fit),
+        );
     }
     if !detail.markdown.is_empty() {
         pane = pane.child(
-            text(detail.markdown)
+            text(&detail.markdown)
                 .w_full()
                 .wrap_anywhere()
                 .font(type_::BODY.lh(22.))
@@ -385,18 +466,94 @@ fn detail_pane(s: &Shell, detail: Detail) -> El {
     }
     if !detail.metadata.is_empty() {
         pane = pane.child(el().w_full().h(1.).fill(Color::WHITE.alpha(0.1)));
-        for (key, value) in detail.metadata {
+        for (key, value) in &detail.metadata {
             pane = pane.child(
-                row().gap(12.).w_full().child(muted(key).w(96.)).child(
-                    text(value)
-                        .font(type_::LABEL)
-                        .color(Color::WHITE)
-                        .grow(1.)
-                        .min_w(0.)
-                        .wrap_anywhere(),
-                ),
+                row()
+                    .gap(12.)
+                    .w_full()
+                    .child(
+                        text(key)
+                            .font(type_::LABEL)
+                            .color(Color::srgb(0xa4aab7))
+                            .truncate_fade()
+                            .w(96.),
+                    )
+                    .child(
+                        text(value)
+                            .font(type_::LABEL)
+                            .color(Color::WHITE)
+                            .grow(1.)
+                            .min_w(0.)
+                            .wrap_anywhere(),
+                    ),
             );
         }
     }
     pane
+}
+
+fn cell_size(grid: &Grid) -> f32 {
+    (696. / grid.columns as f32).min(104.)
+}
+fn viewport(count: usize, height: f32, prefix: &'static str, build: fn(&Shell, usize) -> El) -> El {
+    col()
+        .key("viewport")
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            col()
+                .w_full()
+                .growth(rune::GrowthSpec::default())
+                .virtual_rows(
+                    count,
+                    height,
+                    move |_: &Shell, i| format!("{prefix}-{i}").into(),
+                    build,
+                ),
+        )
+}
+fn grid_row(s: &Shell, i: usize) -> El {
+    let Layout::Grid(grid) = s.layout() else {
+        return el();
+    };
+    let Some(range) = grid.rows.get(i) else {
+        return el();
+    };
+    let side = cell_size(grid);
+    let mut line = row().w_full().px(10.).h(side);
+    for j in range.clone() {
+        let item = &s.list.hits[j].data;
+        let glyph = match &item.icon {
+            Icon::Emoji(g) => text(g.to_string())
+                .font(rune::TextStyle::new((side * 0.51).min(46.), 400.))
+                .color(Color::WHITE),
+            _ => icon(s, item),
+        };
+        let fill = if s.list.index == j {
+            Color::srgb(0x344766)
+        } else {
+            Color::TRANSPARENT
+        };
+        line = line.child(
+            el().size(side, side)
+                .radius(12.)
+                .fill(fill)
+                .center()
+                .label(item.title.clone())
+                .child(glyph)
+                .on_press(activate(j)),
+        );
+    }
+    if let Some(header) = s.stack.last().and_then(|f| f.headers.get(&range.start)) {
+        col()
+            .w_full()
+            .child(row().px(20.).h(34.).center_y().child(muted(header)))
+            .child(line)
+    } else {
+        line
+    }
 }

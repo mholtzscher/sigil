@@ -158,8 +158,8 @@ pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_
 - Data dir: macOS `~/Library/Application Support/launcher`, Linux `$XDG_DATA_HOME/launcher`. Cache similarly.
 - Rune app: windowless host + launcher panel window. macOS: `WindowOptions::launcher_panel()`; Linux: hidden,
   borderless, transparent window (as in rune examples/launcher). Global shortcut toggles show/hide and places the
-  panel near top-center of the display under the pointer. Hide on blur and on Escape (Escape first clears a
-  non-empty query? No: Escape closes action panel if open, else hides).
+  panel near top-center of the display under the pointer. Hide on blur and on Escape (Escape closes the action
+  panel if open, else hides).
 - Root UI: search text_input (focused on show), results via `El::virtual_rows`, selection by ItemRef (survives
   refreshes), Up/Down move selection, Enter runs primary action, Cmd+K toggles an action list for the selected item
   (Up/Down/Enter inside it), each action's Shortcut also triggers it while the panel is open.
@@ -317,7 +317,8 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Shell state: `streamer: bool`, persisted in the shell's data dir (survives restarts until turned off).
 - Toggle: a built-in shell plugin (id "launcher") publishes one root item "Turn Streamer Mode On" / "Turn Streamer
   Mode Off" (keywords streamer, privacy, mask, screen share) whose primary action is Effect::ToggleStreamerMode; the
-  shell republishes it when the mode changes. HUD confirms. While on, show a small "Streamer" badge in the panel footer.
+  shell republishes it when the mode changes. No HUD on toggle (user decision 2026-12-18: the footer badge is enough).
+  While on, show a small "Streamer" badge in the panel footer.
 - Masking while on: a sensitive item's title renders as its label followed by "••••••"; subtitle (time) and
   accessories stay (they're not sensitive by contract — plugins must not put content there); icon becomes a generic
   symbol tile (no image thumbnails); the detail pane shows "Hidden in streamer mode" instead of markdown/image, metadata
@@ -346,5 +347,109 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   incognito entries are also bounded by max_entries and age.
 - Known limitation (accepted): a clipboard change whose asynchronous read completes after incognito is toggled off is
   stored under the new mode. Toggling requires opening the panel and choosing the item, far longer than a read.
-- Known limitation (accepted for now): Copy/Paste of a saved image reads the PNG (≤ 25 MiB) on the UI thread; revisit
-  with async effects in the GIF slice.
+- Resolved in slice 3: Copy/Paste of a saved image reads the PNG on a worker and delivers the effect with Host::emit.
+
+## Slice 3: emoji, quicklinks, script commands (approved 2026-12-18; GIFs are slice 4)
+
+### Core additions
+- `Screen::Form(Form)`: `Form { fields: Vec<Field>, submit_title: String }`,
+  `Field { id: &'static str, label: String, value: String, placeholder: String, error: Option<String>,
+  kind: FieldKind }`, `FieldKind { Text, Password, Dropdown(Vec<(String /*value*/, String /*label*/)>) }`.
+  View methods (default no-ops): `fn set_field(&mut self, id: &str, value: String)` and
+  `fn submit(&mut self, host: &Host) -> Outcome` (default Done(vec![])). The view owns field values and errors.
+- Async effects: `Host::emit(&self, effects: Vec<Effect>)` callable from any thread; delivered to the shell, which
+  executes them on the UI thread with the normal dismissal policy. Implemented through a new `Services` method with a
+  default no-op body so existing test fakes keep compiling: `fn emit(&self, plugin: PluginId, effects: Vec<Effect>) {}`.
+
+### Shell additions
+- Render `Screen::Grid { columns, sections }`: square cells, big icon (Icon::Emoji drawn as a large glyph), selected
+  cell highlighted, the selected item's title shown in the footer; arrows move in 2D (Left/Right within row, Up/Down
+  by `columns`), Enter/⌘K/shortcuts work through the existing single selection/executor path.
+- Render `Screen::Detail(Detail)` (markdown as wrapped text, metadata rows; used by script fullOutput).
+- Render `Screen::Form`: one labelled input per field (Password = secure input, Dropdown = cycling picker with
+  Left/Right or a popup), Tab/Shift-Tab move between fields, the first field focused on push, Cmd+Enter (and Enter on
+  the last field) calls `View::submit`; field errors shown under each field.
+- Async effects: drain `Services::emit` in poll and execute. A HUD while the panel is hidden shows in a small
+  non-activating overlay toast near the bottom-center of the active display for ~1.5 s (Rune App::overlay /
+  OverlaySpec; see examples/background HUD). If overlays are unavailable (some Linux compositors), drop it.
+- Register the three new plugins with their settings from [plugins.emoji], [plugins.quicklinks], [plugins.scripts].
+
+### plugins/emoji (package launcher-emoji, id "emoji")
+- Data: the `emojis` crate (names, shortcodes, groups, skin-tone variants). Settings: `skin_tone`
+  ("default" | "light" | "medium-light" | "medium" | "medium-dark" | "dark", default "default").
+- Command "pick" titled "Search Emoji", default_hotkey "ctrl+cmd+space". View: Screen::Grid with 8 columns;
+  sections: "Recent" (up to 16, by recency of use, persisted in <data_dir>/recent.json) then one section per group
+  in Unicode order. Query filters by name/shortcode/keywords (case-insensitive; all words must match); with a query,
+  show a single "Results" section ranked (exact name/shortcode first, then prefix, then contains).
+- Item: key = emoji string (with skin tone applied), title = name, icon = Icon::Emoji, actions: Paste (primary),
+  Copy (cmd+enter), Copy Name (cmd+shift+c). Paste/Copy record usage for Recent.
+- Root search: suggest() returns up to 8 emoji items when the query starts with ":" (e.g. ":fire") or ends with
+  " emoji" (e.g. "fire emoji"), using the same matching; nothing otherwise.
+
+### plugins/quicklinks (package launcher-quicklinks, id "quicklinks")
+- Sources (both shown): config `[plugins.quicklinks] links = [{ name, url, keyword?, icon? }]` (read-only in-app)
+  and app-created links stored in <data_dir>/links.json (editable). Both sources are shown, even with equal names;
+  config links carry Accessory::Tag("Config").
+- URL template: `{query}` placeholder (percent-encoded when substituted). Root item per link: title = name,
+  subtitle = url (template), primary "Open" (Effect::OpenUrl) — if the url has {query}, Enter with no argument pushes a
+  Form asking for the query, then opens. suggest(): "<keyword> <text>" (or "<name> <text>" when no keyword) returns the
+  link with text substituted as a ready-to-open item. Extra actions: "Copy URL" (cmd+shift+c); for app-created links
+  "Edit" (cmd+e, pushes the form prefilled) and "Delete" (ctrl+x).
+- Command "create" titled "Create Quicklink": Form with Name, URL, Keyword (optional). Validation: name non-empty,
+  url parses as http(s) (or any scheme with ://) after substituting a sample query, keyword has no spaces and is unique
+  across links. Submit saves (atomic write) and republishes; HUD "Quicklink saved"; pops back to root.
+
+### plugins/scripts (package launcher-scripts, id "scripts")
+- Directories: ~/.config/launcher/scripts (scanned only if it exists; never created) plus
+  `[plugins.scripts] extra_dirs = [...]`. Rescan on PanelShown when older than 30 s. Only executable regular files.
+- Metadata: comment lines (`#`, `//`, `--`) of the form `@raycast.<key> <value>` or `@launcher.<key> <value>`
+  (@launcher wins on conflict) in the first 64 lines. Keys: schemaVersion, title (required), mode (silent | compact |
+  fullOutput | inline | list), packageName (subtitle), icon (emoji, or path relative to the script), description,
+  argument1..argument3 (JSON {type: text|password|dropdown, placeholder, optional, percentEncoded, data:[{title,value}]}),
+  needsConfirmation (true/false), currentDirectoryPath, refreshTime (inline mode; min 10s, e.g. "1m").
+  Scripts without a title are skipped (logged).
+- Running: Enter runs (arguments -> push a Form first; needsConfirmation -> a Form with no fields and submit "Run").
+  Process: argv = [script, args...], cwd = currentDirectoryPath or the script's dir, stdin null, timeout 60 s (kill),
+  run on host.spawn; results delivered with host.emit.
+  - silent: Close immediately; on finish, HUD with the last non-empty stdout line (or "Script failed: <code>").
+  - compact: same as silent (HUD with last line).
+  - fullOutput: push a Detail view that streams stdout+stderr (poll) with metadata (exit code, duration).
+  - inline: the root item's subtitle shows the first output line, refreshed every refreshTime while the app runs
+    (only for argument-less scripts).
+  - list (launcher extension): stdout JSON `{ "items": [ { "title", "subtitle"?, "icon"?, "actions": [ {"title",
+    "open_url"|"open_path"|"copy"|"paste": string } ] } ] }` -> push a List view of those items (first action primary).
+    Invalid JSON -> Detail view with the parse error and raw output.
+- Root item: title, subtitle = packageName or description, icon, actions: Run (primary), Show Script in Finder
+  (cmd+enter, Reveal), Copy Path (cmd+shift+c).
+
+### Clipboard image previews (user request 2026-12-18)
+- Core: `ImageSrc::Bytes { id: u64, data: Arc<[u8]> }` — an in-memory encoded image (PNG etc.); `id` is a stable
+  content hash used as the shell's image-cache key.
+- Clipboard: saved images keep ImageSrc::File; incognito images (memory only) use ImageSrc::Bytes for both the row
+  thumbnail and the detail preview. Streamer mode still masks both.
+- Shell: render ImageSrc::Bytes via Rune ImageCache::load_keyed/load_scaled (row icon and detail pane). Row thumbnails
+  for image items render at the full icon slot with Fit; the detail pane shows the image at up to the pane width.
+  Headless evidence must include a clipboard scene with a saved image entry and an incognito image entry.
+
+### Slice 3 review decisions (root)
+- Core: shared `launcher_core::write_atomic(path, bytes) -> io::Result<()>` (sibling temp with collision retry,
+  sync_all, rename, cleanup on failure) extracted from frecency; frecency keeps its ordering guard. All plugin
+  persistence uses it. `View::set_query` gets a default no-op.
+- Core: `Effect::SensitiveHud { text: String, masked: String }` — shown as `text` normally and as `masked` while streamer
+  mode is on. Scripts use it for any HUD containing script output (masked: "Script finished" / "Script failed (<code>)").
+- Shell async-effect safety: an "action generation" increments on every executed action and on every user-initiated hide
+  or show (Escape, blur, hotkey toggle) but NOT on hides caused by the action's own effects. Emitted effects other than
+  Hud/SensitiveHud are dropped when the generation changed since the last executed action. While an action's work is
+  pending with no immediate feedback, nothing extra is required (plugins may emit a HUD themselves).
+- Shell: replacing a HUD keeps the strongest pending dismissal; the hidden-panel toast is hidden when the panel shows;
+  streamer toggle save failure turns the mode on in memory anyway and shows HUD "Streamer mode on (not saved)" (no HUD on
+  successful toggles); Detail is not cloned per frame.
+- Scripts: kill the whole process group with killpg (libc) on timeout, output cap, and after normal exit; reader threads
+  must not leak (cancellable reads, joined); fullOutput keeps only the last ~256 KiB with a "…truncated" marker and wakes
+  at most every ~50 ms; expand a leading "~" in currentDirectoryPath and report a missing working directory distinctly;
+  follow symlinks to regular executable files; inline timers revalidate the file and header before each run and stop
+  when it changed or needs confirmation; HUD-only modes don't allocate the output channel.
+- Quicklinks: config links keyed by index ("config:<index>"), not name.
+- Clipboard: incognito row icons use a small in-memory thumbnail (separate Bytes id); full bytes only for the detail pane.
+- Accepted: recency bump happens when the saved image file is read, even if the later clipboard write fails (rare,
+  visible as a HUD; recency is only a ranking hint).

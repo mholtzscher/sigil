@@ -4,14 +4,48 @@ use std::{path::PathBuf, sync::atomic::AtomicI64};
 use tempfile::TempDir;
 
 const ID: PluginId = PluginId("clipboard");
-struct Inline(PathBuf);
-impl Services for Inline {
+struct TestServices {
+    dir: PathBuf,
+    defer_next: AtomicBool,
+    pending: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    emitted: Mutex<Vec<Effect>>,
+}
+impl TestServices {
+    fn new(dir: &std::path::Path) -> Self {
+        Self {
+            dir: dir.into(),
+            defer_next: AtomicBool::new(false),
+            pending: Mutex::default(),
+            emitted: Mutex::default(),
+        }
+    }
+    fn finish(&self) -> Vec<Effect> {
+        assert!(self.emitted.lock().unwrap().is_empty());
+        let worker = self
+            .pending
+            .lock()
+            .unwrap()
+            .take()
+            .expect("scheduled worker");
+        worker();
+        std::mem::take(&mut *self.emitted.lock().unwrap())
+    }
+}
+impl Services for TestServices {
     fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        job()
+        if self.defer_next.swap(false, Ordering::Relaxed) {
+            *self.pending.lock().unwrap() = Some(job);
+        } else {
+            job()
+        }
+    }
+    fn emit(&self, plugin: PluginId, effects: Vec<Effect>) {
+        assert_eq!(plugin, ID);
+        self.emitted.lock().unwrap().extend(effects);
     }
     fn wake(&self) {}
     fn data_dir(&self) -> PathBuf {
-        self.0.clone()
+        self.dir.clone()
     }
     fn cache_dir(&self) -> PathBuf {
         unreachable!()
@@ -34,6 +68,7 @@ fn run_toggle(registry: &Registry) {
     assert!(matches!(result,Outcome::Done(e) if matches!(e.as_slice(),[Effect::Hud(_)])));
 }
 struct Test {
+    services: Arc<TestServices>,
     registry: Registry,
     clock: Arc<AtomicI64>,
     view: Box<dyn View>,
@@ -47,8 +82,8 @@ impl Test {
         let clock = Arc::new(AtomicI64::new(time));
         let now = clock.clone();
         let plugin = Clipboard::with_clock(settings, move || now.load(Ordering::Relaxed));
-        let registry =
-            Registry::new(vec![Arc::new(plugin)], Arc::new(Inline(dir.path().into()))).unwrap();
+        let services = Arc::new(TestServices::new(dir.path()));
+        let registry = Registry::new(vec![Arc::new(plugin)], services.clone()).unwrap();
         registry.start();
         let view = registry
             .open(&CommandRef {
@@ -57,6 +92,7 @@ impl Test {
             })
             .unwrap();
         Self {
+            services,
             registry,
             clock,
             view,
@@ -113,6 +149,10 @@ impl Test {
         };
         self.view.poll();
         effects
+    }
+    fn start_image_action(&mut self, title: &str) {
+        self.services.defer_next.store(true, Ordering::Relaxed);
+        assert!(self.action("Image (1x1)", title).is_empty());
     }
     fn toggle(&mut self) {
         let before = toggle_item(&self.registry);
@@ -235,8 +275,6 @@ fn private_isolation() {
     assert_eq!(t.titles(), ["saved", "Image (1x1)", "saved"]);
     assert_eq!(t.sections()[0].title.as_deref(), Some("Incognito"));
     assert_eq!(t.sections()[1].title.as_deref(), Some("History"));
-    let id = t.sections()[0].items[1].key.clone();
-    assert!(t.view.detail(&id).unwrap().image.is_none());
     assert!(
         matches!(&t.action("Image (1x1)","Copy")[..],[Effect::Copy(c)] if c.image_png.is_some())
     );
@@ -367,7 +405,7 @@ fn queued_events_keep_their_capture_mode() {
 }
 
 #[test]
-fn saved_images_read_on_demand() {
+fn saved_images_read_on_worker_and_emit_effects() {
     let mut t = Test::new(Settings::default());
     let original = image(false);
     let bytes = original.image_png.clone().unwrap();
@@ -383,10 +421,13 @@ fn saved_images_read_on_demand() {
     };
     let replacement = image(true).image_png.unwrap();
     assert_ne!(bytes, replacement);
+    t.start_image_action("Paste");
+    assert_eq!(t.rows(), [(101, 101)]);
     std::fs::write(&path, &replacement).unwrap();
     assert!(
-        matches!(t.action("Image (1x1)","Paste").as_slice(), [Effect::Paste(c)] if c.image_png.as_ref()==Some(&replacement))
+        matches!(t.services.finish().as_slice(), [Effect::Paste(c)] if c.image_png.as_ref()==Some(&replacement))
     );
+    assert_eq!(t.rows(), [(101, 102)]);
 
     let mut t = Test::open(t.dir, Settings::default(), 110);
     let detail = t.view.detail(&t.sections()[0].items[0].key).unwrap();
@@ -395,17 +436,17 @@ fn saved_images_read_on_demand() {
             .metadata
             .contains(&("Size".into(), format!("{} bytes", replacement.len())))
     );
+    t.start_image_action("Copy");
     std::fs::write(&path, &bytes).unwrap();
     assert!(
-        matches!(t.action("Image (1x1)","Copy").as_slice(), [Effect::Copy(c)] if c.image_png.as_ref()==Some(&bytes))
+        matches!(t.services.finish().as_slice(), [Effect::Copy(c)] if c.image_png.as_ref()==Some(&bytes))
     );
+    assert_eq!(t.rows(), [(101, 111)]);
     let before = t.rows();
     std::fs::remove_file(path).unwrap();
     for action in ["Paste", "Copy"] {
-        assert!(matches!(
-            t.action("Image (1x1)", action).as_slice(),
-            [Effect::Hud(_)]
-        ));
+        t.start_image_action(action);
+        assert!(matches!(t.services.finish().as_slice(), [Effect::Hud(_)]));
     }
     assert_eq!(t.rows(), before);
 }
@@ -683,8 +724,11 @@ fn bounded_unicode_search_and_preview_preserve_full_copy() {
 fn poisoned_snapshot_recovers_but_poisoned_store_stops_capture() {
     let dir = tempfile::tempdir().unwrap();
     let plugin = Arc::new(Clipboard::new(Settings::default()));
-    let registry =
-        Registry::new(vec![plugin.clone()], Arc::new(Inline(dir.path().into()))).unwrap();
+    let registry = Registry::new(
+        vec![plugin.clone()],
+        Arc::new(TestServices::new(dir.path())),
+    )
+    .unwrap();
     registry.start();
     let inner = plugin.0.clone();
     assert!(
@@ -714,4 +758,69 @@ fn poisoned_snapshot_recovers_but_poisoned_store_stops_capture() {
             .unwrap(),
         1
     );
+}
+
+#[test]
+fn private_thumbnails_are_downscaled_and_saved_previews_stay_files() {
+    let mut t = Test::new(Settings::default());
+    t.toggle();
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 384, 192);
+        encoder.set_color(png::ColorType::Rgba);
+        let pixels = [255, 0, 0, 255, 0, 0, 255, 255].repeat(384 * 192 / 2);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&pixels)
+            .unwrap();
+    }
+    let png: Arc<[u8]> = bytes.into();
+    let clip = Clip {
+        image_png: Some(png.clone()),
+        ..Default::default()
+    };
+    t.capture(clip.clone());
+    let item = &t.sections()[0].items[0];
+    let Icon::Image(ImageSrc::Bytes { id, data }) = &item.icon else {
+        panic!("expected in-memory thumbnail")
+    };
+    let mut reader = png::Decoder::new(std::io::Cursor::new(data.as_ref()))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((info.width, info.height), (96, 48));
+    assert!(
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&p| p == [128, 0, 128, 255])
+    );
+    let Some(ImageSrc::Bytes {
+        id: preview_id,
+        data: preview,
+    }) = t.view.detail(&item.key).unwrap().image
+    else {
+        panic!("expected in-memory preview")
+    };
+    assert_ne!(*id, preview_id);
+    assert!(Arc::ptr_eq(&preview, &png));
+    assert_eq!(t.images(), 0);
+    assert!(t.rows().is_empty());
+
+    t.toggle();
+    t.capture(clip);
+    let item = &t.sections()[0].items[0];
+    let Icon::Image(ImageSrc::File(path)) = &item.icon else {
+        panic!("expected saved thumbnail")
+    };
+    assert!(path.exists());
+    assert!(
+        matches!(t.view.detail(&item.key).unwrap().image, Some(ImageSrc::File(ref p)) if p == path)
+    );
+    let hash = path.file_stem().unwrap().to_str().unwrap();
+    assert_eq!(preview_id, u64::from_str_radix(&hash[..16], 16).unwrap());
+    assert_eq!(t.images(), 1);
 }

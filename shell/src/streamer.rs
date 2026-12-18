@@ -2,11 +2,7 @@
 //! Rune sees them. Action payloads remain intact for Copy and Paste.
 use crate::Shell;
 use launcher_core::*;
-use std::{
-    fs,
-    io::{self, Write},
-    path::Path,
-};
+use std::{fs, io, path::Path};
 
 pub(crate) const ID: PluginId = PluginId("launcher");
 const FLAG: &str = "streamer";
@@ -44,11 +40,7 @@ pub(crate) fn load(dir: &Path) -> bool {
     }
 }
 fn persist(dir: &Path, on: bool) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(if on { b"on" } else { b"off" })?;
-    file.persist(dir.join(FLAG))?;
-    Ok(())
+    write_atomic(&dir.join(FLAG), if on { b"on" } else { b"off" })
 }
 
 /// Reserved shell payload intercepted before plugin dispatch.
@@ -80,13 +72,16 @@ impl Shell {
             .publish(vec![toggle_item(self.streamer)]);
     }
     /// Republish immediately; a stale catalog must never display sensitive root hits.
-    pub fn toggle_streamer(&mut self) -> String {
+    pub fn toggle_streamer(&mut self) -> Option<String> {
         let next = !self.streamer;
-        if let Err(err) = persist(&self.workers.data_dir(), next) {
-            eprintln!("Cannot save streamer preference: {err}");
-            return "Could not save streamer mode".into();
-        }
         self.streamer = next;
+        let failure = persist(&self.workers.data_dir(), next).err().map(|err| {
+            eprintln!("Cannot save streamer preference: {err}");
+            format!(
+                "Streamer mode {} (not saved)",
+                if next { "on" } else { "off" }
+            )
+        });
         self.publish_streamer();
         if self.stack.is_empty() {
             self.project_root();
@@ -94,7 +89,7 @@ impl Shell {
         } else {
             self.refresh_view();
         }
-        format!("Streamer mode {}", if next { "on" } else { "off" })
+        failure
     }
 
     /// Always project from the original search snapshot, including on toggle and pop.

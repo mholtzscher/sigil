@@ -17,7 +17,92 @@ pub enum Screen<'a> {
         sections: &'a [Section],
     },
     Detail(Detail),
+    /// Editable snapshot of the fields owned by the current view.
+    Form(Form),
 }
+
+/// A form in focus order with a label for its submit action.
+#[derive(Clone, Debug)]
+pub struct Form {
+    pub fields: Vec<Field>,
+    pub submit_title: String,
+}
+
+/// A field's current presentation. The view owns its value and validation error.
+#[derive(Clone, Debug)]
+pub struct Field {
+    /// Stable identifier passed back to [`View::set_field`].
+    pub id: &'static str,
+    pub label: String,
+    pub value: String,
+    pub placeholder: String,
+    pub error: Option<String>,
+    pub kind: FieldKind,
+}
+
+/// Input control used to edit a field.
+#[derive(Clone, Debug)]
+pub enum FieldKind {
+    /// Plain text input.
+    Text,
+    /// Secure input whose characters are masked on screen.
+    Password,
+    /// Ordered pairs of stored value and visible label.
+    Dropdown(Vec<(String, String)>),
+}
+
+impl Field {
+    /// Create an empty text field without a validation error.
+    pub fn text(id: &'static str, label: impl Into<String>) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            value: String::new(),
+            placeholder: String::new(),
+            error: None,
+            kind: FieldKind::Text,
+        }
+    }
+
+    /// Create an empty secure input.
+    pub fn password(id: &'static str, label: impl Into<String>) -> Self {
+        Self {
+            kind: FieldKind::Password,
+            ..Self::text(id, label)
+        }
+    }
+
+    /// Create a picker from (value, label) pairs. Set the selection with [`Self::value`].
+    pub fn dropdown(
+        id: &'static str,
+        label: impl Into<String>,
+        options: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            kind: FieldKind::Dropdown(options),
+            ..Self::text(id, label)
+        }
+    }
+
+    /// Set the current text or selected option value.
+    pub fn value(mut self, value: impl Into<String>) -> Self {
+        self.value = value.into();
+        self
+    }
+
+    /// Set the hint shown while the input is empty.
+    pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self {
+        self.placeholder = placeholder.into();
+        self
+    }
+
+    /// Display a validation message beneath this field.
+    pub fn error(mut self, error: impl Into<String>) -> Self {
+        self.error = Some(error.into());
+        self
+    }
+}
+
 /// Rich content for a detail pane.
 #[derive(Clone, Debug)]
 pub struct Detail {
@@ -93,7 +178,13 @@ pub trait View {
         "Search"
     }
     /// Apply input on the UI thread; schedule expensive filtering on a worker.
-    fn set_query(&mut self, q: &str);
+    fn set_query(&mut self, _q: &str) {}
+    /// Apply an edit on the UI thread. The view owns the field values and errors.
+    fn set_field(&mut self, _id: &str, _value: String) {}
+    /// Submit on the UI thread. Keep validation errors in the view for the next screen.
+    fn submit(&mut self, _host: &Host) -> Outcome {
+        Outcome::Done(Vec::new())
+    }
     /// Collect completed jobs on the UI thread and report whether to redraw.
     fn poll(&mut self) -> bool {
         false
@@ -116,6 +207,9 @@ pub trait Services: Send + Sync + 'static {
     fn spawn(&self, job: Box<dyn FnOnce() + Send>);
     /// Request a UI poll from any thread without blocking the caller.
     fn wake(&self);
+    /// Accept effects from any thread. The shell executes them on the UI thread
+    /// with the normal dismissal policy. The default implementation ignores them.
+    fn emit(&self, _plugin: PluginId, _effects: Vec<Effect>) {}
     /// Return the shared application data root from any thread.
     fn data_dir(&self) -> PathBuf;
     /// Return the shared application cache root from any thread.

@@ -78,6 +78,11 @@ pub enum Effect {
     Paste(Clip),
     OpenCommand(CommandRef),
     Hud(String),
+    /// Show `text` normally and `masked` while streamer mode is on.
+    SensitiveHud {
+        text: String,
+        masked: String,
+    },
     /// Hide the panel without performing another operation.
     Close,
     /// Ask the shell to toggle launcher-wide streamer mode.
@@ -95,11 +100,31 @@ pub enum Icon {
     Favicon(String),
     Symbol(&'static str),
 }
-/// Remote or local image.
-#[derive(Clone, Debug)]
+/// A remote, file-backed, or in-memory image.
+#[derive(Clone)]
 pub enum ImageSrc {
     Url(String),
     File(PathBuf),
+    /// In-memory encoded image (for example, PNG). The shell uses `id`,
+    /// a stable hash of the image content, as its image-cache key.
+    Bytes {
+        id: u64,
+        data: Arc<[u8]>,
+    },
+}
+
+impl fmt::Debug for ImageSrc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Url(url) => f.debug_tuple("Url").field(url).finish(),
+            Self::File(path) => f.debug_tuple("File").field(path).finish(),
+            Self::Bytes { id, data } => f
+                .debug_struct("Bytes")
+                .field("id", id)
+                .field("len", &data.len())
+                .finish(),
+        }
+    }
 }
 /// Secondary item annotation.
 #[derive(Clone, Debug)]

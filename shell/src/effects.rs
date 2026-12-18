@@ -50,9 +50,12 @@ impl Shell {
             return;
         };
         let item = hit.item.clone();
+        let run = action.run.clone();
+        let sensitive = hit.data.sensitive.is_some();
+        self.begin_action();
         if self.streamer
-            && hit.data.sensitive.is_some()
-            && matches!(&action.run,Run::Plugin(payload) if payload.0.as_ref()==crate::streamer::REVEAL)
+            && sensitive
+            && matches!(&run,Run::Plugin(payload) if payload.0.as_ref()==crate::streamer::REVEAL)
         {
             self.list.action = None;
             if let Some(frame) = self.stack.last_mut() {
@@ -64,7 +67,7 @@ impl Shell {
             }
             return;
         }
-        let outcome = match action.run.clone() {
+        let outcome = match run {
             Run::Effect(e) => Outcome::Done(vec![e]),
             Run::Plugin(payload) => {
                 if let Some(frame) = self.stack.last_mut() {
@@ -90,11 +93,15 @@ impl Shell {
             }
         }
         self.list.action = None;
+        self.finish(item.plugin, outcome, tx);
+    }
+    /// Form submissions, actions and worker completions share dismissal and dispatch.
+    pub fn finish(&mut self, plugin: PluginId, outcome: Outcome, tx: &mut Tx) {
         let effects = match outcome {
             Outcome::Done(effects) => effects,
-            Outcome::Push(view) => return self.push(item.plugin, view, tx),
+            Outcome::Push(view) => return self.push(plugin, view, tx),
         };
-        self.hud = None;
+        let pending = self.hud.take().map_or(Hide::Never, |hud| hud.hide);
         let mut hide = Hide::Never;
         let mut message = None;
         for effect in effects {
@@ -103,13 +110,25 @@ impl Shell {
             message = feedback.or(message);
         }
         if hide == Hide::Now {
-            self.hide(tx)
-        } else if let Some(message) = message {
-            self.feedback(message, hide, tx);
+            self.dismiss(tx);
+        }
+        if let Some(message) = message {
+            self.feedback(message.display(self.streamer), hide.max(pending), tx);
         }
     }
     /// Start the HUD lifetime when feedback becomes available.
     pub(super) fn feedback(&mut self, message: String, hide: Hide, tx: &mut Tx) {
+        match destination(self.visible, self.toast.as_ref().map(|t| t.availability())) {
+            Destination::Drop => return,
+            Destination::Overlay => {
+                if let Some(handle) = &self.toast {
+                    crate::toast::Toast::show(handle, message);
+                }
+                return;
+            }
+            Destination::Panel => {}
+        }
+        let hide = self.hud.as_ref().map_or(hide, |hud| hide.max(hud.hide));
         let until = tx.clock() + 1.3;
         tx.wake_at(until);
         self.hud = Some(Hud {
@@ -120,25 +139,81 @@ impl Shell {
     }
 }
 
-fn apply(shell: &mut Shell, effect: Effect, tx: &mut Tx) -> (Hide, Option<String>) {
+#[derive(PartialEq, Debug)]
+enum Destination {
+    Panel,
+    Overlay,
+    Drop,
+}
+fn destination(visible: bool, availability: Option<rune::Availability>) -> Destination {
+    if visible {
+        Destination::Panel
+    } else if matches!(
+        availability,
+        Some(rune::Availability::Available | rune::Availability::Unknown)
+    ) {
+        Destination::Overlay
+    } else {
+        Destination::Drop
+    }
+}
+
+// Resolve the message after all effects: the same batch can change streamer mode.
+enum Message {
+    Plain(String),
+    Sensitive { text: String, masked: String },
+}
+impl Message {
+    fn display(self, streamer: bool) -> String {
+        match self {
+            Self::Plain(text) => text,
+            Self::Sensitive { text, masked } => {
+                if streamer {
+                    masked
+                } else {
+                    text
+                }
+            }
+        }
+    }
+}
+fn apply(shell: &mut Shell, effect: Effect, tx: &mut Tx) -> (Hide, Option<Message>) {
     match effect {
-        Effect::ToggleStreamerMode => (Hide::Never, Some(shell.toggle_streamer())),
+        Effect::ToggleStreamerMode => (Hide::Never, shell.toggle_streamer().map(Message::Plain)),
+        Effect::SensitiveHud { text, masked } => {
+            (Hide::Never, Some(Message::Sensitive { text, masked }))
+        }
         Effect::Close => (Hide::Now, None),
-        Effect::Open(path) => (Hide::Now, tx.open_path(path).err().map(|e| e.to_string())),
-        Effect::OpenUrl(url) => (Hide::Now, tx.open_url(&url).err().map(|e| e.to_string())),
-        Effect::Reveal(path) => (Hide::Now, tx.reveal_path(path).err().map(|e| e.to_string())),
+        Effect::Open(path) => (
+            Hide::Now,
+            tx.open_path(path)
+                .err()
+                .map(|e| Message::Plain(e.to_string())),
+        ),
+        Effect::OpenUrl(url) => (
+            Hide::Now,
+            tx.open_url(&url)
+                .err()
+                .map(|e| Message::Plain(e.to_string())),
+        ),
+        Effect::Reveal(path) => (
+            Hide::Now,
+            tx.reveal_path(path)
+                .err()
+                .map(|e| Message::Plain(e.to_string())),
+        ),
         Effect::Copy(clip) => copy(shell, clip, tx, false),
         Effect::Paste(clip) => copy(shell, clip, tx, true),
         Effect::OpenCommand(cmd) => (
             Hide::Never,
-            (!shell.open_command(cmd, tx)).then(|| "Command unavailable".into()),
+            (!shell.open_command(cmd, tx)).then(|| Message::Plain("Command unavailable".into())),
         ),
-        Effect::Hud(message) => (Hide::Never, Some(message)),
+        Effect::Hud(message) => (Hide::Never, Some(Message::Plain(message))),
     }
 }
-fn copy(shell: &mut Shell, clip: Clip, tx: &mut Tx, paste: bool) -> (Hide, Option<String>) {
+fn copy(shell: &mut Shell, clip: Clip, tx: &mut Tx, paste: bool) -> (Hide, Option<Message>) {
     let Some(content) = clipboard(clip) else {
-        return (Hide::Never, Some("Nothing to copy".into()));
+        return (Hide::Never, Some(Message::Plain("Nothing to copy".into())));
     };
     let fallback = if paste && !shell.workers.fixture {
         crate::os::paste_fallback()
@@ -155,6 +230,14 @@ fn copy(shell: &mut Shell, clip: Clip, tx: &mut Tx, paste: bool) -> (Hide, Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hud_destination() {
+        use rune::Availability::*;
+        assert_eq!(destination(true, None), Destination::Panel);
+        assert_eq!(destination(false, None), Destination::Drop);
+        assert_eq!(destination(false, Some(Unavailable)), Destination::Drop);
+        assert_eq!(destination(false, Some(Available)), Destination::Overlay);
+    }
     #[test]
     fn rich_only_clip_does_not_offer_text() {
         let content = clipboard(Clip {

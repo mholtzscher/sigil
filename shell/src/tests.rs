@@ -446,6 +446,7 @@ fn streamer_masks_history_until_revealed_and_resets_on_hide() {
     press(&mut rt, Key::Enter);
     rt.frame(0.02);
     assert!(rt.state.streamer);
+    assert!(rt.state.hud.is_none());
     assert_eq!(
         rt.state.list.selected().unwrap().data.title,
         "Turn Streamer Mode Off"
@@ -647,4 +648,396 @@ fn failed_clipboard_write_reports_error_without_dismissal() {
         rt.frame(0.02);
     }
     assert!(rt.state.visible);
+}
+
+fn command(plugin: &'static str, id: &'static str) -> rune::Runtime<Shell> {
+    let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    rt.update(move |s, tx| {
+        s.show_command(
+            launcher_core::CommandRef {
+                plugin: PluginId(plugin),
+                command: launcher_core::CommandId(id),
+            },
+            tx,
+        )
+    });
+    rt.frame(0.02);
+    rt
+}
+fn press(rt: &mut rune::Runtime<Shell>, key: impl Into<KeyEvent>) {
+    rt.key(key.into());
+    rt.frame(0.02);
+}
+#[test]
+fn grid_wrap_clamp_and_dispatch() {
+    use navigation::Grid;
+    let grid = Grid {
+        columns: 4,
+        rows: vec![0..4, 4..6, 6..10],
+    };
+    for (from, key, to) in [
+        (0, Key::Left, 3),
+        (5, Key::Right, 4),
+        (3, Key::Down, 5),
+        (0, Key::Up, 6),
+        (9, Key::Down, 3),
+        (8, Key::Up, 5),
+    ] {
+        assert_eq!(grid.step(from, &key), to);
+    }
+    let mut rt = command("emoji", "pick");
+    press(&mut rt, Key::Right);
+    press(&mut rt, Key::Down);
+    assert_eq!(rt.state.list.index, 9);
+    press(
+        &mut rt,
+        KeyEvent {
+            key: Key::Command('k'),
+            mods: Mods::CMD,
+        },
+    );
+    press(&mut rt, Key::Down);
+    assert_eq!(rt.state.list.action, Some(1));
+    assert_eq!(rt.state.list.index, 9);
+    press(&mut rt, Key::Enter);
+    assert!(rt.take_copy_request().is_some());
+}
+
+fn fields(rt: &rune::Runtime<Shell>) -> &form::Fields {
+    let navigation::Layout::Form(f) = rt.state.layout() else {
+        panic!("expected form")
+    };
+    f
+}
+#[test]
+fn form_edits_focus_and_submission() {
+    let mut rt = command("fixture", "deploy");
+    assert!(fields(&rt).edits[0].focused);
+    assert!(fields(&rt).edits[1].is_secure());
+    press(&mut rt, cmd_enter());
+    assert!(format!("{:?}", rt.accessibility_json()).contains("Enter a release version"));
+    press(&mut rt, Key::Text("2.1".into()));
+    assert_eq!(fields(&rt).form.fields[0].value, "2.1");
+    assert!(fields(&rt).form.fields[0].error.is_none());
+    press(&mut rt, Key::Tab);
+    assert!(fields(&rt).edits[1].focused);
+    press(&mut rt, Key::Text("private".into()));
+    assert!(fields(&rt).form.fields[1].value.contains("private"));
+    assert!(!format!("{:?}", rt.accessibility_json()).contains("private"));
+    let back = || KeyEvent {
+        key: Key::Tab,
+        mods: Mods {
+            shift: true,
+            ..Default::default()
+        },
+    };
+    press(&mut rt, back());
+    assert!(fields(&rt).edits[0].focused);
+    press(&mut rt, back());
+    assert!(fields(&rt).edits[2].focused);
+    press(&mut rt, Key::Right);
+    assert_eq!(fields(&rt).form.fields[2].value, "us");
+    press(&mut rt, Key::Enter);
+    assert!(matches!(rt.state.layout(), navigation::Layout::Detail(_)));
+    assert!(format!("{:?}", rt.accessibility_json()).contains("Exit code"));
+    press(&mut rt, Key::Escape);
+    assert_eq!(fields(&rt).form.fields[0].value, "2.1");
+    press(&mut rt, Key::Tab);
+    press(&mut rt, cmd_enter());
+    assert_eq!(rt.state.stack.len(), 2);
+}
+#[test]
+fn emitted_effects_run_once_and_toggle_silently() {
+    let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    let host = rt.state.registry.host(PluginId("fixture"));
+    std::thread::scope(|scope| {
+        scope.spawn(|| host.emit(vec![Effect::Hud("Done".into())]));
+    });
+    assert!(rt.state.hud.is_none());
+    rt.frame(0.02);
+    assert_eq!(rt.state.hud.as_ref().unwrap().message, "Done");
+    host.emit(vec![Effect::ToggleStreamerMode]);
+    rt.frame(0.02);
+    assert!(rt.state.streamer);
+    assert!(rt.state.hud.is_none());
+    assert!(format!("{:?}", rt.accessibility_json()).contains("Streamer"));
+    host.emit(vec![Effect::Close]);
+    rt.frame(0.02);
+    assert!(!rt.state.visible);
+    host.emit(vec![Effect::ToggleStreamerMode]);
+    rt.frame(0.02);
+    assert!(!rt.state.streamer);
+    assert!(rt.state.hud.is_none());
+    rt.frame(0.02);
+    assert!(!rt.state.streamer);
+}
+
+#[test]
+fn confirmation_without_fields_routes_enter_and_dismisses() {
+    struct Confirmation;
+    impl launcher_core::View for Confirmation {
+        fn title(&self) -> &str {
+            "Run task"
+        }
+        fn screen(&self) -> launcher_core::Screen<'_> {
+            launcher_core::Screen::Form(launcher_core::Form {
+                fields: vec![],
+                submit_title: "Run".into(),
+            })
+        }
+        fn submit(&mut self, _: &Host) -> Outcome {
+            Outcome::Done(vec![Effect::Close])
+        }
+    }
+    let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    rt.update(|s, tx| s.push(PluginId("fixture"), Box::new(Confirmation), tx));
+    rt.frame(0.02);
+    assert!(rt.state.visible);
+    press(&mut rt, Key::Enter);
+    assert!(!rt.state.visible);
+}
+
+#[test]
+fn clipboard_image_sources_and_masking() {
+    use launcher_core::{Icon, ImageSrc};
+    let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    fixture::seed_images(&rt.state);
+    rt.update(|s, tx| {
+        s.show_command(
+            launcher_core::CommandRef {
+                plugin: PluginId("clipboard"),
+                command: launcher_core::CommandId("history"),
+            },
+            tx,
+        )
+    });
+    rt.frame(0.02);
+    let frame = rt.state.stack.last().unwrap();
+    for (i, hit) in rt.state.list.hits.iter().take(2).enumerate() {
+        let Icon::Image(source) = &hit.data.icon else {
+            panic!("missing thumbnail")
+        };
+        let detail = frame.view.detail(&hit.item.key).unwrap();
+        match (i, source, detail.image) {
+            (0, ImageSrc::Bytes { id, .. }, Some(ImageSrc::Bytes { id: preview, .. })) => {
+                assert_ne!(*id, preview)
+            }
+            (1, ImageSrc::File(path), Some(ImageSrc::File(preview))) => assert_eq!(*path, preview),
+            _ => panic!("unexpected image source"),
+        }
+    }
+    rt.update(|s, _| {
+        assert!(s.toggle_streamer().is_none());
+    });
+    rt.frame(0.02);
+    for i in 0..2 {
+        let hit = rt.state.list.selected().unwrap();
+        assert!(matches!(hit.data.icon, Icon::Symbol("private")));
+        assert_eq!(hit.data.title, "Image ••••••");
+        assert!(format!("{:?}", rt.accessibility_json()).contains("Hidden in streamer mode"));
+        if i == 0 {
+            press(&mut rt, Key::Down);
+        }
+    }
+}
+
+fn run_controlled(effects: Vec<Effect>) -> (rune::Runtime<Shell>, Host) {
+    let plugin = Arc::new(Controlled {
+        effects,
+        calls: AtomicUsize::new(0),
+    });
+    let shell = Shell::new(None, vec![plugin.clone()], vec![]);
+    let host = shell.registry.host(PluginId("controlled"));
+    let mut rt = App::new(spec())
+        .with_state(shell)
+        .headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    press(&mut rt, Key::Text("single".into()));
+    press(&mut rt, Key::Enter);
+    assert_eq!(plugin.calls.load(Ordering::Relaxed), 1);
+    (rt, host)
+}
+
+#[test]
+fn action_close_allows_delayed_paste_but_user_transitions_cancel_it() {
+    let paste = || Effect::Paste(Clip::text("delayed"));
+    let (mut rt, host) = run_controlled(vec![Effect::Close]);
+    assert!(!rt.state.visible);
+    host.emit(vec![paste()]);
+    rt.frame(0.02);
+    assert_eq!(rt.take_copy_request().as_deref(), Some("delayed"));
+
+    for transition in ["escape", "blur", "hotkey", "reopen"] {
+        let (mut rt, host) = run_controlled(if transition == "reopen" {
+            vec![Effect::Close]
+        } else {
+            vec![]
+        });
+        match transition {
+            "escape" => press(&mut rt, Key::Escape),
+            "blur" => rt.update(Shell::hide),
+            _ => rt.update(Shell::toggle),
+        }
+        rt.frame(0.02);
+        assert_eq!(rt.state.visible, transition == "reopen");
+        host.emit(vec![paste(), Effect::Hud("Completed".into())]);
+        rt.frame(0.02);
+        assert!(rt.take_copy_request().is_none(), "{transition}");
+        if rt.state.visible {
+            assert_eq!(rt.state.hud.as_ref().unwrap().message, "Completed");
+        }
+    }
+}
+
+#[test]
+fn old_worker_cannot_borrow_the_next_action_generation() {
+    let (mut rt, host) = run_controlled(vec![]);
+    let (send, recv) = std::sync::mpsc::channel();
+    rt.state.workers.deferred.set(send).unwrap();
+    let notify = host.clone();
+    host.spawn(move || {
+        notify.emit(vec![
+            Effect::Paste(Clip::text("old")),
+            Effect::Hud("Old job finished".into()),
+        ])
+    });
+    let job = recv.try_recv().unwrap();
+    press(&mut rt, Key::Enter);
+    std::thread::spawn(job).join().unwrap();
+    rt.frame(0.02);
+    assert!(rt.take_copy_request().is_none());
+    assert_eq!(rt.state.hud.as_ref().unwrap().message, "Old job finished");
+}
+
+#[test]
+fn stale_sensitive_feedback_uses_current_privacy_mode() {
+    let (mut rt, host) = run_controlled(vec![]);
+    let feedback = || Effect::SensitiveHud {
+        text: "Private output".into(),
+        masked: "Script finished".into(),
+    };
+    host.emit(vec![feedback()]);
+    rt.frame(0.02);
+    assert_eq!(rt.state.hud.as_ref().unwrap().message, "Private output");
+    host.emit(vec![feedback(), Effect::ToggleStreamerMode]);
+    rt.frame(0.02);
+    assert!(rt.state.streamer);
+    assert_eq!(rt.state.hud.as_ref().unwrap().message, "Script finished");
+    rt.update(Shell::hide);
+    rt.update(Shell::toggle);
+    host.emit(vec![Effect::Close, feedback()]);
+    rt.frame(0.02);
+    assert!(rt.state.visible);
+    assert_eq!(rt.state.hud.as_ref().unwrap().message, "Script finished");
+    assert!(!format!("{:?}", rt.accessibility_json()).contains("Private output"));
+    rt.update(Shell::hide);
+    host.emit(vec![
+        Effect::Close,
+        feedback(),
+        Effect::Hud("Finished".into()),
+    ]);
+    let batches = rt.state.workers.drain(rt.state.generation);
+    assert!(matches!(
+        batches[0].2.as_slice(),
+        [Effect::SensitiveHud { .. }, Effect::Hud(_)]
+    ));
+}
+
+#[test]
+fn emitted_hud_preserves_copy_dismissal() {
+    let (mut rt, host) = run_controlled(vec![Effect::Copy(Clip::text("ready"))]);
+    let id = rt.take_copy_request().unwrap().id().unwrap();
+    assert!(rt.complete_copy(id, Ok(())));
+    rt.frame(0.02);
+    assert_eq!(rt.state.hud.as_ref().unwrap().message, "Copied");
+    host.emit(vec![Effect::Hud("Script finished".into())]);
+    rt.frame(0.02);
+    assert_eq!(rt.state.hud.as_ref().unwrap().message, "Script finished");
+    for _ in 0..80 {
+        rt.frame(0.02);
+    }
+    assert!(!rt.state.visible);
+    host.emit(vec![Effect::Paste(Clip::text("still current"))]);
+    rt.frame(0.02);
+    assert!(rt.take_copy_request().is_some());
+}
+
+#[test]
+fn unsaved_toggle_still_updates_privacy_and_reports_both_directions() {
+    use launcher_core::Services;
+    let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    // A directory at the target path forces rename to fail even as root.
+    std::fs::create_dir_all(rt.state.workers.data_dir().join("streamer")).unwrap();
+    press(&mut rt, Key::Text("streamer mode".into()));
+    for (on, message) in [
+        (true, "Streamer mode on (not saved)"),
+        (false, "Streamer mode off (not saved)"),
+    ] {
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.streamer, on);
+        assert_eq!(rt.state.hud.as_ref().unwrap().message, message);
+    }
+}
+
+#[test]
+fn list_detail_is_cached_until_selection_or_snapshot_changes() {
+    use launcher_core::{Detail, ItemKey, Screen, Section, View};
+    struct Notes {
+        sections: Vec<Section>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl View for Notes {
+        fn title(&self) -> &str {
+            "Notes"
+        }
+        fn screen(&self) -> Screen<'_> {
+            Screen::List {
+                sections: &self.sections,
+            }
+        }
+        fn detail(&self, key: &ItemKey) -> Option<Detail> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Some(Detail {
+                markdown: key.as_str().into(),
+                image: None,
+                metadata: vec![],
+            })
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let items = ["a", "b"]
+        .into_iter()
+        .map(|key| Item::new(key, key, Action::new("Close", Effect::Close)))
+        .collect();
+    let notes = Notes {
+        sections: vec![Section { title: None, items }],
+        calls: calls.clone(),
+    };
+    let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    rt.update(move |s, tx| s.push(PluginId("fixture"), Box::new(notes), tx));
+    for _ in 0..4 {
+        rt.frame(0.02);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    press(&mut rt, Key::Down);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        &*rt.state
+            .stack
+            .last()
+            .unwrap()
+            .preview
+            .as_ref()
+            .unwrap()
+            .markdown,
+        "b"
+    );
+    rt.state.refresh_view();
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
 }

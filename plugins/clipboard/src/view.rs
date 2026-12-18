@@ -55,8 +55,24 @@ impl Entry {
     fn private(&self) -> bool {
         self.id.starts_with('i')
     }
-    fn image(&self) -> Option<ImageSrc> {
-        self.path.clone().map(ImageSrc::File)
+    fn image(&self, thumbnail: bool) -> Option<ImageSrc> {
+        if let Some(path) = &self.path {
+            return Some(ImageSrc::File(path.clone()));
+        }
+        // First eight bytes of the decoded-pixel SHA-256, in big-endian order.
+        let id = u64::from_str_radix(self.hash.get(..16)?, 16).ok()?;
+        if thumbnail {
+            // A distinct cache key even for images already smaller than 96 px.
+            Some(ImageSrc::Bytes {
+                id: !id,
+                data: self.thumbnail.clone()?,
+            })
+        } else {
+            Some(ImageSrc::Bytes {
+                id,
+                data: self.clip.image_png.clone()?,
+            })
+        }
     }
     fn matches(&self, q: &str) -> bool {
         q.is_empty() || (self.kind == "image" && "image".contains(q)) || self.search.contains(q)
@@ -105,7 +121,7 @@ impl Entry {
         })
         .subtitle(age(now.saturating_sub(self.used)))
         .icon(
-            self.image()
+            self.image(true)
                 .map(Icon::Image)
                 .unwrap_or(Icon::Symbol(self.kind)),
         );
@@ -130,7 +146,7 @@ impl Entry {
         };
         Detail {
             markdown,
-            image: self.image(),
+            image: self.image(false),
             metadata: vec![
                 (
                     "Source".into(),
@@ -210,22 +226,30 @@ impl View for History {
         };
         match verb {
             "paste" | "copy" => {
-                let mut c = (*entry.clip).clone();
-                if let Some(path) = &entry.path {
-                    let Ok(bytes) = std::fs::read(path) else {
-                        return Outcome::Done(vec![Effect::Hud(
-                            "Clipboard image unavailable".into(),
-                        )]);
-                    };
-                    c.image_png = Some(bytes.into());
-                }
-                self.inner
-                    .submit(host, Job::Bump(id.into(), (self.inner.now)()));
-                Outcome::Done(vec![if verb == "paste" {
-                    Effect::Paste(c)
+                let effect = if verb == "paste" {
+                    Effect::Paste
                 } else {
-                    Effect::Copy(c)
-                }])
+                    Effect::Copy
+                };
+                let bump = Job::Bump(id.into(), (self.inner.now)());
+                if let Some(path) = entry.path.clone() {
+                    let clip = entry.clip.clone();
+                    let inner = self.inner.clone();
+                    let worker = host.clone();
+                    host.spawn(move || {
+                        let Ok(bytes) = std::fs::read(path) else {
+                            worker.emit(vec![Effect::Hud("Clipboard image unavailable".into())]);
+                            return;
+                        };
+                        let mut clip = (*clip).clone();
+                        clip.image_png = Some(bytes.into());
+                        inner.submit(&worker, bump);
+                        worker.emit(vec![effect(clip)]);
+                    });
+                    return Outcome::Done(vec![]);
+                }
+                self.inner.submit(host, bump);
+                Outcome::Done(vec![effect((*entry.clip).clone())])
             }
             "delete" => {
                 self.inner.submit(host, Job::Delete(id.into()));

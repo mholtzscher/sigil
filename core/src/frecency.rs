@@ -1,8 +1,7 @@
-use crate::ItemRef;
+use crate::{ItemRef, write_atomic};
 use std::{
     collections::HashMap,
-    fs,
-    io::{self, Write},
+    fs, io,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, Mutex},
@@ -77,38 +76,12 @@ pub struct PendingSave {
 impl PendingSave {
     /// Replace history only after syncing a sibling temporary file.
     pub fn write(self) -> io::Result<()> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?
+        let mut committed = self.committed.lock().unwrap_or_else(|e| e.into_inner());
+        if self.sequence <= *committed {
+            return Ok(());
         }
-        let (tmp, mut file) = loop {
-            let tmp = self.path.with_file_name(format!(
-                ".history-{}-{}.tmp",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match fs::File::create_new(&tmp) {
-                Ok(f) => break (tmp, f),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        };
-        let result = (|| {
-            file.write_all(&self.bytes)?;
-            file.sync_all()?;
-            drop(file);
-            // Serialize only the commit so slow writes cannot roll back newer history.
-            let mut committed = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-            if self.sequence <= *committed {
-                return fs::remove_file(&tmp);
-            }
-            fs::rename(&tmp, &self.path)?;
-            *committed = self.sequence;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(tmp);
-        }
-        result
+        write_atomic(&self.path, &self.bytes)?;
+        *committed = self.sequence;
+        Ok(())
     }
 }
