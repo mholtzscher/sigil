@@ -177,6 +177,11 @@ pub trait View {
     fn placeholder(&self) -> &str {
         "Search"
     }
+    /// Return the editable query when the shell pushes this view on the UI thread.
+    /// The shell places the cursor at the end of the text.
+    fn initial_query(&self) -> String {
+        String::new()
+    }
     /// Apply input on the UI thread; schedule expensive filtering on a worker.
     fn set_query(&mut self, _q: &str) {}
     /// Apply an edit on the UI thread. The view owns the field values and errors.
@@ -191,6 +196,10 @@ pub trait View {
     }
     /// Describe the current UI, borrowing sections until the next mutation.
     fn screen(&self) -> Screen<'_>;
+    /// Handle list or grid selection changes on the UI thread, including after
+    /// results refresh. `None` means no item is selected. Schedule preview or
+    /// pagination work here so [`Self::detail`] remains a pure getter.
+    fn selected(&mut self, _key: Option<&ItemKey>) {}
     /// Return owned detail content for the selected key on the UI thread.
     fn detail(&self, _key: &ItemKey) -> Option<Detail> {
         None
@@ -205,11 +214,24 @@ pub trait View {
 pub trait Services: Send + Sync + 'static {
     /// Accept a job from any thread and run it once off the UI thread.
     fn spawn(&self, job: Box<dyn FnOnce() + Send>);
+    /// Schedule a job from any thread to run once off the UI thread after `delay`.
+    /// The default sleeps in a spawned job. Shells can override it with a shared timer.
+    fn spawn_after(&self, delay: std::time::Duration, job: Box<dyn FnOnce() + Send>) {
+        self.spawn(Box::new(move || {
+            std::thread::sleep(delay);
+            job();
+        }));
+    }
     /// Request a UI poll from any thread without blocking the caller.
     fn wake(&self);
     /// Accept effects from any thread. The shell executes them on the UI thread
     /// with the normal dismissal policy. The default implementation ignores them.
     fn emit(&self, _plugin: PluginId, _effects: Vec<Effect>) {}
+    /// Reply with clipboard text or `None` if no text is available.
+    /// The reply may run on any thread; never assume it runs on the UI thread.
+    fn read_clipboard_text(&self, reply: Box<dyn FnOnce(Option<String>) + Send>) {
+        reply(None);
+    }
     /// Return the shared application data root from any thread.
     fn data_dir(&self) -> PathBuf;
     /// Return the shared application cache root from any thread.

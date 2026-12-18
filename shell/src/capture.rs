@@ -26,7 +26,7 @@ impl Capture {
     }
 }
 
-fn concealed(types: &[String]) -> bool {
+pub(crate) fn concealed(types: &[String]) -> bool {
     types.iter().any(|t| {
         [
             "x-kde-passwordManagerHint",

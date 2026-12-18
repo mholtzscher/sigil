@@ -461,3 +461,100 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   content. The scripts dir is user-owned; anyone who can write there can already run code as the user.
 - Accepted (low): a background rescan that read the old file can briefly republish stale metadata after a manual
   revalidation updated it; execution stays protected, the user may need one more retry.
+
+## Slice 4 — GIF search (Klipy) — approved 2026-12-18
+- Crate `plugins/gif` (`launcher-gif`), plugin id "gif". Command "Search GIFs" (grid view, no default hotkey; overridable
+  via [hotkeys] "gif.search"). Root suggestion: query "gif <terms>" (case-insensitive prefix "gif ") suggests one item
+  "Search GIFs for “<terms>”" whose action pushes the grid view with the terms prefilled.
+- Provider: Klipy only (https://api.klipy.com/api/v1/{app_key}/gifs/search?q&page&per_page&customer_id&locale&content_filter,
+  and .../gifs/trending). Behind a small `Provider` trait so tests use a fake; no other providers now.
+- Settings ([plugins.gif], deny_unknown_fields): api_key (Option; fallback env KLIPY_API_KEY), content_filter
+  (off|low|medium|high, default medium), locale (Option, ISO alpha-2), cache_max_mb (default 200). No key → the view shows
+  one item "Add a Klipy API key" with an action that copies the config snippet; no network calls.
+- customer_id: random UUID v4 generated once and stored in the plugin data dir; never derived from user data.
+  No share/report tracking calls (user decision).
+- Empty query: section "Recent" (locally stored recently used GIFs, max 50, write_atomic, persisted off the UI thread)
+  then "Trending". Non-empty query: one "Results" section. per_page 24; load the next page when selection reaches the
+  last row (dedupe by slug).
+- Requests: 300 ms debounce, all network on host.spawn workers, stale responses (query changed) dropped, in-memory
+  LRU of query → results (~50 queries). HTTP: ureq with rustls (approved dependency), 10 s timeout. Network/HTTP errors
+  → a single error item in the view (e.g. "Klipy request failed (429)"), never a panic.
+- Previews: for each result download the smallest animated preview (prefer small gif/webp) on workers, ≤ 6 concurrent,
+  in-memory cache; emit as Icon::Image(ImageSrc::Bytes{id: hash(slug+variant)}) and wake the view when they arrive.
+  Grid cells show a placeholder until loaded. Detail pane (selected) shows the larger animated preview.
+- Actions: Enter = Paste GIF; ⌘↵ = Copy GIF; ⌘⇧C = Copy URL. Paste/Copy download the full GIF on a worker into the cache
+  dir (macOS ~/Library/Caches/launcher/gifs, Linux $XDG_CACHE_HOME/launcher/gifs; LRU-evicted to cache_max_mb), then
+  host.emit a Clip { files: [path], custom: [("com.compuserve.gif", bytes)] plus image/gif, url } (Paste or Copy).
+  The action itself returns an empty Outcome::Done (panel stays as is) and the worker emits the Paste/Copy effect;
+  on failure it emits Hud("Couldn't download GIF"). A successful use records the GIF in Recent. Cache dir comes from
+  the platform cache dir (dirs crate) unless injected by tests.
+- Attribution: the GIF view shows "Powered by KLIPY" (footer/section subtitle).
+- Streamer mode: GIFs are not sensitive. Linux: copy only (paste falls back to copy, as elsewhere).
+- Headless evidence: shell fixture uses a fake provider with local animated GIFs: grid with previews + detail,
+  no-key state, error state.
+
+## Quicklinks: config-link editing and placeholders — approved 2026-12-18
+- Edit (⌘E) and Delete (⌃X) work for config links too: the plugin rewrites config.toml with toml_edit (preserves
+  comments/formatting; handles both `links = [{…}]` and `[[plugins.quicklinks.links]]`), persisted with write_atomic off
+  the UI thread. Before writing, re-read the file and check the entry at the link's index still has the name+url the app
+  loaded; otherwise don't write and HUD "config.toml changed — reopen the launcher". On success update the in-memory
+  catalog and republish (no restart). The config path is passed by the shell: `Quicklinks::new(settings, config_path)`.
+- Placeholders (Raycast-compatible syntax), each URL-encoded by default, `| raw` inserts the value as-is:
+  - `{query}` = shorthand for `{argument name="query"}` (back-compatible).
+  - `{argument name="x" default="…"}` — each distinct name is one form field (in first-appearance order, prefilled with
+    default); repeated names share a value. Exactly one argument → root keyword "kw rest" fills it directly; more than
+    one → keyword opens the form prefilled with the rest as the first field.
+  - `{clipboard}` — current clipboard text (empty if none/non-text), read via core `Host::read_clipboard_text`.
+  - `{date}`, `{time}`, `{datetime}` with optional `format="<strftime>"` (defaults %Y-%m-%d, %H:%M, %Y-%m-%d %H:%M),
+    local time zone, injectable clock.
+  - `{uuid}` — fresh v4 per expansion.
+  - Unknown placeholder or malformed braces → the editor rejects the URL with an error naming it; config links with
+    them show an error item instead of being dropped silently.
+- Core: `Services::read_clipboard_text(&self, reply: Box<dyn FnOnce(Option<String>) + Send>)` (default: reply(None)),
+  wrapped by `Host::read_clipboard_text`. Shell implements it with Rune's clipboard read; the reply runs off the UI
+  thread. Quicklinks that need the clipboard return Outcome::Done and emit OpenUrl after expansion (action-generation
+  rule applies).
+
+## Icons — approved 2026-12-18
+- Symbol icons: `Icon::Symbol(name)` renders as a rounded coloured tile (28pt, radius 8) with a white Lucide line glyph
+  (bundled SVGs via include_bytes!, ISC licence file shipped alongside; rendered with Rune's SVG support, cached per
+  name/size). The shell owns the name → (Lucide glyph, tile colour) table; unknown names fall back to the letter tile.
+  Vocabulary (plugins use only these): app, clipboard, clipboard-off (incognito), emoji, uuid, link, link-plus,
+  terminal, gif, streamer, private (masked item; keeps eye-off glyph), settings, trash, warning (error items), key.
+- Every manifest Command and every plugin item that isn't app/file/emoji/image content sets a Symbol icon (no Icon::None).
+- App icons: Icon::App/Themed/File loads are asynchronous; the row must not fall back permanently when the first
+  frame has no size yet. Show the fallback while loading and re-render when the image is ready (Rune redraw/wake on
+  load), never block the UI thread. Same for ImageSrc::File.
+- Favicons: `Icon::Favicon(url)` implemented by the shell: fetch on a worker directly from the link's own origin
+  (https://<host>/favicon.ico, then <link rel="icon"/apple-touch-icon> from the page's HTML head, ≤ 256 KiB, 5 s
+  timeout) — never a third-party favicon service. Disk cache in the launcher cache dir keyed by host (refetch after
+  30 days; failures cached for 1 day), in-memory decoded cache; fallback is the "link" symbol tile. Quicklinks use
+  Icon::Favicon(url) unless the link has an emoji icon; templated URLs use the URL with placeholders stripped for the
+  host. Streamer mode: favicons are not sensitive.
+
+### Slice 4 view hooks (root decision)
+- Core: `View::initial_query(&self) -> String` (default empty) — the shell initializes a pushed view's input from it
+  (editable, cursor at end). `View::selected(&mut self, key: Option<&ItemKey>)` (default no-op) — called by the shell
+  whenever the selection changes in list or grid layouts (incl. after results change). `View::detail` stays a pure
+  getter; the GIF view requests its larger preview and the next page from `selected`.
+- Shell: grid layouts may have a detail pane (shown when the view returns Some from detail).
+- GIF: an item larger than the whole cache budget fails with the download HUD (accepted).
+
+### Slice 4 review decisions (root)
+- Core: `Services::spawn_after(&self, delay: Duration, job)` (default: spawn a job that sleeps then runs) and
+  `Host::spawn_after`; the shell backs it with rune::task::spawn_after (single timer thread). GIF debounce uses it.
+- {clipboard} never reads concealed/transient/password-manager clipboards (same check as capture) → value None.
+- Quicklink favicons only when scheme+authority contain no placeholders (else the "link" tile). Keyword followed only by
+  whitespace behaves as no argument.
+- Favicon: injective filesystem-safe cache key (e.g. percent/hex of the authority); one HTTP agent per resolution;
+  HTML fetch reads a truncated prefix (≤ 256 KiB) instead of failing; icon bytes keep the hard cap.
+- GIF: clipboard actions prefer hd when its declared size ≤ 25 MiB, else md, sm. Pagination skips pages that are
+  empty after dedupe (≤ 3 extra pages per request). A failed page > 1 keeps the grid, keeps `next` for retry and emits
+  a HUD. Selection-driven large previews use one detail slot (replaced on selection; stale queued detail jobs skipped)
+  with its own byte budget separate from the thumbnail pool. Grid rows don't pin preview bytes beyond the thumbnail LRU;
+  thumbnails are requested only for items within ±48 of the selection. Cache-cleanup errors never fail a paste.
+  Locale validated as ISO alpha-2 (config error otherwise).
+- Accepted: a GIF downloaded for a Paste the user then abandoned may still enter Recent.
+
+- Accepted after recheck: GIF rows hold thumbnail Arcs until the next poll; locale accepts any two ASCII letters;
+  the icon repaint test proves eventual rendering via wake, not the pending first frame.

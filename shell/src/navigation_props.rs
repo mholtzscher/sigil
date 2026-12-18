@@ -1,7 +1,7 @@
 use super::*;
 use launcher_core::{
-    Action, Clip, Command, CommandId, CommandRef, Effect, Host, Item, Manifest, Outcome, Payload,
-    PluginId, Query, Shortcut, View,
+    Action, Clip, Command, CommandId, CommandRef, Effect, Host, Item, ItemRef, Manifest, Outcome,
+    Payload, PluginId, Query, Shortcut, View,
 };
 use rune::{Env, Key, KeyEvent, Mods};
 use std::sync::{Mutex, mpsc};
@@ -68,6 +68,24 @@ enum Step {
     Show,
 }
 
+enum RootAction {
+    Recorded(String),
+    ToggleStreamer,
+}
+
+fn root_action(item: &ItemRef, index: usize) -> Option<RootAction> {
+    if item.plugin == streamer::ID {
+        assert_eq!(item.key.as_str(), "streamer", "known-shell-item");
+        // The toggle has only a primary action and no Cmd+Enter shortcut.
+        return (index == 0).then_some(RootAction::ToggleStreamer);
+    }
+    assert_eq!(item.plugin, ID, "known-recorder-item");
+    Some(RootAction::Recorded(format!(
+        "{}:{index}",
+        item.key.as_str()
+    )))
+}
+
 #[tear_pbt::test]
 fn navigation_contract() {
     use Step::*;
@@ -91,6 +109,8 @@ fn navigation_contract() {
         let mut queued = None;
         for step in steps {
             let s = &rt.state;
+            let streamer_before = s.streamer;
+            let generation_before = s.generation;
             let depth = s.stack.len();
             let text = s.input.text.clone();
             let selected = s.list.selected().map(|h| h.item.clone());
@@ -109,9 +129,7 @@ fn navigation_contract() {
                         let top = hits.first().map(|h| h.item.clone());
                         if let Some(index) = queued.take() {
                             cx.collect("queued-delivery");
-                            expected = top
-                                .as_ref()
-                                .map(|id| format!("{}:{index}", id.key.as_str()));
+                            expected = top.as_ref().and_then(|id| root_action(id, index));
                         }
                         rt.frame(0.02);
                         assert_eq!(
@@ -209,12 +227,14 @@ fn navigation_contract() {
                                 queued = Some(usize::from(shortcut));
                             } else if let Some(id) = selected {
                                 if depth == 0 {
-                                    let index = if shortcut {
+                                    // Unbound Cmd+Enter falls through to the single-line editor's
+                                    // submit handler. Deferred shortcuts only match explicit bindings.
+                                    let index = if shortcut && id.plugin == ID {
                                         1
                                     } else {
                                         menu.unwrap_or_default()
                                     };
-                                    expected = Some(format!("{}:{index}", id.key.as_str()));
+                                    expected = root_action(&id, index);
                                 } else if !shortcut {
                                     note = Some((id, menu.unwrap_or_default()));
                                 }
@@ -270,10 +290,29 @@ fn navigation_contract() {
                 edited = false;
                 queued = None;
             }
+            // Direct effects bypass Recorder::perform. Check both the state transition
+            // and dispatch count, including the absence of an unexpected toggle.
+            let toggle = matches!(expected, Some(RootAction::ToggleStreamer));
+            assert_eq!(
+                rt.state.streamer,
+                streamer_before ^ toggle,
+                "streamer-state"
+            );
+            if toggle {
+                assert_eq!(
+                    rt.state.generation,
+                    generation_before.wrapping_add(1),
+                    "streamer-once"
+                );
+                cx.collect("streamer-toggle");
+            }
             let calls = std::mem::take(&mut *plugin.0.lock().unwrap());
             assert_eq!(
                 calls,
-                expected.iter().cloned().collect::<Vec<_>>(),
+                match &expected {
+                    Some(RootAction::Recorded(payload)) => vec![payload.clone()],
+                    _ => vec![],
+                },
                 "visible-or-fresh-action"
             );
             if invalidate || expected.is_some() {
@@ -281,7 +320,8 @@ fn navigation_contract() {
                     *valid = false;
                 }
             }
-            if expected.is_some() {
+            // Only the recorder spawns a late Paste. The toggle queues a search.
+            if let Some(RootAction::Recorded(_)) = expected {
                 cx.collect("root-action");
                 effects.push_back((jobs.try_recv().unwrap(), true));
             }
@@ -289,6 +329,9 @@ fn navigation_contract() {
         }
     });
     let report = contract
+        .example(vec![U, Deliver, Up, Enter])
+        .example(vec![Enter, U, Deliver, Up, Enter, Emit, Deliver, Enter])
+        .example(vec![U, Deliver, Up, Modified])
         .example(vec![Enter, Emit])
         .example(vec![L, Modified, Deliver])
         .example(vec![Down, L, Enter, Deliver, Enter, Emit])

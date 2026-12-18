@@ -1,15 +1,18 @@
 //! Configured and locally managed quicklinks.
 use launcher_core::*;
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+mod config;
+mod template;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::{
     collections::BTreeMap,
     fs, io,
     sync::{Arc, Mutex},
 };
+use template::Template;
 use url::Url;
 
-/// Read-only links from `[plugins.quicklinks]`, in configuration order.
+/// Links from `[plugins.quicklinks]`, in configuration order.
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -32,19 +35,28 @@ struct Saved {
     links: BTreeMap<u64, LinkSpec>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum LinkId {
     Config(usize),
     App(u64),
 }
 
 struct Catalog {
+    path: Option<PathBuf>,
+    revision: u64,
+    pending: bool,
     config: Vec<LinkSpec>,
     saved: Saved,
     read_error: bool,
 }
 
 impl Catalog {
+    fn get(&self, id: LinkId) -> Option<&LinkSpec> {
+        match id {
+            LinkId::Config(i) => self.config.get(i),
+            LinkId::App(i) => self.saved.links.get(&i),
+        }
+    }
     fn links(&self) -> impl Iterator<Item = (LinkId, &LinkSpec)> {
         self.config
             .iter()
@@ -56,7 +68,7 @@ impl Catalog {
     fn publish(&self, host: &Host) {
         host.publish(
             self.links()
-                .map(|(id, l)| l.item(id, l.url.clone()))
+                .filter_map(|(id, l)| l.item(id, self, None))
                 .collect(),
         );
     }
@@ -79,52 +91,84 @@ impl Catalog {
     }
 }
 
-fn substitute(template: &str, text: &str) -> String {
-    const ENCODE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
-        .remove(b'-')
-        .remove(b'_')
-        .remove(b'.')
-        .remove(b'~');
-    template.replace("{query}", &utf8_percent_encode(text, ENCODE).to_string())
+#[derive(Serialize, Deserialize)]
+enum Operation {
+    Open(Option<String>),
+    Edit,
+    Delete,
 }
 
 impl LinkSpec {
-    fn item(&self, id: LinkId, url: String) -> Item {
+    fn item(&self, id: LinkId, catalog: &Catalog, supplied: Option<&str>) -> Option<Item> {
         let key = match id {
             LinkId::Config(i) => format!("config:{i}"),
             LinkId::App(i) => format!("app:{i}"),
         };
-        let open = if url.contains("{query}") {
-            Action::new("Open", Payload(format!("query:{key}").into()))
-        } else {
-            Action::new("Open", Effect::OpenUrl(url.clone()))
-        };
-        let mut item = Item::new(key, &self.name, open)
-            .icon(
-                self.icon
-                    .as_deref()
-                    .map_or(Icon::Symbol("link"), |s| Icon::Emoji(s.into())),
+        let payload = |op: Operation| {
+            Payload(
+                serde_json::to_string(&(catalog.revision, id, op))
+                    .unwrap()
+                    .into(),
             )
-            .subtitle(&url)
-            .action(
+        };
+        let mut url = self.url.clone();
+        let mut title = self.name.clone();
+        let parsed = Template::parse(&self.url);
+        let valid = parsed.is_ok();
+        let icon;
+        let open = match parsed {
+            Err(error) => {
+                if supplied.is_some() {
+                    return None;
+                }
+                icon = Icon::Symbol("warning");
+                title = format!("Quicklink error: {}", self.name);
+                url = error.clone();
+                Action::new("Show Error", Effect::Hud(error))
+            }
+            Ok(t) => {
+                if supplied.is_some() && t.arguments.is_empty() {
+                    return None;
+                }
+                icon = self.icon.as_deref().filter(|s| !s.is_empty()).map_or_else(
+                    || {
+                        t.favicon_origin()
+                            .map_or(Icon::Symbol("link"), Icon::Favicon)
+                    },
+                    |s| Icon::Emoji(s.into()),
+                );
+                if !t.dynamic && t.arguments.len() == usize::from(supplied.is_some()) {
+                    if let Some(value) = supplied {
+                        url = t.expand(&[value.into()], "");
+                    }
+                    Action::new("Open", Effect::OpenUrl(url.clone()))
+                } else {
+                    Action::new("Open", payload(Operation::Open(supplied.map(String::from))))
+                }
+            }
+        };
+        let mut item = Item::new(key, title, open).icon(icon).subtitle(&url);
+        if valid {
+            item = item.action(
                 Action::new("Copy URL", Effect::Copy(Clip::text(url)))
                     .shortcut(Shortcut("cmd+shift+c")),
             );
+        }
         if let Some(k) = &self.keyword {
             item = item.keyword(k);
         }
-        match id {
-            LinkId::Config(_) => item.accessory(Accessory::Tag("Config".into())),
-            LinkId::App(i) => item
-                .action(
-                    Action::new("Edit", Payload(format!("edit:{i}").into()))
-                        .shortcut(Shortcut("cmd+e")),
-                )
-                .action(
-                    Action::new("Delete", Payload(format!("delete:{i}").into()))
-                        .shortcut(Shortcut("ctrl+x")),
-                ),
+        if matches!(id, LinkId::Config(_)) {
+            item = item.accessory(Accessory::Tag("Config".into()));
+            if catalog.path.is_none() {
+                return Some(item);
+            }
         }
+        Some(
+            item.action(Action::new("Edit", payload(Operation::Edit)).shortcut(Shortcut("cmd+e")))
+                .action(
+                    Action::new("Delete", payload(Operation::Delete)).shortcut(Shortcut("ctrl+x")),
+                ),
+        )
     }
 }
 
@@ -135,19 +179,24 @@ pub struct Quicklinks {
 
 impl Quicklinks {
     /// Prepare configured links. The plugin loads local links when it starts.
-    pub fn new(settings: Settings) -> Self {
+    /// Pass `None` to keep configuration entries read-only.
+    pub fn new(settings: Settings, config_path: Option<PathBuf>) -> Self {
         Self {
             catalog: Arc::new(Mutex::new(Catalog {
                 config: settings.links,
+                path: config_path,
+                revision: 0,
+                pending: false,
                 saved: Saved::default(),
                 read_error: false,
             })),
         }
     }
 
-    fn editor(&self, id: Option<u64>, link: Option<&LinkSpec>) -> Box<dyn View> {
+    fn editor(&self, id: Option<LinkId>, link: Option<&LinkSpec>, revision: u64) -> Box<dyn View> {
         Box::new(Editor {
             catalog: self.catalog.clone(),
+            revision,
             id,
             fields: [
                 Field::text("name", "Name").value(link.map_or("", |l| &l.name)),
@@ -168,7 +217,7 @@ fn hud(message: impl Into<String>) -> Outcome {
 impl Plugin for Quicklinks {
     fn manifest(&self) -> Manifest {
         Manifest::new("quicklinks", "Quicklinks")
-            .command(Command::view("create", "Create Quicklink"))
+            .command(Command::view("create", "Create Quicklink").icon(Icon::Symbol("link-plus")))
     }
     fn start(&self, host: Host) {
         let mut catalog = self.catalog.lock().unwrap();
@@ -185,106 +234,170 @@ impl Plugin for Quicklinks {
         catalog.publish(&host);
     }
     fn open(&self, cmd: &CommandId, _host: Host) -> Option<Box<dyn View>> {
-        (cmd.0 == "create").then(|| self.editor(None, None))
+        (cmd.0 == "create").then(|| self.editor(None, None, 0))
     }
     fn suggest(&self, q: &Query) -> Vec<Item> {
         if q.split_keyword().is_none() {
             return vec![];
         }
-        self.catalog
-            .lock()
-            .unwrap()
+        let catalog = self.catalog.lock().unwrap();
+        catalog
             .links()
             .filter_map(|(id, l)| {
-                if !l.url.contains("{query}") {
-                    return None;
-                }
                 let prefix = l.keyword.as_deref().unwrap_or(&l.name);
                 let (head, tail) = q.as_str().split_at_checked(prefix.len())?;
                 if !head.eq_ignore_ascii_case(prefix) || !tail.starts_with(char::is_whitespace) {
                     return None;
                 }
-                Some(l.item(id, substitute(&l.url, tail.trim_start())))
+                let argument = tail.trim();
+                l.item(id, &catalog, (!argument.is_empty()).then_some(argument))
             })
             .collect()
     }
+
     fn perform(&self, p: Payload, host: &Host) -> Outcome {
+        let Ok((revision, id, op)) = serde_json::from_str::<(u64, LinkId, Operation)>(&p.0) else {
+            return hud("Quicklink unavailable");
+        };
         let mut catalog = self.catalog.lock().unwrap();
-        if let Some(key) = p.0.strip_prefix("query:") {
-            let link = if let Some(index) = key.strip_prefix("config:") {
-                index
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|i| catalog.config.get(i))
-            } else {
-                key.strip_prefix("app:")
-                    .and_then(|s| s.parse().ok())
-                    .and_then(|id: u64| catalog.saved.links.get(&id))
-            };
-            if let Some(l) = link {
-                return Outcome::Push(Box::new(Argument {
-                    link: l.clone(),
-                    field: Field::text("query", "Query"),
-                }));
-            }
+        if revision != catalog.revision {
+            return hud("Quicklink changed");
         }
-        if let Some((action, s)) = p.0.split_once(':')
-            && let Ok(id) = s.parse::<u64>()
-            && let Some(link) = catalog.saved.links.get(&id)
-        {
-            match action {
-                "edit" => return Outcome::Push(self.editor(Some(id), Some(link))),
-                "delete" => {
-                    let mut next = catalog.saved.clone();
-                    next.links.remove(&id);
-                    return match catalog.commit(host, next) {
-                        Ok(()) => hud("Quicklink deleted"),
-                        Err(e) => hud(format!("Cannot delete quicklink: {e}")),
-                    };
+        let Some(link) = catalog.get(id) else {
+            return hud("Quicklink unavailable");
+        };
+        if let Operation::Open(text) = op {
+            let link = link.clone();
+            drop(catalog);
+            return Arguments::open(link, text, host);
+        }
+        if matches!(id, LinkId::Config(_)) && catalog.path.is_none() {
+            return hud("Read-only quicklink");
+        }
+        if matches!(op, Operation::Edit) {
+            return Outcome::Push(self.editor(Some(id), Some(link), revision));
+        }
+        match id {
+            LinkId::Config(i) => {
+                drop(catalog);
+                config::change(&self.catalog, revision, i, None, host)
+            }
+            LinkId::App(i) => {
+                let mut next = catalog.saved.clone();
+                next.links.remove(&i);
+                match catalog.commit(host, next) {
+                    Ok(()) => hud("Quicklink deleted"),
+                    Err(e) => hud(format!("Cannot delete quicklink: {e}")),
                 }
-                _ => {}
             }
         }
-        hud("Quicklink unavailable")
     }
 }
 
-struct Argument {
-    link: LinkSpec,
-    field: Field,
+struct Arguments {
+    name: String,
+    template: Template,
+    fields: Vec<Field>,
 }
 
-impl View for Argument {
+// Core field IDs are static. Intern only positional IDs, never user text.
+fn argument_id(index: usize) -> &'static str {
+    static IDS: Mutex<Vec<&'static str>> = Mutex::new(vec![]);
+    let mut ids = IDS.lock().unwrap();
+    while ids.len() <= index {
+        let id = format!("argument{}", ids.len());
+        ids.push(id.leak());
+    }
+    ids[index]
+}
+
+impl Arguments {
+    fn open(link: LinkSpec, text: Option<String>, host: &Host) -> Outcome {
+        let template = match Template::parse(&link.url) {
+            Ok(t) => t,
+            Err(e) => return hud(e),
+        };
+        if template.arguments.is_empty() {
+            return expand(template, vec![], host);
+        }
+        if template.arguments.len() == 1
+            && let Some(text) = &text
+        {
+            return expand(template, vec![text.clone()], host);
+        }
+        let mut fields: Vec<_> = template
+            .arguments
+            .iter()
+            .enumerate()
+            .map(|(i, (name, default))| {
+                if name == "query" {
+                    Field::text("query", "Query")
+                } else {
+                    Field::text(argument_id(i), name)
+                }
+                .value(default)
+            })
+            .collect();
+        if let Some(text) = text {
+            fields[0].value = text;
+        }
+        Outcome::Push(Box::new(Self {
+            name: link.name,
+            template,
+            fields,
+        }))
+    }
+}
+
+fn expand(template: Template, args: Vec<String>, host: &Host) -> Outcome {
+    if template.clipboard {
+        let reply = host.clone();
+        host.read_clipboard_text(move |text| {
+            reply.emit(vec![Effect::OpenUrl(
+                template.expand(&args, &text.unwrap_or_default()),
+            )]);
+        });
+        Outcome::Done(vec![])
+    } else {
+        Outcome::Done(vec![Effect::OpenUrl(template.expand(&args, ""))])
+    }
+}
+
+impl View for Arguments {
     fn title(&self) -> &str {
-        &self.link.name
+        &self.name
     }
     fn screen(&self) -> Screen<'_> {
         Screen::Form(Form {
-            fields: vec![self.field.clone()],
+            fields: self.fields.clone(),
             submit_title: "Open".into(),
         })
     }
     fn set_field(&mut self, id: &str, value: String) {
-        if id == self.field.id {
-            self.field.value = value;
-            self.field.error = None;
+        if let Some(field) = self.fields.iter_mut().find(|f| f.id == id) {
+            field.value = value;
+            field.error = None;
         }
     }
-    fn submit(&mut self, _: &Host) -> Outcome {
-        if self.field.value.trim().is_empty() {
-            self.field.error = Some("Enter a query".into());
+    fn submit(&mut self, host: &Host) -> Outcome {
+        let mut values = vec![];
+        for field in &mut self.fields {
+            if field.value.trim().is_empty() {
+                field.error = Some(format!("Enter {}", field.label));
+            }
+            values.push(field.value.clone());
+        }
+        if self.fields.iter().any(|f| f.error.is_some()) {
             return Outcome::Done(vec![]);
         }
-        Outcome::Done(vec![Effect::OpenUrl(substitute(
-            &self.link.url,
-            &self.field.value,
-        ))])
+        expand(self.template.clone(), values, host)
     }
 }
 
 struct Editor {
     catalog: Arc<Mutex<Catalog>>,
-    id: Option<u64>,
+    id: Option<LinkId>,
+    revision: u64,
     fields: [Field; 3],
 }
 
@@ -315,19 +428,26 @@ impl View for Editor {
         let template = url.value.trim();
         let word = &keyword.value;
         name.error = title.is_empty().then(|| "Enter a name".into());
-        let sample = substitute(template, "example");
-        url.error = (!Url::parse(&sample).is_ok_and(|u| {
-            matches!(u.scheme(), "http" | "https")
-                || sample
-                    .split_once("://")
-                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(u.scheme()))
-        }))
-        .then(|| "Enter a valid URL with a scheme".into());
+        url.error = Template::parse(template)
+            .and_then(|t| {
+                let sample = t.expand(&vec!["example".into(); t.arguments.len()], "example");
+                if Url::parse(&sample).is_ok_and(|u| {
+                    matches!(u.scheme(), "http" | "https")
+                        || sample
+                            .split_once("://")
+                            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(u.scheme()))
+                }) {
+                    Ok(())
+                } else {
+                    Err("Enter a valid URL with a scheme".into())
+                }
+            })
+            .err();
         keyword.error = if word.contains(char::is_whitespace) {
             Some("Use a single word".into())
         } else if !word.is_empty()
             && catalog.links().any(|(id, l)| {
-                Some(id) != self.id.map(LinkId::App)
+                Some(id) != self.id
                     && l.keyword
                         .as_ref()
                         .is_some_and(|k| k.eq_ignore_ascii_case(word))
@@ -340,9 +460,25 @@ impl View for Editor {
         if name.error.is_some() || url.error.is_some() || keyword.error.is_some() {
             return Outcome::Done(vec![]);
         }
+        if catalog.pending {
+            return hud("Saving quicklink");
+        }
+        let link = LinkSpec {
+            name: title.into(),
+            url: template.into(),
+            keyword: (!word.is_empty()).then(|| word.clone()),
+            icon: self
+                .id
+                .and_then(|id| catalog.get(id))
+                .and_then(|l| l.icon.clone()),
+        };
+        if let Some(LinkId::Config(i)) = self.id {
+            drop(catalog);
+            return config::change(&self.catalog, self.revision, i, Some(link), host);
+        }
         let mut next = catalog.saved.clone();
         let id = match self.id {
-            Some(id) if next.links.contains_key(&id) => id,
+            Some(LinkId::App(id)) if next.links.contains_key(&id) => id,
             Some(_) => return hud("Quicklink unavailable"),
             None => {
                 let last = next
@@ -356,16 +492,7 @@ impl View for Editor {
                 id
             }
         };
-        let icon = next.links.get(&id).and_then(|l| l.icon.clone());
-        next.links.insert(
-            id,
-            LinkSpec {
-                name: title.into(),
-                url: template.into(),
-                keyword: (!word.is_empty()).then(|| word.clone()),
-                icon,
-            },
-        );
+        next.links.insert(id, link);
         match catalog.commit(host, next) {
             Ok(()) => Outcome::Done(vec![Effect::Hud("Quicklink saved".into()), Effect::Close]),
             Err(e) => hud(format!("Cannot save quicklink: {e}")),

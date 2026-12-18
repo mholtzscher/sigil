@@ -126,7 +126,7 @@ pub(crate) fn desktop(id: String, path: &Path, text: &str) -> Option<Item> {
     item.icon = match get("Icon") {
         Some(icon) if Path::new(icon).is_absolute() => Icon::File(icon.into()),
         Some(icon) => Icon::Themed(icon.into()),
-        None => Icon::None,
+        None => Icon::Symbol("app"),
     };
     Some(item)
 }

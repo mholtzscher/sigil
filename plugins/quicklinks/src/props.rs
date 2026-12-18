@@ -1,6 +1,10 @@
-use super::substitute;
+use super::template::Template;
 use percent_encoding::percent_decode_str;
 use tear_pbt::prelude::*;
+
+fn substitute(text: &str, value: &str) -> String {
+    Template::parse(text).unwrap().expand(&[value.into()], "")
+}
 
 #[tear_pbt::test]
 fn query_substitution() {
@@ -12,7 +16,14 @@ fn query_substitution() {
         |cx, (query, count)| {
             cx.collect(if query.is_ascii() { "ASCII" } else { "Unicode" });
             cx.collect(if count == 1 { "single" } else { "multiple" });
-            let segment = substitute("{query}", &query);
+            let _ = Template::parse(&query);
+            let _ = Template::parse(&format!("{{{query}}}"));
+            let segment = substitute(r#"{argument name="x"}"#, &query);
+            assert_eq!(
+                substitute("before{query | raw}after", &query),
+                format!("before{query}after"),
+                "verbatim-raw"
+            );
             assert_eq!(
                 percent_decode_str(&segment).collect::<Vec<_>>(),
                 query.as_bytes(),

@@ -6,6 +6,7 @@ use std::{
         Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 type Batch = (u64, PluginId, Vec<Effect>);
 
@@ -22,6 +23,7 @@ pub(crate) struct Workers {
     pub(super) queue: Mutex<Vec<Batch>>,
     pub wake: OnceLock<rune::Waker>,
     pub fixture: bool,
+    pub fixture_clipboard: Option<rune::clipboard::MemoryClipboard>,
     pub sandbox: Option<tempfile::TempDir>,
     /// Tests may hold work across frame boundaries and release it deterministically.
     #[cfg(test)]
@@ -48,6 +50,38 @@ impl Workers {
     }
 }
 impl Services for Workers {
+    fn read_clipboard_text(&self, reply: Box<dyn FnOnce(Option<String>) + Send>) {
+        let fixture = self.fixture;
+        let board = self.fixture_clipboard.clone();
+        // Keep the read and reply in the originating action's worker context.
+        self.spawn(Box::new(move || {
+            const TEXT: &str = "text/plain;charset=utf-8";
+            let types = if fixture {
+                let Some(board) = &board else {
+                    return reply(None);
+                };
+                board.available_formats()
+            } else {
+                rune::clipboard::clipboard_available_formats()
+            };
+            if crate::capture::concealed(&types) {
+                return reply(None);
+            }
+            let read = |mime: &str| {
+                if fixture {
+                    board.as_ref().and_then(|b| b.read_format(mime))
+                } else {
+                    rune::clipboard::clipboard_read_format(mime)
+                }
+            };
+            let bytes = read(TEXT).or_else(|| read("text/plain"));
+            reply(
+                bytes
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .filter(|s| !s.is_empty()),
+            );
+        }));
+    }
     fn emit(&self, plugin: PluginId, effects: Vec<Effect>) {
         self.queue
             .lock()
@@ -56,6 +90,9 @@ impl Services for Workers {
         self.wake();
     }
     fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
+        self.spawn_after(Duration::ZERO, job);
+    }
+    fn spawn_after(&self, delay: Duration, job: Box<dyn FnOnce() + Send>) {
         let generation = self.origin();
         let job = Box::new(move || {
             let previous = JOB_ACTION.replace(Some(generation));
@@ -71,8 +108,15 @@ impl Services for Workers {
             std::thread::scope(|scope| {
                 scope.spawn(job);
             });
-        } else if let Err(e) = rune::task::spawn("launcher", job) {
-            eprintln!("Cannot schedule launcher job: {e}");
+        } else {
+            let result = if delay.is_zero() {
+                rune::task::spawn("launcher", job)
+            } else {
+                rune::task::spawn_after("launcher", delay, job)
+            };
+            if let Err(e) = result {
+                eprintln!("Cannot schedule launcher job: {e}");
+            }
         }
     }
     fn wake(&self) {

@@ -184,7 +184,7 @@ impl Inner {
             .keyword("clipboard")
             .keyword("incognito")
             .keyword("private")
-            .icon(Icon::Symbol("clipboard"));
+            .icon(Icon::Symbol("clipboard-off"));
             if result.is_err() {
                 item = item.subtitle("Setting not saved");
             }
@@ -201,7 +201,11 @@ impl Plugin for Clipboard {
         Manifest::new("clipboard", "Clipboard")
             .subscribe(Topic::Clipboard)
             .subscribe(Topic::PanelShown)
-            .command(Command::view("history", "Clipboard History").hotkey("cmd+alt+v"))
+            .command(
+                Command::view("history", "Clipboard History")
+                    .icon(Icon::Symbol("clipboard"))
+                    .hotkey("cmd+alt+v"),
+            )
     }
     fn start(&self, host: Host) {
         self.0.submit(&host, Job::Start)

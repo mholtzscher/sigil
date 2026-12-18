@@ -17,9 +17,9 @@ const APPS: [(&str, &str); 10] = [
 impl Plugin for Fixture {
     fn manifest(&self) -> Manifest {
         Manifest::new("fixture", "Applications")
-            .command(Command::view("notes", "Notebook"))
-            .command(Command::view("deploy", "Deploy release"))
-            .command(Command::view("build", "Build log"))
+            .command(Command::view("notes", "Notebook").icon(Icon::Symbol("clipboard")))
+            .command(Command::view("deploy", "Deploy release").icon(Icon::Symbol("terminal")))
+            .command(Command::view("build", "Build log").icon(Icon::Symbol("terminal")))
     }
     fn open(&self, cmd: &CommandId, _: Host) -> Option<Box<dyn View>> {
         match cmd.0 {
@@ -38,6 +38,14 @@ impl Plugin for Fixture {
                         title,
                         Action::new("Open", Effect::Hud(format!("Opening {title}"))),
                     )
+                    .icon(if title == "Calendar" {
+                        Icon::File(
+                            concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fixtures/calendar.png")
+                                .into(),
+                        )
+                    } else {
+                        Icon::Symbol("app")
+                    })
                     .subtitle(subtitle)
                     .accessory(Accessory::Text("Application".into()))
                     .action(
@@ -102,10 +110,12 @@ impl View for Notebook {
                 .into_iter()
                 .filter(|name| name.to_lowercase().contains(&q.to_lowercase()))
                 .map(|name| {
-                    Item::new(name, name, Action::new("Open note", Payload(name.into()))).action(
-                        Action::new("New notebook", Payload("push".into()))
-                            .shortcut(Shortcut("cmd+o")),
-                    )
+                    Item::new(name, name, Action::new("Open note", Payload(name.into())))
+                        .icon(Icon::Symbol("clipboard"))
+                        .action(
+                            Action::new("New notebook", Payload("push".into()))
+                                .shortcut(Shortcut("cmd+o")),
+                        )
                 })
                 .collect(),
         })
@@ -279,4 +289,111 @@ fn landscape(x: f32, y: f32, sunset: bool) -> [u8; 3] {
     }
     let t = (y / 0.56).min(1.);
     std::array::from_fn(|i| (sky[i] as f32 * (1. - t) + horizon[i] as f32 * t) as u8)
+}
+
+pub(crate) fn icon_scores() -> FrecencySnapshot {
+    [
+        ("fixture", "Calendar"),
+        ("clipboard", "command/history"),
+        ("emoji", "command/pick"),
+        ("quicklinks", "config:0"),
+        ("quicklinks", "command/create"),
+        ("gif", "command/search"),
+        ("launcher", "streamer"),
+        ("fixture", "command/build"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (plugin, key))| {
+        (
+            ItemRef {
+                plugin: PluginId(plugin),
+                key: key.into(),
+            },
+            (10 - i) as f64,
+        )
+    })
+    .collect()
+}
+
+pub(crate) fn scene(shell: &mut crate::Shell, name: &str) {
+    use std::sync::Arc;
+    let mut plugins = crate::plugins(Fixture, Default::default());
+    let settings = launcher_gif::Settings {
+        api_key: (name != "gif-nokey").then(|| "fixture".into()),
+        ..Default::default()
+    };
+    plugins.push(Arc::new(launcher_gif::Gif::with_provider(
+        settings,
+        Arc::new(Pets {
+            error: name == "gif-error",
+        }),
+        shell.workers.cache_dir().join("gifs"),
+    )));
+    if name == "icons" {
+        plugins.push(Arc::new(launcher_emoji::Emoji::new(Default::default())));
+        plugins.push(Arc::new(launcher_quicklinks::Quicklinks::new(
+            launcher_quicklinks::Settings {
+                links: vec![launcher_quicklinks::LinkSpec {
+                    name: "Team docs".into(),
+                    url: "https://docs.example/".into(),
+                    keyword: None,
+                    icon: None,
+                }],
+            },
+            None,
+        )));
+    }
+    *shell = crate::Shell::with_workers(None, plugins, vec![], shell.workers.clone());
+    shell.icon_scene = name == "icons";
+    shell.shown();
+}
+
+struct Pets {
+    error: bool,
+}
+impl launcher_gif::Provider for Pets {
+    fn search(&self, _: &str, page: u32, id: &str) -> Result<launcher_gif::Page, String> {
+        self.trending(page, id)
+    }
+    fn trending(&self, _: u32, _: &str) -> Result<launcher_gif::Page, String> {
+        if self.error {
+            return Err("Klipy request failed (429)".into());
+        }
+        let names = [
+            "Happy cat",
+            "Hello bear",
+            "Peach kitten",
+            "Sleepy bear",
+            "Midnight cat",
+            "Dancing bear",
+            "Garden kitten",
+            "Purple bear",
+        ];
+        let items = (0..16)
+            .map(|i| launcher_gif::GifItem {
+                slug: format!("pet-{i}"),
+                title: names[i % 8].into(),
+                preview: format!("small/{}", i % 8),
+                gif: format!("large/{}", i % 8),
+            })
+            .collect();
+        Ok(launcher_gif::Page {
+            items,
+            has_next: false,
+        })
+    }
+    fn fetch(&self, url: &str, limit: usize) -> Result<Vec<u8>, String> {
+        let index = url
+            .split_once('/')
+            .and_then(|(_, i)| i.parse::<usize>().ok())
+            .filter(|i| *i < 8)
+            .ok_or("Missing fixture")?;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("assets/fixtures/pet{index}.gif"));
+        std::fs::read(path)
+            .ok()
+            .filter(|bytes| bytes.len() <= limit)
+            .ok_or_else(|| "Invalid fixture".into())
+    }
 }

@@ -1,11 +1,14 @@
 use launcher_core::{CommandRef, Manifest};
-use std::{collections::HashMap, fs, io};
+use std::{collections::HashMap, fs, io, path::PathBuf};
 
 /// Settings are decoded independently so unrelated errors cannot erase privacy preferences.
 pub(crate) struct Config {
+    /// Exact source used at startup, also used for conflict-checked quicklink edits.
+    pub path: Option<PathBuf>,
     pub hotkey: String,
     pub hotkeys: HashMap<String, String>,
     pub clipboard: launcher_clipboard::Settings,
+    pub gif: Option<launcher_gif::Settings>,
     pub emoji: Option<launcher_emoji::Settings>,
     pub quicklinks: Option<launcher_quicklinks::Settings>,
     pub scripts: Option<launcher_scripts::Settings>,
@@ -16,9 +19,11 @@ pub(crate) struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            path: None,
             hotkey: "alt+space".into(),
             hotkeys: HashMap::new(),
             clipboard: Default::default(),
+            gif: Some(Default::default()),
             emoji: Some(Default::default()),
             quicklinks: Some(Default::default()),
             scripts: Some(Default::default()),
@@ -39,11 +44,16 @@ impl Config {
         let Some(root) = root else {
             return Self::unreadable("No configuration directory");
         };
-        match fs::read_to_string(root.join("launcher/config.toml")) {
+        Self::load_from(root.join("launcher/config.toml"))
+    }
+    fn load_from(path: PathBuf) -> Self {
+        let mut config = match fs::read_to_string(&path) {
             Ok(text) => Self::parse(&text),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
             Err(e) => Self::unreadable(&e.to_string()),
-        }
+        };
+        config.path = Some(path);
+        config
     }
     fn unreadable(reason: &str) -> Self {
         let mut config = Self::default();
@@ -85,6 +95,7 @@ impl Config {
             if let toml::Value::Table(plugins) = value {
                 for (id, settings) in plugins {
                     match id.as_str() {
+                        "gif" => config.gif = decode(&id, settings, &mut config.errors),
                         "emoji" => config.emoji = decode(&id, settings, &mut config.errors),
                         "quicklinks" => {
                             config.quicklinks = decode(&id, settings, &mut config.errors)
@@ -182,6 +193,17 @@ fn decode<T: serde::de::DeserializeOwned>(
 mod tests {
     use super::*;
     #[test]
+    fn config_path_matches_loaded_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "hotkey='ctrl+space'\n[plugins.quicklinks]\nlinks=[]").unwrap();
+        let config = Config::load_from(path.clone());
+        assert!(config.errors.is_empty());
+        assert_eq!(config.hotkey, "ctrl+space");
+        assert_eq!(config.path, Some(path));
+        assert!(Config::default().path.is_none());
+    }
+    #[test]
     fn plugin_configuration_and_command_bindings() {
         use launcher_core::Command;
         let manifests = [Manifest::new("clipboard", "Clipboard")
@@ -241,6 +263,22 @@ mod tests {
         assert!(!Config::parse("[plugins]\nclipboard=[]").capture_enabled(&manifests));
     }
 
+    #[test]
+    fn gif_section_and_command_override() {
+        let config =
+            Config::parse("[plugins.gif]\ncontent_filter='high'\n[hotkeys]\n'gif.search'='cmd+g'");
+        assert!(config.errors.is_empty());
+        assert_eq!(
+            config.gif.as_ref().unwrap().content_filter,
+            launcher_gif::ContentFilter::High
+        );
+        let manifest = Manifest::new("gif", "GIFs")
+            .command(launcher_core::Command::view("search", "Search GIFs"));
+        assert_eq!(config.bindings(&[manifest]).len(), 1);
+        let invalid = Config::parse("[plugins.gif]\ncontent_filter='other'");
+        assert!(invalid.gif.is_none() && invalid.emoji.is_some() && !invalid.capture_off);
+        assert_eq!(invalid.errors.len(), 1);
+    }
     #[test]
     fn slice_three_plugin_sections_are_independent() {
         let valid = Config::parse(

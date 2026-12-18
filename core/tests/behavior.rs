@@ -142,6 +142,39 @@ impl Services for Queue {
     }
 }
 #[test]
+fn default_spawn_after_runs_the_job_inline_with_inline_services() {
+    struct Inline;
+    impl Services for Inline {
+        fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
+            job();
+        }
+        fn wake(&self) {}
+        fn data_dir(&self) -> PathBuf {
+            unreachable!()
+        }
+        fn cache_dir(&self) -> PathBuf {
+            unreachable!()
+        }
+    }
+    let registry = Registry::new(vec![Arc::new(Demo)], Arc::new(Inline)).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    registry
+        .host(A)
+        .spawn_after(std::time::Duration::ZERO, move || tx.send(()).unwrap());
+    assert_eq!(rx.try_recv(), Ok(()));
+}
+
+#[test]
+fn default_clipboard_read_replies_with_none() {
+    let registry = Registry::new(vec![Arc::new(Demo)], Arc::new(Queue::default())).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    registry
+        .host(A)
+        .read_clipboard_text(move |text| tx.send(text).unwrap());
+    assert_eq!(rx.try_recv().unwrap(), None);
+}
+
+#[test]
 fn worker_effects_keep_plugin_and_order() {
     let services = Arc::new(Queue::default());
     let registry = Registry::new(vec![Arc::new(Demo)], services.clone()).unwrap();

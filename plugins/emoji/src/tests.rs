@@ -194,6 +194,7 @@ fn picker_command() {
     };
     assert_eq!(command.id, CommandId("pick"));
     assert_eq!(command.title, "Search Emoji");
+    assert!(matches!(command.icon, Icon::Symbol("emoji")));
     assert_eq!(command.default_hotkey, Some("ctrl+cmd+space"));
 }
 

@@ -123,7 +123,10 @@ impl Entry {
         .icon(
             self.image(true)
                 .map(Icon::Image)
-                .unwrap_or(Icon::Symbol(self.kind)),
+                .unwrap_or(Icon::Symbol(match self.kind {
+                    "url" => "link",
+                    _ => "clipboard",
+                })),
         );
         if self.private() {
             item = item.accessory(Accessory::Tag("Incognito".into()))

@@ -988,6 +988,7 @@ fn unsaved_toggle_still_updates_privacy_and_reports_both_directions() {
 fn list_detail_is_cached_until_selection_or_snapshot_changes() {
     use launcher_core::{Detail, ItemKey, Screen, Section, View};
     struct Notes {
+        selected: Option<ItemKey>,
         sections: Vec<Section>,
         calls: Arc<AtomicUsize>,
     }
@@ -1000,7 +1001,11 @@ fn list_detail_is_cached_until_selection_or_snapshot_changes() {
                 sections: &self.sections,
             }
         }
+        fn selected(&mut self, key: Option<&ItemKey>) {
+            self.selected = key.cloned();
+        }
         fn detail(&self, key: &ItemKey) -> Option<Detail> {
+            assert_eq!(self.selected.as_ref(), Some(key));
             self.calls.fetch_add(1, Ordering::Relaxed);
             Some(Detail {
                 markdown: key.as_str().into(),
@@ -1015,6 +1020,7 @@ fn list_detail_is_cached_until_selection_or_snapshot_changes() {
         .map(|key| Item::new(key, key, Action::new("Close", Effect::Close)))
         .collect();
     let notes = Notes {
+        selected: None,
         sections: vec![Section { title: None, items }],
         calls: calls.clone(),
     };
@@ -1040,4 +1046,140 @@ fn list_detail_is_cached_until_selection_or_snapshot_changes() {
     );
     rt.state.refresh_view();
     assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn clipboard_placeholder_reads_only_fixture_text_off_thread() {
+    let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    let host = rt.state.registry.host(PluginId("quicklinks"));
+    let board = rt.state.workers.fixture_clipboard.clone().unwrap();
+    rt.use_clipboard(&board);
+    let ui = std::thread::current().id();
+    let read = || {
+        let (send, recv) = std::sync::mpsc::channel();
+        host.read_clipboard_text(move |text| {
+            assert_ne!(std::thread::current().id(), ui);
+            send.send(text).unwrap();
+        });
+        recv.try_recv().unwrap()
+    };
+    assert!(read().is_none());
+    rt.update(|_, tx| tx.copy("Résumé & 東京"));
+    rt.frame(0.02);
+    assert_eq!(read().as_deref(), Some("Résumé & 東京"));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    board.set_offer(
+        rune::clipboard::ClipboardOffer::new()
+            .mime("org.nspasteboard.ConcealedType", vec![1])
+            .mime_lazy("text/plain;charset=utf-8", move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Some(b"hidden".to_vec())
+            }),
+    );
+    // Installing a memory offer can itself materialize the plain text.
+    let before = reads.load(Ordering::Relaxed);
+    assert!(read().is_none());
+    assert_eq!(reads.load(Ordering::Relaxed), before);
+    board.set_content(rune::ClipboardContent::default().with_files(vec!["/fixture/file".into()]));
+    assert!(read().is_none());
+    board.set_offer(
+        rune::clipboard::ClipboardOffer::new().mime("text/plain;charset=utf-8", vec![0xff]),
+    );
+    assert!(read().is_none());
+}
+
+#[test]
+fn delayed_job_keeps_its_generation_and_uses_fixture_queue() {
+    let (mut rt, host) = run_controlled(vec![]);
+    let (send, recv) = std::sync::mpsc::channel();
+    rt.state.workers.deferred.set(send).unwrap();
+    let notify = host.clone();
+    host.spawn_after(std::time::Duration::from_millis(300), move || {
+        notify.emit(vec![Effect::Close, Effect::Hud("Delayed".into())])
+    });
+    let job = recv.try_recv().unwrap();
+    press(&mut rt, Key::Enter);
+    std::thread::spawn(job).join().unwrap();
+    rt.frame(0.02);
+    assert!(rt.state.visible);
+    assert_eq!(rt.state.hud.as_ref().unwrap().message, "Delayed");
+}
+
+#[test]
+fn clipboard_reply_keeps_the_requesting_action_generation() {
+    let (mut rt, host) = run_controlled(vec![]);
+    let (send, recv) = std::sync::mpsc::channel();
+    rt.state.workers.deferred.set(send).unwrap();
+    let notify = host.clone();
+    host.read_clipboard_text(move |_| {
+        notify.emit(vec![
+            Effect::OpenUrl("https://example.invalid/".into()),
+            Effect::Hud("Complete".into()),
+        ])
+    });
+    let job = recv.try_recv().unwrap();
+    press(&mut rt, Key::Enter);
+    std::thread::spawn(job).join().unwrap();
+    let batches = rt.state.workers.drain(rt.state.generation);
+    assert!(matches!(batches[0].2.as_slice(), [Effect::Hud(_)]));
+}
+
+#[test]
+fn pending_file_icon_repaints_without_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.png");
+    std::fs::write(&path, include_bytes!("../assets/fixtures/docs.png")).unwrap();
+    let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    let (send, wakes) = std::sync::mpsc::channel();
+    rt.update(|s, _| {
+        s.setup_images(Arc::new(move || {
+            let _ = send.send(());
+        }));
+        let first = &mut s.list.hits[0];
+        first.data = Arc::new(
+            (*first.data)
+                .clone()
+                .icon(launcher_core::Icon::File(path.clone())),
+        );
+    });
+    rt.frame(0.02);
+    // The first frame may already contain the decoded image. Drive any further
+    // frames only from Rune's decode wakes, without another input event.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rt.find("loaded-Calendar").is_none() {
+        wakes
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .expect("file icon did not wake the renderer");
+        rt.frame(0.02);
+    }
+}
+
+#[test]
+fn gif_suggestion_prefills_editable_query_and_tracks_grid_selection() {
+    let mut shell = Shell::new(None, vec![], vec![]);
+    fixture::scene(&mut shell, "gif-grid");
+    let mut rt = App::new(spec())
+        .with_state(shell)
+        .headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    press(&mut rt, Key::Text("gif kittens".into()));
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.input.text, "kittens");
+    press(&mut rt, Key::Text("!".into()));
+    assert_eq!(rt.state.input.text, "kittens!");
+    for _ in 0..3 {
+        rt.frame(0.02);
+    }
+    let preview = |s: &Shell| {
+        let detail = s.stack.last().unwrap().preview.as_ref().unwrap();
+        assert!(detail.image.is_some());
+        detail.markdown.to_string()
+    };
+    assert!(preview(&rt.state).contains("Happy cat"));
+    press(&mut rt, Key::Right);
+    assert!(preview(&rt.state).contains("Hello bear"));
+    assert!(rt.find("detail").is_some());
 }

@@ -18,7 +18,11 @@ fn key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && matches!(ev.key, Key::Left | Key::Right | Key::Up | Key::Down)
         && let Layout::Grid(grid) = s.layout()
     {
-        s.list.index = grid.step(s.list.index, &ev.key);
+        let next = grid.step(s.list.index, &ev.key);
+        if next != s.list.index {
+            s.list.index = next;
+            s.refresh_preview();
+        }
     } else if !s.shortcut(ev, tx) {
         match ev.key {
             Key::Up | Key::Down => {
@@ -63,7 +67,7 @@ fn image_source(s: &Shell, source: &ImageSrc, width: f32) -> Option<rune::Image>
         }
         ImageSrc::Url(_) => None,
     }?;
-    if s.workers.fixture {
+    if s.workers.fixture && matches!(source, ImageSrc::Bytes { .. }) {
         image.wait().ok()?;
     }
     image.error().is_none().then_some(image)
@@ -75,27 +79,46 @@ fn icon(s: &Shell, item: &Item) -> El {
             .font(rune::TextStyle::new(23., 400.))
             .color(Color::WHITE);
     }
-    if matches!(item.icon, Icon::Symbol("private")) {
-        return el()
-            .size(28., 28.)
-            .radius(8.)
-            .fill(Color::srgb(0x444c60))
-            .center()
-            .child(text("•••").font(type_::LABEL).color(Color::WHITE));
+    let tile = |name| s.symbols.tile(s.icons.as_ref()?, name, s.workers.fixture);
+    if let Icon::Symbol(name) = item.icon
+        && let Some(tile) = tile(name)
+    {
+        return tile;
     }
     let image = s.icons.as_ref().and_then(|cache| match &item.icon {
+        Icon::Favicon(url) => s.favicons.image(s, url),
         Icon::App(path) => Some(cache.app_icon_scaled(path, 28., 2.)),
         Icon::Themed(name) => Some(cache.themed_icon(&[name], None, 28., 2.)),
         Icon::Image(src) => image_source(s, src, 28.),
         Icon::File(path) => Some(cache.file_scaled(path, 28., 2.)),
         _ => None,
     });
-    if let Some(image) = image.filter(|i| matches!(item.icon, Icon::Image(_)) || i.size().is_some())
-    {
-        return el()
+    if let Some(image) = image.filter(|i| i.error().is_none()) {
+        // Mount the pending pixels: dropping the last handle can cancel the decode.
+        let pixels = el()
             .size(28., 28.)
             .pixels_fit(image.pixels(), SurfaceFit::Fit);
+        if image.size().is_some() {
+            #[cfg(test)]
+            let pixels = pixels.key(format!("loaded-{}", item.key.as_str()));
+            return pixels;
+        }
+        let fallback = if matches!(item.icon, Icon::Favicon(_)) {
+            tile("link")
+        } else {
+            None
+        };
+        let fallback = fallback.unwrap_or_else(|| letter(item));
+        return fallback.child(pixels.size(0., 0.));
     }
+    if matches!(item.icon, Icon::Favicon(_))
+        && let Some(tile) = tile("link")
+    {
+        return tile;
+    }
+    letter(item)
+}
+fn letter(item: &Item) -> El {
     let colors = [0x4367b6, 0x8c539b, 0x38776a, 0xa25350, 0x956331, 0x456490];
     let hash = item
         .title
@@ -293,7 +316,16 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
         footer = footer.child(muted("Esc   Back"));
     } else if let Some(hit) = s.list.selected() {
         let title = if let Layout::Grid(grid) = s.layout() {
-            panel = panel.child(viewport(grid.rows.len(), cell_size(grid), "grid", grid_row));
+            panel = panel.child(with_preview(
+                s,
+                col().min_h(0.).child(viewport(
+                    grid.rows.len(),
+                    cell_size(s, grid),
+                    "grid",
+                    grid_row,
+                )),
+                376.,
+            ));
             Some(hit.data.title.as_str())
         } else {
             panel = panel.child(results(s));
@@ -414,12 +446,15 @@ fn results(s: &Shell) -> El {
         "hit",
         result,
     ));
+    with_preview(s, list, 288.)
+}
+fn with_preview(s: &Shell, list: El, width: f32) -> El {
     if let Some(detail) = s.stack.last().and_then(|f| f.preview.as_ref()) {
         row()
             .w_full()
             .grow(1.)
             .min_h(0.)
-            .child(list.w(288.))
+            .child(list.w(width))
             .child(el().w(1.).h_full().fill(Color::WHITE.alpha(0.1)))
             .child(detail_pane(s, detail))
     } else {
@@ -439,6 +474,8 @@ fn detail_pane(s: &Shell, detail: &CachedDetail) -> El {
         });
     let width = if matches!(s.layout(), Layout::Detail(_)) {
         674.
+    } else if matches!(s.layout(), Layout::Grid(_)) {
+        297.
     } else {
         385.
     };
@@ -492,8 +529,13 @@ fn detail_pane(s: &Shell, detail: &CachedDetail) -> El {
     pane
 }
 
-fn cell_size(grid: &Grid) -> f32 {
-    (696. / grid.columns as f32).min(104.)
+fn cell_size(s: &Shell, grid: &Grid) -> f32 {
+    let width = if s.stack.last().is_some_and(|f| f.preview.is_some()) {
+        354.
+    } else {
+        696.
+    };
+    (width / grid.columns as f32).min(104.)
 }
 fn viewport(count: usize, height: f32, prefix: &'static str, build: fn(&Shell, usize) -> El) -> El {
     col()
@@ -523,7 +565,19 @@ fn grid_row(s: &Shell, i: usize) -> El {
     let Some(range) = grid.rows.get(i) else {
         return el();
     };
-    let side = cell_size(grid);
+    if let [hit] = s.list.hits.as_slice()
+        && matches!(hit.data.icon, Icon::Symbol(_))
+    {
+        let mut message = col().w_full().h(260.).center().gap(14.);
+        if let Some(header) = s.stack.last().and_then(|f| f.headers.get(&0)) {
+            message = message.child(muted(header))
+        }
+        return message
+            .child(icon(s, &hit.data))
+            .child(text(&hit.data.title).font(type_::BODY).color(Color::WHITE))
+            .on_press(activate(0));
+    }
+    let side = cell_size(s, grid);
     let mut line = row().w_full().px(10.).h(side);
     for j in range.clone() {
         let item = &s.list.hits[j].data;
@@ -531,6 +585,13 @@ fn grid_row(s: &Shell, i: usize) -> El {
             Icon::Emoji(g) => text(g.to_string())
                 .font(rune::TextStyle::new((side * 0.51).min(46.), 400.))
                 .color(Color::WHITE),
+            Icon::Image(src) => image_source(s, src, side).map_or_else(
+                || letter(item),
+                |im| {
+                    el().size(side - 8., side - 8.)
+                        .pixels_fit(im.pixels(), SurfaceFit::Fit)
+                },
+            ),
             _ => icon(s, item),
         };
         let fill = if s.list.index == j {

@@ -1,0 +1,53 @@
+use rune::{Color, El, Image, ImageCache, SurfaceFit, el};
+use std::{cell::RefCell, collections::HashMap};
+
+#[derive(Default)]
+pub(crate) struct Symbols(RefCell<HashMap<(&'static str, u32), Image>>);
+
+impl Symbols {
+    pub fn tile(&self, cache: &ImageCache, name: &'static str, fixture: bool) -> Option<El> {
+        macro_rules! glyph {
+            ($name:literal,$color:literal) => {
+                (
+                    include_bytes!(concat!("../assets/lucide/", $name, ".svg")).as_slice(),
+                    $color,
+                )
+            };
+        }
+        let (svg, color) = match name {
+            "app" => glyph!("app-window", 0x466ba3),
+            "clipboard" => glyph!("clipboard", 0x367f79),
+            "clipboard-off" => glyph!("clipboard-x", 0x59657e),
+            "emoji" => glyph!("face-slightly-smiling", 0xb37a36),
+            "uuid" => glyph!("hash", 0x7262a4),
+            "link" => glyph!("link", 0x4276a3),
+            "link-plus" => glyph!("bookmark-plus", 0x37866c),
+            "terminal" => glyph!("square-terminal", 0x51637a),
+            "gif" => glyph!("film", 0x985781),
+            "streamer" => glyph!("video", 0x895ba2),
+            "private" => glyph!("eye-off", 0x444c60),
+            "settings" => glyph!("settings", 0x636d80),
+            "trash" => glyph!("trash", 0xa05155),
+            "warning" => glyph!("triangle-exclamation-point", 0xb05e39),
+            "key" => glyph!("key-round", 0x927337),
+            _ => return None,
+        };
+        let mut images = self.0.borrow_mut();
+        let image = images
+            .entry((name, 18))
+            .or_insert_with(|| cache.svg(svg, 18., 2.));
+        if fixture {
+            image.wait().ok()?;
+        }
+        Some(
+            el().size(28., 28.)
+                .radius(8.)
+                .fill(Color::srgb(color))
+                .center()
+                .child(
+                    el().size(18., 18.)
+                        .pixels_fit(image.pixels(), SurfaceFit::Fit),
+                ),
+        )
+    }
+}

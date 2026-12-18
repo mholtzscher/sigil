@@ -3,6 +3,7 @@
 mod capture;
 mod config;
 mod effects;
+mod favicon;
 mod fixture;
 mod form;
 mod navigation;
@@ -13,6 +14,7 @@ mod services;
 mod shell;
 mod state;
 mod streamer;
+mod symbols;
 mod toast;
 mod view;
 
@@ -41,6 +43,10 @@ fn spec() -> AppSpec<Shell> {
         setup: Some(Shell::setup),
         poll: Some(Shell::poll),
         scenes: &[
+            ("icons", |s| fixture::scene(s, "icons")),
+            ("gif-grid", |s| fixture::scene(s, "gif-grid")),
+            ("gif-error", |s| fixture::scene(s, "gif-error")),
+            ("gif-nokey", |s| fixture::scene(s, "gif-nokey")),
             ("fixture", |s| s.shown()),
             ("streamer", |s| {
                 s.shown();
@@ -109,11 +115,17 @@ fn main() {
             Apps::new(AppRoots::platform_default()),
             std::mem::take(&mut config.clipboard),
         );
+        if let Some(settings) = config.gif.take() {
+            plugins.push(Arc::new(launcher_gif::Gif::new(settings)));
+        }
         if let Some(settings) = config.emoji.take() {
             plugins.push(Arc::new(launcher_emoji::Emoji::new(settings)));
         }
         if let Some(settings) = config.quicklinks.take() {
-            plugins.push(Arc::new(launcher_quicklinks::Quicklinks::new(settings)));
+            plugins.push(Arc::new(launcher_quicklinks::Quicklinks::new(
+                settings,
+                config.path.take(),
+            )));
         }
         if let Some(settings) = config.scripts.take() {
             plugins.push(Arc::new(launcher_scripts::Scripts::new(settings)));

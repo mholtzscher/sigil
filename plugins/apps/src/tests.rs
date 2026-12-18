@@ -57,6 +57,14 @@ fn bundles_keep_distinct_paths_and_stop_at_bundle_boundary() {
 const ENTRY: &str = "[Desktop Entry]\nType=Application\nName=Editor\n";
 
 #[test]
+fn desktop_without_icon_uses_app_symbol() {
+    let tmp = Temp::new();
+    tmp.write("editor.desktop", ENTRY);
+    let items = scan::desktops(&[tmp.0.path().to_owned()]);
+    assert!(matches!(items[0].icon, Icon::Symbol("app")));
+}
+
+#[test]
 fn desktop_override_actions_and_launch_arguments() {
     let tmp = Temp::new();
     let path = tmp.write("user/a/b/my editor.desktop",&format!("{ENTRY}Name[de]=Deutsch\nGenericName=Text Editor\nIcon=edit\nKeywords=text;code;;\nExec=\"/opt/My Editor/bin/editor\" %U\n[Desktop Action New]\nName=New"));

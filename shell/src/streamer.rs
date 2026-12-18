@@ -26,6 +26,7 @@ fn toggle_item(on: bool) -> Item {
         title,
         Action::new(title, Effect::ToggleStreamerMode),
     )
+    .icon(launcher_core::Icon::Symbol("streamer"))
     .keyword("streamer")
     .keyword("privacy")
     .keyword("mask")

@@ -208,7 +208,7 @@ impl Plugin for Emoji {
         Manifest::new("emoji", "Emoji").command(
             Command::view("pick", "Search Emoji")
                 .hotkey("ctrl+cmd+space")
-                .icon(Icon::Emoji("😀".into())),
+                .icon(Icon::Symbol("emoji")),
         )
     }
     fn start(&self, host: Host) {

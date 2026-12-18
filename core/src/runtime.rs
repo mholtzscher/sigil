@@ -90,6 +90,10 @@ impl Host {
     pub fn spawn(&self, f: impl FnOnce() + Send + 'static) {
         self.services.spawn(Box::new(f))
     }
+    /// Schedule a job from any thread to run once off the UI thread after `delay`.
+    pub fn spawn_after(&self, delay: std::time::Duration, job: impl FnOnce() + Send + 'static) {
+        self.services.spawn_after(delay, Box::new(job));
+    }
     /// Request a UI poll from any thread.
     pub fn wake(&self) {
         self.services.wake()
@@ -98,6 +102,11 @@ impl Host {
     /// the UI thread with the normal dismissal policy.
     pub fn emit(&self, effects: Vec<Effect>) {
         self.services.emit(self.plugin, effects);
+    }
+    /// Request clipboard text. `None` means no text is available.
+    /// The reply may run on any thread; never assume it runs on the UI thread.
+    pub fn read_clipboard_text(&self, reply: impl FnOnce(Option<String>) + Send + 'static) {
+        self.services.read_clipboard_text(Box::new(reply));
     }
     /// Create an independent worker result slot. Superseded and dropped results are discarded.
     pub fn latest<T: Send + 'static>(&self) -> Latest<T> {

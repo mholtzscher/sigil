@@ -79,6 +79,9 @@ pub(crate) struct Shell {
     pub stack: Vec<crate::navigation::Frame>,
     pub input: TextEdit,
     pub list: Selection,
+    pub symbols: crate::symbols::Symbols,
+    pub favicons: crate::favicon::Favicons,
+    pub icon_scene: bool,
     pub icons: Option<ImageCache>,
     images_changed: Arc<AtomicBool>,
     pub visible: bool,
@@ -112,6 +115,7 @@ impl Shell {
         let fixture = handle.is_none();
         let workers = Arc::new(Workers {
             fixture,
+            fixture_clipboard: fixture.then(rune::clipboard::memory),
             sandbox: fixture.then(|| {
                 tempfile::tempdir().unwrap_or_else(|err| {
                     eprintln!("Cannot isolate headless fixture data: {err}");
@@ -120,6 +124,15 @@ impl Shell {
             }),
             ..Default::default()
         });
+        Self::with_workers(handle, plugins, errors, workers)
+    }
+    pub(crate) fn with_workers(
+        handle: Option<AppHandle<Self>>,
+        plugins: Vec<Arc<dyn Plugin>>,
+        errors: Vec<String>,
+        workers: Arc<Workers>,
+    ) -> Self {
+        let fixture = workers.fixture;
         let registry =
             Registry::new(plugins, workers.clone()).expect("built-in plugin IDs must be unique");
         let search = registry.host(PluginId("shell")).latest();
@@ -135,6 +148,7 @@ impl Shell {
                     message.clone(),
                     Action::new("Show Error", Effect::Hud(message.clone())),
                 )
+                .icon(launcher_core::Icon::Symbol("warning"))
                 .subtitle("config.toml");
                 Hit {
                     item: ItemRef {
@@ -158,6 +172,9 @@ impl Shell {
             stack: vec![],
             input,
             list: Selection::default(),
+            symbols: Default::default(),
+            favicons: Default::default(),
+            icon_scene: false,
             icons: None,
             images_changed: Default::default(),
             visible: fixture,
@@ -173,15 +190,18 @@ impl Shell {
             errors,
         }
     }
-    /// Connect the waker before any plugin can publish.
-    pub fn setup(&mut self, wake: Waker) {
+    pub(crate) fn setup_images(&mut self, redraw: Waker) {
         // Decodes can change preview aspect ratios without a plugin snapshot change.
         let dirty = self.images_changed.clone();
-        let redraw = wake.clone();
+
         self.icons = Some(ImageCache::new(Arc::new(move || {
             dirty.store(true, Ordering::Relaxed);
             redraw();
         })));
+    }
+    /// Connect the waker before any plugin can publish.
+    pub fn setup(&mut self, wake: Waker) {
+        self.setup_images(wake.clone());
         let _ = self.workers.wake.set(wake);
         self.registry.start();
         self.publish_streamer();
@@ -301,7 +321,13 @@ impl Shell {
             .history
             .as_ref()
             .map(|h| h.snapshot(now()))
-            .unwrap_or_else(fixture::scores);
+            .unwrap_or_else(|| {
+                if self.icon_scene {
+                    fixture::icon_scores()
+                } else {
+                    fixture::scores()
+                }
+            });
         self.search.request(
             self.registry
                 .search_job(Query::new(&self.input.text), usage, 100),
@@ -384,7 +410,8 @@ impl Shell {
             self.scroll(tx);
         }
         let completed = self.collect();
-        let updated = self.images_changed.swap(false, Ordering::Relaxed)
+        let updated = self.favicons.collect()
+            || self.images_changed.swap(false, Ordering::Relaxed)
             || changed
             || completed.is_some()
             || view_updated;
@@ -412,7 +439,11 @@ impl Shell {
     }
     /// Keep keyboard navigation visible in the active list.
     pub fn scroll(&self, tx: &mut Tx) {
-        if matches!(self.layout(), crate::navigation::Layout::List) && !self.stack.is_empty() {
+        if self
+            .stack
+            .last()
+            .is_some_and(|frame| frame.preview.is_some())
+        {
             tx.scroll_to_y("detail", 0.);
         }
         if let Some(action) = self.list.action {

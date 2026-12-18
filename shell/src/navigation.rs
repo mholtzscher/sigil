@@ -46,7 +46,12 @@ impl Shell {
         self.cancel_search();
         self.hud = None;
         self.list.action = None;
-        let mut input = TextEdit::new("");
+        let mut view = view;
+        let query = view.initial_query();
+        if !query.is_empty() {
+            view.set_query(&query);
+        }
+        let mut input = TextEdit::new(query);
         input.focused = true;
         self.stack.push(Frame {
             command,
@@ -175,9 +180,12 @@ impl Shell {
             return;
         };
         frame.preview = None;
-        if !matches!(frame.layout, Layout::List) {
+        if !matches!(frame.layout, Layout::List | Layout::Grid(_)) {
             return;
         }
+        frame
+            .view
+            .selected(self.list.selected().map(|h| &h.item.key));
         let Some(hit) = self.list.selected() else {
             return;
         };
