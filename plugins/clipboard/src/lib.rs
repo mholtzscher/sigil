@@ -2,10 +2,14 @@
 //! `delete:<id>` or `delete-all`. Saved ids are decimal, private ids are iN.
 #[cfg(test)]
 mod history_props;
+#[cfg(test)]
+mod retention_props;
 mod store;
 #[cfg(test)]
 mod tests;
 mod view;
+#[cfg(test)]
+mod view_props;
 
 use launcher_core::*;
 use serde::Deserialize;

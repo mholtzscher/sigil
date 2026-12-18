@@ -2,7 +2,7 @@ use super::*;
 use launcher_core::{FieldKind, PluginId, Registry, Run, Screen, Services, View};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[test]
+#[tear_pbt::test]
 fn headers_merge_by_key_and_stop_at_line_64() {
     let text = "  // @launcher.title Local name\n# @raycast.title Losing name\n--@raycast.packageName Tools\n# @raycast.mode inline\n// @launcher.mode fullOutput\n# @launcher.description Some text\n# @raycast.schemaVersion 1\n# @launcher.icon icons/test.png\n# @launcher.currentDirectoryPath work\n-- @raycast.needsConfirmation true";
     let h = header::parse(text).unwrap();
@@ -23,7 +23,7 @@ fn parse(extra: &str) -> Result<Header, &'static str> {
     header::parse(&format!("# @raycast.title Test\n{extra}"))
 }
 
-#[test]
+#[tear_pbt::test]
 fn refresh_units_minimum_and_invalid_headers() {
     for (value, seconds) in [
         ("0s", 10),
@@ -159,7 +159,7 @@ fn executable(dir: &Path, name: &str, text: &str) -> PathBuf {
 }
 
 #[cfg(unix)]
-#[test]
+#[tear_pbt::test]
 fn scan_extra_dirs_and_rescan_only_after_thirty_seconds() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -213,7 +213,7 @@ fn scan_extra_dirs_and_rescan_only_after_thirty_seconds() {
 }
 
 #[cfg(unix)]
-#[test]
+#[tear_pbt::test]
 fn inline_uses_first_line_and_skips_interactive_scripts() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -247,7 +247,7 @@ fn inline_uses_first_line_and_skips_interactive_scripts() {
     assert!(weak.upgrade().is_none());
 }
 
-#[test]
+#[tear_pbt::test]
 fn closes_and_emits_last_line_or_failure() {
     for (mode, status, want) in [
         ("silent", Ok(0), "last"),
@@ -288,7 +288,7 @@ fn closes_and_emits_last_line_or_failure() {
     }
 }
 
-#[test]
+#[tear_pbt::test]
 fn full_output_has_both_streams_and_metadata() {
     let (host, _) = host();
     let mut v = pushed(run(
@@ -306,7 +306,7 @@ fn full_output_has_both_streams_and_metadata() {
     assert_eq!(d.metadata[1].0, "Duration");
 }
 
-#[test]
+#[tear_pbt::test]
 fn list_actions_filter_and_invalid_output() {
     let (host, _) = host();
     let json = r#"{"items":[{"title":"Example","subtitle":"Site","icon":"icons/icon.png","actions":[{"title":"Open","open_url":"https://example.org"},{"title":"File","open_path":"/a"},{"title":"Copy","copy":"b"},{"title":"Paste","paste":"c"}]}]}"#;
@@ -336,7 +336,7 @@ fn list_actions_filter_and_invalid_output() {
     );
 }
 
-#[test]
+#[tear_pbt::test]
 fn form_validation_and_encoded_argv() {
     let (host, _) = host();
     let runner = Fake::new("", Ok(0));
@@ -372,7 +372,7 @@ fn form_validation_and_encoded_argv() {
     );
 }
 
-#[test]
+#[tear_pbt::test]
 fn confirm_only_runs_on_submit() {
     let (host, _) = host();
     let runner = Fake::new("", Ok(0));
@@ -388,8 +388,9 @@ fn confirm_only_runs_on_submit() {
 }
 
 #[cfg(unix)]
-#[test]
+#[tear_pbt::test]
 fn real_process_argv_cwd_streams() {
+    let _guard = PROCESS_TEST_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join("sub")).unwrap();
     let path = executable(
@@ -413,12 +414,15 @@ printf error >&2
     assert_eq!(streams[0], b"sub:a; $b");
     assert_eq!(streams[1], b"error");
 }
-#[test]
+#[tear_pbt::test]
 fn registry_runs_published_script_and_exposes_path_actions() {
     let dir = tempfile::tempdir().unwrap();
     let path = executable(dir.path(), "tool", "# @launcher.title RegistryTool");
     let runner = Fake::new("secret output", Ok(0));
     let mut scripts = Scripts::from_dirs(vec![dir.path().to_owned()]);
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    let now = clock.clone();
+    scripts.now = Arc::new(move || *now.lock().unwrap());
     scripts.runner = runner.clone();
     let services = Arc::new(FakeHost::default());
     let registry = Registry::new(vec![Arc::new(scripts)], services.clone()).unwrap();
@@ -440,6 +444,11 @@ fn registry_runs_published_script_and_exposes_path_actions() {
     assert!(
         matches!(&actions[2].run,Run::Effect(Effect::Copy(c)) if c.text.as_deref()==path.to_str())
     );
+    // An unchanged rescan preserves the action from the original search hit.
+    let version = registry.catalog_version();
+    *clock.lock().unwrap() += Duration::from_secs(31);
+    registry.dispatch(&Event::PanelShown);
+    assert_eq!(registry.catalog_version(), version);
     let Run::Plugin(payload) = &actions[0].run else {
         panic!()
     };
@@ -452,7 +461,7 @@ fn registry_runs_published_script_and_exposes_path_actions() {
     );
 }
 
-#[test]
+#[tear_pbt::test]
 fn follow_only_executable_file_symlinks() {
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
@@ -469,7 +478,7 @@ fn follow_only_executable_file_symlinks() {
     assert!(read_script(link).is_none());
 }
 
-#[test]
+#[tear_pbt::test]
 fn timer_refresh_rescan_and_revalidation() {
     use std::os::unix::fs::PermissionsExt;
     for change in ["replace", "remove", "confirm", "args", "chmod", "header"] {
@@ -550,7 +559,7 @@ fn timer_refresh_rescan_and_revalidation() {
     }
 }
 
-#[test]
+#[tear_pbt::test]
 fn bounded_tail_and_throttled_wakes() {
     struct Flood;
     impl Runner for Flood {
@@ -591,8 +600,9 @@ fn bounded_tail_and_throttled_wakes() {
     assert_eq!(d.markdown.len(), "…truncated\n".len() + 256 * 1024);
 }
 
-#[test]
+#[tear_pbt::test]
 fn expand_home_and_report_missing_directory() {
+    let _guard = PROCESS_TEST_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = executable(dir.path(), "tool", "# @launcher.title Tool");
     let mut script = read_script(path).unwrap();
@@ -624,8 +634,9 @@ fn expand_home_and_report_missing_directory() {
     assert!(matches!(services.0.lock().unwrap().as_slice(),[Effect::Hud(s)] if s==&want));
 }
 
-#[test]
+#[tear_pbt::test]
 fn real_timeout() {
+    let _guard = PROCESS_TEST_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = executable(
         dir.path(),
@@ -637,8 +648,9 @@ fn real_timeout() {
     assert_eq!(status, Err("timed out".into()));
 }
 
-#[test]
+#[tear_pbt::test]
 fn normal_exit_kills_background_process_holding_pipes() {
+    let _guard = PROCESS_TEST_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = executable(
         dir.path(),
@@ -681,7 +693,7 @@ fn assert_changed(outcome: Outcome) {
     );
 }
 
-#[test]
+#[tear_pbt::test]
 fn manual_activation_and_submit_recheck_the_selected_script() {
     use std::os::unix::fs::symlink;
     for change in [
@@ -762,11 +774,76 @@ fn manual_activation_and_submit_recheck_the_selected_script() {
         assert!(registry.catalog_version() > version);
         assert!(search("Original").is_empty());
         if change != "remove" {
-            assert_eq!(search("Revised").len(), 1);
-            let v = pushed(activate());
+            assert_changed(activate());
+            let revised = search("Revised").pop().unwrap();
+            let Run::Plugin(current) = &revised.data.actions.primary().run else {
+                panic!()
+            };
+            let v = pushed(registry.perform(&revised.item, current.clone()));
             assert!(
                 matches!(v.screen(),Screen::Form(f) if matches!(f.fields[0].kind,FieldKind::Password))
             );
         }
+    }
+}
+
+#[tear_pbt::test]
+fn body_edit_with_restored_mtime_invalidates_action() {
+    for (rescan, confirm) in [(false, false), (false, true), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = format!(
+            "# @launcher.title Original\n# @launcher.needsConfirmation {confirm}\n{}",
+            "#\n".repeat(62)
+        );
+        let path = executable(dir.path(), "tool", &format!("{prefix}echo old\n"));
+        let before = path.metadata().unwrap();
+        let runner = Fake::new("", Ok(0));
+        let mut scripts = Scripts::from_dirs(vec![dir.path().to_owned()]);
+        scripts.runner = runner.clone();
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        let now = clock.clone();
+        scripts.now = Arc::new(move || *now.lock().unwrap());
+        let services = Arc::new(FakeHost::default());
+        let registry = Registry::new(vec![Arc::new(scripts)], services.clone()).unwrap();
+        registry.start();
+        let hit =
+            registry.search_job(launcher_core::Query::new("Original"), Default::default(), 1)()
+                .pop()
+                .unwrap();
+        let Run::Plugin(payload) = &hit.data.actions.primary().run else {
+            panic!("expected Run")
+        };
+        fs::write(&path, format!("{prefix}echo new\n")).unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = path.metadata().unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        if rescan {
+            let version = registry.catalog_version();
+            *clock.lock().unwrap() += Duration::from_secs(31);
+            registry.dispatch(&Event::PanelShown);
+            assert!(
+                registry.catalog_version() > version,
+                "body edit must replace the published revision"
+            );
+            assert_changed(registry.perform(&hit.item, payload.clone()));
+        } else {
+            let (tx, rx) = mpsc::channel();
+            *services.2.lock().unwrap() = Some(tx);
+            let mut outcome = registry.perform(&hit.item, payload.clone());
+            if confirm {
+                outcome = pushed(outcome).submit(&registry.host(hit.item.plugin));
+            }
+            assert!(matches!(outcome,Outcome::Done(e) if matches!(e.as_slice(),[Effect::Close])));
+            assert!(services.0.lock().unwrap().is_empty());
+            rx.try_recv().expect("execution worker")();
+            assert!(
+                matches!(services.0.lock().unwrap().as_slice(),[Effect::Hud(text)] if text==CHANGED)
+            );
+        }
+        assert!(runner.calls.lock().unwrap().is_empty());
     }
 }

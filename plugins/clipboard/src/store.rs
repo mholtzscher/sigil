@@ -541,6 +541,10 @@ impl Store {
     }
 
     fn bump(&mut self, index: usize, now: i64) -> Result<()> {
+        // A saved-image read can finish after a newer capture of the same pixels.
+        if now < self.active()[index].used {
+            return Ok(());
+        }
         let entries = if self.private {
             &mut self.temporary
         } else {

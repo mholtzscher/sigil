@@ -11,6 +11,7 @@ const OWN_MIME: &str = "application/x-launcher-clipboard-write";
 pub(crate) struct Capture {
     revision: Option<u64>,
     pending: usize,
+    latest_write: u64,
 }
 impl Capture {
     fn suppress(&self, revision: Option<u64>) -> bool {
@@ -77,11 +78,25 @@ impl Shell {
     ) {
         let generation = self.generation;
         self.capture.pending += 1;
+        self.capture.latest_write = self.capture.latest_write.wrapping_add(1);
+        let write = self.capture.latest_write;
         tx.copy_rich_then(
             content.with_type(OWN_MIME, b"1".to_vec()),
             move |s: &mut Self, result, tx| {
+                // Account for every reply, even if a newer write completed first.
+                let revision = if result.is_ok() && !s.workers.fixture {
+                    clipboard::revision()
+                } else {
+                    None
+                };
+                s.capture.complete(revision);
+                if write != s.capture.latest_write {
+                    return;
+                }
                 if let Err(err) = result {
-                    s.capture.complete(None);
+                    if matches!(err, rune::CopyError::Superseded) {
+                        return;
+                    }
                     if s.visible {
                         s.feedback("Clipboard write failed".into(), Hide::Never, tx);
                     } else {
@@ -89,13 +104,7 @@ impl Shell {
                     }
                     return;
                 }
-                let revision = if s.workers.fixture {
-                    None
-                } else {
-                    clipboard::revision()
-                };
-                s.capture.complete(revision);
-                if s.capture.pending != 0 || s.generation != generation {
+                if s.generation != generation {
                     return;
                 }
                 if let Some(message) = feedback {

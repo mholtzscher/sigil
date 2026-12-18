@@ -137,7 +137,7 @@ impl Template {
     }
 
     pub fn favicon_origin(&self) -> Option<String> {
-        // Compare normalized origins without evaluating clipboard or other live values.
+        // Compare the scheme and full authority, including userinfo omitted by origin().
         let probe = |sentinel: &str| {
             let mut text = String::new();
             for part in &self.parts {
@@ -147,10 +147,12 @@ impl Template {
                 });
             }
             let url = url::Url::parse(&text).ok()?;
-            matches!(url.scheme(), "http" | "https").then(|| url.origin())
+            matches!(url.scheme(), "http" | "https").then_some(url)
         };
-        let origin = probe("a1")?;
-        (origin == probe("b2")?).then(|| origin.ascii_serialization())
+        let first = probe("a1")?;
+        let second = probe("b2")?;
+        (first[..url::Position::AfterPort] == second[..url::Position::AfterPort])
+            .then(|| first.origin().ascii_serialization())
     }
 
     pub fn expand(&self, args: &[String], clipboard: &str) -> String {

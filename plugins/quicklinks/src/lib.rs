@@ -501,6 +501,10 @@ impl View for Editor {
 }
 
 #[cfg(test)]
+mod actions_props;
+#[cfg(test)]
+mod config_props;
+#[cfg(test)]
 mod props;
 #[cfg(test)]
 mod tests;

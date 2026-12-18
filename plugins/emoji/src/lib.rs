@@ -10,6 +10,8 @@ use std::{
 };
 
 #[cfg(test)]
+mod props;
+#[cfg(test)]
 mod tests;
 
 /// Configuration for `[plugins.emoji]`. Missing fields use their defaults.

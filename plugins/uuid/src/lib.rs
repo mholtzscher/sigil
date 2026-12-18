@@ -60,4 +60,6 @@ impl Plugin for Uuids {
 }
 
 #[cfg(test)]
+mod props;
+#[cfg(test)]
 mod tests;

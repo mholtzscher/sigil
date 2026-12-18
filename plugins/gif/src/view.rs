@@ -4,7 +4,8 @@ use std::sync::Weak;
 const COLUMNS: u8 = 4;
 const THUMBNAIL_RADIUS: usize = 48;
 const CREDIT: &str = "Powered by KLIPY";
-type Response = Result<(Vec<GifItem>, Results), (u32, String)>;
+// Recent is local and remains available if an automatically skipped page fails.
+type Response = (Vec<GifItem>, Result<Results, (u32, String)>);
 
 type Reply = Mutex<Option<Response>>;
 
@@ -28,7 +29,7 @@ impl Shared {
                 let hit = cache.remove(index)?;
                 results = hit.1.clone();
                 cache.push_front(hit);
-                return Some(Ok((recent, results)));
+                return Some((recent, Ok(results)));
             }
         }
         let id = self.customer(host);
@@ -43,7 +44,7 @@ impl Shared {
             reply.upgrade()?;
             let response = match response {
                 Ok(p) => p,
-                Err(err) => return Some(Err((page, err))),
+                Err(err) => return Some((recent, Err((page, err)))),
             };
             let previous = results.items.len();
             results.items.extend(
@@ -69,7 +70,7 @@ impl Shared {
         cache.retain(|(key, _)| key != q);
         cache.push_front((q.to_owned(), results.clone()));
         cache.truncate(50);
-        Some(Ok((recent, results)))
+        Some((recent, Ok(results)))
     }
 }
 struct Grid {
@@ -326,10 +327,10 @@ impl View for Grid {
     }
     fn poll(&mut self) -> bool {
         let response = self.reply.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(response) = response {
+        if let Some((recent, response)) = response {
             self.loading = false;
             match response {
-                Ok((recent, results)) => {
+                Ok(results) => {
                     self.recent = recent;
                     self.results = results;
                     self.build();
@@ -339,6 +340,7 @@ impl View for Grid {
                     self.results.next = Some(page);
                     self.results.show_more = true;
                     if initial {
+                        self.recent = recent;
                         self.build();
                     } else {
                         self.append_more();

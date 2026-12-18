@@ -159,3 +159,6 @@ impl Plugin for Gif {
         Outcome::Push(view::grid(self.0.clone(), host.clone(), &p.0))
     }
 }
+
+#[cfg(test)]
+mod props;

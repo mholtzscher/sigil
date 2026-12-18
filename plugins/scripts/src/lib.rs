@@ -1,3 +1,7 @@
+#[cfg(test)]
+mod catalog_props;
+#[cfg(test)]
+mod exec_props;
 mod header;
 #[cfg(test)]
 mod props;
@@ -13,6 +17,7 @@ use launcher_core::{
 };
 use runner::{Process, Runner};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -21,6 +26,10 @@ use std::{
     sync::{Arc, Mutex, Weak, mpsc},
     time::{Duration, Instant},
 };
+
+// A concurrent fork can inherit a writable script descriptor until exec.
+#[cfg(test)]
+static PROCESS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Settings for `[plugins.scripts]` in the launcher configuration.
 #[derive(Default, Deserialize)]
@@ -40,6 +49,7 @@ struct Stamp {
 
 #[derive(PartialEq)]
 struct Script {
+    fingerprint: [u8; 32],
     stamp: Stamp,
     path: PathBuf,
     header: Header,
@@ -57,12 +67,12 @@ impl Script {
     fn dir(&self) -> &Path {
         self.path.parent().unwrap()
     }
-    fn item(&self) -> Item {
+    fn item(&self, revision: u64) -> Item {
         let path = self.path.to_str().unwrap();
         let mut item = Item::new(
             path,
             &self.header.title,
-            Action::new("Run", Payload(path.into())),
+            Action::new("Run", Payload(format!("{revision}:{path}").into())),
         )
         .icon(icon(self.dir(), self.header.icon.as_deref()))
         .action(
@@ -82,7 +92,15 @@ impl Script {
     }
 }
 
-fn read_script(path: PathBuf) -> Option<Script> {
+struct Preview {
+    header: Header,
+    stamp: Stamp,
+    bytes: Vec<u8>,
+    reader: BufReader<std::io::Take<fs::File>>,
+}
+
+// Bounded metadata check for activation and form submission.
+fn preview(path: &Path) -> Option<Preview> {
     use std::os::unix::fs::OpenOptionsExt;
     // Inspect the same target we read, without blocking if a link now leads to a FIFO.
     if !path.is_file() {
@@ -91,7 +109,7 @@ fn read_script(path: PathBuf) -> Option<Script> {
     let file = fs::File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(&path)
+        .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
@@ -129,10 +147,31 @@ fn read_script(path: PathBuf) -> Option<Script> {
         len: meta.len(),
         modified: meta.modified().ok(),
     };
+    Some(Preview {
+        header,
+        stamp,
+        bytes,
+        reader,
+    })
+}
+
+// Workers only: include the entire body, including any prefetched bytes.
+fn read_script(path: PathBuf) -> Option<Script> {
+    let Preview {
+        header,
+        stamp,
+        bytes,
+        mut reader,
+    } = preview(&path)?;
+    let mut hash = Sha256::new();
+    hash.update(&bytes);
+    reader.get_mut().set_limit(u64::MAX);
+    std::io::copy(&mut reader, &mut hash).ok()?;
     Some(Script {
         path,
         header,
         stamp,
+        fingerprint: hash.finalize().into(),
     })
 }
 
@@ -148,6 +187,7 @@ fn schedule(delay: Duration, rx: mpsc::Receiver<()>, job: TimerJob) {
 }
 
 struct Entry {
+    revision: u64,
     script: Arc<Script>,
     item: Item,
     // Dropping the sender interrupts the timer on removal or shutdown.
@@ -155,8 +195,12 @@ struct Entry {
 }
 impl Entry {
     fn new(script: Script) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let revision = NEXT.fetch_add(1, Ordering::Relaxed);
         Self {
-            item: script.item(),
+            revision,
+            item: script.item(revision),
             script: Arc::new(script),
             timer: None,
         }
@@ -261,19 +305,25 @@ impl Scripts {
             }
             let Some(shared) = weak.upgrade() else { return };
             let mut state = shared.lock().unwrap();
+            let mut changed = entries.len() != state.entries.len();
             let mut start = vec![];
             for (key, entry) in &mut entries {
-                let h = &entry.script.header;
-                if h.mode != Mode::Inline || !h.args.is_empty() || h.confirm {
-                    continue;
-                }
+                // Retain the action revision only for an identical file stamp and header.
                 if let Some(old) = state
                     .entries
                     .remove(key)
-                    .filter(|old| old.timer.is_some() && old.script == entry.script)
+                    .filter(|old| old.script == entry.script)
                 {
                     *entry = old;
                 } else {
+                    changed = true;
+                }
+                let h = &entry.script.header;
+                if h.mode == Mode::Inline
+                    && h.args.is_empty()
+                    && !h.confirm
+                    && entry.timer.is_none()
+                {
                     let (tx, rx) = mpsc::channel();
                     entry.timer = Some(tx);
                     start.push((entry.script.clone(), rx));
@@ -282,7 +332,9 @@ impl Scripts {
             state.entries = entries;
             state.last = Some(now());
             state.scanning = false;
-            state.publish(&publisher);
+            if changed {
+                state.publish(&publisher);
+            }
             drop(state);
             for (script, rx) in start {
                 inline(
@@ -379,19 +431,31 @@ struct Manual {
 }
 
 impl Manual {
-    fn current(&self, script: &Script, host: &Host) -> bool {
-        let fresh = read_script(script.path.clone());
-        if fresh.as_ref() == Some(script) {
+    fn header_current(&self, script: &Script, host: &Host) -> bool {
+        if preview(&script.path)
+            .is_some_and(|p| p.stamp == script.stamp && p.header == script.header)
+        {
             return true;
         }
+        // A replacement needs its own complete fingerprint before publication.
+        let manual = self.clone();
+        let path = script.path.clone();
+        let publisher = host.clone();
+        host.spawn(move || {
+            let fresh = read_script(path.clone());
+            manual.republish(&path, fresh, &publisher);
+        });
+        false
+    }
+
+    fn republish(&self, path: &Path, fresh: Option<Script>, host: &Host) {
         let mut state = self.state.lock().unwrap();
-        let key = script.path.to_str().unwrap();
+        let key = path.to_str().unwrap();
         // A scan may already have published the replacement while a form was open.
         if state.entries.get(key).map(|e| e.script.as_ref()) != fresh.as_ref() {
             state.replace(key, fresh);
         }
         state.publish(host);
-        false
     }
 
     // A job may have waited in the host queue since activation or form submission.
@@ -402,7 +466,9 @@ impl Manual {
         args: &[String],
         output: &mut dyn FnMut(bool, &[u8]),
     ) -> Result<i32, String> {
-        if !self.current(script, host) {
+        let fresh = read_script(script.path.clone());
+        if fresh.as_ref() != Some(script) {
+            self.republish(&script.path, fresh, host);
             return Err(CHANGED.into());
         }
         self.runner.run(script, args, output)
@@ -431,12 +497,16 @@ impl Plugin for Scripts {
         }
     }
     fn perform(&self, p: Payload, host: &Host) -> Outcome {
+        let Some((revision, path)) = p.0.split_once(':') else {
+            return Outcome::Done(vec![Effect::Hud(CHANGED.into())]);
+        };
         let script = self
             .state
             .lock()
             .unwrap()
             .entries
-            .get(p.0.as_ref())
+            .get(path)
+            .filter(|entry| Some(entry.revision) == revision.parse().ok())
             .map(|e| e.script.clone());
         match script {
             Some(script) => view::open(

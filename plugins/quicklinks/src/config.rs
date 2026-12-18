@@ -160,7 +160,26 @@ fn rewrite(path: &Path, i: usize, old: &LinkSpec, next: Option<&LinkSpec>) -> Re
     builder.create(&stage).map_err(error)?;
     let file = stage.join("config.toml");
     let result = (|| {
-        write_atomic(&file, doc.to_string().as_bytes()).map_err(error)?;
+        // toml_edit emits LF between entries but may retain CRLF inside strings.
+        let newline = if original
+            .split_once('\n')
+            .is_some_and(|(line, _)| line.ends_with('\r'))
+        {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let mut output = doc.to_string().lines().collect::<Vec<_>>().join(newline);
+        if original.ends_with('\n') {
+            output.push_str(newline);
+        } else {
+            output.truncate(output.trim_end_matches(['\r', '\n']).len());
+        }
+        write_atomic(&file, output.as_bytes()).map_err(error)?;
+        fs::read_to_string(&file)
+            .map_err(error)?
+            .parse::<DocumentMut>()
+            .map_err(|_| "Cannot update config.toml: invalid TOML after editing".to_owned())?;
         fs::set_permissions(&file, permissions).map_err(error)?;
         if fs::read_to_string(&path).map_err(error)? != original {
             return Err(STALE.to_owned());

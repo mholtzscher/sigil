@@ -558,3 +558,29 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 
 - Accepted after recheck: GIF rows hold thumbnail Arcs until the next poll; locale accepts any two ASCII letters;
   the icon repaint test proves eventual rendering via wake, not the pending first frame.
+
+### Tear swarm bug fixes (root, 2026-12-18)
+- Clipboard: a use/bump never moves an entry's timestamp backwards (keep the newer of stored vs bump time).
+- Quicklinks: favicon only when scheme, userinfo, host and port are all placeholder-free (compare the full authority,
+  not just the origin). Config rewrites preserve the file's line endings (CRLF stays CRLF, including unrelated lines).
+- GIF: an error on a later page never drops Recent (or other existing sections).
+- Shell: a clipboard write superseded by a newer write is not a failure (no "Clipboard write failed"); only the final
+  write's result decides feedback. An empty Outcome::Done leaves pending feedback and its dismissal untouched.
+- Scripts: a script action payload identifies the exact script revision it was published with (file identity + header);
+  performing it after the script changed (even if a rescan already republished) never runs, HUD "Script changed — run it
+  again".
+
+### Tear swarm review decisions (root)
+- Quicklinks config rewrite: convert only bare LF to CRLF for CRLF files (never touch existing \r\n), keep the file's
+  original terminal-newline state, and re-parse the staged output before renaming (a parse failure aborts with an error
+  HUD; the original file stays). Mixed-ending files take the first line's style (accepted).
+- Scripts revision identity includes a content fingerprint of the file (not just identity/size/mtime/header).
+- Shell capture: the generation check gates only success feedback/paste; a real (non-superseded) failure of the latest
+  write always reports (HUD when visible, eprintln otherwise).
+- Tests: real-process script tests share one lock around create→spawn (ETXTBSY); no shadow MRU models in emoji/gif
+  props (assert observable transitions); fix weak assertions (atomic readers, streamer backspace); remove redundant
+  generated cases noted by review; tempfile instead of custom Scratch dirs; #[tear_pbt::test] everywhere.
+
+- Scripts: activation/submit do cheap checks only; the content fingerprint is verified on the worker right before
+  spawning. Accepted: one unexplained transient atomic_props failure seen while other crates were mid-edit (no timing-
+  dependent assertion found; 19 later runs clean).

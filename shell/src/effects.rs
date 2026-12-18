@@ -98,6 +98,7 @@ impl Shell {
     /// Form submissions, actions and worker completions share dismissal and dispatch.
     pub fn finish(&mut self, plugin: PluginId, outcome: Outcome, tx: &mut Tx) {
         let effects = match outcome {
+            Outcome::Done(effects) if effects.is_empty() => return,
             Outcome::Done(effects) => effects,
             Outcome::Push(view) => return self.push(plugin, view, tx),
         };

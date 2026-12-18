@@ -206,3 +206,87 @@ fn clipboard_prefers_declared_bounded_hd_then_md_sm_xs() {
     file["sm"] = Value::Null;
     assert_eq!(chosen(&file), "https://xs");
 }
+
+#[cfg(test)]
+mod props {
+    use super::{LIMIT, Value, parse};
+    #[tear_pbt::test]
+    fn provider_variants() {
+        use serde_json::json;
+        use tear_pbt::prelude::*;
+        let leaf = gens::one_of([
+            gens::string_of(gens::char(), 0..=16).map(Value::String),
+            gens::constant_from([
+                json!(null),
+                json!(false),
+                json!(true),
+                json!(0),
+                json!(-1.5),
+                json!("https://example"),
+            ]),
+        ]);
+        let arbitrary = gens::recursive_with_depth(leaf, 4, |inner| {
+            let key =
+                gens::constant_from(["data", "slug", "file", "sm", "size", "title", "gif", "url"]);
+            gens::one_of([
+                gens::vec(inner.clone(), 0..=4).map(Value::Array),
+                gens::vec(gens::tuple((key, inner)), 0..=4).map(|pairs| {
+                    Value::Object(pairs.into_iter().map(|(k, v)| (k.into(), v)).collect())
+                }),
+            ])
+        });
+        let cases = (
+            arbitrary,
+            gens::usize_range(0..=4),
+            gens::usize_range(0..=3),
+            gens::bool(),
+        );
+        property(cases, |cx, (noise, tier, smallest, next)| {
+            let _ = parse(&serde_json::to_vec(&noise).unwrap());
+            let mut file = json!({});
+            for (i, name) in ["hd", "md", "sm", "xs"].into_iter().enumerate() {
+                let size = if i < tier { LIMIT + 1 } else { LIMIT };
+                file[name]["gif"] = json!({"url":format!("https://{name}"),"size":size});
+            }
+            if tier == 1 && next {
+                file["hd"]["gif"]["size"] = Value::Null;
+            }
+            let candidates = [("xs", "gif"), ("xs", "webp"), ("sm", "gif"), ("sm", "webp")];
+            for (i, (size, format)) in candidates.into_iter().enumerate() {
+                let bytes = if i == smallest { 1 } else { 2 };
+                file[size][format] = json!({"url":format!("https://{size}-{format}"),"size":bytes});
+            }
+            let root = json!({"data":{"has_next":next,"data":[noise,{"slug":"x","file":file}]}});
+            let page = parse(&serde_json::to_vec(&root).unwrap()).unwrap();
+            assert_eq!(page.has_next, next);
+            let row = page.items.last().unwrap();
+            let (size, format) = candidates[smallest];
+            assert_eq!(row.preview, format!("https://{size}-{format}"));
+            assert_eq!(row.title, "x");
+            assert_eq!(
+                row.gif,
+                ["https://hd", "https://md", "https://sm-gif"][tier.min(2)]
+            );
+            cx.collect(&row.gif);
+            for (i, name) in ["hd", "md", "sm", "xs"].into_iter().enumerate() {
+                if i < tier {
+                    file[name]["gif"] = Value::Null;
+                }
+            }
+            let root = json!({"data":{"data":[{"slug":"x","file":file}]}});
+            let page = parse(&serde_json::to_vec(&root).unwrap()).unwrap();
+            assert_eq!(
+                page.items.first().map(|r| r.gif.as_str()),
+                [
+                    "https://hd",
+                    "https://md",
+                    "https://sm-gif",
+                    "https://xs-gif"
+                ]
+                .get(tier)
+                .copied()
+            );
+        })
+        .check();
+    }
+}

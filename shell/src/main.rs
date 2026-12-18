@@ -3,9 +3,15 @@
 mod capture;
 mod config;
 mod effects;
+#[cfg(test)]
+mod effects_props;
 mod favicon;
+#[cfg(test)]
+mod favicon_props;
 mod fixture;
 mod form;
+#[cfg(test)]
+mod form_props;
 mod navigation;
 #[cfg(test)]
 mod navigation_props;
@@ -14,6 +20,8 @@ mod services;
 mod shell;
 mod state;
 mod streamer;
+#[cfg(test)]
+mod streamer_props;
 mod symbols;
 mod toast;
 mod view;

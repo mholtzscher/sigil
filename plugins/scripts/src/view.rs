@@ -9,7 +9,7 @@ struct Inputs {
 }
 
 pub fn open(script: Arc<Script>, manual: Manual, host: &Host) -> Outcome {
-    if !manual.current(&script, host) {
+    if !manual.header_current(&script, host) {
         return Outcome::Done(vec![Effect::Hud(CHANGED.into())]);
     }
     let h = &script.header;
@@ -92,7 +92,7 @@ impl View for Inputs {
         }
     }
     fn submit(&mut self, host: &Host) -> Outcome {
-        if !self.manual.current(&self.script, host) {
+        if !self.manual.header_current(&self.script, host) {
             return Outcome::Done(vec![Effect::Hud(CHANGED.into())]);
         }
         let mut args = vec![];

@@ -1,4 +1,6 @@
 //! Application discovery and launch actions for the root catalog.
+#[cfg(test)]
+mod props;
 mod scan;
 #[cfg(test)]
 mod tests;
