@@ -76,6 +76,8 @@ pub enum Effect {
     Paste(Clip),
     OpenCommand(CommandRef),
     Hud(String),
+    /// Hide the panel without performing another operation.
+    Close,
 }
 /// Icon source interpreted by the shell.
 #[derive(Clone, Debug)]

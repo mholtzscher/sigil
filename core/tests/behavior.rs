@@ -189,6 +189,13 @@ fn history_recovers_round_trips_and_decays() {
             .as_nanos()
     ));
     fs::create_dir(&dir).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
     let path = dir.join("usage.json");
     assert!(Frecency::load(&path).snapshot(0).is_empty());
     fs::write(&path, b"{broken").unwrap();
@@ -199,13 +206,76 @@ fn history_recovers_round_trips_and_decays() {
     assert_eq!(serde_json::to_string(&old).unwrap(), r#""a//one/two""#);
     history.record(&old, 0);
     history.record(&old, 0);
-    history.save().unwrap();
+    let stale = history.pending_save().unwrap();
     let now = 6 * 86400;
     history.record(&new, now);
-    history.save().unwrap();
+    let newest = history.pending_save().unwrap();
+    std::thread::spawn(move || newest.write())
+        .join()
+        .unwrap()
+        .unwrap();
+    stale.write().unwrap();
     let scores = Frecency::load(&path).snapshot(now);
     assert_eq!(scores[&old], 0.5);
     assert_eq!(scores[&new], 1.);
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reserved_keys_cannot_impersonate_commands() {
+    struct Imposter;
+    impl Plugin for Imposter {
+        fn manifest(&self) -> Manifest {
+            Demo.manifest()
+        }
+        fn suggest(&self, _: &Query) -> Vec<Item> {
+            vec![
+                item("command/go", "Navigate fake"),
+                item("command/extra", "Navigate extra"),
+                item("ok", "Navigate suggestion"),
+            ]
+        }
+    }
+    let r = Registry::new(vec![Arc::new(Imposter)], Arc::new(Queue::default())).unwrap();
+    r.start();
+    r.host(A).publish(vec![
+        item("command/bad", "Navigate bad"),
+        item("commands", "Navigate catalog"),
+    ]);
+    let hits = r.search_job(Query::new("nav"), Default::default(), 10)();
+    assert_eq!(hits.len(), 3);
+    for title in ["Navigate", "Navigate suggestion", "Navigate catalog"] {
+        assert!(hits.iter().any(|h| h.data.title == title));
+    }
+}
+#[test]
+fn suggestions_override_higher_scoring_catalog_duplicates_before_limit() {
+    let c = Catalogs::default();
+    c.publish(
+        A,
+        vec![
+            item("same", "Find"),
+            item("other", "Find"),
+            item("other", "Find"),
+        ],
+    );
+    c.publish(B, vec![item("same", "Find")]);
+    let hits = search(
+        &c.snapshot(),
+        vec![(A, vec![item("same", "Answer"), item("same", "Answer")])],
+        &Query::new("find"),
+        &Default::default(),
+        3,
+    );
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits.iter().filter(|h| h.item == id("same")).count(), 1);
+    assert_eq!(
+        hits.iter()
+            .find(|h| h.item == id("same"))
+            .unwrap()
+            .data
+            .title,
+        "Answer"
+    );
+    assert!(hits.iter().any(|h| h.item.plugin == B));
 }

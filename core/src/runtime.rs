@@ -8,6 +8,24 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+const COMMAND_PREFIX: &str = "command/";
+
+fn plugin_items(plugin: PluginId, mut items: Vec<Item>) -> Vec<Item> {
+    items.retain(|item| {
+        if item.key.as_str().starts_with(COMMAND_PREFIX) {
+            if cfg!(debug_assertions) {
+                eprintln!(
+                    "plugin {plugin}: ignoring reserved key {}",
+                    item.key.as_str()
+                );
+            }
+            return false;
+        }
+        true
+    });
+    items
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Slot {
     Items(PluginId),
@@ -38,12 +56,15 @@ impl Catalogs {
         Arc::make_mut(&mut slots).insert(slot, items);
         self.version.fetch_add(1, Ordering::Release);
     }
+    /// Replace one dynamic slot from any thread, preserving registry commands.
     pub fn publish(&self, id: PluginId, items: Vec<Item>) {
-        self.replace(Slot::Items(id), items)
+        self.replace(Slot::Items(id), plugin_items(id, items))
     }
+    /// Retain the current slots for a worker without copying their items.
     pub fn snapshot(&self) -> CatalogSnapshot {
         CatalogSnapshot(self.slots.read().unwrap_or_else(|e| e.into_inner()).clone())
     }
+    /// Read the publication counter from any thread.
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::Acquire)
     }
@@ -56,19 +77,24 @@ pub struct Host {
     services: Arc<dyn Services>,
 }
 impl Host {
+    /// Return the plugin namespace bound to this host.
     pub fn plugin(&self) -> PluginId {
         self.plugin
     }
+    /// Replace only this plugin’s catalog from any thread and wake the UI. Registry-owned `command/` keys are discarded.
     pub fn publish(&self, items: Vec<Item>) {
         self.catalogs.publish(self.plugin, items);
         self.wake()
     }
+    /// Transfer work to a background worker from any thread.
     pub fn spawn(&self, f: impl FnOnce() + Send + 'static) {
         self.services.spawn(Box::new(f))
     }
+    /// Request a UI poll from any thread.
     pub fn wake(&self) {
         self.services.wake()
     }
+    /// Create an independent worker result slot. Superseded and dropped results are discarded.
     pub fn latest<T: Send + 'static>(&self) -> Latest<T> {
         Latest {
             services: self.services.clone(),
@@ -80,9 +106,11 @@ impl Host {
         let _ = std::fs::create_dir_all(&path);
         path
     }
+    /// Return this plugin’s data directory, attempting creation synchronously; prefer a worker.
     pub fn data_dir(&self) -> PathBuf {
         self.directory(self.services.data_dir())
     }
+    /// Return this plugin’s cache directory, attempting creation synchronously; prefer a worker.
     pub fn cache_dir(&self) -> PathBuf {
         self.directory(self.services.cache_dir())
     }
@@ -102,9 +130,11 @@ impl<T> Latest<T> {
         drop(old);
         generation
     }
+    /// Discard pending and future results of prior requests from any thread. Running jobs may finish.
     pub fn cancel(&self) {
         self.invalidate();
     }
+    /// Collect the newest completed result once on the UI thread without waiting for the job.
     pub fn take(&self) -> Option<T> {
         self.state
             .lock()
@@ -114,7 +144,7 @@ impl<T> Latest<T> {
     }
 }
 impl<T: Send + 'static> Latest<T> {
-    /// Discard earlier results including any waiting for collection.
+    /// Run work off the UI thread and wake the UI on delivery. New requests, cancellation and drop invalidate earlier results.
     pub fn request(&self, f: impl FnOnce() -> T + Send + 'static) {
         let generation = self.invalidate();
         let weak = Arc::downgrade(&self.state);
@@ -155,6 +185,7 @@ pub struct Registry {
     services: Arc<dyn Services>,
 }
 impl Registry {
+    /// Take ownership of plugin handles and collect manifests synchronously, rejecting duplicate IDs.
     pub fn new(
         plugins: Vec<Arc<dyn Plugin>>,
         services: Arc<dyn Services>,
@@ -174,7 +205,7 @@ impl Registry {
             services,
         })
     }
-    /// Publish commands independently of plugin refreshes.
+    /// Start plugins on the UI thread and publish commands separately from their dynamic catalogs.
     pub fn start(&self) {
         for (m, p) in &self.plugins {
             if !m.commands.is_empty() {
@@ -183,7 +214,7 @@ impl Registry {
                     .iter()
                     .map(|c| {
                         Item::new(
-                            format!("command/{}", c.id.0),
+                            format!("{COMMAND_PREFIX}{}", c.id.0),
                             c.title,
                             Action::new(
                                 "Open",
@@ -202,6 +233,7 @@ impl Registry {
             p.start(self.host(m.id))
         }
     }
+    /// Create a thread-safe host scoped to the supplied plugin namespace.
     pub fn host(&self, plugin: PluginId) -> Host {
         Host {
             plugin,
@@ -209,13 +241,15 @@ impl Registry {
             services: self.services.clone(),
         }
     }
+    /// Clone the registered manifests in startup order without calling plugins.
     pub fn manifests(&self) -> Vec<Manifest> {
         self.plugins.iter().map(|(m, _)| m.clone()).collect()
     }
+    /// Read the catalog revision on the UI thread to detect background publications.
     pub fn catalog_version(&self) -> u64 {
         self.catalogs.version()
     }
-    /// Capture a snapshot now; invoke suggestion providers on the worker.
+    /// Capture the current catalog. Run the returned job off the UI thread to gather suggestions and rank results.
     pub fn search_job(
         &self,
         q: Query,
@@ -231,7 +265,7 @@ impl Registry {
         move || {
             let suggestions = plugins
                 .into_iter()
-                .map(|(id, p)| (id, p.suggest(&q)))
+                .map(|(id, p)| (id, plugin_items(id, p.suggest(&q))))
                 .collect();
             search(&snapshot, suggestions, &q, &frecency, limit)
         }
@@ -242,16 +276,19 @@ impl Registry {
             .find(|(m, _)| m.id == id)
             .map(|(_, p)| p.as_ref())
     }
+    /// Route the owned payload synchronously to its plugin on the UI thread.
     pub fn perform(&self, item: &ItemRef, p: Payload) -> Outcome {
         self.find(item.plugin).map_or_else(
             || Outcome::Done(vec![]),
             |plugin| plugin.perform(p, &self.host(item.plugin)),
         )
     }
+    /// Open the owning plugin’s command on the UI thread and return its view.
     pub fn open(&self, cmd: &CommandRef) -> Option<Box<dyn View>> {
         self.find(cmd.plugin)?
             .open(&cmd.command, self.host(cmd.plugin))
     }
+    /// Deliver a borrowed event synchronously to subscribed plugins on the UI thread.
     pub fn dispatch(&self, ev: &Event) {
         let topic = match ev {
             Event::ClipboardChanged(_) => Topic::Clipboard,

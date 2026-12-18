@@ -3,7 +3,7 @@ use nucleo_matcher::{
     Config, Matcher, Utf32Str,
     pattern::{AtomKind, CaseMatching, Normalization, Pattern},
 };
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 /// Trimmed search input.
 #[derive(Clone, Debug)]
 pub struct Query(String);
@@ -31,7 +31,7 @@ pub struct Hit {
     pub data: Arc<Item>,
     pub score: i64,
 }
-/// Rank catalog matches and plugin-selected suggestions together.
+/// Rank unique items. Suggestions override catalog entries with the same identity.
 pub fn search(
     snapshot: &CatalogSnapshot,
     suggestions: Vec<(PluginId, Vec<Item>)>,
@@ -55,11 +55,11 @@ pub fn search(
             .score(Utf32Str::new(s, &mut buf), &mut matcher)
             .map(i64::from)
     };
-    let candidates = snapshot.items().map(|(id, i)| (id, i, false)).chain(
-        suggestions
-            .into_iter()
-            .flat_map(|(id, items)| items.into_iter().map(move |i| (id, Arc::new(i), true))),
-    );
+    let candidates = suggestions
+        .into_iter()
+        .flat_map(|(id, items)| items.into_iter().map(move |i| (id, Arc::new(i), true)))
+        .chain(snapshot.items().map(|(id, i)| (id, i, false)));
+    let mut seen = HashSet::new();
     let mut hits = vec![];
     for (plugin, data, suggested) in candidates {
         let item = ItemRef {
@@ -88,6 +88,9 @@ pub fn search(
                 .unwrap_or_default()
                 .saturating_add((usage * 10.).round() as i64)
         };
+        if !seen.insert(item.clone()) {
+            continue;
+        }
         hits.push((
             Hit {
                 item,
