@@ -1,0 +1,211 @@
+use launcher_core::*;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+const A: PluginId = PluginId("a");
+const B: PluginId = PluginId("b");
+fn id(key: &str) -> ItemRef {
+    ItemRef {
+        plugin: A,
+        key: key.into(),
+    }
+}
+fn item(key: &str, title: &str) -> Item {
+    Item::new(key, title, Action::new("Open", Effect::Hud(title.into())))
+}
+#[test]
+fn keyword_requires_argument() {
+    assert!(Query::new("  ").is_empty());
+    assert_eq!(Query::new("web ").split_keyword(), None);
+    assert_eq!(
+        Query::new(" web  \t two words ").split_keyword(),
+        Some(("web", "two words"))
+    );
+}
+#[test]
+fn primary_precedes_extra_actions() {
+    let i = item("x", "Foo");
+    assert_eq!(i.actions.len(), 1);
+    let i = i.action(Action::new("Copy", Effect::Copy(Clip::text("foo"))));
+    assert_eq!(i.actions.primary().title, "Open");
+    assert_eq!(
+        i.actions
+            .iter()
+            .map(|a| a.title.as_ref())
+            .collect::<Vec<_>>(),
+        ["Open", "Copy"]
+    );
+}
+#[test]
+fn fuzzy_keywords_suggestions_and_stable_ties() {
+    for _ in 0..10 {
+        let c = Catalogs::default();
+        c.publish(B, vec![item("b", "Firefox")]);
+        c.publish(
+            A,
+            vec![
+                item("z", "Firefox"),
+                item("a", "Firefox"),
+                item("kw", "Browser").keyword("Firefox"),
+                item("miss", "Mail"),
+            ],
+        );
+        let hits = search(
+            &c.snapshot(),
+            vec![(A, vec![item("free", "Answer"), item("suggest", "Firefox")])],
+            &Query::new("ffx"),
+            &Default::default(),
+            10,
+        );
+        assert_eq!(
+            hits.iter().map(|h| h.item.key.as_str()).collect::<Vec<_>>(),
+            ["suggest", "a", "z", "b", "kw", "free"]
+        );
+        assert!(hits[3].score > hits[4].score);
+    }
+}
+#[test]
+fn empty_query_uses_positive_history_and_limit() {
+    let c = Catalogs::default();
+    c.publish(
+        A,
+        vec![
+            item("x", "Z"),
+            item("y", "Beta"),
+            item("z", "Alpha"),
+            item("never", "Unused"),
+        ],
+    );
+    let f = FrecencySnapshot::from([(id("x"), 1.001), (id("y"), 1.), (id("z"), 1.)]);
+    let run = |limit| {
+        search(&c.snapshot(), vec![], &Query::new(""), &f, limit)
+            .into_iter()
+            .map(|h| h.item)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run(10), [id("x"), id("z"), id("y")]);
+    assert_eq!(run(2), [id("x"), id("z")]);
+}
+#[test]
+fn publication_is_scoped_and_snapshots_are_stable() {
+    let c = Catalogs::default();
+    c.publish(A, vec![item("a", "Test")]);
+    c.publish(B, vec![item("b", "Test")]);
+    let old = c.snapshot();
+    let version = c.version();
+    c.publish(A, vec![]);
+    assert!(c.version() > version);
+    let run = |s: &CatalogSnapshot| search(s, vec![], &Query::new("Test"), &Default::default(), 5);
+    assert_eq!(run(&old).len(), 2);
+    let hits = run(&c.snapshot());
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].item.plugin, B);
+}
+#[derive(Default)]
+struct Queue {
+    jobs: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    wakes: AtomicUsize,
+}
+impl Queue {
+    fn run_last(&self) {
+        let job = self.jobs.lock().unwrap().pop().unwrap();
+        job()
+    }
+}
+impl Services for Queue {
+    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
+        self.jobs.lock().unwrap().push(job)
+    }
+    fn wake(&self) {
+        self.wakes.fetch_add(1, Ordering::Relaxed);
+    }
+    fn data_dir(&self) -> PathBuf {
+        unreachable!()
+    }
+    fn cache_dir(&self) -> PathBuf {
+        unreachable!()
+    }
+}
+struct Demo;
+impl Plugin for Demo {
+    fn manifest(&self) -> Manifest {
+        Manifest::new("a", "Demo").command(Command::view("go", "Navigate"))
+    }
+}
+#[test]
+fn registry_checks_ids_and_keeps_commands() {
+    let s = Arc::new(Queue::default());
+    assert!(Registry::new(vec![Arc::new(Demo), Arc::new(Demo)], s.clone()).is_err());
+    let r = Registry::new(vec![Arc::new(Demo)], s).unwrap();
+    r.start();
+    let version = r.catalog_version();
+    let host = r.host(A);
+    host.publish(vec![item("x", "Other")]);
+    host.publish(vec![]);
+    assert!(r.catalog_version() > version);
+    let hits = r.search_job(Query::new("nav"), Default::default(), 5)();
+    assert_eq!(hits.len(), 1);
+    assert!(matches!(
+        hits[0].data.actions.primary().run,
+        Run::Effect(Effect::OpenCommand(CommandRef {
+            plugin: A,
+            command: CommandId("go")
+        }))
+    ));
+}
+#[test]
+fn latest_discards_stale_cancelled_and_dropped_jobs() {
+    let s = Arc::new(Queue::default());
+    let r = Registry::new(vec![], s.clone()).unwrap();
+    let latest = r.host(A).latest();
+    latest.request(|| 1);
+    latest.request(|| 2);
+    s.run_last();
+    s.run_last();
+    assert_eq!(latest.take(), Some(2));
+    assert_eq!(latest.take(), None);
+    latest.request(|| 3);
+    latest.cancel();
+    s.run_last();
+    assert_eq!(latest.take(), None);
+    latest.request(|| 4);
+    drop(latest);
+    s.run_last();
+    assert_eq!(s.wakes.load(Ordering::Relaxed), 1);
+}
+#[test]
+fn history_recovers_round_trips_and_decays() {
+    let dir = std::env::temp_dir().join(format!(
+        "launcher-core-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("usage.json");
+    assert!(Frecency::load(&path).snapshot(0).is_empty());
+    fs::write(&path, b"{broken").unwrap();
+    let mut history = Frecency::load(&path);
+    assert!(history.snapshot(0).is_empty());
+    let old = id("/one/two");
+    let new = id("new");
+    assert_eq!(serde_json::to_string(&old).unwrap(), r#""a//one/two""#);
+    history.record(&old, 0);
+    history.record(&old, 0);
+    history.save().unwrap();
+    let now = 6 * 86400;
+    history.record(&new, now);
+    history.save().unwrap();
+    let scores = Frecency::load(&path).snapshot(now);
+    assert_eq!(scores[&old], 0.5);
+    assert_eq!(scores[&new], 1.);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -1,0 +1,266 @@
+use crate::*;
+use std::{
+    collections::HashMap,
+    fmt,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Slot {
+    Items(PluginId),
+    Commands(PluginId),
+}
+type Slots = HashMap<Slot, Arc<[Arc<Item>]>>;
+/// Copy-on-write catalogs shared by plugin hosts.
+#[derive(Clone, Default)]
+pub struct Catalogs {
+    slots: Arc<RwLock<Arc<Slots>>>,
+    version: Arc<AtomicU64>,
+}
+/// Immutable view of all slots.
+#[derive(Clone, Default)]
+pub struct CatalogSnapshot(Arc<Slots>);
+impl CatalogSnapshot {
+    pub(crate) fn items(&self) -> impl Iterator<Item = (PluginId, Arc<Item>)> + '_ {
+        self.0.iter().flat_map(|(&slot, items)| {
+            let (Slot::Items(id) | Slot::Commands(id)) = slot;
+            items.iter().cloned().map(move |i| (id, i))
+        })
+    }
+}
+impl Catalogs {
+    fn replace(&self, slot: Slot, items: Vec<Item>) {
+        let items = items.into_iter().map(Arc::new).collect();
+        let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        Arc::make_mut(&mut slots).insert(slot, items);
+        self.version.fetch_add(1, Ordering::Release);
+    }
+    pub fn publish(&self, id: PluginId, items: Vec<Item>) {
+        self.replace(Slot::Items(id), items)
+    }
+    pub fn snapshot(&self) -> CatalogSnapshot {
+        CatalogSnapshot(self.slots.read().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+}
+/// Shell services scoped to one plugin.
+#[derive(Clone)]
+pub struct Host {
+    plugin: PluginId,
+    catalogs: Catalogs,
+    services: Arc<dyn Services>,
+}
+impl Host {
+    pub fn plugin(&self) -> PluginId {
+        self.plugin
+    }
+    pub fn publish(&self, items: Vec<Item>) {
+        self.catalogs.publish(self.plugin, items);
+        self.wake()
+    }
+    pub fn spawn(&self, f: impl FnOnce() + Send + 'static) {
+        self.services.spawn(Box::new(f))
+    }
+    pub fn wake(&self) {
+        self.services.wake()
+    }
+    pub fn latest<T: Send + 'static>(&self) -> Latest<T> {
+        Latest {
+            services: self.services.clone(),
+            state: Arc::new(Mutex::new((0, None))),
+        }
+    }
+    fn directory(&self, root: PathBuf) -> PathBuf {
+        let path = root.join(self.plugin.0);
+        let _ = std::fs::create_dir_all(&path);
+        path
+    }
+    pub fn data_dir(&self) -> PathBuf {
+        self.directory(self.services.data_dir())
+    }
+    pub fn cache_dir(&self) -> PathBuf {
+        self.directory(self.services.cache_dir())
+    }
+}
+/// Only the newest generation may deliver a result.
+pub struct Latest<T> {
+    services: Arc<dyn Services>,
+    state: Arc<Mutex<(u64, Option<T>)>>,
+}
+impl<T> Latest<T> {
+    fn invalidate(&self) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = state.0.wrapping_add(1);
+        let old = state.1.take();
+        state.0 = generation;
+        drop(state);
+        drop(old);
+        generation
+    }
+    pub fn cancel(&self) {
+        self.invalidate();
+    }
+    pub fn take(&self) -> Option<T> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .take()
+    }
+}
+impl<T: Send + 'static> Latest<T> {
+    /// Discard earlier results including any waiting for collection.
+    pub fn request(&self, f: impl FnOnce() -> T + Send + 'static) {
+        let generation = self.invalidate();
+        let weak = Arc::downgrade(&self.state);
+        let services = Arc::downgrade(&self.services);
+        self.services.spawn(Box::new(move || {
+            let result = f();
+            let Some(state) = weak.upgrade() else { return };
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.0 != generation {
+                return;
+            }
+            guard.1 = Some(result);
+            drop(guard);
+            if let Some(s) = services.upgrade() {
+                s.wake()
+            }
+        }))
+    }
+}
+impl<T> Drop for Latest<T> {
+    fn drop(&mut self) {
+        self.cancel()
+    }
+}
+/// Two manifests claimed the same namespace.
+#[derive(Debug)]
+pub struct RegistryError(PluginId);
+impl fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "duplicate plugin id: {}", self.0)
+    }
+}
+impl std::error::Error for RegistryError {}
+/// Stable plugin registration order and shared searchable data.
+pub struct Registry {
+    plugins: Vec<(Manifest, Arc<dyn Plugin>)>,
+    catalogs: Catalogs,
+    services: Arc<dyn Services>,
+}
+impl Registry {
+    pub fn new(
+        plugins: Vec<Arc<dyn Plugin>>,
+        services: Arc<dyn Services>,
+    ) -> Result<Self, RegistryError> {
+        let mut seen = std::collections::HashSet::new();
+        let mut entries = vec![];
+        for p in plugins {
+            let m = p.manifest();
+            if !seen.insert(m.id) {
+                return Err(RegistryError(m.id));
+            }
+            entries.push((m, p))
+        }
+        Ok(Self {
+            plugins: entries,
+            catalogs: Catalogs::default(),
+            services,
+        })
+    }
+    /// Publish commands independently of plugin refreshes.
+    pub fn start(&self) {
+        for (m, p) in &self.plugins {
+            if !m.commands.is_empty() {
+                let items = m
+                    .commands
+                    .iter()
+                    .map(|c| {
+                        Item::new(
+                            format!("command/{}", c.id.0),
+                            c.title,
+                            Action::new(
+                                "Open",
+                                Effect::OpenCommand(CommandRef {
+                                    plugin: m.id,
+                                    command: c.id,
+                                }),
+                            ),
+                        )
+                        .icon(c.icon.clone())
+                    })
+                    .collect();
+                self.catalogs.replace(Slot::Commands(m.id), items);
+                self.services.wake();
+            }
+            p.start(self.host(m.id))
+        }
+    }
+    pub fn host(&self, plugin: PluginId) -> Host {
+        Host {
+            plugin,
+            catalogs: self.catalogs.clone(),
+            services: self.services.clone(),
+        }
+    }
+    pub fn manifests(&self) -> Vec<Manifest> {
+        self.plugins.iter().map(|(m, _)| m.clone()).collect()
+    }
+    pub fn catalog_version(&self) -> u64 {
+        self.catalogs.version()
+    }
+    /// Capture a snapshot now; invoke suggestion providers on the worker.
+    pub fn search_job(
+        &self,
+        q: Query,
+        frecency: FrecencySnapshot,
+        limit: usize,
+    ) -> impl FnOnce() -> Vec<Hit> + Send + 'static {
+        let snapshot = self.catalogs.snapshot();
+        let plugins: Vec<_> = self
+            .plugins
+            .iter()
+            .map(|(m, p)| (m.id, p.clone()))
+            .collect();
+        move || {
+            let suggestions = plugins
+                .into_iter()
+                .map(|(id, p)| (id, p.suggest(&q)))
+                .collect();
+            search(&snapshot, suggestions, &q, &frecency, limit)
+        }
+    }
+    fn find(&self, id: PluginId) -> Option<&dyn Plugin> {
+        self.plugins
+            .iter()
+            .find(|(m, _)| m.id == id)
+            .map(|(_, p)| p.as_ref())
+    }
+    pub fn perform(&self, item: &ItemRef, p: Payload) -> Outcome {
+        self.find(item.plugin).map_or_else(
+            || Outcome::Done(vec![]),
+            |plugin| plugin.perform(p, &self.host(item.plugin)),
+        )
+    }
+    pub fn open(&self, cmd: &CommandRef) -> Option<Box<dyn View>> {
+        self.find(cmd.plugin)?
+            .open(&cmd.command, self.host(cmd.plugin))
+    }
+    pub fn dispatch(&self, ev: &Event) {
+        let topic = match ev {
+            Event::ClipboardChanged(_) => Topic::Clipboard,
+            Event::PanelShown => Topic::PanelShown,
+        };
+        for (m, p) in &self.plugins {
+            if m.subscriptions.contains(&topic) {
+                p.on_event(ev, &self.host(m.id))
+            }
+        }
+    }
+}
