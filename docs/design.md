@@ -453,3 +453,11 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Clipboard: incognito row icons use a small in-memory thumbnail (separate Bytes id); full bytes only for the detail pane.
 - Accepted: recency bump happens when the saved image file is read, even if the later clipboard write fails (rare,
   visible as a HUD; recency is only a ranking hint).
+
+### Scripts manual-run revalidation (slice 3 follow-up)
+- Manual runs revalidate the script (symlink target, regular executable, header) at activation, form submit and right
+  before spawning; on change: no run, republish, HUD "Script changed — run it again".
+- Accepted: the script still executes by path after validation, so a concurrent swap in that instant runs unchecked
+  content. The scripts dir is user-owned; anyone who can write there can already run code as the user.
+- Accepted (low): a background rescan that read the old file can briefly republish stale metadata after a manual
+  revalidation updated it; execution stays protected, the user may need one more retry.

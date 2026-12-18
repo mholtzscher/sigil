@@ -4,14 +4,17 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 struct Inputs {
     script: Arc<Script>,
-    runner: Arc<dyn Runner>,
+    manual: Manual,
     form: Form,
 }
 
-pub fn open(script: Arc<Script>, runner: Arc<dyn Runner>, host: &Host) -> Outcome {
+pub fn open(script: Arc<Script>, manual: Manual, host: &Host) -> Outcome {
+    if !manual.current(&script, host) {
+        return Outcome::Done(vec![Effect::Hud(CHANGED.into())]);
+    }
     let h = &script.header;
     if h.args.is_empty() && !h.confirm {
-        return launch(script, runner, vec![], host);
+        return launch(script, manual, vec![], host);
     }
     let fields = h
         .args
@@ -58,7 +61,7 @@ pub fn open(script: Arc<Script>, runner: Arc<dyn Runner>, host: &Host) -> Outcom
         .collect();
     Outcome::Push(Box::new(Inputs {
         script,
-        runner,
+        manual,
         form: Form {
             fields,
             submit_title: "Run".into(),
@@ -89,6 +92,9 @@ impl View for Inputs {
         }
     }
     fn submit(&mut self, host: &Host) -> Outcome {
+        if !self.manual.current(&self.script, host) {
+            return Outcome::Done(vec![Effect::Hud(CHANGED.into())]);
+        }
         let mut args = vec![];
         for (f, a) in self.form.fields.iter_mut().zip(&self.script.header.args) {
             f.error = if !a.optional && f.value.is_empty() {
@@ -109,7 +115,7 @@ impl View for Inputs {
         if self.form.fields.iter().any(|f| f.error.is_some()) {
             return Outcome::Done(vec![]);
         }
-        launch(self.script.clone(), self.runner.clone(), args, host)
+        launch(self.script.clone(), self.manual.clone(), args, host)
     }
 }
 
@@ -119,13 +125,13 @@ enum Update {
     Error(String),
 }
 
-fn launch(script: Arc<Script>, runner: Arc<dyn Runner>, args: Vec<String>, host: &Host) -> Outcome {
+fn launch(script: Arc<Script>, manual: Manual, args: Vec<String>, host: &Host) -> Outcome {
     let mode = script.header.mode;
     let notify = host.clone();
     if !matches!(mode, Mode::Full | Mode::List) {
         host.spawn(move || {
             let mut stdout = vec![];
-            let status = runner.run(&script, &args, &mut |stderr, bytes| {
+            let status = manual.run(&notify, &script, &args, &mut |stderr, bytes| {
                 if !stderr {
                     stdout.extend_from_slice(bytes)
                 }
@@ -164,7 +170,7 @@ fn launch(script: Arc<Script>, runner: Arc<dyn Runner>, args: Vec<String>, host:
         let mut last_wake: Option<Instant> = None;
         let mut stdout = vec![];
         let mut errors = vec![];
-        let status = runner.run(&script, &args, &mut |stderr, bytes| {
+        let status = manual.run(&notify, &script, &args, &mut |stderr, bytes| {
             if mode == Mode::Full {
                 writer.lock().unwrap().append(bytes);
                 if last_wake.is_none_or(|at| at.elapsed() >= WAKE_INTERVAL) {
@@ -179,7 +185,7 @@ fn launch(script: Arc<Script>, runner: Arc<dyn Runner>, args: Vec<String>, host:
         });
         let duration = start.elapsed();
         if let Err(e) = &status
-            && e.starts_with("Working directory not found: ")
+            && (e == CHANGED || e.starts_with("Working directory not found: "))
         {
             notify.emit(vec![Effect::Hud(e.clone())]);
         }

@@ -1,4 +1,6 @@
 mod header;
+#[cfg(test)]
+mod props;
 mod runner;
 #[cfg(test)]
 mod tests;
@@ -81,7 +83,17 @@ impl Script {
 }
 
 fn read_script(path: PathBuf) -> Option<Script> {
-    let meta = path.metadata().ok()?;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Inspect the same target we read, without blocking if a link now leads to a FIFO.
+    if !path.is_file() {
+        return None;
+    }
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
     }
@@ -92,7 +104,7 @@ fn read_script(path: PathBuf) -> Option<Script> {
             return None;
         }
     }
-    let mut reader = BufReader::new(fs::File::open(&path).ok()?.take(256 * 1024));
+    let mut reader = BufReader::new(file.take(256 * 1024));
     let mut bytes = vec![];
     for _ in 0..64 {
         if reader.read_until(b'\n', &mut bytes).ok()? == 0 {
@@ -158,6 +170,13 @@ struct State {
     last: Option<Instant>,
 }
 impl State {
+    fn replace(&mut self, key: &str, fresh: Option<Script>) {
+        self.entries.remove(key);
+        if let Some(new) = fresh {
+            // A replacement may only start a new timer on a fresh scan.
+            self.entries.insert(key.to_owned(), Entry::new(new));
+        }
+    }
     fn publish(&self, host: &Host) {
         host.publish(self.entries.values().map(|e| e.item.clone()).collect())
     }
@@ -310,11 +329,7 @@ fn inline(
                 return;
             }
             if fresh.as_ref() != Some(script.as_ref()) {
-                state.entries.remove(key);
-                if let Some(new) = fresh {
-                    // A replacement may only start a new timer on a fresh scan.
-                    state.entries.insert(key.to_owned(), Entry::new(new));
-                }
+                state.replace(key, fresh);
                 state.publish(&publisher);
                 return;
             }
@@ -355,11 +370,50 @@ fn inline(
     });
 }
 
+const CHANGED: &str = "Script changed — run it again";
+
+#[derive(Clone)]
+struct Manual {
+    state: Arc<Mutex<State>>,
+    runner: Arc<dyn Runner>,
+}
+
+impl Manual {
+    fn current(&self, script: &Script, host: &Host) -> bool {
+        let fresh = read_script(script.path.clone());
+        if fresh.as_ref() == Some(script) {
+            return true;
+        }
+        let mut state = self.state.lock().unwrap();
+        let key = script.path.to_str().unwrap();
+        // A scan may already have published the replacement while a form was open.
+        if state.entries.get(key).map(|e| e.script.as_ref()) != fresh.as_ref() {
+            state.replace(key, fresh);
+        }
+        state.publish(host);
+        false
+    }
+
+    // A job may have waited in the host queue since activation or form submission.
+    fn run(
+        &self,
+        host: &Host,
+        script: &Script,
+        args: &[String],
+        output: &mut dyn FnMut(bool, &[u8]),
+    ) -> Result<i32, String> {
+        if !self.current(script, host) {
+            return Err(CHANGED.into());
+        }
+        self.runner.run(script, args, output)
+    }
+}
+
 fn failure(status: &Result<i32, String>) -> Option<String> {
     match status {
         Ok(0) => None,
         Ok(code) => Some(format!("Script failed: {code}")),
-        Err(e) if e.starts_with("Working directory not found: ") => Some(e.clone()),
+        Err(e) if e == CHANGED || e.starts_with("Working directory not found: ") => Some(e.clone()),
         Err(e) => Some(format!("Script failed: {e}")),
     }
 }
@@ -385,8 +439,18 @@ impl Plugin for Scripts {
             .get(p.0.as_ref())
             .map(|e| e.script.clone());
         match script {
-            Some(script) => view::open(script, self.runner.clone(), host),
-            None => Outcome::Done(vec![Effect::Hud("Script unavailable".into())]),
+            Some(script) => view::open(
+                script,
+                Manual {
+                    state: self.state.clone(),
+                    runner: self.runner.clone(),
+                },
+                host,
+            ),
+            None => {
+                self.state.lock().unwrap().publish(host);
+                Outcome::Done(vec![Effect::Hud(CHANGED.into())])
+            }
         }
     }
 }

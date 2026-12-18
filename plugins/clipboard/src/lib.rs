@@ -1,5 +1,7 @@
 //! Root payload: `toggle-incognito`. View: `paste:<id>`, `copy:<id>`,
 //! `delete:<id>` or `delete-all`. Saved ids are decimal, private ids are iN.
+#[cfg(test)]
+mod history_props;
 mod store;
 #[cfg(test)]
 mod tests;

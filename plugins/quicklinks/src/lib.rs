@@ -374,4 +374,6 @@ impl View for Editor {
 }
 
 #[cfg(test)]
+mod props;
+#[cfg(test)]
 mod tests;

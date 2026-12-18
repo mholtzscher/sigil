@@ -6,6 +6,8 @@ mod effects;
 mod fixture;
 mod form;
 mod navigation;
+#[cfg(test)]
+mod navigation_props;
 mod os;
 mod services;
 mod shell;

@@ -60,10 +60,20 @@ fn refresh_units_minimum_and_invalid_headers() {
 }
 
 #[derive(Default)]
-struct FakeHost(Mutex<Vec<Effect>>, AtomicU64);
+struct FakeHost(
+    Mutex<Vec<Effect>>,
+    AtomicU64,
+    Mutex<Option<mpsc::Sender<Job>>>,
+);
+type Job = Box<dyn FnOnce() + Send>;
 impl Services for FakeHost {
     fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        job()
+        let deferred = self.2.lock().unwrap().clone();
+        if let Some(queue) = deferred {
+            queue.send(job).unwrap()
+        } else {
+            job()
+        }
     }
     fn wake(&self) {
         self.1.fetch_add(1, Ordering::Relaxed);
@@ -90,6 +100,7 @@ fn host() -> (Host, Arc<FakeHost>) {
 }
 
 struct Fake {
+    dir: tempfile::TempDir,
     stdout: &'static str,
     status: Result<i32, String>,
     calls: Mutex<Vec<Vec<String>>>,
@@ -97,6 +108,7 @@ struct Fake {
 impl Fake {
     fn new(stdout: &'static str, status: Result<i32, String>) -> Arc<Self> {
         Arc::new(Self {
+            dir: tempfile::tempdir().unwrap(),
             stdout,
             status,
             calls: Mutex::default(),
@@ -116,16 +128,19 @@ impl Runner for Fake {
         self.status.clone()
     }
 }
-fn run(extra: &str, runner: Arc<Fake>, host: &Host) -> Outcome {
-    view::open(
-        Arc::new(Script {
-            stamp: Stamp::default(),
-            path: "/tmp/test".into(),
-            header: parse(extra).unwrap(),
-        }),
+fn manual(runner: Arc<dyn Runner>) -> Manual {
+    Manual {
+        state: Arc::default(),
         runner,
-        host,
-    )
+    }
+}
+fn run(extra: &str, runner: Arc<Fake>, host: &Host) -> Outcome {
+    let path = executable(
+        runner.dir.path(),
+        "test",
+        &format!("# @raycast.title Test\n{extra}"),
+    );
+    view::open(Arc::new(read_script(path).unwrap()), manual(runner), host)
 }
 fn pushed(o: Outcome) -> Box<dyn View> {
     let Outcome::Push(v) = o else {
@@ -302,9 +317,7 @@ fn list_actions_filter_and_invalid_output() {
     };
     let item = &sections[0].items[0];
     assert_eq!(item.title, "Example");
-    assert!(
-        matches!(&item.icon,Icon::Image(ImageSrc::File(p)) if p==Path::new("/tmp/icons/icon.png"))
-    );
+    assert!(matches!(&item.icon,Icon::Image(ImageSrc::File(p)) if p.ends_with("icons/icon.png")));
     let actions: Vec<_> = item.actions.iter().map(|a| &a.run).collect();
     assert!(matches!(actions[0],Run::Effect(Effect::OpenUrl(url)) if url=="https://example.org"));
     assert!(matches!(actions[1],Run::Effect(Effect::Open(p)) if p==Path::new("/a")));
@@ -556,13 +569,15 @@ fn bounded_tail_and_throttled_wakes() {
     }
     let (host, services) = host();
     let start = Instant::now();
+    let dir = tempfile::tempdir().unwrap();
+    let path = executable(
+        dir.path(),
+        "test",
+        "# @launcher.title Test\n# @launcher.mode fullOutput",
+    );
     let mut v = pushed(view::open(
-        Arc::new(Script {
-            stamp: Stamp::default(),
-            header: parse("# @launcher.mode fullOutput").unwrap(),
-            path: "/tmp/test".into(),
-        }),
-        Arc::new(Flood),
+        Arc::new(read_script(path).unwrap()),
+        manual(Arc::new(Flood)),
         &host,
     ));
     let wakes = services.1.load(Ordering::Relaxed);
@@ -590,11 +605,16 @@ fn expand_home_and_report_missing_directory() {
                 .join(value.trim_start_matches('~').trim_start_matches('/'))
         );
     }
-    script.header.cwd = Some("missing".into());
+    let path = executable(
+        dir.path(),
+        "tool",
+        "# @launcher.title Tool\n# @launcher.currentDirectoryPath missing",
+    );
+    let script = read_script(path).unwrap();
     let (host, services) = host();
     view::open(
         Arc::new(script),
-        Arc::new(Process(Duration::from_secs(10))),
+        manual(Arc::new(Process(Duration::from_secs(10)))),
         &host,
     );
     let want = format!(
@@ -653,4 +673,100 @@ fn normal_exit_kills_background_process_holding_pipes() {
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ESRCH)
     );
+}
+
+fn assert_changed(outcome: Outcome) {
+    assert!(
+        matches!(outcome,Outcome::Done(effects) if matches!(effects.as_slice(),[Effect::Hud(text)] if text=="Script changed — run it again"))
+    );
+}
+
+#[test]
+fn manual_activation_and_submit_recheck_the_selected_script() {
+    use std::os::unix::fs::symlink;
+    for change in [
+        "confirm",
+        "arguments",
+        "remove",
+        "retarget",
+        "unchanged",
+        "queued",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Fake::new("ok", Ok(0));
+        let extra = match change {
+            "confirm" | "unchanged" | "queued" => "# @launcher.needsConfirmation true",
+            "arguments" => r#"# @launcher.argument1 {"type":"text"}"#,
+            _ => "",
+        };
+        let target = executable(
+            runner.dir.path(),
+            "target",
+            &format!("# @launcher.title Original\n{extra}"),
+        );
+        let path = dir.path().join("command");
+        symlink(&target, &path).unwrap();
+        let mut plugin = Scripts::from_dirs(vec![dir.path().to_owned()]);
+        plugin.runner = runner.clone();
+        let services = Arc::new(FakeHost::default());
+        let registry = Registry::new(vec![Arc::new(plugin)], services.clone()).unwrap();
+        registry.start();
+        let search =
+            |q| registry.search_job(launcher_core::Query::new(q), Default::default(), 10)();
+        let hit = search("Original").pop().unwrap();
+        let Run::Plugin(payload) = &hit.data.actions.primary().run else {
+            panic!()
+        };
+        let activate = || registry.perform(&hit.item, payload.clone());
+        let version = registry.catalog_version();
+        let host = registry.host(hit.item.plugin);
+        let mut form = (!extra.is_empty()).then(|| pushed(activate()));
+        if let Some(v) = &mut form {
+            v.set_field("argument1", "secret".into());
+        }
+        let replacement = "# @launcher.title Revised\n# @launcher.needsConfirmation true\n# @launcher.argument1 {\"type\":\"password\"}";
+        let mut queued = None;
+        match change {
+            "unchanged" => {
+                form.unwrap().submit(&host);
+                assert_eq!(runner.calls.lock().unwrap().len(), 1);
+                continue;
+            }
+            "remove" => fs::remove_file(target).unwrap(),
+            "retarget" => {
+                let other = executable(runner.dir.path(), "other", replacement);
+                fs::remove_file(&path).unwrap();
+                symlink(other, &path).unwrap();
+            }
+            "queued" => {
+                let (tx, rx) = mpsc::channel();
+                *services.2.lock().unwrap() = Some(tx);
+                form.as_mut().unwrap().submit(&host);
+                queued = Some(rx.recv().unwrap());
+                fs::write(target, replacement).unwrap();
+            }
+            _ => fs::write(target, replacement).unwrap(),
+        }
+        if let Some(job) = queued {
+            job();
+            assert!(
+                matches!(services.0.lock().unwrap().as_slice(),[Effect::Hud(s)] if s=="Script changed — run it again")
+            );
+        } else {
+            assert_changed(match form {
+                Some(mut v) => v.submit(&host),
+                None => activate(),
+            });
+        }
+        assert!(runner.calls.lock().unwrap().is_empty(), "{change}");
+        assert!(registry.catalog_version() > version);
+        assert!(search("Original").is_empty());
+        if change != "remove" {
+            assert_eq!(search("Revised").len(), 1);
+            let v = pushed(activate());
+            assert!(
+                matches!(v.screen(),Screen::Form(f) if matches!(f.fields[0].kind,FieldKind::Password))
+            );
+        }
+    }
 }
