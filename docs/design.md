@@ -1,0 +1,350 @@
+# Launcher — approved design contract (slice 1)
+
+Approved by the user on 2026-12-18. This file is the contract for writers. Deviations need the root's approval.
+
+## Product
+A Raycast-style launcher on Rune (Rust GPU UI, https://github.com/anomalyco/rune, pinned rev
+e3d4646fecabbf0f40554cc13dc5ba7749964a4d; local read-only clone at /tmp/opencode/rune-eval/rune).
+macOS primary, Linux secondary. Planned plugins: apps, clipboard history, gif search, quicklinks,
+scripts (custom shell scripts/integrations), emoji. Slice 1 builds: core + shell + apps plugin.
+
+## Architecture
+- One Rust `Plugin` trait. Plugins return DATA (Items, Actions, Effects, Screens), never Rune elements.
+- `core` crate: domain types, Plugin/View traits, Host, Registry (owns catalogs), search/ranking, frecency, Latest.
+  core has NO Rune dependency.
+- `shell` crate: the only crate depending on Rune. Panel, root search UI, effect execution, hotkey, config.
+- `plugins/<name>` crates depend on core only (+ their own small deps).
+- Each plugin writes only its own catalog slot (via its Host). Catalogs merged at search time.
+- Frecency has one owner (core `Frecency`), written by the shell when an action runs.
+
+## Workspace layout
+```
+~/code/launcher/
+  Cargo.toml                 [workspace] members = ["core", "shell", "plugins/*"], resolver = "3", edition 2024
+  rust-toolchain.toml        channel = "1.99.1", components = ["clippy", "rustfmt"]  (matches Rune's pin)
+  .gitignore                 /target
+  core/                      package name "launcher-core", lib name launcher_core
+  shell/                     package name "launcher" (binary), the Rune app
+  plugins/apps/              package name "launcher-apps"
+```
+
+## core public API (shape; writers may add private helpers, not public surface, without approval)
+
+```rust
+// ids
+pub struct PluginId(pub &'static str);           // Copy, Eq, Hash, Debug, Display
+pub struct ItemKey(Arc<str>);                    // Clone, Eq, Hash, Debug; From<&str>, From<String>; as_str()
+pub struct ItemRef { pub plugin: PluginId, pub key: ItemKey }  // Clone, Eq, Hash, Debug; serde as "plugin/key" string
+pub struct CommandId(pub &'static str);
+pub struct CommandRef { pub plugin: PluginId, pub command: CommandId }
+pub struct Payload(pub Arc<str>);                // plugin-defined opaque string
+
+// items
+pub struct Item {
+    pub key: ItemKey, pub title: String, pub subtitle: Option<String>,
+    pub keywords: Vec<String>, pub icon: Icon, pub accessories: Vec<Accessory>,
+    pub actions: Actions,
+}
+// builder: Item::new(key, title, primary: Action) -> Item; .subtitle(..) .keyword(..) .icon(..) .accessory(..) .action(more)
+pub struct Actions { primary: Action, rest: Vec<Action> }   // non-empty by construction; primary(), iter(), len()
+pub struct Action { pub title: Cow<'static, str>, pub shortcut: Option<Shortcut>, pub run: Run }
+// Action::new(title, impl Into<Run>) ; .shortcut(Shortcut)
+pub struct Shortcut(pub &'static str);           // accelerator string like "cmd+enter", "cmd+shift+c"
+pub enum Run { Effect(Effect), Plugin(Payload) } // From<Effect>, From<Payload>
+pub enum Effect {                                // Clone + Send + Sync + Debug
+    Open(PathBuf), OpenUrl(String), Reveal(PathBuf),
+    Copy(Clip), Paste(Clip),                     // Paste: hide panel, write clipboard, Cmd+V to previous app (shell; slice 1 falls back to Copy + HUD)
+    OpenCommand(CommandRef), Hud(String),
+    Close,                                       // hide the panel; nothing else. (Approved review change: an empty Outcome::Done means "do nothing", NOT hide.)
+}
+pub enum Icon { None, App(PathBuf), File(PathBuf), Themed(String), Emoji(Arc<str>), Image(ImageSrc), Favicon(String), Symbol(&'static str) }
+pub enum ImageSrc { Url(String), File(PathBuf) }
+pub enum Accessory { Text(String), Tag(String) }
+pub struct Clip { pub text: Option<String>, pub html: Option<String>, pub image_png: Option<Arc<[u8]>>,
+                  pub files: Vec<PathBuf>, pub url: Option<String>, pub custom: Vec<(String, Arc<[u8]>)>,
+                  pub source_app: Option<String>, pub concealed: bool }   // Clip::text(s), Clip::default()
+
+// screens (for View plugins; slice 1 defines them, shell may render only List)
+pub struct Section { pub title: Option<String>, pub items: Vec<Item> }
+pub enum Screen<'a> { List { sections: &'a [Section] }, Grid { columns: u8, sections: &'a [Section] }, Detail(Detail) }
+pub struct Detail { pub markdown: String, pub image: Option<ImageSrc>, pub metadata: Vec<(String, String)> }
+
+// plugin contract
+pub struct Manifest { pub id: PluginId, pub name: &'static str, pub commands: Vec<Command>, pub subscriptions: Vec<Topic> }
+// Manifest::new(id: &'static str, name) ; .command(Command) ; .subscribe(Topic)
+pub struct Command { pub id: CommandId, pub title: &'static str, pub icon: Icon, pub default_hotkey: Option<&'static str> }
+// Command::view(id, title) ; .hotkey(..) ; .icon(..)
+pub enum Topic { Clipboard, PanelShown }
+pub enum Event { ClipboardChanged(Clip), PanelShown }
+pub enum Outcome { Done(Vec<Effect>), Push(Box<dyn View>) }
+
+pub trait Plugin: Send + Sync + 'static {
+    fn manifest(&self) -> Manifest;
+    fn start(&self, host: Host) {}
+    fn suggest(&self, q: &Query) -> Vec<Item> { Vec::new() }   // runs OFF the UI thread inside the search job
+    fn open(&self, cmd: &CommandId, host: Host) -> Option<Box<dyn View>> { None }
+    fn perform(&self, p: Payload, host: &Host) -> Outcome { Outcome::Done(Vec::new()) }
+    fn on_event(&self, ev: &Event, host: &Host) {}
+}
+pub trait View {                                     // UI thread only
+    fn title(&self) -> &str;
+    fn placeholder(&self) -> &str { "Search" }
+    fn set_query(&mut self, q: &str);
+    fn poll(&mut self) -> bool { false }
+    fn screen(&self) -> Screen<'_>;
+    fn detail(&self, key: &ItemKey) -> Option<Detail> { None }
+    fn perform(&mut self, p: Payload, host: &Host) -> Outcome { Outcome::Done(Vec::new()) }
+}
+
+// host
+pub trait Services: Send + Sync + 'static {         // implemented by the shell (and by test fakes)
+    fn spawn(&self, job: Box<dyn FnOnce() + Send>);
+    fn wake(&self);                                  // ask the UI to poll soon
+    fn data_dir(&self) -> PathBuf;                   // app data root; Host appends plugin id
+    fn cache_dir(&self) -> PathBuf;
+}
+#[derive(Clone)] pub struct Host { /* plugin: PluginId, catalogs: Catalogs, services: Arc<dyn Services> */ }
+impl Host {
+    pub fn plugin(&self) -> PluginId;
+    pub fn publish(&self, items: Vec<Item>);         // replaces ONLY this plugin's catalog; wakes the UI
+    pub fn spawn(&self, f: impl FnOnce() + Send + 'static);
+    pub fn wake(&self);
+    pub fn latest<T: Send + 'static>(&self) -> Latest<T>;
+    pub fn data_dir(&self) -> PathBuf;               // <data root>/<plugin id>, created on demand
+    pub fn cache_dir(&self) -> PathBuf;
+}
+// Latest<T>: newest-request-wins background job. request(f: FnOnce()->T + Send) bumps a generation, runs f via
+// services.spawn, stores the result only if no newer request happened, then wakes. take() -> Option<T> on UI thread.
+// cancel(). Dropping cancels (results discarded).
+
+// catalogs + registry
+#[derive(Clone)] pub struct Catalogs { /* Arc<RwLock<HashMap<PluginId, Arc<[Arc<Item>]>>>> + AtomicU64 version */ }
+// publish(plugin, Vec<Item>), snapshot() -> CatalogSnapshot (cheap Arc clone of the map), version() -> u64
+pub struct Registry { /* plugins: Vec<Arc<dyn Plugin>> keyed by id, catalogs: Catalogs, services */ }
+impl Registry {
+    pub fn new(plugins: Vec<Arc<dyn Plugin>>, services: Arc<dyn Services>) -> Result<Self, RegistryError>; // duplicate ids -> Err
+    pub fn start(&self);                              // plugin.start(host) for each; also publishes each plugin's commands as root items (Effect::OpenCommand)
+    pub fn host(&self, plugin: PluginId) -> Host;
+    pub fn manifests(&self) -> Vec<Manifest>;
+    pub fn catalog_version(&self) -> u64;             // delegates to Catalogs::version(); shell reruns search when it changes
+    pub fn search_job(&self, q: Query, frecency: FrecencySnapshot, limit: usize) -> impl FnOnce() -> Vec<Hit> + Send + 'static;
+    pub fn perform(&self, item: &ItemRef, p: Payload) -> Outcome;
+    pub fn open(&self, cmd: &CommandRef) -> Option<Box<dyn View>>;
+    pub fn dispatch(&self, ev: &Event);               // to plugins subscribed to the event's Topic
+}
+// Commands published as root items live in a catalog slot owned by the registry for that plugin, not mixed into
+// the plugin's own publish() slot (so a plugin's publish never erases its commands).
+
+// search
+pub struct Query { /* raw, trimmed */ }  // Query::new(&str); as_str(); is_empty(); split_keyword() -> Option<(&str, &str)> (first word, rest; rest non-empty)
+pub struct Hit { pub item: ItemRef, pub data: Arc<Item>, pub score: i64 }
+pub fn search(snapshot: &CatalogSnapshot, suggestions: Vec<(PluginId, Vec<Item>)>, q: &Query, frecency: &FrecencySnapshot, limit: usize) -> Vec<Hit>;
+// - non-empty query: fuzzy match (nucleo-matcher) on title (full weight) and keywords (lower weight); drop non-matches;
+//   suggestions are already matched by their plugin and always kept, ranked above catalog items of equal score;
+//   final score = match score + frecency boost; ties broken by shorter title then title asc then ItemRef.
+// - empty query: items with frecency > 0 ordered by frecency desc, ties by title; at most `limit`.
+// - deterministic output for identical inputs.
+
+// frecency
+pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_unix_secs}> */ }
+// Frecency::load(path) -> Self (missing/corrupt file => empty, never panics); record(&ItemRef, now_unix_secs);
+// save() -> io::Result<()> atomic (write tmp + rename); snapshot(now_unix_secs) -> FrecencySnapshot (ItemRef -> f64 score)
+// score = count weighted by recency decay (half-life 3 days is fine). Pure/deterministic given `now`.
+```
+
+## shell (slice 1)
+- Config: `~/.config/launcher/config.toml` (Linux: $XDG_CONFIG_HOME) with `hotkey = "alt+space"` default
+  (cmd+space conflicts with Spotlight). Missing file => defaults. Parse errors => defaults + an error item in results.
+- Data dir: macOS `~/Library/Application Support/launcher`, Linux `$XDG_DATA_HOME/launcher`. Cache similarly.
+- Rune app: windowless host + launcher panel window. macOS: `WindowOptions::launcher_panel()`; Linux: hidden,
+  borderless, transparent window (as in rune examples/launcher). Global shortcut toggles show/hide and places the
+  panel near top-center of the display under the pointer. Hide on blur and on Escape (Escape first clears a
+  non-empty query? No: Escape closes action panel if open, else hides).
+- Root UI: search text_input (focused on show), results via `El::virtual_rows`, selection by ItemRef (survives
+  refreshes), Up/Down move selection, Enter runs primary action, Cmd+K toggles an action list for the selected item
+  (Up/Down/Enter inside it), each action's Shortcut also triggers it while the panel is open.
+- Search runs off the UI thread through core `Latest` + `Registry::search_job`, re-run when query changes or when
+  catalogs version changes.
+- Effects: Open -> Rune open_path; OpenUrl -> open_url; Reveal -> reveal_path; Copy -> clipboard write + HUD
+  "Copied"; Paste -> slice 1: copy + HUD "Copied (paste not yet supported)"; Hud -> transient toast;
+  OpenCommand -> HUD "Not yet supported" (view stack is slice 2). Run::Plugin -> Registry::perform, then execute
+  the returned effects; Outcome::Push -> HUD "Not yet supported". Open/OpenUrl/Reveal/Paste hide the panel; Copy
+  hides after HUD. Every executed action records frecency for its item.
+- Headless: a deterministic scene (e.g. `--scene fixture`) that registers a fake plugin with fixed items so
+  `--snap` and `--script` produce stable output without scanning the real machine.
+- Event::PanelShown dispatched to subscribers each time the panel opens.
+
+## plugins/apps (slice 1)
+- `Apps::new(roots: AppRoots)`, `AppRoots::platform_default()`; `AppRoots::from_dirs(Vec<PathBuf>)` for tests.
+- start(): scan on a background thread via host.spawn, publish. Subscribes to PanelShown; rescans when the last
+  scan is older than 60 s.
+- macOS: `*.app` bundles in /Applications, /Applications/Utilities, /System/Applications,
+  /System/Applications/Utilities, ~/Applications (non-recursive into bundles). Title = bundle folder stem.
+  Key = bundle path. Icon::App(path). Primary: "Open" Effect::Open(path). Extra: "Show in Finder" Reveal (cmd+enter),
+  "Copy Path" Copy (cmd+shift+c).
+- Linux: XDG `applications/` dirs ($XDG_DATA_HOME, $XDG_DATA_DIRS), `*.desktop` (recursive, desktop-file-id rules:
+  subdir separators become '-'; earlier dirs shadow later ids). Parse [Desktop Entry]: Type=Application required;
+  skip NoDisplay=true / Hidden=true; Name (unlocalized), GenericName as subtitle, Keywords (split ';') + Exec
+  basename as keywords, Icon -> Icon::Themed (or Icon::File for absolute paths). Key = desktop file id.
+  Primary "Open" = Run::Plugin(Payload(desktop file path)); perform() runs `gio launch <path>` (fallback
+  `gtk-launch <id>`) detached, returns Outcome::Done(vec![]) or HUD on failure. Extra: "Copy Path".
+- Duplicate titles allowed; dedupe by key only.
+## Review-round decisions (slice 1, approved by root)
+- Panel dismissal is decided once per executed action over the WHOLE effect list: strongest dismissal wins
+  (Open/OpenUrl/Reveal/Paste/Close => hide now; Copy => hide after HUD; Hud/OpenCommand => stay), last message wins.
+- Item keys starting with "command/" are reserved for registry command items; Host::publish and suggestions with such
+  keys are dropped (debug log). search() dedupes by ItemRef (suggestion wins over catalog).
+- Frecency save happens off the UI thread (serialize on UI thread, write+fsync+rename in a worker; latest write wins).
+
+## Slice 2+ requirements recorded (not in slice 1)
+- Clipboard history: retention configurable by age and count (default max_age 30 days, optional max_entries; whichever
+  hits first prunes); images stored on disk (PNG in plugin data dir, metadata in SQLite); skip concealed/transient
+  pasteboard types; configurable ignore-list of app bundle IDs.
+- Clipboard INCOGNITO MODE (user request 2026-12-18): a toggle (command + menu bar item + optional hotkey). While on,
+  new clipboard entries are still captured and usable in history, but are held in memory only (never written to
+  SQLite/disk) and visibly marked; turning incognito off (or quitting the app) discards them automatically.
+  Entries captured before incognito are unaffected.
+- Shell: clipboard writes made by the launcher itself must not be re-captured by clipboard history; honor Clip.concealed.
+- Search: suggest() of slow (network) plugins must not delay catalog hits (deliver catalog hits first or per-plugin Latest,
+  with cancellation of superseded work).
+- Script headers: accept both @raycast.* and @launcher.*. GIF provider: decide later (provider trait). Linux paste: copy only in v1.
+- Clipboard DEDUP (user request 2026-12-18): one entry per identical content. Identity = exact text bytes; images by
+  hash of decoded pixels; files by the same path list; source app and timestamps ignored. Re-copying identical content
+  updates the existing entry's last-used time to now and moves it to the top (no new row). Using an entry from history
+  (paste/copy from the launcher) also bumps it. During incognito, saved entries are never touched: an incognito copy
+  that matches a saved entry becomes/updates a separate in-memory incognito entry (deduped only against other
+  incognito entries) and disappears when incognito ends.
+
+## plugins/uuid (added to slice 1 by user request 2026-12-18)
+- Package launcher-uuid, plugin id "uuid", `Uuids::new()` (no config). Deps: launcher-core, `uuid` crate (features v4, v7).
+- start(): publish two items: "Generate UUID v4" (subtitle "Random") and "Generate UUID v7" (subtitle "Time-ordered"),
+  keywords: uuid, guid, plus "v4"/"random" or "v7"/"time"/"sortable". Icon::Symbol("uuid") (shell falls back to a letter tile).
+- Each item's actions: primary "Paste UUID" = Run::Plugin(Payload("paste:v4"|"paste:v7")); secondary "Copy UUID"
+  (shortcut "cmd+enter") = Run::Plugin("copy:v4"|"copy:v7").
+- perform(): generate a FRESH UUID at perform time (each Enter yields a new value), lowercase hyphenated, return
+  Outcome::Done(vec![Effect::Paste(Clip::text(u))]) or Copy accordingly; unknown payload -> HUD.
+- Formats: lowercase hyphenated only. No bulk.
+
+## Toolchain note
+The user's environment sets RUSTUP_TOOLCHAIN=1.100.1, which overrides rust-toolchain.toml. Run every cargo command
+with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check from Linux (no linking):
+`env -u RUSTUP_TOOLCHAIN CARGO_TARGET_DIR=/tmp/opencode/launcher-mac-check cargo check -p launcher --target aarch64-apple-darwin`
+(and the same with `clippy ... -- -D warnings`). Code behind cfg(target_os = "macos") must pass this check.
+
+## Slice 2: plugin screens (view stack) + clipboard history (approved 2026-12-18)
+
+### Shell: view stack
+- Effect::OpenCommand(cmd) and Outcome::Push(view) push a View onto a stack above the root search. The search input
+  shows the top view's placeholder and its own query; editing calls View::set_query. Escape: close the action panel if
+  open, else pop the view (back to root, root query preserved); at root, Escape hides. Backspace on an empty view query also pops.
+- Each frame/poll: call top View::poll(); redraw when true.
+- Render Screen::List { sections } with section titles; selection by ItemKey within the view; Up/Down/Enter/Cmd+K and
+  action shortcuts work exactly like root (same code path; one selection/action implementation for root and views).
+  If View::detail(selected) returns Some, show a split: list left (~40%), detail pane right (markdown text rendered
+  as plain wrapped text or rune-kit markdown if trivial; image via ImageCache for ImageSrc::File; metadata rows).
+  Screen::Grid and Screen::Detail: render a "Not yet supported" placeholder for now (emoji slice adds Grid).
+- Executing a view item's action: Run::Effect -> same effect executor as root; Run::Plugin(p) -> View::perform(p, host)
+  (NOT Registry::perform). Frecency is recorded only for root items.
+- Panel hide resets the stack to root (next open starts at root) unless opened via a command hotkey.
+- Command hotkeys: every Manifest Command with default_hotkey registers a global shortcut that shows the panel
+  directly on that command's view. Config override: [hotkeys] table mapping "<plugin>.<command>" to an accelerator
+  string, "" disables. The main toggle hotkey stays `hotkey`.
+
+### Shell: clipboard capture
+- Register App::on_clipboard_change only if some plugin's manifest subscribes to Topic::Clipboard.
+- On change: read the current clipboard into core Clip: text, html, image as PNG bytes (ClipboardImage::png()),
+  files, url, offered types. concealed = offered types contain org.nspasteboard.ConcealedType or
+  org.nspasteboard.TransientType (also AutoGeneratedType). source_app: macOS = bundle identifier of
+  NSWorkspace.frontmostApplication (via rune-objc git dep at the same Rune rev, cfg macos only); Linux = None.
+  Then Registry::dispatch(Event::ClipboardChanged(clip)).
+- Never capture the launcher's own writes: when the shell writes the clipboard (Copy/Paste effects), remember the
+  clipboard revision after the write (rune clipboard::revision()) and ignore change events at or below it.
+- Plugin settings: config.toml gets [plugins.<id>] tables; the shell deserializes [plugins.clipboard] into
+  launcher_clipboard::Settings (missing => Default) and reports parse errors as an error item like other config errors.
+
+### Shell: paste (macOS)
+- Effect::Paste: write the clip to the clipboard, hide the panel, then (macOS) if AXIsProcessTrusted(): after ~60 ms
+  post Cmd+V via CGEventPost (key down/up for kVK_ANSI_V with kCGEventFlagMaskCommand) to the HID event tap. The panel
+  is non-activating, so the previously frontmost app still has focus. If not trusted: call
+  AXIsProcessTrustedWithOptions with the prompt option once per app run and show HUD
+  "Copied — grant Accessibility to paste". Linux: copy + HUD "Copied". Platform code lives in shell/src/os/{macos,linux}.rs
+  behind one function, e.g. `os::paste_frontmost() -> PasteResult`.
+
+### plugins/clipboard (package launcher-clipboard, plugin id "clipboard")
+- Public API: `Clipboard::new(settings: Settings) -> Clipboard`; `#[derive(Deserialize, Default)] Settings {
+  max_age_days: u32 (default 30), max_entries: Option<u32> (default None), ignore_apps: Vec<String> (bundle ids) }`
+  (serde defaults per field; deny unknown fields).
+- Manifest: subscribe Topic::Clipboard; command "history" titled "Clipboard History", default_hotkey "cmd+alt+v".
+- Storage: SQLite (rusqlite, bundled) at <data_dir>/history.sqlite3; images as <data_dir>/images/<hash>.png.
+  Schema owns: id, hash (unique), kind (text|image|files|url), text, html, url, files (json), image_file,
+  source_app, created_at, last_used_at. Schema version via PRAGMA user_version.
+- Capture (on_event ClipboardChanged): skip if clip.concealed, if source_app is in ignore_apps, or if empty.
+  Caps: text > 1 MiB or image > 25 MiB skipped. Identity hash (sha256): text = exact UTF-8 bytes; image = decoded
+  RGBA pixels + width/height (decode PNG with the `png` crate); files = path list in order; url = url string.
+  Precedence when a clip has several forms: image > files > url > text (text kept alongside for search/preview).
+  If hash exists -> update last_used_at = now (no new row). Else insert. Then prune: delete rows with
+  last_used_at older than max_age_days and beyond max_entries (oldest last_used first), deleting orphaned image files.
+  Prune also on start().
+- INCOGNITO: persisted flag (a small settings row or file in data_dir) so it survives restarts. While on, captures go
+  to an in-memory list only (deduped against other incognito entries by the same hash; saved rows are never touched,
+  not even last_used_at; images kept in memory, never written). Turning incognito off (or app quit) drops them.
+  Root item published via host.publish: "Turn Clipboard Incognito On" / "Turn Clipboard Incognito Off" (title reflects
+  state, keywords clipboard, incognito, private), Run::Plugin toggle; re-published on every toggle. HUD confirms.
+- View ("Clipboard History", placeholder "Search clipboard…"): sections: "Incognito" (if any, newest first) then
+  "History" (by last_used_at desc). Query filters by case-insensitive substring over text/url/file names (images match
+  "image"). Items: title = first line of text (trimmed, max ~80 chars) or "Image (WxH)" or file name(s) or url;
+  subtitle = relative time; accessories: Tag("Incognito") for incognito entries, Text(source app) if known.
+  Icon: Icon::Image(ImageSrc::File(path)) for saved images, else Symbol per kind.
+  detail(key): markdown = full text (or url / file list), image = ImageSrc::File for saved images, metadata:
+  Source, Copied (first seen), Last used, Type, Size.
+  Actions: "Paste" (primary) -> Effect::Paste(clip) + bump last_used (bump-on-use; incognito entries bump in memory);
+  "Copy" (cmd+enter) -> Effect::Copy(clip) + bump; "Delete" (ctrl+x) -> delete row/image, refresh, stay open;
+  "Delete All History" (ctrl+shift+x) -> clears saved + incognito entries, stay open.
+- Threading: on_event runs on the UI thread; do disk work (SQLite writes, PNG decode/hash, image file writes) via
+  host.spawn and wake the view (host.wake) when done; keep a single DB connection owned by one worker-side mutex.
+  The view reads a snapshot (Arc<Vec<Entry>>) refreshed after each write.
+- Tests: dedup (same text twice -> one row, last_used updated, moved to top), image dedup by pixels, prune by age and
+  count (+ image files deleted), concealed/ignore skips, incognito (memory only: DB untouched, no files; matching a saved
+  entry leaves it untouched; off drops entries; flag persists), bump on Paste/Copy, delete, query filtering,
+  sections order. Use an injectable clock and temp dirs.
+
+### Streamer mode (user request 2026-12-18; launcher-wide)
+- Purpose: hide sensitive content on screen (e.g. while streaming). One global mode owned by the SHELL; plugins only
+  mark items sensitive.
+- Core: `Item.sensitive: Option<String>` — None = normal; Some(label) = sensitive, where label is the safe stand-in
+  title shown when masked (e.g. "Text", "Image", "Link", "Files"). Builder `Item::sensitive(label)`. New
+  `Effect::ToggleStreamerMode` (shell flips the mode). Nothing else in core knows about streamer mode.
+- Shell state: `streamer: bool`, persisted in the shell's data dir (survives restarts until turned off).
+- Toggle: a built-in shell plugin (id "launcher") publishes one root item "Turn Streamer Mode On" / "Turn Streamer
+  Mode Off" (keywords streamer, privacy, mask, screen share) whose primary action is Effect::ToggleStreamerMode; the
+  shell republishes it when the mode changes. HUD confirms. While on, show a small "Streamer" badge in the panel footer.
+- Masking while on: a sensitive item's title renders as its label followed by "••••••"; subtitle (time) and
+  accessories stay (they're not sensitive by contract — plugins must not put content there); icon becomes a generic
+  symbol tile (no image thumbnails); the detail pane shows "Hidden in streamer mode" instead of markdown/image, metadata
+  rows stay.
+- Search stays enabled in streamer mode (user decision 2026-12-18, replacing the earlier "search disabled" rule):
+  queries still filter sensitive items, and matching items stay masked. Sensitive items are not excluded from root search.
+- Query masking (user decision 2026-12-18): while streamer mode is on, in any view whose screen contains sensitive
+  items, the search field renders the typed query as "•" per character (input, caret and editing still work; the real
+  text is still sent to set_query). Root search text stays visible.
+- Reveal: while on, every sensitive item gets an extra action "Reveal" (cmd+shift+r) appended by the shell (not the
+  plugin), which unmasks that one item (by ItemRef/ItemKey in its view) until the panel hides.
+- Actions (Paste/Copy) still work on masked items.
+- Auto-enable while the screen is shared/recorded: LATER slice (best effort, macOS detection research needed).
+  Related idea for later: Rune's WindowSpec::exclude_from_capture to hide the panel from capture entirely.
+- Clipboard plugin: every history entry (saved and incognito) is sensitive with label by kind: "Text", "Image",
+  "Link", "Files".
+
+### Slice 2 review decisions (root)
+- Config is parsed per section: an error in one section (e.g. [hotkeys]) must not reset others. If [plugins.clipboard]
+  fails to parse, clipboard capture is disabled for the run (privacy: never fall back to defaults that drop ignore_apps)
+  and an error item explains why. Unknown [plugins.<id>] tables (no registered plugin with that id) are config errors.
+- Concealed detection is the shell's job only (Clip.concealed); also treat MIME x-kde-passwordManagerHint (value
+  "secret") as concealed. The shell does not capture Clip.custom (left empty); HTML over 1 MiB is dropped (plugin).
+- Clipboard storage privacy: data dir 0700, DB and image files 0600 (unix), PRAGMA secure_delete=ON, atomic image writes
+  (temp + rename). One retention/prune implementation used at start, after capture, and on PanelShown/view open;
+  incognito entries are also bounded by max_entries and age.
+- Known limitation (accepted): a clipboard change whose asynchronous read completes after incognito is toggled off is
+  stored under the new mode. Toggling requires opening the panel and choosing the item, far longer than a read.
+- Known limitation (accepted for now): Copy/Paste of a saved image reads the PNG (≤ 25 MiB) on the UI thread; revisit
+  with async effects in the GIF slice.

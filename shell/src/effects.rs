@@ -49,15 +49,37 @@ impl Shell {
         let Some(action) = hit.data.actions.iter().nth(index) else {
             return;
         };
-        let effects = match action.run.clone() {
-            Run::Effect(e) => vec![e],
-            Run::Plugin(payload) => match self.registry.perform(&hit.item, payload) {
-                Outcome::Done(effects) => effects,
-                Outcome::Push(_) => vec![Effect::Hud("Not yet supported".into())],
-            },
+        let item = hit.item.clone();
+        if self.streamer
+            && hit.data.sensitive.is_some()
+            && matches!(&action.run,Run::Plugin(payload) if payload.0.as_ref()==crate::streamer::REVEAL)
+        {
+            self.list.action = None;
+            if let Some(frame) = self.stack.last_mut() {
+                frame.revealed.insert(item.key);
+                self.refresh_view();
+            } else {
+                self.revealed_root.insert(item);
+                self.project_root();
+            }
+            return;
+        }
+        let outcome = match action.run.clone() {
+            Run::Effect(e) => Outcome::Done(vec![e]),
+            Run::Plugin(payload) => {
+                if let Some(frame) = self.stack.last_mut() {
+                    let outcome = frame.view.perform(payload, &frame.host);
+                    self.refresh_view();
+                    outcome
+                } else {
+                    self.registry.perform(&item, payload)
+                }
+            }
         };
-        if let Some(history) = &mut self.history {
-            history.record(&hit.item, now());
+        if self.stack.is_empty()
+            && let Some(history) = &mut self.history
+        {
+            history.record(&item, now());
             match history.pending_save() {
                 Ok(save) => self.workers.spawn(Box::new(move || {
                     if let Err(e) = save.write() {
@@ -68,45 +90,65 @@ impl Shell {
             }
         }
         self.list.action = None;
+        let effects = match outcome {
+            Outcome::Done(effects) => effects,
+            Outcome::Push(view) => return self.push(item.plugin, view, tx),
+        };
+        self.hud = None;
         let mut hide = Hide::Never;
         let mut message = None;
         for effect in effects {
-            let (dismiss, feedback) = apply(effect, tx);
+            let (dismiss, feedback) = apply(self, effect, tx);
             hide = hide.max(dismiss);
             message = feedback.or(message);
         }
         if hide == Hide::Now {
             self.hide(tx)
         } else if let Some(message) = message {
-            let until = tx.clock() + 1.3;
-            tx.wake_at(until);
-            self.hud = Some(Hud {
-                message,
-                until,
-                hide,
-            });
+            self.feedback(message, hide, tx);
         }
+    }
+    /// Start the HUD lifetime when feedback becomes available.
+    pub(super) fn feedback(&mut self, message: String, hide: Hide, tx: &mut Tx) {
+        let until = tx.clock() + 1.3;
+        tx.wake_at(until);
+        self.hud = Some(Hud {
+            message,
+            until,
+            hide,
+        });
     }
 }
 
-fn apply(effect: Effect, tx: &mut Tx) -> (Hide, Option<String>) {
+fn apply(shell: &mut Shell, effect: Effect, tx: &mut Tx) -> (Hide, Option<String>) {
     match effect {
+        Effect::ToggleStreamerMode => (Hide::Never, Some(shell.toggle_streamer())),
         Effect::Close => (Hide::Now, None),
         Effect::Open(path) => (Hide::Now, tx.open_path(path).err().map(|e| e.to_string())),
         Effect::OpenUrl(url) => (Hide::Now, tx.open_url(&url).err().map(|e| e.to_string())),
         Effect::Reveal(path) => (Hide::Now, tx.reveal_path(path).err().map(|e| e.to_string())),
-        Effect::Copy(clip) => copy(clip, tx, Hide::AfterHud, "Copied"),
-        Effect::Paste(clip) => copy(clip, tx, Hide::Now, "Copied (paste not yet supported)"),
-        Effect::OpenCommand(_) => (Hide::Never, Some("Not yet supported".into())),
+        Effect::Copy(clip) => copy(shell, clip, tx, false),
+        Effect::Paste(clip) => copy(shell, clip, tx, true),
+        Effect::OpenCommand(cmd) => (
+            Hide::Never,
+            (!shell.open_command(cmd, tx)).then(|| "Command unavailable".into()),
+        ),
         Effect::Hud(message) => (Hide::Never, Some(message)),
     }
 }
-fn copy(clip: Clip, tx: &mut Tx, hide: Hide, message: &str) -> (Hide, Option<String>) {
-    if let Some(content) = clipboard(clip) {
-        tx.copy_rich(content);
-        (hide, Some(message.into()))
+fn copy(shell: &mut Shell, clip: Clip, tx: &mut Tx, paste: bool) -> (Hide, Option<String>) {
+    let Some(content) = clipboard(clip) else {
+        return (Hide::Never, Some("Nothing to copy".into()));
+    };
+    let fallback = if paste && !shell.workers.fixture {
+        crate::os::paste_fallback()
     } else {
-        (hide, Some("Nothing to copy".into()))
+        Some("Copied")
+    };
+    shell.write_clipboard(content, fallback, tx);
+    match fallback {
+        None => (Hide::Now, None),
+        Some(_) => (Hide::Never, None),
     }
 }
 

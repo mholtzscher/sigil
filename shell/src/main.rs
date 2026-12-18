@@ -1,14 +1,20 @@
 //! Desktop entry point and isolated headless scene.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+mod capture;
 mod config;
 mod effects;
 mod fixture;
+mod navigation;
+mod os;
 mod services;
 mod shell;
 mod state;
+mod streamer;
 mod view;
 
 use launcher_apps::{AppRoots, Apps};
+use launcher_clipboard::{Clipboard, Settings};
+use launcher_core::Plugin;
 use launcher_uuid::Uuids;
 use rune::{App, AppSpec, WindowOptions, WindowSpec};
 use shell::Shell;
@@ -17,19 +23,35 @@ use std::sync::Arc;
 const SIZE: (f32, f32) = (720., 560.);
 
 /// Headless runs replace only the machine-specific application catalog.
-fn plugins(apps: impl launcher_core::Plugin) -> Vec<Arc<dyn launcher_core::Plugin>> {
-    vec![Arc::new(apps), Arc::new(Uuids::new())]
+fn plugins(apps: impl Plugin, settings: Settings) -> Vec<Arc<dyn Plugin>> {
+    vec![
+        Arc::new(apps),
+        Arc::new(streamer::Launcher),
+        Arc::new(Uuids::new()),
+        Arc::new(Clipboard::new(settings)),
+    ]
 }
 
 fn spec() -> AppSpec<Shell> {
     AppSpec {
         setup: Some(Shell::setup),
         poll: Some(Shell::poll),
-        scenes: &[("fixture", |s| s.shown())],
+        scenes: &[
+            ("fixture", |s| s.shown()),
+            ("streamer", |s| {
+                s.shown();
+                s.seed_clipboard = true;
+                s.streamer = true;
+            }),
+            ("clipboard", |s| {
+                s.shown();
+                s.seed_clipboard = true;
+            }),
+        ],
         ..AppSpec::new(
             "Launcher",
             SIZE,
-            || Shell::new(None, plugins(fixture::Fixture), None),
+            || Shell::new(None, plugins(fixture::Fixture, Settings::default()), vec![]),
             view::panel,
         )
     }
@@ -69,16 +91,24 @@ fn main() {
     }
     rune::run_windows(|_| {
         let options = options();
-        let (config, error) = config::Config::load();
-        let app = App::new(spec()).windowless();
+        let mut config = config::Config::load();
+        let plugins = plugins(
+            Apps::new(AppRoots::platform_default()),
+            std::mem::take(&mut config.clipboard),
+        );
+        let manifests: Vec<_> = plugins.iter().map(|p| p.manifest()).collect();
+        config.validate_plugins(&manifests);
+        let bindings = config.bindings(&manifests);
+        let mut app = App::new(spec()).windowless();
+        if config.capture_enabled(&manifests) {
+            app = app.on_clipboard_change(Shell::clipboard_changed);
+        }
         let handle = app.handle();
         let app = app
             .init(move || {
-                Shell::new(
-                    Some(handle),
-                    plugins(Apps::new(AppRoots::platform_default())),
-                    error,
-                )
+                let mut shell = Shell::new(Some(handle), plugins, config.errors);
+                shell.bindings = bindings;
+                shell
             })
             .global_shortcut(&config.hotkey, Shell::toggle)
             .on_focus(|s, focused, tx| {

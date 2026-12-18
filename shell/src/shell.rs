@@ -10,6 +10,7 @@ use rune::{
     OverlayPlacement, PhysicalKeyCode, ScreenEdge, TextEdit, Tx, Waker,
 };
 use std::{
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -64,6 +65,14 @@ impl ShortcutKey {
 
 /// UI-thread owner of the panel, plugin registry and current search generation.
 pub(crate) struct Shell {
+    pub streamer: bool,
+    pub root_hits: Vec<Hit>,
+    pub revealed_root: HashSet<ItemRef>,
+    pub revealed_commands: HashMap<CommandRef, HashSet<ItemKey>>,
+    pub seed_clipboard: bool,
+    pub capture: crate::capture::Capture,
+    pub bindings: Vec<(CommandRef, rune::Shortcut)>,
+    pub stack: Vec<crate::navigation::Frame>,
     pub input: TextEdit,
     pub list: Selection,
     pub icons: Option<ImageCache>,
@@ -76,7 +85,7 @@ pub(crate) struct Shell {
     pending: SearchState,
     search: Latest<Vec<Hit>>,
     version: u64,
-    error: Option<Hit>,
+    errors: Vec<Hit>,
 }
 
 /// Unix seconds shared by usage recording and ranking.
@@ -92,11 +101,17 @@ impl Shell {
     pub fn new(
         handle: Option<AppHandle<Self>>,
         plugins: Vec<Arc<dyn Plugin>>,
-        error: Option<String>,
+        errors: Vec<String>,
     ) -> Self {
         let fixture = handle.is_none();
         let workers = Arc::new(Workers {
             fixture,
+            sandbox: fixture.then(|| {
+                tempfile::tempdir().unwrap_or_else(|err| {
+                    eprintln!("Cannot isolate headless fixture data: {err}");
+                    std::process::exit(1)
+                })
+            }),
             ..Default::default()
         });
         let registry =
@@ -105,23 +120,35 @@ impl Shell {
         let history = (!fixture).then(|| Frecency::load(workers.data_dir().join("frecency.json")));
         let mut input = TextEdit::new("");
         input.focused = true;
-        let error = error.map(|message| {
-            let data = Item::new(
-                "config",
-                "Invalid config.toml",
-                Action::new("Show Error", Effect::Hud(message.clone())),
-            )
-            .subtitle(message.lines().next().unwrap_or_default());
-            Hit {
-                item: ItemRef {
-                    plugin: PluginId("shell"),
-                    key: data.key.clone(),
-                },
-                data: Arc::new(data),
-                score: i64::MAX,
-            }
-        });
+        let errors = errors
+            .into_iter()
+            .enumerate()
+            .map(|(i, message)| {
+                let data = Item::new(
+                    format!("config/{i}"),
+                    message.clone(),
+                    Action::new("Show Error", Effect::Hud(message.clone())),
+                )
+                .subtitle("config.toml");
+                Hit {
+                    item: ItemRef {
+                        plugin: PluginId("shell"),
+                        key: data.key.clone(),
+                    },
+                    data: Arc::new(data),
+                    score: i64::MAX,
+                }
+            })
+            .collect();
         Self {
+            root_hits: vec![],
+            revealed_root: HashSet::new(),
+            revealed_commands: HashMap::new(),
+            streamer: crate::streamer::load(&workers.data_dir()),
+            seed_clipboard: false,
+            capture: Default::default(),
+            bindings: vec![],
+            stack: vec![],
             input,
             list: Selection::default(),
             icons: None,
@@ -134,7 +161,7 @@ impl Shell {
             search,
             pending: SearchState::Current,
             version: 0,
-            error,
+            errors,
         }
     }
     /// Connect the waker before any plugin can publish.
@@ -142,6 +169,30 @@ impl Shell {
         self.icons = Some(ImageCache::new(wake.clone()));
         let _ = self.workers.wake.set(wake);
         self.registry.start();
+        self.publish_streamer();
+        if self.seed_clipboard {
+            fixture::seed_clipboard(self);
+        }
+        if let Some(handle) = self.handle.clone()
+            && !self.bindings.is_empty()
+        {
+            let bindings = std::mem::take(&mut self.bindings);
+            // Run after the windowless host has installed its shortcut backend.
+            handle.update(move |s, _| {
+                let Some(handle) = s.handle.clone() else {
+                    return;
+                };
+                s.workers.spawn(Box::new(move || {
+                    for (cmd, shortcut) in bindings {
+                        if let Err(e) =
+                            handle.register_shortcut(shortcut, move |s, tx| s.show_command(cmd, tx))
+                        {
+                            eprintln!("Cannot register {}.{}: {e}", cmd.plugin, cmd.command.0);
+                        }
+                    }
+                }));
+            });
+        }
         self.request();
         let _ = self.collect();
     }
@@ -156,8 +207,21 @@ impl Shell {
         if self.visible {
             return self.hide(tx);
         }
-        self.shown();
+        self.show(tx);
         self.request();
+    }
+    /// A command shortcut always opens a fresh view above a clean root.
+    pub fn show_command(&mut self, cmd: CommandRef, tx: &mut Tx) {
+        self.reset();
+        self.show(tx);
+        if !self.open_command(cmd, tx) {
+            self.request();
+        }
+    }
+    fn show(&mut self, tx: &mut Tx) {
+        if !self.visible {
+            self.shown();
+        }
         tx.focus_when_shown("query", false);
         if let Some(handle) = &self.handle {
             handle.place(
@@ -179,14 +243,25 @@ impl Shell {
     /// Discard transient state and invalidate any pending search.
     pub fn hide(&mut self, tx: &mut Tx) {
         self.visible = false;
-        self.hud = None;
-        self.input.clear();
-        self.list = Selection::default();
-        self.pending = SearchState::Current;
-        self.search.cancel();
+        self.reset();
         tx.close_window();
     }
-    fn request(&mut self) {
+    fn reset(&mut self) {
+        self.hud = None;
+        self.stack.clear();
+        self.root_hits.clear();
+        self.revealed_root.clear();
+        self.revealed_commands.clear();
+        self.input = TextEdit::new("");
+        self.input.focused = true;
+        self.list = Selection::default();
+        self.cancel_search();
+    }
+    pub(super) fn cancel_search(&mut self) {
+        self.pending = SearchState::Current;
+        self.search.cancel();
+    }
+    pub(super) fn request(&mut self) {
         self.version = self.registry.catalog_version();
         let usage = self
             .history
@@ -200,13 +275,12 @@ impl Shell {
     }
     fn collect(&mut self) -> Option<SearchState> {
         let mut hits = self.search.take()?;
-        if let Some(error) = &self.error {
-            hits.push(error.clone())
-        }
+        hits.extend(self.errors.iter().cloned());
         if !matches!(self.pending, SearchState::Current) {
             self.list = Selection::default();
         }
-        self.list.replace(hits);
+        self.root_hits = hits;
+        self.project_root();
         Some(std::mem::replace(&mut self.pending, SearchState::Current))
     }
     /// Never run a stale row when the editor submits ahead of the worker.
@@ -249,7 +323,15 @@ impl Shell {
     }
 
     /// Keep old rows painted until Latest delivers this edit's result.
-    pub fn changed(&mut self, _: &mut Tx) {
+    pub fn changed(&mut self, tx: &mut Tx) {
+        if let Some(frame) = self.stack.last_mut() {
+            frame.view.set_query(&self.input.text);
+            self.list.action = None;
+            self.hud = None;
+            self.refresh_view();
+            self.scroll(tx);
+            return;
+        }
         self.pending = SearchState::Edited;
         self.list.action = None;
         self.hud = None;
@@ -257,8 +339,13 @@ impl Shell {
     }
     /// Consume completed work before a newer catalog can invalidate it.
     pub fn poll(&mut self, _: f64, tx: &mut Tx) -> bool {
+        let view_updated = self.stack.last_mut().is_some_and(|frame| frame.view.poll());
+        if view_updated {
+            self.refresh_view();
+            self.scroll(tx);
+        }
         let completed = self.collect();
-        let updated = completed.is_some();
+        let updated = completed.is_some() || view_updated;
         if let Some(pending) = completed {
             self.scroll(tx);
             match pending {
@@ -269,7 +356,8 @@ impl Shell {
                 SearchState::Current | SearchState::Edited => {}
             }
         }
-        if self.visible && self.version != self.registry.catalog_version() {
+        if self.visible && self.stack.is_empty() && self.version != self.registry.catalog_version()
+        {
             self.request()
         }
         if self.hud.as_ref().is_some_and(|h| tx.clock() >= h.until) {
@@ -282,6 +370,9 @@ impl Shell {
     }
     /// Keep keyboard navigation visible in the active list.
     pub fn scroll(&self, tx: &mut Tx) {
+        if !self.stack.is_empty() {
+            tx.scroll_to_y("detail", 0.);
+        }
         if let Some(action) = self.list.action {
             tx.scroll_into_view(format!("action-{action}"))
         } else if self.list.selected().is_some() {

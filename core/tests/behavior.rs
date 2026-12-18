@@ -19,6 +19,12 @@ fn item(key: &str, title: &str) -> Item {
     Item::new(key, title, Action::new("Open", Effect::Hud(title.into())))
 }
 #[test]
+fn sensitivity_is_opt_in() {
+    let entry = item("clip", "Private text");
+    assert_eq!(entry.sensitive, None);
+    assert_eq!(entry.sensitive("Text").sensitive.as_deref(), Some("Text"));
+}
+#[test]
 fn keyword_requires_argument() {
     assert!(Query::new("  ").is_empty());
     assert_eq!(Query::new("web ").split_keyword(), None);

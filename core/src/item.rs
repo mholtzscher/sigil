@@ -37,6 +37,8 @@ pub struct Item {
     pub key: ItemKey,
     pub title: String,
     pub subtitle: Option<String>,
+    /// Safe stand-in title when masked, or None for ordinary items.
+    pub sensitive: Option<String>,
     pub keywords: Vec<String>,
     pub icon: Icon,
     pub accessories: Vec<Accessory>,
@@ -78,6 +80,8 @@ pub enum Effect {
     Hud(String),
     /// Hide the panel without performing another operation.
     Close,
+    /// Ask the shell to toggle launcher-wide streamer mode.
+    ToggleStreamerMode,
 }
 /// Icon source interpreted by the shell.
 #[derive(Clone, Debug)]
@@ -167,6 +171,7 @@ impl Item {
             key: key.into(),
             title: title.into(),
             subtitle: None,
+            sensitive: None,
             keywords: vec![],
             icon: Icon::None,
             accessories: vec![],
@@ -175,6 +180,12 @@ impl Item {
                 rest: vec![],
             },
         }
+    }
+    /// Mark this item sensitive with a safe stand-in title for masked display.
+    /// The subtitle and accessories stay visible and must contain no sensitive content.
+    pub fn sensitive(mut self, label: impl Into<String>) -> Self {
+        self.sensitive = Some(label.into());
+        self
     }
     pub fn subtitle(mut self, s: impl Into<String>) -> Self {
         self.subtitle = Some(s.into());

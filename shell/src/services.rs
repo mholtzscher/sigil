@@ -6,6 +6,7 @@ use std::{path::PathBuf, sync::OnceLock};
 pub(crate) struct Workers {
     pub wake: OnceLock<rune::Waker>,
     pub fixture: bool,
+    pub sandbox: Option<tempfile::TempDir>,
     /// Tests may hold work across frame boundaries and release it deterministically.
     #[cfg(test)]
     pub deferred: OnceLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
@@ -32,9 +33,15 @@ impl Services for Workers {
         }
     }
     fn data_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.sandbox {
+            return dir.path().join("data");
+        }
         dirs::data_dir().unwrap_or_default().join("launcher")
     }
     fn cache_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.sandbox {
+            return dir.path().join("cache");
+        }
         dirs::cache_dir().unwrap_or_default().join("launcher")
     }
 }

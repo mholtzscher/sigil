@@ -1,0 +1,513 @@
+use super::{Job, Settings, Snapshot};
+use launcher_core::Clip;
+use rusqlite::{Connection, params};
+use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::{
+    fs,
+    io::{Cursor, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+#[derive(Clone)]
+pub(super) struct Entry {
+    pub id: String,
+    hash: String,
+    pub kind: &'static str,
+    pub clip: Arc<Clip>,
+    pub search: Arc<str>,
+    pub path: Option<PathBuf>,
+    pub image_size: u64,
+    pub dimensions: Option<(u32, u32)>,
+    pub created: i64,
+    pub used: i64,
+}
+pub(super) struct Store {
+    db: Connection,
+    images: PathBuf,
+    pub private: bool,
+    serial: i64,
+    saved: Vec<Entry>,
+    temporary: Vec<Entry>,
+}
+
+fn private_dir(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.recursive(true).create(path)?;
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn private_file(path: &Path) -> Result<()> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err("Expected a regular clipboard file".into());
+    }
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn open_db(dir: &Path) -> Result<Connection> {
+    let path = dir.join("history.sqlite3");
+    #[cfg(unix)]
+    {
+        if !path.try_exists()? {
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)?;
+        }
+        private_file(&path)?;
+        // SQLite creates new WAL and shared-memory files with the DB's mode.
+        for name in [
+            "history.sqlite3-wal",
+            "history.sqlite3-shm",
+            "history.sqlite3-journal",
+        ] {
+            let sidecar = dir.join(name);
+            if sidecar.try_exists()? {
+                private_file(&sidecar)?;
+            }
+        }
+    }
+    let db = Connection::open(path)?;
+    db.pragma_update(None, "secure_delete", true)?;
+    Ok(db)
+}
+
+fn write_image(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp = path.with_extension("png.tmp");
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.write(true).create_new(true).open(&temp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+fn image_identity(bytes: &[u8]) -> Result<(String, (u32, u32))> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info()?;
+    let (width, height) = reader.info().size();
+    let (color, depth) = reader.output_color_type();
+    let mut digest = Sha256::new();
+    // A non-UTF8 discriminator keeps binary identities distinct from exact text.
+    digest.update(b"\xffimage\0");
+    digest.update(width.to_be_bytes());
+    digest.update(height.to_be_bytes());
+
+    // Normalize to RGBA16, retaining low bits and treating e.g. 8-bit 0xab
+    // and 16-bit 0xabab as the same sample.
+    let mut rgba = Vec::new();
+    let mut hash_row = |row: &[u8]| -> Result<()> {
+        rgba.clear();
+        let stride = if depth == png::BitDepth::Sixteen {
+            2
+        } else {
+            1
+        };
+        for pixel in row.chunks_exact(color.samples() * stride) {
+            let sample = |i: usize| {
+                if stride == 1 {
+                    [pixel[i]; 2]
+                } else {
+                    [pixel[2 * i], pixel[2 * i + 1]]
+                }
+            };
+            let v = sample(0);
+            let opaque = [255; 2];
+            let channels = match color {
+                png::ColorType::Rgba => [v, sample(1), sample(2), sample(3)],
+                png::ColorType::Rgb => [v, sample(1), sample(2), opaque],
+                png::ColorType::Grayscale => [v, v, v, opaque],
+                png::ColorType::GrayscaleAlpha => [v, v, v, sample(1)],
+                png::ColorType::Indexed => return Err("Unexpanded PNG palette".into()),
+            };
+            rgba.extend_from_slice(channels.as_flattened());
+        }
+        digest.update(&rgba);
+        Ok(())
+    };
+    if reader.info().interlaced {
+        // Adam7 needs a full frame for row ordering. Bound decompression memory.
+        let size = reader
+            .output_buffer_size()
+            .filter(|&n| n <= 256 * 1024 * 1024)
+            .ok_or("Interlaced PNG decoded size exceeds limit")?;
+        let mut buf = vec![0; size];
+        let info = reader.next_frame(&mut buf)?;
+        for row in buf[..info.buffer_size()].chunks_exact(info.line_size) {
+            hash_row(row)?;
+        }
+    } else {
+        while let Some(row) = reader.next_row()? {
+            hash_row(row.data())?;
+        }
+    }
+    reader.finish()?;
+    Ok((format!("{:x}", digest.finalize()), (width, height)))
+}
+
+// Build once on the worker; snapshots share the resulting allocation.
+fn search_text(clip: &Clip) -> Arc<str> {
+    const LIMIT: usize = 64 * 1024;
+    let mut text = String::new();
+    let fields = clip
+        .url
+        .iter()
+        .map(|s| std::borrow::Cow::Borrowed(s.as_str()))
+        .chain(
+            clip.files
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy()),
+        )
+        .chain(
+            clip.text
+                .iter()
+                .map(|s| std::borrow::Cow::Borrowed(s.as_str())),
+        );
+    for field in fields {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        let remaining = LIMIT - text.len();
+        text.push_str(&field[..field.floor_char_boundary(remaining)]);
+        if field.len() >= remaining {
+            break;
+        }
+    }
+    let mut lower = text.to_lowercase();
+    lower.truncate(lower.floor_char_boundary(LIMIT));
+    lower.into()
+}
+
+impl Entry {
+    fn capture(clip: Clip, now: i64) -> Result<Option<Self>> {
+        let mut dimensions = None;
+        let (kind, hash) = if let Some(bytes) = &clip.image_png {
+            let (hash, dims) = image_identity(bytes)?;
+            dimensions = Some(dims);
+            ("image", hash)
+        } else if !clip.files.is_empty() {
+            let mut digest = Sha256::new();
+            digest.update(b"\xfffiles\0");
+            for path in &clip.files {
+                digest.update(path.as_os_str().as_encoded_bytes());
+                digest.update([0]);
+            }
+            ("files", format!("{:x}", digest.finalize()))
+        } else if let Some(url) = clip.url.as_ref().filter(|u| !u.is_empty()) {
+            (
+                "url",
+                format!(
+                    "{:x}",
+                    Sha256::digest([b"\xffurl\0", url.as_bytes()].concat())
+                ),
+            )
+        } else if let Some(text) = clip.text.as_ref().filter(|t| !t.is_empty()) {
+            ("text", format!("{:x}", Sha256::digest(text)))
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            id: String::new(),
+            hash,
+            kind,
+            image_size: clip
+                .image_png
+                .as_ref()
+                .map_or(0, |bytes| bytes.len() as u64),
+            search: search_text(&clip),
+            clip: Arc::new(clip),
+            dimensions,
+            path: None,
+            created: now,
+            used: now,
+        }))
+    }
+}
+
+impl Store {
+    pub fn open(dir: PathBuf, settings: &Settings, now: i64) -> Result<Self> {
+        let images = dir.join("images");
+        private_dir(&dir)?;
+        private_dir(&images)?;
+        let db = open_db(&dir)?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        match version {
+            0 => db.execute_batch(
+                "BEGIN;
+                CREATE TABLE history(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT UNIQUE NOT NULL,
+                    kind TEXT NOT NULL, text TEXT, html TEXT, url TEXT, files TEXT NOT NULL,
+                    image_file TEXT, source_app TEXT, created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL,
+                    sequence INTEGER NOT NULL,width INTEGER,height INTEGER);
+                CREATE TABLE settings(incognito INTEGER NOT NULL);
+                INSERT INTO settings VALUES(0);
+                PRAGMA user_version=1; COMMIT;",
+            )?,
+            1 => (),
+            _ => return Err("Unsupported clipboard schema".into()),
+        }
+        let private = db.query_row("SELECT incognito FROM settings", [], |r| r.get(0))?;
+        let mut store = Self {
+            db,
+            images,
+            private,
+            serial: 0,
+            saved: vec![],
+            temporary: vec![],
+        };
+        store.load()?;
+        store.prune(settings, now)?;
+        Ok(store)
+    }
+
+    fn load(&mut self) -> Result<()> {
+        let mut stmt = self.db.prepare(
+            "SELECT id,hash,kind,text,html,url,files,source_app,created_at,last_used_at,sequence,width,height
+            FROM history ORDER BY last_used_at DESC,sequence DESC",
+        )?;
+        let mut invalid = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let hash: String = row.get(1)?;
+            let kind = match row.get::<_, String>(2)?.as_str() {
+                "text" => "text",
+                "files" => "files",
+                "url" => "url",
+                "image" => "image",
+                _ => {
+                    invalid.push(row.get::<_, i64>(0)?);
+                    continue;
+                }
+            };
+            let clip = Clip {
+                text: row.get(3)?,
+                html: row
+                    .get::<_, Option<String>>(4)?
+                    .filter(|h| h.len() <= super::TEXT_LIMIT),
+                url: row.get(5)?,
+                files: serde_json::from_str(&row.get::<_, String>(6)?)?,
+                source_app: row.get(7)?,
+                ..Default::default()
+            };
+            let mut path = None;
+            let mut image_size = 0;
+            let mut dimensions = None;
+            if kind == "image" {
+                if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    invalid.push(row.get::<_, i64>(0)?);
+                    continue;
+                }
+                let file = self.images.join(format!("{hash}.png"));
+                if !file.try_exists()? {
+                    invalid.push(row.get::<_, i64>(0)?);
+                    continue;
+                }
+                private_file(&file)?;
+                image_size = fs::metadata(&file)?.len();
+                if image_size > super::IMAGE_LIMIT as u64 {
+                    invalid.push(row.get::<_, i64>(0)?);
+                    continue;
+                }
+                path = Some(file);
+                dimensions = Some((row.get(11)?, row.get(12)?));
+            }
+            self.serial = self.serial.max(row.get(10)?);
+            self.saved.push(Entry {
+                id: row.get::<_, i64>(0)?.to_string(),
+                hash,
+                kind,
+                search: search_text(&clip),
+                clip: Arc::new(clip),
+                path,
+                image_size,
+                dimensions,
+                created: row.get(8)?,
+                used: row.get(9)?,
+            });
+        }
+        for id in invalid {
+            self.db.execute("DELETE FROM history WHERE id=?", [id])?;
+        }
+        for file in fs::read_dir(&self.images)? {
+            let path = file?.path();
+            if path.to_string_lossy().ends_with(".png.tmp")
+                || path.extension().is_some_and(|ext| ext == "png")
+                    && !self.saved.iter().any(|e| e.path.as_ref() == Some(&path))
+            {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Arc::new(self.temporary.iter().chain(&self.saved).cloned().collect())
+    }
+
+    pub fn update(&mut self, job: Job, settings: &Settings) -> Result<()> {
+        self.serial += 1;
+        match job {
+            Job::Start => (),
+            Job::Prune(now) => self.prune(settings, now)?,
+            Job::Toggle(on) => {
+                self.private = on;
+                if !on {
+                    self.temporary.clear()
+                }
+                self.db.execute("UPDATE settings SET incognito=?", [on])?;
+            }
+            Job::Capture(clip, now) => {
+                let Some(mut entry) = Entry::capture(clip, now)? else {
+                    return Ok(());
+                };
+                if let Some(index) = self.active().iter().position(|e| e.hash == entry.hash) {
+                    self.bump(index, now)?;
+                } else if self.private {
+                    entry.id = format!("i{}", self.serial);
+                    place(&mut self.temporary, entry);
+                } else {
+                    self.insert(entry)?;
+                }
+                self.prune(settings, now)?;
+            }
+            Job::Bump(id, now) => {
+                if let Some(index) = self.active().iter().position(|e| e.id == id) {
+                    self.bump(index, now)?;
+                }
+            }
+            Job::Delete(id) => {
+                self.temporary.retain(|e| e.id != id);
+                if let Some(i) = self.saved.iter().position(|e| e.id == id) {
+                    self.remove(i..i + 1)?
+                }
+            }
+            Job::Clear => {
+                self.temporary.clear();
+                self.remove(0..self.saved.len())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, mut entry: Entry) -> Result<()> {
+        let c = Arc::make_mut(&mut entry.clip);
+        let files = serde_json::to_string(&c.files)?;
+        let name = c.image_png.as_ref().map(|_| format!("{}.png", entry.hash));
+        if let (Some(name), Some(bytes)) = (&name, c.image_png.take()) {
+            let path = self.images.join(name);
+            write_image(&path, &bytes)?;
+            entry.path = Some(path);
+        }
+        let result = self.db.execute(
+            "INSERT INTO history(hash,kind,text,html,url,files,image_file,source_app,
+                created_at,last_used_at,sequence,width,height)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,?11,?12)",
+            params![
+                entry.hash,
+                entry.kind,
+                c.text,
+                c.html,
+                c.url,
+                files,
+                name,
+                c.source_app,
+                entry.created,
+                self.serial,
+                entry.dimensions.map(|d| d.0),
+                entry.dimensions.map(|d| d.1)
+            ],
+        );
+        if let Err(err) = result {
+            if let Some(path) = entry.path {
+                let _ = fs::remove_file(path);
+            }
+            return Err(err.into());
+        }
+        entry.id = self.db.last_insert_rowid().to_string();
+        place(&mut self.saved, entry);
+        Ok(())
+    }
+    fn prune(&mut self, settings: &Settings, now: i64) -> Result<()> {
+        let cutoff = now.saturating_sub(i64::from(settings.max_age_days) * 86400);
+        let limit = settings.max_entries.map_or(usize::MAX, |n| n as usize);
+        let keep = |entries: &[Entry]| entries.partition_point(|e| e.used >= cutoff).min(limit);
+        self.temporary.truncate(keep(&self.temporary));
+        self.remove(keep(&self.saved)..self.saved.len())
+    }
+
+    fn active(&self) -> &[Entry] {
+        if self.private {
+            &self.temporary
+        } else {
+            &self.saved
+        }
+    }
+
+    fn bump(&mut self, index: usize, now: i64) -> Result<()> {
+        let entries = if self.private {
+            &mut self.temporary
+        } else {
+            self.db.execute(
+                "UPDATE history SET last_used_at=?,sequence=? WHERE id=?",
+                params![now, self.serial, self.saved[index].id],
+            )?;
+            &mut self.saved
+        };
+        let mut entry = entries.remove(index);
+        entry.used = now;
+        place(entries, entry);
+        Ok(())
+    }
+    fn remove(&mut self, range: std::ops::Range<usize>) -> Result<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let tx = self.db.transaction()?;
+        for e in &self.saved[range.clone()] {
+            tx.execute("DELETE FROM history WHERE id=?", [&e.id])?;
+        }
+        tx.commit()?;
+        for e in self.saved.drain(range) {
+            if let Some(path) = e.path
+                && let Err(err) = fs::remove_file(path)
+            {
+                eprintln!("Clipboard image removal failed: {err}");
+            }
+        }
+        Ok(())
+    }
+}
+fn place(entries: &mut Vec<Entry>, entry: Entry) {
+    entries.insert(entries.partition_point(|e| e.used > entry.used), entry);
+}
+
+#[cfg(test)]
+#[test]
+fn secure_delete_is_enabled_on_history_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_db(dir.path()).unwrap();
+    let enabled: i64 = db
+        .query_row("PRAGMA secure_delete", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(enabled, 1);
+}

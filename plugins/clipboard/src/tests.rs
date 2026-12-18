@@ -1,0 +1,717 @@
+use super::*;
+use rusqlite::Connection;
+use std::{path::PathBuf, sync::atomic::AtomicI64};
+use tempfile::TempDir;
+
+const ID: PluginId = PluginId("clipboard");
+struct Inline(PathBuf);
+impl Services for Inline {
+    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
+        job()
+    }
+    fn wake(&self) {}
+    fn data_dir(&self) -> PathBuf {
+        self.0.clone()
+    }
+    fn cache_dir(&self) -> PathBuf {
+        unreachable!()
+    }
+}
+fn toggle_item(registry: &Registry) -> Hit {
+    registry.search_job(Query::new("private"), Default::default(), 10)()
+        .into_iter()
+        .find(|h| h.item.plugin == ID)
+        .expect("published incognito toggle")
+}
+fn run_toggle(registry: &Registry) {
+    let hit = toggle_item(registry);
+    let action = hit.data.actions.primary();
+    assert_eq!(action.title, hit.data.title);
+    let Run::Plugin(payload) = &action.run else {
+        panic!()
+    };
+    let result = registry.perform(&hit.item, payload.clone());
+    assert!(matches!(result,Outcome::Done(e) if matches!(e.as_slice(),[Effect::Hud(_)])));
+}
+struct Test {
+    registry: Registry,
+    clock: Arc<AtomicI64>,
+    view: Box<dyn View>,
+    dir: TempDir,
+}
+impl Test {
+    fn new(settings: Settings) -> Self {
+        Self::open(tempfile::tempdir().unwrap(), settings, 100)
+    }
+    fn open(dir: TempDir, settings: Settings, time: i64) -> Self {
+        let clock = Arc::new(AtomicI64::new(time));
+        let now = clock.clone();
+        let plugin = Clipboard::with_clock(settings, move || now.load(Ordering::Relaxed));
+        let registry =
+            Registry::new(vec![Arc::new(plugin)], Arc::new(Inline(dir.path().into()))).unwrap();
+        registry.start();
+        let view = registry
+            .open(&CommandRef {
+                plugin: ID,
+                command: CommandId("history"),
+            })
+            .unwrap();
+        Self {
+            registry,
+            clock,
+            view,
+            dir,
+        }
+    }
+    fn capture(&mut self, c: Clip) {
+        self.clock.fetch_add(1, Ordering::Relaxed);
+        self.registry.dispatch(&Event::ClipboardChanged(c));
+        self.view.poll();
+    }
+    fn sections(&self) -> &[Section] {
+        let Screen::List { sections } = self.view.screen() else {
+            panic!()
+        };
+        sections
+    }
+    fn titles(&self) -> Vec<&str> {
+        self.sections()
+            .iter()
+            .flat_map(|s| s.items.iter().map(|i| i.title.as_str()))
+            .collect()
+    }
+    fn action(&mut self, item_title: &str, title: &str) -> Vec<Effect> {
+        let item = self
+            .sections()
+            .iter()
+            .rev()
+            .flat_map(|s| &s.items)
+            .find(|i| i.title == item_title)
+            .expect("published item");
+        let action = item
+            .actions
+            .iter()
+            .find(|a| a.title == title)
+            .expect("published action");
+        let shortcut = match title {
+            "Paste" => {
+                assert_eq!(item.actions.primary().title, "Paste");
+                None
+            }
+            "Copy" => Some(Shortcut("cmd+enter")),
+            "Delete" => Some(Shortcut("ctrl+x")),
+            "Delete All History" => Some(Shortcut("ctrl+shift+x")),
+            _ => panic!("unexpected action"),
+        };
+        assert_eq!(action.shortcut, shortcut);
+        let Run::Plugin(payload) = action.run.clone() else {
+            panic!()
+        };
+        self.clock.fetch_add(1, Ordering::Relaxed);
+        let Outcome::Done(effects) = self.view.perform(payload, &self.registry.host(ID)) else {
+            panic!()
+        };
+        self.view.poll();
+        effects
+    }
+    fn toggle(&mut self) {
+        let before = toggle_item(&self.registry);
+        let expected = match before.data.title.as_str() {
+            "Turn Clipboard Incognito On" => "Turn Clipboard Incognito Off",
+            "Turn Clipboard Incognito Off" => "Turn Clipboard Incognito On",
+            _ => panic!("unexpected toggle"),
+        };
+        run_toggle(&self.registry);
+        assert_eq!(toggle_item(&self.registry).data.title, expected);
+        assert!(self.view.poll());
+    }
+    fn db(&self) -> Connection {
+        Connection::open(self.dir.path().join("clipboard/history.sqlite3")).unwrap()
+    }
+    fn rows(&self) -> Vec<(i64, i64)> {
+        self.db()
+            .prepare("SELECT created_at,last_used_at FROM history ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+    fn images(&self) -> usize {
+        std::fs::read_dir(self.dir.path().join("clipboard/images"))
+            .unwrap()
+            .count()
+    }
+}
+fn image(alpha: bool) -> Clip {
+    let mut bytes = vec![];
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+        encoder.set_color(if alpha {
+            png::ColorType::Rgba
+        } else {
+            png::ColorType::Rgb
+        });
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(if alpha {
+                &[10, 20, 30, 255]
+            } else {
+                &[10, 20, 30]
+            })
+            .unwrap();
+    }
+    Clip {
+        image_png: Some(bytes.into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn dedup_and_actions() {
+    let mut t = Test::new(Settings::default());
+    assert!(!t.view.poll());
+    t.capture(Clip::text("first"));
+    t.capture(Clip::text("second"));
+    t.capture(Clip {
+        source_app: Some("other".into()),
+        ..Clip::text("first")
+    });
+    assert_eq!(t.titles(), ["first", "second"]);
+    assert_eq!(t.rows(), [(101, 103), (102, 102)]);
+    assert!(
+        matches!(&t.action("second","Paste")[..],[Effect::Paste(c)] if c.text.as_deref()==Some("second"))
+    );
+    assert_eq!(t.titles(), ["second", "first"]);
+    assert!(
+        matches!(&t.action("first","Copy")[..],[Effect::Copy(c)] if c.text.as_deref()==Some("first"))
+    );
+    assert_eq!(t.rows(), [(101, 105), (102, 104)]);
+    assert!(t.action("first", "Delete").is_empty());
+    assert_eq!(t.titles(), ["second"]);
+    assert!(t.action("second", "Delete All History").is_empty());
+    assert!(t.rows().is_empty());
+}
+
+#[test]
+fn pixels_retention_and_restart() {
+    let settings = || Settings {
+        max_entries: Some(2),
+        max_age_days: 1,
+        ..Default::default()
+    };
+    let mut t = Test::new(settings());
+    t.capture(image(false));
+    t.capture(image(true));
+    assert_eq!(t.rows(), [(101, 102)]);
+    assert_eq!(t.images(), 1);
+    t.capture(Clip::text("a"));
+    t.capture(Clip::text("b"));
+    assert_eq!(t.images(), 0);
+    t.capture(image(true));
+    let mut t = Test::open(t.dir, settings(), 105);
+    assert_eq!(t.titles(), ["Image (1x1)", "b"]);
+    let detail = t.view.detail(&t.sections()[0].items[0].key).unwrap();
+    assert!(matches!(detail.image,Some(ImageSrc::File(path)) if path.exists()));
+    t.clock.store(86505, Ordering::Relaxed);
+    t.capture(Clip::text("new"));
+    assert_eq!(t.images(), 0);
+    assert_eq!(t.titles(), ["new"]);
+    t.capture(image(true));
+    let t = Test::open(t.dir, settings(), 200000);
+    assert!(t.rows().is_empty());
+    assert_eq!(t.images(), 0);
+}
+
+#[test]
+fn private_isolation() {
+    let mut t = Test::new(Settings::default());
+    t.capture(Clip::text("saved"));
+    t.toggle();
+    t.capture(Clip::text("saved"));
+    t.capture(image(true));
+    t.capture(Clip::text("saved"));
+    assert_eq!(t.titles(), ["saved", "Image (1x1)", "saved"]);
+    assert_eq!(t.sections()[0].title.as_deref(), Some("Incognito"));
+    assert_eq!(t.sections()[1].title.as_deref(), Some("History"));
+    let id = t.sections()[0].items[1].key.clone();
+    assert!(t.view.detail(&id).unwrap().image.is_none());
+    assert!(
+        matches!(&t.action("Image (1x1)","Copy")[..],[Effect::Copy(c)] if c.image_png.is_some())
+    );
+    assert_eq!(t.titles()[0], "Image (1x1)");
+    t.action("saved", "Paste");
+    assert_eq!(t.rows(), [(101, 101)]);
+    assert_eq!(t.images(), 0);
+    let mut t = Test::open(t.dir, Settings::default(), 110);
+    assert_eq!(t.titles(), ["saved"]);
+    t.capture(Clip::text("temporary"));
+    assert_eq!(t.rows(), [(101, 101)]);
+    t.toggle();
+    assert_eq!(t.titles(), ["saved"]);
+    t.capture(Clip::text("normal"));
+    assert_eq!(t.rows().len(), 2);
+    t.toggle();
+    t.capture(image(true));
+    t.action("Image (1x1)", "Delete All History");
+    assert!(t.titles().is_empty());
+    assert!(t.rows().is_empty());
+}
+
+#[test]
+fn settings_and_exclusions() {
+    let settings: Settings = serde_json::from_str(r#"{"ignore_apps":["secret"]}"#).unwrap();
+    assert_eq!(settings.max_age_days, 30);
+    assert_eq!(settings.max_entries, None);
+    assert!(serde_json::from_str::<Settings>(r#"{"unknown":0}"#).is_err());
+    let mut t = Test::new(settings);
+    t.capture(Clip::text(""));
+    t.capture(Clip::text("x".repeat(1024 * 1024 + 1)));
+    t.capture(Clip {
+        concealed: true,
+        ..Clip::text("private")
+    });
+    t.capture(Clip {
+        source_app: Some("secret".into()),
+        ..image(true)
+    });
+    assert!(t.rows().is_empty());
+    assert_eq!(t.images(), 0);
+}
+
+#[test]
+fn precedence_and_search() {
+    let mut t = Test::new(Settings::default());
+    let mut c = Clip::text("alpha\nsecond line");
+    t.capture(c.clone());
+    c.url = Some("https://example.com".into());
+    t.capture(c.clone());
+    c.files = vec!["/a/Notes.txt".into(), "/b/README".into()];
+    t.capture(c.clone());
+    c.files.reverse();
+    t.capture(c.clone());
+    c.image_png = image(true).image_png;
+    t.capture(c);
+    assert_eq!(
+        t.titles(),
+        [
+            "Image (1x1)",
+            "README, Notes.txt",
+            "Notes.txt, README",
+            "https://example.com",
+            "alpha"
+        ]
+    );
+    for (q, n) in [
+        ("SECOND", 5),
+        ("Image", 1),
+        ("EXAMPLE", 4),
+        ("notes", 3),
+        ("missing", 0),
+    ] {
+        t.view.set_query(q);
+        assert_eq!(t.titles().len(), n);
+    }
+    t.view.set_query("");
+    t.action("Image (1x1)", "Delete");
+    assert_eq!(t.images(), 0);
+}
+
+#[test]
+fn queued_events_keep_their_capture_mode() {
+    type Task = Box<dyn FnOnce() + Send>;
+    struct Deferred(PathBuf, Mutex<Vec<Task>>);
+    impl Services for Deferred {
+        fn spawn(&self, job: Task) {
+            self.1.lock().unwrap().push(job);
+        }
+        fn wake(&self) {}
+        fn data_dir(&self) -> PathBuf {
+            self.0.clone()
+        }
+        fn cache_dir(&self) -> PathBuf {
+            unreachable!()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let services = Arc::new(Deferred(dir.path().into(), Mutex::default()));
+    let registry = Registry::new(
+        vec![Arc::new(Clipboard::with_clock(Settings::default(), || 100))],
+        services.clone(),
+    )
+    .unwrap();
+    let drain = || {
+        let task = services.1.lock().unwrap().pop().unwrap();
+        task();
+        assert!(services.1.lock().unwrap().is_empty());
+    };
+    registry.start();
+    drain();
+    let toggle = || run_toggle(&registry);
+    registry.dispatch(&Event::ClipboardChanged(Clip::text("before")));
+    toggle();
+    registry.dispatch(&Event::ClipboardChanged(Clip::text("secret")));
+    toggle();
+    registry.dispatch(&Event::ClipboardChanged(Clip::text("after")));
+    drain();
+    let db = Connection::open(dir.path().join("clipboard/history.sqlite3")).unwrap();
+    let values: String = db
+        .query_row(
+            "SELECT group_concat(text, ',' ORDER BY sequence DESC) FROM history",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(values, "after,before");
+}
+
+#[test]
+fn saved_images_read_on_demand() {
+    let mut t = Test::new(Settings::default());
+    let original = image(false);
+    let bytes = original.image_png.clone().unwrap();
+    t.capture(original);
+    let detail = t.view.detail(&t.sections()[0].items[0].key).unwrap();
+    assert!(
+        detail
+            .metadata
+            .contains(&("Size".into(), format!("{} bytes", bytes.len())))
+    );
+    let Some(ImageSrc::File(path)) = detail.image else {
+        panic!()
+    };
+    let replacement = image(true).image_png.unwrap();
+    assert_ne!(bytes, replacement);
+    std::fs::write(&path, &replacement).unwrap();
+    assert!(
+        matches!(t.action("Image (1x1)","Paste").as_slice(), [Effect::Paste(c)] if c.image_png.as_ref()==Some(&replacement))
+    );
+
+    let mut t = Test::open(t.dir, Settings::default(), 110);
+    let detail = t.view.detail(&t.sections()[0].items[0].key).unwrap();
+    assert!(
+        detail
+            .metadata
+            .contains(&("Size".into(), format!("{} bytes", replacement.len())))
+    );
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(
+        matches!(t.action("Image (1x1)","Copy").as_slice(), [Effect::Copy(c)] if c.image_png.as_ref()==Some(&bytes))
+    );
+    let before = t.rows();
+    std::fs::remove_file(path).unwrap();
+    for action in ["Paste", "Copy"] {
+        assert!(matches!(
+            t.action("Image (1x1)", action).as_slice(),
+            [Effect::Hud(_)]
+        ));
+    }
+    assert_eq!(t.rows(), before);
+}
+
+#[test]
+fn sensitive_labels_and_safe_accessories() {
+    let mut t = Test::new(Settings::default());
+    for private in [false, true] {
+        if private {
+            t.toggle();
+        }
+        for mut clip in [
+            Clip::text("secret"),
+            image(true),
+            Clip {
+                url: Some("https://secret.example".into()),
+                ..Clip::default()
+            },
+            Clip {
+                files: vec!["/secret.txt".into()],
+                ..Clip::default()
+            },
+        ] {
+            clip.source_app = Some("org.example".into());
+            t.capture(clip);
+        }
+    }
+    assert_eq!(t.sections().len(), 2);
+    for section in t.sections() {
+        let labels: Vec<_> = section
+            .items
+            .iter()
+            .map(|item| item.sensitive.as_deref().unwrap())
+            .collect();
+        assert_eq!(labels, ["Files", "Link", "Image", "Text"]);
+        for item in &section.items {
+            assert_eq!(item.subtitle.as_deref(), Some("Just now"));
+            let accessories = item.accessories.as_slice();
+            if section.title.as_deref() == Some("Incognito") {
+                assert!(
+                    matches!(accessories,[Accessory::Tag(tag),Accessory::Text(source)] if tag=="Incognito" && source=="org.example")
+                );
+            } else {
+                assert!(matches!(accessories,[Accessory::Text(source)] if source=="org.example"));
+            }
+        }
+    }
+}
+
+#[test]
+fn saved_snapshots_exclude_png_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings::default();
+    let open = || Store::open(dir.path().into(), &settings, 100).unwrap();
+    let mut store = open();
+    store
+        .update(Job::Capture(image(true), 100), &settings)
+        .unwrap();
+    assert!(store.snapshot()[0].clip.image_png.is_none());
+    drop(store);
+    let mut store = open();
+    assert!(store.snapshot()[0].clip.image_png.is_none());
+    store.update(Job::Toggle(true), &settings).unwrap();
+    store
+        .update(Job::Capture(image(true), 101), &settings)
+        .unwrap();
+    let snapshot = store.snapshot();
+    assert!(snapshot[0].clip.image_png.is_some());
+    assert!(snapshot[0].path.is_none());
+    assert!(snapshot[1].clip.image_png.is_none());
+}
+
+#[test]
+fn missing_images_do_not_consume_retention_slots() {
+    let mut t = Test::new(Settings::default());
+    t.capture(Clip::text("keep"));
+    t.capture(image(false));
+    let Some(ImageSrc::File(path)) = t.view.detail(&t.sections()[0].items[0].key).unwrap().image
+    else {
+        panic!()
+    };
+    std::fs::remove_file(path).unwrap();
+    let t = Test::open(
+        t.dir,
+        Settings {
+            max_entries: Some(1),
+            ..Default::default()
+        },
+        110,
+    );
+    assert_eq!(t.titles(), ["keep"]);
+    assert_eq!(t.rows(), [(101, 101)]);
+}
+
+#[test]
+fn retention_on_capture_panel_and_view_open() {
+    let mut t = Test::new(Settings {
+        max_age_days: 1,
+        max_entries: Some(1),
+        ..Default::default()
+    });
+    t.capture(Clip::text("saved"));
+    t.toggle();
+    t.capture(Clip::text("older"));
+    t.capture(Clip::text("newer"));
+    assert_eq!(t.titles(), ["newer", "saved"]);
+    t.clock.store(86_503, Ordering::Relaxed);
+    t.registry.dispatch(&Event::PanelShown);
+    assert!(t.view.poll());
+    assert_eq!(t.titles(), ["newer"]);
+    assert!(t.rows().is_empty());
+    t.clock.fetch_add(1, Ordering::Relaxed);
+    t.view = t
+        .registry
+        .open(&CommandRef {
+            plugin: ID,
+            command: CommandId("history"),
+        })
+        .unwrap();
+    assert!(t.titles().is_empty());
+    t.capture(Clip::text("expires"));
+    t.clock.fetch_add(86_400, Ordering::Relaxed);
+    t.capture(Clip::text("fresh"));
+    assert_eq!(t.titles(), ["fresh"]);
+}
+
+#[test]
+fn rejected_spawn_releases_drainer() {
+    struct RejectFirst(PathBuf, AtomicBool);
+    impl Services for RejectFirst {
+        fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
+            if !self.1.swap(false, Ordering::Relaxed) {
+                job()
+            }
+        }
+        fn wake(&self) {}
+        fn data_dir(&self) -> PathBuf {
+            self.0.clone()
+        }
+        fn cache_dir(&self) -> PathBuf {
+            unreachable!()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Registry::new(
+        vec![Arc::new(Clipboard::new(Settings::default()))],
+        Arc::new(RejectFirst(dir.path().into(), AtomicBool::new(true))),
+    )
+    .unwrap();
+    registry.start();
+    assert!(!dir.path().join("clipboard/history.sqlite3").exists());
+    registry.dispatch(&Event::ClipboardChanged(Clip::text("accepted")));
+    let view = registry
+        .open(&CommandRef {
+            plugin: ID,
+            command: CommandId("history"),
+        })
+        .unwrap();
+    let Screen::List { sections } = view.screen() else {
+        panic!()
+    };
+    assert_eq!(sections[0].items[0].title, "accepted");
+}
+
+#[test]
+fn failed_toggle_save_keeps_session_private_and_warns() {
+    let mut t = Test::new(Settings::default());
+    t.db()
+        .execute_batch(
+            "CREATE TRIGGER reject_flag BEFORE UPDATE ON settings
+        BEGIN SELECT RAISE(FAIL, 'settings locked'); END;",
+        )
+        .unwrap();
+    t.toggle();
+    let hit = toggle_item(&t.registry);
+    assert_eq!(hit.data.title, "Turn Clipboard Incognito Off");
+    assert_eq!(hit.data.subtitle.as_deref(), Some("Setting not saved"));
+    t.capture(image(true));
+    assert_eq!(t.titles(), ["Image (1x1)"]);
+    assert_eq!(t.images(), 0);
+    assert!(t.rows().is_empty());
+    t.db().execute_batch("DROP TRIGGER reject_flag").unwrap();
+    t.toggle();
+    assert!(toggle_item(&t.registry).data.subtitle.is_none());
+    assert!(t.titles().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn private_storage_modes_and_upgrade() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let mut t = Test::new(Settings::default());
+    t.capture(image(true));
+    let dir = t.dir.path().join("clipboard");
+    let images = dir.join("images");
+    let png = fs::read_dir(&images)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(png.extension().unwrap(), "png");
+    assert_eq!(t.images(), 1);
+    let paths = [
+        (dir.clone(), 0o700),
+        (images, 0o700),
+        (png, 0o600),
+        (dir.join("history.sqlite3"), 0o600),
+    ];
+    let check = || {
+        for (path, mode) in &paths {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                *mode
+            );
+        }
+    };
+    check();
+    for (path, _) in &paths {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    let reopened = Test::open(t.dir, Settings::default(), 110);
+    assert_eq!(reopened.images(), 1);
+    check();
+}
+
+#[test]
+fn capture_ignores_custom_and_drops_only_oversized_html() {
+    let mut t = Test::new(Settings::default());
+    for private in [false, true] {
+        if private {
+            t.toggle();
+        }
+        let text = if private { "private" } else { "normal" };
+        t.capture(Clip {
+            custom: vec![("org.nspasteboard.TransientType".into(), Arc::default())],
+            html: Some("a".repeat(TEXT_LIMIT + 1)),
+            ..Clip::text(text)
+        });
+        assert!(matches!(t.action(text,"Copy").as_slice(),
+            [Effect::Copy(c)] if c.custom.is_empty() && c.html.is_none() && c.text.as_deref()==Some(text)));
+    }
+    assert_eq!(
+        t.db()
+            .query_row("SELECT count(html) FROM history", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn bounded_unicode_search_and_preview_preserve_full_copy() {
+    let mut t = Test::new(Settings::default());
+    let text = format!("Header\n{}needle", "界".repeat(24000));
+    t.capture(Clip::text(&text));
+    let mut t = Test::open(t.dir, Settings::default(), 110);
+    let detail = t.view.detail(&t.sections()[0].items[0].key).unwrap();
+    assert!(detail.markdown.ends_with('…'));
+    assert!(detail.markdown.len() <= 8192 + 3);
+    assert!(
+        detail
+            .metadata
+            .contains(&("Size".into(), format!("{} bytes", text.len())))
+    );
+    t.view.set_query("needle");
+    assert!(t.titles().is_empty());
+    t.view.set_query("HEADER");
+    assert!(
+        matches!(t.action("Header","Copy").as_slice(),[Effect::Copy(c)] if c.text.as_ref()==Some(&text))
+    );
+}
+
+#[test]
+fn poisoned_snapshot_recovers_but_poisoned_store_stops_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = Arc::new(Clipboard::new(Settings::default()));
+    let registry =
+        Registry::new(vec![plugin.clone()], Arc::new(Inline(dir.path().into()))).unwrap();
+    registry.start();
+    let inner = plugin.0.clone();
+    assert!(
+        std::thread::spawn(move || {
+            let _guard = inner.snapshot.lock().unwrap();
+            panic!("poison snapshot");
+        })
+        .join()
+        .is_err()
+    );
+    registry.dispatch(&Event::ClipboardChanged(Clip::text("accepted")));
+    assert_eq!(plugin.0.snapshot().len(), 1);
+    let inner = plugin.0.clone();
+    assert!(
+        std::thread::spawn(move || {
+            let _guard = inner.store.lock().unwrap();
+            panic!("poison store");
+        })
+        .join()
+        .is_err()
+    );
+    registry.dispatch(&Event::ClipboardChanged(Clip::text("skip")));
+    assert_eq!(plugin.0.snapshot().len(), 1);
+    let db = Connection::open(dir.path().join("clipboard/history.sqlite3")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM history", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
