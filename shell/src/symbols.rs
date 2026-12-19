@@ -20,6 +20,7 @@ impl Symbols {
             "clipboard-off" => glyph!("clipboard-x", 0x59657e),
             "emoji" => glyph!("face-slightly-smiling", 0xb37a36),
             "uuid" => glyph!("hash", 0x7262a4),
+            "process" => glyph!("cpu", 0x387e92),
             "link" => glyph!("link", 0x4276a3),
             "link-plus" => glyph!("bookmark-plus", 0x37866c),
             "terminal" => glyph!("square-terminal", 0x51637a),
