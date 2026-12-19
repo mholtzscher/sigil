@@ -16,6 +16,7 @@ impl Symbols {
         }
         let (svg, color) = match name {
             "app" => glyph!("app-window", 0x466ba3),
+            "update" => glyph!("refresh-cw", 0x37866c),
             "clipboard" => glyph!("clipboard", 0x367f79),
             "clipboard-off" => glyph!("clipboard-x", 0x59657e),
             "emoji" => glyph!("face-slightly-smiling", 0xb37a36),

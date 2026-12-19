@@ -72,7 +72,10 @@ pub struct Updates {
     send: Sender<Event>,
     recv: Receiver<Event>,
     generation: u64,
-    // Restart invalidates check results without stopping the worker.
+    // Automatic timers can change independently of a running check.
+    timer_id: u64,
+    scheduled_delay: Option<u64>,
+    // Restart and channel changes invalidate results without stopping the worker.
     in_flight: Option<u64>,
     deferred_check: Option<bool>,
     retry: u64,
@@ -149,6 +152,8 @@ impl Updates {
             send,
             recv,
             generation: 0,
+            timer_id: 0,
+            scheduled_delay: None,
             in_flight: None,
             deferred_check: None,
             retry: 60,
@@ -195,8 +200,9 @@ impl Updates {
         if !self.enabled || !self.settings.check {
             return;
         }
-        self.generation += 1;
-        let id = self.generation;
+        self.timer_id += 1;
+        self.scheduled_delay = Some(seconds);
+        let id = self.timer_id;
         let send = self.send.clone();
         let weak = Arc::downgrade(workers);
         workers.spawn_after(
@@ -259,6 +265,27 @@ impl Shell {
     pub fn start_updates(&mut self) {
         self.updates.schedule(&self.workers, 10)
     }
+    /// Applies `[updates]` saved from Settings while Sigil runs.
+    pub fn apply_update_settings(&mut self, settings: UpdateSettings) {
+        let u = &mut self.updates;
+        let old = std::mem::replace(&mut u.settings, settings);
+        if old == settings || !u.enabled || matches!(u.phase, Phase::Restarting) {
+            return;
+        }
+        if old.channel != settings.channel {
+            u.generation += 1;
+            u.phase = Phase::Idle;
+            u.offer = None;
+            u.etag = None;
+            u.retry = 60;
+            u.deferred_check = None;
+            self.publish_sigil();
+        } else if !settings.check && u.deferred_check == Some(false) {
+            u.deferred_check = None;
+        }
+        self.updates.scheduled_delay = None;
+        self.start_updates();
+    }
     pub fn check_updates(&mut self, manual: bool, tx: &mut Tx) {
         let u = &mut self.updates;
         if !u.enabled || (!manual && !u.settings.check) {
@@ -286,6 +313,7 @@ impl Shell {
             return;
         }
         u.manual = manual;
+        u.scheduled_delay = None;
         u.generation += 1;
         let id = u.generation;
         u.in_flight = Some(id);
@@ -323,7 +351,7 @@ impl Shell {
             let u = &mut self.updates;
             match event {
                 Event::Due(id) => {
-                    if id == u.generation {
+                    if id == u.timer_id && u.scheduled_delay.take().is_some() {
                         self.check_updates(false, tx)
                     }
                 }
@@ -345,7 +373,10 @@ impl Shell {
                         continue;
                     }
                     let (delay, message) = u.finished(result);
-                    u.schedule(&self.workers, delay);
+                    // Enabling automatic checks mid-fetch already set a ten-second timer.
+                    if u.scheduled_delay.is_none() {
+                        u.schedule(&self.workers, delay);
+                    }
                     self.publish_sigil();
                     if let Some(message) = message {
                         self.feedback(message, Hide::Never, tx)
@@ -357,7 +388,7 @@ impl Shell {
                     u.schedule(&self.workers, 10);
                     self.feedback(format!("Update failed: {error}"), Hide::Never, tx);
                 }
-                _ => {} // A restart superseded this check.
+                _ => {} // A restart or channel change superseded this check.
             }
         }
         changed
@@ -380,6 +411,7 @@ impl Shell {
             return;
         };
         u.generation += 1;
+        u.scheduled_delay = None;
         u.phase = Phase::Restarting;
         let send = u.send.clone();
         let workers = self.workers.clone();

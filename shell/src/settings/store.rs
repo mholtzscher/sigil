@@ -68,6 +68,9 @@ pub(super) struct Store {
 }
 
 pub(super) fn schema(id: &str) -> SettingsSchema {
+    if id == "updates" {
+        return updates_schema();
+    }
     let mut schema = match id {
         "clipboard" => sigil_clipboard::settings_schema(),
         "emoji" => sigil_emoji::settings_schema(),
@@ -87,6 +90,47 @@ pub(super) fn schema(id: &str) -> SettingsSchema {
         },
     );
     schema
+}
+
+fn updates_schema() -> SettingsSchema {
+    use crate::update::feed::Channel;
+    let defaults = crate::config::UpdateSettings::default();
+    let channel = match defaults.channel {
+        Channel::Stable => "stable",
+        Channel::Dev => "dev",
+    };
+    SettingsSchema {
+        fields: vec![
+            SettingField {
+                key: "channel".into(),
+                label: "Release channel".into(),
+                help: concat!(
+                    "Dev builds come from every push to main and may be unstable. ",
+                    "Switching to Stable keeps your build until a newer stable release ships. ",
+                    "Without the install script, you get a download link instead of automatic installation."
+                )
+                .into(),
+                kind: K::Choice(vec![
+                    ("stable".into(), "Stable".into()),
+                    ("dev".into(), "Dev".into()),
+                ]),
+                default: V::String(channel.into()),
+            },
+            SettingField {
+                key: "check".into(),
+                label: "Check automatically".into(),
+                help: concat!(
+                    "Check hourly on Stable and every 10 minutes on Dev. ",
+                    "Check for Updates still works when this is off. ",
+                    "Sigil never checks in debug builds, on unsupported platforms, ",
+                    "or with SIGIL_DISABLE_UPDATES=1."
+                )
+                .into(),
+                kind: K::Toggle,
+                default: V::Bool(defaults.check),
+            },
+        ],
+    }
 }
 
 pub(super) fn broken(config: &Config, id: &str) -> Option<String> {
@@ -243,7 +287,7 @@ impl Store {
             (_, Change::Field(_)) => false,
             _ => return Err(SaveError::Edit("Invalid credential field".into())),
         };
-        let plugin_page = page != "general" && page != "hotkeys";
+        let plugin_page = !matches!(page, "general" | "hotkeys" | "updates");
         let mut staged = None;
         let mut repaired = None;
         config_file::edit(path, |doc| {
@@ -274,6 +318,12 @@ impl Store {
                         }
                     }
                     table(root, "hotkeys")?
+                }
+                "updates" => {
+                    if broken(&current, page).is_some() {
+                        root.remove(page);
+                    }
+                    table(root, page)?
                 }
                 _ => {
                     let plugins = table(root, "plugins")?;

@@ -360,6 +360,7 @@ impl Shell {
         false
     }
     pub(super) fn apply_settings(&mut self, installed: &mut Installed) {
+        self.apply_update_settings(installed.config.updates);
         self.capture_enabled = installed.config.capture_enabled(&installed.manifests);
         self.set_errors(std::mem::take(&mut installed.config.errors));
         if self.visible && self.stack.is_empty() {
@@ -496,6 +497,8 @@ impl Preferences {
                         raw,
                         bindings,
                     }) => {
+                        let updates = config.updates;
+                        panel.update(move |shell, _| shell.apply_update_settings(updates));
                         window.update(move |s, _| {
                             s.merge_reload(snapshot, &config, &raw);
                             s.notice = notice;
@@ -580,4 +583,43 @@ impl Preferences {
             });
         }
     }
+}
+
+#[test]
+fn reload_applies_external_updates_to_running_shell() {
+    use crate::{config::UpdateSettings, update::feed::Channel};
+    let (_dir, store) = super::tests::temporary("");
+    let shell = Shell::new(None, vec![], vec![]);
+    let registry = shell.registry.clone();
+    let panel = App::new(crate::spec()).with_state(shell);
+    let window = app();
+    let (jobs, rx) = mpsc::channel();
+    let mut prefs = Preferences::new(vec![], &Config::default(), &toml::Table::new());
+    prefs.native = Some(Native {
+        panel: panel.handle(),
+        window: window.handle(),
+        registry,
+        jobs,
+        store: store.clone(),
+    });
+    let mut rt = panel.headless_runtime(crate::SIZE, rune::Env::new(true, 1.));
+    assert_eq!(rt.state.updates.settings, UpdateSettings::default());
+    std::fs::write(
+        store.path.unwrap(),
+        "[updates]\nchannel = 'dev'\ncheck = false\n",
+    )
+    .unwrap();
+    prefs.reload(None);
+    // Run the queued job synchronously with the existing shortcut already registered.
+    let mut active = Active::new();
+    active.insert(None, ("alt+space".parse().unwrap(), ShortcutId(1)));
+    rx.try_recv().unwrap()(&mut active);
+    rt.frame(0.);
+    assert_eq!(
+        rt.state.updates.settings,
+        UpdateSettings {
+            channel: Channel::Dev,
+            check: false
+        }
+    );
 }

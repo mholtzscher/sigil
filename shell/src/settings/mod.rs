@@ -43,7 +43,7 @@ pub(crate) const PLUGINS: [(&str, &str, &str); 8] = [
     ("uuid", "UUID", "uuid"),
 ];
 pub(crate) const SWITCH_ONLY: [&str; 3] = ["apps", "processes", "uuid"];
-const SIZE: (f32, f32) = (850., 600.);
+const SIZE: (f32, f32) = (850., 680.);
 type Index = (usize, usize);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,7 +130,10 @@ impl Page {
         raw: &toml::Table,
     ) -> Self {
         let broken = store::broken(config, id);
-        let section = raw.get("plugins").and_then(|t| t.get(id));
+        let section = match id {
+            "updates" => raw.get(id),
+            _ => raw.get("plugins").and_then(|t| t.get(id)),
+        };
         let rows = schema
             .fields
             .iter()
@@ -219,6 +222,14 @@ impl Preferences {
         let mut pages = vec![
             Page::new("general", "General", "settings", main, config, raw),
             Page::new("hotkeys", "Hotkeys", "key", commands, config, raw),
+            Page::new(
+                "updates",
+                "Updates",
+                "update",
+                store::schema("updates"),
+                config,
+                raw,
+            ),
         ];
         for (id, title, icon) in PLUGINS {
             pages.push(Page::new(id, title, icon, store::schema(id), config, raw))

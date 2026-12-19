@@ -14,7 +14,7 @@ fn schema_events() {
         (
             gens::constant_from([
                 "text", "folder", "integer", "decimal", "list", "secret", "choice", "toggle",
-                "hotkey",
+                "hotkey", "channel", "check",
             ]),
             gens::bool(),
             gens::bool(),
@@ -71,20 +71,26 @@ fn schema_events() {
                 );
             }
             let mut rt = app().headless_runtime(SIZE, Env::new(true, 1.));
-            let p = rt.state.pages.len();
-            rt.state.pages.push(Page::new(
-                "test",
-                "Test",
-                "settings",
-                SettingsSchema { fields },
-                &Config::default(),
-                &toml::Table::new(),
-            ));
-            let idx = rt.state.index("test", "sample");
+            let (page, key) = match kind {
+                "channel" | "check" => ("updates", kind),
+                _ => ("test", "sample"),
+            };
+            if page == "test" {
+                rt.state.pages.push(Page::new(
+                    "test",
+                    "Test",
+                    "settings",
+                    SettingsSchema { fields },
+                    &Config::default(),
+                    &toml::Table::new(),
+                ));
+            }
+            let idx = rt.state.index(page, key);
+            let p = idx.0;
             let log = Rc::new(RefCell::new(Vec::new()));
             let writes = log.clone();
             rt.state.submit = Some(Box::new(move |edit| {
-                assert_eq!((edit.page, edit.key.as_str()), ("test", "sample"));
+                assert_eq!((edit.page, edit.key.as_str()), (page, key));
                 writes.borrow_mut().push(match &edit.change {
                     Change::Field(v) => v.clone(),
                     Change::Set(_) => V::Bool(true),
@@ -93,10 +99,18 @@ fn schema_events() {
                 Ok(())
             }));
             frame(&mut rt);
-            rt.click("page-test");
+            rt.click(&format!("page-{page}"));
             frame(&mut rt);
             assert_eq!(rt.state.page, p);
             let expected = match kind {
+                "channel" => {
+                    rt.click_by_role("button", "Dev");
+                    Some(V::String("dev".into()))
+                }
+                "check" => {
+                    rt.click_by_role("switch", "Check automatically");
+                    Some(V::Bool(false))
+                }
                 "toggle" => {
                     rt.click_by_role("switch", "Sample");
                     Some(V::Bool(!alt))
@@ -172,6 +186,8 @@ fn schema_events() {
             }
         },
     )
+    .example(("channel", false, false, "x"))
+    .example(("check", false, false, "x"))
     .example(("list", true, true, "a,b"))
     .example(("integer", false, false, "x"))
     .example(("toggle", false, false, "x"))
