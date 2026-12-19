@@ -36,6 +36,31 @@ If a property fails on unmodified code, you may have found a real bug. Replay th
 
 Run `PBT_PROFILE=nightly` (1,000 cases) once on new properties to search deeper.
 
+## Screenshots for UI changes
+
+A UI change is anything that changes what a window draws: views, layout, text, styles, or icons.
+Show every changed screen in the PR description. Show before and after for existing screens and only after for new ones.
+
+Capture only fixture scenes with `--scene`. Never capture the live app or desktop. They can show clipboard history, API keys, app lists, paths, or usernames.
+
+1. Add missing scenes to the `scenes` list in `spec()`. Launcher scenes take `&mut Shell` in `shell/src/main.rs`. Set up launcher fixtures in `shell/src/fixture.rs`. Settings scenes take `&mut Preferences` in `shell/src/settings/mod.rs`.
+2. For existing screens, run `git worktree add /tmp/opencode/<name>-base origin/main`. Copy any new scene entry and its fixture setup into this scratch worktree. Run `export CARGO_TARGET_DIR="$PWD/target"` there before building.
+3. Build and capture in each worktree. Use `before` for the base and `after` for the PR in place of `WHEN`. Save every PNG outside both worktrees. Never commit screenshots.
+
+   ```sh
+   mkdir -p /tmp/opencode/shots
+   env -u RUSTUP_TOOLCHAIN cargo build -p sigil
+   ./target/debug/sigil --list-scenes
+   ./target/debug/sigil --scene NAME --snap /tmp/opencode/shots/launcher-NAME-WHEN.png
+   ./target/debug/sigil --settings-fixture --list-scenes
+   ./target/debug/sigil --settings-fixture --scene NAME --snap /tmp/opencode/shots/settings-NAME-WHEN.png
+   ```
+
+4. If text can wrap or overflow, capture narrow layouts too with `--size WxH`. Never capture settings below 760 pixels wide. Headless mode skips that limit.
+5. If you created a scratch worktree, run `git worktree remove --force /tmp/opencode/<name>-base` from the PR worktree to discard the scratch worktree and its temporary scene edits.
+6. Check each PNG for rendering problems and private data. Attached images are public.
+7. Write the full PR description in `FILE` beside the PNGs. Say what each screenshot shows with `![what it shows](./NAME.png)`. From that directory, run `gh pr create -R mholtzscher/sigil --head BRANCH --body-file FILE --attach ./NAME.png` or `gh pr edit <number> -R mholtzscher/sigil --body-file FILE --attach ./NAME.png` for an existing PR. Repeat `--attach` for each PNG. `gh` replaces the local paths with uploaded URLs.
+
 ## Swarm changes
 
 Split any change that touches more than two files across parallel agents.
