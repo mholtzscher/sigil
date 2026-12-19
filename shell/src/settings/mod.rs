@@ -3,6 +3,8 @@ mod desktop;
 #[cfg(test)]
 mod hotkey_props;
 #[cfg(test)]
+mod overflow_props;
+#[cfg(test)]
 mod page_props;
 #[cfg(test)]
 mod secret_props;

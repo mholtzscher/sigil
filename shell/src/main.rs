@@ -18,6 +18,8 @@ mod navigation;
 mod navigation_props;
 mod os;
 #[cfg(test)]
+mod overflow_props;
+#[cfg(test)]
 mod replacement_tests;
 mod services;
 mod settings;
