@@ -5,7 +5,7 @@ Approved by the user on 2026-12-18. This file is the contract for writers. Devia
 ## Product
 Name: Sigil (renamed from "launcher" 2026-12-18; clean break, no data migration).
 
-A Raycast-style launcher on Rune (Rust GPU UI, https://github.com/anomalyco/rune, pinned rev
+A keyboard-driven launcher on Rune (Rust GPU UI, https://github.com/anomalyco/rune, pinned rev
 e3d4646fecabbf0f40554cc13dc5ba7749964a4d; local read-only clone at /tmp/opencode/rune-eval/rune).
 macOS primary, Linux secondary. Planned plugins: apps, clipboard history, gif search, quicklinks,
 scripts (custom shell scripts/integrations), emoji. Slice 1 builds: core + shell + apps plugin.
@@ -503,7 +503,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   the UI thread. Before writing, re-read the file and check the entry at the link's index still has the name+url the app
   loaded; otherwise don't write and HUD "config.toml changed — reopen Sigil". On success update the in-memory
   catalog and republish (no restart). The config path is passed by the shell: `Quicklinks::new(settings, config_path)`.
-- Placeholders (Raycast-compatible syntax), each URL-encoded by default, `| raw` inserts the value as-is:
+- Placeholders use braces, as in `{query}`. Each value is URL-encoded by default; `| raw` inserts it as-is:
   - `{query}` = shorthand for `{argument name="query"}` (back-compatible).
   - `{argument name="x" default="…"}` — each distinct name is one form field (in first-appearance order, prefilled with
     default); repeated names share a value. Exactly one argument → root keyword "kw rest" fills it directly; more than
@@ -684,3 +684,24 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   from the same routing decision.
 - Accepted: a view pushed by an action (perform → Push) still reads its generation separately; if a replacement
   finishes in that instant, the fresh view may be popped and the user reopens it (no data risk).
+
+## Releases and updates (approved 2026-12-19)
+
+Stable releases use the Cargo version. Dev builds set `SIGIL_VERSION` at build time
+and publish after CI passes. `sign.sh` checks the signing key against the embedded
+public key. `sigil --version` prints the version before starting Rune.
+
+Checks start after ten seconds and repeat hourly on stable or every ten minutes on
+dev. A feed 404 means no release yet. Failures retry after one minute, doubling to
+an hour. In `[updates]`, `check = false` leaves manual checks available. Debug builds,
+fixtures, headless scenes and `SIGIL_DISABLE_UPDATES=1` skip all checks.
+
+Sigil can update itself only when its installation path matches the receipt that `install.sh` wrote.
+Other copies link to the release page. Sigil verifies size, SHA-256 and Ed25519
+signature before staging each download in a unique cache directory. Failed checks
+preserve the last offer. Restart installs and relaunches on a worker; normal quit
+installs synchronously. macOS swaps bundles. Linux switches `current` and relies on
+systemd to restart only when the service’s `MainPID` matches Sigil.
+
+Streamer mode, updates and launch at login share one catalog slot. Disabling updates
+leaves login controls available in desktop release builds.

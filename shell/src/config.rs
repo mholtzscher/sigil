@@ -5,6 +5,7 @@ use std::{collections::HashMap, fs, io, path::PathBuf};
 pub(crate) struct Config {
     /// Exact source used at startup, also used for conflict-checked quicklink edits.
     pub path: Option<PathBuf>,
+    pub updates: UpdateSettings,
     pub hotkey: String,
     pub hotkeys: HashMap<String, String>,
     pub clipboard: sigil_clipboard::Settings,
@@ -17,9 +18,24 @@ pub(crate) struct Config {
     pub section_errors: HashMap<String, String>,
     pub errors: Vec<String>,
 }
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdateSettings {
+    pub channel: crate::update::feed::Channel,
+    pub check: bool,
+}
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            channel: Default::default(),
+            check: true,
+        }
+    }
+}
 impl Default for Config {
     fn default() -> Self {
         Self {
+            updates: Default::default(),
             path: None,
             hotkey: "alt+space".into(),
             hotkeys: HashMap::new(),
@@ -126,6 +142,20 @@ impl Config {
                 config.disable_capture("Expected a [plugins] table");
             }
         }
+        if let Some(value) = table.remove("updates") {
+            if !value.is_table() {
+                config.errors.push("Expected an [updates] table".into());
+            } else if value.get("channel").is_some_and(|v| !v.is_str()) {
+                config
+                    .errors
+                    .push("[updates] channel must be a string".into());
+            } else {
+                match value.try_into() {
+                    Ok(settings) => config.updates = settings,
+                    Err(e) => config.errors.push(format!("[updates] {}", e.message())),
+                }
+            }
+        }
         for key in table.keys() {
             config.errors.push(format!("Unknown setting: {key}"));
         }
@@ -207,6 +237,20 @@ fn decode<T: serde::de::DeserializeOwned>(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn updates_settings() {
+        use crate::update::feed::Channel;
+        let c = Config::parse("[updates]\nchannel='dev'\ncheck=false");
+        assert!(c.errors.is_empty());
+        assert_eq!(c.updates.channel, Channel::Dev);
+        assert!(!c.updates.check);
+        for value in ["channel='beta'", "check=1", "unknown=false"] {
+            let c = Config::parse(&format!("[updates]\n{value}"));
+            assert!(c.errors[0].contains("[updates]"));
+            assert_eq!(c.updates.channel, Channel::Stable);
+            assert!(c.updates.check);
+        }
+    }
     use super::*;
     #[test]
     fn config_path_matches_loaded_file() {

@@ -68,17 +68,20 @@ pub(crate) fn project(on: bool, mut item: Item, revealed: bool) -> Item {
 }
 
 impl Shell {
-    /// Replace only Sigil-owned slot when restoring a preference or toggling it.
-    pub(super) fn publish_streamer(&self) {
-        let quit = Item::new(
-            "quit",
-            "Quit Sigil",
-            Action::new("Quit", Payload(QUIT.into())),
-        )
-        .keyword("exit");
-        self.registry
-            .host(ID)
-            .publish(vec![toggle_item(self.streamer), quit]);
+    /// Publish streamer, update, login and quit items together because publishing replaces the whole slot.
+    pub(super) fn publish_sigil(&self) {
+        let mut items = vec![toggle_item(self.streamer)];
+        self.updates.append_items(&mut items);
+        items.extend(self.login.item());
+        items.push(
+            Item::new(
+                "quit",
+                "Quit Sigil",
+                Action::new("Quit", Payload(QUIT.into())),
+            )
+            .keyword("exit"),
+        );
+        self.registry.host(ID).publish(items);
     }
     /// Republish immediately; a stale catalog must never display sensitive root hits.
     pub fn toggle_streamer(&mut self) -> Option<String> {
@@ -94,7 +97,7 @@ impl Shell {
                 if next { "on" } else { "off" }
             )
         });
-        self.publish_streamer();
+        self.publish_sigil();
         if self.stack.is_empty() {
             self.project_root();
             self.request();
