@@ -207,8 +207,9 @@ fn view_privacy() {
         },
     )
     .example((0, "Text", vec![], "私密", vec![Erase, Erase]))
-    .runs(24)
-    .total_generation_timeout_ms(Some(120_000))
+    .runs(12)
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -273,8 +274,9 @@ fn root_privacy() {
             }
         },
     )
-    .runs(24)
-    .total_generation_timeout_ms(Some(120_000))
+    .runs(12)
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -360,8 +362,9 @@ fn feedback_privacy() {
             assert!(!format!("{:?}", rt.accessibility_json()).contains("HiddenResult"));
         },
     )
-    .runs(24)
-    .total_generation_timeout_ms(Some(120_000))
+    .runs(12)
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }

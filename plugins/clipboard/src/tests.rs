@@ -76,7 +76,7 @@ struct Test {
 }
 impl Test {
     fn new(settings: Settings) -> Self {
-        Self::open(tempfile::tempdir().unwrap(), settings, 100)
+        Self::open(crate::test_support::test_dir(), settings, 100)
     }
     fn open(dir: TempDir, settings: Settings, time: i64) -> Self {
         let clock = Arc::new(AtomicI64::new(time));
@@ -90,6 +90,7 @@ impl Test {
                 plugin: ID,
                 command: CommandId("history"),
             })
+            .outcome
             .unwrap();
         Self {
             services,
@@ -372,7 +373,7 @@ fn queued_events_keep_their_capture_mode() {
             unreachable!()
         }
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::test_dir();
     let services = Arc::new(Deferred(dir.path().into(), Mutex::default()));
     let registry = Registry::new(
         vec![Arc::new(Clipboard::with_clock(Settings::default(), || 100))],
@@ -498,7 +499,7 @@ fn sensitive_labels_and_safe_accessories() {
 
 #[test]
 fn saved_snapshots_exclude_png_bytes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::test_dir();
     let settings = Settings::default();
     let open = || Store::open(dir.path().into(), &settings, 100).unwrap();
     let mut store = open();
@@ -565,6 +566,7 @@ fn retention_on_capture_panel_and_view_open() {
             plugin: ID,
             command: CommandId("history"),
         })
+        .outcome
         .unwrap();
     assert!(t.titles().is_empty());
     t.capture(Clip::text("expires"));
@@ -590,7 +592,7 @@ fn rejected_spawn_releases_drainer() {
             unreachable!()
         }
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::test_dir();
     let registry = Registry::new(
         vec![Arc::new(Clipboard::new(Settings::default()))],
         Arc::new(RejectFirst(dir.path().into(), AtomicBool::new(true))),
@@ -604,6 +606,7 @@ fn rejected_spawn_releases_drainer() {
             plugin: ID,
             command: CommandId("history"),
         })
+        .outcome
         .unwrap();
     let Screen::List { sections } = view.screen() else {
         panic!()
@@ -722,7 +725,7 @@ fn bounded_unicode_search_and_preview_preserve_full_copy() {
 
 #[test]
 fn poisoned_snapshot_recovers_but_poisoned_store_stops_capture() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::test_dir();
     let plugin = Arc::new(Clipboard::new(Settings::default()));
     let registry = Registry::new(
         vec![plugin.clone()],
@@ -825,74 +828,77 @@ fn private_thumbnails_are_downscaled_and_saved_previews_stay_files() {
     assert_eq!(t.images(), 1);
 }
 
+// Reparse through core and bridge the two clipboard field types to Serde.
+pub(super) fn decode_settings(fields: &[(&str, SettingValue)]) -> Settings {
+    use sigil_core::{config_file, settings::set_value};
+    let dir = test_support::test_dir();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[plugins.clipboard]\n").unwrap();
+    config_file::edit(&path, |doc| {
+        let table = doc["plugins"]["clipboard"].as_table_mut().unwrap();
+        for (key, value) in fields {
+            set_value(table, key, value);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut section = serde_json::Map::new();
+    config_file::edit(&path, |doc| {
+        let table = doc["plugins"]["clipboard"].as_table().unwrap();
+        assert_eq!(table.len(), fields.len());
+        for (key, item) in table.iter() {
+            let value = if let Some(n) = item.as_integer() {
+                serde_json::Value::from(n)
+            } else {
+                item.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| serde_json::Value::from(s.as_str().unwrap()))
+                    .collect()
+            };
+            section.insert(key.to_owned(), value);
+        }
+        Ok(())
+    })
+    .unwrap();
+    Settings::deserialize(serde_json::Value::Object(section)).unwrap()
+}
+
 #[test]
 fn settings_schema_round_trips_toml() {
-    use sigil_core::{
-        config_file,
-        settings::{set_value, validate},
-    };
+    use sigil_core::settings::validate;
     let schema = settings_schema();
     assert_eq!(schema.fields.len(), 3);
-    for changed in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        std::fs::write(&path, "[plugins.clipboard]\n").unwrap();
-        config_file::edit(&path, |doc| {
-            let table = doc["plugins"]["clipboard"].as_table_mut().unwrap();
-            for field in &schema.fields {
-                let value = if changed {
-                    match field.key.as_str() {
-                        "max_age_days" => SettingValue::Integer(7),
-                        "max_entries" => SettingValue::Integer(42),
-                        "ignore_apps" => SettingValue::List(vec!["org.example".into()]),
-                        key => panic!("unexpected key {key}"),
-                    }
-                } else {
-                    field.default.clone()
-                };
-                validate(&schema, &field.key, &value)?;
-                set_value(table, &field.key, &value);
-            }
-            Ok(())
+    let fields = schema
+        .fields
+        .iter()
+        .map(|field| {
+            validate(&schema, &field.key, &field.default).unwrap();
+            assert!(validate(&schema, &format!("{}_", field.key), &field.default).is_err());
+            (field.key.as_str(), field.default.clone())
         })
-        .unwrap();
-        // Reparse the file through core. Bridge the two TOML field types to
-        // Serde without introducing another TOML dependency in the plugin.
-        config_file::edit(&path, |doc| {
-            let table = doc["plugins"]["clipboard"].as_table().unwrap();
-            assert_eq!(table.len(), 3);
-            let section = table
-                .iter()
-                .map(|(key, item)| {
-                    let value = if let Some(n) = item.as_integer() {
-                        serde_json::Value::from(n)
-                    } else {
-                        item.as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|s| serde_json::Value::from(s.as_str().unwrap()))
-                            .collect()
-                    };
-                    (key.to_owned(), value)
-                })
-                .collect();
-            let actual = Settings::deserialize(serde_json::Value::Object(section)).unwrap();
-            let expected = if changed {
-                Settings {
-                    max_age_days: 7,
-                    max_entries: Some(42),
-                    ignore_apps: vec!["org.example".into()],
-                }
-            } else {
-                Settings::default()
-            };
-            assert_eq!(actual.max_age_days, expected.max_age_days);
-            assert_eq!(actual.max_entries, expected.max_entries);
-            assert_eq!(actual.ignore_apps, expected.ignore_apps);
-            Ok(())
-        })
-        .unwrap();
+        .collect::<Vec<_>>();
+    let actual = decode_settings(&fields);
+    let expected = Settings::default();
+    assert_eq!(actual.max_age_days, expected.max_age_days);
+    assert_eq!(actual.max_entries, expected.max_entries);
+    assert_eq!(actual.ignore_apps, expected.ignore_apps);
+
+    let fields = [
+        ("max_age_days", SettingValue::Integer(7)),
+        ("max_entries", SettingValue::Integer(42)),
+        (
+            "ignore_apps",
+            SettingValue::List(vec!["org.example".into()]),
+        ),
+    ];
+    for (key, value) in &fields {
+        validate(&schema, key, value).unwrap();
     }
+    let actual = decode_settings(&fields);
+    assert_eq!(actual.max_age_days, 7);
+    assert_eq!(actual.max_entries, Some(42));
+    assert_eq!(actual.ignore_apps, ["org.example"]);
 }
 
 #[test]
@@ -904,7 +910,7 @@ fn replacement_discards_private_history_and_restores_mode() {
     t.registry
         .replace(Arc::new(Clipboard::with_clock(Settings::default(), || 110)))
         .unwrap();
-    assert!(t.view.poll());
+    assert!(!t.view.poll());
     assert!(t.titles().is_empty());
     t.view = t
         .registry
@@ -912,6 +918,7 @@ fn replacement_discards_private_history_and_restores_mode() {
             plugin: ID,
             command: CommandId("history"),
         })
+        .outcome
         .unwrap();
     assert!(t.titles().is_empty());
     t.capture(Clip::text("still private"));
@@ -938,6 +945,7 @@ fn replacement_preserves_pending_incognito_request() {
             plugin: ID,
             command: CommandId("history"),
         })
+        .outcome
         .unwrap();
     t.capture(Clip::text("private after replacement"));
     assert!(t.services.finish().is_empty());
@@ -960,7 +968,7 @@ fn replacement_discards_queued_capture() {
         .unwrap();
     assert!(t.services.finish().is_empty());
     assert!(t.rows().is_empty());
-    assert!(t.view.poll());
+    assert!(!t.view.poll());
     assert!(t.titles().is_empty());
     t.view = t
         .registry
@@ -968,6 +976,7 @@ fn replacement_discards_queued_capture() {
             plugin: ID,
             command: CommandId("history"),
         })
+        .outcome
         .unwrap();
     t.capture(Clip::text("new"));
     assert_eq!(t.titles(), ["new"]);

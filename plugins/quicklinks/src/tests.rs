@@ -43,6 +43,7 @@ fn create(r: &Registry) -> Box<dyn View> {
         plugin: ID,
         command: CommandId("create"),
     })
+    .outcome
     .unwrap()
 }
 fn run(r: &Registry, h: &Hit, title: &str) -> Outcome {

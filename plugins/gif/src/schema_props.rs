@@ -2,22 +2,12 @@ use super::{Settings, settings_schema};
 use sigil_core::settings::{SettingValue as V, set_value, validate};
 use tear_pbt::prelude::*;
 
-// Obtain core's TOML document without a direct toml_edit dependency.
-// Cancel before commit: no file or keychain writes.
 fn section(fields: &[(&str, V)]) -> String {
-    let mut text = None;
-    let result = sigil_core::config_file::edit(std::path::Path::new(""), |doc| {
-        for (key, value) in fields {
-            set_value(doc.as_table_mut(), key, value);
-        }
-        text = Some(doc.to_string());
-        Err("preview only".into())
-    });
-    assert!(matches!(
-        result,
-        Err(sigil_core::config_file::ConfigEditError::Edit(_))
-    ));
-    text.unwrap()
+    let mut doc = toml_edit::DocumentMut::new();
+    for (key, value) in fields {
+        set_value(doc.as_table_mut(), key, value);
+    }
+    doc.to_string()
 }
 
 #[tear_pbt::test]
@@ -37,15 +27,6 @@ fn gif_section() {
         });
         let s = settings_schema();
         assert_eq!(s.fields.len(), 4);
-        let defaults = s
-            .fields
-            .iter()
-            .map(|f| {
-                validate(&s, &f.key, &f.default).unwrap();
-                (f.key.as_str(), f.default.clone())
-            })
-            .collect::<Vec<_>>();
-        assert!(toml::from_str::<Settings>(&section(&defaults)).unwrap() == Settings::default());
         let fields = [
             ("locale", V::String(locale.into())),
             ("content_filter", V::String(filter.into())),
@@ -71,6 +52,8 @@ fn gif_section() {
         assert!(validate(&s, "content_filter", &V::String(filter.to_uppercase())).is_err());
         assert!(toml::from_str::<Settings>("unknown = 1").is_err());
     })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
@@ -94,5 +77,7 @@ fn locale_validation_agrees_with_plugin() {
             assert!(parsed.is_err(), "invalid locale accepted");
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }

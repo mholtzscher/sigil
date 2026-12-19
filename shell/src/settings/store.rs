@@ -18,8 +18,6 @@ pub(super) fn credential(raw: Secret) -> Option<Secret> {
     }
 }
 pub(super) enum Change {
-    #[cfg(test)]
-    ReloadBindings,
     Field(V),
     Set(Secret),
     Remove,
@@ -30,8 +28,6 @@ impl Change {
             Self::Field(v) => v,
             Self::Set(_) => V::Bool(true),
             Self::Remove => V::Bool(false),
-            #[cfg(test)]
-            Self::ReloadBindings => unreachable!("reload has no field completion"),
         }
     }
 }

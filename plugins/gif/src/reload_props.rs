@@ -3,37 +3,49 @@ use std::fs;
 use tear_pbt::prelude::*;
 
 type Job = Box<dyn FnOnce() + Send>;
-#[derive(Default)]
-struct Worker(PathBuf, Mutex<Vec<Effect>>);
+struct Worker {
+    dir: PathBuf,
+    emitted: Mutex<Vec<Effect>>,
+    jobs: Mutex<VecDeque<Job>>,
+}
 impl Services for Worker {
     fn spawn(&self, j: Job) {
-        j()
+        self.jobs.lock().unwrap().push_back(j);
     }
     fn spawn_after(&self, _: Duration, j: Job) {
-        j()
+        self.jobs.lock().unwrap().push_back(j);
     }
     fn wake(&self) {}
     fn data_dir(&self) -> PathBuf {
-        self.0.clone()
+        self.dir.clone()
     }
     fn cache_dir(&self) -> PathBuf {
-        self.0.join("cache")
+        self.dir.join("cache")
     }
     fn emit(&self, _: PluginId, e: Vec<Effect>) {
-        self.1.lock().unwrap().extend(e)
+        self.emitted.lock().unwrap().extend(e)
     }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 impl Worker {
     fn new() -> Arc<Self> {
-        Arc::new(Self(
-            std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
-            Mutex::default(),
-        ))
+        Arc::new(Self {
+            dir: crate::props::trial_dir(),
+            jobs: Mutex::default(),
+            emitted: Mutex::default(),
+        })
+    }
+    fn drain(&self) {
+        loop {
+            let Some(job) = self.jobs.lock().unwrap().pop_front() else {
+                break;
+            };
+            job();
+        }
     }
     fn size(&self) -> u64 {
         fs::read_dir(self.cache_dir())
@@ -115,6 +127,7 @@ fn interrupted_requests() {
             let (gif, mut source) = build(&w, 0);
             let r = Arc::new(Registry::new(vec![gif], w.clone()).unwrap());
             r.start();
+            w.drain();
             for (i, op) in steps.into_iter().enumerate() {
                 cx.collect(op);
                 let host = r.host(PluginId("gif"));
@@ -122,12 +135,13 @@ fn interrupted_requests() {
                     plugin: PluginId("gif"),
                     command: CommandId("search"),
                 };
-                let mut view = r.open(&cmd).unwrap();
+                let mut view = r.open(&cmd).outcome.unwrap();
                 let (next, provider) = build(&w, i + 1);
                 let registry = r.clone();
                 let replacement = next;
                 let swap: Job = Box::new(move || registry.replace(replacement).unwrap());
                 view.set_query("cat");
+                w.drain();
                 assert!(view.poll());
                 assert_eq!(
                     first(&*view).title,
@@ -153,17 +167,21 @@ fn interrupted_requests() {
                     }
                     _ => {
                         view.set_query("dog");
+                        w.drain();
                         swap();
                     }
                 }
+                w.drain();
                 assert!(!view.poll(), "retired reply not applied");
-                assert!(w.1.lock().unwrap().is_empty(), "no retired effects");
+                assert!(w.emitted.lock().unwrap().is_empty(), "no retired effects");
                 assert!(!w.cache_dir().exists(), "no retired paste writes");
 
                 source = provider;
-                let mut fresh = r.open(&cmd).unwrap();
+                let mut fresh = r.open(&cmd).outcome.unwrap();
                 fresh.set_query("cat");
+                w.drain();
                 assert!(fresh.poll());
+                w.drain();
                 assert_eq!(
                     first(&*fresh).title,
                     format!("{}-cat-1", i + 1),
@@ -172,6 +190,9 @@ fn interrupted_requests() {
             }
         },
     )
+    .runs(32)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
     eprintln!("{} {:?}", report.runs, report.statistics);
 }
@@ -180,19 +201,34 @@ fn shrink(hit: bool, access: bool) {
     let (old, _) = build(&w, 0);
     let r = Registry::new(vec![old.clone()], w.clone()).unwrap();
     r.start();
+    w.drain();
+    let mut downloads = Vec::new();
     for name in ["a", "b", "d"]
         .into_iter()
         .take(if !access && hit { 3 } else { 2 })
     {
-        old.0.download(&item(name.into())).unwrap();
+        let clip = old.0.download(&item(name.into())).unwrap();
+        downloads.push((name, clip.files[0].clone()));
     }
     assert!(w.size() > MIB as u64);
     let (next, _) = build(&w, 1);
+    let before = w.size();
     r.replace(next.clone()).unwrap();
+    assert_eq!(w.size(), before, "replace must defer eviction");
+    assert_eq!(w.jobs.lock().unwrap().len(), 1, "startup worker");
+    w.drain();
+    assert!(w.size() <= MIB as u64, "startup eviction");
     if access {
-        next.0
-            .download(&item(if hit { "b" } else { "c" }.into()))
-            .unwrap();
+        let name = if hit {
+            downloads
+                .iter()
+                .find(|(_, path)| path.exists())
+                .expect("one cached file")
+                .0
+        } else {
+            "c"
+        };
+        next.0.download(&item(name.into())).unwrap();
     }
     assert!(w.size() <= MIB as u64, "reduced budget");
 }
@@ -202,6 +238,9 @@ fn budget_after_access() {
         cx.collect(if hit { "hit" } else { "miss" });
         shrink(hit, true)
     })
+    .runs(16)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
     eprintln!("{} {:?}", report.runs, report.statistics);
 }
@@ -211,5 +250,95 @@ fn budget_on_replace() {
         cx.collect(if hit { "three files" } else { "two files" });
         shrink(hit, false)
     })
+    .runs(16)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
+}
+
+#[test]
+fn replacement_during_fetch_prevents_late_cache_write() {
+    let w = Worker::new();
+    let (old, source) = build(&w, 0);
+    let registry = Registry::new(vec![old.clone()], w.clone()).unwrap();
+    registry.start();
+    w.drain();
+    old.0.download(&item("a".into())).unwrap();
+    old.0.download(&item("b".into())).unwrap();
+    let (entered, ready) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    *source.download.lock().unwrap() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+    }));
+    let downloader = old.clone();
+    let pending = std::thread::spawn(move || downloader.0.download(&item("late".into())));
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (next, _) = build(&w, 1);
+    registry.replace(next.clone()).unwrap();
+    w.drain();
+    assert!(Arc::ptr_eq(
+        old.0.disk.get().unwrap(),
+        next.0.disk.get().unwrap()
+    ));
+    assert!(w.size() <= MIB as u64);
+    release.send(()).unwrap();
+    assert_eq!(
+        pending.join().unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    assert!(w.size() <= MIB as u64);
+}
+
+#[test]
+fn replacement_waits_for_download_disk_section() {
+    let w = Worker::new();
+    let (old, _) = build(&w, 0);
+    let registry = Registry::new(vec![old.clone()], w.clone()).unwrap();
+    registry.start();
+    w.drain();
+    old.0.download(&item("a".into())).unwrap();
+    let (entered, ready) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let downloader = old.clone();
+    let writer = std::thread::spawn(move || {
+        downloader
+            .0
+            .download_with(
+                &item("b".into()),
+                |path| fs::File::open(path),
+                |_, _| {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+    });
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (next, _) = build(&w, 1);
+    let (done, finished) = std::sync::mpsc::channel();
+    let replacement = std::thread::spawn(move || {
+        registry.replace(next).unwrap();
+        done.send(()).unwrap();
+        registry
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !old.0.stopped() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "replacement did not reach stop"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        finished.recv_timeout(Duration::from_millis(50)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    );
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    let _registry = replacement.join().unwrap();
+    assert!(w.size() > MIB as u64);
+    w.drain();
+    assert!(w.size() <= MIB as u64);
 }

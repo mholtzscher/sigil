@@ -2,6 +2,15 @@ use super::*;
 use std::{fs, sync::mpsc};
 use tear_pbt::prelude::*;
 
+pub(crate) fn trial_dir() -> PathBuf {
+    let name = format!("sigil-gif-{}", uuid::Uuid::new_v4());
+    let ram = PathBuf::from("/dev/shm").join(&name);
+    if fs::create_dir(&ram).is_ok() {
+        ram
+    } else {
+        std::env::temp_dir().join(name)
+    }
+}
 type Job = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 struct Worker {
@@ -115,7 +124,7 @@ struct Fixture {
 impl Fixture {
     fn new(enabled: bool) -> Self {
         let w = Arc::new(Worker {
-            dir: std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+            dir: trial_dir(),
             ready: Mutex::default(),
             timers: Mutex::default(),
             emitted: Mutex::default(),
@@ -283,6 +292,9 @@ fn query_races() {
             }
         },
     )
+    .runs(32)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
@@ -366,11 +378,18 @@ fn pagination() {
             );
         },
     )
+    .runs(32)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 #[tear_pbt::test]
 fn selection_windows() {
-    property(gens::vec(gens::usize_range(0..=120), 1..=12), check_moves).check();
+    property(gens::vec(gens::usize_range(0..=120), 1..=12), check_moves)
+        .runs(32)
+        .slow_case_ms(Some(10_000))
+        .total_generation_timeout_ms(Some(120_000))
+        .check();
 }
 
 fn check_moves(cx: &mut tear_pbt::PropCx<'_>, moves: Vec<usize>) {
@@ -454,6 +473,9 @@ fn clipboard_history() {
         ),
         check_steps,
     )
+    .runs(24)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
@@ -575,6 +597,8 @@ fn preview_bytes() {
         check_size,
     )
     .runs(8)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 

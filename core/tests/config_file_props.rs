@@ -6,7 +6,8 @@ use sigil_core::{
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{fs, path::Path, sync::Barrier, thread};
 use tear_pbt::prelude::*;
-use tempfile::tempdir;
+mod support;
+use support::tempdir;
 use toml_edit::{DocumentMut, value};
 
 fn unchanged(path: &Path, before: &fs::Metadata, bytes: &str) {
@@ -86,10 +87,12 @@ fn edit_preserves_document_and_skips_repeated_writes() {
             unchanged(&path, &before, &expected);
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
-#[tear_pbt::test]
+#[tear_pbt::test(runs = 40)]
 fn rejected_edits_never_commit() {
     property(
         (
@@ -142,10 +145,12 @@ fn rejected_edits_never_commit() {
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "cleanup");
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
-#[tear_pbt::test]
+#[tear_pbt::test(runs = 40)]
 fn concurrent_external_change_wins() {
     property(
         (
@@ -200,6 +205,8 @@ fn concurrent_external_change_wins() {
             );
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
@@ -254,5 +261,7 @@ fn serialized_edits_observe_all_prior_commits() {
             }
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }

@@ -29,6 +29,8 @@ pub enum FieldKind {
     /// Free-form text.
     Text,
     /// Text validated by the plugin before saving.
+    /// Equality compares only the variant: code generation may merge different
+    /// functions or give the same function multiple addresses.
     Validated {
         /// Check the entered text and return a displayable error without sensitive data.
         check: fn(&str) -> Result<(), String>,
@@ -63,7 +65,7 @@ impl PartialEq for FieldKind {
     fn eq(&self, other: &Self) -> bool {
         use FieldKind::*;
         match (self, other) {
-            (Validated { check: a }, Validated { check: b }) => std::ptr::fn_addr_eq(*a, *b),
+            (Validated { .. }, Validated { .. }) => true,
             (
                 Number { min, max, integer },
                 Number {

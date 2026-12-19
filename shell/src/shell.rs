@@ -88,7 +88,7 @@ pub(crate) struct Shell {
     pub visible: bool,
     pub toast: Option<rune::OverlayHandle<crate::toast::Toast>>,
     pub hud: Option<Hud>,
-    pub registry: Registry,
+    pub registry: Arc<Registry>,
     pub history: Option<Frecency>,
     pub(crate) handle: Option<AppHandle<Self>>,
     pub workers: Arc<Workers>,
@@ -162,7 +162,7 @@ impl Shell {
             visible: fixture,
             toast: None,
             hud: None,
-            registry,
+            registry: Arc::new(registry),
             history,
             handle,
             workers,
@@ -219,7 +219,7 @@ impl Shell {
         if let Some(handle) = self.handle.clone() {
             handle.update(|s, _| {
                 if let (Some(desktop), Some(handle)) = (&mut s.desktop, s.handle.clone()) {
-                    desktop.start(handle)
+                    desktop.start(handle, s.registry.clone())
                 }
             });
         }
@@ -259,7 +259,8 @@ impl Shell {
         }
         self.reset();
         self.show(tx);
-        if !self.open_command(cmd, tx) {
+        self.open_command(cmd, tx);
+        if self.stack.is_empty() {
             self.request();
         }
     }
@@ -398,12 +399,16 @@ impl Shell {
     }
     /// Consume completed work before a newer catalog can invalidate it.
     pub fn poll(&mut self, _: f64, tx: &mut Tx) -> bool {
+        let popped = self.pop_replaced(tx);
         let emitted = self.workers.drain(self.generation);
         let changed = !emitted.is_empty();
         for (_, plugin, effects) in emitted {
             self.finish(plugin, Outcome::Done(effects), tx);
         }
-        let view_updated = self.stack.last_mut().is_some_and(|frame| frame.view.poll());
+        let view_updated = self
+            .stack
+            .last_mut()
+            .is_some_and(|frame| frame.host.is_active() && frame.view.poll());
         if view_updated {
             self.refresh_view();
             self.scroll(tx);
@@ -413,7 +418,8 @@ impl Shell {
             || self.images_changed.swap(false, Ordering::Relaxed)
             || changed
             || completed.is_some()
-            || view_updated;
+            || view_updated
+            || popped;
         if let Some(pending) = completed {
             self.scroll(tx);
             match pending {

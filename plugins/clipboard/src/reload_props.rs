@@ -1,36 +1,12 @@
+use super::test_support::ReloadWorkers;
 use super::*;
-use std::path::PathBuf;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::AtomicI64,
+};
 use tear_pbt::prelude::*;
 
-type Work = Box<dyn FnOnce() + Send>;
-struct Workers {
-    root: tempfile::TempDir,
-    jobs: Mutex<Vec<Work>>,
-}
-impl Workers {
-    fn take(&self) -> Vec<Work> {
-        std::mem::take(&mut *self.jobs.lock().unwrap())
-    }
-    fn drain(&self) {
-        for job in self.take().into_iter().rev() {
-            job()
-        }
-    }
-}
-impl Services for Workers {
-    fn spawn(&self, job: Work) {
-        self.jobs.lock().unwrap().push(job)
-    }
-    fn wake(&self) {}
-    fn data_dir(&self) -> PathBuf {
-        self.root.path().into()
-    }
-    fn cache_dir(&self) -> PathBuf {
-        unreachable!()
-    }
-}
-
-use std::{fs, path::Path, sync::atomic::AtomicI64};
 const ID: PluginId = PluginId("clipboard");
 
 fn disk(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -80,17 +56,12 @@ fn history_across_replacements() {
         gens::bool(),
     ));
     property(gens::vec(batch, 1..=5), |cx, batches| {
-        let workers = Arc::new(Workers {
-            root: tempfile::tempdir_in("/dev/shm")
-                .or_else(|_| tempfile::tempdir())
-                .unwrap(),
-            jobs: Mutex::default(),
-        });
+        let workers = Arc::new(ReloadWorkers::new());
         let clock = Arc::new(AtomicI64::new(1_000_000));
         let mut p = plugin(&clock, 30, 0, false);
         let mut registry = Registry::new(vec![p.clone()], workers.clone()).unwrap();
         registry.start();
-        workers.drain();
+        workers.drain_reverse();
         let dir = registry.host(ID).data_dir();
         let mut private = false;
         let mut ignored = false;
@@ -115,7 +86,7 @@ fn history_across_replacements() {
                         let skipped = clip.concealed || (ignored && op >= 2);
                         let files = disk(&dir);
                         registry.dispatch(&Event::ClipboardChanged(clip.clone()));
-                        workers.drain();
+                        workers.drain_reverse();
                         let after = p.0.snapshot().clone();
                         if skipped || private {
                             assert!(files == disk(&dir), "filtered/private capture changed disk")
@@ -161,7 +132,7 @@ fn history_across_replacements() {
                     5 | 6 => {
                         private = !private;
                         p.perform(Payload("toggle-incognito".into()), &host);
-                        workers.drain();
+                        workers.drain_reverse();
                         assert_eq!(p.0.enabled.load(Ordering::Acquire), private);
                         if !private {
                             assert_eq!(saved(&p).len(), p.0.snapshot().len())
@@ -174,6 +145,7 @@ fn history_across_replacements() {
                                 plugin: ID,
                                 command: CommandId("history"),
                             })
+                            .outcome
                             .unwrap();
                         let payload = if op == 7 {
                             format!("delete:{}", before[0].id)
@@ -181,7 +153,7 @@ fn history_across_replacements() {
                             "delete-all".into()
                         };
                         view.perform(Payload(payload.into()), &host);
-                        workers.drain();
+                        workers.drain_reverse();
                         let after = p.0.snapshot().clone();
                         assert_eq!(after.len(), if op == 7 { before.len() - 1 } else { 0 });
                         assert!(after.iter().all(|e| e.id != before[0].id));
@@ -205,7 +177,7 @@ fn history_across_replacements() {
             }
             let next = plugin(&clock, age, count, ignore);
             registry.replace(next.clone()).unwrap();
-            workers.drain();
+            workers.drain_reverse();
             assert!(p.0.snapshot().is_empty());
             p = next;
             ignored = ignore;
@@ -249,9 +221,12 @@ fn history_across_replacements() {
         let restart = plugin(&clock, 30, 0, false);
         registry = Registry::new(vec![restart.clone()], workers.clone()).unwrap();
         registry.start();
-        workers.drain();
+        workers.drain_reverse();
         assert_eq!(saved(&restart), previous, "restart");
         assert_eq!(restart.0.enabled.load(Ordering::Acquire), private);
     })
+    .runs(32)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }

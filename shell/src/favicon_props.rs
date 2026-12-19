@@ -70,6 +70,9 @@ fn origin_privacy() {
             assert_eq!(files(&dir).len(), origins.len());
         },
     )
+    .runs(40)
+    .slow_case_ms(Some(3_000))
+    .total_generation_timeout_ms(Some(30_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -157,6 +160,9 @@ fn disk_privacy() {
             assert!(!path.exists(), "memory cache missed");
         },
     )
+    .runs(40)
+    .slow_case_ms(Some(3_000))
+    .total_generation_timeout_ms(Some(30_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }

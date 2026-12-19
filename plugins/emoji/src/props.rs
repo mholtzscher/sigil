@@ -3,6 +3,11 @@ use sigil_core::{PluginId, Registry, Run, Services};
 use std::{collections::HashSet, path::PathBuf};
 use tear_pbt::prelude::*;
 
+#[path = "../../clipboard/src/test_support.rs"]
+// reload_props imports this module privately; only its directory helper is needed here.
+#[allow(dead_code, clippy::duplicate_mod)]
+mod test_support;
+
 fn keys(items: &[Item]) -> Vec<&str> {
     items.iter().map(|i| i.key.as_str()).collect()
 }
@@ -87,6 +92,8 @@ fn ranked_search_and_suggestions() {
             }
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
@@ -174,7 +181,7 @@ fn recent_grid_and_load_order() {
                     .unwrap_or(g)
                     .as_str()
             };
-            let dir = tempfile::tempdir().unwrap();
+            let dir = test_support::test_dir();
             let queue = Arc::new(Queue {
                 root: dir.path().into(),
                 jobs: Mutex::default(),
@@ -308,5 +315,7 @@ fn recent_grid_and_load_order() {
             }
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }

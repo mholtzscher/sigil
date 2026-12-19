@@ -96,7 +96,7 @@ fn input(kind: &K, text: &str) -> Result<V, String> {
             .parse()
             .map(V::Float)
             .map_err(|_| "Enter a number.".into()),
-        K::List | K::Secret { .. } => unreachable!("dedicated editors"),
+        K::List | K::Secret { .. } => Err("Use the dedicated setting editor.".into()),
         _ => Ok(V::String(text.into())),
     }
 }
@@ -167,8 +167,7 @@ impl Page {
     }
 }
 
-#[cfg(test)]
-type TestSubmit = Box<dyn FnMut(&desktop::Edit) -> Result<(), String>>;
+type InlineSubmit = Box<dyn FnMut(&desktop::Edit) -> Result<(), String>>;
 
 struct Preferences {
     pages: Vec<Page>,
@@ -183,8 +182,7 @@ struct Preferences {
     symbols: Symbols,
     native: Option<Native>,
     manifests: Vec<Manifest>,
-    #[cfg(test)]
-    submit: Option<TestSubmit>,
+    submit: Option<InlineSubmit>,
 }
 
 impl Preferences {
@@ -224,7 +222,6 @@ impl Preferences {
             icons: ImageCache::new(Arc::new(|| {})),
             symbols: Default::default(),
             native: None,
-            #[cfg(test)]
             submit: None,
             manifests,
         }
@@ -277,21 +274,6 @@ impl Preferences {
     }
     fn merge_reload(&mut self, snapshot: Vec<(u64, Vec<u64>)>, config: &Config, raw: &toml::Table) {
         let fresh = Self::new(self.manifests.clone(), config, raw);
-        #[cfg(test)]
-        if self
-            .pages
-            .iter()
-            .zip(&fresh.pages)
-            .take(2)
-            .any(|(old, new)| {
-                old.rows
-                    .iter()
-                    .map(|r| &r.value)
-                    .ne(new.rows.iter().map(|r| &r.value))
-            })
-        {
-            self.reload_bindings();
-        }
         self.conceal();
         for (p, ((old, mut new), (generation, revisions))) in self
             .pages
@@ -444,13 +426,8 @@ impl Preferences {
             native.save(edit, index, revision);
             return;
         }
-        #[cfg(test)]
-        if let Some(submit) = &mut self.submit {
-            let result = submit(&edit);
-            self.saved(index, revision, edit.change.completion(), result);
-            return;
-        }
-        self.saved(index, revision, edit.change.completion(), Ok(()))
+        let result = self.submit.as_mut().map_or(Ok(()), |submit| submit(&edit));
+        self.saved(index, revision, edit.change.completion(), result)
     }
     // Release only this operation's pending marker. A new draft can outlive its save.
     fn finish_save(&mut self, (p, i): Index, revision: Revision) -> bool {

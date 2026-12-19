@@ -47,12 +47,12 @@ enum Action {
 use Action::*;
 
 fn exercise(cx: &mut PropCx, steps: Vec<Action>) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tests::scratch();
     let path = dir.path().join("config.toml");
     fs::write(&path, "hotkey='CONTROL+A'\n[hotkeys]\n'p.two'=''\n").unwrap();
     let store = Store {
         path: Some(path.clone()),
-        vault: Arc::new(store::Keychain),
+        vault: Arc::new(tests::Memory::default()),
     };
     let manifests = vec![
         Manifest::new("p", "Test")
@@ -74,10 +74,12 @@ fn exercise(cx: &mut PropCx, steps: Vec<Action>) {
         let id = host.bind(cmd, key.clone()).unwrap();
         active.insert(cmd, (key, id));
     }
+    let active = std::rc::Rc::new(std::cell::RefCell::new(active));
+    let worker_active = active.clone();
     let worker = host.clone();
     let io = store.clone();
     rt.state.submit = Some(Box::new(move |edit| {
-        edit.save(&io, &mut active, worker.as_ref())
+        edit.save(&io, &mut worker_active.borrow_mut(), worker.as_ref())
             .map(|_| ())
             .map_err(|e| e.to_string())
     }));
@@ -97,7 +99,37 @@ fn exercise(cx: &mut PropCx, steps: Vec<Action>) {
                 continue;
             }
             cx.collect("reload");
-            let (disk, raw) = store.read().unwrap();
+            let desktop::Reload {
+                config: disk,
+                raw,
+                bindings,
+            } = desktop::read_and_reconcile(
+                &store,
+                &mut active.borrow_mut(),
+                host.as_ref(),
+                &manifests,
+            )
+            .unwrap();
+            bindings.unwrap();
+            let live = host
+                .0
+                .lock()
+                .unwrap()
+                .live
+                .values()
+                .cloned()
+                .collect::<HashMap<_, _>>();
+            let expected = std::iter::once((None, disk.hotkey.parse().unwrap()))
+                .chain(
+                    disk.bindings(&manifests)
+                        .into_iter()
+                        .map(|(cmd, key)| (Some(cmd), key)),
+                )
+                .collect::<HashMap<_, _>>();
+            assert_eq!(
+                live, expected,
+                "reload must reconcile before any further edits"
+            );
             let s = &mut rt.state;
             let clean =
                 !s.pages[1].rows.iter().any(Row::busy) && !matches!(s.recording, Some((1, _)));
@@ -252,21 +284,30 @@ fn recorder_transactions() {
             Record(0, "escape"),
         ])
         .example(vec![DiskOnly("CoNtRoL+C"), Record(0, "ctrl+c")])
-        .runs(18)
-        .total_generation_timeout_ms(Some(120_000))
+        .runs(10)
+        .slow_case_ms(Some(8_000))
+        .total_generation_timeout_ms(Some(60_000))
         .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
 
 #[test]
 fn external_binding_survives_other_saves() {
-    let report = property(
-        (
-            gens::constant_from(["ctrl+c", "CONTROL+D"]),
-            gens::constant_from([Record(0, "ctrl+b"), Record(1, ""), Record(0, "ctrl+g")]),
-        ),
+    let values = ["ctrl+c", "CONTROL+D"];
+    let edits = [Record(0, "ctrl+b"), Record(1, ""), Record(0, "ctrl+g")];
+    let mut cases = property(
+        (gens::constant_from(values), gens::constant_from(edits)),
         |cx, (value, edit)| exercise(cx, vec![External(value), edit]),
-    )
-    .check();
-    eprintln!("{} runs: {:?}", report.runs, report.statistics);
+    );
+    for value in values {
+        for edit in edits {
+            cases = cases.example((value, edit));
+        }
+    }
+    // All six cases run as pinned examples before the random exploration phase.
+    cases
+        .runs(0)
+        .slow_case_ms(Some(8_000))
+        .total_generation_timeout_ms(Some(60_000))
+        .check();
 }

@@ -1199,14 +1199,26 @@ fn gif_suggestion_prefills_editable_query_and_tracks_grid_selection() {
         .with_state(shell)
         .headless_runtime(SIZE, Env::new(true, 1.));
     rt.frame(0.);
+    // Drive lookup, debounced provider replies and preview fetches explicitly.
+    // A fixed number of rendered frames does not guarantee a follow-up poll.
+    let (send, jobs) = std::sync::mpsc::channel();
+    rt.state.workers.deferred.set(send).unwrap();
+    let settle = |rt: &mut rune::Runtime<Shell>| {
+        while let Ok(job) = jobs.try_recv() {
+            job();
+            rt.update(|s, tx| {
+                s.poll(0., tx);
+            });
+        }
+        rt.frame(0.02);
+    };
     press(&mut rt, Key::Text("gif kittens".into()));
+    settle(&mut rt);
     press(&mut rt, Key::Enter);
     assert_eq!(rt.state.input.text, "kittens");
     press(&mut rt, Key::Text("!".into()));
     assert_eq!(rt.state.input.text, "kittens!");
-    for _ in 0..3 {
-        rt.frame(0.02);
-    }
+    settle(&mut rt);
     let preview = |s: &Shell| {
         let detail = s.stack.last().unwrap().preview.as_ref().unwrap();
         assert!(detail.image.is_some());
@@ -1214,6 +1226,7 @@ fn gif_suggestion_prefills_editable_query_and_tracks_grid_selection() {
     };
     assert!(preview(&rt.state).contains("Happy cat"));
     press(&mut rt, Key::Right);
+    settle(&mut rt);
     assert!(preview(&rt.state).contains("Hello bear"));
     assert!(rt.find("detail").is_some());
 }

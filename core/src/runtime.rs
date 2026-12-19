@@ -1,11 +1,11 @@
 use crate::*;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 const COMMAND_PREFIX: &str = "command/";
@@ -42,11 +42,17 @@ pub struct Catalogs {
 #[derive(Clone, Default)]
 pub struct CatalogSnapshot(Arc<Slots>);
 impl CatalogSnapshot {
-    pub(crate) fn items(&self) -> impl Iterator<Item = (PluginId, Arc<Item>)> + '_ {
-        self.0.iter().flat_map(|(&slot, items)| {
-            let (Slot::Items(id) | Slot::Commands(id)) = slot;
-            items.iter().cloned().map(move |i| (id, i))
-        })
+    pub(crate) fn items<'a>(
+        &'a self,
+        include: impl Fn(PluginId) -> bool + 'a,
+    ) -> impl Iterator<Item = (PluginId, Arc<Item>)> + 'a {
+        self.0
+            .iter()
+            .filter_map(move |(&slot, items)| {
+                let (Slot::Items(id) | Slot::Commands(id)) = slot;
+                include(id).then_some((id, items))
+            })
+            .flat_map(|(id, items)| items.iter().cloned().map(move |i| (id, i)))
     }
 }
 impl Catalogs {
@@ -69,11 +75,29 @@ impl Catalogs {
         self.version.load(Ordering::Acquire)
     }
 }
+// Retirement flips the flag while holding only the route lock, then waits for
+// any publication or effect already underway after releasing that lock.
+struct HostState {
+    active: AtomicBool,
+    writes: Mutex<()>,
+}
+impl HostState {
+    fn new() -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            writes: Mutex::new(()),
+        }
+    }
+    fn live(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
 /// Shell services scoped to one plugin.
 #[derive(Clone)]
 pub struct Host {
     plugin: PluginId,
-    active: Arc<Mutex<bool>>,
+    state: Arc<HostState>,
     catalogs: Catalogs,
     services: Arc<dyn Services>,
 }
@@ -82,48 +106,68 @@ impl Host {
     pub fn plugin(&self) -> PluginId {
         self.plugin
     }
+    /// Whether this host still belongs to a live plugin. Retired hosts ignore
+    /// new work, publications, effects and wake requests.
+    pub fn is_active(&self) -> bool {
+        self.state.live()
+    }
+
     /// Replace only this plugin’s catalog from any thread and wake the UI. Registry-owned `command/` keys are discarded.
     /// Hosts retained after plugin replacement can no longer publish.
     pub fn publish(&self, items: Vec<Item>) {
         // Validate and publish under the same guard so replacement cannot
         // clear the slot between a successful check and the actual write.
-        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if !*active {
+        let write = self.state.writes.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_active() {
             return;
         }
         self.catalogs.publish(self.plugin, items);
-        drop(active);
+        drop(write);
         self.wake()
     }
     /// Transfer work to a background worker from any thread.
     pub fn spawn(&self, f: impl FnOnce() + Send + 'static) {
-        self.services.spawn(Box::new(f))
+        if self.is_active() {
+            self.services.spawn(Box::new(f))
+        }
     }
     /// Schedule a job from any thread to run once off the UI thread after `delay`.
     pub fn spawn_after(&self, delay: std::time::Duration, job: impl FnOnce() + Send + 'static) {
-        self.services.spawn_after(delay, Box::new(job));
+        if self.is_active() {
+            self.services.spawn_after(delay, Box::new(job));
+        }
     }
     /// Request a UI poll from any thread.
     pub fn wake(&self) {
-        self.services.wake()
+        if self.is_active() {
+            self.services.wake()
+        }
     }
     /// Send this plugin's effects from any thread. The shell executes them on
     /// the UI thread with the normal dismissal policy. Retired hosts discard effects.
     pub fn emit(&self, effects: Vec<Effect>) {
-        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if *active {
+        let _write = self.state.writes.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_active() {
             self.services.emit(self.plugin, effects);
         }
     }
     /// Request clipboard text. `None` means no text is available.
     /// The reply may run on any thread; never assume it runs on the UI thread.
     pub fn read_clipboard_text(&self, reply: impl FnOnce(Option<String>) + Send + 'static) {
-        self.services.read_clipboard_text(Box::new(reply));
+        if !self.is_active() {
+            return;
+        }
+        let state = self.state.clone();
+        self.services.read_clipboard_text(Box::new(move |text| {
+            if state.live() {
+                reply(text);
+            }
+        }));
     }
     /// Create an independent worker result slot. Superseded and dropped results are discarded.
     pub fn latest<T: Send + 'static>(&self) -> Latest<T> {
         Latest {
-            services: self.services.clone(),
+            host: self.clone(),
             state: Arc::new(Mutex::new((0, None))),
         }
     }
@@ -143,7 +187,7 @@ impl Host {
 }
 /// Only the newest generation may deliver a result.
 pub struct Latest<T> {
-    services: Arc<dyn Services>,
+    host: Host,
     state: Arc<Mutex<(u64, Option<T>)>>,
 }
 impl<T> Latest<T> {
@@ -174,8 +218,9 @@ impl<T: Send + 'static> Latest<T> {
     pub fn request(&self, f: impl FnOnce() -> T + Send + 'static) {
         let generation = self.invalidate();
         let weak = Arc::downgrade(&self.state);
-        let services = Arc::downgrade(&self.services);
-        self.services.spawn(Box::new(move || {
+        let services = Arc::downgrade(&self.host.services);
+        let host_state = self.host.state.clone();
+        self.host.spawn(move || {
             let result = f();
             let Some(state) = weak.upgrade() else { return };
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -184,10 +229,12 @@ impl<T: Send + 'static> Latest<T> {
             }
             guard.1 = Some(result);
             drop(guard);
-            if let Some(s) = services.upgrade() {
+            if host_state.live()
+                && let Some(s) = services.upgrade()
+            {
                 s.wake()
             }
-        }))
+        })
     }
 }
 impl<T> Drop for Latest<T> {
@@ -205,26 +252,31 @@ impl fmt::Display for RegistryError {
 }
 impl std::error::Error for RegistryError {}
 struct Instance {
-    // Queued snapshots survive registry drop. Only replacement invalidates
-    // their search data; either lifecycle event disables host side effects.
-    replaced: RwLock<bool>,
+    // A read guard admits one callback. Retirement waits for admitted calls
+    // without holding the routing lock, then releases the guard before stop().
+    retired: RwLock<bool>,
     plugin: Arc<dyn Plugin>,
     manifest: Manifest,
-    active: Arc<Mutex<bool>>,
+    state: Arc<HostState>,
 }
 
 impl Instance {
     fn new(plugin: Arc<dyn Plugin>) -> Self {
         Self {
-            replaced: RwLock::new(false),
+            retired: RwLock::new(false),
             manifest: plugin.manifest(),
             plugin,
-            active: Arc::new(Mutex::new(true)),
+            state: Arc::new(HostState::new()),
         }
     }
 
+    fn deactivate(&self) {
+        self.state.active.store(false, Ordering::Release);
+    }
+
     fn stop(&self) {
-        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *self.retired.write().unwrap_or_else(|e| e.into_inner()) = true;
+        drop(self.state.writes.lock().unwrap_or_else(|e| e.into_inner()));
         self.plugin.stop();
     }
 
@@ -249,10 +301,58 @@ impl Instance {
     }
 }
 
+// Only the short transition and enqueue operations hold this lock. In particular,
+// neither stop/start nor a plugin callback runs under it.
+struct Registration {
+    id: PluginId,
+    route: Mutex<Route>,
+    lifecycle: Mutex<()>,
+}
+
+struct Route {
+    current: Arc<Instance>,
+    generation: u64,
+    phase: Phase,
+}
+
+enum Phase {
+    Cold,
+    Applying {
+        subscriptions: Vec<Topic>,
+        queue: Vec<Event>,
+    },
+    Ready,
+}
+
+impl Registration {
+    fn route(&self) -> std::sync::MutexGuard<'_, Route> {
+        self.route.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Result of opening a command through the registry.
+pub struct Opened {
+    /// The bound view or effects returned by the registry.
+    pub outcome: Outcome,
+    /// Generation captured with the selected route, or None for an unknown plugin.
+    pub generation: Option<u64>,
+}
+
+fn applying() -> Outcome {
+    Outcome::Done(vec![Effect::Hud("Applying settings — try again".into())])
+}
+
+fn subscribed(subscriptions: &[Topic], event: &Event) -> bool {
+    let topic = match event {
+        Event::ClipboardChanged(_) => Topic::Clipboard,
+        Event::PanelShown => Topic::PanelShown,
+    };
+    subscriptions.contains(&topic)
+}
+
 /// Stable plugin registration order and shared searchable data.
 pub struct Registry {
-    plugins: RwLock<Vec<Arc<Instance>>>,
-    lifecycle: Mutex<()>,
+    plugins: Vec<Registration>,
     catalogs: Catalogs,
     services: Arc<dyn Services>,
 }
@@ -262,86 +362,123 @@ impl Registry {
         plugins: Vec<Arc<dyn Plugin>>,
         services: Arc<dyn Services>,
     ) -> Result<Self, RegistryError> {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut entries = Vec::new();
         for plugin in plugins {
-            let entry = Instance::new(plugin);
-            if !seen.insert(entry.manifest.id) {
-                return Err(RegistryError(entry.manifest.id));
+            let current = Arc::new(Instance::new(plugin));
+            let id = current.manifest.id;
+            if !seen.insert(id) {
+                return Err(RegistryError(id));
             }
-            entries.push(Arc::new(entry));
+            entries.push(Registration {
+                id,
+                lifecycle: Mutex::new(()),
+                route: Mutex::new(Route {
+                    current,
+                    generation: 0,
+                    phase: Phase::Cold,
+                }),
+            });
         }
         Ok(Self {
-            plugins: RwLock::new(entries),
-            lifecycle: Mutex::new(()),
+            plugins: entries,
             catalogs: Catalogs::default(),
             services,
         })
     }
 
-    // Clone handles before calling plugin code; callbacks never hold the registry's data lock.
-    fn instances(&self) -> Vec<Arc<Instance>> {
-        self.plugins
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    fn find(&self, id: PluginId) -> Option<&Registration> {
+        self.plugins.iter().find(|p| p.id == id)
     }
 
-    fn find(&self, id: PluginId) -> Option<Arc<Instance>> {
-        self.plugins
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|p| p.manifest.id == id)
-            .cloned()
-    }
-
-    /// Start plugins on the UI thread and publish commands separately from their dynamic catalogs.
+    /// Start each plugin once. No callbacks are routed until startup completes.
     pub fn start(&self) {
-        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in self.instances() {
-            if !entry.manifest.commands.is_empty() {
-                self.catalogs
-                    .replace(Slot::Commands(entry.manifest.id), entry.commands());
-                self.services.wake();
-            }
-            entry.plugin.start(self.instance_host(&entry));
+        for slot in &self.plugins {
+            let _guard = slot.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = {
+                let mut route = slot.route();
+                if !matches!(route.phase, Phase::Cold) {
+                    continue;
+                }
+                route.phase = Phase::Applying {
+                    subscriptions: route.current.manifest.subscriptions.clone(),
+                    queue: vec![],
+                };
+                route.current.clone()
+            };
+            self.start_instance(slot, entry, false);
         }
     }
 
-    /// Replace a registered plugin on the UI thread, keeping its registration order.
-    /// Retire old hosts before stopping the plugin and clear its catalog even if
-    /// the replacement publishes asynchronously. Unknown IDs leave the registry unchanged.
+    /// Run on a worker. The old host is disabled before waiting for any in-flight
+    /// callbacks. Actions return a retry HUD and events queue through startup.
     pub fn replace(&self, plugin: Arc<dyn Plugin>) -> Result<(), String> {
         let next = Arc::new(Instance::new(plugin));
         let id = next.manifest.id;
-        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        let old = self
+        let slot = self
             .find(id)
             .ok_or_else(|| format!("Unknown plugin: {id}"))?;
-        // Wait for suggestions already in progress before stopping this instance.
-        *old.replaced.write().unwrap_or_else(|e| e.into_inner()) = true;
-        old.stop();
-        let commands = next.commands();
-        {
-            let mut entries = self.plugins.write().unwrap_or_else(|e| e.into_inner());
-            let slot = entries
-                .iter_mut()
-                .find(|p| p.manifest.id == id)
-                .ok_or_else(|| format!("Unknown plugin: {id}"))?;
-            self.catalogs.replace(Slot::Items(id), Vec::new());
-            self.catalogs.replace(Slot::Commands(id), commands);
-            *slot = next.clone();
+        let _guard = slot.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let (old, started) = {
+            let mut route = slot.route();
+            let started = matches!(route.phase, Phase::Ready);
+            route.current.deactivate();
+            route.phase = Phase::Applying {
+                subscriptions: next.manifest.subscriptions.clone(),
+                queue: vec![],
+            };
+            (route.current.clone(), started)
+        };
+        if started {
+            old.stop();
         }
-        next.plugin.start(self.instance_host(&next));
-        self.services.wake();
+        self.catalogs.replace(Slot::Items(id), Vec::new());
+        self.start_instance(slot, next, true);
         Ok(())
+    }
+
+    fn start_instance(&self, slot: &Registration, next: Arc<Instance>, replacement: bool) {
+        let host = self.instance_host(&next);
+        next.plugin.start(host.clone());
+        // Drain batches outside the lock. Events arriving during replay join
+        // the next batch and cannot overtake an earlier event.
+        loop {
+            let events = {
+                let mut route = slot.route();
+                let Phase::Applying { queue, .. } = &mut route.phase else {
+                    unreachable!()
+                };
+                if queue.is_empty() {
+                    if replacement || !next.manifest.commands.is_empty() {
+                        self.catalogs
+                            .replace(Slot::Commands(slot.id), next.commands());
+                    }
+                    route.current = next.clone();
+                    route.generation += u64::from(replacement);
+                    route.phase = Phase::Ready;
+                    break;
+                }
+                std::mem::take(queue)
+            };
+            for event in events {
+                next.plugin.on_event(&event, &host);
+            }
+        }
+        if replacement || !next.manifest.commands.is_empty() {
+            self.services.wake();
+        }
+    }
+
+    /// Completed replacements for this plugin, initially zero. On wake, compare
+    /// with [`Opened::generation`] to detect stale views.
+    pub fn replacement_generation(&self, plugin: PluginId) -> Option<u64> {
+        self.find(plugin).map(|slot| slot.route().generation)
     }
 
     fn instance_host(&self, entry: &Instance) -> Host {
         Host {
             plugin: entry.manifest.id,
-            active: entry.active.clone(),
+            state: entry.state.clone(),
             catalogs: self.catalogs.clone(),
             services: self.services.clone(),
         }
@@ -349,12 +486,12 @@ impl Registry {
 
     /// Create a thread-safe host bound to the current instance of this plugin.
     pub fn host(&self, plugin: PluginId) -> Host {
-        if let Some(entry) = self.find(plugin) {
-            return self.instance_host(&entry);
+        if let Some(slot) = self.find(plugin) {
+            return self.instance_host(&slot.route().current);
         }
         Host {
             plugin,
-            active: Arc::new(Mutex::new(true)),
+            state: Arc::new(HostState::new()),
             catalogs: self.catalogs.clone(),
             services: self.services.clone(),
         }
@@ -362,9 +499,9 @@ impl Registry {
 
     /// Clone the registered manifests in startup order without calling plugins.
     pub fn manifests(&self) -> Vec<Manifest> {
-        self.instances()
+        self.plugins
             .iter()
-            .map(|p| p.manifest.clone())
+            .map(|slot| slot.route().current.manifest.clone())
             .collect()
     }
     /// Read the catalog revision on the UI thread to detect background publications.
@@ -380,54 +517,109 @@ impl Registry {
         frecency: FrecencySnapshot,
         limit: usize,
     ) -> impl FnOnce() -> Vec<Hit> + Send + 'static {
-        let entries = self.plugins.read().unwrap_or_else(|e| e.into_inner());
-        let mut snapshot = self.catalogs.snapshot();
-        let plugins = entries.clone();
+        let mut excluded = HashSet::new();
+        let mut plugins = Vec::new();
+        for slot in &self.plugins {
+            let route = slot.route();
+            if matches!(route.phase, Phase::Ready) {
+                plugins.push(route.current.clone());
+            } else {
+                excluded.insert(slot.id);
+            }
+        }
+        let snapshot = self.catalogs.snapshot();
         move || {
             let mut suggestions = Vec::new();
             for entry in &plugins {
-                let replaced = entry.replaced.read().unwrap_or_else(|e| e.into_inner());
-                let id = entry.manifest.id;
-                if !*replaced {
+                let retired = entry.retired.read().unwrap_or_else(|e| e.into_inner());
+                if !*retired && entry.state.live() {
+                    let id = entry.manifest.id;
                     suggestions.push((id, plugin_items(id, entry.plugin.suggest(&q))));
-                } else {
-                    let slots = Arc::make_mut(&mut snapshot.0);
-                    slots.remove(&Slot::Items(id));
-                    slots.remove(&Slot::Commands(id));
                 }
             }
-            let mut hits = search(&snapshot, suggestions, &q, &frecency, limit);
-            // Another plugin may have been replaced while gathering or ranking.
-            for entry in &plugins {
-                if *entry.replaced.read().unwrap_or_else(|e| e.into_inner()) {
-                    hits.retain(|hit| hit.item.plugin != entry.manifest.id);
-                }
-            }
-            hits
+
+            // A later provider may have outlived an earlier one. Hold the final
+            // retirement decisions stable until the limit has been applied.
+            let guards: Vec<_> = plugins
+                .iter()
+                .map(|p| p.retired.read().unwrap_or_else(|e| e.into_inner()))
+                .collect();
+            excluded.extend(plugins.iter().zip(&guards).filter_map(|(p, retired)| {
+                (**retired || !p.state.live()).then_some(p.manifest.id)
+            }));
+            suggestions.retain(|(id, _)| !excluded.contains(id));
+            let items = snapshot.items(|id| !excluded.contains(&id));
+            crate::search::rank(items, suggestions, &q, &frecency, limit)
         }
     }
 
-    /// Route the owned payload synchronously to its plugin on the UI thread.
-    pub fn perform(&self, item: &ItemRef, p: Payload) -> Outcome {
-        self.find(item.plugin).map_or_else(
-            || Outcome::Done(vec![]),
-            |entry| entry.plugin.perform(p, &self.instance_host(&entry)),
-        )
-    }
-    /// Open the owning plugin’s command on the UI thread and return its view.
-    pub fn open(&self, cmd: &CommandRef) -> Option<Box<dyn View>> {
-        let entry = self.find(cmd.plugin)?;
-        entry.plugin.open(&cmd.command, self.instance_host(&entry))
-    }
-    /// Deliver a borrowed event synchronously to subscribed plugins on the UI thread.
-    pub fn dispatch(&self, ev: &Event) {
-        let topic = match ev {
-            Event::ClipboardChanged(_) => Topic::Clipboard,
-            Event::PanelShown => Topic::PanelShown,
+    // Acquire the callback guard before releasing the routing lock, so a
+    // replacement cannot stop this instance between lookup and invocation.
+    fn action(&self, id: PluginId, run: impl FnOnce(&dyn Plugin, &Host) -> Outcome) -> Opened {
+        let Some(slot) = self.find(id) else {
+            return Opened {
+                outcome: Outcome::Done(vec![]),
+                generation: None,
+            };
         };
-        for entry in self.instances() {
-            if entry.manifest.subscriptions.contains(&topic) {
-                entry.plugin.on_event(ev, &self.instance_host(&entry))
+        let route = slot.route();
+        let generation = Some(route.generation);
+        if !matches!(route.phase, Phase::Ready) {
+            return Opened {
+                outcome: applying(),
+                generation,
+            };
+        }
+        let entry = route.current.clone();
+        let _guard = entry.retired.read().unwrap_or_else(|e| e.into_inner());
+        drop(route);
+        let host = self.instance_host(&entry);
+        let outcome = run(entry.plugin.as_ref(), &host);
+        Opened {
+            outcome: BoundView::bind(outcome, &entry, &host),
+            generation,
+        }
+    }
+
+    /// Route the payload to a started plugin, or return a retry HUD during replacement.
+    pub fn perform(&self, item: &ItemRef, p: Payload) -> Outcome {
+        self.action(item.plugin, |plugin, host| plugin.perform(p, host))
+            .outcome
+    }
+
+    /// Return a bound view, a retry HUD during replacement, or no effects for an unknown command.
+    /// The generation and plugin instance are selected under the same route lock.
+    pub fn open(&self, cmd: &CommandRef) -> Opened {
+        self.action(cmd.plugin, |plugin, host| {
+            plugin
+                .open(&cmd.command, host.clone())
+                .map_or_else(|| Outcome::Done(vec![]), Outcome::Push)
+        })
+    }
+
+    /// Deliver to started subscribers. While a plugin is changing, queue events
+    /// for replay on the replacement worker after the new instance starts.
+    pub fn dispatch(&self, ev: &Event) {
+        for slot in &self.plugins {
+            let mut route = slot.route();
+            match &mut route.phase {
+                Phase::Cold => continue,
+                Phase::Applying {
+                    queue,
+                    subscriptions,
+                } => {
+                    if subscribed(subscriptions, ev) {
+                        queue.push(ev.clone());
+                    }
+                    continue;
+                }
+                Phase::Ready => {}
+            }
+            let entry = route.current.clone();
+            if subscribed(&entry.manifest.subscriptions, ev) {
+                let _guard = entry.retired.read().unwrap_or_else(|e| e.into_inner());
+                drop(route);
+                entry.plugin.on_event(ev, &self.instance_host(&entry));
             }
         }
     }
@@ -435,8 +627,18 @@ impl Registry {
 
 impl Drop for Registry {
     fn drop(&mut self) {
-        for entry in self.plugins.get_mut().unwrap_or_else(|e| e.into_inner()) {
-            entry.stop();
+        for slot in &self.plugins {
+            let route = slot.route();
+            let entry = route.current.clone();
+            let started = matches!(route.phase, Phase::Ready);
+            drop(route);
+            entry.deactivate();
+            if started {
+                entry.stop();
+            }
         }
     }
 }
+
+mod bound_view;
+use bound_view::BoundView;

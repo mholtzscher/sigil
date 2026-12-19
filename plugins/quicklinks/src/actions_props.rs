@@ -111,6 +111,8 @@ fn published_expansion() {
             assert_eq!(actual, &expected);
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(180_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -155,6 +157,8 @@ fn local_clock() {
             );
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(180_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -199,6 +203,8 @@ fn favicon_boundaries() {
             }
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(180_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }

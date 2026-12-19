@@ -9,13 +9,14 @@ use std::{
     thread,
 };
 use tear_pbt::prelude::*;
-use tempfile::tempdir;
+mod support;
+use support::tempdir;
 
 fn temp(i: usize) -> String {
     format!(".sigil-{}-{i}.tmp", std::process::id())
 }
 
-#[tear_pbt::test]
+#[tear_pbt::test(runs = 40)]
 fn stale_siblings_and_self_named_destinations() {
     property(
         (
@@ -49,10 +50,12 @@ fn stale_siblings_and_self_named_destinations() {
             assert_eq!(fs::read_dir(dir).unwrap().count(), n + 1, "cleanup");
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
-#[tear_pbt::test]
+#[tear_pbt::test(runs = 40)]
 fn racing_writes_are_whole() {
     property(
         gens::vec(gens::constant_from([0usize, 1, 4095, 4096, 65537]), 2..=5),
@@ -108,6 +111,8 @@ fn racing_writes_are_whole() {
             );
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 

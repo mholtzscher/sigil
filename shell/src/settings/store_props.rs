@@ -235,9 +235,7 @@ fn edits_preserve_the_latest_document() {
             steps,
         ),
         |cx, (bits, nl, terminal, steps)| {
-            let dir = tempfile::tempdir_in("/dev/shm")
-                .or_else(|_| tempfile::tempdir())
-                .unwrap();
+            let dir = tests::scratch();
             let path = dir.path().join("config.toml");
             let store = Store {
                 path: Some(path.clone()),
@@ -318,6 +316,9 @@ fn edits_preserve_the_latest_document() {
             }
         },
     )
+    .runs(32)
+    .slow_case_ms(Some(3_000))
+    .total_generation_timeout_ms(Some(30_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }

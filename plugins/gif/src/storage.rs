@@ -1,13 +1,45 @@
 use super::*;
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Read},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::Path,
+    sync::{LazyLock, MutexGuard, Weak},
     time::SystemTime,
 };
 use uuid::Uuid;
 
+// Resolve the longest existing prefix so aliases share a lock even before
+// the first download creates the cache. Never create directories on lookup.
+fn disk_lock(dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+        LazyLock::new(Mutex::default);
+    let absolute = std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned());
+    let key = absolute
+        .ancestors()
+        .find_map(|ancestor| {
+            let base = ancestor.canonicalize().ok()?;
+            Some(base.join(absolute.strip_prefix(ancestor).ok()?))
+        })
+        .unwrap_or(absolute);
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
 impl Shared {
+    fn disk_guard(&self) -> MutexGuard<'_, ()> {
+        self.disk
+            .get_or_init(|| disk_lock(&self.cache))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
     pub(super) fn customer(&self, host: &Host) -> &str {
         self.customer.get_or_init(|| {
             let path = host.data_dir().join("customer_id");
@@ -28,7 +60,7 @@ impl Shared {
             .unwrap_or_default()
     }
     pub(super) fn record(&self, host: &Host, item: GifItem) {
-        let _guard = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.disk_guard();
         if self.stopped() {
             return;
         }
@@ -41,46 +73,66 @@ impl Shared {
         }
     }
     pub(super) fn download(&self, item: &GifItem) -> io::Result<Clip> {
-        self.download_with_cleanup(item, |path, size| self.cleanup(Some(path), size))
+        self.download_with(
+            item,
+            |path| fs::File::open(path),
+            |path, size| self.cleanup(Some(path), size),
+        )
     }
-    pub(super) fn download_with_cleanup(
+    pub(super) fn download_with(
         &self,
         item: &GifItem,
-        cleanup: impl FnOnce(&std::path::Path, u64) -> io::Result<()>,
+        open: impl FnOnce(&Path) -> io::Result<fs::File>,
+        cleanup: impl FnOnce(&Path, u64) -> io::Result<()>,
     ) -> io::Result<Clip> {
         let path = self.cache.join(format!("{:016x}.gif", hash(&item.slug)));
         let mut bytes = Vec::new();
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= LIMIT as u64) {
-            fs::File::open(&path)?
-                .take(LIMIT as u64 + 1)
-                .read_to_end(&mut bytes)?;
+        let mut guard = self.disk_guard();
+        if self.stopped() {
+            return Err(io::ErrorKind::Interrupted.into());
         }
-        let hit = !bytes.is_empty();
+        let mut hit = false;
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= LIMIT as u64) {
+            match open(&path) {
+                Ok(file) => {
+                    (&file).take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+                    if !bytes.is_empty() {
+                        file.set_modified(SystemTime::now())?;
+                        hit = true;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
         if !hit {
+            // Replacement can retire this instance while the provider is blocked.
+            drop(guard);
             bytes = self
                 .provider
                 .fetch(&item.gif, LIMIT)
                 .map_err(io::Error::other)?;
+            guard = self.disk_guard();
+            if self.stopped() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
         }
         if bytes.is_empty() || bytes.len() > LIMIT || bytes.len() as u64 > self.budget {
             return Err(io::Error::other("GIF outside cache limits"));
         }
-        let _guard = self.disk.lock().unwrap_or_else(|e| e.into_inner());
-        if self.stopped() {
-            return Err(io::ErrorKind::Interrupted.into());
+        if !hit {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&self.cache)?;
         }
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.cache)?;
         fs::set_permissions(&self.cache, fs::Permissions::from_mode(0o700))?;
-        if hit && path.exists() {
-            fs::File::open(&path)?.set_modified(SystemTime::now())?;
-        } else {
+        if !hit {
             write_atomic(&path, &bytes)?;
         }
-        // The new file is usable even when an older cache entry cannot be inspected or removed.
+        // A cleanup failure doesn't invalidate the file just obtained.
         let _ = cleanup(&path, bytes.len() as u64);
+        drop(guard);
         let bytes: Arc<[u8]> = bytes.into();
         Ok(Clip {
             files: vec![path],
@@ -93,7 +145,7 @@ impl Shared {
         })
     }
     pub(super) fn enforce_budget(&self) {
-        let _guard = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.disk_guard();
         if !self.stopped() {
             // Startup has no newly downloaded file to protect from eviction.
             let _ = self.cleanup(None, 0);

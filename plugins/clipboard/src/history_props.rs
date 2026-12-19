@@ -44,6 +44,7 @@ fn open(dir: &Path, clock: Arc<AtomicI64>) -> (Registry, Clipboard, Box<dyn View
             plugin: ID,
             command: CommandId("history"),
         })
+        .outcome
         .unwrap();
     (registry, plugin, view)
 }
@@ -139,7 +140,7 @@ fn clipboard_history() {
         Restart,
     ]);
     let report = property(gens::vec(steps, 1..=12), |cx, steps| {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::test_dir();
         let data = dir.path().join("clipboard");
         let clock = Arc::new(AtomicI64::new(100));
         let (mut registry, mut plugin, mut view) = open(dir.path(), clock.clone());
@@ -297,6 +298,9 @@ fn clipboard_history() {
             }
         }
     })
+    .runs(32)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }

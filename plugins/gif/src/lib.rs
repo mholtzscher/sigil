@@ -146,7 +146,7 @@ struct Shared {
     cache: PathBuf,
     budget: u64,
     customer: OnceLock<String>,
-    disk: Mutex<()>,
+    disk: OnceLock<Arc<Mutex<()>>>,
     results: Mutex<VecDeque<(String, Results)>>,
     previews: Mutex<view::Previews>,
 }
@@ -200,7 +200,7 @@ impl Gif {
             cache: cache_dir,
             budget: settings.cache_max_mb.saturating_mul(MIB as u64),
             customer: OnceLock::new(),
-            disk: Mutex::new(()),
+            disk: OnceLock::new(),
             results: Mutex::default(),
             previews: Mutex::default(),
         }))
@@ -215,6 +215,11 @@ impl Plugin for Gif {
         // Host timers cannot be unscheduled. Workers check this before starting
         // and after blocking I/O so a replaced instance cannot publish results.
         self.0.stopped.store(true, Ordering::Release);
+        // Wait out any writer that already passed its stopped check. Workers
+        // that haven't initialized the lock yet will see the flag under it.
+        if let Some(disk) = self.0.disk.get() {
+            drop(disk.lock().unwrap_or_else(|e| e.into_inner()));
+        }
         self.0
             .previews
             .lock()

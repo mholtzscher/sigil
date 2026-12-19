@@ -282,6 +282,8 @@ mod props {
                 .copied()
             );
         })
+        .slow_case_ms(Some(10_000))
+        .total_generation_timeout_ms(Some(120_000))
         .check();
     }
 }

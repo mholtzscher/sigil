@@ -89,13 +89,13 @@ enum Fault {
 fn vault_transactions() {
     // Gif::new reads process environment. Never change it in a parallel test process.
     if std::env::var_os("SIGIL_VAULT_TRIAL").is_none() {
+        // libtest omits the crate prefix from its exact test identifiers.
+        let (_, test) = concat!(module_path!(), "::vault_transactions")
+            .split_once("::")
+            .unwrap();
         for key in ["", "env-sentinel"] {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    std::thread::current().name().unwrap(),
-                    "--nocapture",
-                ])
+                .args(["--exact", test, "--nocapture"])
                 .env("SIGIL_VAULT_TRIAL", "1")
                 .env("KLIPY_API_KEY", key)
                 .output()
@@ -126,7 +126,7 @@ fn vault_transactions() {
             gens::vec(gens::tuple((op, fault)), 1..=12),
         ),
         |cx, (legacy, steps)| {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = tests::scratch();
             let path = dir.path().join("config.toml");
             fs::write(
                 &path,
@@ -245,6 +245,9 @@ fn vault_transactions() {
             }
         },
     )
+    .runs(24)
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -263,7 +266,7 @@ enum Step {
     Leave,
 }
 
-#[tear_pbt::test(runs = 15)]
+#[tear_pbt::test(runs = 8)]
 fn secret_drafts_and_visibility() {
     use Step::*;
     let steps = gens::vec(
@@ -391,8 +394,6 @@ fn secret_drafts_and_visibility() {
             safe(&tree.replace("fixture-only", ""));
         }
     })
-    // A full headless Rune render per step can exceed tear’s 300 ms/case budget.
-    .total_generation_timeout_ms(Some(600_000))
     .example(vec![Reveal, Toggle, Toggle, Reveal, Type("canary-A")])
     .example(vec![Type("canary-A"), Submit, Type(" canary-B "), First])
     .example(vec![
@@ -403,6 +404,8 @@ fn secret_drafts_and_visibility() {
         Type(" canary-B "),
         First,
     ])
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }

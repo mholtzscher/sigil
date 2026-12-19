@@ -92,6 +92,7 @@ fn search_contract() {
 
             // The registry filters reserved suggestion keys before calling search.
             let registry = Registry::new(plugins, Arc::new(NoServices)).unwrap();
+            registry.start();
             for (plugin, rows) in catalogs {
                 registry.host(plugin).publish(rows);
             }
@@ -130,5 +131,7 @@ fn search_contract() {
             }
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }

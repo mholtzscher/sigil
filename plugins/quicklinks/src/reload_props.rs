@@ -111,6 +111,8 @@ fn committed_edits_survive_reload() {
         });
         history(steps, false);
     })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(180_000))
     .check();
     eprintln!("{} {:?}", report.runs, report.statistics);
 }
@@ -120,5 +122,98 @@ fn pending_edit_during_reload() {
         cx.collect(if steps[0] { "second" } else { "first" });
         history(steps, true);
     })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(180_000))
     .check();
+}
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Event {
+    Attempt,
+    Editing,
+}
+
+pub(super) struct EditGate {
+    events: mpsc::Sender<Event>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl EditGate {
+    pub(super) fn signal(&self, event: Event) {
+        self.events.send(event).unwrap();
+    }
+
+    pub(super) fn pause(&self) {
+        self.signal(Event::Editing);
+        self.release
+            .lock()
+            .unwrap()
+            .recv_timeout(WAIT)
+            .expect("release edit");
+    }
+}
+
+#[test]
+fn replacement_waits_for_running_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        "[plugins.quicklinks]\nlinks=[{name='LinkOld',url='https://x.test'}]\n",
+    )
+    .unwrap();
+    let build = || {
+        Arc::new(Quicklinks::new(
+            Settings {
+                links: config::read(&path).unwrap(),
+            },
+            Some(path.clone()),
+        ))
+    };
+    let original = build();
+    let replacement = build();
+    let service = Arc::new(Queue(dir.path().into(), Mutex::default()));
+    let registry = Registry::new(vec![original.clone()], service.clone()).unwrap();
+    registry.start();
+    let Outcome::Push(mut form) = run(&registry, &hits(&registry, "LinkOld")[0], "Edit") else {
+        panic!("edit form")
+    };
+    form.set_field("name", "LinkNew".into());
+    form.submit(&registry.host(ID));
+
+    let job = service.1.lock().unwrap().pop().expect("save queued");
+    let pending = original.catalog.lock().unwrap().pending.clone().unwrap();
+    let (events, observed) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    assert!(
+        pending
+            .gate
+            .set(EditGate {
+                events,
+                release: Mutex::new(resume)
+            })
+            .is_ok()
+    );
+
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(job);
+        assert_eq!(observed.recv_timeout(WAIT).unwrap(), Event::Attempt);
+        assert_eq!(observed.recv_timeout(WAIT).unwrap(), Event::Editing);
+        let reload = scope.spawn(|| registry.replace(replacement).unwrap());
+        // The worker owns the OnceLock initializer. stop() has reached the same commit.
+        assert_eq!(observed.recv_timeout(WAIT).unwrap(), Event::Attempt);
+        assert!(!reload.is_finished());
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        reload.join().unwrap();
+    });
+    assert!(observed.try_recv().is_err(), "only one edit executed");
+    assert_eq!(config::read(&path).unwrap()[0].name, "LinkNew");
+    assert_eq!(hits(&registry, "LinkNew")[0].data.title, "LinkNew");
+    assert!(hits(&registry, "LinkOld").is_empty());
 }

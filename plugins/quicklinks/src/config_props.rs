@@ -145,6 +145,7 @@ fn reject_invalid(r: &Registry, pick: usize, duplicate: Option<&str>) {
             plugin: ID,
             command: CommandId("create"),
         })
+        .outcome
         .unwrap();
     let keyword = duplicate
         .map(str::to_uppercase)
@@ -295,6 +296,7 @@ fn link_history() {
                                     plugin: ID,
                                     command: CommandId("create"),
                                 })
+                                .outcome
                                 .unwrap()
                             } else {
                                 let key = format!("{}:{index}", if app { "app" } else { "config" });
@@ -415,6 +417,8 @@ fn link_history() {
             check(&restart(), &config, &apps);
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(180_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -453,5 +457,7 @@ fn preserve_crlf() {
             );
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(180_000))
     .check();
 }

@@ -191,14 +191,13 @@ fn routes_by_owner() {
                 plugin,
                 command: CommandId("go"),
             };
-            assert!(
-                r.open(&CommandRef {
-                    command: CommandId("?"),
-                    ..cmd
-                })
-                .is_none()
-            );
-            let page = r.open(&cmd);
+            assert!(matches!(r.open(&CommandRef {
+                command: CommandId("?"),
+                ..cmd
+            }).outcome, Outcome::Done(effects) if effects.is_empty()));
+            let opened = r.open(&cmd);
+            assert_eq!(opened.generation, ids.contains(&plugin).then_some(0));
+            let page = opened.outcome;
             let Outcome::Done(out) = r.perform(
                 &ItemRef {
                     plugin,
@@ -219,12 +218,16 @@ fn routes_by_owner() {
                 );
             } else {
                 assert!(
-                    page.is_none() && out.is_empty() && effects.is_empty(),
+                    matches!(page, Outcome::Done(effects) if effects.is_empty())
+                        && out.is_empty()
+                        && effects.is_empty(),
                     "unknown owner"
                 );
             }
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
@@ -311,7 +314,6 @@ fn deferred_catalog_jobs() {
                     .collect(),
                 2,
             );
-            drop(r);
             let mut prefix = None;
             for (job, expected) in jobs.into_iter().rev() {
                 let hits = job();
@@ -375,5 +377,7 @@ fn deferred_catalog_jobs() {
             );
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }

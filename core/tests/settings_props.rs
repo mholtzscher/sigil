@@ -101,6 +101,8 @@ fn schema_accepts_only_matching_values() {
             }
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
@@ -160,6 +162,8 @@ fn finite_inclusive_bounds_and_numeric_types() {
             }
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
@@ -185,6 +189,8 @@ fn large_integer_outside_exact_bound() {
             );
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
@@ -255,5 +261,7 @@ fn successive_values_round_trip_with_decor() {
             }
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }

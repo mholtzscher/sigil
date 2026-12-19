@@ -342,6 +342,9 @@ fn navigation_contract() {
         .example(vec![U, Modified, L, Deliver])
         .example(vec![Enter, Blur, Show, Emit])
         .example(vec![Notebook, Enter, Escape])
+        .runs(16)
+        .slow_case_ms(Some(8_000))
+        .total_generation_timeout_ms(Some(60_000))
         .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }

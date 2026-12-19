@@ -69,6 +69,7 @@ fn open(settings: Settings, services: Arc<dyn Services>) -> (Registry, Box<dyn V
             plugin: ID,
             command: CommandId("pick"),
         })
+        .outcome
         .unwrap();
     (registry, view)
 }
@@ -90,7 +91,7 @@ fn keys(section: &Section) -> Vec<&str> {
 #[test]
 fn ranking_and_filtering() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, mut view) = setup(&dir);
+    let (_registry, mut view) = setup(&dir);
     for q in ["fire", ":FiRe:"] {
         view.set_query(q);
         let [results] = grid(&*view) else { panic!() };
@@ -190,7 +191,7 @@ fn persisted_grid_order_and_cap() {
     for (_, action) in &picks {
         run(&mut *view, &registry.host(ID), action.clone());
     }
-    let (_, reopened) = setup(&dir);
+    let (_registry, reopened) = setup(&dir);
     let sections = grid(&*reopened);
     assert_eq!(sections[0].title.as_deref(), Some("Recent"));
     assert_eq!(
@@ -320,7 +321,7 @@ fn picks_before_startup_merge_and_persist_in_usage_order() {
             serde_json::from_slice::<Vec<String>>(&fs::read(path).unwrap()).unwrap(),
             expected
         );
-        let (_, reopened) = setup(&dir);
+        let (_registry, reopened) = setup(&dir);
         assert_eq!(keys(&grid(&*reopened)[0]), expected);
     }
 }
@@ -346,6 +347,12 @@ fn replacement_flushes_picks_and_retires_old_workers() {
     let delayed = std::mem::take(&mut *worker.jobs.lock().unwrap());
     assert_eq!(delayed.len(), 2);
 
+    old.set_query("banana");
+    let Run::Plugin(payload) = &grid(&*old)[0].items[0].actions.primary().run else {
+        panic!("expected a paste action")
+    };
+    let payload = payload.clone();
+
     registry
         .replace(Arc::new(Emoji::new(Settings {
             skin_tone: SkinTone::Dark,
@@ -364,6 +371,7 @@ fn replacement_flushes_picks_and_retires_old_workers() {
             plugin: ID,
             command: CommandId("pick"),
         })
+        .outcome
         .unwrap();
     assert_eq!(keys(&grid(&*current)[0]), ["👍🏿", "🍎"]);
     pick(&mut *current, &registry.host(ID), "fire");
@@ -375,11 +383,12 @@ fn replacement_flushes_picks_and_retires_old_workers() {
         assert_eq!(disk(), expected);
     }
     old.set_query("banana");
-    let Run::Plugin(payload) = &grid(&*old)[0].items[0].actions.primary().run else {
-        panic!("expected a paste action")
-    };
-    let payload = payload.clone();
-    assert!(matches!(old.perform(payload, &host), Outcome::Done(effects) if effects.is_empty()));
+    assert!(matches!(old.screen(), Screen::List { sections: [] }));
+    assert!(matches!(
+        old.perform(payload, &host),
+        Outcome::Done(effects)
+            if matches!(effects.as_slice(), [Effect::Hud(text)] if text == "Applying settings — try again")
+    ));
     drain();
     assert_eq!(disk(), expected);
 }

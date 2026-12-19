@@ -148,11 +148,25 @@ pub enum Outcome {
     Push(Box<dyn View>),
 }
 
+impl Outcome {
+    /// Extract the view for callers that require an open command to succeed.
+    ///
+    /// # Panics
+    /// Panics on effects, including a retry HUD. Interactive callers should match both variants.
+    #[track_caller]
+    pub fn unwrap(self) -> Box<dyn View> {
+        match self {
+            Self::Push(view) => view,
+            Self::Done(_) => panic!("expected a view"),
+        }
+    }
+}
+
 /// Thread-safe plugin entry points.
 pub trait Plugin: Send + Sync + 'static {
     /// Return stable registrations synchronously during registry construction.
     fn manifest(&self) -> Manifest;
-    /// Initialize on the UI thread; retain the host for background publication.
+    /// Initialize at startup or on a replacement worker. Retain the host for background publication.
     fn start(&self, _host: Host) {}
     /// Stop timers and workers on replacement or shutdown. Called before the
     /// registry releases this instance; outstanding work may still hold a host.
@@ -169,7 +183,7 @@ pub trait Plugin: Send + Sync + 'static {
     fn perform(&self, _p: Payload, _host: &Host) -> Outcome {
         Outcome::Done(Vec::new())
     }
-    /// Handle a borrowed notification on the UI thread; spawn any blocking work.
+    /// Handle a notification on the UI thread or during replay on the replacement worker.
     fn on_event(&self, _ev: &Event, _host: &Host) {}
 }
 /// UI-thread state for an open command.

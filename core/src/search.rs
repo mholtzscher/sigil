@@ -39,6 +39,16 @@ pub fn search(
     frecency: &FrecencySnapshot,
     limit: usize,
 ) -> Vec<Hit> {
+    rank(snapshot.items(|_| true), suggestions, q, frecency, limit)
+}
+
+pub(crate) fn rank(
+    items: impl Iterator<Item = (PluginId, Arc<Item>)>,
+    suggestions: Vec<(PluginId, Vec<Item>)>,
+    q: &Query,
+    frecency: &FrecencySnapshot,
+    limit: usize,
+) -> Vec<Hit> {
     if limit == 0 {
         return vec![];
     }
@@ -58,7 +68,7 @@ pub fn search(
     let candidates = suggestions
         .into_iter()
         .flat_map(|(id, items)| items.into_iter().map(move |i| (id, Arc::new(i), true)))
-        .chain(snapshot.items().map(|(id, i)| (id, i, false)));
+        .chain(items.map(|(id, i)| (id, i, false)));
     let mut seen = HashSet::new();
     let mut hits = vec![];
     for (plugin, data, suggested) in candidates {

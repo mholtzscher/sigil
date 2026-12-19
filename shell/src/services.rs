@@ -25,8 +25,7 @@ pub(crate) struct Workers {
     pub fixture: bool,
     pub fixture_clipboard: Option<rune::clipboard::MemoryClipboard>,
     pub sandbox: Option<tempfile::TempDir>,
-    /// Tests may hold work across frame boundaries and release it deterministically.
-    #[cfg(test)]
+    /// Optional scheduler for hosts that control when queued work runs.
     pub deferred: OnceLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -99,9 +98,9 @@ impl Services for Workers {
             job();
             JOB_ACTION.set(previous);
         });
-        #[cfg(test)]
         if let Some(queue) = self.deferred.get() {
-            queue.send(job).expect("test queue must remain open");
+            // A closed scheduler has stopped accepting work.
+            let _ = queue.send(job);
             return;
         }
         if self.fixture {

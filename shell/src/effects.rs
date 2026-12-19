@@ -67,6 +67,7 @@ impl Shell {
             }
             return;
         }
+        let mut root_generation = None;
         let outcome = match run {
             Run::Effect(e) => Outcome::Done(vec![e]),
             Run::Plugin(payload)
@@ -86,6 +87,7 @@ impl Shell {
                     self.refresh_view();
                     outcome
                 } else {
+                    root_generation = self.registry.replacement_generation(item.plugin);
                     self.registry.perform(&item, payload)
                 }
             }
@@ -104,7 +106,12 @@ impl Shell {
             }
         }
         self.list.action = None;
-        self.finish(item.plugin, outcome, tx);
+        match outcome {
+            Outcome::Push(view) if self.stack.is_empty() => {
+                self.push_frame(item.plugin, None, root_generation, view, tx)
+            }
+            other => self.finish(item.plugin, other, tx),
+        }
     }
     /// Form submissions, actions and worker completions share dismissal and dispatch.
     pub fn finish(&mut self, plugin: PluginId, outcome: Outcome, tx: &mut Tx) {

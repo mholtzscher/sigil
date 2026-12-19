@@ -61,5 +61,7 @@ fn query_substitution() {
             );
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(180_000))
     .check();
 }

@@ -1,36 +1,11 @@
 use super::*;
-use std::path::PathBuf;
 use tear_pbt::prelude::*;
 
-type Work = Box<dyn FnOnce() + Send>;
-struct Workers {
-    root: tempfile::TempDir,
-    jobs: Mutex<Vec<Work>>,
-}
-impl Workers {
-    fn take(&self) -> Vec<Work> {
-        std::mem::take(&mut *self.jobs.lock().unwrap())
-    }
-    fn drain(&self) {
-        for job in self.take().into_iter().rev() {
-            job()
-        }
-    }
-}
-impl Services for Workers {
-    fn spawn(&self, job: Work) {
-        self.jobs.lock().unwrap().push(job)
-    }
-    fn wake(&self) {}
-    fn data_dir(&self) -> PathBuf {
-        self.root.path().into()
-    }
-    fn cache_dir(&self) -> PathBuf {
-        unreachable!()
-    }
-}
+#[path = "../../clipboard/src/test_support.rs"]
+mod test_support;
+use test_support::ReloadWorkers;
 
-use sigil_core::{PluginId, Registry, Services};
+use sigil_core::{PluginId, Registry};
 const ID: PluginId = PluginId("emoji");
 const THUMBS: [&str; 6] = ["👍", "👍🏻", "👍🏼", "👍🏽", "👍🏾", "👍🏿"];
 
@@ -75,12 +50,7 @@ fn queued_picks_survive_tone_changes() {
         gens::usize_range(0..=5),
     ));
     property(gens::vec(batch, 1..=5), |cx, batches| {
-        let workers = Arc::new(Workers {
-            root: tempfile::tempdir_in("/dev/shm")
-                .or_else(|_| tempfile::tempdir())
-                .unwrap(),
-            jobs: Mutex::default(),
-        });
+        let workers = Arc::new(ReloadWorkers::new());
         let mut tone = 0;
         let mut p = plugin(tone);
         let registry = Registry::new(vec![p.clone()], workers.clone()).unwrap();
@@ -96,7 +66,7 @@ fn queued_picks_survive_tone_changes() {
                 if op >= 4 {
                     cx.collect("worker");
                     let persisted = disk();
-                    workers.drain();
+                    workers.drain_reverse();
                     let saved = disk();
                     if dirty {
                         check_save(before, &persisted, &saved, tone)
@@ -146,7 +116,7 @@ fn queued_picks_survive_tone_changes() {
             );
             p = new;
         }
-        workers.drain();
+        workers.drain_reverse();
         let saved = disk();
         check_save(
             vec![],
@@ -170,5 +140,8 @@ fn queued_picks_survive_tone_changes() {
             }
         }
     })
+    .runs(32)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }

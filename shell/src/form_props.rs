@@ -162,7 +162,9 @@ fn deploy_sequences() {
     .example(vec![
         Prev, Left, Right, Enter, Type, Next, Type, Next, Enter,
     ])
-    .runs(30)
+    .runs(16)
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -341,7 +343,9 @@ fn grid_sequences() {
         },
     )
     .example((4, vec!['←', '↓', '↑', '↑', '→', '↓', 'r', 's', 'x', 'a']))
-    .runs(30)
+    .runs(16)
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }

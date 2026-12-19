@@ -51,6 +51,7 @@ impl Session {
                 plugin: ID,
                 command: CommandId("history"),
             })
+            .outcome
             .unwrap();
         let mut s = Self {
             workers,
@@ -161,7 +162,7 @@ fn published_actions() {
         gens::vec(gens::constant_from(["Paste", "Copy"]), 1..=4),
     ));
     let report = property(cases, |cx, (private, reopen, kind, width, actions)| {
-        let mut s = Session::open(tempfile::tempdir().unwrap(), Settings::default(), 100);
+        let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 100);
         assert_eq!(s.view.title(), "Clipboard History");
         assert_eq!(s.view.placeholder(), "Search clipboard…");
         if private {
@@ -315,6 +316,9 @@ fn published_actions() {
         assert!(s.run(0, "Delete All History").is_empty());
         assert!(s.items().is_empty());
     })
+    .runs(48)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -328,7 +332,7 @@ fn pixel_identity() {
         gens::constant_from([false, true]),
     ));
     let report = property(cases, |cx, (private, width, value, wide)| {
-        let mut s = Session::open(tempfile::tempdir().unwrap(), Settings::default(), 1);
+        let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 1);
         if private {
             s.toggle(true)
         }
@@ -389,6 +393,9 @@ fn pixel_identity() {
             assert_eq!(s.items()[1].key, key, "missing file cannot bump");
         }
     })
+    .runs(48)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -404,7 +411,7 @@ fn delayed_image_use_preserves_newer_capture() {
         )),
         |cx, (action, delay)| {
             cx.collect(action);
-            let mut s = Session::open(tempfile::tempdir().unwrap(), Settings::default(), 0);
+            let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 0);
             let clip = image(1, 0, false);
             s.capture(clip.clone());
             let p = payload(s.items()[0], action);
@@ -420,6 +427,9 @@ fn delayed_image_use_preserves_newer_capture() {
             assert_eq!(s.items().len(), 1, "recapture still within retention");
         },
     )
+    .runs(48)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }

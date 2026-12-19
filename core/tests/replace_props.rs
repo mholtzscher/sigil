@@ -12,6 +12,7 @@ type Job = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 struct Log {
     jobs: Mutex<Vec<Job>>,
+    suggestions: Mutex<Vec<usize>>,
     events: Mutex<Vec<(&'static str, usize)>>,
     effects: Mutex<Vec<String>>,
     wakes: Mutex<usize>,
@@ -95,6 +96,7 @@ impl Plugin for Source {
         )
     }
     fn suggest(&self, _: &Query) -> Vec<Item> {
+        self.log.suggestions.lock().unwrap().push(self.n);
         vec![row("suggest", self.n)]
     }
     fn perform(&self, _: Payload, h: &Host) -> Outcome {
@@ -268,10 +270,20 @@ fn replacement_history() {
                     }
                     Finish => {
                         for (source, version, job) in searches.drain(..) {
+                            l.suggestions.lock().unwrap().clear();
                             let hits = job();
+                            assert_eq!(
+                                *l.suggestions.lock().unwrap(),
+                                if source == n { vec![n, 99] } else { vec![99] },
+                                "queued generation calls"
+                            );
                             if source != n {
                                 cx.collect("superseded search");
-                                assert_ne!(version, v)
+                                assert_ne!(version, v);
+                                assert!(
+                                    hits.iter().all(|hit| hit.item.plugin != ID),
+                                    "retired contribution"
+                                );
                             } else {
                                 assert!(hits.iter().any(|hit| hit.item.plugin == ID
                                     && hit.item.key.as_str() == "suggest"
@@ -311,6 +323,8 @@ fn replacement_history() {
             assert_eq!(stops, [("stop", hosts.len() - 1), ("stop", 99)]);
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
@@ -358,6 +372,8 @@ fn retired_effects() {
             assert_eq!(l.effects.lock().unwrap().len(), usize::from(count == 0));
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
@@ -371,6 +387,11 @@ fn queued_search_after_retirement() {
         }
         cx.collect(if count == 0 { "live" } else { "retired" });
         let hits = job();
+        assert_eq!(
+            *l.suggestions.lock().unwrap(),
+            if count == 0 { vec![0, 99] } else { vec![99] },
+            "suggest calls"
+        );
         for hit in hits
             .iter()
             .filter(|h| h.item.plugin == ID && !h.item.key.as_str().starts_with("command/"))
@@ -386,5 +407,260 @@ fn queued_search_after_retirement() {
             assert_eq!(hits.len(), 6)
         }
     })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[test]
+fn queued_search_after_shutdown_skips_every_provider() {
+    let (r, log) = setup();
+    let job = r.search_job(Query::new("x"), Default::default(), 20);
+    drop(r);
+    assert!(job().is_empty());
+    assert!(log.suggestions.lock().unwrap().is_empty());
+}
+
+#[test]
+fn retired_top_hit_does_not_consume_the_limit() {
+    // The first provider returns before replacement. The second retires it
+    // during collection, before ranking starts, without relying on timing.
+    struct Peer {
+        registry: OnceLock<std::sync::Weak<Registry>>,
+        log: Arc<Log>,
+    }
+    impl Plugin for Peer {
+        fn manifest(&self) -> Manifest {
+            Manifest::new("peer", "Peer")
+        }
+
+        fn suggest(&self, _: &Query) -> Vec<Item> {
+            let r = self.registry.get().unwrap().upgrade().unwrap();
+            r.replace(source(1, true, &self.log)).unwrap();
+            vec![row("survivor", 99)]
+        }
+    }
+
+    let log = Arc::new(Log::default());
+    let peer = Arc::new(Peer {
+        registry: OnceLock::new(),
+        log: log.clone(),
+    });
+    let registry =
+        Arc::new(Registry::new(vec![source(0, true, &log), peer.clone()], log.clone()).unwrap());
+    peer.registry.set(Arc::downgrade(&registry)).unwrap();
+    registry.start();
+    let usage = ["suggest", "start", "command/a"]
+        .into_iter()
+        .map(|key| {
+            (
+                ItemRef {
+                    plugin: ID,
+                    key: key.into(),
+                },
+                100.0,
+            )
+        })
+        .collect();
+    let hits = registry.search_job(Query::new("x"), usage, 1)();
+    assert_eq!(*log.suggestions.lock().unwrap(), [0]);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].item.plugin, PluginId("peer"));
+    assert_eq!(hits[0].item.key.as_str(), "survivor");
+}
+
+// A bounded handshake makes a lock accidentally held across a callback fail
+// the test instead of hanging the suite.
+struct Gate {
+    reached: std::sync::mpsc::Sender<()>,
+    resume: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+struct Control {
+    reached: std::sync::mpsc::Receiver<()>,
+    resume: std::sync::mpsc::Sender<()>,
+}
+fn gate() -> (Gate, Control) {
+    let (tx, reached) = std::sync::mpsc::channel();
+    let (resume, rx) = std::sync::mpsc::channel();
+    (
+        Gate {
+            reached: tx,
+            resume: Mutex::new(rx),
+        },
+        Control { reached, resume },
+    )
+}
+impl Gate {
+    fn pause(&self) {
+        self.reached.send(()).unwrap();
+        self.resume
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+    }
+}
+impl Control {
+    fn wait(&self) {
+        self.reached.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    fn release(&self) {
+        self.resume.send(()).unwrap();
+    }
+}
+
+#[derive(Default)]
+struct Gated {
+    start: Option<Gate>,
+    stop: Option<Gate>,
+    host: OnceLock<Host>,
+    events: Mutex<Vec<String>>,
+    actions: Arc<Mutex<Vec<&'static str>>>,
+}
+struct Page(Arc<Mutex<Vec<&'static str>>>);
+impl View for Page {
+    fn title(&self) -> &str {
+        "live"
+    }
+    fn screen(&self) -> Screen<'_> {
+        Screen::List { sections: &[] }
+    }
+    fn perform(&mut self, _: Payload, _: &Host) -> Outcome {
+        self.0.lock().unwrap().push("view");
+        Outcome::Done(Vec::new())
+    }
+}
+
+impl Plugin for Gated {
+    fn manifest(&self) -> Manifest {
+        Manifest::new(ID.0, "Gated")
+            .subscribe(Topic::PanelShown)
+            .subscribe(Topic::Clipboard)
+    }
+    fn start(&self, host: Host) {
+        assert!(self.host.set(host).is_ok());
+        if let Some(gate) = &self.start {
+            gate.pause();
+        }
+        self.events.lock().unwrap().push("started".into());
+    }
+    fn stop(&self) {
+        if let Some(gate) = &self.stop {
+            let host = self.host.get().unwrap();
+            host.publish(vec![row("stop", 0)]);
+            host.emit(vec![Effect::Hud("stale".into())]);
+            gate.pause();
+        }
+    }
+    fn on_event(&self, event: &Event, _: &Host) {
+        let label = match event {
+            Event::PanelShown => "panel".into(),
+            Event::ClipboardChanged(clip) => clip.text.clone().unwrap(),
+        };
+        self.events.lock().unwrap().push(label);
+    }
+    fn perform(&self, _: Payload, _: &Host) -> Outcome {
+        self.actions.lock().unwrap().push("perform");
+        Outcome::Done(vec![])
+    }
+    fn open(&self, _: &CommandId, _: Host) -> Option<Box<dyn View>> {
+        self.actions.lock().unwrap().push("open");
+        Some(Box::new(Page(self.actions.clone())))
+    }
+}
+
+fn assert_retry(outcome: Outcome) {
+    assert!(matches!(outcome, Outcome::Done(effects)
+        if matches!(effects.as_slice(), [Effect::Hud(text)] if text=="Applying settings — try again")));
+}
+
+#[tear_pbt::test]
+fn routing_during_replacement() {
+    property(gens::vec(gens::bool(), 1..=6), |cx, events| {
+        let (stop, stopping) = gate();
+        let (start, starting) = gate();
+        let old = Arc::new(Gated {
+            stop: Some(stop),
+            ..Default::default()
+        });
+        let next = Arc::new(Gated {
+            start: Some(start),
+            ..Default::default()
+        });
+        let log = Arc::new(Log::default());
+        let registry =
+            Registry::new(vec![old.clone(), source(99, true, &log)], log.clone()).unwrap();
+        let cmd = CommandRef {
+            plugin: ID,
+            command: CommandId("go"),
+        };
+        let item = ItemRef {
+            plugin: ID,
+            key: "action".into(),
+        };
+        let payload = || Payload("toggle".into());
+        assert_retry(registry.perform(&item, payload()));
+        assert_retry(registry.open(&cmd).outcome);
+        registry.start();
+        let host = registry.host(ID);
+        let mut view = registry.open(&cmd).outcome.unwrap();
+        let version = registry.catalog_version();
+        let mut expected = vec!["started".to_owned()];
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| registry.replace(next.clone()).unwrap());
+            for (phase, control) in [("stop", &stopping), ("start", &starting)] {
+                control.wait();
+                assert!(!host.is_active());
+                assert_eq!(registry.replacement_generation(ID), Some(0));
+                assert_retry(registry.perform(&item, payload()));
+                assert_retry(registry.open(&cmd).outcome);
+                assert_retry(view.perform(payload(), &host));
+                assert_eq!(view.title(), "");
+                host.spawn(|| panic!("retired job scheduled"));
+                assert!(log.jobs.lock().unwrap().is_empty());
+                if phase == "stop" {
+                    assert_eq!(registry.catalog_version(), version);
+                }
+                assert!(log.effects.lock().unwrap().is_empty());
+                let peer = ItemRef {
+                    plugin: PluginId("peer"),
+                    key: "action".into(),
+                };
+                let Outcome::Done(effects) = registry.perform(&peer, payload()) else {
+                    panic!("peer should stay available")
+                };
+                assert!(matches!(&effects[..], [Effect::Hud(s)] if s == "99"));
+                for (index, clipboard) in events.iter().enumerate() {
+                    if *clipboard {
+                        cx.collect("clipboard");
+                        let label = format!("{phase}-{index}");
+                        registry.dispatch(&Event::ClipboardChanged(Clip::text(&label)));
+                        expected.push(label);
+                    } else {
+                        cx.collect("panel");
+                        registry.dispatch(&Event::PanelShown);
+                        expected.push("panel".into());
+                    }
+                }
+                assert!(next.events.lock().unwrap().is_empty());
+                assert!(next.actions.lock().unwrap().is_empty());
+                control.release();
+            }
+            worker.join().unwrap();
+        });
+        assert_eq!(registry.replacement_generation(ID), Some(1));
+        assert_eq!(registry.replacement_generation(PluginId("peer")), Some(0));
+        assert_eq!(*old.events.lock().unwrap(), ["started"]);
+        assert_eq!(*next.events.lock().unwrap(), expected);
+        assert_retry(view.perform(payload(), &registry.host(ID)));
+        assert_eq!(*old.actions.lock().unwrap(), ["open"]);
+        registry.perform(&item, payload());
+        let fresh = registry.open(&cmd);
+        assert_eq!(fresh.generation, Some(1));
+        assert_eq!(fresh.outcome.unwrap().title(), "live");
+        assert_eq!(*next.actions.lock().unwrap(), ["perform", "open"]);
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }

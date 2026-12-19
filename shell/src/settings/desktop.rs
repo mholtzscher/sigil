@@ -1,6 +1,6 @@
 use super::*;
 use rune::{Shortcut, ShortcutId, WindowSpec};
-use sigil_core::{CommandId, CommandRef, Plugin, PluginId};
+use sigil_core::{CommandId, CommandRef, Plugin, PluginId, Registry};
 use std::{collections::HashMap, ops::ControlFlow, sync::mpsc};
 
 pub(crate) fn desktop_plugins(config: &mut Config) -> Vec<Arc<dyn Plugin>> {
@@ -113,6 +113,65 @@ fn reconcile(
         Err(errors.join("\n"))
     }
 }
+pub(super) struct Reload {
+    pub config: Config,
+    pub raw: toml::Table,
+    pub bindings: Result<(), String>,
+}
+
+pub(super) fn read_and_reconcile(
+    store: &Store,
+    active: &mut Active,
+    host: &dyn Registrar,
+    manifests: &[Manifest],
+) -> Result<Reload, String> {
+    let (config, raw) = store.read()?;
+    let bindings = reconcile(active, host, &config, manifests);
+    Ok(Reload {
+        config,
+        raw,
+        bindings,
+    })
+}
+
+// Only the settings worker handles lifecycle calls. The UI receives a snapshot,
+// never a plugin that still needs to stop or start.
+pub(super) struct Installed {
+    config: Config,
+    manifests: Vec<Manifest>,
+    lookup_error: Option<String>,
+    new_bindings: Vec<(CommandRef, Shortcut)>,
+}
+impl store::Saved {
+    pub(super) fn install(mut self, registry: &Registry) -> Result<Installed, String> {
+        let previous = if let Some(plugin) = self.replacement {
+            let previous = registry.manifests();
+            registry.replace(plugin)?;
+            Some(previous)
+        } else {
+            None
+        };
+        let manifests = registry.manifests();
+        let new_bindings = previous.map_or_else(Vec::new, |previous| {
+            self.config
+                .bindings(&manifests)
+                .into_iter()
+                .filter(|(cmd, _)| {
+                    !previous.iter().any(|m| {
+                        m.id == cmd.plugin && m.commands.iter().any(|c| c.id == cmd.command)
+                    })
+                })
+                .collect()
+        });
+        self.config.validate_plugins(&manifests);
+        Ok(Installed {
+            config: self.config,
+            manifests,
+            lookup_error: self.lookup_error,
+            new_bindings,
+        })
+    }
+}
 pub(super) struct Edit {
     pub page: &'static str,
     pub schema: SettingsSchema,
@@ -127,16 +186,6 @@ impl Edit {
         active: &mut Active,
         host: &dyn Registrar,
     ) -> Result<store::Saved, SaveError> {
-        #[cfg(test)]
-        if matches!(self.change, Change::ReloadBindings) {
-            let (config, _) = store.read().map_err(SaveError::Edit)?;
-            reconcile(active, host, &config, &self.manifests).map_err(SaveError::Edit)?;
-            return Ok(store::Saved {
-                config,
-                replacement: None,
-                lookup_error: None,
-            });
-        }
         let persist = || {
             store.save(
                 self.page,
@@ -230,7 +279,7 @@ impl Desktop {
             },
         }
     }
-    pub(crate) fn start(&mut self, panel: AppHandle<Shell>) {
+    pub(crate) fn start(&mut self, panel: AppHandle<Shell>, registry: Arc<Registry>) {
         let keys = std::mem::take(&mut self.initial);
         let vault = self.store.vault.clone();
         let gif = self.gif.take();
@@ -248,11 +297,9 @@ impl Desktop {
                 if fallback.or_else(|| env.as_ref().map(|s| s.as_str())) != Some(key.as_str()) {
                     settings.api_key = Some(key.to_string());
                     let plugin = Arc::new(sigil_gif::Gif::new(settings));
-                    panel.update(move |s, _| {
-                        if let Err(e) = s.registry.replace(plugin) {
-                            eprintln!("{e}")
-                        }
-                    });
+                    if let Err(e) = registry.replace(plugin) {
+                        eprintln!("{e}")
+                    }
                 }
             }
         }));
@@ -262,13 +309,14 @@ impl Desktop {
             window.update(move |s, _| s.set_streamer(on));
         }
     }
-    fn open(&mut self, panel: AppHandle<Shell>, on: bool, tx: &mut Tx) {
+    fn open(&mut self, panel: AppHandle<Shell>, registry: Arc<Registry>, on: bool, tx: &mut Tx) {
         if let Some(mut state) = self.state.take() {
             let app = app().keep_running();
             let window = app.handle();
             state.set_streamer(on);
             state.native = Some(Native {
                 panel,
+                registry,
                 window: window.clone(),
                 jobs: self.jobs.clone(),
                 store: self.store.clone(),
@@ -302,7 +350,7 @@ impl Shell {
                 self.hide(tx)
             }
             if let Some(desktop) = &mut self.desktop {
-                desktop.open(handle, self.streamer, tx);
+                desktop.open(handle, self.registry.clone(), self.streamer, tx);
             }
         }
     }
@@ -314,50 +362,17 @@ impl Shell {
         }
         false
     }
-    pub(super) fn apply_settings(&mut self, mut saved: store::Saved) -> Result<(), String> {
-        let before = self
-            .registry
-            .manifests()
-            .into_iter()
-            .filter(|m| !m.commands.is_empty())
-            .map(|m| m.id)
-            .collect::<Vec<_>>();
-        if let Some(plugin) = saved.replacement {
-            self.registry.replace(plugin)?;
-        }
-        let manifests = self.registry.manifests();
-        saved.config.validate_plugins(&manifests);
-        self.capture_enabled = saved.config.capture_enabled(&manifests);
-        // Only newly enabled commands need registration here. A later save may already
-        // have staged newer bindings on the worker.
-        if let (Some(desktop), Some(panel)) = (&self.desktop, self.handle.clone()) {
-            let keys = saved
-                .config
-                .bindings(&manifests)
-                .into_iter()
-                .filter(|(cmd, _)| !before.contains(&cmd.plugin))
-                .collect::<Vec<_>>();
-            if !keys.is_empty() {
-                let _ = desktop.jobs.send(Box::new(move |active| {
-                    for (cmd, key) in keys {
-                        if !active.contains_key(&Some(cmd))
-                            && let Err(e) = switch(active, &panel, Some(cmd), Some(key))
-                        {
-                            eprintln!("{e}")
-                        }
-                    }
-                }));
-            }
-        }
-        self.set_errors(saved.config.errors);
+    pub(super) fn apply_settings(&mut self, installed: &mut Installed) {
+        self.capture_enabled = installed.config.capture_enabled(&installed.manifests);
+        self.set_errors(std::mem::take(&mut installed.config.errors));
         if self.visible && self.stack.is_empty() {
             self.request();
         }
-        Ok(())
     }
 }
 
 pub(super) struct Native {
+    registry: Arc<Registry>,
     panel: AppHandle<Shell>,
     window: AppHandle<Preferences>,
     jobs: Jobs,
@@ -376,12 +391,15 @@ impl Native {
     }
     pub(super) fn save(&self, edit: Edit, index: Index, revision: Revision) {
         let store = self.store.clone();
+        let registry = self.registry.clone();
         let panel = self.panel.clone();
         let window = self.window.clone();
         if self
             .jobs
             .send(Box::new(move |active| {
-                let result = edit.save(&store, active, &panel);
+                let result = edit
+                    .save(&store, active, &panel)
+                    .and_then(|saved| saved.install(&registry).map_err(SaveError::Edit));
                 let value = edit.change.completion();
                 match result {
                     Err(e) => window.update(move |s, _| {
@@ -393,24 +411,38 @@ impl Native {
                             s.saved(index, revision, value, Err(e.to_string()));
                         }
                     }),
-                    Ok(mut saved) => panel.update(move |shell, _| {
-                        let lookup_error = saved.lookup_error.take();
-                        let hotkeys = saved.config.hotkeys.clone();
-                        let result = shell.apply_settings(saved);
-                        let manifests = shell.registry.manifests();
-                        window.update(move |s, _| {
-                            s.refresh_commands(manifests, hotkeys);
-                            if let Some(error) = lookup_error
-                                && s.pages[index.0].generation == revision.page
-                            {
-                                let key = s.index("gif", "api_key");
-                                if !s.row(key).busy() {
-                                    s.row(key).error = Some(error);
-                                }
+                    Ok(mut installed) => {
+                        let mut failures = vec![];
+                        for (cmd, key) in installed.new_bindings.drain(..) {
+                            if let Err(e) = switch(active, &panel, Some(cmd), Some(key)) {
+                                failures.push(e);
                             }
-                            s.saved(index, revision, value, result);
+                        }
+                        panel.update(move |shell, _| {
+                            shell.apply_settings(&mut installed);
+                            let Installed {
+                                config,
+                                manifests,
+                                lookup_error,
+                                ..
+                            } = installed;
+                            window.update(move |s, _| {
+                                s.refresh_commands(manifests, config.hotkeys);
+                                if !failures.is_empty() {
+                                    s.report_binding_error(failures.join("\n"));
+                                }
+                                if let Some(error) = lookup_error
+                                    && s.pages[index.0].generation == revision.page
+                                {
+                                    let key = s.index("gif", "api_key");
+                                    if !s.row(key).busy() {
+                                        s.row(key).error = Some(error);
+                                    }
+                                }
+                                s.saved(index, revision, value, Ok(()));
+                            });
                         });
-                    }),
+                    }
                 }
             }))
             .is_err()
@@ -442,21 +474,6 @@ impl Native {
     }
 }
 impl Preferences {
-    // The synchronous headless host exposes its registrar through the edit callback.
-    #[cfg(test)]
-    pub(super) fn reload_bindings(&mut self) {
-        if let Some(submit) = &mut self.submit
-            && let Err(e) = submit(&Edit {
-                page: "hotkeys",
-                key: String::new(),
-                schema: SettingsSchema::default(),
-                change: Change::ReloadBindings,
-                manifests: self.manifests.clone(),
-            })
-        {
-            self.report_binding_error(e);
-        }
-    }
     fn report_binding_error(&mut self, error: String) {
         let prefix = self
             .notice
@@ -472,22 +489,27 @@ impl Preferences {
         let store = n.store.clone();
         let panel = n.panel.clone();
         let window = n.window.clone();
-        let manifests = self.manifests.clone();
+        let registry = n.registry.clone();
         // Read and apply one snapshot in order with edits on the settings worker.
         if n.jobs
-            .send(Box::new(move |active| match store.read() {
-                Ok((config, raw)) => {
-                    let bindings = reconcile(active, &panel, &config, &manifests);
-                    window.update(move |s, _| {
-                        s.merge_reload(snapshot, &config, &raw);
-                        s.notice = notice;
-                        if let Err(e) = bindings {
-                            s.report_binding_error(e);
-                        }
-                        s.refresh_status();
-                    });
+            .send(Box::new(move |active| {
+                match read_and_reconcile(&store, active, &panel, &registry.manifests()) {
+                    Ok(Reload {
+                        config,
+                        raw,
+                        bindings,
+                    }) => {
+                        window.update(move |s, _| {
+                            s.merge_reload(snapshot, &config, &raw);
+                            s.notice = notice;
+                            if let Err(e) = bindings {
+                                s.report_binding_error(e);
+                            }
+                            s.refresh_status();
+                        });
+                    }
+                    Err(e) => window.update(move |s, _| s.notice = Some(e)),
                 }
-                Err(e) => window.update(move |s, _| s.notice = Some(e)),
             }))
             .is_err()
         {

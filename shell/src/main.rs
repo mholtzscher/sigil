@@ -16,6 +16,8 @@ mod navigation;
 #[cfg(test)]
 mod navigation_props;
 mod os;
+#[cfg(test)]
+mod replacement_tests;
 mod services;
 mod settings;
 mod shell;

@@ -30,13 +30,23 @@ pub(super) struct Pending {
     index: usize,
     old: LinkSpec,
     next: Option<LinkSpec>,
+    #[cfg(test)]
+    pub(super) gate: std::sync::OnceLock<super::reload_props::EditGate>,
     result: std::sync::OnceLock<Result<(), config_file::ConfigEditError>>,
 }
 
 impl Pending {
     pub(super) fn commit(&self) -> &Result<(), config_file::ConfigEditError> {
+        #[cfg(test)]
+        if let Some(gate) = self.gate.get() {
+            gate.signal(super::reload_props::Event::Attempt);
+        }
         self.result.get_or_init(|| {
             config_file::edit(&self.path, |doc| {
+                #[cfg(test)]
+                if let Some(gate) = self.gate.get() {
+                    gate.pause();
+                }
                 update_link(doc, self.index, &self.old, self.next.as_ref())
             })
         })
@@ -68,6 +78,8 @@ pub(super) fn change(
         index: i,
         old: state.config[i].clone(),
         next,
+        #[cfg(test)]
+        gate: Default::default(),
         result: Default::default(),
     });
     state.pending = Some(edit.clone());

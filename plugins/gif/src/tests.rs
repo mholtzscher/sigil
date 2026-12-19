@@ -164,12 +164,14 @@ impl Queue {
         };
         let gif = Arc::new(Gif::with_provider(settings, fake, self.cache_dir()));
         let registry = Registry::new(vec![gif.clone()], self.clone()).unwrap();
+        registry.start();
         let plugin = PluginId("gif");
         let v = registry
             .open(&CommandRef {
                 plugin,
                 command: CommandId("search"),
             })
+            .outcome
             .unwrap();
         (gif, registry.host(plugin), v, registry)
     }
@@ -789,11 +791,15 @@ fn cleanup_failure_still_returns_usable_clip() {
     let mut attempted = false;
     let clip = gif
         .0
-        .download_with_cleanup(&item("trend"), |path, _| {
-            assert!(path.is_file());
-            attempted = true;
-            Err(std::io::ErrorKind::PermissionDenied.into())
-        })
+        .download_with(
+            &item("trend"),
+            |path| fs::File::open(path),
+            |path, _| {
+                assert!(path.is_file());
+                attempted = true;
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            },
+        )
         .unwrap();
     assert!(attempted);
     check_clip(&queue, &clip);
@@ -929,6 +935,8 @@ fn replacement_stops_pending_timers_previews_and_actions() {
         queue.cache_dir(),
     ));
     registry.replace(replacement).unwrap();
+    assert!(!grid.poll());
+    grid.set_query("retired");
     queue.settle(&mut *search);
     assert_eq!(fake.calls.lock().unwrap().len(), 1);
     assert_eq!(fake.downloads.load(Ordering::Relaxed), 0);
@@ -938,6 +946,7 @@ fn replacement_stops_pending_timers_previews_and_actions() {
             plugin: PluginId("gif"),
             command: CommandId("search"),
         })
+        .outcome
         .unwrap();
     assert_eq!(sections(&*new)[0].items[0].title, "Add a Klipy API key");
 }
@@ -994,4 +1003,28 @@ fn startup_queues_eviction_and_respects_zero_budget() {
     queue.drain();
     assert!(!gif.exists());
     assert!(unrelated.exists());
+}
+
+#[test]
+fn vanished_hit_is_downloaded_again() {
+    let queue = Queue::new();
+    let fake = Arc::new(Fake::default());
+    let (gif, _, _, _registry) = queue.setup(fake.clone(), true);
+    let target = item("trend");
+    gif.0.download(&target).unwrap();
+    let clip = gif
+        .0
+        .download_with(
+            &target,
+            |path| {
+                // Evict after the metadata hit but before the file is opened.
+                fs::remove_file(path).unwrap();
+                fs::File::open(path)
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(fake.downloads.load(Ordering::Relaxed), 2);
+    check_clip(&queue, &clip);
+    queue.drain();
 }

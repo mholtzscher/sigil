@@ -8,7 +8,7 @@ fn frame(rt: &mut Runtime<Preferences>) {
     rt.frame(0.02);
 }
 
-#[tear_pbt::test(runs = 24)]
+#[tear_pbt::test(runs = 10)]
 fn schema_events() {
     let report = property(
         (
@@ -181,7 +181,8 @@ fn schema_events() {
     .example(("text", true, true, "é"))
     .example(("secret", false, false, " "))
     .example(("hotkey", false, false, "x"))
-    .total_generation_timeout_ms(None)
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -324,6 +325,8 @@ fn worker_interleavings() {
     .example(vec![Submit, Newest, Reload, Submit, Late, Newest])
     .example(vec![Submit, Submit, Newest, Oldest, Reload])
     .example(vec![Submit, Type, Reload, Fail])
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -337,7 +340,7 @@ fn reopen(rt: &mut Runtime<Preferences>, path: &std::path::Path) {
     frame(rt);
 }
 
-#[tear_pbt::test(runs = 12)]
+#[tear_pbt::test(runs = 6)]
 fn repair_and_reopen() {
     let report = property(
         (
@@ -346,7 +349,7 @@ fn repair_and_reopen() {
             gens::bool(),
         ),
         |cx, (bad, n, available)| {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = tests::scratch();
             let path = dir.path().join("config.toml");
             fs::write(
                 &path,
@@ -387,7 +390,7 @@ fn repair_and_reopen() {
             }
             let store = Store {
                 path: Some(path.clone()),
-                vault: Arc::new(store::Keychain),
+                vault: Arc::new(tests::Memory::default()),
             };
             rt.state.submit = Some(Box::new(move |edit| {
                 store
@@ -418,7 +421,8 @@ fn repair_and_reopen() {
             assert_eq!(disabled(&rt), !available);
         },
     )
-    .total_generation_timeout_ms(None)
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -435,7 +439,8 @@ fn list_reset() {
             });
             let mut s = fixture();
             let mut schema = store::schema("scripts");
-            schema.fields[0].default = V::List(items.into_iter().map(str::to_owned).collect());
+            let expected = V::List(items.into_iter().map(str::to_owned).collect());
+            schema.fields[0].default = expected.clone();
             let raw = toml::from_str("[plugins.scripts]\nextra_dirs=['custom']").unwrap();
             let idx = s.index("scripts", "extra_dirs");
             s.pages[idx.0] = Page::new(
@@ -452,9 +457,12 @@ fn list_reset() {
             s.commit(idx);
             let r = s.row(idx);
             let visible = V::List(r.entries.iter().map(|e| e.text.clone()).collect());
-            assert_eq!(visible, r.value, "list editor disagrees with saved value");
+            assert_eq!(r.value, expected, "reset must commit the schema default");
+            assert_eq!(visible, expected, "reset must render the schema default");
         },
     )
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }

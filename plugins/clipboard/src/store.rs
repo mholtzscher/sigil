@@ -588,7 +588,7 @@ fn place(entries: &mut Vec<Entry>, entry: Entry) {
 #[cfg(test)]
 #[test]
 fn secure_delete_is_enabled_on_history_connection() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::test_dir();
     let db = open_db(dir.path()).unwrap();
     let enabled: i64 = db
         .query_row("PRAGMA secure_delete", [], |row| row.get(0))

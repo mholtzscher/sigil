@@ -4,7 +4,7 @@ use std::{fs, sync::Mutex};
 use store::Vault;
 
 #[derive(Default)]
-struct Memory(Mutex<Option<Secret>>);
+pub(super) struct Memory(Mutex<Option<Secret>>);
 impl Vault for Memory {
     fn get(&self, account: &str) -> Result<Option<Secret>, String> {
         assert_eq!(account, "gif.api_key");
@@ -16,8 +16,13 @@ impl Vault for Memory {
         Ok(())
     }
 }
+pub(super) fn scratch() -> tempfile::TempDir {
+    tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir())
+        .unwrap()
+}
 fn temporary(text: &str) -> (tempfile::TempDir, Store) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let path = dir.path().join("config.toml");
     fs::write(&path, text).unwrap();
     (
@@ -45,9 +50,11 @@ fn save_validates_preserves_comments_and_replaces() {
         vec![],
     );
     let version = shell.registry.catalog_version();
-    shell
-        .apply_settings(save("max_entries", V::Integer(0)).unwrap())
+    let mut installed = save("max_entries", V::Integer(0))
+        .unwrap()
+        .install(&shell.registry)
         .unwrap();
+    shell.apply_settings(&mut installed);
     assert!(shell.registry.catalog_version() > version);
     assert_eq!(
         fs::read_to_string(path).unwrap(),
@@ -182,7 +189,9 @@ fn recorder_persists_through_registration_and_apply() {
         let saved = edit
             .save(&store, &mut active, host.as_ref())
             .map_err(|e| e.to_string())?;
-        panel.apply_settings(saved)
+        let mut installed = saved.install(&panel.registry)?;
+        panel.apply_settings(&mut installed);
+        Ok(())
     }));
     rt.frame(0.);
     let main = rt.state.index("general", "hotkey");
@@ -369,7 +378,8 @@ fn repaired_plugin_restores_command_with_override() {
         )
         .unwrap();
     let keys = saved.config.hotkeys.clone();
-    panel.apply_settings(saved).unwrap();
+    let mut installed = saved.install(&panel.registry).unwrap();
+    panel.apply_settings(&mut installed);
     s.refresh_commands(panel.registry.manifests(), keys);
     assert_eq!(
         display(&s.row(s.index("hotkeys", "gif.search")).value),

@@ -64,5 +64,7 @@ fn tone_choices() {
             assert!(toml_edit::de::from_str::<Settings>(&doc.to_string()).is_err());
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }

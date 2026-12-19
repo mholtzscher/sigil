@@ -47,5 +47,7 @@ fn links_are_editor_only() {
             assert!(serde_json::from_value::<Settings>(section).is_err());
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(180_000))
     .check();
 }

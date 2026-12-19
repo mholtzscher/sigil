@@ -1,11 +1,12 @@
 use sigil_core::*;
 use std::{fs, thread};
 use tear_pbt::prelude::*;
-use tempfile::tempdir;
+mod support;
+use support::tempdir;
 
 const HALF: u64 = 3 * 86400;
 
-#[tear_pbt::test]
+#[tear_pbt::test(runs = 40)]
 fn usage_history() {
     let step = gens::tuple((
         gens::constant_from(["a", "b"]),
@@ -60,10 +61,12 @@ fn usage_history() {
         }
         assert!(!path.exists(), "memory only");
     })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
-#[tear_pbt::test]
+#[tear_pbt::test(runs = 40)]
 fn pending_save_precedence() {
     property(
         (
@@ -122,10 +125,12 @@ fn pending_save_precedence() {
             );
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 
-#[tear_pbt::test]
+#[tear_pbt::test(runs = 40)]
 fn persisted_counts_saturate() {
     property(gens::usize_range(0..=4), |cx, gap| {
         cx.collect(if gap == 0 { "max" } else { "near max" });
@@ -150,5 +155,7 @@ fn persisted_counts_saturate() {
             "updated time"
         );
     })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }

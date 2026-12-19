@@ -658,3 +658,29 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - GIF: the disk cache budget is enforced when the plugin starts (incl. after replacement), on a worker.
 - Quicklinks: stop() waits for in-flight config edits; start() re-reads its links from config_path when it has one, so a
   replacement never starts from a stale snapshot.
+
+### Settings swarm review decisions (root, after e8852a0)
+- Core runtime: retired contributions are removed before ranking/limit; retired instances never receive suggest()
+  calls from queued jobs (asserted by invocation records); Registry drop marks instances retired; filtering by plugin
+  id (no catalog copy); FieldKind::Validated equality compares the variant only (documented).
+- Shell: Registry::replace (plugin stop/start) runs off the UI thread. The production settings-reload reconcile is one
+  function used by both reload() and tests; no cfg(test) branches in product code. Tests never touch the real
+  keychain (in-memory vault everywhere). Render-heavy properties have finite budgets and reduced default runs; child
+  processes receive the exact test name.
+- GIF: one disk lock per cache directory shared across instances (old downloads can't write after a replacement's
+  cleanup); a cache entry vanishing between lookup and open is a miss (re-download), not an error.
+- Test reliability: every tear property sets explicit per-trial and total budgets sized for a loaded machine; SQLite/
+  disk-heavy properties use /dev/shm (fallback temp) and fewer default runs; deeper runs stay available via env.
+
+- Replacement vs routing (root, after recheck): while a plugin is being replaced, the registry routes nothing to the
+  retiring instance: perform/open return a HUD "Applying settings — try again" (no blocking), events (e.g.
+  ClipboardChanged, PanelShown) are queued and delivered to the new instance after its start; hosts/views of the old
+  instance are inert, and the shell pops views bound to a replaced plugin when replacement completes. Only started
+  instances are routed to. Accepted: emoji reload_props imports the shared clipboard test helper via #[path]
+  (workspace-only crates, never packaged).
+- Routing recheck (root): executing an inactive frame's cached Run::Effect actions is allowed (effects are data and
+  never reach the retiring instance). Reentrant lifecycle calls (start/replace from plugin callbacks) are impossible —
+  plugins only hold a Host — so the lifecycle mutex stays as is. Opening a view returns its replacement generation
+  from the same routing decision.
+- Accepted: a view pushed by an action (perform → Push) still reads its generation separately; if a replacement
+  finishes in that instant, the fresh view may be popped and the user reopens it (no data risk).

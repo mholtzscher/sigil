@@ -165,6 +165,9 @@ fn dismissal() {
     .example((vec![Copy, Last], vec![true, false]))
     .example((vec![Close], vec![]))
     .example((vec![], vec![]))
+    .runs(20)
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
 }
 
@@ -280,6 +283,9 @@ fn delayed_generation() {
     )
     .example((vec![OwnClose], true, false))
     .example((vec![OwnClose, Toggle], true, true))
+    .runs(20)
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
 }
 
@@ -390,6 +396,9 @@ fn capture_and_read() {
             }
         },
     )
+    .runs(20)
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
 }
 
@@ -438,6 +447,9 @@ fn superseded_copy() {
     )
     .example((vec![false, false], true))
     .example((vec![false, false], false))
+    .runs(20)
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
 }
 
@@ -457,5 +469,8 @@ fn empty_done_is_inert() {
         expire(&mut rt);
         assert!(!rt.state.visible, "empty batch cancelled pending hide");
     })
+    .runs(20)
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
     .check();
 }

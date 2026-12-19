@@ -20,7 +20,7 @@ fn retention_boundaries() {
             max_age_days: days,
             ..Default::default()
         };
-        let mut s = Session::open(tempfile::tempdir().unwrap(), settings(), 0);
+        let mut s = Session::open(crate::test_support::test_dir(), settings(), 0);
         cx.collect(trigger);
         cx.collect(format!("limit {limit:?}"));
         cx.collect(if private { "private" } else { "saved" });
@@ -48,6 +48,7 @@ fn retention_boundaries() {
                         plugin: PluginId("clipboard"),
                         command: CommandId("history"),
                     })
+                    .outcome
                     .unwrap()
             }
             _ => s.capture(Clip::text("fresh")),
@@ -75,6 +76,9 @@ fn retention_boundaries() {
             assert!(s.items().is_empty());
         }
     })
+    .runs(48)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -104,7 +108,7 @@ fn capture_policy() {
             ignore_apps: vec!["skip".into()],
             ..Default::default()
         };
-        let mut s = Session::open(tempfile::tempdir().unwrap(), settings(), 0);
+        let mut s = Session::open(crate::test_support::test_dir(), settings(), 0);
         if private {
             s.toggle(true)
         }
@@ -158,6 +162,9 @@ fn capture_policy() {
             "html cap"
         );
     })
+    .runs(48)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -178,7 +185,7 @@ fn settings_errors() {
         let settings: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(settings.max_age_days, 30);
         assert!(settings.max_entries.is_none() && settings.ignore_apps.is_empty());
-        let mut s = Session::open(tempfile::tempdir().unwrap(), settings, 0);
+        let mut s = Session::open(crate::test_support::test_dir(), settings, 0);
         if !failed_on {
             s.toggle(true);
             s.capture(Clip::text("private"))
@@ -213,6 +220,9 @@ fn settings_errors() {
         s.toggle(!failed_on);
         assert_eq!(warning(&s), None);
     })
+    .runs(48)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }

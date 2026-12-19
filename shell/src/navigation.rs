@@ -12,6 +12,7 @@ use std::{
 /// A live view and the parent state restored when it is popped.
 pub(crate) struct Frame {
     command: Option<CommandRef>,
+    generation: Option<u64>,
     pub host: Host,
     pub view: Box<dyn View>,
     parent_input: TextEdit,
@@ -29,21 +30,41 @@ impl Shell {
             self.open_settings(tx);
             return true;
         }
-        let Some(view) = self.registry.open(&cmd) else {
-            return false;
-        };
-        self.push_frame(cmd.plugin, Some(cmd), view, tx);
+        let opened = self.registry.open(&cmd);
+        self.finish_command(cmd, opened, tx)
+    }
+
+    pub(super) fn finish_command(&mut self, cmd: CommandRef, opened: Opened, tx: &mut Tx) -> bool {
+        let Opened {
+            outcome,
+            generation,
+        } = opened;
+        match outcome {
+            Outcome::Push(view) => self.push_frame(cmd.plugin, Some(cmd), generation, view, tx),
+            Outcome::Done(effects) if effects.is_empty() => return false,
+            done => self.finish(cmd.plugin, done, tx),
+        }
         true
     }
 
     /// Suspend the parent without allowing a late root search to replace this view.
     pub fn push(&mut self, plugin: PluginId, view: Box<dyn View>, tx: &mut Tx) {
-        self.push_frame(plugin, None, view, tx);
+        // A child pushed by a view belongs to the same instance as its parent.
+        let generation = self
+            .stack
+            .last()
+            .filter(|frame| frame.host.plugin() == plugin)
+            .map_or_else(
+                || self.registry.replacement_generation(plugin),
+                |frame| frame.generation,
+            );
+        self.push_frame(plugin, None, generation, view, tx);
     }
-    fn push_frame(
+    pub(super) fn push_frame(
         &mut self,
         plugin: PluginId,
         command: Option<CommandRef>,
+        generation: Option<u64>,
         view: Box<dyn View>,
         tx: &mut Tx,
     ) {
@@ -59,6 +80,7 @@ impl Shell {
         input.focused = true;
         self.stack.push(Frame {
             command,
+            generation,
             host: self.registry.host(plugin),
             view,
             parent_input: mem::replace(&mut self.input, input),
@@ -75,12 +97,28 @@ impl Shell {
         tx.scroll_to_y("viewport", 0.);
     }
 
+    /// Discard the first retired frame and everything opened on top of it.
+    /// Only that frame holds the editor and selection of the surviving parent.
+    pub(super) fn pop_replaced(&mut self, tx: &mut Tx) -> bool {
+        let Some(index) = self.stack.iter().position(|frame| {
+            self.registry.replacement_generation(frame.host.plugin()) != frame.generation
+        }) else {
+            return false;
+        };
+        self.stack.truncate(index + 1);
+        let hud = self.hud.take();
+        self.pop(tx);
+        self.hud = hud;
+        true
+    }
+
     /// Restore the entire parent editor, including its caret and query.
     pub fn pop(&mut self, tx: &mut Tx) -> bool {
         let Some(frame) = self.stack.pop() else {
             return false;
         };
-        if let Some(command) = frame.command
+        if frame.host.is_active()
+            && let Some(command) = frame.command
             && !frame.revealed.is_empty()
         {
             self.revealed_commands.insert(command, frame.revealed);
@@ -105,6 +143,9 @@ impl Shell {
         let Some(frame) = self.stack.last_mut() else {
             return;
         };
+        if !frame.host.is_active() {
+            return;
+        }
         let screen = frame.view.screen();
         // A filter can remove every private row. Keep its query protected until cleared.
         let sensitive = match &screen {
@@ -183,6 +224,9 @@ impl Shell {
         let Some(frame) = self.stack.last_mut() else {
             return;
         };
+        if !frame.host.is_active() {
+            return;
+        }
         frame.preview = None;
         if !matches!(frame.layout, Layout::List | Layout::Grid(_)) {
             return;
