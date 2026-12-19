@@ -422,6 +422,7 @@ fn query_header(s: &Shell) -> El {
                 .gap(14.)
                 .center_y()
                 .grow(1.)
+                .min_w(0.)
                 .child(
                     muted(format!("‹  {title}")).on_press(|s: &mut Shell, tx: &mut Tx| {
                         s.pop(tx);
@@ -431,7 +432,7 @@ fn query_header(s: &Shell) -> El {
                     if matches!(s.layout(),Layout::Form(fields) if !fields.edits.is_empty()) {
                         spacer()
                     } else {
-                        field
+                        field.min_w(120.)
                     },
                 )
         } else {
