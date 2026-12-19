@@ -36,6 +36,7 @@ use shell::Shell;
 use sigil_apps::{AppRoots, Apps};
 use sigil_clipboard::{Clipboard, Settings};
 use sigil_core::Plugin;
+use sigil_processes::Processes;
 use sigil_uuid::Uuids;
 use std::sync::Arc;
 

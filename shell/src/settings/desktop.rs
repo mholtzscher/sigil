@@ -8,6 +8,7 @@ pub(crate) fn desktop_plugins(config: &mut Config) -> Vec<Arc<dyn Plugin>> {
         Arc::new(crate::Apps::new(crate::AppRoots::platform_default())),
         Arc::new(crate::streamer::Sigil),
         Arc::new(crate::Uuids::new()),
+        Arc::new(crate::Processes::new()),
     ];
     for (id, _, _) in PLUGINS {
         plugins.push(store::plugin(config, id, None));
