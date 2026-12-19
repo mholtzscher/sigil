@@ -783,9 +783,11 @@ the plugin back on, just as it does at startup.
   one action that opens the corresponding list with the terms filled in. Prefixes ignore case and require
   terms. Repositories and pull requests stay out of the root catalog.
 - `[plugins.github]` accepts `enabled`, `token`, `orgs` (default `[]`) and `refresh_minutes` (5–1440, default 15).
-  Deserialization checks organization logins (1–39 ASCII letters, digits or hyphens, no leading hyphen)
-  and removes duplicates case-insensitively. Settings saves the token in the OS keychain as `github.token`.
-  It takes precedence over `token` in config. The plugin ignores `GITHUB_TOKEN` and never runs `gh`.
+  Deserialization trims organization names, drops blanks and removes duplicates case-insensitively,
+  preserving first spelling and order. It accepts all other text. An unreadable organization fails the
+  whole refresh with `OrgUnavailable`; the warning item offers **Retry** and **Open Settings**.
+  Settings saves the token in the OS keychain as `github.token`. It takes precedence over `token` in
+  config. The plugin ignores `GITHUB_TOKEN` and never runs `gh`.
   At startup the shell builds from config first. A worker replaces the enabled plugin if the keychain
   supplies a different token. The initial instance can start a refresh with the config token first.
 - `GraphQl` implements `Provider` with `ureq`. It posts to `https://api.github.com/graphql` with the token

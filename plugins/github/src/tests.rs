@@ -1,7 +1,9 @@
 use super::*;
-use sigil_core::{Accessory, Effect, PluginId, Registry, Run, Screen, Section, Services, Shortcut};
+use sigil_core::{
+    Accessory, CommandRef, Effect, PluginId, Registry, Run, Screen, Section, Services, Shortcut,
+};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs,
     path::PathBuf,
     sync::{
@@ -18,9 +20,32 @@ pub struct Fake {
     pub pages: usize,
     pub calls: AtomicUsize,
     pub fail_at: AtomicUsize,
-    unauthorized_at: AtomicUsize,
+    pub unauthorized_at: AtomicUsize,
     custom_prs: Mutex<Option<PrGroups>>,
     pub interrupt: Mutex<Option<(usize, Job)>>,
+}
+pub fn repo(name: String, pushed_at: Option<String>) -> Repo {
+    Repo {
+        name_with_owner: name.clone(),
+        url: format!("https://github.com/{name}"),
+        description: Some("App".into()),
+        private: true,
+        fork: true,
+        pushed_at,
+    }
+}
+pub fn pr(number: u64) -> Pr {
+    Pr {
+        repo: "org/app0".into(),
+        number,
+        title: format!("Fix issue {number}"),
+        url: format!("https://github.com/org/app0/pull/{number}"),
+        branch: format!("patch-{number}"),
+        draft: true,
+        checks: Checks::Passing,
+        review: Review::Approved,
+        updated_at: String::new(),
+    }
 }
 impl Fake {
     fn request(&self) -> Result<(), Error> {
@@ -45,14 +70,7 @@ impl Fake {
         let i = page + offset;
         let name = format!("org/app{i}");
         Ok(RepoPage {
-            repos: vec![Repo {
-                name_with_owner: name.clone(),
-                url: format!("https://github.com/{name}"),
-                description: Some("App".into()),
-                private: true,
-                fork: true,
-                pushed_at: Some(format!("2026-01-01T00:00:{i:02}Z")),
-            }],
+            repos: vec![repo(name, Some(format!("2026-01-01T00:00:{i:02}Z")))],
             next: (page + 1 < self.pages).then(|| (page + 1).to_string()),
         })
     }
@@ -74,17 +92,6 @@ impl Provider for Fake {
         if let Some(prs) = self.custom_prs.lock().unwrap().clone() {
             return Ok(prs);
         }
-        let pr = |number| Pr {
-            repo: "org/app0".into(),
-            number,
-            title: format!("Fix issue {number}"),
-            url: format!("https://github.com/org/app0/pull/{number}"),
-            branch: format!("patch-{number}"),
-            draft: true,
-            checks: Checks::Passing,
-            review: Review::Approved,
-            updated_at: String::new(),
-        };
         let n = self.pages as u64;
         Ok(PrGroups {
             review_requested: vec![pr(n)],
@@ -141,14 +148,21 @@ pub struct Trial {
     pub plugin: Arc<GitHub>,
     pub host: Host,
 }
-pub fn plugin(fake: Arc<Fake>, token: Option<&str>) -> Arc<GitHub> {
+pub fn plugin(provider: Arc<dyn Provider>, token: Option<&str>) -> Arc<GitHub> {
+    plugin_with_orgs(provider, token, vec!["org".into()])
+}
+pub fn plugin_with_orgs(
+    provider: Arc<dyn Provider>,
+    token: Option<&str>,
+    orgs: Vec<String>,
+) -> Arc<GitHub> {
     Arc::new(GitHub::with_provider(
         Settings {
             token: token.map(String::from),
-            orgs: vec!["org".into()],
+            orgs,
             refresh_minutes: 7,
         },
-        fake,
+        provider,
     ))
 }
 impl Trial {
@@ -190,51 +204,68 @@ impl Drop for Trial {
     }
 }
 
-fn sections(view: &dyn View) -> &[Section] {
+pub fn sections(view: &dyn View) -> &[Section] {
     let Screen::List { sections } = view.screen() else {
         panic!("expected list")
     };
+    let mut keys = HashSet::new();
+    for section in sections {
+        assert!(!section.items.is_empty());
+        for item in &section.items {
+            assert!(keys.insert(&item.key), "duplicate key {:?}", item.key);
+        }
+    }
     sections
 }
 fn first(view: &dyn View) -> &Item {
     &sections(view)[0].items[0]
 }
-fn payload(item: &Item) -> Payload {
+pub fn payload(item: &Item) -> Payload {
     let Run::Plugin(p) = &item.actions.primary().run else {
         panic!("expected payload")
     };
     p.clone()
 }
-fn check_actions(item: &Item, expected: &[(&str, &str)]) {
+pub enum Target<'a> {
+    Open(&'a str),
+    Copy(&'a str),
+    Callback(&'a str),
+    Settings,
+}
+pub fn actions(item: &Item, expected: &[(&str, Target<'_>)]) {
     assert_eq!(item.actions.len(), expected.len());
-    for (action, &(title, value)) in item.actions.iter().zip(expected) {
-        assert_eq!(action.title, title);
+    for (action, (title, target)) in item.actions.iter().zip(expected) {
+        assert_eq!(action.title, *title);
         assert_eq!(
             action.shortcut,
-            (title == "Copy URL").then_some(Shortcut("cmd+shift+c"))
+            (*title == "Copy URL").then_some(Shortcut("cmd+shift+c"))
         );
-        match &action.run {
-            Run::Effect(Effect::Copy(clip)) if title.starts_with("Copy") => {
-                assert_eq!(clip.text.as_deref(), Some(value))
+        match (&action.run, target) {
+            (Run::Effect(Effect::OpenUrl(url)), Target::Open(want)) => assert_eq!(url, want),
+            (Run::Effect(Effect::Copy(clip)), Target::Copy(want)) => {
+                assert_eq!(clip.text.as_deref(), Some(*want))
             }
-            Run::Effect(Effect::OpenUrl(url)) if title.starts_with("Open") => {
-                assert_eq!(url, value)
-            }
-            Run::Plugin(p) => assert_eq!(p.0.as_ref(), value),
-            _ => panic!("unexpected action {title}"),
+            (Run::Plugin(p), Target::Callback(want)) => assert_eq!(p.0.as_ref(), *want),
+            (Run::Effect(Effect::OpenCommand(c)), Target::Settings) => assert_eq!(
+                *c,
+                CommandRef {
+                    plugin: PluginId("sigil"),
+                    command: CommandId("settings")
+                }
+            ),
+            _ => panic!("unexpected action {action:?}"),
         }
     }
 }
-fn tags(item: &Item) -> Vec<&str> {
+pub fn tags(item: &Item) -> Vec<&str> {
     item.accessories
         .iter()
         .map(|a| match a {
-            Accessory::Tag(s) => s.as_str(),
+            Accessory::Tag(tag) => tag.as_str(),
             _ => panic!("expected tag"),
         })
         .collect()
 }
-
 #[test]
 fn view_no_token() {
     for token in [None, Some(""), Some("   ")] {
@@ -244,13 +275,7 @@ fn view_no_token() {
             assert_eq!(sections(&*v).len(), 1);
             let item = first(&*v);
             assert_eq!(item.title, "Add a GitHub token");
-            assert!(matches!(
-                item.actions.primary().run,
-                Run::Effect(Effect::OpenCommand(sigil_core::CommandRef {
-                    plugin: PluginId("sigil"),
-                    command: CommandId("settings")
-                }))
-            ));
+            actions(item, &[("Open Settings", Target::Settings)]);
         }
         t.queue.settle();
         assert_eq!(t.fake.calls.load(Ordering::Relaxed), 0);
@@ -304,18 +329,27 @@ fn view_repositories() {
     let item = first(&*v);
     assert_eq!(item.subtitle.as_deref(), Some("App"));
     assert_eq!(tags(item), ["Private", "Fork"]);
-    check_actions(
+    actions(
         item,
         &[
-            ("Open in Browser", "open:org/app0"),
-            ("Copy URL", "https://github.com/org/app0"),
+            ("Open in Browser", Target::Callback("open:org/app0")),
+            ("Copy URL", Target::Copy("https://github.com/org/app0")),
             (
                 "Copy Clone Command",
-                "git clone https://github.com/org/app0.git",
+                Target::Copy("git clone https://github.com/org/app0.git"),
             ),
-            ("Open Pull Requests", "https://github.com/org/app0/pulls"),
-            ("Open Issues", "https://github.com/org/app0/issues"),
-            ("Open Actions", "https://github.com/org/app0/actions"),
+            (
+                "Open Pull Requests",
+                Target::Open("https://github.com/org/app0/pulls"),
+            ),
+            (
+                "Open Issues",
+                Target::Open("https://github.com/org/app0/issues"),
+            ),
+            (
+                "Open Actions",
+                Target::Open("https://github.com/org/app0/actions"),
+            ),
         ],
     );
     let p = payload(item);
@@ -350,13 +384,22 @@ fn view_prs() {
     assert_eq!(item.title, "#2 Fix issue 2");
     assert_eq!(item.subtitle.as_deref(), Some("org/app0 · patch-2"));
     assert_eq!(tags(item), ["✓", "Approved", "Draft"]);
-    check_actions(
+    actions(
         item,
         &[
-            ("Open in Browser", "https://github.com/org/app0/pull/2"),
-            ("Copy URL", "https://github.com/org/app0/pull/2"),
-            ("Copy Branch", "patch-2"),
-            ("Copy Checkout Command", "gh pr checkout 2 -R org/app0"),
+            (
+                "Open in Browser",
+                Target::Open("https://github.com/org/app0/pull/2"),
+            ),
+            (
+                "Copy URL",
+                Target::Copy("https://github.com/org/app0/pull/2"),
+            ),
+            ("Copy Branch", Target::Copy("patch-2")),
+            (
+                "Copy Checkout Command",
+                Target::Copy("gh pr checkout 2 -R org/app0"),
+            ),
         ],
     );
     for (q, n) in [

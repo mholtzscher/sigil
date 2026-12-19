@@ -3,6 +3,8 @@ mod model;
 mod provider;
 #[cfg(test)]
 mod schema_props;
+#[cfg(test)]
+mod suggest_props;
 mod sync;
 #[cfg(test)]
 mod sync_props;
@@ -26,7 +28,7 @@ pub struct Settings {
     /// Personal access token. The shell injects the keychain value; this config value is the fallback.
     #[serde(deserialize_with = "optional_text")]
     pub token: Option<String>,
-    /// Organization logins whose repositories are listed. Case-insensitive, deduplicated.
+    /// Organization names are trimmed and blanks dropped. The first spelling wins regardless of case.
     #[serde(deserialize_with = "orgs")]
     pub orgs: Vec<String>,
     /// Minutes between background refreshes. 5..=1440, default 15.
@@ -51,18 +53,13 @@ fn optional_text<'de, D: serde::Deserializer<'de>>(
 }
 
 fn orgs<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    let mut names = Vec::<String>::deserialize(d)?;
     let mut seen = HashSet::new();
-    for name in &names {
-        if !(1..=39).contains(&name.len())
-            || !name.as_bytes()[0].is_ascii_alphanumeric()
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return Err(D::Error::custom("Invalid GitHub organization login"));
-        }
-    }
-    names.retain(|name| seen.insert(name.to_ascii_lowercase()));
-    Ok(names)
+    Ok(Vec::<String>::deserialize(d)?
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty() && seen.insert(name.to_lowercase()))
+        .map(str::to_owned)
+        .collect())
 }
 
 fn refresh_minutes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {

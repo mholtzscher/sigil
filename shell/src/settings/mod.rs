@@ -1,6 +1,8 @@
 //! A retained, independently focused settings window. Only plain data crosses windows.
 mod desktop;
 #[cfg(test)]
+mod github_props;
+#[cfg(test)]
 mod hotkey_props;
 #[cfg(test)]
 mod overflow_props;

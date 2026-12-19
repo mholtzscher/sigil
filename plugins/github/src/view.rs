@@ -1,5 +1,5 @@
 use crate::{
-    Checks, Pr, Repo, Review, Snapshot,
+    Checks, Error, Pr, Repo, Review, Snapshot,
     sync::{State, Sync},
 };
 use nucleo_matcher::{
@@ -49,18 +49,8 @@ impl Picker {
         self.sections.clear();
         let status = match self.state.as_ref() {
             State::NoToken => Some(
-                Item::new(
-                    "token",
-                    "Add a GitHub token",
-                    Action::new(
-                        "Open Settings",
-                        Effect::OpenCommand(CommandRef {
-                            plugin: PluginId("sigil"),
-                            command: CommandId("settings"),
-                        }),
-                    ),
-                )
-                .icon(Icon::Symbol("key")),
+                Item::new("token", "Add a GitHub token", settings_action())
+                    .icon(Icon::Symbol("key")),
             ),
             // Core requires a primary action. An empty payload has no effect.
             State::Loading => Some(Item::new(
@@ -68,10 +58,10 @@ impl Picker {
                 "Loading from GitHub…",
                 Action::new("", Payload("".into())),
             )),
-            State::Failed(e) => Some(warning(e.to_string())),
+            State::Failed(e) => Some(warning(e, e.to_string())),
             State::Ready { error, .. } => error
                 .as_ref()
-                .map(|e| warning(format!("Couldn't refresh: {e}"))),
+                .map(|e| warning(e, format!("Couldn't refresh: {e}"))),
         };
         if let Some(item) = status {
             self.sections.push(Section {
@@ -141,13 +131,28 @@ impl View for Picker {
     }
 }
 
-fn warning(title: String) -> Item {
-    Item::new(
+fn settings_action() -> Action {
+    Action::new(
+        "Open Settings",
+        Effect::OpenCommand(CommandRef {
+            plugin: PluginId("sigil"),
+            command: CommandId("settings"),
+        }),
+    )
+}
+
+fn warning(error: &Error, title: String) -> Item {
+    let item = Item::new(
         "error",
         title,
         Action::new("Retry", Payload("retry".into())),
     )
-    .icon(Icon::Symbol("warning"))
+    .icon(Icon::Symbol("warning"));
+    if matches!(error, Error::OrgUnavailable(_)) {
+        item.action(settings_action())
+    } else {
+        item
+    }
 }
 
 fn scorer(query: &str) -> impl FnMut(&str) -> Option<u32> {
@@ -317,3 +322,7 @@ fn pr_item(p: &Pr) -> Item {
     }
     item
 }
+
+#[cfg(test)]
+#[path = "view_props.rs"]
+mod props;

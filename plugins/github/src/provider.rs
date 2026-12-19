@@ -559,3 +559,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "provider_props.rs"]
+mod props;

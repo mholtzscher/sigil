@@ -1,8 +1,45 @@
 use super::*;
 use crate::update::feed::Channel;
 use rune::{Env, Key};
-use std::{fs, sync::Mutex};
+use sigil_core::{CommandId, PluginId, Registry, Services};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
 use store::Vault;
+
+// Observe the first authenticated request without executing network jobs.
+#[derive(Default)]
+struct Probe(AtomicBool);
+impl Services for Probe {
+    fn spawn(&self, _: Box<dyn FnOnce() + Send>) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+    fn wake(&self) {}
+    fn data_dir(&self) -> PathBuf {
+        unreachable!()
+    }
+    fn cache_dir(&self) -> PathBuf {
+        unreachable!()
+    }
+}
+pub(super) fn requests(p: &dyn sigil_core::Plugin) -> bool {
+    let probe = Arc::new(Probe::default());
+    let id = p.manifest().id;
+    let host = Registry::new(vec![], probe.clone()).unwrap().host(id);
+    if id == PluginId("gif") {
+        let _view = p.open(&CommandId("search"), host).unwrap();
+    } else {
+        assert_eq!(id, PluginId("github"));
+        p.start(host);
+    }
+    probe.0.load(Ordering::Relaxed)
+}
 
 #[derive(Default)]
 pub(super) struct Memory(Mutex<std::collections::HashMap<String, Secret>>);
@@ -150,7 +187,7 @@ fn broken_github_config_is_isolated_to_its_page() {
     for invalid in [
         "refresh_minutes=4",
         "refresh_minutes=1441",
-        "orgs=['bad login']",
+        "orgs='not-a-list'",
         "unknown=true",
     ] {
         let (_dir, store) = temporary(&format!(

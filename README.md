@@ -47,7 +47,9 @@ Open **Search Repositories** to find your repositories. **Pull Requests** shows 
 
 Paste the token into **Settings → GitHub**. Sigil stores it in your OS keychain.
 
-Sigil refreshes results in the background every 15 minutes by default. In `config.toml`, use `orgs` to include repositories from specific organizations and `refresh_minutes` to set the interval (5–1440 minutes).
+To include repositories from specific organizations, add them to the **Organizations** list in **Settings → GitHub** or set `orgs` in `config.toml`. Sigil trims each name and ignores blank and repeated names, regardless of case. If Sigil can’t read an organization because its name is misspelled or the token lacks SSO authorization, the refresh stops and shows the organization’s name, with **Retry** and **Open Settings** actions.
+
+Sigil refreshes results in the background every 15 minutes by default. Set `refresh_minutes` in `config.toml` to change the interval (5–1440 minutes).
 
 ```toml
 [plugins.github]
