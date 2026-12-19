@@ -275,7 +275,14 @@ fn all_controls_render_and_streamer_conceals_revealed_key() {
         ("general", &["Show Sigil"][..]),
         (
             "updates",
-            &["Release channel", "Stable", "Dev", "Check automatically"],
+            &[
+                "Installed version",
+                &format!("v{}", crate::update::running_version()),
+                "Release channel",
+                "Stable",
+                "Dev",
+                "Check automatically",
+            ],
         ),
         (
             "test",

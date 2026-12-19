@@ -16,6 +16,10 @@ mod store_props;
 #[cfg(test)]
 mod tests;
 mod ui;
+#[cfg(test)]
+mod version_props;
+#[cfg(test)]
+mod version_sequence_props;
 
 use crate::{Shell, config::Config, symbols::Symbols};
 use rune::{App, AppHandle, AppSpec, ImageCache, LoginItemStatus, TextEdit, Tx};
@@ -184,6 +188,7 @@ impl Page {
 type InlineSubmit = Box<dyn FnMut(&desktop::Edit) -> Result<(), String>>;
 
 struct Preferences {
+    version: semver::Version,
     pages: Vec<Page>,
     page: usize,
     recording: Option<Index>,
@@ -238,6 +243,7 @@ impl Preferences {
             pages.push(Page::new(id, title, icon, store::schema(id), config, raw))
         }
         Self {
+            version: crate::update::running_version(),
             pages,
             page: 0,
             recording: None,
@@ -606,6 +612,16 @@ fn spec() -> AppSpec<Preferences> {
     AppSpec {
         scenes: &[
             ("general", |_| {}),
+            ("updates", |s| {
+                s.page = s.page_index("updates");
+                s.version = semver::Version::new(0, 2, 1);
+            }),
+            ("updates-long-version", |s| {
+                s.page = s.page_index("updates");
+                s.version =
+                    semver::Version::parse("0.2.1-dev.18446744073709551615+linux.x86-64.20261219")
+                        .unwrap();
+            }),
             ("apps", |s| s.page = s.page_index("apps")),
             ("processes", |s| s.page = s.page_index("processes")),
             ("gif-disabled", |s| {
