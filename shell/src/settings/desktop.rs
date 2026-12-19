@@ -219,6 +219,7 @@ pub(crate) struct Desktop {
     jobs: Jobs,
     store: Store,
     gif: Option<sigil_gif::Settings>,
+    github: Option<sigil_github::Settings>,
     initial: Vec<(Option<CommandRef>, Shortcut)>,
 }
 
@@ -234,6 +235,18 @@ fn desired(config: &Config, manifests: &[Manifest]) -> Vec<(Option<CommandRef>, 
             .map(|(cmd, key)| (Some(cmd), key)),
     );
     keys
+}
+
+pub(super) fn github_startup(
+    settings: Option<sigil_github::Settings>,
+    vault: &dyn store::Vault,
+) -> Option<sigil_github::Settings> {
+    let settings = settings?;
+    let token = store::secret(vault, "github").ok()??;
+    if settings.token.as_deref() == Some(token.as_str()) {
+        return None;
+    }
+    Some(store::github_settings(settings, Some(token.as_str())))
 }
 
 impl Desktop {
@@ -256,6 +269,7 @@ impl Desktop {
             jobs,
             initial,
             gif,
+            github: config.github.clone().filter(|_| config.enabled("github")),
             window: None,
             state: Some(state),
             store: Store {
@@ -268,6 +282,7 @@ impl Desktop {
         let keys = std::mem::take(&mut self.initial);
         let vault = self.store.vault.clone();
         let gif = self.gif.take();
+        let github = self.github.take();
         let _ = self.jobs.send(Box::new(move |active| {
             for (cmd, key) in keys {
                 if let Err(e) = switch(active, &panel, cmd, Some(key)) {
@@ -275,7 +290,7 @@ impl Desktop {
                 }
             }
             if let Some(mut settings) = gif
-                && let Ok(Some(key)) = store::gif_key(vault.as_ref())
+                && let Ok(Some(key)) = store::secret(vault.as_ref(), "gif")
             {
                 let fallback = settings.api_key.as_deref().filter(|s| !s.trim().is_empty());
                 let env = std::env::var("KLIPY_API_KEY").ok().map(Secret::new);
@@ -286,6 +301,11 @@ impl Desktop {
                         eprintln!("{e}")
                     }
                 }
+            }
+            if let Some(settings) = github_startup(github, vault.as_ref())
+                && let Err(e) = registry.replace(Arc::new(sigil_github::GitHub::new(settings)))
+            {
+                eprintln!("{e}")
             }
         }));
     }
@@ -447,11 +467,14 @@ impl Native {
                                 }
                                 if let Some(error) = lookup_error
                                     && s.pages[index.0].generation == revision.page
+                                    && let Some(i) = s.pages[index.0]
+                                        .schema
+                                        .fields
+                                        .iter()
+                                        .position(|f| matches!(f.kind, K::Secret { .. }))
+                                    && !s.row((index.0, i)).busy()
                                 {
-                                    let key = s.index("gif", "api_key");
-                                    if !s.row(key).busy() {
-                                        s.row(key).error = Some(error);
-                                    }
+                                    s.row((index.0, i)).error = Some(error);
                                 }
                             });
                         });

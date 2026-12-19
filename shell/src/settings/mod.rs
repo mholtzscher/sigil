@@ -1,6 +1,8 @@
 //! A retained, independently focused settings window. Only plain data crosses windows.
 mod desktop;
 #[cfg(test)]
+mod github_props;
+#[cfg(test)]
 mod hotkey_props;
 #[cfg(test)]
 mod overflow_props;
@@ -32,11 +34,12 @@ pub(crate) const COMMAND: sigil_core::CommandRef = sigil_core::CommandRef {
 use desktop::Native;
 pub(crate) use desktop::{Desktop, desktop_plugins};
 
-pub(crate) const PLUGINS: [(&str, &str, &str); 8] = [
+pub(crate) const PLUGINS: [(&str, &str, &str); 9] = [
     ("apps", "Apps", "app"),
     ("clipboard", "Clipboard", "clipboard"),
     ("emoji", "Emoji", "emoji"),
     ("gif", "GIFs", "gif"),
+    ("github", "GitHub", "repo"),
     ("processes", "Processes", "process"),
     ("quicklinks", "Quicklinks", "link"),
     ("scripts", "Scripts", "terminal"),
@@ -628,6 +631,11 @@ fn spec() -> AppSpec<Preferences> {
                     TextEdit::new("com.example.vault"),
                     TextEdit::new("com.example.bank"),
                 ];
+            }),
+            ("github", |s| {
+                s.page = s.page_index("github");
+                s.row(s.index("github", "orgs")).entries =
+                    vec![TextEdit::new("acme"), TextEdit::new("octo-labs")];
             }),
             ("gif-secret", |s| {
                 s.page = s.page_index("gif");

@@ -39,6 +39,24 @@ To turn off a plugin in `config.toml`, set `enabled = false` under `[plugins.<id
 
 Sigil keeps your saved data and restores your shortcuts when you turn the plugin back on.
 
+## GitHub
+
+Open **Search Repositories** to find your repositories. **Pull Requests** shows open pull requests you created, those assigned to you, and those awaiting your review. In root search, type `gh <terms>` or `gh pr <terms>` to filter the corresponding list.
+
+[Create a classic personal access token](https://github.com/settings/tokens/new) with the `repo` and `read:org` scopes. Fine-grained tokens can access only one owner. Under **Configure SSO**, authorize the token for each organization that uses SAML SSO.
+
+Paste the token into **Settings → GitHub**. Sigil stores it in your OS keychain.
+
+To include repositories from specific organizations, add them to the **Organizations** list in **Settings → GitHub** or set `orgs` in `config.toml`. Sigil trims each name and ignores blank and repeated names, regardless of case. If Sigil can’t read an organization because its name is misspelled or the token lacks SSO authorization, the refresh stops and shows the organization’s name, with **Retry** and **Open Settings** actions.
+
+Sigil refreshes results in the background every 15 minutes by default. Set `refresh_minutes` in `config.toml` to change the interval (5–1440 minutes).
+
+```toml
+[plugins.github]
+orgs = ["example"]
+refresh_minutes = 30
+```
+
 ## Building from source
 
 With rustup installed, run `cargo run -p sigil`. Rustup reads the pinned compiler and components from `rust-toolchain.toml`. On Debian or Ubuntu, install `build-essential pkg-config libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers` first.

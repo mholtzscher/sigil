@@ -1,19 +1,65 @@
 use super::*;
 use crate::update::feed::Channel;
 use rune::{Env, Key};
-use std::{fs, sync::Mutex};
+use sigil_core::{CommandId, PluginId, Registry, Services};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
 use store::Vault;
 
+// Observe the first authenticated request without executing network jobs.
 #[derive(Default)]
-pub(super) struct Memory(Mutex<Option<Secret>>);
+struct Probe(AtomicBool);
+impl Services for Probe {
+    fn spawn(&self, _: Box<dyn FnOnce() + Send>) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+    fn wake(&self) {}
+    fn data_dir(&self) -> PathBuf {
+        unreachable!()
+    }
+    fn cache_dir(&self) -> PathBuf {
+        unreachable!()
+    }
+}
+pub(super) fn requests(p: &dyn sigil_core::Plugin) -> bool {
+    let probe = Arc::new(Probe::default());
+    let id = p.manifest().id;
+    let host = Registry::new(vec![], probe.clone()).unwrap().host(id);
+    if id == PluginId("gif") {
+        let _view = p.open(&CommandId("search"), host).unwrap();
+    } else {
+        assert_eq!(id, PluginId("github"));
+        p.start(host);
+    }
+    probe.0.load(Ordering::Relaxed)
+}
+
+#[derive(Default)]
+pub(super) struct Memory(Mutex<std::collections::HashMap<String, Secret>>);
 impl Vault for Memory {
     fn get(&self, account: &str) -> Result<Option<Secret>, String> {
-        assert_eq!(account, "gif.api_key");
-        Ok(self.0.lock().unwrap().clone().and_then(store::credential))
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .get(account)
+            .cloned()
+            .and_then(store::credential))
     }
     fn put(&self, account: &str, value: Option<&str>) -> Result<(), String> {
-        assert_eq!(account, "gif.api_key");
-        *self.0.lock().unwrap() = value.map(|s| Secret::new(s.into()));
+        let mut keys = self.0.lock().unwrap();
+        if let Some(value) = value {
+            keys.insert(account.into(), Secret::new(value.into()));
+        } else {
+            keys.remove(account);
+        }
         Ok(())
     }
 }
@@ -68,6 +114,94 @@ fn save_validates_preserves_comments_and_replaces() {
     save("ignore_apps", V::List(vec![])).unwrap();
     assert!(!fs::read_to_string(path).unwrap().contains("ignore_apps"));
 }
+#[test]
+fn github_and_gif_use_separate_keychain_accounts() {
+    let (_dir, store) = temporary("");
+    let cases = [
+        ("github", "token", "github.token", "repo-secret"),
+        ("gif", "api_key", "gif.api_key", "gif-secret"),
+    ];
+    for (id, key, _, value) in cases {
+        let saved = store
+            .save(
+                id,
+                &store::schema(id),
+                key,
+                &Change::Set(Secret::new(value.into())),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(saved.replacement.unwrap().manifest().id.0, id);
+    }
+    let text = fs::read_to_string(store.path.as_ref().unwrap()).unwrap();
+    for (id, key, account, value) in cases {
+        assert!(!text.contains(key) && !text.contains(value));
+        assert_eq!(store.vault.get(account).unwrap().unwrap().as_str(), value);
+        assert_eq!(
+            store::secret(store.vault.as_ref(), id)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            value
+        );
+        let saved = store
+            .save(
+                id,
+                &store::schema(id),
+                "enabled",
+                &Change::Field(V::Bool(true)),
+                &[],
+            )
+            .unwrap();
+        assert!(saved.lookup_error.is_none());
+        assert_eq!(saved.replacement.unwrap().manifest().id.0, id);
+    }
+}
+
+#[test]
+fn github_build_prefers_keychain_to_config() {
+    let config = Config::parse("[plugins.github]\ntoken='fallback'");
+    let settings = config.github.unwrap();
+    let injected = store::github_settings(settings.clone(), Some("keychain"));
+    assert_eq!(injected.token.as_deref(), Some("keychain"));
+    let fallback = store::github_settings(settings, None);
+    assert_eq!(fallback.token.as_deref(), Some("fallback"));
+}
+
+#[test]
+fn github_startup_only_replaces_enabled_plugin_with_a_different_token() {
+    let vault = Memory::default();
+    let settings = Config::parse("[plugins.github]\ntoken='fallback'\norgs=['example']").github;
+    assert!(desktop::github_startup(settings.clone(), &vault).is_none());
+    vault.put("github.token", Some("fallback")).unwrap();
+    assert!(desktop::github_startup(settings.clone(), &vault).is_none());
+    vault.put("github.token", Some("keychain")).unwrap();
+    assert!(desktop::github_startup(None, &vault).is_none());
+    let replacement = desktop::github_startup(settings, &vault).unwrap();
+    assert_eq!(replacement.token.as_deref(), Some("keychain"));
+    assert_eq!(replacement.orgs, ["example"]);
+}
+
+#[test]
+fn broken_github_config_is_isolated_to_its_page() {
+    for invalid in [
+        "refresh_minutes=4",
+        "refresh_minutes=1441",
+        "orgs='not-a-list'",
+        "unknown=true",
+    ] {
+        let (_dir, store) = temporary(&format!(
+            "[plugins.github]\n{invalid}\n[plugins.gif]\nlocale='US'\n"
+        ));
+        let (config, raw) = store.read().unwrap();
+        assert!(config.github.is_none());
+        assert_eq!(config.gif.as_ref().unwrap().locale.as_deref(), Some("US"));
+        let prefs = Preferences::new(vec![], &config, &raw);
+        assert!(prefs.pages[prefs.page_index("github")].broken.is_some());
+        assert!(prefs.pages[prefs.page_index("gif")].broken.is_none());
+    }
+}
+
 #[test]
 fn keychain_round_trip_and_unset() {
     let (_dir, store) = temporary("[plugins.gif]\nlocale='US'\n");

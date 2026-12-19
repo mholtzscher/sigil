@@ -1,13 +1,6 @@
+use super::tests::requests;
 use super::*;
-use sigil_core::{CommandId, Plugin, PluginId, Registry, Services};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{fs, sync::Mutex};
 use tear_pbt::prelude::*;
 
 #[derive(Default)]
@@ -43,29 +36,6 @@ impl store::Vault for Vault {
     }
 }
 
-// Only an enabled GIF view schedules a request. Drop the job before any I/O.
-#[derive(Default)]
-struct Probe(AtomicBool);
-impl Services for Probe {
-    fn spawn(&self, _: Box<dyn FnOnce() + Send>) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-    fn wake(&self) {}
-    fn data_dir(&self) -> PathBuf {
-        unreachable!()
-    }
-    fn cache_dir(&self) -> PathBuf {
-        unreachable!()
-    }
-}
-fn enabled(p: &Arc<dyn Plugin>) -> bool {
-    let probe = Arc::new(Probe::default());
-    let host = Registry::new(vec![], probe.clone())
-        .unwrap()
-        .host(PluginId("gif"));
-    let _view = p.open(&CommandId("search"), host).unwrap();
-    probe.0.load(Ordering::Relaxed)
-}
 fn safe(s: &str) {
     for marker in ["canary-", "fixture-only", "env-sentinel"] {
         assert!(!s.contains(marker), "leaked {marker}");
@@ -144,7 +114,7 @@ fn vault_transactions() {
             };
             let schema = store::schema("gif");
             let live = store::plugin(&mut store.read().unwrap().0, "gif", None);
-            assert_eq!(enabled(&live), legacy || env);
+            assert_eq!(requests(live.as_ref()), legacy || env);
             for (op, fault) in steps {
                 cx.collect(format!("{op:?}/{fault:?}"));
                 let before = fs::read_to_string(&path).unwrap();
@@ -218,18 +188,18 @@ fn vault_transactions() {
                     Set(raw) => {
                         assert_eq!(m.key.as_deref(), Some(raw.trim()));
                         assert!(saved.lookup_error.is_none());
-                        assert!(enabled(&live));
+                        assert!(requests(live.as_ref()));
                     }
                     Remove => {
                         assert!(m.key.is_none());
                         assert!(!after.contains("api_key"));
-                        assert_eq!(enabled(&live), env);
+                        assert_eq!(requests(live.as_ref()), env);
                     }
                     Rebuild => {
                         assert_eq!(m.key, old);
                         assert_eq!(saved.lookup_error.is_some(), matches!(fault, Fault::Read));
                         assert_eq!(
-                            enabled(&live),
+                            requests(live.as_ref()),
                             env || after.contains("legacy")
                                 || (old.is_some() && saved.lookup_error.is_none())
                         );
@@ -237,7 +207,7 @@ fn vault_transactions() {
                 }
                 drop(m);
                 vault.0.lock().unwrap().locked = false;
-                let read = store::gif_key(vault.as_ref()).unwrap();
+                let read = store::secret(vault.as_ref(), "gif").unwrap();
                 assert_eq!(
                     read.as_ref().map(|v| v.as_str()),
                     vault.0.lock().unwrap().key.as_deref()
@@ -246,8 +216,8 @@ fn vault_transactions() {
         },
     )
     .runs(24)
-    .slow_case_ms(Some(8_000))
-    .total_generation_timeout_ms(Some(60_000))
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }

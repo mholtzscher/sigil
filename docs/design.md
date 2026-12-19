@@ -799,3 +799,58 @@ the plugin back on, just as it does at startup.
   there is no `links` key. If the file's link count differs from the loaded catalog, nothing is written and the HUD
   says "config.toml changed — reopen Sigil".
 - Settings → Quicklinks: "Manage in Sigil" opens Manage Quicklinks.
+
+## GitHub plugin — approved 2026-12-19
+
+- Crate `plugins/github` (`sigil-github`), plugin id `github`. **Search Repositories** (`github.repos`) and
+  **Pull Requests** (`github.prs`) open lists. In root search, `gh <terms>` and `gh pr <terms>` each suggest
+  one action that opens the corresponding list with the terms filled in. Prefixes ignore case and require
+  terms. Repositories and pull requests stay out of the root catalog.
+- `[plugins.github]` accepts `enabled`, `token`, `orgs` (default `[]`) and `refresh_minutes` (5–1440, default 15).
+  Deserialization trims organization names, drops blanks and removes duplicates case-insensitively,
+  preserving first spelling and order. It accepts all other text. An unreadable organization fails the
+  whole refresh with `OrgUnavailable`; the warning item offers **Retry** and **Open Settings**.
+  Settings saves the token in the OS keychain as `github.token`. It takes precedence over `token` in
+  config. The plugin ignores `GITHUB_TOKEN` and never runs `gh`.
+  At startup the shell builds from config first. A worker replaces the enabled plugin if the keychain
+  supplies a different token. The initial instance can start a refresh with the config token first.
+- `GraphQl` implements `Provider` with `ureq`. It posts to `https://api.github.com/graphql` with the token
+  only in the `Authorization` header (HTTPS only, no redirects, 10 s timeout, 8 MiB response limit).
+  A refresh reads `viewer.login`, then pages through the viewer's repositories (owner, collaborator,
+  organization member) and each configured organization's repositories. Each source returns up to 50
+  cursor pages of 100, newest push first. `Sync` merges by `nameWithOwner` and sorts by last push,
+  newest first. Private repositories and forks qualify. Archived repositories stay hidden.
+- One request runs three aliased `search(type: ISSUE, first: 50)` queries for `is:pr is:open archived:false`.
+  `review-requested:@me`, `author:@me` and `assignee:@me` populate **Review Requested**, **Created by Me**
+  and **Assigned to Me**, in that order. Each repository and PR number pair appears only in its first group.
+- With a token, a startup worker loads `data_dir()/recent.json` and `cache_dir()/catalog.json`, schedules
+  the repeating timer and refreshes immediately. The version 1 snapshot holds the login, fetch time,
+  repositories and PR groups. `Sync` ignores unreadable or incompatible snapshots. It writes the snapshot
+  atomically after all requests succeed. Opening either view requests a refresh if the snapshot is missing
+  or older than 60 s. Only one refresh runs per instance. `stop()` sets a flag and waits out catalog writes
+  and deletions. Workers check the flag before requests, catalog changes on disk and timer rescheduling.
+  Queued saves of recent opens can finish after replacement.
+- HTTP 401 or an invalid authorization header gives `Unauthorized`. HTTP 429, GraphQL `RATE_LIMITED`
+  and HTTP 403 with `Retry-After`, zero remaining quota or a secondary rate limit message give `RateLimited`.
+  Other HTTP failures give `Http(code)`. Transport failures give `Network`. A null organization or an error
+  path starting at `organization` gives `OrgUnavailable` and stops the refresh. For partial responses
+  (including SSO restrictions), the decoder accepts usable data only if every remaining error is
+  `FORBIDDEN`. It skips null nodes. Other GraphQL errors and malformed or oversized data give
+  `Decode` (“Unexpected response from GitHub”).
+- Without a token, the plugin leaves `catalog.json` untouched and makes no requests. **Add a GitHub token**
+  opens Sigil settings. `Unauthorized` drops visible results and deletes `catalog.json`.
+  If a refresh fails after authenticating a different login, the plugin does the same. Other failures keep the previous snapshot and prepend **Couldn't refresh:** with the
+  error. Without a snapshot the view shows **Loading from GitHub…** or the error alone. **Retry**
+  bypasses the age check.
+- Both views filter locally with `nucleo-matcher`, hide empty sections and rebuild on query changes or
+  when `poll()` sees new state. Enter opens the item in your browser. `cmd+shift+c` copies its URL.
+- Repository rows show `owner/name`, description and **Private** and **Fork** tags as applicable.
+  Enter moves the name to the front of **Recent** (50 names, atomic worker saves shared by file path).
+  **Repositories** lists the rest in push order. A query ranks **Results** by `owner/name` match, then recency.
+  Other actions copy `git clone https://github.com/owner/name.git` or open `/pulls`, `/issues` or `/actions`.
+- PR rows show `#number title`, `owner/name · branch`, latest commit checks (`✓`, `✗`, `●`), review
+  decision and draft status. Each group ranks matches by the best score across number, title, repository
+  and branch. Other actions copy the branch or `gh pr checkout <number> -R owner/name`.
+- Provider tests inject HTTP fixtures. A fake `Provider` and queued `Services` drive view and refresh tests.
+  Property tests cover settings, paging, merging, cache handling and replacement. Shell tests use a fake
+  `Vault` to check token precedence and separate GitHub and GIF accounts.

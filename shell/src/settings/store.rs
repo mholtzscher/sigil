@@ -39,7 +39,8 @@ pub(super) trait Vault: Send + Sync {
 }
 
 pub(super) struct Keychain;
-const UNAVAILABLE: &str = "Keychain unavailable. Check access or use config.toml or KLIPY_API_KEY.";
+const UNAVAILABLE: &str =
+    "Keychain unavailable. Check access or use config.toml or KLIPY_API_KEY (GIFs only).";
 impl Vault for Keychain {
     fn get(&self, account: &str) -> Result<Option<Secret>, String> {
         let entry = keyring::Entry::new("sigil", account).map_err(|_| UNAVAILABLE)?;
@@ -75,6 +76,7 @@ pub(super) fn schema(id: &str) -> SettingsSchema {
         "clipboard" => sigil_clipboard::settings_schema(),
         "emoji" => sigil_emoji::settings_schema(),
         "gif" => sigil_gif::settings_schema(),
+        "github" => sigil_github::settings_schema(),
         "quicklinks" => sigil_quicklinks::settings_schema(),
         "scripts" => sigil_scripts::settings_schema(),
         _ => SettingsSchema::default(),
@@ -145,21 +147,29 @@ impl Plugin for Disabled {
     }
 }
 
-pub(super) fn gif_key(vault: &dyn Vault) -> Result<Option<Secret>, String> {
-    for field in schema("gif").fields {
-        if field.key == "api_key"
-            && let K::Secret { account } = field.kind
-        {
+pub(super) fn secret(vault: &dyn Vault, id: &str) -> Result<Option<Secret>, String> {
+    for field in schema(id).fields {
+        if let K::Secret { account } = field.kind {
             return vault.get(&account);
         }
     }
     Ok(None)
 }
 
+pub(super) fn github_settings(
+    mut settings: sigil_github::Settings,
+    token: Option<&str>,
+) -> sigil_github::Settings {
+    if let Some(token) = token {
+        settings.token = Some(token.to_owned());
+    }
+    settings
+}
+
 pub(super) fn plugin(
     config: &mut Config,
     id: &'static str,
-    gif_key: Option<&str>,
+    secret: Option<&str>,
 ) -> Arc<dyn Plugin> {
     if !config.enabled(id) {
         return Arc::new(Disabled(id));
@@ -175,11 +185,18 @@ pub(super) fn plugin(
         }
         "gif" => {
             if let Some(mut settings) = config.gif.take() {
-                if let Some(key) = gif_key {
+                if let Some(key) = secret {
                     settings.api_key = Some(key.to_owned());
                 }
                 // Gif::new applies KLIPY_API_KEY only when the injected/configured key is empty.
                 return Arc::new(sigil_gif::Gif::new(settings));
+            }
+        }
+        "github" => {
+            // Desktop::new still needs the configured fallback after the initial build.
+            if let Some(settings) = config.github.clone() {
+                let settings = github_settings(settings, secret);
+                return Arc::new(sigil_github::GitHub::new(settings));
             }
         }
         "scripts" => {
@@ -377,11 +394,11 @@ impl Store {
         })?;
         let mut config = staged.expect("successful edit staged the configuration");
         // A successful write is authoritative, even if the vault becomes unavailable
-        // immediately afterwards. Only unrelated GIF edits require a fresh lookup.
-        let (key, lookup_error) = match (page, change) {
-            ("gif", Change::Set(raw)) => (Some(Secret::new(raw.trim().to_owned())), None),
-            ("gif", Change::Field(_)) if config.enabled("gif") => {
-                match gif_key(self.vault.as_ref()) {
+        // immediately afterwards. Other field edits need a fresh lookup.
+        let (key, lookup_error) = match change {
+            Change::Set(raw) => (Some(Secret::new(raw.trim().to_owned())), None),
+            Change::Field(_) if plugin_page && config.enabled(page) => {
+                match secret(self.vault.as_ref(), page) {
                     Ok(key) => (key, None),
                     Err(e) => (None, Some(e)),
                 }

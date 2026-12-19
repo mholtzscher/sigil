@@ -330,6 +330,29 @@ pub(crate) fn scene(shell: &mut crate::Shell, name: &str) {
         }),
         shell.workers.cache_dir().join("gifs"),
     )));
+    if name.starts_with("github-") {
+        if name == "github-repos" {
+            let dir = shell.registry.host(PluginId("github")).data_dir();
+            std::fs::write(
+                dir.join("recent.json"),
+                r#"["acme/launchpad","octo-labs/rune-kit-demo"]"#,
+            )
+            .unwrap();
+        }
+        let settings = sigil_github::Settings {
+            token: (name != "github-nokey").then(|| "fixture".into()),
+            orgs: if name == "github-org-error" {
+                vec!["acme-typo".into()]
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        };
+        let startup = Registry::new(vec![], Arc::new(FrozenClock(shell.workers.clone()))).unwrap();
+        let github = sigil_github::GitHub::with_provider(settings, Arc::new(DemoGitHub));
+        github.start(startup.host(PluginId("github")));
+        plugins.push(Arc::new(StartedGitHub(github)));
+    }
     if name == "icons" {
         plugins.push(Arc::new(sigil_emoji::Emoji::new(Default::default())));
         plugins.push(Arc::new(sigil_quicklinks::Quicklinks::new(
@@ -424,5 +447,148 @@ impl sigil_gif::Provider for Pets {
             .ok()
             .filter(|bytes| bytes.len() <= limit)
             .ok_or_else(|| "Invalid fixture".into())
+    }
+}
+
+struct DemoGitHub;
+
+impl sigil_github::Provider for DemoGitHub {
+    fn viewer(&self) -> Result<String, sigil_github::Error> {
+        Ok("octo-demo".into())
+    }
+
+    fn viewer_repos(&self, _: Option<&str>) -> Result<sigil_github::RepoPage, sigil_github::Error> {
+        let repos = [
+            ("acme/launchpad", "Release dashboard", true, false),
+            ("octo-labs/rune-kit-demo", "Component gallery", false, true),
+            (
+                "acme/billing-api",
+                "Invoices and subscriptions",
+                true,
+                false,
+            ),
+            ("acme/billing-docs", "Integration guides", false, false),
+            (
+                "octo-labs/billing-sandbox",
+                "Sample checkout flows",
+                false,
+                true,
+            ),
+            ("acme/star-map", "Interactive sky atlas", false, false),
+        ]
+        .into_iter()
+        .map(|(name, description, private, fork)| sigil_github::Repo {
+            name_with_owner: name.into(),
+            description: Some(description.into()),
+            url: format!("https://github.com/{name}"),
+            private,
+            fork,
+            pushed_at: None,
+        })
+        .collect();
+        Ok(sigil_github::RepoPage { repos, next: None })
+    }
+
+    fn org_repos(
+        &self,
+        org: &str,
+        _: Option<&str>,
+    ) -> Result<sigil_github::RepoPage, sigil_github::Error> {
+        Err(sigil_github::Error::OrgUnavailable(org.into()))
+    }
+
+    fn pull_requests(&self) -> Result<sigil_github::PrGroups, sigil_github::Error> {
+        use sigil_github::{Checks, Pr, PrGroups, Review};
+        let pr = |repo: &str, number, title: &str, branch: &str, checks, review, draft| Pr {
+            repo: repo.into(),
+            number,
+            title: title.into(),
+            branch: branch.into(),
+            url: format!("https://github.com/{repo}/pull/{number}"),
+            checks,
+            review,
+            draft,
+            updated_at: "2026-01-15T12:00:00Z".into(),
+        };
+        Ok(PrGroups {
+            review_requested: vec![pr(
+                "acme/launchpad",
+                82,
+                "Add release filters",
+                "feat/filters",
+                Checks::Pending,
+                Review::Required,
+                false,
+            )],
+            mine: vec![
+                pr(
+                    "acme/billing-api",
+                    41,
+                    "Retry failed invoices",
+                    "fix/retries",
+                    Checks::Passing,
+                    Review::Approved,
+                    false,
+                ),
+                pr(
+                    "acme/star-map",
+                    17,
+                    "Preview constellations",
+                    "feat/stars",
+                    Checks::Pending,
+                    Review::None,
+                    true,
+                ),
+            ],
+            assigned: vec![pr(
+                "acme/launchpad",
+                76,
+                "Fix date sorting",
+                "fix/sort",
+                Checks::Failing,
+                Review::ChangesRequested,
+                false,
+            )],
+        })
+    }
+}
+
+// Fixture workers join even delayed jobs immediately. Freeze the periodic
+// refresh timer while still running the real startup fetch in the sandbox.
+struct FrozenClock(std::sync::Arc<crate::services::Workers>);
+
+impl Services for FrozenClock {
+    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
+        self.0.spawn(job);
+    }
+    fn spawn_after(&self, _: std::time::Duration, _: Box<dyn FnOnce() + Send>) {}
+    fn wake(&self) {
+        self.0.wake();
+    }
+    fn data_dir(&self) -> std::path::PathBuf {
+        self.0.data_dir()
+    }
+    fn cache_dir(&self) -> std::path::PathBuf {
+        self.0.cache_dir()
+    }
+}
+
+struct StartedGitHub(sigil_github::GitHub);
+
+impl Plugin for StartedGitHub {
+    fn perform(&self, payload: Payload, host: &Host) -> Outcome {
+        self.0.perform(payload, host)
+    }
+    fn manifest(&self) -> Manifest {
+        self.0.manifest()
+    }
+    fn open(&self, cmd: &CommandId, host: Host) -> Option<Box<dyn View>> {
+        self.0.open(cmd, host)
+    }
+    fn suggest(&self, q: &Query) -> Vec<Item> {
+        self.0.suggest(q)
+    }
+    fn stop(&self) {
+        self.0.stop();
     }
 }
