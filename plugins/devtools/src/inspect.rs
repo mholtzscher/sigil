@@ -81,7 +81,7 @@ fn jwt(input: &str) -> Output {
             .ok_or("Expected base64url JWT header and claims")?;
         let fields: BTreeMap<String, &RawValue> = serde_json::from_str(&text)
             .map_err(|_| "JWT header and claims must be JSON objects")?;
-        rows.push(Row::new(format!("{label} · Signature unverified"), &text));
+        rows.push(Row::json(format!("{label} · Signature unverified"), &text));
         if fields.len() > FIELD_LIMIT {
             return Err("Use at most 64 fields per JWT object".into());
         }
@@ -91,6 +91,9 @@ fn jwt(input: &str) -> Output {
                 format!("{label} · {key}"),
                 serde_json::from_str::<String>(value).unwrap_or_else(|_| value.into()),
             );
+            if value.starts_with(['[', '{']) {
+                row.language = Some("json");
+            }
             if label == "Claims"
                 && matches!(key.as_str(), "exp" | "iat" | "nbf")
                 && let Ok(seconds) = value.parse::<f64>()

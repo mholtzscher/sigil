@@ -30,7 +30,12 @@ struct Tool {
     op: Operation,
     pending: Option<Receiver<Option<String>>>,
     section: Section,
-    previews: Vec<String>,
+    previews: Vec<Preview>,
+}
+
+struct Preview {
+    text: String,
+    language: Option<&'static str>,
 }
 
 // Selection and streamer reveals are keyed by item, even across reopenings.
@@ -46,6 +51,15 @@ fn bounded(text: &str, limit: usize) -> String {
 }
 
 impl Tool {
+    fn preview(&self, key: &ItemKey) -> Option<&Preview> {
+        let index = self
+            .section
+            .items
+            .iter()
+            .position(|item| item.key == *key)?;
+        self.previews.get(index)
+    }
+
     fn show(&mut self, input: Option<&str>, clipboard: bool) {
         self.section.items.clear();
         self.previews.clear();
@@ -62,7 +76,10 @@ impl Tool {
             Ok(rows) => {
                 for row in rows {
                     let preview = row.preview.as_deref().unwrap_or(&row.value);
-                    self.previews.push(bounded(preview, PREVIEW_LIMIT));
+                    self.previews.push(Preview {
+                        text: bounded(preview, PREVIEW_LIMIT),
+                        language: row.language,
+                    });
                     let clip = Clip::text(row.value);
                     self.section.items.push(
                         Item::new(
@@ -80,7 +97,10 @@ impl Tool {
                 }
             }
             Err(message) => {
-                self.previews.push(bounded(&message, PREVIEW_LIMIT));
+                self.previews.push(Preview {
+                    text: bounded(&message, PREVIEW_LIMIT),
+                    language: None,
+                });
                 self.section.items.push(
                     Item::new(
                         fresh_key(),
@@ -126,14 +146,13 @@ impl View for Tool {
         }
     }
 
+    fn detail_language(&self, key: &ItemKey) -> Option<&'static str> {
+        self.preview(key)?.language
+    }
+
     fn detail(&self, key: &ItemKey) -> Option<Detail> {
-        let index = self
-            .section
-            .items
-            .iter()
-            .position(|item| item.key == *key)?;
         Some(Detail {
-            markdown: self.previews.get(index)?.clone(),
+            markdown: self.preview(key)?.text.clone(),
             image: None,
             metadata: vec![],
         })

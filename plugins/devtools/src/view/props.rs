@@ -175,6 +175,7 @@ fn long_unicode_preview_preserves_the_full_copy() {
     let input = format!("\"{}\"", "🦀".repeat(PREVIEW_LIMIT));
     view.set_query(&input);
     let row = &items(&*view)[0];
+    assert_eq!(view.detail_language(&row.key), Some("json"));
     let preview = view.detail(&row.key).unwrap().markdown;
     assert!(preview.len() <= PREVIEW_LIMIT + '…'.len_utf8());
     assert!(preview.ends_with('…'));
@@ -184,4 +185,56 @@ fn long_unicode_preview_preserves_the_full_copy() {
     assert_eq!(clip.text.as_ref(), Some(&input));
     view.set_query(&" ".repeat(INPUT_LIMIT + 1));
     assert!(items(&*view)[0].title.contains("64 KiB"));
+}
+
+#[tear_pbt::test]
+fn detail_language_tracks_json_outputs() {
+    use Operation::*;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let documents = gens::constant_from([
+        ("{}", true),
+        ("[]", true),
+        (r#"[null,{"x":[]},true]"#, true),
+        (r#"{"x":[{}],"y":"\u0061"}"#, true),
+        (r#""{\"x\":[]}" "#, false),
+        (r#""\u005b\u005d""#, false),
+        ("-1.25e3", false),
+        ("true", false),
+        ("false", false),
+        ("null", false),
+    ]);
+    property(documents, |_, (doc, container)| {
+        let json = Some("json");
+        let languages = |op, input: &str| {
+            let mut view = open(op);
+            view.set_query(input);
+            items(&*view)
+                .iter()
+                .map(|item| view.detail_language(&item.key))
+                .collect::<Vec<_>>()
+        };
+        for op in [FormatJson, MinifyJson, ValidateJson, StringifyJson] {
+            let rows = languages(op, doc);
+            assert!(!rows.is_empty() && rows.iter().all(|lang| *lang == json));
+        }
+        assert_eq!(languages(FormatJson, ""), [None]);
+        assert_eq!(languages(FormatJson, "{"), [None]);
+        for (text, expected) in [(doc, json), (&format!("{doc}!"), None)] {
+            assert_eq!(
+                languages(UnstringifyJson, &serde_json::to_string(text).unwrap()),
+                [expected]
+            );
+        }
+        let field = container.then_some("json");
+        let header = URL_SAFE_NO_PAD.encode(format!(r#"{{"x":{doc}}}"#));
+        let claims = URL_SAFE_NO_PAD.encode(format!(r#"{{"a":{doc},"b":"[]","exp":0}}"#));
+        assert_eq!(
+            languages(InspectJwt, &format!("{header}.{claims}.")),
+            [json, field, json, field, None, None]
+        );
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
 }

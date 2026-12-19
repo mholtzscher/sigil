@@ -9,11 +9,15 @@ pub(super) fn run(op: Operation, input: &str) -> Output {
     match op {
         StringifyJson => {
             let quoted = serde_json::to_string(input).map_err(|e| e.to_string())?;
-            return Ok(vec![Row::new("Stringified JSON", quoted)]);
+            return Ok(vec![Row::json("Stringified JSON", quoted)]);
         }
         UnstringifyJson => {
             let text = serde_json::from_str::<String>(input).map_err(|e| e.to_string())?;
-            return Ok(vec![Row::new("Unstringified text", text)]);
+            let mut row = Row::new("Unstringified text", text);
+            if serde_json::from_str::<&RawValue>(&row.value).is_ok() {
+                row.language = Some("json");
+            }
+            return Ok(vec![row]);
         }
         FormatJson | MinifyJson | ValidateJson => {}
         _ => unreachable!("expected a JSON operation"),
@@ -24,7 +28,7 @@ pub(super) fn run(op: Operation, input: &str) -> Output {
     let mut spacing = Spacing::default();
     let mut tree = parse(&mut raw.get(), 0, &mut spacing)?;
     if op == ValidateJson {
-        return Ok(vec![Row::new("Valid JSON", input)]);
+        return Ok(vec![Row::json("Valid JSON", input)]);
     }
 
     let compact = tree.render("");
@@ -35,22 +39,22 @@ pub(super) fn run(op: Operation, input: &str) -> Output {
     }
     let four_spaces = fits(4);
     let tabs = fits(1);
-    let mut rows = vec![Row::new("Minified JSON", compact)];
+    let mut rows = vec![Row::json("Minified JSON", compact)];
     if two_spaces {
-        rows.push(Row::new("Formatted JSON · 2 spaces", tree.render("  ")));
+        rows.push(Row::json("Formatted JSON · 2 spaces", tree.render("  ")));
         if op == FormatJson {
             rows.swap(0, 1);
         }
     }
     if four_spaces {
-        rows.push(Row::new("Formatted JSON · 4 spaces", tree.render("    ")));
+        rows.push(Row::json("Formatted JSON · 4 spaces", tree.render("    ")));
     }
     if tabs {
-        rows.push(Row::new("Formatted JSON · tabs", tree.render("\t")));
+        rows.push(Row::json("Formatted JSON · tabs", tree.render("\t")));
     }
     if two_spaces {
         tree.sort_keys();
-        rows.push(Row::new("Sorted keys", tree.render("  ")));
+        rows.push(Row::json("Sorted keys", tree.render("  ")));
     }
     Ok(rows)
 }

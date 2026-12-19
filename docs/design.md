@@ -95,6 +95,7 @@ pub trait View {                                     // UI thread only
     fn poll(&mut self) -> bool { false }
     fn screen(&self) -> Screen<'_>;
     fn detail(&self, key: &ItemKey) -> Option<Detail> { None }
+    fn detail_language(&self, key: &ItemKey) -> Option<&'static str> { None }
     fn perform(&mut self, p: Payload, host: &Host) -> Outcome { Outcome::Done(Vec::new()) }
 }
 
@@ -231,6 +232,8 @@ pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_
 - Format, minify, validate, stringify, or unstringify JSON. `unformat` aliases minify. Formatting and minification
   change only whitespace outside strings, preserving numeric spelling, string escapes, duplicate keys, and key order.
   JSON nesting is limited to 64 levels.
+- `View::detail_language(key)` returns `Some("json")` for JSON results (including unstringified text only when it is valid JSON), decoded JWT header and claims objects, and their nested object and array fields. Scalar JWT fields stay plain.
+  Highlighting and line wrapping leave copied and pasted text unchanged.
 - Live views accept up to 64 KiB of input. Type a single line or explicitly choose **Use Clipboard** for multiline
   input. Results update as you type. Copy or paste the result.
 
@@ -249,8 +252,10 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Each frame/poll: call top View::poll(); redraw when true.
 - Render Screen::List { sections } with section titles; selection by ItemKey within the view; Up/Down/Enter/Cmd+K and
   action shortcuts work exactly like root (same code path; one selection/action implementation for root and views).
-  If View::detail(selected) returns Some, show a split: list left (~40%), detail pane right (markdown text rendered
-  as plain wrapped text or rune-kit markdown if trivial; image via ImageCache for ImageSrc::File; metadata rows).
+  If View::detail(selected) returns Some, show a split: list left (~40%), detail pane right (wrapped text,
+  image via ImageCache for ImageSrc::File, metadata rows). The optional `View::detail_language(key)` hint defaults
+  to None (plain text). For `json`, use Rune Kit's `CodeView` with syntax highlighting and line wrapping.
+  Masked previews always use plain text.
   Screen::Grid and Screen::Detail: render a "Not yet supported" placeholder for now (emoji slice adds Grid).
 - Executing a view item's action: Run::Effect -> same effect executor as root; Run::Plugin(p) -> View::perform(p, host)
   (NOT Registry::perform). Frecency is recorded only for root items.

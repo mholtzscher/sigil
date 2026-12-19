@@ -74,14 +74,23 @@ struct Row {
     value: String,
     /// Plain text detail when it differs from the copied value.
     preview: Option<String>,
+    language: Option<&'static str>,
 }
 
 impl Row {
+    fn json(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            language: Some("json"),
+            ..Self::new(label, value)
+        }
+    }
+
     fn new(label: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
             label: label.into(),
             value: value.into(),
             preview: None,
+            language: None,
         }
     }
 }

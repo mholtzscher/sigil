@@ -1381,10 +1381,14 @@ fn devtools_new_results_select_copy_and_require_a_fresh_reveal() {
     use Step::*;
 
     let steps = gens::vec(gens::constant_from([Type, Clipboard, Reopen]), 1..=4);
-    property(steps, |_, steps| {
+    property((gens::bool(), steps), |_, (json, steps)| {
         let cmd = sigil_core::CommandRef {
             plugin: PluginId("devtools"),
-            command: sigil_core::CommandId("decode-base64"),
+            command: sigil_core::CommandId(if json {
+                "validate-json"
+            } else {
+                "decode-base64"
+            }),
         };
         let mut shell = Shell::new(None, vec![Arc::new(DevTools::default())], vec![]);
         shell.registry.start();
@@ -1399,7 +1403,11 @@ fn devtools_new_results_select_copy_and_require_a_fresh_reveal() {
                 assert!(shell.open_command(cmd, &mut tx));
                 typed.clear();
             }
-            let (input, decoded) = if i % 2 == 0 {
+            let (input, decoded) = if json {
+                // Appending digits keeps the typed query a valid JSON number.
+                let digit = if i % 2 == 0 { "1" } else { "2" };
+                (digit, digit)
+            } else if i % 2 == 0 {
                 ("YWJj", "abc")
             } else {
                 ("ZGVm", "def")
@@ -1429,7 +1437,7 @@ fn devtools_new_results_select_copy_and_require_a_fresh_reveal() {
             let selected = &shell.list.selected().unwrap().data;
             assert_eq!(selected.actions.primary().title, "Copy");
             assert_eq!(selected.title, "Result ••••••");
-            assert_eq!(preview(&shell), "Hidden in streamer mode");
+            assert_eq!(preview(&shell), ("Hidden in streamer mode", None));
             assert!(shell.shortcut(
                 &KeyEvent {
                     key: Key::Command('r'),
@@ -1440,21 +1448,15 @@ fn devtools_new_results_select_copy_and_require_a_fresh_reveal() {
                 },
                 &mut tx
             ));
-            assert_eq!(preview(&shell), expected);
+            assert_eq!(preview(&shell), (expected, json.then_some("json")));
         }
     })
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();
 
-    fn preview(shell: &Shell) -> &str {
-        &shell
-            .stack
-            .last()
-            .unwrap()
-            .preview
-            .as_ref()
-            .unwrap()
-            .markdown
+    fn preview(shell: &Shell) -> (&str, Option<&'static str>) {
+        let detail = shell.stack.last().unwrap().preview.as_ref().unwrap();
+        (&detail.markdown, detail.language)
     }
 }
