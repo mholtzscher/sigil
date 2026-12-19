@@ -1,0 +1,35 @@
+# Sigil
+
+Sigil is a keyboard-driven app launcher built on Rune. Search for apps and commands on macOS and Linux, with macOS as the primary platform.
+
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mholtzscher/sigil/main/install.sh | sh
+```
+
+The script verifies the download's size and SHA-256 checksum and installs Sigil for your account. It starts Sigil on macOS, and on Linux when your graphical session is managed by systemd.
+
+- **Apple Silicon, macOS 13+:** `~/Applications/Sigil.app`. Search for **Launch at Login** to start it automatically.
+- **Linux x86_64:** `~/.local/share/sigil/versions/<version>/sigil`. The `current` link selects the active version. The script links `~/.local/bin/sigil` and enables `~/.config/systemd/user/sigil.service`. If systemd lacks a display, run `systemctl --user import-environment WAYLAND_DISPLAY DISPLAY` from your graphical session, then `systemctl --user restart sigil.service`. Without systemd, add `~/.local/bin/sigil` to your compositor’s autostart.
+
+**macOS Accessibility:** To paste from Sigil, allow Sigil in System Settings → Privacy & Security → Accessibility. Grant access again after each update. Launch at Login may also need approval again after an update (System Settings → General → Login Items).
+
+## Updating
+
+Script installs automatically check for stable updates and verify their signatures. Select **Restart to Update Sigil** or quit to install a downloaded update. Other release builds offer a download link. Debug builds skip update checks.
+
+Edit `~/.config/sigil/config.toml` and restart Sigil. On Linux, use `$XDG_CONFIG_HOME/sigil/config.toml` if `XDG_CONFIG_HOME` is set. To try development builds:
+
+```toml
+[updates]
+channel = "dev"
+```
+
+Set `channel = "stable"` to switch back. Sigil only installs newer versions. Set `check = false` under `[updates]` to disable automatic checks. **Check for Updates** still works.
+
+## Building from source
+
+With rustup installed, run `cargo run -p sigil`. Rustup reads the pinned compiler and components from `rust-toolchain.toml`. On Debian or Ubuntu, install `build-essential pkg-config libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers` first.
+
+See [Releasing](docs/releasing.md) and [third-party notices](THIRD_PARTY_NOTICES.md).
