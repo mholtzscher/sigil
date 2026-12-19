@@ -144,7 +144,7 @@ pub fn search(snapshot: &CatalogSnapshot, suggestions: Vec<(PluginId, Vec<Item>)
 // - non-empty query: fuzzy match (nucleo-matcher) on title (full weight) and keywords (lower weight); drop non-matches;
 //   suggestions are already matched by their plugin and always kept, ranked above catalog items of equal score;
 //   final score = match score + frecency boost; ties broken by shorter title then title asc then ItemRef.
-// - empty query: items with frecency > 0 ordered by frecency desc, ties by title; at most `limit`.
+// - empty query: items with positive frecency (descending, ties by title), then unused commands by title; at most `limit`.
 // - deterministic output for identical inputs.
 
 // frecency

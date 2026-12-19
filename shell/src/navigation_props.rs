@@ -69,12 +69,16 @@ enum Step {
 }
 
 enum RootAction {
+    Open,
     Recorded(String),
     ToggleStreamer,
     Quit,
 }
 
 fn root_action(item: &ItemRef, index: usize) -> Option<RootAction> {
+    if item.key.as_str().starts_with("command/") {
+        return (index == 0).then_some(RootAction::Open);
+    }
     if item.plugin == streamer::ID {
         if item.key.as_str() == "quit" {
             return (index == 0).then_some(RootAction::Quit);
@@ -233,7 +237,10 @@ fn navigation_contract() {
                                 if depth == 0 {
                                     // Unbound Cmd+Enter falls through to the single-line editor's
                                     // submit handler. Deferred shortcuts only match explicit bindings.
-                                    let index = if shortcut && id.plugin == ID {
+                                    let index = if shortcut
+                                        && id.plugin == ID
+                                        && !id.key.as_str().starts_with("command/")
+                                    {
                                         1
                                     } else {
                                         menu.unwrap_or_default()
@@ -280,6 +287,10 @@ fn navigation_contract() {
                         }
                     }
                 }
+            }
+            if matches!(expected, Some(RootAction::Open)) {
+                assert_eq!(rt.state.stack.len(), 1, "command-pushed");
+                invalidate = true;
             }
             if !rt.state.visible {
                 assert!(
@@ -333,6 +344,8 @@ fn navigation_contract() {
         }
     });
     let report = contract
+        .example(vec![Up, Enter])
+        .example(vec![Up, Modified])
         .example(vec![U, Deliver, Up, Enter])
         .example(vec![Enter, U, Deliver, Up, Enter, Emit, Deliver, Enter])
         .example(vec![U, Deliver, Up, Modified])
