@@ -707,6 +707,39 @@ systemd to restart only when the service’s `MainPID` matches Sigil.
 Streamer mode, updates and launch at login share one catalog slot. Disabling updates
 leaves login controls available in desktop release builds.
 
+### Release automation (approved 2026-12-19)
+
+On each push to `main`, release-please opens or updates a PR such as
+`chore(main): release 0.2.0`. It bumps `shell/Cargo.toml` and `Cargo.lock`
+and prepends a `CHANGELOG.md` entry from Conventional Commits. Before 1.0,
+`feat` bumps the minor version and `fix` bumps the patch. The changelog shows
+Features, Bug Fixes, and Performance Improvements. It omits `chore`, `ci`,
+`test`, `docs`, `refactor`, and `build`.
+
+Merging the PR approves the release. The PR skips CI because release-please
+uses `GITHUB_TOKEN`. Two jobs run release-please. Builds wait for the job
+that creates draft releases and tags. The job that updates the release PR
+cannot block builds or publication.
+
+A push to `main` publishes stable if `v<Cargo version>` points to that push's
+commit. Otherwise it publishes dev. A retry of a tagged commit stays on
+stable. A push queued before the release merge stays on dev. The merge
+publishes only stable, so dev installs get the next build on the following
+push to `main`.
+
+The workflow runs CI before signing. For stable, publication fails unless
+exactly one GitHub release matches the tag. The workflow uploads the signed
+archives, `SHA256SUMS`, and `stable.json`, adds the macOS Accessibility
+reminder to the changelog entry once, and publishes by release ID. It marks
+the release latest only if the version exceeds the current latest stable.
+Older releases remain available without changing the stable feed.
+
+Manual runs offer `check` and `dev`. A check builds and signs the archives
+and saves the `signed` artifact without publishing. Dev versions use the next
+patch after the Cargo version (`<major>.<minor>.<patch+1>-dev.<run number>`)
+to sort above stable. To retry a failed stable publish, select
+**Re-run failed jobs** on the original run.
+
 ### Updates settings page (approved 2026-12-19)
 
 Every build shows Updates after Hotkeys. Release channel (Stable or Dev) and
