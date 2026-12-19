@@ -7,7 +7,7 @@ use std::{fs, io, path::Path};
 pub(crate) const ID: PluginId = PluginId("sigil");
 const FLAG: &str = "streamer";
 
-/// The shell's own catalog slot holds preferences that can be searched.
+/// The shell's own catalog slot holds searchable commands.
 pub(crate) struct Sigil;
 impl Plugin for Sigil {
     fn manifest(&self) -> Manifest {
@@ -47,6 +47,7 @@ fn persist(dir: &Path, on: bool) -> io::Result<()> {
 
 /// Reserved shell payload intercepted before plugin dispatch.
 pub(crate) const REVEAL: &str = "\0sigil/reveal";
+pub(crate) const QUIT: &str = "\0sigil/quit";
 
 pub(crate) fn masked(on: bool, item: &Item, revealed: bool) -> bool {
     on && item.sensitive.is_some() && !revealed
@@ -69,9 +70,15 @@ pub(crate) fn project(on: bool, mut item: Item, revealed: bool) -> Item {
 impl Shell {
     /// Replace only Sigil-owned slot when restoring a preference or toggling it.
     pub(super) fn publish_streamer(&self) {
+        let quit = Item::new(
+            "quit",
+            "Quit Sigil",
+            Action::new("Quit", Payload(QUIT.into())),
+        )
+        .keyword("exit");
         self.registry
             .host(ID)
-            .publish(vec![toggle_item(self.streamer)]);
+            .publish(vec![toggle_item(self.streamer), quit]);
     }
     /// Republish immediately; a stale catalog must never display sensitive root hits.
     pub fn toggle_streamer(&mut self) -> Option<String> {

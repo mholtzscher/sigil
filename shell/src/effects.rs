@@ -69,6 +69,17 @@ impl Shell {
         }
         let outcome = match run {
             Run::Effect(e) => Outcome::Done(vec![e]),
+            Run::Plugin(payload)
+                if self.stack.is_empty()
+                    && item.plugin == crate::streamer::ID
+                    && payload.0.as_ref() == crate::streamer::QUIT =>
+            {
+                self.list.action = None;
+                if let Some(handle) = &self.handle {
+                    handle.request_quit();
+                }
+                return;
+            }
             Run::Plugin(payload) => {
                 if let Some(frame) = self.stack.last_mut() {
                     let outcome = frame.view.perform(payload, &frame.host);

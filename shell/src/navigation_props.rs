@@ -71,10 +71,14 @@ enum Step {
 enum RootAction {
     Recorded(String),
     ToggleStreamer,
+    Quit,
 }
 
 fn root_action(item: &ItemRef, index: usize) -> Option<RootAction> {
     if item.plugin == streamer::ID {
+        if item.key.as_str() == "quit" {
+            return (index == 0).then_some(RootAction::Quit);
+        }
         assert_eq!(item.key.as_str(), "streamer", "known-shell-item");
         // The toggle has only a primary action and no Cmd+Enter shortcut.
         return (index == 0).then_some(RootAction::ToggleStreamer);

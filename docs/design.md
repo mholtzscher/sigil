@@ -158,7 +158,9 @@ pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_
 - Config: `~/.config/sigil/config.toml` (Linux: $XDG_CONFIG_HOME) with `hotkey = "alt+space"` default
   (cmd+space conflicts with Spotlight). Missing file => defaults. Parse errors => defaults + an error item in results.
 - Data dir: macOS `~/Library/Application Support/sigil`, Linux `$XDG_DATA_HOME/sigil`. Cache similarly.
-- Rune app: windowless host + launcher panel window. macOS: `WindowOptions::launcher_panel()`; Linux: hidden,
+- Rune app: windowless accessory host (macOS: no Dock icon or menu bar) + launcher panel window. App icon
+  `shell/assets/icon/sigil.png` set at startup (`.icns` and `.svg` sources alongside); Linux app id "sigil".
+  A built-in root item "Quit Sigil" (keyword exit) requests quit. macOS: `WindowOptions::launcher_panel()`; Linux: hidden,
   borderless, transparent window (as in rune examples/launcher). Global shortcut toggles show/hide and places the
   panel near top-center of the display under the pointer. Hide on blur and on Escape (Escape closes the action
   panel if open, else hides).
@@ -317,7 +319,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   title shown when masked (e.g. "Text", "Image", "Link", "Files"). Builder `Item::sensitive(label)`. New
   `Effect::ToggleStreamerMode` (shell flips the mode). Nothing else in core knows about streamer mode.
 - Shell state: `streamer: bool`, persisted in the shell's data dir (survives restarts until turned off).
-- Toggle: a built-in shell plugin (id "sigil") publishes one root item "Turn Streamer Mode On" / "Turn Streamer
+- Toggle: the built-in shell plugin (id "sigil") publishes a root item "Turn Streamer Mode On" / "Turn Streamer
   Mode Off" (keywords streamer, privacy, mask, screen share) whose primary action is Effect::ToggleStreamerMode; the
   shell republishes it when the mode changes. No HUD on toggle (user decision 2026-12-18: the footer badge is enough).
   While on, show a small "Streamer" badge in the panel footer.

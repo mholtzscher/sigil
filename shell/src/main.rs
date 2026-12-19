@@ -128,10 +128,15 @@ fn main() {
     config.validate_plugins(&manifests);
     let capture_enabled = config.capture_enabled(&manifests);
     let desktop = settings::Desktop::new(&config, manifests, gif);
+    rune::set_app_id("sigil");
+    if let Err(err) = rune::set_app_icon(include_bytes!("../assets/icon/sigil.png")) {
+        eprintln!("Cannot set Sigil icon: {err}");
+    }
     rune::run_windows(move |_| {
         let options = options();
         let mut app = App::new(spec())
             .windowless()
+            .accessory()
             .on_key_capture(Shell::settings_key)
             .on_clipboard_change(Shell::clipboard_changed);
         let toast = toast::Toast::install(&mut app);

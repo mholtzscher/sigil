@@ -7,6 +7,40 @@ use sigil_core::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
+fn exit_requests_quit_without_recording_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+    rt.state.history = Some(Frecency::load(dir.path().join("history.json")));
+    rt.frame(0.);
+    rt.key(Key::Text("exit".into()).into());
+    rt.frame(0.02);
+    let hit = rt.state.list.selected().unwrap();
+    assert_eq!(hit.item.plugin, streamer::ID);
+    assert_eq!(hit.data.title, "Quit Sigil");
+    let id = hit.item.clone();
+    rt.key(KeyEvent {
+        key: Key::Command('k'),
+        mods: Mods::CMD,
+    });
+    rt.frame(0.02);
+    assert_eq!(rt.state.list.action, Some(0));
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.list.action.is_none());
+    assert!(rt.state.stack.is_empty());
+    assert!(rt.state.visible);
+    assert!(rt.state.hud.is_none());
+    assert!(rt.take_copy_request().is_none());
+    assert!(
+        !rt.state
+            .history
+            .as_ref()
+            .unwrap()
+            .snapshot(0)
+            .contains_key(&id)
+    );
+}
+
+#[test]
 fn uuid_search_shows_both_generators() {
     let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
     rt.frame(0.);
