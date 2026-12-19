@@ -610,3 +610,165 @@ fn live_automatic_checks() {
         assert!(jobs.try_recv().is_err());
     }
 }
+
+#[tear_pbt::test]
+fn staged_restart_first_on_empty_query() {
+    use rune::Key;
+    use sigil_core::{Frecency, Hit, ItemRef, Query};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Edit {
+        Stage(u64),
+        Available,
+        ClearOffer,
+        Toggle,
+        Search(&'static str),
+        UseRestart,
+        Submit,
+    }
+    use Edit::*;
+
+    let edit = gens::constant_from([
+        Stage(1),
+        Stage(2),
+        Available,
+        ClearOffer,
+        Toggle,
+        Search(""),
+        Search("  "),
+        Search("restart"),
+        Search("update"),
+        Search("cal"),
+        Search("zz"),
+        UseRestart,
+        Submit,
+    ]);
+    property(gens::vec(edit, 1..=5), |cx, edits| {
+        let (mut rt, jobs) = fixture(None);
+        let s = &mut rt.state;
+        s.set_errors(vec!["Invalid config".into()]);
+        let item = |key: &str| ItemRef {
+            plugin: crate::streamer::ID,
+            key: key.into(),
+        };
+        let restart = item("update/restart");
+        let mut history = Frecency::load(s.workers.data_dir().join("history.json"));
+        // A future timestamp keeps scores independent of wall-clock decay.
+        history.record(&item("quit"), u64::MAX);
+        s.history = Some(history);
+        // Select a regular row before staging so the pin must preserve selection.
+        for edit in [ClearOffer, Stage(1)].into_iter().chain(edits) {
+            let s = &mut rt.state;
+            let selected = s.list.selected().map(|hit| hit.item.clone());
+            let editing = matches!(edit, Search(_) | Submit);
+            let submit = edit == Submit
+                && s.updates.enabled
+                && matches!(s.updates.offer, Some(Offer::Staged { .. }));
+            match edit {
+                Stage(patch) => {
+                    s.updates.offer = Some(Offer::Staged {
+                        version: newer(patch),
+                        staged: PathBuf::new(),
+                    })
+                }
+                Available => {
+                    s.updates.offer = Some(Offer::Available {
+                        version: newer(1),
+                        notes_url: "https://example.org".into(),
+                        published_at: String::new(),
+                    })
+                }
+                ClearOffer => s.updates.offer = None,
+                Toggle => s.updates.enabled = !s.updates.enabled,
+                Search(_) | Submit => {
+                    let text = match edit {
+                        Search(text) => text,
+                        _ => "",
+                    };
+                    if submit && rt.state.list.selected().unwrap().item == restart {
+                        rt.key(Key::Down.into());
+                    }
+                    // Even clearing an already empty query must generate an edit.
+                    rt.key(Key::Text("x".into()).into());
+                    for _ in 0..=rt.state.input.text.len() {
+                        rt.key(Key::Backspace.into());
+                    }
+                    if !text.is_empty() {
+                        rt.key(Key::Text(text.into()).into());
+                    }
+                    if submit {
+                        rt.key(Key::Enter.into());
+                    }
+                    rt.frame(0.02);
+                    assert_eq!(rt.state.input.text, text);
+                    assert!(matches!(rt.state.updates.phase, Phase::Idle));
+                    if submit {
+                        assert_ne!(rt.state.list.selected().unwrap().item, restart);
+                    }
+                }
+                UseRestart => s.history.as_mut().unwrap().record(&restart, u64::MAX),
+            }
+            if !editing {
+                rt.state.publish_sigil();
+                rt.state.request();
+            }
+            let searches = jobs.try_iter().collect::<Vec<_>>();
+            assert!(!searches.is_empty());
+            for search in searches.into_iter().rev() {
+                search();
+            }
+            rt.update(|s, tx| assert!(s.poll(0., tx)));
+
+            let s = &rt.state;
+            if editing {
+                assert_eq!(s.list.index, 0);
+            } else if let Some(old) = selected
+                && s.list.hits.iter().any(|hit| hit.item == old)
+            {
+                assert_eq!(s.list.selected().unwrap().item, old);
+            } else {
+                assert_eq!(s.list.index, 0);
+            }
+            if submit {
+                cx.collect("submitted");
+                assert_eq!(s.list.selected().unwrap().item, restart);
+                assert!(matches!(s.updates.phase, Phase::Restarting));
+                assert!(s.updates.offer.is_none());
+                // Never run the deferred installer or the follow-up catalog refresh.
+                drop(jobs.try_recv().unwrap());
+                break;
+            }
+            let usage = s.history.as_ref().unwrap().snapshot(u64::MAX);
+            let mut expected = s.registry.search_job(Query::new(&s.input.text), usage, 100)();
+            let (error, mut hits) = s.list.hits.split_last().unwrap();
+            assert_eq!(error.data.title, "Invalid config");
+            if s.input.text.trim().is_empty()
+                && s.updates.enabled
+                && let Some(Offer::Staged { version, .. }) = &s.updates.offer
+            {
+                if editing {
+                    cx.collect("edited pin");
+                }
+                let (first, rest) = hits.split_first().unwrap();
+                assert_eq!(first.item, restart);
+                assert_eq!(
+                    first.data.title,
+                    format!("Restart to Update Sigil (v{version})")
+                );
+                assert!(rest.iter().all(|hit| hit.item != restart));
+                hits = rest;
+                expected.retain(|hit| hit.item != restart);
+            }
+            let row = |hit: &Hit| (hit.item.clone(), hit.data.title.clone(), hit.score);
+            assert_eq!(
+                hits.iter().map(row).collect::<Vec<_>>(),
+                expected.iter().map(row).collect::<Vec<_>>()
+            );
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .cover("edited pin", 1.)
+    .cover("submitted", 1.)
+    .check();
+}

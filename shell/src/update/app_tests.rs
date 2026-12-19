@@ -29,6 +29,32 @@ fn action(s: &Shell, title: &str) -> Option<Run> {
 }
 
 #[test]
+fn manual_check_keeps_fixture_update_pinned() {
+    let mut rt = App::new(crate::spec()).headless_runtime(crate::SIZE, Env::new(true, 1.));
+    crate::fixture::update_ready(&mut rt.state);
+    rt.state.publish_sigil();
+    rt.key(Key::Text("check for updates".into()).into());
+    rt.frame(0.02);
+    rt.key(Key::Enter.into());
+    rt.frame(0.02);
+    rt.frame(0.02);
+
+    assert_eq!(
+        rt.state.hud.as_ref().unwrap().message,
+        "Sigil v0.3.0 is ready — restart to update"
+    );
+    assert!(matches!(rt.state.updates.phase, Phase::Idle));
+    assert!(matches!(rt.state.updates.offer, Some(Offer::Staged { .. })));
+    rt.state.input.text.clear();
+    rt.state.request();
+    rt.frame(0.02);
+    assert_eq!(
+        rt.state.root_hits[0].data.title,
+        "Restart to Update Sigil (v0.3.0)"
+    );
+}
+
+#[test]
 fn manual_dev_check_with_no_published_release() {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let mut rt = App::new(crate::spec()).headless_runtime(crate::SIZE, Env::new(true, 1.));

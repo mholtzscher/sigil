@@ -316,6 +316,11 @@ pub(crate) fn icon_scores() -> FrecencySnapshot {
     .collect()
 }
 
+pub(crate) fn update_ready(shell: &mut crate::Shell) {
+    shell.shown();
+    shell.updates.stage_fixture(semver::Version::new(0, 3, 0));
+}
+
 pub(crate) fn scene(shell: &mut crate::Shell, name: &str) {
     use std::sync::Arc;
     let mut plugins = crate::plugins(Fixture, Default::default());

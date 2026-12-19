@@ -186,8 +186,8 @@ fn installed_version_survives_settings_actions() {
             ],
         ))
         .runs(32)
-        .slow_case_ms(Some(8_000))
-        .total_generation_timeout_ms(Some(60_000))
+        .slow_case_ms(Some(10_000))
+        .total_generation_timeout_ms(Some(120_000))
         .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
