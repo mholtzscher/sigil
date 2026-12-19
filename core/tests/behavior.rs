@@ -1,4 +1,4 @@
-use launcher_core::*;
+use sigil_core::*;
 use std::{
     fs,
     path::PathBuf,
@@ -273,7 +273,7 @@ impl TestDir {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "launcher-core-{}-{}-{}",
+            "sigil-core-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -294,9 +294,7 @@ impl Drop for TestDir {
 #[test]
 fn atomic_write_skips_stale_temp() {
     let dir = TestDir::new();
-    let stale = dir
-        .0
-        .join(format!(".launcher-{}-0.tmp", std::process::id()));
+    let stale = dir.0.join(format!(".sigil-{}-0.tmp", std::process::id()));
     fs::write(&stale, b"stale").unwrap();
     let path = dir.0.join("settings");
     fs::write(&path, b"old").unwrap();

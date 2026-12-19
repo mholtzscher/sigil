@@ -24,7 +24,7 @@ impl Toast {
             ..Default::default()
         };
         app.overlay(
-            OverlaySpec::new("launcher-toast", (390., 50.), Self::view)
+            OverlaySpec::new("sigil-toast", (390., 50.), Self::view)
                 .edge(ScreenEdge::Bottom)
                 .align(Align::Center)
                 .margin(42.)

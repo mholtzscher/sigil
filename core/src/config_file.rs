@@ -1,4 +1,4 @@
-//! Serialized, format-preserving edits of the shared launcher configuration.
+//! Serialized, format-preserving edits of the shared Sigil configuration.
 use crate::write_atomic;
 use std::{
     fmt, fs, io,
@@ -64,7 +64,7 @@ fn staging_dir(parent: &Path) -> io::Result<PathBuf> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     for i in 0u64.. {
-        let dir = parent.join(format!(".launcher-config-{}-{i}", std::process::id()));
+        let dir = parent.join(format!(".sigil-config-{}-{i}", std::process::id()));
         match builder.create(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,

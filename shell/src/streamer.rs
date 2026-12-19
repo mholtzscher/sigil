@@ -1,17 +1,17 @@
 //! The shell projects sensitive items into safe presentation data before
 //! Rune sees them. Action payloads remain intact for Copy and Paste.
 use crate::Shell;
-use launcher_core::*;
+use sigil_core::*;
 use std::{fs, io, path::Path};
 
-pub(crate) const ID: PluginId = PluginId("launcher");
+pub(crate) const ID: PluginId = PluginId("sigil");
 const FLAG: &str = "streamer";
 
 /// The shell's own catalog slot holds preferences that can be searched.
-pub(crate) struct Launcher;
-impl Plugin for Launcher {
+pub(crate) struct Sigil;
+impl Plugin for Sigil {
     fn manifest(&self) -> Manifest {
-        Manifest::new(ID.0, "Launcher")
+        Manifest::new(ID.0, "Sigil")
             .command(Command::view("settings", "Settings").icon(Icon::Symbol("settings")))
     }
 }
@@ -27,7 +27,7 @@ fn toggle_item(on: bool) -> Item {
         title,
         Action::new(title, Effect::ToggleStreamerMode),
     )
-    .icon(launcher_core::Icon::Symbol("streamer"))
+    .icon(sigil_core::Icon::Symbol("streamer"))
     .keyword("streamer")
     .keyword("privacy")
     .keyword("mask")
@@ -46,7 +46,7 @@ fn persist(dir: &Path, on: bool) -> io::Result<()> {
 }
 
 /// Reserved shell payload intercepted before plugin dispatch.
-pub(crate) const REVEAL: &str = "\0launcher/reveal";
+pub(crate) const REVEAL: &str = "\0sigil/reveal";
 
 pub(crate) fn masked(on: bool, item: &Item, revealed: bool) -> bool {
     on && item.sensitive.is_some() && !revealed
@@ -67,7 +67,7 @@ pub(crate) fn project(on: bool, mut item: Item, revealed: bool) -> Item {
 }
 
 impl Shell {
-    /// Replace only the launcher-owned slot when restoring a preference or toggling it.
+    /// Replace only Sigil-owned slot when restoring a preference or toggling it.
     pub(super) fn publish_streamer(&self) {
         self.registry
             .host(ID)

@@ -2,11 +2,11 @@ use crate::{
     Shell,
     navigation::{CachedDetail, Grid, Layout},
 };
-use launcher_core::{Accessory, Icon, ImageSrc, Item, Query};
 use rune::{
     Color, Cx, El, Key, KeyEvent, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text,
     text_input, tok::type_,
 };
+use sigil_core::{Accessory, Icon, ImageSrc, Item, Query};
 
 const RESULT_HEIGHT: f32 = 44.;
 

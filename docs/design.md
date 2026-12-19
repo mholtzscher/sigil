@@ -1,8 +1,10 @@
-# Launcher — approved design contract (slice 1)
+# Sigil — approved design contract (slice 1)
 
 Approved by the user on 2026-12-18. This file is the contract for writers. Deviations need the root's approval.
 
 ## Product
+Name: Sigil (renamed from "launcher" 2026-12-18; clean break, no data migration).
+
 A Raycast-style launcher on Rune (Rust GPU UI, https://github.com/anomalyco/rune, pinned rev
 e3d4646fecabbf0f40554cc13dc5ba7749964a4d; local read-only clone at /tmp/opencode/rune-eval/rune).
 macOS primary, Linux secondary. Planned plugins: apps, clipboard history, gif search, quicklinks,
@@ -19,13 +21,13 @@ scripts (custom shell scripts/integrations), emoji. Slice 1 builds: core + shell
 
 ## Workspace layout
 ```
-~/code/launcher/
+~/code/sigil/
   Cargo.toml                 [workspace] members = ["core", "shell", "plugins/*"], resolver = "3", edition 2024
   rust-toolchain.toml        channel = "1.99.1", components = ["clippy", "rustfmt"]  (matches Rune's pin)
   .gitignore                 /target
-  core/                      package name "launcher-core", lib name launcher_core
-  shell/                     package name "launcher" (binary), the Rune app
-  plugins/apps/              package name "launcher-apps"
+  core/                      package name "sigil-core", lib name sigil_core
+  shell/                     package name "sigil" (binary), the Rune app
+  plugins/apps/              package name "sigil-apps"
 ```
 
 ## core public API (shape; writers may add private helpers, not public surface, without approval)
@@ -153,9 +155,9 @@ pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_
 ```
 
 ## shell (slice 1)
-- Config: `~/.config/launcher/config.toml` (Linux: $XDG_CONFIG_HOME) with `hotkey = "alt+space"` default
+- Config: `~/.config/sigil/config.toml` (Linux: $XDG_CONFIG_HOME) with `hotkey = "alt+space"` default
   (cmd+space conflicts with Spotlight). Missing file => defaults. Parse errors => defaults + an error item in results.
-- Data dir: macOS `~/Library/Application Support/launcher`, Linux `$XDG_DATA_HOME/launcher`. Cache similarly.
+- Data dir: macOS `~/Library/Application Support/sigil`, Linux `$XDG_DATA_HOME/sigil`. Cache similarly.
 - Rune app: windowless host + launcher panel window. macOS: `WindowOptions::launcher_panel()`; Linux: hidden,
   borderless, transparent window (as in rune examples/launcher). Global shortcut toggles show/hide and places the
   panel near top-center of the display under the pointer. Hide on blur and on Escape (Escape closes the action
@@ -204,19 +206,19 @@ pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_
   new clipboard entries are still captured and usable in history, but are held in memory only (never written to
   SQLite/disk) and visibly marked; turning incognito off (or quitting the app) discards them automatically.
   Entries captured before incognito are unaffected.
-- Shell: clipboard writes made by the launcher itself must not be re-captured by clipboard history; honor Clip.concealed.
+- Shell: clipboard writes made by Sigil itself must not be re-captured by clipboard history; honor Clip.concealed.
 - Search: suggest() of slow (network) plugins must not delay catalog hits (deliver catalog hits first or per-plugin Latest,
   with cancellation of superseded work).
-- Script headers: accept both @raycast.* and @launcher.*. GIF provider: decide later (provider trait). Linux paste: copy only in v1.
+- Script headers: accept both @raycast.* and @sigil.* (@sigil wins on conflict). GIF provider: decide later (provider trait). Linux paste: copy only in v1.
 - Clipboard DEDUP (user request 2026-12-18): one entry per identical content. Identity = exact text bytes; images by
   hash of decoded pixels; files by the same path list; source app and timestamps ignored. Re-copying identical content
   updates the existing entry's last-used time to now and moves it to the top (no new row). Using an entry from history
-  (paste/copy from the launcher) also bumps it. During incognito, saved entries are never touched: an incognito copy
+  (paste/copy from Sigil) also bumps it. During incognito, saved entries are never touched: an incognito copy
   that matches a saved entry becomes/updates a separate in-memory incognito entry (deduped only against other
   incognito entries) and disappears when incognito ends.
 
 ## plugins/uuid (added to slice 1 by user request 2026-12-18)
-- Package launcher-uuid, plugin id "uuid", `Uuids::new()` (no config). Deps: launcher-core, `uuid` crate (features v4, v7).
+- Package sigil-uuid, plugin id "uuid", `Uuids::new()` (no config). Deps: sigil-core, `uuid` crate (features v4, v7).
 - start(): publish two items: "Generate UUID v4" (subtitle "Random") and "Generate UUID v7" (subtitle "Time-ordered"),
   keywords: uuid, guid, plus "v4"/"random" or "v7"/"time"/"sortable". Icon::Symbol("uuid") (shell falls back to a letter tile).
 - Each item's actions: primary "Paste UUID" = Run::Plugin(Payload("paste:v4"|"paste:v7")); secondary "Copy UUID"
@@ -228,7 +230,7 @@ pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_
 ## Toolchain note
 The user's environment sets RUSTUP_TOOLCHAIN=1.100.1, which overrides rust-toolchain.toml. Run every cargo command
 with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check from Linux (no linking):
-`env -u RUSTUP_TOOLCHAIN CARGO_TARGET_DIR=/tmp/opencode/launcher-mac-check cargo check -p launcher --target aarch64-apple-darwin`
+`env -u RUSTUP_TOOLCHAIN CARGO_TARGET_DIR=/tmp/opencode/sigil-mac-check cargo check -p sigil --target aarch64-apple-darwin`
 (and the same with `clippy ... -- -D warnings`). Code behind cfg(target_os = "macos") must pass this check.
 
 ## Slice 2: plugin screens (view stack) + clipboard history (approved 2026-12-18)
@@ -257,10 +259,10 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   org.nspasteboard.TransientType (also AutoGeneratedType). source_app: macOS = bundle identifier of
   NSWorkspace.frontmostApplication (via rune-objc git dep at the same Rune rev, cfg macos only); Linux = None.
   Then Registry::dispatch(Event::ClipboardChanged(clip)).
-- Never capture the launcher's own writes: when the shell writes the clipboard (Copy/Paste effects), remember the
+- Never capture Sigil's own writes: when the shell writes the clipboard (Copy/Paste effects), remember the
   clipboard revision after the write (rune clipboard::revision()) and ignore change events at or below it.
 - Plugin settings: config.toml gets [plugins.<id>] tables; the shell deserializes [plugins.clipboard] into
-  launcher_clipboard::Settings (missing => Default) and reports parse errors as an error item like other config errors.
+  sigil_clipboard::Settings (missing => Default) and reports parse errors as an error item like other config errors.
 
 ### Shell: paste (macOS)
 - Effect::Paste: write the clip to the clipboard, hide the panel, then (macOS) if AXIsProcessTrusted(): after ~60 ms
@@ -270,7 +272,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   "Copied — grant Accessibility to paste". Linux: copy + HUD "Copied". Platform code lives in shell/src/os/{macos,linux}.rs
   behind one function, e.g. `os::paste_frontmost() -> PasteResult`.
 
-### plugins/clipboard (package launcher-clipboard, plugin id "clipboard")
+### plugins/clipboard (package sigil-clipboard, plugin id "clipboard")
 - Public API: `Clipboard::new(settings: Settings) -> Clipboard`; `#[derive(Deserialize, Default)] Settings {
   max_age_days: u32 (default 30), max_entries: Option<u32> (default None), ignore_apps: Vec<String> (bundle ids) }`
   (serde defaults per field; deny unknown fields).
@@ -308,14 +310,14 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   entry leaves it untouched; off drops entries; flag persists), bump on Paste/Copy, delete, query filtering,
   sections order. Use an injectable clock and temp dirs.
 
-### Streamer mode (user request 2026-12-18; launcher-wide)
+### Streamer mode (user request 2026-12-18; Sigil-wide)
 - Purpose: hide sensitive content on screen (e.g. while streaming). One global mode owned by the SHELL; plugins only
   mark items sensitive.
 - Core: `Item.sensitive: Option<String>` — None = normal; Some(label) = sensitive, where label is the safe stand-in
   title shown when masked (e.g. "Text", "Image", "Link", "Files"). Builder `Item::sensitive(label)`. New
   `Effect::ToggleStreamerMode` (shell flips the mode). Nothing else in core knows about streamer mode.
 - Shell state: `streamer: bool`, persisted in the shell's data dir (survives restarts until turned off).
-- Toggle: a built-in shell plugin (id "launcher") publishes one root item "Turn Streamer Mode On" / "Turn Streamer
+- Toggle: a built-in shell plugin (id "sigil") publishes one root item "Turn Streamer Mode On" / "Turn Streamer
   Mode Off" (keywords streamer, privacy, mask, screen share) whose primary action is Effect::ToggleStreamerMode; the
   shell republishes it when the mode changes. No HUD on toggle (user decision 2026-12-18: the footer badge is enough).
   While on, show a small "Streamer" badge in the panel footer.
@@ -374,7 +376,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   OverlaySpec; see examples/background HUD). If overlays are unavailable (some Linux compositors), drop it.
 - Register the three new plugins with their settings from [plugins.emoji], [plugins.quicklinks], [plugins.scripts].
 
-### plugins/emoji (package launcher-emoji, id "emoji")
+### plugins/emoji (package sigil-emoji, id "emoji")
 - Data: the `emojis` crate (names, shortcodes, groups, skin-tone variants). Settings: `skin_tone`
   ("default" | "light" | "medium-light" | "medium" | "medium-dark" | "dark", default "default").
 - Command "pick" titled "Search Emoji", default_hotkey "ctrl+cmd+space". View: Screen::Grid with 8 columns;
@@ -386,7 +388,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Root search: suggest() returns up to 8 emoji items when the query starts with ":" (e.g. ":fire") or ends with
   " emoji" (e.g. "fire emoji"), using the same matching; nothing otherwise.
 
-### plugins/quicklinks (package launcher-quicklinks, id "quicklinks")
+### plugins/quicklinks (package sigil-quicklinks, id "quicklinks")
 - Sources (both shown): config `[plugins.quicklinks] links = [{ name, url, keyword?, icon? }]` (read-only in-app)
   and app-created links stored in <data_dir>/links.json (editable). Both sources are shown, even with equal names;
   config links carry Accessory::Tag("Config").
@@ -399,11 +401,11 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   url parses as http(s) (or any scheme with ://) after substituting a sample query, keyword has no spaces and is unique
   across links. Submit saves (atomic write) and republishes; HUD "Quicklink saved"; pops back to root.
 
-### plugins/scripts (package launcher-scripts, id "scripts")
-- Directories: ~/.config/launcher/scripts (scanned only if it exists; never created) plus
+### plugins/scripts (package sigil-scripts, id "scripts")
+- Directories: ~/.config/sigil/scripts (scanned only if it exists; never created) plus
   `[plugins.scripts] extra_dirs = [...]`. Rescan on PanelShown when older than 30 s. Only executable regular files.
-- Metadata: comment lines (`#`, `//`, `--`) of the form `@raycast.<key> <value>` or `@launcher.<key> <value>`
-  (@launcher wins on conflict) in the first 64 lines. Keys: schemaVersion, title (required), mode (silent | compact |
+- Metadata: comment lines (`#`, `//`, `--`) of the form `@raycast.<key> <value>` or `@sigil.<key> <value>`
+  (@sigil wins on conflict) in the first 64 lines. Keys: schemaVersion, title (required), mode (silent | compact |
   fullOutput | inline | list), packageName (subtitle), icon (emoji, or path relative to the script), description,
   argument1..argument3 (JSON {type: text|password|dropdown, placeholder, optional, percentEncoded, data:[{title,value}]}),
   needsConfirmation (true/false), currentDirectoryPath, refreshTime (inline mode; min 10s, e.g. "1m").
@@ -416,7 +418,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   - fullOutput: push a Detail view that streams stdout+stderr (poll) with metadata (exit code, duration).
   - inline: the root item's subtitle shows the first output line, refreshed every refreshTime while the app runs
     (only for argument-less scripts).
-  - list (launcher extension): stdout JSON `{ "items": [ { "title", "subtitle"?, "icon"?, "actions": [ {"title",
+  - list (Sigil extension): stdout JSON `{ "items": [ { "title", "subtitle"?, "icon"?, "actions": [ {"title",
     "open_url"|"open_path"|"copy"|"paste": string } ] } ] }` -> push a List view of those items (first action primary).
     Invalid JSON -> Detail view with the parse error and raw output.
 - Root item: title, subtitle = packageName or description, icon, actions: Run (primary), Show Script in Finder
@@ -432,7 +434,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   Headless evidence must include a clipboard scene with a saved image entry and an incognito image entry.
 
 ### Slice 3 review decisions (root)
-- Core: shared `launcher_core::write_atomic(path, bytes) -> io::Result<()>` (sibling temp with collision retry,
+- Core: shared `sigil_core::write_atomic(path, bytes) -> io::Result<()>` (sibling temp with collision retry,
   sync_all, rename, cleanup on failure) extracted from frecency; frecency keeps its ordering guard. All plugin
   persistence uses it. `View::set_query` gets a default no-op.
 - Core: `Effect::SensitiveHud { text: String, masked: String }` — shown as `text` normally and as `masked` while streamer
@@ -463,7 +465,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   revalidation updated it; execution stays protected, the user may need one more retry.
 
 ## Slice 4 — GIF search (Klipy) — approved 2026-12-18
-- Crate `plugins/gif` (`launcher-gif`), plugin id "gif". Command "Search GIFs" (grid view, no default hotkey; overridable
+- Crate `plugins/gif` (`sigil-gif`), plugin id "gif". Command "Search GIFs" (grid view, no default hotkey; overridable
   via [hotkeys] "gif.search"). Root suggestion: query "gif <terms>" (case-insensitive prefix "gif ") suggests one item
   "Search GIFs for “<terms>”" whose action pushes the grid view with the terms prefilled.
 - Provider: Klipy only (https://api.klipy.com/api/v1/{app_key}/gifs/search?q&page&per_page&customer_id&locale&content_filter,
@@ -483,7 +485,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   in-memory cache; emit as Icon::Image(ImageSrc::Bytes{id: hash(slug+variant)}) and wake the view when they arrive.
   Grid cells show a placeholder until loaded. Detail pane (selected) shows the larger animated preview.
 - Actions: Enter = Paste GIF; ⌘↵ = Copy GIF; ⌘⇧C = Copy URL. Paste/Copy download the full GIF on a worker into the cache
-  dir (macOS ~/Library/Caches/launcher/gifs, Linux $XDG_CACHE_HOME/launcher/gifs; LRU-evicted to cache_max_mb), then
+  dir (macOS ~/Library/Caches/sigil/gifs, Linux $XDG_CACHE_HOME/sigil/gifs; LRU-evicted to cache_max_mb), then
   host.emit a Clip { files: [path], custom: [("com.compuserve.gif", bytes)] plus image/gif, url } (Paste or Copy).
   The action itself returns an empty Outcome::Done (panel stays as is) and the worker emits the Paste/Copy effect;
   on failure it emits Hud("Couldn't download GIF"). A successful use records the GIF in Recent. Cache dir comes from
@@ -497,7 +499,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Edit (⌘E) and Delete (⌃X) work for config links too: the plugin rewrites config.toml with toml_edit (preserves
   comments/formatting; handles both `links = [{…}]` and `[[plugins.quicklinks.links]]`), persisted with write_atomic off
   the UI thread. Before writing, re-read the file and check the entry at the link's index still has the name+url the app
-  loaded; otherwise don't write and HUD "config.toml changed — reopen the launcher". On success update the in-memory
+  loaded; otherwise don't write and HUD "config.toml changed — reopen Sigil". On success update the in-memory
   catalog and republish (no restart). The config path is passed by the shell: `Quicklinks::new(settings, config_path)`.
 - Placeholders (Raycast-compatible syntax), each URL-encoded by default, `| raw` inserts the value as-is:
   - `{query}` = shorthand for `{argument name="query"}` (back-compatible).
@@ -527,7 +529,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   load), never block the UI thread. Same for ImageSrc::File.
 - Favicons: `Icon::Favicon(url)` implemented by the shell: fetch on a worker directly from the link's own origin
   (https://<host>/favicon.ico, then <link rel="icon"/apple-touch-icon> from the page's HTML head, ≤ 256 KiB, 5 s
-  timeout) — never a third-party favicon service. Disk cache in the launcher cache dir keyed by host (refetch after
+  timeout) — never a third-party favicon service. Disk cache in Sigil cache dir keyed by host (refetch after
   30 days; failures cached for 1 day), in-memory decoded cache; fallback is the "link" symbol tile. Quicklinks use
   Icon::Favicon(url) unless the link has an emoji icon; templated URLs use the URL with placeholders stripped for the
   host. Streamer mode: favicons are not sensitive.
@@ -587,23 +589,23 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 
 ## Settings window — approved 2026-12-18
 - Separate window (Rune WindowSpec; base on Rune's examples/settings and rune_kit controls), opened by a "Settings"
-  command (plugin "launcher", Symbol "settings") and ⌘, in the panel. If Rune can't open windows after startup, create
+  command (plugin "sigil", Symbol "settings") and ⌘, in the panel. If Rune can't open windows after startup, create
   it hidden at launch and show/focus on demand. Sidebar: General, Hotkeys, then one page per plugin (title + icon).
   - General: main hotkey (recorder), streamer mode toggle, launch at login (only if Rune exposes it).
   - Hotkeys: every manifest command with a shortcut recorder (click → press keys → saved; Backspace clears = disabled
     ""; Escape cancels); conflicts (same accelerator twice, incl. main hotkey) shown inline and not saved.
   - Plugin pages generated from the plugin's settings schema. Quicklinks page: its schema fields plus a list of links
     with Add/Edit/Delete reusing the quicklinks plugin's form/actions (via its View) — or, if that's awkward in a
-    second window, a button "Manage in launcher" that opens the quicklinks command (writer's choice, report which).
+    second window, a button "Manage in Sigil" that opens the quicklinks command (writer's choice, report which).
   - Toggles/choices save immediately; text/number/list/folder fields save on Enter or blur; invalid values show an
     inline error and aren't written. A broken section shows its parse error at the top of the page with the fields
     at defaults; saving a valid field rewrites the section.
-- Core: `launcher_core::settings` — `SettingsSchema { fields: Vec<SettingField> }`, `SettingField { key, label, help,
+- Core: `sigil_core::settings` — `SettingsSchema { fields: Vec<SettingField> }`, `SettingField { key, label, help,
   kind, default }`, `FieldKind { Text, Number{min,max,integer}, Toggle, Choice(Vec<(value,label)>), Secret{account},
   List (strings), Folder, Hotkey }`, `SettingValue` (toml-compatible), and `validate(&schema, key, &value)`. Each
   plugin crate exposes `pub fn settings_schema() -> SettingsSchema` matching its Settings struct exactly (a test per
   plugin deserializes a section built from all defaults and from changed values).
-- Core: `launcher_core::config_file` — process-wide locked edit of config.toml with toml_edit: read → closure edits the
+- Core: `sigil_core::config_file` — process-wide locked edit of config.toml with toml_edit: read → closure edits the
   document → keep CRLF/terminal-newline/comments (logic moved from quicklinks config.rs) → re-parse → write_atomic
   keeping permissions. Quicklinks and the shell both use it.
 - Live reload: `Registry::replace(plugin: Arc<dyn Plugin>)` stops the old instance (new `Plugin::stop(&self)` default
@@ -611,16 +613,16 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   shell rebuilds the plugin from the saved section (same per-section parse path as startup) and re-registers hotkeys.
   Accepted: changing clipboard settings drops in-memory incognito entries.
 - Secrets: OS keychain via the `keyring` crate (approved dep; macOS Keychain, Linux Secret Service), service
-  "launcher", account "<plugin>.<field>". Resolution: keychain → config value → env (GIF: KLIPY_API_KEY). The shell
+  "sigil", account "<plugin>.<field>". Resolution: keychain → config value → env (GIF: KLIPY_API_KEY). The shell
   injects resolved secrets into the plugin's settings at build time; secrets never written to config.toml, logs or
   HUDs; the field shows "Stored in Keychain" with Reveal/Replace/Remove; masked in streamer mode. Keychain unavailable →
   inline error, fall back to config/env.
 - Evidence: headless screenshots of the settings window pages (General, Hotkeys with a conflict, Clipboard, GIF with a
-  stored key masked, a broken section) under /tmp/opencode/launcher-evidence/settings/.
+  stored key masked, a broken section) under /tmp/opencode/sigil-evidence/settings/.
 
 - Empty/unset values: an empty Text/Secret/List value removes the key from the section (plugin default applies).
   Optional numbers use 0 = "no limit" (clipboard max_entries 0 ⇒ None).
-- Incognito is plugin state toggled from the launcher, not a config field; the Clipboard page doesn't show it (scope
+- Incognito is plugin state toggled from Sigil, not a config field; the Clipboard page doesn't show it (scope
   cut, 2026-12-18).
 
 ### Settings review decisions (root)
@@ -641,3 +643,16 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   ("config.toml changed on disk — try again").
 
 - Accepted: while typing, a secret lives in Rune's TextEdit String buffer (masked; outside our control).
+
+### Settings tear swarm fixes (root, 2026-12-18)
+- Core validate: integer fields compare exactly (no f64 rounding) against their bounds.
+- Core runtime: a retired instance's Host can't emit (like publish). Search jobs never call a retired plugin's
+  suggest and never return a retired instance's catalog: queued jobs resolve the current instance at execution time
+  (or drop retired contributions).
+- Core settings: `FieldKind::Validated { check: fn(&str) -> Result<(), String> }` — a text field with a plugin-supplied
+  check run by validate(); the shell renders it like Text. GIF locale uses it (same rule as deserialization).
+- Shell: reloading settings from disk reconciles global shortcut registrations with the effective bindings on disk
+  (register-first; failures reported, old kept). Resetting a list to its default rebuilds its rows.
+- GIF: the disk cache budget is enforced when the plugin starts (incl. after replacement), on a worker.
+- Quicklinks: stop() waits for in-flight config edits; start() re-reads its links from config_path when it has one, so a
+  replacement never starts from a stale snapshot.

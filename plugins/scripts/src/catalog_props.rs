@@ -1,5 +1,5 @@
 use super::*;
-use launcher_core::{PluginId, Query, Registry, Run, Screen, Services, View};
+use sigil_core::{PluginId, Query, Registry, Run, Screen, Services, View};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use tear_pbt::prelude::*;
 
@@ -68,18 +68,15 @@ impl File {
         format!("Tool{}{}", self.version, self.kind)
     }
     fn write(self, path: &Path) {
-        let mut text = format!(
-            "# @launcher.title {}\n# @launcher.refreshTime 3s\n",
-            self.title()
-        );
+        let mut text = format!("# @sigil.title {}\n# @sigil.refreshTime 3s\n", self.title());
         if self.kind.starts_with("auto") {
-            text.push_str("# @launcher.mode inline\n")
+            text.push_str("# @sigil.mode inline\n")
         }
         if self.kind.ends_with("confirm") {
-            text.push_str("# @launcher.needsConfirmation true\n")
+            text.push_str("# @sigil.needsConfirmation true\n")
         }
         if self.kind.contains("arg") {
-            text.push_str("# @launcher.argument1 {\"type\":\"text\"}\n")
+            text.push_str("# @sigil.argument1 {\"type\":\"text\"}\n")
         }
         executable(path, &text);
     }
@@ -456,14 +453,14 @@ fn independent_inline_timers() {
             executable(
                 &tool,
                 &format!(
-                    "# @launcher.title {title}\n# @launcher.mode inline\n# @launcher.refreshTime {seconds}s"
+                    "# @sigil.title {title}\n# @sigil.mode inline\n# @sigil.refreshTime {seconds}s"
                 ),
             )
         };
         write("ToolA");
         executable(
             &tmp.path().join("b"),
-            "# @launcher.title ToolB\n# @launcher.mode inline\n# @launcher.refreshTime 1m",
+            "# @sigil.title ToolB\n# @sigil.mode inline\n# @sigil.refreshTime 1m",
         );
         let mut plugin = Scripts::from_dirs(vec![tmp.path().into()]);
         let clock = inject_clock(&mut plugin);

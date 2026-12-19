@@ -1,4 +1,4 @@
-use launcher_core::*;
+use sigil_core::*;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,

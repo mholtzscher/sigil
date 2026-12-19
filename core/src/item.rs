@@ -85,7 +85,7 @@ pub enum Effect {
     },
     /// Hide the panel without performing another operation.
     Close,
-    /// Ask the shell to toggle launcher-wide streamer mode.
+    /// Ask the shell to toggle Sigil-wide streamer mode.
     ToggleStreamerMode,
 }
 /// Icon source interpreted by the shell.

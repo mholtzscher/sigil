@@ -253,7 +253,7 @@ fn control(s: &Preferences, index: Index, k: &Kit) -> El {
             } else if armed {
                 "Backspace clears. Escape cancels."
             } else if p == 0 {
-                "Open or hide the launcher from any app."
+                "Open or hide Sigil from any app."
             } else {
                 &f.help
             };
@@ -346,7 +346,9 @@ fn control(s: &Preferences, index: Index, k: &Kit) -> El {
                 )
             }
         }
-        K::Number { .. } | K::Text => line(&f.label, &f.help, editor(s, index).w(134.)),
+        K::Number { .. } | K::Text | K::Validated { .. } => {
+            line(&f.label, &f.help, editor(s, index).w(134.))
+        }
     };
     let mut content = col().w_full().gap(7.).child(body);
     if let Some(error) = &r.error {
@@ -436,7 +438,7 @@ pub(super) fn view(s: &Preferences, _: &mut Cx<Preferences>) -> El {
             .fill(Color::srgb(0x442f30))
             .child(warning(reason));
         body=body.child(if page.id=="quicklinks"{
-            banner.child(small("Repair [plugins.quicklinks] in config.toml, then restart Launcher to enable Quicklinks.").w_full())
+            banner.child(small("Repair [plugins.quicklinks] in config.toml, then restart Sigil to enable Quicklinks.").w_full())
                 .child(row().child(Button::new("Reveal config.toml").on_press(|s:&mut Preferences,tx:&mut Tx|{
                     if let Some(path)=s.native.as_ref().and_then(|n|n.path()) && tx.reveal_path(path).is_err(){
                         s.notice=Some("Could not reveal config.toml.".into());
@@ -472,9 +474,9 @@ pub(super) fn view(s: &Preferences, _: &mut Cx<Preferences>) -> El {
         ));
         if s.login.is_supported() {
             let help = match s.login {
-                LoginItemStatus::RequiresApproval => "Allow Launcher in system login settings.",
+                LoginItemStatus::RequiresApproval => "Allow Sigil in system login settings.",
                 LoginItemStatus::NotFound => "Install the application to enable this option.",
-                _ => "Start Launcher in the background when you sign in.",
+                _ => "Start Sigil in the background when you sign in.",
             };
             fields = fields.child(divider()).child(line(
                 "Launch at login",
@@ -488,8 +490,8 @@ pub(super) fn view(s: &Preferences, _: &mut Cx<Preferences>) -> El {
         }
     }
     if page.id == "quicklinks" {
-        fields=fields.child(line("Quicklinks","Create a link here. To edit or delete a saved link, find it in the launcher and open Actions.",
-            Button::new("Manage in launcher").disabled(page.broken.is_some()||!s.manifests.iter().any(|m|m.id.0=="quicklinks"&&!m.commands.is_empty())).on_press(Preferences::manage).build(&k)));
+        fields=fields.child(line("Quicklinks","Create a link here. To edit or delete a saved link, find it in Sigil and open Actions.",
+            Button::new("Manage in Sigil").disabled(page.broken.is_some()||!s.manifests.iter().any(|m|m.id.0=="quicklinks"&&!m.commands.is_empty())).on_press(Preferences::manage).build(&k)));
     }
     body = body.child(group(fields));
     if page.id == "clipboard" {

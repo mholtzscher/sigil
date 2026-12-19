@@ -39,9 +39,9 @@ fn save_validates_preserves_comments_and_replaces() {
     assert_eq!(fs::read_to_string(path).unwrap(), original);
     let mut shell = Shell::new(
         None,
-        vec![Arc::new(launcher_clipboard::Clipboard::new(
-            Default::default(),
-        ))],
+        vec![Arc::new(
+            sigil_clipboard::Clipboard::new(Default::default()),
+        )],
         vec![],
     );
     let version = shell.registry.catalog_version();
@@ -126,7 +126,7 @@ fn all_controls_render_and_streamer_conceals_revealed_key() {
         &toml::Table::new(),
     ));
     for (p, labels) in [
-        ("general", &["Show launcher"][..]),
+        ("general", &["Show Sigil"][..]),
         (
             "test",
             &["Toggle test", "Folder test", "Number test", "List test"],
@@ -153,7 +153,7 @@ struct Shortcuts(Mutex<Vec<String>>);
 impl desktop::Registrar for Shortcuts {
     fn bind(
         &self,
-        _: Option<launcher_core::CommandRef>,
+        _: Option<sigil_core::CommandRef>,
         key: rune::Shortcut,
     ) -> Result<rune::ShortcutId, String> {
         let mut calls = self.0.lock().unwrap();
@@ -177,7 +177,7 @@ fn recorder_persists_through_registration_and_apply() {
     let log = host.clone();
     let mut active = desktop::Active::new();
     active.insert(None, ("alt+space".parse().unwrap(), rune::ShortcutId(90)));
-    let mut panel = Shell::new(None, vec![Arc::new(crate::streamer::Launcher)], vec![]);
+    let mut panel = Shell::new(None, vec![Arc::new(crate::streamer::Sigil)], vec![]);
     rt.state.submit = Some(Box::new(move |edit| {
         let saved = edit
             .save(&store, &mut active, host.as_ref())
@@ -186,7 +186,7 @@ fn recorder_persists_through_registration_and_apply() {
     }));
     rt.frame(0.);
     let main = rt.state.index("general", "hotkey");
-    let command = rt.state.index("hotkeys", "launcher.settings");
+    let command = rt.state.index("hotkeys", "sigil.settings");
     let chord = |c: char| rune::KeyEvent {
         key: Key::Text(c.into()),
         mods: rune::Mods::CTRL,
@@ -225,16 +225,13 @@ fn recorder_persists_through_registration_and_apply() {
             .error
             .as_ref()
             .unwrap()
-            .contains("Show launcher")
+            .contains("Show Sigil")
     );
     assert_eq!(read(), previous);
     record!(command, chord('k'));
-    assert_eq!(
-        Config::parse(&read()).hotkeys["launcher.settings"],
-        "ctrl+k"
-    );
+    assert_eq!(Config::parse(&read()).hotkeys["sigil.settings"], "ctrl+k");
     record!(command, Key::Backspace.into());
-    assert_eq!(Config::parse(&read()).hotkeys["launcher.settings"], "");
+    assert_eq!(Config::parse(&read()).hotkeys["sigil.settings"], "");
     assert_eq!(log.0.lock().unwrap().last().unwrap(), "unbind 4");
 }
 #[test]
@@ -257,7 +254,7 @@ fn section_names_in_unknown_keys_do_not_trigger_repairs() {
 fn malformed_builtins_show_banner_and_repair() {
     let (_dir, store) = temporary("hotkeys = 123\nhotkey = ''\n");
     for (page, key, spec) in [
-        ("hotkeys", "launcher.settings", "ctrl+p"),
+        ("hotkeys", "sigil.settings", "ctrl+p"),
         ("general", "hotkey", "ctrl+o"),
     ] {
         let (config, raw) = store.read().unwrap();
@@ -277,7 +274,7 @@ fn malformed_builtins_show_banner_and_repair() {
     }
     let config = store.read().unwrap().0;
     assert_eq!(config.hotkey, "ctrl+o");
-    assert_eq!(config.hotkeys["launcher.settings"], "ctrl+p");
+    assert_eq!(config.hotkeys["sigil.settings"], "ctrl+p");
 }
 #[test]
 fn list_entry_contains_comma() {

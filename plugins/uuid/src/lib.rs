@@ -1,11 +1,11 @@
-//! Generate UUIDs on demand from the launcher.
+//! Generate UUIDs on demand from Sigil.
 
-use launcher_core::{
+use sigil_core::{
     Action, Clip, Effect, Host, Icon, Item, Manifest, Outcome, Payload, Plugin, Shortcut,
 };
 use uuid::Uuid;
 
-/// Launcher plugin for random and time-ordered UUIDs.
+/// Sigil plugin for random and time-ordered UUIDs.
 #[derive(Default)]
 pub struct Uuids;
 

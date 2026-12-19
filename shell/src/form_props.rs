@@ -1,7 +1,7 @@
 use super::*;
-use launcher_core::{Action, Effect, FieldKind, Item, ItemKey, PluginId, Screen, Section, View};
 use navigation::Layout;
 use rune::{Env, Key, KeyEvent, Mods};
+use sigil_core::{Action, Effect, FieldKind, Item, ItemKey, PluginId, Screen, Section, View};
 use std::sync::Mutex;
 use tear_pbt::prelude::*;
 

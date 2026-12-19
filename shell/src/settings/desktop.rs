@@ -1,12 +1,12 @@
 use super::*;
-use launcher_core::{CommandId, CommandRef, Plugin, PluginId};
 use rune::{Shortcut, ShortcutId, WindowSpec};
+use sigil_core::{CommandId, CommandRef, Plugin, PluginId};
 use std::{collections::HashMap, ops::ControlFlow, sync::mpsc};
 
 pub(crate) fn desktop_plugins(config: &mut Config) -> Vec<Arc<dyn Plugin>> {
     let mut plugins: Vec<Arc<dyn Plugin>> = vec![
         Arc::new(crate::Apps::new(crate::AppRoots::platform_default())),
-        Arc::new(crate::streamer::Launcher),
+        Arc::new(crate::streamer::Sigil),
         Arc::new(crate::Uuids::new()),
     ];
     for (id, _, _) in PLUGINS {
@@ -64,6 +64,55 @@ fn switch(
     Ok(())
 }
 
+// Defer transfers until the previous owner releases the shortcut. Never drop a
+// working registration to break a cycle.
+fn reconcile(
+    active: &mut Active,
+    host: &dyn Registrar,
+    config: &Config,
+    manifests: &[Manifest],
+) -> Result<(), String> {
+    let mut pending = desired(config, manifests);
+    let mut errors = Vec::new();
+    let disabled = active
+        .keys()
+        .copied()
+        .filter(|cmd| !pending.iter().any(|(owner, _)| owner == cmd))
+        .collect::<Vec<_>>();
+    for cmd in disabled {
+        if let Err(e) = switch(active, host, cmd, None) {
+            errors.push(e);
+        }
+    }
+    while !pending.is_empty() {
+        let count = pending.len();
+        pending.retain(|(cmd, key)| {
+            if active
+                .iter()
+                .any(|(owner, (held, _))| owner != cmd && held == key)
+            {
+                return true;
+            }
+            if let Err(e) = switch(active, host, *cmd, Some(key.clone())) {
+                errors.push(format!("{key}: {e}"));
+            }
+            false
+        });
+        if pending.len() == count {
+            errors.extend(
+                pending
+                    .iter()
+                    .map(|(_, key)| format!("{key} is still in use by another command.")),
+            );
+            break;
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
 pub(super) struct Edit {
     pub page: &'static str,
     pub schema: SettingsSchema,
@@ -78,6 +127,16 @@ impl Edit {
         active: &mut Active,
         host: &dyn Registrar,
     ) -> Result<store::Saved, SaveError> {
+        #[cfg(test)]
+        if matches!(self.change, Change::ReloadBindings) {
+            let (config, _) = store.read().map_err(SaveError::Edit)?;
+            reconcile(active, host, &config, &self.manifests).map_err(SaveError::Edit)?;
+            return Ok(store::Saved {
+                config,
+                replacement: None,
+                lookup_error: None,
+            });
+        }
         let persist = || {
             store.save(
                 self.page,
@@ -125,7 +184,7 @@ pub(crate) struct Desktop {
     window: Option<AppHandle<Preferences>>,
     jobs: Jobs,
     store: Store,
-    gif: Option<launcher_gif::Settings>,
+    gif: Option<sigil_gif::Settings>,
     initial: Vec<(Option<CommandRef>, Shortcut)>,
 }
 
@@ -147,11 +206,11 @@ impl Desktop {
     pub(crate) fn new(
         config: &Config,
         manifests: Vec<Manifest>,
-        gif: Option<launcher_gif::Settings>,
+        gif: Option<sigil_gif::Settings>,
     ) -> Self {
         let (jobs, rx) = mpsc::channel::<Work>();
         let mut active = Active::new();
-        if let Err(e) = rune::task::serve("launcher settings", rx, move |job| {
+        if let Err(e) = rune::task::serve("sigil settings", rx, move |job| {
             job(&mut active);
             ControlFlow::Continue(())
         }) {
@@ -188,7 +247,7 @@ impl Desktop {
                 let env = std::env::var("KLIPY_API_KEY").ok().map(Secret::new);
                 if fallback.or_else(|| env.as_ref().map(|s| s.as_str())) != Some(key.as_str()) {
                     settings.api_key = Some(key.to_string());
-                    let plugin = Arc::new(launcher_gif::Gif::new(settings));
+                    let plugin = Arc::new(sigil_gif::Gif::new(settings));
                     panel.update(move |s, _| {
                         if let Err(e) = s.registry.replace(plugin) {
                             eprintln!("{e}")
@@ -383,22 +442,57 @@ impl Native {
     }
 }
 impl Preferences {
+    // The synchronous headless host exposes its registrar through the edit callback.
+    #[cfg(test)]
+    pub(super) fn reload_bindings(&mut self) {
+        if let Some(submit) = &mut self.submit
+            && let Err(e) = submit(&Edit {
+                page: "hotkeys",
+                key: String::new(),
+                schema: SettingsSchema::default(),
+                change: Change::ReloadBindings,
+                manifests: self.manifests.clone(),
+            })
+        {
+            self.report_binding_error(e);
+        }
+    }
+    fn report_binding_error(&mut self, error: String) {
+        let prefix = self
+            .notice
+            .take()
+            .map(|s| format!("{s}\n"))
+            .unwrap_or_default();
+        self.notice = Some(format!("{prefix}Could not apply shortcuts: {error}"));
+    }
     fn reload(&mut self, notice: Option<String>) {
         self.conceal();
         let snapshot = self.reload_snapshot();
         let Some(n) = &self.native else { return };
         let store = n.store.clone();
-        n.dispatch(move |window| {
-            let result = store.read();
-            window.update(move |s, _| match result {
+        let panel = n.panel.clone();
+        let window = n.window.clone();
+        let manifests = self.manifests.clone();
+        // Read and apply one snapshot in order with edits on the settings worker.
+        if n.jobs
+            .send(Box::new(move |active| match store.read() {
                 Ok((config, raw)) => {
-                    s.merge_reload(snapshot, &config, &raw);
-                    s.notice = notice;
-                    s.refresh_status();
+                    let bindings = reconcile(active, &panel, &config, &manifests);
+                    window.update(move |s, _| {
+                        s.merge_reload(snapshot, &config, &raw);
+                        s.notice = notice;
+                        if let Err(e) = bindings {
+                            s.report_binding_error(e);
+                        }
+                        s.refresh_status();
+                    });
                 }
-                Err(e) => s.notice = Some(e),
-            });
-        });
+                Err(e) => window.update(move |s, _| s.notice = Some(e)),
+            }))
+            .is_err()
+        {
+            self.notice = Some("Settings worker unavailable".into());
+        }
     }
     fn refresh_status(&self) {
         let Some(n) = &self.native else { return };

@@ -1,5 +1,5 @@
 use super::*;
-use launcher_core::{Icon, Item, PluginId, Query, Registry, Run, Services, Shortcut};
+use sigil_core::{Icon, Item, PluginId, Query, Registry, Run, Services, Shortcut};
 use std::{
     fs,
     sync::atomic::{AtomicUsize, Ordering},

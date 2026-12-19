@@ -1,4 +1,4 @@
-use launcher_core::{
+use sigil_core::{
     config_file::{ConfigEditError, edit},
     settings::{
         FieldKind as K, SettingField, SettingValue as V, SettingsSchema, set_value, validate,

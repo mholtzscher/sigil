@@ -333,7 +333,7 @@ fn link_history() {
                             );
                         }
                         if stale {
-                            assert_eq!(message, "config.toml changed — reopen the launcher");
+                            assert_eq!(message, "config.toml changed — reopen Sigil");
                             let old = if delete {
                                 &config[index].url
                             } else {

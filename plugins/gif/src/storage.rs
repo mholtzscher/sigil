@@ -41,7 +41,7 @@ impl Shared {
         }
     }
     pub(super) fn download(&self, item: &GifItem) -> io::Result<Clip> {
-        self.download_with_cleanup(item, |path, size| self.cleanup(path, size))
+        self.download_with_cleanup(item, |path, size| self.cleanup(Some(path), size))
     }
     pub(super) fn download_with_cleanup(
         &self,
@@ -92,13 +92,20 @@ impl Shared {
             ..Clip::default()
         })
     }
-    fn cleanup(&self, keep: &std::path::Path, mut total: u64) -> io::Result<()> {
+    pub(super) fn enforce_budget(&self) {
+        let _guard = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.stopped() {
+            // Startup has no newly downloaded file to protect from eviction.
+            let _ = self.cleanup(None, 0);
+        }
+    }
+    fn cleanup(&self, keep: Option<&std::path::Path>, mut total: u64) -> io::Result<()> {
         let mut others = Vec::new();
 
         for entry in fs::read_dir(&self.cache)? {
             let entry = entry?;
             let file = entry.path();
-            if file != keep
+            if Some(file.as_path()) != keep
                 && file.extension().is_some_and(|s| s == "gif")
                 && entry.file_type()?.is_file()
             {

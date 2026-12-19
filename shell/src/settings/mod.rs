@@ -1,23 +1,31 @@
 //! A retained, independently focused settings window. Only plain data crosses windows.
 mod desktop;
+#[cfg(test)]
+mod hotkey_props;
+#[cfg(test)]
+mod page_props;
+#[cfg(test)]
+mod secret_props;
 mod store;
+#[cfg(test)]
+mod store_props;
 #[cfg(test)]
 mod tests;
 mod ui;
 
 use crate::{Shell, config::Config, symbols::Symbols};
-use launcher_core::{
+use rune::{App, AppHandle, AppSpec, ImageCache, LoginItemStatus, TextEdit, Tx};
+use sigil_core::{
     Manifest,
     settings::{FieldKind as K, SettingField, SettingValue as V, SettingsSchema},
 };
-use rune::{App, AppHandle, AppSpec, ImageCache, LoginItemStatus, TextEdit, Tx};
 use std::sync::Arc;
 use store::{Change, SaveError, Store};
 type Secret = zeroize::Zeroizing<String>;
 const EMPTY_SECRET: &str = "Enter a non-empty key or choose Remove.";
-pub(crate) const COMMAND: launcher_core::CommandRef = launcher_core::CommandRef {
+pub(crate) const COMMAND: sigil_core::CommandRef = sigil_core::CommandRef {
     plugin: crate::streamer::ID,
-    command: launcher_core::CommandId("settings"),
+    command: sigil_core::CommandId("settings"),
 };
 use desktop::Native;
 pub(crate) use desktop::{Desktop, desktop_plugins};
@@ -269,6 +277,21 @@ impl Preferences {
     }
     fn merge_reload(&mut self, snapshot: Vec<(u64, Vec<u64>)>, config: &Config, raw: &toml::Table) {
         let fresh = Self::new(self.manifests.clone(), config, raw);
+        #[cfg(test)]
+        if self
+            .pages
+            .iter()
+            .zip(&fresh.pages)
+            .take(2)
+            .any(|(old, new)| {
+                old.rows
+                    .iter()
+                    .map(|r| &r.value)
+                    .ne(new.rows.iter().map(|r| &r.value))
+            })
+        {
+            self.reload_bindings();
+        }
         self.conceal();
         for (p, ((old, mut new), (generation, revisions))) in self
             .pages
@@ -371,7 +394,7 @@ impl Preferences {
         let (p, i) = index;
         let page = &self.pages[p];
         let f = &page.schema.fields[i];
-        if let Err(e) = launcher_core::settings::validate(&page.schema, &f.key, &v) {
+        if let Err(e) = sigil_core::settings::validate(&page.schema, &f.key, &v) {
             self.row(index).error = Some(e);
             return;
         }
@@ -462,8 +485,13 @@ impl Preferences {
             row.edit.replace_text("");
         } else {
             row.value = match (&f.kind, &v) {
-                (K::Text, V::String(s)) if s.is_empty() => f.default.clone(),
-                (K::List, V::List(a)) if a.is_empty() => f.default.clone(),
+                (K::Text | K::Validated { .. }, V::String(s)) if s.is_empty() => f.default.clone(),
+                (K::List, V::List(a)) if a.is_empty() => {
+                    if let V::List(defaults) = &f.default {
+                        row.entries = defaults.iter().map(TextEdit::new).collect();
+                    }
+                    f.default.clone()
+                }
                 _ => v,
             };
             if !row.dirty {
@@ -489,13 +517,13 @@ impl Preferences {
 }
 
 fn fixture() -> Preferences {
-    use launcher_core::Plugin;
+    use sigil_core::Plugin;
     let manifests = vec![
-        crate::streamer::Launcher.manifest(),
-        launcher_clipboard::Clipboard::new(Default::default()).manifest(),
-        launcher_emoji::Emoji::new(Default::default()).manifest(),
-        Manifest::new("gif", "GIFs").command(launcher_core::Command::view("search", "Search GIFs")),
-        launcher_quicklinks::Quicklinks::new(Default::default(), None).manifest(),
+        crate::streamer::Sigil.manifest(),
+        sigil_clipboard::Clipboard::new(Default::default()).manifest(),
+        sigil_emoji::Emoji::new(Default::default()).manifest(),
+        Manifest::new("gif", "GIFs").command(sigil_core::Command::view("search", "Search GIFs")),
+        sigil_quicklinks::Quicklinks::new(Default::default(), None).manifest(),
     ];
     let mut s = Preferences::new(manifests, &Config::default(), &toml::Table::new());
     s.row(s.index("gif", "api_key")).stored = true;
@@ -532,7 +560,7 @@ fn spec() -> AppSpec<Preferences> {
             }),
         ],
         setup: Some(|s, wake| s.icons = ImageCache::new(wake)),
-        ..AppSpec::new("Launcher Settings", SIZE, fixture, ui::view)
+        ..AppSpec::new("Sigil Settings", SIZE, fixture, ui::view)
     }
 }
 fn app() -> App<Preferences> {

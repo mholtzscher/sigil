@@ -1,4 +1,4 @@
-//! Blocking provider API. Calls run on launcher workers.
+//! Blocking provider API. Calls run on Sigil workers.
 use super::*;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;

@@ -1,6 +1,6 @@
 use crate::shell::{Shell, now};
-use launcher_core::*;
 use rune::{ClipboardContent, ClipboardImage, Tx};
+use sigil_core::*;
 
 /// Declaration order defines precedence when one action returns several effects.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -86,10 +86,10 @@ impl Shell {
             match history.pending_save() {
                 Ok(save) => self.workers.spawn(Box::new(move || {
                     if let Err(e) = save.write() {
-                        eprintln!("Cannot save launcher history: {e}")
+                        eprintln!("Cannot save Sigil history: {e}")
                     }
                 })),
-                Err(e) => eprintln!("Cannot serialize launcher history: {e}"),
+                Err(e) => eprintln!("Cannot serialize Sigil history: {e}"),
             }
         }
         self.list.action = None;

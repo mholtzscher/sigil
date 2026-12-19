@@ -1,4 +1,4 @@
-use launcher_core::{CommandRef, Manifest};
+use sigil_core::{CommandRef, Manifest};
 use std::{collections::HashMap, fs, io, path::PathBuf};
 
 /// Settings are decoded independently so unrelated errors cannot erase privacy preferences.
@@ -7,11 +7,11 @@ pub(crate) struct Config {
     pub path: Option<PathBuf>,
     pub hotkey: String,
     pub hotkeys: HashMap<String, String>,
-    pub clipboard: launcher_clipboard::Settings,
-    pub gif: Option<launcher_gif::Settings>,
-    pub emoji: Option<launcher_emoji::Settings>,
-    pub quicklinks: Option<launcher_quicklinks::Settings>,
-    pub scripts: Option<launcher_scripts::Settings>,
+    pub clipboard: sigil_clipboard::Settings,
+    pub gif: Option<sigil_gif::Settings>,
+    pub emoji: Option<sigil_emoji::Settings>,
+    pub quicklinks: Option<sigil_quicklinks::Settings>,
+    pub scripts: Option<sigil_scripts::Settings>,
     capture_off: bool,
     plugin_ids: Vec<String>,
     pub section_errors: HashMap<String, String>,
@@ -46,7 +46,7 @@ impl Config {
         let Some(root) = root else {
             return Self::unreadable("No configuration directory");
         };
-        Self::load_from(root.join("launcher/config.toml"))
+        Self::load_from(root.join("sigil/config.toml"))
     }
     fn load_from(path: PathBuf) -> Self {
         let mut config = match fs::read_to_string(&path) {
@@ -144,7 +144,7 @@ impl Config {
         !self.capture_off
             && manifests
                 .iter()
-                .any(|m| m.subscriptions.contains(&launcher_core::Topic::Clipboard))
+                .any(|m| m.subscriptions.contains(&sigil_core::Topic::Clipboard))
     }
     /// Includes disabled commands so display and conflict checks use the same overrides as startup.
     pub fn effective<'a>(
@@ -221,7 +221,7 @@ mod tests {
     }
     #[test]
     fn plugin_configuration_and_command_bindings() {
-        use launcher_core::Command;
+        use sigil_core::Command;
         let manifests = [Manifest::new("clipboard", "Clipboard")
             .command(Command::view("history", "History").hotkey("cmd+alt+v"))
             .command(Command::view("other", "Other").hotkey("cmd+o"))
@@ -256,8 +256,8 @@ mod tests {
     }
     #[test]
     fn independent_settings_and_capture_veto() {
-        use launcher_core::Plugin;
-        let manifests = [launcher_clipboard::Clipboard::new(Default::default()).manifest()];
+        use sigil_core::Plugin;
+        let manifests = [sigil_clipboard::Clipboard::new(Default::default()).manifest()];
         let config = Config::parse(
             "hotkey=123\n[hotkeys]\n'clipboard.history'='broken-key'\n[plugins.clipboard]\nignore_apps=['private']",
         );
@@ -286,10 +286,10 @@ mod tests {
         assert!(config.errors.is_empty());
         assert_eq!(
             config.gif.as_ref().unwrap().content_filter,
-            launcher_gif::ContentFilter::High
+            sigil_gif::ContentFilter::High
         );
         let manifest = Manifest::new("gif", "GIFs")
-            .command(launcher_core::Command::view("search", "Search GIFs"));
+            .command(sigil_core::Command::view("search", "Search GIFs"));
         assert_eq!(config.bindings(&[manifest]).len(), 1);
         let invalid = Config::parse("[plugins.gif]\ncontent_filter='other'");
         assert!(invalid.gif.is_none() && invalid.emoji.is_some() && !invalid.capture_off);
@@ -310,7 +310,7 @@ mod tests {
         assert!(valid.errors.is_empty());
         assert!(matches!(
             valid.emoji.unwrap().skin_tone,
-            launcher_emoji::SkinTone::MediumDark
+            sigil_emoji::SkinTone::MediumDark
         ));
         assert_eq!(valid.quicklinks.unwrap().links.len(), 1);
         assert_eq!(

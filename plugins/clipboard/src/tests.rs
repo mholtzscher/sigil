@@ -827,7 +827,7 @@ fn private_thumbnails_are_downscaled_and_saved_previews_stay_files() {
 
 #[test]
 fn settings_schema_round_trips_toml() {
-    use launcher_core::{
+    use sigil_core::{
         config_file,
         settings::{set_value, validate},
     };

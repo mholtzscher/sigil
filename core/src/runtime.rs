@@ -108,9 +108,12 @@ impl Host {
         self.services.wake()
     }
     /// Send this plugin's effects from any thread. The shell executes them on
-    /// the UI thread with the normal dismissal policy.
+    /// the UI thread with the normal dismissal policy. Retired hosts discard effects.
     pub fn emit(&self, effects: Vec<Effect>) {
-        self.services.emit(self.plugin, effects);
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if *active {
+            self.services.emit(self.plugin, effects);
+        }
     }
     /// Request clipboard text. `None` means no text is available.
     /// The reply may run on any thread; never assume it runs on the UI thread.
@@ -202,6 +205,9 @@ impl fmt::Display for RegistryError {
 }
 impl std::error::Error for RegistryError {}
 struct Instance {
+    // Queued snapshots survive registry drop. Only replacement invalidates
+    // their search data; either lifecycle event disables host side effects.
+    replaced: RwLock<bool>,
     plugin: Arc<dyn Plugin>,
     manifest: Manifest,
     active: Arc<Mutex<bool>>,
@@ -210,6 +216,7 @@ struct Instance {
 impl Instance {
     fn new(plugin: Arc<dyn Plugin>) -> Self {
         Self {
+            replaced: RwLock::new(false),
             manifest: plugin.manifest(),
             plugin,
             active: Arc::new(Mutex::new(true)),
@@ -312,6 +319,8 @@ impl Registry {
         let old = self
             .find(id)
             .ok_or_else(|| format!("Unknown plugin: {id}"))?;
+        // Wait for suggestions already in progress before stopping this instance.
+        *old.replaced.write().unwrap_or_else(|e| e.into_inner()) = true;
         old.stop();
         let commands = next.commands();
         {
@@ -364,6 +373,7 @@ impl Registry {
     }
 
     /// Capture the current catalog. Run the returned job off the UI thread to gather suggestions and rank results.
+    /// Contributions from instances retired since capture are discarded.
     pub fn search_job(
         &self,
         q: Query,
@@ -371,17 +381,29 @@ impl Registry {
         limit: usize,
     ) -> impl FnOnce() -> Vec<Hit> + Send + 'static {
         let entries = self.plugins.read().unwrap_or_else(|e| e.into_inner());
-        let snapshot = self.catalogs.snapshot();
+        let mut snapshot = self.catalogs.snapshot();
         let plugins = entries.clone();
         move || {
-            let suggestions = plugins
-                .into_iter()
-                .map(|entry| {
-                    let id = entry.manifest.id;
-                    (id, plugin_items(id, entry.plugin.suggest(&q)))
-                })
-                .collect();
-            search(&snapshot, suggestions, &q, &frecency, limit)
+            let mut suggestions = Vec::new();
+            for entry in &plugins {
+                let replaced = entry.replaced.read().unwrap_or_else(|e| e.into_inner());
+                let id = entry.manifest.id;
+                if !*replaced {
+                    suggestions.push((id, plugin_items(id, entry.plugin.suggest(&q))));
+                } else {
+                    let slots = Arc::make_mut(&mut snapshot.0);
+                    slots.remove(&Slot::Items(id));
+                    slots.remove(&Slot::Commands(id));
+                }
+            }
+            let mut hits = search(&snapshot, suggestions, &q, &frecency, limit);
+            // Another plugin may have been replaced while gathering or ranking.
+            for entry in &plugins {
+                if *entry.replaced.read().unwrap_or_else(|e| e.into_inner()) {
+                    hits.retain(|hit| hit.item.plugin != entry.manifest.id);
+                }
+            }
+            hits
         }
     }
 

@@ -4,11 +4,11 @@ use crate::{
     services::Workers,
     state::Selection,
 };
-use launcher_core::*;
 use rune::{
     Align, AppHandle, Chord, DisplayTarget, ImageCache, KeyEvent, KeyModifierState, KeyPlatform,
     OverlayPlacement, PhysicalKeyCode, ScreenEdge, TextEdit, Tx, Waker,
 };
+use sigil_core::*;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -182,7 +182,7 @@ impl Shell {
                     message.clone(),
                     Action::new("Show Error", Effect::Hud(message.clone())),
                 )
-                .icon(launcher_core::Icon::Symbol("warning"))
+                .icon(sigil_core::Icon::Symbol("warning"))
                 .subtitle("config.toml");
                 Hit {
                     item: ItemRef {

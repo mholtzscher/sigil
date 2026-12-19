@@ -1,7 +1,7 @@
 //! Exercise the resolver through its public fixture fetcher. Each fresh Favicons
 //! simulates restart, so an in-memory hit cannot conceal disk expiry or corruption.
 use super::{Shell, favicon::Favicons};
-use launcher_core::Services;
+use sigil_core::Services;
 use std::{
     fs,
     path::{Path, PathBuf},

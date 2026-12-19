@@ -1,11 +1,11 @@
 //! Check the tree after each transition, plus the image sources Rune's tree omits.
 //! Subtitles and metadata are public by contract (design.md, Streamer mode).
 use super::*;
-use launcher_core::{
+use rune::{Env, Key, KeyEvent, Mods};
+use sigil_core::{
     Action, Detail, Effect, Field, Form, Icon, ImageSrc, Item, ItemKey, Outcome, PluginId, Screen,
     Section, View,
 };
-use rune::{Env, Key, KeyEvent, Mods};
 use tear_pbt::prelude::*;
 
 const ID: PluginId = PluginId("privacy");

@@ -24,7 +24,7 @@ fn arbitrary_header_lines_do_not_panic() {
 }
 
 #[tear_pbt::test]
-fn launcher_header_precedence() {
+fn sigil_header_precedence() {
     property(
         (
             gens::constant_from(["#", "//", "--"]),
@@ -35,12 +35,11 @@ fn launcher_header_precedence() {
         |cx, (c, title, first, seconds)| {
             cx.collect(c);
             cx.collect(if first {
-                "launcher first"
+                "sigil first"
             } else {
                 "raycast first"
             });
-            let local =
-                format!("{c} @launcher.title {title}\n{c} @launcher.refreshTime {seconds}s");
+            let local = format!("{c} @sigil.title {title}\n{c} @sigil.refreshTime {seconds}s");
             let ray = format!("{c} @raycast.title old-title\n{c} @raycast.refreshTime 1h");
             let text = if first {
                 format!("{local}\n{ray}")
@@ -48,14 +47,14 @@ fn launcher_header_precedence() {
                 format!("{ray}\n{local}")
             };
             let header = parse(&text).expect("valid header");
-            assert_eq!(header.title, title, "launcher-title-round-trip");
+            assert_eq!(header.title, title, "sigil-title-round-trip");
             assert_eq!(
                 header.refresh,
                 Duration::from_secs(10),
-                "launcher-refresh-floor"
+                "sigil-refresh-floor"
             );
             let extra = format!(
-                "{text}\n{c} @launcher.unknown{title} true\n{c} @raycast.unknown{title} false"
+                "{text}\n{c} @sigil.unknown{title} true\n{c} @raycast.unknown{title} false"
             );
             assert_eq!(parse(&extra), Ok(header), "unknown-keys-ignored");
         },
@@ -68,7 +67,7 @@ fn argument_json_is_atomic() {
     property((gens::constant_from(["text","password","dropdown","unknown"]),gens::string().max_len(20),gens::bool(),gens::constant_from(["","!",",",""])),|cx,(kind,label,optional,suffix)| {
         let json = serde_json::json!({"type":kind,"placeholder":label,"optional":optional,"data":[{"title":"A","value":"a"}]});
         let value = format!("{json}{suffix}");
-        let result = parse(&format!("# @launcher.title T\n# @launcher.argument1 {value}"));
+        let result = parse(&format!("# @sigil.title T\n# @sigil.argument1 {value}"));
         match serde_json::from_str::<Argument>(&value) {
             Ok(arg) => {
                 cx.collect(kind);

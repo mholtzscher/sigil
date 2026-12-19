@@ -1,5 +1,5 @@
 use super::*;
-use launcher_core::{PluginId, Query, Registry, Run, Services};
+use sigil_core::{PluginId, Query, Registry, Run, Services};
 use std::{path::PathBuf, sync::Arc};
 
 struct Inline;

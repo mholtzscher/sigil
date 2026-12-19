@@ -438,9 +438,7 @@ fn stale_config_is_never_overwritten() {
         let effects = c.take();
         assert_eq!(effects.len(), 2);
         for effect in effects {
-            assert!(
-                matches!(effect,Effect::Hud(s) if s=="config.toml changed — reopen the launcher")
-            );
+            assert!(matches!(effect,Effect::Hud(s) if s=="config.toml changed — reopen Sigil"));
         }
         assert_eq!(fs::read_to_string(path).unwrap(), text);
         assert_eq!(hits(&r, "Portal")[0].item, hit.item);

@@ -1,9 +1,47 @@
 use super::{Catalog, LinkSpec, hud};
-use launcher_core::{Effect, Host, Outcome, config_file};
+use sigil_core::{Effect, Host, Outcome, config_file};
 use std::sync::{Arc, Mutex};
 use toml_edit::{DocumentMut, Item, TableLike, Value};
 
-const STALE: &str = "config.toml changed — reopen the launcher";
+const STALE: &str = "config.toml changed — reopen Sigil";
+
+#[derive(serde::Deserialize)]
+struct FileSettings {
+    #[serde(default)]
+    plugins: Plugins,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct Plugins {
+    #[serde(default)]
+    quicklinks: super::Settings,
+}
+
+pub(super) fn read(path: &std::path::Path) -> Option<Vec<LinkSpec>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let settings: FileSettings = toml_edit::de::from_str(&text).ok()?;
+    Some(settings.plugins.quicklinks.links)
+}
+
+// Replacement can run before the executor starts the queued job. Both paths
+// can commit, but only the first runs the edit; the other waits for its result.
+pub(super) struct Pending {
+    path: std::path::PathBuf,
+    index: usize,
+    old: LinkSpec,
+    next: Option<LinkSpec>,
+    result: std::sync::OnceLock<Result<(), config_file::ConfigEditError>>,
+}
+
+impl Pending {
+    pub(super) fn commit(&self) -> &Result<(), config_file::ConfigEditError> {
+        self.result.get_or_init(|| {
+            config_file::edit(&self.path, |doc| {
+                update_link(doc, self.index, &self.old, self.next.as_ref())
+            })
+        })
+    }
+}
 
 pub(super) fn change(
     shared: &Arc<Mutex<Catalog>>,
@@ -13,7 +51,10 @@ pub(super) fn change(
     host: &Host,
 ) -> Outcome {
     let mut state = shared.lock().unwrap();
-    if state.pending {
+    if state.stopped {
+        return hud("Quicklinks reloaded");
+    }
+    if state.pending.is_some() {
         return hud("Saving quicklink");
     }
     let Some(path) = state.path.clone() else {
@@ -22,19 +63,28 @@ pub(super) fn change(
     if revision != state.revision || i >= state.config.len() {
         return hud(STALE);
     }
-    let old = state.config[i].clone();
-    state.pending = true;
+    let edit = Arc::new(Pending {
+        path,
+        index: i,
+        old: state.config[i].clone(),
+        next,
+        result: Default::default(),
+    });
+    state.pending = Some(edit.clone());
     drop(state);
     let shared = shared.clone();
     let worker = host.clone();
     host.spawn(move || {
-        let result = config_file::edit(&path, |doc| update_link(doc, i, &old, next.as_ref()));
+        let result = edit.commit();
         let mut state = shared.lock().unwrap();
-        state.pending = false;
+        if state.stopped {
+            return;
+        }
+        state.pending = None;
         let effects = match result {
             Ok(()) => {
-                let effects = if let Some(link) = next {
-                    state.config[i] = link;
+                let effects = if let Some(link) = &edit.next {
+                    state.config[i] = link.clone();
                     vec![Effect::Hud("Quicklink saved".into()), Effect::Close]
                 } else {
                     state.config.remove(i);

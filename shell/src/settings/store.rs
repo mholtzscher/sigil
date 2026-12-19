@@ -1,7 +1,7 @@
 //! Settings I/O. Native callers run these operations on the settings worker.
 use super::*;
 pub(super) use config_file::ConfigEditError as SaveError;
-use launcher_core::{
+use sigil_core::{
     Plugin, config_file,
     settings::{set_value, validate},
 };
@@ -18,6 +18,8 @@ pub(super) fn credential(raw: Secret) -> Option<Secret> {
     }
 }
 pub(super) enum Change {
+    #[cfg(test)]
+    ReloadBindings,
     Field(V),
     Set(Secret),
     Remove,
@@ -28,6 +30,8 @@ impl Change {
             Self::Field(v) => v,
             Self::Set(_) => V::Bool(true),
             Self::Remove => V::Bool(false),
+            #[cfg(test)]
+            Self::ReloadBindings => unreachable!("reload has no field completion"),
         }
     }
 }
@@ -42,7 +46,7 @@ pub(super) struct Keychain;
 const UNAVAILABLE: &str = "Keychain unavailable. Check access or use config.toml or KLIPY_API_KEY.";
 impl Vault for Keychain {
     fn get(&self, account: &str) -> Result<Option<Secret>, String> {
-        let entry = keyring::Entry::new("launcher", account).map_err(|_| UNAVAILABLE)?;
+        let entry = keyring::Entry::new("sigil", account).map_err(|_| UNAVAILABLE)?;
         match entry.get_password() {
             Ok(key) => Ok(credential(Secret::new(key))),
             Err(keyring::Error::NoEntry) => Ok(None),
@@ -50,7 +54,7 @@ impl Vault for Keychain {
         }
     }
     fn put(&self, account: &str, value: Option<&str>) -> Result<(), String> {
-        let entry = keyring::Entry::new("launcher", account).map_err(|_| UNAVAILABLE)?;
+        let entry = keyring::Entry::new("sigil", account).map_err(|_| UNAVAILABLE)?;
         match value {
             Some(value) => entry.set_password(value).map_err(|_| UNAVAILABLE.into()),
             None => match entry.delete_credential() {
@@ -69,11 +73,11 @@ pub(super) struct Store {
 
 pub(super) fn schema(id: &str) -> SettingsSchema {
     match id {
-        "clipboard" => launcher_clipboard::settings_schema(),
-        "emoji" => launcher_emoji::settings_schema(),
-        "gif" => launcher_gif::settings_schema(),
-        "quicklinks" => launcher_quicklinks::settings_schema(),
-        "scripts" => launcher_scripts::settings_schema(),
+        "clipboard" => sigil_clipboard::settings_schema(),
+        "emoji" => sigil_emoji::settings_schema(),
+        "gif" => sigil_gif::settings_schema(),
+        "quicklinks" => sigil_quicklinks::settings_schema(),
+        "scripts" => sigil_scripts::settings_schema(),
         _ => SettingsSchema::default(),
     }
 }
@@ -108,7 +112,7 @@ pub(super) fn plugin(
 ) -> Arc<dyn Plugin> {
     match id {
         "clipboard" => {
-            return Arc::new(launcher_clipboard::Clipboard::new(std::mem::take(
+            return Arc::new(sigil_clipboard::Clipboard::new(std::mem::take(
                 &mut config.clipboard,
             )));
         }
@@ -118,22 +122,22 @@ pub(super) fn plugin(
                     settings.api_key = Some(key.to_owned());
                 }
                 // Gif::new applies KLIPY_API_KEY only when the injected/configured key is empty.
-                return Arc::new(launcher_gif::Gif::new(settings));
+                return Arc::new(sigil_gif::Gif::new(settings));
             }
         }
         "scripts" => {
             if let Some(settings) = config.scripts.take() {
-                return Arc::new(launcher_scripts::Scripts::new(settings));
+                return Arc::new(sigil_scripts::Scripts::new(settings));
             }
         }
         "emoji" => {
             if let Some(settings) = config.emoji.take() {
-                return Arc::new(launcher_emoji::Emoji::new(settings));
+                return Arc::new(sigil_emoji::Emoji::new(settings));
             }
         }
         "quicklinks" => {
             if let Some(settings) = config.quicklinks.take() {
-                return Arc::new(launcher_quicklinks::Quicklinks::new(
+                return Arc::new(sigil_quicklinks::Quicklinks::new(
                     settings,
                     config.path.clone(),
                 ));
@@ -220,7 +224,7 @@ impl Store {
             (K::Secret { .. }, _) => {
                 return Err(SaveError::Edit("Use the credential editor".into()));
             }
-            (K::Text, Change::Field(V::String(v))) => v.is_empty(),
+            (K::Text | K::Validated { .. }, Change::Field(V::String(v))) => v.is_empty(),
             (K::List, Change::Field(V::List(v))) => v.is_empty(),
             (_, Change::Field(_)) => false,
             _ => return Err(SaveError::Edit("Invalid credential field".into())),
@@ -312,11 +316,7 @@ impl Store {
 }
 
 pub(super) fn bindings(config: &Config, manifests: &[Manifest]) -> Vec<(String, String, String)> {
-    let mut rows = vec![(
-        "hotkey".into(),
-        "Show launcher".into(),
-        config.hotkey.clone(),
-    )];
+    let mut rows = vec![("hotkey".into(), "Show Sigil".into(), config.hotkey.clone())];
     rows.extend(
         config
             .effective(manifests)
@@ -332,7 +332,7 @@ pub(super) fn check_shortcut(
     value: &str,
 ) -> Result<(), String> {
     if key == "hotkey" && value.is_empty() {
-        return Err("The launcher shortcut is required.".into());
+        return Err("The Sigil shortcut is required.".into());
     }
     if value.is_empty() {
         return Ok(());

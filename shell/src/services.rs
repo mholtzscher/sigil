@@ -1,4 +1,4 @@
-use launcher_core::{Effect, PluginId, Services};
+use sigil_core::{Effect, PluginId, Services};
 use std::{
     cell::Cell,
     path::PathBuf,
@@ -110,12 +110,12 @@ impl Services for Workers {
             });
         } else {
             let result = if delay.is_zero() {
-                rune::task::spawn("launcher", job)
+                rune::task::spawn("sigil", job)
             } else {
-                rune::task::spawn_after("launcher", delay, job)
+                rune::task::spawn_after("sigil", delay, job)
             };
             if let Err(e) = result {
-                eprintln!("Cannot schedule launcher job: {e}");
+                eprintln!("Cannot schedule Sigil job: {e}");
             }
         }
     }
@@ -128,12 +128,12 @@ impl Services for Workers {
         if let Some(dir) = &self.sandbox {
             return dir.path().join("data");
         }
-        dirs::data_dir().unwrap_or_default().join("launcher")
+        dirs::data_dir().unwrap_or_default().join("sigil")
     }
     fn cache_dir(&self) -> PathBuf {
         if let Some(dir) = &self.sandbox {
             return dir.path().join("cache");
         }
-        dirs::cache_dir().unwrap_or_default().join("launcher")
+        dirs::cache_dir().unwrap_or_default().join("sigil")
     }
 }

@@ -16,7 +16,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut attempt = 0u64;
     let (tmp, mut file) = loop {
-        let tmp = dir.join(format!(".launcher-{}-{attempt}.tmp", std::process::id()));
+        let tmp = dir.join(format!(".sigil-{}-{attempt}.tmp", std::process::id()));
         attempt += 1;
         if tmp == path {
             continue;

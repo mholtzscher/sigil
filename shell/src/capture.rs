@@ -1,10 +1,10 @@
 //! Native clipboard changes and asynchronous write acknowledgements.
 use crate::{Shell, effects::Hide};
-use launcher_core::{Clip, Event};
 use rune::{ClipboardContent, Tx, clipboard};
+use sigil_core::{Clip, Event};
 
 // Linux selection notifications may advance the revision *after* write completion.
-const OWN_MIME: &str = "application/x-launcher-clipboard-write";
+const OWN_MIME: &str = "application/x-sigil-clipboard-write";
 
 /// Track revisions across panel lifetimes, including writes still awaiting an OS reply.
 #[derive(Default)]

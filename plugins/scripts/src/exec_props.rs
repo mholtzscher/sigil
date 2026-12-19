@@ -2,7 +2,7 @@ use super::{
     catalog_props::{Service, executable},
     *,
 };
-use launcher_core::{PluginId, Registry, Run, Screen};
+use sigil_core::{PluginId, Registry, Run, Screen};
 use tear_pbt::prelude::*;
 
 const LIST_JSON: &str = r#"{
@@ -49,10 +49,7 @@ fn output_effects() {
         cx.collect(if bad { "failed" } else { "success" });
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("test");
-        executable(
-            &path,
-            &format!("# @launcher.title Test\n# @launcher.mode {mode}"),
-        );
+        executable(&path, &format!("# @sigil.title Test\n# @sigil.mode {mode}"));
         let service = Arc::new(Service::default());
         let registry = Registry::new(vec![], service.clone()).unwrap();
         let host = registry.host(PluginId("scripts"));
@@ -223,7 +220,7 @@ fn process_argv() {
         executable(
             &path,
             &format!(
-                "#!/bin/sh\n# @launcher.title Echo\n# @launcher.currentDirectoryPath {cwd}\n[ -f marker ] || exit 7\nif read -r value; then exit 8; fi\nfor arg do printf '%s\\000' \"$arg\"; done\n"
+                "#!/bin/sh\n# @sigil.title Echo\n# @sigil.currentDirectoryPath {cwd}\n[ -f marker ] || exit 7\nif read -r value; then exit 8; fi\nfor arg do printf '%s\\000' \"$arg\"; done\n"
             ),
         );
         let mut actual = vec![];

@@ -1,9 +1,9 @@
 use super::*;
-use launcher_core::{
+use rune::{Env, Key, KeyEvent, Mods};
+use sigil_core::{
     Action, Clip, Effect, Frecency, Host, Item, Manifest, Outcome, Payload, Plugin, PluginId,
     Shortcut,
 };
-use rune::{Env, Key, KeyEvent, Mods};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
@@ -73,7 +73,7 @@ fn enter_waits_for_current_query() {
     jobs.try_recv().unwrap()();
     rt.state
         .registry
-        .host(launcher_core::PluginId("fixture"))
+        .host(sigil_core::PluginId("fixture"))
         .publish(vec![]);
     rt.frame(0.02);
     assert_eq!(rt.state.list.index, 0);
@@ -537,9 +537,9 @@ fn streamer_masks_history_until_revealed_and_resets_on_hide() {
     assert!(rt.state.streamer);
     rt.update(|s, tx| {
         s.show_command(
-            launcher_core::CommandRef {
+            sigil_core::CommandRef {
                 plugin: PluginId("clipboard"),
-                command: launcher_core::CommandId("history"),
+                command: sigil_core::CommandId("history"),
             },
             tx,
         )
@@ -561,7 +561,7 @@ fn streamer_masks_history_until_revealed_and_resets_on_hide() {
 
 #[test]
 fn view_poll_preserves_streamer_query_and_dispatches_trailing_action() {
-    use launcher_core::{Screen, Section, View};
+    use sigil_core::{Screen, Section, View};
     struct Delayed {
         clears: Arc<AtomicUsize>,
         sections: Vec<Section>,
@@ -655,9 +655,9 @@ fn command(plugin: &'static str, id: &'static str) -> rune::Runtime<Shell> {
     rt.frame(0.);
     rt.update(move |s, tx| {
         s.show_command(
-            launcher_core::CommandRef {
+            sigil_core::CommandRef {
                 plugin: PluginId(plugin),
-                command: launcher_core::CommandId(id),
+                command: sigil_core::CommandId(id),
             },
             tx,
         )
@@ -777,12 +777,12 @@ fn emitted_effects_run_once_and_toggle_silently() {
 #[test]
 fn confirmation_without_fields_routes_enter_and_dismisses() {
     struct Confirmation;
-    impl launcher_core::View for Confirmation {
+    impl sigil_core::View for Confirmation {
         fn title(&self) -> &str {
             "Run task"
         }
-        fn screen(&self) -> launcher_core::Screen<'_> {
-            launcher_core::Screen::Form(launcher_core::Form {
+        fn screen(&self) -> sigil_core::Screen<'_> {
+            sigil_core::Screen::Form(sigil_core::Form {
                 fields: vec![],
                 submit_title: "Run".into(),
             })
@@ -802,15 +802,15 @@ fn confirmation_without_fields_routes_enter_and_dismisses() {
 
 #[test]
 fn clipboard_image_sources_and_masking() {
-    use launcher_core::{Icon, ImageSrc};
+    use sigil_core::{Icon, ImageSrc};
     let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
     rt.frame(0.);
     fixture::seed_images(&rt.state);
     rt.update(|s, tx| {
         s.show_command(
-            launcher_core::CommandRef {
+            sigil_core::CommandRef {
                 plugin: PluginId("clipboard"),
-                command: launcher_core::CommandId("history"),
+                command: sigil_core::CommandId("history"),
             },
             tx,
         )
@@ -968,7 +968,7 @@ fn emitted_hud_preserves_copy_dismissal() {
 
 #[test]
 fn unsaved_toggle_still_updates_privacy_and_reports_both_directions() {
-    use launcher_core::Services;
+    use sigil_core::Services;
     let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
     rt.frame(0.);
     // A directory at the target path forces rename to fail even as root.
@@ -986,7 +986,7 @@ fn unsaved_toggle_still_updates_privacy_and_reports_both_directions() {
 
 #[test]
 fn list_detail_is_cached_until_selection_or_snapshot_changes() {
-    use launcher_core::{Detail, ItemKey, Screen, Section, View};
+    use sigil_core::{Detail, ItemKey, Screen, Section, View};
     struct Notes {
         selected: Option<ItemKey>,
         sections: Vec<Section>,
@@ -1142,7 +1142,7 @@ fn pending_file_icon_repaints_without_input() {
         first.data = Arc::new(
             (*first.data)
                 .clone()
-                .icon(launcher_core::Icon::File(path.clone())),
+                .icon(sigil_core::Icon::File(path.clone())),
         );
     });
     rt.frame(0.02);

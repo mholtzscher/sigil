@@ -1,6 +1,6 @@
 use super::{header::Kind, *};
-use launcher_core::{Detail, Field, FieldKind, Form, Screen, Section, View};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use sigil_core::{Detail, Field, FieldKind, Form, Screen, Section, View};
 
 struct Inputs {
     script: Arc<Script>,

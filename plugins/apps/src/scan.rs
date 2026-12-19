@@ -1,4 +1,4 @@
-use launcher_core::{Action, Clip, Effect, Icon, Item, Payload, Shortcut};
+use sigil_core::{Action, Clip, Effect, Icon, Item, Payload, Shortcut};
 use std::{
     collections::{HashMap, HashSet},
     fs,

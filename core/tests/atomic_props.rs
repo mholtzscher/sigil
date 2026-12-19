@@ -1,4 +1,4 @@
-use launcher_core::write_atomic;
+use sigil_core::write_atomic;
 use std::{
     fs,
     io::Read,
@@ -12,7 +12,7 @@ use tear_pbt::prelude::*;
 use tempfile::tempdir;
 
 fn temp(i: usize) -> String {
-    format!(".launcher-{}-{i}.tmp", std::process::id())
+    format!(".sigil-{}-{i}.tmp", std::process::id())
 }
 
 #[tear_pbt::test]

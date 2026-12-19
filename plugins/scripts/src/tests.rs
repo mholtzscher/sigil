@@ -1,10 +1,10 @@
 use super::*;
-use launcher_core::{FieldKind, PluginId, Registry, Run, Screen, Services, View};
+use sigil_core::{FieldKind, PluginId, Registry, Run, Screen, Services, View};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[tear_pbt::test]
 fn headers_merge_by_key_and_stop_at_line_64() {
-    let text = "  // @launcher.title Local name\n# @raycast.title Losing name\n--@raycast.packageName Tools\n# @raycast.mode inline\n// @launcher.mode fullOutput\n# @launcher.description Some text\n# @raycast.schemaVersion 1\n# @launcher.icon icons/test.png\n# @launcher.currentDirectoryPath work\n-- @raycast.needsConfirmation true";
+    let text = "  // @sigil.title Local name\n# @raycast.title Losing name\n--@raycast.packageName Tools\n# @raycast.mode inline\n// @sigil.mode fullOutput\n# @sigil.description Some text\n# @raycast.schemaVersion 1\n# @sigil.icon icons/test.png\n# @sigil.currentDirectoryPath work\n-- @raycast.needsConfirmation true";
     let h = header::parse(text).unwrap();
     assert_eq!(h.title, "Local name");
     assert_eq!(h.mode, Mode::Full);
@@ -14,9 +14,16 @@ fn headers_merge_by_key_and_stop_at_line_64() {
     assert_eq!(h.icon.as_deref(), Some("icons/test.png"));
     assert_eq!(h.cwd.as_deref(), Some("work"));
     assert!(h.confirm);
-    assert!(header::parse("echo '# @launcher.title no'\n# @launcher.title  ").is_err());
-    assert!(header::parse(&format!("{}# @launcher.title Last", "\n".repeat(63))).is_ok());
-    assert!(header::parse(&format!("{}# @launcher.title Late", "\n".repeat(64))).is_err());
+    assert!(header::parse("echo '# @sigil.title no'\n# @sigil.title  ").is_err());
+    assert!(header::parse(&format!("{}# @sigil.title Last", "\n".repeat(63))).is_ok());
+    assert!(header::parse(&format!("{}# @sigil.title Late", "\n".repeat(64))).is_err());
+    assert!(header::parse("# @launcher.title Legacy").is_err());
+    let legacy = header::parse(
+        "# @raycast.title Kept
+# @launcher.title Ignored",
+    )
+    .unwrap();
+    assert_eq!(legacy.title, "Kept");
 }
 
 fn parse(extra: &str) -> Result<Header, &'static str> {
@@ -34,7 +41,7 @@ fn refresh_units_minimum_and_invalid_headers() {
         ("1d", 86400),
     ] {
         assert_eq!(
-            parse(&format!("# @launcher.refreshTime {value}"))
+            parse(&format!("# @sigil.refreshTime {value}"))
                 .unwrap()
                 .refresh,
             Duration::from_secs(seconds)
@@ -55,7 +62,7 @@ fn refresh_units_minimum_and_invalid_headers() {
         "argument1 {\"type\":\"unknown\"}",
         "argument1 {\"type\":\"text\",\"optional\":1}",
     ] {
-        assert!(parse(&format!("// @launcher.{bad}")).is_err(), "{bad}");
+        assert!(parse(&format!("// @sigil.{bad}")).is_err(), "{bad}");
     }
 }
 
@@ -164,20 +171,20 @@ fn scan_extra_dirs_and_rescan_only_after_thirty_seconds() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let missing = root.join("missing");
-    fs::write(root.join("plain"), "# @launcher.title Plain").unwrap();
+    fs::write(root.join("plain"), "# @sigil.title Plain").unwrap();
     executable(root, "no-title", "#!/bin/sh");
     executable(
         root,
         "oversized",
         &format!(
-            "# @launcher.title Partial\n# @launcher.mode inline\n{}\n# @launcher.needsConfirmation true",
+            "# @sigil.title Partial\n# @sigil.mode inline\n{}\n# @sigil.needsConfirmation true",
             " ".repeat(256 * 1024)
         ),
     );
     let path = executable(
         root,
         "tool",
-        "# @launcher.title Tool\n# @launcher.icon 🔨\n# @launcher.packageName Tools",
+        "# @sigil.title Tool\n# @sigil.icon 🔨\n# @sigil.packageName Tools",
     );
     let settings: Settings =
         serde_json::from_value(serde_json::json!({"extra_dirs":[root,missing]})).unwrap();
@@ -219,13 +226,13 @@ fn inline_uses_first_line_and_skips_interactive_scripts() {
     let root = dir.path();
     for (name, extra) in [
         ("active", ""),
-        ("confirm", "# @launcher.needsConfirmation true"),
-        ("args", r#"# @launcher.argument1 {"type":"text"}"#),
+        ("confirm", "# @sigil.needsConfirmation true"),
+        ("args", r#"# @sigil.argument1 {"type":"text"}"#),
     ] {
         executable(
             root,
             name,
-            &format!("# @launcher.title {name}\n# @launcher.mode inline\n{extra}"),
+            &format!("# @sigil.title {name}\n# @sigil.mode inline\n{extra}"),
         );
     }
     let runner = Fake::new("first\nsecond", Ok(0));
@@ -262,7 +269,7 @@ fn closes_and_emits_last_line_or_failure() {
     ] {
         let (host, services) = host();
         let o = run(
-            &format!("# @launcher.mode {mode}"),
+            &format!("# @sigil.mode {mode}"),
             Fake::new("one\nlast\n  \n", status),
             &host,
         );
@@ -292,7 +299,7 @@ fn closes_and_emits_last_line_or_failure() {
 fn full_output_has_both_streams_and_metadata() {
     let (host, _) = host();
     let mut v = pushed(run(
-        "# @launcher.mode fullOutput",
+        "# @sigil.mode fullOutput",
         Fake::new("result\n", Ok(2)),
         &host,
     ));
@@ -310,7 +317,7 @@ fn full_output_has_both_streams_and_metadata() {
 fn list_actions_filter_and_invalid_output() {
     let (host, _) = host();
     let json = r#"{"items":[{"title":"Example","subtitle":"Site","icon":"icons/icon.png","actions":[{"title":"Open","open_url":"https://example.org"},{"title":"File","open_path":"/a"},{"title":"Copy","copy":"b"},{"title":"Paste","paste":"c"}]}]}"#;
-    let mut v = pushed(run("# @launcher.mode list", Fake::new(json, Ok(0)), &host));
+    let mut v = pushed(run("# @sigil.mode list", Fake::new(json, Ok(0)), &host));
     v.poll();
     let Screen::List { sections } = v.screen() else {
         panic!()
@@ -325,11 +332,7 @@ fn list_actions_filter_and_invalid_output() {
     assert!(matches!(actions[3],Run::Effect(Effect::Paste(c)) if c.text.as_deref()==Some("c")));
     v.set_query("missing");
     assert!(matches!(v.screen(),Screen::List{sections} if sections[0].items.is_empty()));
-    let mut v = pushed(run(
-        "# @launcher.mode list",
-        Fake::new("{bad", Ok(0)),
-        &host,
-    ));
+    let mut v = pushed(run("# @sigil.mode list", Fake::new("{bad", Ok(0)), &host));
     v.poll();
     assert!(
         matches!(v.screen(),Screen::Detail(d) if d.markdown.contains("Invalid list JSON")&&d.markdown.contains("{bad"))
@@ -342,8 +345,8 @@ fn form_validation_and_encoded_argv() {
     let runner = Fake::new("", Ok(0));
     let mut v = pushed(run(
         r#"# @raycast.argument1 {"type":"text","placeholder":"Query","percentEncoded":true}
- // @launcher.argument2 {"type":"password","optional":true}
- -- @launcher.argument3 {"type":"dropdown","data":[{"title":"First","value":"a"},{"title":"Second","value":"b"}]}"#,
+ // @sigil.argument2 {"type":"password","optional":true}
+ -- @sigil.argument3 {"type":"dropdown","data":[{"title":"First","value":"a"},{"title":"Second","value":"b"}]}"#,
         runner.clone(),
         &host,
     ));
@@ -377,7 +380,7 @@ fn confirm_only_runs_on_submit() {
     let (host, _) = host();
     let runner = Fake::new("", Ok(0));
     let mut v = pushed(run(
-        "# @launcher.needsConfirmation true",
+        "# @sigil.needsConfirmation true",
         runner.clone(),
         &host,
     ));
@@ -397,8 +400,8 @@ fn real_process_argv_cwd_streams() {
         dir.path(),
         "test script",
         r#"#!/bin/sh
-# @launcher.title Test
-# @launcher.currentDirectoryPath sub
+# @sigil.title Test
+# @sigil.currentDirectoryPath sub
 read -r x && exit 9
 printf '%s:%s' "${PWD##*/}" "$1"
 printf error >&2
@@ -417,7 +420,7 @@ printf error >&2
 #[tear_pbt::test]
 fn registry_runs_published_script_and_exposes_path_actions() {
     let dir = tempfile::tempdir().unwrap();
-    let path = executable(dir.path(), "tool", "# @launcher.title RegistryTool");
+    let path = executable(dir.path(), "tool", "# @sigil.title RegistryTool");
     let runner = Fake::new("secret output", Ok(0));
     let mut scripts = Scripts::from_dirs(vec![dir.path().to_owned()]);
     let clock = Arc::new(Mutex::new(Instant::now()));
@@ -428,7 +431,7 @@ fn registry_runs_published_script_and_exposes_path_actions() {
     let registry = Registry::new(vec![Arc::new(scripts)], services.clone()).unwrap();
     registry.start();
     let hits = registry.search_job(
-        launcher_core::Query::new("RegistryTool"),
+        sigil_core::Query::new("RegistryTool"),
         Default::default(),
         10,
     )();
@@ -466,12 +469,12 @@ fn follow_only_executable_file_symlinks() {
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
     let link = dir.path().join("link");
-    let file = executable(dir.path(), "target", "# @launcher.title Valid");
+    let file = executable(dir.path(), "target", "# @sigil.title Valid");
     symlink(&file, &link).unwrap();
     assert_eq!(read_script(link.clone()).unwrap().path, link);
     fs::remove_file(&file).unwrap();
     assert!(read_script(link.clone()).is_none());
-    fs::write(&file, "# @launcher.title Plain").unwrap();
+    fs::write(&file, "# @sigil.title Plain").unwrap();
     assert!(read_script(link.clone()).is_none());
     fs::remove_file(&file).unwrap();
     fs::create_dir(file).unwrap();
@@ -483,8 +486,7 @@ fn timer_refresh_rescan_and_revalidation() {
     use std::os::unix::fs::PermissionsExt;
     for change in ["replace", "remove", "confirm", "args", "chmod", "header"] {
         let dir = tempfile::tempdir().unwrap();
-        let original =
-            "# @launcher.title Timer\n# @launcher.mode inline\n# @launcher.refreshTime 15s\n";
+        let original = "# @sigil.title Timer\n# @sigil.mode inline\n# @sigil.refreshTime 15s\n";
         let path = executable(dir.path(), "timer", original);
         let runner = Fake::new("first\nsecond", Ok(0));
         let mut scripts = Scripts::from_dirs(vec![dir.path().to_owned()]);
@@ -520,25 +522,22 @@ fn timer_refresh_rescan_and_revalidation() {
             }
             "remove" => fs::remove_file(&path).unwrap(),
             "chmod" => fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap(),
-            "confirm" => fs::write(
-                &path,
-                format!("{original}# @launcher.needsConfirmation true"),
-            )
-            .unwrap(),
+            "confirm" => {
+                fs::write(&path, format!("{original}# @sigil.needsConfirmation true")).unwrap()
+            }
             "args" => fs::write(
                 &path,
-                format!("{original}# @launcher.argument1 {{\"type\":\"text\"}}"),
+                format!("{original}# @sigil.argument1 {{\"type\":\"text\"}}"),
             )
             .unwrap(),
-            _ => fs::write(&path, format!("{original}# @launcher.title TimerNew")).unwrap(),
+            _ => fs::write(&path, format!("{original}# @sigil.title TimerNew")).unwrap(),
         }
         let version = registry.catalog_version();
         fire();
         assert!(registry.catalog_version() > version);
         assert!(jobs.lock().unwrap().is_empty());
         assert_eq!(runner.calls.lock().unwrap().len(), 2);
-        let hits =
-            registry.search_job(launcher_core::Query::new("Timer"), Default::default(), 10)();
+        let hits = registry.search_job(sigil_core::Query::new("Timer"), Default::default(), 10)();
         if matches!(change, "remove" | "chmod") {
             assert!(hits.is_empty());
             continue;
@@ -582,7 +581,7 @@ fn bounded_tail_and_throttled_wakes() {
     let path = executable(
         dir.path(),
         "test",
-        "# @launcher.title Test\n# @launcher.mode fullOutput",
+        "# @sigil.title Test\n# @sigil.mode fullOutput",
     );
     let mut v = pushed(view::open(
         Arc::new(read_script(path).unwrap()),
@@ -604,7 +603,7 @@ fn bounded_tail_and_throttled_wakes() {
 fn expand_home_and_report_missing_directory() {
     let _guard = PROCESS_TEST_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let path = executable(dir.path(), "tool", "# @launcher.title Tool");
+    let path = executable(dir.path(), "tool", "# @sigil.title Tool");
     let mut script = read_script(path).unwrap();
     for value in ["~", "~/some/path"] {
         script.header.cwd = Some(value.into());
@@ -618,7 +617,7 @@ fn expand_home_and_report_missing_directory() {
     let path = executable(
         dir.path(),
         "tool",
-        "# @launcher.title Tool\n# @launcher.currentDirectoryPath missing",
+        "# @sigil.title Tool\n# @sigil.currentDirectoryPath missing",
     );
     let script = read_script(path).unwrap();
     let (host, services) = host();
@@ -641,7 +640,7 @@ fn real_timeout() {
     let path = executable(
         dir.path(),
         "slow",
-        "#!/bin/sh\n# @launcher.title Slow\nsleep 300\n",
+        "#!/bin/sh\n# @sigil.title Slow\nsleep 300\n",
     );
     let status =
         Process(Duration::from_millis(250)).run(&read_script(path).unwrap(), &[], &mut |_, _| {});
@@ -655,7 +654,7 @@ fn normal_exit_kills_background_process_holding_pipes() {
     let path = executable(
         dir.path(),
         "bg",
-        "#!/bin/sh\n# @launcher.title Background\nsleep 300 &\necho $!\n",
+        "#!/bin/sh\n# @sigil.title Background\nsleep 300 &\necho $!\n",
     );
     let mut bytes = vec![];
     let start = Instant::now();
@@ -707,14 +706,14 @@ fn manual_activation_and_submit_recheck_the_selected_script() {
         let dir = tempfile::tempdir().unwrap();
         let runner = Fake::new("ok", Ok(0));
         let extra = match change {
-            "confirm" | "unchanged" | "queued" => "# @launcher.needsConfirmation true",
-            "arguments" => r#"# @launcher.argument1 {"type":"text"}"#,
+            "confirm" | "unchanged" | "queued" => "# @sigil.needsConfirmation true",
+            "arguments" => r#"# @sigil.argument1 {"type":"text"}"#,
             _ => "",
         };
         let target = executable(
             runner.dir.path(),
             "target",
-            &format!("# @launcher.title Original\n{extra}"),
+            &format!("# @sigil.title Original\n{extra}"),
         );
         let path = dir.path().join("command");
         symlink(&target, &path).unwrap();
@@ -723,8 +722,7 @@ fn manual_activation_and_submit_recheck_the_selected_script() {
         let services = Arc::new(FakeHost::default());
         let registry = Registry::new(vec![Arc::new(plugin)], services.clone()).unwrap();
         registry.start();
-        let search =
-            |q| registry.search_job(launcher_core::Query::new(q), Default::default(), 10)();
+        let search = |q| registry.search_job(sigil_core::Query::new(q), Default::default(), 10)();
         let hit = search("Original").pop().unwrap();
         let Run::Plugin(payload) = &hit.data.actions.primary().run else {
             panic!()
@@ -736,7 +734,7 @@ fn manual_activation_and_submit_recheck_the_selected_script() {
         if let Some(v) = &mut form {
             v.set_field("argument1", "secret".into());
         }
-        let replacement = "# @launcher.title Revised\n# @launcher.needsConfirmation true\n# @launcher.argument1 {\"type\":\"password\"}";
+        let replacement = "# @sigil.title Revised\n# @sigil.needsConfirmation true\n# @sigil.argument1 {\"type\":\"password\"}";
         let mut queued = None;
         match change {
             "unchanged" => {
@@ -792,7 +790,7 @@ fn body_edit_with_restored_mtime_invalidates_action() {
     for (rescan, confirm) in [(false, false), (false, true), (true, false)] {
         let dir = tempfile::tempdir().unwrap();
         let prefix = format!(
-            "# @launcher.title Original\n# @launcher.needsConfirmation {confirm}\n{}",
+            "# @sigil.title Original\n# @sigil.needsConfirmation {confirm}\n{}",
             "#\n".repeat(62)
         );
         let path = executable(dir.path(), "tool", &format!("{prefix}echo old\n"));
@@ -806,10 +804,9 @@ fn body_edit_with_restored_mtime_invalidates_action() {
         let services = Arc::new(FakeHost::default());
         let registry = Registry::new(vec![Arc::new(scripts)], services.clone()).unwrap();
         registry.start();
-        let hit =
-            registry.search_job(launcher_core::Query::new("Original"), Default::default(), 1)()
-                .pop()
-                .unwrap();
+        let hit = registry.search_job(sigil_core::Query::new("Original"), Default::default(), 1)()
+            .pop()
+            .unwrap();
         let Run::Plugin(payload) = &hit.data.actions.primary().run else {
             panic!("expected Run")
         };
@@ -850,7 +847,7 @@ fn body_edit_with_restored_mtime_invalidates_action() {
 
 #[tear_pbt::test]
 fn schema_round_trips_folder_lists() {
-    use launcher_core::settings::{FieldKind, set_value, validate};
+    use sigil_core::settings::{FieldKind, set_value, validate};
     let schema = settings_schema();
     let [field] = schema.fields.as_slice() else {
         panic!("expected one Scripts setting")
@@ -885,7 +882,7 @@ fn replacement_cancels_timers_and_pending_scans() {
         executable(
             dir.path(),
             "timer",
-            "# @launcher.title Timer\n# @launcher.mode inline",
+            "# @sigil.title Timer\n# @sigil.mode inline",
         );
         let runner = Fake::new("tick", Ok(0));
         let mut scripts = Scripts::from_dirs(vec![dir.path().to_owned()]);
@@ -927,7 +924,7 @@ fn cancelled_inline_process_exits_before_timeout() {
     let path = executable(
         dir.path(),
         "slow",
-        "#!/bin/sh\n# @launcher.title Slow\n# @launcher.mode inline\necho ready\nsleep 300\n",
+        "#!/bin/sh\n# @sigil.title Slow\n# @sigil.mode inline\necho ready\nsleep 300\n",
     );
     let ready = std::cell::Cell::new(false);
     let result = Process(Duration::from_secs(5)).run_inline(

@@ -3,7 +3,11 @@
 #[cfg(test)]
 mod history_props;
 #[cfg(test)]
+mod reload_props;
+#[cfg(test)]
 mod retention_props;
+#[cfg(test)]
+mod schema_props;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -11,9 +15,9 @@ mod view;
 #[cfg(test)]
 mod view_props;
 
-use launcher_core::settings::{FieldKind, SettingField, SettingValue, SettingsSchema};
-use launcher_core::*;
 use serde::Deserialize;
+use sigil_core::settings::{FieldKind, SettingField, SettingValue, SettingsSchema};
+use sigil_core::*;
 use std::{
     collections::VecDeque,
     sync::{

@@ -1,5 +1,5 @@
 use super::*;
-use launcher_core::{PluginId, Registry, Run, Services};
+use sigil_core::{PluginId, Registry, Run, Services};
 use std::{collections::HashSet, path::PathBuf};
 use tear_pbt::prelude::*;
 

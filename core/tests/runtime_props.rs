@@ -1,4 +1,4 @@
-use launcher_core::*;
+use sigil_core::*;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},

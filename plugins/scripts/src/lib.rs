@@ -5,20 +5,24 @@ mod exec_props;
 mod header;
 #[cfg(test)]
 mod props;
+#[cfg(test)]
+mod reload_props;
 mod runner;
+#[cfg(test)]
+mod schema_props;
 #[cfg(test)]
 mod tests;
 mod view;
 
 use header::{Header, Mode};
-use launcher_core::settings::{FieldKind, SettingField, SettingValue, SettingsSchema};
-use launcher_core::{
-    Action, Clip, Effect, Event, Host, Icon, ImageSrc, Item, Manifest, Outcome, Payload, Plugin,
-    Shortcut, Topic,
-};
 use runner::{Process, Runner};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use sigil_core::settings::{FieldKind, SettingField, SettingValue, SettingsSchema};
+use sigil_core::{
+    Action, Clip, Effect, Event, Host, Icon, ImageSrc, Item, Manifest, Outcome, Payload, Plugin,
+    Shortcut, Topic,
+};
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -32,7 +36,7 @@ use std::{
 #[cfg(test)]
 static PROCESS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-/// Settings for `[plugins.scripts]` in the launcher configuration.
+/// Settings for `[plugins.scripts]` in Sigil configuration.
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -252,7 +256,7 @@ pub struct Scripts {
 }
 
 impl Scripts {
-    /// Scan the platform launcher config directory's `scripts` folder plus
+    /// Scan Sigil's platform config directory's `scripts` folder plus
     /// [Settings::extra_dirs]. Missing directories are never created.
     pub fn new(settings: Settings) -> Self {
         let config = if cfg!(target_os = "macos") {
@@ -266,7 +270,7 @@ impl Scripts {
         Self::from_dirs(
             config
                 .into_iter()
-                .map(|p| p.join("launcher/scripts"))
+                .map(|p| p.join("sigil/scripts"))
                 .chain(settings.extra_dirs)
                 .collect(),
         )

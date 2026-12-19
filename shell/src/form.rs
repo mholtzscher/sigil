@@ -1,9 +1,9 @@
 //! Keep editor state by field ID while the plugin owns values and errors.
 use crate::{Shell, navigation::Layout};
-use launcher_core::{FieldKind, Form};
 use rune::{
     Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, row, text, text_input, tok::type_,
 };
+use sigil_core::{FieldKind, Form};
 
 /// Current snapshot and editing state in keyboard traversal order.
 pub(crate) struct Fields {

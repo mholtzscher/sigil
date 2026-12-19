@@ -1,6 +1,6 @@
 use super::*;
-use launcher_core::{Clip, Effect, Event, Host, Manifest, Outcome, PluginId, Topic};
 use rune::{ClipboardContent, Env, Key, Runtime, clipboard::ClipboardOffer};
+use sigil_core::{Clip, Effect, Event, Host, Manifest, Outcome, PluginId, Topic};
 use std::{
     sync::{Mutex, mpsc},
     time::Duration,
@@ -102,9 +102,9 @@ fn dismissal() {
                     Copy => Effect::Copy(Clip::text("copy")),
                     Paste => Effect::Paste(Clip::text("paste")),
                     Empty => Effect::Copy(Clip::default()),
-                    MissingCommand => Effect::OpenCommand(launcher_core::CommandRef {
+                    MissingCommand => Effect::OpenCommand(sigil_core::CommandRef {
                         plugin: ID,
-                        command: launcher_core::CommandId("missing"),
+                        command: sigil_core::CommandId("missing"),
                     }),
                     First => Effect::Hud("one".into()),
                     Last => Effect::Hud("two".into()),
@@ -285,7 +285,7 @@ fn delayed_generation() {
 
 #[tear_pbt::test]
 fn capture_and_read() {
-    const OWN: &str = "application/x-launcher-clipboard-write";
+    const OWN: &str = "application/x-sigil-clipboard-write";
     let marker = gens::constant_from([
         ("org.nspasteboard.ConcealedType", true),
         ("org.nspasteboard.TransientType", true),

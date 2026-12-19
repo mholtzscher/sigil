@@ -1,5 +1,5 @@
 use super::*;
-use launcher_core::{CommandRef, PluginId, Registry, Run, Services};
+use sigil_core::{CommandRef, PluginId, Registry, Run, Services};
 use std::path::PathBuf;
 use tempfile::TempDir;
 
@@ -7,7 +7,7 @@ const ID: PluginId = PluginId("emoji");
 
 #[test]
 fn schema_matches_toml_settings() {
-    use launcher_core::settings::{set_value, validate};
+    use sigil_core::settings::{set_value, validate};
 
     let schema = settings_schema();
     let [field] = schema.fields.as_slice() else {

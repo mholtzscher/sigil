@@ -1,10 +1,10 @@
 use emojis::{Emoji as Glyph, Group};
-use launcher_core::settings::{FieldKind, SettingField, SettingValue, SettingsSchema};
-use launcher_core::{
+use serde::Deserialize;
+use sigil_core::settings::{FieldKind, SettingField, SettingValue, SettingsSchema};
+use sigil_core::{
     Action, Clip, Command, CommandId, Effect, Host, Icon, Item, Manifest, Outcome, Payload, Plugin,
     Query, Screen, Section, Shortcut, View,
 };
-use serde::Deserialize;
 use std::{
     fs,
     sync::{Arc, Mutex},
@@ -12,6 +12,10 @@ use std::{
 
 #[cfg(test)]
 mod props;
+#[cfg(test)]
+mod reload_props;
+#[cfg(test)]
+mod schema_props;
 #[cfg(test)]
 mod tests;
 
@@ -209,7 +213,7 @@ impl History {
         if pending.is_some() {
             let snapshot = self.state.lock().unwrap().recent.clone();
             let bytes = serde_json::to_vec(&snapshot).unwrap();
-            if let Err(err) = launcher_core::write_atomic(&path, &bytes) {
+            if let Err(err) = sigil_core::write_atomic(&path, &bytes) {
                 eprintln!("emoji: could not save recent picks: {err}");
                 // Allow a later worker or stop to retry a failed write.
                 self.state.lock().unwrap().pending = pending;

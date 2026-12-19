@@ -1,5 +1,5 @@
 use super::scan;
-use launcher_core::{Icon, Run};
+use sigil_core::{Icon, Run};
 use std::{fs, path::Path};
 use tear_pbt::prelude::*;
 

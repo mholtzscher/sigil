@@ -1,7 +1,7 @@
 //! Origin-only favicon requests. Network, disk and image validation stay on workers.
 use crate::Shell;
-use launcher_core::{Services, write_atomic};
 use rune::{Image, ImageCache};
+use sigil_core::{Services, write_atomic};
 use std::{
     cell::RefCell,
     collections::HashMap,

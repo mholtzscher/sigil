@@ -1,6 +1,6 @@
 //! Configured and locally managed quicklinks.
-use launcher_core::settings::SettingsSchema;
-use launcher_core::*;
+use sigil_core::settings::SettingsSchema;
+use sigil_core::*;
 mod config;
 mod template;
 use serde::{Deserialize, Serialize};
@@ -50,7 +50,8 @@ enum LinkId {
 struct Catalog {
     path: Option<PathBuf>,
     revision: u64,
-    pending: bool,
+    pending: Option<Arc<config::Pending>>,
+    stopped: bool,
     config: Vec<LinkSpec>,
     saved: Saved,
     read_error: bool,
@@ -178,7 +179,7 @@ impl LinkSpec {
     }
 }
 
-/// Launcher plugin combining configured links with editable local links.
+/// Sigil plugin combining configured links with editable local links.
 pub struct Quicklinks {
     catalog: Arc<Mutex<Catalog>>,
 }
@@ -192,7 +193,8 @@ impl Quicklinks {
                 config: settings.links,
                 path: config_path,
                 revision: 0,
-                pending: false,
+                pending: None,
+                stopped: false,
                 saved: Saved::default(),
                 read_error: false,
             })),
@@ -227,6 +229,10 @@ impl Plugin for Quicklinks {
     }
     fn start(&self, host: Host) {
         let mut catalog = self.catalog.lock().unwrap();
+        // The replacement may have been constructed before the old instance drained its edits.
+        if let Some(links) = catalog.path.as_deref().and_then(config::read) {
+            catalog.config = links;
+        }
         let result = fs::read(host.data_dir().join("links.json"))
             .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?));
         match result {
@@ -238,6 +244,16 @@ impl Plugin for Quicklinks {
             }
         }
         catalog.publish(&host);
+    }
+    fn stop(&self) {
+        let pending = {
+            let mut catalog = self.catalog.lock().unwrap();
+            catalog.stopped = true;
+            catalog.pending.take()
+        };
+        if let Some(edit) = pending {
+            let _ = edit.commit();
+        }
     }
     fn open(&self, cmd: &CommandId, _host: Host) -> Option<Box<dyn View>> {
         (cmd.0 == "create").then(|| self.editor(None, None, 0))
@@ -466,7 +482,7 @@ impl View for Editor {
         if name.error.is_some() || url.error.is_some() || keyword.error.is_some() {
             return Outcome::Done(vec![]);
         }
-        if catalog.pending {
+        if catalog.pending.is_some() {
             return hud("Saving quicklink");
         }
         let link = LinkSpec {
@@ -512,5 +528,9 @@ mod actions_props;
 mod config_props;
 #[cfg(test)]
 mod props;
+#[cfg(test)]
+mod reload_props;
+#[cfg(test)]
+mod schema_props;
 #[cfg(test)]
 mod tests;

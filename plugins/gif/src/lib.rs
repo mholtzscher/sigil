@@ -1,12 +1,16 @@
-//! Klipy GIF search for the launcher.
+//! Klipy GIF search for Sigil.
 mod provider;
+#[cfg(test)]
+mod reload_props;
+#[cfg(test)]
+mod schema_props;
 mod storage;
 #[cfg(test)]
 mod tests;
 mod view;
-use launcher_core::*;
 pub use provider::{GifItem, Page, Provider};
 use serde::{Deserialize, Serialize};
+use sigil_core::*;
 use std::{
     collections::{HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
@@ -74,7 +78,7 @@ pub fn settings_schema() -> settings::SettingsSchema {
                 key: "locale".into(),
                 label: "Locale".into(),
                 help: "Enter a two-letter code such as US or leave empty for Klipy’s default.".into(),
-                kind: FieldKind::Text,
+                kind: FieldKind::Validated { check: check_locale },
                 default: SettingValue::String(String::new()),
             },
             SettingField {
@@ -110,14 +114,17 @@ fn optional_text<'de, D: serde::Deserializer<'de>>(
 }
 fn locale<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     let value = optional_text(deserializer)?;
-    if let Some(code) = &value
-        && (code.len() != 2 || !code.bytes().all(|c| c.is_ascii_alphabetic()))
-    {
-        return Err(serde::de::Error::custom(
-            "expected an ISO alpha-2 locale (two ASCII letters)",
-        ));
+    if let Some(code) = &value {
+        check_locale(code).map_err(serde::de::Error::custom)?;
     }
     Ok(value)
+}
+fn check_locale(code: &str) -> Result<(), String> {
+    if code.is_empty() || (code.len() == 2 && code.bytes().all(|c| c.is_ascii_alphabetic())) {
+        Ok(())
+    } else {
+        Err("Enter two ASCII letters for the locale or leave it empty.".into())
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -173,9 +180,9 @@ impl Gif {
     pub fn new(mut settings: Settings) -> Self {
         settings.resolve_key(|key| std::env::var(key).ok());
         let cache = dirs::cache_dir()
-            .map(|d| d.join("launcher/gifs"))
+            .map(|d| d.join("sigil/gifs"))
             .unwrap_or_else(|| {
-                std::env::temp_dir().join(format!("launcher-{}", uuid::Uuid::new_v4()))
+                std::env::temp_dir().join(format!("sigil-{}", uuid::Uuid::new_v4()))
             });
         let provider = Arc::new(provider::Klipy::new(settings.clone()));
         Self::with_provider(settings, provider, cache)
@@ -200,6 +207,10 @@ impl Gif {
     }
 }
 impl Plugin for Gif {
+    fn start(&self, host: Host) {
+        let shared = self.0.clone();
+        host.spawn(move || shared.enforce_budget());
+    }
     fn stop(&self) {
         // Host timers cannot be unscheduled. Workers check this before starting
         // and after blocking I/O so a replaced instance cannot publish results.

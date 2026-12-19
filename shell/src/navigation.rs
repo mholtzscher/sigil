@@ -1,8 +1,8 @@
 //! Each pushed view saves its parent's editor and selection. The active editor and
 //! selection stay on Shell so all screens share the same key and action handlers.
 use crate::{Shell, state::Selection, streamer};
-use launcher_core::*;
 use rune::{TextEdit, Tx};
+use sigil_core::*;
 use std::{
     collections::{HashMap, HashSet},
     mem,

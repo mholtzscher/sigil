@@ -5,7 +5,7 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
-use launcher_core::{Effect, Event, Host, Manifest, Outcome, Payload, Plugin, Topic};
+use sigil_core::{Effect, Event, Host, Manifest, Outcome, Payload, Plugin, Topic};
 use std::{
     env,
     path::{Path, PathBuf},

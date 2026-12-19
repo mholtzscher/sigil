@@ -78,7 +78,7 @@ pub fn parse(text: &str) -> Result<Header, &'static str> {
             continue;
         };
         let comment = comment.trim_start();
-        let (map, rest) = if let Some(rest) = comment.strip_prefix("@launcher.") {
+        let (map, rest) = if let Some(rest) = comment.strip_prefix("@sigil.") {
             (&mut local, rest)
         } else if let Some(rest) = comment.strip_prefix("@raycast.") {
             (&mut ray, rest)

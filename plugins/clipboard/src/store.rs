@@ -1,7 +1,7 @@
 use super::{Job, Settings, Snapshot};
-use launcher_core::Clip;
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
+use sigil_core::Clip;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::{

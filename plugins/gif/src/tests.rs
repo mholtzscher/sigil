@@ -880,7 +880,7 @@ fn schema_defaults_and_changes_round_trip_through_toml() {
                 );
                 SettingValue::String("high".into())
             }
-            ("locale", FieldKind::Text) => SettingValue::String("fr".into()),
+            ("locale", FieldKind::Validated { .. }) => SettingValue::String("fr".into()),
             ("cache_max_mb", FieldKind::Number { integer: true, .. }) => SettingValue::Integer(42),
             _ => panic!("unexpected setting: {key}"),
         };
@@ -969,4 +969,29 @@ fn replacement_discards_in_flight_search() {
     assert_eq!(queue.wakes.load(Ordering::Relaxed), wakes);
     assert!(old.0.results.lock().unwrap().is_empty());
     assert!(!view.poll());
+}
+
+#[test]
+fn startup_queues_eviction_and_respects_zero_budget() {
+    let queue = Queue::new();
+    let cache = queue.cache_dir();
+    fs::create_dir_all(&cache).unwrap();
+    let gif = cache.join("old.gif");
+    let unrelated = cache.join("other.txt");
+    fs::write(&gif, b"gif").unwrap();
+    fs::write(&unrelated, b"text").unwrap();
+    let plugin = Gif::with_provider(
+        Settings {
+            cache_max_mb: 0,
+            ..Settings::default()
+        },
+        Arc::new(Fake::default()),
+        cache,
+    );
+    let registry = Registry::new(vec![Arc::new(plugin)], queue.clone()).unwrap();
+    registry.start();
+    assert!(gif.exists(), "startup must defer disk cleanup");
+    queue.drain();
+    assert!(!gif.exists());
+    assert!(unrelated.exists());
 }

@@ -1,4 +1,4 @@
-use launcher_core::*;
+use sigil_core::*;
 use std::{fs, thread};
 use tear_pbt::prelude::*;
 use tempfile::tempdir;

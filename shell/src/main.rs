@@ -27,12 +27,12 @@ mod symbols;
 mod toast;
 mod view;
 
-use launcher_apps::{AppRoots, Apps};
-use launcher_clipboard::{Clipboard, Settings};
-use launcher_core::Plugin;
-use launcher_uuid::Uuids;
 use rune::{App, AppSpec, WindowOptions, WindowSpec};
 use shell::Shell;
+use sigil_apps::{AppRoots, Apps};
+use sigil_clipboard::{Clipboard, Settings};
+use sigil_core::Plugin;
+use sigil_uuid::Uuids;
 use std::sync::Arc;
 
 const SIZE: (f32, f32) = (720., 560.);
@@ -41,7 +41,7 @@ const SIZE: (f32, f32) = (720., 560.);
 fn plugins(apps: impl Plugin, settings: Settings) -> Vec<Arc<dyn Plugin>> {
     vec![
         Arc::new(apps),
-        Arc::new(streamer::Launcher),
+        Arc::new(streamer::Sigil),
         Arc::new(Uuids::new()),
         Arc::new(Clipboard::new(settings)),
     ]
@@ -73,11 +73,11 @@ fn spec() -> AppSpec<Shell> {
             }),
         ],
         ..AppSpec::new(
-            "Launcher",
+            "Sigil",
             SIZE,
             || {
                 let mut all = plugins(fixture::Fixture, Settings::default());
-                all.push(Arc::new(launcher_emoji::Emoji::new(Default::default())));
+                all.push(Arc::new(sigil_emoji::Emoji::new(Default::default())));
                 Shell::new(None, all, vec![])
             },
             view::panel,
@@ -149,7 +149,7 @@ fn main() {
                     s.hide(tx)
                 }
             });
-        [WindowSpec::from_app("launcher", app).options(options)]
+        [WindowSpec::from_app("sigil", app).options(options)]
     });
 }
 

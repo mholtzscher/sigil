@@ -24,10 +24,15 @@ pub struct SettingField {
 }
 
 /// Supported controls and their constraints.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum FieldKind {
     /// Free-form text.
     Text,
+    /// Text validated by the plugin before saving.
+    Validated {
+        /// Check the entered text and return a displayable error without sensitive data.
+        check: fn(&str) -> Result<(), String>,
+    },
     /// A finite number within inclusive bounds.
     Number {
         /// Lowest permitted value.
@@ -52,6 +57,31 @@ pub enum FieldKind {
     Folder,
     /// Keyboard accelerator. Empty disables a command binding.
     Hotkey,
+}
+
+impl PartialEq for FieldKind {
+    fn eq(&self, other: &Self) -> bool {
+        use FieldKind::*;
+        match (self, other) {
+            (Validated { check: a }, Validated { check: b }) => std::ptr::fn_addr_eq(*a, *b),
+            (
+                Number { min, max, integer },
+                Number {
+                    min: lo,
+                    max: hi,
+                    integer: whole,
+                },
+            ) => (min, max, integer) == (lo, hi, whole),
+            (Choice(a), Choice(b)) => a == b,
+            (Secret { account: a }, Secret { account: b }) => a == b,
+            (Text, Text)
+            | (Toggle, Toggle)
+            | (List, List)
+            | (Folder, Folder)
+            | (Hotkey, Hotkey) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Scalar or string list that can be represented directly in TOML.
@@ -83,19 +113,26 @@ pub fn validate(schema: &SettingsSchema, key: &str, value: &SettingValue) -> Res
         (K::Text | K::Folder | K::Hotkey | K::Secret { .. }, V::String(_))
         | (K::Toggle, V::Bool(_))
         | (K::List, V::List(_)) => Ok(()),
+        (K::Validated { check }, V::String(s)) => check(s),
         (K::Choice(options), V::String(s)) => options
             .iter()
             .any(|(v, _)| v == s)
             .then_some(())
             .ok_or_else(|| "Choose an available option".into()),
         (K::Number { min, max, integer }, v) => {
-            let n = match v {
-                V::Integer(n) => *n as f64,
-                V::Float(n) if !integer => *n,
+            let in_range = match v {
+                // Round the bounds inward, never the input. Saturating casts to
+                // i128 leave even out-of-range bounds beyond either i64 endpoint.
+                V::Integer(n) => {
+                    !min.is_nan()
+                        && !max.is_nan()
+                        && (min.ceil() as i128..=max.floor() as i128).contains(&i128::from(*n))
+                }
+                V::Float(n) if !integer => n.is_finite() && (*min..=*max).contains(n),
                 _ if *integer => return Err("Expected an integer".into()),
                 _ => return Err("Expected a number".into()),
             };
-            if n.is_finite() && (*min..=*max).contains(&n) {
+            if in_range {
                 Ok(())
             } else {
                 Err(format!("Enter a value between {min} and {max}"))

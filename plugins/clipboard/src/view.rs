@@ -1,5 +1,5 @@
 use super::{Entry, Inner, Job, Snapshot};
-use launcher_core::*;
+use sigil_core::*;
 use std::sync::Arc;
 
 struct History {

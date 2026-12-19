@@ -1,9 +1,9 @@
 use super::*;
-use launcher_core::{
+use rune::{Env, Key, KeyEvent, Mods};
+use sigil_core::{
     Action, Clip, Command, CommandId, CommandRef, Effect, Host, Item, ItemRef, Manifest, Outcome,
     Payload, PluginId, Query, Shortcut, View,
 };
-use rune::{Env, Key, KeyEvent, Mods};
 use std::sync::{Mutex, mpsc};
 use tear_pbt::prelude::*;
 

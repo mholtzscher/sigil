@@ -1,4 +1,4 @@
-use launcher_core::Hit;
+use sigil_core::Hit;
 
 /// Indices are local to a snapshot; refresh resolves the old identity in the new one.
 #[derive(Default)]
@@ -51,7 +51,7 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use launcher_core::*;
+    use sigil_core::*;
     fn hit(name: &str) -> Hit {
         let action = Action::new("A", Effect::Hud("A".into()));
         Hit {

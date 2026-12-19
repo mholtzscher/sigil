@@ -1,4 +1,4 @@
-use launcher_core::*;
+use sigil_core::*;
 
 /// Stable catalog with no external launch operations.
 pub(crate) struct Fixture;
@@ -299,7 +299,7 @@ pub(crate) fn icon_scores() -> FrecencySnapshot {
         ("quicklinks", "config:0"),
         ("quicklinks", "command/create"),
         ("gif", "command/search"),
-        ("launcher", "streamer"),
+        ("sigil", "streamer"),
         ("fixture", "command/build"),
     ]
     .into_iter()
@@ -319,11 +319,11 @@ pub(crate) fn icon_scores() -> FrecencySnapshot {
 pub(crate) fn scene(shell: &mut crate::Shell, name: &str) {
     use std::sync::Arc;
     let mut plugins = crate::plugins(Fixture, Default::default());
-    let settings = launcher_gif::Settings {
+    let settings = sigil_gif::Settings {
         api_key: (name != "gif-nokey").then(|| "fixture".into()),
         ..Default::default()
     };
-    plugins.push(Arc::new(launcher_gif::Gif::with_provider(
+    plugins.push(Arc::new(sigil_gif::Gif::with_provider(
         settings,
         Arc::new(Pets {
             error: name == "gif-error",
@@ -331,10 +331,10 @@ pub(crate) fn scene(shell: &mut crate::Shell, name: &str) {
         shell.workers.cache_dir().join("gifs"),
     )));
     if name == "icons" {
-        plugins.push(Arc::new(launcher_emoji::Emoji::new(Default::default())));
-        plugins.push(Arc::new(launcher_quicklinks::Quicklinks::new(
-            launcher_quicklinks::Settings {
-                links: vec![launcher_quicklinks::LinkSpec {
+        plugins.push(Arc::new(sigil_emoji::Emoji::new(Default::default())));
+        plugins.push(Arc::new(sigil_quicklinks::Quicklinks::new(
+            sigil_quicklinks::Settings {
+                links: vec![sigil_quicklinks::LinkSpec {
                     name: "Team docs".into(),
                     url: "https://docs.example/".into(),
                     keyword: None,
@@ -352,11 +352,11 @@ pub(crate) fn scene(shell: &mut crate::Shell, name: &str) {
 struct Pets {
     error: bool,
 }
-impl launcher_gif::Provider for Pets {
-    fn search(&self, _: &str, page: u32, id: &str) -> Result<launcher_gif::Page, String> {
+impl sigil_gif::Provider for Pets {
+    fn search(&self, _: &str, page: u32, id: &str) -> Result<sigil_gif::Page, String> {
         self.trending(page, id)
     }
-    fn trending(&self, _: u32, _: &str) -> Result<launcher_gif::Page, String> {
+    fn trending(&self, _: u32, _: &str) -> Result<sigil_gif::Page, String> {
         if self.error {
             return Err("Klipy request failed (429)".into());
         }
@@ -371,14 +371,14 @@ impl launcher_gif::Provider for Pets {
             "Purple bear",
         ];
         let items = (0..16)
-            .map(|i| launcher_gif::GifItem {
+            .map(|i| sigil_gif::GifItem {
                 slug: format!("pet-{i}"),
                 title: names[i % 8].into(),
                 preview: format!("small/{}", i % 8),
                 gif: format!("large/{}", i % 8),
             })
             .collect();
-        Ok(launcher_gif::Page {
+        Ok(sigil_gif::Page {
             items,
             has_next: false,
         })
