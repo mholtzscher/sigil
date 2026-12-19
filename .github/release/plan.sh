@@ -7,16 +7,23 @@ if [[ ! -f $key || $(wc -c < "$key") != 32 ]] || cmp -s -n 32 "$key" /dev/zero; 
 fi
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("shell/Cargo.toml", "rb"))["package"]["version"])')
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-case "$CHANNEL" in
-  stable)
-    [[ -s docs/releases/$version.md ]] || { echo "Missing notes for $version" >&2; exit 1; }
-    if git show-ref --verify --quiet "refs/tags/v$version"; then
-      echo "v$version already tagged" >&2
-      exit 1
+# The action may have tagged a later merge while this push was queued.
+case "$GITHUB_EVENT_NAME" in
+  push)
+    channel=dev
+    if commit=$(git rev-parse --verify --quiet "refs/tags/v$version^{commit}") && [[ $commit == "$GITHUB_SHA" ]]; then
+      channel=stable
     fi
     ;;
-  dev) version+="-dev.${GITHUB_RUN_NUMBER:?}" ;;
-  check) ;;
+  workflow_dispatch)
+    channel=$INPUT_CHANNEL
+    [[ $channel == check || $channel == dev ]]
+    ;;
   *) exit 1 ;;
 esac
+if [[ $channel == dev ]]; then
+  patch=${version##*.}
+  version="${version%.*}.$((patch + 1))-dev.${GITHUB_RUN_NUMBER:?}"
+fi
+echo "channel=$channel" >> "$GITHUB_OUTPUT"
 echo "version=$version" >> "$GITHUB_OUTPUT"

@@ -19,6 +19,9 @@ file header and in `THIRD_PARTY_NOTICES.md`.
 **Evidence:** the repository has no workflows, tags or packaging; `shell/Cargo.toml` is at `0.1.0`.
 
 ### Proposed Solution
+> On 2026-12-19, release-please replaced the manual stable run and `docs/releases/` notes.
+> See [Releasing Sigil](../docs/releasing.md) for the current procedure.
+
 **Release.** A `Release` GitHub Actions workflow builds and publishes everything from one commit. A push to `main`
 publishes a dev build to a rolling `dev` pre-release. A manual run (`gh workflow run release.yml -f channel=stable`)
 publishes a stable build: it requires release notes at `docs/releases/<version>.md`, tags `v<version>`, and creates
@@ -210,6 +213,9 @@ Publishing replaces the whole slot. One function builds the streamer, update, lo
 
 Main entry (`shell/src/main.rs:98-117`): before `rune::is_headless()`, handle `--version` (print `sigil <v>` and
 exit 0). No other new flags.
+
+> On 2026-12-19, release-please replaced the manual stable run and `docs/releases/` notes.
+> See [Releasing Sigil](../docs/releasing.md) for the current procedure.
 
 Workflow contract (`release.yml`):
 
