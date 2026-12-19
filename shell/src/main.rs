@@ -60,6 +60,7 @@ fn spec() -> AppSpec<Shell> {
         poll: Some(Shell::poll),
         scenes: &[
             ("icons", |s| fixture::scene(s, "icons")),
+            ("quicklinks", |s| fixture::scene(s, "quicklinks")),
             ("gif-grid", |s| fixture::scene(s, "gif-grid")),
             ("gif-error", |s| fixture::scene(s, "gif-error")),
             ("gif-nokey", |s| fixture::scene(s, "gif-nokey")),

@@ -85,6 +85,9 @@ pub enum Effect {
     },
     /// Hide the panel without performing another operation.
     Close,
+    /// Return to the previous view and keep the panel open. The shell ignores a
+    /// Pop that arrives after the user has left the view that requested it.
+    Pop,
     /// Ask the shell to toggle Sigil-wide streamer mode.
     ToggleStreamerMode,
 }

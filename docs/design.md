@@ -775,3 +775,27 @@ Sigil keeps clipboard history, the GIF cache, emoji recents, frecency, and `[hot
 When you edit shortcuts in **Settings**, conflict checks include disabled plugins' commands.
 If you enter a conflict directly in `[hotkeys]`, Sigil reports a shortcut error when you turn
 the plugin back on, just as it does at startup.
+
+## Quicklinks management (approved 2026-12-19)
+
+- Core: `Effect::Pop` returns to the previous view and keeps the panel open. The shell applies a Pop only while the
+  view that was on top when its action ran is still on top, so Escape, another action, or hiding the panel drops it.
+  Navigation doesn't change the action generation, so other worker effects still apply after Escape.
+- Command "manage" titled "Manage Quicklinks" lists every link. A "Create Quicklink" row comes first when the query is
+  empty or nothing matches. The links follow in two sections, "Saved in Sigil" (links.json, in ID order) and
+  "config.toml" (file order), and an empty section is hidden. The query filters by a case-insensitive substring of the
+  name, keyword, or URL. The list refreshes whenever the catalog changes.
+- Each link in Manage has the root-search actions plus Duplicate (⌘D) and Create Quicklink (⌘N). Duplicate opens the
+  Create form with "<name> copy", the same URL and icon, and no keyword.
+- Saving from an editor opened in Manage ends with "Quicklink saved" and Pop. The "create" command and Edit from root
+  search still close the panel.
+- Delete, from root search or Manage, first pushes a confirm view with one button, `Delete “<name>”`. Confirming
+  deletes the link, shows "Quicklink deleted", and pops back.
+- Create and Edit have an optional Icon field that accepts one extended grapheme cluster, such as an emoji, checked
+  with `unicode-segmentation`. Clearing it removes the icon, and config links gain or lose their `icon` key.
+- Create and Duplicate have a "Save to" choice, Sigil (default) or config.toml, shown only when the plugin has the
+  config path. Edit never moves a link between stores. A link saved to config.toml is appended in the file's style:
+  an inline table in `links = [...]`, or a `[[plugins.quicklinks.links]]` table, which is also the form used when
+  there is no `links` key. If the file's link count differs from the loaded catalog, nothing is written and the HUD
+  says "config.toml changed — reopen Sigil".
+- Settings → Quicklinks: "Manage in Sigil" opens Manage Quicklinks.

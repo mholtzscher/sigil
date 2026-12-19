@@ -69,6 +69,8 @@ impl ShortcutKey {
 /// UI-thread owner of the panel, plugin registry and current search generation.
 pub(crate) struct Shell {
     pub generation: u64,
+    pub(super) next_frame_id: u64,
+    pub(super) action_frame: Option<u64>,
     pub streamer: bool,
     pub updates: crate::update::app::Updates,
     pub login: crate::login::Login,
@@ -145,6 +147,8 @@ impl Shell {
         let errors = Self::error_hits(errors);
         Self {
             generation: 0,
+            next_frame_id: 0,
+            action_frame: None,
             root_hits: vec![],
             revealed_root: HashSet::new(),
             revealed_commands: HashMap::new(),
@@ -234,6 +238,7 @@ impl Shell {
     }
     /// Record a real activation before dispatch so spawned work inherits its generation.
     pub fn begin_action(&mut self) {
+        self.action_frame = self.stack.last().map(|frame| frame.id);
         self.generation = self.generation.wrapping_add(1);
         self.workers
             .last_action
