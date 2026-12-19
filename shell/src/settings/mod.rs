@@ -1,6 +1,8 @@
 //! A retained, independently focused settings window. Only plain data crosses windows.
 mod desktop;
 #[cfg(test)]
+mod devtools_props;
+#[cfg(test)]
 mod github_props;
 #[cfg(test)]
 mod hotkey_props;
@@ -41,15 +43,15 @@ pub(crate) use desktop::{Desktop, desktop_plugins};
 pub(crate) const PLUGINS: [(&str, &str, &str); 9] = [
     ("apps", "Apps", "app"),
     ("clipboard", "Clipboard", "clipboard"),
+    ("devtools", "Dev Tools", "terminal"),
     ("emoji", "Emoji", "emoji"),
     ("gif", "GIFs", "gif"),
     ("github", "GitHub", "repo"),
     ("processes", "Processes", "process"),
     ("quicklinks", "Quicklinks", "link"),
     ("scripts", "Scripts", "terminal"),
-    ("uuid", "UUID", "uuid"),
 ];
-pub(crate) const SWITCH_ONLY: [&str; 3] = ["apps", "processes", "uuid"];
+pub(crate) const SWITCH_ONLY: [&str; 2] = ["apps", "processes"];
 const SIZE: (f32, f32) = (850., 680.);
 type Index = (usize, usize);
 
@@ -602,6 +604,7 @@ fn fixture() -> Preferences {
         sigil_emoji::Emoji::new(Default::default()).manifest(),
         Manifest::new("gif", "GIFs").command(sigil_core::Command::view("search", "Search GIFs")),
         crate::Processes::new().manifest(),
+        crate::DevTools::default().manifest(),
         sigil_quicklinks::Quicklinks::new(Default::default(), None).manifest(),
     ];
     let mut s = Preferences::new(manifests, &Config::default(), &toml::Table::new());
@@ -622,6 +625,7 @@ fn spec() -> AppSpec<Preferences> {
                     semver::Version::parse("0.2.1-dev.18446744073709551615+linux.x86-64.20261219")
                         .unwrap();
             }),
+            ("devtools", |s| s.page = s.page_index("devtools")),
             ("apps", |s| s.page = s.page_index("apps")),
             ("processes", |s| s.page = s.page_index("processes")),
             ("gif-disabled", |s| {

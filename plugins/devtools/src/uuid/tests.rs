@@ -1,24 +1,10 @@
 use super::*;
-use sigil_core::{PluginId, Query, Registry, Run, Services};
-use std::{path::PathBuf, sync::Arc};
-
-struct Inline;
-
-impl Services for Inline {
-    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        job()
-    }
-    fn wake(&self) {}
-    fn data_dir(&self) -> PathBuf {
-        unreachable!()
-    }
-    fn cache_dir(&self) -> PathBuf {
-        unreachable!()
-    }
-}
-
+use crate::props::Inline;
+use crate::{DevTools, Host, Plugin};
+use sigil_core::{PluginId, Query, Registry, Run};
+use std::sync::Arc;
 fn registry() -> Registry {
-    let registry = Registry::new(vec![Arc::new(Uuids::new())], Arc::new(Inline)).unwrap();
+    let registry = Registry::new(vec![Arc::new(DevTools::default())], Arc::new(Inline)).unwrap();
     registry.start();
     registry
 }
@@ -26,14 +12,19 @@ fn registry() -> Registry {
 #[test]
 fn publishes_searchable_generators() {
     let registry = registry();
-    let find = |q| registry.search_job(Query::new(q), Default::default(), 10)();
+    let find = |q| {
+        registry.search_job(Query::new(q), Default::default(), 20)()
+            .into_iter()
+            .filter(|hit| matches!(hit.item.key.as_str(), "v4" | "v7"))
+            .collect::<Vec<_>>()
+    };
     for query in ["uuid", "guid"] {
         let hits = find(query);
         assert_eq!(hits.len(), 2);
         for (hit, version, subtitle) in
             [(&hits[0], "v4", "Random"), (&hits[1], "v7", "Time-ordered")]
         {
-            assert_eq!(hit.item.plugin, PluginId("uuid"));
+            assert_eq!(hit.item.plugin, PluginId("devtools"));
             assert_eq!(hit.data.title, format!("Generate UUID {version}"));
             assert_eq!(hit.data.subtitle.as_deref(), Some(subtitle));
             assert!(matches!(hit.data.icon, Icon::Symbol("uuid")));
@@ -66,7 +57,7 @@ fn publishes_searchable_generators() {
 }
 
 fn perform(host: &Host, payload: &str) -> Effect {
-    let Outcome::Done(effects) = Uuids::new().perform(Payload(payload.into()), host) else {
+    let Outcome::Done(effects) = DevTools::default().perform(Payload(payload.into()), host) else {
         panic!("unexpected view");
     };
     let [effect] = effects.try_into().expect("expected one effect");
@@ -75,7 +66,7 @@ fn perform(host: &Host, payload: &str) -> Effect {
 
 #[test]
 fn generates_fresh_canonical_uuids_on_each_action() {
-    let host = registry().host(PluginId("uuid"));
+    let host = registry().host(PluginId("devtools"));
     for version in [4, 7] {
         for verb in ["paste", "copy"] {
             let generate = || {
@@ -101,6 +92,6 @@ fn generates_fresh_canonical_uuids_on_each_action() {
 
 #[test]
 fn unknown_payload_returns_only_a_hud() {
-    let host = registry().host(PluginId("uuid"));
+    let host = registry().host(PluginId("devtools"));
     assert!(matches!(perform(&host, "copy:v5"), Effect::Hud(_)));
 }

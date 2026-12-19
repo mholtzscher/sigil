@@ -222,6 +222,11 @@ pub trait View {
     fn detail(&self, _key: &ItemKey) -> Option<Detail> {
         None
     }
+    /// Return the language for rendering the selected item's detail text as code.
+    /// `None` keeps the default text rendering.
+    fn detail_language(&self, _key: &ItemKey) -> Option<&'static str> {
+        None
+    }
     /// Handle a view action on the UI thread and return effects or a new view.
     fn perform(&mut self, _p: Payload, _host: &Host) -> Outcome {
         Outcome::Done(Vec::new())

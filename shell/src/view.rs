@@ -7,6 +7,7 @@ use rune::{
     Color, Cx, El, Key, KeyEvent, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text,
     text_input, tok::type_,
 };
+use rune_kit::{CodeView, Kit};
 use sigil_core::{Accessory, Icon, ImageSrc, Item, Query};
 
 const RESULT_HEIGHT: f32 = 44.;
@@ -501,13 +502,20 @@ fn detail_pane(s: &Shell, detail: &CachedDetail) -> El {
         );
     }
     if !detail.markdown.is_empty() {
-        pane = pane.child(
-            text(&detail.markdown)
+        pane = pane.child(match detail.language {
+            Some(language) => CodeView::shared(detail.markdown.clone())
+                .plain()
+                .selection_color(Color::srgb(theme::SELECTION))
+                .language(language)
+                .wrap_anywhere(true)
+                .line_numbers(false)
+                .build(&Kit::neutral(true)),
+            None => text(&detail.markdown)
                 .w_full()
                 .wrap_anywhere()
                 .font(type_::BODY.lh(22.))
                 .color(Color::WHITE),
-        );
+        });
     }
     if !detail.metadata.is_empty() {
         pane = pane.child(el().w_full().h(1.).fill(Color::WHITE.alpha(0.1)));

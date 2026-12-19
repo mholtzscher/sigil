@@ -95,6 +95,7 @@ pub trait View {                                     // UI thread only
     fn poll(&mut self) -> bool { false }
     fn screen(&self) -> Screen<'_>;
     fn detail(&self, key: &ItemKey) -> Option<Detail> { None }
+    fn detail_language(&self, key: &ItemKey) -> Option<&'static str> { None }
     fn perform(&mut self, p: Payload, host: &Host) -> Outcome { Outcome::Done(Vec::new()) }
 }
 
@@ -219,15 +220,22 @@ pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_
   that matches a saved entry becomes/updates a separate in-memory incognito entry (deduped only against other
   incognito entries) and disappears when incognito ends.
 
-## plugins/uuid (added to slice 1 by user request 2026-12-18)
-- Package sigil-uuid, plugin id "uuid", `Uuids::new()` (no config). Deps: sigil-core, `uuid` crate (features v4, v7).
-- start(): publish two items: "Generate UUID v4" (subtitle "Random") and "Generate UUID v7" (subtitle "Time-ordered"),
-  keywords: uuid, guid, plus "v4"/"random" or "v7"/"time"/"sortable". Icon::Symbol("uuid") (shell falls back to a letter tile).
-- Each item's actions: primary "Paste UUID" = Run::Plugin(Payload("paste:v4"|"paste:v7")); secondary "Copy UUID"
-  (shortcut "cmd+enter") = Run::Plugin("copy:v4"|"copy:v7").
-- perform(): generate a FRESH UUID at perform time (each Enter yields a new value), lowercase hyphenated, return
-  Outcome::Done(vec![Effect::Paste(Clip::text(u))]) or Copy accordingly; unknown payload -> HUD.
-- Formats: lowercase hyphenated only. No bulk.
+## plugins/devtools
+
+- One plugin, `devtools`. In `[plugins.devtools]`, `enabled` controls the suite. The booleans
+  `uuid`, `jwt`, `timestamp`, `url`, `json`, `base64`, and `case` each control all commands for that tool.
+  All switches default to true. Remove the old UUID section manually; there is no migration.
+- Every command includes the `dev` keyword. Disabling a tool removes all its commands.
+- Generate UUID v4 (Random) or v7 (Time-ordered). Enter pastes; Cmd+Enter copies. Each action generates
+  one fresh lowercase, hyphenated UUID. Keep the `uuid` and `guid` keywords plus `v4`/`random` or `v7`/`time`/`sortable`.
+- Inspect JWT claims locally (unverified), convert timestamps, inspect URLs, encode or decode Base64, and convert case.
+- Format, minify, validate, stringify, or unstringify JSON. `unformat` aliases minify. Formatting and minification
+  change only whitespace outside strings, preserving numeric spelling, string escapes, duplicate keys, and key order.
+  JSON nesting is limited to 64 levels.
+- `View::detail_language(key)` returns `Some("json")` for JSON results (including unstringified text only when it is valid JSON), decoded JWT header and claims objects, and their nested object and array fields. Scalar JWT fields stay plain.
+  Highlighting and line wrapping leave copied and pasted text unchanged.
+- Live views accept up to 64 KiB of input. Type a single line or explicitly choose **Use Clipboard** for multiline
+  input. Results update as you type. Copy or paste the result.
 
 ## Toolchain note
 The user's environment sets RUSTUP_TOOLCHAIN=1.100.1, which overrides rust-toolchain.toml. Run every cargo command
@@ -244,8 +252,10 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Each frame/poll: call top View::poll(); redraw when true.
 - Render Screen::List { sections } with section titles; selection by ItemKey within the view; Up/Down/Enter/Cmd+K and
   action shortcuts work exactly like root (same code path; one selection/action implementation for root and views).
-  If View::detail(selected) returns Some, show a split: list left (~40%), detail pane right (markdown text rendered
-  as plain wrapped text or rune-kit markdown if trivial; image via ImageCache for ImageSrc::File; metadata rows).
+  If View::detail(selected) returns Some, show a split: list left (~40%), detail pane right (wrapped text,
+  image via ImageCache for ImageSrc::File, metadata rows). The optional `View::detail_language(key)` hint defaults
+  to None (plain text). For `json`, use Rune Kit's `CodeView` with syntax highlighting and line wrapping.
+  Masked previews always use plain text.
   Screen::Grid and Screen::Detail: render a "Not yet supported" placeholder for now (emoji slice adds Grid).
 - Executing a view item's action: Run::Effect -> same effect executor as root; Run::Plugin(p) -> View::perform(p, host)
   (NOT Registry::perform). Frecency is recorded only for root items.
@@ -601,7 +611,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Separate window (Rune WindowSpec; base on Rune's examples/settings and rune_kit controls), opened by a "Settings"
   command (plugin "sigil", Symbol "settings") and ⌘, in the panel. If Rune can't open windows after startup, create
   it hidden at launch and show/focus on demand. Sidebar: General, Hotkeys, Updates, then one page per configurable
-  plugin (title + icon), including Apps, Processes, and UUID.
+  plugin (title + icon), including Apps, Processes, and Dev Tools.
   - General: main hotkey (recorder), streamer mode toggle, launch at login (only if Rune exposes it).
   - Hotkeys: every manifest command with a shortcut recorder (click → press keys → saved; Backspace clears = disabled
     ""; Escape cancels); conflicts (same accelerator twice, incl. main hotkey) shown inline and not saved.
@@ -766,16 +776,16 @@ after 10 s if enabled.
 ## Plugin enable switch (approved 2026-12-19)
 
 The shell prepends an **Enabled** switch (`FieldKind::Toggle`) to each plugin's settings schema.
-Apps, Processes, and UUID have only this switch. The built-in `sigil` plugin stays enabled so Settings, Quit,
+Apps and Processes have only this switch. The built-in `sigil` plugin stays enabled so Settings, Quit,
 Check for Updates, streamer mode, and launch at login remain available.
 
 In `config.toml`, `enabled = false` under `[plugins.<id>]` turns the plugin off.
 Direct edits take effect at the next launch. A missing key means
 enabled. A non-boolean value is a section error. The shell reads and removes the key before the
 plugin decodes the remaining fields, so plugin crates and their `Settings` structs stay unchanged.
-`[plugins.apps]`, `[plugins.processes]`, and `[plugins.uuid]` accept only `enabled`.
+`[plugins.apps]` and `[plugins.processes]` accept only `enabled`.
 You can turn off a plugin even if its section has an error. The switch normally writes only
-`enabled`. For Apps, Processes, and UUID, it rewrites a broken section and drops unsupported keys.
+`enabled`. For Apps and Processes, it rewrites a broken section and drops unsupported keys.
 
 At startup, the shell builds the `Disabled` placeholder with an empty manifest for each disabled
 plugin. Turning the switch off calls `Registry::replace` to install the same placeholder immediately

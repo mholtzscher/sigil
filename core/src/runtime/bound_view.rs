@@ -88,6 +88,10 @@ impl View for BoundView {
         let _guard = live(&self.entry)?;
         self.inner.detail(key)
     }
+    fn detail_language(&self, key: &ItemKey) -> Option<&'static str> {
+        let _guard = live(&self.entry)?;
+        self.inner.detail_language(key)
+    }
     fn perform(&mut self, p: Payload, _: &Host) -> Outcome {
         let Some(_guard) = live(&self.entry) else {
             return applying();

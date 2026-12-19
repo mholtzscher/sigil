@@ -1,21 +1,6 @@
 use super::*;
-use sigil_core::{PluginId, Registry, Services};
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::collections::HashSet;
 use tear_pbt::prelude::*;
-
-struct Inline;
-impl Services for Inline {
-    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        job()
-    }
-    fn wake(&self) {}
-    fn data_dir(&self) -> PathBuf {
-        unreachable!()
-    }
-    fn cache_dir(&self) -> PathBuf {
-        unreachable!()
-    }
-}
 
 #[tear_pbt::test]
 fn fresh_ordered_ids() {
@@ -28,13 +13,11 @@ fn fresh_ordered_ids() {
         "paste:v7:",
     ]);
     property(gens::vec(action, 1..=80), |cx, actions| {
-        let registry = Registry::new(vec![Arc::new(Uuids)], Arc::new(Inline)).unwrap();
-        let host = registry.host(PluginId("uuid"));
         let mut seen = HashSet::new();
         let mut previous: Option<Uuid> = None;
         for action in actions {
             cx.collect(action);
-            let Outcome::Done(effects) = Uuids.perform(Payload(action.into()), &host) else {
+            let Outcome::Done(effects) = perform(Payload(action.into())) else {
                 panic!()
             };
             let text = match (action, effects.as_slice()) {
@@ -65,5 +48,7 @@ fn fresh_ordered_ids() {
             }
         }
     })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }

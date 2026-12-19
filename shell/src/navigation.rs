@@ -249,15 +249,21 @@ impl Shell {
         let Some(mut detail) = frame.view.detail(&hit.item.key) else {
             return;
         };
-        if streamer::masked(
+        let language = if streamer::masked(
             self.streamer,
             &hit.data,
             frame.revealed.contains(&hit.item.key),
         ) {
             detail.markdown = "Hidden in streamer mode".into();
             detail.image = None;
-        }
-        frame.preview = Some(detail.into());
+            None
+        } else {
+            frame.view.detail_language(&hit.item.key)
+        };
+        frame.preview = Some(CachedDetail {
+            language,
+            ..detail.into()
+        });
     }
 }
 
@@ -319,6 +325,7 @@ impl Shell {
 /// Rune can reference shared text directly, including long script output.
 pub(crate) struct CachedDetail {
     pub markdown: Rc<str>,
+    pub language: Option<&'static str>,
     pub metadata: Vec<(Rc<str>, Rc<str>)>,
     pub image: Option<ImageSrc>,
 }
@@ -326,6 +333,7 @@ impl From<Detail> for CachedDetail {
     fn from(detail: Detail) -> Self {
         Self {
             markdown: detail.markdown.into(),
+            language: None,
             metadata: detail
                 .metadata
                 .into_iter()
