@@ -1238,3 +1238,132 @@ fn gif_suggestion_prefills_editable_query_and_tracks_grid_selection() {
     assert!(preview(&rt.state).contains("Hello bear"));
     assert!(rt.find("detail").is_some());
 }
+
+#[derive(Default)]
+pub(super) struct PopView(Vec<sigil_core::Section>);
+impl sigil_core::View for PopView {
+    fn title(&self) -> &str {
+        "Pop test"
+    }
+    fn screen(&self) -> sigil_core::Screen<'_> {
+        sigil_core::Screen::List { sections: &self.0 }
+    }
+    fn poll(&mut self) -> bool {
+        if let Some(section) = self.0.first_mut()
+            && section.items[0].title == "Original link"
+        {
+            section.items[0].title = "Updated link".into();
+            return true;
+        }
+        false
+    }
+}
+
+#[test]
+fn pop_restores_and_polls_parent_before_draw() {
+    let (mut rt, host) = run_controlled(vec![]);
+
+    rt.update(move |s, tx| {
+        let id = host.plugin();
+        s.finish(id, Outcome::Done(vec![Effect::Pop]), tx);
+        assert!(s.visible && s.stack.is_empty());
+        let parent = PopView(vec![sigil_core::Section {
+            title: None,
+            items: vec![Item::new(
+                "link",
+                "Original link",
+                Action::new("Close", Effect::Close),
+            )],
+        }]);
+        s.push(id, Box::new(parent), tx);
+        assert_eq!(s.list.selected().unwrap().data.title, "Original link");
+        s.push(id, Box::<PopView>::default(), tx);
+        s.begin_action();
+        s.finish(
+            id,
+            Outcome::Done(vec![Effect::Hud("Saved".into()), Effect::Pop]),
+            tx,
+        );
+        assert_eq!(s.list.selected().unwrap().data.title, "Updated link");
+    });
+    rt.frame(0.02);
+    assert!(rt.state.visible);
+    assert_eq!(rt.state.stack.len(), 1);
+    assert!(format!("{:?}", rt.accessibility_json()).contains("Updated link"));
+    assert_eq!(rt.state.hud.as_ref().unwrap().message, "Saved");
+}
+
+#[test]
+fn worker_pop_requires_uninterrupted_view_and_action() {
+    for (transition, depth) in [
+        ("none", 1),
+        ("duplicate", 1),
+        ("escape", 1),
+        ("push", 3),
+        ("roundtrip", 2),
+        ("action", 2),
+        ("hide", 0),
+    ] {
+        let (mut rt, host) = run_controlled(vec![]);
+        let id = host.plugin();
+        let (send, jobs) = std::sync::mpsc::channel();
+        rt.state.workers.deferred.set(send).unwrap();
+        rt.update(move |s, tx| {
+            for _ in 0..2 {
+                s.push(id, Box::<PopView>::default(), tx);
+            }
+            s.begin_action();
+        });
+        let notify = host.clone();
+        host.spawn(move || {
+            if transition == "duplicate" {
+                notify.emit(vec![Effect::Pop, Effect::Pop]);
+            }
+            notify.emit(vec![Effect::Hud("Saved".into()), Effect::Pop]);
+        });
+        let job = jobs.try_recv().unwrap();
+        match transition {
+            "escape" => press(&mut rt, Key::Escape),
+            "push" | "roundtrip" => rt.update(move |s, tx| {
+                s.push(id, Box::<PopView>::default(), tx);
+                if transition == "roundtrip" {
+                    s.pop(tx);
+                }
+            }),
+            "action" => rt.state.begin_action(),
+            "hide" => rt.update(|s, tx| s.hide(tx)),
+            _ => {}
+        }
+        job();
+        if transition == "hide" {
+            let batches = rt.state.workers.drain(rt.state.generation);
+            assert!(matches!(&batches[0].2[..], [Effect::Hud(_)]));
+        } else {
+            rt.frame(0.02);
+            rt.frame(0.02);
+            assert!(rt.state.visible);
+            assert_eq!(rt.state.hud.as_ref().unwrap().message, "Saved");
+        }
+        assert_eq!(rt.state.stack.len(), depth, "{transition}");
+    }
+}
+
+#[test]
+fn worker_copy_survives_escape_from_originating_view() {
+    let (mut rt, host) = run_controlled(vec![]);
+    let id = host.plugin();
+    let (send, jobs) = std::sync::mpsc::channel();
+    rt.state.workers.deferred.set(send).unwrap();
+    rt.update(move |s, tx| {
+        s.push(id, Box::<PopView>::default(), tx);
+        s.begin_action();
+    });
+    let notify = host.clone();
+    host.spawn(move || notify.emit(vec![Effect::Copy(Clip::text("downloaded"))]));
+    let job = jobs.try_recv().unwrap();
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.stack.is_empty() && rt.state.visible);
+    job();
+    rt.frame(0.02);
+    assert_eq!(rt.take_copy_request().as_deref(), Some("downloaded"));
+}

@@ -106,6 +106,7 @@ fn validation() {
     v.set_field("name", "  ".into());
     v.set_field("url", "bad".into());
     v.set_field("keyword", "two words".into());
+    v.set_field("icon", "ab".into());
     assert!(matches!(v.submit(&r.host(ID)),Outcome::Done(e) if e.is_empty()));
     assert!(fields(&*v).iter().all(|f| f.error.is_some()));
     v.set_field("name", "New".into());
@@ -156,7 +157,8 @@ fn app_lifecycle_and_read_only_config() {
         [
             ("name", "Lookup"),
             ("url", "https://local.test"),
-            ("keyword", "local")
+            ("keyword", "local"),
+            ("icon", "")
         ]
     );
     v.set_field("name", "Renamed".into());
@@ -164,7 +166,7 @@ fn app_lifecycle_and_read_only_config() {
     assert_eq!(hits(&r, "Renamed")[0].item, app.item);
     let r = registry(&dir);
     let edited = hits(&r, "Renamed").remove(0);
-    run(&r, &edited, "Delete");
+    run(&r, &edited, "Delete").unwrap().submit(&r.host(ID));
     assert!(hits(&r, "Renamed").is_empty());
     assert!(hits(&registry(&dir), "Renamed").is_empty());
 }
@@ -272,7 +274,10 @@ fn failed_edit_and_delete_keep_published_link() {
     edit.set_field("name", "Changed".into());
     for (result, message) in [
         (edit.submit(&host), "Cannot save quicklink"),
-        (run(&r, &hit, "Delete"), "Cannot delete quicklink"),
+        (
+            run(&r, &hit, "Delete").unwrap().submit(&r.host(ID)),
+            "Cannot delete quicklink",
+        ),
     ] {
         assert!(
             matches!(result,Outcome::Done(e) if matches!(e.as_slice(),[Effect::Hud(s)] if s.starts_with(message)))
@@ -376,7 +381,7 @@ fn config_round_trip() {
                 .into_iter()
                 .map(|f| f.value)
                 .collect::<Vec<_>>(),
-            ["Portal", "https://old.test", "go"]
+            ["Portal", "https://old.test", "go", ""]
         );
         editor.set_field("name", "Updated".into());
         editor.set_field("url", "https://new.test".into());
@@ -402,8 +407,8 @@ fn config_round_trip() {
         );
         let edited = hits(&r, "Updated").remove(0);
         assert!(matches!(&edited.data.icon,Icon::Favicon(url) if url=="https://new.test"));
-        run(&r, &edited, "Delete");
-        assert!(matches!(&c.take()[..],[Effect::Hud(s)] if s=="Quicklink deleted"));
+        run(&r, &edited, "Delete").unwrap().submit(&r.host(ID));
+        assert!(matches!(&c.take()[..],[Effect::Hud(s),Effect::Pop] if s=="Quicklink deleted"));
         assert!(hits(&r, "Updated").is_empty());
         let text = fs::read_to_string(&path).unwrap();
         assert!(
@@ -435,7 +440,7 @@ fn stale_config_is_never_overwritten() {
         };
         editor.set_field("name", "New".into());
         editor.submit(&r.host(ID));
-        run(&r, &hit, "Delete");
+        run(&r, &hit, "Delete").unwrap().submit(&r.host(ID));
         let effects = c.take();
         assert_eq!(effects.len(), 2);
         for effect in effects {
@@ -609,4 +614,331 @@ fn settings_schema_leaves_links_to_the_editor() {
     assert!(settings_schema().fields.is_empty());
     let defaults: Settings = serde_json::from_str("{}").unwrap();
     assert!(defaults.links.is_empty());
+}
+
+fn manage_view(r: &Registry) -> Box<dyn View> {
+    r.open(&CommandRef {
+        plugin: ID,
+        command: CommandId("manage"),
+    })
+    .outcome
+    .unwrap()
+}
+fn sections(v: &dyn View) -> &[Section] {
+    let Screen::List { sections } = v.screen() else {
+        panic!()
+    };
+    sections
+}
+fn action(r: &Registry, v: &mut dyn View, name: &str, title: &str) -> Box<dyn View> {
+    let item = sections(v)
+        .iter()
+        .flat_map(|s| &s.items)
+        .find(|i| i.title == name)
+        .unwrap();
+    let Run::Plugin(p) = &item.actions.iter().find(|a| a.title == title).unwrap().run else {
+        panic!()
+    };
+    v.perform(p.clone(), &r.host(ID)).unwrap()
+}
+#[test]
+fn manage_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = registry(&dir);
+    let mut m = manage_view(&r);
+    assert!(!m.poll());
+    for name in ["Zulu", "Alpha"] {
+        let mut v = create(&r);
+        assert_eq!(fields(&*v).len(), 4);
+        v.set_field("name", name.into());
+        v.set_field("url", "https://local.test".into());
+        save(&r, &mut *v);
+    }
+    assert!(m.poll());
+    assert!(!m.poll());
+    let s = sections(&*m);
+    assert_eq!(
+        s.iter().map(|s| s.title.as_deref()).collect::<Vec<_>>(),
+        [None, Some("Saved in Sigil"), Some("config.toml")]
+    );
+    assert_eq!(
+        s.iter()
+            .flat_map(|s| s.items.iter().map(|i| i.title.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            "Create Quicklink",
+            "Zulu",
+            "Alpha",
+            "Lookup",
+            "Find Docs",
+            "Twin",
+            "Twin"
+        ]
+    );
+    for (q, name) in [
+        ("Lu", "Zulu"),
+        ("GO", "Lookup"),
+        ("SECOND.TEST", "Twin"),
+        ("nowhere", "Create Quicklink"),
+    ] {
+        m.set_query(q);
+        let s = sections(&*m);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].items.len(), 1);
+        assert_eq!(s[0].items[0].title, name);
+    }
+    m.set_query("go");
+    let row = &sections(&*m)[0].items[0];
+    assert!(
+        !row.actions
+            .iter()
+            .any(|a| matches!(a.title.as_ref(), "Edit" | "Delete"))
+    );
+    for (title, key) in [("Duplicate", "cmd+d"), ("Create Quicklink", "cmd+n")] {
+        assert_eq!(
+            row.actions
+                .iter()
+                .find(|a| a.title == title)
+                .unwrap()
+                .shortcut,
+            Some(Shortcut(key))
+        );
+    }
+    let mut v = action(&r, &mut *m, "Lookup", "Duplicate");
+    assert_eq!(
+        fields(&*v).into_iter().map(|f| f.value).collect::<Vec<_>>(),
+        ["Lookup copy", "https://example.org/?q={query}", "", "🔎"]
+    );
+    for bad in ["ab", "🔗🔗"] {
+        v.set_field("icon", bad.into());
+        v.submit(&r.host(ID));
+        assert_eq!(fields(&*v)[3].error.as_deref(), Some("Enter one emoji"));
+    }
+    v.set_field("icon", " 👨‍👩‍👧 ".into());
+    assert!(
+        matches!(v.submit(&r.host(ID)),Outcome::Done(e) if matches!(&e[..],[Effect::Hud(s),Effect::Pop] if s=="Quicklink saved"))
+    );
+    m.set_query("");
+    let mut v = action(&r, &mut *m, "Lookup copy", "Edit");
+    assert_eq!(fields(&*v)[3].value, "👨‍👩‍👧");
+    v.set_field("icon", " ".into());
+    assert!(
+        matches!(v.submit(&r.host(ID)),Outcome::Done(e) if matches!(&e[..],[Effect::Hud(_),Effect::Pop]))
+    );
+    assert!(m.poll());
+    assert!(matches!(sections(&*m)[1].items[2].icon, Icon::Favicon(_)));
+}
+
+#[test]
+fn config_creation_and_icons() {
+    for body in [
+        "",
+        "[plugins.quicklinks]\n",
+        "[plugins.quicklinks]\nlinks = [{ name='Old', url='https://old.test' }] # inline\n",
+        "[plugins.quicklinks]\nlinks = [\n    { name='First', url='https://first.test' },\n    # last\n    { name='Old', url='https://old.test' },\n] # inline\n",
+        "[[plugins.quicklinks.links]]\nname='Old'\nurl='https://old.test'\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, format!("# keep\n{body}").replace('\n', "\r\n")).unwrap();
+        let (r, c) = custom(&dir, "https://old.test", Some(path.clone()));
+        let mut m = manage_view(&r);
+        let mut v = action(&r, &mut *m, "Create Quicklink", "Create Quicklink");
+        assert_eq!(fields(&*v)[4].value, "sigil");
+        for (id, val) in [
+            ("target", "config"),
+            ("name", "Fresh"),
+            ("url", "https://fresh.test"),
+            ("icon", "🇺🇸"),
+            ("keyword", "freshly"),
+        ] {
+            v.set_field(id, val.into());
+        }
+        assert!(matches!(v.submit(&r.host(ID)),Outcome::Done(e) if e.is_empty()));
+        let e = c.take();
+        assert!(
+            matches!(&e[..],[Effect::Hud(s),Effect::Pop] if s=="Quicklink saved"),
+            "{e:?}"
+        );
+        assert!(m.poll());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# keep") && !text.replace("\r\n", "").contains('\n'),
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("[[plugins.quicklinks.links]]"),
+            !body.contains("# inline"),
+            "{text}"
+        );
+        if body.contains("# inline") {
+            assert!(text.contains("# inline"));
+        }
+        if body.contains("# last") {
+            assert_eq!(text.matches("# last").count(), 1);
+            assert!(
+                text.contains("url='https://old.test' },\r\n    {"),
+                "{text}"
+            );
+            assert!(text.ends_with("},\r\n] # inline\r\n"), "{text}");
+        }
+        let mut expected = vec![];
+        if body.contains("First") {
+            expected.push(("First", "https://first.test", None, None));
+        }
+        if body.contains("Old") {
+            expected.push(("Old", "https://old.test", None, None));
+        }
+        expected.push(("Fresh", "https://fresh.test", Some("freshly"), Some("🇺🇸")));
+        let saved = config::read(&path).unwrap();
+        assert_eq!(
+            saved
+                .iter()
+                .map(|l| (
+                    l.name.as_str(),
+                    l.url.as_str(),
+                    l.keyword.as_deref(),
+                    l.icon.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let copy = action(&r, &mut *m, "Fresh", "Duplicate");
+        assert_eq!(fields(&*copy)[4].value, "sigil");
+        for icon in ["🔗", ""] {
+            let mut edit = action(&r, &mut *m, "Fresh", "Edit");
+            assert_eq!(fields(&*edit).len(), 4);
+            edit.set_field("icon", icon.into());
+            edit.submit(&r.host(ID));
+            assert!(matches!(&c.take()[..], [Effect::Hud(_), Effect::Pop]));
+            assert!(m.poll());
+            let links = config::read(&path).unwrap();
+            let last = links.last().unwrap();
+            assert_eq!(last.icon.as_deref(), (!icon.is_empty()).then_some(icon));
+            assert_eq!(last.keyword.as_deref(), Some("freshly"));
+        }
+        let mut v = create(&r);
+        v.set_field("target", "config".into());
+        v.set_field("name", "Extra".into());
+        v.set_field("url", "https://extra.test".into());
+        fs::write(&path, "# removed\n").unwrap();
+        v.submit(&r.host(ID));
+        assert!(
+            matches!(&c.take()[..],[Effect::Hud(s)] if s=="config.toml changed — reopen Sigil")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# removed\n");
+    }
+}
+
+#[test]
+fn confirm_deletions() {
+    for from_manage in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[[plugins.quicklinks.links]]\nname='Portal'\nurl='https://portal.test'\n",
+        )
+        .unwrap();
+        let (r, c) = custom(&dir, "https://portal.test", Some(path));
+        let mut v = create(&r);
+        v.set_field("name", "Zebra".into());
+        v.set_field("url", "https://zebra.test".into());
+        save(&r, &mut *v);
+        let mut m = manage_view(&r);
+        for name in ["Zebra", "Portal"] {
+            let mut open = || {
+                if from_manage {
+                    action(&r, &mut *m, name, "Delete")
+                } else {
+                    run(&r, &hits(&r, name)[0], "Delete").unwrap()
+                }
+            };
+            let first = open();
+            assert_eq!(first.title(), "Delete Quicklink");
+            assert!(
+                matches!(first.screen(),Screen::Form(f) if f.fields.is_empty()&&f.submit_title==format!("Delete “{name}”"))
+            );
+            drop(first);
+            assert_eq!(hits(&r, name).len(), 1);
+            let Outcome::Done(mut e) = open().submit(&r.host(ID)) else {
+                panic!()
+            };
+            e.extend(c.take());
+            assert!(matches!(&e[..],[Effect::Hud(s),Effect::Pop] if s=="Quicklink deleted"));
+            assert!(m.poll());
+            assert!(hits(&r, name).is_empty());
+        }
+    }
+}
+
+#[test]
+fn manage_actions_and_config_keyword_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let original = b"# unchanged\r\n[plugins.quicklinks]\r\nlinks = []\r\n";
+    fs::write(&path, original).unwrap();
+    let (r, c) = custom(&dir, "https://local.test", Some(path.clone()));
+    let mut m = manage_view(&r);
+    assert_eq!(
+        sections(&*m)[0].items[0].actions.primary().shortcut,
+        Some(Shortcut("cmd+n"))
+    );
+    let mut local = create(&r);
+    for (id, value) in [
+        ("name", "Local"),
+        ("url", "https://local.test"),
+        ("keyword", "localkey"),
+    ] {
+        local.set_field(id, value.into());
+    }
+    save(&r, &mut *local);
+    assert!(m.poll());
+    let row = &sections(&*m)[1].items[0];
+    let actions = row.actions.iter().collect::<Vec<_>>();
+    assert_eq!(
+        actions
+            .iter()
+            .map(|a| (a.title.as_ref(), a.shortcut))
+            .collect::<Vec<_>>(),
+        [
+            ("Open", None),
+            ("Copy URL", Some(Shortcut("cmd+shift+c"))),
+            ("Edit", Some(Shortcut("cmd+e"))),
+            ("Delete", Some(Shortcut("ctrl+x"))),
+            ("Duplicate", Some(Shortcut("cmd+d"))),
+            ("Create Quicklink", Some(Shortcut("cmd+n")))
+        ]
+    );
+    assert!(
+        matches!(&actions[0].run,Run::Effect(Effect::OpenUrl(url)) if url=="https://local.test")
+    );
+    assert!(
+        matches!(&actions[1].run,Run::Effect(Effect::Copy(clip)) if clip.text.as_deref()==Some("https://local.test"))
+    );
+    let edit = action(&r, &mut *m, "Local", "Edit");
+    assert_eq!(edit.title(), "Edit Quicklink");
+    assert_eq!(fields(&*edit)[2].value, "localkey");
+    let delete = action(&r, &mut *m, "Local", "Delete");
+    assert!(matches!(delete.screen(),Screen::Form(f) if f.submit_title=="Delete “Local”"));
+    let duplicate = action(&r, &mut *m, "Local", "Duplicate");
+    assert_eq!(fields(&*duplicate)[0].value, "Local copy");
+    let mut v = action(&r, &mut *m, "Local", "Create Quicklink");
+    assert_eq!(v.title(), "Create Quicklink");
+    assert!(fields(&*v)[0].value.is_empty());
+    for (id, value) in [
+        ("name", "Other"),
+        ("url", "https://other.test"),
+        ("keyword", "LOCALKEY"),
+        ("target", "config"),
+    ] {
+        v.set_field(id, value.into());
+    }
+    assert!(matches!(v.submit(&r.host(ID)),Outcome::Done(e) if e.is_empty()));
+    assert_eq!(
+        fields(&*v)[2].error.as_deref(),
+        Some("Keyword already in use")
+    );
+    assert!(c.take().is_empty());
+    assert_eq!(fs::read(&path).unwrap(), original);
 }

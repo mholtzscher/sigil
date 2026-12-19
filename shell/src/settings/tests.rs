@@ -933,3 +933,46 @@ fn disabled_commands_reserve_only_their_effective_shortcuts() {
         }
     }
 }
+
+#[test]
+fn manage_button_opens_quicklinks_manager() {
+    use sigil_core::{Command, CommandId, CommandRef, Host, Plugin, PluginId, View};
+    #[derive(Default)]
+    struct Quicklinks(Mutex<Option<CommandRef>>);
+    impl Plugin for Quicklinks {
+        fn manifest(&self) -> Manifest {
+            Manifest::new("quicklinks", "Quicklinks")
+                .command(Command::view("create", "Create"))
+                .command(Command::view("manage", "Manage"))
+        }
+        fn open(&self, cmd: &CommandId, host: Host) -> Option<Box<dyn View>> {
+            *self.0.lock().unwrap() = Some(CommandRef {
+                plugin: host.plugin(),
+                command: *cmd,
+            });
+            Some(Box::<crate::tests::PopView>::default())
+        }
+    }
+    let (_dir, store) = temporary("");
+    let plugin = Arc::new(Quicklinks::default());
+    let shell = Shell::new(None, vec![plugin.clone()], vec![]);
+    let registry = shell.registry.clone();
+    let panel = App::new(crate::spec()).with_state(shell);
+    let window = app();
+    let native = Native::for_test(panel.handle(), window.handle(), registry, store);
+    let mut panel = panel.headless_runtime(crate::SIZE, Env::new(true, 1.));
+    let mut rt = window.headless_runtime(SIZE, Env::new(true, 1.));
+    rt.state.native = Some(native);
+    rt.state.page = rt.state.page_index("quicklinks");
+    rt.frame(0.);
+    rt.click_by_role("button", "Manage in Sigil");
+    rt.frame(0.02);
+    panel.frame(0.02);
+    assert_eq!(
+        *plugin.0.lock().unwrap(),
+        Some(CommandRef {
+            plugin: PluginId("quicklinks"),
+            command: CommandId("manage")
+        })
+    );
+}

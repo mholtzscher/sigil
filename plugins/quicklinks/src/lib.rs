@@ -2,6 +2,8 @@
 use sigil_core::settings::SettingsSchema;
 use sigil_core::*;
 mod config;
+mod manage;
+use unicode_segmentation::UnicodeSegmentation;
 mod template;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -49,6 +51,7 @@ enum LinkId {
 
 struct Catalog {
     path: Option<PathBuf>,
+    version: u64,
     revision: u64,
     pending: Option<Arc<config::Pending>>,
     stopped: bool,
@@ -72,7 +75,8 @@ impl Catalog {
             .chain(self.saved.links.iter().map(|(&id, l)| (LinkId::App(id), l)))
     }
 
-    fn publish(&self, host: &Host) {
+    fn publish(&mut self, host: &Host) {
+        self.version += 1;
         host.publish(
             self.links()
                 .filter_map(|(id, l)| l.item(id, self, None))
@@ -103,6 +107,29 @@ enum Operation {
     Open(Option<String>),
     Edit,
     Delete,
+    Duplicate,
+}
+fn payload(revision: u64, id: LinkId, op: Operation) -> Payload {
+    Payload(serde_json::to_string(&(revision, id, op)).unwrap().into())
+}
+#[derive(Clone, Copy)]
+enum Origin {
+    Root,
+    Manage,
+}
+impl Origin {
+    fn saved(self) -> Vec<Effect> {
+        vec![
+            Effect::Hud("Quicklink saved".into()),
+            match self {
+                Self::Root => Effect::Close,
+                Self::Manage => Effect::Pop,
+            },
+        ]
+    }
+}
+fn deleted() -> Vec<Effect> {
+    vec![Effect::Hud("Quicklink deleted".into()), Effect::Pop]
 }
 
 impl LinkSpec {
@@ -111,13 +138,7 @@ impl LinkSpec {
             LinkId::Config(i) => format!("config:{i}"),
             LinkId::App(i) => format!("app:{i}"),
         };
-        let payload = |op: Operation| {
-            Payload(
-                serde_json::to_string(&(catalog.revision, id, op))
-                    .unwrap()
-                    .into(),
-            )
-        };
+        let payload = |op| payload(catalog.revision, id, op);
         let mut url = self.url.clone();
         let mut title = self.name.clone();
         let parsed = Template::parse(&self.url);
@@ -180,6 +201,7 @@ impl LinkSpec {
 }
 
 /// Sigil plugin combining configured links with editable local links.
+#[derive(Clone)]
 pub struct Quicklinks {
     catalog: Arc<Mutex<Catalog>>,
 }
@@ -192,6 +214,7 @@ impl Quicklinks {
             catalog: Arc::new(Mutex::new(Catalog {
                 config: settings.links,
                 path: config_path,
+                version: 0,
                 revision: 0,
                 pending: None,
                 stopped: false,
@@ -201,10 +224,31 @@ impl Quicklinks {
         }
     }
 
-    fn editor(&self, id: Option<LinkId>, link: Option<&LinkSpec>, revision: u64) -> Box<dyn View> {
+    fn create(&self, origin: Origin) -> Box<dyn View> {
+        self.editor(None, None, &self.catalog.lock().unwrap(), origin)
+    }
+    fn editor(
+        &self,
+        id: Option<LinkId>,
+        link: Option<&LinkSpec>,
+        catalog: &Catalog,
+        origin: Origin,
+    ) -> Box<dyn View> {
         Box::new(Editor {
             catalog: self.catalog.clone(),
-            revision,
+            revision: catalog.revision,
+            origin,
+            target: (id.is_none() && catalog.path.is_some()).then(|| {
+                Field::dropdown(
+                    "target",
+                    "Save to",
+                    vec![
+                        ("sigil".into(), "Sigil".into()),
+                        ("config".into(), "config.toml".into()),
+                    ],
+                )
+                .value("sigil")
+            }),
             id,
             fields: [
                 Field::text("name", "Name").value(link.map_or("", |l| &l.name)),
@@ -213,6 +257,8 @@ impl Quicklinks {
                     .value(link.map_or("", |l| &l.url)),
                 Field::text("keyword", "Keyword (optional)")
                     .value(link.and_then(|l| l.keyword.as_deref()).unwrap_or_default()),
+                Field::text("icon", "Icon (optional)")
+                    .value(link.and_then(|l| l.icon.as_deref()).unwrap_or_default()),
             ],
         })
     }
@@ -226,6 +272,7 @@ impl Plugin for Quicklinks {
     fn manifest(&self) -> Manifest {
         Manifest::new("quicklinks", "Quicklinks")
             .command(Command::view("create", "Create Quicklink").icon(Icon::Symbol("link-plus")))
+            .command(Command::view("manage", "Manage Quicklinks").icon(Icon::Symbol("link")))
     }
     fn start(&self, host: Host) {
         let mut catalog = self.catalog.lock().unwrap();
@@ -256,7 +303,11 @@ impl Plugin for Quicklinks {
         }
     }
     fn open(&self, cmd: &CommandId, _host: Host) -> Option<Box<dyn View>> {
-        (cmd.0 == "create").then(|| self.editor(None, None, 0))
+        match cmd.0 {
+            "create" => Some(self.create(Origin::Root)),
+            "manage" => Some(Box::new(manage::Manage::new(self.clone()))),
+            _ => None,
+        }
     }
     fn suggest(&self, q: &Query) -> Vec<Item> {
         if q.split_keyword().is_none() {
@@ -278,40 +329,45 @@ impl Plugin for Quicklinks {
     }
 
     fn perform(&self, p: Payload, host: &Host) -> Outcome {
+        self.dispatch(p, host, Origin::Root)
+    }
+}
+impl Quicklinks {
+    fn dispatch(&self, p: Payload, host: &Host, origin: Origin) -> Outcome {
         let Ok((revision, id, op)) = serde_json::from_str::<(u64, LinkId, Operation)>(&p.0) else {
             return hud("Quicklink unavailable");
         };
-        let mut catalog = self.catalog.lock().unwrap();
+        let catalog = self.catalog.lock().unwrap();
         if revision != catalog.revision {
             return hud("Quicklink changed");
         }
         let Some(link) = catalog.get(id) else {
             return hud("Quicklink unavailable");
         };
-        if let Operation::Open(text) = op {
-            let link = link.clone();
-            drop(catalog);
-            return Arguments::open(link, text, host);
-        }
-        if matches!(id, LinkId::Config(_)) && catalog.path.is_none() {
-            return hud("Read-only quicklink");
-        }
-        if matches!(op, Operation::Edit) {
-            return Outcome::Push(self.editor(Some(id), Some(link), revision));
-        }
-        match id {
-            LinkId::Config(i) => {
+        match op {
+            Operation::Open(text) => {
+                let link = link.clone();
                 drop(catalog);
-                config::change(&self.catalog, revision, i, None, host)
+                Arguments::open(link, text, host)
             }
-            LinkId::App(i) => {
-                let mut next = catalog.saved.clone();
-                next.links.remove(&i);
-                match catalog.commit(host, next) {
-                    Ok(()) => hud("Quicklink deleted"),
-                    Err(e) => hud(format!("Cannot delete quicklink: {e}")),
-                }
+            Operation::Duplicate => {
+                let mut copy = link.clone();
+                copy.name.push_str(" copy");
+                copy.keyword = None;
+                Outcome::Push(self.editor(None, Some(&copy), &catalog, origin))
             }
+            Operation::Edit | Operation::Delete
+                if matches!(id, LinkId::Config(_)) && catalog.path.is_none() =>
+            {
+                hud("Read-only quicklink")
+            }
+            Operation::Edit => Outcome::Push(self.editor(Some(id), Some(link), &catalog, origin)),
+            Operation::Delete => Outcome::Push(Box::new(manage::Confirm {
+                catalog: self.catalog.clone(),
+                revision,
+                id,
+                name: link.name.clone(),
+            })),
         }
     }
 }
@@ -420,7 +476,9 @@ struct Editor {
     catalog: Arc<Mutex<Catalog>>,
     id: Option<LinkId>,
     revision: u64,
-    fields: [Field; 3],
+    fields: [Field; 4],
+    target: Option<Field>,
+    origin: Origin,
 }
 
 impl View for Editor {
@@ -433,19 +491,29 @@ impl View for Editor {
     }
     fn screen(&self) -> Screen<'_> {
         Screen::Form(Form {
-            fields: self.fields.to_vec(),
+            fields: self.fields.iter().chain(&self.target).cloned().collect(),
             submit_title: "Save".into(),
         })
     }
     fn set_field(&mut self, id: &str, value: String) {
-        if let Some(f) = self.fields.iter_mut().find(|f| f.id == id) {
+        if let Some(f) = self
+            .fields
+            .iter_mut()
+            .chain(&mut self.target)
+            .find(|f| f.id == id)
+        {
             f.value = value;
             f.error = None;
         }
     }
     fn submit(&mut self, host: &Host) -> Outcome {
         let mut catalog = self.catalog.lock().unwrap();
-        let [name, url, keyword] = &mut self.fields;
+        let [name, url, keyword, icon] = &mut self.fields;
+        let emoji = icon.value.trim();
+        icon.error = emoji
+            .graphemes(true)
+            .nth(1)
+            .map(|_| "Enter one emoji".into());
         let title = name.value.trim();
         let template = url.value.trim();
         let word = &keyword.value;
@@ -479,7 +547,11 @@ impl View for Editor {
         } else {
             None
         };
-        if name.error.is_some() || url.error.is_some() || keyword.error.is_some() {
+        if icon.error.is_some()
+            || name.error.is_some()
+            || url.error.is_some()
+            || keyword.error.is_some()
+        {
             return Outcome::Done(vec![]);
         }
         if catalog.pending.is_some() {
@@ -489,14 +561,18 @@ impl View for Editor {
             name: title.into(),
             url: template.into(),
             keyword: (!word.is_empty()).then(|| word.clone()),
-            icon: self
-                .id
-                .and_then(|id| catalog.get(id))
-                .and_then(|l| l.icon.clone()),
+            icon: (!emoji.is_empty()).then(|| emoji.into()),
         };
-        if let Some(LinkId::Config(i)) = self.id {
+        let change = match self.id {
+            Some(LinkId::Config(i)) => Some(config::Change::Existing(i, Some(link.clone()))),
+            None if self.target.as_ref().is_some_and(|f| f.value == "config") => {
+                Some(config::Change::Append(link.clone()))
+            }
+            _ => None,
+        };
+        if let Some(change) = change {
             drop(catalog);
-            return config::change(&self.catalog, self.revision, i, Some(link), host);
+            return config::change(&self.catalog, self.revision, change, self.origin, host);
         }
         let mut next = catalog.saved.clone();
         let id = match self.id {
@@ -516,7 +592,7 @@ impl View for Editor {
         };
         next.links.insert(id, link);
         match catalog.commit(host, next) {
-            Ok(()) => Outcome::Done(vec![Effect::Hud("Quicklink saved".into()), Effect::Close]),
+            Ok(()) => Outcome::Done(self.origin.saved()),
             Err(e) => hud(format!("Cannot save quicklink: {e}")),
         }
     }

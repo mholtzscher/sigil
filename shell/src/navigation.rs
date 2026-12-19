@@ -11,6 +11,7 @@ use std::{
 
 /// A live view and the parent state restored when it is popped.
 pub(crate) struct Frame {
+    pub(super) id: u64,
     command: Option<CommandRef>,
     generation: Option<u64>,
     pub host: Host,
@@ -68,6 +69,9 @@ impl Shell {
         view: Box<dyn View>,
         tx: &mut Tx,
     ) {
+        // Returning to this parent later must not revive a pending Pop.
+        self.action_frame = None;
+        self.next_frame_id += 1;
         self.cancel_search();
         self.hud = None;
         self.list.action = None;
@@ -79,6 +83,7 @@ impl Shell {
         let mut input = TextEdit::new(query);
         input.focused = true;
         self.stack.push(Frame {
+            id: self.next_frame_id,
             command,
             generation,
             host: self.registry.host(plugin),
@@ -127,11 +132,15 @@ impl Shell {
         self.input.focused = true;
         self.list = frame.parent_list;
         self.hud = None;
-        if self.stack.is_empty() {
+        if let Some(parent) = self.stack.last_mut() {
+            // Synchronous effects can restore a parent between polling and drawing.
+            if parent.host.is_active() {
+                parent.view.poll();
+            }
+            self.refresh_view();
+        } else {
             self.project_root();
             self.request();
-        } else {
-            self.refresh_view();
         }
         self.scroll(tx);
         self.focus_active(tx);
