@@ -609,6 +609,16 @@ fn spec() -> AppSpec<Preferences> {
     AppSpec {
         scenes: &[
             ("general", |_| {}),
+            ("updates", |s| {
+                s.page = s.page_index("updates");
+                s.version = semver::Version::new(0, 2, 1);
+            }),
+            ("updates-long-version", |s| {
+                s.page = s.page_index("updates");
+                s.version =
+                    semver::Version::parse("0.2.1-dev.18446744073709551615+linux.x86-64.20261219")
+                        .unwrap();
+            }),
             ("apps", |s| s.page = s.page_index("apps")),
             ("processes", |s| s.page = s.page_index("processes")),
             ("gif-disabled", |s| {
