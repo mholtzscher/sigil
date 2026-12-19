@@ -155,6 +155,37 @@ fn all_controls_render_and_streamer_conceals_revealed_key() {
     rt.frame(0.02);
     assert!(!format!("{:?}", rt.accessibility_json()).contains("fixture-only"));
 }
+#[test]
+fn long_secret_draft_keeps_actions_inside_settings() {
+    let mut rt = app().headless_runtime(SIZE, Env::new(true, 1.));
+    rt.update(|s, _| {
+        let index = s.index("gif", "api_key");
+        s.page = index.0;
+        let r = s.row(index);
+        r.editing = true;
+        r.edit.replace_text("k".repeat(200));
+        r.changed();
+    });
+    rt.frame(0.02);
+    let elements = rt.elements();
+    let right = |e: &rune::runtime::ElementInfo| e.rect[0] + e.rect[2];
+    let setting = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("setting-api_key"))
+        .unwrap();
+    for action in ["Cancel", "Save"] {
+        let button = elements
+            .iter()
+            .find(|e| e.role == "button" && e.accessible_name.as_deref() == Some(action))
+            .unwrap_or_else(|| panic!("no {action} button"));
+        assert!(
+            right(button) <= right(setting),
+            "{action} {:?} overflows {:?}",
+            button.rect,
+            setting.rect
+        );
+    }
+}
 #[derive(Default)]
 struct Shortcuts(Mutex<Vec<String>>);
 impl desktop::Registrar for Shortcuts {

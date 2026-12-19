@@ -143,6 +143,7 @@ fn entry(s: &Preferences, index: Index, item: Option<usize>) -> El {
         0x485160
     };
     row()
+        .min_w(0.)
         .px(10.)
         .h(34.)
         .radius(7.)
