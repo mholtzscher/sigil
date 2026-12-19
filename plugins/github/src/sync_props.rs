@@ -146,6 +146,7 @@ fn refresh_sequence() {
         gens::tuple((
             gens::constant_from(["repos", "prs", "timer", "retry", "run", "run"]),
             gens::usize_range(0..=10),
+            gens::bool(),
             gens::constant_from([
                 None,
                 None,
@@ -176,6 +177,7 @@ fn refresh_sequence() {
         // SystemTime isn't injectable. Advance apparent age by backdating the
         // startup snapshot; leave a margin for crossing a wall-clock second.
         let seed = Snapshot {
+            login: "alice".into(),
             version: if cache == "old" { 2 } else { 1 },
             fetched_at: now() - if cache == "fresh" { 1 } else { 61 },
             ..Default::default()
@@ -199,7 +201,7 @@ fn refresh_sequence() {
         let mut startup = true;
         let mut turn = 0;
         assert_eq!(t.queue.jobs.lock().unwrap().len(), 1);
-        for (action, arg, error) in steps.into_iter().chain([("run", 0, None)]) {
+        for (action, arg, bob, error) in steps.into_iter().chain([("run", 0, false, None)]) {
             let before = fs::read(&path).ok();
             let state = current.0.state();
             let pending = t.queue.jobs.lock().unwrap().len();
@@ -217,7 +219,7 @@ fn refresh_sequence() {
                     Some(Error::OrgUnavailable(_)) if pages.len() > 1 => {
                         let i = 1 + arg % (pages.len() - 1);
                         if i > 1 && cached.is_some() {
-                            cx.collect("later org fallback");
+                            cx.collect("later org failure");
                         }
                         (
                             page_call(i),
@@ -246,7 +248,7 @@ fn refresh_sequence() {
                     keys: keys.clone(),
                     failure: error.clone().map(|e| (at, e)),
                     sent: Snapshot {
-                        login: format!("viewer{turn}"),
+                        login: if bob { "bob" } else { "alice" }.into(),
                         prs: PrGroups {
                             review_requested: group(0),
                             mine: group(1),
@@ -290,6 +292,17 @@ fn refresh_sequence() {
                     (Some(Error::Unauthorized), State::Failed(Error::Unauthorized)) => {
                         cx.collect("unauthorized");
                         assert!(after.is_none());
+                    }
+                    (Some(e), actual)
+                        if at > 1
+                            && cached.as_ref().is_some_and(|old| old.login != f.sent.login) =>
+                    {
+                        cx.collect("changed login");
+                        assert!(
+                            matches!(actual, State::Failed(got) if got == &e),
+                            "old account still visible"
+                        );
+                        assert!(!path.exists(), "old account still on disk");
                     }
                     (Some(e), actual) if e != Error::Unauthorized => {
                         cx.collect("failed");
@@ -351,8 +364,10 @@ fn refresh_sequence() {
     })
     .cover("committed", 5.)
     .cover("failed", 2.)
+    .cover("changed login", 1.)
+    .cover("retained", 1.)
     .cover("capped", 1.)
-    .cover("later org fallback", 0.5)
+    .cover("later org failure", 0.5)
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();

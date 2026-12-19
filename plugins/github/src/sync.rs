@@ -187,11 +187,18 @@ impl Sync {
                 sync.load(&worker);
                 sync.schedule(&worker);
             }
-            let result = sync.fetch();
+            let mut viewer = None;
+            let result = sync.fetch(&mut viewer);
             if sync.stopped() {
                 return;
             }
-            if matches!(result, Err(Error::Unauthorized)) {
+            let discard = matches!(result, Err(Error::Unauthorized))
+                || (result.is_err()
+                    && matches!(
+                        (viewer, sync.state().as_ref()),
+                        (Some(login), State::Ready { snapshot, .. }) if login != snapshot.login
+                    ));
+            if discard {
                 sync.remove_catalog(&worker);
             } else if let Ok(snapshot) = &result
                 && let Ok(bytes) = serde_json::to_vec(snapshot)
@@ -206,7 +213,7 @@ impl Sync {
             }
             let mut catalog = sync.catalog.lock().unwrap();
             catalog.state = Arc::new(match result {
-                Err(Error::Unauthorized) => State::Failed(Error::Unauthorized),
+                Err(e) if discard => State::Failed(e),
                 Ok(snapshot) => State::Ready {
                     snapshot: Arc::new(snapshot),
                     error: None,
@@ -241,7 +248,7 @@ impl Sync {
         }
     }
 
-    fn fetch(&self) -> Result<Snapshot, Error> {
+    fn fetch(&self, viewer: &mut Option<String>) -> Result<Snapshot, Error> {
         // Cancellation discards the result in enqueue, including this local error.
         let check = || {
             if self.stopped() {
@@ -252,6 +259,7 @@ impl Sync {
         };
         check()?;
         let login = self.provider.viewer()?;
+        *viewer = Some(login.clone());
         let mut repos = Vec::new();
         let mut names = HashSet::new();
         for org in std::iter::once(None).chain(self.orgs.iter().map(Some)) {

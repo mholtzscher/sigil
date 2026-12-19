@@ -838,9 +838,10 @@ the plugin back on, just as it does at startup.
   `FORBIDDEN`. It skips null nodes. Other GraphQL errors and malformed or oversized data give
   `Decode` (“Unexpected response from GitHub”).
 - Without a token, the plugin leaves `catalog.json` untouched and makes no requests. **Add a GitHub token**
-  opens Sigil settings. Only `Unauthorized` deletes the catalog and drops visible results. Other failures keep
-  the previous snapshot and prepend **Couldn't refresh:** with the error. Without a snapshot the view shows
-  **Loading from GitHub…** or the error alone. **Retry** bypasses the age check.
+  opens Sigil settings. `Unauthorized` drops visible results and deletes `catalog.json`.
+  If a refresh fails after authenticating a different login, the plugin does the same. Other failures keep the previous snapshot and prepend **Couldn't refresh:** with the
+  error. Without a snapshot the view shows **Loading from GitHub…** or the error alone. **Retry**
+  bypasses the age check.
 - Both views filter locally with `nucleo-matcher`, hide empty sections and rebuild on query changes or
   when `poll()` sees new state. Enter opens the item in your browser. `cmd+shift+c` copies its URL.
 - Repository rows show `owner/name`, description and **Private** and **Fork** tags as applicable.
