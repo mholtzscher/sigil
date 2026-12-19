@@ -597,3 +597,39 @@ impl Plugin for StartedGitHub {
         self.0.stop();
     }
 }
+
+pub(crate) fn search(shell: &mut crate::Shell, query: &str) {
+    shell.shown();
+    shell.input = rune::TextEdit::new(query);
+    shell.input.focused = true;
+}
+
+pub(crate) fn tool(shell: &mut crate::Shell, command: &'static str) {
+    let query = match command {
+        "jwt" => "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMiLCJuYW1lIjoiQWRhIn0.ZGVtbw",
+        "timestamp" => "1735689600",
+        "url" => "https://docs.example.org/guides/search?q=rust+apps&lang=en#results",
+        "format-json" | "validate-json" | "stringify-json" => {
+            r#"{"name":"Sigil","tools":["JSON","URL"]}"#
+        }
+        "minify-json" => r#"{ "name": "Sigil", "enabled": true }"#,
+        "unstringify-json" => r#""{\"name\":\"Sigil\"}""#,
+        "encode-base64" => "Hello, Sigil!",
+        "decode-base64" => "SGVsbG8sIFNpZ2lsIQ==",
+        "case" => "Search developer tools",
+        _ => unreachable!(),
+    };
+    shell.registry.start();
+    shell.shown();
+    let mut tx = rune::Tx::default();
+    assert!(shell.open_command(
+        CommandRef {
+            plugin: PluginId("devtools"),
+            command: CommandId(command),
+        },
+        &mut tx
+    ));
+    shell.input = rune::TextEdit::new(query);
+    shell.input.focused = true;
+    shell.changed(&mut tx);
+}

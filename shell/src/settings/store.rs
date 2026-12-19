@@ -74,6 +74,7 @@ pub(super) fn schema(id: &str) -> SettingsSchema {
     }
     let mut schema = match id {
         "clipboard" => sigil_clipboard::settings_schema(),
+        "devtools" => sigil_devtools::settings_schema(),
         "emoji" => sigil_emoji::settings_schema(),
         "gif" => sigil_gif::settings_schema(),
         "github" => sigil_github::settings_schema(),
@@ -177,7 +178,11 @@ pub(super) fn plugin(
     match id {
         "apps" => return Arc::new(crate::Apps::new(crate::AppRoots::platform_default())),
         "processes" => return Arc::new(crate::Processes::new()),
-        "uuid" => return Arc::new(crate::Uuids::new()),
+        "devtools" => {
+            if let Some(settings) = config.devtools.take() {
+                return Arc::new(crate::DevTools::new(settings));
+            }
+        }
         "clipboard" => {
             return Arc::new(sigil_clipboard::Clipboard::new(std::mem::take(
                 &mut config.clipboard,
@@ -432,7 +437,7 @@ fn conflict_manifest(m: &Manifest) -> &Manifest {
     use std::sync::OnceLock;
     static FALLBACKS: [OnceLock<Manifest>; PLUGINS.len()] =
         [const { OnceLock::new() }; PLUGINS.len()];
-    if m.commands.is_empty()
+    if (m.commands.is_empty() || m.id.0 == "devtools")
         && let Some(i) = PLUGINS.iter().position(|&(id, _, _)| id == m.id.0)
     {
         return FALLBACKS[i]

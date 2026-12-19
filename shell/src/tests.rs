@@ -1367,3 +1367,94 @@ fn worker_copy_survives_escape_from_originating_view() {
     rt.frame(0.02);
     assert_eq!(rt.take_copy_request().as_deref(), Some("downloaded"));
 }
+
+#[tear_pbt::test]
+fn devtools_new_results_select_copy_and_require_a_fresh_reveal() {
+    use tear_pbt::prelude::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Type,
+        Clipboard,
+        Reopen,
+    }
+    use Step::*;
+
+    let steps = gens::vec(gens::constant_from([Type, Clipboard, Reopen]), 1..=4);
+    property(steps, |_, steps| {
+        let cmd = sigil_core::CommandRef {
+            plugin: PluginId("devtools"),
+            command: sigil_core::CommandId("decode-base64"),
+        };
+        let mut shell = Shell::new(None, vec![Arc::new(DevTools::default())], vec![]);
+        shell.registry.start();
+        shell.streamer = true;
+        let mut tx = rune::Tx::default();
+        shell.show_command(cmd, &mut tx);
+        let mut typed = String::new();
+        for (i, step) in steps.into_iter().enumerate() {
+            // Reopening in the same panel must not restore the previous reveal.
+            if matches!(step, Reopen) || (matches!(step, Clipboard) && !typed.is_empty()) {
+                assert!(shell.pop(&mut tx));
+                assert!(shell.open_command(cmd, &mut tx));
+                typed.clear();
+            }
+            let (input, decoded) = if i % 2 == 0 {
+                ("YWJj", "abc")
+            } else {
+                ("ZGVm", "def")
+            };
+            let expected = match step {
+                Type | Reopen => {
+                    shell.input.text.push_str(input);
+                    shell.changed(&mut tx);
+                    typed.push_str(decoded);
+                    typed.as_str()
+                }
+                Clipboard => {
+                    let board = shell.workers.fixture_clipboard.as_ref().unwrap();
+                    board.set_offer(
+                        rune::clipboard::ClipboardOffer::new()
+                            .mime("text/plain;charset=utf-8", input.as_bytes().to_vec()),
+                    );
+                    if shell.list.hits.len() > 1 {
+                        shell.list.step(true);
+                    }
+                    assert_eq!(shell.list.selected().unwrap().data.title, "Use Clipboard");
+                    shell.submit(&mut tx);
+                    shell.poll(0.02, &mut tx);
+                    decoded
+                }
+            };
+            let selected = &shell.list.selected().unwrap().data;
+            assert_eq!(selected.actions.primary().title, "Copy");
+            assert_eq!(selected.title, "Result ••••••");
+            assert_eq!(preview(&shell), "Hidden in streamer mode");
+            assert!(shell.shortcut(
+                &KeyEvent {
+                    key: Key::Command('r'),
+                    mods: Mods {
+                        shift: true,
+                        ..Mods::CMD
+                    },
+                },
+                &mut tx
+            ));
+            assert_eq!(preview(&shell), expected);
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+
+    fn preview(shell: &Shell) -> &str {
+        &shell
+            .stack
+            .last()
+            .unwrap()
+            .preview
+            .as_ref()
+            .unwrap()
+            .markdown
+    }
+}

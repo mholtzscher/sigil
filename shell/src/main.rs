@@ -39,8 +39,8 @@ use shell::Shell;
 use sigil_apps::{AppRoots, Apps};
 use sigil_clipboard::{Clipboard, Settings};
 use sigil_core::Plugin;
+use sigil_devtools::DevTools;
 use sigil_processes::Processes;
-use sigil_uuid::Uuids;
 use std::sync::Arc;
 
 const SIZE: (f32, f32) = (720., 560.);
@@ -50,16 +50,37 @@ fn plugins(apps: impl Plugin, settings: Settings) -> Vec<Arc<dyn Plugin>> {
     vec![
         Arc::new(apps),
         Arc::new(streamer::Sigil),
-        Arc::new(Uuids::new()),
+        Arc::new(DevTools::default()),
         Arc::new(Clipboard::new(settings)),
     ]
 }
 
 fn spec() -> AppSpec<Shell> {
     AppSpec {
-        setup: Some(Shell::setup),
+        setup: Some(|s, wake| {
+            s.setup(wake);
+            // A scene can open a view before setup collects the initial root search.
+            if !s.stack.is_empty() {
+                s.refresh_view();
+            }
+        }),
         poll: Some(Shell::poll),
         scenes: &[
+            ("dev", |s| fixture::search(s, "dev")),
+            ("uuid", |s| fixture::search(s, "uuid")),
+            ("dev-jwt", |s| fixture::tool(s, "jwt")),
+            ("dev-timestamp", |s| fixture::tool(s, "timestamp")),
+            ("dev-url", |s| fixture::tool(s, "url")),
+            ("dev-format-json", |s| fixture::tool(s, "format-json")),
+            ("dev-minify-json", |s| fixture::tool(s, "minify-json")),
+            ("dev-validate-json", |s| fixture::tool(s, "validate-json")),
+            ("dev-stringify-json", |s| fixture::tool(s, "stringify-json")),
+            ("dev-unstringify-json", |s| {
+                fixture::tool(s, "unstringify-json")
+            }),
+            ("dev-encode-base64", |s| fixture::tool(s, "encode-base64")),
+            ("dev-decode-base64", |s| fixture::tool(s, "decode-base64")),
+            ("dev-case", |s| fixture::tool(s, "case")),
             ("icons", |s| fixture::scene(s, "icons")),
             ("quicklinks", |s| fixture::scene(s, "quicklinks")),
             ("gif-grid", |s| fixture::scene(s, "gif-grid")),
