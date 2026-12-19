@@ -304,6 +304,18 @@ impl Desktop {
             }
         }));
     }
+    pub(crate) fn login(&self, result: &Result<LoginItemStatus, String>) {
+        if let Some(window) = &self.window {
+            let result = result.clone();
+            window.update(move |s, _| match result {
+                Ok(status) => s.login = status,
+                Err(message) => {
+                    s.login = LoginItemStatus::Unsupported;
+                    s.notice = Some(message);
+                }
+            });
+        }
+    }
     pub(crate) fn streamer(&self, on: bool) {
         if let Some(window) = &self.window {
             window.update(move |s, _| s.set_streamer(on));
@@ -518,10 +530,7 @@ impl Preferences {
     }
     fn refresh_status(&self) {
         let Some(n) = &self.native else { return };
-        n.dispatch(|window| {
-            let status = rune::login_item_status();
-            window.update(move |s, _| s.login = status);
-        });
+        n.panel.update(|s, _| s.request_login(None));
         for (p, page) in self.pages.iter().enumerate() {
             for (i, f) in page.schema.fields.iter().enumerate() {
                 if let K::Secret { account } = &f.kind {
@@ -551,17 +560,7 @@ impl Preferences {
     pub(super) fn toggle_login(&mut self) {
         let enabled = !self.login.is_enabled();
         if let Some(n) = &self.native {
-            n.dispatch(move |window| {
-                let result = rune::set_login_item(enabled);
-                window.update(move |s, _| match result {
-                    Ok(status) => s.login = status,
-                    Err(_) => {
-                        s.notice = Some(
-                            "Could not change launch at login. Check system permissions.".into(),
-                        )
-                    }
-                });
-            });
+            n.panel.update(move |s, _| s.request_login(Some(enabled)));
         } else {
             self.login = if enabled {
                 LoginItemStatus::Enabled

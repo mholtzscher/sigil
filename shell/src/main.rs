@@ -12,6 +12,7 @@ mod fixture;
 mod form;
 #[cfg(test)]
 mod form_props;
+mod login;
 mod navigation;
 #[cfg(test)]
 mod navigation_props;
@@ -27,6 +28,7 @@ mod streamer;
 mod streamer_props;
 mod symbols;
 mod toast;
+mod update;
 mod view;
 
 use rune::{App, AppSpec, WindowOptions, WindowSpec};
@@ -99,6 +101,10 @@ fn options() -> WindowOptions {
 }
 
 fn main() {
+    if std::env::args_os().skip(1).any(|arg| arg == "--version") {
+        println!("sigil {}", update::running_version());
+        return;
+    }
     if rune::is_headless() && std::env::args().any(|arg| arg == "--settings-fixture") {
         settings::headless();
         return;
@@ -146,11 +152,13 @@ fn main() {
         let app = app
             .init(move || {
                 let mut shell = Shell::new(Some(handle), plugins, config.errors);
+                shell.updates.settings = config.updates;
                 shell.toast = Some(toast);
                 shell.desktop = Some(desktop);
                 shell.capture_enabled = capture_enabled;
                 shell
             })
+            .on_quit(Shell::install_on_quit)
             .on_focus(|s, focused, tx| {
                 if !focused && s.visible {
                     s.hide(tx)

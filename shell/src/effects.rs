@@ -67,6 +67,17 @@ impl Shell {
             }
             return;
         }
+        if item.plugin == crate::streamer::ID
+            && let Run::Plugin(payload) = &run
+        {
+            self.list.action = None;
+            match payload.0.as_ref() {
+                crate::update::app::CHECK => return self.check_updates(true, tx),
+                crate::update::app::RESTART => return self.restart_to_update(),
+                crate::login::LOGIN => return self.login_job(true),
+                _ => {}
+            }
+        }
         let mut root_generation = None;
         let outcome = match run {
             Run::Effect(e) => Outcome::Done(vec![e]),

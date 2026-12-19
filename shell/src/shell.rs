@@ -70,6 +70,8 @@ impl ShortcutKey {
 pub(crate) struct Shell {
     pub generation: u64,
     pub streamer: bool,
+    pub updates: crate::update::app::Updates,
+    pub login: crate::login::Login,
     pub root_hits: Vec<Hit>,
     pub revealed_root: HashSet<ItemRef>,
     pub revealed_commands: HashMap<CommandRef, HashSet<ItemKey>>,
@@ -146,6 +148,8 @@ impl Shell {
             root_hits: vec![],
             revealed_root: HashSet::new(),
             revealed_commands: HashMap::new(),
+            updates: crate::update::app::Updates::new(fixture),
+            login: Default::default(),
             streamer: crate::streamer::load(&workers.data_dir()),
             seed: None,
             capture: Default::default(),
@@ -212,7 +216,9 @@ impl Shell {
         self.setup_images(wake.clone());
         let _ = self.workers.wake.set(wake);
         self.registry.start();
-        self.publish_streamer();
+        self.publish_sigil();
+        self.start_updates();
+        self.login_job(false);
         if let Some(seed) = self.seed.take() {
             seed(self);
         }
@@ -401,7 +407,7 @@ impl Shell {
     pub fn poll(&mut self, _: f64, tx: &mut Tx) -> bool {
         let popped = self.pop_replaced(tx);
         let emitted = self.workers.drain(self.generation);
-        let changed = !emitted.is_empty();
+        let changed = self.collect_updates(tx) | self.collect_login(tx) | !emitted.is_empty();
         for (_, plugin, effects) in emitted {
             self.finish(plugin, Outcome::Done(effects), tx);
         }
