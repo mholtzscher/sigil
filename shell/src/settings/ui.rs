@@ -376,7 +376,7 @@ pub(super) fn view(s: &Preferences, _: &mut Cx<Preferences>) -> El {
                 .mb(18.),
         );
     for (i, tab) in s.pages.iter().enumerate() {
-        if i == 2 {
+        if tab.id == PLUGINS[0].0 {
             nav = nav.child(small("Plugins").ml(10.).mt(18.).mb(5.));
         }
         let active = s.page == i;

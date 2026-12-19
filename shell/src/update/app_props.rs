@@ -259,7 +259,7 @@ fn update_sequence() {
                             manual = true;
                             rt.update(|s, tx| s.check_updates(true, tx));
                         } else {
-                            event(&mut rt, Event::Due(id));
+                            rt.update(|s, tx| s.check_updates(false, tx));
                         }
                         if pending.is_none() {
                             pending = Some(jobs.try_recv().unwrap());
@@ -275,11 +275,51 @@ fn update_sequence() {
                         std::thread::spawn(jobs.try_recv().unwrap()).join().unwrap();
                     }
                     Switch => {
-                        let c = &mut rt.state.updates.settings.channel;
-                        *c = match c {
+                        let mut settings = rt.state.updates.settings;
+                        settings.channel = match settings.channel {
                             Channel::Stable => Channel::Dev,
                             Channel::Dev => Channel::Stable,
                         };
+                        if rt.state.updates.offer.is_none() {
+                            rt.state.updates.etag = Some("old".into());
+                        }
+                        if pending.is_some() {
+                            event(&mut rt, Event::Downloading(id, newer(1)));
+                            rt.state.hud = None;
+                        }
+                        rt.state.apply_update_settings(settings);
+                        assert!(rt.state.updates.offer.is_none());
+                        assert!(rt.state.updates.etag.is_none());
+                        assert_eq!(rt.state.updates.scheduled_delay, Some(10));
+                        catalog(&rt.state);
+                        rt.state.updates.fetch.feed = match settings.channel {
+                            Channel::Stable => |channel, tag| {
+                                assert_eq!((channel, tag), (Channel::Stable, None));
+                                Ok(FeedResponse::Missing)
+                            },
+                            Channel::Dev => |channel, tag| {
+                                assert_eq!((channel, tag), (Channel::Dev, None));
+                                Ok(FeedResponse::Missing)
+                            },
+                        };
+                        std::thread::spawn(jobs.try_recv().unwrap()).join().unwrap();
+                        collect(&mut rt);
+                        if let Some(old) = pending.take() {
+                            assert!(jobs.try_recv().is_err(), "overlapping checks");
+                            drop(old);
+                            event(&mut rt, Event::Done(id, Ok(Outcome::New(Offer::Staged {
+                                version: newer(1),
+                                staged: "superseded".into(),
+                            }))));
+                            assert!(rt.state.updates.offer.is_none());
+                            assert!(rt.state.hud.is_none());
+                        }
+                        assert!(matches!(rt.state.updates.phase, Phase::Checking));
+                        std::thread::spawn(jobs.try_recv().unwrap()).join().unwrap();
+                        collect(&mut rt);
+                        assert!(matches!(rt.state.updates.phase, Phase::Idle));
+                        drop(jobs.try_recv().unwrap());
+                        manual = false;
                     }
                     Stage | DownloadError | VerificationError | Missing => {
                         let Some(job) = pending.take() else { continue };
@@ -403,6 +443,8 @@ fn update_sequence() {
             }
         },
     )
+    .slow_case_ms(Some(5_000))
+    .total_generation_timeout_ms(Some(60_000))
     .cover("coalesced", 2.)
     .cover("staged", 2.)
     .cover("failed restart", 0.2)
@@ -526,4 +568,45 @@ fn failed_restart_does_not_overlap_checks() {
         assert!(jobs.try_recv().is_err());
     })
     .check();
+}
+
+#[test]
+fn live_automatic_checks() {
+    for enable_during_check in [false, true] {
+        let (mut rt, jobs) = fixture(None);
+        let on = rt.state.updates.settings;
+        let off = UpdateSettings { check: false, ..on };
+        rt.state.start_updates();
+        let stale = jobs.try_recv().unwrap();
+        rt.state.apply_update_settings(off);
+        std::thread::spawn(stale).join().unwrap();
+        collect(&mut rt);
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(rt.state.updates.scheduled_delay, None);
+
+        rt.update(|s, tx| s.check_updates(true, tx));
+        let manual = jobs.try_recv().unwrap();
+        if enable_during_check {
+            rt.state.apply_update_settings(on);
+        }
+        std::thread::spawn(manual).join().unwrap();
+        collect(&mut rt);
+        assert!(rt.state.hud.is_some());
+        if !enable_during_check {
+            assert!(jobs.try_recv().is_err());
+            rt.state.apply_update_settings(on);
+        }
+        rt.state.apply_update_settings(on);
+        assert_eq!(rt.state.updates.scheduled_delay, Some(10));
+        let timer = jobs.try_recv().unwrap();
+        assert!(jobs.try_recv().is_err());
+        std::thread::spawn(timer).join().unwrap();
+        collect(&mut rt);
+        let automatic = jobs.try_recv().unwrap();
+        rt.state.apply_update_settings(off);
+        std::thread::spawn(automatic).join().unwrap();
+        collect(&mut rt);
+        assert!(matches!(rt.state.updates.phase, Phase::Idle));
+        assert!(jobs.try_recv().is_err());
+    }
 }

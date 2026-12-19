@@ -23,7 +23,7 @@ pub(crate) struct Config {
     pub section_errors: HashMap<String, String>,
     pub errors: Vec<String>,
 }
-#[derive(serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UpdateSettings {
     pub channel: crate::update::feed::Channel,
@@ -180,15 +180,13 @@ impl Config {
         }
         if let Some(value) = table.remove("updates") {
             if !value.is_table() {
-                config.errors.push("Expected an [updates] table".into());
+                config.section_error("updates", "Expected an [updates] table".into());
             } else if value.get("channel").is_some_and(|v| !v.is_str()) {
-                config
-                    .errors
-                    .push("[updates] channel must be a string".into());
+                config.section_error("updates", "[updates] channel must be a string".into());
             } else {
                 match value.try_into() {
                     Ok(settings) => config.updates = settings,
-                    Err(e) => config.errors.push(format!("[updates] {}", e.message())),
+                    Err(e) => config.section_error("updates", format!("[updates] {}", e.message())),
                 }
             }
         }

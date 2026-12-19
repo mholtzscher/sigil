@@ -22,6 +22,8 @@ impl store::Vault for Memory {
 enum Edit {
     Limit(i64),
     Apps,
+    Channel(&'static str),
+    Check(bool),
     Locale(&'static str),
     Main(&'static str),
     Command(&'static str),
@@ -35,6 +37,8 @@ impl Edit {
     fn request(self, apps: &[String]) -> (&'static str, &'static str, Change, bool) {
         let text = |s: &str| Change::Field(V::String(s.into()));
         match self {
+            Channel(s) => ("updates", "channel", text(s), matches!(s, "stable" | "dev")),
+            Check(b) => ("updates", "check", Change::Field(V::Bool(b)), true),
             Limit(n) => (
                 "clipboard",
                 "max_entries",
@@ -62,6 +66,8 @@ impl Edit {
     }
     fn check(self, c: &Config, raw: &toml::Table, apps: &[String]) {
         match self {
+            Channel(s) => assert_eq!(raw["updates"]["channel"].as_str(), Some(s)),
+            Check(b) => assert_eq!(c.updates.check, b),
             Limit(n) => {
                 assert_eq!(
                     raw["plugins"]["clipboard"]["max_entries"].as_integer(),
@@ -116,10 +122,10 @@ fn unrelated(mut raw: toml::Table, page: &str, key: &str, broken: bool) -> toml:
         "general" => {
             raw.remove(key);
         }
-        "hotkeys" if broken => {
+        "hotkeys" | "updates" if broken => {
             raw.remove(page);
         }
-        "hotkeys" => {
+        "hotkeys" | "updates" => {
             raw[page].as_table_mut().unwrap().remove(key);
         }
         _ if broken => {
@@ -132,9 +138,14 @@ fn unrelated(mut raw: toml::Table, page: &str, key: &str, broken: bool) -> toml:
     raw
 }
 
-const SECTIONS: [(&str, &str, &str); 4] = [
+const SECTIONS: [(&str, &str, &str); 5] = [
     ("general", "hotkey = 'alt+space'", "hotkey = false"),
     ("hotkeys", "hotkeys = { keep = 'alt+k' }", "hotkeys = 123"),
+    (
+        "updates",
+        "[updates]\nchannel = 'stable' # track\ncheck = true",
+        "[updates]\nchannel = 1",
+    ),
     (
         "clipboard",
         "[plugins.clipboard]\nmax_age_days  = 7 # days\nignore_apps=['old']",
@@ -176,7 +187,9 @@ fn check_format(before: &str, after: &str, page: &str, key: &str, broken: bool) 
     // be replaced in full. Other assignments must survive byte for byte.
     let mut section = "general";
     for line in before.lines() {
-        if let Some(id) = line
+        if line == "[updates]" {
+            section = "updates";
+        } else if let Some(id) = line
             .strip_prefix("[plugins.")
             .and_then(|s| s.split(']').next())
         {
@@ -184,7 +197,8 @@ fn check_format(before: &str, after: &str, page: &str, key: &str, broken: bool) 
         }
         let name = line.split('=').next().unwrap().trim();
         if (page == "hotkeys" && matches!(name, "hotkeys" | "\"test.run\""))
-            || (section == page && (name == key || (broken && matches!(page, "clipboard" | "gif"))))
+            || (section == page
+                && (name == key || (broken && matches!(page, "clipboard" | "gif" | "updates"))))
         {
             continue;
         }
@@ -201,6 +215,11 @@ fn edits_preserve_the_latest_document() {
         gens::tuple((
             gens::constant_from(["save", "save", "external", "changed"]),
             gens::constant_from([
+                Channel("dev"),
+                Channel("stable"),
+                Channel("beta"),
+                Check(false),
+                Check(true),
                 Limit(-1),
                 Limit(0),
                 Limit(2),
@@ -229,7 +248,7 @@ fn edits_preserve_the_latest_document() {
     );
     let report = property(
         (
-            gens::u8_range(0..=15),
+            gens::u8_range(0..=31),
             gens::constant_from(["\n", "\r\n"]),
             gens::constant_from([true, false]),
             steps,

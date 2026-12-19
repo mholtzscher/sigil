@@ -1,4 +1,5 @@
 use super::*;
+use crate::update::feed::Channel;
 use rune::{Env, Key};
 use std::{fs, sync::Mutex};
 use store::Vault;
@@ -21,7 +22,7 @@ pub(super) fn scratch() -> tempfile::TempDir {
         .or_else(|_| tempfile::tempdir())
         .unwrap()
 }
-fn temporary(text: &str) -> (tempfile::TempDir, Store) {
+pub(super) fn temporary(text: &str) -> (tempfile::TempDir, Store) {
     let dir = scratch();
     let path = dir.path().join("config.toml");
     fs::write(&path, text).unwrap();
@@ -139,6 +140,10 @@ fn all_controls_render_and_streamer_conceals_revealed_key() {
     for (p, labels) in [
         ("general", &["Show Sigil"][..]),
         (
+            "updates",
+            &["Release channel", "Stable", "Dev", "Check automatically"],
+        ),
+        (
             "test",
             &["Toggle test", "Folder test", "Number test", "List test"],
         ),
@@ -147,6 +152,11 @@ fn all_controls_render_and_streamer_conceals_revealed_key() {
         rt.update(move |s, _| s.page = s.page_index(p));
         rt.frame(0.02);
         let tree = format!("{:?}", rt.accessibility_json());
+        if p == "general" {
+            let heading = tree.find("Plugins").unwrap();
+            assert!(tree.find("Updates").unwrap() < heading);
+            assert!(heading < tree.find(PLUGINS[0].1).unwrap());
+        }
         for label in labels {
             assert!(tree.contains(label), "{label}");
         }
@@ -301,22 +311,38 @@ fn section_names_in_unknown_keys_do_not_trigger_repairs() {
 }
 #[test]
 fn malformed_builtins_show_banner_and_repair() {
-    let (_dir, store) = temporary("hotkeys = 123\nhotkey = ''\n");
+    let (_dir, store) = temporary("hotkeys = 123\nhotkey = ''\n[updates]\nchannel = 1\n");
+    let mut rt = app().headless_runtime(SIZE, Env::new(true, 1.));
     for (page, key, spec) in [
         ("hotkeys", "sigil.settings", "ctrl+p"),
         ("general", "hotkey", "ctrl+o"),
+        ("updates", "channel", "dev"),
     ] {
         let (config, raw) = store.read().unwrap();
-        let s = Preferences::new(fixture().manifests, &config, &raw);
-        let p = &s.pages[s.page_index(page)];
-        assert!(p.broken.is_some());
+        rt.state = Preferences::new(fixture().manifests, &config, &raw);
+        rt.state.page = rt.state.page_index(page);
+        assert!(rt.state.pages[rt.state.page].broken.is_some());
+        if page == "updates" {
+            rt.frame(0.);
+            let tree = format!("{:?}", rt.accessibility_json());
+            assert!(tree.contains("[updates] channel must be a string"));
+            assert!(tree.contains("Showing defaults. Save a setting to repair this section."));
+            assert_eq!(
+                rt.state.row(rt.state.index(page, "channel")).value,
+                V::String("stable".into())
+            );
+            assert_eq!(
+                rt.state.row(rt.state.index(page, "check")).value,
+                V::Bool(true)
+            );
+        }
         store
             .save(
                 page,
-                &p.schema,
+                &rt.state.pages[rt.state.page].schema,
                 key,
                 &Change::Field(V::String(spec.into())),
-                &s.manifests,
+                &rt.state.manifests,
             )
             .unwrap();
         assert!(store::broken(&store.read().unwrap().0, page).is_none());
@@ -324,6 +350,55 @@ fn malformed_builtins_show_banner_and_repair() {
     let config = store.read().unwrap().0;
     assert_eq!(config.hotkey, "ctrl+o");
     assert_eq!(config.hotkeys["sigil.settings"], "ctrl+p");
+    assert_eq!(config.updates.channel, Channel::Dev);
+}
+#[test]
+fn update_saves_reach_the_running_shell() {
+    for check_first in [false, true] {
+        let original = concat!(
+            "# keep\nhotkey = 'alt+k'\n[updates]\n",
+            "channel = \"stable\" # track\ncheck = true # automatic\n",
+        );
+        let (_dir, store) = temporary(original);
+        let mut shell = Shell::new(None, vec![], vec![]);
+        let mut edits = [
+            ("channel", V::String("dev".into())),
+            ("check", V::Bool(false)),
+        ];
+        if check_first {
+            edits.reverse();
+        }
+        for (key, v) in edits {
+            let saved = store
+                .save(
+                    "updates",
+                    &store::schema("updates"),
+                    key,
+                    &Change::Field(v.clone()),
+                    &[],
+                )
+                .unwrap();
+            assert!(saved.replacement.is_none());
+            let mut installed = saved
+                .install(
+                    &shell.registry,
+                    &mut desktop::Active::new(),
+                    &Shortcuts::default(),
+                )
+                .unwrap();
+            shell.apply_settings(&mut installed);
+            let (config, raw) = store.read().unwrap();
+            assert_eq!(shell.updates.settings, config.updates);
+            let mut s = Preferences::new(vec![], &config, &raw);
+            assert_eq!(s.row(s.index("updates", key)).value, v);
+        }
+        assert_eq!(shell.updates.settings.channel, Channel::Dev);
+        assert!(!shell.updates.settings.check);
+        assert_eq!(
+            fs::read_to_string(store.path.unwrap()).unwrap(),
+            original.replace("stable", "dev").replace("true", "false")
+        );
+    }
 }
 #[test]
 fn list_entry_contains_comma() {

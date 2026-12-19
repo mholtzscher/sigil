@@ -592,8 +592,8 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 ## Settings window — approved 2026-12-18
 - Separate window (Rune WindowSpec; base on Rune's examples/settings and rune_kit controls), opened by a "Settings"
   command (plugin "sigil", Symbol "settings") and ⌘, in the panel. If Rune can't open windows after startup, create
-  it hidden at launch and show/focus on demand. Sidebar: General, Hotkeys, then one page per configurable plugin
-  (title + icon), including Apps, Processes, and UUID.
+  it hidden at launch and show/focus on demand. Sidebar: General, Hotkeys, Updates, then one page per configurable
+  plugin (title + icon), including Apps, Processes, and UUID.
   - General: main hotkey (recorder), streamer mode toggle, launch at login (only if Rune exposes it).
   - Hotkeys: every manifest command with a shortcut recorder (click → press keys → saved; Backspace clears = disabled
     ""; Escape cancels); conflicts (same accelerator twice, incl. main hotkey) shown inline and not saved.
@@ -706,6 +706,14 @@ systemd to restart only when the service’s `MainPID` matches Sigil.
 
 Streamer mode, updates and launch at login share one catalog slot. Disabling updates
 leaves login controls available in desktop release builds.
+
+### Updates settings page (approved 2026-12-19)
+
+Every build shows Updates after Hotkeys. Release channel (Stable or Dev) and
+Check automatically apply live on save and when Settings reloads. Switching
+channels drops the old offer, even if staged, clears the ETag and prevents an
+in-flight check from publishing. Automatic checks resume on the new channel
+after 10 s if enabled.
 
 ## Plugin enable switch (approved 2026-12-19)
 
