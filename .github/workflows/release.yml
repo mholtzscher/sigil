@@ -1,0 +1,138 @@
+name: Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel
+        type: choice
+        options: [check, dev, stable]
+        default: check
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.channel || 'dev' }}
+  cancel-in-progress: false
+
+env:
+  CHANNEL: ${{ inputs.channel || 'dev' }}
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        run: .github/release/plan.sh
+
+  build-macos:
+    needs: plan
+    runs-on: macos-15
+    env:
+      SIGIL_VERSION: ${{ needs.plan.outputs.version }}
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - id: build
+        run: |
+          scripts/build-macos-app.sh
+          test "$(dist/Sigil.app/Contents/MacOS/sigil --version)" = "sigil $SIGIL_VERSION"
+          echo "digest=$(shasum -a 256 dist/SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos
+          overwrite: true
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS
+
+  build-linux:
+    needs: plan
+    runs-on: ubuntu-24.04
+    container: debian:12
+    env:
+      SIGIL_VERSION: ${{ needs.plan.outputs.version }}
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y git curl ca-certificates pkg-config build-essential \
+            libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: |
+          curl -fsSL https://sh.rustup.rs -o /tmp/rustup.sh
+          sh /tmp/rustup.sh -y --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: rustup toolchain install
+      - id: build
+        run: |
+          scripts/build-linux.sh
+          test "$(target/release/sigil --version)" = "sigil $SIGIL_VERSION"
+          echo "digest=$(sha256sum dist/SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux
+          overwrite: true
+          path: dist/
+
+  sign-publish:
+    needs: [ci, plan, build-macos, build-linux]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/release/
+            /shell/src/update/release-key.bin
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macos
+          path: macos
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: linux
+          path: linux
+      - run: .github/release/verify-artifacts.sh
+        env:
+          MACOS_DIGEST: ${{ needs.build-macos.outputs.digest }}
+          LINUX_DIGEST: ${{ needs.build-linux.outputs.digest }}
+      - run: .github/release/sign.sh
+        env:
+          SIGIL_UPDATE_SIGNING_KEY: ${{ secrets.SIGIL_UPDATE_SIGNING_KEY }}
+      - run: .github/release/feed.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed
+          overwrite: true
+          path: dist/
+      - if: env.CHANNEL != 'check'
+        run: .github/release/publish.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
