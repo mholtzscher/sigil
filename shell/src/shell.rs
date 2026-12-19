@@ -97,7 +97,7 @@ pub(crate) struct Shell {
     pub(crate) handle: Option<AppHandle<Self>>,
     pub workers: Arc<Workers>,
     pending: SearchState,
-    search: Latest<Vec<Hit>>,
+    search: Latest<(bool, Vec<Hit>)>,
     version: u64,
     errors: Vec<Hit>,
 }
@@ -339,13 +339,28 @@ impl Shell {
                     fixture::scores()
                 }
             });
-        self.search.request(
-            self.registry
-                .search_job(Query::new(&self.input.text), usage, 100),
-        );
+        let query = Query::new(&self.input.text);
+        let empty = query.is_empty();
+        let job = self.registry.search_job(query, usage, 100);
+        self.search.request(move || (empty, job()));
     }
     fn collect(&mut self) -> Option<SearchState> {
-        let mut hits = self.search.take()?;
+        let (empty, mut hits) = self.search.take()?;
+        if empty && let Some(data) = self.updates.ready_item() {
+            let item = ItemRef {
+                plugin: crate::streamer::ID,
+                key: data.key.clone(),
+            };
+            hits.retain(|hit| hit.item != item);
+            hits.insert(
+                0,
+                Hit {
+                    item,
+                    data: Arc::new(data),
+                    score: i64::MAX,
+                },
+            );
+        }
         hits.extend(self.errors.iter().cloned());
         if !matches!(self.pending, SearchState::Current) {
             self.list = Selection::default();

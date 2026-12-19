@@ -71,6 +71,7 @@ fn spec() -> AppSpec<Shell> {
                 fixture::scene(s, "github-org-error")
             }),
             ("fixture", |s| s.shown()),
+            ("update-ready", fixture::update_ready),
             ("streamer", |s| {
                 s.shown();
                 s.seed = Some(fixture::seed_clipboard);

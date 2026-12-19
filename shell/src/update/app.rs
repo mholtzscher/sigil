@@ -159,6 +159,32 @@ impl Updates {
             retry: 60,
         }
     }
+    /// Stage a synthetic update for launcher fixtures without scheduling checks.
+    pub(crate) fn stage_fixture(&mut self, version: Version) {
+        self.enabled = true;
+        self.settings.check = false;
+        self.fetch = Fetch {
+            feed: |_, _| Ok(FeedResponse::NotModified),
+            artifact: |_| Err("fixture downloads are disabled".into()),
+        };
+        self.offer = Some(Offer::Staged {
+            version,
+            staged: PathBuf::new(),
+        });
+    }
+    pub(crate) fn ready_item(&self) -> Option<Item> {
+        let Offer::Staged { version, .. } = self.offer.as_ref()? else {
+            return None;
+        };
+        self.enabled.then(|| {
+            let title = format!("Restart to Update Sigil (v{version})");
+            Item::new(
+                "update/restart",
+                title.clone(),
+                Action::new(title, Payload(RESTART.into())),
+            )
+        })
+    }
     pub fn append_items(&self, items: &mut Vec<Item>) {
         if !self.enabled {
             return;
@@ -170,14 +196,7 @@ impl Updates {
             Action::new(title, Payload(CHECK.into())),
         ));
         match &self.offer {
-            Some(Offer::Staged { version, .. }) => {
-                let title = format!("Restart to Update Sigil (v{version})");
-                items.push(Item::new(
-                    "update/restart",
-                    title.clone(),
-                    Action::new(title, Payload(RESTART.into())),
-                ));
-            }
+            Some(Offer::Staged { .. }) => items.extend(self.ready_item()),
             Some(Offer::Available {
                 version,
                 notes_url,

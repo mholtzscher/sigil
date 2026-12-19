@@ -704,6 +704,12 @@ preserve the last offer. Restart installs and relaunches on a worker; normal qui
 installs synchronously. macOS swaps bundles. Linux switches `current` and relies on
 systemd to restart only when the service’s `MainPID` matches Sigil.
 
+When updates are enabled and an update is staged, the shell pins “Restart to
+Update Sigil (vX)” once above recent items in the root list for an empty or
+whitespace-only query. The shell selects this first row by default, so pressing
+Enter on an empty query restarts Sigil to apply the update. Typed queries use
+normal search ranking.
+
 Streamer mode, updates and launch at login share one catalog slot. Disabling updates
 leaves login controls available in desktop release builds.
 
