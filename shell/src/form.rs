@@ -1,5 +1,5 @@
 //! Keep editor state by field ID while the plugin owns values and errors.
-use crate::{Shell, navigation::Layout};
+use crate::{Shell, navigation::Layout, theme};
 use rune::{
     Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, row, text, text_input, tok::type_,
 };
@@ -195,7 +195,7 @@ pub(crate) fn body(fields: &Fields) -> El {
             .read_only(picker)
             .grow(1.)
             .color(Color::WHITE)
-            .placeholder(f.placeholder.clone(), Color::srgb(0x979dab))
+            .placeholder(f.placeholder.clone(), Color::srgb(theme::PLACEHOLDER))
             .on_edit_opt(move |s: &mut Shell| s.fields_mut()?.edits.get_mut(i))
             .on_input_key(move |s: &mut Shell, ev, tx| s.form_key(i, ev, tx))
             .on_input_change(move |s: &mut Shell, _| {
@@ -206,11 +206,11 @@ pub(crate) fn body(fields: &Fields) -> El {
                 }
             });
         let border = if f.error.is_some() {
-            0xf19486
+            theme::ERROR_BORDER
         } else if edit.focused {
-            0x89b5ff
+            theme::ACCENT
         } else {
-            0x424956
+            theme::FIELD_BORDER
         };
         let mut control = row()
             .w_full()
@@ -218,7 +218,7 @@ pub(crate) fn body(fields: &Fields) -> El {
             .px(13.)
             .center_y()
             .radius(8.)
-            .fill(Color::srgb(0x232832))
+            .fill(Color::srgb(theme::FIELD))
             .border(1., Color::srgb(border))
             .child(input);
         if picker {
@@ -244,7 +244,7 @@ pub(crate) fn body(fields: &Fields) -> El {
             group = group.child(
                 text(error.clone())
                     .font(type_::LABEL)
-                    .color(Color::srgb(0xffaa99))
+                    .color(Color::srgb(theme::ERROR))
                     .wrap_anywhere(),
             );
         }

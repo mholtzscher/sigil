@@ -29,6 +29,7 @@ mod streamer;
 #[cfg(test)]
 mod streamer_props;
 mod symbols;
+mod theme;
 mod toast;
 mod update;
 mod view;

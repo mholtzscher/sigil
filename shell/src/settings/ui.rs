@@ -1,5 +1,6 @@
 //! Rune controls for built-in and schema-defined preferences.
 use super::*;
+use crate::theme;
 use rune::{
     Color, Cx, El, Key, KeyEvent, ScrollSpec, Shortcut, TextStyle, col, el, row, spacer, text,
     text_input, tok::type_,
@@ -47,18 +48,18 @@ pub(super) fn record(s: &mut Preferences, event: &KeyEvent, tx: &mut Tx) -> bool
 fn small(label: &str) -> El {
     text(label)
         .font(TextStyle::new(13., 400.).lh(18.))
-        .color(Color::srgb(0xb3bac7))
+        .color(Color::srgb(theme::TEXT_MUTED))
         .wrap_anywhere()
 }
 fn title(label: &str) -> El {
     text(label)
         .font(TextStyle::new(15., 500.))
-        .color(Color::srgb(0xf3f5fa))
+        .color(Color::srgb(theme::TEXT_STRONG))
 }
 fn warning(message: &str) -> El {
     text(message)
         .font(type_::LABEL.lh(18.))
-        .color(Color::srgb(0xffb3a1))
+        .color(Color::srgb(theme::ERROR))
         .w_full()
         .wrap_anywhere()
 }
@@ -79,11 +80,11 @@ fn group(body: El) -> El {
         .px(18.)
         .py(16.)
         .radius(12.)
-        .fill(Color::srgb(0x252a33))
-        .border(1., Color::srgb(0x353b47))
+        .fill(Color::srgb(theme::SURFACE))
+        .border(1., Color::srgb(theme::BORDER))
 }
 fn divider() -> El {
-    el().w_full().h(1.).fill(Color::srgb(0x383e49))
+    el().w_full().h(1.).fill(Color::srgb(theme::DIVIDER))
 }
 fn hotkey_label(value: &str) -> String {
     if value.is_empty() {
@@ -119,7 +120,7 @@ fn entry(s: &Preferences, index: Index, item: Option<usize>) -> El {
         .grow(1.)
         .min_w(0.)
         .color(Color::WHITE)
-        .placeholder(hint, Color::srgb(0xa0aab9))
+        .placeholder(hint, Color::srgb(theme::PLACEHOLDER))
         .on_edit(move |s: &mut Preferences| {
             let r = s.row(index);
             item.and_then(|n| r.entries.get_mut(n))
@@ -136,11 +137,11 @@ fn entry(s: &Preferences, index: Index, item: Option<usize>) -> El {
             }
         });
     let border = if r.error.is_some() {
-        0xda8875
+        theme::ERROR_BORDER
     } else if edit.focused {
-        0x8ab4ff
+        theme::ACCENT
     } else {
-        0x485160
+        theme::FIELD_BORDER
     };
     row()
         .min_w(0.)
@@ -148,7 +149,7 @@ fn entry(s: &Preferences, index: Index, item: Option<usize>) -> El {
         .h(34.)
         .radius(7.)
         .center_y()
-        .fill(Color::srgb(0x191d24))
+        .fill(Color::srgb(theme::FIELD))
         .border(1., Color::srgb(border))
         .child(input)
 }
@@ -359,12 +360,16 @@ fn control(s: &Preferences, index: Index, k: &Kit) -> El {
 }
 
 pub(super) fn view(s: &Preferences, _: &mut Cx<Preferences>) -> El {
-    let k = Kit::neutral(true);
+    let mut k = Kit::neutral(true);
+    k.c.bg_accent = Color::srgb(theme::ACCENT);
+    k.c.border_focus = Color::srgb(theme::ACCENT);
+    k.c.text_accent = Color::srgb(theme::ACCENT);
+    k.c.submit_fg = Color::srgb(theme::ON_ACCENT);
     let page = &s.pages[s.page];
     let mut nav = col()
         .w(204.)
         .h_full()
-        .fill(Color::srgb(0x20242c))
+        .fill(Color::srgb(theme::SIDEBAR))
         .px(12.)
         .py(24.)
         .gap(4.)
@@ -384,28 +389,31 @@ pub(super) fn view(s: &Preferences, _: &mut Cx<Preferences>) -> El {
             .symbols
             .tile(&s.icons, tab.icon, s.native.is_none())
             .unwrap_or_else(el);
-        nav = nav.child(
-            row()
-                .key(format!("page-{}", tab.id))
-                .role("button")
-                .label(tab.title)
-                .focusable(true)
-                .w_full()
-                .h(42.)
-                .px(9.)
-                .gap(11.)
-                .center_y()
-                .radius(9.)
-                .fill(if active {
-                    Color::srgb(0x374d70)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(Color::WHITE.alpha(0.08))
-                .child(icon)
-                .child(title(tab.title))
-                .on_press(move |s: &mut Preferences, tx: &mut Tx| s.select(i, tx)),
-        );
+        let entry = row()
+            .key(format!("page-{}", tab.id))
+            .role("button")
+            .label(tab.title)
+            .focusable(true)
+            .w_full()
+            .h(42.)
+            .px(9.)
+            .gap(11.)
+            .center_y()
+            .radius(9.)
+            .hover(Color::WHITE.alpha(0.08))
+            .child(icon)
+            .child(title(tab.title))
+            .on_press(move |s: &mut Preferences, tx: &mut Tx| s.select(i, tx));
+        nav = nav.child(if active {
+            entry.fill(Color::srgb(theme::SELECTION)).child(
+                el().pin(Some(0.), Some(8.), None, Some(8.))
+                    .w(3.)
+                    .radius(1.5)
+                    .fill(Color::srgb(theme::ACCENT)),
+            )
+        } else {
+            entry
+        });
     }
     let mut heading = row()
         .w_full()
@@ -436,7 +444,7 @@ pub(super) fn view(s: &Preferences, _: &mut Cx<Preferences>) -> El {
             .padding(14.)
             .radius(9.)
             .gap(6.)
-            .fill(Color::srgb(0x442f30))
+            .fill(Color::srgb(theme::ERROR_SURFACE))
             .child(warning(reason));
         body=body.child(if page.id=="quicklinks"{
             banner.child(small("Repair [plugins.quicklinks] in config.toml, then restart Sigil to enable Quicklinks.").w_full())
@@ -525,8 +533,8 @@ pub(super) fn view(s: &Preferences, _: &mut Cx<Preferences>) -> El {
     row()
         .w_full()
         .h_full()
-        .fill(Color::srgb(0x191c22))
+        .fill(Color::srgb(theme::WINDOW))
         .child(nav)
-        .child(el().w(1.).h_full().fill(Color::srgb(0x333842)))
+        .child(el().w(1.).h_full().fill(Color::srgb(theme::DIVIDER)))
         .child(body)
 }
