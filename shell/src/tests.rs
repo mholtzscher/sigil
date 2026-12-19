@@ -236,13 +236,21 @@ fn plugin_effect_lists_and_persistence() {
 }
 
 #[test]
-fn whitespace_shows_recent_items() {
+fn whitespace_shows_recent_items_then_commands() {
     let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
     rt.frame(0.);
     rt.key(Key::Text("   ".into()).into());
     rt.frame(0.02);
-    assert_eq!(rt.state.list.hits.len(), 10);
-    assert!(format!("{:?}", rt.accessibility_json()).contains("Recently used"));
+    let scores = fixture::scores();
+    let (recent, commands) = rt.state.list.hits.split_at(scores.len());
+    assert!(recent.iter().all(|hit| scores.contains_key(&hit.item)));
+    assert!(!commands.is_empty());
+    assert!(
+        commands
+            .iter()
+            .all(|hit| hit.item.key.as_str().starts_with("command/"))
+    );
+    assert!(format!("{:?}", rt.accessibility_json()).contains("Suggestions"));
 }
 
 fn cmd_enter() -> KeyEvent {

@@ -424,6 +424,39 @@ impl Plugin for Reloadable {
 }
 
 #[test]
+fn empty_query_lists_commands_after_used_items() {
+    let plugin = |id, name| {
+        Arc::new(Reloadable {
+            id,
+            name,
+            stops: Default::default(),
+        })
+    };
+    let registry = Registry::new(
+        vec![plugin(A, "Zulu"), plugin(B, "Alpha")],
+        Arc::new(Queue::default()),
+    )
+    .unwrap();
+    registry.start();
+    let run = |history, limit| {
+        registry.search_job(Query::new(""), history, limit)()
+            .into_iter()
+            .map(|hit| hit.item.key.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        run(Default::default(), 10),
+        ["command/Alpha", "command/Zulu"]
+    );
+    let history = FrecencySnapshot::from([(id("live"), 2.), (id("command/Zulu"), 1.)]);
+    assert_eq!(
+        run(history.clone(), 10),
+        ["live", "command/Zulu", "command/Alpha"]
+    );
+    assert_eq!(run(history, 2), ["live", "command/Zulu"]);
+}
+
+#[test]
 fn replacing_a_plugin_retires_its_hosts_and_replaces_commands() {
     let queue = Arc::new(Queue::default());
     let stops = Arc::new(AtomicUsize::new(0));

@@ -333,7 +333,7 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
         };
         footer = footer
             .child(muted(title.unwrap_or(if empty {
-                "Recently used"
+                "Suggestions"
             } else {
                 "Results"
             })))
@@ -388,7 +388,7 @@ fn query_header(s: &Shell) -> El {
     let title = frame.map(|f| f.view.title());
     let static_header = matches!(s.layout(), Layout::Form(_) | Layout::Detail(_));
     let prompt = frame
-        .map_or("Search applications…", |f| {
+        .map_or("Search apps and commands…", |f| {
             if static_header {
                 ""
             } else {

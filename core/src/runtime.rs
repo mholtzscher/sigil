@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
-const COMMAND_PREFIX: &str = "command/";
+pub(crate) const COMMAND_PREFIX: &str = "command/";
 
 fn plugin_items(plugin: PluginId, mut items: Vec<Item>) -> Vec<Item> {
     items.retain(|item| {

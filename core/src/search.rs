@@ -78,7 +78,7 @@ pub(crate) fn rank(
         };
         let usage = frecency.get(&item).copied().unwrap_or_default();
         let points = if q.is_empty() {
-            if usage <= 0. {
+            if usage <= 0. && !item.key.as_str().starts_with(COMMAND_PREFIX) {
                 continue;
             }
             (usage * 1000.).round() as i64
