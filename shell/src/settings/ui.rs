@@ -458,7 +458,7 @@ pub(super) fn view(s: &Preferences, _: &mut Cx<Preferences>) -> El {
     }
     let mut fields = col().gap(15.);
     if page.id == "updates" {
-        let version = format!("v{}", crate::update::running_version());
+        let version = format!("v{}", s.version);
         fields = fields
             .child(line("Installed version", "", title(&version)))
             .child(divider());
