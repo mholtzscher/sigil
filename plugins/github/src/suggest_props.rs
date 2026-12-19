@@ -6,6 +6,9 @@ use tear_pbt::prelude::*;
 fn manifest_commands() {
     let manifest = GitHub::new(Settings::default()).manifest();
     assert_eq!((manifest.id.0, manifest.name), ("github", "GitHub"));
+    for command in &manifest.commands {
+        assert_eq!(command.keywords, ["github"]);
+    }
     assert_eq!(
         manifest
             .commands

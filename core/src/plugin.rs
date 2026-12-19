@@ -125,6 +125,7 @@ pub struct Manifest {
 pub struct Command {
     pub id: CommandId,
     pub title: &'static str,
+    pub keywords: Vec<&'static str>,
     pub icon: Icon,
     pub default_hotkey: Option<&'static str>,
 }
@@ -276,10 +277,16 @@ impl Command {
     pub fn view(id: &'static str, title: &'static str) -> Self {
         Self {
             id: CommandId(id),
+            keywords: Vec::new(),
             title,
             icon: Icon::None,
             default_hotkey: None,
         }
+    }
+    /// Add a keyword for root search.
+    pub fn keyword(mut self, k: &'static str) -> Self {
+        self.keywords.push(k);
+        self
     }
     pub fn hotkey(mut self, h: &'static str) -> Self {
         self.default_hotkey = Some(h);

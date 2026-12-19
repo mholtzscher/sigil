@@ -41,7 +41,7 @@ Sigil keeps your saved data and restores your shortcuts when you turn the plugin
 
 ## GitHub
 
-Open **Search Repositories** to find your repositories. **Pull Requests** shows open pull requests you created, those assigned to you, and those awaiting your review. In root search, type `gh <terms>` or `gh pr <terms>` to filter the corresponding list.
+Open **Search Repositories** to find your repositories. **Pull Requests** shows open pull requests you created, those assigned to you, and those awaiting your review. In root search, type `github` to list both commands. Use `gh <terms>` to filter repositories or `gh pr <terms>` to filter pull requests.
 
 [Create a classic personal access token](https://github.com/settings/tokens/new) with the `repo` and `read:org` scopes. Fine-grained tokens can access only one owner. Under **Configure SSO**, authorize the token for each organization that uses SAML SSO.
 

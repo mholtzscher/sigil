@@ -290,12 +290,16 @@ impl Instance {
                     plugin: id,
                     command: c.id,
                 };
-                Item::new(
+                let mut item = Item::new(
                     format!("{COMMAND_PREFIX}{}", c.id.0),
                     c.title,
                     Action::new("Open", Effect::OpenCommand(command)),
                 )
-                .icon(c.icon.clone())
+                .icon(c.icon.clone());
+                for &keyword in &c.keywords {
+                    item = item.keyword(keyword);
+                }
+                item
             })
             .collect()
     }
