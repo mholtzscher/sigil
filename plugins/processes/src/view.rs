@@ -4,10 +4,10 @@ use nucleo_matcher::{
     pattern::{AtomKind, CaseMatching, Normalization, Pattern},
 };
 use sigil_core::{
-    Accessory, Action, Clip, Effect, Host, Icon, Item, Latest, Outcome, Payload, Screen, Section,
-    Shortcut, View,
+    Accessory, Action, Clip, Effect, Form, Host, Icon, Item, Latest, Outcome, Payload, Screen,
+    Section, Shortcut, View,
 };
-use std::{cmp::Reverse, sync::Arc, time::Duration};
+use std::{cmp::Reverse, time::Duration};
 
 impl Row {
     fn key(&self) -> String {
@@ -82,25 +82,16 @@ pub(super) fn items(rows: &[Row], query: &str) -> Vec<Item> {
 }
 
 pub(super) struct Picker {
-    pending: Arc<Latest<Result<Vec<Row>, String>>>,
+    pending: Latest<Result<Vec<Row>, String>>,
     rows: Vec<Row>,
     query: String,
     section: Section,
 }
 
-fn refresh(pending: &Latest<Result<Vec<Row>, String>>) {
-    pending.request(|| scan(std::process::id()));
-}
-
-fn report(host: &Host, pending: &Latest<Result<Vec<Row>, String>>, message: String) {
-    host.emit(vec![Effect::Hud(message)]);
-    refresh(pending);
-}
-
 impl Picker {
     pub fn new(host: &Host) -> Self {
-        let pending = Arc::new(host.latest());
-        refresh(&pending);
+        let pending = host.latest();
+        pending.request(|| scan(std::process::id()));
         Self {
             pending,
             rows: Vec::new(),
@@ -155,16 +146,50 @@ impl View for Picker {
             return Outcome::Done(vec![]);
         };
         let Some(row) = self.rows.iter().find(|r| r.key() == key).cloned() else {
-            report(host, &self.pending, "Process already exited".into());
+            host.emit(vec![Effect::Hud("Process already exited".into())]);
             return Outcome::Done(vec![]);
         };
-        let force = action == "kill";
-        let pending = self.pending.clone();
+        Outcome::Push(Box::new(Confirm {
+            row,
+            force: action == "kill",
+        }))
+    }
+}
+
+struct Confirm {
+    row: Row,
+    force: bool,
+}
+
+impl View for Confirm {
+    fn title(&self) -> &str {
+        if self.force {
+            "Force Kill"
+        } else {
+            "Terminate Process"
+        }
+    }
+
+    fn screen(&self) -> Screen<'_> {
+        let verb = if self.force {
+            "Force Kill"
+        } else {
+            "Terminate"
+        };
+        Screen::Form(Form {
+            fields: vec![],
+            submit_title: format!("{verb} {}", self.row.label()),
+        })
+    }
+
+    fn submit(&mut self, host: &Host) -> Outcome {
+        let row = self.row.clone();
+        let force = self.force;
         let worker = host.clone();
         host.spawn(move || {
             let label = row.label();
             match row.signal(force) {
-                Err(message) => report(&worker, &pending, message),
+                Err(message) => worker.emit(vec![Effect::Hud(message)]),
                 Ok(()) => {
                     let delayed = worker.clone();
                     worker.spawn_after(Duration::from_secs(1), move || {
@@ -177,11 +202,11 @@ impl View for Picker {
                             Ok(_) => format!("Terminated {label}"),
                             Err(error) => error,
                         };
-                        report(&delayed, &pending, message);
+                        delayed.emit(vec![Effect::Hud(message)]);
                     });
                 }
             }
         });
-        Outcome::Done(vec![])
+        Outcome::Done(vec![Effect::Close])
     }
 }

@@ -4,7 +4,8 @@ use super::{
     view::items,
 };
 use sigil_core::{
-    Accessory, CommandId, Effect, Outcome, Plugin, PluginId, Registry, Run, Screen, Services,
+    Accessory, CommandId, Effect, Host, Outcome, Plugin, PluginId, Registry, Run, Screen, Services,
+    View,
 };
 use std::{
     net::TcpListener,
@@ -112,12 +113,7 @@ impl Services for Inline {
     }
 }
 
-fn stop(action: &str, signal: i32, message: &str) {
-    let mut child = Sleeper::new();
-    let pid = child.0.id();
-    let services = Arc::new(Inline::default());
-    let registry = Registry::new(vec![Arc::new(Processes)], services.clone()).unwrap();
-    let host = registry.host(PluginId("processes"));
+fn confirmation(host: &Host, pid: u32, action: &str) -> (Box<dyn View>, String) {
     let mut view = Processes.open(&CommandId("kill"), host.clone()).unwrap();
     let Screen::List { sections } = view.screen() else {
         panic!()
@@ -135,13 +131,57 @@ fn stop(action: &str, signal: i32, message: &str) {
         .iter()
         .find(|item| item.key.as_str().starts_with(&prefix))
         .unwrap();
-    let key = item.key.clone();
-    let expected = format!("{message}{} ({pid})", item.title);
-    let action = item.actions.iter().find(|a| a.title == action).unwrap();
-    let Run::Plugin(payload) = action.run.clone() else {
+    let label = format!("{} ({pid})", item.title);
+    let selected = item.actions.iter().find(|a| a.title == action).unwrap();
+    let Run::Plugin(payload) = selected.run.clone() else {
         panic!()
     };
-    assert!(matches!(view.perform(payload,&host),Outcome::Done(effects) if effects.is_empty()));
+    let Outcome::Push(confirm) = view.perform(payload, host) else {
+        panic!("expected confirmation")
+    };
+    assert_eq!(confirm.title(), action);
+    let Screen::Form(form) = confirm.screen() else {
+        panic!()
+    };
+    assert!(form.fields.is_empty());
+    let verb = if action == "Terminate Process" {
+        "Terminate"
+    } else {
+        "Force Kill"
+    };
+    assert_eq!(form.submit_title, format!("{verb} {label}"));
+    (confirm, label)
+}
+
+#[test]
+fn leaving_confirmation_sends_no_signal() {
+    let mut child = Sleeper::new();
+    let pid = child.0.id();
+    let services = Arc::new(Inline::default());
+    let registry = Registry::new(vec![Arc::new(Processes)], services.clone()).unwrap();
+    let host = registry.host(PluginId("processes"));
+    for action in ["Terminate Process", "Force Kill"] {
+        let (confirm, _) = confirmation(&host, pid, action);
+        assert!(child.0.try_wait().unwrap().is_none());
+        drop(confirm);
+        assert!(services.delayed.lock().unwrap().is_none());
+        assert!(services.messages.lock().unwrap().is_empty());
+        assert!(child.0.try_wait().unwrap().is_none());
+    }
+}
+
+fn stop(action: &str, signal: i32, message: &str) {
+    let mut child = Sleeper::new();
+    let pid = child.0.id();
+    let services = Arc::new(Inline::default());
+    let registry = Registry::new(vec![Arc::new(Processes)], services.clone()).unwrap();
+    let host = registry.host(PluginId("processes"));
+    let (mut confirm, label) = confirmation(&host, pid, action);
+    let expected = format!("{message}{label}");
+    assert!(
+        matches!(confirm.submit(&host), Outcome::Done(effects) if matches!(effects.as_slice(), [Effect::Close]))
+    );
+    drop(confirm);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = child.0.try_wait().unwrap() {
@@ -155,12 +195,6 @@ fn stop(action: &str, signal: i32, message: &str) {
     let check = services.delayed.lock().unwrap().take().unwrap();
     check();
     assert_eq!(*services.messages.lock().unwrap(), [expected]);
-    assert!(view.poll());
-    let Screen::List { sections } = view.screen() else {
-        panic!()
-    };
-    assert_eq!(sections[0].title, None);
-    assert!(!sections[0].items.iter().any(|item| item.key == key));
 }
 
 #[test]
