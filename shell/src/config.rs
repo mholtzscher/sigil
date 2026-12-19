@@ -14,6 +14,7 @@ pub(crate) struct Config {
     pub hotkeys: HashMap<String, String>,
     pub clipboard: sigil_clipboard::Settings,
     pub gif: Option<sigil_gif::Settings>,
+    pub github: Option<sigil_github::Settings>,
     pub emoji: Option<sigil_emoji::Settings>,
     pub quicklinks: Option<sigil_quicklinks::Settings>,
     pub scripts: Option<sigil_scripts::Settings>,
@@ -46,6 +47,7 @@ impl Default for Config {
             hotkeys: HashMap::new(),
             clipboard: Default::default(),
             gif: Some(Default::default()),
+            github: Some(Default::default()),
             emoji: Some(Default::default()),
             quicklinks: Some(Default::default()),
             scripts: Some(Default::default()),
@@ -153,6 +155,7 @@ impl Config {
                             }
                         }
                         "gif" => config.gif = decode(&id, settings, &mut config),
+                        "github" => config.github = decode(&id, settings, &mut config),
                         "emoji" => config.emoji = decode(&id, settings, &mut config),
                         "quicklinks" => config.quicklinks = decode(&id, settings, &mut config),
                         "scripts" => config.scripts = decode(&id, settings, &mut config),
@@ -262,7 +265,9 @@ fn decode<T: serde::de::DeserializeOwned>(
     value
         .try_into()
         .map_err(|e| {
-            let message = if id == "gif"
+            let message = if id == "github" {
+                "Invalid GitHub settings. Check the token, organizations and refresh interval."
+            } else if id == "gif"
                 && e.message() != "expected an ISO alpha-2 locale (two ASCII letters)"
             {
                 "Invalid GIF settings. Check the key, content filter and cache size."
@@ -386,6 +391,18 @@ mod tests {
         assert!(!Config::parse("[plugins.clipboard]\nenabled=1").capture_enabled(&manifests));
         assert!(!Config::parse("[plugins.clipboard").capture_enabled(&manifests));
         assert!(!Config::parse("[plugins]\nclipboard=[]").capture_enabled(&manifests));
+    }
+
+    #[test]
+    fn github_config_accepts_fallback_and_plugin_switch() {
+        let config = Config::parse(
+            "[plugins.github]\nenabled=false\ntoken='fallback'\norgs=['example']\nrefresh_minutes=5",
+        );
+        assert!(!config.enabled("github"));
+        let settings = config.github.unwrap();
+        assert_eq!(settings.token.as_deref(), Some("fallback"));
+        assert_eq!(settings.orgs, ["example"]);
+        assert_eq!(settings.refresh_minutes, 5);
     }
 
     #[test]

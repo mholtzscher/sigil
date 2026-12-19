@@ -237,7 +237,7 @@ fn vault_transactions() {
                 }
                 drop(m);
                 vault.0.lock().unwrap().locked = false;
-                let read = store::gif_key(vault.as_ref()).unwrap();
+                let read = store::secret(vault.as_ref(), "gif").unwrap();
                 assert_eq!(
                     read.as_ref().map(|v| v.as_str()),
                     vault.0.lock().unwrap().key.as_deref()

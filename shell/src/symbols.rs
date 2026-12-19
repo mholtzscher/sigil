@@ -26,6 +26,8 @@ impl Symbols {
             "link-plus" => glyph!("bookmark-plus", 0x37866c),
             "terminal" => glyph!("square-terminal", 0x51637a),
             "gif" => glyph!("film", 0x985781),
+            "repo" => glyph!("folder-git-2", 0x4a6fa5),
+            "pull-request" => glyph!("git-pull-request", 0x37866c),
             "streamer" => glyph!("video", 0x895ba2),
             "private" => glyph!("eye-off", 0x444c60),
             "settings" => glyph!("settings", 0x636d80),

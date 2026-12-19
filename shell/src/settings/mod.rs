@@ -32,11 +32,12 @@ pub(crate) const COMMAND: sigil_core::CommandRef = sigil_core::CommandRef {
 use desktop::Native;
 pub(crate) use desktop::{Desktop, desktop_plugins};
 
-pub(crate) const PLUGINS: [(&str, &str, &str); 8] = [
+pub(crate) const PLUGINS: [(&str, &str, &str); 9] = [
     ("apps", "Apps", "app"),
     ("clipboard", "Clipboard", "clipboard"),
     ("emoji", "Emoji", "emoji"),
     ("gif", "GIFs", "gif"),
+    ("github", "GitHub", "repo"),
     ("processes", "Processes", "process"),
     ("quicklinks", "Quicklinks", "link"),
     ("scripts", "Scripts", "terminal"),
