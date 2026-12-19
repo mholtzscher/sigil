@@ -152,7 +152,11 @@ impl Queue {
             }
         }
     }
-    fn setup(self: &Arc<Self>, fake: Arc<Fake>, enabled: bool) -> (Arc<Gif>, Host, Box<dyn View>) {
+    fn setup(
+        self: &Arc<Self>,
+        fake: Arc<Fake>,
+        enabled: bool,
+    ) -> (Arc<Gif>, Host, Box<dyn View>, Registry) {
         let settings = Settings {
             api_key: enabled.then(|| "key".into()),
             cache_max_mb: 32,
@@ -167,7 +171,7 @@ impl Queue {
                 command: CommandId("search"),
             })
             .unwrap();
-        (gif, registry.host(plugin), v)
+        (gif, registry.host(plugin), v, registry)
     }
 }
 fn sections(view: &dyn View) -> &[Section] {
@@ -187,7 +191,7 @@ fn payload(item: &Item, n: usize) -> Payload {
 fn no_key() {
     let queue = Queue::new();
     let fake = Arc::new(Fake::default());
-    let (_, _, mut v) = queue.setup(fake.clone(), false);
+    let (_, _, mut v, _registry) = queue.setup(fake.clone(), false);
     v.set_query("cats");
     queue.settle(&mut *v);
     let [row] = sections(&*v)[0].items.as_slice() else {
@@ -218,7 +222,7 @@ fn environment_supplies_missing_key() {
 fn typing_debounces_to_one_search() {
     let queue = Queue::new();
     let fake = Arc::new(Fake::default());
-    let (_, _, mut view) = queue.setup(fake.clone(), true);
+    let (_, _, mut view, _registry) = queue.setup(fake.clone(), true);
     for query in ["c", "ca", "cats"] {
         view.set_query(query)
     }
@@ -240,7 +244,7 @@ fn typing_debounces_to_one_search() {
 fn cached_query_skips_second_search() {
     let queue = Queue::new();
     let fake = Arc::new(Fake::default());
-    let (_, _, mut view) = queue.setup(fake.clone(), true);
+    let (_, _, mut view, _registry) = queue.setup(fake.clone(), true);
     for query in ["cats", "", "cats"] {
         view.set_query(query);
         queue.settle(&mut *view);
@@ -252,7 +256,7 @@ fn cached_query_skips_second_search() {
 #[test]
 fn superseded_unpolled_results_are_discarded() {
     let queue = Queue::new();
-    let (_, _, mut view) = queue.setup(Arc::default(), true);
+    let (_, _, mut view, _registry) = queue.setup(Arc::default(), true);
     queue.drain();
     view.set_query("cats");
     assert!(!view.poll());
@@ -269,7 +273,7 @@ fn older_in_flight_search_finishing_last_is_discarded() {
         old_search: Some((started, Mutex::new(resume))),
         ..Fake::default()
     });
-    let (gif, _, mut view) = queue.setup(fake.clone(), true);
+    let (gif, _, mut view, _registry) = queue.setup(fake.clone(), true);
     view.set_query("old");
     let old = std::thread::spawn(queue.deferred_job());
     entered.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -294,7 +298,7 @@ fn older_in_flight_search_finishing_last_is_discarded() {
 #[test]
 fn provider_error_shows_one_warning() {
     let queue = Queue::new();
-    let (_, _, mut view) = queue.setup(Arc::default(), true);
+    let (_, _, mut view, _registry) = queue.setup(Arc::default(), true);
     view.set_query("error");
     queue.settle(&mut *view);
     let [err] = sections(&*view)[0].items.as_slice() else {
@@ -307,7 +311,7 @@ fn provider_error_shows_one_warning() {
 #[test]
 fn root_suggestion_prefills_initial_query() {
     let queue = Queue::new();
-    let (gif, host, _) = queue.setup(Arc::default(), true);
+    let (gif, host, _, _registry) = queue.setup(Arc::default(), true);
     let suggestion = gif.suggest(&Query::new("GiF cats")).remove(0);
     assert!(matches!(
         gif.manifest().commands[0].icon,
@@ -327,7 +331,7 @@ fn root_suggestion_prefills_initial_query() {
 #[test]
 fn preview_bytes_replace_placeholder_and_wake() {
     let queue = Queue::new();
-    let (_, _, mut view) = queue.setup(Arc::default(), true);
+    let (_, _, mut view, _registry) = queue.setup(Arc::default(), true);
     queue.drain();
     assert!(view.poll());
     assert!(matches!(sections(&*view)[0].items[0].icon, Icon::None));
@@ -346,7 +350,7 @@ fn six_preview_downloads_at_most() {
         preview_barrier: Some(std::sync::Barrier::new(6)),
         ..Fake::default()
     });
-    let (_, _, mut view) = queue.setup(fake.clone(), true);
+    let (_, _, mut view, _registry) = queue.setup(fake.clone(), true);
     queue.drain();
     assert!(view.poll());
     let jobs = std::mem::take(&mut *queue.jobs.lock().unwrap());
@@ -368,6 +372,7 @@ fn six_preview_downloads_at_most() {
 }
 
 struct Fixture {
+    _registry: Registry,
     queue: Arc<Queue>,
     fake: Arc<Fake>,
     host: Host,
@@ -377,9 +382,10 @@ impl Fixture {
     fn new() -> Self {
         let queue = Queue::new();
         let fake = Arc::new(Fake::default());
-        let (_, host, mut view) = queue.setup(fake.clone(), true);
+        let (_, host, mut view, _registry) = queue.setup(fake.clone(), true);
         queue.settle(&mut *view);
         Self {
+            _registry,
             queue,
             fake,
             host,
@@ -515,7 +521,7 @@ fn recent_persists_in_use_order_before_trending() {
     f.run(0, 0);
     f.run(1, 1);
     f.run(0, 2);
-    let (_, _, mut reopened) = f.queue.setup(f.fake.clone(), true);
+    let (_, _, mut reopened, _registry) = f.queue.setup(f.fake.clone(), true);
     f.queue.settle(&mut *reopened);
     let [recent, trending] = sections(&*reopened) else {
         panic!()
@@ -535,7 +541,7 @@ fn recent_persists_in_use_order_before_trending() {
 #[test]
 fn customer_uuid_survives_reopen() {
     let f = Fixture::new();
-    let (_, _, mut reopened) = f.queue.setup(f.fake.clone(), true);
+    let (_, _, mut reopened, _registry) = f.queue.setup(f.fake.clone(), true);
     f.queue.settle(&mut *reopened);
     let calls = f.fake.calls.lock().unwrap();
     assert_eq!(calls[0].2, calls[1].2);
@@ -585,7 +591,7 @@ fn locale_requires_two_ascii_letters() {
             serde_json::from_value(serde_json::json!({"locale":locale})).unwrap();
         assert_eq!(parsed.locale.as_deref(), Some(locale));
     }
-    for locale in ["", "a", "eng", "en-US", "  ", "A1", "é", "a/"] {
+    for locale in ["a", "eng", "en-US", "  ", "A1", "é", "a/"] {
         assert!(serde_json::from_value::<Settings>(serde_json::json!({"locale":locale})).is_err());
     }
 }
@@ -675,10 +681,11 @@ fn long_grid(count: usize) -> Fixture {
         items: (0..count).map(|n| item(&n.to_string())).collect(),
         has_next: false,
     }));
-    let (_, host, mut view) = queue.setup(fake.clone(), true);
+    let (_, host, mut view, _registry) = queue.setup(fake.clone(), true);
     queue.drain();
     assert!(view.poll());
     Fixture {
+        _registry,
         queue,
         fake,
         host,
@@ -741,7 +748,7 @@ fn refreshed_rows_release_evicted_thumbnails() {
 fn query_lru_preserves_refreshed_entry() {
     let queue = Queue::new();
     let fake = Arc::new(Fake::default());
-    let (_, _, mut view) = queue.setup(fake.clone(), true);
+    let (_, _, mut view, _registry) = queue.setup(fake.clone(), true);
     let mut search = |n| {
         view.set_query(&format!("q{n}"));
         queue.settle(&mut *view);
@@ -765,7 +772,7 @@ fn recent_keeps_latest_50_after_reopen() {
     for index in 0..51 {
         f.run(index, 2);
     }
-    let (_, _, mut reopened) = f.queue.setup(f.fake.clone(), true);
+    let (_, _, mut reopened, _registry) = f.queue.setup(f.fake.clone(), true);
     f.queue.settle(&mut *reopened);
     let recent = &sections(&*reopened)[0];
     assert_eq!(recent.title.as_deref(), Some("Recent"));
@@ -777,7 +784,7 @@ fn recent_keeps_latest_50_after_reopen() {
 #[test]
 fn cleanup_failure_still_returns_usable_clip() {
     let queue = Queue::new();
-    let (gif, _, mut view) = queue.setup(Arc::default(), true);
+    let (gif, _, mut view, _registry) = queue.setup(Arc::default(), true);
     queue.settle(&mut *view);
     let mut attempted = false;
     let clip = gif
@@ -850,4 +857,116 @@ fn load_more_retries_failed_second_page_without_reselection() {
             .collect::<Vec<_>>(),
         [1, 2, 2]
     );
+}
+
+#[test]
+fn schema_defaults_and_changes_round_trip_through_toml() {
+    use settings::{FieldKind, SettingValue, validate};
+    let schema = settings_schema();
+    assert_eq!(schema.fields.len(), 4);
+    let mut defaults = toml::Table::new();
+    let mut changed = toml::Table::new();
+    for field in &schema.fields {
+        let key = field.key.as_str();
+        assert!(!field.label.is_empty() && !field.help.is_empty() && !field.help.contains('\n'));
+        let other = match (key, &field.kind) {
+            ("api_key", FieldKind::Secret { account }) if account == "gif.api_key" => {
+                SettingValue::String("test-only".into())
+            }
+            ("content_filter", FieldKind::Choice(options)) => {
+                assert_eq!(
+                    options.iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>(),
+                    ["off", "low", "medium", "high"]
+                );
+                SettingValue::String("high".into())
+            }
+            ("locale", FieldKind::Text) => SettingValue::String("fr".into()),
+            ("cache_max_mb", FieldKind::Number { integer: true, .. }) => SettingValue::Integer(42),
+            _ => panic!("unexpected setting: {key}"),
+        };
+        for (table, value) in [(&mut defaults, &field.default), (&mut changed, &other)] {
+            validate(&schema, key, value).unwrap();
+            let toml_value = match value {
+                SettingValue::String(text) => toml::Value::String(text.clone()),
+                SettingValue::Integer(n) => toml::Value::Integer(*n),
+                _ => panic!("unexpected value type"),
+            };
+            assert!(table.insert(key.into(), toml_value).is_none());
+        }
+    }
+    let parse = |section: &toml::Table| {
+        toml::from_str::<Settings>(&toml::to_string(section).unwrap()).unwrap()
+    };
+    assert!(parse(&defaults) == Settings::default());
+    assert!(
+        parse(&changed)
+            == Settings {
+                api_key: Some("test-only".into()),
+                content_filter: ContentFilter::High,
+                locale: Some("fr".into()),
+                cache_max_mb: 42,
+            }
+    );
+    assert!(validate(&schema, "cache_max_mb", &SettingValue::Integer(-1)).is_err());
+    assert!(toml::from_str::<Settings>("locale = 'en-US'").is_err());
+}
+
+#[test]
+fn replacement_stops_pending_timers_previews_and_actions() {
+    let queue = Queue::new();
+    let fake = Arc::new(Fake::default());
+    let (old, host, mut grid, registry) = queue.setup(fake.clone(), true);
+    queue.drain();
+    assert!(grid.poll()); // Queues thumbnails.
+    let paste = payload(&sections(&*grid)[0].items[0], 0);
+    grid.perform(paste, &host);
+    let mut search = old.open(&CommandId("search"), host).unwrap();
+    search.set_query("deferred");
+    assert!(!queue.deferred.lock().unwrap().is_empty());
+    let replacement = Arc::new(Gif::with_provider(
+        Settings::default(),
+        fake.clone(),
+        queue.cache_dir(),
+    ));
+    registry.replace(replacement).unwrap();
+    queue.settle(&mut *search);
+    assert_eq!(fake.calls.lock().unwrap().len(), 1);
+    assert_eq!(fake.downloads.load(Ordering::Relaxed), 0);
+    assert!(queue.effects.lock().unwrap().is_empty());
+    let new = registry
+        .open(&CommandRef {
+            plugin: PluginId("gif"),
+            command: CommandId("search"),
+        })
+        .unwrap();
+    assert_eq!(sections(&*new)[0].items[0].title, "Add a Klipy API key");
+}
+
+#[test]
+fn replacement_discards_in_flight_search() {
+    let queue = Queue::new();
+    let (started, entered) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let fake = Arc::new(Fake {
+        old_search: Some((started, Mutex::new(resume))),
+        ..Fake::default()
+    });
+    let (old, _, mut view, registry) = queue.setup(fake.clone(), true);
+    view.set_query("old");
+    let worker = std::thread::spawn(queue.deferred_job());
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    registry
+        .replace(Arc::new(Gif::with_provider(
+            Settings::default(),
+            fake,
+            queue.cache_dir(),
+        )))
+        .unwrap();
+    let wakes = queue.wakes.load(Ordering::Relaxed);
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    queue.drain();
+    assert_eq!(queue.wakes.load(Ordering::Relaxed), wakes);
+    assert!(old.0.results.lock().unwrap().is_empty());
+    assert!(!view.poll());
 }

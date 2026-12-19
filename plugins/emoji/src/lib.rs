@@ -1,4 +1,5 @@
 use emojis::{Emoji as Glyph, Group};
+use launcher_core::settings::{FieldKind, SettingField, SettingValue, SettingsSchema};
 use launcher_core::{
     Action, Clip, Command, CommandId, Effect, Host, Icon, Item, Manifest, Outcome, Payload, Plugin,
     Query, Screen, Section, Shortcut, View,
@@ -20,6 +21,32 @@ mod tests;
 pub struct Settings {
     /// Preferred variant for emoji that support skin tones. Defaults to `default`.
     pub skin_tone: SkinTone,
+}
+
+/// Settings controls for the Emoji page.
+pub fn settings_schema() -> SettingsSchema {
+    let tones = [
+        ("default", "Default"),
+        ("light", "Light"),
+        ("medium-light", "Medium light"),
+        ("medium", "Medium"),
+        ("medium-dark", "Medium dark"),
+        ("dark", "Dark"),
+    ];
+    SettingsSchema {
+        fields: vec![SettingField {
+            key: "skin_tone".into(),
+            label: "Skin tone".into(),
+            help: "Choose the skin tone for emoji that support it.".into(),
+            kind: FieldKind::Choice(
+                tones
+                    .into_iter()
+                    .map(|(value, label)| (value.into(), label.into()))
+                    .collect(),
+            ),
+            default: SettingValue::String("default".into()),
+        }],
+    }
 }
 
 /// Skin tone for the picker and root suggestions. Accepted values are `default`
@@ -128,9 +155,67 @@ type Recent = Vec<&'static str>;
 
 #[derive(Default)]
 struct History {
-    recent: Mutex<Recent>,
-    // Only workers take this lock. Save the latest snapshot regardless of job order.
+    state: Mutex<HistoryState>,
+    // Serialize disk access without blocking ordinary picks or polling on I/O.
     loaded: Mutex<bool>,
+}
+
+#[derive(Default)]
+struct HistoryState {
+    recent: Recent,
+    pending: Option<Host>,
+    stopped: bool,
+}
+
+impl History {
+    // A missing worker means stop: wait for active I/O, then take over any queued save.
+    fn sync(&self, tone: SkinTone, worker: Option<&Host>) {
+        let mut loaded = self.loaded.lock().unwrap();
+        let pending = {
+            let mut state = self.state.lock().unwrap();
+            if state.stopped {
+                return;
+            }
+            state.stopped = worker.is_none();
+            state.pending.take()
+        };
+        let Some(host) = pending.as_ref().or(worker) else {
+            return;
+        };
+        let path = host.data_dir().join("recent.json");
+        if !*loaded {
+            // A pick may have happened before the startup job ran.
+            if let Some(saved) = fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+            {
+                let mut state = self.state.lock().unwrap();
+                let recent = &mut state.recent;
+                for key in saved {
+                    if recent.len() == LIMIT {
+                        break;
+                    }
+                    if let Some(g) = emojis::get(&key) {
+                        let key = tone.apply(g).as_str();
+                        if !recent.contains(&key) {
+                            recent.push(key);
+                        }
+                    }
+                }
+            }
+            *loaded = true;
+        }
+
+        if pending.is_some() {
+            let snapshot = self.state.lock().unwrap().recent.clone();
+            let bytes = serde_json::to_vec(&snapshot).unwrap();
+            if let Err(err) = launcher_core::write_atomic(&path, &bytes) {
+                eprintln!("emoji: could not save recent picks: {err}");
+                // Allow a later worker or stop to retry a failed write.
+                self.state.lock().unwrap().pending = pending;
+            }
+        }
+    }
 }
 
 /// Searchable emoji picker with root suggestions and a shared history of recent picks.
@@ -164,42 +249,12 @@ impl Emoji {
         hits.into_iter().take(limit).map(|(_, g)| item(g)).collect()
     }
 
-    fn sync_history(&self, host: &Host, save: bool) {
+    fn sync_history(&self, host: &Host) {
         let history = self.history.clone();
         let tone = self.tone;
         let worker = host.clone();
         host.spawn(move || {
-            let mut loaded = history.loaded.lock().unwrap();
-            let path = worker.data_dir().join("recent.json");
-            if !*loaded {
-                // A pick may have happened before the startup job ran.
-                if let Some(saved) = fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
-                {
-                    let mut recent = history.recent.lock().unwrap();
-                    for key in saved {
-                        if recent.len() == LIMIT {
-                            break;
-                        }
-                        if let Some(g) = emojis::get(&key) {
-                            let key = tone.apply(g).as_str();
-                            if !recent.contains(&key) {
-                                recent.push(key);
-                            }
-                        }
-                    }
-                }
-                *loaded = true;
-            }
-            if save {
-                let snapshot = history.recent.lock().unwrap().clone();
-                let bytes = serde_json::to_vec(&snapshot).unwrap();
-                if let Err(err) = launcher_core::write_atomic(&path, &bytes) {
-                    eprintln!("emoji: could not save recent picks: {err}");
-                }
-            }
-            drop(loaded);
+            history.sync(tone, Some(&worker));
             worker.wake();
         });
     }
@@ -214,7 +269,10 @@ impl Plugin for Emoji {
         )
     }
     fn start(&self, host: Host) {
-        self.sync_history(&host, false);
+        self.sync_history(&host);
+    }
+    fn stop(&self) {
+        self.history.sync(self.tone, None);
     }
     fn suggest(&self, q: &Query) -> Vec<Item> {
         let query = q.as_str().to_lowercase();
@@ -252,12 +310,17 @@ impl Plugin for Emoji {
             _ => return Outcome::Done(vec![]),
         };
         {
-            let mut recent = self.history.recent.lock().unwrap();
+            let mut state = self.history.state.lock().unwrap();
+            if state.stopped {
+                return Outcome::Done(vec![]);
+            }
+            state.pending = Some(host.clone());
+            let recent = &mut state.recent;
             recent.retain(|s| *s != key);
             recent.insert(0, key);
             recent.truncate(LIMIT);
         }
-        self.sync_history(host, true);
+        self.sync_history(host);
         Outcome::Done(vec![effect])
     }
 }
@@ -285,7 +348,7 @@ impl View for Picker {
             }];
             return;
         }
-        self.recent = self.plugin.history.recent.lock().unwrap().clone();
+        self.recent = self.plugin.history.state.lock().unwrap().recent.clone();
         self.sections.clear();
         if !self.recent.is_empty() {
             self.sections.push(Section {
@@ -313,7 +376,7 @@ impl View for Picker {
         }
     }
     fn poll(&mut self) -> bool {
-        if self.browsing && self.recent != *self.plugin.history.recent.lock().unwrap() {
+        if self.browsing && self.recent != self.plugin.history.state.lock().unwrap().recent {
             self.set_query("");
             return true;
         }

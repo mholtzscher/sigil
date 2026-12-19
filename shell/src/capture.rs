@@ -43,13 +43,17 @@ pub(crate) fn concealed(types: &[String]) -> bool {
 impl Shell {
     /// Snapshot the source at notification time, then read all formats off the UI thread.
     pub fn clipboard_changed(&mut self, tx: &mut Tx) {
+        if !self.capture_enabled {
+            return;
+        }
         let revision = clipboard::revision();
         if self.capture.suppress(revision) {
             return;
         }
         let source_app = crate::os::frontmost_bundle();
         tx.read_clipboard(move |s: &mut Self, content, _| {
-            if s.capture.suppress(revision)
+            if !s.capture_enabled
+                || s.capture.suppress(revision)
                 || revision != clipboard::revision()
                 || content.offered_types().iter().any(|ty| ty == OWN_MIME)
             {

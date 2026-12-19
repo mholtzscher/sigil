@@ -1,0 +1,352 @@
+//! Settings I/O. Native callers run these operations on the settings worker.
+use super::*;
+pub(super) use config_file::ConfigEditError as SaveError;
+use launcher_core::{
+    Plugin, config_file,
+    settings::{set_value, validate},
+};
+use std::path::PathBuf;
+
+pub(super) fn credential(raw: Secret) -> Option<Secret> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == raw.len() {
+        Some(raw)
+    } else {
+        Some(Secret::new(trimmed.to_owned()))
+    }
+}
+pub(super) enum Change {
+    Field(V),
+    Set(Secret),
+    Remove,
+}
+impl Change {
+    pub fn completion(self) -> V {
+        match self {
+            Self::Field(v) => v,
+            Self::Set(_) => V::Bool(true),
+            Self::Remove => V::Bool(false),
+        }
+    }
+}
+use toml_edit::{Item, Table, TableLike};
+
+pub(super) trait Vault: Send + Sync {
+    fn get(&self, account: &str) -> Result<Option<Secret>, String>;
+    fn put(&self, account: &str, value: Option<&str>) -> Result<(), String>;
+}
+
+pub(super) struct Keychain;
+const UNAVAILABLE: &str = "Keychain unavailable. Check access or use config.toml or KLIPY_API_KEY.";
+impl Vault for Keychain {
+    fn get(&self, account: &str) -> Result<Option<Secret>, String> {
+        let entry = keyring::Entry::new("launcher", account).map_err(|_| UNAVAILABLE)?;
+        match entry.get_password() {
+            Ok(key) => Ok(credential(Secret::new(key))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(UNAVAILABLE.into()),
+        }
+    }
+    fn put(&self, account: &str, value: Option<&str>) -> Result<(), String> {
+        let entry = keyring::Entry::new("launcher", account).map_err(|_| UNAVAILABLE)?;
+        match value {
+            Some(value) => entry.set_password(value).map_err(|_| UNAVAILABLE.into()),
+            None => match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(_) => Err(UNAVAILABLE.into()),
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Store {
+    pub path: Option<PathBuf>,
+    pub vault: Arc<dyn Vault>,
+}
+
+pub(super) fn schema(id: &str) -> SettingsSchema {
+    match id {
+        "clipboard" => launcher_clipboard::settings_schema(),
+        "emoji" => launcher_emoji::settings_schema(),
+        "gif" => launcher_gif::settings_schema(),
+        "quicklinks" => launcher_quicklinks::settings_schema(),
+        "scripts" => launcher_scripts::settings_schema(),
+        _ => SettingsSchema::default(),
+    }
+}
+
+pub(super) fn broken(config: &Config, id: &str) -> Option<String> {
+    config.section_errors.get(id).cloned()
+}
+
+// Keep a registry slot for a disabled plugin so a repaired section can replace it.
+struct Disabled(&'static str);
+impl Plugin for Disabled {
+    fn manifest(&self) -> Manifest {
+        Manifest::new(self.0, self.0)
+    }
+}
+
+pub(super) fn gif_key(vault: &dyn Vault) -> Result<Option<Secret>, String> {
+    for field in schema("gif").fields {
+        if field.key == "api_key"
+            && let K::Secret { account } = field.kind
+        {
+            return vault.get(&account);
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn plugin(
+    config: &mut Config,
+    id: &'static str,
+    gif_key: Option<&str>,
+) -> Arc<dyn Plugin> {
+    match id {
+        "clipboard" => {
+            return Arc::new(launcher_clipboard::Clipboard::new(std::mem::take(
+                &mut config.clipboard,
+            )));
+        }
+        "gif" => {
+            if let Some(mut settings) = config.gif.take() {
+                if let Some(key) = gif_key {
+                    settings.api_key = Some(key.to_owned());
+                }
+                // Gif::new applies KLIPY_API_KEY only when the injected/configured key is empty.
+                return Arc::new(launcher_gif::Gif::new(settings));
+            }
+        }
+        "scripts" => {
+            if let Some(settings) = config.scripts.take() {
+                return Arc::new(launcher_scripts::Scripts::new(settings));
+            }
+        }
+        "emoji" => {
+            if let Some(settings) = config.emoji.take() {
+                return Arc::new(launcher_emoji::Emoji::new(settings));
+            }
+        }
+        "quicklinks" => {
+            if let Some(settings) = config.quicklinks.take() {
+                return Arc::new(launcher_quicklinks::Quicklinks::new(
+                    settings,
+                    config.path.clone(),
+                ));
+            }
+        }
+        _ => {}
+    }
+    Arc::new(Disabled(id))
+}
+
+fn table<'a>(parent: &'a mut dyn TableLike, key: &str) -> Result<&'a mut dyn TableLike, String> {
+    if !parent.contains_key(key) {
+        parent.insert(key, Item::Table(Table::new()));
+    }
+    parent
+        .get_mut(key)
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| format!("Expected a table for {key}"))
+}
+
+pub(super) struct Saved {
+    pub config: Config,
+    pub replacement: Option<Arc<dyn Plugin>>,
+    pub lookup_error: Option<String>,
+}
+
+impl Store {
+    pub fn read(&self) -> Result<(Config, toml::Table), String> {
+        let path = self
+            .path
+            .as_ref()
+            .ok_or("Configuration folder unavailable")?;
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => return Err("Cannot read config.toml".into()),
+        };
+        let mut config = Config::parse(&text);
+        config.path = self.path.clone();
+        Ok((
+            config,
+            toml::from_str(&text).map_err(|_| "Invalid TOML in config.toml")?,
+        ))
+    }
+    pub fn save(
+        &self,
+        page: &'static str,
+        schema: &SettingsSchema,
+        key: &str,
+        change: &Change,
+        manifests: &[Manifest],
+    ) -> Result<Saved, SaveError> {
+        let path = self
+            .path
+            .as_ref()
+            .ok_or_else(|| SaveError::Edit("Configuration folder unavailable".into()))?;
+
+        let field = schema
+            .fields
+            .iter()
+            .find(|f| f.key == key)
+            .ok_or_else(|| SaveError::Edit("Unknown setting".into()))?;
+        let placeholder = V::String(String::new());
+        let value = match change {
+            Change::Field(v) => v,
+            _ => &placeholder,
+        };
+        validate(schema, key, value).map_err(SaveError::Edit)?;
+        let mut rollback = None;
+        let unset = match (&field.kind, change) {
+            (K::Secret { account }, Change::Set(_) | Change::Remove) => {
+                let next = match change {
+                    Change::Set(raw) if raw.trim().is_empty() => {
+                        return Err(SaveError::Edit(EMPTY_SECRET.into()));
+                    }
+                    Change::Set(raw) => Some(raw.trim()),
+                    _ => None,
+                };
+                let old = self.vault.get(account).map_err(SaveError::Edit)?;
+                self.vault.put(account, next).map_err(SaveError::Edit)?;
+                rollback = Some((account, old));
+                next.is_none()
+            }
+            (K::Secret { .. }, _) => {
+                return Err(SaveError::Edit("Use the credential editor".into()));
+            }
+            (K::Text, Change::Field(V::String(v))) => v.is_empty(),
+            (K::List, Change::Field(V::List(v))) => v.is_empty(),
+            (_, Change::Field(_)) => false,
+            _ => return Err(SaveError::Edit("Invalid credential field".into())),
+        };
+        let plugin_page = page != "general" && page != "hotkeys";
+        let mut staged = None;
+        config_file::edit(path, |doc| {
+            let current = Config::parse(&doc.to_string());
+            if matches!(field.kind, K::Hotkey)
+                && let V::String(accel) = value
+            {
+                check_shortcut(&current, manifests, key, accel)?;
+            }
+            let root = doc.as_table_mut();
+            let section: &mut dyn TableLike = match page {
+                "general" => root,
+                "hotkeys" => {
+                    if broken(&current, page).is_some() {
+                        if let Some(table) =
+                            root.get_mut("hotkeys").and_then(Item::as_table_like_mut)
+                        {
+                            let invalid: Vec<_> = table
+                                .iter()
+                                .filter(|(k, _)| !current.hotkeys.contains_key(*k))
+                                .map(|(k, _)| k.to_owned())
+                                .collect();
+                            for k in invalid {
+                                table.remove(&k);
+                            }
+                        } else {
+                            root.remove("hotkeys");
+                        }
+                    }
+                    table(root, "hotkeys")?
+                }
+                _ => {
+                    let plugins = table(root, "plugins")?;
+                    if broken(&current, page).is_some() {
+                        plugins.remove(page);
+                    }
+                    table(plugins, page)?
+                }
+            };
+            if unset {
+                section.remove(key);
+            } else if rollback.is_none() {
+                set_value(section, key, value);
+            }
+            let mut config = Config::parse(&doc.to_string());
+            if let Some(error) = broken(&config, page) {
+                return Err(error);
+            }
+            config.path = Some(path.clone());
+            staged = Some(config);
+            Ok(())
+        })
+        .map_err(|e| {
+            if let Some((account, old)) = rollback
+                && self
+                    .vault
+                    .put(account, old.as_ref().map(|v| v.as_str()))
+                    .is_err()
+            {
+                return SaveError::Edit(
+                    "Save failed and Keychain could not be restored. Check the stored key.".into(),
+                );
+            }
+            e
+        })?;
+        let mut config = staged.expect("successful edit staged the configuration");
+        // A successful write is authoritative, even if the vault becomes unavailable
+        // immediately afterwards. Only unrelated GIF edits require a fresh lookup.
+        let (key, lookup_error) = match (page, change) {
+            ("gif", Change::Set(raw)) => (Some(Secret::new(raw.trim().to_owned())), None),
+            ("gif", Change::Field(_)) => match gif_key(self.vault.as_ref()) {
+                Ok(key) => (key, None),
+                Err(e) => (None, Some(e)),
+            },
+            _ => (None, None),
+        };
+        let replacement =
+            plugin_page.then(|| plugin(&mut config, page, key.as_ref().map(|k| k.as_str())));
+        Ok(Saved {
+            config,
+            replacement,
+            lookup_error,
+        })
+    }
+}
+
+pub(super) fn bindings(config: &Config, manifests: &[Manifest]) -> Vec<(String, String, String)> {
+    let mut rows = vec![(
+        "hotkey".into(),
+        "Show launcher".into(),
+        config.hotkey.clone(),
+    )];
+    rows.extend(
+        config
+            .effective(manifests)
+            .map(|(_, key, title, value)| (key, title.into(), value.into())),
+    );
+    rows
+}
+
+pub(super) fn check_shortcut(
+    config: &Config,
+    manifests: &[Manifest],
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    if key == "hotkey" && value.is_empty() {
+        return Err("The launcher shortcut is required.".into());
+    }
+    if value.is_empty() {
+        return Ok(());
+    }
+    let shortcut = value
+        .parse::<rune::Shortcut>()
+        .map_err(|_| "Invalid shortcut")?;
+    shortcut
+        .require_modifier()
+        .map_err(|_| "Include a modifier key or choose a function key")?;
+    for (other, title, spec) in bindings(config, manifests) {
+        if other != key && spec.parse::<rune::Shortcut>().ok().as_ref() == Some(&shortcut) {
+            return Err(format!("Already used by {title}. Choose another shortcut."));
+        }
+    }
+    Ok(())
+}

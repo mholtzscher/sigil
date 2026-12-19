@@ -584,3 +584,60 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Scripts: activation/submit do cheap checks only; the content fingerprint is verified on the worker right before
   spawning. Accepted: one unexplained transient atomic_props failure seen while other crates were mid-edit (no timing-
   dependent assertion found; 19 later runs clean).
+
+## Settings window — approved 2026-12-18
+- Separate window (Rune WindowSpec; base on Rune's examples/settings and rune_kit controls), opened by a "Settings"
+  command (plugin "launcher", Symbol "settings") and ⌘, in the panel. If Rune can't open windows after startup, create
+  it hidden at launch and show/focus on demand. Sidebar: General, Hotkeys, then one page per plugin (title + icon).
+  - General: main hotkey (recorder), streamer mode toggle, launch at login (only if Rune exposes it).
+  - Hotkeys: every manifest command with a shortcut recorder (click → press keys → saved; Backspace clears = disabled
+    ""; Escape cancels); conflicts (same accelerator twice, incl. main hotkey) shown inline and not saved.
+  - Plugin pages generated from the plugin's settings schema. Quicklinks page: its schema fields plus a list of links
+    with Add/Edit/Delete reusing the quicklinks plugin's form/actions (via its View) — or, if that's awkward in a
+    second window, a button "Manage in launcher" that opens the quicklinks command (writer's choice, report which).
+  - Toggles/choices save immediately; text/number/list/folder fields save on Enter or blur; invalid values show an
+    inline error and aren't written. A broken section shows its parse error at the top of the page with the fields
+    at defaults; saving a valid field rewrites the section.
+- Core: `launcher_core::settings` — `SettingsSchema { fields: Vec<SettingField> }`, `SettingField { key, label, help,
+  kind, default }`, `FieldKind { Text, Number{min,max,integer}, Toggle, Choice(Vec<(value,label)>), Secret{account},
+  List (strings), Folder, Hotkey }`, `SettingValue` (toml-compatible), and `validate(&schema, key, &value)`. Each
+  plugin crate exposes `pub fn settings_schema() -> SettingsSchema` matching its Settings struct exactly (a test per
+  plugin deserializes a section built from all defaults and from changed values).
+- Core: `launcher_core::config_file` — process-wide locked edit of config.toml with toml_edit: read → closure edits the
+  document → keep CRLF/terminal-newline/comments (logic moved from quicklinks config.rs) → re-parse → write_atomic
+  keeping permissions. Quicklinks and the shell both use it.
+- Live reload: `Registry::replace(plugin: Arc<dyn Plugin>)` stops the old instance (new `Plugin::stop(&self)` default
+  no-op: plugins with timers/workers stop them) and starts the new one, republishing its catalog and commands; the
+  shell rebuilds the plugin from the saved section (same per-section parse path as startup) and re-registers hotkeys.
+  Accepted: changing clipboard settings drops in-memory incognito entries.
+- Secrets: OS keychain via the `keyring` crate (approved dep; macOS Keychain, Linux Secret Service), service
+  "launcher", account "<plugin>.<field>". Resolution: keychain → config value → env (GIF: KLIPY_API_KEY). The shell
+  injects resolved secrets into the plugin's settings at build time; secrets never written to config.toml, logs or
+  HUDs; the field shows "Stored in Keychain" with Reveal/Replace/Remove; masked in streamer mode. Keychain unavailable →
+  inline error, fall back to config/env.
+- Evidence: headless screenshots of the settings window pages (General, Hotkeys with a conflict, Clipboard, GIF with a
+  stored key masked, a broken section) under /tmp/opencode/launcher-evidence/settings/.
+
+- Empty/unset values: an empty Text/Secret/List value removes the key from the section (plugin default applies).
+  Optional numbers use 0 = "no limit" (clipboard max_entries 0 ⇒ None).
+- Incognito is plugin state toggled from the launcher, not a config field; the Clipboard page doesn't show it (scope
+  cut, 2026-12-18).
+
+### Settings review decisions (root)
+- Clipboard: the latest requested incognito state survives plugin replacement (queued toggles aren't lost; only
+  in-memory entries are dropped). Emoji: stop() flushes pending recent-picks saves before a replacement loads.
+- Shell settings: section errors tracked structurally by section id from Config::parse (no string matching), incl.
+  built-in sections (hotkeys, general); a malformed built-in section shows a banner and saving repairs it.
+  Lists edited as one entry per row (add/remove), never comma-joined. Secrets trimmed; empty-after-trim rejected inline
+  (Remove deletes); typed/revealed secrets held in Zeroizing<String>. Main hotkey can't be cleared (Backspace ignored
+  on General). Hotkey changes: register the new shortcut first, unregister the old only on success; failure keeps the
+  old binding, shows the error on the row and doesn't write config. Rune's parser is authoritative for accelerator
+  syntax; core validate() for Hotkey only checks structure (string; "" allowed for commands). macOS displays ⌘⌥⌃⇧ glyphs.
+  Settings pages reload from disk each time the window opens (and after a Changed error). Quicklinks with a broken
+  section: banner with manual-repair guidance + "Reveal config.toml"; Manage disabled while the plugin is disabled.
+  Keychain reads happen on a worker after startup (GIF starts with config/env key, then Registry::replace with the
+  keychain key if different); keychain I/O happens outside the config lock.
+- Core config_file::edit skips the write when the output equals the original; Changed error text is neutral
+  ("config.toml changed on disk — try again").
+
+- Accepted: while typing, a secret lives in Rune's TextEdit String buffer (masked; outside our control).

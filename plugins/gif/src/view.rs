@@ -19,6 +19,9 @@ impl Shared {
         mut recent: Vec<GifItem>,
         reply: &Weak<Reply>,
     ) -> Option<Response> {
+        if self.stopped() {
+            return None;
+        }
         reply.upgrade()?;
         if page == 1 {
             if q.is_empty() {
@@ -35,12 +38,18 @@ impl Shared {
         let id = self.customer(host);
         let mut seen: HashSet<_> = results.items.iter().map(|i| i.slug.clone()).collect();
         for _ in 0..=3 {
+            if self.stopped() {
+                return None;
+            }
             reply.upgrade()?;
             let response = if q.is_empty() {
                 self.provider.trending(page, id)
             } else {
                 self.provider.search(q, page, id)
             };
+            if self.stopped() {
+                return None;
+            }
             reply.upgrade()?;
             let response = match response {
                 Ok(p) => p,
@@ -126,7 +135,7 @@ impl Grid {
         }];
     }
     fn request(&mut self, page: u32) {
-        if self.loading {
+        if self.loading || self.shared.stopped() {
             return;
         }
         self.loading = true;
@@ -148,7 +157,9 @@ impl Grid {
             let Some(response) = shared.load(&host, &q, page, results, recent, &reply) else {
                 return;
             };
-            if let Some(slot) = reply.upgrade() {
+            if !shared.stopped()
+                && let Some(slot) = reply.upgrade()
+            {
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(response);
                 host.wake();
             }
@@ -270,6 +281,9 @@ impl Grid {
             .previews
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if self.shared.stopped() {
+            return;
+        }
         if !detail && (cache.touch(id) || cache.downloading.contains(&id)) {
             return;
         }
@@ -326,6 +340,9 @@ impl View for Grid {
         self.request(1);
     }
     fn poll(&mut self) -> bool {
+        if self.shared.stopped() {
+            return false;
+        }
         let response = self.reply.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some((recent, response)) = response {
             self.loading = false;
@@ -418,6 +435,9 @@ impl View for Grid {
         })
     }
     fn perform(&mut self, p: Payload, host: &Host) -> Outcome {
+        if self.shared.stopped() {
+            return Outcome::Done(vec![]);
+        }
         if &*p.0 == "more"
             && self.results.show_more
             && let Some(page) = self.results.next
@@ -444,16 +464,28 @@ impl View for Grid {
                 host.spawn(move || shared.record(&worker, item));
                 return Outcome::Done(vec![Effect::Copy(clip)]);
             }
-            host.spawn(move || match shared.download(&item) {
-                Ok(clip) => {
-                    shared.record(&worker, item);
-                    worker.emit(vec![if copy {
-                        Effect::Copy(clip)
-                    } else {
-                        Effect::Paste(clip)
-                    }]);
+            host.spawn(move || {
+                if shared.stopped() {
+                    return;
                 }
-                Err(_) => worker.emit(vec![Effect::Hud("Couldn't download GIF".into())]),
+                let download = shared.download(&item);
+                if shared.stopped() {
+                    return;
+                }
+                let effect = match download {
+                    Ok(clip) => {
+                        shared.record(&worker, item);
+                        if copy {
+                            Effect::Copy(clip)
+                        } else {
+                            Effect::Paste(clip)
+                        }
+                    }
+                    Err(_) => Effect::Hud("Couldn't download GIF".into()),
+                };
+                if !shared.stopped() {
+                    worker.emit(vec![effect]);
+                }
             });
         }
         Outcome::Done(vec![])
@@ -489,6 +521,9 @@ pub(super) struct Previews {
     images: VecDeque<(u64, Arc<[u8]>)>,
 }
 impl Previews {
+    pub(super) fn clear_queue(&mut self) {
+        self.queue.clear();
+    }
     fn thumbnail(&self, id: u64) -> Option<ImageSrc> {
         self.images
             .iter()
@@ -525,7 +560,7 @@ impl Shared {
                 cache.workers -= 1;
                 return;
             };
-            if !target.current() {
+            if self.stopped() || !target.current() {
                 continue;
             }
             if matches!(target, Target::Thumbnail(_)) {
@@ -536,6 +571,9 @@ impl Shared {
             let mut cache = self.previews.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(target, Target::Thumbnail(_)) {
                 cache.downloading.remove(&id);
+            }
+            if self.stopped() {
+                continue;
             }
             let Ok(bytes) = response else { continue };
             if bytes.is_empty() || bytes.len() > LIMIT {

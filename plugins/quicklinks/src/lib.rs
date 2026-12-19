@@ -1,4 +1,5 @@
 //! Configured and locally managed quicklinks.
+use launcher_core::settings::SettingsSchema;
 use launcher_core::*;
 mod config;
 mod template;
@@ -11,6 +12,11 @@ use std::{
 };
 use template::Template;
 use url::Url;
+
+/// Quicklinks manages links through its own forms, leaving no generic settings fields.
+pub fn settings_schema() -> SettingsSchema {
+    SettingsSchema::default()
+}
 
 /// Links from `[plugins.quicklinks]`, in configuration order.
 #[derive(Deserialize, Default)]

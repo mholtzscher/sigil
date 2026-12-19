@@ -154,6 +154,9 @@ pub trait Plugin: Send + Sync + 'static {
     fn manifest(&self) -> Manifest;
     /// Initialize on the UI thread; retain the host for background publication.
     fn start(&self, _host: Host) {}
+    /// Stop timers and workers on replacement or shutdown. Called before the
+    /// registry releases this instance; outstanding work may still hold a host.
+    fn stop(&self) {}
     /// Return owned matches on a search worker. Concurrent searches may overlap. Keys starting with `command/` are reserved.
     fn suggest(&self, _q: &Query) -> Vec<Item> {
         Vec::new()

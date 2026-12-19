@@ -11,7 +11,10 @@ use std::{
     collections::{HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -33,11 +36,64 @@ pub enum ContentFilter {
     High,
 }
 
+impl ContentFilter {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// Controls for the GIF settings page, in display order.
+pub fn settings_schema() -> settings::SettingsSchema {
+    use settings::{FieldKind, SettingField, SettingValue, SettingsSchema};
+    let defaults = Settings::default();
+    SettingsSchema {
+        fields: vec![
+            SettingField {
+                key: "api_key".into(),
+                label: "Klipy API key".into(),
+                help: "Store the key in the OS keychain, or leave it empty to use your config or KLIPY_API_KEY.".into(),
+                kind: FieldKind::Secret { account: "gif.api_key".into() },
+                default: SettingValue::String(String::new()),
+            },
+            SettingField {
+                key: "content_filter".into(),
+                label: "Content filter".into(),
+                help: "Choose how strictly Klipy filters search results.".into(),
+                kind: FieldKind::Choice(
+                    ["Off", "Low", "Medium", "High"].into_iter()
+                        .map(|label| (label.to_ascii_lowercase(), label.into())).collect()
+                ),
+                default: SettingValue::String(defaults.content_filter.as_str().into()),
+            },
+            SettingField {
+                key: "locale".into(),
+                label: "Locale".into(),
+                help: "Enter a two-letter code such as US or leave empty for Klipy’s default.".into(),
+                kind: FieldKind::Text,
+                default: SettingValue::String(String::new()),
+            },
+            SettingField {
+                key: "cache_max_mb".into(),
+                label: "GIF cache size (MiB)".into(),
+                help: "Limit disk space for downloaded GIFs. GIFs larger than this limit cannot be copied or pasted.".into(),
+                kind: FieldKind::Number {min:0.0,max:i64::MAX as f64,integer:true},
+                default: SettingValue::Integer(defaults.cache_max_mb as i64),
+            },
+        ]
+    }
+}
+
 /// Configuration for `[plugins.gif]`.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     /// Klipy app key. The real provider falls back to KLIPY_API_KEY.
+    #[serde(deserialize_with = "optional_text")]
     pub api_key: Option<String>,
     /// Search content filtering level.
     pub content_filter: ContentFilter,
@@ -47,8 +103,13 @@ pub struct Settings {
     /// Disk cache budget in MiB.
     pub cache_max_mb: u64,
 }
+fn optional_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.filter(|s| !s.is_empty()))
+}
 fn locale<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
-    let value = Option::<String>::deserialize(deserializer)?;
+    let value = optional_text(deserializer)?;
     if let Some(code) = &value
         && (code.len() != 2 || !code.bytes().all(|c| c.is_ascii_alphabetic()))
     {
@@ -72,6 +133,7 @@ impl Default for Settings {
 /// GIF grid plugin.
 pub struct Gif(Arc<Shared>);
 struct Shared {
+    stopped: AtomicBool,
     enabled: bool,
     provider: Arc<dyn Provider>,
     cache: PathBuf,
@@ -93,6 +155,12 @@ fn hash(value: impl Hash) -> u64 {
     value.hash(&mut h);
     h.finish()
 }
+impl Shared {
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+}
+
 impl Settings {
     fn resolve_key(&mut self, lookup: impl FnOnce(&str) -> Option<String>) {
         if self.api_key.as_deref().is_none_or(|s| s.trim().is_empty()) {
@@ -119,6 +187,7 @@ impl Gif {
         cache_dir: PathBuf,
     ) -> Self {
         Self(Arc::new(Shared {
+            stopped: AtomicBool::new(false),
             enabled: settings.api_key.is_some_and(|s| !s.trim().is_empty()),
             provider,
             cache: cache_dir,
@@ -131,6 +200,16 @@ impl Gif {
     }
 }
 impl Plugin for Gif {
+    fn stop(&self) {
+        // Host timers cannot be unscheduled. Workers check this before starting
+        // and after blocking I/O so a replaced instance cannot publish results.
+        self.0.stopped.store(true, Ordering::Release);
+        self.0
+            .previews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_queue();
+    }
     fn manifest(&self) -> Manifest {
         Manifest::new("gif", "GIFs")
             .command(Command::view("search", "Search GIFs").icon(Icon::Symbol("gif")))

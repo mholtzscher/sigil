@@ -1,12 +1,7 @@
 use super::{Catalog, LinkSpec, hud};
-use launcher_core::{Effect, Host, Outcome, write_atomic};
-use std::{
-    fs, io,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use launcher_core::{Effect, Host, Outcome, config_file};
+use std::sync::{Arc, Mutex};
 use toml_edit::{DocumentMut, Item, TableLike, Value};
-use uuid::Uuid;
 
 const STALE: &str = "config.toml changed — reopen the launcher";
 
@@ -33,7 +28,7 @@ pub(super) fn change(
     let shared = shared.clone();
     let worker = host.clone();
     host.spawn(move || {
-        let result = rewrite(&path, i, &old, next.as_ref());
+        let result = config_file::edit(&path, |doc| update_link(doc, i, &old, next.as_ref()));
         let mut state = shared.lock().unwrap();
         state.pending = false;
         let effects = match result {
@@ -49,7 +44,7 @@ pub(super) fn change(
                 state.publish(&worker);
                 effects
             }
-            Err(message) => vec![Effect::Hud(message)],
+            Err(error) => vec![Effect::Hud(error.to_string())],
         };
         drop(state);
         worker.emit(effects);
@@ -69,17 +64,12 @@ fn set(entry: &mut dyn TableLike, key: &str, value: &str) {
     }
 }
 
-fn rewrite(path: &Path, i: usize, old: &LinkSpec, next: Option<&LinkSpec>) -> Result<(), String> {
-    let error = |e: io::Error| format!("Cannot update config.toml: {e}");
-    let path = path.canonicalize().map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            STALE.to_owned()
-        } else {
-            error(e)
-        }
-    })?;
-    let original = fs::read_to_string(&path).map_err(error)?;
-    let mut doc = original.parse::<DocumentMut>().map_err(|_| STALE)?;
+fn update_link(
+    doc: &mut DocumentMut,
+    i: usize,
+    old: &LinkSpec,
+    next: Option<&LinkSpec>,
+) -> Result<(), String> {
     let links = doc
         .get_mut("plugins")
         .and_then(|v| v.get_mut("quicklinks"))
@@ -150,43 +140,5 @@ fn rewrite(path: &Path, i: usize, old: &LinkSpec, next: Option<&LinkSpec>) -> Re
             }
         }
     }
-    // write_atomic creates a new inode. Stage it privately so restrictive modes
-    // apply before the new file becomes visible at the config path.
-    let permissions = fs::metadata(&path).map_err(error)?.permissions();
-    let stage = path.with_file_name(format!(".quicklinks-{}", Uuid::new_v4()));
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&stage).map_err(error)?;
-    let file = stage.join("config.toml");
-    let result = (|| {
-        // toml_edit emits LF between entries but may retain CRLF inside strings.
-        let newline = if original
-            .split_once('\n')
-            .is_some_and(|(line, _)| line.ends_with('\r'))
-        {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        let mut output = doc.to_string().lines().collect::<Vec<_>>().join(newline);
-        if original.ends_with('\n') {
-            output.push_str(newline);
-        } else {
-            output.truncate(output.trim_end_matches(['\r', '\n']).len());
-        }
-        write_atomic(&file, output.as_bytes()).map_err(error)?;
-        fs::read_to_string(&file)
-            .map_err(error)?
-            .parse::<DocumentMut>()
-            .map_err(|_| "Cannot update config.toml: invalid TOML after editing".to_owned())?;
-        fs::set_permissions(&file, permissions).map_err(error)?;
-        if fs::read_to_string(&path).map_err(error)? != original {
-            return Err(STALE.to_owned());
-        }
-        fs::rename(&file, &path).map_err(error)
-    })();
-    let _ = fs::remove_file(file);
-    let _ = fs::remove_dir(stage);
-    result
+    Ok(())
 }

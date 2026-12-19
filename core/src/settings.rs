@@ -1,0 +1,124 @@
+//! Declarative settings shared by plugins and the shell.
+use toml_edit::{Item, TableLike, Value};
+
+/// Settings in display order for one page.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsSchema {
+    /// Fields with unique keys within this section.
+    pub fields: Vec<SettingField>,
+}
+
+/// One editable setting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingField {
+    /// TOML key relative to the plugin section.
+    pub key: String,
+    /// Display name.
+    pub label: String,
+    /// Inline guidance, empty when unnecessary.
+    pub help: String,
+    /// Control and validation rules.
+    pub kind: FieldKind,
+    /// Fallback when the section is missing or invalid. Never include credentials.
+    pub default: SettingValue,
+}
+
+/// Supported controls and their constraints.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldKind {
+    /// Free-form text.
+    Text,
+    /// A finite number within inclusive bounds.
+    Number {
+        /// Lowest permitted value.
+        min: f64,
+        /// Highest permitted value.
+        max: f64,
+        /// Require a TOML integer rather than a floating-point value.
+        integer: bool,
+    },
+    /// Boolean switch.
+    Toggle,
+    /// Pairs of stored value and display label.
+    Choice(Vec<(String, String)>),
+    /// Credential stored in the OS keychain, never in the settings file.
+    Secret {
+        /// Keychain account in plugin.field form.
+        account: String,
+    },
+    /// Ordered strings.
+    List,
+    /// Directory path stored as text.
+    Folder,
+    /// Keyboard accelerator. Empty disables a command binding.
+    Hotkey,
+}
+
+/// Scalar or string list that can be represented directly in TOML.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingValue {
+    /// Text, path, choice value, or accelerator.
+    String(String),
+    /// Signed TOML integer.
+    Integer(i64),
+    /// TOML floating-point number.
+    Float(f64),
+    /// Boolean flag.
+    Bool(bool),
+    /// Array of strings.
+    List(Vec<String>),
+}
+
+/// Validate one field without echoing its contents in error messages.
+/// Accelerator syntax, conflicts and platform registration are handled by the shell.
+pub fn validate(schema: &SettingsSchema, key: &str, value: &SettingValue) -> Result<(), String> {
+    use FieldKind as K;
+    use SettingValue as V;
+    let field = schema
+        .fields
+        .iter()
+        .find(|field| field.key == key)
+        .ok_or("Unknown setting")?;
+    match (&field.kind, value) {
+        (K::Text | K::Folder | K::Hotkey | K::Secret { .. }, V::String(_))
+        | (K::Toggle, V::Bool(_))
+        | (K::List, V::List(_)) => Ok(()),
+        (K::Choice(options), V::String(s)) => options
+            .iter()
+            .any(|(v, _)| v == s)
+            .then_some(())
+            .ok_or_else(|| "Choose an available option".into()),
+        (K::Number { min, max, integer }, v) => {
+            let n = match v {
+                V::Integer(n) => *n as f64,
+                V::Float(n) if !integer => *n,
+                _ if *integer => return Err("Expected an integer".into()),
+                _ => return Err("Expected a number".into()),
+            };
+            if n.is_finite() && (*min..=*max).contains(&n) {
+                Ok(())
+            } else {
+                Err(format!("Enter a value between {min} and {max}"))
+            }
+        }
+        _ => Err("Wrong value type for this setting".into()),
+    }
+}
+
+/// Write a validated, non-secret setting to a table, retaining surrounding comments.
+/// Callers must route credentials to the keychain instead.
+pub fn set_value(table: &mut dyn TableLike, key: &str, value: &SettingValue) {
+    let mut next = match value {
+        SettingValue::String(s) => Value::from(s.as_str()),
+        SettingValue::Integer(n) => Value::from(*n),
+        SettingValue::Float(n) => Value::from(*n),
+        SettingValue::Bool(b) => Value::from(*b),
+        SettingValue::List(list) => Value::Array(list.iter().map(String::as_str).collect()),
+    };
+    if let Some(old) = table.get_mut(key).and_then(Item::as_value_mut) {
+        *next.decor_mut() = old.decor().clone();
+        *old = next;
+    } else {
+        table.insert(key, Item::Value(next));
+    }
+}

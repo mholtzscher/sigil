@@ -75,7 +75,8 @@ pub(crate) struct Shell {
     pub revealed_commands: HashMap<CommandRef, HashSet<ItemKey>>,
     pub seed: Option<fn(&Self)>,
     pub capture: crate::capture::Capture,
-    pub bindings: Vec<(CommandRef, rune::Shortcut)>,
+    pub desktop: Option<crate::settings::Desktop>,
+    pub capture_enabled: bool,
     pub stack: Vec<crate::navigation::Frame>,
     pub input: TextEdit,
     pub list: Selection,
@@ -89,7 +90,7 @@ pub(crate) struct Shell {
     pub hud: Option<Hud>,
     pub registry: Registry,
     pub history: Option<Frecency>,
-    handle: Option<AppHandle<Self>>,
+    pub(crate) handle: Option<AppHandle<Self>>,
     pub workers: Arc<Workers>,
     pending: SearchState,
     search: Latest<Vec<Hit>>,
@@ -139,27 +140,7 @@ impl Shell {
         let history = (!fixture).then(|| Frecency::load(workers.data_dir().join("frecency.json")));
         let mut input = TextEdit::new("");
         input.focused = true;
-        let errors = errors
-            .into_iter()
-            .enumerate()
-            .map(|(i, message)| {
-                let data = Item::new(
-                    format!("config/{i}"),
-                    message.clone(),
-                    Action::new("Show Error", Effect::Hud(message.clone())),
-                )
-                .icon(launcher_core::Icon::Symbol("warning"))
-                .subtitle("config.toml");
-                Hit {
-                    item: ItemRef {
-                        plugin: PluginId("shell"),
-                        key: data.key.clone(),
-                    },
-                    data: Arc::new(data),
-                    score: i64::MAX,
-                }
-            })
-            .collect();
+        let errors = Self::error_hits(errors);
         Self {
             generation: 0,
             root_hits: vec![],
@@ -168,7 +149,8 @@ impl Shell {
             streamer: crate::streamer::load(&workers.data_dir()),
             seed: None,
             capture: Default::default(),
-            bindings: vec![],
+            desktop: None,
+            capture_enabled: true,
             stack: vec![],
             input,
             list: Selection::default(),
@@ -190,6 +172,32 @@ impl Shell {
             errors,
         }
     }
+    fn error_hits(errors: Vec<String>) -> Vec<Hit> {
+        errors
+            .into_iter()
+            .enumerate()
+            .map(|(i, message)| {
+                let data = Item::new(
+                    format!("config/{i}"),
+                    message.clone(),
+                    Action::new("Show Error", Effect::Hud(message.clone())),
+                )
+                .icon(launcher_core::Icon::Symbol("warning"))
+                .subtitle("config.toml");
+                Hit {
+                    item: ItemRef {
+                        plugin: PluginId("shell"),
+                        key: data.key.clone(),
+                    },
+                    data: Arc::new(data),
+                    score: i64::MAX,
+                }
+            })
+            .collect()
+    }
+    pub(crate) fn set_errors(&mut self, errors: Vec<String>) {
+        self.errors = Self::error_hits(errors);
+    }
     pub(crate) fn setup_images(&mut self, redraw: Waker) {
         // Decodes can change preview aspect ratios without a plugin snapshot change.
         let dirty = self.images_changed.clone();
@@ -208,24 +216,11 @@ impl Shell {
         if let Some(seed) = self.seed.take() {
             seed(self);
         }
-        if let Some(handle) = self.handle.clone()
-            && !self.bindings.is_empty()
-        {
-            let bindings = std::mem::take(&mut self.bindings);
-            // Run after the windowless host has installed its shortcut backend.
-            handle.update(move |s, _| {
-                let Some(handle) = s.handle.clone() else {
-                    return;
-                };
-                s.workers.spawn(Box::new(move || {
-                    for (cmd, shortcut) in bindings {
-                        if let Err(e) =
-                            handle.register_shortcut(shortcut, move |s, tx| s.show_command(cmd, tx))
-                        {
-                            eprintln!("Cannot register {}.{}: {e}", cmd.plugin, cmd.command.0);
-                        }
-                    }
-                }));
+        if let Some(handle) = self.handle.clone() {
+            handle.update(|s, _| {
+                if let (Some(desktop), Some(handle)) = (&mut s.desktop, s.handle.clone()) {
+                    desktop.start(handle)
+                }
             });
         }
         self.request();
@@ -258,6 +253,10 @@ impl Shell {
     }
     /// A command shortcut always opens a fresh view above a clean root.
     pub fn show_command(&mut self, cmd: CommandRef, tx: &mut Tx) {
+        if cmd == crate::settings::COMMAND {
+            self.open_settings(tx);
+            return;
+        }
         self.reset();
         self.show(tx);
         if !self.open_command(cmd, tx) {

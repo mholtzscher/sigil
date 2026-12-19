@@ -14,6 +14,7 @@ pub(crate) struct Config {
     pub scripts: Option<launcher_scripts::Settings>,
     capture_off: bool,
     plugin_ids: Vec<String>,
+    pub section_errors: HashMap<String, String>,
     pub errors: Vec<String>,
 }
 impl Default for Config {
@@ -29,6 +30,7 @@ impl Default for Config {
             scripts: Some(Default::default()),
             capture_off: false,
             plugin_ids: vec![],
+            section_errors: HashMap::new(),
             errors: vec![],
         }
     }
@@ -60,47 +62,48 @@ impl Config {
         config.disable_capture(reason);
         config
     }
+    fn section_error(&mut self, id: &str, message: String) {
+        self.section_errors.insert(id.into(), message.clone());
+        self.errors.push(message);
+    }
     fn disable_capture(&mut self, reason: &str) {
         self.capture_off = true;
-        self.errors
-            .push(format!("Clipboard capture is off: {reason}"));
+        self.section_error("clipboard", format!("Clipboard capture is off: {reason}"));
     }
-    fn parse(text: &str) -> Self {
+    pub(crate) fn parse(text: &str) -> Self {
         let mut table = match toml::from_str::<toml::Table>(text) {
             Ok(t) => t,
-            Err(e) => return Self::unreadable(e.message()),
+            Err(_) => return Self::unreadable("Invalid TOML in config.toml"),
         };
         let mut config = Self::default();
         if let Some(value) = table.remove("hotkey") {
             match value.as_str() {
-                Some(s) if s.parse::<rune::Shortcut>().is_ok() => config.hotkey = s.into(),
-                _ => config.errors.push("Invalid main hotkey".into()),
+                Some(s) if valid_shortcut(s) => config.hotkey = s.into(),
+                _ => config.section_error("general", "Invalid main hotkey".into()),
             }
         }
         if let Some(value) = table.remove("hotkeys") {
             if let toml::Value::Table(bindings) = value {
                 for (key, value) in bindings {
                     match value.as_str() {
-                        Some(s) if s.is_empty() || s.parse::<rune::Shortcut>().is_ok() => {
+                        Some(s) if s.is_empty() || valid_shortcut(s) => {
                             config.hotkeys.insert(key, s.into());
                         }
-                        _ => config.errors.push(format!("Invalid hotkey for {key}")),
+                        _ => config.section_error("hotkeys", format!("Invalid hotkey for {key}")),
                     }
                 }
             } else {
-                config.errors.push("Expected a [hotkeys] table".into());
+                config.section_error("hotkeys", "Expected a [hotkeys] table".into());
             }
         }
         if let Some(value) = table.remove("plugins") {
             if let toml::Value::Table(plugins) = value {
                 for (id, settings) in plugins {
                     match id.as_str() {
-                        "gif" => config.gif = decode(&id, settings, &mut config.errors),
-                        "emoji" => config.emoji = decode(&id, settings, &mut config.errors),
-                        "quicklinks" => {
-                            config.quicklinks = decode(&id, settings, &mut config.errors)
-                        }
-                        "scripts" => config.scripts = decode(&id, settings, &mut config.errors),
+                        "gif" => config.gif = decode(&id, settings, &mut config),
+                        "emoji" => config.emoji = decode(&id, settings, &mut config),
+                        "quicklinks" => config.quicklinks = decode(&id, settings, &mut config),
+                        "scripts" => config.scripts = decode(&id, settings, &mut config),
                         "clipboard" if !settings.is_table() => {
                             config.disable_capture("Expected a [plugins.clipboard] table");
                         }
@@ -143,50 +146,63 @@ impl Config {
                 .iter()
                 .any(|m| m.subscriptions.contains(&launcher_core::Topic::Clipboard))
     }
-    /// Explicit empty strings unbind even commands that have a manifest default.
-    pub fn bindings(&self, manifests: &[Manifest]) -> Vec<(CommandRef, rune::Shortcut)> {
-        let mut bindings = vec![];
-        for manifest in manifests {
-            for command in &manifest.commands {
-                let key = format!("{}.{}", manifest.id, command.id.0);
-                let Some(spec) = self
+    /// Includes disabled commands so display and conflict checks use the same overrides as startup.
+    pub fn effective<'a>(
+        &'a self,
+        manifests: &'a [Manifest],
+    ) -> impl Iterator<Item = (CommandRef, String, &'static str, &'a str)> + 'a {
+        manifests.iter().flat_map(move |m| {
+            m.commands.iter().map(move |c| {
+                let key = format!("{}.{}", m.id, c.id.0);
+                let spec = self
                     .hotkeys
                     .get(&key)
                     .map(String::as_str)
-                    .or(command.default_hotkey)
-                else {
-                    continue;
-                };
-                if spec.is_empty() {
-                    continue;
-                }
-                match spec.parse() {
-                    Ok(shortcut) => bindings.push((
-                        CommandRef {
-                            plugin: manifest.id,
-                            command: command.id,
-                        },
-                        shortcut,
-                    )),
-                    Err(e) => eprintln!("Invalid shortcut for {key}: {e}"),
-                }
-            }
-        }
-        bindings
+                    .or(c.default_hotkey)
+                    .unwrap_or("");
+                (
+                    CommandRef {
+                        plugin: m.id,
+                        command: c.id,
+                    },
+                    key,
+                    c.title,
+                    spec,
+                )
+            })
+        })
     }
+    pub fn bindings(&self, manifests: &[Manifest]) -> Vec<(CommandRef, rune::Shortcut)> {
+        self.effective(manifests)
+            .filter_map(|(cmd, _, _, spec)| Some((cmd, spec.parse().ok()?)))
+            .collect()
+    }
+}
+fn valid_shortcut(spec: &str) -> bool {
+    spec.parse::<rune::Shortcut>()
+        .is_ok_and(|key| key.require_modifier().is_ok())
 }
 fn decode<T: serde::de::DeserializeOwned>(
     id: &str,
     value: toml::Value,
-    errors: &mut Vec<String>,
+    config: &mut Config,
 ) -> Option<T> {
     if !value.is_table() {
-        errors.push(format!("[plugins.{id}] disabled: expected a table"));
+        config.section_error(id, format!("[plugins.{id}] disabled: expected a table"));
         return None;
     }
     value
         .try_into()
-        .map_err(|e| errors.push(format!("[plugins.{id}] disabled: {}", e.message())))
+        .map_err(|e| {
+            let message = if id == "gif"
+                && e.message() != "expected an ISO alpha-2 locale (two ASCII letters)"
+            {
+                "Invalid GIF settings. Check the key, content filter and cache size."
+            } else {
+                e.message()
+            };
+            config.section_error(id, format!("[plugins.{id}] disabled: {message}"))
+        })
         .ok()
 }
 #[cfg(test)]

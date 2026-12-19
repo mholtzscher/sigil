@@ -526,7 +526,10 @@ impl Store {
     }
     fn prune(&mut self, settings: &Settings, now: i64) -> Result<()> {
         let cutoff = now.saturating_sub(i64::from(settings.max_age_days) * 86400);
-        let limit = settings.max_entries.map_or(usize::MAX, |n| n as usize);
+        let limit = settings
+            .max_entries
+            .filter(|&n| n != 0)
+            .map_or(usize::MAX, |n| n as usize);
         let keep = |entries: &[Entry]| entries.partition_point(|e| e.used >= cutoff).min(limit);
         self.temporary.truncate(keep(&self.temporary));
         self.remove(keep(&self.saved)..self.saved.len())

@@ -12,6 +12,7 @@ pub(crate) struct Launcher;
 impl Plugin for Launcher {
     fn manifest(&self) -> Manifest {
         Manifest::new(ID.0, "Launcher")
+            .command(Command::view("settings", "Settings").icon(Icon::Symbol("settings")))
     }
 }
 
@@ -76,6 +77,9 @@ impl Shell {
     pub fn toggle_streamer(&mut self) -> Option<String> {
         let next = !self.streamer;
         self.streamer = next;
+        if let Some(desktop) = &self.desktop {
+            desktop.streamer(next)
+        }
         let failure = persist(&self.workers.data_dir(), next).err().map(|err| {
             eprintln!("Cannot save streamer preference: {err}");
             format!(

@@ -11,6 +11,7 @@ mod view;
 #[cfg(test)]
 mod view_props;
 
+use launcher_core::settings::{FieldKind, SettingField, SettingValue, SettingsSchema};
 use launcher_core::*;
 use serde::Deserialize;
 use std::{
@@ -33,10 +34,51 @@ const IMAGE_LIMIT: usize = 25 * 1024 * 1024;
 pub struct Settings {
     /// Maximum days since last use (default 30). Each day is 86,400 seconds.
     pub max_age_days: u32,
-    /// Maximum entries per history, newest first (default no count limit).
+    /// Maximum entries per history, newest first (0 or omitted means unlimited).
+    #[serde(deserialize_with = "entry_limit")]
     pub max_entries: Option<u32>,
     /// Exact, case-sensitive source bundle IDs to skip (default empty).
     pub ignore_apps: Vec<String>,
+}
+
+fn entry_limit<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<u32>, D::Error> {
+    Ok(Option::<u32>::deserialize(input)?.filter(|&n| n != 0))
+}
+
+/// Editable fields in `[plugins.clipboard]`, in settings page order.
+pub fn settings_schema() -> SettingsSchema {
+    let defaults = Settings::default();
+    let number = FieldKind::Number {
+        min: 0.0,
+        max: f64::from(u32::MAX),
+        integer: true,
+    };
+    SettingsSchema {
+        fields: vec![
+            SettingField {
+                key: "max_age_days".into(),
+                label: "Maximum age (days)".into(),
+                help: "Remove entries after this many days since their last use.".into(),
+                kind: number.clone(),
+                default: SettingValue::Integer(defaults.max_age_days.into()),
+            },
+            SettingField {
+                key: "max_entries".into(),
+                label: "Maximum entries".into(),
+                help: "Keep the newest entries in each history. Set to 0 for no count limit."
+                    .into(),
+                kind: number,
+                default: SettingValue::Integer(defaults.max_entries.unwrap_or(0).into()),
+            },
+            SettingField {
+                key: "ignore_apps".into(),
+                label: "Ignored apps".into(),
+                help: "Skip copies from apps whose bundle IDs exactly match this list.".into(),
+                kind: FieldKind::List,
+                default: SettingValue::List(defaults.ignore_apps),
+            },
+        ],
+    }
 }
 
 impl Default for Settings {
@@ -59,6 +101,7 @@ struct Inner {
     settings: Settings,
     now: Box<dyn Fn() -> i64 + Send + Sync>,
     enabled: AtomicBool,
+    stopped: AtomicBool,
     snapshot: Mutex<Snapshot>,
     queue: Mutex<Queue>,
     store: Mutex<Option<Store>>,
@@ -94,6 +137,7 @@ impl Clipboard {
             settings,
             now: Box::new(now),
             enabled: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             snapshot: Mutex::default(),
             queue: Mutex::default(),
             store: Mutex::default(),
@@ -142,6 +186,9 @@ impl Inner {
     }
     fn submit(self: &Arc<Self>, host: &Host, job: Job) {
         let mut queue = self.queue();
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
         queue.jobs.push_back(job);
         if queue.running {
             return;
@@ -160,6 +207,9 @@ impl Inner {
             .store
             .lock()
             .map_err(|_| "store poisoned; capture disabled")?;
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let start = matches!(job, Job::Start);
         if start {
             let store = Store::open(host.data_dir(), &self.settings, (self.now)())?;
@@ -213,6 +263,24 @@ impl Plugin for Clipboard {
     }
     fn start(&self, host: Host) {
         self.0.submit(&host, Job::Start)
+    }
+    fn stop(&self) {
+        self.0.stopped.store(true, Ordering::Release);
+        self.0.queue().jobs.clear();
+        // Finish any in-flight write before the replacement opens the same DB.
+        // The drainer may already have popped a toggle. Compare the requested
+        // mode with the store after synchronizing, rather than scanning the queue.
+        if let Ok(mut slot) = self.0.store.lock()
+            && let Some(mut store) = slot.take()
+        {
+            let requested = self.0.enabled.load(Ordering::Acquire);
+            if requested != store.private
+                && let Err(err) = store.update(Job::Toggle(requested), &self.0.settings)
+            {
+                eprintln!("Clipboard history: could not save incognito mode: {err}");
+            }
+        }
+        *self.0.snapshot() = Snapshot::default();
     }
     fn open(&self, cmd: &CommandId, host: Host) -> Option<Box<dyn View>> {
         (cmd.0 == "history").then(|| {

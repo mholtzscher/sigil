@@ -847,3 +847,94 @@ fn body_edit_with_restored_mtime_invalidates_action() {
         assert!(runner.calls.lock().unwrap().is_empty());
     }
 }
+
+#[tear_pbt::test]
+fn schema_round_trips_folder_lists() {
+    use launcher_core::settings::{FieldKind, set_value, validate};
+    let schema = settings_schema();
+    let [field] = schema.fields.as_slice() else {
+        panic!("expected one Scripts setting")
+    };
+    assert_eq!(field.key, "extra_dirs");
+    assert_eq!(field.kind, FieldKind::List);
+    let mut section = toml_edit::DocumentMut::new();
+    let read = |section: &toml_edit::DocumentMut| {
+        toml_edit::de::from_str::<Settings>(&section.to_string())
+            .unwrap()
+            .extra_dirs
+    };
+    validate(&schema, &field.key, &field.default).unwrap();
+    set_value(section.as_table_mut(), &field.key, &field.default);
+    assert_eq!(read(&section), Settings::default().extra_dirs);
+    let folders = vec!["/opt/my scripts".to_owned(), "/home/dev/tools".to_owned()];
+    let value = SettingValue::List(folders.clone());
+    validate(&schema, &field.key, &value).unwrap();
+    set_value(section.as_table_mut(), &field.key, &value);
+    assert_eq!(
+        read(&section),
+        folders.into_iter().map(PathBuf::from).collect::<Vec<_>>()
+    );
+    section.remove(&field.key);
+    assert_eq!(read(&section), Settings::default().extra_dirs);
+}
+
+#[tear_pbt::test]
+fn replacement_cancels_timers_and_pending_scans() {
+    for defer_scan in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        executable(
+            dir.path(),
+            "timer",
+            "# @launcher.title Timer\n# @launcher.mode inline",
+        );
+        let runner = Fake::new("tick", Ok(0));
+        let mut scripts = Scripts::from_dirs(vec![dir.path().to_owned()]);
+        scripts.runner = runner.clone();
+        let (tx, timers) = mpsc::channel();
+        scripts.schedule = Arc::new(move |_, rx, job| tx.send((rx, job)).unwrap());
+        let old = Arc::new(scripts);
+        let services = Arc::new(FakeHost::default());
+        let (queue, jobs) = mpsc::channel();
+        if defer_scan {
+            *services.2.lock().unwrap() = Some(queue)
+        }
+        let registry = Registry::new(vec![old.clone()], services.clone()).unwrap();
+        registry.start();
+        services.2.lock().unwrap().take();
+        registry
+            .replace(Arc::new(Scripts::from_dirs(vec![])))
+            .unwrap();
+        if defer_scan {
+            jobs.try_recv().unwrap()();
+        } else {
+            let (rx, fire) = timers.try_recv().unwrap();
+            assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            fire(rx);
+        }
+        assert_eq!(runner.calls.lock().unwrap().len(), usize::from(!defer_scan));
+        assert!(old.state.lock().unwrap().entries.is_empty());
+        assert!(
+            timers.try_recv().is_err(),
+            "stopped instance scheduled a timer"
+        );
+    }
+}
+
+#[tear_pbt::test]
+fn cancelled_inline_process_exits_before_timeout() {
+    let _guard = PROCESS_TEST_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = executable(
+        dir.path(),
+        "slow",
+        "#!/bin/sh\n# @launcher.title Slow\n# @launcher.mode inline\necho ready\nsleep 300\n",
+    );
+    let ready = std::cell::Cell::new(false);
+    let result = Process(Duration::from_secs(5)).run_inline(
+        &read_script(path).unwrap(),
+        &|| ready.get(),
+        &mut |_, _| ready.set(true),
+    );
+    assert!(ready.get());
+    assert_eq!(result, Err("cancelled".into()));
+}

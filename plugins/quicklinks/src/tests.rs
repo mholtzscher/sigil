@@ -604,3 +604,10 @@ fn whitespace_after_keyword_keeps_quoted_default() {
         assert_eq!(fields(&*view)[0].value, r#"a } "{b}""#);
     }
 }
+
+#[test]
+fn settings_schema_leaves_links_to_the_editor() {
+    assert!(settings_schema().fields.is_empty());
+    let defaults: Settings = serde_json::from_str("{}").unwrap();
+    assert!(defaults.links.is_empty());
+}

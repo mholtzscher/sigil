@@ -405,3 +405,58 @@ fn suggestions_override_higher_scoring_catalog_duplicates_before_limit() {
     );
     assert!(hits.iter().any(|h| h.item.plugin == B));
 }
+
+struct Reloadable {
+    id: PluginId,
+    name: &'static str,
+    stops: Arc<AtomicUsize>,
+}
+impl Plugin for Reloadable {
+    fn manifest(&self) -> Manifest {
+        Manifest::new(self.id.0, self.name).command(Command::view(self.name, self.name))
+    }
+    fn start(&self, host: Host) {
+        host.publish(vec![item("live", self.name)]);
+        host.clone()
+            .spawn(move || host.publish(vec![item("late", "Late job")]));
+    }
+    fn stop(&self) {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn replacing_a_plugin_retires_its_hosts_and_replaces_commands() {
+    let queue = Arc::new(Queue::default());
+    let stops = Arc::new(AtomicUsize::new(0));
+    let plugin = |id, name| {
+        Arc::new(Reloadable {
+            id,
+            name,
+            stops: stops.clone(),
+        })
+    };
+    let registry = Registry::new(vec![plugin(A, "Old")], queue.clone()).unwrap();
+    registry.start();
+    let search = |q| registry.search_job(Query::new(q), Default::default(), 10)();
+    assert_eq!(search("Old").len(), 2);
+    assert!(registry.replace(plugin(B, "Unknown")).is_err());
+    assert_eq!(stops.load(Ordering::SeqCst), 0);
+    let stale = registry.host(A);
+    registry.replace(plugin(A, "New")).unwrap();
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
+    assert_eq!(registry.manifests()[0].name, "New");
+    let version = registry.catalog_version();
+    let old_job = queue.jobs.lock().unwrap().remove(0);
+    std::thread::spawn(old_job).join().unwrap();
+    stale.publish(vec![]);
+    assert_eq!(registry.catalog_version(), version);
+    assert!(search("Old").is_empty());
+    assert!(search("Late").is_empty());
+    assert_eq!(search("New").len(), 2);
+    queue.run_last();
+    assert_eq!(search("Late").len(), 1);
+    assert_eq!(search("New")[0].item.key.as_str(), "command/New");
+    drop(registry);
+    assert_eq!(stops.load(Ordering::SeqCst), 2);
+}

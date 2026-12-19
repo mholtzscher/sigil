@@ -4,6 +4,46 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 const ID: PluginId = PluginId("emoji");
+
+#[test]
+fn schema_matches_toml_settings() {
+    use launcher_core::settings::{set_value, validate};
+
+    let schema = settings_schema();
+    let [field] = schema.fields.as_slice() else {
+        panic!("expected one setting")
+    };
+    assert_eq!(field.key, "skin_tone");
+    let FieldKind::Choice(choices) = &field.kind else {
+        panic!("expected a choice")
+    };
+    assert_eq!(choices.len(), 6);
+    assert!(choices.iter().all(|(_, label)| !label.trim().is_empty()));
+
+    let parse = |value: &SettingValue| {
+        validate(&schema, &field.key, value).unwrap();
+        let mut section = toml_edit::Table::new();
+        set_value(&mut section, &field.key, value);
+        toml_edit::de::from_str::<Settings>(&section.to_string()).unwrap()
+    };
+    let glyph = emojis::get("👍").unwrap();
+    assert_eq!(
+        parse(&field.default).skin_tone.apply(glyph).as_str(),
+        Settings::default().skin_tone.apply(glyph).as_str()
+    );
+    for (value, expected) in [
+        ("default", "👍"),
+        ("light", "👍🏻"),
+        ("medium-light", "👍🏼"),
+        ("medium", "👍🏽"),
+        ("medium-dark", "👍🏾"),
+        ("dark", "👍🏿"),
+    ] {
+        let settings = parse(&SettingValue::String(value.into()));
+        assert_eq!(settings.skin_tone.apply(glyph).as_str(), expected);
+    }
+}
+
 struct Inline(PathBuf);
 impl Services for Inline {
     fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
@@ -283,4 +323,63 @@ fn picks_before_startup_merge_and_persist_in_usage_order() {
         let (_, reopened) = setup(&dir);
         assert_eq!(keys(&grid(&*reopened)[0]), expected);
     }
+}
+
+#[test]
+fn replacement_flushes_picks_and_retires_old_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = Arc::new(Queued {
+        root: dir.path().into(),
+        jobs: Mutex::default(),
+    });
+    let (registry, mut old) = open(Settings::default(), worker.clone());
+    let host = registry.host(ID);
+    let path = host.data_dir().join("recent.json");
+    fs::write(&path, r#"["🍎"]"#).unwrap();
+    let disk = || serde_json::from_slice::<Vec<String>>(&fs::read(&path).unwrap()).unwrap();
+    let pick = |view: &mut dyn View, host: &Host, query: &str| {
+        view.set_query(query);
+        let action = grid(view)[0].items[0].actions.primary().run.clone();
+        run(view, host, action);
+    };
+    pick(&mut *old, &host, ":thumbsup:");
+    let delayed = std::mem::take(&mut *worker.jobs.lock().unwrap());
+    assert_eq!(delayed.len(), 2);
+
+    registry
+        .replace(Arc::new(Emoji::new(Settings {
+            skin_tone: SkinTone::Dark,
+        })))
+        .unwrap();
+    assert_eq!(disk(), ["👍", "🍎"]);
+    let drain = || {
+        let jobs = std::mem::take(&mut *worker.jobs.lock().unwrap());
+        for job in jobs {
+            job();
+        }
+    };
+    drain();
+    let mut current = registry
+        .open(&CommandRef {
+            plugin: ID,
+            command: CommandId("pick"),
+        })
+        .unwrap();
+    assert_eq!(keys(&grid(&*current)[0]), ["👍🏿", "🍎"]);
+    pick(&mut *current, &registry.host(ID), "fire");
+    drain();
+    let expected = ["🔥", "👍🏿", "🍎"];
+    assert_eq!(disk(), expected);
+    for job in delayed {
+        job();
+        assert_eq!(disk(), expected);
+    }
+    old.set_query("banana");
+    let Run::Plugin(payload) = &grid(&*old)[0].items[0].actions.primary().run else {
+        panic!("expected a paste action")
+    };
+    let payload = payload.clone();
+    assert!(matches!(old.perform(payload, &host), Outcome::Done(effects) if effects.is_empty()));
+    drain();
+    assert_eq!(disk(), expected);
 }

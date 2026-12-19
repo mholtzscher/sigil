@@ -240,7 +240,14 @@ impl View for History {
                     let inner = self.inner.clone();
                     let worker = host.clone();
                     host.spawn(move || {
-                        let Ok(bytes) = std::fs::read(path) else {
+                        if inner.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                            return;
+                        }
+                        let result = std::fs::read(path);
+                        if inner.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                            return;
+                        }
+                        let Ok(bytes) = result else {
                             worker.emit(vec![Effect::Hud("Clipboard image unavailable".into())]);
                             return;
                         };

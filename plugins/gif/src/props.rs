@@ -105,6 +105,7 @@ impl Provider for Source {
     }
 }
 struct Fixture {
+    _registry: Registry,
     w: Arc<Worker>,
     src: Arc<Source>,
     gif: Arc<Gif>,
@@ -129,11 +130,11 @@ impl Fixture {
             src.clone(),
             w.cache_dir(),
         ));
-        let host = Registry::new(vec![gif.clone()], w.clone())
-            .unwrap()
-            .host(PluginId("gif"));
+        let registry = Registry::new(vec![gif.clone()], w.clone()).unwrap();
+        let host = registry.host(PluginId("gif"));
         let v = gif.open(&CommandId("search"), host.clone()).unwrap();
         Self {
+            _registry: registry,
             w,
             src,
             gif,

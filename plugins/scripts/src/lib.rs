@@ -11,6 +11,7 @@ mod tests;
 mod view;
 
 use header::{Header, Mode};
+use launcher_core::settings::{FieldKind, SettingField, SettingValue, SettingsSchema};
 use launcher_core::{
     Action, Clip, Effect, Event, Host, Icon, ImageSrc, Item, Manifest, Outcome, Payload, Plugin,
     Shortcut, Topic,
@@ -37,6 +38,19 @@ static PROCESS_TEST_LOCK: Mutex<()> = Mutex::new(());
 pub struct Settings {
     /// Additional directories containing trusted executable scripts.
     pub extra_dirs: Vec<PathBuf>,
+}
+
+/// Controls for the Scripts settings page.
+pub fn settings_schema() -> SettingsSchema {
+    SettingsSchema {
+        fields: vec![SettingField {
+            key: "extra_dirs".into(),
+            label: "Additional script folders".into(),
+            help: "Only add trusted folders. Inline scripts can run automatically.".into(),
+            kind: FieldKind::List,
+            default: SettingValue::List(Vec::new()),
+        }],
+    }
 }
 
 #[derive(PartialEq, Default)]
@@ -210,6 +224,7 @@ impl Entry {
 #[derive(Default)]
 struct State {
     entries: BTreeMap<String, Entry>,
+    stopped: bool,
     scanning: bool,
     last: Option<Instant>,
 }
@@ -269,7 +284,8 @@ impl Scripts {
     fn refresh(&self, host: &Host) {
         {
             let mut state = self.state.lock().unwrap();
-            if state.scanning
+            if state.stopped
+                || state.scanning
                 || state.last.is_some_and(|t| {
                     (self.now)().saturating_duration_since(t) <= Duration::from_secs(30)
                 })
@@ -285,6 +301,7 @@ impl Scripts {
         let schedule = self.schedule.clone();
         let publisher = host.clone();
         host.spawn(move || {
+            let Some(shared) = weak.upgrade() else { return };
             let mut entries = BTreeMap::new();
             for dir in dirs {
                 let Ok(dir) = std::path::absolute(dir) else {
@@ -294,6 +311,9 @@ impl Scripts {
                     continue;
                 };
                 for file in files.flatten() {
+                    if shared.lock().unwrap().stopped {
+                        return;
+                    }
                     let path = file.path();
                     let Some(key) = path.to_str().map(str::to_owned) else {
                         continue;
@@ -303,8 +323,10 @@ impl Scripts {
                     }
                 }
             }
-            let Some(shared) = weak.upgrade() else { return };
             let mut state = shared.lock().unwrap();
+            if state.stopped {
+                return;
+            }
             let mut changed = entries.len() != state.entries.len();
             let mut start = vec![];
             for (key, entry) in &mut entries {
@@ -387,7 +409,8 @@ fn inline(
             }
         }
         let mut line = Vec::new();
-        let status = runner.run(&script, &[], &mut |stderr, bytes| {
+        let cancelled = || matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        let status = runner.run_inline(&script, &cancelled, &mut |stderr, bytes| {
             if !stderr && !line.ends_with(b"\n") && line.len() < 8192 {
                 let end = bytes
                     .iter()
@@ -450,6 +473,9 @@ impl Manual {
 
     fn republish(&self, path: &Path, fresh: Option<Script>, host: &Host) {
         let mut state = self.state.lock().unwrap();
+        if state.stopped {
+            return;
+        }
         let key = path.to_str().unwrap();
         // A scan may already have published the replacement while a form was open.
         if state.entries.get(key).map(|e| e.script.as_ref()) != fresh.as_ref() {
@@ -490,6 +516,12 @@ impl Plugin for Scripts {
     }
     fn start(&self, host: Host) {
         self.refresh(&host)
+    }
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.stopped = true;
+        // Disconnect every timer, including any currently running inline job.
+        state.entries.clear();
     }
     fn on_event(&self, event: &Event, host: &Host) {
         if matches!(event, Event::PanelShown) {

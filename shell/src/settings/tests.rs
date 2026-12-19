@@ -1,0 +1,528 @@
+use super::*;
+use rune::{Env, Key};
+use std::{fs, sync::Mutex};
+use store::Vault;
+
+#[derive(Default)]
+struct Memory(Mutex<Option<Secret>>);
+impl Vault for Memory {
+    fn get(&self, account: &str) -> Result<Option<Secret>, String> {
+        assert_eq!(account, "gif.api_key");
+        Ok(self.0.lock().unwrap().clone().and_then(store::credential))
+    }
+    fn put(&self, account: &str, value: Option<&str>) -> Result<(), String> {
+        assert_eq!(account, "gif.api_key");
+        *self.0.lock().unwrap() = value.map(|s| Secret::new(s.into()));
+        Ok(())
+    }
+}
+fn temporary(text: &str) -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, text).unwrap();
+    (
+        dir,
+        Store {
+            path: Some(path),
+            vault: Arc::new(Memory::default()),
+        },
+    )
+}
+#[test]
+fn save_validates_preserves_comments_and_replaces() {
+    let original = "# keep\n[plugins.clipboard]\nmax_entries = 42 # limit\nignore_apps = ['app']\n";
+    let (_dir, store) = temporary(original);
+    let path = store.path.as_ref().unwrap();
+    let schema = store::schema("clipboard");
+    let save = |key, v| store.save("clipboard", &schema, key, &Change::Field(v), &[]);
+    assert!(save("max_entries", V::Integer(-1)).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+    let mut shell = Shell::new(
+        None,
+        vec![Arc::new(launcher_clipboard::Clipboard::new(
+            Default::default(),
+        ))],
+        vec![],
+    );
+    let version = shell.registry.catalog_version();
+    shell
+        .apply_settings(save("max_entries", V::Integer(0)).unwrap())
+        .unwrap();
+    assert!(shell.registry.catalog_version() > version);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        original.replace("42", "0")
+    );
+    save("ignore_apps", V::List(vec![])).unwrap();
+    assert!(!fs::read_to_string(path).unwrap().contains("ignore_apps"));
+}
+#[test]
+fn keychain_round_trip_and_unset() {
+    let (_dir, store) = temporary("[plugins.gif]\nlocale='US'\n");
+    let schema = store::schema("gif");
+    let save = |key, change| store.save("gif", &schema, key, &change, &[]);
+    save(
+        "api_key",
+        Change::Set(Secret::new(" test-credential ".into())),
+    )
+    .unwrap();
+    assert!(save("api_key", Change::Set(Secret::new("  \t ".into()))).is_err());
+    let mut s = fixture();
+    let index = s.index("gif", "api_key");
+    s.row(index).editing = true;
+    s.row(index).edit.replace_text(" ");
+    s.commit(index);
+    assert_eq!(s.row(index).error.as_deref(), Some(EMPTY_SECRET));
+    assert_eq!(
+        store.vault.get("gif.api_key").unwrap().unwrap().as_str(),
+        "test-credential"
+    );
+    let text = fs::read_to_string(store.path.as_ref().unwrap()).unwrap();
+    assert!(!text.contains("test-credential") && !text.contains("api_key"));
+    save("locale", Change::Field(V::String(String::new()))).unwrap();
+    save("api_key", Change::Remove).unwrap();
+    assert_eq!(store.vault.get("gif.api_key").unwrap(), None);
+    assert!(
+        !fs::read_to_string(store.path.unwrap())
+            .unwrap()
+            .contains("locale")
+    );
+}
+#[test]
+fn all_controls_render_and_streamer_conceals_revealed_key() {
+    let mut rt = app().headless_runtime(SIZE, Env::new(true, 1.));
+    let fields = vec![
+        ("Toggle test", K::Toggle, V::Bool(true)),
+        ("Folder test", K::Folder, V::String(String::new())),
+        (
+            "Number test",
+            K::Number {
+                min: 0.,
+                max: 10.,
+                integer: false,
+            },
+            V::Float(1.5),
+        ),
+        ("List test", K::List, V::List(vec![])),
+    ];
+    let schema = SettingsSchema {
+        fields: fields
+            .into_iter()
+            .map(|(label, kind, default)| SettingField {
+                key: label.into(),
+                label: label.into(),
+                kind,
+                default,
+                help: String::new(),
+            })
+            .collect(),
+    };
+    rt.state.pages.push(Page::new(
+        "test",
+        "Test",
+        "settings",
+        schema,
+        &Config::default(),
+        &toml::Table::new(),
+    ));
+    for (p, labels) in [
+        ("general", &["Show launcher"][..]),
+        (
+            "test",
+            &["Toggle test", "Folder test", "Number test", "List test"],
+        ),
+        ("gif", &["Stored in Keychain", "Locale", "Content filter"]),
+    ] {
+        rt.update(move |s, _| s.page = s.page_index(p));
+        rt.frame(0.02);
+        let tree = format!("{:?}", rt.accessibility_json());
+        for label in labels {
+            assert!(tree.contains(label), "{label}");
+        }
+    }
+    rt.update(|s, _| s.reveal(s.index("gif", "api_key")));
+    rt.frame(0.02);
+    assert!(format!("{:?}", rt.accessibility_json()).contains("fixture-only"));
+    rt.state.set_streamer(true);
+    rt.update(|s, _| s.reveal(s.index("gif", "api_key")));
+    rt.frame(0.02);
+    assert!(!format!("{:?}", rt.accessibility_json()).contains("fixture-only"));
+}
+#[derive(Default)]
+struct Shortcuts(Mutex<Vec<String>>);
+impl desktop::Registrar for Shortcuts {
+    fn bind(
+        &self,
+        _: Option<launcher_core::CommandRef>,
+        key: rune::Shortcut,
+    ) -> Result<rune::ShortcutId, String> {
+        let mut calls = self.0.lock().unwrap();
+        calls.push(format!("bind {key}"));
+        if key == "ctrl+x".parse().unwrap() {
+            return Err("Shortcut unavailable".into());
+        }
+        Ok(rune::ShortcutId(calls.len() as u32))
+    }
+    fn unbind(&self, id: rune::ShortcutId) -> Result<(), String> {
+        self.0.lock().unwrap().push(format!("unbind {}", id.0));
+        Ok(())
+    }
+}
+#[test]
+fn recorder_persists_through_registration_and_apply() {
+    let (_dir, store) = temporary("");
+    let path = store.path.clone().unwrap();
+    let mut rt = app().headless_runtime(SIZE, Env::new(true, 1.));
+    let host = Arc::new(Shortcuts::default());
+    let log = host.clone();
+    let mut active = desktop::Active::new();
+    active.insert(None, ("alt+space".parse().unwrap(), rune::ShortcutId(90)));
+    let mut panel = Shell::new(None, vec![Arc::new(crate::streamer::Launcher)], vec![]);
+    rt.state.submit = Some(Box::new(move |edit| {
+        let saved = edit
+            .save(&store, &mut active, host.as_ref())
+            .map_err(|e| e.to_string())?;
+        panel.apply_settings(saved)
+    }));
+    rt.frame(0.);
+    let main = rt.state.index("general", "hotkey");
+    let command = rt.state.index("hotkeys", "launcher.settings");
+    let chord = |c: char| rune::KeyEvent {
+        key: Key::Text(c.into()),
+        mods: rune::Mods::CTRL,
+    };
+    macro_rules! record {
+        ($index:expr,$key:expr) => {{
+            rt.update(move |s, _| {
+                s.page = $index.0;
+                s.recording = Some($index);
+            });
+            rt.key($key);
+            rt.frame(0.02);
+        }};
+    }
+    record!(main, Key::Backspace.into());
+    assert_eq!(rt.state.recording, Some(main));
+    record!(main, Key::Escape.into());
+    assert!(rt.state.recording.is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "");
+    record!(main, chord('g'));
+    let read = || fs::read_to_string(&path).unwrap();
+    assert_eq!(Config::parse(&read()).hotkey, "ctrl+g");
+    assert_eq!(*log.0.lock().unwrap(), ["bind ctrl+g", "unbind 90"]);
+    let previous = read();
+    record!(main, chord('x'));
+    assert_eq!(
+        rt.state.row(main).error.as_deref(),
+        Some("Shortcut unavailable")
+    );
+    assert_eq!(read(), previous);
+    assert_eq!(log.0.lock().unwrap().len(), 3);
+    record!(command, chord('g'));
+    assert!(
+        rt.state
+            .row(command)
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("Show launcher")
+    );
+    assert_eq!(read(), previous);
+    record!(command, chord('k'));
+    assert_eq!(
+        Config::parse(&read()).hotkeys["launcher.settings"],
+        "ctrl+k"
+    );
+    record!(command, Key::Backspace.into());
+    assert_eq!(Config::parse(&read()).hotkeys["launcher.settings"], "");
+    assert_eq!(log.0.lock().unwrap().last().unwrap(), "unbind 4");
+}
+#[test]
+fn section_names_in_unknown_keys_do_not_trigger_repairs() {
+    let text = "\"[plugins.clipboard]\" = true\n[plugins.clipboard]\nignore_apps=['private']\n";
+    let (_dir, store) = temporary(text);
+    assert!(store::broken(&Config::parse(text), "clipboard").is_none());
+    store
+        .save(
+            "clipboard",
+            &store::schema("clipboard"),
+            "max_entries",
+            &Change::Field(V::Integer(15)),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(store.read().unwrap().0.clipboard.ignore_apps, ["private"]);
+}
+#[test]
+fn malformed_builtins_show_banner_and_repair() {
+    let (_dir, store) = temporary("hotkeys = 123\nhotkey = ''\n");
+    for (page, key, spec) in [
+        ("hotkeys", "launcher.settings", "ctrl+p"),
+        ("general", "hotkey", "ctrl+o"),
+    ] {
+        let (config, raw) = store.read().unwrap();
+        let s = Preferences::new(fixture().manifests, &config, &raw);
+        let p = &s.pages[s.page_index(page)];
+        assert!(p.broken.is_some());
+        store
+            .save(
+                page,
+                &p.schema,
+                key,
+                &Change::Field(V::String(spec.into())),
+                &s.manifests,
+            )
+            .unwrap();
+        assert!(store::broken(&store.read().unwrap().0, page).is_none());
+    }
+    let config = store.read().unwrap().0;
+    assert_eq!(config.hotkey, "ctrl+o");
+    assert_eq!(config.hotkeys["launcher.settings"], "ctrl+p");
+}
+#[test]
+fn list_entry_contains_comma() {
+    let (_dir, store) = temporary("");
+    let path = store.path.clone().unwrap();
+    let mut s = fixture();
+    let index = s.index("scripts", "extra_dirs");
+    s.submit = Some(Box::new(move |edit| {
+        store
+            .save(
+                edit.page,
+                &edit.schema,
+                &edit.key,
+                &edit.change,
+                &edit.manifests,
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }));
+    let entry = "/tmp/files, more";
+    s.row(index).entries.push(TextEdit::new(entry));
+    s.row(index).dirty = true;
+    s.commit(index);
+    let text = fs::read_to_string(path).unwrap();
+    let s = Preferences::new(
+        vec![],
+        &Config::parse(&text),
+        &toml::from_str(&text).unwrap(),
+    );
+    let (p, i) = s.index("scripts", "extra_dirs");
+    let entries = &s.pages[p].rows[i].entries;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].text, entry);
+}
+#[test]
+fn broken_quicklinks_explains_manual_repair() {
+    let mut rt = app().headless_runtime(SIZE, Env::new(true, 1.));
+    rt.state = Preferences::new(
+        vec![],
+        &Config::parse("[plugins.quicklinks]\nlinks=42"),
+        &toml::Table::new(),
+    );
+    rt.state.page = rt.state.page_index("quicklinks");
+    rt.frame(0.);
+    let tree = format!("{:?}", rt.accessibility_json());
+    assert!(tree.contains("Reveal config.toml") && tree.contains("Repair [plugins.quicklinks]"));
+    assert!(!tree.contains("Showing defaults"));
+}
+#[test]
+fn broken_section_shows_defaults_and_can_be_repaired() {
+    let text = "[plugins.clipboard]\nmax_entries='bad'\n";
+    let (_dir, store) = temporary(text);
+    let mut rt = app().headless_runtime(SIZE, Env::new(true, 1.));
+    rt.state = Preferences::new(vec![], &Config::parse(text), &toml::from_str(text).unwrap());
+    rt.state.page = rt.state.page_index("clipboard");
+    rt.frame(0.);
+    assert!(format!("{:?}", rt.accessibility_json()).contains("Showing defaults"));
+    assert_eq!(
+        rt.state
+            .row(rt.state.index("clipboard", "max_entries"))
+            .value,
+        V::Integer(0)
+    );
+    let saved = store
+        .save(
+            "clipboard",
+            &store::schema("clipboard"),
+            "max_entries",
+            &Change::Field(V::Integer(5)),
+            &[],
+        )
+        .unwrap();
+    assert!(saved.config.errors.is_empty());
+}
+
+#[test]
+fn repaired_plugin_restores_command_with_override() {
+    let text = "[hotkeys]\n'gif.search'='ctrl+g'\n[plugins.gif]\ncontent_filter='bad'\n";
+    let (_dir, store) = temporary(text);
+    let mut config = Config::parse(text);
+    let disabled = store::plugin(&mut config, "gif", None);
+    let mut panel = Shell::new(None, vec![disabled], vec![]);
+    let mut s = Preferences::new(panel.registry.manifests(), &config, &toml::Table::new());
+    assert!(s.pages[s.page_index("hotkeys")].rows.is_empty());
+    let saved = store
+        .save(
+            "gif",
+            &store::schema("gif"),
+            "content_filter",
+            &Change::Field(V::String("high".into())),
+            &[],
+        )
+        .unwrap();
+    let keys = saved.config.hotkeys.clone();
+    panel.apply_settings(saved).unwrap();
+    s.refresh_commands(panel.registry.manifests(), keys);
+    assert_eq!(
+        display(&s.row(s.index("hotkeys", "gif.search")).value),
+        "ctrl+g"
+    );
+}
+
+#[test]
+fn unavailable_vault_preserves_legacy_fallback() {
+    struct Unavailable;
+    impl Vault for Unavailable {
+        fn get(&self, _: &str) -> Result<Option<Secret>, String> {
+            Err("Unavailable".into())
+        }
+        fn put(&self, _: &str, _: Option<&str>) -> Result<(), String> {
+            Err("Unavailable".into())
+        }
+    }
+    let original = "[plugins.gif]\napi_key='legacy'\n";
+    let (_dir, mut store) = temporary(original);
+    store.vault = Arc::new(Unavailable);
+    assert!(
+        store
+            .save(
+                "gif",
+                &store::schema("gif"),
+                "api_key",
+                &Change::Remove,
+                &[]
+            )
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(store.path.unwrap()).unwrap(), original);
+}
+
+#[test]
+fn failed_config_edit_restores_previous_credential() {
+    let (_dir, store) = temporary("[invalid");
+    store.vault.put("gif.api_key", Some("old")).unwrap();
+    let result = store.save(
+        "gif",
+        &store::schema("gif"),
+        "api_key",
+        &Change::Set(Secret::new("next".into())),
+        &[],
+    );
+    assert!(matches!(result, Err(SaveError::Parse)));
+    assert_eq!(
+        store.vault.get("gif.api_key").unwrap().unwrap().as_str(),
+        "old"
+    );
+}
+
+#[test]
+fn credential_rebuild_does_not_read_after_put() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Flaky {
+        memory: Memory,
+        reads: AtomicUsize,
+    }
+    impl Vault for Flaky {
+        fn get(&self, account: &str) -> Result<Option<Secret>, String> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if self.memory.get(account)?.is_some() {
+                Err("Temporary lookup failure".into())
+            } else {
+                Ok(None)
+            }
+        }
+        fn put(&self, account: &str, value: Option<&str>) -> Result<(), String> {
+            self.memory.put(account, value)
+        }
+    }
+    let (_dir, mut store) = temporary("[plugins.gif]\napi_key='legacy'\n");
+    let vault = Arc::new(Flaky::default());
+    store.vault = vault.clone();
+    let schema = store::schema("gif");
+    let saved = store
+        .save(
+            "gif",
+            &schema,
+            "api_key",
+            &Change::Set(Secret::new(" submitted ".into())),
+            &[],
+        )
+        .unwrap();
+    assert!(saved.replacement.is_some() && saved.lookup_error.is_none());
+    assert_eq!(vault.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        vault.memory.get("gif.api_key").unwrap().unwrap().as_str(),
+        "submitted"
+    );
+    let later = store
+        .save(
+            "gif",
+            &schema,
+            "locale",
+            &Change::Field(V::String("US".into())),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        later.lookup_error.as_deref(),
+        Some("Temporary lookup failure")
+    );
+}
+
+#[test]
+fn credential_completion_leaves_new_draft_intact() {
+    let mut s = fixture();
+    let key = s.index("gif", "api_key");
+    s.row(key).editing = true;
+    s.row(key).edit.replace_text("first");
+    let pending = s.begin_save(key);
+    s.row(key).edit.replace_text("later");
+    s.row(key).changed();
+    s.saved(key, pending, V::Bool(true), Ok(()));
+    let r = s.row(key);
+    assert_eq!(r.edit.text, "later");
+    assert!(r.editing && r.dirty && r.pending.is_none());
+}
+
+#[test]
+fn reload_protects_drafts_pending_edits_and_reused_row_revisions() {
+    let mut s = fixture();
+    let key = s.index("gif", "api_key");
+    let count = s.index("clipboard", "max_entries");
+    let snapshot = s.reload_snapshot();
+    let pending = s.begin_save(count);
+    s.row(key).editing = true;
+    s.row(key).edit.replace_text("draft");
+    s.row(key).changed();
+    let disk = "[plugins.clipboard]\nmax_entries=42\n";
+    let config = Config::parse(disk);
+    let raw = toml::from_str(disk).unwrap();
+    s.merge_reload(snapshot, &config, &raw);
+    assert_eq!(s.row(key).edit.text, "draft");
+    assert_eq!(s.row(count).pending, Some(pending.input));
+    let during = s.reload_snapshot();
+    s.merge_reload(during, &config, &raw);
+    s.saved(count, pending, V::Integer(12), Ok(()));
+    assert_eq!(s.row(count).value, V::Integer(12));
+    s.merge_reload(s.reload_snapshot(), &config, &raw);
+    assert_eq!(s.row(count).value, V::Integer(42));
+    let next = s.begin_save(count);
+    assert_eq!(pending.input, next.input);
+    assert_ne!(pending.page, next.page);
+    s.saved(count, pending, V::Integer(12), Ok(()));
+    assert_eq!(s.row(count).value, V::Integer(42));
+    s.saved(count, next, V::Integer(99), Ok(()));
+    assert_eq!(s.row(count).value, V::Integer(99));
+}

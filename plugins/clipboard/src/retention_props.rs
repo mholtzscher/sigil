@@ -33,7 +33,7 @@ fn retention_boundaries() {
         s.now.store(1, Ordering::Relaxed);
         s.capture(image(2, 2, true));
         s.capture(Clip::text("tie"));
-        let cap = limit.unwrap_or(4) as usize;
+        let cap = limit.filter(|&n| n != 0).unwrap_or(4) as usize;
         let before = ["tie", "Image (2x1)", "Image (1x1)"];
         assert_eq!(titles(&s), before[..cap.min(if days == 0 { 2 } else { 3 })]);
         let now = 1 + i64::from(days) * DAY;
@@ -70,9 +70,7 @@ fn retention_boundaries() {
         );
         if trigger == "restart" && private {
             s.capture(Clip::text("after restart"));
-            if cap > 0 {
-                assert_eq!(s.sections()[0].title.as_deref(), Some("Incognito"))
-            }
+            assert_eq!(s.sections()[0].title.as_deref(), Some("Incognito"));
             s.toggle(false);
             assert!(s.items().is_empty());
         }

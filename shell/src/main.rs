@@ -17,6 +17,7 @@ mod navigation;
 mod navigation_props;
 mod os;
 mod services;
+mod settings;
 mod shell;
 mod state;
 mod streamer;
@@ -96,6 +97,10 @@ fn options() -> WindowOptions {
 }
 
 fn main() {
+    if rune::is_headless() && std::env::args().any(|arg| arg == "--settings-fixture") {
+        settings::headless();
+        return;
+    }
     if rune::is_headless() {
         App::new(spec()).run();
         return;
@@ -116,45 +121,29 @@ fn main() {
         }
         return;
     }
-    rune::run_windows(|_| {
+    let mut config = config::Config::load();
+    let gif = config.gif.clone();
+    let plugins = settings::desktop_plugins(&mut config);
+    let manifests: Vec<_> = plugins.iter().map(|p| p.manifest()).collect();
+    config.validate_plugins(&manifests);
+    let capture_enabled = config.capture_enabled(&manifests);
+    let desktop = settings::Desktop::new(&config, manifests, gif);
+    rune::run_windows(move |_| {
         let options = options();
-        let mut config = config::Config::load();
-        let mut plugins = plugins(
-            Apps::new(AppRoots::platform_default()),
-            std::mem::take(&mut config.clipboard),
-        );
-        if let Some(settings) = config.gif.take() {
-            plugins.push(Arc::new(launcher_gif::Gif::new(settings)));
-        }
-        if let Some(settings) = config.emoji.take() {
-            plugins.push(Arc::new(launcher_emoji::Emoji::new(settings)));
-        }
-        if let Some(settings) = config.quicklinks.take() {
-            plugins.push(Arc::new(launcher_quicklinks::Quicklinks::new(
-                settings,
-                config.path.take(),
-            )));
-        }
-        if let Some(settings) = config.scripts.take() {
-            plugins.push(Arc::new(launcher_scripts::Scripts::new(settings)));
-        }
-        let manifests: Vec<_> = plugins.iter().map(|p| p.manifest()).collect();
-        config.validate_plugins(&manifests);
-        let bindings = config.bindings(&manifests);
-        let mut app = App::new(spec()).windowless();
-        if config.capture_enabled(&manifests) {
-            app = app.on_clipboard_change(Shell::clipboard_changed);
-        }
+        let mut app = App::new(spec())
+            .windowless()
+            .on_key_capture(Shell::settings_key)
+            .on_clipboard_change(Shell::clipboard_changed);
         let toast = toast::Toast::install(&mut app);
         let handle = app.handle();
         let app = app
             .init(move || {
                 let mut shell = Shell::new(Some(handle), plugins, config.errors);
                 shell.toast = Some(toast);
-                shell.bindings = bindings;
+                shell.desktop = Some(desktop);
+                shell.capture_enabled = capture_enabled;
                 shell
             })
-            .global_shortcut(&config.hotkey, Shell::toggle)
             .on_focus(|s, focused, tx| {
                 if !focused && s.visible {
                     s.hide(tx)

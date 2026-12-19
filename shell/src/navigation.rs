@@ -25,6 +25,10 @@ pub(crate) struct Frame {
 impl Shell {
     /// Open a plugin command in the current panel.
     pub fn open_command(&mut self, cmd: CommandRef, tx: &mut Tx) -> bool {
+        if cmd == crate::settings::COMMAND {
+            self.open_settings(tx);
+            return true;
+        }
         let Some(view) = self.registry.open(&cmd) else {
             return false;
         };

@@ -61,12 +61,7 @@ fn request_url(
         url.push_str(&format!("&locale={}", encode(locale)))
     }
     if let Some(q) = q {
-        let filter = match settings.content_filter {
-            ContentFilter::Off => "off",
-            ContentFilter::Low => "low",
-            ContentFilter::Medium => "medium",
-            ContentFilter::High => "high",
-        };
+        let filter = settings.content_filter.as_str();
         url.push_str(&format!("&q={}&content_filter={filter}", encode(q)));
     }
     Ok(url)

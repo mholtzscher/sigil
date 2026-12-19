@@ -73,6 +73,7 @@ impl Catalogs {
 #[derive(Clone)]
 pub struct Host {
     plugin: PluginId,
+    active: Arc<Mutex<bool>>,
     catalogs: Catalogs,
     services: Arc<dyn Services>,
 }
@@ -82,8 +83,16 @@ impl Host {
         self.plugin
     }
     /// Replace only this plugin’s catalog from any thread and wake the UI. Registry-owned `command/` keys are discarded.
+    /// Hosts retained after plugin replacement can no longer publish.
     pub fn publish(&self, items: Vec<Item>) {
+        // Validate and publish under the same guard so replacement cannot
+        // clear the slot between a successful check and the actual write.
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if !*active {
+            return;
+        }
         self.catalogs.publish(self.plugin, items);
+        drop(active);
         self.wake()
     }
     /// Transfer work to a background worker from any thread.
@@ -192,9 +201,51 @@ impl fmt::Display for RegistryError {
     }
 }
 impl std::error::Error for RegistryError {}
+struct Instance {
+    plugin: Arc<dyn Plugin>,
+    manifest: Manifest,
+    active: Arc<Mutex<bool>>,
+}
+
+impl Instance {
+    fn new(plugin: Arc<dyn Plugin>) -> Self {
+        Self {
+            manifest: plugin.manifest(),
+            plugin,
+            active: Arc::new(Mutex::new(true)),
+        }
+    }
+
+    fn stop(&self) {
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.plugin.stop();
+    }
+
+    fn commands(&self) -> Vec<Item> {
+        let id = self.manifest.id;
+        self.manifest
+            .commands
+            .iter()
+            .map(|c| {
+                let command = CommandRef {
+                    plugin: id,
+                    command: c.id,
+                };
+                Item::new(
+                    format!("{COMMAND_PREFIX}{}", c.id.0),
+                    c.title,
+                    Action::new("Open", Effect::OpenCommand(command)),
+                )
+                .icon(c.icon.clone())
+            })
+            .collect()
+    }
+}
+
 /// Stable plugin registration order and shared searchable data.
 pub struct Registry {
-    plugins: Vec<(Manifest, Arc<dyn Plugin>)>,
+    plugins: RwLock<Vec<Arc<Instance>>>,
+    lifecycle: Mutex<()>,
     catalogs: Catalogs,
     services: Arc<dyn Services>,
 }
@@ -205,64 +256,113 @@ impl Registry {
         services: Arc<dyn Services>,
     ) -> Result<Self, RegistryError> {
         let mut seen = std::collections::HashSet::new();
-        let mut entries = vec![];
-        for p in plugins {
-            let m = p.manifest();
-            if !seen.insert(m.id) {
-                return Err(RegistryError(m.id));
+        let mut entries = Vec::new();
+        for plugin in plugins {
+            let entry = Instance::new(plugin);
+            if !seen.insert(entry.manifest.id) {
+                return Err(RegistryError(entry.manifest.id));
             }
-            entries.push((m, p))
+            entries.push(Arc::new(entry));
         }
         Ok(Self {
-            plugins: entries,
+            plugins: RwLock::new(entries),
+            lifecycle: Mutex::new(()),
             catalogs: Catalogs::default(),
             services,
         })
     }
+
+    // Clone handles before calling plugin code; callbacks never hold the registry's data lock.
+    fn instances(&self) -> Vec<Arc<Instance>> {
+        self.plugins
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn find(&self, id: PluginId) -> Option<Arc<Instance>> {
+        self.plugins
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|p| p.manifest.id == id)
+            .cloned()
+    }
+
     /// Start plugins on the UI thread and publish commands separately from their dynamic catalogs.
     pub fn start(&self) {
-        for (m, p) in &self.plugins {
-            if !m.commands.is_empty() {
-                let items = m
-                    .commands
-                    .iter()
-                    .map(|c| {
-                        Item::new(
-                            format!("{COMMAND_PREFIX}{}", c.id.0),
-                            c.title,
-                            Action::new(
-                                "Open",
-                                Effect::OpenCommand(CommandRef {
-                                    plugin: m.id,
-                                    command: c.id,
-                                }),
-                            ),
-                        )
-                        .icon(c.icon.clone())
-                    })
-                    .collect();
-                self.catalogs.replace(Slot::Commands(m.id), items);
+        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in self.instances() {
+            if !entry.manifest.commands.is_empty() {
+                self.catalogs
+                    .replace(Slot::Commands(entry.manifest.id), entry.commands());
                 self.services.wake();
             }
-            p.start(self.host(m.id))
+            entry.plugin.start(self.instance_host(&entry));
         }
     }
-    /// Create a thread-safe host scoped to the supplied plugin namespace.
-    pub fn host(&self, plugin: PluginId) -> Host {
+
+    /// Replace a registered plugin on the UI thread, keeping its registration order.
+    /// Retire old hosts before stopping the plugin and clear its catalog even if
+    /// the replacement publishes asynchronously. Unknown IDs leave the registry unchanged.
+    pub fn replace(&self, plugin: Arc<dyn Plugin>) -> Result<(), String> {
+        let next = Arc::new(Instance::new(plugin));
+        let id = next.manifest.id;
+        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let old = self
+            .find(id)
+            .ok_or_else(|| format!("Unknown plugin: {id}"))?;
+        old.stop();
+        let commands = next.commands();
+        {
+            let mut entries = self.plugins.write().unwrap_or_else(|e| e.into_inner());
+            let slot = entries
+                .iter_mut()
+                .find(|p| p.manifest.id == id)
+                .ok_or_else(|| format!("Unknown plugin: {id}"))?;
+            self.catalogs.replace(Slot::Items(id), Vec::new());
+            self.catalogs.replace(Slot::Commands(id), commands);
+            *slot = next.clone();
+        }
+        next.plugin.start(self.instance_host(&next));
+        self.services.wake();
+        Ok(())
+    }
+
+    fn instance_host(&self, entry: &Instance) -> Host {
         Host {
-            plugin,
+            plugin: entry.manifest.id,
+            active: entry.active.clone(),
             catalogs: self.catalogs.clone(),
             services: self.services.clone(),
         }
     }
+
+    /// Create a thread-safe host bound to the current instance of this plugin.
+    pub fn host(&self, plugin: PluginId) -> Host {
+        if let Some(entry) = self.find(plugin) {
+            return self.instance_host(&entry);
+        }
+        Host {
+            plugin,
+            active: Arc::new(Mutex::new(true)),
+            catalogs: self.catalogs.clone(),
+            services: self.services.clone(),
+        }
+    }
+
     /// Clone the registered manifests in startup order without calling plugins.
     pub fn manifests(&self) -> Vec<Manifest> {
-        self.plugins.iter().map(|(m, _)| m.clone()).collect()
+        self.instances()
+            .iter()
+            .map(|p| p.manifest.clone())
+            .collect()
     }
     /// Read the catalog revision on the UI thread to detect background publications.
     pub fn catalog_version(&self) -> u64 {
         self.catalogs.version()
     }
+
     /// Capture the current catalog. Run the returned job off the UI thread to gather suggestions and rank results.
     pub fn search_job(
         &self,
@@ -270,37 +370,32 @@ impl Registry {
         frecency: FrecencySnapshot,
         limit: usize,
     ) -> impl FnOnce() -> Vec<Hit> + Send + 'static {
+        let entries = self.plugins.read().unwrap_or_else(|e| e.into_inner());
         let snapshot = self.catalogs.snapshot();
-        let plugins: Vec<_> = self
-            .plugins
-            .iter()
-            .map(|(m, p)| (m.id, p.clone()))
-            .collect();
+        let plugins = entries.clone();
         move || {
             let suggestions = plugins
                 .into_iter()
-                .map(|(id, p)| (id, plugin_items(id, p.suggest(&q))))
+                .map(|entry| {
+                    let id = entry.manifest.id;
+                    (id, plugin_items(id, entry.plugin.suggest(&q)))
+                })
                 .collect();
             search(&snapshot, suggestions, &q, &frecency, limit)
         }
     }
-    fn find(&self, id: PluginId) -> Option<&dyn Plugin> {
-        self.plugins
-            .iter()
-            .find(|(m, _)| m.id == id)
-            .map(|(_, p)| p.as_ref())
-    }
+
     /// Route the owned payload synchronously to its plugin on the UI thread.
     pub fn perform(&self, item: &ItemRef, p: Payload) -> Outcome {
         self.find(item.plugin).map_or_else(
             || Outcome::Done(vec![]),
-            |plugin| plugin.perform(p, &self.host(item.plugin)),
+            |entry| entry.plugin.perform(p, &self.instance_host(&entry)),
         )
     }
     /// Open the owning plugin’s command on the UI thread and return its view.
     pub fn open(&self, cmd: &CommandRef) -> Option<Box<dyn View>> {
-        self.find(cmd.plugin)?
-            .open(&cmd.command, self.host(cmd.plugin))
+        let entry = self.find(cmd.plugin)?;
+        entry.plugin.open(&cmd.command, self.instance_host(&entry))
     }
     /// Deliver a borrowed event synchronously to subscribed plugins on the UI thread.
     pub fn dispatch(&self, ev: &Event) {
@@ -308,10 +403,18 @@ impl Registry {
             Event::ClipboardChanged(_) => Topic::Clipboard,
             Event::PanelShown => Topic::PanelShown,
         };
-        for (m, p) in &self.plugins {
-            if m.subscriptions.contains(&topic) {
-                p.on_event(ev, &self.host(m.id))
+        for entry in self.instances() {
+            if entry.manifest.subscriptions.contains(&topic) {
+                entry.plugin.on_event(ev, &self.instance_host(&entry))
             }
+        }
+    }
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        for entry in self.plugins.get_mut().unwrap_or_else(|e| e.into_inner()) {
+            entry.stop();
         }
     }
 }

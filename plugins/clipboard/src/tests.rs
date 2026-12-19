@@ -824,3 +824,163 @@ fn private_thumbnails_are_downscaled_and_saved_previews_stay_files() {
     assert_eq!(preview_id, u64::from_str_radix(&hash[..16], 16).unwrap());
     assert_eq!(t.images(), 1);
 }
+
+#[test]
+fn settings_schema_round_trips_toml() {
+    use launcher_core::{
+        config_file,
+        settings::{set_value, validate},
+    };
+    let schema = settings_schema();
+    assert_eq!(schema.fields.len(), 3);
+    for changed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[plugins.clipboard]\n").unwrap();
+        config_file::edit(&path, |doc| {
+            let table = doc["plugins"]["clipboard"].as_table_mut().unwrap();
+            for field in &schema.fields {
+                let value = if changed {
+                    match field.key.as_str() {
+                        "max_age_days" => SettingValue::Integer(7),
+                        "max_entries" => SettingValue::Integer(42),
+                        "ignore_apps" => SettingValue::List(vec!["org.example".into()]),
+                        key => panic!("unexpected key {key}"),
+                    }
+                } else {
+                    field.default.clone()
+                };
+                validate(&schema, &field.key, &value)?;
+                set_value(table, &field.key, &value);
+            }
+            Ok(())
+        })
+        .unwrap();
+        // Reparse the file through core. Bridge the two TOML field types to
+        // Serde without introducing another TOML dependency in the plugin.
+        config_file::edit(&path, |doc| {
+            let table = doc["plugins"]["clipboard"].as_table().unwrap();
+            assert_eq!(table.len(), 3);
+            let section = table
+                .iter()
+                .map(|(key, item)| {
+                    let value = if let Some(n) = item.as_integer() {
+                        serde_json::Value::from(n)
+                    } else {
+                        item.as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|s| serde_json::Value::from(s.as_str().unwrap()))
+                            .collect()
+                    };
+                    (key.to_owned(), value)
+                })
+                .collect();
+            let actual = Settings::deserialize(serde_json::Value::Object(section)).unwrap();
+            let expected = if changed {
+                Settings {
+                    max_age_days: 7,
+                    max_entries: Some(42),
+                    ignore_apps: vec!["org.example".into()],
+                }
+            } else {
+                Settings::default()
+            };
+            assert_eq!(actual.max_age_days, expected.max_age_days);
+            assert_eq!(actual.max_entries, expected.max_entries);
+            assert_eq!(actual.ignore_apps, expected.ignore_apps);
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn replacement_discards_private_history_and_restores_mode() {
+    let mut t = Test::new(Settings::default());
+    t.toggle();
+    t.capture(Clip::text("private"));
+    assert_eq!(t.titles(), ["private"]);
+    t.registry
+        .replace(Arc::new(Clipboard::with_clock(Settings::default(), || 110)))
+        .unwrap();
+    assert!(t.view.poll());
+    assert!(t.titles().is_empty());
+    t.view = t
+        .registry
+        .open(&CommandRef {
+            plugin: ID,
+            command: CommandId("history"),
+        })
+        .unwrap();
+    assert!(t.titles().is_empty());
+    t.capture(Clip::text("still private"));
+    assert_eq!(t.sections()[0].title.as_deref(), Some("Incognito"));
+    assert!(t.rows().is_empty());
+}
+
+#[test]
+fn replacement_preserves_pending_incognito_request() {
+    let mut t = Test::new(Settings::default());
+    t.services.defer_next.store(true, Ordering::Relaxed);
+    t.registry.dispatch(&Event::PanelShown);
+    run_toggle(&t.registry);
+    let settings = Settings {
+        max_entries: Some(10),
+        ..Settings::default()
+    };
+    t.registry
+        .replace(Arc::new(Clipboard::with_clock(settings, || 110)))
+        .unwrap();
+    t.view = t
+        .registry
+        .open(&CommandRef {
+            plugin: ID,
+            command: CommandId("history"),
+        })
+        .unwrap();
+    t.capture(Clip::text("private after replacement"));
+    assert!(t.services.finish().is_empty());
+    assert_eq!(
+        toggle_item(&t.registry).data.title,
+        "Turn Clipboard Incognito Off"
+    );
+    assert_eq!(t.sections()[0].title.as_deref(), Some("Incognito"));
+    assert_eq!(t.titles(), ["private after replacement"]);
+    assert!(t.rows().is_empty());
+}
+
+#[test]
+fn replacement_discards_queued_capture() {
+    let mut t = Test::new(Settings::default());
+    t.services.defer_next.store(true, Ordering::Relaxed);
+    t.capture(Clip::text("queued"));
+    t.registry
+        .replace(Arc::new(Clipboard::with_clock(Settings::default(), || 110)))
+        .unwrap();
+    assert!(t.services.finish().is_empty());
+    assert!(t.rows().is_empty());
+    assert!(t.view.poll());
+    assert!(t.titles().is_empty());
+    t.view = t
+        .registry
+        .open(&CommandRef {
+            plugin: ID,
+            command: CommandId("history"),
+        })
+        .unwrap();
+    t.capture(Clip::text("new"));
+    assert_eq!(t.titles(), ["new"]);
+}
+
+#[test]
+fn replacement_cancels_pending_image_effect() {
+    let mut t = Test::new(Settings::default());
+    t.capture(image(true));
+    t.start_image_action("Copy");
+    t.registry
+        .replace(Arc::new(Clipboard::with_clock(Settings::default(), || 110)))
+        .unwrap();
+    assert!(t.services.finish().is_empty());
+    assert_eq!(t.rows(), [(101, 101)]);
+}

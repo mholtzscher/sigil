@@ -15,6 +15,17 @@ pub trait Runner: Send + Sync {
         args: &[String],
         output: &mut dyn FnMut(bool, &[u8]),
     ) -> Result<i32, String>;
+    fn run_inline(
+        &self,
+        script: &Script,
+        cancelled: &dyn Fn() -> bool,
+        output: &mut dyn FnMut(bool, &[u8]),
+    ) -> Result<i32, String> {
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        self.run(script, &[], output)
+    }
 }
 pub struct Process(pub Duration);
 
@@ -54,9 +65,31 @@ impl Runner for Process {
         args: &[String],
         output: &mut dyn FnMut(bool, &[u8]),
     ) -> Result<i32, String> {
+        self.execute(script, args, &|| false, output)
+    }
+    fn run_inline(
+        &self,
+        script: &Script,
+        cancelled: &dyn Fn() -> bool,
+        output: &mut dyn FnMut(bool, &[u8]),
+    ) -> Result<i32, String> {
+        self.execute(script, &[], cancelled, output)
+    }
+}
+impl Process {
+    fn execute(
+        &self,
+        script: &Script,
+        args: &[String],
+        cancelled: &dyn Fn() -> bool,
+        output: &mut dyn FnMut(bool, &[u8]),
+    ) -> Result<i32, String> {
         let cwd = working_dir(script);
         if !cwd.is_dir() {
             return Err(format!("Working directory not found: {}", cwd.display()));
+        }
+        if cancelled() {
+            return Err("cancelled".into());
         }
         let mut child = Command::new(&script.path)
             .process_group(0)
@@ -79,6 +112,9 @@ impl Runner for Process {
             nonblocking(&stdout)?;
             nonblocking(&stderr)?;
             loop {
+                if cancelled() {
+                    return Err(io::Error::other("cancelled"));
+                }
                 if exited.is_none() {
                     if let Some(status) = child.try_wait()? {
                         kill_group(&child);

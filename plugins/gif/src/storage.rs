@@ -29,6 +29,9 @@ impl Shared {
     }
     pub(super) fn record(&self, host: &Host, item: GifItem) {
         let _guard = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopped() {
+            return;
+        }
         let mut recent = self.recent(host);
         recent.retain(|r| r.slug != item.slug);
         recent.insert(0, item);
@@ -63,6 +66,9 @@ impl Shared {
             return Err(io::Error::other("GIF outside cache limits"));
         }
         let _guard = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopped() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
