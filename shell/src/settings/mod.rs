@@ -632,6 +632,11 @@ fn spec() -> AppSpec<Preferences> {
                     TextEdit::new("com.example.bank"),
                 ];
             }),
+            ("github", |s| {
+                s.page = s.page_index("github");
+                s.row(s.index("github", "orgs")).entries =
+                    vec![TextEdit::new("acme"), TextEdit::new("octo-labs")];
+            }),
             ("gif-secret", |s| {
                 s.page = s.page_index("gif");
                 s.set_streamer(true);

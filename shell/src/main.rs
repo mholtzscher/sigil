@@ -64,6 +64,12 @@ fn spec() -> AppSpec<Shell> {
             ("gif-grid", |s| fixture::scene(s, "gif-grid")),
             ("gif-error", |s| fixture::scene(s, "gif-error")),
             ("gif-nokey", |s| fixture::scene(s, "gif-nokey")),
+            ("github-repos", |s| fixture::scene(s, "github-repos")),
+            ("github-prs", |s| fixture::scene(s, "github-prs")),
+            ("github-nokey", |s| fixture::scene(s, "github-nokey")),
+            ("github-org-error", |s| {
+                fixture::scene(s, "github-org-error")
+            }),
             ("fixture", |s| s.shown()),
             ("streamer", |s| {
                 s.shown();
