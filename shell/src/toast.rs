@@ -1,5 +1,5 @@
 //! A click-through, independently timed surface for background completions.
-use crate::Shell;
+use crate::{Shell, theme};
 use rune::{
     Align, App, Availability, Color, Cx, DisplayTarget, El, KeyPolicy, OverlayHandle, OverlayInput,
     OverlayOptions, OverlaySpec, ScreenEdge, Tx, row, text, tok::type_,
@@ -38,7 +38,7 @@ impl Toast {
             .w_full()
             .h_full()
             .radius(14.)
-            .fill(Color::srgb(0x252b36))
+            .fill(Color::srgb(theme::SURFACE))
             .px(18.)
             .center()
             .child(

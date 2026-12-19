@@ -1,6 +1,7 @@
 use crate::{
     Shell,
     navigation::{CachedDetail, Grid, Layout},
+    theme,
 };
 use rune::{
     Color, Cx, El, Key, KeyEvent, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text,
@@ -50,7 +51,7 @@ fn key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn muted(label: impl Into<String>) -> El {
     text(label.into())
         .font(type_::LABEL)
-        .color(Color::srgb(0xa4aab7))
+        .color(Color::srgb(theme::TEXT_MUTED))
         .truncate_fade()
 }
 
@@ -155,12 +156,17 @@ fn item_row(s: &Shell, i: usize) -> El {
         .gap(12.)
         .px(12.)
         .radius(8.)
-        .fill(if s.list.index == i {
-            Color::srgb(0x344766)
-        } else {
-            Color::TRANSPARENT
-        })
         .child(icon(s, item));
+    if s.list.index == i {
+        line = line.fill(Color::srgb(theme::SELECTION)).child(
+            el().w(3.).radius(1.5).fill(Color::srgb(theme::ACCENT)).pin(
+                Some(0.),
+                Some(8.),
+                None,
+                Some(8.),
+            ),
+        );
+    }
     let title = text(item.title.clone())
         .font(type_::BODY)
         .color(Color::WHITE)
@@ -223,7 +229,7 @@ fn actions(item: &Item, selected: usize) -> El {
         .max_h(360.)
         .padding(8.)
         .radius(12.)
-        .fill(Color::srgb(0x282c35))
+        .fill(Color::srgb(theme::POPOVER))
         .border(1., Color::WHITE.alpha(0.17))
         .scroll(ScrollSpec {
             stick_bottom: false,
@@ -243,7 +249,7 @@ fn actions(item: &Item, selected: usize) -> El {
                 .center_y()
                 .radius(7.)
                 .fill(if i == selected {
-                    Color::srgb(0x405577)
+                    Color::srgb(theme::POPOVER_SELECTION)
                 } else {
                     Color::TRANSPARENT
                 })
@@ -272,7 +278,7 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
         .h_full()
         .radius(16.)
         .clip_rounded(16.)
-        .fill(Color::srgb(0x1b1e25))
+        .fill(Color::srgb(theme::WINDOW))
         .border(1., Color::WHITE.alpha(0.16))
         .child(query_header(s))
         .child(divider());
@@ -284,11 +290,11 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
                 .px(8.)
                 .radius(6.)
                 .center_y()
-                .fill(Color::srgb(0x384b45))
+                .fill(Color::srgb(theme::SURFACE))
                 .child(
                     text("Streamer")
                         .font(type_::LABEL)
-                        .color(Color::srgb(0xa6eed1)),
+                        .color(Color::srgb(theme::ACCENT)),
                 ),
         );
     }
@@ -303,11 +309,11 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
                 .h(30.)
                 .radius(6.)
                 .center_y()
-                .fill(Color::srgb(0x344f79))
+                .fill(Color::srgb(theme::ACCENT))
                 .child(
                     text(format!("{}    ⌘ ↵", fields.form.submit_title))
                         .font(type_::LABEL)
-                        .color(Color::WHITE),
+                        .color(Color::srgb(theme::ON_ACCENT)),
                 )
                 .on_press(Shell::submit_form),
         );
@@ -372,7 +378,8 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
             .px(18.)
             .center_y()
             .radius(10.)
-            .fill(Color::srgb(0x39465a))
+            .fill(Color::srgb(theme::POPOVER))
+            .border(1., Color::WHITE.alpha(0.17))
             .child(
                 text(hud.message.clone())
                     .font(type_::BODY)
@@ -403,7 +410,7 @@ fn query_header(s: &Shell) -> El {
         .read_only(static_header)
         .grow(1.)
         .color(Color::WHITE)
-        .placeholder(prompt, Color::srgb(0x979dab))
+        .placeholder(prompt, Color::srgb(theme::PLACEHOLDER))
         .on_edit(|s: &mut Shell| &mut s.input)
         .on_input_key(key)
         .on_input_change(Shell::changed)
@@ -512,7 +519,7 @@ fn detail_pane(s: &Shell, detail: &CachedDetail) -> El {
                     .child(
                         text(key)
                             .font(type_::LABEL)
-                            .color(Color::srgb(0xa4aab7))
+                            .color(Color::srgb(theme::TEXT_MUTED))
                             .truncate_fade()
                             .w(96.),
                     )
@@ -596,7 +603,7 @@ fn grid_row(s: &Shell, i: usize) -> El {
             _ => icon(s, item),
         };
         let fill = if s.list.index == j {
-            Color::srgb(0x344766)
+            Color::srgb(theme::SELECTION)
         } else {
             Color::TRANSPARENT
         };

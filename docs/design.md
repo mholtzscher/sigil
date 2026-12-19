@@ -519,6 +519,14 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   thread. Quicklinks that need the clipboard return Outcome::Done and emit OpenUrl after expansion (action-generation
   rule applies).
 
+## Theme
+- Neutral near-black window (#0E0E11). Amber (#F4B740) from the app icon is the only accent.
+- Selection: neutral grey (#222227) with a 3pt amber rail on the leading edge of the selected launcher list row
+  and active Settings nav entry. Grid cells and popovers keep a plain fill.
+- UI chrome colours come only from `shell/src/theme.rs`. Views use named constants, never raw hex.
+- Text colours meet WCAG AA (4.5:1) on their backgrounds, enforced by the contrast test in `theme.rs`.
+- Symbol and letter tiles keep their categorical colours.
+
 ## Icons — approved 2026-12-18
 - Symbol icons: `Icon::Symbol(name)` renders as a rounded coloured tile (28pt, radius 8) with a white Lucide line glyph
   (bundled SVGs via include_bytes!, ISC licence file shipped alongside; rendered with Rune's SVG support, cached per
