@@ -109,7 +109,12 @@ fn parse(text: &str) -> Vec<LinkSpec> {
 fn catalog(r: &Registry) -> BTreeMap<String, Hit> {
     hits(r, "Link")
         .into_iter()
-        .filter(|h| h.data.title != "Create Quicklink")
+        .filter(|h| {
+            !matches!(
+                h.data.title.as_str(),
+                "Create Quicklink" | "Manage Quicklinks"
+            )
+        })
         .map(|h| (h.item.key.as_str().to_owned(), h))
         .collect()
 }
@@ -289,7 +294,7 @@ fn link_history() {
                                 )
                                 .unwrap();
                             }
-                            run(&r, hit, "Delete")
+                            run(&r, hit, "Delete").unwrap().submit(&r.host(ID))
                         } else {
                             let mut view = if matches!(step, Create) {
                                 r.open(&CommandRef {
@@ -438,7 +443,9 @@ fn preserve_crlf() {
             fs::write(&path, &original).unwrap();
             let service = Arc::new(Inline::at(dir.path().into()));
             let r = service.start(parse(&original), Some(path.clone()));
-            run(&r, &catalog(&r)["config:0"], "Delete");
+            run(&r, &catalog(&r)["config:0"], "Delete")
+                .unwrap()
+                .submit(&r.host(ID));
             let updated = fs::read_to_string(path).unwrap();
             assert!(parse(&updated).is_empty(), "delete persisted");
             assert!(

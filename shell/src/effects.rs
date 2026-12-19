@@ -127,14 +127,22 @@ impl Shell {
     /// Form submissions, actions and worker completions share dismissal and dispatch.
     pub fn finish(&mut self, plugin: PluginId, outcome: Outcome, tx: &mut Tx) {
         let effects = match outcome {
-            Outcome::Done(effects) if effects.is_empty() => return,
             Outcome::Done(effects) => effects,
             Outcome::Push(view) => return self.push(plugin, view, tx),
         };
-        let pending = self.hud.take().map_or(Hide::Never, |hud| hud.hide);
+        let mut pending = None;
         let mut hide = Hide::Never;
         let mut message = None;
         for effect in effects {
+            if matches!(effect, Effect::Pop)
+                && !self
+                    .stack
+                    .last()
+                    .is_some_and(|frame| Some(frame.id) == self.action_frame)
+            {
+                continue;
+            }
+            pending.get_or_insert_with(|| self.hud.take().map_or(Hide::Never, |hud| hud.hide));
             let (dismiss, feedback) = apply(self, effect, tx);
             hide = hide.max(dismiss);
             message = feedback.or(message);
@@ -143,7 +151,11 @@ impl Shell {
             self.dismiss(tx);
         }
         if let Some(message) = message {
-            self.feedback(message.display(self.streamer), hide.max(pending), tx);
+            self.feedback(
+                message.display(self.streamer),
+                hide.max(pending.unwrap_or(Hide::Never)),
+                tx,
+            );
         }
     }
     /// Start the HUD lifetime when feedback becomes available.
@@ -212,6 +224,10 @@ fn apply(shell: &mut Shell, effect: Effect, tx: &mut Tx) -> (Hide, Option<Messag
         Effect::ToggleStreamerMode => (Hide::Never, shell.toggle_streamer().map(Message::Plain)),
         Effect::SensitiveHud { text, masked } => {
             (Hide::Never, Some(Message::Sensitive { text, masked }))
+        }
+        Effect::Pop => {
+            shell.pop(tx);
+            (Hide::Never, None)
         }
         Effect::Close => (Hide::Now, None),
         Effect::Open(path) => (

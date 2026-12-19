@@ -397,6 +397,21 @@ pub(super) struct Native {
     store: Store,
 }
 impl Native {
+    #[cfg(test)]
+    pub(super) fn for_test(
+        panel: AppHandle<Shell>,
+        window: AppHandle<Preferences>,
+        registry: Arc<Registry>,
+        store: Store,
+    ) -> Self {
+        Self {
+            panel,
+            window,
+            registry,
+            store,
+            jobs: mpsc::channel().0,
+        }
+    }
     pub(super) fn path(&self) -> Option<&std::path::Path> {
         self.store.path.as_deref()
     }
@@ -599,7 +614,7 @@ impl Preferences {
                 shell.show_command(
                     CommandRef {
                         plugin: PluginId("quicklinks"),
-                        command: CommandId("create"),
+                        command: CommandId("manage"),
                     },
                     tx,
                 )

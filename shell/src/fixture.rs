@@ -344,6 +344,35 @@ pub(crate) fn scene(shell: &mut crate::Shell, name: &str) {
             None,
         )));
     }
+    if name == "quicklinks" {
+        let dir = shell.registry.host(PluginId("quicklinks")).data_dir();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            r#"[[plugins.quicklinks.links]]
+name = "Team docs"
+url = "https://docs.example/"
+
+[[plugins.quicklinks.links]]
+name = "Issue tracker"
+url = "https://issues.example/"
+keyword = "issues"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("links.json"),
+            r#"{"last_id":2,"links":{
+                "1":{"name":"Reading list","url":"https://read.example/","icon":"♥"},
+                "2":{"name":"Rust docs","url":"https://docs.rs/","keyword":"rs"}
+            }}"#,
+        )
+        .unwrap();
+        plugins.push(Arc::new(sigil_quicklinks::Quicklinks::new(
+            Default::default(),
+            Some(path),
+        )));
+    }
     *shell = crate::Shell::with_workers(None, plugins, vec![], shell.workers.clone());
     shell.icon_scene = name == "icons";
     shell.shown();

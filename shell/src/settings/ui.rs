@@ -491,8 +491,20 @@ pub(super) fn view(s: &Preferences, _: &mut Cx<Preferences>) -> El {
         }
     }
     if page.id == "quicklinks" {
-        fields=fields.child(line("Quicklinks","Create a link here. To edit or delete a saved link, find it in Sigil and open Actions.",
-            Button::new("Manage in Sigil").disabled(page.broken.is_some()||!s.manifests.iter().any(|m|m.id.0=="quicklinks"&&!m.commands.is_empty())).on_press(Preferences::manage).build(&k)));
+        fields = fields.child(line(
+            "Quicklinks",
+            "Create, edit, and delete links in Sigil.",
+            Button::new("Manage in Sigil")
+                .disabled(
+                    page.broken.is_some()
+                        || !s
+                            .manifests
+                            .iter()
+                            .any(|m| m.id.0 == "quicklinks" && !m.commands.is_empty()),
+                )
+                .on_press(Preferences::manage)
+                .build(&k),
+        ));
     }
     body = body.child(group(fields));
     if page.id == "clipboard" {

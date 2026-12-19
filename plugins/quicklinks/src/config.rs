@@ -23,13 +23,27 @@ pub(super) fn read(path: &std::path::Path) -> Option<Vec<LinkSpec>> {
     Some(settings.plugins.quicklinks.links)
 }
 
+pub(super) enum Change {
+    Append(LinkSpec),
+    Existing(usize, Option<LinkSpec>),
+}
+enum PendingChange {
+    Append {
+        count: usize,
+        link: LinkSpec,
+    },
+    Existing {
+        index: usize,
+        old: LinkSpec,
+        next: Option<LinkSpec>,
+    },
+}
+
 // Replacement can run before the executor starts the queued job. Both paths
 // can commit, but only the first runs the edit; the other waits for its result.
 pub(super) struct Pending {
     path: std::path::PathBuf,
-    index: usize,
-    old: LinkSpec,
-    next: Option<LinkSpec>,
+    change: PendingChange,
     #[cfg(test)]
     pub(super) gate: std::sync::OnceLock<super::reload_props::EditGate>,
     result: std::sync::OnceLock<Result<(), config_file::ConfigEditError>>,
@@ -47,7 +61,12 @@ impl Pending {
                 if let Some(gate) = self.gate.get() {
                     gate.pause();
                 }
-                update_link(doc, self.index, &self.old, self.next.as_ref())
+                match &self.change {
+                    PendingChange::Append { count, link } => append(doc, *count, link),
+                    PendingChange::Existing { index, old, next } => {
+                        update_link(doc, *index, old, next.as_ref())
+                    }
+                }
             })
         })
     }
@@ -56,8 +75,8 @@ impl Pending {
 pub(super) fn change(
     shared: &Arc<Mutex<Catalog>>,
     revision: u64,
-    i: usize,
-    next: Option<LinkSpec>,
+    change: Change,
+    origin: super::Origin,
     host: &Host,
 ) -> Outcome {
     let mut state = shared.lock().unwrap();
@@ -70,14 +89,28 @@ pub(super) fn change(
     let Some(path) = state.path.clone() else {
         return hud("Read-only quicklink");
     };
-    if revision != state.revision || i >= state.config.len() {
+    if revision != state.revision {
         return hud(STALE);
     }
+    let change = match change {
+        Change::Append(link) => PendingChange::Append {
+            count: state.config.len(),
+            link,
+        },
+        Change::Existing(index, next) => {
+            let Some(old) = state.config.get(index) else {
+                return hud(STALE);
+            };
+            PendingChange::Existing {
+                index,
+                old: old.clone(),
+                next,
+            }
+        }
+    };
     let edit = Arc::new(Pending {
         path,
-        index: i,
-        old: state.config[i].clone(),
-        next,
+        change,
         #[cfg(test)]
         gate: Default::default(),
         result: Default::default(),
@@ -95,12 +128,27 @@ pub(super) fn change(
         state.pending = None;
         let effects = match result {
             Ok(()) => {
-                let effects = if let Some(link) = &edit.next {
-                    state.config[i] = link.clone();
-                    vec![Effect::Hud("Quicklink saved".into()), Effect::Close]
-                } else {
-                    state.config.remove(i);
-                    vec![Effect::Hud("Quicklink deleted".into())]
+                let effects = match &edit.change {
+                    PendingChange::Append { link, .. } => {
+                        state.config.push(link.clone());
+                        origin.saved()
+                    }
+                    PendingChange::Existing {
+                        index: i,
+                        next: Some(link),
+                        ..
+                    } => {
+                        state.config[*i] = link.clone();
+                        origin.saved()
+                    }
+                    PendingChange::Existing {
+                        index: i,
+                        next: None,
+                        ..
+                    } => {
+                        state.config.remove(*i);
+                        super::deleted()
+                    }
                 };
                 state.revision += 1;
                 state.publish(&worker);
@@ -147,15 +195,7 @@ fn update_link(
         return Err(STALE.into());
     }
     if let Some(link) = next {
-        set(entry, "name", &link.name);
-        set(entry, "url", &link.url);
-        if link.keyword != old.keyword {
-            if let Some(word) = &link.keyword {
-                set(entry, "keyword", word);
-            } else {
-                entry.remove("keyword");
-            }
-        }
+        write_link(entry, link);
     } else if let Some(array) = links.as_array_mut() {
         let removed = array.remove(i);
         if let Some(prefix) = removed
@@ -201,6 +241,67 @@ fn update_link(
                 doc.set_trailing(format!("{prefix}{}", doc.trailing().as_str().unwrap_or("")));
             }
         }
+    }
+    Ok(())
+}
+
+fn write_link(entry: &mut dyn TableLike, link: &LinkSpec) {
+    set(entry, "name", &link.name);
+    set(entry, "url", &link.url);
+    for (key, value) in [("keyword", &link.keyword), ("icon", &link.icon)] {
+        if let Some(value) = value {
+            set(entry, key, value);
+        } else {
+            entry.remove(key);
+        }
+    }
+}
+fn append(doc: &mut DocumentMut, count: usize, link: &LinkSpec) -> Result<(), String> {
+    let mut parent = doc.as_table_mut() as &mut dyn TableLike;
+    for key in ["plugins", "quicklinks"] {
+        if !parent.contains_key(key) {
+            let mut table = toml_edit::Table::new();
+            table.set_implicit(true);
+            parent.insert(key, Item::Table(table));
+        }
+        parent = parent
+            .get_mut(key)
+            .and_then(Item::as_table_like_mut)
+            .ok_or(STALE)?;
+    }
+    if !parent.contains_key("links") {
+        parent.insert("links", Item::ArrayOfTables(Default::default()));
+    }
+    let links = parent.get_mut("links").ok_or(STALE)?;
+
+    if let Some(array) = links.as_array_mut() {
+        if array.len() != count {
+            return Err(STALE.into());
+        }
+        let mut entry = toml_edit::InlineTable::new();
+        write_link(&mut entry, link);
+        entry.fmt();
+        // Repeat the indentation without duplicating comments attached to the last link.
+        if let Some(prefix) = count
+            .checked_sub(1)
+            .and_then(|i| array.get(i))
+            .and_then(|v| v.decor().prefix())
+            .and_then(|p| p.as_str())
+            && let Some((_, indent)) = prefix.rsplit_once('\n')
+        {
+            entry.decor_mut().set_prefix(format!("\n{indent}"));
+            array.push_formatted(Value::InlineTable(entry));
+        } else {
+            array.push(entry);
+        }
+    } else {
+        let tables = links.as_array_of_tables_mut().ok_or(STALE)?;
+        if tables.len() != count {
+            return Err(STALE.into());
+        }
+        let mut entry = toml_edit::Table::new();
+        write_link(&mut entry, link);
+        tables.push(entry);
     }
     Ok(())
 }

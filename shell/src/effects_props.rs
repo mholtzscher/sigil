@@ -46,6 +46,7 @@ fn expire(rt: &mut Runtime<Shell>) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Op {
     Close,
+    Pop,
     Open,
     Url,
     Reveal,
@@ -61,6 +62,7 @@ fn dismissal() {
     use Op::*;
     let op = gens::constant_from([
         Close,
+        Pop,
         Open,
         Url,
         Reveal,
@@ -96,6 +98,7 @@ fn dismissal() {
                 .iter()
                 .map(|x| match x {
                     Close => Effect::Close,
+                    Pop => Effect::Pop,
                     Open => Effect::Open("/fixture/file".into()),
                     Url => Effect::OpenUrl("https://example.invalid".into()),
                     Reveal => Effect::Reveal("/fixture/file".into()),
@@ -472,5 +475,28 @@ fn empty_done_is_inert() {
     .runs(20)
     .slow_case_ms(Some(8_000))
     .total_generation_timeout_ms(Some(60_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn pop_only_returns_from_the_originating_frame() {
+    property(gens::vec(gens::bool(), 1..=8), |_, steps| {
+        let mut rt = runtime(Default::default());
+        let mut depth = 0usize;
+        for push in steps {
+            if push {
+                rt.update(|s, tx| s.push(ID, Box::<crate::tests::PopView>::default(), tx));
+                depth += 1;
+            } else {
+                rt.state.begin_action();
+                finish(&mut rt, vec![Effect::Pop, Effect::Pop]);
+                depth = depth.saturating_sub(1);
+            }
+            assert_eq!(rt.state.stack.len(), depth);
+            assert!(rt.state.visible);
+        }
+    })
+    .example(vec![true, true, false, false, false])
+    .runs(16)
     .check();
 }
