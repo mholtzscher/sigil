@@ -1,25 +1,12 @@
-//! The installed version belongs to the window, even when settings are rebuilt.
+//! The row renders in place across page changes, settings edits, streamer mode,
+//! notices, broken and repaired config, reloads and resizes. Reloads preserve
+//! the version field.
+use super::version_props::{LONG_VERSION, assert_version_row, live, versions};
 use super::*;
 use rune::{Env, Runtime};
 use semver::Version;
 use std::{fs, rc::Rc};
 use tear_pbt::prelude::*;
-
-fn versions() -> Gen<Version> {
-    let part = || gens::u8_range(0..=9);
-    gens::tuple((part(), part(), part(), gens::bool(), gens::bool())).map(
-        |(a, b, c, dev, build)| {
-            let mut v = Version::new(a.into(), b.into(), c.into());
-            if dev {
-                v.pre = format!("dev.{c}").parse().unwrap();
-            }
-            if build {
-                v.build = format!("build.{b}").parse().unwrap();
-            }
-            v
-        },
-    )
-}
 
 #[derive(Clone, Copy, Debug)]
 enum Op {
@@ -41,32 +28,16 @@ fn verify(rt: &mut Runtime<Preferences>, version: &Version, cx: &mut PropCx) {
     assert_eq!(&rt.state.version, version);
     let page = rt.state.pages[rt.state.page].id;
     let elements = rt.elements();
-    let (width, height) = rt.viewport();
-    let text = |label: &str| {
-        elements
-            .iter()
-            .filter(|e| !e.exiting && e.text.as_deref() == Some(label))
-            .map(|e| e.rect)
-            .collect::<Vec<_>>()
-    };
-    let label = text("Installed version");
-    let value = text(&format!("v{version}"));
-    if page != "updates" {
-        assert!(label.is_empty() && value.is_empty(), "version on {page}");
-        return;
-    }
-    cx.collect("on updates");
-    let channel = text("Release channel");
-    assert_eq!(channel.len(), 1);
-    assert_eq!(text("Check automatically").len(), 1);
-    for row in [label, value] {
-        assert_eq!(row.len(), 1, "version row: {row:?}");
-        let [x, y, w, h] = row[0];
-        assert!(
-            w > 0. && h > 0. && x >= 0. && y >= 0. && x + w <= width && y + h <= height,
-            "outside viewport: {row:?}"
+    assert_version_row(&elements, rt.viewport(), page, version);
+    if page == "updates" {
+        cx.collect("on updates");
+        assert_eq!(
+            elements
+                .iter()
+                .filter(|e| live(e) && e.text.as_deref() == Some("Check automatically"))
+                .count(),
+            1
         );
-        assert!(y + h <= channel[0][1], "version below channel: {row:?}");
     }
 }
 
@@ -129,13 +100,9 @@ fn exercise(cx: &mut PropCx, (version, ops): (Version, Vec<Op>)) {
                 "streamer"
             }
             Notice => {
-                // A transient parse error leaves the last good settings in place.
-                let path = store.path.as_ref().unwrap();
-                let previous = fs::read(path).unwrap();
-                fs::write(path, "[updates").unwrap();
-                let error = store.read().err().expect("invalid TOML");
-                fs::write(path, previous).unwrap();
-                rt.update(move |s, _| s.notice = Some(error));
+                rt.update(|s, _| {
+                    s.notice = Some("TOML parse error at line 1, column 9: expected `]`".into())
+                });
                 "notice"
             }
             Broken | Reload => {
@@ -165,6 +132,9 @@ fn exercise(cx: &mut PropCx, (version, ops): (Version, Vec<Op>)) {
             }
         };
         cx.collect(kind);
+        if rt.state.pages[rt.state.page].id == "updates" {
+            cx.collect(format!("{kind} on updates"));
+        }
         if target.is_none() {
             verify(&mut rt, &version, cx);
         }
@@ -191,12 +161,17 @@ fn installed_version_survives_settings_actions() {
         "reload",
         "resize",
         "on updates",
+        "resize on updates",
+        "reload on updates",
+        "broken on updates",
+        "streamer on updates",
+        "notice on updates",
     ] {
         prop = prop.cover(label, 0.5);
     }
     let report = prop
         .example((
-            "1.2.3-dev.4+build.5".parse().unwrap(),
+            LONG_VERSION.parse().unwrap(),
             vec![
                 Updates,
                 Resize,

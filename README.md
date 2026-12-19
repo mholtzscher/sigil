@@ -19,7 +19,7 @@ The script verifies the download's size and SHA-256 checksum and installs Sigil 
 
 Script installs check the selected channel (Stable by default) and verify update signatures. Select **Restart to Update Sigil** or quit to install a downloaded update. Other release builds offer a download link. Debug builds skip update checks.
 
-Open **Settings → Updates** to choose **Stable** (default) or **Dev** and turn automatic checks on or off. Changes apply immediately. Sigil only installs newer versions.
+Open **Settings → Updates** to see the installed version, choose **Stable** (default) or **Dev**, and turn automatic checks on or off. Changes apply immediately. Sigil only installs newer versions.
 
 You can also edit `~/.config/sigil/config.toml`. Hand edits take effect when you next open Settings or restart Sigil. On Linux, use `$XDG_CONFIG_HOME/sigil/config.toml` if `XDG_CONFIG_HOME` is set. These are the defaults:
 

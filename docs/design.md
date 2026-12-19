@@ -742,7 +742,8 @@ to sort above stable. To retry a failed stable publish, select
 
 ### Updates settings page (approved 2026-12-19)
 
-Every build shows Updates after Hotkeys. Release channel (Stable or Dev) and
+Every build shows Updates after Hotkeys. The installed version appears
+above Release channel and wraps within 300 px. Release channel (Stable or Dev) and
 Check automatically apply live on save and when Settings reloads. Switching
 channels drops the old offer, even if staged, clears the ETag and prevents an
 in-flight check from publishing. Automatic checks resume on the new channel
