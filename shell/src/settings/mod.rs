@@ -30,13 +30,17 @@ pub(crate) const COMMAND: sigil_core::CommandRef = sigil_core::CommandRef {
 use desktop::Native;
 pub(crate) use desktop::{Desktop, desktop_plugins};
 
-const PLUGINS: [(&str, &str, &str); 5] = [
+pub(crate) const PLUGINS: [(&str, &str, &str); 8] = [
+    ("apps", "Apps", "app"),
     ("clipboard", "Clipboard", "clipboard"),
     ("emoji", "Emoji", "emoji"),
     ("gif", "GIFs", "gif"),
+    ("processes", "Processes", "process"),
     ("quicklinks", "Quicklinks", "link"),
     ("scripts", "Scripts", "terminal"),
+    ("uuid", "UUID", "uuid"),
 ];
+pub(crate) const SWITCH_ONLY: [&str; 3] = ["apps", "processes", "uuid"];
 const SIZE: (f32, f32) = (850., 600.);
 type Index = (usize, usize);
 
@@ -130,7 +134,9 @@ impl Page {
             .iter()
             .map(|f| {
                 let secret = matches!(f.kind, K::Secret { .. });
-                let v = if secret || broken.is_some() {
+                let v = if f.key == "enabled" {
+                    Some(V::Bool(config.enabled(id)))
+                } else if secret || broken.is_some() {
                     None
                 } else {
                     section.and_then(|t| t.get(&f.key)).and_then(value)
@@ -182,21 +188,26 @@ struct Preferences {
     symbols: Symbols,
     native: Option<Native>,
     manifests: Vec<Manifest>,
+    overrides: std::collections::HashMap<String, String>,
+    shortcut_revision: u64,
     submit: Option<InlineSubmit>,
+}
+
+fn shortcut_fields(config: &Config, manifests: &[Manifest]) -> impl Iterator<Item = SettingField> {
+    store::bindings(config, manifests)
+        .into_iter()
+        .map(|(key, label, accel)| SettingField {
+            key,
+            label,
+            kind: K::Hotkey,
+            help: String::new(),
+            default: V::String(accel),
+        })
 }
 
 impl Preferences {
     fn new(manifests: Vec<Manifest>, config: &Config, raw: &toml::Table) -> Self {
-        let mut shortcuts =
-            store::bindings(config, &manifests)
-                .into_iter()
-                .map(|(key, label, accel)| SettingField {
-                    key,
-                    label,
-                    kind: K::Hotkey,
-                    help: String::new(),
-                    default: V::String(accel),
-                });
+        let mut shortcuts = shortcut_fields(config, &manifests);
         let main = SettingsSchema {
             fields: shortcuts.by_ref().take(1).collect(),
         };
@@ -223,43 +234,49 @@ impl Preferences {
             symbols: Default::default(),
             native: None,
             submit: None,
+            overrides: config.hotkeys.clone(),
+            shortcut_revision: 0,
             manifests,
         }
     }
-    // Repaired plugins may add commands. Append to keep pending row indices stable.
-    fn refresh_commands(
-        &mut self,
-        manifests: Vec<Manifest>,
-        hotkeys: std::collections::HashMap<String, String>,
-    ) {
+    fn refresh_commands(&mut self, manifests: Vec<Manifest>, config: &Config) {
         self.manifests = manifests;
-        let mut config = Config::default();
-        config.hotkeys = hotkeys;
-        let page = &mut self.pages[1];
-        let fields = store::bindings(&config, &self.manifests)
-            .into_iter()
+        self.overrides.clone_from(&config.hotkeys);
+        let p = self.page_index("hotkeys");
+        let page = &mut self.pages[p];
+        let fields = shortcut_fields(config, &self.manifests)
             .skip(1)
-            .filter(|(key, _, _)| !page.schema.fields.iter().any(|f| &f.key == key))
-            .map(|(key, label, accel)| SettingField {
-                key,
-                label,
-                kind: K::Hotkey,
-                help: String::new(),
-                default: V::String(accel),
-            })
             .collect::<Vec<_>>();
-        if !fields.is_empty() {
-            let new = Page::new(
-                page.id,
-                page.title,
-                page.icon,
-                SettingsSchema { fields },
-                &config,
-                &toml::Table::new(),
-            );
-            page.schema.fields.extend(new.schema.fields);
-            page.rows.extend(new.rows);
+        if fields
+            .iter()
+            .map(|f| &f.key)
+            .eq(page.schema.fields.iter().map(|f| &f.key))
+        {
+            return;
         }
+        if let Some((owner, i)) = self.recording
+            && owner == p
+        {
+            self.recording = fields
+                .iter()
+                .position(|f| f.key == page.schema.fields[i].key)
+                .map(|i| (p, i));
+        }
+        let mut new = Page::new(
+            page.id,
+            page.title,
+            page.icon,
+            SettingsSchema { fields },
+            config,
+            &toml::Table::new(),
+        );
+        for (field, row) in page.schema.fields.iter().zip(page.rows.drain(..)) {
+            if let Some(i) = new.schema.fields.iter().position(|f| f.key == field.key) {
+                new.rows[i] = row;
+            }
+        }
+        new.generation = page.generation;
+        *page = new;
     }
     fn reload_snapshot(&self) -> Vec<(u64, Vec<u64>)> {
         self.pages
@@ -273,6 +290,7 @@ impl Preferences {
             .collect()
     }
     fn merge_reload(&mut self, snapshot: Vec<(u64, Vec<u64>)>, config: &Config, raw: &toml::Table) {
+        self.overrides.clone_from(&config.hotkeys);
         let fresh = Self::new(self.manifests.clone(), config, raw);
         self.conceal();
         for (p, ((old, mut new), (generation, revisions))) in self
@@ -384,8 +402,10 @@ impl Preferences {
             && let V::String(spec) = &v
         {
             let mut current = Config::default();
+            current.hotkeys.clone_from(&self.overrides);
             current.hotkey = display(&self.pages[0].rows[0].value);
-            for (field, row) in self.pages[1].schema.fields.iter().zip(&self.pages[1].rows) {
+            let commands = &self.pages[self.page_index("hotkeys")];
+            for (field, row) in commands.schema.fields.iter().zip(&commands.rows) {
                 current
                     .hotkeys
                     .insert(field.key.clone(), display(&row.value));
@@ -404,8 +424,16 @@ impl Preferences {
         }
     }
     fn begin_save(&mut self, index: Index) -> Revision {
+        // Command rows can move while the worker is saving. Give each pending
+        // shortcut a distinct revision so the reply can follow its row.
+        let next = if self.pages[index.0].id == "hotkeys" {
+            self.shortcut_revision += 1;
+            self.shortcut_revision
+        } else {
+            self.row(index).revision + 1
+        };
         let r = self.row(index);
-        r.revision += 1;
+        r.revision = next;
         r.pending = Some(r.revision);
         r.dirty = false;
         r.error = None;
@@ -420,7 +448,6 @@ impl Preferences {
             schema: page.schema.clone(),
             key: page.schema.fields[index.1].key.clone(),
             change,
-            manifests: self.manifests.clone(),
         };
         if let Some(native) = &self.native {
             native.save(edit, index, revision);
@@ -430,22 +457,72 @@ impl Preferences {
         self.saved(index, revision, edit.change.completion(), result)
     }
     // Release only this operation's pending marker. A new draft can outlive its save.
-    fn finish_save(&mut self, (p, i): Index, revision: Revision) -> bool {
+    fn finish_save(&mut self, (p, i): Index, revision: Revision) -> Option<Index> {
         let page = &mut self.pages[p];
         if page.generation != revision.page {
-            return false;
+            return None;
         }
+        let i = if page.id == "hotkeys" {
+            page.rows
+                .iter()
+                .position(|row| row.pending == Some(revision.input))?
+        } else {
+            i
+        };
         let row = &mut page.rows[i];
         if row.pending != Some(revision.input) {
-            return false;
+            return None;
         }
         row.pending = None;
-        row.revision == revision.input
+        (row.revision == revision.input).then_some((p, i))
     }
-    fn saved(&mut self, (p, i): Index, revision: Revision, v: V, result: Result<(), String>) {
-        if !self.finish_save((p, i), revision) {
-            return;
+    fn apply_save(
+        &mut self,
+        index: Index,
+        revision: Revision,
+        value: V,
+        config: &Config,
+        repaired: Option<&toml::Table>,
+    ) {
+        if self.revision_for_switch(index, revision) {
+            let page = &mut self.pages[index.0];
+            page.broken = store::broken(config, page.id);
+            if let Some(raw) = repaired {
+                let fresh = Page::new(
+                    page.id,
+                    page.title,
+                    page.icon,
+                    page.schema.clone(),
+                    config,
+                    raw,
+                );
+                for ((row, next), field) in page
+                    .rows
+                    .iter_mut()
+                    .zip(fresh.rows)
+                    .zip(&page.schema.fields)
+                {
+                    if !row.busy() && !matches!(field.kind, K::Secret { .. }) {
+                        *row = next;
+                    }
+                }
+            }
         }
+        self.saved(index, revision, value, Ok(()));
+    }
+    fn revision_for_switch(&self, (p, i): Index, revision: Revision) -> bool {
+        let page = &self.pages[p];
+        page.schema
+            .fields
+            .get(i)
+            .is_some_and(|f| f.key == "enabled")
+            && self.revision((p, i)) == revision
+            && page.rows[i].pending == Some(revision.input)
+    }
+    fn saved(&mut self, index: Index, revision: Revision, v: V, result: Result<(), String>) {
+        let Some((p, i)) = self.finish_save(index, revision) else {
+            return;
+        };
         let page = &mut self.pages[p];
         let row = &mut page.rows[i];
         if let Err(e) = result {
@@ -453,7 +530,9 @@ impl Preferences {
             row.dirty = true;
             return;
         }
-        page.broken = None;
+        if page.schema.fields[i].key != "enabled" {
+            page.broken = None;
+        }
         row.error = None;
         let f = &page.schema.fields[i];
         if matches!(f.kind, K::Secret { .. }) {
@@ -500,6 +579,7 @@ fn fixture() -> Preferences {
         sigil_clipboard::Clipboard::new(Default::default()).manifest(),
         sigil_emoji::Emoji::new(Default::default()).manifest(),
         Manifest::new("gif", "GIFs").command(sigil_core::Command::view("search", "Search GIFs")),
+        crate::Processes::new().manifest(),
         sigil_quicklinks::Quicklinks::new(Default::default(), None).manifest(),
     ];
     let mut s = Preferences::new(manifests, &Config::default(), &toml::Table::new());
@@ -510,6 +590,18 @@ fn spec() -> AppSpec<Preferences> {
     AppSpec {
         scenes: &[
             ("general", |_| {}),
+            ("apps", |s| s.page = s.page_index("apps")),
+            ("processes", |s| s.page = s.page_index("processes")),
+            ("gif-disabled", |s| {
+                s.page = s.page_index("gif");
+                s.save(s.index("gif", "enabled"), V::Bool(false));
+            }),
+            ("hotkeys-no-gif", |s| {
+                s.page = s.page_index("hotkeys");
+                let mut manifests = s.manifests.clone();
+                manifests.retain(|m| m.id.0 != "gif");
+                s.refresh_commands(manifests, &Config::default());
+            }),
             ("hotkeys-conflict", |s| {
                 s.page = s.page_index("hotkeys");
                 s.save(

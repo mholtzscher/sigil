@@ -28,6 +28,14 @@ channel = "dev"
 
 Set `channel = "stable"` to switch back. Sigil only installs newer versions. Set `check = false` under `[updates]` to disable automatic checks. **Check for Updates** still works.
 
+## Turning off plugins
+
+In **Settings**, open the plugin's page and turn off **Enabled**. The change takes effect immediately.
+
+To turn off a plugin in `config.toml`, set `enabled = false` under `[plugins.<id>]` and restart Sigil.
+
+Sigil keeps your saved data and restores your shortcuts when you turn the plugin back on.
+
 ## Building from source
 
 With rustup installed, run `cargo run -p sigil`. Rustup reads the pinned compiler and components from `rust-toolchain.toml`. On Debian or Ubuntu, install `build-essential pkg-config libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers` first.

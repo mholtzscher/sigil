@@ -68,14 +68,25 @@ pub(super) struct Store {
 }
 
 pub(super) fn schema(id: &str) -> SettingsSchema {
-    match id {
+    let mut schema = match id {
         "clipboard" => sigil_clipboard::settings_schema(),
         "emoji" => sigil_emoji::settings_schema(),
         "gif" => sigil_gif::settings_schema(),
         "quicklinks" => sigil_quicklinks::settings_schema(),
         "scripts" => sigil_scripts::settings_schema(),
         _ => SettingsSchema::default(),
-    }
+    };
+    schema.fields.insert(
+        0,
+        SettingField {
+            key: "enabled".into(),
+            label: "Enabled".into(),
+            help: String::new(),
+            kind: K::Toggle,
+            default: V::Bool(true),
+        },
+    );
+    schema
 }
 
 pub(super) fn broken(config: &Config, id: &str) -> Option<String> {
@@ -106,7 +117,13 @@ pub(super) fn plugin(
     id: &'static str,
     gif_key: Option<&str>,
 ) -> Arc<dyn Plugin> {
+    if !config.enabled(id) {
+        return Arc::new(Disabled(id));
+    }
     match id {
+        "apps" => return Arc::new(crate::Apps::new(crate::AppRoots::platform_default())),
+        "processes" => return Arc::new(crate::Processes::new()),
+        "uuid" => return Arc::new(crate::Uuids::new()),
         "clipboard" => {
             return Arc::new(sigil_clipboard::Clipboard::new(std::mem::take(
                 &mut config.clipboard,
@@ -155,6 +172,7 @@ fn table<'a>(parent: &'a mut dyn TableLike, key: &str) -> Result<&'a mut dyn Tab
 }
 
 pub(super) struct Saved {
+    pub repaired: Option<toml::Table>,
     pub config: Config,
     pub replacement: Option<Arc<dyn Plugin>>,
     pub lookup_error: Option<String>,
@@ -227,6 +245,7 @@ impl Store {
         };
         let plugin_page = page != "general" && page != "hotkeys";
         let mut staged = None;
+        let mut repaired = None;
         config_file::edit(path, |doc| {
             let current = Config::parse(&doc.to_string());
             if matches!(field.kind, K::Hotkey)
@@ -258,20 +277,36 @@ impl Store {
                 }
                 _ => {
                     let plugins = table(root, "plugins")?;
-                    if broken(&current, page).is_some() {
+                    // Preserve broken tables unless the switch is the only setting.
+                    // Non-tables must be replaced.
+                    if broken(&current, page).is_some()
+                        && (key != "enabled"
+                            || SWITCH_ONLY.contains(&page)
+                            || !plugins.get(page).is_some_and(Item::is_table_like))
+                    {
                         plugins.remove(page);
+                        if !current.enabled(page) {
+                            set_value(table(plugins, page)?, "enabled", &V::Bool(false));
+                        }
                     }
                     table(plugins, page)?
                 }
             };
-            if unset {
+            // Quicklinks also rereads its table directly on start. Omit the default.
+            if unset || (key == "enabled" && value == &V::Bool(true)) {
                 section.remove(key);
             } else if rollback.is_none() {
                 set_value(section, key, value);
             }
-            let mut config = Config::parse(&doc.to_string());
+            let text = doc.to_string();
+            let mut config = Config::parse(&text);
+            let toggling = key == "enabled";
             if let Some(error) = broken(&config, page) {
-                return Err(error);
+                if !toggling || current.section_errors.get(page) != Some(&error) {
+                    return Err(error);
+                }
+            } else if toggling && current.section_errors.contains_key(page) {
+                repaired = Some(toml::from_str(&text).map_err(|_| "Invalid TOML in config.toml")?);
             }
             config.path = Some(path.clone());
             staged = Some(config);
@@ -295,15 +330,18 @@ impl Store {
         // immediately afterwards. Only unrelated GIF edits require a fresh lookup.
         let (key, lookup_error) = match (page, change) {
             ("gif", Change::Set(raw)) => (Some(Secret::new(raw.trim().to_owned())), None),
-            ("gif", Change::Field(_)) => match gif_key(self.vault.as_ref()) {
-                Ok(key) => (key, None),
-                Err(e) => (None, Some(e)),
-            },
+            ("gif", Change::Field(_)) if config.enabled("gif") => {
+                match gif_key(self.vault.as_ref()) {
+                    Ok(key) => (key, None),
+                    Err(e) => (None, Some(e)),
+                }
+            }
             _ => (None, None),
         };
         let replacement =
             plugin_page.then(|| plugin(&mut config, page, key.as_ref().map(|k| k.as_str())));
         Ok(Saved {
+            repaired,
             config,
             replacement,
             lookup_error,
@@ -319,6 +357,21 @@ pub(super) fn bindings(config: &Config, manifests: &[Manifest]) -> Vec<(String, 
             .map(|(_, key, title, value)| (key, title.into(), value.into())),
     );
     rows
+}
+
+// Only conflict checks see these commands. Constructors are inert until start;
+// each fallback manifest is constructed at most once.
+fn conflict_manifest(m: &Manifest) -> &Manifest {
+    use std::sync::OnceLock;
+    static FALLBACKS: [OnceLock<Manifest>; PLUGINS.len()] =
+        [const { OnceLock::new() }; PLUGINS.len()];
+    if m.commands.is_empty()
+        && let Some(i) = PLUGINS.iter().position(|&(id, _, _)| id == m.id.0)
+    {
+        return FALLBACKS[i]
+            .get_or_init(|| plugin(&mut Config::default(), m.id.0, None).manifest());
+    }
+    m
 }
 
 pub(super) fn check_shortcut(
@@ -339,7 +392,12 @@ pub(super) fn check_shortcut(
     shortcut
         .require_modifier()
         .map_err(|_| "Include a modifier key or choose a function key")?;
-    for (other, title, spec) in bindings(config, manifests) {
+    let all = manifests
+        .iter()
+        .map(conflict_manifest)
+        .cloned()
+        .collect::<Vec<_>>();
+    for (other, title, spec) in bindings(config, &all) {
         if other != key && spec.parse::<rune::Shortcut>().ok().as_ref() == Some(&shortcut) {
             return Err(format!("Already used by {title}. Choose another shortcut."));
         }

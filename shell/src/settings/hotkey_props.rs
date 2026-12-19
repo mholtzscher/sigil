@@ -78,10 +78,16 @@ fn exercise(cx: &mut PropCx, steps: Vec<Action>) {
     let worker_active = active.clone();
     let worker = host.clone();
     let io = store.clone();
+    let commands = manifests.clone();
     rt.state.submit = Some(Box::new(move |edit| {
-        edit.save(&io, &mut worker_active.borrow_mut(), worker.as_ref())
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        edit.save(
+            &io,
+            &commands,
+            &mut worker_active.borrow_mut(),
+            worker.as_ref(),
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
     }));
     rt.frame(0.);
     for step in steps {

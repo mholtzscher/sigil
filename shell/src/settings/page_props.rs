@@ -394,13 +394,7 @@ fn repair_and_reopen() {
             };
             rt.state.submit = Some(Box::new(move |edit| {
                 store
-                    .save(
-                        edit.page,
-                        &edit.schema,
-                        &edit.key,
-                        &edit.change,
-                        &edit.manifests,
-                    )
+                    .save(edit.page, &edit.schema, &edit.key, &edit.change, &[])
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             }));
@@ -440,9 +434,9 @@ fn list_reset() {
             let mut s = fixture();
             let mut schema = store::schema("scripts");
             let expected = V::List(items.into_iter().map(str::to_owned).collect());
-            schema.fields[0].default = expected.clone();
-            let raw = toml::from_str("[plugins.scripts]\nextra_dirs=['custom']").unwrap();
             let idx = s.index("scripts", "extra_dirs");
+            schema.fields[idx.1].default = expected.clone();
+            let raw = toml::from_str("[plugins.scripts]\nextra_dirs=['custom']").unwrap();
             s.pages[idx.0] = Page::new(
                 "scripts",
                 "Scripts",
@@ -461,6 +455,57 @@ fn list_reset() {
             assert_eq!(visible, expected, "reset must render the schema default");
         },
     )
+    .slow_case_ms(Some(8_000))
+    .total_generation_timeout_ms(Some(60_000))
+    .check();
+    eprintln!("{} runs: {:?}", report.runs, report.statistics);
+}
+
+#[tear_pbt::test(runs = 12)]
+fn shortcut_replies_follow_surviving_commands() {
+    let report = property(
+        (gens::bool(), gens::bool(), gens::bool()),
+        |cx, (off_first, restore, reverse)| {
+            let mut s = fixture();
+            let all = s.manifests.clone();
+            let mut disabled = all.clone();
+            disabled.retain(|m| m.id.0 != "clipboard");
+            let config = Config::default();
+            let first = s.index("hotkeys", "emoji.pick");
+            let second = s.index("hotkeys", "gif.search");
+            let a = s.begin_save(first);
+            let b = s.begin_save(second);
+            let old = s.row(second).value.clone();
+            let mut replies = [(first, a, Ok(())), (second, b, Err("reserved".to_string()))];
+            if reverse {
+                replies.reverse();
+            }
+            if off_first {
+                cx.collect("toggle before replies");
+                s.refresh_commands(disabled.clone(), &config);
+            }
+            for (n, (index, rev, result)) in replies.into_iter().enumerate() {
+                s.saved(index, rev, V::String("ctrl+j".into()), result);
+                if n == 0 && !off_first {
+                    cx.collect("toggle between replies");
+                    s.refresh_commands(disabled.clone(), &config);
+                }
+                if n == 0 && restore {
+                    s.refresh_commands(all.clone(), &config);
+                }
+            }
+            s.refresh_commands(all, &config);
+            let emoji = s.row(s.index("hotkeys", "emoji.pick"));
+            assert_eq!(emoji.value, V::String("ctrl+j".into()));
+            assert!(!emoji.busy() && emoji.error.is_none());
+            let gif = s.row(s.index("hotkeys", "gif.search"));
+            assert_eq!(gif.value, old);
+            assert_eq!(gif.error.as_deref(), Some("reserved"));
+            assert!(gif.dirty && gif.pending.is_none());
+        },
+    )
+    .example((true, false, true))
+    .example((false, true, false))
     .slow_case_ms(Some(8_000))
     .total_generation_timeout_ms(Some(60_000))
     .check();
