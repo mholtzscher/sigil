@@ -74,8 +74,8 @@ pub struct Detail { pub markdown: String, pub image: Option<ImageSrc>, pub metad
 // plugin contract
 pub struct Manifest { pub id: PluginId, pub name: &'static str, pub commands: Vec<Command>, pub subscriptions: Vec<Topic> }
 // Manifest::new(id: &'static str, name) ; .command(Command) ; .subscribe(Topic)
-pub struct Command { pub id: CommandId, pub title: &'static str, pub icon: Icon, pub default_hotkey: Option<&'static str> }
-// Command::view(id, title) ; .hotkey(..) ; .icon(..)
+pub struct Command { pub id: CommandId, pub title: &'static str, pub keywords: Vec<&'static str>, pub icon: Icon, pub default_hotkey: Option<&'static str> }
+// Command::view(id, title) ; .keyword(..) ; .hotkey(..) ; .icon(..)
 pub enum Topic { Clipboard, PanelShown }
 pub enum Event { ClipboardChanged(Clip), PanelShown }
 pub enum Outcome { Done(Vec<Effect>), Push(Box<dyn View>) }
@@ -125,7 +125,7 @@ impl Host {
 pub struct Registry { /* plugins: Vec<Arc<dyn Plugin>> keyed by id, catalogs: Catalogs, services */ }
 impl Registry {
     pub fn new(plugins: Vec<Arc<dyn Plugin>>, services: Arc<dyn Services>) -> Result<Self, RegistryError>; // duplicate ids -> Err
-    pub fn start(&self);                              // plugin.start(host) for each; also publishes each plugin's commands as root items (Effect::OpenCommand)
+    pub fn start(&self);                              // plugin.start(host) for each; also publishes each plugin's commands as root items (title, icon, keywords; Effect::OpenCommand)
     pub fn host(&self, plugin: PluginId) -> Host;
     pub fn manifests(&self) -> Vec<Manifest>;
     pub fn catalog_version(&self) -> u64;             // delegates to Catalogs::version(); shell reruns search when it changes
@@ -810,7 +810,8 @@ the plugin back on, just as it does at startup.
 ## GitHub plugin — approved 2026-12-19
 
 - Crate `plugins/github` (`sigil-github`), plugin id `github`. **Search Repositories** (`github.repos`) and
-  **Pull Requests** (`github.prs`) open lists. In root search, `gh <terms>` and `gh pr <terms>` each suggest
+  **Pull Requests** (`github.prs`) open lists. Both commands carry the keyword `github`, so typing `github`
+  in root search lists both. `gh <terms>` and `gh pr <terms>` each suggest
   one action that opens the corresponding list with the terms filled in. Prefixes ignore case and require
   terms. Repositories and pull requests stay out of the root catalog.
 - `[plugins.github]` accepts `enabled`, `token`, `orgs` (default `[]`) and `refresh_minutes` (5–1440, default 15).

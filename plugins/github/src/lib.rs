@@ -132,8 +132,16 @@ impl GitHub {
 impl Plugin for GitHub {
     fn manifest(&self) -> Manifest {
         Manifest::new("github", "GitHub")
-            .command(Command::view("repos", "Search Repositories").icon(Icon::Symbol("repo")))
-            .command(Command::view("prs", "Pull Requests").icon(Icon::Symbol("pull-request")))
+            .command(
+                Command::view("repos", "Search Repositories")
+                    .keyword("github")
+                    .icon(Icon::Symbol("repo")),
+            )
+            .command(
+                Command::view("prs", "Pull Requests")
+                    .keyword("github")
+                    .icon(Icon::Symbol("pull-request")),
+            )
     }
 
     fn start(&self, host: Host) {

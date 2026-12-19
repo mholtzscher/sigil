@@ -135,3 +135,55 @@ fn search_contract() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+#[tear_pbt::test]
+fn command_keywords_reach_root_search() {
+    struct Commands(Manifest);
+    impl Plugin for Commands {
+        fn manifest(&self) -> Manifest {
+            self.0.clone()
+        }
+    }
+    let command = gens::tuple((
+        gens::constant_from(["find", "open", "list"]),
+        gens::constant_from(["Repositories", "Pull Requests", "Issues"]),
+        gens::vec(gens::constant_from(["github", "GitHub", "gh"]), 0..=4),
+    ));
+    property(
+        gens::unique_vec_by(command, 1..=3, |row| row.0),
+        |_, rows| {
+            let mut manifest = Manifest::new("test", "Test");
+            for (id, title, keywords) in &rows {
+                let command = keywords
+                    .iter()
+                    .copied()
+                    .fold(Command::view(id, title), Command::keyword);
+                manifest = manifest.command(command);
+            }
+            let registry =
+                Registry::new(vec![Arc::new(Commands(manifest))], Arc::new(NoServices)).unwrap();
+            registry.start();
+            let search =
+                |q: &str| registry.search_job(Query::new(q), FrecencySnapshot::new(), rows.len())();
+            let all = search("");
+            assert_eq!(all.len(), rows.len(), "published command count");
+            for (id, _, keywords) in &rows {
+                let key = format!("command/{id}");
+                let hit = all
+                    .iter()
+                    .find(|h| h.item.key.as_str() == key)
+                    .expect("published command");
+                assert_eq!(&hit.data.keywords, keywords, "published keywords");
+                for keyword in keywords {
+                    assert!(
+                        search(keyword).iter().any(|h| h.item == hit.item),
+                        "keyword {keyword} finds {id}"
+                    );
+                }
+            }
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
