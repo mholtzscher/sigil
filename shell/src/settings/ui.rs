@@ -460,7 +460,11 @@ pub(super) fn view(s: &Preferences, _: &mut Cx<Preferences>) -> El {
     if page.id == "updates" {
         let version = format!("v{}", s.version);
         fields = fields
-            .child(line("Installed version", "", title(&version)))
+            .child(line(
+                "Installed version",
+                "",
+                title(&version).max_w(300.).wrap_anywhere(),
+            ))
             .child(divider());
     }
     for i in 0..page.rows.len() {
