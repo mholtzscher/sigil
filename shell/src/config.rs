@@ -1,5 +1,9 @@
 use sigil_core::{CommandRef, Manifest};
-use std::{collections::HashMap, fs, io, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::PathBuf,
+};
 
 /// Settings are decoded independently so unrelated errors cannot erase privacy preferences.
 pub(crate) struct Config {
@@ -14,6 +18,7 @@ pub(crate) struct Config {
     pub quicklinks: Option<sigil_quicklinks::Settings>,
     pub scripts: Option<sigil_scripts::Settings>,
     capture_off: bool,
+    disabled: HashSet<String>,
     plugin_ids: Vec<String>,
     pub section_errors: HashMap<String, String>,
     pub errors: Vec<String>,
@@ -45,6 +50,7 @@ impl Default for Config {
             quicklinks: Some(Default::default()),
             scripts: Some(Default::default()),
             capture_off: false,
+            disabled: HashSet::new(),
             plugin_ids: vec![],
             section_errors: HashMap::new(),
             errors: vec![],
@@ -114,8 +120,38 @@ impl Config {
         }
         if let Some(value) = table.remove("plugins") {
             if let toml::Value::Table(plugins) = value {
-                for (id, settings) in plugins {
+                for (id, mut settings) in plugins {
+                    if crate::settings::PLUGINS
+                        .iter()
+                        .any(|&(name, _, _)| name == id)
+                        && let Some(value) =
+                            settings.as_table_mut().and_then(|t| t.remove("enabled"))
+                    {
+                        match value.as_bool() {
+                            Some(true) => {}
+                            Some(false) => {
+                                config.disabled.insert(id.clone());
+                            }
+                            None => {
+                                config.section_error(
+                                    &id,
+                                    format!("[plugins.{id}] enabled must be a boolean"),
+                                );
+                                config.disabled.insert(id);
+                                continue;
+                            }
+                        }
+                    }
                     match id.as_str() {
+                        id if crate::settings::SWITCH_ONLY.contains(&id) => {
+                            if !settings.as_table().is_some_and(|t| t.is_empty()) {
+                                config.section_error(
+                                    id,
+                                    format!("Only `enabled` is supported in [plugins.{id}]"),
+                                );
+                                config.disabled.insert(id.into());
+                            }
+                        }
                         "gif" => config.gif = decode(&id, settings, &mut config),
                         "emoji" => config.emoji = decode(&id, settings, &mut config),
                         "quicklinks" => config.quicklinks = decode(&id, settings, &mut config),
@@ -161,10 +197,13 @@ impl Config {
         }
         config
     }
+    pub fn enabled(&self, id: &str) -> bool {
+        !self.disabled.contains(id)
+    }
     /// Validate plugin names against the actual desktop registry.
     pub fn validate_plugins(&mut self, manifests: &[Manifest]) {
         for id in self.plugin_ids.drain(..) {
-            if !manifests.iter().any(|m| m.id.0 == id) {
+            if id == "sigil" || !manifests.iter().any(|m| m.id.0 == id) {
                 self.errors.push(format!("Unknown plugin: [plugins.{id}]"));
             }
         }
@@ -172,6 +211,7 @@ impl Config {
     /// Invalid clipboard settings veto the native watcher even if a plugin subscribes.
     pub fn capture_enabled(&self, manifests: &[Manifest]) -> bool {
         !self.capture_off
+            && self.enabled("clipboard")
             && manifests
                 .iter()
                 .any(|m| m.subscriptions.contains(&sigil_core::Topic::Clipboard))
@@ -237,6 +277,32 @@ fn decode<T: serde::de::DeserializeOwned>(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shell_owns_plugin_switches() {
+        for (id, _, _) in crate::settings::PLUGINS {
+            assert!(Config::default().enabled(id));
+            for on in [false, true] {
+                let c = Config::parse(&format!("[plugins.{id}]\nenabled={on}"));
+                assert!(c.errors.is_empty());
+                assert_eq!(c.enabled(id), on);
+            }
+            let c = Config::parse(&format!("[plugins.{id}]\nenabled=1"));
+            assert!(c.section_errors.contains_key(id));
+            assert!(!c.enabled(id));
+        }
+        let c = Config::parse("[plugins.clipboard]\nenabled=false\nmax_age_days=5");
+        assert!(!c.enabled("clipboard"));
+        assert_eq!(c.clipboard.max_age_days, 5);
+        for id in crate::settings::SWITCH_ONLY {
+            let c = Config::parse(&format!("[plugins.{id}]\nother=true"));
+            assert!(c.section_errors.contains_key(id));
+        }
+        let mut c = Config::parse("[plugins.sigil]\nenabled=false");
+        c.validate_plugins(&[Manifest::new("sigil", "Sigil")]);
+        assert!(c.enabled("sigil"));
+        assert_eq!(c.errors, ["Unknown plugin: [plugins.sigil]"]);
+    }
+
     #[test]
     fn updates_settings() {
         use crate::update::feed::Channel;
@@ -319,6 +385,7 @@ mod tests {
         assert!(
             config.errors[0].contains("capture is off") && config.errors[0].contains("unknown")
         );
+        assert!(!Config::parse("[plugins.clipboard]\nenabled=1").capture_enabled(&manifests));
         assert!(!Config::parse("[plugins.clipboard").capture_enabled(&manifests));
         assert!(!Config::parse("[plugins]\nclipboard=[]").capture_enabled(&manifests));
     }

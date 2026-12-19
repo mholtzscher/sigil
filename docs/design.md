@@ -592,7 +592,8 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 ## Settings window — approved 2026-12-18
 - Separate window (Rune WindowSpec; base on Rune's examples/settings and rune_kit controls), opened by a "Settings"
   command (plugin "sigil", Symbol "settings") and ⌘, in the panel. If Rune can't open windows after startup, create
-  it hidden at launch and show/focus on demand. Sidebar: General, Hotkeys, then one page per plugin (title + icon).
+  it hidden at launch and show/focus on demand. Sidebar: General, Hotkeys, then one page per configurable plugin
+  (title + icon), including Apps, Processes, and UUID.
   - General: main hotkey (recorder), streamer mode toggle, launch at login (only if Rune exposes it).
   - Hotkeys: every manifest command with a shortcut recorder (click → press keys → saved; Backspace clears = disabled
     ""; Escape cancels); conflicts (same accelerator twice, incl. main hotkey) shown inline and not saved.
@@ -612,7 +613,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   keeping permissions. Quicklinks and the shell both use it.
 - Live reload: `Registry::replace(plugin: Arc<dyn Plugin>)` stops the old instance (new `Plugin::stop(&self)` default
   no-op: plugins with timers/workers stop them) and starts the new one, republishing its catalog and commands; the
-  shell rebuilds the plugin from the saved section (same per-section parse path as startup) and re-registers hotkeys.
+  shell rebuilds the plugin from the saved section (same per-section parse path as startup) and reconciles hotkeys.
   Accepted: changing clipboard settings drops in-memory incognito entries.
 - Secrets: OS keychain via the `keyring` crate (approved dep; macOS Keychain, Linux Secret Service), service
   "sigil", account "<plugin>.<field>". Resolution: keychain → config value → env (GIF: KLIPY_API_KEY). The shell
@@ -705,3 +706,31 @@ systemd to restart only when the service’s `MainPID` matches Sigil.
 
 Streamer mode, updates and launch at login share one catalog slot. Disabling updates
 leaves login controls available in desktop release builds.
+
+## Plugin enable switch (approved 2026-12-19)
+
+The shell prepends an **Enabled** switch (`FieldKind::Toggle`) to each plugin's settings schema.
+Apps, Processes, and UUID have only this switch. The built-in `sigil` plugin stays enabled so Settings, Quit,
+Check for Updates, streamer mode, and launch at login remain available.
+
+In `config.toml`, `enabled = false` under `[plugins.<id>]` turns the plugin off.
+Direct edits take effect at the next launch. A missing key means
+enabled. A non-boolean value is a section error. The shell reads and removes the key before the
+plugin decodes the remaining fields, so plugin crates and their `Settings` structs stay unchanged.
+`[plugins.apps]`, `[plugins.processes]`, and `[plugins.uuid]` accept only `enabled`.
+You can turn off a plugin even if its section has an error. The switch normally writes only
+`enabled`. For Apps, Processes, and UUID, it rewrites a broken section and drops unsupported keys.
+
+At startup, the shell builds the `Disabled` placeholder with an empty manifest for each disabled
+plugin. Turning the switch off calls `Registry::replace` to install the same placeholder immediately
+and pops any open view of the plugin. Disabled plugins contribute no search results, commands,
+or global hotkeys and run no background work. Turning off Clipboard also stops clipboard capture.
+Saving settings reuses the shortcut
+reconciliation logic to unregister shortcuts for commands that disappeared and register new ones.
+
+The other settings stay visible and editable. Saved changes apply when the plugin starts again.
+Sigil keeps clipboard history, the GIF cache, emoji recents, frecency, and `[hotkeys]` overrides.
+**Hotkeys** hides the plugin's commands until you turn it back on, then shows their saved shortcuts.
+When you edit shortcuts in **Settings**, conflict checks include disabled plugins' commands.
+If you enter a conflict directly in `[hotkeys]`, Sigil reports a shortcut error when you turn
+the plugin back on, just as it does at startup.

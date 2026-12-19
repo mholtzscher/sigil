@@ -52,7 +52,11 @@ fn save_validates_preserves_comments_and_replaces() {
     let version = shell.registry.catalog_version();
     let mut installed = save("max_entries", V::Integer(0))
         .unwrap()
-        .install(&shell.registry)
+        .install(
+            &shell.registry,
+            &mut desktop::Active::new(),
+            &Shortcuts::default(),
+        )
         .unwrap();
     shell.apply_settings(&mut installed);
     assert!(shell.registry.catalog_version() > version);
@@ -218,9 +222,14 @@ fn recorder_persists_through_registration_and_apply() {
     let mut panel = Shell::new(None, vec![Arc::new(crate::streamer::Sigil)], vec![]);
     rt.state.submit = Some(Box::new(move |edit| {
         let saved = edit
-            .save(&store, &mut active, host.as_ref())
+            .save(
+                &store,
+                &panel.registry.manifests(),
+                &mut active,
+                host.as_ref(),
+            )
             .map_err(|e| e.to_string())?;
-        let mut installed = saved.install(&panel.registry)?;
+        let mut installed = saved.install(&panel.registry, &mut active, host.as_ref())?;
         panel.apply_settings(&mut installed);
         Ok(())
     }));
@@ -324,13 +333,7 @@ fn list_entry_contains_comma() {
     let index = s.index("scripts", "extra_dirs");
     s.submit = Some(Box::new(move |edit| {
         store
-            .save(
-                edit.page,
-                &edit.schema,
-                &edit.key,
-                &edit.change,
-                &edit.manifests,
-            )
+            .save(edit.page, &edit.schema, &edit.key, &edit.change, &[])
             .map(|_| ())
             .map_err(|e| e.to_string())
     }));
@@ -408,10 +411,16 @@ fn repaired_plugin_restores_command_with_override() {
             &[],
         )
         .unwrap();
-    let keys = saved.config.hotkeys.clone();
-    let mut installed = saved.install(&panel.registry).unwrap();
+    let (config, _) = store.read().unwrap();
+    let mut installed = saved
+        .install(
+            &panel.registry,
+            &mut desktop::Active::new(),
+            &Shortcuts::default(),
+        )
+        .unwrap();
     panel.apply_settings(&mut installed);
-    s.refresh_commands(panel.registry.manifests(), keys);
+    s.refresh_commands(panel.registry.manifests(), &config);
     assert_eq!(
         display(&s.row(s.index("hotkeys", "gif.search")).value),
         "ctrl+g"
@@ -563,4 +572,289 @@ fn reload_protects_drafts_pending_edits_and_reused_row_revisions() {
     assert_eq!(s.row(count).value, V::Integer(42));
     s.saved(count, next, V::Integer(99), Ok(()));
     assert_eq!(s.row(count).value, V::Integer(99));
+}
+
+#[test]
+fn clipboard_toggle_updates_search_capture_and_shortcuts() {
+    let (_dir, store) = temporary("[hotkeys]\n'clipboard.history'='ctrl+shift+v'\n");
+    let (mut config, raw) = store.read().unwrap();
+    let plugin = store::plugin(&mut config, "clipboard", None);
+    let mut panel = Shell::new(None, vec![plugin], vec![]);
+    panel.registry.start();
+    let mut prefs = Preferences::new(panel.registry.manifests(), &config, &raw);
+    let host = Shortcuts::default();
+    let mut active = desktop::Active::new();
+    desktop::read_and_reconcile(&store, &mut active, &host, &prefs.manifests)
+        .unwrap()
+        .bindings
+        .unwrap();
+    let cmd = config
+        .bindings(&prefs.manifests)
+        .into_iter()
+        .find(|(cmd, _)| cmd.command.0 == "history")
+        .unwrap()
+        .0;
+    let original = active[&Some(cmd)].1;
+    for (key, value, enabled) in [
+        ("enabled", V::Bool(false), false),
+        ("max_age_days", V::Integer(5), false),
+        ("enabled", V::Bool(true), true),
+    ] {
+        let before = host.0.lock().unwrap().len();
+        let saved = store
+            .save(
+                "clipboard",
+                &store::schema("clipboard"),
+                key,
+                &Change::Field(value),
+                &prefs.manifests,
+            )
+            .unwrap();
+        let (config, _) = store.read().unwrap();
+        let mut installed = saved.install(&panel.registry, &mut active, &host).unwrap();
+        panel.apply_settings(&mut installed);
+        prefs.refresh_commands(panel.registry.manifests(), &config);
+        assert_eq!(panel.capture_enabled, enabled);
+        assert_eq!(!prefs.manifests[0].commands.is_empty(), enabled);
+        assert_eq!(
+            !prefs.pages[prefs.page_index("hotkeys")].rows.is_empty(),
+            enabled
+        );
+        assert_eq!(active.contains_key(&Some(cmd)), enabled);
+        let hits = panel.registry.search_job(
+            sigil_core::Query::new("Clipboard History"),
+            crate::fixture::scores(),
+            100,
+        )();
+        assert_eq!(!hits.is_empty(), enabled);
+        let calls = host.0.lock().unwrap();
+        match (key, enabled) {
+            ("enabled", false) => assert_eq!(&calls[before..], [format!("unbind {}", original.0)]),
+            ("enabled", true) => assert_eq!(&calls[before..], ["bind ctrl+shift+v"]),
+            _ => assert_eq!(before, calls.len()),
+        }
+    }
+    assert_eq!(active[&Some(cmd)].0, "ctrl+shift+v".parse().unwrap());
+    assert_eq!(
+        display(&prefs.row(prefs.index("hotkeys", "clipboard.history")).value),
+        "ctrl+shift+v"
+    );
+    assert_eq!(store.read().unwrap().0.clipboard.max_age_days, 5);
+}
+
+#[test]
+fn processes_switch_controls_kill_command() {
+    let mut config = Config::default();
+    let plugins = desktop_plugins(&mut config);
+    let processes = plugins
+        .iter()
+        .map(|p| p.manifest())
+        .find(|m| m.id.0 == "processes")
+        .unwrap();
+    let mut prefs = Preferences::new(vec![processes], &config, &toml::Table::new());
+    let index = prefs.index("processes", "enabled");
+    assert_eq!(prefs.pages[index.0].rows.len(), 1);
+    assert_eq!(prefs.row(index).value, V::Bool(true));
+    let (_dir, store) = temporary("");
+    for enabled in [false, true] {
+        let saved = store
+            .save(
+                "processes",
+                &store::schema("processes"),
+                "enabled",
+                &Change::Field(V::Bool(enabled)),
+                &prefs.manifests,
+            )
+            .unwrap();
+        let manifest = saved.replacement.unwrap().manifest();
+        prefs.refresh_commands(vec![manifest], &saved.config);
+        let commands = &prefs.pages[prefs.page_index("hotkeys")].schema.fields;
+        if enabled {
+            assert_eq!(commands[0].key, "processes.kill");
+            assert_eq!(commands[0].label, "Kill Process");
+        } else {
+            assert!(commands.is_empty());
+        }
+    }
+}
+
+#[test]
+fn disabled_at_startup_keeps_only_sigil_active() {
+    let text = PLUGINS
+        .iter()
+        .map(|(id, _, _)| format!("[plugins.{id}]\nenabled=false\n"))
+        .collect::<String>();
+    let mut config = Config::parse(&text);
+    let plugins = desktop_plugins(&mut config);
+    let manifests = plugins.iter().map(|p| p.manifest()).collect::<Vec<_>>();
+    assert!(!config.capture_enabled(&manifests));
+    let prefs = Preferences::new(manifests.clone(), &config, &toml::Table::new());
+    for (id, _, _) in PLUGINS {
+        let m = manifests.iter().find(|m| m.id.0 == id).unwrap();
+        assert!(m.commands.is_empty() && m.subscriptions.is_empty());
+        assert_eq!(
+            prefs.pages[prefs.page_index(id)].rows[0].value,
+            V::Bool(false)
+        );
+    }
+    assert!(
+        manifests
+            .iter()
+            .any(|m| m.id.0 == "sigil" && !m.commands.is_empty())
+    );
+}
+
+#[test]
+fn switch_replaces_non_table_plugin_sections() {
+    for enabled in [false, true] {
+        let (_dir, store) = temporary("[plugins]\nclipboard = []\n");
+        let saved = store
+            .save(
+                "clipboard",
+                &store::schema("clipboard"),
+                "enabled",
+                &Change::Field(V::Bool(enabled)),
+                &[],
+            )
+            .unwrap();
+        let (config, raw) = store.read().unwrap();
+        assert!(config.errors.is_empty());
+        assert_eq!(config.enabled("clipboard"), enabled);
+        let section = raw["plugins"]["clipboard"].as_table().unwrap();
+        if enabled {
+            assert!(section.is_empty());
+        } else {
+            assert_eq!(section.len(), 1);
+            assert_eq!(section["enabled"].as_bool(), Some(false));
+        }
+        let manifest = saved.replacement.unwrap().manifest();
+        assert_eq!(config.capture_enabled(&[manifest]), enabled);
+    }
+}
+
+#[test]
+fn switch_preserves_broken_sections_and_their_banners() {
+    for (id, field) in [
+        ("quicklinks", "links=[{name='unfinished'}]"),
+        ("clipboard", "max_entries='many'"),
+    ] {
+        let text = format!("[plugins.{id}]\n{field}\n");
+        let (_dir, store) = temporary(&text);
+        let (config, raw) = store.read().unwrap();
+        let mut s = Preferences::new(vec![], &config, &raw);
+        let index = s.index(id, "enabled");
+        let revision = s.begin_save(index);
+        let saved = store
+            .save(
+                id,
+                &store::schema(id),
+                "enabled",
+                &Change::Field(V::Bool(false)),
+                &[],
+            )
+            .unwrap();
+        let manifest = saved.replacement.unwrap().manifest();
+        assert!(manifest.commands.is_empty() && manifest.subscriptions.is_empty());
+        s.apply_save(
+            index,
+            revision,
+            V::Bool(false),
+            &saved.config,
+            saved.repaired.as_ref(),
+        );
+        assert_eq!(s.row(index).value, V::Bool(false));
+        assert_eq!(
+            s.pages[index.0].broken.as_ref(),
+            Some(&config.section_errors[id])
+        );
+        assert!(
+            fs::read_to_string(store.path.as_ref().unwrap())
+                .unwrap()
+                .contains(field)
+        );
+        assert!(!store.read().unwrap().0.enabled(id));
+    }
+}
+
+#[test]
+fn repairing_switch_restores_preserved_fields_except_drafts() {
+    let (_dir, store) =
+        temporary("[plugins.clipboard]\nenabled=1\nmax_age_days=5\nmax_entries=42\n");
+    let (config, raw) = store.read().unwrap();
+    let mut s = Preferences::new(vec![], &config, &raw);
+    let index = s.index("clipboard", "enabled");
+    let age = s.index("clipboard", "max_age_days");
+    let count = s.index("clipboard", "max_entries");
+    let revision = s.begin_save(index);
+    s.row(count).edit.replace_text("12");
+    s.row(count).changed();
+    let saved = store
+        .save(
+            "clipboard",
+            &store::schema("clipboard"),
+            "enabled",
+            &Change::Field(V::Bool(true)),
+            &[],
+        )
+        .unwrap();
+    s.apply_save(
+        index,
+        revision,
+        V::Bool(true),
+        &saved.config,
+        saved.repaired.as_ref(),
+    );
+    assert!(s.pages[index.0].broken.is_none());
+    assert_eq!(s.row(age).value, V::Integer(5));
+    assert_eq!(s.row(age).edit.text, "5");
+    assert_eq!(s.row(count).edit.text, "12");
+    assert!(s.row(count).dirty);
+    assert_eq!(store.read().unwrap().0.clipboard.max_entries, Some(42));
+}
+
+#[test]
+fn disabled_commands_reserve_only_their_effective_shortcuts() {
+    for (overrides, reserved) in [
+        ("", "cmd+alt+v"),
+        (
+            "[hotkeys]\n'clipboard.history'='ctrl+shift+v'\n",
+            "ctrl+shift+v",
+        ),
+    ] {
+        let text = format!("{overrides}[plugins.clipboard]\nenabled=false\n");
+        let (_dir, store) = temporary(&text);
+        let (mut config, raw) = store.read().unwrap();
+        let manifests = vec![
+            store::plugin(&mut config, "clipboard", None).manifest(),
+            Manifest::new("other", "Other").command(sigil_core::Command::view("open", "Open")),
+        ];
+        let mut s = Preferences::new(manifests.clone(), &config, &raw);
+        let index = s.index("hotkeys", "other.open");
+        assert_eq!(s.pages[index.0].rows.len(), 1);
+        assert!(config.bindings(&manifests).is_empty());
+        let value = V::String(reserved.into());
+        s.save(index, value.clone());
+        assert!(
+            s.row(index)
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Clipboard History")
+        );
+        let host = Shortcuts::default();
+        let edit = desktop::Edit {
+            page: "hotkeys",
+            schema: s.pages[index.0].schema.clone(),
+            key: "other.open".into(),
+            change: Change::Field(value),
+        };
+        assert!(
+            matches!(edit.save(&store,&manifests,&mut desktop::Active::new(),&host),Err(SaveError::Edit(e)) if e.contains("Clipboard History"))
+        );
+        assert!(host.0.lock().unwrap().is_empty());
+        if !overrides.is_empty() {
+            s.save(index, V::String("cmd+alt+v".into()));
+            assert!(s.row(index).error.is_none());
+        }
+    }
 }

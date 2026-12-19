@@ -133,7 +133,7 @@ fn main() {
         return;
     }
     let mut config = config::Config::load();
-    let gif = config.gif.clone();
+    let gif = config.gif.clone().filter(|_| config.enabled("gif"));
     let plugins = settings::desktop_plugins(&mut config);
     let manifests: Vec<_> = plugins.iter().map(|p| p.manifest()).collect();
     config.validate_plugins(&manifests);

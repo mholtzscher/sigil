@@ -4,12 +4,7 @@ use sigil_core::{CommandId, CommandRef, Plugin, PluginId, Registry};
 use std::{collections::HashMap, ops::ControlFlow, sync::mpsc};
 
 pub(crate) fn desktop_plugins(config: &mut Config) -> Vec<Arc<dyn Plugin>> {
-    let mut plugins: Vec<Arc<dyn Plugin>> = vec![
-        Arc::new(crate::Apps::new(crate::AppRoots::platform_default())),
-        Arc::new(crate::streamer::Sigil),
-        Arc::new(crate::Uuids::new()),
-        Arc::new(crate::Processes::new()),
-    ];
+    let mut plugins: Vec<Arc<dyn Plugin>> = vec![Arc::new(crate::streamer::Sigil)];
     for (id, _, _) in PLUGINS {
         plugins.push(store::plugin(config, id, None));
     }
@@ -138,38 +133,36 @@ pub(super) fn read_and_reconcile(
 // Only the settings worker handles lifecycle calls. The UI receives a snapshot,
 // never a plugin that still needs to stop or start.
 pub(super) struct Installed {
+    repaired: Option<toml::Table>,
     config: Config,
     manifests: Vec<Manifest>,
     lookup_error: Option<String>,
-    new_bindings: Vec<(CommandRef, Shortcut)>,
+    bindings: Result<(), String>,
 }
 impl store::Saved {
-    pub(super) fn install(mut self, registry: &Registry) -> Result<Installed, String> {
-        let previous = if let Some(plugin) = self.replacement {
-            let previous = registry.manifests();
+    pub(super) fn install(
+        mut self,
+        registry: &Registry,
+        active: &mut Active,
+        host: &dyn Registrar,
+    ) -> Result<Installed, String> {
+        let replaced = self.replacement.is_some();
+        if let Some(plugin) = self.replacement {
             registry.replace(plugin)?;
-            Some(previous)
-        } else {
-            None
-        };
+        }
         let manifests = registry.manifests();
-        let new_bindings = previous.map_or_else(Vec::new, |previous| {
-            self.config
-                .bindings(&manifests)
-                .into_iter()
-                .filter(|(cmd, _)| {
-                    !previous.iter().any(|m| {
-                        m.id == cmd.plugin && m.commands.iter().any(|c| c.id == cmd.command)
-                    })
-                })
-                .collect()
-        });
+        let bindings = if replaced {
+            reconcile(active, host, &self.config, &manifests)
+        } else {
+            Ok(())
+        };
         self.config.validate_plugins(&manifests);
         Ok(Installed {
+            repaired: self.repaired,
             config: self.config,
             manifests,
             lookup_error: self.lookup_error,
-            new_bindings,
+            bindings,
         })
     }
 }
@@ -178,24 +171,16 @@ pub(super) struct Edit {
     pub schema: SettingsSchema,
     pub key: String,
     pub change: Change,
-    pub manifests: Vec<Manifest>,
 }
 impl Edit {
     pub fn save(
         &self,
         store: &Store,
+        manifests: &[Manifest],
         active: &mut Active,
         host: &dyn Registrar,
     ) -> Result<store::Saved, SaveError> {
-        let persist = || {
-            store.save(
-                self.page,
-                &self.schema,
-                &self.key,
-                &self.change,
-                &self.manifests,
-            )
-        };
+        let persist = || store.save(self.page, &self.schema, &self.key, &self.change, manifests);
         if !matches!(self.page, "general" | "hotkeys") {
             return persist();
         }
@@ -203,14 +188,13 @@ impl Edit {
             return Err(SaveError::Edit("Invalid shortcut".into()));
         };
         let (config, _) = store.read().map_err(SaveError::Edit)?;
-        store::check_shortcut(&config, &self.manifests, &self.key, spec)
-            .map_err(SaveError::Edit)?;
+        store::check_shortcut(&config, manifests, &self.key, spec).map_err(SaveError::Edit)?;
         let cmd = if self.page == "general" {
             None
         } else {
             Some(
                 config
-                    .effective(&self.manifests)
+                    .effective(manifests)
                     .find(|(_, key, _, _)| key == &self.key)
                     .ok_or_else(|| SaveError::Edit("Unknown command".into()))?
                     .0,
@@ -410,14 +394,19 @@ impl Native {
         if self
             .jobs
             .send(Box::new(move |active| {
+                // A queued toggle may have removed the command since submission.
                 let result = edit
-                    .save(&store, active, &panel)
-                    .and_then(|saved| saved.install(&registry).map_err(SaveError::Edit));
+                    .save(&store, &registry.manifests(), active, &panel)
+                    .and_then(|saved| {
+                        saved
+                            .install(&registry, active, &panel)
+                            .map_err(SaveError::Edit)
+                    });
                 let value = edit.change.completion();
                 match result {
                     Err(e) => window.update(move |s, _| {
                         if matches!(e, SaveError::Changed) {
-                            if s.finish_save(index, revision) {
+                            if s.finish_save(index, revision).is_some() {
                                 s.reload(Some(e.to_string()));
                             }
                         } else {
@@ -425,24 +414,20 @@ impl Native {
                         }
                     }),
                     Ok(mut installed) => {
-                        let mut failures = vec![];
-                        for (cmd, key) in installed.new_bindings.drain(..) {
-                            if let Err(e) = switch(active, &panel, Some(cmd), Some(key)) {
-                                failures.push(e);
-                            }
-                        }
                         panel.update(move |shell, _| {
                             shell.apply_settings(&mut installed);
                             let Installed {
                                 config,
                                 manifests,
+                                repaired,
                                 lookup_error,
-                                ..
+                                bindings,
                             } = installed;
                             window.update(move |s, _| {
-                                s.refresh_commands(manifests, config.hotkeys);
-                                if !failures.is_empty() {
-                                    s.report_binding_error(failures.join("\n"));
+                                s.refresh_commands(manifests, &config);
+                                s.apply_save(index, revision, value, &config, repaired.as_ref());
+                                if let Err(error) = bindings {
+                                    s.report_binding_error(error);
                                 }
                                 if let Some(error) = lookup_error
                                     && s.pages[index.0].generation == revision.page
@@ -452,7 +437,6 @@ impl Native {
                                         s.row(key).error = Some(error);
                                     }
                                 }
-                                s.saved(index, revision, value, Ok(()));
                             });
                         });
                     }
@@ -461,7 +445,7 @@ impl Native {
             .is_err()
         {
             self.window.update(move |s, _| {
-                if s.finish_save(index, revision) {
+                if let Some(index) = s.finish_save(index, revision) {
                     let row = s.row(index);
                     row.dirty = true;
                     row.error = Some("Settings worker unavailable".into());
