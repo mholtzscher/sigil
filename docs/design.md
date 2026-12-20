@@ -22,10 +22,11 @@ scripts (custom shell scripts/integrations), emoji. Slice 1 builds: core + shell
 ## Workspace layout
 ```
 ~/code/sigil/
-  Cargo.toml                 [workspace] members = ["core", "shell", "plugins/*"], resolver = "3", edition 2024
+  Cargo.toml                 [workspace] members = ["core", "model", "shell", "plugins/*"], resolver = "3", edition 2024
   rust-toolchain.toml        channel = "1.99.1", components = ["clippy", "rustfmt"]  (matches Rune's pin)
   .gitignore                 /target
   core/                      package name "sigil-core", lib name sigil_core
+  model/                     package name "sigil-model", workspace-only binary serving tear model tests (TEAR_DET=1 tear test model/Cargo.toml)
   shell/                     package name "sigil" (binary), the Rune app
   plugins/apps/              package name "sigil-apps"
 ```
