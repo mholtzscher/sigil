@@ -1117,3 +1117,77 @@ fn manage_button_opens_quicklinks_manager() {
         })
     );
 }
+
+#[test]
+fn aws_settings_validate_persist_and_replace_live_plugin() {
+    let (_dir, store) = temporary("");
+    let schema = store::schema("aws");
+    assert_eq!(
+        schema
+            .fields
+            .iter()
+            .map(|f| f.key.as_str())
+            .collect::<Vec<_>>(),
+        ["enabled", "start_url", "region", "default_console_region"]
+    );
+    let plugin = store::plugin(&mut Config::default(), "aws", None);
+    let mut panel = Shell::new(None, vec![plugin], vec![]);
+    panel.registry.start();
+    let mut active = desktop::Active::new();
+    let host = Shortcuts::default();
+    for (key, value) in [
+        ("enabled", V::Bool(false)),
+        ("enabled", V::Bool(true)),
+        (
+            "start_url",
+            V::String("https://acme.awsapps.com/start".into()),
+        ),
+        ("region", V::String("us-east-1".into())),
+        ("default_console_region", V::String("eu-west-1".into())),
+    ] {
+        let version = panel.registry.catalog_version();
+        let saved = store
+            .save(
+                "aws",
+                &schema,
+                key,
+                &Change::Field(value.clone()),
+                &panel.registry.manifests(),
+            )
+            .unwrap();
+        let mut installed = saved.install(&panel.registry, &mut active, &host).unwrap();
+        panel.apply_settings(&mut installed);
+        assert!(panel.registry.catalog_version() > version);
+        let manifest = &panel.registry.manifests()[0];
+        assert_eq!(manifest.id, PluginId("aws"));
+        assert_eq!(
+            manifest.commands.iter().any(|c| c.id == CommandId("sync")),
+            value != V::Bool(false)
+        );
+    }
+    let (config, _) = store.read().unwrap();
+    assert!(config.enabled("aws"));
+    let aws = config.aws.unwrap();
+    assert_eq!(
+        aws.start_url.as_deref(),
+        Some("https://acme.awsapps.com/start")
+    );
+    assert_eq!(aws.region.as_deref(), Some("us-east-1"));
+    assert_eq!(aws.default_console_region.as_deref(), Some("eu-west-1"));
+    let path = store.path.as_ref().unwrap();
+    let before = fs::read(path).unwrap();
+    for key in ["start_url", "region", "default_console_region"] {
+        assert!(
+            store
+                .save(
+                    "aws",
+                    &schema,
+                    key,
+                    &Change::Field(V::String("invalid".into())),
+                    &panel.registry.manifests()
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+}

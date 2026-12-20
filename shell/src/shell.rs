@@ -280,6 +280,7 @@ impl Shell {
         }
         self.reset();
         self.show(tx);
+        self.begin_action();
         self.open_command(cmd, tx);
         if self.stack.is_empty() {
             self.request();
@@ -695,5 +696,41 @@ impl Shell {
             format!("{:.1} KB", bytes as f64 / 1024.)
         };
         format!("{prefix}{lines} {unit} · {size}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn command_shortcut_delivers_url_from_open_worker() {
+        struct SignIn;
+        impl Plugin for SignIn {
+            fn manifest(&self) -> Manifest {
+                Manifest::new("test", "Test").command(Command::view("sync", "Sync"))
+            }
+            fn open(&self, _: &CommandId, host: Host) -> Option<Box<dyn View>> {
+                host.clone().spawn(move || {
+                    host.emit(vec![Effect::OpenUrl("https://example.invalid/".into())])
+                });
+                Some(Box::<crate::tests::PopView>::default())
+            }
+        }
+        let mut rt = rune::App::new(crate::spec())
+            .with_state(Shell::new(None, vec![Arc::new(SignIn)], vec![]))
+            .headless_runtime(crate::SIZE, rune::Env::new(true, 1.));
+        rt.update(|shell, tx| {
+            shell.show_command(
+                CommandRef {
+                    plugin: PluginId("test"),
+                    command: CommandId("sync"),
+                },
+                tx,
+            );
+            assert!(shell.visible && !shell.stack.is_empty());
+            shell.poll(0., tx);
+            // OpenUrl immediately dismisses the launcher, even in headless mode.
+            assert!(!shell.visible);
+        });
     }
 }

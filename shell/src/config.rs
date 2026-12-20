@@ -13,6 +13,7 @@ pub(crate) struct Config {
     pub hotkey: String,
     pub hotkeys: HashMap<String, String>,
     pub clipboard: sigil_clipboard::Settings,
+    pub aws: Option<sigil_aws::Settings>,
     pub devtools: Option<sigil_devtools::Config>,
     pub gif: Option<sigil_gif::Settings>,
     pub github: Option<sigil_github::Settings>,
@@ -47,6 +48,7 @@ impl Default for Config {
             hotkey: "alt+space".into(),
             hotkeys: HashMap::new(),
             clipboard: Default::default(),
+            aws: Some(Default::default()),
             devtools: Some(Default::default()),
             gif: Some(Default::default()),
             github: Some(Default::default()),
@@ -157,6 +159,7 @@ impl Config {
                             }
                         }
                         "devtools" => config.devtools = decode(&id, settings, &mut config),
+                        "aws" => config.aws = decode(&id, settings, &mut config),
                         "gif" => config.gif = decode(&id, settings, &mut config),
                         "github" => config.github = decode(&id, settings, &mut config),
                         "emoji" => config.emoji = decode(&id, settings, &mut config),
@@ -270,6 +273,8 @@ fn decode<T: serde::de::DeserializeOwned>(
         .map_err(|e| {
             let message = if id == "github" {
                 "Invalid GitHub settings. Check the token, organizations and refresh interval."
+            } else if id == "aws" {
+                "Invalid AWS settings. Check the start URL and region."
             } else if id == "gif"
                 && e.message() != "expected an ISO alpha-2 locale (two ASCII letters)"
             {
@@ -458,6 +463,43 @@ mod tests {
                 ],
                 [index == 0, index == 1, index == 2]
             );
+        }
+    }
+
+    #[test]
+    fn aws_config_normalizes_portal_and_respects_switch() {
+        let config = Config::parse(
+            "[plugins.aws]\nenabled=false\nstart_url='https://acme.awsapps.com/start/'\nregion='us-east-1'\ndefault_console_region='eu-west-1'",
+        );
+        assert!(config.errors.is_empty());
+        assert!(!config.enabled("aws"));
+        let aws = config.aws.unwrap();
+        assert_eq!(
+            aws.start_url.as_deref(),
+            Some("https://acme.awsapps.com/start")
+        );
+        assert_eq!(aws.region.as_deref(), Some("us-east-1"));
+        assert_eq!(aws.default_console_region.as_deref(), Some("eu-west-1"));
+    }
+
+    #[test]
+    fn invalid_aws_config_preserves_other_plugins_and_privacy() {
+        for bad in [
+            "start_url='http://acme.awsapps.com/start'",
+            "region='invalid'",
+            "unknown=true",
+        ] {
+            let config = Config::parse(&format!(
+                "[plugins.clipboard]\nignore_apps=['private']\n[plugins.aws]\n{bad}"
+            ));
+            assert!(config.aws.is_none());
+            assert_eq!(
+                config.section_errors["aws"],
+                "[plugins.aws] disabled: Invalid AWS settings. Check the start URL and region."
+            );
+            assert_eq!(config.errors.len(), 1);
+            assert!(config.github.is_some() && config.enabled("github"));
+            assert_eq!(config.clipboard.ignore_apps, ["private"]);
         }
     }
 }

@@ -611,7 +611,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   (bundled SVGs via include_bytes!, ISC licence file shipped alongside; rendered with Rune's SVG support, cached per
   name/size). The shell owns the name → (Lucide glyph, tile colour) table; unknown names fall back to the letter tile.
   Vocabulary (plugins use only these): app, clipboard, clipboard-off (incognito), emoji, uuid, link, link-plus,
-  terminal, gif, streamer, private (masked item; keeps eye-off glyph), settings, trash, warning (error items), key.
+  terminal, cloud, gif, streamer, private (masked item; keeps eye-off glyph), settings, trash, warning (error items), key.
 - Every manifest Command and every plugin item that isn't app/file/emoji/image content sets a Symbol icon (no Icon::None).
 - App icons: Icon::App/Themed/File loads are asynchronous; the row must not fall back permanently when the first
   frame has no size yet. Show the fallback while loading and re-render when the image is ready (Rune redraw/wake on
@@ -949,3 +949,32 @@ the plugin back on, just as it does at startup.
 - Provider tests inject HTTP fixtures. A fake `Provider` and queued `Services` drive view and refresh tests.
   Property tests cover settings, paging, merging, cache handling and replacement. Shell tests use a fake
   `Vault` to check token precedence and separate GitHub and GIF accounts.
+
+## AWS Environments plugin
+
+- Crate `plugins/aws` (`sigil-aws`), plugin id `aws`. **AWS Environments** (`aws.environments`) lists
+  assigned accounts and roles. **Sync AWS Environments** (`aws.sync`) opens the list and starts sign-in.
+  A case-insensitive `aws <terms>` prefix suggests opening the list with the nonempty terms filled in.
+- `[plugins.aws]` accepts `enabled`, `start_url`, `region` and `default_console_region`. Blank strings
+  count as unset. Sync requires the HTTPS portal URL and IAM Identity Center region. The URL excludes
+  credentials, query and fragment; trailing slashes are removed. Both regions follow the AWS naming
+  pattern (e.g. `us-east-1`, `us-gov-west-1`), with a 32-character limit.
+- On manual sync, `AwsSso` posts to `/client/register`, `/device_authorization` and `/token` on
+  `oidc.{region}.amazonaws.com`. The browser handles approval while the list shows the user verification code.
+  The worker polls for a token, then pages through `/assignment/accounts` and each account’s
+  `/assignment/roles` on `portal.sso.{region}.amazonaws.com`. Both OIDC and Portal use
+  `.amazonaws.com.cn` for `cn-*` regions and `.amazonaws.com` elsewhere, including `us-gov-*`.
+  Client secrets, device codes and tokens
+  live only in memory for that sync. Cancellation and plugin replacement invalidate pending work.
+- Startup publishes the versioned `cache_dir()/catalog.json` to root search when the portal URL and
+  region match. A successful sync atomically replaces the cache and publishes one item per distinct
+  account and role. A repeated `next_token`, page-limit exhaustion or a cache-write failure fails
+  the sync. Failed syncs preserve the previous catalog below a warning and suppress the success HUD.
+- A single role shows as **account** with `role · account ID` below. Multiple roles show as
+  **account (role)** with the account ID below. Open and Copy use
+  `{start_url}/#/console?account_id={id}&role_name={role}` with percent-encoded values. Setting
+  `default_console_region` appends an encoded `destination` for regional Console Home.
+  Regional destinations use `console.amazonaws.cn` for `cn-*`, `console.amazonaws-us-gov.com`
+  for `us-gov-*` and `console.aws.amazon.com` for commercial regions.
+- Local HTTP fixtures exercise OIDC and Portal requests. Property tests cover settings, shortcut
+  encoding and sync transitions with a fake provider. Offline snapshots drive launcher scenes.

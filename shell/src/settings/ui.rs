@@ -303,13 +303,13 @@ fn control(s: &Preferences, index: Index, k: &Kit) -> El {
             }
             group
         }
-        K::List | K::Folder => {
+        K::List | K::Folder | K::Text | K::Validated { .. } => {
             let mut fields = col()
                 .w_full()
                 .gap(8.)
                 .child(title(&f.label))
                 .child(small(&f.help).w_full());
-            if matches!(f.kind, K::Folder) {
+            if !matches!(f.kind, K::List) {
                 fields.child(editor(s, index).w_full())
             } else {
                 for n in 0..r.entries.len() {
@@ -348,9 +348,7 @@ fn control(s: &Preferences, index: Index, k: &Kit) -> El {
                 )
             }
         }
-        K::Number { .. } | K::Text | K::Validated { .. } => {
-            line(&f.label, &f.help, editor(s, index).w(134.))
-        }
+        K::Number { .. } => line(&f.label, &f.help, editor(s, index).w(134.)),
     };
     let mut content = col().w_full().gap(7.).child(body);
     if let Some(error) = &r.error {
@@ -359,30 +357,37 @@ fn control(s: &Preferences, index: Index, k: &Kit) -> El {
     content.key(format!("setting-{}", f.key))
 }
 
-pub(super) fn view(s: &Preferences, _: &mut Cx<Preferences>) -> El {
+pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
     let mut k = Kit::neutral(true);
     k.c.bg_accent = Color::srgb(theme::ACCENT);
     k.c.border_focus = Color::srgb(theme::ACCENT);
     k.c.text_accent = Color::srgb(theme::ACCENT);
     k.c.submit_fg = Color::srgb(theme::ON_ACCENT);
     let page = &s.pages[s.page];
+    let compact = cx.window_height() < 620.;
     let mut nav = col()
+        .key("settings-nav")
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .w(204.)
         .h_full()
         .fill(Color::srgb(theme::SIDEBAR))
         .px(12.)
-        .py(24.)
-        .gap(4.)
-        .child(
+        .py(if compact { 8. } else { 18. })
+        .gap(2.);
+    if !compact {
+        nav = nav.child(
             text("Settings")
                 .font(TextStyle::new(19., 600.))
                 .color(Color::WHITE)
                 .ml(10.)
-                .mb(18.),
+                .mb(12.),
         );
+    }
     for (i, tab) in s.pages.iter().enumerate() {
         if tab.id == PLUGINS[0].0 {
-            nav = nav.child(small("Plugins").ml(10.).mt(18.).mb(5.));
+            nav = nav.child(small("Plugins").ml(10.).mt(12.).mb(5.));
         }
         let active = s.page == i;
         let icon = s
@@ -395,7 +400,7 @@ pub(super) fn view(s: &Preferences, _: &mut Cx<Preferences>) -> El {
             .label(tab.title)
             .focusable(true)
             .w_full()
-            .h(42.)
+            .h(if compact { 30. } else { 36. })
             .px(9.)
             .gap(11.)
             .center_y()

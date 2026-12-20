@@ -73,6 +73,7 @@ pub(super) fn schema(id: &str) -> SettingsSchema {
         return updates_schema();
     }
     let mut schema = match id {
+        "aws" => sigil_aws::settings_schema(),
         "clipboard" => sigil_clipboard::settings_schema(),
         "devtools" => sigil_devtools::settings_schema(),
         "emoji" => sigil_emoji::settings_schema(),
@@ -202,6 +203,11 @@ pub(super) fn plugin(
             if let Some(settings) = config.github.clone() {
                 let settings = github_settings(settings, secret);
                 return Arc::new(sigil_github::GitHub::new(settings));
+            }
+        }
+        "aws" => {
+            if let Some(settings) = config.aws.take() {
+                return Arc::new(sigil_aws::Aws::new(settings));
             }
         }
         "scripts" => {

@@ -40,8 +40,9 @@ pub(crate) const COMMAND: sigil_core::CommandRef = sigil_core::CommandRef {
 use desktop::Native;
 pub(crate) use desktop::{Desktop, desktop_plugins};
 
-pub(crate) const PLUGINS: [(&str, &str, &str); 9] = [
+pub(crate) const PLUGINS: [(&str, &str, &str); 10] = [
     ("apps", "Apps", "app"),
+    ("aws", "AWS", "cloud"),
     ("clipboard", "Clipboard", "clipboard"),
     ("devtools", "Dev Tools", "terminal"),
     ("emoji", "Emoji", "emoji"),
@@ -651,6 +652,16 @@ fn spec() -> AppSpec<Preferences> {
                     TextEdit::new("com.example.vault"),
                     TextEdit::new("com.example.bank"),
                 ];
+            }),
+            ("aws", |s| {
+                s.page = s.page_index("aws");
+                for (key, value) in [
+                    ("start_url", "https://acme.awsapps.com/start"),
+                    ("region", "us-east-1"),
+                    ("default_console_region", "us-west-2"),
+                ] {
+                    s.row(s.index("aws", key)).edit = TextEdit::new(value);
+                }
             }),
             ("github", |s| {
                 s.page = s.page_index("github");
