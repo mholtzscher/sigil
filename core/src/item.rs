@@ -1,3 +1,4 @@
+use crate::FieldKind;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     borrow::Cow,
@@ -31,6 +32,14 @@ pub struct CommandRef {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Payload(pub Arc<str>);
 
+/// Inline input collected in root search before running an item's primary action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Argument {
+    pub placeholder: String,
+    pub optional: bool,
+    pub kind: FieldKind,
+}
+
 /// Searchable entry with at least one action.
 #[derive(Clone, Debug)]
 pub struct Item {
@@ -42,6 +51,8 @@ pub struct Item {
     pub keywords: Vec<String>,
     pub icon: Icon,
     pub accessories: Vec<Accessory>,
+    /// Ordered inputs displayed in the root search bar when selected.
+    pub arguments: Vec<Argument>,
     pub actions: Actions,
 }
 
@@ -203,6 +214,7 @@ impl Item {
             keywords: vec![],
             icon: Icon::None,
             accessories: vec![],
+            arguments: Vec::new(),
             actions: Actions {
                 primary,
                 rest: vec![],
@@ -225,6 +237,10 @@ impl Item {
     }
     pub fn accessory(mut self, a: Accessory) -> Self {
         self.accessories.push(a);
+        self
+    }
+    pub fn arguments(mut self, args: Vec<Argument>) -> Self {
+        self.arguments = args;
         self
     }
     pub fn icon(mut self, i: Icon) -> Self {

@@ -220,10 +220,95 @@ fn form_fields_preserve_values_and_validation() {
     assert_eq!(access.value, "ro");
 }
 
+#[tear_pbt::test]
+fn inline_argument_contract() {
+    use tear_pbt::prelude::*;
+
+    struct Inline {
+        payload: Payload,
+        values: Vec<String>,
+    }
+    impl Plugin for Inline {
+        fn manifest(&self) -> Manifest {
+            Manifest::new("b", "Inline")
+        }
+        fn perform_with_args(&self, p: Payload, args: Vec<String>, host: &Host) -> Outcome {
+            assert_eq!(host.plugin(), B);
+            assert_eq!(p, self.payload);
+            assert_eq!(args, self.values);
+            Outcome::Done(vec![Effect::Close])
+        }
+    }
+
+    let text = || gens::constant_from(["", "x", "two words", " é "]).map(String::from);
+    let kind = gens::constant_from([
+        FieldKind::Text,
+        FieldKind::Password,
+        FieldKind::Dropdown(vec![
+            ("b".into(), "Beta".into()),
+            ("a".into(), "Alpha".into()),
+        ]),
+    ]);
+    let descriptor =
+        gens::tuple((text(), gens::bool(), kind)).map(|(placeholder, optional, kind)| Argument {
+            placeholder,
+            optional,
+            kind,
+        });
+    property(
+        (gens::vec(descriptor, 0..=3), gens::vec(text(), 0..=3), text()),
+        |_, (descriptors, values, raw)| {
+            let entry = item("x", "Run");
+            assert!(entry.arguments.is_empty());
+            assert_eq!(entry.arguments(descriptors.clone()).arguments, descriptors);
+
+            let payload = Payload(raw.into());
+            let inline = Inline { payload: payload.clone(), values: values.clone() };
+            let registry = Registry::new(vec![Arc::new(Demo), Arc::new(inline)], Arc::new(Queue::default())).unwrap();
+            registry.start();
+            let target = ItemRef { plugin: B, key: "x".into() };
+            let result = registry.perform_with_args(&target, payload.clone(), values.clone());
+            assert!(matches!(result, Outcome::Done(e) if matches!(e.as_slice(), [Effect::Close])));
+
+            let fallback = registry.perform_with_args(&id("x"), payload.clone(), values);
+            assert!(matches!(fallback, Outcome::Done(e) if matches!(e.as_slice(), [Effect::Hud(s)] if s == payload.0.as_ref())));
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[test]
+fn inline_dispatch_retries_during_replacement() {
+    struct Replacement(std::sync::Weak<Registry>);
+    impl Plugin for Replacement {
+        fn manifest(&self) -> Manifest {
+            Demo.manifest()
+        }
+        fn start(&self, _: Host) {
+            let registry = self.0.upgrade().unwrap();
+            let result = registry.perform_with_args(&id("x"), Payload("go".into()), vec![]);
+            assert!(matches!(result, Outcome::Done(e) if matches!(e.as_slice(),
+                [Effect::Hud(s)] if s == "Applying settings — try again")));
+        }
+    }
+    let registry =
+        Arc::new(Registry::new(vec![Arc::new(Demo)], Arc::new(Queue::default())).unwrap());
+    registry.start();
+    registry
+        .replace(Arc::new(Replacement(Arc::downgrade(&registry))))
+        .unwrap();
+}
+
 struct Demo;
 impl Plugin for Demo {
     fn manifest(&self) -> Manifest {
         Manifest::new("a", "Demo").command(Command::view("go", "Navigate"))
+    }
+    fn perform(&self, p: Payload, host: &Host) -> Outcome {
+        assert_eq!(host.plugin(), A);
+        Outcome::Done(vec![Effect::Hud(p.0.to_string())])
     }
 }
 #[test]

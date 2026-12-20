@@ -591,6 +591,14 @@ impl Registry {
             .outcome
     }
 
+    /// Route the payload and inline values, or return a retry HUD during replacement.
+    pub fn perform_with_args(&self, item: &ItemRef, p: Payload, args: Vec<String>) -> Outcome {
+        self.action(item.plugin, |plugin, host| {
+            plugin.perform_with_args(p, args, host)
+        })
+        .outcome
+    }
+
     /// Return a bound view, a retry HUD during replacement, or no effects for an unknown command.
     /// The generation and plugin instance are selected under the same route lock.
     pub fn open(&self, cmd: &CommandRef) -> Opened {
