@@ -131,8 +131,11 @@ impl Error {
     }
 }
 
+type SendRequest =
+    dyn Fn(Request<String>) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> + Send + Sync;
+
 pub struct AwsSso {
-    agent: ureq::Agent,
+    send: Box<SendRequest>,
     endpoints: Option<(String, String)>,
 }
 
@@ -176,7 +179,17 @@ impl AwsSso {
             .http_status_as_error(false)
             .build()
             .new_agent();
-        Self { agent, endpoints }
+        Self {
+            send: Box::new(move |request| agent.run(request)),
+            endpoints,
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_send(send: Box<SendRequest>) -> Self {
+        Self {
+            send,
+            endpoints: None,
+        }
     }
     fn bases(&self, region: &str) -> Result<(String, String), Error> {
         if validate_region(region).ok().flatten().as_deref() != Some(region) {
@@ -227,10 +240,8 @@ impl AwsSso {
     }
 
     fn send(&self, request: Request<String>, poll: bool) -> Result<Value, Error> {
-        let mut response = self
-            .agent
-            .run(request)
-            .map_err(|_| Error::Network("Request failed".into()))?;
+        let mut response =
+            (self.send)(request).map_err(|_| Error::Network("Request failed".into()))?;
         let status = response.status().as_u16();
         match status {
             200 | 400 => {}
