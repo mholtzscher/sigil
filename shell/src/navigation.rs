@@ -73,6 +73,7 @@ impl Shell {
         self.action_frame = None;
         self.next_frame_id += 1;
         self.cancel_search();
+        self.inline_args = None;
         self.hud = None;
         self.list.action = None;
         let mut view = view;
@@ -145,6 +146,7 @@ impl Shell {
             }
         } else {
             self.project_root();
+            self.sync_inline_args(None);
             self.request();
         }
         self.scroll(tx);

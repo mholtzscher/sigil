@@ -13,6 +13,12 @@ use sigil_core::{Accessory, Icon, ImageSrc, Item, Query};
 const RESULT_HEIGHT: f32 = 44.;
 
 fn key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Tab && s.stack.is_empty() {
+        if s.list.action.is_none() && !ev.mods.shift {
+            s.tab_to_args(tx);
+        }
+        return true;
+    }
     if matches!(s.layout(), Layout::Form(_)) {
         return s.form_key(0, ev, tx);
     }
@@ -38,6 +44,7 @@ fn key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 let old = s.list.index;
                 s.list.step(ev.key == Key::Down);
                 if s.list.index != old {
+                    s.sync_inline_args(Some(tx));
                     s.refresh_preview();
                 }
             }
@@ -217,11 +224,12 @@ fn item_row(s: &Shell, i: usize) -> El {
 
 fn activate(index: usize) -> impl Fn(&mut Shell, &mut Tx) {
     move |s, tx| {
-        if index >= s.list.hits.len() {
+        if index >= s.list.hits.len() || (s.stack.is_empty() && !s.is_search_current()) {
             return;
         }
         if s.list.index != index {
             s.list.index = index;
+            s.sync_inline_args(Some(tx));
             s.refresh_preview();
         }
         s.list.action = None;
@@ -268,7 +276,11 @@ fn actions(item: &Item, selected: usize) -> El {
                 )
                 .child(spacer())
                 .child(muted(hint))
-                .on_press(move |s: &mut Shell, tx: &mut Tx| s.execute(i, tx)),
+                .on_press(move |s: &mut Shell, tx: &mut Tx| {
+                    if !s.stack.is_empty() || s.is_search_current() {
+                        s.execute(i, tx);
+                    }
+                }),
         );
     }
     list
@@ -351,17 +363,19 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
             } else {
                 "Results"
             })))
-            .child(spacer())
+            .child(spacer());
+        if let Some(args) = &s.inline_args {
+            footer = footer.child(muted(match args.focus {
+                crate::inline_args::Focus::Query => "Tab   Arguments",
+                crate::inline_args::Focus::Arg(_) => "Tab   Next",
+            }));
+        }
+        footer = footer
             .child(muted(format!(
                 "{}   Enter",
                 hit.data.actions.primary().title
             )))
-            .child(
-                muted("Actions   Cmd+K").on_press(|s: &mut Shell, tx: &mut Tx| {
-                    s.list.toggle();
-                    tx.focus("query", false)
-                }),
-            );
+            .child(muted("Actions   Cmd+K").on_press(Shell::toggle_actions));
         if let Some(i) = s.list.action {
             panel = panel.child(actions(&hit.data, i))
         }
@@ -380,6 +394,9 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
         );
     }
     panel = panel.child(divider()).child(footer);
+    if let Some(popup) = crate::inline_args::render_dropdown_popup(s) {
+        panel = panel.child(popup);
+    }
     if let Some(hud) = &s.hud {
         let toast = row()
             .h(40.)
@@ -420,6 +437,11 @@ fn query_header(s: &Shell) -> El {
         .color(Color::WHITE)
         .placeholder(prompt, Color::srgb(theme::PLACEHOLDER))
         .on_edit(|s: &mut Shell| &mut s.input)
+        .on_focus_change(|s: &mut Shell, focused, _| {
+            if focused && s.stack.is_empty() {
+                s.query_focused();
+            }
+        })
         .on_input_key(key)
         .on_input_change(Shell::changed)
         .on_submit(Shell::submit);
@@ -453,6 +475,13 @@ fn query_header(s: &Shell) -> El {
             muted(text)
         }
     };
+    if let Some(pills) = crate::inline_args::render_pills(s) {
+        return header
+            .gap(10.)
+            .child(field.min_w(72.))
+            .child(pills)
+            .child(label("Esc".into()));
+    }
     header
         .child(if let Some(title) = title {
             let group = row().gap(14.).grow(1.).min_w(0.);

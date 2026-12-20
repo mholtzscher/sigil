@@ -52,6 +52,15 @@ impl Shell {
         let item = hit.item.clone();
         let run = action.run.clone();
         let sensitive = hit.data.sensitive.is_some();
+        let args = if self.stack.is_empty() && index == 0 && !hit.data.arguments.is_empty() {
+            self.list.action = None;
+            let Some(args) = self.try_take_inline_args(tx) else {
+                return;
+            };
+            args
+        } else {
+            Vec::new()
+        };
         self.begin_action();
         if self.streamer
             && sensitive
@@ -64,6 +73,7 @@ impl Shell {
             } else {
                 self.revealed_root.insert(item);
                 self.project_root();
+                self.sync_inline_args(Some(tx));
             }
             return;
         }
@@ -99,7 +109,7 @@ impl Shell {
                     outcome
                 } else {
                     root_generation = self.registry.replacement_generation(item.plugin);
-                    self.registry.perform(&item, payload)
+                    self.registry.perform_with_args(&item, payload, args)
                 }
             }
         };

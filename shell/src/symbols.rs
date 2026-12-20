@@ -5,6 +5,21 @@ use std::{cell::RefCell, collections::HashMap};
 pub(crate) struct Symbols(RefCell<HashMap<(&'static str, u32), Image>>);
 
 impl Symbols {
+    pub fn chevron(&self, cache: &ImageCache, fixture: bool) -> Option<El> {
+        const SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"##;
+        let mut images = self.0.borrow_mut();
+        let image = images
+            .entry(("chevron-down", 14))
+            .or_insert_with(|| cache.svg(SVG, 14., 2.));
+        if fixture {
+            image.wait().ok()?;
+        }
+        Some(
+            el().size(14., 14.)
+                .pixels_fit(image.pixels(), SurfaceFit::Fit),
+        )
+    }
+
     pub fn tile(&self, cache: &ImageCache, name: &'static str, fixture: bool) -> Option<El> {
         macro_rules! glyph {
             ($name:literal,$color:literal) => {
