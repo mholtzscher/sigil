@@ -482,24 +482,82 @@ mod tests {
         assert_eq!(aws.default_console_region.as_deref(), Some("eu-west-1"));
     }
 
-    #[test]
-    fn invalid_aws_config_preserves_other_plugins_and_privacy() {
-        for bad in [
-            "start_url='http://acme.awsapps.com/start'",
-            "region='invalid'",
-            "unknown=true",
-        ] {
-            let config = Config::parse(&format!(
-                "[plugins.clipboard]\nignore_apps=['private']\n[plugins.aws]\n{bad}"
-            ));
-            assert!(config.aws.is_none());
-            assert_eq!(
-                config.section_errors["aws"],
-                "[plugins.aws] disabled: Invalid AWS settings. Check the start URL and region."
-            );
-            assert_eq!(config.errors.len(), 1);
-            assert!(config.github.is_some() && config.enabled("github"));
-            assert_eq!(config.clipboard.ignore_apps, ["private"]);
-        }
+    #[tear_pbt::test]
+    fn malformed_aws_section_isolated() {
+        use sigil_core::Plugin;
+        use tear_pbt::prelude::*;
+
+        let manifests = [sigil_clipboard::Clipboard::new(Default::default()).manifest()];
+        let invalid =
+            "[plugins.aws] disabled: Invalid AWS settings. Check the start URL and region.";
+        let bad_switch = "[plugins.aws] enabled must be a boolean";
+        let aws = gens::constant_from([
+            (
+                "[plugins]\naws='bad'",
+                "[plugins.aws] disabled: expected a table",
+            ),
+            (
+                "[plugins.aws]\nstart_url='http://acme.awsapps.com/start'",
+                invalid,
+            ),
+            (
+                "[plugins.aws]\nstart_url='https://acme.awsapps.com/start?q=1'",
+                invalid,
+            ),
+            (
+                "[plugins.aws]\nstart_url='https://acme.awsapps.com/start#private'",
+                invalid,
+            ),
+            ("[plugins.aws]\nregion='US-EAST-1'", invalid),
+            (
+                "[plugins.aws]\ndefault_console_region='bad region'",
+                invalid,
+            ),
+            ("[plugins.aws]\nextra=1", invalid),
+            ("[plugins.aws]\nenabled=1", bad_switch),
+        ]);
+        property(
+            (
+                aws,
+                gens::vec(
+                    gens::constant_from(["com.example.private", "org.example.secret"]),
+                    1..=3,
+                ),
+                gens::constant_from([1u32, 50, 100]),
+                gens::constant_from(["ctrl+h", "cmd+j"]),
+                gens::u64_range(5..=20),
+            ),
+            |_, ((section, expected), apps, limit, key, minutes)| {
+                let config = Config::parse(&format!(
+                    "{section}
+                [plugins.clipboard]
+                ignore_apps={apps:?}
+                max_entries={limit}
+                [hotkeys]
+                'clipboard.history'='{key}'
+                [plugins.github]
+                refresh_minutes={minutes}"
+                ));
+                assert_eq!(
+                    config.section_errors.get("aws").map(String::as_str),
+                    Some(expected)
+                );
+                assert_eq!(config.errors, [expected]);
+                if expected == bad_switch {
+                    assert!(!config.enabled("aws"));
+                } else {
+                    assert!(config.aws.is_none());
+                }
+                assert_eq!(config.clipboard.ignore_apps, apps);
+                assert_eq!(config.clipboard.max_entries, Some(limit));
+                assert!(config.capture_enabled(&manifests));
+                assert_eq!(config.hotkeys["clipboard.history"], key);
+                assert!(config.enabled("github"));
+                assert_eq!(config.github.unwrap().refresh_minutes, minutes);
+            },
+        )
+        .slow_case_ms(Some(10_000))
+        .total_generation_timeout_ms(Some(120_000))
+        .check();
     }
 }

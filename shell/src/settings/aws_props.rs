@@ -153,3 +153,90 @@ fn edits_persist_and_replace_aws() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+#[tear_pbt::test]
+fn aws_settings_layout_across_window_sizes() {
+    let width = gens::constant_from([760., 850.]);
+    let height = gens::constant_from([510., 619., 620., 680.]);
+    let url = gens::constant_from([
+        "https://ssoins-1234567890abcdef.portal.us-east-1.app.aws",
+        "https://start.us-gov-west-1.us-gov-home.awsapps.com/directory/acme",
+    ]);
+    let region = gens::constant_from(["us-gov-west-1", "ap-southeast-7", "eu-central-2"]);
+    property(
+        (width, height, url, region),
+        |_, (width, height, url, region)| {
+            let mut rt = app().headless_runtime((width, height), rune::Env::new(true, 1.));
+            let aws = rt.state.pages.iter().position(|p| p.id == "aws").unwrap();
+            let page = &mut rt.state.pages[aws];
+            let inputs = [
+                ("start_url", url),
+                ("region", region),
+                ("default_console_region", region),
+            ]
+            .map(|(key, value)| {
+                let i = page
+                    .schema
+                    .fields
+                    .iter()
+                    .position(|f| f.key == key)
+                    .unwrap();
+                assert!(matches!(page.schema.fields[i].kind, K::Validated { .. }));
+                page.rows[i].edit.replace_text(value.to_string());
+                format!("edit-{aws}-{i}")
+            });
+            rt.frame(0.02);
+            let elements = rt.elements();
+            let rect = |key: &str| {
+                elements
+                    .iter()
+                    .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key}"))
+                    .rect
+            };
+            let [left, _, nav_width, _] = rect("settings-nav");
+            assert!(nav_width <= 204.);
+            let compact = height < 620.;
+            assert_eq!(
+                elements
+                    .iter()
+                    .any(|e| !e.exiting && e.text.as_deref() == Some("Settings")),
+                !compact
+            );
+            assert_eq!(rt.state.pages.len(), 13);
+            for page in &rt.state.pages {
+                let [x, y, w, h] = rect(&format!("page-{}", page.id));
+                assert!(
+                    x >= left && w > 0. && x + w <= left + nav_width,
+                    "{}",
+                    page.id
+                );
+                assert_eq!(h, if compact { 30. } else { 36. });
+                assert!(
+                    y >= 0. && y + h <= height,
+                    "{}: {y}+{h} > {height}",
+                    page.id
+                );
+            }
+            rt.click("page-aws");
+            rt.frame(0.02);
+            assert_eq!(rt.state.page, aws);
+            let elements = rt.elements();
+            for key in inputs {
+                let input = elements
+                    .iter()
+                    .find(|e| !e.exiting && e.role == "textbox" && e.key.as_deref() == Some(&key))
+                    .unwrap();
+                let [x, _, w, h] = input.rect;
+                assert!(
+                    x >= left + nav_width && w > 300. && x + w <= width && h > 0.,
+                    "{key}: {:?}",
+                    input.rect
+                );
+            }
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}

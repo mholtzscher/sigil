@@ -543,18 +543,59 @@ fn portal_decoding() {
     .check();
 }
 
-#[test]
-fn response_size_limit() {
-    let mut body = json!({"clientId":"id","clientSecret":SECRET}).to_string();
-    body.push_str(&" ".repeat(8 * 1024 * 1024 - body.len()));
-    assert!(
-        fixture(200, body.clone(), |_| {})
-            .register_client(REGION)
-            .is_ok()
-    );
-    body.push(' ');
-    assert!(matches!(
-        fixture(200, body, |_| {}).register_client(REGION),
-        Err(Error::Decode(_))
-    ));
+#[tear_pbt::test]
+fn region_partition_endpoints_and_size_limit() {
+    const LIMIT: usize = 8 * 1024 * 1024;
+    let regions = gens::constant_from([
+        ("us-east-1", "amazonaws.com"),
+        ("eu-west-2", "amazonaws.com"),
+        ("us-gov-west-1", "amazonaws.com"),
+        ("us-gov-east-1", "amazonaws.com"),
+        ("cn-north-1", "amazonaws.com.cn"),
+        ("cn-northwest-1", "amazonaws.com.cn"),
+    ]);
+    property(
+        (regions, gens::u8_range(0..=15), gens::u8_range(1..=64)),
+        |_, ((region, suffix), size, extra)| {
+            let mut body = json!({"clientId":"id","clientSecret":SECRET}).to_string();
+            let len = match size {
+                0 => LIMIT,
+                1 => LIMIT + 1,
+                2 => LIMIT + usize::from(extra),
+                _ => body.len(),
+            };
+            body.push_str(&" ".repeat(len - body.len()));
+            let oidc = fixture(200, body, move |req| {
+                assert_eq!(
+                    req.uri().to_string(),
+                    format!("https://oidc.{region}.{suffix}/client/register")
+                );
+            });
+            let result = checked(oidc.register_client(region));
+            if len > LIMIT {
+                assert!(matches!(result, Err(Error::Decode(_))));
+            } else {
+                let client = result.unwrap();
+                assert_eq!(client.client_id, "id");
+                assert_eq!(client.client_secret, SECRET);
+            }
+            let portal = fixture(200, json!({"accountList":[]}).to_string(), move |req| {
+                assert_eq!(
+                    req.uri().to_string(),
+                    format!(
+                        "https://portal.sso.{region}.{suffix}/assignment/accounts?max_result=100"
+                    )
+                );
+            });
+            assert!(
+                checked(portal.list_accounts(region, TOKEN, None))
+                    .unwrap()
+                    .accounts
+                    .is_empty()
+            );
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
 }

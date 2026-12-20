@@ -702,35 +702,120 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn command_shortcut_delivers_url_from_open_worker() {
-        struct SignIn;
+    use tear_pbt::prelude::*;
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Show,
+        Hide,
+        Toggle,
+        ShowCommand,
+        BeginAction,
+        EmitOldest,
+        EmitNewest,
+        Poll,
+    }
+    #[tear_pbt::test]
+    fn show_command_worker_effect_generations() {
+        use Step::*;
+        struct SignIn(bool);
         impl Plugin for SignIn {
             fn manifest(&self) -> Manifest {
                 Manifest::new("test", "Test").command(Command::view("sync", "Sync"))
             }
             fn open(&self, _: &CommandId, host: Host) -> Option<Box<dyn View>> {
-                host.clone().spawn(move || {
-                    host.emit(vec![Effect::OpenUrl("https://example.invalid/".into())])
-                });
+                let effect = if self.0 {
+                    Effect::Hud("sync".into())
+                } else {
+                    Effect::OpenUrl("https://example.invalid/".into())
+                };
+                host.clone().spawn(move || host.emit(vec![effect]));
                 Some(Box::<crate::tests::PopView>::default())
             }
         }
-        let mut rt = rune::App::new(crate::spec())
-            .with_state(Shell::new(None, vec![Arc::new(SignIn)], vec![]))
-            .headless_runtime(crate::SIZE, rune::Env::new(true, 1.));
-        rt.update(|shell, tx| {
-            shell.show_command(
-                CommandRef {
-                    plugin: PluginId("test"),
-                    command: CommandId("sync"),
-                },
-                tx,
-            );
-            assert!(shell.visible && !shell.stack.is_empty());
-            shell.poll(0., tx);
-            // OpenUrl immediately dismisses the launcher, even in headless mode.
-            assert!(!shell.visible);
-        });
+
+        let step = gens::constant_from([
+            Show,
+            Hide,
+            Toggle,
+            ShowCommand,
+            BeginAction,
+            EmitOldest,
+            EmitNewest,
+            Poll,
+        ]);
+        property((gens::bool(), gens::vec(step, 0..=9)), |_, (hud, steps)| {
+            let mut rt = rune::App::new(crate::spec())
+                .with_state(Shell::new(None, vec![Arc::new(SignIn(hud))], vec![]))
+                .headless_runtime(crate::SIZE, rune::Env::new(true, 1.));
+            let (send, jobs) = std::sync::mpsc::channel();
+            rt.state.workers.deferred.set(send).unwrap();
+            rt.update(|shell, tx| {
+                let mut pending = std::collections::VecDeque::new();
+                let mut current = None;
+                let mut emitted = None;
+                for (id, step) in [ShowCommand]
+                    .into_iter()
+                    .chain(steps)
+                    .chain([Poll])
+                    .enumerate()
+                {
+                    if !matches!(step, EmitOldest | EmitNewest | Poll) {
+                        current = None;
+                    }
+                    match step {
+                        Show => shell.show(tx),
+                        Hide => shell.hide(tx),
+                        Toggle => shell.toggle(tx),
+                        BeginAction => shell.begin_action(),
+                        ShowCommand => {
+                            shell.show_command(
+                                CommandRef {
+                                    plugin: PluginId("test"),
+                                    command: CommandId("sync"),
+                                },
+                                tx,
+                            );
+                            assert!(shell.visible && !shell.stack.is_empty());
+                            current = Some(id);
+                            pending.push_back((id, jobs.try_recv().unwrap()));
+                        }
+                        EmitOldest | EmitNewest | Poll => {
+                            if emitted.is_none()
+                                && let Some((origin, job)) = if matches!(step, EmitNewest) {
+                                    pending.pop_back()
+                                } else {
+                                    pending.pop_front()
+                                }
+                            {
+                                job();
+                                emitted = Some(origin);
+                            }
+                            if matches!(step, Poll) {
+                                let visible = shell.visible;
+                                let fresh = emitted.is_some() && emitted == current;
+                                shell.poll(0., tx);
+                                assert_eq!(shell.visible, visible && (hud || !fresh));
+                                if hud && visible && emitted.is_some() {
+                                    assert_eq!(shell.hud.take().unwrap().message, "sync");
+                                }
+                                emitted = None;
+                            }
+                        }
+                    }
+                    // Toggle can schedule a root search on the same worker queue.
+                    for search in jobs.try_iter() {
+                        search();
+                    }
+                }
+            });
+        })
+        .example((true, vec![EmitOldest, BeginAction]))
+        .example((
+            false,
+            vec![ShowCommand, EmitNewest, Poll, Show, EmitOldest, Poll],
+        ))
+        .slow_case_ms(Some(10_000))
+        .total_generation_timeout_ms(Some(120_000))
+        .check();
     }
 }

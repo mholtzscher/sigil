@@ -15,6 +15,8 @@ mod sync_props;
 mod tests;
 #[cfg(test)]
 mod url_props;
+#[cfg(test)]
+mod view_props;
 
 pub use model::*;
 pub use provider::*;

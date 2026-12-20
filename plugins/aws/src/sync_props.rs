@@ -431,3 +431,68 @@ fn refresh_pages() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+#[tear_pbt::test]
+fn deferred_start_and_cache_write() {
+    use Reply::*;
+    property(gens::constant_from([Ready, Denied, Expired]), |_, reply| {
+        let t = Trial::new(settings());
+        let path = t.host.cache_dir().join("catalog.json");
+        let seed = Trial::new(settings());
+        seed.sync(Ready);
+        let old = verify_disk(&seed).unwrap();
+        let bytes = serde_json::to_vec(&old).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        t.aws.start(t.host.clone());
+        let startup = take(&t, "immediate", false).unwrap();
+        t.now.fetch_add(1, Relaxed);
+        t.sync(reply);
+        let before = t.aws.0.snapshot();
+        let version = t.registry.catalog_version();
+        // Give the delayed reader stale bytes even if the sync replaced the file.
+        fs::write(&path, bytes).unwrap();
+        t.queue.effects.lock().unwrap().clear();
+        (startup.run)();
+        let after = t.aws.0.snapshot();
+        assert_eq!(after.phase, before.phase);
+        if reply == Ready {
+            assert_eq!(before.phase, SyncPhase::Idle);
+            assert_eq!(
+                before.catalog.as_ref().unwrap().synced_at_unix,
+                t.now.load(Relaxed)
+            );
+            assert_eq!(after.catalog, before.catalog);
+            assert_eq!(t.registry.catalog_version(), version);
+        } else {
+            assert!(matches!(before.phase, SyncPhase::Failed(_)));
+            assert!(before.catalog.is_none());
+            assert_eq!(after.catalog, Some(old));
+            assert!(t.registry.catalog_version() > version);
+        }
+        assert_eq!(t.root().len(), 4);
+        assert!(t.queue.effects.lock().unwrap().is_empty());
+
+        let version = t.registry.catalog_version();
+        t.now.fetch_add(1, Relaxed);
+        *t.fake.reply.lock().unwrap() = Ready;
+        t.aws.0.start_sync(t.host.clone());
+        t.queue.latest();
+        t.queue.effects.lock().unwrap().clear();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        t.queue.latest();
+        let failed = t.aws.0.snapshot();
+        assert_eq!(failed.phase, SyncPhase::Failed(Error::CacheWrite));
+        assert_eq!(failed.catalog, after.catalog);
+        assert_eq!(t.registry.catalog_version(), version);
+        assert!(t.queue.effects.lock().unwrap().is_empty());
+        assert_eq!(t.root().len(), 4);
+        fs::remove_dir(&path).unwrap();
+        t.sync(Ready);
+        assert_eq!(t.aws.0.snapshot().phase, SyncPhase::Idle);
+        assert_eq!(verify_disk(&t).unwrap().synced_at_unix, t.now.load(Relaxed));
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
