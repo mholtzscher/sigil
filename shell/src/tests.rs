@@ -1376,75 +1376,74 @@ fn devtools_new_results_select_copy_and_require_a_fresh_reveal() {
     enum Step {
         Type,
         Clipboard,
-        Reopen,
+        TypeBeforeReply,
     }
     use Step::*;
 
-    let steps = gens::vec(gens::constant_from([Type, Clipboard, Reopen]), 1..=4);
+    let steps = gens::vec(
+        gens::constant_from([Type, Clipboard, TypeBeforeReply]),
+        1..=4,
+    );
     property((gens::bool(), steps), |_, (json, steps)| {
         let cmd = sigil_core::CommandRef {
             plugin: PluginId("devtools"),
-            command: sigil_core::CommandId(if json {
-                "validate-json"
-            } else {
-                "decode-base64"
-            }),
+            command: sigil_core::CommandId(if json { "json" } else { "base64" }),
         };
-        let mut shell = Shell::new(None, vec![Arc::new(DevTools::default())], vec![]);
+        let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+        let shell = &mut rt.state;
         shell.registry.start();
         shell.streamer = true;
         let mut tx = rune::Tx::default();
-        shell.show_command(cmd, &mut tx);
-        let mut typed = String::new();
+        shell.shown();
+        let (typed, value, clip, loaded) = if json {
+            ("[1]", "[\n  1\n]", "[2]", "[\n  2\n]")
+        } else {
+            ("YWJj", "abc", "ZGVm", "def")
+        };
+        let mut query = String::new();
+        let mut expected = String::new();
         for (i, step) in steps.into_iter().enumerate() {
-            // Reopening in the same panel must not restore the previous reveal.
-            if matches!(step, Reopen) || (matches!(step, Clipboard) && !typed.is_empty()) {
-                assert!(shell.pop(&mut tx));
+            if i == 0 || !matches!(step, Type) {
+                if i > 0 {
+                    assert!(shell.pop(&mut tx));
+                }
+                let offer = if matches!(step, Type) { "" } else { clip };
+                shell.workers.fixture_clipboard.as_ref().unwrap().set_offer(
+                    rune::clipboard::ClipboardOffer::new()
+                        .mime("text/plain;charset=utf-8", offer.as_bytes().to_vec()),
+                );
                 assert!(shell.open_command(cmd, &mut tx));
-                typed.clear();
+                query.clear();
+                expected.clear();
             }
-            let (input, decoded) = if json {
-                // Appending digits keeps the typed query a valid JSON number.
-                let digit = if i % 2 == 0 { "1" } else { "2" };
-                (digit, digit)
-            } else if i % 2 == 0 {
-                ("YWJj", "abc")
+            if matches!(step, Clipboard) {
+                query.push_str(clip);
+                expected.push_str(loaded);
             } else {
-                ("ZGVm", "def")
-            };
-            let expected = match step {
-                Type | Reopen => {
-                    shell.input.text.push_str(input);
-                    shell.changed(&mut tx);
-                    typed.push_str(decoded);
-                    typed.as_str()
+                if json && !query.is_empty() {
+                    // Edit the number inside the array so consecutive edits stay valid.
+                    query.insert(query.len() - 1, '1');
+                    expected.insert(expected.len() - 2, '1');
+                } else {
+                    query.push_str(typed);
+                    expected.push_str(value);
                 }
-                Clipboard => {
-                    let board = shell.workers.fixture_clipboard.as_ref().unwrap();
-                    board.set_offer(
-                        rune::clipboard::ClipboardOffer::new()
-                            .mime("text/plain;charset=utf-8", input.as_bytes().to_vec()),
-                    );
-                    if shell.list.hits.len() > 1 {
-                        shell.list.step(true);
-                    }
-                    assert_eq!(shell.list.selected().unwrap().data.title, "Use Clipboard");
-                    shell.submit(&mut tx);
-                    shell.poll(0.02, &mut tx);
-                    decoded
-                }
-            };
+                shell.input.text.clone_from(&query);
+                shell.changed(&mut tx);
+            }
+            shell.poll(0.02, &mut tx);
+            assert_eq!(shell.input.text, query);
             let selected = &shell.list.selected().unwrap().data;
             assert_eq!(selected.actions.primary().title, "Copy");
             assert_eq!(
                 selected.title,
                 if json {
-                    "Valid JSON ••••••"
+                    "Formatted JSON · 2 spaces ••••••"
                 } else {
                     "Decoded text ••••••"
                 }
             );
-            assert_eq!(preview(&shell), ("Hidden in streamer mode", None));
+            assert_eq!(preview(shell), ("Hidden in streamer mode", None));
             assert!(shell.shortcut(
                 &KeyEvent {
                     key: Key::Command('r'),
@@ -1455,8 +1454,10 @@ fn devtools_new_results_select_copy_and_require_a_fresh_reveal() {
                 },
                 &mut tx
             ));
-            assert_eq!(preview(&shell), (expected, json.then_some("json")));
+            assert_eq!(preview(shell), (expected.as_str(), json.then_some("json")));
         }
+        rt.update(|shell, tx| shell.submit(tx));
+        assert_eq!(rt.take_copy_request().as_deref(), Some(expected.as_str()));
     })
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))

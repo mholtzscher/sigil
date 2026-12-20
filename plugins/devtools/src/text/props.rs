@@ -3,30 +3,46 @@ use tear_pbt::prelude::*;
 
 #[tear_pbt::test]
 fn base64_round_trip() {
-    property(gens::string_of(gens::char(), 0..=24), |_, input| {
-        let rows = run(Operation::EncodeBase64, &input).unwrap();
-        assert_eq!(rows.len(), 4);
-        for (row, engine) in rows
-            .iter()
-            .zip([STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD])
-        {
-            assert_eq!(engine.decode(&row.value).unwrap(), input.as_bytes());
-            let decoded = run(Operation::DecodeBase64, &row.value).unwrap();
-            assert_eq!(decoded, [Row::new("Decoded text", &input)]);
-        }
-        let malformed = format!("{}!", rows[0].value);
-        assert!(
-            run(Operation::DecodeBase64, &malformed)
-                .unwrap_err()
-                .contains("Base64")
-        );
-        let binary = STANDARD.encode([&[0xff], input.as_bytes()].concat());
-        assert!(
-            run(Operation::DecodeBase64, &binary)
-                .unwrap_err()
-                .contains("UTF-8")
-        );
-    })
+    let suffix = gens::constant_from(["", "\n\r\t", "\0", "\x7f", "\u{85}", "🦀"]);
+    property(
+        (gens::string_of(gens::char(), 0..=24), suffix),
+        |_, (prefix, suffix)| {
+            let text = format!("{prefix}{suffix}");
+            let engines = [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD];
+            let check = |input: &str, expected: Option<&str>| {
+                let rows = run(Operation::Base64, input).unwrap();
+                let encodings = if let Some(value) = expected {
+                    assert_eq!(rows[0], Row::new("Decoded text", value));
+                    &rows[1..]
+                } else {
+                    &rows[..]
+                };
+                let labels = [
+                    "Standard",
+                    "Standard (unpadded)",
+                    "URL-safe",
+                    "URL-safe (unpadded)",
+                ];
+                assert!(encodings.iter().map(|row| row.label).eq(labels));
+                for (row, engine) in encodings.iter().zip(&engines) {
+                    assert_eq!(engine.decode(&row.value).unwrap(), input.as_bytes());
+                }
+            };
+            check(" \t\n", None);
+            let forbidden = text
+                .chars()
+                .any(|c| matches!(c as u32, 0..=8 | 11..=12 | 14..=31 | 127..=159));
+            for engine in &engines {
+                let encoded = engine.encode(&text);
+                check(
+                    &format!(" {encoded}\n"),
+                    (!text.is_empty() && !forbidden).then_some(text.as_str()),
+                );
+                check(&format!("{encoded}!"), None);
+            }
+            check(&STANDARD.encode([&[0xff], text.as_bytes()].concat()), None);
+        },
+    )
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();

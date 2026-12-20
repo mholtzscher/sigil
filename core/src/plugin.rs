@@ -200,6 +200,19 @@ pub trait View {
     fn initial_query(&self) -> String {
         String::new()
     }
+    /// Accept line breaks in the query on the UI thread. Enter still runs the
+    /// selected action, and Shift+Enter inserts a newline.
+    fn multiline_query(&self) -> bool {
+        false
+    }
+    /// Take a replacement query on the UI thread. The shell asks only while this
+    /// view is on top: after it is pushed and after each [`Self::poll`]. It shows
+    /// the text selected, so typing replaces it, then calls [`Self::set_query`]
+    /// with it as if the user had typed it. Drop a queued replacement once the
+    /// user types.
+    fn take_query(&mut self) -> Option<String> {
+        None
+    }
     /// Apply input on the UI thread; schedule expensive filtering on a worker.
     fn set_query(&mut self, _q: &str) {}
     /// Apply an edit on the UI thread. The view owns the field values and errors.

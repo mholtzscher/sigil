@@ -435,7 +435,8 @@ impl Shell {
             .stack
             .last_mut()
             .is_some_and(|frame| frame.host.is_active() && frame.view.poll());
-        if view_updated {
+        let replaced = self.take_view_query(tx);
+        if view_updated && !replaced {
             self.refresh_view();
             self.scroll(tx);
         }
@@ -444,6 +445,7 @@ impl Shell {
             || self.images_changed.swap(false, Ordering::Relaxed)
             || changed
             || completed.is_some()
+            || replaced
             || view_updated
             || popped;
         if let Some(pending) = completed {

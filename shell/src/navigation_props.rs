@@ -361,3 +361,240 @@ fn navigation_contract() {
         .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
+
+#[derive(Default)]
+struct QueryLog {
+    pending: Option<String>,
+    edits: Vec<String>,
+    submits: usize,
+}
+
+type Log = std::rc::Rc<std::cell::RefCell<QueryLog>>;
+
+struct QueryView {
+    multiline: bool,
+    log: Log,
+    rows: [sigil_core::Section; 1],
+}
+
+impl View for QueryView {
+    fn title(&self) -> &str {
+        "Query"
+    }
+    fn initial_query(&self) -> String {
+        "seed".into()
+    }
+    fn multiline_query(&self) -> bool {
+        self.multiline
+    }
+    fn take_query(&mut self) -> Option<String> {
+        self.log.borrow_mut().pending.take()
+    }
+    fn set_query(&mut self, q: &str) {
+        self.log.borrow_mut().edits.push(q.into());
+    }
+    fn screen(&self) -> sigil_core::Screen<'_> {
+        sigil_core::Screen::List {
+            sections: &self.rows,
+        }
+    }
+    fn perform(&mut self, _: Payload, _: &Host) -> Outcome {
+        self.log.borrow_mut().submits += 1;
+        Outcome::Done(vec![])
+    }
+}
+
+#[tear_pbt::test]
+fn navigation_query_hooks() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Edit {
+        Single,
+        Multi,
+        Secure,
+        Type,
+        Paste,
+        Replace,
+        Behind,
+        ShiftEnter,
+        Enter,
+        Pop,
+        Up,
+        Down,
+        Clear,
+        Backspace,
+        LongPaste,
+    }
+    use Edit::*;
+    let step = gens::constant_from([
+        Single, Multi, Secure, Type, Paste, Replace, Behind, ShiftEnter, Enter, Pop, Up, Down,
+        Clear, Backspace, LongPaste,
+    ]);
+    let report = property(gens::vec(step, 1..=10), |_, steps| {
+        let mut rt = App::new(spec())
+            .with_state(Shell::new(
+                None,
+                vec![Arc::new(Recorder::default())],
+                vec![],
+            ))
+            .headless_runtime(SIZE, Env::new(true, 1.));
+        rt.frame(0.);
+        rt.state.streamer = true;
+        let mut stack: Vec<(bool, bool, Log)> = vec![];
+        for step in steps {
+            let mut selected = None;
+            let before = &rt.state.input;
+            let mut expected = before.text.clone();
+            let (a, b) = before.range();
+            match step {
+                Single | Multi | Secure => {
+                    let multiline = step != Single;
+                    let mut items: Vec<_> = ["run", "copy", "save"]
+                        .into_iter()
+                        .map(|id| Item::new(id, id, Action::new("Run", Payload(id.into()))))
+                        .collect();
+                    if step == Secure {
+                        items[2] = items[2].clone().sensitive("Text");
+                    }
+                    let log = Log::default();
+                    log.borrow_mut().pending = Some("first".into());
+                    let view = QueryView {
+                        multiline,
+                        log: log.clone(),
+                        rows: [sigil_core::Section { title: None, items }],
+                    };
+                    rt.update(|s, tx| s.push(ID, Box::new(view), tx));
+                    assert_eq!(rt.state.input.is_secure(), step == Secure);
+                    assert_eq!(log.borrow().edits, ["seed", "first"]);
+                    stack.push((multiline, step == Secure, log));
+                    selected = Some("first");
+                }
+                _ if stack.is_empty() => continue,
+                Replace | Clear => {
+                    let (multi, _, log) = stack.last().unwrap();
+                    let text = if step == Clear {
+                        ""
+                    } else if *multi {
+                        "a\nβ"
+                    } else {
+                        "β"
+                    };
+                    log.borrow_mut().pending = Some(text.into());
+                    selected = Some(text);
+                }
+                Behind if stack.len() > 1 => {
+                    stack[stack.len() - 2].2.borrow_mut().pending = Some("late".into());
+                }
+                Up | Down => {
+                    let old = rt.state.list.index;
+                    let caret = (before.anchor, before.focus);
+                    rt.key(if step == Up { Key::Up } else { Key::Down }.into());
+                    rt.frame(0.02);
+                    assert_eq!(
+                        rt.state.list.index,
+                        (old + if step == Down { 1 } else { 2 }) % 3
+                    );
+                    assert_eq!((rt.state.input.anchor, rt.state.input.focus), caret);
+                }
+                Pop | Backspace if stack.len() > 1 && (step == Pop || before.text.is_empty()) => {
+                    stack.pop();
+                    let parent = stack.last().unwrap().2.borrow();
+                    selected = parent.pending.as_ref().map(|_| "late");
+                    expected = parent.edits.last().unwrap().clone();
+                    drop(parent);
+                    rt.key(
+                        if step == Pop {
+                            Key::Escape
+                        } else {
+                            Key::Backspace
+                        }
+                        .into(),
+                    );
+                }
+                Type => {
+                    expected.replace_range(a..b, "x");
+                    rt.key(Key::Text("x".into()).into());
+                }
+                LongPaste if stack.last().unwrap().0 => {
+                    let json = format!("[\n{}0\n]", "1,\n".repeat(17));
+                    expected.replace_range(a..b, &json);
+                    rt.paste(json);
+                }
+                Paste => {
+                    rt.paste("a\nb");
+                    if stack.last().unwrap().0 {
+                        expected.replace_range(a..b, "a\nb");
+                    }
+                }
+                ShiftEnter | Enter => {
+                    let (multi, _, log) = stack.last().unwrap();
+                    let count = log.borrow().submits;
+                    rt.key(KeyEvent {
+                        key: Key::Enter,
+                        mods: Mods {
+                            shift: step == ShiftEnter,
+                            ..Default::default()
+                        },
+                    });
+                    rt.frame(0.02);
+                    if step == ShiftEnter && *multi {
+                        expected.replace_range(a..b, "\n");
+                        assert_eq!(log.borrow().submits, count);
+                    }
+                    if step == Enter {
+                        assert_eq!(log.borrow().submits, count + 1);
+                    }
+                }
+                _ => continue,
+            }
+            rt.frame(0.02);
+            let (multi, _, log) = stack.last().unwrap();
+            let input = &rt.state.input;
+            assert_eq!(rt.state.stack.len(), stack.len());
+            assert_eq!(input.is_secure(), stack.last().unwrap().1);
+            if let Some(text) = selected {
+                assert_eq!(input.range(), (0, text.len()));
+                assert_eq!(input.text, text);
+            } else if step != Paste || *multi {
+                assert_eq!(input.text, expected);
+            }
+            if *multi && !input.is_secure() {
+                let lines = input.text.split('\n').count();
+                let (_, max) = rt.scroll_max_f64("query-scroll").unwrap();
+                if lines > 6 && matches!(step, LongPaste | Type | ShiftEnter | Paste) {
+                    assert_eq!(input.range(), (input.text.len(), input.text.len()));
+                    let (_, offset) = rt.scroll_offset_f64("query-scroll").unwrap();
+                    assert!(
+                        (offset - max).abs() < 1.,
+                        "end caret: offset={offset}, max={max}"
+                    );
+                }
+                assert_eq!(
+                    max > 1.,
+                    lines > 6,
+                    "scroll after six lines: {lines}, {max}"
+                );
+            }
+            if !multi {
+                assert!(!input.text.contains(['\n', '\r']));
+            }
+            assert_eq!(log.borrow().edits.last(), Some(&input.text));
+            if step == Behind {
+                assert!(stack[stack.len() - 2].2.borrow().pending.is_some());
+            }
+        }
+    })
+    .example(vec![
+        Multi, Type, ShiftEnter, Paste, Enter, Single, Behind, Replace, Enter, Pop,
+    ])
+    .example(vec![Multi, LongPaste, Type, ShiftEnter, Up, Down])
+    .example(vec![
+        Secure, Replace, Type, Multi, Clear, Backspace, Single, Pop,
+    ])
+    .example(vec![Multi, Paste, Paste, Paste, Paste, Paste, Paste, Paste])
+    .example(vec![Secure, Replace, ShiftEnter, Paste, Enter])
+    .example(vec![Single, Paste, ShiftEnter, Multi, Replace, Type])
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+    eprintln!("{} runs", report.runs);
+}

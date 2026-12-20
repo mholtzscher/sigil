@@ -65,10 +65,7 @@ fn jwt(input: &str) -> Output {
     else {
         return Err("Enter a JWT with header.claims.signature".into());
     };
-    if !signature
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
+    if !signature.is_empty() && URL_SAFE_NO_PAD.decode(signature).is_err() {
         return Err("Expected a base64url signature".into());
     }
     let mut rows = Vec::new();

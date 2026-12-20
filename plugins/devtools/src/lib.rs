@@ -57,13 +57,8 @@ enum Operation {
     InspectJwt,
     ConvertTimestamp,
     InspectUrl,
-    FormatJson,
-    MinifyJson,
-    ValidateJson,
-    StringifyJson,
-    UnstringifyJson,
-    EncodeBase64,
-    DecodeBase64,
+    Json,
+    Base64,
     ConvertCase,
 }
 
@@ -144,13 +139,8 @@ impl Operation {
             InspectJwt => "Inspect JWT",
             ConvertTimestamp => "Convert Timestamp",
             InspectUrl => "Inspect URL",
-            FormatJson => "Format JSON",
-            MinifyJson => "Minify JSON",
-            ValidateJson => "Validate JSON",
-            StringifyJson => "Stringify JSON",
-            UnstringifyJson => "Unstringify JSON",
-            EncodeBase64 => "Encode Base64",
-            DecodeBase64 => "Decode Base64",
+            Json => "JSON",
+            Base64 => "Base64",
             ConvertCase => "Convert Case",
         }
     }
@@ -159,10 +149,32 @@ impl Operation {
         use Operation::*;
         match self {
             InspectJwt | ConvertTimestamp | InspectUrl => inspect::run(self, input),
-            FormatJson | MinifyJson | ValidateJson | StringifyJson | UnstringifyJson => {
-                json::run(self, input)
+            Json => json::run(input),
+            Base64 | ConvertCase => text::run(self, input),
+        }
+    }
+
+    // Typed input can be more permissive than text we show automatically.
+    fn accepts_clipboard(self, input: &str) -> bool {
+        use Operation::*;
+        let trimmed = input.trim();
+        match self {
+            InspectJwt => self.run(input).is_ok(),
+            ConvertTimestamp => {
+                let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+                ((9..=14).contains(&trimmed.len()) && digits(trimmed)
+                    || trimmed.strip_suffix("ms").is_some_and(digits)
+                    || chrono::DateTime::parse_from_rfc3339(trimmed).is_ok())
+                    && self.run(input).is_ok()
             }
-            EncodeBase64 | DecodeBase64 | ConvertCase => text::run(self, input),
+            InspectUrl => url::Url::parse(input).is_ok_and(|url| url.has_host()),
+            Json => trimmed.starts_with(['{', '[', '"']) && self.run(input).is_ok(),
+            Base64 => trimmed.len() >= 4 && text::decode(trimmed).is_some(),
+            ConvertCase => {
+                input.len() <= 100
+                    && !input.contains(['\r', '\n'])
+                    && input.chars().any(char::is_alphabetic)
+            }
         }
     }
 
@@ -172,13 +184,37 @@ impl Operation {
             InspectJwt => ("jwt", &["decode", "token", "claims"]),
             ConvertTimestamp => ("timestamp", &["unix", "epoch", "date", "time"]),
             InspectUrl => ("url", &["parse", "uri", "query", "link"]),
-            FormatJson => ("format-json", &["pretty", "beautify", "indent"]),
-            MinifyJson => ("minify-json", &["unformat", "compact", "compress"]),
-            ValidateJson => ("validate-json", &["check", "lint"]),
-            StringifyJson => ("stringify-json", &["escape", "quote"]),
-            UnstringifyJson => ("unstringify-json", &["unescape", "unquote"]),
-            EncodeBase64 => ("encode-base64", &["b64"]),
-            DecodeBase64 => ("decode-base64", &["b64"]),
+            Json => (
+                "json",
+                &[
+                    "format",
+                    "pretty",
+                    "beautify",
+                    "indent",
+                    "minify",
+                    "unformat",
+                    "compact",
+                    "compress",
+                    "validate",
+                    "check",
+                    "lint",
+                    "stringify",
+                    "escape",
+                    "quote",
+                    "unstringify",
+                    "unescape",
+                    "unquote",
+                    "Format JSON",
+                    "Minify JSON",
+                    "Validate JSON",
+                    "Stringify JSON",
+                    "Unstringify JSON",
+                ],
+            ),
+            Base64 => (
+                "base64",
+                &["b64", "encode", "decode", "Encode Base64", "Decode Base64"],
+            ),
             ConvertCase => (
                 "case",
                 &[
@@ -202,13 +238,8 @@ impl DevTools {
             (InspectJwt, c.jwt),
             (ConvertTimestamp, c.timestamp),
             (InspectUrl, c.url),
-            (FormatJson, c.json),
-            (MinifyJson, c.json),
-            (ValidateJson, c.json),
-            (StringifyJson, c.json),
-            (UnstringifyJson, c.json),
-            (EncodeBase64, c.base64),
-            (DecodeBase64, c.base64),
+            (Json, c.json),
+            (Base64, c.base64),
             (ConvertCase, c.case),
         ]
         .into_iter()
@@ -234,10 +265,10 @@ impl Plugin for DevTools {
             host.publish(uuid::items());
         }
     }
-    fn open(&self, cmd: &CommandId, _host: Host) -> Option<Box<dyn View>> {
+    fn open(&self, cmd: &CommandId, host: Host) -> Option<Box<dyn View>> {
         self.operations()
             .find(|op| op.registration().0 == cmd.0)
-            .map(view::open)
+            .map(|op| view::open(op, host))
     }
     fn perform(&self, payload: Payload, _host: &Host) -> Outcome {
         if self.config.uuid {

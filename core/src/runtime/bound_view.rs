@@ -51,6 +51,13 @@ impl View for BoundView {
         };
         self.inner.initial_query()
     }
+    fn multiline_query(&self) -> bool {
+        live(&self.entry).is_some_and(|_guard| self.inner.multiline_query())
+    }
+    fn take_query(&mut self) -> Option<String> {
+        let _guard = live(&self.entry)?;
+        self.inner.take_query()
+    }
     fn set_query(&mut self, q: &str) {
         if let Some(_guard) = live(&self.entry) {
             self.inner.set_query(q)

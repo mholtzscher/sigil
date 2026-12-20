@@ -10,23 +10,36 @@ use heck::{
 #[cfg(test)]
 mod props;
 
+const ENGINES: [(&str, base64::engine::GeneralPurpose); 4] = [
+    ("Standard", STANDARD),
+    ("Standard (unpadded)", STANDARD_NO_PAD),
+    ("URL-safe", URL_SAFE),
+    ("URL-safe (unpadded)", URL_SAFE_NO_PAD),
+];
+
+pub(super) fn decode(input: &str) -> Option<String> {
+    if input.is_empty() {
+        return None;
+    }
+    ENGINES
+        .iter()
+        .find_map(|(_, engine)| engine.decode(input).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|text| {
+            text.chars()
+                .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        })
+}
+
 pub(super) fn run(op: Operation, input: &str) -> Output {
     match op {
-        Operation::EncodeBase64 => Ok(vec![
-            Row::new("Standard", STANDARD.encode(input)),
-            Row::new("Standard (unpadded)", STANDARD_NO_PAD.encode(input)),
-            Row::new("URL-safe", URL_SAFE.encode(input)),
-            Row::new("URL-safe (unpadded)", URL_SAFE_NO_PAD.encode(input)),
-        ]),
-        Operation::DecodeBase64 => {
-            let text = input.trim();
-            let bytes = [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
-                .iter()
-                .find_map(|engine| engine.decode(text).ok())
-                .ok_or("Invalid Base64. Check the alphabet and trailing = padding.")?;
-            let decoded = String::from_utf8(bytes)
-                .map_err(|_| "Decoded bytes aren't UTF-8. Enter Base64 for UTF-8 text.")?;
-            Ok(vec![Row::new("Decoded text", decoded)])
+        Operation::Base64 => {
+            let mut rows = Vec::new();
+            if let Some(text) = decode(input.trim()) {
+                rows.push(Row::new("Decoded text", text));
+            }
+            rows.extend(ENGINES.map(|(label, engine)| Row::new(label, engine.encode(input))));
+            Ok(rows)
         }
         Operation::ConvertCase => {
             let mut rows = vec![

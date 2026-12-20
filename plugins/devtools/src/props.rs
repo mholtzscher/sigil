@@ -26,17 +26,8 @@ fn tool_visibility() {
             ("jwt", &["jwt"]),
             ("timestamp", &["timestamp"]),
             ("url", &["url"]),
-            (
-                "json",
-                &[
-                    "format-json",
-                    "minify-json",
-                    "validate-json",
-                    "stringify-json",
-                    "unstringify-json",
-                ],
-            ),
-            ("base64", &["encode-base64", "decode-base64"]),
+            ("json", &["json"]),
+            ("base64", &["base64"]),
             ("case", &["case"]),
         ];
         let schema = settings_schema();
@@ -88,13 +79,34 @@ fn tool_visibility() {
         actual.sort();
         expected.sort();
         assert_eq!(actual, expected);
-        let unformat = registry.search_job(Query::new("unformat"), Default::default(), 20)();
-        assert_eq!(
-            unformat
-                .iter()
-                .any(|hit| hit.item.key.as_str() == "command/minify-json"),
-            raw.get("json").is_none()
-        );
+        for command in plugin.manifest().commands {
+            let aliases = match command.id.0 {
+                "jwt" => "decode,token,claims",
+                "timestamp" => "unix,epoch,date,time",
+                "url" => "parse,uri,query,link",
+                "json" => concat!(
+                    "format,pretty,beautify,indent,minify,unformat,compact,compress,",
+                    "validate,check,lint,stringify,escape,quote,unstringify,unescape,unquote,",
+                    "Format JSON,Minify JSON,Validate JSON,Stringify JSON,Unstringify JSON"
+                ),
+                "base64" => "b64,encode,decode,Encode Base64,Decode Base64",
+                "case" => "camel,snake,kebab,pascal,uppercase,lowercase",
+                id => panic!("unexpected command {id}"),
+            };
+            for alias in aliases.split(',').chain(["dev"]) {
+                assert!(
+                    command.keywords.contains(&alias),
+                    "{} missing {alias}",
+                    command.id.0
+                );
+                let matches = registry.search_job(Query::new(alias), Default::default(), 20)();
+                let key = format!("command/{}", command.id.0);
+                assert!(
+                    matches.iter().any(|hit| hit.item.key.as_str() == key),
+                    "{alias}"
+                );
+            }
+        }
         if !plugin.config.uuid {
             let Outcome::Done(effects) = plugin.perform(Payload("paste:v4".into()), &host) else {
                 panic!()
