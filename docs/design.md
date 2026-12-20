@@ -250,8 +250,9 @@ pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_
   **Standard**, **Standard (unpadded)**, **URL-safe**, and **URL-safe (unpadded)**.
 - `View::detail_language(key)` returns `Some("json")` for JSON results (including unstringified text only when it is valid JSON), decoded JWT header and claims objects, and their nested object and array fields. Scalar JWT fields stay plain.
   Highlighting and line wrapping leave copied and pasted text unchanged.
-- Live views accept up to 64 KiB of multiline input. On open, load and select nonempty clipboard text within
-  that limit only if the user hasn't typed and the text meets the tool's criteria. Otherwise leave the input alone.
+- Live views accept up to 64 KiB of multiline input. On open, load nonempty clipboard text within that limit
+  only if the user hasn't typed and the text meets the tool's criteria. Otherwise leave the input alone.
+  In the fixed 60 px command bar, select single-line text and collapse multiline text into an inline chip.
   - JWT: valid token.
   - Timestamp: 9–11 digits, 12–14 digits, digits followed by `ms`, or RFC 3339.
   - URL: parses with a host.
@@ -259,7 +260,7 @@ pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_
   - Base64: at least four characters, decoding to clean, nonempty UTF-8.
   - Case: one line, at most 100 bytes, containing a letter.
 - Results update as you type. Every result has a detail pane. Copy and Paste use the exact value.
-  On input errors the primary action **Edit Input** does nothing, preserving the view and input.
+  On input errors the primary action **Edit Input** (`Effect::EditInput`) opens the multiline input editor, preserving the view and input.
 - Show the preview if present, otherwise the value. Inline text must be nonempty, single-line (neither
   `\n` nor `\r`), and non-JSON. Streamer mode masks titles as `<stand-in> ••••••` using only fixed labels.
 - Fixed labels (e.g. **UTC**, **Standard**, **Scheme**, **Decoded header**) serve as the stand-in and
@@ -283,10 +284,20 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   shows the top view's placeholder and its own query; editing calls View::set_query. Escape: close the action panel if
   open, else pop the view (back to root, root query preserved); at root, Escape hides. Backspace on an empty view query also pops.
 - Each frame/poll: call top View::poll(); redraw when true.
-- After push and each poll, check `View::take_query()` only on the top view. Show returned text fully selected,
-  then call `View::set_query`. Drop queued replacements once the user types.
-- `View::multiline_query()` lets the input grow to about six lines. Paste preserves line breaks.
-  Shift+Enter inserts a newline; Enter runs the selected action.
+- After push and each poll, check `View::take_query()` only on the top view. Show returned single-line text fully
+  selected or collapse multiline text into an inline chip on `View::multiline_query()` views, then call
+  `View::set_query`. Drop queued replacements once the user types.
+- `View::multiline_query()` keeps the command bar fixed at 60 px. Single-line input stays directly editable in the bar.
+  Multiline input from `take_query()`, paste, or returning from the editor collapses into an inline chip.
+  The chip shows the line count and size; clipboard and pasted input also show their source (or `Masked input`
+  in streamer mode). Typing replaces the chip with single-line
+  text. `Backspace`, `Delete`, or `×` clears it. When unmasked, `Cmd+C` copies the buffer and `Cmd+X` cuts it.
+- Multiline views append **Edit Input** (`Cmd+E`, `Effect::EditInput`) to item actions unless already present.
+  `Cmd+E`, clicking the chip, or `Effect::EditInput` opens a scrollable monospace editor in the right detail pane
+  while the left list updates live. In the single-line bar, `Shift+Enter` inserts a newline and opens the editor;
+  on a multiline chip, `Shift+Enter` opens the editor without inserting a newline.
+  In the editor, `Enter` inserts a
+  newline and `Esc`, `Cmd+E`, or `Cmd+Enter` return to results. In the command bar, plain `Enter` runs the selected action.
 - Render Screen::List { sections } with section titles; selection by ItemKey within the view; Up/Down/Enter/Cmd+K and
   action shortcuts work exactly like root (same code path; one selection/action implementation for root and views).
   If View::detail(selected) returns Some, show a split: list left (~40%), detail pane right (wrapped text,

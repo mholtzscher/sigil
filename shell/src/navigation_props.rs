@@ -1,8 +1,12 @@
 use super::*;
+use crate::navigation::{
+    InputSource::{Clipboard, Edited, Pasted},
+    QueryMode::{self, Bar, Chip, Editor},
+};
 use rune::{Env, Key, KeyEvent, Mods};
 use sigil_core::{
     Action, Clip, Command, CommandId, CommandRef, Effect, Host, Item, ItemRef, Manifest, Outcome,
-    Payload, PluginId, Query, Shortcut, View,
+    Payload, PluginId, Query, Run, Shortcut, View,
 };
 use std::sync::{Mutex, mpsc};
 use tear_pbt::prelude::*;
@@ -404,105 +408,281 @@ impl View for QueryView {
     }
 }
 
+fn check_query(rt: &rune::Runtime<Shell>, multi: bool, secure: bool) {
+    let s = &rt.state;
+    let elements = rt.elements();
+    let rect = |key: &str| {
+        elements
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect
+    };
+    let [x, y, w, h] = rect("query-header");
+    assert!((h - 60.).abs() <= 0.5, "header height: {h}");
+    assert_eq!(s.supports_multiline_query(), multi);
+    assert_eq!(s.input.is_secure(), secure);
+    assert_eq!(s.chip_input.is_secure(), secure);
+    let text = &s.input.text;
+    if !multi {
+        assert_eq!(s.query_mode, Bar);
+    }
+    if multi {
+        assert_eq!(s.list.hits.len(), 3);
+        for hit in &s.list.hits {
+            let mut actions = hit
+                .data
+                .actions
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| matches!(a.run, Run::Effect(Effect::EditInput)));
+            let (index, action) = actions.next().expect("missing Edit Input");
+            assert!(actions.next().is_none(), "duplicate Edit Input");
+            assert_eq!(action.title, "Edit Input");
+            if hit.item.key.as_str() == "error" {
+                assert_eq!(index, 0);
+                assert!(action.shortcut.is_none());
+            } else {
+                assert_eq!(index, 1);
+                assert_eq!(action.shortcut, Some(Shortcut("cmd+e")));
+            }
+        }
+    }
+    match s.query_mode {
+        Bar => assert!(!text.contains(['\n', '\r'])),
+        Chip { source } => {
+            assert!(text.contains('\n') && !text.contains('\r'));
+            assert!(s.chip_input.text.is_empty());
+            assert!(!s.input.focused && s.chip_input.focused);
+            if rt.viewport().0 == 420. {
+                for key in ["query-header", "query-chip", "query", "query-esc"] {
+                    let [left, _, width, _] = rect(key);
+                    assert!(
+                        left >= 0. && width > 0. && left + width <= 420.5,
+                        "{key}: {:?}",
+                        rect(key)
+                    );
+                }
+            }
+            let [left, top, width, height] = rect("query-chip");
+            assert!(
+                top >= y && top + height <= y + h && left + width <= rect("query")[0],
+                "chip {:?}, query {:?}, header {:?}",
+                rect("query-chip"),
+                rect("query"),
+                rect("query-header")
+            );
+            if secure {
+                assert_eq!(s.chip_summary(), "Masked input");
+            } else {
+                let origin = match source {
+                    Clipboard => "Clipboard · ",
+                    Pasted => "Pasted · ",
+                    Edited => "",
+                };
+                let lines = text.lines().count();
+                let unit = if lines == 1 { "line" } else { "lines" };
+                let size = match text.len() {
+                    1023 => "1023 B".to_owned(),
+                    1024 | 1025 => "1.0 KB".to_owned(),
+                    2049 => "2.0 KB".to_owned(),
+                    bytes => format!("{bytes} B"),
+                };
+                assert_eq!(s.chip_summary(), format!("{origin}{lines} {unit} · {size}"));
+            }
+        }
+        Editor => {
+            let [left, top, width, height] = rect("query-editor-scroll");
+            assert!(left > x + w / 3. && top >= y + h && width > 0. && height > 0.);
+            assert!(rect("query-editor")[0] >= left);
+            if !secure && text.lines().count() >= 32 {
+                assert!(rt.scroll_max_f64("query-editor-scroll").unwrap().1 > 1.);
+            }
+        }
+    }
+}
+
 #[tear_pbt::test]
 fn navigation_query_hooks() {
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Edit {
+    enum QueryStep {
         Single,
         Multi,
         Secure,
         Type,
         Paste,
+        LongPaste,
+        PlainPaste,
         Replace,
+        Crlf,
+        Clear,
         Behind,
         ShiftEnter,
         Enter,
-        Pop,
+        Escape,
+        Toggle,
+        Done,
+        EditInput,
         Up,
         Down,
-        Clear,
         Backspace,
-        LongPaste,
+        Delete,
+        ClickEdit,
+        ClickClear,
+        Copy,
+        Cut,
+        FailedCut,
+        StaleCut,
+        Menu,
+        Narrow,
+        Bytes(usize),
     }
-    use Edit::*;
+    use QueryStep::*;
+    struct ViewState {
+        kind: QueryStep,
+        log: Log,
+        parent: (QueryMode, String),
+        queued: bool,
+    }
     let step = gens::constant_from([
-        Single, Multi, Secure, Type, Paste, Replace, Behind, ShiftEnter, Enter, Pop, Up, Down,
-        Clear, Backspace, LongPaste,
+        Single, Multi, Secure, Type, Paste, LongPaste, PlainPaste, Replace, Crlf, Clear, Behind,
+        ShiftEnter, Enter, Escape, Toggle, Done, EditInput, Up, Down, Backspace, Delete, ClickEdit,
+        ClickClear, Copy, Cut, FailedCut, StaleCut, Menu,
     ]);
-    let report = property(gens::vec(step, 1..=10), |_, steps| {
+    let report = property(gens::vec(step, 1..=12), |_, steps| {
         let mut rt = App::new(spec())
             .with_state(Shell::new(
                 None,
                 vec![Arc::new(Recorder::default())],
                 vec![],
             ))
-            .headless_runtime(SIZE, Env::new(true, 1.));
+            .headless_runtime(
+                if steps.contains(&Narrow) {
+                    (420., SIZE.1)
+                } else {
+                    SIZE
+                },
+                Env::new(true, 1.),
+            );
         rt.frame(0.);
         rt.state.streamer = true;
-        let mut stack: Vec<(bool, bool, Log)> = vec![];
+        let mut stack: Vec<ViewState> = vec![];
         for step in steps {
-            let mut selected = None;
             let before = &rt.state.input;
             let mut expected = before.text.clone();
-            let (a, b) = before.range();
+            let mut mode = rt.state.query_mode;
+            let editing = mode == Editor;
+            let chip = matches!(mode, Chip { .. });
+            let multi = rt.state.supports_multiline_query();
+            // Rune replaces the whole pristine masked value on its first multiline edit.
+            let (a, b) = if before.is_secure()
+                && before.is_pristine()
+                && (mode == Editor || (multi && step == ShiftEnter))
+            {
+                (0, expected.len())
+            } else {
+                before.range()
+            };
+            let at_end = b == expected.len();
+            let mut selected = false;
+            let index = rt.state.list.index;
+            let caret = (before.anchor, before.focus);
+            let cmd = |key| KeyEvent {
+                key,
+                mods: Mods::CMD,
+            };
             match step {
                 Single | Multi | Secure => {
-                    let multiline = step != Single;
                     let mut items: Vec<_> = ["run", "copy", "save"]
                         .into_iter()
                         .map(|id| Item::new(id, id, Action::new("Run", Payload(id.into()))))
                         .collect();
+                    if step != Single {
+                        items[1] = Item::new(
+                            "error",
+                            "Invalid input",
+                            Action::new("Edit Input", Effect::EditInput),
+                        );
+                    }
                     if step == Secure {
                         items[2] = items[2].clone().sensitive("Text");
                     }
                     let log = Log::default();
                     log.borrow_mut().pending = Some("first".into());
                     let view = QueryView {
-                        multiline,
+                        multiline: step != Single,
                         log: log.clone(),
                         rows: [sigil_core::Section { title: None, items }],
                     };
                     rt.update(|s, tx| s.push(ID, Box::new(view), tx));
-                    assert_eq!(rt.state.input.is_secure(), step == Secure);
                     assert_eq!(log.borrow().edits, ["seed", "first"]);
-                    stack.push((multiline, step == Secure, log));
-                    selected = Some("first");
+                    stack.push(ViewState {
+                        kind: step,
+                        log,
+                        parent: (mode, expected),
+                        queued: false,
+                    });
+                    mode = Bar;
+                    expected = "first".into();
+                    selected = true;
                 }
-                _ if stack.is_empty() => continue,
-                Replace | Clear => {
-                    let (multi, _, log) = stack.last().unwrap();
-                    let text = if step == Clear {
-                        ""
-                    } else if *multi {
-                        "a\nβ"
-                    } else {
-                        "β"
+                _ if stack.is_empty() => {}
+                Narrow | Bytes(_) if multi => {
+                    expected = match step {
+                        Narrow => format!("a\nb\nc\nd\n{}", "x".repeat(105)),
+                        Bytes(n) => format!("β\n{}", "x".repeat(n - 3)),
+                        _ => unreachable!(),
                     };
-                    log.borrow_mut().pending = Some(text.into());
-                    selected = Some(text);
+                    stack.last().unwrap().log.borrow_mut().pending = Some(expected.clone());
+                    mode = Chip { source: Clipboard };
+                }
+                Replace | Crlf | Clear => {
+                    let raw = match step {
+                        Clear => "",
+                        Crlf if multi => "a\r\nb",
+                        Replace if multi => "a\nβ",
+                        _ => "β",
+                    };
+                    stack.last().unwrap().log.borrow_mut().pending = Some(raw.into());
+                    expected = raw.replace("\r\n", "\n");
+                    selected = !expected.contains('\n');
+                    mode = if selected {
+                        Bar
+                    } else {
+                        Chip { source: Clipboard }
+                    };
                 }
                 Behind if stack.len() > 1 => {
-                    stack[stack.len() - 2].2.borrow_mut().pending = Some("late".into());
+                    let parent = stack.iter_mut().rev().nth(1).unwrap();
+                    parent.log.borrow_mut().pending = Some("late".into());
+                    parent.queued = true;
                 }
                 Up | Down => {
-                    let old = rt.state.list.index;
-                    let caret = (before.anchor, before.focus);
                     rt.key(if step == Up { Key::Up } else { Key::Down }.into());
-                    rt.frame(0.02);
-                    assert_eq!(
-                        rt.state.list.index,
-                        (old + if step == Down { 1 } else { 2 }) % 3
-                    );
-                    assert_eq!((rt.state.input.anchor, rt.state.input.focus), caret);
                 }
-                Pop | Backspace if stack.len() > 1 && (step == Pop || before.text.is_empty()) => {
-                    stack.pop();
-                    let parent = stack.last().unwrap().2.borrow();
-                    selected = parent.pending.as_ref().map(|_| "late");
-                    expected = parent.edits.last().unwrap().clone();
-                    drop(parent);
+                Toggle | Escape | Done if mode == Editor => {
+                    rt.key(match step {
+                        Escape => Key::Escape.into(),
+                        Done => cmd(Key::Enter),
+                        _ => cmd(Key::Text("e".into())),
+                    });
+                    mode = if expected.contains('\n') {
+                        Chip { source: Edited }
+                    } else {
+                        Bar
+                    };
+                }
+                Escape | Backspace if step == Escape || (mode == Bar && expected.is_empty()) => {
+                    (mode, expected) = stack.pop().unwrap().parent;
+                    if let Some(parent) = stack.last_mut()
+                        && std::mem::take(&mut parent.queued)
+                    {
+                        expected = "late".into();
+                        mode = Bar;
+                        selected = true;
+                    }
                     rt.key(
-                        if step == Pop {
+                        if step == Escape {
                             Key::Escape
                         } else {
                             Key::Backspace
@@ -510,89 +690,204 @@ fn navigation_query_hooks() {
                         .into(),
                     );
                 }
-                Type => {
-                    expected.replace_range(a..b, "x");
-                    rt.key(Key::Text("x".into()).into());
-                }
-                LongPaste if stack.last().unwrap().0 => {
-                    let json = format!("[\n{}0\n]", "1,\n".repeat(17));
-                    expected.replace_range(a..b, &json);
-                    rt.paste(json);
-                }
-                Paste => {
-                    rt.paste("a\nb");
-                    if stack.last().unwrap().0 {
-                        expected.replace_range(a..b, "a\nb");
+                Toggle => {
+                    rt.key(cmd(Key::Text("e".into())));
+                    if multi {
+                        mode = Editor;
                     }
                 }
-                ShiftEnter | Enter => {
-                    let (multi, _, log) = stack.last().unwrap();
+                EditInput if multi => {
+                    let action = rt
+                        .state
+                        .list
+                        .selected()
+                        .unwrap()
+                        .data
+                        .actions
+                        .iter()
+                        .position(|a| matches!(a.run, Run::Effect(Effect::EditInput)))
+                        .unwrap();
+                    rt.update(|s, tx| s.execute(action, tx));
+                    mode = Editor;
+                }
+                ClickEdit if chip => {
+                    rt.click("query-chip-edit");
+                    mode = Editor;
+                }
+                ClickClear | Backspace | Delete if chip => {
+                    match step {
+                        ClickClear => rt.click("query-chip-clear"),
+                        Backspace => rt.key(Key::Backspace.into()),
+                        _ => rt.key(Key::Delete.into()),
+                    }
+                    expected.clear();
+                    mode = Bar;
+                }
+                Menu if chip => {
+                    for open in [true, false] {
+                        rt.key(cmd(Key::Command('k')));
+                        rt.frame(0.25);
+                        assert_eq!(rt.state.list.action.is_some(), open);
+                        assert!(!rt.state.input.focused && rt.state.chip_input.focused);
+                    }
+                }
+                Copy | Cut | FailedCut | StaleCut if chip => {
+                    let secure = before.is_secure();
+                    rt.key(cmd(Key::Text(if step == Copy { "c" } else { "x" }.into())));
+                    rt.frame(0.25);
+                    assert_eq!(rt.state.input.text, expected, "pending write");
+                    let request = rt.take_copy_request();
+                    assert_eq!(request.as_deref(), (!secure).then_some(expected.as_str()));
+                    if let Some(write) = request {
+                        if step == StaleCut {
+                            expected.push_str("\nnew");
+                            rt.paste(expected.clone());
+                            rt.frame(0.25);
+                            mode = Chip { source: Pasted };
+                        }
+                        let result = if step == FailedCut {
+                            Err(rune::CopyError::Failed("denied".into()))
+                        } else {
+                            Ok(())
+                        };
+                        assert!(rt.complete_copy(write.id().unwrap(), result));
+                        rt.frame(0.25);
+                        if step == Cut {
+                            expected.clear();
+                            mode = Bar;
+                        }
+                        assert_eq!(rt.state.input.text, expected, "completed write");
+                        rt.frame(2.0);
+                        assert!(rt.state.visible);
+                    }
+                }
+                Type | PlainPaste | Paste | LongPaste => {
+                    let text = match step {
+                        Type => "x".to_owned(),
+                        PlainPaste => "plain".into(),
+                        Paste => "a\nb".into(),
+                        _ => "1\n".repeat(32),
+                    };
+                    if multi && mode != Editor && text.contains('\n') {
+                        expected.clone_from(&text);
+                        mode = Chip { source: Pasted };
+                    } else if chip {
+                        expected.clone_from(&text);
+                        mode = Bar;
+                    } else if !multi {
+                        expected.replace_range(a..b, &text.replace('\n', ""));
+                    } else {
+                        expected.replace_range(a..b, &text);
+                    }
+                    if step == Type {
+                        rt.key(Key::Text(text).into());
+                    } else {
+                        rt.paste(text);
+                    }
+                }
+                ShiftEnter | Enter | Done if step == Enter || (multi && !editing) => {
+                    let log = &stack.last().unwrap().log;
                     let count = log.borrow().submits;
+                    let primary_edit = !editing && multi && index == 1 && step == Enter;
+                    let submit = !editing && step == Enter && !primary_edit;
                     rt.key(KeyEvent {
                         key: Key::Enter,
                         mods: Mods {
                             shift: step == ShiftEnter,
+                            cmd: step == Done,
                             ..Default::default()
                         },
                     });
-                    rt.frame(0.02);
-                    if step == ShiftEnter && *multi {
+                    if primary_edit || (chip && step == ShiftEnter) {
+                        mode = Editor;
+                    } else if !submit && step != Done {
                         expected.replace_range(a..b, "\n");
-                        assert_eq!(log.borrow().submits, count);
+                        mode = Editor;
                     }
-                    if step == Enter {
-                        assert_eq!(log.borrow().submits, count + 1);
-                    }
+                    rt.frame(0.25);
+                    assert_eq!(log.borrow().submits, count + usize::from(submit));
                 }
-                _ => continue,
+                _ => {}
             }
-            rt.frame(0.02);
-            let (multi, _, log) = stack.last().unwrap();
-            let input = &rt.state.input;
-            assert_eq!(rt.state.stack.len(), stack.len());
-            assert_eq!(input.is_secure(), stack.last().unwrap().1);
-            if let Some(text) = selected {
-                assert_eq!(input.range(), (0, text.len()));
-                assert_eq!(input.text, text);
-            } else if step != Paste || *multi {
-                assert_eq!(input.text, expected);
+            rt.frame(0.25);
+            if editing && at_end && expected.lines().count() >= 32 {
+                rt.frame(0.25);
             }
-            if *multi && !input.is_secure() {
-                let lines = input.text.split('\n').count();
-                let (_, max) = rt.scroll_max_f64("query-scroll").unwrap();
-                if lines > 6 && matches!(step, LongPaste | Type | ShiftEnter | Paste) {
-                    assert_eq!(input.range(), (input.text.len(), input.text.len()));
-                    let (_, offset) = rt.scroll_offset_f64("query-scroll").unwrap();
-                    assert!(
-                        (offset - max).abs() < 1.,
-                        "end caret: offset={offset}, max={max}"
-                    );
-                }
-                assert_eq!(
-                    max > 1.,
-                    lines > 6,
-                    "scroll after six lines: {lines}, {max}"
+            let s = &rt.state;
+            assert_eq!(s.stack.len(), stack.len(), "{step:?}");
+            assert_eq!(s.query_mode, mode, "{step:?}");
+            assert_eq!(s.input.text, expected, "{step:?}");
+            if step == Narrow && multi {
+                assert_eq!(s.chip_summary(), "Clipboard · 5 lines · 113 B");
+            }
+            if editing
+                && !s.input.is_secure()
+                && matches!(step, LongPaste | Paste | PlainPaste | Type | Enter)
+                && at_end
+                && expected.lines().count() >= 32
+            {
+                assert_eq!(s.input.range(), (expected.len(), expected.len()));
+                let max = rt.scroll_max_f64("query-editor-scroll").unwrap().1;
+                let offset = rt.scroll_offset_f64("query-editor-scroll").unwrap().1;
+                assert!(
+                    (offset - max).abs() < 1.,
+                    "end caret: offset={offset}, max={max}"
                 );
             }
-            if !multi {
-                assert!(!input.text.contains(['\n', '\r']));
+            if selected {
+                assert_eq!(s.input.range(), (0, expected.len()));
             }
-            assert_eq!(log.borrow().edits.last(), Some(&input.text));
-            if step == Behind {
-                assert!(stack[stack.len() - 2].2.borrow().pending.is_some());
+            if !stack.is_empty() && matches!(step, Up | Down) {
+                if mode == Editor {
+                    assert_eq!(s.list.index, index);
+                } else {
+                    assert_eq!(s.list.index, (index + if step == Down { 1 } else { 2 }) % 3);
+                    assert_eq!((s.input.anchor, s.input.focus), caret);
+                }
+            }
+            for view in &stack {
+                assert_eq!(
+                    view.log.borrow().pending.as_deref(),
+                    view.queued.then_some("late")
+                );
+            }
+            if let Some(view) = stack.last() {
+                assert_eq!(view.log.borrow().edits.last(), Some(&s.input.text));
+                check_query(&rt, view.kind != Single, view.kind == Secure);
+            } else {
+                check_query(&rt, false, false);
             }
         }
     })
+    .example(vec![Multi, Narrow])
     .example(vec![
-        Multi, Type, ShiftEnter, Paste, Enter, Single, Behind, Replace, Enter, Pop,
+        Multi,
+        Bytes(1023),
+        Bytes(1024),
+        Bytes(1025),
+        Bytes(2049),
     ])
-    .example(vec![Multi, LongPaste, Type, ShiftEnter, Up, Down])
     .example(vec![
-        Secure, Replace, Type, Multi, Clear, Backspace, Single, Pop,
+        Multi, EditInput, Escape, Down, EditInput, Escape, Enter,
     ])
-    .example(vec![Multi, Paste, Paste, Paste, Paste, Paste, Paste, Paste])
-    .example(vec![Secure, Replace, ShiftEnter, Paste, Enter])
-    .example(vec![Single, Paste, ShiftEnter, Multi, Replace, Type])
+    .example(vec![Multi, Done, Paste, Menu, Done, ShiftEnter])
+    .example(vec![Multi, Paste, FailedCut, StaleCut, Copy, Cut])
+    .example(vec![Multi, Toggle, Enter])
+    .example(vec![Multi, Toggle, LongPaste, Type, Enter])
+    .example(vec![Secure, Replace, Toggle, Type, Enter, Paste, Escape])
+    .example(vec![
+        Multi, LongPaste, ClickEdit, Up, Down, Enter, Type, Paste, Done, ClickClear, Backspace,
+    ])
+    .example(vec![
+        Multi, Replace, Single, Paste, Toggle, Escape, Toggle, Single, Escape, Toggle, PlainPaste,
+    ])
+    .example(vec![
+        Secure, Crlf, Copy, Cut, ClickEdit, Escape, Delete, Backspace,
+    ])
+    .example(vec![
+        Multi, ShiftEnter, Multi, Behind, Escape, EditInput, Toggle, Paste, Type,
+    ])
+    .example(vec![Multi, Paste, Copy, Cut, Replace, Backspace, Backspace])
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();

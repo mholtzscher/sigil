@@ -1,7 +1,6 @@
 use super::Operation;
 use sigil_core::{
-    Action, Clip, Detail, Effect, Host, Icon, Item, ItemKey, Payload, Screen, Section, Shortcut,
-    View,
+    Action, Clip, Detail, Effect, Host, Icon, Item, ItemKey, Screen, Section, Shortcut, View,
 };
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};
@@ -115,7 +114,7 @@ impl Tool {
                 }
             }
             Err(message) => {
-                let action = Action::new("Edit Input", Payload("edit".into()));
+                let action = Action::new("Edit Input", Effect::EditInput);
                 let item = Item::new(fresh_key(), bounded(&message, 128), action)
                     .icon(Icon::Symbol("warning"))
                     .sensitive("Input error");

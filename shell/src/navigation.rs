@@ -1,6 +1,11 @@
 //! Each pushed view saves its parent's editor and selection. The active editor and
 //! selection stay on Shell so all screens share the same key and action handlers.
-use crate::{Shell, state::Selection, streamer};
+use crate::{
+    Shell,
+    shell::{is_multiline_text, normalize_newlines},
+    state::Selection,
+    streamer,
+};
 use rune::{TextEdit, Tx};
 use sigil_core::*;
 use std::{
@@ -8,6 +13,23 @@ use std::{
     mem,
     rc::Rc,
 };
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InputSource {
+    Clipboard,
+    Pasted,
+    Edited,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum QueryMode {
+    #[default]
+    Bar,
+    Chip {
+        source: InputSource,
+    },
+    Editor,
+}
 
 /// A live view and the parent state restored when it is popped.
 pub(crate) struct Frame {
@@ -17,6 +39,7 @@ pub(crate) struct Frame {
     pub host: Host,
     pub view: Box<dyn View>,
     parent_input: TextEdit,
+    parent_query_mode: QueryMode,
     parent_list: Selection,
     pub headers: HashMap<usize, String>,
     pub layout: Layout,
@@ -77,19 +100,25 @@ impl Shell {
         self.hud = None;
         self.list.action = None;
         let mut view = view;
-        let query = view.initial_query();
+        let mut query = view.initial_query();
+        let parent_query_mode = mem::take(&mut self.query_mode);
+        if view.multiline_query() && is_multiline_text(&query) {
+            query = normalize_newlines(&query);
+            self.query_mode = QueryMode::Chip {
+                source: InputSource::Edited,
+            };
+        }
         if !query.is_empty() {
             view.set_query(&query);
         }
-        let mut input = TextEdit::new(query);
-        input.focused = true;
-        input.set_single_line(!view.multiline_query());
+        let input = TextEdit::new(query);
         self.stack.push(Frame {
             id: self.next_frame_id,
             command,
             generation,
             host: self.registry.host(plugin),
             view,
+            parent_query_mode,
             parent_input: mem::replace(&mut self.input, input),
             parent_list: mem::take(&mut self.list),
             headers: HashMap::new(),
@@ -99,6 +128,7 @@ impl Shell {
                 .and_then(|cmd| self.revealed_commands.remove(&cmd))
                 .unwrap_or_default(),
         });
+        self.set_query_mode(self.query_mode);
         if !self.take_view_query(tx) {
             self.refresh_view();
         }
@@ -133,7 +163,7 @@ impl Shell {
             self.revealed_commands.insert(command, frame.revealed);
         }
         self.input = frame.parent_input;
-        self.input.focused = true;
+        self.set_query_mode(frame.parent_query_mode);
         self.list = frame.parent_list;
         self.hud = None;
         if let Some(parent) = self.stack.last_mut() {
@@ -162,12 +192,17 @@ impl Shell {
         let Some(text) = frame.view.take_query() else {
             return false;
         };
-        let mut input = TextEdit::new(text);
-        input.focused = true;
-        input.set_single_line(!frame.view.multiline_query());
-        input.set_secure(self.input.is_secure());
-        input.set_selection(0, input.text.len());
-        self.input = input;
+        let mode = if frame.view.multiline_query() && is_multiline_text(&text) {
+            QueryMode::Chip {
+                source: InputSource::Clipboard,
+            }
+        } else {
+            QueryMode::Bar
+        };
+        self.replace_query(text, mode);
+        if mode == QueryMode::Bar {
+            self.input.set_selection(0, self.input.text.len());
+        }
         self.changed(tx);
         true
     }
@@ -194,11 +229,15 @@ impl Shell {
         if secure != self.input.is_secure() {
             self.input.set_secure(secure);
         }
+        if secure != self.chip_input.is_secure() {
+            self.chip_input.set_secure(secure);
+        }
         frame.headers.clear();
         let mut hits = Vec::new();
         let mut layout = Layout::List;
         match screen {
             Screen::List { sections } | Screen::Grid { sections, .. } => {
+                let multiline = frame.view.multiline_query();
                 let mut grid = if let Screen::Grid { columns, .. } = screen {
                     Some(Grid {
                         columns: usize::from(columns.max(1)),
@@ -222,18 +261,25 @@ impl Shell {
                                 .map(|i| i..end.min(i + grid.columns)),
                         );
                     }
-                    hits.extend(section.items.iter().map(|item| {
+                    hits.extend(section.items.iter().cloned().map(|mut item| {
+                        if multiline
+                            && !item
+                                .actions
+                                .iter()
+                                .any(|a| matches!(a.run, Run::Effect(Effect::EditInput)))
+                        {
+                            item = item.action(
+                                Action::new("Edit Input", Effect::EditInput)
+                                    .shortcut(Shortcut("cmd+e")),
+                            );
+                        }
+                        let revealed = frame.revealed.contains(&item.key);
                         Hit {
                             item: ItemRef {
                                 plugin: frame.host.plugin(),
                                 key: item.key.clone(),
                             },
-                            data: streamer::project(
-                                self.streamer,
-                                item.clone(),
-                                frame.revealed.contains(&item.key),
-                            )
-                            .into(),
+                            data: streamer::project(self.streamer, item, revealed).into(),
                             score: 0,
                         }
                     }));
@@ -249,6 +295,11 @@ impl Shell {
             }
         }
         frame.layout = layout;
+        if matches!(frame.layout, Layout::Form(_) | Layout::Detail(_))
+            && self.query_mode != QueryMode::Bar
+        {
+            self.set_query_mode(QueryMode::Bar);
+        }
         self.list.replace(hits);
         self.refresh_preview();
     }
@@ -336,11 +387,21 @@ impl Shell {
     pub fn layout(&self) -> &Layout {
         self.stack.last().map_or(&Layout::List, |f| &f.layout)
     }
-    fn focus_active(&mut self, tx: &mut Tx) {
+    pub(super) fn refresh_active_view(&mut self, tx: &mut Tx) {
+        let was_editor = self.query_mode == QueryMode::Editor;
+        self.refresh_view();
+        if was_editor && self.query_mode != QueryMode::Editor {
+            self.focus_active(tx);
+        }
+    }
+
+    pub(super) fn focus_active(&mut self, tx: &mut Tx) {
         if let Layout::Form(fields) = self.layout()
             && !fields.edits.is_empty()
         {
             self.focus_field(fields.active, tx);
+        } else if matches!(self.query_mode, QueryMode::Editor) {
+            tx.focus_when_shown("query-editor", false);
         } else {
             tx.focus_when_shown("query", false);
         }

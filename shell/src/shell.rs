@@ -1,6 +1,7 @@
 use crate::{
     effects::{Hide, Hud},
     fixture,
+    navigation::{InputSource, Layout, QueryMode},
     services::Workers,
     state::Selection,
 };
@@ -29,7 +30,7 @@ enum SearchState {
 
 /// Preserve the same layout and modifier context that Rune's Chord::matches_tx uses.
 /// A later poll transaction no longer carries the original keyboard event.
-struct ShortcutKey {
+pub(crate) struct ShortcutKey {
     event: KeyEvent,
     base: Option<char>,
     physical: Option<PhysicalKeyCode>,
@@ -38,7 +39,7 @@ struct ShortcutKey {
 }
 
 impl ShortcutKey {
-    fn capture(event: &KeyEvent, tx: &Tx) -> Self {
+    pub(crate) fn capture(event: &KeyEvent, tx: &Tx) -> Self {
         Self {
             event: event.clone(),
             base: tx.key_base(),
@@ -48,7 +49,7 @@ impl ShortcutKey {
         }
     }
 
-    fn matches(&self, spec: &str) -> bool {
+    pub(crate) fn matches(&self, spec: &str) -> bool {
         let chord = |s: &str| {
             Chord::parse(s).is_ok_and(|c| {
                 c.matches_with(
@@ -85,6 +86,8 @@ pub(crate) struct Shell {
     pub stack: Vec<crate::navigation::Frame>,
     pub input: TextEdit,
     pub inline_args: Option<crate::inline_args::InlineArgs>,
+    pub query_mode: QueryMode,
+    pub chip_input: TextEdit,
     pub list: Selection,
     pub symbols: crate::symbols::Symbols,
     pub favicons: crate::favicon::Favicons,
@@ -144,7 +147,7 @@ impl Shell {
             Registry::new(plugins, workers.clone()).expect("built-in plugin IDs must be unique");
         let search = registry.host(PluginId("shell")).latest();
         let history = (!fixture).then(|| Frecency::load(workers.data_dir().join("frecency.json")));
-        let mut input = TextEdit::new("");
+        let mut input = empty_bar();
         input.focused = true;
         let errors = Self::error_hits(errors);
         Self {
@@ -164,6 +167,8 @@ impl Shell {
             stack: vec![],
             input,
             inline_args: None,
+            query_mode: QueryMode::Bar,
+            chip_input: empty_bar(),
             list: Selection::default(),
             symbols: Default::default(),
             favicons: Default::default(),
@@ -255,7 +260,8 @@ impl Shell {
         }
         self.visible = true;
         self.inline_args = None;
-        self.input.focused = true;
+        self.chip_input.focused = matches!(self.query_mode, QueryMode::Chip { .. });
+        self.input.focused = !self.chip_input.focused;
         self.registry.dispatch(&Event::PanelShown);
     }
     /// Place the panel before requesting native activation.
@@ -323,7 +329,7 @@ impl Shell {
         self.revealed_root.clear();
         self.revealed_commands.clear();
         self.input = TextEdit::new("");
-        self.input.focused = true;
+        self.set_query_mode(QueryMode::Bar);
         self.list = Selection::default();
         self.cancel_search();
     }
@@ -404,6 +410,8 @@ impl Shell {
         let key = ShortcutKey::capture(event, tx);
         if key.matches("cmd+k") {
             self.toggle_actions(tx);
+        } else if key.matches("cmd+e") && self.supports_multiline_query() {
+            self.toggle_input_editor(tx);
         } else if !self.is_search_current() {
             self.pending = SearchState::Shortcut(key);
         } else {
@@ -428,11 +436,19 @@ impl Shell {
 
     /// Keep old rows painted until Latest delivers this edit's result.
     pub fn changed(&mut self, tx: &mut Tx) {
+        if self.query_mode == QueryMode::Bar
+            && self.supports_multiline_query()
+            && is_multiline_text(&self.input.text)
+        {
+            self.set_query_mode(QueryMode::Chip {
+                source: InputSource::Edited,
+            });
+        }
         if let Some(frame) = self.stack.last_mut() {
             frame.view.set_query(&self.input.text);
             self.list.action = None;
             self.hud = None;
-            self.refresh_view();
+            self.refresh_active_view(tx);
             self.scroll(tx);
             return;
         }
@@ -455,8 +471,10 @@ impl Shell {
             .last_mut()
             .is_some_and(|frame| frame.host.is_active() && frame.view.poll());
         let replaced = self.take_view_query(tx);
-        if view_updated && !replaced {
-            self.refresh_view();
+        if replaced {
+            self.focus_active(tx);
+        } else if view_updated {
+            self.refresh_active_view(tx);
             self.scroll(tx);
         }
         let completed = self.collect(Some(tx));
@@ -506,5 +524,176 @@ impl Shell {
         } else if self.list.selected().is_some() {
             tx.scroll_into_view(format!("hit-{}", self.list.index))
         }
+    }
+}
+
+fn empty_bar() -> TextEdit {
+    let mut edit = TextEdit::new("");
+    edit.set_single_line(true);
+    edit
+}
+
+pub(crate) fn is_multiline_text(text: &str) -> bool {
+    text.contains(['\n', '\r'])
+}
+
+pub(crate) fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+impl Shell {
+    pub fn supports_multiline_query(&self) -> bool {
+        !matches!(self.layout(), Layout::Form(_) | Layout::Detail(_))
+            && self.stack.last().is_some_and(|f| f.view.multiline_query())
+    }
+
+    pub(super) fn set_query_mode(&mut self, mode: QueryMode) {
+        let chip = matches!(mode, QueryMode::Chip { .. });
+        let secure = self.input.is_secure();
+        if chip && self.input.text.contains('\r') {
+            self.input = TextEdit::new(normalize_newlines(&self.input.text));
+            self.input.set_secure(secure);
+        }
+        self.query_mode = mode;
+        self.input.set_single_line(mode == QueryMode::Bar);
+        self.input
+            .set_return_inserts_newline(mode == QueryMode::Editor);
+        self.input.focused = !chip;
+        self.chip_input = empty_bar();
+        self.chip_input.set_secure(secure);
+        self.chip_input.focused = chip;
+    }
+
+    pub(super) fn replace_query(&mut self, text: String, mode: QueryMode) {
+        let secure = self.input.is_secure();
+        self.input = TextEdit::new(text);
+        self.input.set_secure(secure);
+        self.set_query_mode(mode);
+    }
+
+    pub fn open_input_editor(&mut self, tx: &mut Tx) {
+        if !self.supports_multiline_query() {
+            return;
+        }
+        self.list.action = None;
+        self.set_query_mode(QueryMode::Editor);
+        tx.focus_when_shown("query-editor", false);
+    }
+
+    pub fn close_input_editor(&mut self, tx: &mut Tx) {
+        if self.query_mode != QueryMode::Editor {
+            return;
+        }
+        let normalized = is_multiline_text(&self.input.text) && self.input.text.contains('\r');
+        self.set_query_mode(if is_multiline_text(&self.input.text) {
+            QueryMode::Chip {
+                source: InputSource::Edited,
+            }
+        } else {
+            QueryMode::Bar
+        });
+        if normalized {
+            self.changed(tx);
+        }
+        tx.focus_when_shown("query", false);
+    }
+
+    pub fn toggle_input_editor(&mut self, tx: &mut Tx) {
+        if self.query_mode == QueryMode::Editor {
+            self.close_input_editor(tx);
+        } else {
+            self.open_input_editor(tx);
+        }
+    }
+
+    pub fn clear_multiline_chip(&mut self, tx: &mut Tx) {
+        self.replace_query(String::new(), QueryMode::Bar);
+        self.changed(tx);
+        tx.focus_when_shown("query", false);
+    }
+
+    pub fn handle_bar_paste(&mut self, content: &rune::ClipboardContent, tx: &mut Tx) -> bool {
+        if !content.has_plain() {
+            return false;
+        }
+        let raw = content.text();
+        if self.supports_multiline_query() && is_multiline_text(raw) {
+            self.replace_query(
+                raw.to_owned(),
+                QueryMode::Chip {
+                    source: InputSource::Pasted,
+                },
+            );
+        } else if matches!(self.query_mode, QueryMode::Chip { .. }) {
+            self.replace_query(
+                raw.replace(['\r', '\n', '\u{2028}', '\u{2029}'], ""),
+                QueryMode::Bar,
+            );
+        } else {
+            return false;
+        }
+        self.changed(tx);
+        tx.focus_when_shown("query", false);
+        true
+    }
+
+    pub fn handle_chip_input_change(&mut self, tx: &mut Tx) {
+        if matches!(self.query_mode, QueryMode::Chip { .. }) && !self.chip_input.text.is_empty() {
+            self.chip_input.set_secure(self.input.is_secure());
+            std::mem::swap(&mut self.input, &mut self.chip_input);
+            self.set_query_mode(QueryMode::Bar);
+            self.changed(tx);
+        }
+    }
+
+    pub fn insert_newline_and_edit(&mut self, tx: &mut Tx) {
+        if !self.supports_multiline_query() {
+            return;
+        }
+        self.input.set_single_line(false);
+        self.input.insert("\n");
+        self.open_input_editor(tx);
+        self.changed(tx);
+    }
+
+    pub fn copy_chip_input(&mut self, cut: bool, tx: &mut Tx) {
+        if !matches!(self.query_mode, QueryMode::Chip { .. }) || self.input.is_secure() {
+            return;
+        }
+        self.write_clipboard(
+            rune::ClipboardContent::new(self.input.text.clone()),
+            Some(if cut { "Cut" } else { "Copied" }),
+            Hide::Never,
+            cut.then(|| (self.stack.last().map(|f| f.id), self.input.text.clone())),
+            tx,
+        );
+    }
+
+    pub fn input_line_count(&self) -> usize {
+        self.input.text.lines().count()
+    }
+
+    pub fn chip_summary(&self) -> String {
+        if self.input.is_secure() {
+            return "Masked input".into();
+        }
+        let prefix = match self.query_mode {
+            QueryMode::Chip {
+                source: InputSource::Clipboard,
+            } => "Clipboard · ",
+            QueryMode::Chip {
+                source: InputSource::Pasted,
+            } => "Pasted · ",
+            _ => "",
+        };
+        let lines = self.input_line_count();
+        let unit = if lines == 1 { "line" } else { "lines" };
+        let bytes = self.input.text.len();
+        let size = if bytes < 1024 {
+            format!("{bytes} B")
+        } else {
+            format!("{:.1} KB", bytes as f64 / 1024.)
+        };
+        format!("{prefix}{lines} {unit} · {size}")
     }
 }

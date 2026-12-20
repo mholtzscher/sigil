@@ -154,7 +154,11 @@ impl Shell {
     }
     pub fn toggle_actions(&mut self, tx: &mut Tx) {
         self.list.toggle();
-        self.focus_root_query(false, tx);
+        if self.stack.is_empty() {
+            self.focus_root_query(false, tx);
+        } else {
+            self.focus_active(tx);
+        }
     }
     pub fn focus_inline_arg(&mut self, index: usize, tx: &mut Tx) {
         if self.list.action.is_some() {
