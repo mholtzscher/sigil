@@ -23,6 +23,7 @@ enum SearchState {
     Current,
     Edited,
     Submit,
+    FocusArgs,
     Shortcut(ShortcutKey),
 }
 
@@ -83,6 +84,7 @@ pub(crate) struct Shell {
     pub capture_enabled: bool,
     pub stack: Vec<crate::navigation::Frame>,
     pub input: TextEdit,
+    pub inline_args: Option<crate::inline_args::InlineArgs>,
     pub list: Selection,
     pub symbols: crate::symbols::Symbols,
     pub favicons: crate::favicon::Favicons,
@@ -161,6 +163,7 @@ impl Shell {
             capture_enabled: true,
             stack: vec![],
             input,
+            inline_args: None,
             list: Selection::default(),
             symbols: Default::default(),
             favicons: Default::default(),
@@ -234,7 +237,7 @@ impl Shell {
             });
         }
         self.request();
-        let _ = self.collect();
+        let _ = self.collect(None);
     }
     /// Record a real activation before dispatch so spawned work inherits its generation.
     pub fn begin_action(&mut self) {
@@ -251,6 +254,7 @@ impl Shell {
             crate::toast::Toast::dismiss(toast);
         }
         self.visible = true;
+        self.inline_args = None;
         self.input.focused = true;
         self.registry.dispatch(&Event::PanelShown);
     }
@@ -315,6 +319,7 @@ impl Shell {
         self.hud = None;
         self.stack.clear();
         self.root_hits.clear();
+        self.inline_args = None;
         self.revealed_root.clear();
         self.revealed_commands.clear();
         self.input = TextEdit::new("");
@@ -344,7 +349,7 @@ impl Shell {
         let job = self.registry.search_job(query, usage, 100);
         self.search.request(move || (empty, job()));
     }
-    fn collect(&mut self) -> Option<SearchState> {
+    fn collect(&mut self, tx: Option<&mut Tx>) -> Option<SearchState> {
         let (empty, mut hits) = self.search.take()?;
         if empty && let Some(data) = self.updates.ready_item() {
             let item = ItemRef {
@@ -362,16 +367,29 @@ impl Shell {
             );
         }
         hits.extend(self.errors.iter().cloned());
-        if !matches!(self.pending, SearchState::Current) {
+        if !self.is_search_current() {
             self.list = Selection::default();
         }
         self.root_hits = hits;
         self.project_root();
+        self.sync_inline_args(tx);
         Some(std::mem::replace(&mut self.pending, SearchState::Current))
     }
+    pub fn is_search_current(&self) -> bool {
+        matches!(self.pending, SearchState::Current)
+    }
+
+    pub fn tab_to_args(&mut self, tx: &mut Tx) {
+        if self.is_search_current() {
+            self.focus_inline_arg(0, tx);
+        } else {
+            self.pending = SearchState::FocusArgs;
+        }
+    }
+
     /// Never run a stale row when the editor submits ahead of the worker.
     pub fn submit(&mut self, tx: &mut Tx) {
-        if matches!(self.pending, SearchState::Current) {
+        if self.is_search_current() {
             self.execute(self.list.action.unwrap_or_default(), tx)
         } else {
             self.pending = SearchState::Submit;
@@ -380,13 +398,13 @@ impl Shell {
     /// Defer modified keys during edits without consulting the stale selection.
     pub fn shortcut(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         let modified = event.mods.cmd || event.mods.ctrl || event.mods.alt;
-        if !matches!(self.pending, SearchState::Current) && !modified {
+        if !self.is_search_current() && !modified {
             return false;
         }
         let key = ShortcutKey::capture(event, tx);
         if key.matches("cmd+k") {
-            self.list.toggle();
-        } else if !matches!(self.pending, SearchState::Current) {
+            self.toggle_actions(tx);
+        } else if !self.is_search_current() {
             self.pending = SearchState::Shortcut(key);
         } else {
             return self.run_shortcut(&key, tx);
@@ -418,6 +436,7 @@ impl Shell {
             self.scroll(tx);
             return;
         }
+        self.query_focused();
         self.pending = SearchState::Edited;
         self.list.action = None;
         self.hud = None;
@@ -440,7 +459,7 @@ impl Shell {
             self.refresh_view();
             self.scroll(tx);
         }
-        let completed = self.collect();
+        let completed = self.collect(Some(tx));
         let updated = self.favicons.collect()
             || self.images_changed.swap(false, Ordering::Relaxed)
             || changed
@@ -451,6 +470,7 @@ impl Shell {
         if let Some(pending) = completed {
             self.scroll(tx);
             match pending {
+                SearchState::FocusArgs => self.focus_inline_arg(0, tx),
                 SearchState::Submit => self.execute(0, tx),
                 SearchState::Shortcut(key) => {
                     self.run_shortcut(&key, tx);

@@ -12,6 +12,9 @@ mod fixture;
 mod form;
 #[cfg(test)]
 mod form_props;
+mod inline_args;
+#[cfg(test)]
+mod inline_args_props;
 mod login;
 mod navigation;
 #[cfg(test)]
@@ -78,6 +81,16 @@ fn spec() -> AppSpec<Shell> {
             ("dev-case", |s| fixture::tool(s, "case")),
             ("icons", |s| fixture::scene(s, "icons")),
             ("quicklinks", |s| fixture::scene(s, "quicklinks")),
+            ("scripts-args", |s| fixture::scene(s, "scripts-args")),
+            ("scripts-args-error", |s| {
+                fixture::scene(s, "scripts-args-error")
+            }),
+            ("scripts-args-dropdown", |s| {
+                fixture::scene(s, "scripts-args-dropdown")
+            }),
+            ("scripts-args-password", |s| {
+                fixture::scene(s, "scripts-args-password")
+            }),
             ("gif-grid", |s| fixture::scene(s, "gif-grid")),
             ("gif-error", |s| fixture::scene(s, "gif-error")),
             ("gif-nokey", |s| fixture::scene(s, "gif-nokey")),

@@ -41,7 +41,7 @@ pub struct Field {
 }
 
 /// Input control used to edit a field.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FieldKind {
     /// Plain text input.
     Text,
@@ -183,6 +183,10 @@ pub trait Plugin: Send + Sync + 'static {
     /// Handle an owned action payload on the UI thread. Spawn blocking work through the host.
     fn perform(&self, _p: Payload, _host: &Host) -> Outcome {
         Outcome::Done(Vec::new())
+    }
+    /// Handle inline values collected by the shell. Defaults to [`Self::perform`].
+    fn perform_with_args(&self, p: Payload, _args: Vec<String>, host: &Host) -> Outcome {
+        self.perform(p, host)
     }
     /// Handle a notification on the UI thread or during replay on the replacement worker.
     fn on_event(&self, _ev: &Event, _host: &Host) {}

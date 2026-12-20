@@ -86,12 +86,39 @@ impl Script {
         self.path.parent().unwrap()
     }
     fn item(&self, revision: u64) -> Item {
+        use header::Kind;
+        use sigil_core::{Argument, FieldKind};
+        let arguments = self
+            .header
+            .args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| Argument {
+                placeholder: if arg.placeholder.is_empty() {
+                    format!("Argument {}", i + 1)
+                } else {
+                    arg.placeholder.clone()
+                },
+                optional: arg.optional,
+                kind: match arg.kind {
+                    Kind::Text => FieldKind::Text,
+                    Kind::Password => FieldKind::Password,
+                    Kind::Dropdown => FieldKind::Dropdown(
+                        arg.data
+                            .iter()
+                            .map(|row| (row.value.clone(), row.title.clone()))
+                            .collect(),
+                    ),
+                },
+            })
+            .collect();
         let path = self.path.to_str().unwrap();
         let mut item = Item::new(
             path,
             &self.header.title,
             Action::new("Run", Payload(format!("{revision}:{path}").into())),
         )
+        .arguments(arguments)
         .icon(icon(self.dir(), self.header.icon.as_deref()))
         .action(
             Action::new("Show Script in Finder", Effect::Reveal(self.path.clone()))
@@ -533,6 +560,9 @@ impl Plugin for Scripts {
         }
     }
     fn perform(&self, p: Payload, host: &Host) -> Outcome {
+        self.perform_with_args(p, Vec::new(), host)
+    }
+    fn perform_with_args(&self, p: Payload, args: Vec<String>, host: &Host) -> Outcome {
         let Some((revision, path)) = p.0.split_once(':') else {
             return Outcome::Done(vec![Effect::Hud(CHANGED.into())]);
         };
@@ -545,12 +575,13 @@ impl Plugin for Scripts {
             .filter(|entry| Some(entry.revision) == revision.parse().ok())
             .map(|e| e.script.clone());
         match script {
-            Some(script) => view::open(
+            Some(script) => view::run_with_args(
                 script,
                 Manual {
                     state: self.state.clone(),
                     runner: self.runner.clone(),
                 },
+                args,
                 host,
             ),
             None => {

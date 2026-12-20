@@ -323,6 +323,12 @@ pub(crate) fn update_ready(shell: &mut crate::Shell) {
 
 pub(crate) fn scene(shell: &mut crate::Shell, name: &str) {
     use std::sync::Arc;
+    if matches!(
+        name,
+        "scripts-args" | "scripts-args-error" | "scripts-args-dropdown" | "scripts-args-password"
+    ) {
+        return script_scene(shell, name);
+    }
     let mut plugins = crate::plugins(Fixture, Default::default());
     let settings = sigil_gif::Settings {
         api_key: (name != "gif-nokey").then(|| "fixture".into()),
@@ -406,6 +412,82 @@ keyword = "issues"
     shell.shown();
 }
 
+struct DemoScripts;
+
+impl Plugin for DemoScripts {
+    fn manifest(&self) -> Manifest {
+        Manifest::new("scripts", "Scripts")
+    }
+
+    fn start(&self, host: Host) {
+        let script = |title: &'static str, subtitle: &'static str| {
+            Item::new(title, title, Action::new("Run", Effect::Hud("Demo".into())))
+                .icon(Icon::Symbol("terminal"))
+                .subtitle(subtitle)
+                .accessory(Accessory::Text("Script".into()))
+        };
+        let service = Argument {
+            placeholder: "Service".into(),
+            kind: FieldKind::Text,
+            optional: false,
+        };
+        host.publish(vec![
+            script("Deploy Service", "Release a service").arguments(vec![
+                service.clone(),
+                Argument {
+                    placeholder: "Token".into(),
+                    kind: FieldKind::Password,
+                    optional: false,
+                },
+                Argument {
+                    placeholder: "Region".into(),
+                    kind: FieldKind::Dropdown(vec![
+                        ("east".into(), "US East".into()),
+                        ("west".into(), "EU West".into()),
+                        ("south".into(), "AP South".into()),
+                    ]),
+                    optional: true,
+                },
+            ]),
+            script("Deployment Status", "Check rollout progress").arguments(vec![service]),
+            script("Deployment History", "List recent releases"),
+        ]);
+    }
+}
+
+fn script_scene(shell: &mut crate::Shell, name: &str) {
+    use rune::{Key, Tx};
+
+    *shell = crate::Shell::with_workers(
+        None,
+        vec![std::sync::Arc::new(DemoScripts)],
+        vec![],
+        shell.workers.clone(),
+    );
+    shell.registry.start();
+    search(shell, "deploy");
+    // Complete the initial search before editing so setup preserves the selected item and its values.
+    let mut tx = Tx::default();
+    shell.request();
+    shell.poll(0., &mut tx);
+    if name == "scripts-args" {
+        return;
+    }
+    if name == "scripts-args-error" {
+        assert!(shell.try_take_inline_args(&mut tx).is_none());
+        return;
+    }
+    let fields = &mut shell.inline_args.as_mut().unwrap().fields;
+    fields[0].edit.insert("billing");
+    fields[1].edit.insert("api-key-demo");
+    shell.focus_inline_arg(2, &mut tx);
+    shell.inline_arg_key(2, &Key::Down.into(), &mut tx);
+    shell.inline_arg_key(2, &Key::Down.into(), &mut tx);
+    if name == "scripts-args-password" {
+        shell.inline_arg_key(2, &Key::Enter.into(), &mut tx);
+        shell.focus_inline_arg(1, &mut tx);
+    }
+}
 struct Pets {
     error: bool,
 }

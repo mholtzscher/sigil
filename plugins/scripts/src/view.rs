@@ -1,74 +1,64 @@
 use super::{header::Kind, *};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use sigil_core::{Detail, Field, FieldKind, Form, Screen, Section, View};
+use sigil_core::{Detail, Form, Screen, Section, View};
 
-struct Inputs {
+struct Confirm {
     script: Arc<Script>,
     manual: Manual,
-    form: Form,
+    args: Option<Vec<String>>,
 }
 
-pub fn open(script: Arc<Script>, manual: Manual, host: &Host) -> Outcome {
+pub fn run_with_args(
+    script: Arc<Script>,
+    manual: Manual,
+    raw_args: Vec<String>,
+    host: &Host,
+) -> Outcome {
     if !manual.header_current(&script, host) {
         return Outcome::Done(vec![Effect::Hud(CHANGED.into())]);
     }
-    let h = &script.header;
-    if h.args.is_empty() && !h.confirm {
-        return launch(script, manual, vec![], host);
+    let args = match prepare_args(&script.header.args, raw_args) {
+        Ok(args) => args,
+        Err(message) => return Outcome::Done(vec![Effect::Hud(message.into())]),
+    };
+    if script.header.confirm {
+        Outcome::Push(Box::new(Confirm {
+            script,
+            manual,
+            args: Some(args),
+        }))
+    } else {
+        launch(script, manual, args, host)
     }
-    let fields = h
-        .args
-        .iter()
-        .enumerate()
-        .map(|(i, arg)| {
-            let id = ["argument1", "argument2", "argument3"][i];
-            let mut value = String::new();
-            let kind = match arg.kind {
-                Kind::Text => FieldKind::Text,
-                Kind::Password => FieldKind::Password,
-                Kind::Dropdown => {
-                    let mut choices = vec![];
-                    if arg.optional {
-                        choices.push((String::new(), "None".into()))
-                    } else {
-                        value = arg.data[0].value.clone()
-                    }
-                    choices.extend(
-                        arg.data
-                            .iter()
-                            .map(|row| (row.value.clone(), row.title.clone())),
-                    );
-                    FieldKind::Dropdown(choices)
-                }
-            };
-            let mut label = if arg.placeholder.is_empty() {
-                format!("Argument {}", i + 1)
-            } else {
-                arg.placeholder.clone()
-            };
-            if arg.optional {
-                label.push_str(" (optional)")
-            }
-            Field {
-                id,
-                label,
-                value,
-                placeholder: arg.placeholder.clone(),
-                kind,
-                error: None,
-            }
-        })
-        .collect();
-    Outcome::Push(Box::new(Inputs {
-        script,
-        manual,
-        form: Form {
-            fields,
-            submit_title: "Run".into(),
-        },
-    }))
 }
-
+fn prepare_args(
+    specs: &[header::Argument],
+    raw_args: Vec<String>,
+) -> Result<Vec<String>, &'static str> {
+    const INVALID: &str = "Invalid script arguments";
+    if specs.len() != raw_args.len() {
+        return Err(INVALID);
+    }
+    specs
+        .iter()
+        .zip(raw_args)
+        .map(|(spec, value)| {
+            if value.is_empty() {
+                if !spec.optional {
+                    return Err(INVALID);
+                }
+            } else if spec.kind == Kind::Dropdown && !spec.data.iter().any(|row| row.value == value)
+            {
+                return Err(INVALID);
+            }
+            Ok(if spec.percent_encoded {
+                encode(&value)
+            } else {
+                value
+            })
+        })
+        .collect()
+}
 fn encode(s: &str) -> String {
     const COMPONENT: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
         .remove(b'-')
@@ -78,42 +68,22 @@ fn encode(s: &str) -> String {
     utf8_percent_encode(s, COMPONENT).to_string()
 }
 
-impl View for Inputs {
+impl View for Confirm {
     fn title(&self) -> &str {
         &self.script.header.title
     }
     fn screen(&self) -> Screen<'_> {
-        Screen::Form(self.form.clone())
-    }
-    fn set_field(&mut self, id: &str, value: String) {
-        if let Some(f) = self.form.fields.iter_mut().find(|f| f.id == id) {
-            f.value = value;
-            f.error = None
-        }
+        Screen::Form(Form {
+            fields: vec![],
+            submit_title: "Run".into(),
+        })
     }
     fn submit(&mut self, host: &Host) -> Outcome {
+        let Some(args) = self.args.take() else {
+            return Outcome::Done(vec![Effect::Pop]);
+        };
         if !self.manual.header_current(&self.script, host) {
             return Outcome::Done(vec![Effect::Hud(CHANGED.into())]);
-        }
-        let mut args = vec![];
-        for (f, a) in self.form.fields.iter_mut().zip(&self.script.header.args) {
-            f.error = if !a.optional && f.value.is_empty() {
-                Some("Required".into())
-            } else if let FieldKind::Dropdown(options) = &f.kind
-                && !options.iter().any(|(v, _)| v == &f.value)
-            {
-                Some("Choose an option".into())
-            } else {
-                None
-            };
-            args.push(if a.percent_encoded {
-                encode(&f.value)
-            } else {
-                f.value.clone()
-            });
-        }
-        if self.form.fields.iter().any(|f| f.error.is_some()) {
-            return Outcome::Done(vec![]);
         }
         launch(self.script.clone(), self.manual.clone(), args, host)
     }

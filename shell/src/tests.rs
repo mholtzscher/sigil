@@ -1519,3 +1519,180 @@ fn devtools_new_results_select_copy_and_require_a_fresh_reveal() {
         (&detail.markdown, detail.language)
     }
 }
+
+#[cfg(unix)]
+static SCRIPT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+fn inline_script(
+    headers: &str,
+) -> (
+    std::sync::MutexGuard<'static, ()>,
+    tempfile::TempDir,
+    rune::Runtime<Shell>,
+) {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    // Serialize executable script writes against concurrent spawns to avoid Linux ETXTBSY.
+    let guard = SCRIPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // /dev/shm is commonly mounted noexec.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runner.sh");
+    fs::write(
+        &path,
+        format!(
+            r#"#!/bin/sh
+# @raycast.title Run?
+# @raycast.mode silent
+{headers}
+printf '%s\n' "$@" > "$0.argv"
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let plugin = sigil_scripts::Scripts::from_dirs(vec![dir.path().to_owned()]);
+    let mut rt = App::new(spec())
+        .with_state(Shell::new(None, vec![Arc::new(plugin)], vec![]))
+        .headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    press(&mut rt, Key::Text("Run".into()));
+    assert_eq!(rt.state.list.selected().unwrap().data.title, "Run?");
+    press(&mut rt, Key::Tab);
+    (guard, dir, rt)
+}
+
+#[cfg(unix)]
+#[test]
+fn inline_args_script_encodes_and_masks() {
+    let (_guard, dir, mut rt) = inline_script(
+        r#"# @raycast.argument1 {"type":"text","percentEncoded":true}
+# @raycast.argument2 {"type":"text","secure":true}
+# @raycast.argument3 {"type":"dropdown","optional":true,"data":[{"title":"Production","value":"prod"}]}"#,
+    );
+    press(&mut rt, Key::Text("é /?".into()));
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Text("hidden-42".into()));
+    assert!(!format!("{:?}", rt.accessibility_json()).contains("hidden-42"));
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    let argv = dir.path().join("runner.sh.argv");
+    assert!(!argv.exists());
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        std::fs::read_to_string(argv).unwrap(),
+        "%C3%A9%20%2F%3F\nhidden-42\nprod\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn inline_args_script_waits_for_confirmation() {
+    let (_guard, dir, mut rt) = inline_script(
+        r#"# @raycast.needsConfirmation true
+# @raycast.argument1 {"type":"text"}
+# @raycast.argument2 {"type":"password"}"#,
+    );
+    press(&mut rt, Key::Text("first value".into()));
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Text("secret".into()));
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.inline_args.is_none());
+    let view = &rt.state.stack.last().unwrap().view;
+    assert_eq!(view.title(), "Run?");
+    assert!(
+        matches!(view.screen(),sigil_core::Screen::Form(f) if f.fields.is_empty() && f.submit_title=="Run")
+    );
+    let argv = dir.path().join("runner.sh.argv");
+    assert!(!argv.exists());
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        std::fs::read_to_string(argv).unwrap(),
+        "first value\nsecret\n"
+    );
+}
+
+#[test]
+fn inline_args_frecency_records_only_the_item() {
+    let mut rt = inline_args_props::runtime();
+    let dir = tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir())
+        .unwrap();
+    let path = dir.path().join("history.json");
+    rt.state.history = Some(Frecency::load(&path));
+    let item = rt.state.list.selected().unwrap().item.clone();
+    let text = "unique-arg-text-77";
+    let password = "super-secret-pw-99";
+    for value in [text, password] {
+        press(&mut rt, Key::Tab);
+        press(&mut rt, Key::Text(value.into()));
+    }
+    press(&mut rt, Key::Enter);
+    // Fixture workers finish the shell's real pending save before returning.
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(Frecency::load(path).snapshot(0).contains_key(&item));
+    assert!(!saved.contains(text));
+    assert!(!saved.contains(password));
+}
+
+#[test]
+fn inline_args_dropdown_pointer_toggle_select_and_blur() {
+    let mut rt = inline_args_props::runtime();
+    for open in [true, false, true] {
+        rt.click("inline-arg-2");
+        rt.frame(0.02);
+        assert_eq!(rt.state.inline_args.as_ref().unwrap().popup.is_some(), open);
+    }
+    rt.click("inline-option-2");
+    rt.frame(0.02);
+    let args = rt.state.inline_args.as_ref().unwrap();
+    assert!(args.popup.is_none());
+    assert_eq!(args.fields[2].selected, Some(1));
+    assert_eq!(args.fields[2].edit.text, "Beta");
+    rt.click("inline-arg-2");
+    rt.frame(0.02);
+    assert_eq!(
+        rt.state
+            .inline_args
+            .as_ref()
+            .unwrap()
+            .popup
+            .unwrap()
+            .highlight,
+        2
+    );
+    // Left padding of the search header, outside all inputs.
+    rt.pointer_move(10., 30.);
+    rt.pointer_down(10., 30.);
+    rt.pointer_up(10., 30.);
+    rt.frame(0.02);
+    let args = rt.state.inline_args.as_ref().unwrap();
+    assert!(args.popup.is_none());
+    assert_eq!(args.fields[2].selected, Some(1));
+}
+
+#[test]
+fn inline_args_empty_required_dropdown_stays_invalid() {
+    let mut rt = inline_args_props::runtime();
+    let hit = rt.state.list.selected().unwrap();
+    let mut item = (*hit.data).clone();
+    item.arguments = vec![sigil_core::Argument {
+        placeholder: "Unavailable".into(),
+        optional: false,
+        kind: sigil_core::FieldKind::Dropdown(vec![]),
+    }];
+    rt.state.registry.host(hit.item.plugin).publish(vec![item]);
+    rt.frame(0.02);
+    rt.frame(0.02);
+    rt.click("inline-arg-0");
+    rt.frame(0.02);
+    assert!(rt.state.inline_args.as_ref().unwrap().popup.is_none());
+    for key in [Key::Enter, Key::Right, Key::Text(" ".into()), Key::Enter] {
+        press(&mut rt, key);
+        let a = rt.state.inline_args.as_ref().unwrap();
+        assert_eq!(a.focus, inline_args::Focus::Arg(0));
+        assert!(a.fields[0].error);
+        assert!(a.fields[0].selected.is_none());
+        assert!(a.popup.is_none());
+    }
+}
