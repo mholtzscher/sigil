@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.3.0](https://github.com/mholtzscher/sigil/compare/v0.2.0...v0.3.0) (2026-12-20)
+
+
+### Features
+
+* **aws:** add AWS Environments plugin for IAM Identity Center start pages ([#31](https://github.com/mholtzscher/sigil/issues/31)) ([41357b4](https://github.com/mholtzscher/sigil/commit/41357b45df24cf999ca05e3b9b3bad5413dcf5b1))
+* **core:** let plugins register command keywords ([#17](https://github.com/mholtzscher/sigil/issues/17)) ([2e007b0](https://github.com/mholtzscher/sigil/commit/2e007b0185f13178db47191cf1fa02b36b393a51))
+* **devtools:** add searchable developer tools and per-tool settings ([#19](https://github.com/mholtzscher/sigil/issues/19)) ([65b0b71](https://github.com/mholtzscher/sigil/commit/65b0b711b9957659bc66a753f9d722fc4da5a733))
+* **devtools:** merge JSON and Base64 tools, load the clipboard on open, accept multiline input ([#23](https://github.com/mholtzscher/sigil/issues/23)) ([5a396b2](https://github.com/mholtzscher/sigil/commit/5a396b2a8be69c5f6c7e0837f5a347e4e12351f9))
+* **devtools:** show result values in rows and group JWT output ([#22](https://github.com/mholtzscher/sigil/issues/22)) ([c3f9c79](https://github.com/mholtzscher/sigil/commit/c3f9c79a38faace05a8867b7891f4b9ee21e0798))
+* **github:** search repositories and pull requests ([#12](https://github.com/mholtzscher/sigil/issues/12)) ([16b7ae8](https://github.com/mholtzscher/sigil/commit/16b7ae8b3a762a3ba3ae65bc71c3f4d47559b052))
+* **launcher:** pin Restart to Update first when an update is staged ([#16](https://github.com/mholtzscher/sigil/issues/16)) ([09c0efb](https://github.com/mholtzscher/sigil/commit/09c0efbdb281d3381ec97d1894e2fee464388a8c))
+* **quicklinks:** manage links in a list, add icons and delete confirmation ([#14](https://github.com/mholtzscher/sigil/issues/14)) ([ea60a25](https://github.com/mholtzscher/sigil/commit/ea60a25973574cd0d9aa8b9766e53d2a6350525f))
+* **scripts:** enter script arguments inline in the search bar ([#28](https://github.com/mholtzscher/sigil/issues/28)) ([13f7a36](https://github.com/mholtzscher/sigil/commit/13f7a36b83ddba0178e430229c0e939f1782f8e9))
+* **search:** show commands when the query is empty ([#10](https://github.com/mholtzscher/sigil/issues/10)) ([2baba9c](https://github.com/mholtzscher/sigil/commit/2baba9cd1f943188c57c07ba44d4b6cea7027ab2))
+* **settings:** show the installed version on the Updates page ([#13](https://github.com/mholtzscher/sigil/issues/13)) ([770256d](https://github.com/mholtzscher/sigil/commit/770256d81954502ece4017d8bbcb121a0fa64427))
+* **shell:** replace expanding multiline command bar with chip and editor ([#30](https://github.com/mholtzscher/sigil/issues/30)) ([192dc9e](https://github.com/mholtzscher/sigil/commit/192dc9ecedc169bbd11ef71f4dd837f62eb8ac23))
+
+
+### Bug Fixes
+
+* **shell:** match the UI palette to the app icon ([#18](https://github.com/mholtzscher/sigil/issues/18)) ([454766d](https://github.com/mholtzscher/sigil/commit/454766d440b73faa7c25dbabc022b1976689ca6c))
+* **shell:** stop command titles flashing amber during navigation ([#26](https://github.com/mholtzscher/sigil/issues/26)) ([a8300ae](https://github.com/mholtzscher/sigil/commit/a8300ae1d80912331f413caec3b768aa77fc6c0a))
+
 ## [0.2.0](https://github.com/mholtzscher/sigil/compare/v0.1.0...v0.2.0) (2026-12-19)
 
 
