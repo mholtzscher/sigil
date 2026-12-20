@@ -1470,8 +1470,19 @@ fn devtools_new_results_select_copy_and_require_a_fresh_reveal() {
 }
 
 #[cfg(unix)]
-fn inline_script(headers: &str) -> (tempfile::TempDir, rune::Runtime<Shell>) {
+static SCRIPT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+fn inline_script(
+    headers: &str,
+) -> (
+    std::sync::MutexGuard<'static, ()>,
+    tempfile::TempDir,
+    rune::Runtime<Shell>,
+) {
     use std::{fs, os::unix::fs::PermissionsExt};
+    // Serialize executable script writes against concurrent spawns to avoid Linux ETXTBSY.
+    let guard = SCRIPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // /dev/shm is commonly mounted noexec.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("runner.sh");
@@ -1496,13 +1507,13 @@ printf '%s\n' "$@" > "$0.argv"
     press(&mut rt, Key::Text("Run".into()));
     assert_eq!(rt.state.list.selected().unwrap().data.title, "Run?");
     press(&mut rt, Key::Tab);
-    (dir, rt)
+    (guard, dir, rt)
 }
 
 #[cfg(unix)]
 #[test]
 fn inline_args_script_encodes_and_masks() {
-    let (dir, mut rt) = inline_script(
+    let (_guard, dir, mut rt) = inline_script(
         r#"# @raycast.argument1 {"type":"text","percentEncoded":true}
 # @raycast.argument2 {"type":"text","secure":true}
 # @raycast.argument3 {"type":"dropdown","optional":true,"data":[{"title":"Production","value":"prod"}]}"#,
@@ -1526,7 +1537,7 @@ fn inline_args_script_encodes_and_masks() {
 #[cfg(unix)]
 #[test]
 fn inline_args_script_waits_for_confirmation() {
-    let (dir, mut rt) = inline_script(
+    let (_guard, dir, mut rt) = inline_script(
         r#"# @raycast.needsConfirmation true
 # @raycast.argument1 {"type":"text"}
 # @raycast.argument2 {"type":"password"}"#,
