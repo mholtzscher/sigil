@@ -69,7 +69,7 @@ impl Shell {
             self.list.action = None;
             if let Some(frame) = self.stack.last_mut() {
                 frame.revealed.insert(item.key);
-                self.refresh_view();
+                self.refresh_active_view(tx);
             } else {
                 self.revealed_root.insert(item);
                 self.project_root();
@@ -105,7 +105,7 @@ impl Shell {
             Run::Plugin(payload) => {
                 if let Some(frame) = self.stack.last_mut() {
                     let outcome = frame.view.perform(payload, &frame.host);
-                    self.refresh_view();
+                    self.refresh_active_view(tx);
                     outcome
                 } else {
                     root_generation = self.registry.replacement_generation(item.plugin);
@@ -231,6 +231,10 @@ impl Message {
 }
 fn apply(shell: &mut Shell, effect: Effect, tx: &mut Tx) -> (Hide, Option<Message>) {
     match effect {
+        Effect::EditInput => {
+            shell.open_input_editor(tx);
+            (Hide::Never, None)
+        }
         Effect::ToggleStreamerMode => (Hide::Never, shell.toggle_streamer().map(Message::Plain)),
         Effect::SensitiveHud { text, masked } => {
             (Hide::Never, Some(Message::Sensitive { text, masked }))
@@ -276,7 +280,7 @@ fn copy(shell: &mut Shell, clip: Clip, tx: &mut Tx, paste: bool) -> (Hide, Optio
     } else {
         Some("Copied")
     };
-    shell.write_clipboard(content, fallback, tx);
+    shell.write_clipboard(content, fallback, Hide::AfterHud, None, tx);
     match fallback {
         None => (Hide::Now, None),
         Some(_) => (Hide::Never, None),

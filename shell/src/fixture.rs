@@ -697,13 +697,23 @@ pub(crate) fn tool(shell: &mut crate::Shell, command: &'static str) {
   "tools": ["JSON", "URL"]
 }"#
         }
+        "json-clipboard" | "json-edit" => {
+            r#"{
+  "name": "Sigil",
+  "version": "1.0.0",
+  "enabled": true,
+  "tools": ["JSON", "URL", "Base64"],
+  "settings": { "indent": 2 }
+}"#
+        }
         "json-string" => r#""{\"name\":\"Sigil\"}""#,
         "clipboard" => r#"{"name":"Sigil","enabled":true}"#,
         "base64" => "SGVsbG8sIFNpZ2lsIQ==",
         "case" => "Search developer tools",
         _ => unreachable!(),
     };
-    if command == "clipboard" {
+    let from_clipboard = matches!(command, "clipboard" | "json-clipboard");
+    if from_clipboard {
         shell.workers.fixture_clipboard.as_ref().unwrap().set_offer(
             rune::clipboard::ClipboardOffer::new()
                 .mime("text/plain;charset=utf-8", query.as_bytes().to_vec()),
@@ -716,13 +726,13 @@ pub(crate) fn tool(shell: &mut crate::Shell, command: &'static str) {
         CommandRef {
             plugin: PluginId("devtools"),
             command: CommandId(match command {
-                "json-string" | "clipboard" => "json",
+                "json-string" | "clipboard" | "json-clipboard" | "json-edit" => "json",
                 _ => command,
             }),
         },
         &mut tx
     ));
-    if command == "clipboard" {
+    if from_clipboard {
         shell.poll(0.02, &mut tx);
         assert_eq!(shell.input.text, query);
         return;
@@ -730,4 +740,7 @@ pub(crate) fn tool(shell: &mut crate::Shell, command: &'static str) {
     shell.input = rune::TextEdit::new(query);
     shell.input.focused = true;
     shell.changed(&mut tx);
+    if command == "json-edit" {
+        shell.open_input_editor(&mut tx);
+    }
 }

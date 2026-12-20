@@ -1,5 +1,5 @@
 use super::*;
-use sigil_core::{Outcome, PluginId, Registry, Run, Services};
+use sigil_core::{PluginId, Registry, Run, Services};
 use std::{
     collections::HashSet,
     path::PathBuf,
@@ -60,7 +60,7 @@ fn snapshot(view: &dyn View, seen: &mut HashSet<ItemKey>) -> Vec<ItemKey> {
         .map(|item| {
             assert!(seen.insert(item.key.clone()), "reused item key");
             let symbol = match &item.actions.primary().run {
-                Run::Plugin(_) => "warning",
+                Run::Effect(Effect::EditInput) => "warning",
                 Run::Effect(Effect::Copy(_)) => "terminal",
                 _ => panic!("unexpected action"),
             };
@@ -369,8 +369,7 @@ fn result_rows_preserve_values_and_actions() {
                     assert_eq!(item.actions.len(), 1);
                     let action = item.actions.primary();
                     assert_eq!(action.title, "Edit Input");
-                    let Run::Plugin(payload) = action.run.clone() else { panic!("expected edit") };
-                    assert!(matches!(view.perform(payload, &host), Outcome::Done(effects) if effects.is_empty()));
+                    assert!(matches!(action.run, Run::Effect(Effect::EditInput)));
                     assert!(service.0.lock().unwrap().is_empty());
                     continue;
                 }
@@ -399,7 +398,10 @@ fn result_rows_preserve_values_and_actions() {
                 assert_copy_paste(item, &row.value);
             }
         }
-    }).slow_case_ms(Some(10_000)).total_generation_timeout_ms(Some(120_000)).check();
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
 }
 
 #[tear_pbt::test]

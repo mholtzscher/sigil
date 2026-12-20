@@ -75,6 +75,8 @@ fn spec() -> AppSpec<Shell> {
             ("dev-timestamp", |s| fixture::tool(s, "timestamp")),
             ("dev-url", |s| fixture::tool(s, "url")),
             ("dev-json", |s| fixture::tool(s, "json")),
+            ("dev-json-clipboard", |s| fixture::tool(s, "json-clipboard")),
+            ("dev-json-edit", |s| fixture::tool(s, "json-edit")),
             ("dev-json-string", |s| fixture::tool(s, "json-string")),
             ("dev-base64", |s| fixture::tool(s, "base64")),
             ("dev-clipboard", |s| fixture::tool(s, "clipboard")),

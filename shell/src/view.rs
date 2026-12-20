@@ -1,6 +1,7 @@
 use crate::{
     Shell,
-    navigation::{CachedDetail, Grid, Layout},
+    navigation::{CachedDetail, Grid, Layout, QueryMode},
+    shell::ShortcutKey,
     theme,
 };
 use rune::{
@@ -12,6 +13,18 @@ use sigil_core::{Accessory, Icon, ImageSrc, Item, Query};
 
 const RESULT_HEIGHT: f32 = 44.;
 
+fn editor_key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let shortcut = ShortcutKey::capture(ev, tx);
+    if (ev.key == Key::Escape && s.input.preedit().is_none())
+        || shortcut.matches("cmd+e")
+        || shortcut.matches("cmd+enter")
+    {
+        s.close_input_editor(tx);
+        return true;
+    }
+    false
+}
+
 fn key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Tab && s.stack.is_empty() {
         if s.list.action.is_none() && !ev.mods.shift {
@@ -21,6 +34,15 @@ fn key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if matches!(s.layout(), Layout::Form(_)) {
         return s.form_key(0, ev, tx);
+    }
+    let chip = matches!(s.query_mode, QueryMode::Chip { .. });
+    if chip {
+        let shortcut = ShortcutKey::capture(ev, tx);
+        let cut = shortcut.matches("cmd+x");
+        if cut || shortcut.matches("cmd+c") {
+            s.copy_chip_input(cut, tx);
+            return true;
+        }
     }
     if s.list.action.is_none()
         && matches!(ev.key, Key::Left | Key::Right | Key::Up | Key::Down)
@@ -32,13 +54,24 @@ fn key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.refresh_preview();
         }
     } else if !s.shortcut(ev, tx) {
+        let active = if chip { &s.chip_input } else { &s.input };
         match ev.key {
-            Key::Enter
-                if ev.mods == Default::default()
-                    && s.stack.last().is_some_and(|f| f.view.multiline_query())
-                    && s.input.preedit().is_none() =>
+            Key::Enter if s.supports_multiline_query() && active.preedit().is_none() => {
+                if ev.mods == Default::default() {
+                    s.submit(tx);
+                } else if ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+                    if s.query_mode == QueryMode::Bar {
+                        s.insert_newline_and_edit(tx);
+                    } else if chip {
+                        s.open_input_editor(tx);
+                    }
+                }
+                // Consume other modified Enter presses before the single-line field submits.
+            }
+            Key::Backspace | Key::Delete
+                if chip && ev.mods == Default::default() && s.chip_input.preedit().is_none() =>
             {
-                s.submit(tx)
+                s.clear_multiline_chip(tx)
             }
             Key::Up | Key::Down => {
                 let old = s.list.index;
@@ -53,7 +86,11 @@ fn key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     s.hide(tx)
                 }
             }
-            Key::Backspace if s.input.text.is_empty() && !s.stack.is_empty() => {
+            Key::Backspace
+                if s.query_mode == QueryMode::Bar
+                    && s.input.text.is_empty()
+                    && !s.stack.is_empty() =>
+            {
                 s.pop(tx);
             }
             _ => return false,
@@ -301,11 +338,12 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
         .fill(Color::srgb(theme::WINDOW))
         .border(1., Color::WHITE.alpha(0.16))
         .child(query_header(s))
-        .child(divider());
-    let mut footer = row().h(42.).px(20.).center_y().gap(16.);
+        .child(divider().key("header-divider"));
+    let mut footer = row().key("footer").h(42.).px(20.).center_y().gap(16.);
     if s.streamer {
         footer = footer.child(
             row()
+                .key("streamer-badge")
                 .h(24.)
                 .px(8.)
                 .radius(6.)
@@ -321,10 +359,11 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
     if let Layout::Form(fields) = s.layout() {
         panel = panel.child(crate::form::body(fields));
         if !fields.edits.is_empty() {
-            footer = footer.child(muted("Tab   Next field"));
+            footer = footer.child(muted("Tab   Next field").key("footer-form-next"));
         }
-        footer = footer.child(spacer()).child(
+        footer = footer.child(spacer().key("footer-spacer")).child(
             row()
+                .key("footer-form-submit")
                 .px(12.)
                 .h(30.)
                 .radius(6.)
@@ -339,66 +378,71 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
         );
     } else if let Layout::Detail(detail) = s.layout() {
         panel = panel.child(detail_pane(s, detail).w_full());
-        footer = footer.child(muted("Esc   Back"));
+        footer = footer.child(muted("Esc   Back").key("footer-back"));
+    } else if s.query_mode == QueryMode::Editor {
+        panel = panel.child(results(s));
+        footer = footer
+            .child(muted(title.unwrap_or("Input")).key("footer-title"))
+            .child(spacer().key("footer-spacer"))
+            .child(muted("New line   Enter").key("footer-editor-enter"))
+            .child(
+                muted("Done   Esc")
+                    .key("footer-editor-done")
+                    .on_press(Shell::close_input_editor),
+            );
     } else if let Some(hit) = s.list.selected() {
-        let title = if let Layout::Grid(grid) = s.layout() {
-            panel = panel.child(with_preview(
-                s,
-                col().min_h(0.).child(viewport(
-                    grid.rows.len(),
-                    cell_size(s, grid),
-                    "grid",
-                    grid_row,
-                )),
-                376.,
-            ));
+        panel = panel.child(results(s));
+        let title = if matches!(s.layout(), Layout::Grid(_)) {
             Some(hit.data.title.as_str())
         } else {
-            panel = panel.child(results(s));
             title
         };
         footer = footer
-            .child(muted(title.unwrap_or(if empty {
-                "Suggestions"
-            } else {
-                "Results"
-            })))
-            .child(spacer());
+            .child(
+                muted(title.unwrap_or(if empty { "Suggestions" } else { "Results" }))
+                    .key("footer-title"),
+            )
+            .child(spacer().key("footer-spacer"));
         if let Some(args) = &s.inline_args {
-            footer = footer.child(muted(match args.focus {
-                crate::inline_args::Focus::Query => "Tab   Arguments",
-                crate::inline_args::Focus::Arg(_) => "Tab   Next",
-            }));
+            footer = footer.child(
+                muted(match args.focus {
+                    crate::inline_args::Focus::Query => "Tab   Arguments",
+                    crate::inline_args::Focus::Arg(_) => "Tab   Next",
+                })
+                .key("footer-inline-args"),
+            );
         }
         footer = footer
-            .child(muted(format!(
-                "{}   Enter",
-                hit.data.actions.primary().title
-            )))
-            .child(muted("Actions   Cmd+K").on_press(Shell::toggle_actions));
+            .child(
+                muted(format!("{}   Enter", hit.data.actions.primary().title))
+                    .key("footer-primary"),
+            )
+            .child(
+                muted("Actions   Cmd+K")
+                    .key("footer-actions")
+                    .on_press(Shell::toggle_actions),
+            );
         if let Some(i) = s.list.action {
             panel = panel.child(actions(&hit.data, i))
         }
     } else {
-        panel = panel.child(
-            col()
-                .grow(1.)
-                .center()
-                .child(muted(if frame.is_some() && empty {
-                    "No items"
-                } else if empty {
-                    "Type to find an application"
-                } else {
-                    "No matches"
-                })),
-        );
+        panel = panel.child(col().key("empty-results").grow(1.).center().child(muted(
+            if frame.is_some() && empty {
+                "No items"
+            } else if empty {
+                "Type to find an application"
+            } else {
+                "No matches"
+            },
+        )));
     }
-    panel = panel.child(divider()).child(footer);
+    panel = panel.child(divider().key("footer-divider")).child(footer);
     if let Some(popup) = crate::inline_args::render_dropdown_popup(s) {
         panel = panel.child(popup);
     }
     if let Some(hud) = &s.hud {
         let toast = row()
+            .key("hud")
             .h(40.)
             .px(18.)
             .center_y()
@@ -428,104 +472,267 @@ fn query_header(s: &Shell) -> El {
             }
         })
         .to_owned();
-    let multiline = !static_header && frame.is_some_and(|f| f.view.multiline_query());
-    let line_height = if multiline { 20. } else { 28. };
-    let field = text_input(&s.input, type_::TITLE.lh(line_height))
-        .key("query")
-        .label(prompt.clone())
-        .read_only(static_header)
-        .color(Color::WHITE)
-        .placeholder(prompt, Color::srgb(theme::PLACEHOLDER))
-        .on_edit(|s: &mut Shell| &mut s.input)
-        .on_focus_change(|s: &mut Shell, focused, _| {
-            if focused && s.stack.is_empty() {
-                s.query_focused();
+    let header = row().key("query-header").h(60.).px(22.).gap(12.).center_y();
+    let mut group = row()
+        .key("query-group")
+        .gap(12.)
+        .grow(1.)
+        .min_w(0.)
+        .center_y();
+    if let Some(title) = title {
+        group = group.child(muted(format!("‹  {title}")).key("query-title").on_press(
+            |s: &mut Shell, tx: &mut Tx| {
+                s.pop(tx);
+            },
+        ));
+    }
+    let mode = if static_header || frame.is_none() {
+        QueryMode::Bar
+    } else {
+        s.query_mode
+    };
+    let field = match mode {
+        QueryMode::Editor => {
+            return header
+                .child(
+                    group
+                        .child(
+                            row()
+                                .key("query-editing")
+                                .h(26.)
+                                .px(10.)
+                                .center_y()
+                                .radius(6.)
+                                .fill(Color::srgb(theme::SURFACE))
+                                .border(1., Color::srgb(theme::BORDER))
+                                .child(muted("Editing input")),
+                        )
+                        .child(spacer().key("query-spacer")),
+                )
+                .child(
+                    muted("Esc")
+                        .key("query-done")
+                        .on_press(Shell::close_input_editor),
+                );
+        }
+        QueryMode::Chip { .. } => {
+            group = group.child(query_chip(s));
+            text_input(&s.chip_input, type_::TITLE.lh(28.))
+                .placeholder("Type or paste to replace…", Color::srgb(theme::PLACEHOLDER))
+                .on_edit(|s: &mut Shell| &mut s.chip_input)
+                .on_input_change(Shell::handle_chip_input_change)
+        }
+        QueryMode::Bar => {
+            let field = text_input(&s.input, type_::TITLE.lh(28.))
+                .read_only(static_header)
+                .placeholder(prompt.clone(), Color::srgb(theme::PLACEHOLDER))
+                .on_edit(|s: &mut Shell| &mut s.input)
+                .on_focus_change(|s: &mut Shell, focused, _| {
+                    if focused && s.stack.is_empty() {
+                        s.query_focused();
+                    }
+                })
+                .on_input_change(Shell::changed);
+            if static_header {
+                field.caret_color(Color::TRANSPARENT)
+            } else {
+                field
             }
-        })
+        }
+    };
+    let field = field
+        .key("query")
+        .label(prompt)
+        .single_line()
+        .grow(1.)
+        .color(Color::WHITE)
+        .selection_color(Color::srgb(theme::SELECTION))
         .on_input_key(key)
-        .on_input_change(Shell::changed)
+        .on_input_paste(Shell::handle_bar_paste)
         .on_submit(Shell::submit);
-    let field = if multiline {
-        col()
-            .key("query-scroll")
-            .grow(1.)
-            .max_h(6. * line_height)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(field.w_full().min_h(line_height))
-    } else {
-        let field = field.single_line().grow(1.);
-        if static_header {
-            field.caret_color(Color::TRANSPARENT)
-        } else {
-            field
-        }
-    };
-    let header = row().px(22.);
-    let header = if multiline {
-        header.py((60. - line_height) / 2.)
-    } else {
-        header.h(60.).center_y()
-    };
-    let label = |text: String| {
-        if multiline {
-            row().h(line_height).center_y().child(muted(text))
-        } else {
-            muted(text)
-        }
-    };
-    if let Some(pills) = crate::inline_args::render_pills(s) {
+    if frame.is_none()
+        && let Some(pills) = crate::inline_args::render_pills(s)
+    {
         return header
             .gap(10.)
             .child(field.min_w(72.))
-            .child(pills)
-            .child(label("Esc".into()));
+            .child(pills.key("query-args"))
+            .child(muted("Esc").key("query-esc"));
     }
-    header
-        .child(if let Some(title) = title {
-            let group = row().gap(14.).grow(1.).min_w(0.);
-            let group = if multiline { group } else { group.center_y() };
-            group
-                .child(
-                    label(format!("‹  {title}")).on_press(|s: &mut Shell, tx: &mut Tx| {
-                        s.pop(tx);
-                    }),
-                )
-                .child(
-                    if matches!(s.layout(),Layout::Form(fields) if !fields.edits.is_empty()) {
-                        spacer()
-                    } else {
-                        field.min_w(120.)
-                    },
-                )
-        } else {
-            field
-        })
-        .child(label("Esc".into()))
-}
-fn results(s: &Shell) -> El {
-    let list = col().padding(8.).min_h(0.).child(viewport(
-        s.list.hits.len(),
-        RESULT_HEIGHT,
-        "hit",
-        result,
-    ));
-    with_preview(s, list, 288.)
-}
-fn with_preview(s: &Shell, list: El, width: f32) -> El {
-    if let Some(detail) = s.stack.last().and_then(|f| f.preview.as_ref()) {
-        row()
-            .w_full()
-            .grow(1.)
-            .min_h(0.)
-            .child(list.w(width))
-            .child(el().w(1.).h_full().fill(Color::WHITE.alpha(0.1)))
-            .child(detail_pane(s, detail))
+    let content = if title.is_none() {
+        field
+    } else if matches!(s.layout(),Layout::Form(fields) if !fields.edits.is_empty()) {
+        group.child(spacer().key("query-spacer"))
     } else {
-        list.grow(1.)
-    }
+        group.child(field.min_w(if matches!(mode, QueryMode::Chip { .. }) {
+            60.
+        } else {
+            120.
+        }))
+    };
+    header.child(content).child(muted("Esc").key("query-esc"))
 }
+
+fn query_chip(s: &Shell) -> El {
+    row()
+        .key("query-chip")
+        .min_w(0.)
+        .h(30.)
+        .pl(10.)
+        .pr(4.)
+        .gap(4.)
+        .center_y()
+        .radius(7.)
+        .fill(Color::srgb(theme::SELECTION))
+        .border(1., Color::srgb(theme::FIELD_BORDER))
+        .child(
+            row()
+                .key("query-chip-edit")
+                .min_w(0.)
+                .h_full()
+                .center_y()
+                .max_w(240.)
+                .child(
+                    text(s.chip_summary())
+                        .font(type_::LABEL)
+                        .color(Color::srgb(theme::TEXT_STRONG))
+                        .truncate_fade(),
+                )
+                .on_press(|s: &mut Shell, tx: &mut Tx| {
+                    s.open_input_editor(tx);
+                }),
+        )
+        .child(
+            row()
+                .key("query-chip-clear")
+                .size(20., 20.)
+                .center()
+                .radius(4.)
+                .child(
+                    text("×")
+                        .font(type_::LABEL)
+                        .color(Color::srgb(theme::TEXT_MUTED)),
+                )
+                .on_press(Shell::clear_multiline_chip),
+        )
+}
+
+fn input_editor_pane(s: &Shell) -> El {
+    let prompt = s
+        .stack
+        .last()
+        .map_or("", |f| f.view.placeholder())
+        .to_owned();
+    let label = if s.input.is_secure() {
+        "Input · Masked".into()
+    } else {
+        match s.input_line_count() {
+            0 => "Input".into(),
+            1 => "Input · 1 line".into(),
+            n => format!("Input · {n} lines"),
+        }
+    };
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .child(muted(label))
+        .child(spacer())
+        .child(
+            row()
+                .gap(6.)
+                .center_y()
+                .child(
+                    text("Done")
+                        .font(type_::LABEL)
+                        .color(Color::srgb(theme::ACCENT)),
+                )
+                .on_press(Shell::close_input_editor),
+        );
+    let editor = text_input(&s.input, rune::TextStyle::new(13., 400.).mono().lh(20.))
+        .key("query-editor")
+        .return_inserts_newline(true)
+        .label("Input")
+        .w_full()
+        .min_h(20.)
+        .color(Color::WHITE)
+        .selection_color(Color::srgb(theme::SELECTION))
+        .placeholder(prompt, Color::srgb(theme::PLACEHOLDER))
+        .on_edit(|s: &mut Shell| &mut s.input)
+        .on_input_key(editor_key)
+        .on_input_change(Shell::changed);
+    col()
+        .key("query-editor-pane")
+        .grow(1.)
+        .min_w(0.)
+        .min_h(0.)
+        .padding(16.)
+        .gap(10.)
+        .child(header)
+        .child(
+            col()
+                .on_press(|_: &mut Shell, tx: &mut Tx| tx.focus("query-editor", false))
+                .grow(1.)
+                .min_h(0.)
+                .w_full()
+                .padding(12.)
+                .radius(8.)
+                .fill(Color::srgb(theme::FIELD))
+                .border(1., Color::srgb(theme::FIELD_BORDER))
+                .child(
+                    col()
+                        .key("query-editor-scroll")
+                        .grow(1.)
+                        .min_h(0.)
+                        .w_full()
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(editor),
+                ),
+        )
+}
+
+fn results(s: &Shell) -> El {
+    let (list, width) = if s.list.hits.is_empty() {
+        (col().min_h(0.).center().child(muted("No items")), 288.)
+    } else if let Layout::Grid(grid) = s.layout() {
+        (
+            col().min_h(0.).child(viewport(
+                grid.rows.len(),
+                cell_size(s, grid),
+                "grid",
+                grid_row,
+            )),
+            376.,
+        )
+    } else {
+        (
+            col().padding(8.).min_h(0.).child(viewport(
+                s.list.hits.len(),
+                RESULT_HEIGHT,
+                "hit",
+                result,
+            )),
+            288.,
+        )
+    };
+    let pane = if s.query_mode == QueryMode::Editor {
+        input_editor_pane(s)
+    } else if let Some(detail) = s.stack.last().and_then(|f| f.preview.as_ref()) {
+        detail_pane(s, detail)
+    } else {
+        return list.grow(1.);
+    };
+    row()
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .child(list.w(width))
+        .child(el().w(1.).h_full().fill(Color::WHITE.alpha(0.1)))
+        .child(pane)
+}
+
 fn detail_pane(s: &Shell, detail: &CachedDetail) -> El {
     let mut pane = col()
         .key("detail")
@@ -602,7 +809,9 @@ fn detail_pane(s: &Shell, detail: &CachedDetail) -> El {
 }
 
 fn cell_size(s: &Shell, grid: &Grid) -> f32 {
-    let width = if s.stack.last().is_some_and(|f| f.preview.is_some()) {
+    let width = if s.query_mode == QueryMode::Editor
+        || s.stack.last().is_some_and(|f| f.preview.is_some())
+    {
         354.
     } else {
         696.

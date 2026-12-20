@@ -1,5 +1,5 @@
 //! Native clipboard changes and asynchronous write acknowledgements.
-use crate::{Shell, effects::Hide};
+use crate::{Shell, effects::Hide, navigation::QueryMode};
 use rune::{ClipboardContent, Tx, clipboard};
 use sigil_core::{Clip, Event};
 
@@ -78,6 +78,8 @@ impl Shell {
         &mut self,
         content: ClipboardContent,
         feedback: Option<&'static str>,
+        hide: Hide,
+        cut: Option<(Option<u64>, String)>,
         tx: &mut Tx,
     ) {
         let generation = self.generation;
@@ -111,14 +113,22 @@ impl Shell {
                 if s.generation != generation {
                     return;
                 }
+                if let Some((frame_id, expected_text)) = cut
+                    && s.stack.last().map(|f| f.id) == frame_id
+                    && matches!(s.query_mode, QueryMode::Chip { .. })
+                    && s.input.text == expected_text
+                {
+                    s.clear_multiline_chip(tx);
+                }
                 if let Some(message) = feedback {
                     if s.visible {
                         // Preserve explicit feedback returned alongside Copy.
                         let message = s
                             .hud
                             .take()
+                            .filter(|_| hide == Hide::AfterHud)
                             .map_or_else(|| message.into(), |hud| hud.message);
-                        s.feedback(message, Hide::AfterHud, tx);
+                        s.feedback(message, hide, tx);
                     }
                 } else if !s.workers.fixture && !s.visible {
                     crate::os::paste_frontmost(revision);

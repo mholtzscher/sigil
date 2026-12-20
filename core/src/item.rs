@@ -82,6 +82,8 @@ pub enum Run {
 /// Operation executed by the shell.
 #[derive(Clone, Debug)]
 pub enum Effect {
+    /// Open the shell's multiline input editor for the active view.
+    EditInput,
     Open(PathBuf),
     OpenUrl(String),
     Reveal(PathBuf),
