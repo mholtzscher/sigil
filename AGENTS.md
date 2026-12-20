@@ -36,6 +36,21 @@ If a property fails on unmodified code, you may have found a real bug. Replay th
 
 Run `PBT_PROFILE=nightly` (1,000 cases) once on new properties to search deeper.
 
+## Model tests
+
+`model/` holds tear model tests: a binary that drives real sigil code through generated action sequences and checks invariants after every step. Each test is a `tear_host::Host` plus a `tear_host::Test` in its own module, registered in `model/src/main.rs`. Use a model test when actions must overlap (`concurrency` with `tear_host::parallel_round`) or when the next action depends on the live state. Otherwise write a `tear-pbt` stateful property.
+
+Install the CLI at the same tag as `tear-pbt`, then run the models:
+
+```sh
+env -u RUSTUP_TOOLCHAIN cargo install --locked --git https://github.com/anomalyco/tear --tag v0.4.0 tear-cli
+TEAR_DET=1 tear test model/Cargo.toml --runs 200
+```
+
+`TEAR_DET=1` puts `Instant::now` on tear's virtual clock, which `apps-scan` needs to step past its 60-second rescan window. Without it that test never advances time.
+
+A failure prints the shrunk steps and a `replay:` command with a `tpbt1_…` token. Rerun it with `--twice` to confirm it replays identically. Replay with the same environment as the failing run: a token from a `TEAR_DET=1` run, as in CI, needs `TEAR_DET=1` again, because `apps-scan` offers different choices without it. Name every assertion, because the name is the failure's identity. Prove each test can fail the same way as a property: plant the bug in a scratch copy and run `TEAR_DET=1 tear test /tmp/opencode/<name>/model/Cargo.toml` there.
+
 ## Screenshots for UI changes
 
 A UI change is anything that changes what a window draws: views, layout, text, styles, or icons.
