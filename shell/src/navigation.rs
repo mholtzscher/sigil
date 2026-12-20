@@ -82,6 +82,7 @@ impl Shell {
         }
         let mut input = TextEdit::new(query);
         input.focused = true;
+        input.set_single_line(!view.multiline_query());
         self.stack.push(Frame {
             id: self.next_frame_id,
             command,
@@ -97,7 +98,9 @@ impl Shell {
                 .and_then(|cmd| self.revealed_commands.remove(&cmd))
                 .unwrap_or_default(),
         });
-        self.refresh_view();
+        if !self.take_view_query(tx) {
+            self.refresh_view();
+        }
         self.focus_active(tx);
         tx.scroll_to_y("viewport", 0.);
     }
@@ -137,13 +140,33 @@ impl Shell {
             if parent.host.is_active() {
                 parent.view.poll();
             }
-            self.refresh_view();
+            if !self.take_view_query(tx) {
+                self.refresh_view();
+            }
         } else {
             self.project_root();
             self.request();
         }
         self.scroll(tx);
         self.focus_active(tx);
+        true
+    }
+
+    /// Consume only the active frame's replacement, including after a quiet poll.
+    pub(super) fn take_view_query(&mut self, tx: &mut Tx) -> bool {
+        let Some(frame) = self.stack.last_mut().filter(|f| f.host.is_active()) else {
+            return false;
+        };
+        let Some(text) = frame.view.take_query() else {
+            return false;
+        };
+        let mut input = TextEdit::new(text);
+        input.focused = true;
+        input.set_single_line(!frame.view.multiline_query());
+        input.set_secure(self.input.is_secure());
+        input.set_selection(0, input.text.len());
+        self.input = input;
+        self.changed(tx);
         true
     }
 

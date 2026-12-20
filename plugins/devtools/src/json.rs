@@ -1,51 +1,36 @@
-use super::{Operation, Output, Row};
+use super::{Output, Row};
 use serde_json::value::RawValue;
 
 #[cfg(test)]
 mod props;
 
-pub(super) fn run(op: Operation, input: &str) -> Output {
-    use Operation::*;
-    match op {
-        StringifyJson => {
-            let quoted = serde_json::to_string(input).map_err(|e| e.to_string())?;
-            return Ok(vec![Row::json("Stringified JSON", quoted)]);
-        }
-        UnstringifyJson => {
-            let text = serde_json::from_str::<String>(input).map_err(|e| e.to_string())?;
-            let mut row = Row::new("Unstringified text", text);
-            if serde_json::from_str::<&RawValue>(&row.value).is_ok() {
-                row.language = Some("json");
-            }
-            return Ok(vec![row]);
-        }
-        FormatJson | MinifyJson | ValidateJson => {}
-        _ => unreachable!("expected a JSON operation"),
-    }
-
+pub(super) fn run(input: &str) -> Output {
     // RawValue validates the whole document without converting numbers to floats.
     let raw = serde_json::from_str::<&RawValue>(input).map_err(|e| e.to_string())?;
     let mut spacing = Spacing::default();
     let mut tree = parse(&mut raw.get(), 0, &mut spacing)?;
-    if op == ValidateJson {
-        return Ok(vec![Row::json("Valid JSON", input)]);
+    let mut rows = Vec::new();
+    if let Node::Scalar(value) = tree {
+        if let Ok(text) = serde_json::from_str::<String>(input) {
+            let mut row = Row::new("Unstringified text", text);
+            if serde_json::from_str::<&RawValue>(&row.value).is_ok() {
+                row.language = Some("json");
+            }
+            rows.push(row);
+        }
+        rows.push(Row::json("Minified JSON", value));
+        return Ok(rows);
     }
-
     let compact = tree.render("");
     let fits = |width| compact.len() + spacing.fixed + width * spacing.indents <= 256 * 1024;
     let two_spaces = fits(2);
-    if op == FormatJson && !two_spaces {
-        return Err("Formatted JSON exceeds 256 KiB. Try Minify JSON.".into());
-    }
     let four_spaces = fits(4);
     let tabs = fits(1);
-    let mut rows = vec![Row::json("Minified JSON", compact)];
     if two_spaces {
         rows.push(Row::json("Formatted JSON · 2 spaces", tree.render("  ")));
-        if op == FormatJson {
-            rows.swap(0, 1);
-        }
     }
+    let quoted = serde_json::to_string(&compact).map_err(|e| e.to_string())?;
+    rows.push(Row::json("Minified JSON", compact));
     if four_spaces {
         rows.push(Row::json("Formatted JSON · 4 spaces", tree.render("    ")));
     }
@@ -54,8 +39,12 @@ pub(super) fn run(op: Operation, input: &str) -> Output {
     }
     if two_spaces {
         tree.sort_keys();
-        rows.push(Row::json("Sorted keys", tree.render("  ")));
+        let sorted = tree.render("  ");
+        if sorted != rows[0].value {
+            rows.push(Row::json("Sorted keys", sorted));
+        }
     }
+    rows.push(Row::json("Stringified JSON", quoted));
     Ok(rows)
 }
 

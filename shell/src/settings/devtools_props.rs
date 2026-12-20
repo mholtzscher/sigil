@@ -9,17 +9,8 @@ const GROUPS: [(&str, &[&str]); 7] = [
     ("jwt", &["jwt"]),
     ("timestamp", &["timestamp"]),
     ("url", &["url"]),
-    (
-        "json",
-        &[
-            "format-json",
-            "minify-json",
-            "validate-json",
-            "stringify-json",
-            "unstringify-json",
-        ],
-    ),
-    ("base64", &["encode-base64", "decode-base64"]),
+    ("json", &["json"]),
+    ("base64", &["base64"]),
     ("case", &["case"]),
 ];
 

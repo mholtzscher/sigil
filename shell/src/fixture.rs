@@ -609,26 +609,42 @@ pub(crate) fn tool(shell: &mut crate::Shell, command: &'static str) {
         "jwt" => "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMiLCJuYW1lIjoiQWRhIn0.ZGVtbw",
         "timestamp" => "1735689600",
         "url" => "https://docs.example.org/guides/search?q=rust+apps&lang=en#results",
-        "format-json" | "validate-json" | "stringify-json" => {
-            r#"{"name":"Sigil","tools":["JSON","URL"]}"#
+        "json" => {
+            r#"{
+  "name": "Sigil",
+  "tools": ["JSON", "URL"]
+}"#
         }
-        "minify-json" => r#"{ "name": "Sigil", "enabled": true }"#,
-        "unstringify-json" => r#""{\"name\":\"Sigil\"}""#,
-        "encode-base64" => "Hello, Sigil!",
-        "decode-base64" => "SGVsbG8sIFNpZ2lsIQ==",
+        "json-string" => r#""{\"name\":\"Sigil\"}""#,
+        "clipboard" => r#"{"name":"Sigil","enabled":true}"#,
+        "base64" => "SGVsbG8sIFNpZ2lsIQ==",
         "case" => "Search developer tools",
         _ => unreachable!(),
     };
+    if command == "clipboard" {
+        shell.workers.fixture_clipboard.as_ref().unwrap().set_offer(
+            rune::clipboard::ClipboardOffer::new()
+                .mime("text/plain;charset=utf-8", query.as_bytes().to_vec()),
+        );
+    }
     shell.registry.start();
     shell.shown();
     let mut tx = rune::Tx::default();
     assert!(shell.open_command(
         CommandRef {
             plugin: PluginId("devtools"),
-            command: CommandId(command),
+            command: CommandId(match command {
+                "json-string" | "clipboard" => "json",
+                _ => command,
+            }),
         },
         &mut tx
     ));
+    if command == "clipboard" {
+        shell.poll(0.02, &mut tx);
+        assert_eq!(shell.input.text, query);
+        return;
+    }
     shell.input = rune::TextEdit::new(query);
     shell.input.focused = true;
     shell.changed(&mut tx);

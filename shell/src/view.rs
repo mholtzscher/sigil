@@ -27,6 +27,13 @@ fn key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     } else if !s.shortcut(ev, tx) {
         match ev.key {
+            Key::Enter
+                if ev.mods == Default::default()
+                    && s.stack.last().is_some_and(|f| f.view.multiline_query())
+                    && s.input.preedit().is_none() =>
+            {
+                s.submit(tx)
+            }
             Key::Up | Key::Down => {
                 let old = s.list.index;
                 s.list.step(ev.key == Key::Down);
@@ -404,35 +411,55 @@ fn query_header(s: &Shell) -> El {
             }
         })
         .to_owned();
-    let field = text_input(&s.input, type_::TITLE.lh(28.))
+    let multiline = !static_header && frame.is_some_and(|f| f.view.multiline_query());
+    let line_height = if multiline { 20. } else { 28. };
+    let field = text_input(&s.input, type_::TITLE.lh(line_height))
         .key("query")
         .label(prompt.clone())
-        .single_line()
         .read_only(static_header)
-        .grow(1.)
         .color(Color::WHITE)
         .placeholder(prompt, Color::srgb(theme::PLACEHOLDER))
         .on_edit(|s: &mut Shell| &mut s.input)
         .on_input_key(key)
         .on_input_change(Shell::changed)
         .on_submit(Shell::submit);
-    let field = if static_header {
-        field.caret_color(Color::TRANSPARENT)
+    let field = if multiline {
+        col()
+            .key("query-scroll")
+            .grow(1.)
+            .max_h(6. * line_height)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(field.w_full().min_h(line_height))
     } else {
-        field
+        let field = field.single_line().grow(1.);
+        if static_header {
+            field.caret_color(Color::TRANSPARENT)
+        } else {
+            field
+        }
     };
-    row()
-        .h(60.)
-        .px(22.)
-        .center_y()
+    let header = row().px(22.);
+    let header = if multiline {
+        header.py((60. - line_height) / 2.)
+    } else {
+        header.h(60.).center_y()
+    };
+    let label = |text: String| {
+        if multiline {
+            row().h(line_height).center_y().child(muted(text))
+        } else {
+            muted(text)
+        }
+    };
+    header
         .child(if let Some(title) = title {
-            row()
-                .gap(14.)
-                .center_y()
-                .grow(1.)
-                .min_w(0.)
+            let group = row().gap(14.).grow(1.).min_w(0.);
+            let group = if multiline { group } else { group.center_y() };
+            group
                 .child(
-                    muted(format!("‹  {title}")).on_press(|s: &mut Shell, tx: &mut Tx| {
+                    label(format!("‹  {title}")).on_press(|s: &mut Shell, tx: &mut Tx| {
                         s.pop(tx);
                     }),
                 )
@@ -446,7 +473,7 @@ fn query_header(s: &Shell) -> El {
         } else {
             field
         })
-        .child(muted("Esc"))
+        .child(label("Esc".into()))
 }
 fn results(s: &Shell) -> El {
     let list = col().padding(8.).min_h(0.).child(viewport(

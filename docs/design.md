@@ -228,18 +228,35 @@ pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_
 - Every command includes the `dev` keyword. Disabling a tool removes all its commands.
 - Generate UUID v4 (Random) or v7 (Time-ordered). Enter pastes; Cmd+Enter copies. Each action generates
   one fresh lowercase, hyphenated UUID. Keep the `uuid` and `guid` keywords plus `v4`/`random` or `v7`/`time`/`sortable`.
-- Inspect JWT claims locally (unverified), convert timestamps, inspect URLs, encode or decode Base64, and convert case.
-- Format, minify, validate, stringify, or unstringify JSON. `unformat` aliases minify. Formatting and minification
-  change only whitespace outside strings, preserving numeric spelling, string escapes, duplicate keys, and key order.
-  JSON nesting is limited to 64 levels.
+- Six live commands, each with its own keywords:
+  - `jwt` **Inspect JWT** (decode, token, claims). Inspect locally without verifying the signature.
+  - `timestamp` **Convert Timestamp** (unix, epoch, date, time).
+  - `url` **Inspect URL** (parse, uri, query, link).
+  - `json` **JSON** (format, pretty, beautify, indent, minify, unformat, compact, compress, validate, check,
+    lint, stringify, escape, quote, unstringify, unescape, unquote, Format JSON, Minify JSON, Validate JSON,
+    Stringify JSON, Unstringify JSON).
+  - `base64` **Base64** (b64, encode, decode, Encode Base64, Decode Base64).
+  - `case` **Convert Case** (camel, snake, kebab, pascal, uppercase, lowercase).
+- JSON validates up to 64 levels of nesting. Scalars show only **Minified JSON**, preceded by
+  **Unstringified text** for strings. Objects and arrays show **Formatted JSON · 2 spaces**, **Minified JSON**,
+  **Formatted JSON · 4 spaces**, **Formatted JSON · tabs**, **Sorted keys**, then **Stringified JSON**.
+  Omit **Sorted keys** when identical to the two-space result. Omit rows over 256 KiB; **Minified JSON**
+  is always present. Formatting and minification change only whitespace outside strings, preserving numeric
+  spelling, string escapes, duplicate keys, and key order.
+- Base64 shows **Decoded text** first for nonblank input that decodes to clean, nonempty UTF-8. Encode the input as
+  **Standard**, **Standard (unpadded)**, **URL-safe**, and **URL-safe (unpadded)**.
 - `View::detail_language(key)` returns `Some("json")` for JSON results (including unstringified text only when it is valid JSON), decoded JWT header and claims objects, and their nested object and array fields. Scalar JWT fields stay plain.
   Highlighting and line wrapping leave copied and pasted text unchanged.
-- Live views accept up to 64 KiB of input. Type a single line or explicitly choose **Use Clipboard** for multiline
-  input. Results update as you type. Every result has a detail pane. Copy and Paste use the exact value.
-- Clipboard input prefixes section titles with `Clipboard · ` and groups unsectioned results under **Clipboard**.
-  **Use Clipboard** follows all results in its own untitled section.
-- For typed input errors, the primary action **Edit Input** does nothing, preserving the view and input.
-  For clipboard errors, **Use Clipboard Again** rereads the clipboard.
+- Live views accept up to 64 KiB of multiline input. On open, load and select nonempty clipboard text within
+  that limit only if the user hasn't typed and the text meets the tool's criteria. Otherwise leave the input alone.
+  - JWT: valid token.
+  - Timestamp: 9–11 digits, 12–14 digits, digits followed by `ms`, or RFC 3339.
+  - URL: parses with a host.
+  - JSON: valid document starting with `{`, `[`, or `"` after trimming.
+  - Base64: at least four characters, decoding to clean, nonempty UTF-8.
+  - Case: one line, at most 100 bytes, containing a letter.
+- Results update as you type. Every result has a detail pane. Copy and Paste use the exact value.
+  On input errors the primary action **Edit Input** does nothing, preserving the view and input.
 - Show the preview if present, otherwise the value. Inline text must be nonempty, single-line (neither
   `\n` nor `\r`), and non-JSON. Streamer mode masks titles as `<stand-in> ••••••` using only fixed labels.
 - Fixed labels (e.g. **UTC**, **Standard**, **Scheme**, **Decoded header**) serve as the stand-in and
@@ -263,6 +280,10 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   shows the top view's placeholder and its own query; editing calls View::set_query. Escape: close the action panel if
   open, else pop the view (back to root, root query preserved); at root, Escape hides. Backspace on an empty view query also pops.
 - Each frame/poll: call top View::poll(); redraw when true.
+- After push and each poll, check `View::take_query()` only on the top view. Show returned text fully selected,
+  then call `View::set_query`. Drop queued replacements once the user types.
+- `View::multiline_query()` lets the input grow to about six lines. Paste preserves line breaks.
+  Shift+Enter inserts a newline; Enter runs the selected action.
 - Render Screen::List { sections } with section titles; selection by ItemKey within the view; Up/Down/Enter/Cmd+K and
   action shortcuts work exactly like root (same code path; one selection/action implementation for root and views).
   If View::detail(selected) returns Some, show a split: list left (~40%), detail pane right (wrapped text,
