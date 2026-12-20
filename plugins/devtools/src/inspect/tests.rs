@@ -7,7 +7,24 @@ fn jwt_fields() {
         let claims = format!(r#"{{"exp":{n},"iat":{n},"nbf":{n},"sub":"id-{n}"}}"#);
         let token = format!("e30.{}.abc", URL_SAFE_NO_PAD.encode(&claims));
         let rows = run(Operation::InspectJwt, &token).unwrap();
-        assert!(rows[0].label.contains("Signature unverified"));
+        assert_eq!(rows[0].section, Some("Header"));
+        assert!(
+            rows[1..]
+                .iter()
+                .all(|r| r.section == Some("Claims · signature not verified"))
+        );
+        assert!(
+            rows.iter()
+                .map(|r| r.key.as_deref().unwrap_or(r.label))
+                .eq([
+                    "Decoded header",
+                    "Decoded claims",
+                    "exp",
+                    "iat",
+                    "nbf",
+                    "sub"
+                ])
+        );
         assert_eq!(rows[0].value, "{}");
         assert_eq!(rows[1].value, claims);
         for row in &rows[2..5] {
@@ -85,8 +102,20 @@ fn url_pairs() {
             assert_eq!(rows[1].value, "example.org");
             assert_eq!(rows[2].value, "8080");
             assert_eq!(rows[3].value, "/p");
-            assert_eq!(rows[5], Row::new("Query · k", text));
-            assert_eq!(rows[6], Row::new("Query · k", "x y"));
+            assert_eq!(
+                rows[5],
+                Row {
+                    key: Some("k".into()),
+                    ..Row::new("Query parameter", text)
+                }
+            );
+            assert_eq!(
+                rows[6],
+                Row {
+                    key: Some("k".into()),
+                    ..Row::new("Query parameter", "x y")
+                }
+            );
             assert_eq!(rows[7].value, "f");
         },
     )

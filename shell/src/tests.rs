@@ -1436,7 +1436,14 @@ fn devtools_new_results_select_copy_and_require_a_fresh_reveal() {
             };
             let selected = &shell.list.selected().unwrap().data;
             assert_eq!(selected.actions.primary().title, "Copy");
-            assert_eq!(selected.title, "Result ••••••");
+            assert_eq!(
+                selected.title,
+                if json {
+                    "Valid JSON ••••••"
+                } else {
+                    "Decoded text ••••••"
+                }
+            );
             assert_eq!(preview(&shell), ("Hidden in streamer mode", None));
             assert!(shell.shortcut(
                 &KeyEvent {

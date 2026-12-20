@@ -73,7 +73,10 @@ fn jwt(input: &str) -> Output {
     }
     let mut rows = Vec::new();
     let now = Utc::now();
-    for (label, part) in [("Header", header), ("Claims", claims)] {
+    for (section, label, part) in [
+        ("Header", "Decoded header", header),
+        ("Claims · signature not verified", "Decoded claims", claims),
+    ] {
         let text = URL_SAFE_NO_PAD
             .decode(part)
             .ok()
@@ -81,20 +84,28 @@ fn jwt(input: &str) -> Output {
             .ok_or("Expected base64url JWT header and claims")?;
         let fields: BTreeMap<String, &RawValue> = serde_json::from_str(&text)
             .map_err(|_| "JWT header and claims must be JSON objects")?;
-        rows.push(Row::json(format!("{label} · Signature unverified"), &text));
+        rows.push(Row {
+            section: Some(section),
+            ..Row::json(label, &text)
+        });
         if fields.len() > FIELD_LIMIT {
             return Err("Use at most 64 fields per JWT object".into());
         }
         for (key, raw) in fields {
             let value = raw.get();
             let mut row = Row::new(
-                format!("{label} · {key}"),
+                if section == "Header" {
+                    "Header field"
+                } else {
+                    "Claim"
+                },
                 serde_json::from_str::<String>(value).unwrap_or_else(|_| value.into()),
             );
+            row.section = Some(section);
             if value.starts_with(['[', '{']) {
                 row.language = Some("json");
             }
-            if label == "Claims"
+            if section != "Header"
                 && matches!(key.as_str(), "exp" | "iat" | "nbf")
                 && let Ok(seconds) = value.parse::<f64>()
                 && let Some(time) =
@@ -108,6 +119,7 @@ fn jwt(input: &str) -> Output {
                     date
                 });
             }
+            row.key = Some(key);
             rows.push(row);
         }
     }
@@ -128,7 +140,10 @@ fn inspect_url(input: &str) -> Output {
         if let Some(query) = url.query() {
             rows.push(Row::new("Query", query));
             for (key, value) in url.query_pairs().take(FIELD_LIMIT) {
-                rows.push(Row::new(format!("Query · {key}"), value));
+                rows.push(Row {
+                    key: Some(key.into_owned()),
+                    ..Row::new("Query parameter", value)
+                });
             }
         }
         if let Some(fragment) = url.fragment() {
