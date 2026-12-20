@@ -1,4 +1,6 @@
 //! A retained, independently focused settings window. Only plain data crosses windows.
+#[cfg(test)]
+mod aws_props;
 mod desktop;
 #[cfg(test)]
 mod devtools_props;
