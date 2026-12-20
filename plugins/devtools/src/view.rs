@@ -3,6 +3,7 @@ use sigil_core::{
     Action, Clip, Detail, Effect, Host, Icon, Item, ItemKey, Outcome, Payload, Run, Screen,
     Section, Shortcut, View,
 };
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};
 
 #[cfg(test)]
@@ -16,11 +17,8 @@ pub(super) fn open(op: Operation) -> Box<dyn View> {
     let mut view = Tool {
         op,
         pending: None,
-        section: Section {
-            title: None,
-            items: vec![],
-        },
-        previews: vec![],
+        sections: vec![],
+        previews: HashMap::new(),
     };
     view.set_query("");
     Box::new(view)
@@ -29,8 +27,8 @@ pub(super) fn open(op: Operation) -> Box<dyn View> {
 struct Tool {
     op: Operation,
     pending: Option<Receiver<Option<String>>>,
-    section: Section,
-    previews: Vec<Preview>,
+    sections: Vec<Section>,
+    previews: HashMap<ItemKey, Preview>,
 }
 
 struct Preview {
@@ -51,19 +49,24 @@ fn bounded(text: &str, limit: usize) -> String {
 }
 
 impl Tool {
-    fn preview(&self, key: &ItemKey) -> Option<&Preview> {
-        let index = self
-            .section
-            .items
-            .iter()
-            .position(|item| item.key == *key)?;
-        self.previews.get(index)
+    fn group(&mut self, title: Option<&str>) -> &mut Section {
+        if self
+            .sections
+            .last()
+            .is_none_or(|s| s.title.as_deref() != title)
+        {
+            self.sections.push(Section {
+                title: title.map(str::to_owned),
+                items: vec![],
+            });
+        }
+        self.sections.last_mut().unwrap()
     }
 
     fn show(&mut self, input: Option<&str>, clipboard: bool) {
-        self.section.items.clear();
+        self.sections.clear();
         self.previews.clear();
-        self.section.title = (clipboard && input != Some("")).then(|| "Clipboard".into());
+        let source = clipboard.then_some("Clipboard");
         let output = match input {
             None => Err("Copy plain text, then choose Use Clipboard again.".into()),
             Some("") => Ok(vec![]),
@@ -76,44 +79,67 @@ impl Tool {
             Ok(rows) => {
                 for row in rows {
                     let preview = row.preview.as_deref().unwrap_or(&row.value);
-                    self.previews.push(Preview {
+                    let inline = row.language.is_none()
+                        && !preview.is_empty()
+                        && !preview.contains(['\r', '\n']);
+                    // Keys come from input, so a decoded key can contain line breaks.
+                    let key = row.key.as_deref().map(|key| key.replace(['\r', '\n'], " "));
+                    let title = match (key, inline) {
+                        (Some(key), true) => bounded(&format!("{key}: {preview}"), 128),
+                        (Some(key), false) => bounded(&key, 128),
+                        (None, true) => bounded(preview, 128),
+                        (None, false) => row.label.to_owned(),
+                    };
+                    let detail = Preview {
                         text: bounded(preview, PREVIEW_LIMIT),
                         language: row.language,
-                    });
+                    };
                     let clip = Clip::text(row.value);
-                    self.section.items.push(
-                        Item::new(
-                            fresh_key(),
-                            bounded(&row.label, 128),
-                            Action::new("Copy", Effect::Copy(clip.clone())),
-                        )
-                        .icon(Icon::Symbol("terminal"))
-                        .sensitive("Result")
-                        .action(
-                            Action::new("Paste", Effect::Paste(clip))
-                                .shortcut(Shortcut("cmd+enter")),
-                        ),
+                    let mut item = Item::new(
+                        fresh_key(),
+                        title,
+                        Action::new("Copy", Effect::Copy(clip.clone())),
+                    )
+                    .icon(Icon::Symbol("terminal"))
+                    .action(
+                        Action::new("Paste", Effect::Paste(clip)).shortcut(Shortcut("cmd+enter")),
                     );
+                    if inline && row.key.is_none() {
+                        item = item.subtitle(row.label);
+                    }
+                    self.previews.insert(item.key.clone(), detail);
+                    let heading;
+                    let section = match (source, row.section) {
+                        (Some(prefix), Some(name)) => {
+                            heading = format!("{prefix} · {name}");
+                            Some(heading.as_str())
+                        }
+                        _ => row.section.or(source),
+                    };
+                    self.group(section).items.push(item.sensitive(row.label));
                 }
             }
             Err(message) => {
-                self.previews.push(Preview {
-                    text: bounded(&message, PREVIEW_LIMIT),
-                    language: None,
-                });
-                self.section.items.push(
-                    Item::new(
-                        fresh_key(),
-                        bounded(&message, 128),
-                        Action::new("Go Back", Effect::Pop),
-                    )
+                let action = if clipboard {
+                    Action::new("Use Clipboard Again", Payload(READ.into()))
+                } else {
+                    Action::new("Edit Input", Payload("edit".into()))
+                };
+                let item = Item::new(fresh_key(), bounded(&message, 128), action)
                     .icon(Icon::Symbol("warning"))
-                    .sensitive("Input error"),
+                    .sensitive("Input error");
+                self.previews.insert(
+                    item.key.clone(),
+                    Preview {
+                        text: bounded(&message, PREVIEW_LIMIT),
+                        language: None,
+                    },
                 );
+                self.group(source).items.push(item);
             }
         }
         if clipboard {
-            self.section.items.push(
+            self.group(None).items.push(
                 Item::new(
                     fresh_key(),
                     "Use Clipboard",
@@ -142,17 +168,17 @@ impl View for Tool {
 
     fn screen(&self) -> Screen<'_> {
         Screen::List {
-            sections: std::slice::from_ref(&self.section),
+            sections: &self.sections,
         }
     }
 
     fn detail_language(&self, key: &ItemKey) -> Option<&'static str> {
-        self.preview(key)?.language
+        self.previews.get(key)?.language
     }
 
     fn detail(&self, key: &ItemKey) -> Option<Detail> {
         Some(Detail {
-            markdown: self.preview(key)?.text.clone(),
+            markdown: self.previews.get(key)?.text.clone(),
             image: None,
             metadata: vec![],
         })
@@ -160,9 +186,13 @@ impl View for Tool {
 
     fn perform(&mut self, payload: Payload, host: &Host) -> Outcome {
         if &*payload.0 == READ
-            && self.section.items.last().is_some_and(
-                |i| matches!(&i.actions.primary().run, Run::Plugin(p) if p == &payload),
-            )
+            && self
+                .sections
+                .last()
+                .and_then(|s| s.items.last())
+                .is_some_and(
+                    |i| matches!(&i.actions.primary().run, Run::Plugin(p) if p == &payload),
+                )
         {
             let (tx, rx) = mpsc::channel();
             self.pending = Some(rx);

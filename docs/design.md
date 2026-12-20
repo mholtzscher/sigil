@@ -235,7 +235,20 @@ pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_
 - `View::detail_language(key)` returns `Some("json")` for JSON results (including unstringified text only when it is valid JSON), decoded JWT header and claims objects, and their nested object and array fields. Scalar JWT fields stay plain.
   Highlighting and line wrapping leave copied and pasted text unchanged.
 - Live views accept up to 64 KiB of input. Type a single line or explicitly choose **Use Clipboard** for multiline
-  input. Results update as you type. Copy or paste the result.
+  input. Results update as you type. Every result has a detail pane. Copy and Paste use the exact value.
+- Clipboard input prefixes section titles with `Clipboard · ` and groups unsectioned results under **Clipboard**.
+  **Use Clipboard** follows all results in its own untitled section.
+- For typed input errors, the primary action **Edit Input** does nothing, preserving the view and input.
+  For clipboard errors, **Use Clipboard Again** rereads the clipboard.
+- Show the preview if present, otherwise the value. Inline text must be nonempty, single-line (neither
+  `\n` nor `\r`), and non-JSON. Streamer mode masks titles as `<stand-in> ••••••` using only fixed labels.
+- Fixed labels (e.g. **UTC**, **Standard**, **Scheme**, **Decoded header**) serve as the stand-in and
+  subtitle for inline titles. Otherwise show the label alone as the title and keep the same stand-in.
+- Input keys use `key: value` for inline titles or just the key otherwise, with no subtitle. Stand-ins are
+  **Header field** for JWT header fields, **Claim** for JWT claims, and **Query parameter** for URL query parameters.
+- JWT sections **Header** and **Claims · signature not verified** start with **Decoded header** and
+  **Decoded claims** JSON respectively, then one row per field. Previews for `exp`, `iat`, and `nbf`
+  show dates, plus expiry status for `exp`. Copy uses the raw number.
 
 ## Toolchain note
 The user's environment sets RUSTUP_TOOLCHAIN=1.100.1, which overrides rust-toolchain.toml. Run every cargo command

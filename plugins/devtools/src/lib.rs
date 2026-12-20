@@ -69,7 +69,10 @@ enum Operation {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Row {
-    label: String,
+    section: Option<&'static str>,
+    /// Safe to display while masked. Input-derived names belong in key.
+    label: &'static str,
+    key: Option<String>,
     /// Exact text to copy.
     value: String,
     /// Plain text detail when it differs from the copied value.
@@ -78,16 +81,18 @@ struct Row {
 }
 
 impl Row {
-    fn json(label: impl Into<String>, value: impl Into<String>) -> Self {
+    fn json(label: &'static str, value: impl Into<String>) -> Self {
         Self {
             language: Some("json"),
             ..Self::new(label, value)
         }
     }
 
-    fn new(label: impl Into<String>, value: impl Into<String>) -> Self {
+    fn new(label: &'static str, value: impl Into<String>) -> Self {
         Self {
-            label: label.into(),
+            label,
+            key: None,
+            section: None,
             value: value.into(),
             preview: None,
             language: None,
