@@ -96,6 +96,14 @@ fn spec() -> AppSpec<Shell> {
             ("gif-grid", |s| fixture::scene(s, "gif-grid")),
             ("gif-error", |s| fixture::scene(s, "gif-error")),
             ("gif-nokey", |s| fixture::scene(s, "gif-nokey")),
+            ("aws-environments", |s| {
+                fixture::scene(s, "aws-environments")
+            }),
+            ("aws-unconfigured", |s| {
+                fixture::scene(s, "aws-unconfigured")
+            }),
+            ("aws-waiting", |s| fixture::scene(s, "aws-waiting")),
+            ("aws-error", |s| fixture::scene(s, "aws-error")),
             ("github-repos", |s| fixture::scene(s, "github-repos")),
             ("github-prs", |s| fixture::scene(s, "github-prs")),
             ("github-nokey", |s| fixture::scene(s, "github-nokey")),

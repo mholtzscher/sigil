@@ -341,6 +341,9 @@ pub(crate) fn scene(shell: &mut crate::Shell, name: &str) {
         }),
         shell.workers.cache_dir().join("gifs"),
     )));
+    if name.starts_with("aws-") {
+        plugins.push(Arc::new(aws_scene(name)));
+    }
     if name.starts_with("github-") {
         if name == "github-repos" {
             let dir = shell.registry.host(PluginId("github")).data_dir();
@@ -410,6 +413,63 @@ keyword = "issues"
     *shell = crate::Shell::with_workers(None, plugins, vec![], shell.workers.clone());
     shell.icon_scene = name == "icons";
     shell.shown();
+    if name.starts_with("aws-") {
+        shell.registry.start();
+        assert!(shell.open_command(
+            CommandRef {
+                plugin: PluginId("aws"),
+                command: CommandId("environments"),
+            },
+            &mut rune::Tx::default(),
+        ));
+    }
+}
+
+fn aws_scene(name: &str) -> sigil_aws::Aws {
+    use sigil_aws::{
+        Account, AuthProgress, Aws, Catalog, Error, Settings, SyncPhase, SyncSnapshot,
+    };
+    let phase = match name {
+        "aws-unconfigured" => SyncPhase::Unconfigured,
+        "aws-waiting" => SyncPhase::WaitingForBrowser(AuthProgress {
+            user_code: "ABCD-EFGH".into(),
+            verification_uri_complete: "https://signin.example/device?user_code=ABCD-EFGH".into(),
+            expires_at_unix: 2_000_000_000,
+        }),
+        "aws-error" => SyncPhase::Failed(Error::ExpiredToken),
+        "aws-environments" => SyncPhase::Idle,
+        _ => unreachable!(),
+    };
+    let mut settings = Settings::default();
+    if phase != SyncPhase::Unconfigured {
+        settings.start_url = Some("https://acme.awsapps.com/start".into());
+        settings.region = Some("us-east-1".into());
+    }
+    let catalog = matches!(phase, SyncPhase::Idle | SyncPhase::Failed(_)).then(|| {
+        let portal = settings.portal().unwrap();
+        let account = |id: &str, name: &str| Account {
+            account_id: id.into(),
+            account_name: name.into(),
+            email_address: format!("{name}@example.com"),
+        };
+        Catalog {
+            version: sigil_aws::CATALOG_VERSION,
+            start_url: portal.start_url,
+            region: portal.region,
+            synced_at_unix: 1_798_000_000,
+            environments: sigil_aws::build_environments(vec![
+                (
+                    account("111122223333", "staging"),
+                    vec!["PowerUserAccess".into()],
+                ),
+                (
+                    account("222233334444", "production"),
+                    vec!["ReadOnlyAccess".into(), "AdministratorAccess".into()],
+                ),
+            ]),
+        }
+    });
+    Aws::with_snapshot(settings, SyncSnapshot { phase, catalog })
 }
 
 struct DemoScripts;

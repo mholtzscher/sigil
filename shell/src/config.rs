@@ -13,6 +13,7 @@ pub(crate) struct Config {
     pub hotkey: String,
     pub hotkeys: HashMap<String, String>,
     pub clipboard: sigil_clipboard::Settings,
+    pub aws: Option<sigil_aws::Settings>,
     pub devtools: Option<sigil_devtools::Config>,
     pub gif: Option<sigil_gif::Settings>,
     pub github: Option<sigil_github::Settings>,
@@ -47,6 +48,7 @@ impl Default for Config {
             hotkey: "alt+space".into(),
             hotkeys: HashMap::new(),
             clipboard: Default::default(),
+            aws: Some(Default::default()),
             devtools: Some(Default::default()),
             gif: Some(Default::default()),
             github: Some(Default::default()),
@@ -157,6 +159,7 @@ impl Config {
                             }
                         }
                         "devtools" => config.devtools = decode(&id, settings, &mut config),
+                        "aws" => config.aws = decode(&id, settings, &mut config),
                         "gif" => config.gif = decode(&id, settings, &mut config),
                         "github" => config.github = decode(&id, settings, &mut config),
                         "emoji" => config.emoji = decode(&id, settings, &mut config),
@@ -270,6 +273,8 @@ fn decode<T: serde::de::DeserializeOwned>(
         .map_err(|e| {
             let message = if id == "github" {
                 "Invalid GitHub settings. Check the token, organizations and refresh interval."
+            } else if id == "aws" {
+                "Invalid AWS settings. Check the start URL and region."
             } else if id == "gif"
                 && e.message() != "expected an ISO alpha-2 locale (two ASCII letters)"
             {
@@ -459,5 +464,100 @@ mod tests {
                 [index == 0, index == 1, index == 2]
             );
         }
+    }
+
+    #[test]
+    fn aws_config_normalizes_portal_and_respects_switch() {
+        let config = Config::parse(
+            "[plugins.aws]\nenabled=false\nstart_url='https://acme.awsapps.com/start/'\nregion='us-east-1'\ndefault_console_region='eu-west-1'",
+        );
+        assert!(config.errors.is_empty());
+        assert!(!config.enabled("aws"));
+        let aws = config.aws.unwrap();
+        assert_eq!(
+            aws.start_url.as_deref(),
+            Some("https://acme.awsapps.com/start")
+        );
+        assert_eq!(aws.region.as_deref(), Some("us-east-1"));
+        assert_eq!(aws.default_console_region.as_deref(), Some("eu-west-1"));
+    }
+
+    #[tear_pbt::test]
+    fn malformed_aws_section_isolated() {
+        use sigil_core::Plugin;
+        use tear_pbt::prelude::*;
+
+        let manifests = [sigil_clipboard::Clipboard::new(Default::default()).manifest()];
+        let invalid =
+            "[plugins.aws] disabled: Invalid AWS settings. Check the start URL and region.";
+        let bad_switch = "[plugins.aws] enabled must be a boolean";
+        let aws = gens::constant_from([
+            (
+                "[plugins]\naws='bad'",
+                "[plugins.aws] disabled: expected a table",
+            ),
+            (
+                "[plugins.aws]\nstart_url='http://acme.awsapps.com/start'",
+                invalid,
+            ),
+            (
+                "[plugins.aws]\nstart_url='https://acme.awsapps.com/start?q=1'",
+                invalid,
+            ),
+            (
+                "[plugins.aws]\nstart_url='https://acme.awsapps.com/start#private'",
+                invalid,
+            ),
+            ("[plugins.aws]\nregion='US-EAST-1'", invalid),
+            (
+                "[plugins.aws]\ndefault_console_region='bad region'",
+                invalid,
+            ),
+            ("[plugins.aws]\nextra=1", invalid),
+            ("[plugins.aws]\nenabled=1", bad_switch),
+        ]);
+        property(
+            (
+                aws,
+                gens::vec(
+                    gens::constant_from(["com.example.private", "org.example.secret"]),
+                    1..=3,
+                ),
+                gens::constant_from([1u32, 50, 100]),
+                gens::constant_from(["ctrl+h", "cmd+j"]),
+                gens::u64_range(5..=20),
+            ),
+            |_, ((section, expected), apps, limit, key, minutes)| {
+                let config = Config::parse(&format!(
+                    "{section}
+                [plugins.clipboard]
+                ignore_apps={apps:?}
+                max_entries={limit}
+                [hotkeys]
+                'clipboard.history'='{key}'
+                [plugins.github]
+                refresh_minutes={minutes}"
+                ));
+                assert_eq!(
+                    config.section_errors.get("aws").map(String::as_str),
+                    Some(expected)
+                );
+                assert_eq!(config.errors, [expected]);
+                if expected == bad_switch {
+                    assert!(!config.enabled("aws"));
+                } else {
+                    assert!(config.aws.is_none());
+                }
+                assert_eq!(config.clipboard.ignore_apps, apps);
+                assert_eq!(config.clipboard.max_entries, Some(limit));
+                assert!(config.capture_enabled(&manifests));
+                assert_eq!(config.hotkeys["clipboard.history"], key);
+                assert!(config.enabled("github"));
+                assert_eq!(config.github.unwrap().refresh_minutes, minutes);
+            },
+        )
+        .slow_case_ms(Some(10_000))
+        .total_generation_timeout_ms(Some(120_000))
+        .check();
     }
 }

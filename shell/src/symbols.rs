@@ -49,6 +49,7 @@ impl Symbols {
             "trash" => glyph!("trash", 0xa05155),
             "warning" => glyph!("triangle-exclamation-point", 0xb05e39),
             "key" => glyph!("key-round", 0x927337),
+            "cloud" => glyph!("cloud", 0xb86b2a),
             _ => return None,
         };
         let mut images = self.0.borrow_mut();
