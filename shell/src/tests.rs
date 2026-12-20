@@ -52,6 +52,57 @@ fn uuid_search_shows_both_generators() {
     }
 }
 
+#[tear_pbt::test]
+fn command_titles_keep_transparent_backgrounds_during_navigation() {
+    use rune::Color;
+    use tear_pbt::prelude::*;
+
+    property(gens::vec(gens::bool(), 1..=4), |_, moves| {
+        let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+        rt.frame(0.);
+        rt.key(Key::Text("dev".into()).into());
+        rt.frame(0.2);
+        for up in moves {
+            let title = rt.state.list.selected().unwrap().data.title.clone();
+            rt.key(if up { Key::Up } else { Key::Down }.into());
+            rt.frame(0.03);
+            let outgoing = rt
+                .elements()
+                .into_iter()
+                .find(|el| el.text.as_ref() == Some(&title))
+                .expect("outgoing command title");
+            assert_eq!(outgoing.fill.a, 0., "{title}: {:?}", outgoing.fill);
+        }
+
+        rt.frame(1.);
+        let elements = rt.elements();
+        let selected = &rt.state.list.selected().unwrap().data.title;
+        let [_, y, _, h] = elements
+            .iter()
+            .find(|el| el.text.as_ref() == Some(selected))
+            .expect("selected command title")
+            .rect;
+        let center = y + h / 2.;
+        let spans_title = |[_, y, _, h]: [f32; 4]| y <= center && center < y + h;
+        let row = elements
+            .iter()
+            .find(|el| el.fill == Color::srgb(theme::SELECTION) && spans_title(el.rect))
+            .expect("selected row background");
+        assert!(
+            elements.iter().any(|el| {
+                el.fill == Color::srgb(theme::ACCENT)
+                    && el.rect[0] == row.rect[0]
+                    && el.rect[2] == 3.
+                    && spans_title(el.rect)
+            }),
+            "missing leading rail for {selected}"
+        );
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
 #[test]
 fn fixture_search_and_actions() {
     let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));

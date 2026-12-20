@@ -165,16 +165,6 @@ fn item_row(s: &Shell, i: usize) -> El {
         .px(12.)
         .radius(8.)
         .child(icon(s, item));
-    if s.list.index == i {
-        line = line.fill(Color::srgb(theme::SELECTION)).child(
-            el().w(3.).radius(1.5).fill(Color::srgb(theme::ACCENT)).pin(
-                Some(0.),
-                Some(8.),
-                None,
-                Some(8.),
-            ),
-        );
-    }
     let title = text(item.title.clone())
         .font(type_::BODY)
         .color(Color::WHITE)
@@ -211,6 +201,16 @@ fn item_row(s: &Shell, i: usize) -> El {
             line = line.child(muted(sub));
         }
         line = line.child(spacer()).child(info);
+    }
+    if s.list.index == i {
+        line = line.fill(Color::srgb(theme::SELECTION)).child(
+            el().w(3.).radius(1.5).fill(Color::srgb(theme::ACCENT)).pin(
+                Some(0.),
+                Some(8.),
+                None,
+                Some(8.),
+            ),
+        );
     }
     line.on_press(activate(i))
 }
