@@ -1,4 +1,7 @@
 //! Find and stop processes owned by the current user.
+mod ports;
+#[cfg(all(test, target_os = "linux"))]
+mod ports_props;
 mod scan;
 mod view;
 

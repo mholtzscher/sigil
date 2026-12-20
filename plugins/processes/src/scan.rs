@@ -1,5 +1,4 @@
-use listeners::{Protocol, SocketState};
-use std::collections::HashMap;
+use crate::ports;
 use sysinfo::{
     Pid, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind,
 };
@@ -44,24 +43,12 @@ pub(super) fn scan(exclude: u32) -> Result<Vec<Row>, String> {
             .with_exe(UpdateKind::Always)
             .with_cmd(UpdateKind::Always),
     );
-    let mut ports = HashMap::<u32, Vec<u16>>::new();
-    for listener in listeners::get_all().unwrap_or_default() {
-        if listener.protocol == Protocol::TCP && listener.state == SocketState::Listen {
-            ports
-                .entry(listener.process.pid)
-                .or_default()
-                .push(listener.socket.port());
-        }
-    }
     let mut rows = Vec::new();
     for (id, process) in system.processes() {
         let pid = id.as_u32();
         if pid == 0 || pid == exclude || !owned(process) || !live(process) {
             continue;
         }
-        let mut ports = ports.remove(&pid).unwrap_or_default();
-        ports.sort_unstable();
-        ports.dedup();
         rows.push(Row {
             pid,
             start: process.start_time(),
@@ -86,9 +73,16 @@ pub(super) fn scan(exclude: u32) -> Result<Vec<Row>, String> {
                 .map(|arg| arg.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join(" "),
-            ports,
+            ports: Vec::new(),
             memory: process.memory(),
         });
+    }
+    let pids: Vec<_> = rows.iter().map(|row| row.pid).collect();
+    let mut ports = ports::listening(&pids);
+    for row in &mut rows {
+        row.ports = ports.remove(&row.pid).unwrap_or_default();
+        row.ports.sort_unstable();
+        row.ports.dedup();
     }
     rows.sort_by_cached_key(|row| (row.ports.is_empty(), row.name.to_lowercase(), row.pid));
     Ok(rows)
