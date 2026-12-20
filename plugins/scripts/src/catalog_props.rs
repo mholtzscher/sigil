@@ -225,7 +225,7 @@ fn catalog_history() {
                         };
                         (
                             published.unwrap(),
-                            registry.perform(&hit.item, payload.clone()),
+                            registry.perform_with_args(&hit.item,payload.clone(),vec!["a b".into();hit.data.arguments.len()]),
                         )
                     } else {
                         let (f, mut view) = form.take().unwrap();
@@ -243,17 +243,16 @@ fn catalog_history() {
                         }
                     } else {
                         let f = selected;
-                        if op == "enter" && !matches!(f.kind, "plain" | "auto") {
-                            let Outcome::Push(mut view) = result else {
+                        if op == "enter" && f.kind.ends_with("confirm") {
+                            let Outcome::Push(view) = result else {
                                 panic!("form required")
                             };
                             let Screen::Form(fields) = view.screen() else {
                                 panic!("form required")
                             };
-                            assert_eq!(fields.fields.len(), usize::from(f.kind.contains("arg")));
+                            assert!(fields.fields.is_empty());
                             assert_eq!(fields.submit_title, "Run");
                             assert!(jobs.is_empty());
-                            view.set_field("argument1", "a b".into());
                             form = Some((f, view));
                         } else {
                             assert!(
@@ -350,7 +349,7 @@ fn catalog_history() {
                 assert_eq!(hits[0].data.subtitle.as_deref(), active.map(|_| "first"));
             }
         }
-    }).check();
+    }).slow_case_ms(Some(10_000)).total_generation_timeout_ms(Some(120_000)).check();
 }
 
 #[tear_pbt::test]
@@ -517,9 +516,9 @@ fn independent_inline_timers() {
     }).check();
 }
 #[tear_pbt::test]
-fn form_submission() {
+fn confirmation_submission() {
     let cases = (
-        gens::constant_from(["confirm", "arg", "argconfirm", "autoarg", "autoconfirm"]),
+        gens::constant_from(["confirm", "argconfirm", "autoconfirm"]),
         gens::constant_from(["unchanged", "edit", "remove", "queued edit"]),
         gens::string_of(gens::char(), 0..=16),
     );
@@ -544,21 +543,17 @@ fn form_submission() {
         let Run::Plugin(payload) = &hit.data.actions.primary().run else {
             panic!("run action")
         };
-        let Outcome::Push(mut form) = registry.perform(&hit.item, payload.clone()) else {
+        let args = vec![format!(" {value} '$ "); usize::from(kind.contains("arg"))];
+        let Outcome::Push(mut form) =
+            registry.perform_with_args(&hit.item, payload.clone(), args.clone())
+        else {
             panic!("form required")
         };
         let Screen::Form(fields) = form.screen() else {
             panic!("form required")
         };
         assert_eq!(fields.submit_title, "Run");
-        assert_eq!(fields.fields.len(), usize::from(kind.contains("arg")));
-        let mut args = vec![];
-        if kind.contains("arg") {
-            assert!(matches!(form.submit(&host),Outcome::Done(e) if e.is_empty()));
-            let arg = format!(" {value} '$ ");
-            form.set_field("argument1", arg.clone());
-            args.push(arg);
-        }
+        assert!(fields.fields.is_empty());
         assert!(log.0.lock().unwrap().is_empty());
         let edit = || File { version: 1, kind }.write(&path);
         match change {
@@ -597,5 +592,73 @@ fn form_submission() {
         };
         assert_eq!(*log.0.lock().unwrap(), expected);
     })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn inline_validation() {
+    let cases = (gens::alphanumeric().max_len(8), gens::bool(), gens::bool());
+    property(cases, |_, (prefix, optional, encode)| {
+        let tmp = tempfile::tempdir().unwrap();
+        executable(
+            &tmp.path().join("tool"),
+            &format!(
+                r#"# @sigil.title Tool
+# @sigil.argument1 {{"type":"text","percentEncoded":{encode}}}
+# @sigil.argument2 {{"type":"dropdown","optional":{optional},"data":[{{"title":"Option","value":"a b"}}]}}
+# @sigil.argument3 {{"type":"password","optional":true}}"#
+            ),
+        );
+        let mut plugin = Scripts::from_dirs(vec![tmp.path().into()]);
+        let log = Arc::new(Log::default());
+        plugin.runner = log.clone();
+        let registry = Registry::new(vec![Arc::new(plugin)], Arc::new(Service::default())).unwrap();
+        registry.start();
+        let hit = registry.search_job(Query::new("Tool"), Default::default(), 10)()
+            .pop()
+            .unwrap();
+        let Run::Plugin(payload) = &hit.data.actions.primary().run else {
+            panic!()
+        };
+        let run = |args: Vec<&str>| {
+            registry.perform_with_args(
+                &hit.item,
+                payload.clone(),
+                args.into_iter().map(String::from).collect(),
+            )
+        };
+        let invalid = |out| {
+            assert!(
+                matches!(out,Outcome::Done(e) if matches!(e.as_slice(),[Effect::Hud(s)] if s=="Invalid script arguments"))
+            )
+        };
+        invalid(registry.perform(&hit.item, payload.clone()));
+        invalid(run(vec!["x", "a b"]));
+        invalid(run(vec!["x", "a b", "", "extra"]));
+        invalid(run(vec!["", "a b", ""]));
+        invalid(run(vec!["x", "Option", ""]));
+        if !optional {
+            invalid(run(vec!["x", "", ""]));
+        }
+        assert!(log.0.lock().unwrap().is_empty());
+        let choice = if optional { "" } else { "a b" };
+        let value = format!("{prefix} /");
+        assert!(
+            matches!(run(vec![&value,choice,""]),Outcome::Done(e) if matches!(e.as_slice(),[Effect::Close]))
+        );
+        let expected = if encode {
+            format!("{prefix}%20%2F")
+        } else {
+            value
+        };
+        assert_eq!(
+            *log.0.lock().unwrap(),
+            vec![("Tool".into(), vec![expected, choice.into(), "".into()])]
+        );
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }

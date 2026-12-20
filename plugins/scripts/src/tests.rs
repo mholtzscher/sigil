@@ -147,7 +147,12 @@ fn run(extra: &str, runner: Arc<Fake>, host: &Host) -> Outcome {
         "test",
         &format!("# @raycast.title Test\n{extra}"),
     );
-    view::open(Arc::new(read_script(path).unwrap()), manual(runner), host)
+    view::run_with_args(
+        Arc::new(read_script(path).unwrap()),
+        manual(runner),
+        vec![],
+        host,
+    )
 }
 fn pushed(o: Outcome) -> Box<dyn View> {
     let Outcome::Push(v) = o else {
@@ -340,39 +345,52 @@ fn list_actions_filter_and_invalid_output() {
 }
 
 #[tear_pbt::test]
-fn form_validation_and_encoded_argv() {
+fn inline_encoded_argv() {
     let (host, _) = host();
     let runner = Fake::new("", Ok(0));
-    let mut v = pushed(run(
-        r#"# @raycast.argument1 {"type":"text","placeholder":"Query","percentEncoded":true}
- // @sigil.argument2 {"type":"password","optional":true}
- -- @sigil.argument3 {"type":"dropdown","data":[{"title":"First","value":"a"},{"title":"Second","value":"b"}]}"#,
-        runner.clone(),
-        &host,
-    ));
-    v.submit(&host);
-    assert!(runner.calls.lock().unwrap().is_empty());
-    let Screen::Form(f) = v.screen() else {
-        panic!()
-    };
-    assert!(f.fields[0].error.is_some());
-    assert_eq!(f.fields[0].placeholder, "Query");
-    assert!(f.fields[1].error.is_none());
-    assert!(matches!(f.fields[1].kind, FieldKind::Password));
-    assert_eq!(f.fields[2].value, "a");
-    assert!(
-        matches!(&f.fields[2].kind,FieldKind::Dropdown(rows) if rows[1]==("b".into(),"Second".into()))
+    let path = executable(
+        runner.dir.path(),
+        "tool",
+        r#"# @sigil.title Tool
+# @raycast.argument1 {"type":"text","percentEncoded":true}
+# @sigil.argument2 {"type":"password","optional":true}
+# @sigil.argument3 {"type":"dropdown","data":[{"title":"Second","value":"b"}]}"#,
     );
-    v.set_field("argument1", "é /?-._~".into());
-    v.set_field("argument3", "bad".into());
-    v.submit(&host);
-    assert!(runner.calls.lock().unwrap().is_empty());
-    v.set_field("argument3", "b".into());
-    v.submit(&host);
+    view::run_with_args(
+        Arc::new(read_script(path).unwrap()),
+        manual(runner.clone()),
+        vec!["é /?-._~".into(), "".into(), "b".into()],
+        &host,
+    );
     assert_eq!(
         runner.calls.lock().unwrap()[0],
         ["%C3%A9%20%2F%3F-._~", "", "b"]
     );
+}
+
+#[test]
+fn confirmation_cannot_reuse_password_after_output_is_popped() {
+    let (host, _) = host();
+    let runner = Fake::new("", Ok(0));
+    let path = executable(
+        runner.dir.path(),
+        "tool",
+        r#"# @sigil.title Tool
+# @sigil.mode fullOutput
+# @sigil.needsConfirmation true
+# @sigil.argument1 {"type":"password"}"#,
+    );
+    let mut confirm = pushed(view::run_with_args(
+        Arc::new(read_script(path).unwrap()),
+        manual(runner.clone()),
+        vec!["secret".into()],
+        &host,
+    ));
+    drop(pushed(confirm.submit(&host)));
+    assert!(
+        matches!(confirm.submit(&host), Outcome::Done(e) if matches!(e.as_slice(), [Effect::Pop]))
+    );
+    assert_eq!(*runner.calls.lock().unwrap(), [vec!["secret"]]);
 }
 
 #[tear_pbt::test]
@@ -551,8 +569,15 @@ fn timer_refresh_rescan_and_revalidation() {
             let Run::Plugin(payload) = &hits[0].data.actions.primary().run else {
                 panic!()
             };
-            let v = pushed(registry.perform(&hits[0].item, payload.clone()));
-            assert!(matches!(v.screen(), Screen::Form(_)));
+            let outcome = registry.perform(&hits[0].item, payload.clone());
+            if change == "args" {
+                assert_eq!(hits[0].data.arguments.len(), 1);
+                assert!(
+                    matches!(outcome, Outcome::Done(e) if matches!(e.as_slice(), [Effect::Hud(s)] if s == "Invalid script arguments"))
+                );
+            } else {
+                assert!(matches!(pushed(outcome).screen(), Screen::Form(f) if f.fields.is_empty()));
+            }
             assert_eq!(runner.calls.lock().unwrap().len(), 2);
         }
     }
@@ -583,9 +608,10 @@ fn bounded_tail_and_throttled_wakes() {
         "test",
         "# @sigil.title Test\n# @sigil.mode fullOutput",
     );
-    let mut v = pushed(view::open(
+    let mut v = pushed(view::run_with_args(
         Arc::new(read_script(path).unwrap()),
         manual(Arc::new(Flood)),
+        vec![],
         &host,
     ));
     let wakes = services.1.load(Ordering::Relaxed);
@@ -621,9 +647,10 @@ fn expand_home_and_report_missing_directory() {
     );
     let script = read_script(path).unwrap();
     let (host, services) = host();
-    view::open(
+    view::run_with_args(
         Arc::new(script),
         manual(Arc::new(Process(Duration::from_secs(10)))),
+        vec![],
         &host,
     );
     let want = format!(
@@ -730,10 +757,9 @@ fn manual_activation_and_submit_recheck_the_selected_script() {
         let activate = || registry.perform(&hit.item, payload.clone());
         let version = registry.catalog_version();
         let host = registry.host(hit.item.plugin);
-        let mut form = (!extra.is_empty()).then(|| pushed(activate()));
-        if let Some(v) = &mut form {
-            v.set_field("argument1", "secret".into());
-        }
+        let mut form = extra
+            .contains("needsConfirmation")
+            .then(|| pushed(activate()));
         let replacement = "# @sigil.title Revised\n# @sigil.needsConfirmation true\n# @sigil.argument1 {\"type\":\"password\"}";
         let mut queued = None;
         match change {
@@ -777,10 +803,13 @@ fn manual_activation_and_submit_recheck_the_selected_script() {
             let Run::Plugin(current) = &revised.data.actions.primary().run else {
                 panic!()
             };
-            let v = pushed(registry.perform(&revised.item, current.clone()));
-            assert!(
-                matches!(v.screen(),Screen::Form(f) if matches!(f.fields[0].kind,FieldKind::Password))
-            );
+            assert_eq!(revised.data.arguments[0].kind, FieldKind::Password);
+            let v = pushed(registry.perform_with_args(
+                &revised.item,
+                current.clone(),
+                vec!["secret".into()],
+            ));
+            assert!(matches!(v.screen(),Screen::Form(f) if f.fields.is_empty()));
         }
     }
 }

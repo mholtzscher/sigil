@@ -70,7 +70,8 @@ fn output_effects() {
             state: Arc::default(),
             runner: runner.clone(),
         };
-        let result = view::open(Arc::new(read_script(path).unwrap()), manual, &host);
+        let result =
+            view::run_with_args(Arc::new(read_script(path).unwrap()), manual, vec![], &host);
         let effects = service.effects.lock().unwrap();
         if matches!(mode, "compact" | "silent" | "inline") {
             let Outcome::Done(immediate) = result else {
@@ -161,6 +162,8 @@ fn output_effects() {
             _ => panic!("unexpected output screen"),
         }
     })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
 }
 

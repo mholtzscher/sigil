@@ -39,6 +39,14 @@ pub struct Argument {
     pub data: Vec<OptionData>,
 }
 
+#[derive(Deserialize)]
+struct RawArgument {
+    #[serde(default)]
+    secure: bool,
+    #[serde(flatten)]
+    argument: Argument,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Header {
     pub schema: Option<u32>,
@@ -105,7 +113,12 @@ pub fn parse(text: &str) -> Result<Header, &'static str> {
             if i != args.len() {
                 return Err("missing preceding argument");
             }
-            let arg: Argument = serde_json::from_str(value).map_err(|_| "invalid argument")?;
+            let mut raw: RawArgument =
+                serde_json::from_str(value).map_err(|_| "invalid argument")?;
+            if raw.secure && raw.argument.kind == Kind::Text {
+                raw.argument.kind = Kind::Password;
+            }
+            let arg = &raw.argument;
             if arg.kind == Kind::Dropdown
                 && (arg.data.is_empty()
                     || arg
@@ -115,7 +128,7 @@ pub fn parse(text: &str) -> Result<Header, &'static str> {
             {
                 return Err("invalid dropdown");
             }
-            args.push(arg);
+            args.push(raw.argument);
         }
     }
     Ok(Header {
