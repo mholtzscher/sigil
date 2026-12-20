@@ -42,12 +42,13 @@ pub struct CommandRef { pub plugin: PluginId, pub command: CommandId }
 pub struct Payload(pub Arc<str>);                // plugin-defined opaque string
 
 // items
+pub struct Argument { pub placeholder: String, pub optional: bool, pub kind: FieldKind }
 pub struct Item {
     pub key: ItemKey, pub title: String, pub subtitle: Option<String>,
     pub keywords: Vec<String>, pub icon: Icon, pub accessories: Vec<Accessory>,
-    pub actions: Actions,
+    pub arguments: Vec<Argument>, pub actions: Actions,
 }
-// builder: Item::new(key, title, primary: Action) -> Item; .subtitle(..) .keyword(..) .icon(..) .accessory(..) .action(more)
+// builder: Item::new(key, title, primary: Action) -> Item; .subtitle(..) .keyword(..) .icon(..) .accessory(..) .arguments(..) .action(more)
 pub struct Actions { primary: Action, rest: Vec<Action> }   // non-empty by construction; primary(), iter(), len()
 pub struct Action { pub title: Cow<'static, str>, pub shortcut: Option<Shortcut>, pub run: Run }
 // Action::new(title, impl Into<Run>) ; .shortcut(Shortcut)
@@ -86,6 +87,7 @@ pub trait Plugin: Send + Sync + 'static {
     fn suggest(&self, q: &Query) -> Vec<Item> { Vec::new() }   // runs OFF the UI thread inside the search job
     fn open(&self, cmd: &CommandId, host: Host) -> Option<Box<dyn View>> { None }
     fn perform(&self, p: Payload, host: &Host) -> Outcome { Outcome::Done(Vec::new()) }
+    fn perform_with_args(&self, p: Payload, _args: Vec<String>, host: &Host) -> Outcome { self.perform(p, host) }
     fn on_event(&self, ev: &Event, host: &Host) {}
 }
 pub trait View {                                     // UI thread only
@@ -132,6 +134,7 @@ impl Registry {
     pub fn catalog_version(&self) -> u64;             // delegates to Catalogs::version(); shell reruns search when it changes
     pub fn search_job(&self, q: Query, frecency: FrecencySnapshot, limit: usize) -> impl FnOnce() -> Vec<Hit> + Send + 'static;
     pub fn perform(&self, item: &ItemRef, p: Payload) -> Outcome;
+    pub fn perform_with_args(&self, item: &ItemRef, p: Payload, args: Vec<String>) -> Outcome;
     pub fn open(&self, cmd: &CommandRef) -> Option<Box<dyn View>>;
     pub fn dispatch(&self, ev: &Event);               // to plugins subscribed to the event's Topic
 }
@@ -405,6 +408,9 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   kind: FieldKind }`, `FieldKind { Text, Password, Dropdown(Vec<(String /*value*/, String /*label*/)>) }`.
   View methods (default no-ops): `fn set_field(&mut self, id: &str, value: String)` and
   `fn submit(&mut self, host: &Host) -> Outcome` (default Done(vec![])). The view owns field values and errors.
+- `Item.arguments`: ordered inline inputs for the root primary action (default empty). `FieldKind: PartialEq + Eq`.
+  `Registry::perform_with_args` forwards the payload and positional values to `Plugin::perform_with_args`,
+  which defaults to `perform`.
 - Async effects: `Host::emit(&self, effects: Vec<Effect>)` callable from any thread; delivered to the shell, which
   executes them on the UI thread with the normal dismissal policy. Implemented through a new `Services` method with a
   default no-op body so existing test fakes keep compiling: `fn emit(&self, plugin: PluginId, effects: Vec<Effect>) {}`.
@@ -417,6 +423,18 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Render `Screen::Form`: one labelled input per field (Password = secure input, Dropdown = cycling picker with
   Left/Right or a popup), Tab/Shift-Tab move between fields, the first field focused on push, Cmd+Enter (and Enter on
   the last field) calls `View::submit`; field errors shown under each field.
+- Root search: show the selected item's arguments as pills beside the query in the search bar.
+  - Tab/Shift+Tab cycle through the query and pills. With a search pending, Tab defers focus to the first
+    argument of the fresh result (`SearchState::FocusArgs`). Backspace on an empty pill steps back.
+    Escape from a pill clears values and focuses the query. Up/Down move through results unless a menu is open.
+  - Focus or click a dropdown to open a popup anchored to its pill. Up/Down move the highlight; click or Enter
+    selects and closes, Tab selects and advances, Escape cancels. Left/Right cycle choices when closed
+    (including "None" for optional dropdowns).
+  - Enter marks empty required pills with `ERROR_BORDER` and focuses the first missing one, or submits the
+    primary action with `Registry::perform_with_args`. Secondary actions skip argument validation and collection.
+  - Catalog refresh preserves values and focus only for the same `ItemRef` and equal argument descriptors.
+    Clear inline values on selection change, view push, panel hide or submission. Mask passwords with Rune
+    `TextEdit::set_secure(true)`; keep raw passwords out of accessibility and all argument values out of frecency.
 - Async effects: drain `Services::emit` in poll and execute. A HUD while the panel is hidden shows in a small
   non-activating overlay toast near the bottom-center of the active display for ~1.5 s (Rune App::overlay /
   OverlaySpec; see examples/background HUD). If overlays are unavailable (some Linux compositors), drop it.
@@ -455,8 +473,12 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   fullOutput | inline | list), packageName (subtitle), icon (emoji, or path relative to the script), description,
   argument1..argument3 (JSON {type: text|password|dropdown, placeholder, optional, percentEncoded, data:[{title,value}]}),
   needsConfirmation (true/false), currentDirectoryPath, refreshTime (inline mode; min 10s, e.g. "1m").
-  Scripts without a title are skipped (logged).
-- Running: Enter runs (arguments -> push a Form first; needsConfirmation -> a Form with no fields and submit "Run").
+  On text arguments, legacy `"secure": true` means `"type": "password"`. Scripts without a title are skipped (logged).
+- Publish argument1..argument3 in order on `Item.arguments`. Run collects them in root search.
+  `Scripts::perform_with_args` rejects count mismatches, empty required values and unknown dropdown values
+  before launch. Percent-encode each value marked `percentEncoded`; preserve empty optional slots in $1..$3.
+- Running: Enter launches directly unless `needsConfirmation: true`, which pushes a zero-field "Run?" Form
+  (submit "Run") with the prepared arguments held for confirmation.
   Process: argv = [script, args...], cwd = currentDirectoryPath or the script's dir, stdin null, timeout 60 s (kill),
   run on host.spawn; results delivered with host.emit.
   - silent: Close immediately; on finish, HUD with the last non-empty stdout line (or "Script failed: <code>").
@@ -503,8 +525,10 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   visible as a HUD; recency is only a ranking hint).
 
 ### Scripts manual-run revalidation (slice 3 follow-up)
-- Manual runs revalidate the script (symlink target, regular executable, header) at activation, form submit and right
-  before spawning; on change: no run, republish, HUD "Script changed — run it again".
+- Manual runs revalidate the script (symlink target, regular executable, file stamp, header) at activation
+  and confirmation submit. The worker revalidates before spawning, including the SHA-256 content fingerprint.
+  If the script changes, the plugin cancels the run, republishes the catalog, and shows the HUD
+  "Script changed — run it again".
 - Accepted: the script still executes by path after validation, so a concurrent swap in that instant runs unchecked
   content. The scripts dir is user-owned; anyone who can write there can already run code as the user.
 - Accepted (low): a background rescan that read the old file can briefly republish stale metadata after a manual
