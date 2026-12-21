@@ -1,6 +1,6 @@
 use crate::{
     Shell,
-    navigation::{CachedDetail, Grid, Layout, QueryMode},
+    navigation::{CachedDetail, Frame, Grid, Layout, QueryMode},
     shell::ShortcutKey,
     theme,
 };
@@ -345,6 +345,9 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
         .child(divider().key("header-divider"));
     let mut footer = row().key("footer").h(42.).px(20.).center_y().gap(16.);
     if s.streamer {
+        if frame.is_some_and(Frame::is_history) {
+            panel = panel.instant_changes();
+        }
         footer = footer.child(
             row()
                 .key("streamer-badge")
@@ -753,6 +756,92 @@ fn results(s: &Shell) -> El {
     results
 }
 
+static EYE_OFF: rune::Icon = rune::Icon {
+    name: "hidden-preview",
+    view: 24.,
+    body: r#"<path d="M3 3l18 18M10 5.2c5.5-1 9.8 2.1 12 6.8a15 15 0 0 1-2.5 3.6M6.4 6.4A14 14 0 0 0 2 12c3.4 7 10.2 9 15.6 5.6M9.9 9.9a3 3 0 0 0 4.2 4.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+fn history_preview(
+    s: &Shell,
+    detail: &CachedDetail,
+    preview_size: impl FnOnce(&rune::Image) -> Option<[u32; 2]>,
+) -> El {
+    let mut card = col()
+        .w_full()
+        .radius(12.)
+        .clip_rounded(12.)
+        .fill(Color::srgb(theme::SURFACE))
+        .border(1., Color::srgb(theme::BORDER))
+        .key("history-preview")
+        .h(0.)
+        .grow(1.)
+        .min_h(178.)
+        .center();
+    if detail.hidden {
+        let accent = Color::srgb(theme::ACCENT);
+        return card
+            .gap(12.)
+            .child(
+                el().size(48., 48.)
+                    .radius(24.)
+                    .center()
+                    .fill(accent.alpha(0.10))
+                    .child(rune::icon(&EYE_OFF, 24.).color(accent)),
+            )
+            .child(
+                text(&detail.markdown)
+                    .font(type_::BODY)
+                    .color(Color::WHITE)
+                    .wrap_anywhere(),
+            );
+    }
+    let mut content = col()
+        .w_full()
+        .h_full()
+        .padding(16.)
+        .gap(12.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    if let Some(source) = &detail.image {
+        let preview = if let Some(image) = image_source(s, source, LIST_PREVIEW_WIDTH) {
+            let visible = if preview_size(&image).is_none()
+                && let Some(hit) = s.list.selected()
+                && let Icon::Image(source) = &hit.data.icon
+                && let Some(thumbnail) = image_source(s, source, 28.)
+            {
+                // Keep the full decode alive while the row thumbnail fills the card.
+                card = card.child(el().size(0., 0.).pixels(image.pixels()));
+                thumbnail
+            } else {
+                image
+            };
+            if detail.markdown.is_empty() {
+                return card.pixels_fit(visible.pixels(), SurfaceFit::Fit);
+            }
+            el().w_full()
+                .h(108.)
+                .pixels_fit(visible.pixels(), SurfaceFit::Fit)
+        } else {
+            muted("Image unavailable")
+        };
+        if detail.markdown.is_empty() {
+            return card.child(preview);
+        }
+        content = content.child(preview);
+    }
+    card.child(
+        content.child(
+            text(&detail.markdown)
+                .w_full()
+                .wrap_anywhere()
+                .font(type_::BODY.lh(22.))
+                .color(Color::WHITE),
+        ),
+    )
+}
+
 pub(super) fn detail_pane(s: &Shell, detail: &CachedDetail) -> El {
     detail_pane_with_size(s, detail, rune::Image::size)
 }
@@ -762,13 +851,14 @@ pub(super) fn detail_pane_with_size(
     detail: &CachedDetail,
     preview_size: impl FnOnce(&rune::Image) -> Option<[u32; 2]>,
 ) -> El {
+    let history = s.stack.last().is_some_and(Frame::is_history);
     let mut pane = col()
         .key("detail")
         .grow(1.)
         .min_w(0.)
         .min_h(0.)
         .padding(22.)
-        .gap(16.)
+        .gap(if history { 12. } else { 16. })
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
@@ -779,22 +869,16 @@ pub(super) fn detail_pane_with_size(
     } else {
         LIST_PREVIEW_WIDTH
     };
-    if let Some(source) = &detail.image
-        && let Some(image) = image_source(s, source, width)
+    if history {
+        // Never fade the outgoing content over a masked preview.
+        if s.streamer {
+            pane = pane.instant_changes().transition(rune::Transition::none());
+        }
+        pane = pane.child(history_preview(s, detail, preview_size));
+    } else if let Some(source) = &detail.image
+        && let Some(visible) = image_source(s, source, width)
     {
-        let mut preview = el().w_full();
-        let visible = if preview_size(&image).is_none()
-            && let Some(hit) = s.list.selected()
-            && hit.item.plugin == sigil_core::PluginId("clipboard")
-            && let Icon::Image(source) = &hit.data.icon
-            && let Some(thumbnail) = image_source(s, source, 28.)
-        {
-            // Keep the full decode alive while the row thumbnail fills the pane.
-            preview = preview.child(el().size(0., 0.).pixels(image.pixels()));
-            thumbnail
-        } else {
-            image
-        };
+        let preview = el().w_full();
         let height = visible.size().map_or(width * 0.5, |[w, h]| {
             (width * h as f32 / w.max(1) as f32).clamp(1., 380.)
         });
@@ -804,7 +888,7 @@ pub(super) fn detail_pane_with_size(
                 .pixels_fit(visible.pixels(), SurfaceFit::Fit),
         );
     }
-    if !detail.markdown.is_empty() {
+    if !history && !detail.markdown.is_empty() {
         pane = pane.child(match detail.language {
             Some(language) => CodeView::shared(detail.markdown.clone())
                 .plain()
@@ -823,6 +907,11 @@ pub(super) fn detail_pane_with_size(
     if !detail.metadata.is_empty() {
         pane = pane.child(el().w_full().h(1.).fill(Color::WHITE.alpha(0.1)));
         for (key, value) in &detail.metadata {
+            let value = text(value)
+                .font(type_::LABEL)
+                .color(Color::WHITE)
+                .grow(1.)
+                .min_w(0.);
             pane = pane.child(
                 row()
                     .gap(12.)
@@ -834,14 +923,11 @@ pub(super) fn detail_pane_with_size(
                             .truncate_fade()
                             .w(96.),
                     )
-                    .child(
-                        text(value)
-                            .font(type_::LABEL)
-                            .color(Color::WHITE)
-                            .grow(1.)
-                            .min_w(0.)
-                            .wrap_anywhere(),
-                    ),
+                    .child(if history {
+                        value.truncate_fade()
+                    } else {
+                        value.wrap_anywhere()
+                    }),
             );
         }
     }

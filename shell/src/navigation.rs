@@ -47,6 +47,12 @@ pub(crate) struct Frame {
     pub revealed: HashSet<ItemKey>,
 }
 
+impl Frame {
+    pub fn is_history(&self) -> bool {
+        self.host.plugin() == PluginId("clipboard")
+    }
+}
+
 impl Shell {
     /// Open a plugin command in the current panel.
     pub fn open_command(&mut self, cmd: CommandRef, tx: &mut Tx) -> bool {
@@ -224,8 +230,10 @@ impl Shell {
                 .any(|item| item.sensitive.is_some()),
             Screen::Detail(_) | Screen::Form(_) => false,
         };
-        let secure =
-            self.streamer && (sensitive || (self.input.is_secure() && !self.input.text.is_empty()));
+        let secure = self.streamer
+            && (frame.is_history()
+                || sensitive
+                || (self.input.is_secure() && !self.input.text.is_empty()));
         if secure != self.input.is_secure() {
             self.input.set_secure(secure);
         }
@@ -325,11 +333,12 @@ impl Shell {
         let Some(mut detail) = frame.view.detail(&hit.item.key) else {
             return;
         };
-        let language = if streamer::masked(
+        let hidden = streamer::masked(
             self.streamer,
             &hit.data,
             frame.revealed.contains(&hit.item.key),
-        ) {
+        );
+        let language = if hidden {
             detail.markdown = "Hidden in streamer mode".into();
             detail.image = None;
             None
@@ -337,6 +346,7 @@ impl Shell {
             frame.view.detail_language(&hit.item.key)
         };
         frame.preview = Some(CachedDetail {
+            hidden,
             language,
             ..detail.into()
         });
@@ -410,6 +420,7 @@ impl Shell {
 
 /// Rune can reference shared text directly, including long script output.
 pub(crate) struct CachedDetail {
+    pub hidden: bool,
     pub markdown: Rc<str>,
     pub language: Option<&'static str>,
     pub metadata: Vec<(Rc<str>, Rc<str>)>,
@@ -418,6 +429,7 @@ pub(crate) struct CachedDetail {
 impl From<Detail> for CachedDetail {
     fn from(detail: Detail) -> Self {
         Self {
+            hidden: false,
             markdown: detail.markdown.into(),
             language: None,
             metadata: detail

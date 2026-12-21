@@ -118,13 +118,16 @@ fn spec() -> AppSpec<Shell> {
                 s.streamer = true;
             }),
             ("clipboard", |s| {
-                s.shown();
-                s.seed = Some(fixture::seed_images);
+                fixture::history(s, false, fixture::seed_images)
             }),
             ("clipboard-images-streamer", |s| {
-                s.shown();
-                s.streamer = true;
-                s.seed = Some(fixture::seed_images);
+                fixture::history(s, true, fixture::seed_images)
+            }),
+            ("clipboard-text", |s| {
+                fixture::history(s, false, fixture::seed_clipboard)
+            }),
+            ("clipboard-text-streamer", |s| {
+                fixture::history(s, true, fixture::seed_clipboard)
             }),
         ],
         ..AppSpec::new(
