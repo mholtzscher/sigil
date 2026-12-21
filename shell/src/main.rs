@@ -82,6 +82,7 @@ fn spec() -> AppSpec<Shell> {
             ("dev-clipboard", |s| fixture::tool(s, "clipboard")),
             ("dev-case", |s| fixture::tool(s, "case")),
             ("icons", |s| fixture::scene(s, "icons")),
+            ("emoji", fixture::emoji),
             ("quicklinks", |s| fixture::scene(s, "quicklinks")),
             ("scripts-args", |s| fixture::scene(s, "scripts-args")),
             ("scripts-args-error", |s| {

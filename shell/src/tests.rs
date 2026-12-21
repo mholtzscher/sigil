@@ -762,6 +762,53 @@ fn press(rt: &mut rune::Runtime<Shell>, key: impl Into<KeyEvent>) {
     rt.key(key.into());
     rt.frame(0.02);
 }
+#[tear_pbt::test]
+fn emoji_grid_geometry() {
+    use tear_pbt::prelude::*;
+
+    let mut rt = command("emoji", "pick");
+    property(gens::usize_range(0..=11), |_, column| {
+        rt.update(move |s, _| s.list.index = column);
+        press(&mut rt, Key::Right);
+        let next = (column + 1) % 12;
+        assert_eq!(rt.state.list.index, next);
+        press(&mut rt, Key::Down);
+        assert_eq!(rt.state.list.index, next + 12);
+        rt.frame(1.);
+        let elements = rt.elements();
+        let tile = |i: usize| {
+            let item = &rt.state.list.hits[i].data;
+            elements
+                .iter()
+                .find(|el| el.label.as_ref() == Some(&item.title))
+                .expect("visible emoji tile")
+        };
+        let row = elements
+            .iter()
+            .find(|el| el.key.as_deref() == Some("grid-0"))
+            .expect("first grid row");
+        let [x, y, w, h] = tile(next).rect;
+        assert_eq!(y - row.rect[1], 30.);
+        assert_eq!([w, h], [58., 58.]);
+        let selected = tile(next + 12);
+        assert_eq!(selected.rect, [x, y + h, w, h]);
+        assert_eq!(selected.fill, rune::Color::srgb(theme::SELECTION));
+        assert!((selected.radius - 8.12).abs() < 0.01);
+        let sigil_core::Icon::Emoji(glyph) = &rt.state.list.hits[next + 12].data.icon else {
+            panic!("expected emoji")
+        };
+        let style = elements
+            .iter()
+            .find(|el| el.text.as_deref() == Some(glyph.as_ref()))
+            .and_then(|el| el.text_style.as_ref())
+            .expect("rendered emoji");
+        assert!((style.size - 32.48).abs() < 0.01);
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
 #[test]
 fn grid_wrap_clamp_and_dispatch() {
     use navigation::Grid;
@@ -782,7 +829,7 @@ fn grid_wrap_clamp_and_dispatch() {
     let mut rt = command("emoji", "pick");
     press(&mut rt, Key::Right);
     press(&mut rt, Key::Down);
-    assert_eq!(rt.state.list.index, 9);
+    assert_eq!(rt.state.list.index, 13);
     press(
         &mut rt,
         KeyEvent {
@@ -792,7 +839,7 @@ fn grid_wrap_clamp_and_dispatch() {
     );
     press(&mut rt, Key::Down);
     assert_eq!(rt.state.list.action, Some(1));
-    assert_eq!(rt.state.list.index, 9);
+    assert_eq!(rt.state.list.index, 13);
     press(&mut rt, Key::Enter);
     assert!(rt.take_copy_request().is_some());
 }

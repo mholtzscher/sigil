@@ -904,7 +904,7 @@ fn grid_row(s: &Shell, i: usize) -> El {
         let item = &s.list.hits[j].data;
         let glyph = match &item.icon {
             Icon::Emoji(g) => text(g.to_string())
-                .font(rune::TextStyle::new((side * 0.51).min(46.), 400.))
+                .font(rune::TextStyle::new((side * 0.56).min(46.), 400.))
                 .color(Color::WHITE),
             Icon::Image(src) => image_source(s, src, side).map_or_else(
                 || letter(item),
@@ -922,7 +922,7 @@ fn grid_row(s: &Shell, i: usize) -> El {
         };
         line = line.child(
             el().size(side, side)
-                .radius(12.)
+                .radius((side * 0.14).clamp(6., 12.))
                 .fill(fill)
                 .center()
                 .label(item.title.clone())
@@ -933,7 +933,7 @@ fn grid_row(s: &Shell, i: usize) -> El {
     if let Some(header) = s.stack.last().and_then(|f| f.headers.get(&range.start)) {
         col()
             .w_full()
-            .child(row().px(20.).h(34.).center_y().child(muted(header)))
+            .child(row().px(20.).h(30.).center_y().child(muted(header)))
             .child(line)
     } else {
         line

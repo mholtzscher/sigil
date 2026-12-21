@@ -154,7 +154,8 @@ fn item(g: &'static Glyph) -> Item {
         )
 }
 
-const LIMIT: usize = 16;
+const COLUMNS: u8 = 12;
+const LIMIT: usize = 2 * COLUMNS as usize;
 type Recent = Vec<&'static str>;
 
 #[derive(Default)]
@@ -388,7 +389,7 @@ impl View for Picker {
     }
     fn screen(&self) -> Screen<'_> {
         Screen::Grid {
-            columns: 8,
+            columns: COLUMNS,
             sections: &self.sections,
         }
     }
