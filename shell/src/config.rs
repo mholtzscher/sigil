@@ -12,6 +12,8 @@ pub(crate) struct Config {
     pub updates: UpdateSettings,
     pub hotkey: String,
     pub hotkeys: HashMap<String, String>,
+    /// The active instance built alongside the registry's plugin list.
+    pub calendar: Option<std::sync::Arc<crate::calendar::Calendar>>,
     pub clipboard: sigil_clipboard::Settings,
     pub aws: Option<sigil_aws::Settings>,
     pub devtools: Option<sigil_devtools::Config>,
@@ -47,6 +49,7 @@ impl Default for Config {
             path: None,
             hotkey: "alt+space".into(),
             hotkeys: HashMap::new(),
+            calendar: None,
             clipboard: Default::default(),
             aws: Some(Default::default()),
             devtools: Some(Default::default()),
@@ -56,7 +59,7 @@ impl Default for Config {
             quicklinks: Some(Default::default()),
             scripts: Some(Default::default()),
             capture_off: false,
-            disabled: HashSet::new(),
+            disabled: HashSet::from(["calendar".into()]),
             plugin_ids: vec![],
             section_errors: HashMap::new(),
             errors: vec![],
@@ -134,7 +137,9 @@ impl Config {
                             settings.as_table_mut().and_then(|t| t.remove("enabled"))
                     {
                         match value.as_bool() {
-                            Some(true) => {}
+                            Some(true) => {
+                                config.disabled.remove(&id);
+                            }
                             Some(false) => {
                                 config.disabled.insert(id.clone());
                             }
@@ -291,7 +296,7 @@ mod tests {
     #[test]
     fn shell_owns_plugin_switches() {
         for (id, _, _) in crate::settings::PLUGINS {
-            assert!(Config::default().enabled(id));
+            assert_eq!(Config::default().enabled(id), id != "calendar");
             for on in [false, true] {
                 let c = Config::parse(&format!("[plugins.{id}]\nenabled={on}"));
                 assert!(c.errors.is_empty());
@@ -312,6 +317,41 @@ mod tests {
         c.validate_plugins(&[Manifest::new("sigil", "Sigil")]);
         assert!(c.enabled("sigil"));
         assert_eq!(c.errors, ["Unknown plugin: [plugins.sigil]"]);
+    }
+
+    #[tear_pbt::test]
+    fn calendar_config_requires_explicit_opt_in() {
+        use tear_pbt::prelude::*;
+
+        let calendar = gens::constant_from([
+            ("", false, false),
+            ("[plugins.calendar]", false, false),
+            ("[plugins.calendar]\nenabled=false", false, false),
+            ("[plugins.calendar]\nenabled=true", true, false),
+            ("[plugins]\ncalendar={enabled=true}", true, false),
+            ("[plugins]\ncalendar=true", false, true),
+            ("[plugins.calendar]\nenabled='true'", false, true),
+            ("[plugins.calendar]\nenabled=1", false, true),
+            ("[plugins.calendar]\nunknown=true", false, true),
+        ]);
+        let report = property(
+            (calendar, gens::bool(), gens::constant_from(["\n", "\r\n"])),
+            |_, ((section, enabled, broken), apps, newline)| {
+                let text =
+                    format!("{section}\n[plugins.apps]\nenabled={apps}\n").replace('\n', newline);
+                let config = Config::parse(&text);
+                assert_eq!(config.enabled("calendar"), enabled);
+                assert_eq!(config.section_errors.contains_key("calendar"), broken);
+                assert_eq!(config.errors.len(), usize::from(broken));
+                assert_eq!(config.enabled("apps"), apps);
+                assert!(config.enabled("processes"));
+                assert!(config.calendar.is_none());
+            },
+        )
+        .slow_case_ms(Some(10_000))
+        .total_generation_timeout_ms(Some(120_000))
+        .check();
+        eprintln!("{} runs", report.runs);
     }
 
     #[test]

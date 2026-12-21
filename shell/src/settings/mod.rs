@@ -42,9 +42,10 @@ pub(crate) const COMMAND: sigil_core::CommandRef = sigil_core::CommandRef {
 use desktop::Native;
 pub(crate) use desktop::{Desktop, desktop_plugins};
 
-pub(crate) const PLUGINS: [(&str, &str, &str); 10] = [
+pub(crate) const PLUGINS: [(&str, &str, &str); 11] = [
     ("apps", "Apps", "app"),
     ("aws", "AWS", "cloud"),
+    ("calendar", "Calendar", "link"),
     ("clipboard", "Clipboard", "clipboard"),
     ("devtools", "Dev Tools", "terminal"),
     ("emoji", "Emoji", "emoji"),
@@ -54,7 +55,7 @@ pub(crate) const PLUGINS: [(&str, &str, &str); 10] = [
     ("quicklinks", "Quicklinks", "link"),
     ("scripts", "Scripts", "terminal"),
 ];
-pub(crate) const SWITCH_ONLY: [&str; 2] = ["apps", "processes"];
+pub(crate) const SWITCH_ONLY: [&str; 3] = ["apps", "calendar", "processes"];
 const SIZE: (f32, f32) = (850., 680.);
 type Index = (usize, usize);
 
@@ -629,6 +630,10 @@ fn spec() -> AppSpec<Preferences> {
                         .unwrap();
             }),
             ("devtools", |s| s.page = s.page_index("devtools")),
+            ("calendar", |s| {
+                s.page = s.page_index("calendar");
+                s.save(s.index("calendar", "enabled"), V::Bool(true));
+            }),
             ("apps", |s| s.page = s.page_index("apps")),
             ("processes", |s| s.page = s.page_index("processes")),
             ("gif-disabled", |s| {

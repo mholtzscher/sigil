@@ -1,0 +1,522 @@
+use super::*;
+use calendar::Calendar;
+use rune::{Env, Key, Runtime};
+use sigil_calendar::{Access, Event, Failure, ID, Provider};
+use sigil_core::{Frecency, Query};
+use std::sync::{Mutex, mpsc};
+use tear_pbt::prelude::*;
+
+const LINKS: [&str; 3] = [
+    "https://zoom.us/j/123?pwd=secret%2B1#room",
+    "https://zoom.us/j/123?pwd=secret%2B2#room",
+    "https://meet.google.com/abc-defg-hij",
+];
+
+#[derive(Default)]
+struct Feed {
+    access: Option<Access>,
+    prompt: Option<Prompt>,
+    empty: bool,
+    fail: bool,
+    reversed: bool,
+    reads: usize,
+}
+
+type Prompt = Box<dyn FnOnce(Result<Access, Failure>) + Send>;
+
+struct Fake {
+    epoch: i64,
+    feed: Mutex<Feed>,
+}
+
+impl Fake {
+    fn new() -> Self {
+        Self {
+            epoch: calendar::now(),
+            feed: Default::default(),
+        }
+    }
+}
+
+impl Provider for Fake {
+    fn access(&self) -> Access {
+        self.feed.lock().unwrap().access.unwrap_or(Access::Readable)
+    }
+    fn request(&self, done: Prompt) {
+        let mut feed = self.feed.lock().unwrap();
+        assert!(feed.access.is_some());
+        assert!(feed.prompt.replace(done).is_none());
+    }
+    fn events(&self, from: i64, until: i64) -> Result<Vec<Event>, Failure> {
+        let mut feed = self.feed.lock().unwrap();
+        assert_eq!(feed.access.unwrap_or(Access::Readable), Access::Readable);
+        assert_eq!(until - from, 1801);
+        feed.reads += 1;
+        if feed.empty {
+            return Ok(vec![]);
+        }
+        if feed.fail {
+            return Err(Failure::Unavailable);
+        }
+        let event = |title: &str, offset, link: &str, notes| Event {
+            id: title.into(),
+            title: title.into(),
+            start: self.epoch + offset,
+            end: self.epoch + 3600,
+            all_day: false,
+            cancelled: false,
+            declined: false,
+            url: Some(link.into()),
+            location: None,
+            notes,
+        };
+        let first = usize::from(feed.reversed);
+        Ok(vec![
+            event("Planning", 900, LINKS[2], None),
+            event("Review", -300, LINKS[first], Some(LINKS[1 - first].into())),
+        ])
+    }
+}
+
+// Reuse Rune's renderer, installing a fresh shell and isolated workers per case.
+fn runtime() -> std::cell::RefCell<Runtime<Shell>> {
+    let mut rt = App::new(spec())
+        .with_state(Shell::new(None, vec![], vec![]))
+        .headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    std::cell::RefCell::new(rt)
+}
+
+fn setup(rt: &mut Runtime<Shell>, shell: Shell) {
+    let wake = rt.state.workers.wake.get().unwrap().clone();
+    rt.state = shell;
+    rt.state.setup(wake);
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+fn settle(rt: &mut Runtime<Shell>, jobs: &mpsc::Receiver<Job>) {
+    // Replacement can invalidate the catalog and schedule another search.
+    for _ in 0..2 {
+        for job in jobs.try_iter().collect::<Vec<_>>().into_iter().rev() {
+            job();
+        }
+        rt.update(|s, tx| {
+            s.poll(0., tx);
+        });
+    }
+    assert!(rt.state.is_search_current());
+    assert!(jobs.try_recv().is_err());
+}
+
+fn edit(rt: &mut Runtime<Shell>, text: &str) {
+    rt.update(|s, tx| {
+        s.input.text = text.into();
+        s.changed(tx);
+    });
+}
+
+fn check(s: &Shell, populated: bool, reversed: bool) {
+    let zoom = if reversed { [1, 0] } else { [0, 1] };
+    let expected: &[usize] = match s.input.text.as_str() {
+        _ if !populated || s.streamer => &[],
+        "" | "e" => &[zoom[0], zoom[1], 2],
+        "OoM" => &zoom,
+        "ANN" => &[2],
+        "secret" => &[],
+        _ => unreachable!(),
+    };
+    let (calls, other) = s.list.hits.split_at(expected.len());
+    for (hit, &index) in calls.iter().zip(expected) {
+        assert_eq!(hit.item.plugin, ID);
+        assert!(hit.data.sensitive.is_some());
+        assert_eq!(
+            hit.data.title,
+            if index == 2 { "Planning" } else { "Review" }
+        );
+        assert_eq!(
+            s.calendar
+                .as_ref()
+                .unwrap()
+                .destination(&hit.item.key)
+                .as_deref(),
+            Some(LINKS[index])
+        );
+    }
+    assert!(s.root_hits.iter().all(|h| h.item.plugin != ID));
+    assert!(
+        other
+            .iter()
+            .map(|h| &h.item)
+            .eq(s.root_hits.iter().map(|h| &h.item))
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Refresh,
+    Reverse,
+    Deny,
+    Fail,
+    Replace,
+    Toggle,
+    Down,
+    Type(&'static str),
+    Show,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Activation {
+    Open,
+    OpenError,
+    Expire,
+    Revoke,
+    Stop,
+    Replace,
+    Edit,
+}
+
+#[tear_pbt::test]
+fn calendar_session() {
+    use Step::*;
+    let runtime = runtime();
+    let steps = gens::constant_from([
+        Refresh,
+        Reverse,
+        Deny,
+        Fail,
+        Replace,
+        Toggle,
+        Down,
+        Show,
+        Type("OoM"),
+        Type("ANN"),
+        Type("secret"),
+        Type(""),
+    ]);
+    let activation = gens::constant_from([
+        Activation::Open,
+        Activation::Expire,
+        Activation::Revoke,
+        Activation::Stop,
+        Activation::Replace,
+        Activation::Edit,
+        Activation::OpenError,
+    ]);
+    property(
+        (
+            gens::vec(steps, 1..=12),
+            gens::constant_from([0usize, 1, 2]),
+            activation,
+        ),
+        |_, (steps, index, activation)| {
+            let fake = Arc::new(Fake::new());
+            let install = || Arc::new(Calendar::new(fake.clone(), Default::default()));
+            let calendar = install();
+            let mut shell = Shell::new(
+                None,
+                vec![calendar.clone(), Arc::new(streamer::Sigil)],
+                vec![],
+            );
+            shell.calendar = Some(calendar);
+            let path = shell
+                .workers
+                .sandbox
+                .as_ref()
+                .unwrap()
+                .path()
+                .join("frecency.json");
+            shell.history = Some(Frecency::load(&path));
+            let mut rt = runtime.borrow_mut();
+            setup(&mut rt, shell);
+            rt.frame(0.01);
+            let (send, jobs) = mpsc::channel();
+            rt.state.workers.deferred.set(send).unwrap();
+            assert_eq!(fake.feed.lock().unwrap().reads, 1);
+            let mut populated = true;
+            let mut reversed = false;
+            check(&rt.state, populated, reversed);
+            assert_eq!(rt.state.list.index, 0);
+            for step in steps.into_iter().chain([Type(""), Refresh]) {
+                let selected = rt.state.list.selected().map(|h| h.item.clone());
+                let reads = fake.feed.lock().unwrap().reads;
+                let had_meetings = populated;
+                let mut read = false;
+                match step {
+                    Refresh | Reverse | Deny | Fail | Replace | Show => {
+                        reversed ^= matches!(step, Reverse);
+                        {
+                            let mut feed = fake.feed.lock().unwrap();
+                            feed.access = matches!(step, Deny).then_some(Access::Denied);
+                            feed.fail = matches!(step, Fail);
+                            feed.reversed = reversed;
+                        }
+                        populated = !matches!(step, Deny | Fail);
+                        read = !matches!(step, Deny);
+                        if matches!(step, Show) {
+                            rt.state.shown();
+                        } else {
+                            rt.state.registry.dispatch(&sigil_core::Event::PanelShown);
+                            rt.state.registry.dispatch(&sigil_core::Event::PanelShown);
+                        }
+                        if matches!(step, Replace) {
+                            let old = rt.state.calendar.replace(install()).unwrap();
+                            rt.state
+                                .registry
+                                .replace(rt.state.calendar.clone().unwrap())
+                                .unwrap();
+                            settle(&mut rt, &jobs);
+                            assert!(old.rows(&Query::new("")).is_empty());
+                        }
+                    }
+                    Toggle => {
+                        assert!(rt.state.toggle_streamer().is_none());
+                    }
+                    Down => {
+                        rt.key(Key::Down.into());
+                        rt.frame(0.02);
+                    }
+                    Type(text) => edit(&mut rt, text),
+                }
+                settle(&mut rt, &jobs);
+                assert_eq!(fake.feed.lock().unwrap().reads, reads + usize::from(read));
+                check(&rt.state, populated, reversed);
+                if matches!(step, Refresh | Reverse | Deny | Fail) {
+                    let list = &rt.state.list;
+                    let retained = list
+                        .hits
+                        .iter()
+                        .position(|h| Some(&h.item) == selected.as_ref());
+                    assert_eq!(list.index, retained.unwrap_or_default());
+                }
+                if matches!(step, Show)
+                    && had_meetings
+                    && !rt.state.streamer
+                    && rt.state.input.text.is_empty()
+                {
+                    assert_eq!(rt.state.list.index, 0);
+                }
+            }
+            if rt.state.streamer {
+                rt.state.toggle_streamer();
+                settle(&mut rt, &jobs);
+            }
+            rt.state.shown();
+            settle(&mut rt, &jobs);
+            rt.frame(0.01);
+            for _ in 0..index {
+                rt.key(Key::Down.into());
+                rt.frame(0.02);
+            }
+            assert_eq!(rt.state.list.index, index);
+            let target = match (index, reversed) {
+                (0, true) => 1,
+                (1, true) => 0,
+                _ => index,
+            };
+            match activation {
+                Activation::Open => {}
+                Activation::OpenError => rt.state.calendar_open_failure = true,
+                Activation::Expire => rt.state.calendar.as_ref().unwrap().expire_meetings(),
+                Activation::Revoke => fake.feed.lock().unwrap().access = Some(Access::Denied),
+                Activation::Stop => rt.state.calendar.as_ref().unwrap().stop(),
+                Activation::Replace => {
+                    let next = install();
+                    rt.state.registry.replace(next.clone()).unwrap();
+                    rt.state.calendar = Some(next);
+                    jobs.try_recv().unwrap()();
+                }
+                Activation::Edit => edit(&mut rt, "secret"),
+            }
+            rt.update(|s, tx| s.submit(tx));
+            settle(&mut rt, &jobs);
+            rt.frame(0.02);
+            rt.frame(0.02);
+            let requests = rt.take_url_requests();
+            if matches!(activation, Activation::Open) {
+                assert_eq!(requests, [LINKS[target]]);
+                assert!(!rt.state.visible);
+            } else {
+                if matches!(activation, Activation::OpenError) {
+                    assert_eq!(requests, [LINKS[target]]);
+                } else {
+                    assert!(requests.is_empty());
+                }
+                assert!(rt.state.visible);
+                if !matches!(activation, Activation::Edit) {
+                    assert_eq!(
+                        rt.state.hud.as_ref().unwrap().message,
+                        "Couldn't open meeting"
+                    );
+                }
+            }
+            assert!(rt.state.history.as_ref().unwrap().snapshot(0).is_empty());
+            assert!(!path.exists());
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Interaction {
+    None,
+    Type,
+    Navigate,
+    Menu,
+}
+
+#[tear_pbt::test]
+fn cold_refresh() {
+    use Interaction::{Menu, Navigate, Type};
+    let runtime = runtime();
+    property(
+        (
+            gens::constant_from([Interaction::None, Type, Navigate, Menu]),
+            gens::bool(),
+            gens::vec(gens::bool(), 1..=5),
+        ),
+        |_, (interaction, empty, drops)| {
+            let fake = Arc::new(Fake::new());
+            fake.feed.lock().unwrap().empty = empty;
+            let calendar = Arc::new(Calendar::new(fake.clone(), Default::default()));
+            let mut shell = Shell::new(
+                None,
+                vec![calendar.clone(), Arc::new(streamer::Sigil)],
+                // Keep two stable ordinary rows even with no usage history.
+                vec!["One".into(), "Two".into()],
+            );
+            shell.calendar = Some(calendar.clone());
+            let (send, jobs) = mpsc::channel();
+            shell.workers.deferred.set(send).unwrap();
+            let mut rt = runtime.borrow_mut();
+            setup(&mut rt, shell);
+            let initial = jobs.try_recv().unwrap();
+            rt.state.shown();
+            settle(&mut rt, &jobs);
+            rt.frame(0.02);
+            assert_eq!(fake.feed.lock().unwrap().reads, 0);
+            match interaction {
+                Interaction::None => {}
+                Type => edit(&mut rt, "e"),
+                Navigate => rt.key(Key::Down.into()),
+                Menu => rt.click("footer-actions"),
+            }
+            rt.frame(0.02);
+            settle(&mut rt, &jobs);
+            let selected = rt.state.list.selected().unwrap().item.clone();
+            assert_ne!(selected.plugin, ID);
+            if matches!(interaction, Navigate) {
+                assert_eq!(rt.state.list.index, 1);
+            }
+            if matches!(interaction, Menu) {
+                assert_eq!(rt.state.list.action, Some(0));
+            }
+            initial();
+            settle(&mut rt, &jobs);
+            assert_eq!(fake.feed.lock().unwrap().reads, 1);
+            check(&rt.state, !empty, false);
+            if empty {
+                assert_eq!(rt.state.list.selected().unwrap().item, selected);
+                fake.feed.lock().unwrap().empty = false;
+                calendar.advance_interval();
+                settle(&mut rt, &jobs);
+                check(&rt.state, true, false);
+            }
+            if !empty && matches!(interaction, Interaction::None) {
+                assert_eq!(rt.state.list.index, 0);
+            } else {
+                assert_eq!(rt.state.list.selected().unwrap().item, selected);
+                if matches!(interaction, Menu) {
+                    assert_eq!(rt.state.list.action, Some(0));
+                }
+            }
+            // A discarded current job invalidates the snapshot. An obsolete one
+            // must neither clear a newer snapshot nor release its reservation.
+            for stale in drops {
+                let reads = fake.feed.lock().unwrap().reads;
+                calendar.advance_interval();
+                calendar.tick();
+                let job = jobs.try_recv().unwrap();
+                if stale {
+                    fake.feed.lock().unwrap().access = Some(Access::Denied);
+                    rt.state.registry.dispatch(&sigil_core::Event::PanelShown);
+                    fake.feed.lock().unwrap().access = None;
+                    rt.state.registry.dispatch(&sigil_core::Event::PanelShown);
+                    let newer = jobs.try_recv().unwrap();
+                    drop(job);
+                    newer();
+                } else {
+                    drop(job);
+                    settle(&mut rt, &jobs);
+                    check(&rt.state, false, false);
+                    assert_eq!(fake.feed.lock().unwrap().reads, reads);
+                    calendar.advance_interval();
+                }
+                settle(&mut rt, &jobs);
+                check(&rt.state, true, false);
+                assert_eq!(fake.feed.lock().unwrap().reads, reads + 1);
+            }
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn permission_lifecycle() {
+    property(
+        (
+            gens::constant_from([Access::Unknown, Access::WriteOnly, Access::Denied]),
+            gens::bool(),
+            gens::bool(),
+        ),
+        |_, (initial, grant, replace)| {
+            let fake = Arc::new(Fake::new());
+            fake.feed.lock().unwrap().access = Some(initial);
+            let install = || Arc::new(Calendar::new(fake.clone(), Default::default()));
+            let calendar = install();
+            let shell = Shell::new(None, vec![calendar.clone()], vec![]);
+            let (send, jobs) = mpsc::channel();
+            shell.workers.deferred.set(send).unwrap();
+            shell.registry.start();
+            jobs.try_recv().unwrap()();
+            shell.registry.dispatch(&sigil_core::Event::PanelShown);
+            assert!(fake.feed.lock().unwrap().prompt.is_none());
+            let (done, signals) = mpsc::channel();
+            calendar.request_access(move || done.send(()).unwrap());
+            calendar.request_access(|| panic!("duplicate prompt"));
+            let prompt = fake.feed.lock().unwrap().prompt.take();
+            assert_eq!(prompt.is_some(), initial != Access::Denied);
+            if let Some(prompt) = prompt {
+                if replace {
+                    shell.registry.replace(install()).unwrap();
+                    jobs.try_recv().unwrap()();
+                }
+                let access = if grant {
+                    Access::Readable
+                } else {
+                    Access::Denied
+                };
+                fake.feed.lock().unwrap().access = Some(access);
+                prompt(Ok(access));
+                assert_eq!(signals.try_recv().is_ok(), !replace);
+            }
+            let readable = initial != Access::Denied && grant && !replace;
+            if readable {
+                jobs.try_recv().unwrap()();
+            }
+            assert!(jobs.try_recv().is_err());
+            assert_eq!(fake.feed.lock().unwrap().reads, usize::from(readable));
+            assert_eq!(
+                calendar.rows(&Query::new("")).len(),
+                if readable { 3 } else { 0 }
+            );
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}

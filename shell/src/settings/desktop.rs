@@ -133,6 +133,7 @@ pub(super) fn read_and_reconcile(
 // Only the settings worker handles lifecycle calls. The UI receives a snapshot,
 // never a plugin that still needs to stop or start.
 pub(super) struct Installed {
+    calendar_changed: bool,
     repaired: Option<toml::Table>,
     config: Config,
     manifests: Vec<Manifest>,
@@ -158,6 +159,7 @@ impl store::Saved {
         };
         self.config.validate_plugins(&manifests);
         Ok(Installed {
+            calendar_changed: self.calendar_changed,
             repaired: self.repaired,
             config: self.config,
             manifests,
@@ -380,6 +382,13 @@ impl Shell {
         false
     }
     pub(super) fn apply_settings(&mut self, installed: &mut Installed) {
+        if installed.calendar_changed {
+            self.calendar = installed.config.calendar.take();
+            self.calendar_version = 0;
+            if self.stack.is_empty() && self.is_search_current() {
+                self.project_root();
+            }
+        }
         self.apply_update_settings(installed.config.updates);
         self.capture_enabled = installed.config.capture_enabled(&installed.manifests);
         self.set_errors(std::mem::take(&mut installed.config.errors));
@@ -450,6 +459,10 @@ impl Native {
                         }
                     }),
                     Ok(mut installed) => {
+                        if let Some(calendar) = &installed.config.calendar {
+                            let settings = window.clone();
+                            calendar.request_access(move || settings.update(|_, _| {}));
+                        }
                         panel.update(move |shell, _| {
                             shell.apply_settings(&mut installed);
                             let Installed {
@@ -458,6 +471,7 @@ impl Native {
                                 repaired,
                                 lookup_error,
                                 bindings,
+                                ..
                             } = installed;
                             window.update(move |s, _| {
                                 s.refresh_commands(manifests, &config);

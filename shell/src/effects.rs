@@ -61,6 +61,9 @@ impl Shell {
             Vec::new()
         };
         self.begin_action();
+        if item.plugin == sigil_calendar::ID {
+            return self.open_meeting(&item.key, tx);
+        }
         if item.plugin == crate::streamer::ID
             && let Run::Plugin(payload) = &run
         {
@@ -118,6 +121,37 @@ impl Shell {
             other => self.finish(item.plugin, other, tx),
         }
     }
+    fn open_meeting(&mut self, key: &ItemKey, tx: &mut Tx) {
+        const FAILURE: &str = "Couldn't open meeting";
+        let generation = self.generation;
+        self.list.action = None;
+        if self.visible
+            && self.stack.is_empty()
+            && self.is_search_current()
+            && !self.streamer
+            && let Some(calendar) = &self.calendar
+            && let Some(url) = calendar.destination(key)
+        {
+            let queued = tx.open_url_redacted_then(&url, move |s: &mut Shell, result, tx| {
+                if !s.visible || s.generation != generation {
+                    return;
+                }
+                let opened = result.is_ok();
+                #[cfg(test)]
+                let opened = opened && !s.calendar_open_failure;
+                if opened {
+                    s.dismiss(tx);
+                } else {
+                    s.feedback(FAILURE.into(), Hide::Never, tx);
+                }
+            });
+            if queued.is_ok() {
+                return;
+            }
+        }
+        self.feedback(FAILURE.into(), Hide::Never, tx);
+    }
+
     /// Form submissions, actions and worker completions share dismissal and dispatch.
     pub fn finish(&mut self, plugin: PluginId, outcome: Outcome, tx: &mut Tx) {
         let effects = match outcome {

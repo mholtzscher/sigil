@@ -88,9 +88,11 @@ pub(super) fn schema(id: &str) -> SettingsSchema {
         SettingField {
             key: "enabled".into(),
             label: "Enabled".into(),
-            help: String::new(),
+            help: if id == "calendar" {
+                "Show current meetings and calls starting in the next 30 minutes from all accounts synced with Apple Calendar.".into()
+            } else { String::new() },
             kind: K::Toggle,
-            default: V::Bool(true),
+            default: V::Bool(id != "calendar"),
         },
     );
     schema
@@ -177,6 +179,14 @@ pub(super) fn plugin(
         return Arc::new(Disabled(id));
     }
     match id {
+        "calendar" => {
+            let calendar = Arc::new(crate::calendar::Calendar::new(
+                crate::calendar::provider(),
+                Default::default(),
+            ));
+            config.calendar = Some(calendar.clone());
+            return calendar;
+        }
         "apps" => return Arc::new(crate::Apps::new(crate::AppRoots::platform_default())),
         "processes" => return Arc::new(crate::Processes::new()),
         "devtools" => {
@@ -244,6 +254,7 @@ fn table<'a>(parent: &'a mut dyn TableLike, key: &str) -> Result<&'a mut dyn Tab
 }
 
 pub(super) struct Saved {
+    pub calendar_changed: bool,
     pub repaired: Option<toml::Table>,
     pub config: Config,
     pub replacement: Option<Arc<dyn Plugin>>,
@@ -371,7 +382,7 @@ impl Store {
                 }
             };
             // Quicklinks also rereads its table directly on start. Omit the default.
-            if unset || (key == "enabled" && value == &V::Bool(true)) {
+            if unset || (key == "enabled" && value == &field.default) {
                 section.remove(key);
             } else if rollback.is_none() {
                 set_value(section, key, value);
@@ -419,6 +430,7 @@ impl Store {
         let replacement =
             plugin_page.then(|| plugin(&mut config, page, key.as_ref().map(|k| k.as_str())));
         Ok(Saved {
+            calendar_changed: page == "calendar",
             repaired,
             config,
             replacement,
