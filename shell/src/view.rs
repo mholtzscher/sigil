@@ -12,6 +12,7 @@ use rune_kit::{CodeView, Kit};
 use sigil_core::{Accessory, Icon, ImageSrc, Item, Query};
 
 const RESULT_HEIGHT: f32 = 44.;
+const LIST_PREVIEW_WIDTH: f32 = 385.;
 
 fn editor_key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let shortcut = ShortcutKey::capture(ev, tx);
@@ -727,16 +728,40 @@ fn results(s: &Shell) -> El {
     } else {
         return list.grow(1.);
     };
-    row()
+    let mut results = row()
         .w_full()
         .grow(1.)
         .min_h(0.)
         .child(list.w(width))
         .child(el().w(1.).h_full().fill(Color::WHITE.alpha(0.1)))
-        .child(pane)
+        .child(pane);
+    if !s.streamer {
+        for offset in [-1, 1] {
+            if let Some(index) = s.list.index.checked_add_signed(offset)
+                && let Some(hit) = s.list.hits.get(index)
+                && hit.item.plugin == sigil_core::PluginId("clipboard")
+                // Only saved rows share their source with the preview. Private originals
+                // stay out of the decode queue until selected.
+                && let Icon::Image(source @ ImageSrc::File(_)) = &hit.data.icon
+                && let Some(image) = image_source(s, source, LIST_PREVIEW_WIDTH)
+            {
+                // Rune's cache uses weak references; keep only the neighboring previews warm.
+                results = results.child(el().size(0., 0.).pixels(image.pixels()));
+            }
+        }
+    }
+    results
 }
 
-fn detail_pane(s: &Shell, detail: &CachedDetail) -> El {
+pub(super) fn detail_pane(s: &Shell, detail: &CachedDetail) -> El {
+    detail_pane_with_size(s, detail, rune::Image::size)
+}
+
+pub(super) fn detail_pane_with_size(
+    s: &Shell,
+    detail: &CachedDetail,
+    preview_size: impl FnOnce(&rune::Image) -> Option<[u32; 2]>,
+) -> El {
     let mut pane = col()
         .key("detail")
         .grow(1.)
@@ -752,19 +777,31 @@ fn detail_pane(s: &Shell, detail: &CachedDetail) -> El {
     } else if matches!(s.layout(), Layout::Grid(_)) {
         297.
     } else {
-        385.
+        LIST_PREVIEW_WIDTH
     };
     if let Some(source) = &detail.image
         && let Some(image) = image_source(s, source, width)
     {
-        // Keep pending pixels mounted so the cache can complete the decode and wake Rune.
-        let height = image.size().map_or(width * 0.5, |[w, h]| {
+        let mut preview = el().w_full();
+        let visible = if preview_size(&image).is_none()
+            && let Some(hit) = s.list.selected()
+            && hit.item.plugin == sigil_core::PluginId("clipboard")
+            && let Icon::Image(source) = &hit.data.icon
+            && let Some(thumbnail) = image_source(s, source, 28.)
+        {
+            // Keep the full decode alive while the row thumbnail fills the pane.
+            preview = preview.child(el().size(0., 0.).pixels(image.pixels()));
+            thumbnail
+        } else {
+            image
+        };
+        let height = visible.size().map_or(width * 0.5, |[w, h]| {
             (width * h as f32 / w.max(1) as f32).clamp(1., 380.)
         });
         pane = pane.child(
-            el().w_full()
+            preview
                 .h(height)
-                .pixels_fit(image.pixels(), SurfaceFit::Fit),
+                .pixels_fit(visible.pixels(), SurfaceFit::Fit),
         );
     }
     if !detail.markdown.is_empty() {

@@ -893,6 +893,116 @@ fn confirmation_without_fields_routes_enter_and_dismisses() {
     assert!(!rt.state.visible);
 }
 
+#[tear_pbt::test]
+fn clipboard_previews_survive_rapid_navigation() {
+    use sigil_core::{Event, Icon, ImageSrc};
+    use tear_pbt::prelude::*;
+
+    property(gens::vec(gens::bool(), 1..=6), |_, moves| {
+        let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+        rt.frame(0.);
+        for width in 60..64 {
+            let image =
+                rune::ClipboardImage::from_rgba(width, 1, &vec![255; width as usize * 4]).unwrap();
+            rt.state.registry.dispatch(&Event::ClipboardChanged(Clip {
+                image_png: Some(image.png().into()),
+                ..Default::default()
+            }));
+        }
+        press(&mut rt, Key::Text("clipboard history".into()));
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.list.hits.len(), 4);
+        for down in moves {
+            press(&mut rt, if down { Key::Down } else { Key::Up });
+            let list = &rt.state.list;
+            for (i, hit) in list.hits.iter().enumerate() {
+                if i.abs_diff(list.index) > 1 {
+                    continue;
+                }
+                let Icon::Image(ImageSrc::File(path)) = &hit.data.icon else {
+                    panic!("expected saved image")
+                };
+                let preview = || rt.state.icons.as_ref().unwrap().file_scaled(path, 385., 2.);
+                let size = preview().wait().unwrap();
+                assert_eq!(preview().size(), Some(size), "cold preview at {i}");
+            }
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[test]
+fn clipboard_detail_shows_thumbnail_until_full_image_is_ready() {
+    use sigil_core::{Icon, ImageSrc};
+    use std::cell::Cell;
+
+    thread_local! {
+        static PENDING: Cell<bool> = const { Cell::new(true) };
+    }
+    let mut app = spec();
+    app.view = |s, cx| {
+        let Some(detail) = s.stack.last().and_then(|f| f.preview.as_ref()) else {
+            return view::panel(s, cx);
+        };
+        // Observe the actual pixel handles through the headless element tree.
+        let pane = if PENDING.get() {
+            view::detail_pane_with_size(s, detail, |_| None)
+        } else {
+            view::detail_pane(s, detail)
+        };
+        let preview = &pane.children[0];
+        let id = |el: &rune::El| el.vis.cold.pixels.as_ref().unwrap().signature().0;
+        let retained = preview.children.first().map(id);
+        let key = format!("preview-{}-{retained:?}", id(preview));
+        pane.key(key)
+    };
+    let mut rt = App::new(app).headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    fixture::seed_images(&rt.state);
+    press(&mut rt, Key::Text("clipboard history".into()));
+    press(&mut rt, Key::Enter);
+
+    let Icon::Image(ImageSrc::File(path)) = &rt.state.list.hits[1].data.icon else {
+        panic!("expected saved clipboard image")
+    };
+    let path = path.clone();
+    let cache = rt.state.icons.as_ref().unwrap();
+    let thumbnail = cache.file_scaled(&path, 28., 2.);
+    let full = cache.file_scaled(&path, 385., 2.);
+    thumbnail.wait().unwrap();
+    full.wait().unwrap();
+    let thumb_id = thumbnail.pixels().signature().0;
+    let full_id = full.pixels().signature().0;
+    assert_ne!(thumb_id, full_id);
+    rt.update(|s, _| {
+        s.list.index = 1;
+        s.refresh_preview();
+    });
+    rt.frame(0.02);
+    assert!(
+        rt.find(&format!("preview-{thumb_id}-Some({full_id})"))
+            .is_some()
+    );
+
+    // A fresh cache guarantees a real decode wake. Avoid rt.update, which
+    // would itself invalidate the view and hide a missing redraw.
+    let (send, wakes) = std::sync::mpsc::channel();
+    rt.state.setup_images(Arc::new(move || {
+        let _ = send.send(());
+    }));
+    PENDING.set(false);
+    let ready = rt.state.icons.as_ref().unwrap().file_scaled(path, 385., 2.);
+    ready.wait().unwrap();
+    wakes
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    rt.frame(0.02);
+    let ready_id = ready.pixels().signature().0;
+    assert!(rt.find(&format!("preview-{ready_id}-None")).is_some());
+}
+
 #[test]
 fn clipboard_image_sources_and_masking() {
     use sigil_core::{Icon, ImageSrc};
