@@ -168,13 +168,13 @@ fn icon(s: &Shell, item: &Item) -> El {
         Icon::File(path) => Some(cache.file_scaled(path, 28., 2.)),
         _ => None,
     });
-    if let Some(image) = image.filter(|i| i.error().is_none()) {
+    // Keep both cache entries mounted even when the original also failed.
+    if let Some(image) = image.filter(|i| i.error().is_none() || failed_thumbnail.is_some()) {
         // Mount the pending pixels: dropping the last handle can cancel the decode.
         let mut pixels = el()
             .size(28., 28.)
             .pixels_fit(image.pixels(), SurfaceFit::Fit);
         if let Some(failed) = failed_thumbnail {
-            // Retain the weak cache entry so redraws don't retry the broken thumbnail.
             pixels = pixels.child(el().size(0., 0.).pixels(failed.pixels()));
         }
         if image.size().is_some() {

@@ -1152,6 +1152,90 @@ fn clipboard_previews_survive_rapid_navigation() {
     .check();
 }
 
+#[tear_pbt::test]
+fn clipboard_failed_row_keeps_both_errors_while_mounted() {
+    use sigil_core::{Event, Icon, ImageSrc};
+    use tear_pbt::prelude::*;
+
+    property(gens::vec(gens::bool(), 1..=4), |_, moves| {
+        let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+        rt.frame(0.);
+        for width in 60..62 {
+            let image =
+                rune::ClipboardImage::from_rgba(width, 1, &vec![255; width as usize * 4]).unwrap();
+            rt.state.registry.dispatch(&Event::ClipboardChanged(Clip {
+                image_png: Some(image.png().into()),
+                ..Default::default()
+            }));
+        }
+        rt.update(|s, tx| {
+            s.show_command(
+                sigil_core::CommandRef {
+                    plugin: PluginId("clipboard"),
+                    command: sigil_core::CommandId("history"),
+                },
+                tx,
+            )
+        });
+
+        let hit = &rt.state.list.hits[1];
+        let Icon::Image(ImageSrc::File(thumbnail)) = &hit.data.icon else {
+            panic!("expected saved thumbnail")
+        };
+        let frame = rt.state.stack.last().unwrap();
+        let original = frame.view.original_image(&hit.item.key).unwrap();
+        assert_ne!(thumbnail, original);
+        let paths = [thumbnail.clone(), original.to_owned()];
+        let png = std::fs::read(original).unwrap();
+        let cache = rt.state.icons.as_ref().unwrap();
+        let failed = paths.each_ref().map(|path| {
+            std::fs::write(path, b"invalid PNG").unwrap();
+            let image = cache.file_scaled(path, 28., 2.);
+            assert!(image.wait().is_err());
+            image
+        });
+        rt.frame(0.02);
+        drop(failed);
+
+        // Repair both files so any fresh read would succeed.
+        for path in &paths {
+            std::fs::write(path, &png).unwrap();
+        }
+        for down in moves {
+            press(&mut rt, if down { Key::Down } else { Key::Up });
+            let cache = rt.state.icons.as_ref().unwrap();
+            let errors = paths
+                .each_ref()
+                .map(|path| cache.file_scaled(path, 28., 2.).wait().is_err());
+            assert_eq!(errors, [true, true], "row retried thumbnail or original");
+
+            let elements = rt.elements();
+            let [left, top, width, height] = elements
+                .iter()
+                .filter(|e| !e.exiting && e.key.as_deref() == Some("result-item"))
+                .nth(1)
+                .expect("second clipboard row")
+                .rect;
+            assert!(
+                elements.iter().any(|e| {
+                    let [x, y, w, h] = e.rect;
+                    !e.exiting
+                        && e.text.as_deref() == Some("I")
+                        && e.opacity > 0.
+                        && w > 0.
+                        && h > 0.
+                        && (left..left + width).contains(&(x + w / 2.))
+                        && (top..top + height).contains(&(y + h / 2.))
+                }),
+                "missing visible Image initial in the broken row"
+            );
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
 #[test]
 fn clipboard_saved_row_uses_original_after_thumbnail_decode_failure() {
     use sigil_core::{Icon, ImageSrc};
