@@ -108,15 +108,15 @@ fn host() -> (Host, Arc<FakeHost>) {
 
 struct Fake {
     dir: tempfile::TempDir,
-    stdout: &'static str,
+    stdout: String,
     status: Result<i32, String>,
     calls: Mutex<Vec<Vec<String>>>,
 }
 impl Fake {
-    fn new(stdout: &'static str, status: Result<i32, String>) -> Arc<Self> {
+    fn new(stdout: &str, status: Result<i32, String>) -> Arc<Self> {
         Arc::new(Self {
             dir: tempfile::tempdir().unwrap(),
-            stdout,
+            stdout: stdout.to_owned(),
             status,
             calls: Mutex::default(),
         })
@@ -316,6 +316,61 @@ fn full_output_has_both_streams_and_metadata() {
     assert_eq!(d.markdown, "result\ndiagnostic");
     assert_eq!(d.metadata[0].1, "2");
     assert_eq!(d.metadata[1].0, "Duration");
+}
+
+#[tear_pbt::test]
+fn list_shows_first_matching_rows_in_order() {
+    use tear_pbt::prelude::*;
+    property(
+        (
+            gens::u16_range(210..=260),
+            gens::constant_from(["", "rOw", "pHa", "EtA", "missing"]),
+        ),
+        |_, (count, query)| {
+            let rows: Vec<_> = (0..count)
+                .map(|i| {
+                    let label = if i % 2 == 0 { "Alpha" } else { "Other" };
+                    serde_json::json!({
+                        "title": format!("Row {i} {label}"),
+                        "subtitle": (i % 3 == 0).then_some("Beta"),
+                        "actions": [{"title": "Copy", "copy": "text"}]
+                    })
+                })
+                .collect();
+            let json = serde_json::json!({"items": rows}).to_string();
+            let (host, _) = host();
+            let mut v = pushed(run("# @sigil.mode list", Fake::new(&json, Ok(0)), &host));
+            v.poll();
+            for q in ["", query] {
+                v.set_query(q);
+                let Screen::List { sections } = v.screen() else {
+                    panic!("expected list")
+                };
+                let actual: Vec<_> = sections
+                    .iter()
+                    .flat_map(|s| &s.items)
+                    .map(|item| item.title.as_str())
+                    .collect();
+                assert!(actual.len() <= view::LIST_VIEW_LIMIT);
+                let expected: Vec<_> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| match q {
+                        "" | "rOw" => true,
+                        "pHa" => i % 2 == 0,
+                        "EtA" => i % 3 == 0,
+                        _ => false,
+                    })
+                    .take(200)
+                    .map(|(_, row)| row["title"].as_str().unwrap())
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
 }
 
 #[tear_pbt::test]

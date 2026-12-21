@@ -15,6 +15,7 @@ struct Entry {
 pub struct Frecency {
     path: PathBuf,
     entries: HashMap<ItemRef, Entry>,
+    cached: Option<(u64, Arc<FrecencySnapshot>)>,
     next: AtomicU64,
     committed: Arc<Mutex<u64>>,
 }
@@ -31,12 +32,14 @@ impl Frecency {
         Self {
             path,
             entries,
+            cached: None,
             next: AtomicU64::new(1),
             committed: Default::default(),
         }
     }
     /// Update usage in memory without touching the filesystem.
     pub fn record(&mut self, item: &ItemRef, now_unix_secs: u64) {
+        self.cached = None;
         let e = self.entries.entry(item.clone()).or_insert(Entry {
             count: 0,
             last_used_unix_secs: 0,
@@ -53,6 +56,19 @@ impl Frecency {
             committed: self.committed.clone(),
         })
     }
+    /// Share scores evaluated on first request until the next record or minute change.
+    pub fn snapshot_shared(&mut self, now_unix_secs: u64) -> Arc<FrecencySnapshot> {
+        let bucket = now_unix_secs / 60;
+        if let Some((minute, scores)) = &self.cached
+            && *minute == bucket
+        {
+            return Arc::clone(scores);
+        }
+        let scores = Arc::new(self.snapshot(now_unix_secs));
+        self.cached = Some((bucket, Arc::clone(&scores)));
+        scores
+    }
+
     /// Halve the weight every three days since the last use.
     pub fn snapshot(&self, now_unix_secs: u64) -> FrecencySnapshot {
         self.entries

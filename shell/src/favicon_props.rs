@@ -166,3 +166,115 @@ fn disk_privacy() {
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
+
+#[tear_pbt::test]
+fn favicon_queue_bounds() {
+    property(gens::vec(gens::u8_range(0..=9), 1..=96), |_, steps| {
+        let cache = Favicons::default();
+        let mut active = Vec::new();
+        for (id, step) in steps.into_iter().enumerate() {
+            if step < 2 && !active.is_empty() {
+                let origin = active.swap_remove(step as usize % active.len());
+                if let Some(next) = cache.finish_miss(origin) {
+                    active.push(next);
+                }
+                assert!(cache.collect());
+            } else {
+                let origin = format!("https://{id}.example");
+                if let Ok(start) = cache.request(origin.clone()) {
+                    active.push(start);
+                }
+                assert!(cache.request(origin).is_err(), "duplicate started");
+            }
+            let (running, pending) = cache.counts();
+            assert_eq!(running, active.len());
+            assert!(running <= 2);
+            assert!(pending <= 32);
+            assert!(pending == 0 || running == 2);
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn favicon_queue_eviction() {
+    property(gens::u8_range(1..=40), |_, overflow| {
+        let cache = Favicons::default();
+        let host = |id| format!("https://{id}.example");
+        let mut active = Vec::new();
+        for id in 0..34 + overflow {
+            if let Ok(start) = cache.request(host(id)) {
+                active.push(start);
+            }
+        }
+        assert_eq!(active, [host(0), host(1)]);
+        assert_eq!(cache.counts(), (2, 32));
+        let mut drained = Vec::new();
+        while let Some(origin) = active.pop() {
+            if let Some(next) = cache.finish_miss(origin) {
+                drained.push(next.clone());
+                active.push(next);
+            }
+        }
+        assert_eq!(
+            drained,
+            (2 + overflow..34 + overflow).map(host).collect::<Vec<_>>()
+        );
+        assert_eq!(cache.counts(), (0, 0));
+        assert!(cache.collect());
+        for origin in drained {
+            assert!(
+                cache.request(origin).is_err(),
+                "completed miss should be cached"
+            );
+        }
+        for id in 2..2 + overflow {
+            let Ok(start) = cache.request(host(id)) else {
+                panic!("evicted origin still reserved: {id}")
+            };
+            assert_eq!(start, host(id));
+            assert!(cache.finish_miss(start).is_none());
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn dropped_favicon_jobs_release_reservations() {
+    property(gens::vec(gens::u8_range(1..=4), 1..=5), |_, batches| {
+        let shell = Shell::new(None, vec![], vec![]);
+        let (send, jobs) = std::sync::mpsc::channel();
+        shell.workers.deferred.set(send).unwrap();
+        let cache = Favicons::default();
+        let urls = [
+            "https://docs.example",
+            "https://a.example",
+            "https://b.example",
+            "https://c.example",
+        ];
+        for count in batches {
+            for url in &urls[..count as usize] {
+                assert!(cache.image(&shell, url).is_none());
+            }
+            let running = usize::from(count.min(2));
+            assert_eq!(cache.counts(), (running, count as usize - running));
+            for _ in 0..running {
+                drop(jobs.try_recv().unwrap());
+            }
+            assert_eq!(cache.counts(), (0, 0));
+            assert!(cache.collect());
+        }
+        assert!(cache.image(&shell, urls[0]).is_none());
+        jobs.try_recv().unwrap()();
+        assert!(cache.collect());
+        assert!(cache.image(&shell, urls[0]).is_some());
+        assert_eq!(cache.counts(), (0, 0));
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}

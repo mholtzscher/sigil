@@ -29,6 +29,7 @@ impl Services for Workers {
 
 pub(super) struct Session {
     workers: Arc<Workers>,
+    inner: Arc<Inner>,
     pub registry: Registry,
     pub view: Box<dyn View>,
     pub now: Arc<AtomicI64>,
@@ -39,6 +40,7 @@ impl Session {
         let now = Arc::new(AtomicI64::new(time));
         let clock = now.clone();
         let plugin = Clipboard::with_clock(settings, move || clock.load(Ordering::Relaxed));
+        let inner = plugin.0.clone();
         let workers = Arc::new(Workers {
             dir: dir.path().into(),
             pending: Mutex::default(),
@@ -54,6 +56,7 @@ impl Session {
             .outcome
             .unwrap();
         let mut s = Self {
+            inner,
             workers,
             registry,
             view,
@@ -277,8 +280,8 @@ fn published_actions() {
             assert!(d.metadata.contains(&("Last used".into(), "1m ago".into())));
             let p = payload(row, action);
             let mut effects = s.start(p);
-            if kind == 4 && !private {
-                assert!(effects.is_empty(), "deferred saved image");
+            if (kind == 4 || c.html.is_some()) && !private {
+                assert!(effects.is_empty(), "deferred saved payload");
                 assert_eq!(s.workers.pending.lock().unwrap().len(), 1);
                 assert_eq!(
                     s.view.detail(&key).unwrap().metadata,
@@ -432,4 +435,177 @@ fn delayed_image_use_preserves_newer_capture() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
+}
+
+#[tear_pbt::test]
+fn bounded_history_view() {
+    let cases = gens::tuple((
+        gens::usize_range(0..=450),
+        gens::usize_range(0..=250),
+        gens::constant_from(["", "ROW", "even", "odd", "9", "absent"]),
+    ));
+    property(cases, |_, (count, private, query)| {
+        let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 1);
+        s.capture(Clip::text("seed"));
+        let seed = s.inner.snapshot()[0].clone();
+        let entries: Vec<_> = (0..count)
+            .map(|i| {
+                let mut e = seed.clone();
+                e.id = if i < private {
+                    format!("i{i}")
+                } else {
+                    i.to_string()
+                };
+                let title = format!("row {i} {}", if i % 2 == 0 { "even" } else { "odd" });
+                e.search = title.clone().into();
+                e.clip = Arc::new(Clip::text(title));
+                e
+            })
+            .collect();
+        let q = query.to_lowercase();
+        let expected = entries
+            .iter()
+            .filter(|e| e.clip.text.as_ref().unwrap().contains(&q))
+            .take(200)
+            .map(|e| e.id.clone())
+            .collect::<Vec<_>>();
+        *s.inner.snapshot() = Arc::new(entries);
+        s.view.poll();
+        s.view.set_query(query);
+        let actual = s
+            .items()
+            .iter()
+            .map(|i| i.key.as_str().to_owned())
+            .collect::<Vec<_>>();
+        assert!(actual.len() <= view::VIEW_LIMIT);
+        assert_eq!(actual, expected);
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn bounded_saved_payload() {
+    let cases = gens::tuple((
+        gens::usize_range(321..=7000),
+        gens::constant_from(["a", "界", "🙂"]),
+        gens::constant_from([false, true]),
+    ));
+    property(cases, |_, (len, ch, rich)| {
+        let text = format!("Header\n{}", ch.repeat(len));
+        let html = rich.then(|| format!("<p>{text}</p>"));
+        let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 1);
+        s.capture(Clip {
+            html: html.clone(),
+            ..Clip::text(&text)
+        });
+        for reopen in [false, true] {
+            if reopen {
+                s = Session::open(s.dir, Settings::default(), 1);
+            }
+            let key = s.items()[0].key.clone();
+            s.view.selected(Some(&key));
+            s.flush();
+            let detail = s.view.detail(&key).unwrap();
+            assert_eq!(
+                detail.markdown,
+                if text.len() <= 8192 {
+                    text.clone()
+                } else {
+                    format!("{}…", &text[..text.floor_char_boundary(8192)])
+                }
+            );
+            assert!(
+                detail
+                    .metadata
+                    .contains(&("Size".into(), format!("{} bytes", text.len())))
+            );
+            for action in ["Copy", "Paste"] {
+                let effects = s.run(0, action);
+                let clip = match (action, effects.as_slice()) {
+                    ("Copy", [Effect::Copy(c)]) | ("Paste", [Effect::Paste(c)]) => c,
+                    _ => panic!("missing full payload"),
+                };
+                assert_eq!(clip.text.as_ref(), Some(&text));
+                assert_eq!(clip.html, html);
+                let snapshot = s.inner.snapshot();
+                let e = &snapshot[0];
+                assert!(e.clip.html.is_none());
+                assert!(e.clip.text.as_ref().unwrap().capacity() <= store::PREVIEW_LIMIT);
+                assert!(e.search.len() <= store::SEARCH_LIMIT);
+            }
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[test]
+fn delayed_detail_follows_selection() {
+    let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 1);
+    s.capture(Clip {
+        html: Some("<b>short</b>".into()),
+        ..Clip::text("short")
+    });
+    let short = s.items()[0].key.clone();
+    s.capture(Clip::text("a".repeat(600)));
+    let a = s.items()[0].key.clone();
+    s.capture(Clip::text("b".repeat(700)));
+    let b = s.items()[0].key.clone();
+    {
+        let _busy = s.inner.store.lock().unwrap();
+        s.view.selected(Some(&short));
+        assert_eq!(s.view.detail(&short).unwrap().markdown, "short");
+        s.view.selected(Some(&a));
+        s.view.selected(Some(&b));
+        s.view.selected(Some(&b));
+        let detail = s.view.detail(&b).unwrap();
+        assert_eq!(
+            detail.markdown,
+            format!("{}…", "b".repeat(store::PREVIEW_LIMIT))
+        );
+        assert!(
+            detail
+                .metadata
+                .contains(&("Size".into(), "700 bytes".into()))
+        );
+    }
+    let mut jobs = std::mem::take(&mut *s.workers.pending.lock().unwrap());
+    assert_eq!(jobs.len(), 2);
+    jobs.pop_back().unwrap()();
+    assert!(s.view.poll());
+    jobs.pop_front().unwrap()();
+    assert!(!s.view.poll());
+    assert_eq!(s.view.detail(&b).unwrap().markdown, "b".repeat(700));
+    assert!(s.view.detail(&a).unwrap().markdown.ends_with('…'));
+
+    // A completed request can also become stale before the next poll.
+    s.view.selected(Some(&a));
+    let job = s.workers.pending.lock().unwrap().pop_front().unwrap();
+    job();
+    s.view.selected(Some(&b));
+    assert!(!s.view.poll());
+    assert!(s.workers.pending.lock().unwrap().is_empty());
+    assert_eq!(s.view.detail(&b).unwrap().markdown, "b".repeat(700));
+
+    // Delete the row while the view still has the earlier snapshot.
+    s.view.selected(Some(&a));
+    s.inner
+        .store
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .update(Job::Delete(a.as_str().into()), &Settings::default())
+        .unwrap();
+    s.flush();
+    let fallback = s.view.detail(&a).unwrap();
+    assert!(fallback.markdown.ends_with('…'));
+    assert!(
+        fallback
+            .metadata
+            .contains(&("Size".into(), "600 bytes".into()))
+    );
 }

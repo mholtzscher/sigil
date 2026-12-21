@@ -540,3 +540,98 @@ fn status_poll_and_retry() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+#[tear_pbt::test]
+fn large_catalog_ranking() {
+    property(
+        (
+            gens::usize_range(210..=260),
+            gens::vec(gens::usize_range(0..=260), 0..=50),
+            gens::constant_from(["org", "APP", "app1", " 2 ", "absent"]),
+            gens::usize_range(301..=310),
+        ),
+        |_, (count, history, q, late)| {
+            let t = Trial::new(1, None);
+            let name = |i: usize| {
+                format!(
+                    "org/{}{i}",
+                    if i.is_multiple_of(3) { "app" } else { "myapp" }
+                )
+            };
+            let mut seen = HashSet::new();
+            let recent: Vec<_> = history
+                .into_iter()
+                .filter(|i| seen.insert(*i))
+                .map(name)
+                .collect();
+            fs::write(
+                t.host.data_dir().join("recent.json"),
+                serde_json::to_vec(&recent).unwrap(),
+            )
+            .unwrap();
+            let source = Source {
+                repos: (0..count)
+                    .map(|i| crate::tests::repo(name(i), None))
+                    .collect(),
+                prs: PrGroups {
+                    review_requested: (1..=100).map(crate::tests::pr).collect(),
+                    mine: (101..=count as u64 + 100).map(crate::tests::pr).collect(),
+                    assigned: vec![crate::tests::pr(399)],
+                },
+                ..Default::default()
+            };
+            let sync = start(&t, Arc::new(source));
+            t.queue.settle();
+            let snapshot = ready(&sync);
+            let mut view = repos(sync.clone(), t.host.clone(), "");
+            let mut names: Vec<_> = snapshot
+                .repos
+                .iter()
+                .map(|r| r.name_with_owner.as_str())
+                .collect();
+            // Stable sorts: catalog order breaks recency ties, then nucleo ranks by score.
+            names.sort_by_key(|n| recent.iter().position(|r| r == n).unwrap_or(usize::MAX));
+            for term in ["", "app", q] {
+                view.set_query(term);
+                let keys: Vec<_> = sections(&*view)
+                    .iter()
+                    .flat_map(|s| &s.items)
+                    .map(|i| i.key.as_str())
+                    .collect();
+                assert!(keys.len() <= 200, "repository row limit");
+                let hits = pattern(term).match_list(names.iter().copied(), &mut Matcher::default());
+                let expected: Vec<_> = hits.iter().take(200).map(|&(name, _)| name).collect();
+                assert_eq!(keys, expected, "repository ranking for {term:?}");
+            }
+            let mut view = prs(sync, t.host.clone(), "");
+            for term in ["", "org", "#3", &format!("#{late}")] {
+                view.set_query(term);
+                let screen = sections(&*view);
+                let mut expected = Vec::new();
+                for (title, numbers) in [
+                    ("Review Requested", 1..=100),
+                    ("Created by Me", 101..=count + 100),
+                    ("Assigned to Me", 399..=399),
+                ] {
+                    // Only the number matches '#' queries; all rows tie for empty and org.
+                    let keys = numbers.map(|n| format!("org/app0#{n}"));
+                    let hits = pattern(term).match_list(keys, &mut Matcher::default());
+                    expected.extend(hits.into_iter().map(|(key, _)| (title, key)));
+                }
+                expected.truncate(200);
+                let mut groups = expected.chunk_by(|a, b| a.0 == b.0);
+                for section in screen {
+                    let group = groups.next().expect("unexpected PR section");
+                    assert_eq!(section.title.as_deref(), Some(group[0].0));
+                    let keys: Vec<_> = section.items.iter().map(|i| i.key.as_str()).collect();
+                    let wanted: Vec<_> = group.iter().map(|(_, k)| k.as_str()).collect();
+                    assert_eq!(keys, wanted, "PR ranking for {term:?}");
+                }
+                assert!(groups.next().is_none(), "missing PR section for {term:?}");
+            }
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
