@@ -333,3 +333,100 @@ fn history_across_replacements() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+#[tear_pbt::test]
+fn startup_defers_cache_validation_and_reuses_valid_files() {
+    property(gens::vec(gens::bool(), 1..=4), |_, stops| {
+        let workers = Arc::new(ReloadWorkers::new());
+        let clock = Arc::new(AtomicI64::new(1));
+        let p = plugin(&clock, 30, 0, false);
+        let registry = Registry::new(vec![p.clone()], workers.clone()).unwrap();
+        let host = registry.host(ID);
+        registry.start();
+        registry.dispatch(&Event::ClipboardChanged(view_props::image(97, 1, false)));
+        workers.drain_reverse();
+        let seed = p.0.snapshot().clone();
+        let original = seed[0].path.as_ref().unwrap();
+        let cache = seed[0].thumbnail_path.as_ref().unwrap();
+        let valid = fs::read(cache).unwrap();
+        p.stop();
+        // A cache hit must work even when regeneration would fail.
+        fs::write(original, b"broken original").unwrap();
+        for stop in stops.into_iter().chain([false]) {
+            let next = plugin(&clock, 30, 0, false);
+            next.0.apply(Job::Start, &host).unwrap();
+            let first = next.0.snapshot().clone();
+            assert_eq!(first[0].path.as_ref(), Some(original));
+            assert!(first[0].thumbnail_path.is_none());
+            assert_eq!(fs::read(cache).unwrap(), valid);
+            let mut jobs = next
+                .0
+                .store
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .thumbnail_jobs();
+            assert_eq!(jobs.len(), 1);
+            if stop {
+                fs::write(cache, b"invalid").unwrap();
+                next.stop();
+                next.0.backfill(jobs.pop().unwrap()).unwrap();
+                assert!(next.0.snapshot().is_empty());
+                assert_eq!(fs::read(cache).unwrap(), b"invalid");
+                fs::write(cache, &valid).unwrap();
+            } else {
+                next.0.backfill(jobs.pop().unwrap()).unwrap();
+                let slot = next.0.store.lock().unwrap();
+                assert_eq!(
+                    slot.as_ref().unwrap().snapshot()[0].thumbnail_path.as_ref(),
+                    Some(cache)
+                );
+                assert_eq!(fs::read(cache).unwrap(), valid);
+            }
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn removal_rechecks_restored_thumbnail_directory() {
+    property(gens::vec(gens::u8_range(0..=2), 1..=4), |_, actions| {
+        let dir = test_support::test_dir();
+        let settings = Settings::default();
+        let open = || Store::open(dir.path().into(), &settings, 1).unwrap();
+        let cache = dir.path().join("thumbnails");
+        let hidden = dir.path().join("hidden");
+        let mut store = open();
+        for action in actions {
+            store
+                .update(Job::Capture(view_props::image(97, 1, false), 1), &settings)
+                .unwrap();
+            let rows = store.snapshot();
+            let original = rows[0].path.as_ref().unwrap();
+            let thumbnail = rows[0].thumbnail_path.as_ref().unwrap();
+            drop(store);
+            fs::rename(&cache, &hidden).unwrap();
+            fs::write(&cache, b"blocked").unwrap();
+            store = open();
+            assert!(store.snapshot()[0].thumbnail_path.is_none());
+            fs::remove_file(&cache).unwrap();
+            fs::rename(&hidden, &cache).unwrap();
+            assert!(thumbnail.is_file());
+            let job = match action {
+                0 => Job::Delete(rows[0].id.clone()),
+                1 => Job::Clear,
+                _ => Job::Prune(31 * 86400),
+            };
+            store.update(job, &settings).unwrap();
+            assert!(store.snapshot().is_empty());
+            assert!(!original.exists());
+            assert!(!thumbnail.exists());
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}

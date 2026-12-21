@@ -224,12 +224,19 @@ impl Drainer {
 
 impl Inner {
     fn backfill(&self, job: store::ThumbnailJob) -> store::Result<()> {
-        let bytes = job.regenerate()?;
+        let cache = {
+            let slot = self.store.lock().map_err(|_| "store poisoned")?;
+            if self.stopped.load(Ordering::Acquire) || slot.is_none() {
+                return Ok(());
+            }
+            job.open_cache()?
+        };
+        let prepared = job.prepare(cache)?;
         let mut slot = self.store.lock().map_err(|_| "store poisoned")?;
         if !self.stopped.load(Ordering::Acquire)
             && let Some(store) = slot.as_mut()
         {
-            store.install_thumbnail(job, &bytes)?;
+            store.install_thumbnail(job, prepared)?;
         }
         Ok(())
     }

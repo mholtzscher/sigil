@@ -932,6 +932,7 @@ fn restart_drops_corrupt_thumbnail_when_original_cannot_be_decoded() {
     let key = item.key.clone();
     assert_ne!(cache, &full);
     fs::write(cache, b"broken thumbnail").unwrap();
+    let cache = cache.clone();
     fs::write(&full, b"broken original").unwrap();
 
     let reopened = Test::open(t.dir, Settings::default(), 102);
@@ -940,6 +941,7 @@ fn restart_drops_corrupt_thumbnail_when_original_cannot_be_decoded() {
     assert!(matches!(&row.icon, Icon::Image(ImageSrc::File(p)) if p == &full));
     assert_eq!(reopened.view.original_image(&row.key), Some(full.as_path()));
     assert_eq!(fs::read(full).unwrap(), b"broken original");
+    assert!(!cache.exists());
 }
 
 #[test]
