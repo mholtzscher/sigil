@@ -381,6 +381,7 @@ pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
             text("Settings")
                 .font(TextStyle::new(19., 600.))
                 .color(Color::WHITE)
+                .mt(if cfg!(target_os = "macos") { 12. } else { 0. })
                 .ml(10.)
                 .mb(12.),
         );
