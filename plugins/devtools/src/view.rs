@@ -40,7 +40,7 @@ struct Preview {
     language: Option<&'static str>,
 }
 
-// Selection and streamer reveals are keyed by item, even across reopenings.
+// Keep result keys distinct across reopenings so selection can't carry over.
 fn fresh_key() -> String {
     uuid::Uuid::new_v4().to_string()
 }

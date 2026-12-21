@@ -153,6 +153,7 @@ impl Shell {
         }
     }
     pub fn toggle_actions(&mut self, tx: &mut Tx) {
+        self.cancel_preview_reveal();
         self.list.toggle();
         if self.stack.is_empty() {
             self.focus_root_query(false, tx);

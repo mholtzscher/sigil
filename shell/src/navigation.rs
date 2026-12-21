@@ -8,11 +8,7 @@ use crate::{
 };
 use rune::{TextEdit, Tx};
 use sigil_core::*;
-use std::{
-    collections::{HashMap, HashSet},
-    mem,
-    rc::Rc,
-};
+use std::{collections::HashMap, mem, rc::Rc};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InputSource {
@@ -34,7 +30,6 @@ pub(crate) enum QueryMode {
 /// A live view and the parent state restored when it is popped.
 pub(crate) struct Frame {
     pub(super) id: u64,
-    command: Option<CommandRef>,
     generation: Option<u64>,
     pub host: Host,
     pub view: Box<dyn View>,
@@ -44,7 +39,6 @@ pub(crate) struct Frame {
     pub headers: HashMap<usize, String>,
     pub layout: Layout,
     pub preview: Option<CachedDetail>,
-    pub revealed: HashSet<ItemKey>,
 }
 
 impl Frame {
@@ -70,7 +64,7 @@ impl Shell {
             generation,
         } = opened;
         match outcome {
-            Outcome::Push(view) => self.push_frame(cmd.plugin, Some(cmd), generation, view, tx),
+            Outcome::Push(view) => self.push_frame(cmd.plugin, generation, view, tx),
             Outcome::Done(effects) if effects.is_empty() => return false,
             done => self.finish(cmd.plugin, done, tx),
         }
@@ -88,16 +82,16 @@ impl Shell {
                 || self.registry.replacement_generation(plugin),
                 |frame| frame.generation,
             );
-        self.push_frame(plugin, None, generation, view, tx);
+        self.push_frame(plugin, generation, view, tx);
     }
     pub(super) fn push_frame(
         &mut self,
         plugin: PluginId,
-        command: Option<CommandRef>,
         generation: Option<u64>,
         view: Box<dyn View>,
         tx: &mut Tx,
     ) {
+        self.cancel_preview_reveal();
         // Returning to this parent later must not revive a pending Pop.
         self.action_frame = None;
         self.next_frame_id += 1;
@@ -120,7 +114,6 @@ impl Shell {
         let input = TextEdit::new(query);
         self.stack.push(Frame {
             id: self.next_frame_id,
-            command,
             generation,
             host: self.registry.host(plugin),
             view,
@@ -130,9 +123,6 @@ impl Shell {
             headers: HashMap::new(),
             layout: Layout::List,
             preview: None,
-            revealed: command
-                .and_then(|cmd| self.revealed_commands.remove(&cmd))
-                .unwrap_or_default(),
         });
         self.set_query_mode(self.query_mode);
         if !self.take_view_query(tx) {
@@ -159,15 +149,10 @@ impl Shell {
 
     /// Restore the entire parent editor, including its caret and query.
     pub fn pop(&mut self, tx: &mut Tx) -> bool {
+        self.cancel_preview_reveal();
         let Some(frame) = self.stack.pop() else {
             return false;
         };
-        if frame.host.is_active()
-            && let Some(command) = frame.command
-            && !frame.revealed.is_empty()
-        {
-            self.revealed_commands.insert(command, frame.revealed);
-        }
         self.input = frame.parent_input;
         self.set_query_mode(frame.parent_query_mode);
         self.list = frame.parent_list;
@@ -281,13 +266,12 @@ impl Shell {
                                     .shortcut(Shortcut("cmd+e")),
                             );
                         }
-                        let revealed = frame.revealed.contains(&item.key);
                         Hit {
                             item: ItemRef {
                                 plugin: frame.host.plugin(),
                                 key: item.key.clone(),
                             },
-                            data: streamer::project(self.streamer, item, revealed).into(),
+                            data: streamer::project(self.streamer, item).into(),
                             score: 0,
                         }
                     }));
@@ -314,6 +298,14 @@ impl Shell {
 
     /// Recompute on a new screen snapshot or selection, never during rendering.
     pub fn refresh_preview(&mut self) {
+        if let Some(item) = &self.preview_hold
+            && !self
+                .list
+                .selected()
+                .is_some_and(|h| h.item == *item && h.data.sensitive.is_some())
+        {
+            self.cancel_preview_reveal();
+        }
         let Some(frame) = self.stack.last_mut() else {
             return;
         };
@@ -330,26 +322,17 @@ impl Shell {
         let Some(hit) = self.list.selected() else {
             return;
         };
-        let Some(mut detail) = frame.view.detail(&hit.item.key) else {
+        let Some(detail) = frame.view.detail(&hit.item.key) else {
+            self.cancel_preview_reveal();
             return;
         };
-        let hidden = streamer::masked(
-            self.streamer,
-            &hit.data,
-            frame.revealed.contains(&hit.item.key),
-        );
-        let language = if hidden {
-            detail.markdown = "Hidden in streamer mode".into();
-            detail.image = None;
-            None
+        let mut preview = CachedDetail::from(detail);
+        if self.streamer && hit.data.sensitive.is_some() && self.preview_hold.is_none() {
+            preview.mask();
         } else {
-            frame.view.detail_language(&hit.item.key)
-        };
-        frame.preview = Some(CachedDetail {
-            hidden,
-            language,
-            ..detail.into()
-        });
+            preview.language = frame.view.detail_language(&hit.item.key);
+        }
+        frame.preview = Some(preview);
     }
 }
 
@@ -426,11 +409,19 @@ pub(crate) struct CachedDetail {
     pub metadata: Vec<(Rc<str>, Rc<str>)>,
     pub image: Option<ImageSrc>,
 }
+impl CachedDetail {
+    pub(super) fn mask(&mut self) {
+        self.hidden = true;
+        self.markdown = "Hidden in streamer mode".into();
+        self.language = None;
+        self.image = None;
+    }
+}
 impl From<Detail> for CachedDetail {
     fn from(detail: Detail) -> Self {
         Self {
-            hidden: false,
             markdown: detail.markdown.into(),
+            hidden: false,
             language: None,
             metadata: detail
                 .metadata

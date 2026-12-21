@@ -68,6 +68,7 @@ fn spec() -> AppSpec<Shell> {
             }
         }),
         poll: Some(Shell::poll),
+        on_key: Some(Shell::preview_key),
         scenes: &[
             ("dev", |s| fixture::search(s, "dev")),
             ("uuid", |s| fixture::search(s, "uuid")),
@@ -75,6 +76,10 @@ fn spec() -> AppSpec<Shell> {
             ("dev-timestamp", |s| fixture::tool(s, "timestamp")),
             ("dev-url", |s| fixture::tool(s, "url")),
             ("dev-json", |s| fixture::tool(s, "json")),
+            ("dev-json-streamer", |s| {
+                s.streamer = true;
+                fixture::tool(s, "json");
+            }),
             ("dev-json-clipboard", |s| fixture::tool(s, "json-clipboard")),
             ("dev-json-edit", |s| fixture::tool(s, "json-edit")),
             ("dev-json-string", |s| fixture::tool(s, "json-string")),
@@ -154,6 +159,26 @@ fn options() -> WindowOptions {
     }
 }
 
+pub(crate) fn launcher() -> App<Shell> {
+    App::new(spec())
+        .modifier_keys()
+        // Snapshots can include Alt inherited from the launcher hotkey.
+        .on_modifiers(|s, mods, _| {
+            if mods != rune::Mods::ALT {
+                s.cancel_preview_reveal();
+            }
+        })
+        .on_key_capture(|s, ev, tx| {
+            s.cancel_preview_reveal();
+            s.settings_key(ev, tx)
+        })
+        .on_focus(|s, focused, tx| {
+            if !focused && s.visible {
+                s.hide(tx)
+            }
+        })
+}
+
 fn main() {
     if std::env::args_os().skip(1).any(|arg| arg == "--version") {
         println!("sigil {}", update::running_version());
@@ -164,7 +189,7 @@ fn main() {
         return;
     }
     if rune::is_headless() {
-        App::new(spec()).run();
+        launcher().run();
         return;
     }
     // A scene alone is normally interactive. Keep all tooling invocations isolated,
@@ -177,7 +202,7 @@ fn main() {
             let args = std::env::args()
                 .skip(1)
                 .chain(["--frames".into(), "1".into()]);
-            App::new(spec()).args(args).run();
+            launcher().args(args).run();
         } else {
             eprintln!("Headless tooling requires a debug build");
         }
@@ -196,10 +221,9 @@ fn main() {
     }
     rune::run_windows(move |_| {
         let options = options();
-        let mut app = App::new(spec())
+        let mut app = launcher()
             .windowless()
             .accessory()
-            .on_key_capture(Shell::settings_key)
             .on_clipboard_change(Shell::clipboard_changed);
         let toast = toast::Toast::install(&mut app);
         let handle = app.handle();
@@ -212,12 +236,7 @@ fn main() {
                 shell.capture_enabled = capture_enabled;
                 shell
             })
-            .on_quit(Shell::install_on_quit)
-            .on_focus(|s, focused, tx| {
-                if !focused && s.visible {
-                    s.hide(tx)
-                }
-            });
+            .on_quit(Shell::install_on_quit);
         [WindowSpec::from_app("sigil", app).options(options)]
     });
 }
