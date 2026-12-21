@@ -893,6 +893,46 @@ fn confirmation_without_fields_routes_enter_and_dismisses() {
     assert!(!rt.state.visible);
 }
 
+#[tear_pbt::test]
+fn clipboard_previews_survive_rapid_navigation() {
+    use sigil_core::{Event, Icon, ImageSrc};
+    use tear_pbt::prelude::*;
+
+    property(gens::vec(gens::bool(), 1..=6), |_, moves| {
+        let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+        rt.frame(0.);
+        for width in 60..64 {
+            let image =
+                rune::ClipboardImage::from_rgba(width, 1, &vec![255; width as usize * 4]).unwrap();
+            rt.state.registry.dispatch(&Event::ClipboardChanged(Clip {
+                image_png: Some(image.png().into()),
+                ..Default::default()
+            }));
+        }
+        press(&mut rt, Key::Text("clipboard history".into()));
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.list.hits.len(), 4);
+        for down in moves {
+            press(&mut rt, if down { Key::Down } else { Key::Up });
+            let list = &rt.state.list;
+            for (i, hit) in list.hits.iter().enumerate() {
+                if i.abs_diff(list.index) > 1 {
+                    continue;
+                }
+                let Icon::Image(ImageSrc::File(path)) = &hit.data.icon else {
+                    panic!("expected saved image")
+                };
+                let preview = || rt.state.icons.as_ref().unwrap().file_scaled(path, 385., 2.);
+                let size = preview().wait().unwrap();
+                assert_eq!(preview().size(), Some(size), "cold preview at {i}");
+            }
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
 #[test]
 fn clipboard_image_sources_and_masking() {
     use sigil_core::{Icon, ImageSrc};
