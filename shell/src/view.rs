@@ -750,7 +750,15 @@ fn results(s: &Shell) -> El {
     results
 }
 
-fn detail_pane(s: &Shell, detail: &CachedDetail) -> El {
+pub(super) fn detail_pane(s: &Shell, detail: &CachedDetail) -> El {
+    detail_pane_with_size(s, detail, rune::Image::size)
+}
+
+pub(super) fn detail_pane_with_size(
+    s: &Shell,
+    detail: &CachedDetail,
+    preview_size: impl FnOnce(&rune::Image) -> Option<[u32; 2]>,
+) -> El {
     let mut pane = col()
         .key("detail")
         .grow(1.)
@@ -772,7 +780,7 @@ fn detail_pane(s: &Shell, detail: &CachedDetail) -> El {
         && let Some(image) = image_source(s, source, width)
     {
         let mut preview = el().w_full();
-        let visible = if image.size().is_none()
+        let visible = if preview_size(&image).is_none()
             && let Some(hit) = s.list.selected()
             && hit.item.plugin == sigil_core::PluginId("clipboard")
             && let Icon::Image(source) = &hit.data.icon
