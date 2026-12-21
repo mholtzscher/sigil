@@ -513,9 +513,26 @@ fn view_stack_preserves_queries_routes_actions_and_limits_history_to_root() {
     assert!(!rt.state.visible);
 }
 
+fn alt(rt: &mut rune::Runtime<Shell>, pressed: bool) {
+    rt.physical_with_fallback(
+        rune::PhysicalInput::Key {
+            key: rune::PhysicalKeyCode::AltLeft,
+            mods: if pressed { Mods::default() } else { Mods::ALT },
+            pressed,
+            repeat: false,
+            text: None,
+            consumed_mods: Default::default(),
+        },
+        None,
+    );
+    let mods = if pressed { Mods::ALT } else { Mods::default() };
+    rt.physical_with_fallback(rune::PhysicalInput::Modifiers(mods), None);
+    rt.frame(0.02);
+}
+
 #[test]
-fn streamer_masks_history_until_revealed_and_resets_on_hide() {
-    let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+fn streamer_only_unmasks_the_history_preview_while_alt_is_held() {
+    let mut rt = crate::launcher().headless_runtime(SIZE, Env::new(true, 1.));
     rt.frame(0.);
     fixture::seed_clipboard(&rt.state);
     rt.state.registry.host(PluginId("private")).publish(vec![
@@ -559,10 +576,10 @@ fn streamer_masks_history_until_revealed_and_resets_on_hide() {
         },
     });
     rt.frame(0.02);
-    assert_eq!(
-        rt.state.list.selected().unwrap().data.title,
-        "Streamer secret"
-    );
+    assert_eq!(rt.state.list.selected().unwrap().data.title, "Text ••••••");
+    alt(&mut rt, true);
+    assert!(rt.state.preview_hold.is_none());
+    alt(&mut rt, false);
     rt.key(KeyEvent {
         key: Key::Command('a'),
         mods: Mods::CMD,
@@ -581,6 +598,13 @@ fn streamer_masks_history_until_revealed_and_resets_on_hide() {
     let tree = format!("{:?}", rt.accessibility_json());
     assert!(tree.contains("Hidden in streamer mode"));
     assert!(!tree.contains("handoff"));
+    alt(&mut rt, true);
+    assert!(rt.state.preview_hold.is_some());
+    assert!(format!("{:?}", rt.accessibility_json()).contains("sketches"));
+    assert!(rt.state.input.is_secure());
+    assert_eq!(rt.state.list.selected().unwrap().data.title, "Text ••••••");
+    alt(&mut rt, false);
+    assert!(!format!("{:?}", rt.accessibility_json()).contains("sketches"));
     for _ in 0..7 {
         press(&mut rt, Key::Backspace);
     }
@@ -591,19 +615,13 @@ fn streamer_masks_history_until_revealed_and_resets_on_hide() {
             .iter()
             .all(|h| h.data.title.ends_with("••••••"))
     );
-    rt.key(KeyEvent {
-        key: Key::Command('r'),
-        mods: Mods {
-            shift: true,
-            ..Mods::CMD
-        },
-    });
-    rt.frame(0.02);
-    assert_eq!(rt.state.list.hits[0].data.title, "Project handoff");
-    assert!(rt.state.list.hits[1].data.title.ends_with("••••••"));
+    alt(&mut rt, true);
+    assert!(rt.state.preview_hold.is_some());
     press(&mut rt, Key::Escape);
     press(&mut rt, Key::Enter);
-    assert_eq!(rt.state.list.hits[0].data.title, "Project handoff");
+    assert!(rt.state.preview_hold.is_none());
+    assert!(format!("{:?}", rt.accessibility_json()).contains("Hidden in streamer mode"));
+    alt(&mut rt, false);
     press(&mut rt, Key::Down);
     assert!(
         rt.state
@@ -626,7 +644,7 @@ fn streamer_masks_history_until_revealed_and_resets_on_hide() {
     }
     assert!(!rt.state.visible);
     assert!(rt.state.stack.is_empty());
-    assert!(rt.state.revealed_commands.is_empty());
+    assert!(rt.state.preview_hold.is_none());
     assert!(rt.state.streamer);
     rt.update(|s, tx| {
         s.show_command(
@@ -715,10 +733,10 @@ fn view_poll_preserves_streamer_query_and_dispatches_trailing_action() {
         .clone()
         .action(Action::new("Extra", Effect::Hud("Extra".into())))
         .into();
-    rt.update(|s, tx| s.execute(2, tx));
+    rt.update(|s, tx| s.execute(1, tx));
     rt.frame(0.02);
     assert_eq!(rt.state.hud.as_ref().unwrap().message, "Extra");
-    assert!(rt.state.stack.last().unwrap().revealed.is_empty());
+    assert!(rt.state.preview_hold.is_none());
 }
 
 #[test]
@@ -1728,7 +1746,7 @@ fn worker_copy_survives_escape_from_originating_view() {
 }
 
 #[tear_pbt::test]
-fn devtools_new_results_select_copy_and_require_a_fresh_reveal() {
+fn devtools_new_results_select_copy_and_require_a_fresh_alt_press() {
     use tear_pbt::prelude::*;
 
     #[derive(Clone, Copy, Debug)]
@@ -1748,12 +1766,10 @@ fn devtools_new_results_select_copy_and_require_a_fresh_reveal() {
             plugin: PluginId("devtools"),
             command: sigil_core::CommandId(if json { "json" } else { "base64" }),
         };
-        let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
-        let shell = &mut rt.state;
-        shell.registry.start();
-        shell.streamer = true;
+        let mut rt = crate::launcher().headless_runtime(SIZE, Env::new(true, 1.));
+        rt.frame(0.);
+        rt.state.streamer = true;
         let mut tx = rune::Tx::default();
-        shell.shown();
         let (typed, value, clip, loaded) = if json {
             ("[1]", "[\n  1\n]", "[2]", "[\n  2\n]")
         } else {
@@ -1762,6 +1778,7 @@ fn devtools_new_results_select_copy_and_require_a_fresh_reveal() {
         let mut query = String::new();
         let mut expected = String::new();
         for (i, step) in steps.into_iter().enumerate() {
+            let shell = &mut rt.state;
             if i == 0 || !matches!(step, Type) {
                 if i > 0 {
                     assert!(shell.pop(&mut tx));
@@ -1803,18 +1820,27 @@ fn devtools_new_results_select_copy_and_require_a_fresh_reveal() {
                 }
             );
             assert_eq!(preview(shell), ("Hidden in streamer mode", None));
-            assert!(shell.shortcut(
-                &KeyEvent {
-                    key: Key::Command('r'),
-                    mods: Mods {
-                        shift: true,
-                        ..Mods::CMD
-                    },
-                },
-                &mut tx
-            ));
-            assert_eq!(preview(shell), (expected.as_str(), json.then_some("json")));
+            assert!(shell.preview_hold.is_none());
+            if i > 0 {
+                alt(&mut rt, false);
+            }
+            alt(&mut rt, true);
+            assert_eq!(
+                preview(&rt.state),
+                (expected.as_str(), json.then_some("json"))
+            );
+            assert!(
+                rt.state
+                    .list
+                    .selected()
+                    .unwrap()
+                    .data
+                    .title
+                    .ends_with("••••••")
+            );
         }
+        alt(&mut rt, false);
+        assert_eq!(preview(&rt.state), ("Hidden in streamer mode", None));
         rt.update(|shell, tx| shell.submit(tx));
         assert_eq!(rt.take_copy_request().as_deref(), Some(expected.as_str()));
     })

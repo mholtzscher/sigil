@@ -51,7 +51,6 @@ impl Shell {
         };
         let item = hit.item.clone();
         let run = action.run.clone();
-        let sensitive = hit.data.sensitive.is_some();
         let args = if self.stack.is_empty() && index == 0 && !hit.data.arguments.is_empty() {
             self.list.action = None;
             let Some(args) = self.try_take_inline_args(tx) else {
@@ -62,21 +61,6 @@ impl Shell {
             Vec::new()
         };
         self.begin_action();
-        if self.streamer
-            && sensitive
-            && matches!(&run,Run::Plugin(payload) if payload.0.as_ref()==crate::streamer::REVEAL)
-        {
-            self.list.action = None;
-            if let Some(frame) = self.stack.last_mut() {
-                frame.revealed.insert(item.key);
-                self.refresh_active_view(tx);
-            } else {
-                self.revealed_root.insert(item);
-                self.project_root();
-                self.sync_inline_args(Some(tx));
-            }
-            return;
-        }
         if item.plugin == crate::streamer::ID
             && let Run::Plugin(payload) = &run
         {
@@ -129,7 +113,7 @@ impl Shell {
         self.list.action = None;
         match outcome {
             Outcome::Push(view) if self.stack.is_empty() => {
-                self.push_frame(item.plugin, None, root_generation, view, tx)
+                self.push_frame(item.plugin, root_generation, view, tx)
             }
             other => self.finish(item.plugin, other, tx),
         }

@@ -391,8 +391,13 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Query masking (user decision 2026-12-18): while streamer mode is on, in any view whose screen contains sensitive
   items, the search field renders the typed query as "•" per character (input, caret and editing still work; the real
   text is still sent to set_query). Root search text stays visible.
-- Reveal: while on, every sensitive item gets an extra action "Reveal" (cmd+shift+r) appended by the shell (not the
-  plugin), which unmasks that one item (by ItemRef/ItemKey in its view) until the panel hides.
+- Hold to preview: while streamer mode is on, press and hold Alt (Option on macOS) alone to show only the
+  selected sensitive item's hidden preview in the active view. Sensitive rows and masked queries stay masked.
+  Require a fresh physical press while the preview is eligible. Holding Alt as part of the opening shortcut
+  never starts a preview. Release, other input, navigation, a mode or selection change, hiding the panel,
+  or loss of focus ends the hold. Pointer presses anywhere and wheel scrolling outside the preview count
+  as other input. Passive pointer movement and scrolling inside the preview to read long clips keep
+  the hold active. Showing a preview again requires another press.
 - Actions (Paste/Copy) still work on masked items.
 - Auto-enable while the screen is shared/recorded: LATER slice (best effort, macOS detection research needed).
   Related idea for later: Rune's WindowSpec::exclude_from_capture to hide the panel from capture entirely.

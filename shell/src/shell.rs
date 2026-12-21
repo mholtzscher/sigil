@@ -11,7 +11,6 @@ use rune::{
 };
 use sigil_core::*;
 use std::{
-    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -77,8 +76,7 @@ pub(crate) struct Shell {
     pub updates: crate::update::app::Updates,
     pub login: crate::login::Login,
     pub root_hits: Vec<Hit>,
-    pub revealed_root: HashSet<ItemRef>,
-    pub revealed_commands: HashMap<CommandRef, HashSet<ItemKey>>,
+    pub preview_hold: Option<ItemRef>,
     pub seed: Option<fn(&Self)>,
     pub capture: crate::capture::Capture,
     pub desktop: Option<crate::settings::Desktop>,
@@ -155,8 +153,7 @@ impl Shell {
             next_frame_id: 0,
             action_frame: None,
             root_hits: vec![],
-            revealed_root: HashSet::new(),
-            revealed_commands: HashMap::new(),
+            preview_hold: Default::default(),
             updates: crate::update::app::Updates::new(fixture),
             login: Default::default(),
             streamer: crate::streamer::load(&workers.data_dir()),
@@ -246,6 +243,7 @@ impl Shell {
     }
     /// Record a real activation before dispatch so spawned work inherits its generation.
     pub fn begin_action(&mut self) {
+        self.cancel_preview_reveal();
         self.action_frame = self.stack.last().map(|frame| frame.id);
         self.generation = self.generation.wrapping_add(1);
         self.workers
@@ -327,8 +325,7 @@ impl Shell {
         self.stack.clear();
         self.root_hits.clear();
         self.inline_args = None;
-        self.revealed_root.clear();
-        self.revealed_commands.clear();
+        self.cancel_preview_reveal();
         self.input = TextEdit::new("");
         self.set_query_mode(QueryMode::Bar);
         self.list = Selection::default();
@@ -437,6 +434,7 @@ impl Shell {
 
     /// Keep old rows painted until Latest delivers this edit's result.
     pub fn changed(&mut self, tx: &mut Tx) {
+        self.cancel_preview_reveal();
         if self.query_mode == QueryMode::Bar
             && self.supports_multiline_query()
             && is_multiline_text(&self.input.text)
@@ -549,6 +547,7 @@ impl Shell {
     }
 
     pub(super) fn set_query_mode(&mut self, mode: QueryMode) {
+        self.cancel_preview_reveal();
         let chip = matches!(mode, QueryMode::Chip { .. });
         let secure = self.input.is_secure();
         if chip && self.input.text.contains('\r') {

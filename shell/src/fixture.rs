@@ -183,6 +183,15 @@ pub(crate) fn seed_clipboard(s: &crate::Shell) {
     }
 }
 
+pub(crate) fn seed_long_clipboard(s: &crate::Shell) {
+    let lines = (1..=25)
+        .map(|i| format!("Project handoff: item {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    s.registry
+        .dispatch(&Event::ClipboardChanged(Clip::text(lines)));
+}
+
 /// A form with a predictable validation failure and a successful push.
 pub(crate) struct Deploy(pub Form);
 impl Deploy {

@@ -1,7 +1,7 @@
 //! Check the tree after each transition, plus the image sources Rune's tree omits.
 //! Subtitles and metadata are public by contract (design.md, Streamer mode).
 use super::*;
-use rune::{Env, Key, KeyEvent, Mods};
+use rune::{Env, Key, Mods, PhysicalInput, PhysicalKeyCode as Code};
 use sigil_core::{
     Action, Detail, Effect, Field, Form, Icon, ImageSrc, Item, ItemKey, Outcome, PluginId, Screen,
     Section, View,
@@ -46,15 +46,29 @@ fn image() -> ImageSrc {
     }
 }
 
-fn reveal(rt: &mut rune::Runtime<Shell>) {
-    rt.key(KeyEvent {
-        key: Key::Command('r'),
-        mods: Mods {
-            shift: true,
-            ..Mods::CMD
+fn runtime() -> rune::Runtime<Shell> {
+    crate::launcher()
+        .with_state(Shell::new(None, vec![], vec![]))
+        .headless_runtime(SIZE, Env::new(true, 1.))
+}
+
+fn alt(rt: &mut rune::Runtime<Shell>, key: Code, pressed: bool) {
+    rt.physical_with_fallback(
+        PhysicalInput::Key {
+            key,
+            pressed,
+            mods: if pressed { Mods::default() } else { Mods::ALT },
+            repeat: false,
+            text: None,
+            consumed_mods: Default::default(),
         },
-    });
-    rt.frame(0.02);
+        None,
+    );
+    flags(rt, if pressed { Mods::ALT } else { Mods::default() });
+}
+
+fn flags(rt: &mut rune::Runtime<Shell>, mods: Mods) {
+    rt.physical_with_fallback(PhysicalInput::Modifiers(mods), None);
 }
 
 fn effects(rt: &mut rune::Runtime<Shell>, batch: Vec<Effect>) {
@@ -65,7 +79,12 @@ fn effects(rt: &mut rune::Runtime<Shell>, batch: Vec<Effect>) {
 #[derive(Clone, Copy, Debug)]
 enum Step {
     Next,
-    Reveal,
+    Press,
+    Release,
+    Snapshot(Mods),
+    Blur,
+    Navigate,
+    Cancel,
     Toggle,
     Edit,
     Erase,
@@ -77,8 +96,10 @@ fn view_privacy() {
     use Step::*;
     let label = gens::constant_from(["Text", "Image", "鍵"]);
     let steps = gens::vec(
-        gens::constant_from([Next, Reveal, Toggle, Edit, Erase, Menu]),
-        0..=6,
+        gens::constant_from([
+            Next, Press, Release, Blur, Navigate, Cancel, Toggle, Edit, Erase, Menu,
+        ]),
+        1..=6,
     );
     let report = property(
         (
@@ -115,52 +136,99 @@ fn view_privacy() {
                 }],
                 query: query.clone(),
             };
-            let mut rt = App::new(spec())
-                .with_state(Shell::new(None, vec![], vec![]))
-                .headless_runtime(SIZE, Env::new(true, 1.));
+            let mut rt = runtime();
             rt.frame(0.);
             rt.update(|s, tx| s.push(ID, Box::new(rows), tx));
             rt.frame(0.02);
             let mut on = false;
-            let mut exposed = std::collections::HashSet::new();
-            for step in [Edit, Toggle, Reveal, Next].into_iter().chain(steps) {
+            let key = if columns == 0 {
+                Code::AltLeft
+            } else {
+                Code::AltRight
+            };
+            let mut held = false;
+            let mut down = false;
+            // The opening hotkey may leave either modifier down when the view appears.
+            let chord = Mods {
+                alt: true,
+                ..Mods::CMD
+            };
+            let remaining = if columns == 0 { Mods::CMD } else { Mods::ALT };
+            for step in [
+                Edit,
+                Toggle,
+                Snapshot(chord),
+                Snapshot(remaining),
+                Snapshot(Mods::default()),
+            ]
+            .into_iter()
+            .chain([Press, Next, Release, Press])
+            .chain(steps)
+            {
                 cx.collect(format!("{step:?}"));
                 match step {
+                    Snapshot(mods) => flags(&mut rt, mods),
+                    Press if down => {}
+                    Press => {
+                        down = true;
+                        held = on
+                            && rt.state.list.action.is_none()
+                            && items[rt.state.list.index].sensitive.is_some();
+                        alt(&mut rt, key, true);
+                    }
+                    Release | Blur => {
+                        held = false;
+                        down = false;
+                        if matches!(step, Blur) {
+                            rt.physical_input(PhysicalInput::FocusLost);
+                        } else {
+                            alt(&mut rt, key, false);
+                        }
+                    }
+                    Next => {
+                        held = false;
+                        rt.update(|s, _| {
+                            s.list.step(true);
+                            s.refresh_preview();
+                        });
+                    }
+                    Navigate => {
+                        held = false;
+                        rt.update(|s, tx| {
+                            s.push(ID, Box::new(Page(false)), tx);
+                            assert!(s.preview_hold.is_none());
+                            assert!(s.pop(tx));
+                        });
+                    }
                     Toggle => {
+                        held = false;
                         on = !on;
                         effects(&mut rt, vec![Effect::ToggleStreamerMode]);
                     }
-                    Reveal
-                        if on
-                            && rt.state.list.action.is_none()
-                            && items[rt.state.list.index].sensitive.is_some() =>
-                    {
-                        exposed.insert(rt.state.list.index);
-                        reveal(&mut rt);
-                    }
-                    Reveal => continue,
-                    // Backspace on empty navigates out of the view.
                     Erase if rt.state.input.text.is_empty() => continue,
-                    _ => {
+                    Menu => {
+                        held = false;
+                        rt.update(Shell::toggle_actions);
+                    }
+                    Edit | Erase | Cancel => {
+                        held = false;
                         let key = match step {
-                            Next if columns > 1 => Key::Right,
-                            Next => Key::Down,
+                            Cancel => Key::Left,
                             Edit => Key::Text(q.into()),
                             Erase => Key::Backspace,
-                            Menu => Key::Command('k'),
                             _ => unreachable!(),
                         };
-                        rt.key(KeyEvent {
-                            key,
-                            mods: if matches!(step, Menu) {
-                                Mods::CMD
-                            } else {
-                                Mods::default()
-                            },
-                        });
-                        rt.frame(0.02);
+                        rt.key(key.into());
                     }
                 }
+                if down {
+                    flags(&mut rt, Mods::ALT);
+                }
+                rt.frame(0.02);
+                assert_eq!(
+                    rt.state.preview_hold.as_ref(),
+                    held.then(|| &rt.state.list.selected().unwrap().item)
+                );
                 let tree = format!("{:?}", rt.accessibility_json());
                 assert_eq!(rt.state.streamer, on);
                 assert_eq!(rt.state.input.is_secure(), on);
@@ -172,22 +240,23 @@ fn view_privacy() {
                 assert_eq!(rt.state.list.hits.len(), items.len());
                 for (i, (hit, item)) in rt.state.list.hits.iter().zip(&items).enumerate() {
                     let private = on && item.sensitive.is_some();
-                    let hidden = private && !exposed.contains(&i);
-                    assert_eq!(
-                        hit.data.actions.iter().last().unwrap().title == "Reveal",
-                        private
-                    );
+                    let selected = i == rt.state.list.index;
+                    let hidden = private && !(held && selected);
+                    assert_eq!(hit.data.actions.len(), 1);
+                    assert_eq!(hit.data.actions.iter().next().unwrap().title, "Open");
                     assert_eq!(hit.data.subtitle, item.subtitle);
-                    if hidden {
-                        assert!(!tree.contains(&item.title) && !tree.contains(&format!("Body{i}")));
+                    assert_eq!(tree.contains(&format!("Body{i}")), selected && !hidden);
+                    if private {
+                        assert!(!tree.contains(&item.title));
                         assert_eq!(hit.data.title, format!("{label} ••••••"));
                         assert!(matches!(hit.data.icon, Icon::Symbol("private")));
                     } else {
                         assert_eq!(hit.data.title, item.title);
                         assert!(matches!(hit.data.icon, Icon::Image(_)));
                     }
-                    if i == rt.state.list.index {
+                    if selected {
                         let preview = rt.state.stack.last().unwrap().preview.as_ref().unwrap();
+                        assert_eq!(preview.hidden, hidden);
                         assert_eq!(preview.image.is_none(), hidden);
                         assert!(
                             tree.contains(
@@ -204,12 +273,103 @@ fn view_privacy() {
                     }
                 }
             }
+            rt.update(Shell::hide);
+            assert!(rt.state.preview_hold.is_none());
+            assert!(rt.state.stack.is_empty());
         },
     )
-    .example((0, "Text", vec![], "私密", vec![Erase, Erase]))
-    .runs(12)
-    .slow_case_ms(Some(8_000))
-    .total_generation_timeout_ms(Some(60_000))
+    .example((2, "Image", vec![], "§xyz", vec![Menu, Menu, Release, Press]))
+    .example((
+        0,
+        "Text",
+        vec![],
+        "私密",
+        vec![Erase, Erase, Release, Press, Blur],
+    ))
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+    eprintln!("{} runs: {:?}", report.runs, report.statistics);
+}
+
+#[tear_pbt::test]
+fn pointer_privacy() {
+    use rune::WheelEvent;
+    let report = property(
+        (
+            gens::constant_from(["query", "history-preview", "Source", "footer-actions"]),
+            gens::bool(),
+            gens::bool(),
+        ),
+        |cx, (target, press, same_frame)| {
+            let mut rt = crate::launcher().headless_runtime(SIZE, Env::new(true, 1.));
+            rt.update(|s, _| fixture::history(s, true, fixture::seed_long_clipboard));
+            rt.frame(0.);
+            rt.key(Key::Text("PROJECT".into()).into());
+            rt.frame(0.02);
+            let check = |rt: &mut rune::Runtime<Shell>, visible| {
+                rt.frame(0.02);
+                let tree = format!("{:?}", rt.accessibility_json());
+                assert!(tree.contains("Text ••••••") && !tree.contains("PROJECT"));
+                assert_eq!(rt.state.list.selected().unwrap().data.title, "Text ••••••");
+                assert_eq!(tree.contains("Project handoff"), visible);
+                assert_eq!(rt.state.preview_hold.is_some(), visible);
+            };
+            let (x, y) = if target == "Source" {
+                let [x, y, w, h] = rt
+                    .elements()
+                    .iter()
+                    .find(|e| e.text.as_deref() == Some(target))
+                    .unwrap()
+                    .rect;
+                (x + w / 2., y + h / 2.)
+            } else {
+                rt.find(target).unwrap()
+            };
+            cx.collect(format!("{target} press={press} same_frame={same_frame}"));
+            alt(&mut rt, Code::AltLeft, true);
+            if !same_frame {
+                rt.pointer_move(x, y);
+                check(&mut rt, true);
+            }
+            if press {
+                rt.pointer_down(x, y);
+                check(&mut rt, false);
+                rt.pointer_up(x, y);
+            } else {
+                rt.wheel_event(WheelEvent::new(0., -48.).at(x, y).mods(Mods::ALT));
+            }
+            flags(&mut rt, Mods::ALT);
+            check(&mut rt, !press && target == "history-preview");
+            if press && target == "footer-actions" {
+                assert!(rt.find("actions").is_some());
+                rt.key(Key::Escape.into());
+                check(&mut rt, false);
+            }
+            alt(&mut rt, Code::AltLeft, false);
+            check(&mut rt, false);
+            alt(&mut rt, Code::AltLeft, true);
+            check(&mut rt, true);
+            let line_y = |rt: &rune::Runtime<Shell>| {
+                rt.elements()
+                    .iter()
+                    .find(|e| {
+                        e.text
+                            .as_deref()
+                            .is_some_and(|t| t.contains("Project handoff"))
+                    })
+                    .unwrap()
+                    .rect[1]
+            };
+            let before = line_y(&rt);
+            let (x, y) = rt.find("history-preview").unwrap();
+            rt.wheel_event(WheelEvent::new(0., -48.).at(x, y).mods(Mods::ALT));
+            check(&mut rt, true);
+            assert!(line_y(&rt) < before, "long clip must scroll");
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
@@ -269,9 +429,7 @@ fn root_privacy() {
             gens::u8_range(2..=4),
         ),
         |cx, (needle, n)| {
-            let mut rt = App::new(spec())
-                .with_state(Shell::new(None, vec![], vec![]))
-                .headless_runtime(SIZE, Env::new(true, 1.));
+            let mut rt = runtime();
             rt.frame(0.);
             let items = (0..n)
                 .map(|i| {
@@ -301,15 +459,12 @@ fn root_privacy() {
                     .collect();
                 assert_eq!(hits.len(), usize::from(n));
                 assert!(tree.contains("Key ••••••"));
-                assert_eq!(tree.contains("Vault"), phase == 1);
-                assert_eq!(
-                    hits.iter()
-                        .filter(|h| h.data.title.contains("Vault"))
-                        .count(),
-                    usize::from(phase == 1)
-                );
+                assert!(!tree.contains("Vault"));
+                assert!(hits.iter().all(|h| h.data.title == "Key ••••••"));
+                assert!(rt.state.preview_hold.is_none());
                 if phase == 0 {
-                    reveal(&mut rt);
+                    alt(&mut rt, Code::AltLeft, true);
+                    rt.frame(0.02);
                 }
                 if phase == 1 {
                     rt.update(Shell::hide);
@@ -321,9 +476,8 @@ fn root_privacy() {
             }
         },
     )
-    .runs(12)
-    .slow_case_ms(Some(8_000))
-    .total_generation_timeout_ms(Some(60_000))
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }

@@ -46,28 +46,56 @@ fn persist(dir: &Path, on: bool) -> io::Result<()> {
 }
 
 /// Reserved shell payload intercepted before plugin dispatch.
-pub(crate) const REVEAL: &str = "\0sigil/reveal";
 pub(crate) const QUIT: &str = "\0sigil/quit";
 
-pub(crate) fn masked(on: bool, item: &Item, revealed: bool) -> bool {
-    on && item.sensitive.is_some() && !revealed
-}
-
-/// Reveal is the final action on the shell's copy, never on the plugin's original item.
-pub(crate) fn project(on: bool, mut item: Item, revealed: bool) -> Item {
-    if masked(on, &item, revealed) {
-        item.title = format!("{} ••••••", item.sensitive.as_deref().unwrap_or_default());
+pub(crate) fn project(on: bool, mut item: Item) -> Item {
+    if on && let Some(label) = &item.sensitive {
+        item.title = format!("{label} ••••••");
         item.icon = Icon::Symbol("private");
-    }
-    if on && item.sensitive.is_some() {
-        item = item.action(
-            Action::new("Reveal", Payload(REVEAL.into())).shortcut(Shortcut("cmd+shift+r")),
-        );
     }
     item
 }
 
 impl Shell {
+    pub(crate) fn preview_key(&mut self, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+        use rune::{Key, Modifier, Mods};
+        let Key::Modifier { modifier, pressed } = event.key else {
+            return false;
+        };
+        // Rune suppresses repeated presses and infers releases on focus loss.
+        if self.preview_hold.is_some() {
+            self.cancel_preview_reveal();
+            return true;
+        }
+        if pressed
+            && matches!(modifier, Modifier::AltLeft | Modifier::AltRight)
+            && !tx.key_inferred()
+            && event.mods == Mods::ALT
+            && self.visible
+            && self.streamer
+            && self.list.action.is_none()
+            && self.query_mode != crate::navigation::QueryMode::Editor
+            && let Some(frame) = self.stack.last()
+            && frame.host.is_active()
+            && frame.preview.as_ref().is_some_and(|p| p.hidden)
+            && let Some(hit) = self.list.selected()
+            && hit.data.sensitive.is_some()
+        {
+            self.preview_hold = Some(hit.item.clone());
+            self.refresh_preview();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn cancel_preview_reveal(&mut self) {
+        if self.preview_hold.take().is_some()
+            && let Some(detail) = self.stack.last_mut().and_then(|f| f.preview.as_mut())
+        {
+            detail.mask();
+        }
+    }
+
     /// Publish streamer, update, login and quit items together because publishing replaces the whole slot.
     pub(super) fn publish_sigil(&self) {
         let mut items = vec![toggle_item(self.streamer)];
@@ -85,6 +113,7 @@ impl Shell {
     }
     /// Republish immediately; a stale catalog must never display sensitive root hits.
     pub fn toggle_streamer(&mut self) -> Option<String> {
+        self.cancel_preview_reveal();
         let next = !self.streamer;
         self.streamer = next;
         if let Some(desktop) = &self.desktop {
@@ -113,12 +142,7 @@ impl Shell {
         if self.streamer {
             for hit in &mut hits {
                 if hit.data.sensitive.is_some() {
-                    hit.data = project(
-                        true,
-                        (*hit.data).clone(),
-                        self.revealed_root.contains(&hit.item),
-                    )
-                    .into();
+                    hit.data = project(true, (*hit.data).clone()).into();
                 }
             }
         }
@@ -133,14 +157,11 @@ mod tests {
         let item = toggle_item(false)
             .sensitive("Text")
             .icon(Icon::File("secret.png".into()));
-        assert!(masked(true, &item, false));
-        assert!(!masked(false, &item, false));
-        assert!(!masked(true, &item, true));
-        assert!(!masked(true, &toggle_item(true), false));
-        let safe = project(true, item.clone(), false);
+        assert_eq!(project(false, item.clone()).title, item.title);
+        let safe = project(true, item);
         assert_eq!(safe.title, "Text ••••••");
         assert!(matches!(safe.icon, Icon::Symbol("private")));
-        assert_eq!(safe.actions.iter().last().unwrap().title, "Reveal");
+        assert_eq!(safe.actions.iter().count(), 1);
     }
     #[test]
     fn persistent_preference_and_title() {

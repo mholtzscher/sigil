@@ -15,6 +15,9 @@ const RESULT_HEIGHT: f32 = 44.;
 const LIST_PREVIEW_WIDTH: f32 = 385.;
 
 fn editor_key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Modifier { .. }) {
+        return false;
+    }
     let shortcut = ShortcutKey::capture(ev, tx);
     if (ev.key == Key::Escape && s.input.preedit().is_none())
         || shortcut.matches("cmd+e")
@@ -27,6 +30,9 @@ fn editor_key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Modifier { .. }) {
+        return false;
+    }
     if ev.key == Key::Tab && s.stack.is_empty() {
         if s.list.action.is_none() && !ev.mods.shift {
             s.tab_to_args(tx);
@@ -328,7 +334,7 @@ fn actions(item: &Item, selected: usize) -> El {
 }
 
 /// The editor retains keyboard focus while either list is navigated.
-pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
+pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
     let empty = Query::new(&s.input.text).is_empty();
     let frame = s.stack.last();
     let title = frame.map(|f| f.view.title());
@@ -343,9 +349,42 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
         .border(1., Color::WHITE.alpha(0.16))
         .child(query_header(s))
         .child(divider().key("header-divider"));
+    // Alt and pointer input can arrive before the next render.
+    if s.streamer
+        && let Some(frame) = frame.filter(|f| f.preview.is_some())
+    {
+        let detail = cx.window_layout("detail");
+        let preview = if frame.is_history() {
+            cx.window_layout("history-preview")
+        } else {
+            detail
+        };
+        panel = panel
+            .on_any_press(|s: &mut Shell, _, _, tx| {
+                if s.preview_hold.is_some() {
+                    s.cancel_preview_reveal();
+                } else {
+                    tx.live_only();
+                }
+            })
+            .on_wheel(move |s: &mut Shell, event, tx| {
+                let inside = |[x, y, w, h]: [f32; 4]| {
+                    (x..x + w).contains(&event.x) && (y..y + h).contains(&event.y)
+                };
+                if s.preview_hold.is_none()
+                    || (detail.is_some_and(inside) && preview.is_some_and(inside))
+                {
+                    return false;
+                }
+                s.cancel_preview_reveal();
+                // Commit the mask and let Rune route this same delta to the scroll view.
+                tx.release_wheel_owner();
+                true
+            });
+    }
     let mut footer = row().key("footer").h(42.).px(20.).center_y().gap(16.);
     if s.streamer {
-        if frame.is_some_and(Frame::is_history) {
+        if frame.is_some_and(|f| f.is_history() || f.preview.is_some()) {
             panel = panel.instant_changes();
         }
         footer = footer.child(
@@ -762,6 +801,29 @@ static EYE_OFF: rune::Icon = rune::Icon {
     body: r#"<path d="M3 3l18 18M10 5.2c5.5-1 9.8 2.1 12 6.8a15 15 0 0 1-2.5 3.6M6.4 6.4A14 14 0 0 0 2 12c3.4 7 10.2 9 15.6 5.6M9.9 9.9a3 3 0 0 0 4.2 4.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+fn reveal_hint(s: &Shell, pane: El) -> El {
+    if s.query_mode == QueryMode::Editor || s.list.action.is_some() {
+        return pane;
+    }
+    let hint = if cfg!(target_os = "macos") {
+        "Hold Option to reveal"
+    } else {
+        "Hold Alt to reveal"
+    };
+    pane.child(
+        text(hint)
+            .font(type_::BODY)
+            .color(Color::srgb(theme::ACCENT))
+            .wrap_anywhere(),
+    )
+    .child(
+        text("Others can see it on screen.")
+            .font(type_::LABEL)
+            .color(Color::srgb(theme::TEXT_MUTED))
+            .wrap_anywhere(),
+    )
+}
+
 fn history_preview(
     s: &Shell,
     detail: &CachedDetail,
@@ -780,21 +842,23 @@ fn history_preview(
         .center();
     if detail.hidden {
         let accent = Color::srgb(theme::ACCENT);
-        return card
-            .gap(12.)
-            .child(
-                el().size(48., 48.)
-                    .radius(24.)
-                    .center()
-                    .fill(accent.alpha(0.10))
-                    .child(rune::icon(&EYE_OFF, 24.).color(accent)),
-            )
-            .child(
-                text(&detail.markdown)
-                    .font(type_::BODY)
-                    .color(Color::WHITE)
-                    .wrap_anywhere(),
-            );
+        return reveal_hint(
+            s,
+            card.gap(8.)
+                .child(
+                    el().size(48., 48.)
+                        .radius(24.)
+                        .center()
+                        .fill(accent.alpha(0.10))
+                        .child(rune::icon(&EYE_OFF, 24.).color(accent)),
+                )
+                .child(
+                    text(&detail.markdown)
+                        .font(type_::BODY)
+                        .color(Color::WHITE)
+                        .wrap_anywhere(),
+                ),
+        );
     }
     let mut content = col()
         .w_full()
@@ -869,11 +933,11 @@ pub(super) fn detail_pane_with_size(
     } else {
         LIST_PREVIEW_WIDTH
     };
+    // Never fade the outgoing content over a masked preview.
+    if s.streamer {
+        pane = pane.instant_changes().transition(rune::Transition::none());
+    }
     if history {
-        // Never fade the outgoing content over a masked preview.
-        if s.streamer {
-            pane = pane.instant_changes().transition(rune::Transition::none());
-        }
         pane = pane.child(history_preview(s, detail, preview_size));
     } else if let Some(source) = &detail.image
         && let Some(visible) = image_source(s, source, width)
@@ -903,6 +967,9 @@ pub(super) fn detail_pane_with_size(
                 .font(type_::BODY.lh(22.))
                 .color(Color::WHITE),
         });
+    }
+    if !history && detail.hidden {
+        pane = reveal_hint(s, pane);
     }
     if !detail.metadata.is_empty() {
         pane = pane.child(el().w_full().h(1.).fill(Color::WHITE.alpha(0.1)));
