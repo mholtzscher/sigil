@@ -335,6 +335,18 @@ pub(crate) fn update_ready(shell: &mut crate::Shell) {
     shell.updates.stage_fixture(semver::Version::new(0, 3, 0));
 }
 
+pub(crate) fn emoji(shell: &mut crate::Shell) {
+    shell.registry.start();
+    shell.shown();
+    assert!(shell.open_command(
+        CommandRef {
+            plugin: PluginId("emoji"),
+            command: CommandId("pick"),
+        },
+        &mut rune::Tx::default(),
+    ));
+}
+
 pub(crate) fn scene(shell: &mut crate::Shell, name: &str) {
     use std::sync::Arc;
     if matches!(

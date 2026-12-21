@@ -126,7 +126,7 @@ impl Queue {
 
 fn grid(view: &dyn View) -> &[Section] {
     let Screen::Grid {
-        columns: 8,
+        columns: 12,
         sections,
     } = view.screen()
     else {
@@ -142,7 +142,7 @@ fn snapshot(view: &mut dyn View) -> Vec<String> {
         return vec![];
     }
     let recent = keys(&first.items);
-    assert!(recent.len() <= 16);
+    assert!(recent.len() <= 24);
     assert_eq!(recent.iter().collect::<HashSet<_>>().len(), recent.len());
     recent.into_iter().map(str::to_owned).collect()
 }
@@ -158,12 +158,12 @@ fn recent_grid_and_load_order() {
         "dark",
     ]);
     let step = gens::tuple((
-        gens::usize_range(0..=20),
+        gens::usize_range(0..=28),
         gens::usize_range(0..=2),
         gens::usize_range(0..=8),
     ));
     property(
-        (tones, gens::usize_range(0..=16), gens::vec(step, 1..=12)),
+        (tones, gens::usize_range(0..=25), gens::vec(step, 1..=12)),
         |cx, (tone, count, steps)| {
             cx.collect(tone);
             let settings = serde_json::from_value(serde_json::json!({"skin_tone":tone})).unwrap();
@@ -193,7 +193,7 @@ fn recent_grid_and_load_order() {
             let pool: Vec<_> = ["👍", "🔥", "🙏", "👎"]
                 .into_iter()
                 .map(|s| emojis::get(s).unwrap())
-                .chain(emojis::iter().take(17))
+                .chain(emojis::iter().take(25))
                 .collect();
             let saved: Vec<_> = pool[..count].iter().map(|g| g.as_str()).collect();
             fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
@@ -211,7 +211,14 @@ fn recent_grid_and_load_order() {
                     assert_eq!(after, before);
                 } else {
                     assert!(after.starts_with(&before));
-                    assert!(after.len() >= count);
+                    let saved = pool[..count].iter().copied().map(variant);
+                    let remaining = saved.filter(|key| !before.iter().any(|s| s == key));
+                    assert!(
+                        after[before.len()..]
+                            .iter()
+                            .map(String::as_str)
+                            .eq(remaining.take(24 - before.len()))
+                    );
                     *loaded = true;
                 }
             };
@@ -256,7 +263,7 @@ fn recent_grid_and_load_order() {
                     assert_eq!(snapshot(&mut *view), before);
                 } else {
                     assert_eq!(after[0], key);
-                    if before.len() == 16 || before.contains(&after[0]) {
+                    if before.len() == 24 || before.contains(&after[0]) {
                         assert_eq!(after.len(), before.len());
                     } else {
                         assert_eq!(after.len(), before.len() + 1);
@@ -277,7 +284,7 @@ fn recent_grid_and_load_order() {
                 run_worker(&mut *view, 0, &mut loaded);
             }
             let recent = snapshot(&mut *view);
-            if recent.len() == 16 {
+            if recent.len() == 24 {
                 cx.collect("full");
             }
             if picked {
@@ -315,6 +322,9 @@ fn recent_grid_and_load_order() {
             }
         },
     )
+    // Grow a legacy full history, then exercise eviction from two full rows.
+    .example(("default", 16, vec![(16, 0, 0)]))
+    .example(("default", 24, vec![(0, 2, 4), (24, 1, 0)]))
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();

@@ -459,8 +459,8 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 ### plugins/emoji (package sigil-emoji, id "emoji")
 - Data: the `emojis` crate (names, shortcodes, groups, skin-tone variants). Settings: `skin_tone`
   ("default" | "light" | "medium-light" | "medium" | "medium-dark" | "dark", default "default").
-- Command "pick" titled "Search Emoji", default_hotkey "ctrl+cmd+space". View: Screen::Grid with 8 columns;
-  sections: "Recent" (up to 16, by recency of use, persisted in <data_dir>/recent.json) then one section per group
+- Command "pick" titled "Search Emoji", default_hotkey "ctrl+cmd+space". View: Screen::Grid with 12 columns;
+  sections: "Recent" (up to 24, by recency of use, persisted in <data_dir>/recent.json) then one section per group
   in Unicode order. Query filters by name/shortcode/keywords (case-insensitive; all words must match); with a query,
   show a single "Results" section ranked (exact name/shortcode first, then prefix, then contains).
 - Item: key = emoji string (with skin tone applied), title = name, icon = Icon::Emoji, actions: Paste (primary),

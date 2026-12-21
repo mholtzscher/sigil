@@ -76,11 +76,11 @@ fn open(settings: Settings, services: Arc<dyn Services>) -> (Registry, Box<dyn V
 
 fn grid(view: &dyn View) -> &[Section] {
     let Screen::Grid {
-        columns: 8,
+        columns: 12,
         sections,
     } = view.screen()
     else {
-        panic!("expected eight columns")
+        panic!("expected twelve columns")
     };
     sections
 }
@@ -185,7 +185,7 @@ fn persisted_grid_order_and_cap() {
     let picks: Vec<_> = grid(&*view)[0]
         .items
         .iter()
-        .take(18)
+        .take(26)
         .map(|i| (i.key.clone(), i.actions.primary().run.clone()))
         .collect();
     for (_, action) in &picks {
@@ -199,7 +199,7 @@ fn persisted_grid_order_and_cap() {
         picks
             .iter()
             .rev()
-            .take(16)
+            .take(24)
             .map(|(k, _)| k.as_str())
             .collect::<Vec<_>>()
     );
