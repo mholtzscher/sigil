@@ -177,12 +177,39 @@ struct Decoded {
     thumbnail: Arc<[u8]>,
 }
 
-pub(super) fn regenerate(path: &Path) -> Result<Arc<[u8]>> {
-    let metadata = path.symlink_metadata()?;
-    if !metadata.is_file() || metadata.len() > super::IMAGE_LIMIT as u64 {
-        return Err("Invalid clipboard image".into());
+pub(super) struct ThumbnailJob {
+    index: usize,
+    original: PathBuf,
+}
+
+impl ThumbnailJob {
+    pub fn regenerate(&self) -> Result<Arc<[u8]>> {
+        let path = &self.original;
+        let metadata = path.symlink_metadata()?;
+        if !metadata.is_file() || metadata.len() > super::IMAGE_LIMIT as u64 {
+            return Err("Invalid clipboard image".into());
+        }
+        Ok(decode_image(&fs::read(path)?)?.thumbnail)
     }
-    Ok(decode_image(&fs::read(path)?)?.thumbnail)
+}
+
+fn validate_thumbnail(path: &Path) -> Result<()> {
+    private_file(path)?;
+    if fs::metadata(path)?.len() > 64 * 1024 {
+        return Err("Invalid thumbnail file".into());
+    }
+    let mut reader = png::Decoder::new(Cursor::new(fs::read(path)?)).read_info()?;
+    let info = reader.info();
+    if info.width.max(info.height) > 96
+        || info.color_type != png::ColorType::Rgba
+        || info.bit_depth != png::BitDepth::Eight
+    {
+        return Err("Unexpected thumbnail format".into());
+    }
+    let mut pixels = [0; 96 * 96 * 4];
+    reader.next_frame(&mut pixels)?;
+    reader.finish()?;
+    Ok(())
 }
 
 fn decode_image(bytes: &[u8]) -> Result<Decoded> {
@@ -359,23 +386,45 @@ impl Entry {
 }
 
 impl Store {
-    pub fn missing_thumbnails(&self) -> Vec<PathBuf> {
+    pub fn thumbnail_jobs(&self) -> Vec<ThumbnailJob> {
         if self.thumbnails.is_none() {
             return vec![];
         }
         self.saved
             .iter()
+            .enumerate()
             .rev()
-            .filter(|entry| entry.thumbnail_path.is_none())
-            .filter_map(|entry| entry.path.clone())
+            .filter(|(_, entry)| entry.thumbnail_path.is_none())
+            .filter_map(|(index, entry)| {
+                Some(ThumbnailJob {
+                    index,
+                    original: entry.path.clone()?,
+                })
+            })
             .collect()
     }
 
-    pub fn install_thumbnail(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+    pub fn reindex(&self, pending: &mut Vec<ThumbnailJob>) {
+        let positions: std::collections::HashMap<_, _> = self
+            .saved
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| Some((e.path.as_ref()?, i)))
+            .collect();
+        pending.retain_mut(|job| {
+            let Some(&index) = positions.get(&job.original) else {
+                return false;
+            };
+            job.index = index;
+            true
+        });
+    }
+
+    pub fn install_thumbnail(&mut self, job: ThumbnailJob, bytes: &[u8]) -> Result<()> {
         let Some(entry) = self
             .saved
-            .iter_mut()
-            .find(|e| e.path.as_deref() == Some(path))
+            .get_mut(job.index)
+            .filter(|entry| entry.path.as_ref() == Some(&job.original))
         else {
             return Ok(());
         };
@@ -472,11 +521,12 @@ impl Store {
                     continue;
                 }
                 path = Some(file);
+                // Rune caches by path; never publish a bad file before replacing it.
                 thumbnail_path = self
                     .thumbnails
                     .as_ref()
                     .map(|dir| dir.join(format!("{hash}.png")))
-                    .filter(|cached| private_file(cached).is_ok());
+                    .filter(|cached| validate_thumbnail(cached).is_ok());
                 dimensions = Some((row.get(11)?, row.get(12)?));
             }
             self.serial = self.serial.max(row.get(10)?);
@@ -510,15 +560,18 @@ impl Store {
             .flat_map(|e| e.path.iter().chain(&e.thumbnail_path))
             .collect();
         let cleanup = |dir: &Path| -> std::io::Result<()> {
+            let mut result = Ok(());
             for file in fs::read_dir(dir)? {
                 let path = file?.path();
-                if path.to_string_lossy().ends_with(".png.tmp")
-                    || path.extension().is_some_and(|ext| ext == "png") && !retained.contains(&path)
+                if (path.to_string_lossy().ends_with(".png.tmp")
+                    || path.extension().is_some_and(|ext| ext == "png")
+                        && !retained.contains(&path))
+                    && let Err(err) = fs::remove_file(path)
                 {
-                    fs::remove_file(path)?;
+                    result = Err(err);
                 }
             }
-            Ok(())
+            result
         };
         cleanup(&self.images)?;
         if let Some(dir) = &self.thumbnails

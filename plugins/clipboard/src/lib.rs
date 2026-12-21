@@ -166,23 +166,31 @@ impl Drop for Drainer {
 }
 impl Drainer {
     fn run(mut self, host: Host) {
-        let mut missing = Vec::<std::path::PathBuf>::new();
-        let mut processed = 0usize;
+        let mut pending = Vec::<store::ThumbnailJob>::new();
+        let mut repairs = 0usize;
+        let mut reindex = false;
         loop {
             let mut queue = self.inner.queue();
             let Some(job) = queue.jobs.pop_front() else {
                 // Yield to user actions between images, decoding outside both locks.
-                if !self.inner.stopped.load(Ordering::Acquire)
-                    && let Some(path) = missing.pop()
-                {
+                if !self.inner.stopped.load(Ordering::Acquire) && !pending.is_empty() {
                     drop(queue);
-                    if let Err(err) = self.inner.backfill(&path) {
+                    if reindex {
+                        if let Ok(slot) = self.inner.store.lock()
+                            && let Some(store) = slot.as_ref()
+                        {
+                            store.reindex(&mut pending);
+                        }
+                        reindex = false;
+                    }
+                    let Some(job) = pending.pop() else { continue };
+                    if let Err(err) = self.inner.backfill(job) {
                         eprintln!("Clipboard thumbnail: {err}");
                     }
                     // Publish the newest rows early, then grow batches to avoid
                     // cloning the whole history per image. User jobs also publish.
-                    processed += 1;
-                    if (missing.is_empty() || (processed >= 8 && processed.is_power_of_two()))
+                    repairs += 1;
+                    if (pending.is_empty() || (repairs >= 8 && repairs.is_power_of_two()))
                         && let Ok(slot) = self.inner.store.lock()
                         && let Some(store) = slot.as_ref()
                     {
@@ -200,24 +208,28 @@ impl Drainer {
             let start = matches!(job, Job::Start);
             if let Err(err) = self.inner.apply(job, &host) {
                 eprintln!("Clipboard history: {err}");
-            } else if start
+            }
+            if start
                 && let Ok(slot) = self.inner.store.lock()
                 && let Some(store) = slot.as_ref()
             {
-                missing = store.missing_thumbnails();
+                pending = store.thumbnail_jobs();
+            } else if !pending.is_empty() {
+                // Refresh positions once after a burst of queued edits.
+                reindex = true;
             }
         }
     }
 }
 
 impl Inner {
-    fn backfill(&self, path: &std::path::Path) -> store::Result<()> {
-        let bytes = store::regenerate(path)?;
+    fn backfill(&self, job: store::ThumbnailJob) -> store::Result<()> {
+        let bytes = job.regenerate()?;
         let mut slot = self.store.lock().map_err(|_| "store poisoned")?;
         if !self.stopped.load(Ordering::Acquire)
             && let Some(store) = slot.as_mut()
         {
-            store.install_thumbnail(path, &bytes)?;
+            store.install_thumbnail(job, &bytes)?;
         }
         Ok(())
     }

@@ -1153,6 +1153,52 @@ fn clipboard_previews_survive_rapid_navigation() {
 }
 
 #[test]
+fn clipboard_saved_row_uses_original_after_thumbnail_decode_failure() {
+    use sigil_core::{Icon, ImageSrc};
+
+    let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    fixture::seed_images(&rt.state);
+    rt.update(|s, tx| {
+        s.show_command(
+            sigil_core::CommandRef {
+                plugin: PluginId("clipboard"),
+                command: sigil_core::CommandId("history"),
+            },
+            tx,
+        )
+    });
+    let hit = &rt.state.list.hits[1];
+    let key = format!("loaded-{}", hit.item.key.as_str());
+    let Icon::Image(ImageSrc::File(thumbnail)) = &hit.data.icon else {
+        panic!("expected saved thumbnail")
+    };
+    let frame = rt.state.stack.last().unwrap();
+    let Some(ImageSrc::File(original)) = frame.view.detail(&hit.item.key).unwrap().image else {
+        panic!("expected saved clipboard image")
+    };
+    std::fs::write(thumbnail, b"invalid PNG").unwrap();
+    let cache = rt.state.icons.as_ref().unwrap();
+    let failed = cache.file_scaled(thumbnail, 28., 2.);
+    assert!(failed.wait().is_err());
+    let expected = cache.file_scaled(original, 28., 2.);
+    expected.wait().unwrap();
+    let original_id = expected.pixels().signature().0;
+
+    let assert_original = |rt: &rune::Runtime<Shell>| {
+        let tree = &rt.core().tree;
+        let row = tree.selects_index(&key).expect("saved row image");
+        let pixels = tree.nodes[row].vis.cold.pixels.as_ref().unwrap();
+        assert_eq!(pixels.signature().0, original_id);
+    };
+    rt.frame(0.02);
+    assert_original(&rt);
+    drop((failed, expected));
+    press(&mut rt, Key::Down);
+    assert_original(&rt);
+}
+
+#[test]
 fn clipboard_detail_shows_thumbnail_until_full_image_is_ready() {
     use sigil_core::{Icon, ImageSrc};
     use std::cell::Cell;

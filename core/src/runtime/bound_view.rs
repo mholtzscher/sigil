@@ -91,6 +91,10 @@ impl View for BoundView {
             self.inner.selected(key)
         }
     }
+    fn original_image(&self, key: &ItemKey) -> Option<&std::path::Path> {
+        let _guard = live(&self.entry)?;
+        self.inner.original_image(key)
+    }
     fn detail(&self, key: &ItemKey) -> Option<Detail> {
         let _guard = live(&self.entry)?;
         self.inner.detail(key)

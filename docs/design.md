@@ -519,9 +519,12 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Clipboard: saved images keep ImageSrc::File; incognito images (memory only) use ImageSrc::Bytes for both the row
   thumbnail and the detail preview. Streamer mode still masks both.
 - Saved rows use thumbnails up to 96 px on the longest side from `<data_dir>/thumbnails/<hash>.png`, alongside
-  the `images/` directory. Missing thumbnails are backfilled in the background. Rows fall back to the original
-  when no thumbnail is available; detail previews always use the original. Deleting, clearing or pruning history
-  removes thumbnails along with their originals.
+  the `images/` directory. Rows fall back to the original if the thumbnail is absent or Rune fails to decode it
+  during use. The next startup regenerates missing or invalid thumbnails in the background. Deleting, clearing
+  or pruning history removes thumbnails along with their originals.
+- Detail previews always use the original. For row fallback and neighboring preview warmup, the shell borrows
+  the original path via `View::original_image` without building detail content. Clipboard indexes only visible
+  saved images by item key for constant-time lookup.
 - Shell: render ImageSrc::Bytes via Rune ImageCache::load_keyed/load_scaled (row icon and detail pane). Row thumbnails
   for image items render at the full icon slot with Fit; the detail pane shows the image at up to the pane width.
   Headless evidence must include a clipboard scene with a saved image entry and an incognito image entry.

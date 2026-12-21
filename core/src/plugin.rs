@@ -235,6 +235,10 @@ pub trait View {
     /// results refresh. `None` means no item is selected. Schedule preview or
     /// pagination work here so [`Self::detail`] remains a pure getter.
     fn selected(&mut self, _key: Option<&ItemKey>) {}
+    /// Borrow the original file for a thumbnail without building preview text or metadata.
+    fn original_image(&self, _key: &ItemKey) -> Option<&std::path::Path> {
+        None
+    }
     /// Return owned detail content for the selected key on the UI thread.
     fn detail(&self, _key: &ItemKey) -> Option<Detail> {
         None

@@ -1,6 +1,6 @@
 use super::{Entry, Inner, Job, Snapshot};
 use sigil_core::*;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 pub(crate) const VIEW_LIMIT: usize = 200;
 
@@ -12,6 +12,7 @@ struct History {
     cached: Option<(String, String)>,
     query: String,
     sections: Vec<Section>,
+    visible_images: HashMap<ItemKey, usize>,
 }
 pub(super) fn history(inner: Arc<Inner>, host: Host) -> Box<dyn View> {
     let mut view = History {
@@ -22,6 +23,7 @@ pub(super) fn history(inner: Arc<Inner>, host: Host) -> Box<dyn View> {
         cached: None,
         query: String::new(),
         sections: vec![],
+        visible_images: HashMap::new(),
     };
     view.poll();
     Box::new(view)
@@ -188,19 +190,25 @@ impl History {
     fn rebuild(&mut self) {
         let now = (self.inner.now)();
         self.sections.clear();
+        self.visible_images.clear();
         // Store snapshots already put incognito entries first.
         let mut private = Vec::new();
         let mut saved = Vec::new();
-        for entry in self
+        for (index, entry) in self
             .entries
             .iter()
-            .filter(|e| e.matches(&self.query))
+            .enumerate()
+            .filter(|(_, e)| e.matches(&self.query))
             .take(VIEW_LIMIT)
         {
+            let item = entry.item(now);
             if entry.private() {
-                private.push(entry.item(now));
+                private.push(item);
             } else {
-                saved.push(entry.item(now));
+                if entry.path.is_some() {
+                    self.visible_images.insert(item.key.clone(), index);
+                }
+                saved.push(item);
             }
         }
         if !private.is_empty() {
@@ -278,6 +286,9 @@ impl View for History {
                 });
             (id, text)
         });
+    }
+    fn original_image(&self, key: &ItemKey) -> Option<&std::path::Path> {
+        self.entries[*self.visible_images.get(key)?].path.as_deref()
     }
     fn detail(&self, key: &ItemKey) -> Option<Detail> {
         let entry = self.entries.iter().find(|e| e.id == key.as_str())?;
