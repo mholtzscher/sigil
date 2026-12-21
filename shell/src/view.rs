@@ -907,6 +907,11 @@ pub(super) fn detail_pane_with_size(
     if !detail.metadata.is_empty() {
         pane = pane.child(el().w_full().h(1.).fill(Color::WHITE.alpha(0.1)));
         for (key, value) in &detail.metadata {
+            let value = text(value)
+                .font(type_::LABEL)
+                .color(Color::WHITE)
+                .grow(1.)
+                .min_w(0.);
             pane = pane.child(
                 row()
                     .gap(12.)
@@ -918,14 +923,11 @@ pub(super) fn detail_pane_with_size(
                             .truncate_fade()
                             .w(96.),
                     )
-                    .child(
-                        text(value)
-                            .font(type_::LABEL)
-                            .color(Color::WHITE)
-                            .grow(1.)
-                            .min_w(0.)
-                            .wrap_anywhere(),
-                    ),
+                    .child(if history {
+                        value.truncate_fade()
+                    } else {
+                        value.wrap_anywhere()
+                    }),
             );
         }
     }

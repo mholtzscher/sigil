@@ -399,7 +399,9 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Clipboard plugin: every history entry (saved and incognito) is sensitive with label by kind: "Text", "Image",
   "Link", "Files". In streamer mode, Clipboard History uses a secure search field from the moment it
   opens, even when history starts empty or a query matches nothing.
-- Clipboard History keeps the same preview bounds and metadata position for visible and hidden content.
+- At a fixed window size, Clipboard History keeps the same preview bounds and metadata position for
+  short and long text, files, images, and URLs, whether masked or visible. Overflow scrolls within
+  the preview, and images scale to fit.
 
 ### Slice 2 review decisions (root)
 - Config is parsed per section: an error in one section (e.g. [hotkeys]) must not reset others. If [plugins.clipboard]
