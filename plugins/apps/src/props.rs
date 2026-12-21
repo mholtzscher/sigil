@@ -155,3 +155,36 @@ fn root_precedence() {
     )
     .check();
 }
+
+#[cfg(unix)]
+#[tear_pbt::test]
+fn bundles_descend_only_into_ordinary_directories() {
+    property(
+        gens::vec(
+            gens::constant_from(["Utilities", "Vendor Suite", "v1.2"]),
+            1..=5,
+        ),
+        |_, folders| {
+            let dir = tempfile::tempdir_in("/dev/shm")
+                .or_else(|_| tempfile::tempdir())
+                .unwrap();
+            let root = dir.path().join("Applications");
+            let nested = root.join(folders.iter().collect::<std::path::PathBuf>());
+            let app = nested.join("Editor.app");
+            fs::create_dir_all(app.join("Contents/Helpers/Helper.app")).unwrap();
+            let outside = dir.path().join("Outside");
+            fs::create_dir_all(outside.join("Linked.app")).unwrap();
+            std::os::unix::fs::symlink(outside, nested.join("Shortcut")).unwrap();
+
+            let items = scan::bundles(&[root]);
+            let keys: Vec<_> = items
+                .iter()
+                .map(|item| Path::new(item.key.as_str()))
+                .collect();
+            assert_eq!(keys, [app.as_path()]);
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
