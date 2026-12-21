@@ -154,7 +154,7 @@ impl Test {
     }
     fn start_image_action(&mut self, title: &str) {
         self.services.defer_next.store(true, Ordering::Relaxed);
-        assert!(self.action("Image (1x1)", title).is_empty());
+        assert!(self.action("Image", title).is_empty());
     }
     fn toggle(&mut self) {
         let before = toggle_item(&self.registry);
@@ -253,7 +253,7 @@ fn pixels_retention_and_restart() {
     assert_eq!(t.images(), 0);
     t.capture(image(true));
     let mut t = Test::open(t.dir, settings(), 105);
-    assert_eq!(t.titles(), ["Image (1x1)", "b"]);
+    assert_eq!(t.titles(), ["Image", "b"]);
     let detail = t.view.detail(&t.sections()[0].items[0].key).unwrap();
     assert!(matches!(detail.image,Some(ImageSrc::File(path)) if path.exists()));
     t.clock.store(86505, Ordering::Relaxed);
@@ -274,13 +274,11 @@ fn private_isolation() {
     t.capture(Clip::text("saved"));
     t.capture(image(true));
     t.capture(Clip::text("saved"));
-    assert_eq!(t.titles(), ["saved", "Image (1x1)", "saved"]);
+    assert_eq!(t.titles(), ["saved", "Image", "saved"]);
     assert_eq!(t.sections()[0].title.as_deref(), Some("Incognito"));
     assert_eq!(t.sections()[1].title.as_deref(), Some("History"));
-    assert!(
-        matches!(&t.action("Image (1x1)","Copy")[..],[Effect::Copy(c)] if c.image_png.is_some())
-    );
-    assert_eq!(t.titles()[0], "Image (1x1)");
+    assert!(matches!(&t.action("Image","Copy")[..],[Effect::Copy(c)] if c.image_png.is_some()));
+    assert_eq!(t.titles()[0], "Image");
     t.action("saved", "Paste");
     assert_eq!(t.rows(), [(101, 101)]);
     assert_eq!(t.images(), 0);
@@ -294,7 +292,7 @@ fn private_isolation() {
     assert_eq!(t.rows().len(), 2);
     t.toggle();
     t.capture(image(true));
-    t.action("Image (1x1)", "Delete All History");
+    t.action("Image", "Delete All History");
     assert!(t.titles().is_empty());
     assert!(t.rows().is_empty());
 }
@@ -336,7 +334,7 @@ fn precedence_and_search() {
     assert_eq!(
         t.titles(),
         [
-            "Image (1x1)",
+            "Image",
             "README, Notes.txt",
             "Notes.txt, README",
             "https://example.com",
@@ -354,7 +352,7 @@ fn precedence_and_search() {
         assert_eq!(t.titles().len(), n);
     }
     t.view.set_query("");
-    t.action("Image (1x1)", "Delete");
+    t.action("Image", "Delete");
     assert_eq!(t.images(), 0);
 }
 
@@ -483,16 +481,14 @@ fn sensitive_labels_and_safe_accessories() {
             .iter()
             .map(|item| item.sensitive.as_deref().unwrap())
             .collect();
-        assert_eq!(labels, ["Files", "Link", "Image", "Text"]);
+        assert_eq!(labels, ["Files", "URL", "Image", "Plain text"]);
         for item in &section.items {
             assert_eq!(item.subtitle.as_deref(), Some("Just now"));
             let accessories = item.accessories.as_slice();
             if section.title.as_deref() == Some("Incognito") {
-                assert!(
-                    matches!(accessories,[Accessory::Tag(tag),Accessory::Text(source)] if tag=="Incognito" && source=="org.example")
-                );
+                assert!(matches!(accessories,[Accessory::Tag(tag)] if tag=="Incognito"));
             } else {
-                assert!(matches!(accessories,[Accessory::Text(source)] if source=="org.example"));
+                assert!(accessories.is_empty());
             }
         }
     }
@@ -629,7 +625,7 @@ fn failed_toggle_save_keeps_session_private_and_warns() {
     assert_eq!(hit.data.title, "Turn Clipboard Incognito Off");
     assert_eq!(hit.data.subtitle.as_deref(), Some("Setting not saved"));
     t.capture(image(true));
-    assert_eq!(t.titles(), ["Image (1x1)"]);
+    assert_eq!(t.titles(), ["Image"]);
     assert_eq!(t.images(), 0);
     assert!(t.rows().is_empty());
     t.db().execute_batch("DROP TRIGGER reject_flag").unwrap();
@@ -714,7 +710,7 @@ fn bounded_unicode_search_and_preview_preserve_full_copy() {
     assert!(
         detail
             .metadata
-            .contains(&("Size".into(), format!("{} bytes", text.len())))
+            .contains(&("Characters".into(), "24013".into()))
     );
     t.view.set_query("needle");
     assert!(t.titles().is_empty());

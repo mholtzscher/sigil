@@ -7,6 +7,54 @@ use sigil_core::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
+fn option_left_cancels_preview_until_released() {
+    let mut rt = launcher().headless_runtime(SIZE, Env::new(true, 1.));
+    rt.update(|s, _| fixture::history(s, true));
+    rt.window_focus(true);
+    rt.frame(0.);
+    let hidden = |rt: &mut rune::Runtime<Shell>| {
+        rt.frame(0.016);
+        format!("{:?}", rt.accessibility_json()).contains("Preview hidden")
+    };
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods::ALT));
+    assert!(!hidden(&mut rt));
+    rt.key(KeyEvent {
+        key: Key::Left,
+        mods: Mods::ALT,
+    });
+    assert!(hidden(&mut rt));
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods::ALT));
+    assert!(hidden(&mut rt));
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods::NONE));
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods::ALT));
+    assert!(!hidden(&mut rt));
+    rt.window_focus(false);
+    assert!(!rt.state.visible && rt.state.stack.is_empty());
+}
+
+#[test]
+fn released_preview_never_paints_outgoing_text() {
+    let mut rt = launcher().headless_runtime(SIZE, Env::new(true, 1.));
+    rt.update(|s, _| {
+        s.streamer = true;
+        fixture::tool(s, "json");
+    });
+    rt.frame(0.);
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods::ALT));
+    for _ in 0..20 {
+        rt.frame(0.02);
+    }
+    let painted = |rt: &mut rune::Runtime<Shell>| {
+        rt.frame_snapshot(0.016).snapshot.commands.iter().any(
+            |cmd| matches!(cmd, rune::PaintCommand::Text(run) if run.display.contains("tools")),
+        )
+    };
+    assert!(painted(&mut rt));
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods::NONE));
+    assert!(!painted(&mut rt), "preview faded through the mask");
+}
+
+#[test]
 fn exit_requests_quit_without_recording_history() {
     let dir = tempfile::tempdir().unwrap();
     let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
@@ -514,7 +562,8 @@ fn view_stack_preserves_queries_routes_actions_and_limits_history_to_root() {
 }
 
 #[test]
-fn streamer_masks_history_until_revealed_and_resets_on_hide() {
+fn streamer_only_reveals_held_history_preview() {
+    let hidden = |s: &Shell| s.stack.last().unwrap().preview.as_ref().unwrap().hidden;
     let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
     rt.frame(0.);
     fixture::seed_clipboard(&rt.state);
@@ -559,10 +608,7 @@ fn streamer_masks_history_until_revealed_and_resets_on_hide() {
         },
     });
     rt.frame(0.02);
-    assert_eq!(
-        rt.state.list.selected().unwrap().data.title,
-        "Streamer secret"
-    );
+    assert_eq!(rt.state.list.selected().unwrap().data.title, "Text ••••••");
     rt.key(KeyEvent {
         key: Key::Command('a'),
         mods: Mods::CMD,
@@ -579,7 +625,7 @@ fn streamer_masks_history_until_revealed_and_resets_on_hide() {
     assert_eq!(rt.state.input.text, "handoff");
     assert_eq!(rt.state.list.hits.len(), 1);
     let tree = format!("{:?}", rt.accessibility_json());
-    assert!(tree.contains("Hidden in streamer mode"));
+    assert!(tree.contains("Preview hidden"));
     assert!(!tree.contains("handoff"));
     for _ in 0..7 {
         press(&mut rt, Key::Backspace);
@@ -589,31 +635,23 @@ fn streamer_masks_history_until_revealed_and_resets_on_hide() {
             .list
             .hits
             .iter()
-            .all(|h| h.data.title.ends_with("••••••"))
+            .all(|h| h.data.sensitive.as_ref() == Some(&h.data.title))
     );
-    rt.key(KeyEvent {
-        key: Key::Command('r'),
-        mods: Mods {
-            shift: true,
-            ..Mods::CMD
-        },
-    });
+    rt.update(|s, _| s.preview_modifiers(Mods::ALT));
     rt.frame(0.02);
-    assert_eq!(rt.state.list.hits[0].data.title, "Project handoff");
-    assert!(rt.state.list.hits[1].data.title.ends_with("••••••"));
+    assert!(format!("{:?}", rt.accessibility_json()).contains("Project handoff"));
+    assert_eq!(rt.state.list.hits[0].data.title, "Plain text");
     press(&mut rt, Key::Escape);
     press(&mut rt, Key::Enter);
-    assert_eq!(rt.state.list.hits[0].data.title, "Project handoff");
+    rt.update(|s, _| s.preview_modifiers(Mods::ALT));
+    assert!(hidden(&rt.state));
     press(&mut rt, Key::Down);
-    assert!(
-        rt.state
-            .list
-            .selected()
-            .unwrap()
-            .data
-            .title
-            .ends_with("••••••")
-    );
+    assert!(hidden(&rt.state));
+    rt.update(|s, _| {
+        s.preview_modifiers(Mods::NONE);
+        s.preview_modifiers(Mods::ALT);
+    });
+    assert!(!hidden(&rt.state));
     rt.key(cmd_enter());
     rt.frame(0.02);
     assert!(rt.state.hud.is_none());
@@ -626,7 +664,6 @@ fn streamer_masks_history_until_revealed_and_resets_on_hide() {
     }
     assert!(!rt.state.visible);
     assert!(rt.state.stack.is_empty());
-    assert!(rt.state.revealed_commands.is_empty());
     assert!(rt.state.streamer);
     rt.update(|s, tx| {
         s.show_command(
@@ -644,8 +681,10 @@ fn streamer_masks_history_until_revealed_and_resets_on_hide() {
             .list
             .hits
             .iter()
-            .all(|hit| hit.data.title.ends_with("••••••"))
+            .all(|hit| hit.data.sensitive.as_ref() == Some(&hit.data.title))
     );
+    rt.update(|s, _| s.preview_modifiers(Mods::ALT));
+    assert!(hidden(&rt.state));
     assert_eq!(rt.state.stack.len(), 1);
     press(&mut rt, Key::Backspace);
     assert!(rt.state.stack.is_empty());
@@ -715,10 +754,10 @@ fn view_poll_preserves_streamer_query_and_dispatches_trailing_action() {
         .clone()
         .action(Action::new("Extra", Effect::Hud("Extra".into())))
         .into();
-    rt.update(|s, tx| s.execute(2, tx));
+    rt.update(|s, tx| s.execute(1, tx));
     rt.frame(0.02);
     assert_eq!(rt.state.hud.as_ref().unwrap().message, "Extra");
-    assert!(rt.state.stack.last().unwrap().revealed.is_empty());
+    assert!(rt.state.stack.last().unwrap().preview.is_none());
 }
 
 #[test]
@@ -948,9 +987,9 @@ fn clipboard_detail_shows_thumbnail_until_full_image_is_ready() {
         };
         // Observe the actual pixel handles through the headless element tree.
         let pane = if PENDING.get() {
-            view::detail_pane_with_size(s, detail, |_| None)
+            view::detail_pane_with_size(s, detail, false, |_| None)
         } else {
-            view::detail_pane(s, detail)
+            view::detail_pane(s, detail, false)
         };
         let preview = &pane.children[0];
         let id = |el: &rune::El| el.vis.cold.pixels.as_ref().unwrap().signature().0;
@@ -1004,6 +1043,53 @@ fn clipboard_detail_shows_thumbnail_until_full_image_is_ready() {
 }
 
 #[test]
+fn narrow_history_keeps_image_metadata_and_timestamp_visible() {
+    let mut rt = launcher().headless_runtime((420., 460.), Env::new(true, 1.));
+    rt.update(|s, _| fixture::history_size(s, false, (3432, 556)));
+    rt.frame(0.);
+    let mut original = None;
+    for streamer in [false, true] {
+        if streamer {
+            rt.update(|s, _| assert!(s.toggle_streamer().is_none()));
+            rt.frame(0.016);
+        }
+        let elements = rt.elements();
+        let rect = |key| {
+            elements
+                .iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let preview = rect("history-preview");
+        assert_eq!(*original.get_or_insert(preview), preview);
+        let footer = rect("footer")[1];
+        for label in ["Google Chrome", "Copied", "3432 × 556", "PNG", "Size"] {
+            let [x, y, w, h] = elements
+                .iter()
+                .find(|e| !e.exiting && e.text.as_deref() == Some(label))
+                .unwrap()
+                .rect;
+            assert!(
+                y >= preview[1] + preview[3] && y + h <= footer && x + w <= 420.,
+                "{label}"
+            );
+        }
+        let tree = format!("{:?}", rt.accessibility_json());
+        assert!(!tree.contains("com.google.Chrome"));
+        let source = elements
+            .iter()
+            .find(|e| !e.exiting && e.text.as_deref() == Some("Chrome"))
+            .unwrap();
+        assert!(elements.iter().any(|e| !e.exiting
+            && e.text.as_deref() == Some(" · Just now")
+            && e.rect[1] == source.rect[1]
+            && e.rect[0] + e.rect[2] <= preview[0]));
+        assert!(rect("footer-title")[2] > 0.);
+    }
+}
+
+#[test]
 fn clipboard_image_sources_and_masking() {
     use sigil_core::{Icon, ImageSrc};
     let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
@@ -1039,9 +1125,9 @@ fn clipboard_image_sources_and_masking() {
     rt.frame(0.02);
     for i in 0..2 {
         let hit = rt.state.list.selected().unwrap();
-        assert!(matches!(hit.data.icon, Icon::Symbol("private")));
-        assert_eq!(hit.data.title, "Image ••••••");
-        assert!(format!("{:?}", rt.accessibility_json()).contains("Hidden in streamer mode"));
+        assert!(matches!(hit.data.icon, Icon::Symbol("image")));
+        assert_eq!(hit.data.title, "Image");
+        assert!(format!("{:?}", rt.accessibility_json()).contains("Preview hidden"));
         if i == 0 {
             press(&mut rt, Key::Down);
         }
@@ -1604,17 +1690,13 @@ fn devtools_new_results_select_copy_and_require_a_fresh_reveal() {
                     "Decoded text ••••••"
                 }
             );
-            assert_eq!(preview(shell), ("Hidden in streamer mode", None));
-            assert!(shell.shortcut(
-                &KeyEvent {
-                    key: Key::Command('r'),
-                    mods: Mods {
-                        shift: true,
-                        ..Mods::CMD
-                    },
-                },
-                &mut tx
-            ));
+            assert_eq!(preview(shell), ("", None));
+            if i > 0 {
+                shell.preview_modifiers(Mods::ALT);
+                assert_eq!(preview(shell), ("", None));
+            }
+            shell.preview_modifiers(Mods::NONE);
+            shell.preview_modifiers(Mods::ALT);
             assert_eq!(preview(shell), (expected.as_str(), json.then_some("json")));
         }
         rt.update(|shell, tx| shell.submit(tx));

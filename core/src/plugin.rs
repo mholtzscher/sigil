@@ -239,6 +239,10 @@ pub trait View {
     fn detail(&self, _key: &ItemKey) -> Option<Detail> {
         None
     }
+    /// Additional detail fields that must never be displayed in streamer mode.
+    fn private_metadata(&self, _key: &ItemKey) -> Vec<(String, String)> {
+        Vec::new()
+    }
     /// Return the language for rendering the selected item's detail text as code.
     /// `None` keeps the default text rendering.
     fn detail_language(&self, _key: &ItemKey) -> Option<&'static str> {

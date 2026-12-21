@@ -34,7 +34,7 @@ fn retention_boundaries() {
         s.capture(image(2, 2, true));
         s.capture(Clip::text("tie"));
         let cap = limit.filter(|&n| n != 0).unwrap_or(4) as usize;
-        let before = ["tie", "Image (2x1)", "Image (1x1)"];
+        let before = ["tie", "2 × 1", "1 × 1"];
         assert_eq!(titles(&s), before[..cap.min(if days == 0 { 2 } else { 3 })]);
         let now = 1 + i64::from(days) * DAY;
         s.now.store(now, Ordering::Relaxed);
@@ -56,8 +56,8 @@ fn retention_boundaries() {
         s.flush();
         let expected: &[&str] = match trigger {
             "restart" if private => &[],
-            "capture" => &["fresh", "tie", "Image (2x1)"],
-            _ => &["tie", "Image (2x1)"],
+            "capture" => &["fresh", "tie", "2 × 1"],
+            _ => &["tie", "2 × 1"],
         };
         let expected = &expected[..expected.len().min(cap)];
         assert_eq!(titles(&s), expected, "exact survivors");
@@ -66,7 +66,7 @@ fn retention_boundaries() {
             .count();
         assert_eq!(
             files,
-            usize::from(!private && expected.contains(&"Image (2x1)")),
+            usize::from(!private && expected.contains(&"2 × 1")),
             "orphan cleanup"
         );
         if trigger == "restart" && private {
@@ -83,7 +83,13 @@ fn retention_boundaries() {
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
 fn titles(s: &Session) -> Vec<&str> {
-    s.items().iter().map(|i| i.title.as_str()).collect()
+    s.items()
+        .iter()
+        .map(|i| match i.icon {
+            Icon::Image(_) => i.masked_row.as_ref().unwrap().summary.as_str(),
+            _ => i.title.as_str(),
+        })
+        .collect()
 }
 
 #[tear_pbt::test]

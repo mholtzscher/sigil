@@ -355,11 +355,16 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   state, keywords clipboard, incognito, private), Run::Plugin toggle; re-published on every toggle. HUD confirms.
 - View ("Clipboard History", placeholder "Search clipboard…"): sections: "Incognito" (if any, newest first) then
   "History" (by last_used_at desc). Query filters by case-insensitive substring over text/url/file names (images match
-  "image"). Items: title = first line of text (trimmed, max ~80 chars) or "Image (WxH)" or file name(s) or url;
-  subtitle = relative time; accessories: Tag("Incognito") for incognito entries, Text(source app) if known.
-  Icon: Icon::Image(ImageSrc::File(path)) for saved images, else Symbol per kind.
-  detail(key): markdown = full text (or url / file list), image = ImageSrc::File for saved images, metadata:
-  Source, Copied (first seen), Last used, Type, Size.
+  "image"). Normal titles show the first nonempty line (up to 80 chars), "Image", file name(s) or URL.
+  Single-line absolute and home-relative paths show a middle-truncated filename and preview the original path.
+  Both modes show source app name, dimensions or measure, and relative time. Drop the measure before
+  shortening the app name. Keep the Incognito tag. Use the source app icon with a type fallback, except
+  for normal image rows which show aspect-fit thumbnails. Never render bundle identifiers.
+  The preview card and search icon slot keep their geometry across mode switches; preserve selection,
+  scroll position, query and focus. Mask queries even when no rows match. Fit images above metadata and
+  scroll the pane when it cannot fit. Show Source and Copied, Last used only when distinct, and contextual
+  fields: image dimensions, format and size; character/line counts; known language or file type.
+  Parent folder comes from `View::private_metadata` only in normal mode. Copy and Paste use original values.
   Actions: "Paste" (primary) -> Effect::Paste(clip) + bump last_used (bump-on-use; incognito entries bump in memory);
   "Copy" (cmd+enter) -> Effect::Copy(clip) + bump; "Delete" (ctrl+x) -> delete row/image, refresh, stay open;
   "Delete All History" (ctrl+shift+x) -> clears saved + incognito entries, stay open.
@@ -376,28 +381,32 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   mark items sensitive.
 - Core: `Item.sensitive: Option<String>` — None = normal; Some(label) = sensitive, where label is the safe stand-in
   title shown when masked (e.g. "Text", "Image", "Link", "Files"). Builder `Item::sensitive(label)`. New
-  `Effect::ToggleStreamerMode` (shell flips the mode). Nothing else in core knows about streamer mode.
+  `Effect::ToggleStreamerMode` (shell flips the mode). `Item.masked_row` carries safe source, measure and symbol.
 - Shell state: `streamer: bool`, persisted in the shell's data dir (survives restarts until turned off).
 - Toggle: the built-in shell plugin (id "sigil") publishes a root item "Turn Streamer Mode On" / "Turn Streamer
   Mode Off" (keywords streamer, privacy, mask, screen share) whose primary action is Effect::ToggleStreamerMode; the
   shell republishes it when the mode changes. No HUD on toggle (user decision 2026-12-18: the footer badge is enough).
-  While on, show a small "Streamer" badge in the panel footer.
+  While on, show an amber "Streamer Mode" badge in the panel footer.
 - Masking while on: a sensitive item's title renders as its label followed by "••••••"; subtitle (time) and
   accessories stay (they're not sensitive by contract — plugins must not put content there); icon becomes a generic
-  symbol tile (no image thumbnails); the detail pane shows "Hidden in streamer mode" instead of markdown/image, metadata
-  rows stay.
+  symbol tile (no image thumbnails). Clipboard rows use the richer `Item.masked_row` presentation below.
+  The detail pane shows "Preview hidden", a hold-to-reveal hint and screen visibility warning instead of
+  markdown/image. Safe metadata rows stay visible.
 - Search stays enabled in streamer mode (user decision 2026-12-18, replacing the earlier "search disabled" rule):
   queries still filter sensitive items, and matching items stay masked. Sensitive items are not excluded from root search.
 - Query masking (user decision 2026-12-18): while streamer mode is on, in any view whose screen contains sensitive
   items, the search field renders the typed query as "•" per character (input, caret and editing still work; the real
   text is still sent to set_query). Root search text stays visible.
-- Reveal: while on, every sensitive item gets an extra action "Reveal" (cmd+shift+r) appended by the shell (not the
-  plugin), which unmasks that one item (by ItemRef/ItemKey in its view) until the panel hides.
+- Hold Option (Alt on Linux) to reveal only the selected preview. Release, selection or input change,
+  navigation, focus loss, hiding the panel or switching modes cancels reveal. Require a fresh hold.
+  Rows and queries stay masked. Settings secrets cannot be revealed in streamer mode.
 - Actions (Paste/Copy) still work on masked items.
 - Auto-enable while the screen is shared/recorded: LATER slice (best effort, macOS detection research needed).
   Related idea for later: Rune's WindowSpec::exclude_from_capture to hide the panel from capture entirely.
-- Clipboard plugin: every history entry (saved and incognito) is sensitive with label by kind: "Text", "Image",
-  "Link", "Files".
+- Clipboard plugin: every saved and incognito entry is sensitive. Show a fixed label (Screenshot, Image,
+  Files, File path, URL, JSON, Shell command, Code snippet or Plain text), source app when available, dimensions or
+  counts and age. Use the source app icon when available, otherwise a type symbol. Classify locally;
+  never display excerpts, URLs, filenames, paths or clipboard thumbnails in masked rows.
 
 ### Slice 2 review decisions (root)
 - Config is parsed per section: an error in one section (e.g. [hotkeys]) must not reset others. If [plugins.clipboard]

@@ -47,6 +47,25 @@ pub(crate) fn frontmost_bundle() -> Option<String> {
     }
 }
 
+pub(crate) fn application_path(bundle: &str) -> Option<std::path::PathBuf> {
+    let id = rune_objc::cf::NSString::from(bundle);
+    // SAFETY: Called on the AppKit thread with a live NSString. Copy the
+    // borrowed file URL's bytes before the autorelease pool drains.
+    unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let url: *mut AnyObject =
+            msg_send![workspace, URLForApplicationWithBundleIdentifier: id.as_objc_ptr()];
+        if url.is_null() {
+            return None;
+        }
+        let bytes: *const c_char = msg_send![url, fileSystemRepresentation];
+        if bytes.is_null() {
+            return None;
+        }
+        Some(CStr::from_ptr(bytes).to_str().ok()?.into())
+    }
+}
+
 /// Prompt only once, while checking again on each request in case access changed.
 pub(crate) fn paste_fallback() -> Option<&'static str> {
     static PROMPT: Once = Once::new();

@@ -173,7 +173,7 @@ fn clipboard_history() {
                             if private {
                                 secrets.push(bytes.clone());
                             }
-                            copied = Some("Image (1x1)".into());
+                            copied = Some("Image".into());
                             Clip {
                                 image_png: Some(bytes.into()),
                                 ..Default::default()

@@ -151,6 +151,36 @@ impl View for Notebook {
 }
 
 /// Seed the real history plugin through the same event path as desktop capture.
+pub(crate) fn history(shell: &mut crate::Shell, streamer: bool) {
+    history_size(shell, streamer, (1462, 1144));
+}
+
+pub(crate) fn history_size(shell: &mut crate::Shell, streamer: bool, size: (usize, usize)) {
+    shell.registry.start();
+    shell.shown();
+    shell.streamer = streamer;
+    for (source, text) in [
+        (
+            "com.apple.finder",
+            "~/Projects/Release Builds/PrecisionHunt_Beta_App_Store.mobileprovision",
+        ),
+        ("VS Code", "fn main() {\n    println!(\"Hello\");\n}"),
+        ("Ghostty", "{\n  \"enabled\": true\n}"),
+    ] {
+        let mut clip = Clip::text(text);
+        clip.source_app = Some(source.into());
+        shell.registry.dispatch(&Event::ClipboardChanged(clip));
+    }
+    seed_images_with_size(shell, size);
+    assert!(shell.open_command(
+        CommandRef {
+            plugin: PluginId("clipboard"),
+            command: CommandId("history"),
+        },
+        &mut rune::Tx::default(),
+    ));
+}
+
 pub(crate) fn seed_clipboard(s: &crate::Shell) {
     for (source, text) in [
         ("org.example.Terminal", "cargo test --workspace"),
@@ -227,6 +257,10 @@ impl View for BuildLog {
 
 /// Exercise both storage paths in an isolated fixture database.
 pub(crate) fn seed_images(shell: &crate::Shell) {
+    seed_images_with_size(shell, (768, 384));
+}
+
+fn seed_images_with_size(shell: &crate::Shell, size: (usize, usize)) {
     seed_clipboard(shell);
     for private in [false, true] {
         if private {
@@ -238,7 +272,7 @@ pub(crate) fn seed_images(shell: &crate::Shell) {
                 .registry
                 .perform(&toggle, Payload("toggle-incognito".into()));
         }
-        let (width, height) = if private { (768, 384) } else { (480, 320) };
+        let (width, height) = if private { size } else { (480, 320) };
         let mut rgba = Vec::with_capacity(width * height * 4);
         for y in 0..height {
             for x in 0..width {
@@ -251,7 +285,14 @@ pub(crate) fn seed_images(shell: &crate::Shell) {
         if let Some(image) = rune::ClipboardImage::from_rgba(width as u32, height as u32, &rgba) {
             shell.registry.dispatch(&Event::ClipboardChanged(Clip {
                 image_png: Some(image.png().into()),
-                source_app: Some(if private { "Studio" } else { "Photos" }.into()),
+                source_app: Some(
+                    if private {
+                        "com.google.Chrome"
+                    } else {
+                        "Photos"
+                    }
+                    .into(),
+                ),
                 ..Default::default()
             }));
         }

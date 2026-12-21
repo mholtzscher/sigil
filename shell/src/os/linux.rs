@@ -2,6 +2,9 @@
 pub(crate) fn frontmost_bundle() -> Option<String> {
     None
 }
+pub(crate) fn application_path(_: &str) -> Option<std::path::PathBuf> {
+    None
+}
 /// This slice uses copy-only behavior outside macOS.
 pub(crate) fn paste_fallback() -> Option<&'static str> {
     Some("Copied")

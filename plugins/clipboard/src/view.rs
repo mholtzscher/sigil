@@ -1,6 +1,6 @@
-use super::{Entry, Inner, Job, Snapshot};
+use super::{Entry, Inner, Job, Snapshot, mask::Facts};
 use sigil_core::*;
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 pub(crate) const VIEW_LIMIT: usize = 200;
 
@@ -34,11 +34,44 @@ fn age(seconds: i64) -> String {
         _ => format!("{}d ago", seconds / 86400),
     }
 }
-fn preview(c: &Clip) -> String {
-    const LIMIT: usize = 8 * 1024;
+pub(super) fn bytes(n: u64) -> String {
+    match n {
+        1 => "1 byte".into(),
+        0..=999 => format!("{n} bytes"),
+        1_000..=999_999 => format!("{:.1} KB", n as f64 / 1_000.0),
+        _ => format!("{:.1} MB", n as f64 / 1_000_000.0),
+    }
+}
+fn file_type(path: &Path) -> Option<&'static str> {
+    Some(
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "mobileprovision" | "provisionprofile" => "Provisioning profile",
+            "png" => "PNG",
+            "jpg" | "jpeg" => "JPEG",
+            "gif" => "GIF",
+            "pdf" => "PDF",
+            "txt" => "Plain text",
+            "md" => "Markdown",
+            "json" => "JSON",
+            "zip" => "ZIP",
+            _ => return None,
+        },
+    )
+}
+pub(super) const PREVIEW_LIMIT: usize = 8 * 1024;
+
+fn text_preview(text: &str) -> String {
+    if text.len() > PREVIEW_LIMIT {
+        format!("{}…", &text[..text.floor_char_boundary(PREVIEW_LIMIT)])
+    } else {
+        text.to_owned()
+    }
+}
+
+fn file_preview(c: &Clip) -> String {
     let mut out = String::new();
     let mut append = |field: &str| {
-        let remaining = LIMIT - out.len();
+        let remaining = PREVIEW_LIMIT - out.len();
         if field.len() > remaining {
             out.push_str(&field[..field.floor_char_boundary(remaining)]);
             out.push('…');
@@ -47,13 +80,9 @@ fn preview(c: &Clip) -> String {
         out.push_str(field);
         true
     };
-    if let Some(text) = c.text.as_deref().or(c.url.as_deref()) {
-        append(text);
-    } else {
-        for (i, path) in c.files.iter().enumerate() {
-            if (i > 0 && !append("\n")) || !append(&path.to_string_lossy()) {
-                break;
-            }
+    for (i, path) in c.files.iter().enumerate() {
+        if (i > 0 && !append("\n")) || !append(&path.to_string_lossy()) {
+            break;
         }
     }
     out
@@ -87,8 +116,13 @@ impl Entry {
     }
     fn item(&self, now: i64) -> Item {
         let c = &self.clip;
-        let title = if let Some((w, h)) = self.dimensions {
-            format!("Image ({w}x{h})")
+        let title = if self.dimensions.is_some() {
+            "Image".into()
+        } else if let Some(path) = self.mask.path(c) {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned()
         } else if self.kind == "files" {
             c.files
                 .iter()
@@ -110,6 +144,7 @@ impl Entry {
                 .to_owned()
         };
         let payload = |verb: &str| Payload(format!("{verb}:{}", self.id).into());
+        let age = age(now.saturating_sub(self.used));
         let mut item = Item::new(
             self.id.clone(),
             title,
@@ -121,61 +156,78 @@ impl Entry {
             Action::new("Delete All History", Payload("delete-all".into()))
                 .shortcut(Shortcut("ctrl+shift+x")),
         )
-        .sensitive(match self.kind {
-            "image" => "Image",
-            "files" => "Files",
-            "url" => "Link",
-            _ => "Text",
-        })
-        .subtitle(age(now.saturating_sub(self.used)))
+        .sensitive(self.mask.label)
+        .subtitle(&age)
         .icon(
             self.image(true)
                 .map(Icon::Image)
-                .unwrap_or(Icon::Symbol(match self.kind {
-                    "url" => "link",
-                    _ => "clipboard",
-                })),
+                .unwrap_or(Icon::Symbol(self.mask.symbol)),
         );
+        item.masked_row = Some(MaskedRow {
+            source: c.source_app.clone(),
+            summary: self.mask.measure.to_string(),
+            symbol: self.mask.symbol,
+        });
         if self.private() {
             item = item.accessory(Accessory::Tag("Incognito".into()))
-        }
-        if let Some(source) = &c.source_app {
-            item = item.accessory(Accessory::Text(source.clone()))
         }
         item
     }
     fn detail(&self, now: i64, loaded: Option<&str>) -> Detail {
         let c = &self.clip;
-        let markdown = match loaded {
-            Some(text) => text.to_owned(),
-            None if self.text_truncated => format!("{}…", preview(c)),
-            None => preview(c),
-        };
-        let size = match self.kind {
-            "image" => format!("{} bytes", self.image_size),
-            "files" => format!("{} files", c.files.len()),
-            _ => format!(
-                "{} bytes",
-                if c.text.is_some() {
-                    self.text_len
-                } else {
-                    c.url.as_ref().map_or(0, String::len)
+        let markdown = match self.kind {
+            "files" => file_preview(c),
+            "url" => text_preview(c.url.as_deref().unwrap_or_default()),
+            "text" => match loaded {
+                Some(text) => text.to_owned(),
+                None if self.needs_detail() => {
+                    format!("{}…", c.text.as_deref().unwrap_or_default())
                 }
-            ),
+                None => text_preview(c.text.as_deref().unwrap_or_default()),
+            },
+            _ => String::new(),
         };
+        let copied = age(now.saturating_sub(self.created));
+        let used = age(now.saturating_sub(self.used));
+        let show_used = self.used > self.created && used != copied;
+        let mut metadata = vec![
+            (
+                "Source".into(),
+                c.source_app.clone().unwrap_or_else(|| "Unknown".into()),
+            ),
+            ("Copied".into(), copied),
+        ];
+        if show_used {
+            metadata.push(("Last used".into(), used));
+        }
+        match self.mask.facts {
+            Facts::Image => {
+                metadata.push(("Dimensions".into(), self.mask.measure.to_string()));
+                metadata.push(("Format".into(), "PNG".into()));
+                metadata.push(("Size".into(), bytes(self.image_size)));
+            }
+            Facts::Files | Facts::Path(_) => {
+                if let Some(kind) = self.mask.path(c).and_then(file_type) {
+                    metadata.push(("File type".into(), kind.into()));
+                }
+            }
+            Facts::Text { characters, lines } => {
+                metadata.push(("Characters".into(), characters.to_string()));
+                if lines > 1 {
+                    metadata.push(("Lines".into(), lines.to_string()));
+                }
+            }
+            Facts::Code { language, lines } => {
+                if let Some(language) = language {
+                    metadata.push(("Language".into(), language.into()));
+                }
+                metadata.push(("Lines".into(), lines.to_string()));
+            }
+        }
         Detail {
             markdown,
             image: self.image(false),
-            metadata: vec![
-                (
-                    "Source".into(),
-                    c.source_app.clone().unwrap_or_else(|| "Unknown".into()),
-                ),
-                ("Copied".into(), age(now.saturating_sub(self.created))),
-                ("Last used".into(), age(now.saturating_sub(self.used))),
-                ("Type".into(), self.kind.into()),
-                ("Size".into(), size),
-            ],
+            metadata,
         }
     }
 }
@@ -245,7 +297,7 @@ impl View for History {
             .and_then(|key| {
                 self.entries
                     .iter()
-                    .find(|e| e.id == key.as_str() && e.text_truncated)
+                    .find(|e| e.id == key.as_str() && e.needs_detail())
             })
             .map(|e| &e.id);
         if id == self.selected.as_ref() {
@@ -265,12 +317,7 @@ impl View for History {
                 .lock()
                 .ok()
                 .and_then(|store| store.as_ref()?.detail_text(&id))
-                .map(|text| {
-                    preview(&Clip {
-                        text: Some(text),
-                        ..Default::default()
-                    })
-                });
+                .map(|text| text_preview(&text));
             (id, text)
         });
     }
@@ -282,6 +329,25 @@ impl View for History {
             .filter(|(id, _)| *id == entry.id)
             .map(|(_, text)| text.as_str());
         Some(entry.detail((self.inner.now)(), loaded))
+    }
+    fn private_metadata(&self, key: &ItemKey) -> Vec<(String, String)> {
+        self.entries
+            .iter()
+            .find(|e| e.id == key.as_str())
+            .and_then(|e| e.mask.path(&e.clip))
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| {
+                (
+                    "Parent folder".into(),
+                    p.file_name()
+                        .unwrap_or(p.as_os_str())
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            })
+            .into_iter()
+            .collect()
     }
     fn perform(&mut self, p: Payload, host: &Host) -> Outcome {
         if p.0.as_ref() == "delete-all" {

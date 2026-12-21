@@ -1,4 +1,4 @@
-use super::{Job, Settings, Snapshot};
+use super::{Job, Settings, Snapshot, mask::Mask};
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use sigil_core::Clip;
@@ -21,10 +21,10 @@ pub(super) struct Entry {
     pub id: String,
     pub(super) hash: String,
     pub kind: &'static str,
+    pub mask: Mask,
     pub clip: Arc<Clip>,
     pub deferred: bool,
     pub text_len: usize,
-    pub text_truncated: bool,
     pub search: Arc<str>,
     pub path: Option<PathBuf>,
     pub thumbnail: Option<Arc<[u8]>>,
@@ -281,6 +281,10 @@ fn search_text(clip: &Clip) -> Arc<str> {
 }
 
 impl Entry {
+    pub fn needs_detail(&self) -> bool {
+        self.kind == "text" && self.text_len > self.clip.text.as_ref().map_or(0, String::len)
+    }
+
     fn compact(&mut self) {
         let clip = Arc::make_mut(&mut self.clip);
         self.deferred = clip.html.take().is_some();
@@ -290,7 +294,6 @@ impl Entry {
             // Keep enough for the 80-character title even after leading whitespace.
             let title = text.trim_start();
             *text = title[..title.floor_char_boundary(PREVIEW_LIMIT)].to_owned();
-            self.text_truncated = true;
             self.deferred = true;
         }
     }
@@ -334,8 +337,8 @@ impl Entry {
                 .map_or(0, |bytes| bytes.len() as u64),
             deferred: false,
             text_len: clip.text.as_ref().map_or(0, String::len),
-            text_truncated: false,
             search: search_text(&clip),
+            mask: Mask::new(kind, &clip, dimensions),
             clip: Arc::new(clip),
             dimensions,
             thumbnail,
@@ -437,8 +440,8 @@ impl Store {
                 kind,
                 deferred: false,
                 text_len: clip.text.as_ref().map_or(0, String::len),
-                text_truncated: false,
                 search: search_text(&clip),
+                mask: Mask::new(kind, &clip, dimensions),
                 clip: Arc::new(clip),
                 path,
                 thumbnail: None,

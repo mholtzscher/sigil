@@ -155,6 +155,300 @@ pub(super) fn image(width: u32, value: u8, wide: bool) -> Clip {
 }
 
 #[tear_pbt::test]
+fn clipboard_size_units() {
+    let cases = gens::constant_from([
+        (0, "0 bytes"),
+        (1, "1 byte"),
+        (999, "999 bytes"),
+        (1_000, "1.0 KB"),
+        (1_001, "1.0 KB"),
+        (1_299, "1.3 KB"),
+        (999_999, "1000.0 KB"),
+        (1_000_000, "1.0 MB"),
+        (1_000_001, "1.0 MB"),
+        (2_560_000, "2.6 MB"),
+    ]);
+    property(cases, |_, (size, expected)| {
+        assert_eq!(view::bytes(size), expected);
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn masked_clipboard_rows() {
+    let cases = gens::tuple((
+        gens::usize_range(0..=16),
+        gens::constant_from([
+            None,
+            Some("com.apple.screencaptureui"),
+            Some("fake.screencaptureui"),
+        ]),
+        gens::constant_from(["secret", "秘密", "🔒"]),
+        gens::constant_from([false, true]),
+    ));
+    let report = property(cases, |cx, (kind, source, secret, private)| {
+        let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 100);
+        if private {
+            s.toggle(true);
+        }
+        let mut clip = Clip::text(secret);
+        let (label, symbol) = match kind {
+            0 => {
+                clip.image_png = image(97, 42, false).image_png;
+                clip.files.push(secret.into());
+                if source == Some("com.apple.screencaptureui") {
+                    ("Screenshot", "screenshot")
+                } else {
+                    ("Image", "image")
+                }
+            }
+            1 => {
+                clip.files.push(secret.into());
+                clip.url = Some(format!("https://example.org/{secret}"));
+                ("Files", "files")
+            }
+            2 => {
+                clip.url = Some(format!("https://example.org/{secret}"));
+                ("URL", "link")
+            }
+            3 => {
+                clip = Clip::text(format!("https://example.org/{secret}"));
+                ("URL", "link")
+            }
+            4 => {
+                clip = Clip::text(format!("[{{\"key\":\"{secret}\"}}]"));
+                ("JSON", "json")
+            }
+            5 => {
+                clip = Clip::text(format!("$ git show {secret}"));
+                ("Shell command", "terminal")
+            }
+            6 => {
+                clip = Clip::text(format!("fn run() {{\n    print!(\"{secret}\");\n}}"));
+                ("Code snippet", "code")
+            }
+            14 => {
+                clip = Clip::text(format!("const name = \"{secret}\";"));
+                ("Code snippet", "code")
+            }
+            15 => {
+                clip = Clip::text(format!("[\r\n\"{secret}\"\r\n]\r\n"));
+                ("JSON", "json")
+            }
+            16 => {
+                clip = Clip::text(format!("git status\r\n  $ cargo test {secret}\r\n"));
+                ("Shell command", "terminal")
+            }
+            _ => {
+                clip = Clip::text(match kind {
+                    7 => format!("{{invalid:{secret}}}"),
+                    8 => format!("https://example.org/ path/{secret}"),
+                    9 => format!("git status\nmessage:{secret}"),
+                    10 => format!("[\"{}{secret}\"]", "x".repeat(16384)),
+                    12 => "\u{1b}".into(),
+                    13 => " \n\t".into(),
+                    _ => secret.to_string(),
+                });
+                ("Plain text", "text")
+            }
+        };
+        cx.collect(label);
+        clip.source_app = source.map(str::to_owned);
+        let measure = match kind {
+            0 => "97 × 1".into(),
+            1 => "1 file".into(),
+            2 | 3 => format!("{} characters", 20 + secret.chars().count()),
+            4 | 5 | 14 => "1 line".into(),
+            6 | 15 => "3 lines".into(),
+            9 | 13 | 16 => "2 lines".into(),
+            11 if secret == "🔒" => "1 character".into(),
+            12 => "1 character".into(),
+            _ => format!("{} characters", clip.text.as_ref().unwrap().chars().count()),
+        };
+        let size = clip.image_png.as_ref().map(|data| data.len());
+        let chars = clip
+            .url
+            .as_ref()
+            .or(clip.text.as_ref())
+            .unwrap()
+            .chars()
+            .count();
+        s.capture(clip);
+        if !private {
+            s = Session::open(s.dir, Settings::default(), 100);
+        }
+        s.now.fetch_add(3600, Ordering::Relaxed);
+        s.view.set_query("");
+        let row = s.items()[0];
+        assert_eq!(row.sensitive.as_deref(), Some(label));
+        let mask = row.masked_row.as_ref().unwrap();
+        assert_eq!(mask.source.as_deref(), source);
+        assert_eq!(mask.symbol, symbol);
+        assert_eq!(mask.summary, measure);
+        assert_eq!(row.subtitle.as_deref(), Some("1h ago"));
+        if kind != 0 {
+            assert!(matches!(row.icon, Icon::Symbol(s) if s == symbol));
+        }
+        let metadata = s.view.detail(&row.key).unwrap().metadata;
+        assert!(metadata.iter().all(|(_, value)| !value.contains(secret)));
+        let fields: Vec<_> = metadata
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            fields[..2],
+            [
+                ("Source", source.unwrap_or("Unknown")),
+                ("Copied", "1h ago")
+            ]
+        );
+        let extra = &fields[2..];
+        match kind {
+            0 => assert_eq!(
+                extra,
+                [
+                    ("Dimensions", "97 × 1"),
+                    ("Format", "PNG"),
+                    ("Size", format!("{} bytes", size.unwrap()).as_str())
+                ]
+            ),
+            1 => assert!(extra.is_empty()),
+            4 | 15 => assert_eq!(
+                extra,
+                [
+                    ("Language", "JSON"),
+                    ("Lines", if kind == 4 { "1" } else { "3" })
+                ]
+            ),
+            5 | 16 => assert_eq!(
+                extra,
+                [
+                    ("Language", "Shell"),
+                    ("Lines", if kind == 5 { "1" } else { "2" })
+                ]
+            ),
+            6 | 14 => assert_eq!(extra, [("Lines", if kind == 6 { "3" } else { "1" })]),
+            9 | 13 => assert_eq!(
+                extra,
+                [("Characters", chars.to_string().as_str()), ("Lines", "2")]
+            ),
+            _ => assert_eq!(extra, [("Characters", chars.to_string().as_str())]),
+        };
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+    eprintln!("{} runs: {:?}", report.runs, report.statistics);
+}
+
+#[tear_pbt::test]
+fn path_presentation() {
+    let cases = gens::tuple((
+        gens::constant_from(["/", "~/"]),
+        gens::constant_from([
+            "secret.mobileprovision",
+            "秘密.PDF",
+            "foo.secret",
+            ".env",
+            "file.pdf  ",
+        ]),
+        gens::constant_from([0, 85, 321, 8192]),
+        gens::constant_from([false, true]),
+        gens::constant_from([1, 60]),
+    ));
+    property(cases, |_, (root, name, length, private, delay)| {
+        let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 100);
+        if private { s.toggle(true); }
+        let prefix = if length == 321 { "deep/".repeat(70) } else { String::new() };
+        let folder = format!("{root}Users/{prefix}Private Folder/");
+        let padding = if length == 8192 { length - folder.len() - name.len() } else { length };
+        let filename = format!("{}{name}", "x".repeat(padding));
+        let path = format!("{folder}{filename}");
+        s.capture(Clip::text(&path));
+        if !private { s = Session::open(s.dir, Settings::default(), 100); }
+        s.view.set_query("private folder");
+        let row = s.items()[0];
+        let key = row.key.clone();
+        assert_eq!(row.title, filename);
+        assert_eq!(row.sensitive.as_deref(), Some("File path"));
+        let mask = row.masked_row.as_ref().unwrap();
+        assert_eq!(mask.summary, "File path");
+        assert_eq!(mask.symbol, "files");
+        assert!(matches!(row.icon, Icon::Symbol("files")));
+        let detail = s.view.detail(&key).unwrap();
+        let mut expected = vec![("Source".into(), "Unknown".into()), ("Copied".into(), "Just now".into())];
+        match name {
+            "secret.mobileprovision" => expected.push(("File type".into(), "Provisioning profile".into())),
+            "秘密.PDF" => expected.push(("File type".into(), "PDF".into())),
+            _ => (),
+        }
+        assert_eq!(detail.metadata, expected);
+        assert_eq!(s.view.private_metadata(&key), [("Parent folder".into(), "Private Folder".into())]);
+        if !private && path.len() > store::PREVIEW_LIMIT {
+            assert_eq!(detail.markdown, format!("{}…", &path[..path.floor_char_boundary(store::PREVIEW_LIMIT)]));
+        } else {
+            assert_eq!(detail.markdown, path);
+        }
+        s.view.selected(Some(&key));
+        s.flush();
+        let loaded = s.view.detail(&key).unwrap();
+        assert_eq!(loaded.markdown, path);
+        assert_eq!(loaded.metadata, expected);
+        s.now.fetch_add(delay, Ordering::Relaxed);
+        assert!(matches!(s.run(0,"Paste").as_slice(), [Effect::Paste(c)] if c.text.as_ref() == Some(&path)));
+        if delay == 60 {
+            expected[1].1 = "1m ago".into();
+            expected.insert(2, ("Last used".into(), "Just now".into()));
+        }
+        assert_eq!(s.view.detail(&key).unwrap().metadata, expected);
+        s.run(0, "Delete");
+        assert!(s.view.private_metadata(&key).is_empty());
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn non_paths_remain_bounded_text() {
+    let cases = gens::tuple((
+        gens::constant_from(["/", "~/"]),
+        gens::constant_from([" ", "\n", "\r", "\0", "oversize"]),
+        gens::constant_from([false, true]),
+    ));
+    property(cases, |_, (root, marker, prefix)| {
+        let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 100);
+        let path = format!("{root}folder/file");
+        let text = match marker {
+            "oversize" => format!("{path}{}界", "x".repeat(8190 - path.len())),
+            " " => format!(" {path}"),
+            _ if prefix => format!("{marker}{path}"),
+            _ => format!("{path}{marker}"),
+        };
+        s.capture(Clip::text(&text));
+        let row = s.items()[0];
+        assert_eq!(row.sensitive.as_deref(), Some("Plain text"));
+        assert!(row.title.chars().count() <= 80);
+        assert!(s.view.private_metadata(&row.key).is_empty());
+        let key = row.key.clone();
+        s.view.selected(Some(&key));
+        s.flush();
+        let preview = s.view.detail(&key).unwrap().markdown;
+        if marker == "oversize" {
+            assert_eq!(preview, format!("{}…", &text[..8190]));
+        } else {
+            assert_eq!(preview, text);
+        }
+        assert!(matches!(s.run(0,"Paste").as_slice(), [Effect::Paste(c)] if c.text.as_ref() == Some(&text)));
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
 fn published_actions() {
     let flag = || gens::constant_from([false, true]);
     let cases = gens::tuple((
@@ -174,10 +468,10 @@ fn published_actions() {
         }
         let (mut c, title, query, label, ty) = match kind {
             0 => (
-                Clip::text("  Héllo  \nSecond"),
-                "Héllo".into(),
+                Clip::text(" \n  Héllo  \nSecond"),
+                "Héllo",
                 "sECOND",
-                "Text",
+                "Plain text",
                 "text",
             ),
             1 => (
@@ -185,17 +479,18 @@ fn published_actions() {
                     html: Some("<b>Bold</b>".into()),
                     ..Clip::text("Bold")
                 },
-                "Bold".into(),
+                "Bold",
                 "OLD",
-                "Text",
+                "Plain text",
                 "text",
             ),
             2 => (
                 Clip {
                     files: vec!["/a/one".into(), "/b/Two".into()],
-                    ..Default::default()
+                    url: Some("https://other.test".into()),
+                    ..Clip::text("unrelated".repeat(50))
                 },
-                "one, Two".into(),
+                "one, Two",
                 "tWo",
                 "Files",
                 "files",
@@ -203,20 +498,14 @@ fn published_actions() {
             3 => (
                 Clip {
                     url: Some("https://a.test".into()),
-                    ..Default::default()
+                    ..Clip::text("unrelated".repeat(50))
                 },
-                "https://a.test".into(),
+                "https://a.test",
                 "TEST",
-                "Link",
+                "URL",
                 "url",
             ),
-            _ => (
-                image(width, 42, false),
-                format!("Image ({width}x1)"),
-                "ImAg",
-                "Image",
-                "image",
-            ),
+            _ => (image(width, 42, false), "Image", "ImAg", "Image", "image"),
         };
         cx.collect(if private { "incognito" } else { "saved" });
         cx.collect(ty);
@@ -230,7 +519,12 @@ fn published_actions() {
             s = Session::open(s.dir, Settings::default(), 100);
         }
         let key = s.items()[0].key.clone();
-        for action in actions {
+        s.view.selected(Some(&key));
+        assert!(
+            s.workers.pending.lock().unwrap().is_empty(),
+            "secondary text must not load"
+        );
+        for (index, action) in actions.into_iter().enumerate() {
             cx.collect(action);
             cx.collect(format!("{label} {action} private={private}"));
             s.now.fetch_add(60, Ordering::Relaxed);
@@ -249,10 +543,10 @@ fn published_actions() {
                     .any(|a| matches!(a,Accessory::Tag(t) if t=="Incognito")),
                 private
             );
-            assert!(
-                row.accessories
-                    .iter()
-                    .any(|a| matches!(a,Accessory::Text(t) if t=="writer"))
+            assert_eq!(row.accessories.len(), usize::from(private));
+            assert_eq!(
+                row.masked_row.as_ref().unwrap().source.as_deref(),
+                Some("writer")
             );
             assert_eq!(row.actions.primary().title, "Paste");
             assert_eq!(
@@ -270,17 +564,24 @@ fn published_actions() {
             let d = s.view.detail(&key).unwrap();
             assert_eq!(
                 d.markdown,
-                c.text
-                    .as_deref()
-                    .or(c.url.as_deref())
-                    .unwrap_or(if kind == 2 { "/a/one\n/b/Two" } else { "" })
+                match kind {
+                    2 => "/a/one\n/b/Two",
+                    3 => "https://a.test",
+                    _ => c.text.as_deref().unwrap_or_default(),
+                }
             );
-            assert!(d.metadata.contains(&("Type".into(), ty.into())));
             assert!(d.metadata.contains(&("Source".into(), "writer".into())));
-            assert!(d.metadata.contains(&("Last used".into(), "1m ago".into())));
+            assert!(
+                d.metadata
+                    .contains(&("Copied".into(), format!("{}m ago", index + 1)))
+            );
+            assert_eq!(
+                d.metadata.contains(&("Last used".into(), "1m ago".into())),
+                index > 0
+            );
             let p = payload(row, action);
             let mut effects = s.start(p);
-            if (kind == 4 || c.html.is_some()) && !private {
+            if kind != 0 && !private {
                 assert!(effects.is_empty(), "deferred saved payload");
                 assert_eq!(s.workers.pending.lock().unwrap().len(), 1);
                 assert_eq!(
@@ -493,7 +794,7 @@ fn bounded_saved_payload() {
         gens::constant_from([false, true]),
     ));
     property(cases, |_, (len, ch, rich)| {
-        let text = format!("Header\n{}", ch.repeat(len));
+        let text = format!("Header\n{}\nEnd", ch.repeat(len));
         let html = rich.then(|| format!("<p>{text}</p>"));
         let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 1);
         s.capture(Clip {
@@ -505,6 +806,13 @@ fn bounded_saved_payload() {
                 s = Session::open(s.dir, Settings::default(), 1);
             }
             let key = s.items()[0].key.clone();
+            let initial = s.view.detail(&key).unwrap();
+            assert!(
+                initial
+                    .metadata
+                    .contains(&("Characters".into(), (len + 11).to_string()))
+            );
+            assert!(initial.metadata.contains(&("Lines".into(), "3".into())));
             s.view.selected(Some(&key));
             s.flush();
             let detail = s.view.detail(&key).unwrap();
@@ -516,11 +824,7 @@ fn bounded_saved_payload() {
                     format!("{}…", &text[..text.floor_char_boundary(8192)])
                 }
             );
-            assert!(
-                detail
-                    .metadata
-                    .contains(&("Size".into(), format!("{} bytes", text.len())))
-            );
+            assert_eq!(detail.metadata, initial.metadata);
             for action in ["Copy", "Paste"] {
                 let effects = s.run(0, action);
                 let clip = match (action, effects.as_slice()) {
@@ -531,6 +835,7 @@ fn bounded_saved_payload() {
                 assert_eq!(clip.html, html);
                 let snapshot = s.inner.snapshot();
                 let e = &snapshot[0];
+                assert_eq!(e.text_len, text.len());
                 assert!(e.clip.html.is_none());
                 assert!(e.clip.text.as_ref().unwrap().capacity() <= store::PREVIEW_LIMIT);
                 assert!(e.search.len() <= store::SEARCH_LIMIT);
@@ -569,7 +874,7 @@ fn delayed_detail_follows_selection() {
         assert!(
             detail
                 .metadata
-                .contains(&("Size".into(), "700 bytes".into()))
+                .contains(&("Characters".into(), "700".into()))
         );
     }
     let mut jobs = std::mem::take(&mut *s.workers.pending.lock().unwrap());
@@ -606,7 +911,7 @@ fn delayed_detail_follows_selection() {
     assert!(
         fallback
             .metadata
-            .contains(&("Size".into(), "600 bytes".into()))
+            .contains(&("Characters".into(), "600".into()))
     );
 }
 
@@ -702,7 +1007,7 @@ fn deferred_detail_state_machine() {
             ),
             (Clip::text("a".repeat(600)), "a".repeat(600), true),
             (Clip::text("b".repeat(700)), "b".repeat(700), true),
-            (Clip::text("界".repeat(3000)), "界".repeat(3000), true),
+            (Clip::text("界\n".repeat(3000)), "界\n".repeat(3000), true),
         ];
         let entries: Vec<Spec> = inputs
             .into_iter()
@@ -919,10 +1224,20 @@ fn deferred_detail_state_machine() {
                         .detail(&entry.key)
                         .expect("detail must exist for every snapshot entry");
                     assert!(
+                        detail.metadata.contains(&(
+                            "Characters".into(),
+                            entry.full_text.chars().count().to_string()
+                        )),
+                        "character count must always match full text"
+                    );
+                    assert_eq!(
                         detail
                             .metadata
-                            .contains(&("Size".into(), format!("{} bytes", entry.full_text.len()))),
-                        "size metadata must always match full text length"
+                            .iter()
+                            .find(|(name, _)| name == "Lines")
+                            .map(|(_, value)| value.as_str()),
+                        (idx == 3).then_some("3000"),
+                        "line count must always match full multiline text"
                     );
                     let expected_markdown = if cached == Some(idx) {
                         &entry.full_preview

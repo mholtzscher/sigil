@@ -95,6 +95,12 @@ impl View for BoundView {
         let _guard = live(&self.entry)?;
         self.inner.detail(key)
     }
+    fn private_metadata(&self, key: &ItemKey) -> Vec<(String, String)> {
+        let Some(_guard) = live(&self.entry) else {
+            return Vec::new();
+        };
+        self.inner.private_metadata(key)
+    }
     fn detail_language(&self, key: &ItemKey) -> Option<&'static str> {
         let _guard = live(&self.entry)?;
         self.inner.detail_language(key)

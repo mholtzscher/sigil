@@ -48,12 +48,21 @@ pub struct Item {
     pub subtitle: Option<String>,
     /// Safe stand-in title when masked, or None for ordinary items.
     pub sensitive: Option<String>,
+    pub masked_row: Option<MaskedRow>,
     pub keywords: Vec<String>,
     pub icon: Icon,
     pub accessories: Vec<Accessory>,
     /// Ordered inputs displayed in the root search bar when selected.
     pub arguments: Vec<Argument>,
     pub actions: Actions,
+}
+
+/// Safe row context shared by the visible and masked presentations.
+#[derive(Clone, Debug)]
+pub struct MaskedRow {
+    pub source: Option<String>,
+    pub summary: String,
+    pub symbol: &'static str,
 }
 
 /// The primary action always comes first.
@@ -213,6 +222,7 @@ impl Item {
             title: title.into(),
             subtitle: None,
             sensitive: None,
+            masked_row: None,
             keywords: vec![],
             icon: Icon::None,
             accessories: vec![],

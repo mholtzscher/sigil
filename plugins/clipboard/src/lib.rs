@@ -2,6 +2,7 @@
 //! `delete:<id>` or `delete-all`. Saved ids are decimal, private ids are iN.
 #[cfg(test)]
 mod history_props;
+mod mask;
 #[cfg(test)]
 mod reload_props;
 #[cfg(test)]
