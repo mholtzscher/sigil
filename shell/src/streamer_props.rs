@@ -215,6 +215,53 @@ fn view_privacy() {
 }
 
 #[tear_pbt::test]
+fn empty_history_query_privacy() {
+    let report = property(
+        gens::vec(gens::constant_from(["§xyz", "私密", "🦆🔏"]), 1..=3),
+        |_, edits| {
+            let mut rt = App::new(spec())
+                .with_state(Shell::new(None, vec![], vec![]))
+                .headless_runtime(SIZE, Env::new(true, 1.));
+            rt.frame(0.);
+            effects(&mut rt, vec![Effect::ToggleStreamerMode]);
+            assert!(!rt.state.input.is_secure());
+            let rows = Rows {
+                columns: 0,
+                sections: vec![],
+                query: Default::default(),
+            };
+            let query = rows.query.clone();
+            rt.update(|s, tx| s.push(PluginId("clipboard"), Box::new(rows), tx));
+            rt.frame(0.02);
+            assert!(rt.state.input.is_secure());
+            let mut typed = String::new();
+            for edit in edits {
+                typed.push_str(edit);
+                rt.key(Key::Text(edit.into()).into());
+                rt.frame(0.02);
+                assert!(rt.state.list.hits.is_empty());
+                assert_eq!(*query.borrow(), typed);
+                assert!(rt.state.input.is_secure());
+                assert!(!format!("{:?}", rt.accessibility_json()).contains(&typed));
+            }
+            for on in [false, true] {
+                effects(&mut rt, vec![Effect::ToggleStreamerMode]);
+                assert_eq!(rt.state.input.is_secure(), on);
+                assert_eq!(rt.state.input.text, typed);
+            }
+            rt.key(Key::Escape.into());
+            rt.frame(0.02);
+            assert!(rt.state.stack.is_empty());
+            assert!(!rt.state.input.is_secure());
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+    eprintln!("{} runs", report.runs);
+}
+
+#[tear_pbt::test]
 fn root_privacy() {
     let report = property(
         (

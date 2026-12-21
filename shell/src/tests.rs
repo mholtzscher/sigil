@@ -894,6 +894,83 @@ fn confirmation_without_fields_routes_enter_and_dismisses() {
 }
 
 #[tear_pbt::test]
+fn clipboard_preview_stays_put_across_streamer_toggles() {
+    use tear_pbt::prelude::*;
+
+    property(
+        gens::tuple((
+            gens::usize_range(420..=720),
+            gens::constant_from([
+                ("handoff", "sketches"),
+                ("notes", "https://example.org"),
+                ("image", "Small caption"),
+            ]),
+        )),
+        |_, (width, (query, content))| {
+            let size = (width as f32, 460.);
+            let mut rt = App::new(spec()).headless_runtime(size, Env::new(true, 1.));
+            rt.update(|s, _| {
+                fixture::history(s, false, |s| {
+                    fixture::seed_clipboard(s);
+                    let image = rune::ClipboardImage::from_rgba(2, 1, &[255; 8]).unwrap();
+                    let mut clip = Clip::text("Small caption");
+                    clip.image_png = Some(image.png().into());
+                    s.registry
+                        .dispatch(&sigil_core::Event::ClipboardChanged(clip));
+                });
+            });
+            rt.frame(0.);
+            press(&mut rt, Key::Text(query.into()));
+            let selected = rt.state.list.selected().unwrap().item.clone();
+            let mut original = None;
+            for masked in [false, true, false] {
+                if masked != rt.state.streamer {
+                    rt.update(|s, _| assert!(s.toggle_streamer().is_none()));
+                    rt.frame(0.02);
+                }
+                assert_eq!(rt.state.list.selected().unwrap().item, selected);
+                assert!(rt.state.input.focused);
+                assert_eq!(rt.state.input.text, query);
+                assert_eq!(rt.state.input.is_secure(), masked);
+                let elements = rt.elements();
+                let preview = elements
+                    .iter()
+                    .find(|e| !e.exiting && e.key.as_deref() == Some("history-preview"))
+                    .expect("history preview card")
+                    .rect;
+                let [x, y, w, h] = preview;
+                assert!(
+                    x > 0. && y >= 0. && w > 0. && h > 0. && x + w <= size.0 && y + h <= size.1
+                );
+                let rows = ["Source", "Copied", "Last used", "Type", "Size"].map(|label| {
+                    elements
+                        .iter()
+                        .find(|e| !e.exiting && e.text.as_deref() == Some(label))
+                        .unwrap_or_else(|| panic!("missing {label}"))
+                        .rect
+                });
+                let layout = (preview, rows);
+                assert_eq!(*original.get_or_insert(layout), layout);
+                let shows = |needle: &str| {
+                    elements.iter().any(|e| {
+                        !e.exiting
+                            && e.text.as_deref().is_some_and(|t| t.contains(needle))
+                            && e.rect[0] >= x
+                            && e.rect[1] >= y
+                            && e.rect[1] < y + h
+                    })
+                };
+                assert_eq!(shows("Hidden in streamer mode"), masked);
+                assert_eq!(shows(content), !masked, "{content}");
+            }
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
 fn clipboard_previews_survive_rapid_navigation() {
     use sigil_core::{Event, Icon, ImageSrc};
     use tear_pbt::prelude::*;

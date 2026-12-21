@@ -150,6 +150,20 @@ impl View for Notebook {
     }
 }
 
+pub(crate) fn history(shell: &mut crate::Shell, streamer: bool, seed: fn(&crate::Shell)) {
+    shell.registry.start();
+    shell.shown();
+    shell.streamer = streamer;
+    seed(shell);
+    assert!(shell.open_command(
+        CommandRef {
+            plugin: PluginId("clipboard"),
+            command: CommandId("history"),
+        },
+        &mut rune::Tx::default(),
+    ));
+}
+
 /// Seed the real history plugin through the same event path as desktop capture.
 pub(crate) fn seed_clipboard(s: &crate::Shell) {
     for (source, text) in [
