@@ -190,15 +190,18 @@ fn letter(item: &Item) -> El {
 }
 
 fn result(s: &Shell, i: usize) -> El {
-    let line = item_row(s, i);
+    let mut result = col().w_full();
     if let Some(header) = s.stack.last().and_then(|f| f.headers.get(&i)) {
-        col()
-            .w_full()
-            .child(row().px(12.).h(30.).center_y().child(muted(header)))
-            .child(line)
-    } else {
-        line
+        result = result.child(
+            row()
+                .key("section-header")
+                .px(12.)
+                .h(30.)
+                .center_y()
+                .child(muted(header)),
+        );
     }
+    result.child(item_row(s, i).key("result-item"))
 }
 fn item_row(s: &Shell, i: usize) -> El {
     let item = &s.list.hits[i].data;

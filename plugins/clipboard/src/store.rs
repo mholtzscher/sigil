@@ -12,12 +12,19 @@ use std::{
 };
 
 pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub(crate) const INCOGNITO_IMAGE_BUDGET: usize = 128 * 1024 * 1024;
+pub(crate) const SEARCH_LIMIT: usize = 4 * 1024;
+pub(crate) const PREVIEW_LIMIT: usize = 320;
+
 #[derive(Clone)]
 pub(super) struct Entry {
     pub id: String,
     pub(super) hash: String,
     pub kind: &'static str,
     pub clip: Arc<Clip>,
+    pub deferred: bool,
+    pub text_len: usize,
+    pub text_truncated: bool,
     pub search: Arc<str>,
     pub path: Option<PathBuf>,
     pub thumbnail: Option<Arc<[u8]>>,
@@ -33,6 +40,7 @@ pub(super) struct Store {
     serial: i64,
     saved: Vec<Entry>,
     temporary: Vec<Entry>,
+    pub(super) image_budget: usize,
 }
 
 fn private_dir(path: &Path) -> Result<()> {
@@ -240,7 +248,7 @@ fn decode_image(bytes: &[u8], private: bool) -> Result<Decoded> {
 
 // Build once on the worker; snapshots share the resulting allocation.
 fn search_text(clip: &Clip) -> Arc<str> {
-    const LIMIT: usize = 64 * 1024;
+    const LIMIT: usize = SEARCH_LIMIT;
     let mut text = String::new();
     let fields = clip
         .url
@@ -273,6 +281,20 @@ fn search_text(clip: &Clip) -> Arc<str> {
 }
 
 impl Entry {
+    fn compact(&mut self) {
+        let clip = Arc::make_mut(&mut self.clip);
+        self.deferred = clip.html.take().is_some();
+        if let Some(text) = &mut clip.text
+            && text.len() > PREVIEW_LIMIT
+        {
+            // Keep enough for the 80-character title even after leading whitespace.
+            let title = text.trim_start();
+            *text = title[..title.floor_char_boundary(PREVIEW_LIMIT)].to_owned();
+            self.text_truncated = true;
+            self.deferred = true;
+        }
+    }
+
     fn capture(clip: Clip, now: i64, private: bool) -> Result<Option<Self>> {
         let mut thumbnail = None;
         let mut dimensions = None;
@@ -310,6 +332,9 @@ impl Entry {
                 .image_png
                 .as_ref()
                 .map_or(0, |bytes| bytes.len() as u64),
+            deferred: false,
+            text_len: clip.text.as_ref().map_or(0, String::len),
+            text_truncated: false,
             search: search_text(&clip),
             clip: Arc::new(clip),
             dimensions,
@@ -350,6 +375,7 @@ impl Store {
             serial: 0,
             saved: vec![],
             temporary: vec![],
+            image_budget: INCOGNITO_IMAGE_BUDGET,
         };
         store.load()?;
         store.prune(settings, now)?;
@@ -358,7 +384,7 @@ impl Store {
 
     fn load(&mut self) -> Result<()> {
         let mut stmt = self.db.prepare(
-            "SELECT id,hash,kind,text,html,url,files,source_app,created_at,last_used_at,sequence,width,height
+            "SELECT id,hash,kind,text,html IS NOT NULL,url,files,source_app,created_at,last_used_at,sequence,width,height
             FROM history ORDER BY last_used_at DESC,sequence DESC",
         )?;
         let mut invalid = Vec::new();
@@ -377,9 +403,6 @@ impl Store {
             };
             let clip = Clip {
                 text: row.get(3)?,
-                html: row
-                    .get::<_, Option<String>>(4)?
-                    .filter(|h| h.len() <= super::TEXT_LIMIT),
                 url: row.get(5)?,
                 files: serde_json::from_str(&row.get::<_, String>(6)?)?,
                 source_app: row.get(7)?,
@@ -408,10 +431,13 @@ impl Store {
                 dimensions = Some((row.get(11)?, row.get(12)?));
             }
             self.serial = self.serial.max(row.get(10)?);
-            self.saved.push(Entry {
+            let mut entry = Entry {
                 id: row.get::<_, i64>(0)?.to_string(),
                 hash,
                 kind,
+                deferred: false,
+                text_len: clip.text.as_ref().map_or(0, String::len),
+                text_truncated: false,
                 search: search_text(&clip),
                 clip: Arc::new(clip),
                 path,
@@ -420,7 +446,10 @@ impl Store {
                 dimensions,
                 created: row.get(8)?,
                 used: row.get(9)?,
-            });
+            };
+            entry.compact();
+            entry.deferred |= row.get::<_, bool>(4)?;
+            self.saved.push(entry);
         }
         for id in invalid {
             self.db.execute("DELETE FROM history WHERE id=?", [id])?;
@@ -434,6 +463,26 @@ impl Store {
                 fs::remove_file(path)?;
             }
         }
+        Ok(())
+    }
+
+    pub fn detail_text(&self, id: &str) -> Option<String> {
+        self.db
+            .query_row("SELECT text FROM history WHERE id=?", [id], |row| {
+                row.get(0)
+            })
+            .ok()
+    }
+
+    pub fn restore(&self, id: &str, clip: &mut Clip) -> Result<()> {
+        self.db
+            .query_row("SELECT text,html FROM history WHERE id=?", [id], |row| {
+                clip.text = row.get(0)?;
+                clip.html = row
+                    .get::<_, Option<String>>(1)?
+                    .filter(|h| h.len() <= super::TEXT_LIMIT);
+                Ok(())
+            })?;
         Ok(())
     }
 
@@ -521,6 +570,7 @@ impl Store {
             return Err(err.into());
         }
         entry.id = self.db.last_insert_rowid().to_string();
+        entry.compact();
         place(&mut self.saved, entry);
         Ok(())
     }
@@ -532,6 +582,15 @@ impl Store {
             .map_or(usize::MAX, |n| n as usize);
         let keep = |entries: &[Entry]| entries.partition_point(|e| e.used >= cutoff).min(limit);
         self.temporary.truncate(keep(&self.temporary));
+        // Newest first. Once an image overflows, all older images must go too.
+        let mut bytes = 0;
+        self.temporary.retain(|entry| {
+            let Some(png) = &entry.clip.image_png else {
+                return true;
+            };
+            bytes += png.len();
+            bytes <= self.image_budget
+        });
         self.remove(keep(&self.saved)..self.saved.len())
     }
 

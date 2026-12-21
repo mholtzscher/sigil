@@ -12,6 +12,12 @@ use sigil_core::{
 };
 use std::{cmp::Reverse, collections::HashMap, sync::Arc, time::Duration};
 
+const VIEW_LIMIT: usize = 200;
+
+fn remaining(sections: &[Section]) -> usize {
+    VIEW_LIMIT - sections.iter().map(|s| s.items.len()).sum::<usize>()
+}
+
 pub(crate) fn repos(sync: Arc<Sync>, host: Host, query: &str) -> Box<dyn View> {
     let recent = sync.recent();
     Picker::open(sync, host, query, Kind::Repos(recent))
@@ -177,6 +183,7 @@ fn section(sections: &mut Vec<Section>, title: &str, items: Vec<Item>) {
 }
 
 fn repositories(snapshot: &Snapshot, recent: &[String], query: &str, sections: &mut Vec<Section>) {
+    let limit = remaining(sections);
     let ranks: HashMap<_, _> = recent
         .iter()
         .enumerate()
@@ -189,31 +196,46 @@ fn repositories(snapshot: &Snapshot, recent: &[String], query: &str, sections: &
             .unwrap_or(usize::MAX)
     };
     if query.is_empty() {
-        let (mut opened, others): (Vec<_>, Vec<_>) =
-            snapshot.repos.iter().partition(|r| rank(r) != usize::MAX);
+        let mut opened: Vec<_> = snapshot
+            .repos
+            .iter()
+            .filter(|r| rank(r) != usize::MAX)
+            .collect();
         opened.sort_by_key(|r| rank(r));
         section(
             sections,
             "Recent",
-            opened.into_iter().map(repo_item).collect(),
+            opened.into_iter().take(limit).map(repo_item).collect(),
         );
+        let left = remaining(sections);
         section(
             sections,
             "Repositories",
-            others.into_iter().map(repo_item).collect(),
+            snapshot
+                .repos
+                .iter()
+                .filter(|r| rank(r) == usize::MAX)
+                .take(left)
+                .map(repo_item)
+                .collect(),
         );
     } else {
         let mut score = scorer(query);
         let mut hits: Vec<_> = snapshot
             .repos
             .iter()
-            .filter_map(|r| Some((Reverse(score(&r.name_with_owner)?), rank(r), r)))
+            .enumerate()
+            .filter_map(|(i, r)| Some(((Reverse(score(&r.name_with_owner)?), rank(r), i), r)))
             .collect();
-        hits.sort_by_key(|&(score, rank, _)| (score, rank));
+        if hits.len() > limit {
+            hits.select_nth_unstable_by_key(limit, |&(key, _)| key);
+            hits.truncate(limit);
+        }
+        hits.sort_unstable_by_key(|&(key, _)| key);
         section(
             sections,
             "Results",
-            hits.into_iter().map(|(_, _, r)| repo_item(r)).collect(),
+            hits.into_iter().map(|(_, r)| repo_item(r)).collect(),
         );
     }
 }
@@ -226,8 +248,12 @@ fn pull_requests(snapshot: &Snapshot, query: &str, sections: &mut Vec<Section>) 
         ("Created by Me", &prs.mine),
         ("Assigned to Me", &prs.assigned),
     ] {
+        let left = remaining(sections);
+        if left == 0 {
+            break;
+        }
         let items = if query.is_empty() {
-            group.iter().map(pr_item).collect()
+            group.iter().take(left).map(pr_item).collect()
         } else {
             let mut hits: Vec<_> = group
                 .iter()
@@ -240,7 +266,10 @@ fn pull_requests(snapshot: &Snapshot, query: &str, sections: &mut Vec<Section>) 
                 })
                 .collect();
             hits.sort_by_key(|&(rank, _)| rank);
-            hits.into_iter().map(|(_, pr)| pr_item(pr)).collect()
+            hits.into_iter()
+                .take(left)
+                .map(|(_, pr)| pr_item(pr))
+                .collect()
         };
         section(sections, title, items);
     }

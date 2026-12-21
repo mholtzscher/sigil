@@ -89,9 +89,17 @@ impl View for Confirm {
     }
 }
 
+pub(crate) const LIST_VIEW_LIMIT: usize = 200;
+
+struct ListItem {
+    item: Item,
+    title_lower: String,
+    subtitle_lower: Option<String>,
+}
+
 enum Update {
     Finished(Vec<(String, String)>),
-    List(Vec<Item>),
+    List(Vec<ListItem>),
     Error(String),
 }
 
@@ -243,7 +251,7 @@ struct Output {
     stream: Arc<Mutex<Tail>>,
     markdown: String,
     metadata: Vec<(String, String)>,
-    items: Option<Vec<Item>>,
+    items: Option<Vec<ListItem>>,
     sections: Vec<Section>,
     query: String,
 }
@@ -253,13 +261,14 @@ impl Output {
             let items = items
                 .iter()
                 .filter(|item| {
-                    item.title.to_lowercase().contains(&self.query)
+                    item.title_lower.contains(&self.query)
                         || item
-                            .subtitle
+                            .subtitle_lower
                             .as_ref()
-                            .is_some_and(|s| s.to_lowercase().contains(&self.query))
+                            .is_some_and(|s| s.contains(&self.query))
                 })
-                .cloned()
+                .take(LIST_VIEW_LIMIT)
+                .map(|row| row.item.clone())
                 .collect();
             self.sections = vec![Section { title: None, items }];
         }
@@ -343,7 +352,7 @@ impl RowAction {
         Action::new(self.title, effect)
     }
 }
-fn list(dir: &Path, text: &str) -> Result<Vec<Item>, String> {
+fn list(dir: &Path, text: &str) -> Result<Vec<ListItem>, String> {
     let rows: Rows = serde_json::from_str(text).map_err(|e| format!("Invalid list JSON: {e}"))?;
     rows.items
         .into_iter()
@@ -356,7 +365,11 @@ fn list(dir: &Path, text: &str) -> Result<Vec<Item>, String> {
             let mut item = Item::new(format!("row/{i}"), row.title, primary)
                 .icon(icon(dir, row.icon.as_deref()));
             item.subtitle = row.subtitle;
-            Ok(actions.fold(item, Item::action))
+            Ok(ListItem {
+                title_lower: item.title.to_lowercase(),
+                subtitle_lower: item.subtitle.as_deref().map(str::to_lowercase),
+                item: actions.fold(item, Item::action),
+            })
         })
         .collect()
 }

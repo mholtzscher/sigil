@@ -29,6 +29,7 @@ impl Services for Workers {
 
 pub(super) struct Session {
     workers: Arc<Workers>,
+    inner: Arc<Inner>,
     pub registry: Registry,
     pub view: Box<dyn View>,
     pub now: Arc<AtomicI64>,
@@ -39,6 +40,7 @@ impl Session {
         let now = Arc::new(AtomicI64::new(time));
         let clock = now.clone();
         let plugin = Clipboard::with_clock(settings, move || clock.load(Ordering::Relaxed));
+        let inner = plugin.0.clone();
         let workers = Arc::new(Workers {
             dir: dir.path().into(),
             pending: Mutex::default(),
@@ -54,6 +56,7 @@ impl Session {
             .outcome
             .unwrap();
         let mut s = Self {
+            inner,
             workers,
             registry,
             view,
@@ -277,8 +280,8 @@ fn published_actions() {
             assert!(d.metadata.contains(&("Last used".into(), "1m ago".into())));
             let p = payload(row, action);
             let mut effects = s.start(p);
-            if kind == 4 && !private {
-                assert!(effects.is_empty(), "deferred saved image");
+            if (kind == 4 || c.html.is_some()) && !private {
+                assert!(effects.is_empty(), "deferred saved payload");
                 assert_eq!(s.workers.pending.lock().unwrap().len(), 1);
                 assert_eq!(
                     s.view.detail(&key).unwrap().metadata,
@@ -428,6 +431,512 @@ fn delayed_image_use_preserves_newer_capture() {
         },
     )
     .runs(48)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+    eprintln!("{} runs: {:?}", report.runs, report.statistics);
+}
+
+#[tear_pbt::test]
+fn bounded_history_view() {
+    let cases = gens::tuple((
+        gens::usize_range(0..=450),
+        gens::usize_range(0..=250),
+        gens::constant_from(["", "ROW", "even", "odd", "9", "absent"]),
+    ));
+    property(cases, |_, (count, private, query)| {
+        let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 1);
+        s.capture(Clip::text("seed"));
+        let seed = s.inner.snapshot()[0].clone();
+        let entries: Vec<_> = (0..count)
+            .map(|i| {
+                let mut e = seed.clone();
+                e.id = if i < private {
+                    format!("i{i}")
+                } else {
+                    i.to_string()
+                };
+                let title = format!("row {i} {}", if i % 2 == 0 { "even" } else { "odd" });
+                e.search = title.clone().into();
+                e.clip = Arc::new(Clip::text(title));
+                e
+            })
+            .collect();
+        let q = query.to_lowercase();
+        let expected = entries
+            .iter()
+            .filter(|e| e.clip.text.as_ref().unwrap().contains(&q))
+            .take(200)
+            .map(|e| e.id.clone())
+            .collect::<Vec<_>>();
+        *s.inner.snapshot() = Arc::new(entries);
+        s.view.poll();
+        s.view.set_query(query);
+        let actual = s
+            .items()
+            .iter()
+            .map(|i| i.key.as_str().to_owned())
+            .collect::<Vec<_>>();
+        assert!(actual.len() <= view::VIEW_LIMIT);
+        assert_eq!(actual, expected);
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn bounded_saved_payload() {
+    let cases = gens::tuple((
+        gens::usize_range(321..=7000),
+        gens::constant_from(["a", "界", "🙂"]),
+        gens::constant_from([false, true]),
+    ));
+    property(cases, |_, (len, ch, rich)| {
+        let text = format!("Header\n{}", ch.repeat(len));
+        let html = rich.then(|| format!("<p>{text}</p>"));
+        let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 1);
+        s.capture(Clip {
+            html: html.clone(),
+            ..Clip::text(&text)
+        });
+        for reopen in [false, true] {
+            if reopen {
+                s = Session::open(s.dir, Settings::default(), 1);
+            }
+            let key = s.items()[0].key.clone();
+            s.view.selected(Some(&key));
+            s.flush();
+            let detail = s.view.detail(&key).unwrap();
+            assert_eq!(
+                detail.markdown,
+                if text.len() <= 8192 {
+                    text.clone()
+                } else {
+                    format!("{}…", &text[..text.floor_char_boundary(8192)])
+                }
+            );
+            assert!(
+                detail
+                    .metadata
+                    .contains(&("Size".into(), format!("{} bytes", text.len())))
+            );
+            for action in ["Copy", "Paste"] {
+                let effects = s.run(0, action);
+                let clip = match (action, effects.as_slice()) {
+                    ("Copy", [Effect::Copy(c)]) | ("Paste", [Effect::Paste(c)]) => c,
+                    _ => panic!("missing full payload"),
+                };
+                assert_eq!(clip.text.as_ref(), Some(&text));
+                assert_eq!(clip.html, html);
+                let snapshot = s.inner.snapshot();
+                let e = &snapshot[0];
+                assert!(e.clip.html.is_none());
+                assert!(e.clip.text.as_ref().unwrap().capacity() <= store::PREVIEW_LIMIT);
+                assert!(e.search.len() <= store::SEARCH_LIMIT);
+            }
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[test]
+fn delayed_detail_follows_selection() {
+    let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 1);
+    s.capture(Clip {
+        html: Some("<b>short</b>".into()),
+        ..Clip::text("short")
+    });
+    let short = s.items()[0].key.clone();
+    s.capture(Clip::text("a".repeat(600)));
+    let a = s.items()[0].key.clone();
+    s.capture(Clip::text("b".repeat(700)));
+    let b = s.items()[0].key.clone();
+    {
+        let _busy = s.inner.store.lock().unwrap();
+        s.view.selected(Some(&short));
+        assert_eq!(s.view.detail(&short).unwrap().markdown, "short");
+        s.view.selected(Some(&a));
+        s.view.selected(Some(&b));
+        s.view.selected(Some(&b));
+        let detail = s.view.detail(&b).unwrap();
+        assert_eq!(
+            detail.markdown,
+            format!("{}…", "b".repeat(store::PREVIEW_LIMIT))
+        );
+        assert!(
+            detail
+                .metadata
+                .contains(&("Size".into(), "700 bytes".into()))
+        );
+    }
+    let mut jobs = std::mem::take(&mut *s.workers.pending.lock().unwrap());
+    assert_eq!(jobs.len(), 2);
+    jobs.pop_back().unwrap()();
+    assert!(s.view.poll());
+    jobs.pop_front().unwrap()();
+    assert!(!s.view.poll());
+    assert_eq!(s.view.detail(&b).unwrap().markdown, "b".repeat(700));
+    assert!(s.view.detail(&a).unwrap().markdown.ends_with('…'));
+
+    // A completed request can also become stale before the next poll.
+    s.view.selected(Some(&a));
+    let job = s.workers.pending.lock().unwrap().pop_front().unwrap();
+    job();
+    s.view.selected(Some(&b));
+    assert!(!s.view.poll());
+    assert!(s.workers.pending.lock().unwrap().is_empty());
+    assert_eq!(s.view.detail(&b).unwrap().markdown, "b".repeat(700));
+
+    // Delete the row while the view still has the earlier snapshot.
+    s.view.selected(Some(&a));
+    s.inner
+        .store
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .update(Job::Delete(a.as_str().into()), &Settings::default())
+        .unwrap();
+    s.flush();
+    let fallback = s.view.detail(&a).unwrap();
+    assert!(fallback.markdown.ends_with('…'));
+    assert!(
+        fallback
+            .metadata
+            .contains(&("Size".into(), "600 bytes".into()))
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DetailAction {
+    Select(Option<usize>),
+    RunJob(usize),
+    Poll,
+    Delete(usize),
+    DropStore,
+    Replace,
+}
+
+#[tear_pbt::test]
+fn deferred_detail_state_machine() {
+    use DetailAction::*;
+
+    struct Spec {
+        key: ItemKey,
+        full_text: String,
+        truncated: bool,
+        compact_fallback: String,
+        full_preview: String,
+    }
+
+    enum PendingJob {
+        Detail { entry_idx: usize, req_id: u64 },
+        PluginStart,
+    }
+
+    let action = gens::constant_from([
+        Select(None),
+        Select(None),
+        Select(Some(0)),
+        Select(Some(0)),
+        Select(Some(1)),
+        Select(Some(1)),
+        Select(Some(1)),
+        Select(Some(1)),
+        Select(Some(1)),
+        Select(Some(2)),
+        Select(Some(2)),
+        Select(Some(2)),
+        Select(Some(2)),
+        Select(Some(2)),
+        Select(Some(3)),
+        Select(Some(3)),
+        Select(Some(3)),
+        Select(Some(3)),
+        RunJob(0),
+        RunJob(0),
+        RunJob(0),
+        RunJob(0),
+        RunJob(0),
+        RunJob(1),
+        RunJob(1),
+        RunJob(1),
+        RunJob(1),
+        RunJob(2),
+        RunJob(2),
+        RunJob(2),
+        RunJob(3),
+        RunJob(3),
+        Poll,
+        Poll,
+        Poll,
+        Poll,
+        Poll,
+        Poll,
+        Poll,
+        Poll,
+        Poll,
+        Poll,
+        Poll,
+        Poll,
+        Poll,
+        Delete(1),
+        Delete(2),
+        Delete(3),
+        DropStore,
+        Replace,
+    ]);
+    let report = property(gens::vec(action, 10..=30), |cx, actions| {
+        let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 1);
+        let inputs = [
+            (
+                Clip {
+                    html: Some("<b>short</b>".into()),
+                    ..Clip::text("short")
+                },
+                "short".to_owned(),
+                false,
+            ),
+            (Clip::text("a".repeat(600)), "a".repeat(600), true),
+            (Clip::text("b".repeat(700)), "b".repeat(700), true),
+            (Clip::text("界".repeat(3000)), "界".repeat(3000), true),
+        ];
+        let entries: Vec<Spec> = inputs
+            .into_iter()
+            .map(|(clip, full_text, truncated)| {
+                s.capture(clip);
+                let key = s.items()[0].key.clone();
+                let compact_fallback = if truncated {
+                    format!(
+                        "{}…",
+                        &full_text[..full_text.floor_char_boundary(store::PREVIEW_LIMIT)]
+                    )
+                } else {
+                    full_text.clone()
+                };
+                let full_preview = if full_text.len() <= 8 * 1024 {
+                    full_text.clone()
+                } else {
+                    format!("{}…", &full_text[..full_text.floor_char_boundary(8 * 1024)])
+                };
+                Spec {
+                    key,
+                    full_text,
+                    truncated,
+                    compact_fallback,
+                    full_preview,
+                }
+            })
+            .collect();
+        assert_eq!(s.items().len(), entries.len());
+
+        let mut selected: Option<usize> = None;
+        let mut cached: Option<usize> = None;
+        let mut deleted = vec![false; entries.len()];
+        let mut store_dropped = false;
+        let mut replaced = false;
+        let mut pending_meta: VecDeque<PendingJob> = VecDeque::new();
+        let mut next_req = 0u64;
+        let mut active_req: Option<(usize, u64)> = None;
+        let mut completed_live: Option<usize> = None;
+
+        for step in actions {
+            match step {
+                Select(target) => {
+                    let before = s.workers.pending.lock().unwrap().len();
+                    s.view.selected(target.map(|i| &entries[i].key));
+                    let after = s.workers.pending.lock().unwrap().len();
+                    let spawned = after - before;
+                    if replaced {
+                        assert_eq!(spawned, 0, "replaced view must not spawn detail jobs");
+                        selected = target;
+                        active_req = None;
+                        completed_live = None;
+                    } else if target == selected {
+                        assert_eq!(spawned, 0, "reselecting same entry spawns no job");
+                    } else {
+                        selected = target;
+                        active_req = None;
+                        completed_live = None;
+                        match target {
+                            None => {
+                                cx.collect("select-none");
+                                assert_eq!(spawned, 0, "clearing selection spawns no job");
+                            }
+                            Some(i) if !entries[i].truncated => {
+                                cx.collect("select-short");
+                                assert_eq!(spawned, 0, "short text spawns no detail job");
+                            }
+                            Some(i) => {
+                                if entries[i].full_text.len() > 8 * 1024 {
+                                    cx.collect("select-over-8k");
+                                } else {
+                                    cx.collect("select-truncated");
+                                }
+                                let should_spawn = cached != Some(i);
+                                assert_eq!(
+                                    spawned,
+                                    usize::from(should_spawn),
+                                    "truncated selection must spawn iff entry is not cached"
+                                );
+                                if should_spawn {
+                                    let req_id = next_req;
+                                    next_req += 1;
+                                    pending_meta.push_back(PendingJob::Detail {
+                                        entry_idx: i,
+                                        req_id,
+                                    });
+                                    active_req = Some((i, req_id));
+                                } else {
+                                    cx.collect("select-cached");
+                                }
+                            }
+                        }
+                    }
+                }
+                RunJob(choice) => {
+                    let job = {
+                        let mut pending = s.workers.pending.lock().unwrap();
+                        if pending.is_empty() {
+                            None
+                        } else {
+                            let pos = choice % pending.len();
+                            let meta = pending_meta.remove(pos).unwrap();
+                            Some((pending.remove(pos).unwrap(), meta))
+                        }
+                    };
+                    if let Some((job, meta)) = job {
+                        job();
+                        match meta {
+                            PendingJob::Detail { entry_idx, req_id } => {
+                                if active_req == Some((entry_idx, req_id)) {
+                                    active_req = None;
+                                    if replaced {
+                                        cx.collect("run-after-replace");
+                                    } else if store_dropped {
+                                        cx.collect("run-dropped-store");
+                                    } else if deleted[entry_idx] {
+                                        cx.collect("run-deleted");
+                                    } else {
+                                        cx.collect("run-live");
+                                        completed_live = Some(entry_idx);
+                                    }
+                                } else {
+                                    cx.collect("run-stale");
+                                }
+                            }
+                            PendingJob::PluginStart => {
+                                cx.collect("run-replaced-start");
+                            }
+                        }
+                    }
+                }
+                Poll => {
+                    let changed = s.view.poll();
+                    if replaced {
+                        cx.collect("poll-after-replace");
+                        assert!(!changed, "replaced view poll must return false");
+                    } else if let Some(loaded_idx) = completed_live.take() {
+                        cx.collect("poll-loaded");
+                        assert!(changed, "poll must report change after live detail load");
+                        if cached.is_some_and(|prev| prev != loaded_idx) {
+                            cx.collect("cache-evict");
+                        }
+                        cached = Some(loaded_idx);
+                    } else {
+                        cx.collect("poll-noop");
+                        assert!(
+                            !changed,
+                            "poll must not report change for stale or unavailable detail load"
+                        );
+                    }
+                }
+                Delete(idx) => {
+                    if !deleted[idx]
+                        && let Some(store) = s.inner.store.lock().unwrap().as_mut()
+                    {
+                        cx.collect("delete");
+                        store
+                            .update(
+                                Job::Delete(entries[idx].key.as_str().into()),
+                                &Settings::default(),
+                            )
+                            .unwrap();
+                        deleted[idx] = true;
+                    }
+                }
+                DropStore => {
+                    if s.inner.store.lock().unwrap().take().is_some() {
+                        cx.collect("drop-store");
+                    }
+                    store_dropped = true;
+                }
+                Replace => {
+                    if !replaced {
+                        cx.collect("replace");
+                        let before = s.workers.pending.lock().unwrap().len();
+                        let clock = s.now.clone();
+                        let next =
+                            Arc::new(Clipboard::with_clock(Settings::default(), move || {
+                                clock.load(Ordering::Relaxed)
+                            }));
+                        s.registry.replace(next).unwrap();
+                        let after = s.workers.pending.lock().unwrap().len();
+                        assert_eq!(
+                            after - before,
+                            1,
+                            "replacement starts the new clipboard plugin"
+                        );
+                        pending_meta.push_back(PendingJob::PluginStart);
+                        replaced = true;
+                        store_dropped = true;
+                        completed_live = None;
+                    }
+                }
+            }
+
+            assert!(s.workers.emitted.lock().unwrap().is_empty());
+            assert_eq!(pending_meta.len(), s.workers.pending.lock().unwrap().len());
+
+            if replaced {
+                assert!(
+                    s.items().is_empty(),
+                    "replaced view must expose an empty list"
+                );
+                for entry in &entries {
+                    assert!(
+                        s.view.detail(&entry.key).is_none(),
+                        "replaced view must return None for old keys"
+                    );
+                }
+            } else {
+                for (idx, entry) in entries.iter().enumerate() {
+                    let detail = s
+                        .view
+                        .detail(&entry.key)
+                        .expect("detail must exist for every snapshot entry");
+                    assert!(
+                        detail
+                            .metadata
+                            .contains(&("Size".into(), format!("{} bytes", entry.full_text.len()))),
+                        "size metadata must always match full text length"
+                    );
+                    let expected_markdown = if cached == Some(idx) {
+                        &entry.full_preview
+                    } else {
+                        &entry.compact_fallback
+                    };
+                    assert_eq!(
+                        detail.markdown, *expected_markdown,
+                        "detail markdown must match exact cache or compact fallback state"
+                    );
+                }
+            }
+        }
+    })
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();

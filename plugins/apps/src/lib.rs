@@ -82,9 +82,12 @@ impl Drop for ScanGuard {
     }
 }
 
+type Helper = dyn Fn(Command) -> std::io::Result<bool> + Send + Sync;
+
 /// Publishes a replacement catalog after each scan, with at most one scan in flight.
 pub struct Apps {
     roots: AppRoots,
+    run: Arc<Helper>,
     scan: Arc<Mutex<Scan>>,
     now: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
@@ -94,6 +97,7 @@ impl Apps {
     pub fn new(roots: AppRoots) -> Self {
         Self {
             roots,
+            run: Arc::new(run_helper),
             scan: Arc::default(),
             now: Arc::new(Instant::now),
         }
@@ -147,13 +151,23 @@ impl Plugin for Apps {
     }
 
     fn perform(&self, payload: Payload, host: &Host) -> Outcome {
-        launch(&self.roots, Path::new(payload.0.as_ref()), |cmd| {
-            run_helper(cmd, host)
-        })
+        let path = Path::new(payload.0.as_ref());
+        let Some(commands) = launch_commands(&self.roots, path) else {
+            return Outcome::Done(vec![Effect::Hud("Invalid application path".into())]);
+        };
+        let run = self.run.clone();
+        let worker = host.clone();
+        host.spawn(move || {
+            if !commands.into_iter().any(|cmd| matches!(run(cmd), Ok(true))) {
+                let name = display_name(Path::new(payload.0.as_ref()));
+                worker.emit(vec![Effect::Hud(format!("Could not launch {name}"))]);
+            }
+        });
+        Outcome::Done(vec![Effect::Close])
     }
 }
 
-fn run_helper(mut command: Command, host: &Host) -> std::io::Result<bool> {
+fn run_helper(mut command: Command) -> std::io::Result<bool> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let child = command
@@ -168,9 +182,7 @@ fn run_helper(mut command: Command, host: &Host) -> std::io::Result<bool> {
         || start.elapsed(),
         std::thread::sleep,
         |mut child| {
-            host.spawn(move || {
-                let _ = child.wait();
-            })
+            let _ = child.wait();
         },
     )
 }
@@ -204,19 +216,8 @@ fn poll_helper<C>(
     }
 }
 
-fn launch(
-    roots: &AppRoots,
-    path: &Path,
-    mut run: impl FnMut(Command) -> std::io::Result<bool>,
-) -> Outcome {
-    let Some(commands) = launch_commands(roots, path) else {
-        return Outcome::Done(vec![Effect::Hud("Invalid application path".into())]);
-    };
-    if commands.into_iter().any(|cmd| matches!(run(cmd), Ok(true))) {
-        return Outcome::Done(vec![Effect::Close]);
-    }
-    // Read the display name only once, after both helpers have failed.
-    let name = std::fs::read_to_string(path)
+fn display_name(path: &Path) -> String {
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|text| scan::desktop(String::new(), path, &text))
         .map(|item| item.title)
@@ -225,8 +226,7 @@ fn launch(
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned()
-        });
-    Outcome::Done(vec![Effect::Hud(format!("Could not launch {name}"))])
+        })
 }
 
 fn launch_commands(roots: &AppRoots, path: &Path) -> Option<[Command; 2]> {

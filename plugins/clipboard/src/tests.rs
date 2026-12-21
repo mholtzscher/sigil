@@ -145,10 +145,11 @@ impl Test {
             panic!()
         };
         self.clock.fetch_add(1, Ordering::Relaxed);
-        let Outcome::Done(effects) = self.view.perform(payload, &self.registry.host(ID)) else {
+        let Outcome::Done(mut effects) = self.view.perform(payload, &self.registry.host(ID)) else {
             panic!()
         };
         self.view.poll();
+        effects.append(&mut self.services.emitted.lock().unwrap());
         effects
     }
     fn start_image_action(&mut self, title: &str) {

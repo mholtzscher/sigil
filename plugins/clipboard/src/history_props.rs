@@ -304,3 +304,70 @@ fn clipboard_history() {
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
+
+#[tear_pbt::test]
+fn bounded_incognito_images() {
+    let cases = gens::tuple((
+        gens::usize_range(1..=4),
+        gens::usize_range(0..=2),
+        gens::vec(gens::usize_range(0..=6), 1..=18),
+    ));
+    property(cases, |_, (count, offset, steps)| {
+        let dir = crate::test_support::test_dir();
+        let settings = Settings::default();
+        let mut store = Store::open(dir.path().into(), &settings, 0).unwrap();
+        store.update(Job::Toggle(true), &settings).unwrap();
+        let images = [1, 16, 256, 4096].map(|width| view_props::image(width, 42, false));
+        let sizes = images
+            .each_ref()
+            .map(|c| c.image_png.as_ref().unwrap().len());
+        assert!(sizes[0] < sizes[3], "varied PNG sizes");
+        let budget = sizes[..count].iter().sum::<usize>() + offset - 1;
+        store.image_budget = budget;
+        let resident = |ids: &[usize]| ids.iter().filter_map(|&id| sizes.get(id)).sum::<usize>();
+        let mut expected = Vec::new();
+        // Exercise the chosen boundary before random captures, bumps and deletes.
+        for step in (0..count).chain(steps) {
+            if step == 6 {
+                if let Some(e) = store.snapshot().first() {
+                    store.update(Job::Delete(e.id.clone()), &settings).unwrap();
+                    expected.remove(0);
+                }
+            } else {
+                let clip = if step < 4 {
+                    images[step].clone()
+                } else {
+                    Clip::text(step.to_string())
+                };
+                store.update(Job::Capture(clip, 0), &settings).unwrap();
+                expected.retain(|&v| v != step);
+                expected.insert(0, step);
+                while resident(&expected) > budget {
+                    expected.remove(expected.iter().rposition(|&v| v < 4).unwrap());
+                }
+            }
+            let snapshot = store.snapshot();
+            let bytes: usize = snapshot
+                .iter()
+                .filter_map(|e| e.clip.image_png.as_ref())
+                .map(|p| p.len())
+                .sum();
+            assert!(bytes <= budget, "image budget");
+            assert_eq!(bytes, resident(&expected), "resident PNG bytes");
+            let actual = snapshot
+                .iter()
+                .map(|e| match &e.clip.text {
+                    Some(text) => text.parse::<usize>().unwrap(),
+                    None => images
+                        .iter()
+                        .position(|c| c.image_png == e.clip.image_png)
+                        .unwrap(),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "oldest images evicted first");
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}

@@ -342,18 +342,18 @@ impl Shell {
         self.version = self.registry.catalog_version();
         let usage = self
             .history
-            .as_ref()
-            .map(|h| h.snapshot(now()))
+            .as_mut()
+            .map(|h| h.snapshot_shared(now()))
             .unwrap_or_else(|| {
-                if self.icon_scene {
+                Arc::new(if self.icon_scene {
                     fixture::icon_scores()
                 } else {
                     fixture::scores()
-                }
+                })
             });
         let query = Query::new(&self.input.text);
         let empty = query.is_empty();
-        let job = self.registry.search_job(query, usage, 100);
+        let job = self.registry.search_job_shared(query, usage, 100);
         self.search.request(move || (empty, job()));
     }
     fn collect(&mut self, tx: Option<&mut Tx>) -> Option<SearchState> {
