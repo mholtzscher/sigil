@@ -222,7 +222,7 @@ Workflow contract (`release.yml`):
 ```text
 on: push to main (channel=dev) | workflow_dispatch(channel: check|dev|stable)
 plan          version (stable: Cargo version, untagged, docs/releases/<v>.md exists; dev: <Cargo version>-dev.<run>)
-build-macos   macos-15 (arm64), no secrets: cargo build --locked --release; scripts/build-macos-app.sh
+build-macos   macos-26 (arm64), no secrets: cargo build --locked --release; scripts/build-macos-app.sh
               → sigil-<v>-macos-arm64.zip (ditto, contains Sigil.app, ad-hoc signed)
 build-linux   ubuntu-24.04 in debian:12 container, no secrets: scripts/build-linux.sh
               → sigil-<v>-linux-x64.tar.gz (contains sigil)
