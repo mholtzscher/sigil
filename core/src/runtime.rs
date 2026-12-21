@@ -221,8 +221,11 @@ impl<T: Send + 'static> Latest<T> {
         let services = Arc::downgrade(&self.host.services);
         let host_state = self.host.state.clone();
         self.host.spawn(move || {
-            let result = f();
             let Some(state) = weak.upgrade() else { return };
+            if state.lock().unwrap_or_else(|e| e.into_inner()).0 != generation {
+                return;
+            }
+            let result = f();
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.0 != generation {
                 return;
@@ -519,6 +522,16 @@ impl Registry {
         &self,
         q: Query,
         frecency: FrecencySnapshot,
+        limit: usize,
+    ) -> impl FnOnce() -> Vec<Hit> + Send + 'static {
+        self.search_job_shared(q, Arc::new(frecency), limit)
+    }
+
+    /// Capture a search job sharing the same usage scores across queries.
+    pub fn search_job_shared(
+        &self,
+        q: Query,
+        frecency: Arc<FrecencySnapshot>,
         limit: usize,
     ) -> impl FnOnce() -> Vec<Hit> + Send + 'static {
         let mut excluded = HashSet::new();

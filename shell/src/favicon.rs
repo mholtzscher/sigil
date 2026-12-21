@@ -1,14 +1,14 @@
 //! Origin-only favicon requests. Network, disk and image validation stay on workers.
-use crate::Shell;
+use crate::{Shell, services::Workers};
 use rune::{Image, ImageCache};
 use sigil_core::{Services, write_atomic};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs,
     io::{Cursor, Read},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use ureq::http::Uri;
@@ -19,16 +19,69 @@ struct Entry {
     image: Option<Image>,
     expires: Instant,
 }
-type Completed = Arc<Mutex<Vec<(String, Entry)>>>;
+const MAX_IN_FLIGHT: usize = 2;
+const MAX_PENDING: usize = 32;
+
+#[derive(Default)]
+struct Queue {
+    in_flight: usize,
+    pending: VecDeque<String>,
+    completed: Vec<(String, Entry)>,
+}
+impl Queue {
+    fn finish(&mut self, origin: String, entry: Entry) -> Option<String> {
+        self.completed.push((origin, entry));
+        let next = self.pending.pop_front();
+        if next.is_none() {
+            self.in_flight -= 1;
+        }
+        next
+    }
+}
+// Own the reservation before spawn: a rejected job may never run.
+struct FetchGuard {
+    origin: Option<String>,
+    queue: Arc<Mutex<Queue>>,
+    workers: Arc<Workers>,
+}
+impl Drop for FetchGuard {
+    fn drop(&mut self) {
+        let Some(origin) = self.origin.take() else {
+            return;
+        };
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.in_flight -= 1;
+        let mut abandoned = Some(origin);
+        while let Some(origin) = abandoned {
+            queue.completed.push((
+                origin,
+                Entry {
+                    image: None,
+                    expires: Instant::now(),
+                },
+            ));
+            // No remaining worker can pick up queued reservations.
+            abandoned = if queue.in_flight == 0 {
+                queue.pending.pop_front()
+            } else {
+                None
+            };
+        }
+        drop(queue);
+        self.workers.wake();
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Favicons {
     // None reserves a host while a request is in flight.
     entries: RefCell<HashMap<String, Option<Entry>>>,
-    completed: Completed,
+    queue: Arc<Mutex<Queue>>,
 }
 impl Favicons {
     pub fn collect(&self) -> bool {
-        let mut done = self.completed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let done = &mut queue.completed;
         if done.is_empty() {
             return false;
         }
@@ -37,32 +90,71 @@ impl Favicons {
             .extend(done.drain(..).map(|(key, value)| (key, Some(value))));
         true
     }
-    pub fn image(&self, s: &Shell, url: &str) -> Option<Image> {
-        let origin = origin(url)?;
-
+    // Ok hands a worker its first origin. Err returns the current tile (if any).
+    pub(crate) fn request(&self, origin: String) -> Result<String, Option<Image>> {
         let mut entries = self.entries.borrow_mut();
         if let Some(entry) = entries.get(&origin) {
-            let entry = entry.as_ref()?;
+            let Some(entry) = entry else { return Err(None) };
             if entry.expires > Instant::now() {
-                return entry.image.clone();
+                return Err(entry.image.clone());
             }
         }
-        let lookup = s.workers.fixture.then(|| origin.clone());
         entries.insert(origin.clone(), None);
-        drop(entries);
-        let done = self.completed.clone();
-        let workers = s.workers.clone();
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.in_flight < MAX_IN_FLIGHT {
+            queue.in_flight += 1;
+            return Ok(origin);
+        }
+        if queue.pending.len() == MAX_PENDING {
+            entries.remove(&queue.pending.pop_front().unwrap());
+        }
+        queue.pending.push_back(origin);
+        Err(None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let queue = self.queue.lock().unwrap();
+        (queue.in_flight, queue.pending.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_miss(&self, origin: String) -> Option<String> {
+        self.queue.lock().unwrap().finish(
+            origin,
+            Entry {
+                image: None,
+                expires: Instant::now() + DAY,
+            },
+        )
+    }
+
+    pub fn image(&self, s: &Shell, url: &str) -> Option<Image> {
+        let origin = match self.request(origin(url)?) {
+            Ok(origin) => origin,
+            Err(image) => return image,
+        };
+        let lookup = s.workers.fixture.then(|| origin.clone());
+        let mut guard = FetchGuard {
+            origin: Some(origin),
+            queue: self.queue.clone(),
+            workers: s.workers.clone(),
+        };
         s.workers.spawn(Box::new(move || {
-            let dir = workers.cache_dir().join("favicons");
-            let entry = if workers.fixture {
-                resolve(&origin, &dir, fixture)
-            } else {
-                resolve_http(&origin, &dir)
-            };
-            done.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((origin, entry));
-            workers.wake();
+            let dir = guard.workers.cache_dir().join("favicons");
+            while let Some(origin) = guard.origin.as_deref() {
+                let entry = if guard.workers.fixture {
+                    resolve(origin, &dir, fixture)
+                } else {
+                    resolve_http(origin, &dir)
+                };
+                guard.origin = guard
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .finish(guard.origin.take().unwrap(), entry);
+                guard.workers.wake();
+            }
         }));
         if let Some(lookup) = lookup {
             self.collect();
@@ -87,11 +179,14 @@ fn origin(url: &str) -> Option<String> {
     Some(format!("https://{}", host.to_ascii_lowercase()))
 }
 fn resolve_http(origin: &str, dir: &Path) -> Entry {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .https_only(true)
-        .build()
-        .into();
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let agent = AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .max_redirects(0)
+            .https_only(true)
+            .build()
+            .into()
+    });
     resolve(origin, dir, |url, timeout| {
         let response = agent
             .get(url)

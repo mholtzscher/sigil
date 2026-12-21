@@ -638,7 +638,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - {clipboard} never reads concealed/transient/password-manager clipboards (same check as capture) → value None.
 - Quicklink favicons only when scheme+authority contain no placeholders (else the "link" tile). Keyword followed only by
   whitespace behaves as no argument.
-- Favicon: injective filesystem-safe cache key (e.g. percent/hex of the authority); one HTTP agent per resolution;
+- Favicon: injective filesystem-safe cache key (e.g. percent/hex of the authority); shared HTTP agent across resolutions with bounded concurrency (2 in-flight, 32 pending);
   HTML fetch reads a truncated prefix (≤ 256 KiB) instead of failing; icon bytes keep the hard cap.
 - GIF: clipboard actions prefer hd when its declared size ≤ 25 MiB, else md, sm. Pagination skips pages that are
   empty after dedupe (≤ 3 extra pages per request). A failed page > 1 keeps the grid, keeps `next` for retry and emits
@@ -979,3 +979,11 @@ the plugin back on, just as it does at startup.
   for `us-gov-*` and `console.aws.amazon.com` for commercial regions.
 - Local HTTP fixtures exercise OIDC and Portal requests. Property tests cover settings, shortcut
   encoding and sync transitions with a fake provider. Offline snapshots drive launcher scenes.
+
+### Performance guardrails (root, 2026-12-20)
+- `Latest::request` skips executing closures whose generation is already superseded or dropped before starting.
+- `Frecency::snapshot_shared` caches an `Arc<FrecencySnapshot>` per 60-second bucket (invalidated on `record()`, evaluated at the request's exact timestamp on cache miss) and `Registry::search_job_shared` accepts it directly.
+- Linux app launch (`plugins/apps`) returns `Effect::Close` immediately after validating the desktop path, runs `gio`/`gtk-launch` and reaping on a worker, and emits `Effect::Hud` asynchronously if all helpers fail.
+- Favicons share one HTTP agent, bound worker concurrency to 2 in-flight jobs and 32 pending origins (evicting oldest pending reservations on overflow), and release reservations via a `Drop` guard on spawn failure or panic.
+- Heavy plugin list views (`plugins/clipboard`, `plugins/github`, `plugins/scripts`) filter and rank the full catalog first, then cap materialized rows at 200 shared across sections.
+- Clipboard keeps saved `Entry` previews compact (320-byte text prefix, 4 KiB search text, exact `text_len` metadata) and loads full text/HTML from SQLite off the UI thread (copy/paste on worker, 8 KiB detail preview via `View::selected` + `Latest`, keeping `View::detail` pure). Incognito PNG bytes are bounded to 128 MiB with oldest-first image eviction.

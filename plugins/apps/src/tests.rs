@@ -188,53 +188,101 @@ fn dropped_job_can_retry_on_panel_shown() {
     assert_eq!(find().len(), 1);
 }
 
-fn simulate_launch(results: Vec<std::io::Result<bool>>) -> Vec<Effect> {
+#[derive(Default)]
+struct Deferred {
+    jobs: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    emissions: Mutex<Vec<Vec<Effect>>>,
+}
+
+impl Services for Deferred {
+    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
+        self.jobs.lock().unwrap().push(job);
+    }
+    fn emit(&self, plugin: PluginId, effects: Vec<Effect>) {
+        assert_eq!(plugin, PluginId("apps"));
+        self.emissions.lock().unwrap().push(effects);
+    }
+    fn wake(&self) {}
+    fn data_dir(&self) -> PathBuf {
+        unreachable!()
+    }
+    fn cache_dir(&self) -> PathBuf {
+        unreachable!()
+    }
+}
+
+fn simulate_launch(results: Vec<std::io::Result<bool>>) {
     let tmp = Temp::new();
     let path = tmp.write("org.example.app.desktop", ENTRY);
-    let roots = AppRoots::from_dirs(vec![tmp.0.path().to_owned()]);
-    let mut expected = ["gio", "gtk-launch"].into_iter().zip(results);
-    let outcome = launch(&roots, &path, |cmd| {
-        let (program, result) = expected.next().expect("unexpected helper call");
+    let services = Arc::new(Deferred::default());
+    let registry = Registry::new(vec![], services.clone()).unwrap();
+    let host = registry.host(PluginId("apps"));
+    let mut apps = Apps::new(AppRoots::from_dirs(vec![tmp.0.path().to_owned()]));
+    let success = results.iter().any(|result| matches!(result, Ok(true)));
+    let count = results.len();
+    let expected = Arc::new(Mutex::new(["gio", "gtk-launch"].into_iter().zip(results)));
+    let remaining = expected.clone();
+    apps.run = Arc::new(move |cmd| {
+        let (program, result) = remaining
+            .lock()
+            .unwrap()
+            .next()
+            .expect("unexpected helper call");
         assert_eq!(cmd.get_program(), program);
         result
     });
-    assert!(expected.next().is_none());
-    let Outcome::Done(effects) = outcome else {
-        panic!("unexpected view")
-    };
-    effects
-}
 
-#[test]
-fn gio_success_closes_without_fallback() {
-    assert!(matches!(
-        simulate_launch(vec![Ok(true)]).as_slice(),
-        [Effect::Close]
-    ));
-}
-
-#[test]
-fn missing_gio_falls_back_to_gtk() {
-    let missing = std::io::ErrorKind::NotFound.into();
-    assert!(matches!(
-        simulate_launch(vec![Err(missing), Ok(true)]).as_slice(),
-        [Effect::Close]
-    ));
-}
-
-#[test]
-fn unsuccessful_gio_exit_falls_back_to_gtk() {
-    assert!(matches!(
-        simulate_launch(vec![Ok(false), Ok(true)]).as_slice(),
-        [Effect::Close]
-    ));
-}
-
-#[test]
-fn both_helpers_fail_with_app_name_and_no_close() {
+    let outcome = apps.perform(Payload("outside.desktop".into()), &host);
     assert!(
-        matches!(simulate_launch(vec![Ok(false),Ok(false)]).as_slice(),[Effect::Hud(message)] if message.contains("Editor"))
+        matches!(outcome, Outcome::Done(effects) if matches!(effects.as_slice(), [Effect::Hud(msg)] if msg == "Invalid application path"))
     );
+    assert!(services.jobs.lock().unwrap().is_empty());
+
+    let outcome = apps.perform(Payload(path.to_str().unwrap().into()), &host);
+    assert!(
+        matches!(outcome, Outcome::Done(effects) if matches!(effects.as_slice(), [Effect::Close]))
+    );
+    assert!(services.emissions.lock().unwrap().is_empty());
+    assert_eq!(
+        expected.lock().unwrap().len(),
+        count,
+        "helper ran synchronously"
+    );
+    let mut jobs = std::mem::take(&mut *services.jobs.lock().unwrap());
+    assert_eq!(jobs.len(), 1);
+    jobs.pop().unwrap()();
+    assert_eq!(expected.lock().unwrap().len(), 0);
+    let emissions = services.emissions.lock().unwrap();
+    if success {
+        assert!(emissions.is_empty());
+    } else {
+        assert!(
+            matches!(emissions.as_slice(), [effects] if matches!(effects.as_slice(), [Effect::Hud(msg)] if msg == "Could not launch Editor"))
+        );
+    }
+}
+
+#[test]
+fn both_helpers_fail_after_close_with_app_name() {
+    simulate_launch(vec![Ok(false), Ok(false)]);
+}
+
+#[tear_pbt::test]
+fn launch_is_deferred() {
+    use tear_pbt::prelude::*;
+    let result = || gens::constant_from([Some(true), Some(false), None]);
+    property((result(), result()), |_, (gio, gtk)| {
+        let outcome =
+            |status: Option<bool>| status.ok_or_else(|| std::io::ErrorKind::NotFound.into());
+        let mut results = vec![outcome(gio)];
+        if gio != Some(true) {
+            results.push(outcome(gtk));
+        }
+        simulate_launch(results);
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
 }
 
 #[test]
@@ -253,10 +301,7 @@ fn slow_helper_is_reaped_without_launching_twice() {
     );
     assert_eq!(elapsed.get(), Duration::from_secs(1));
     assert!(reaped);
-    assert!(matches!(
-        simulate_launch(vec![result]).as_slice(),
-        [Effect::Close]
-    ));
+    simulate_launch(vec![result]);
 }
 
 #[test]
@@ -270,10 +315,7 @@ fn helper_exiting_before_deadline_allows_fallback() {
         |()| panic!("try_wait already reaped the helper"),
     );
     assert_eq!(elapsed.get(), Duration::from_millis(990));
-    assert!(matches!(
-        simulate_launch(vec![result, Ok(true)]).as_slice(),
-        [Effect::Close]
-    ));
+    simulate_launch(vec![result, Ok(true)]);
 }
 
 #[test]

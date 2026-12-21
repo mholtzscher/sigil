@@ -187,6 +187,18 @@ impl Inner {
     fn snapshot(&self) -> std::sync::MutexGuard<'_, Snapshot> {
         self.snapshot.lock().unwrap_or_else(|err| err.into_inner())
     }
+    fn full_clip(&self, entry: &Entry) -> store::Result<Clip> {
+        let mut clip = (*entry.clip).clone();
+        if entry.deferred {
+            self.store
+                .lock()
+                .map_err(|_| "store poisoned")?
+                .as_ref()
+                .ok_or("store unavailable")?
+                .restore(&entry.id, &mut clip)?;
+        }
+        Ok(clip)
+    }
     fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(|err| err.into_inner())
     }
@@ -291,7 +303,7 @@ impl Plugin for Clipboard {
     fn open(&self, cmd: &CommandId, host: Host) -> Option<Box<dyn View>> {
         (cmd.0 == "history").then(|| {
             self.0.submit(&host, Job::Prune((self.0.now)()));
-            view::history(self.0.clone())
+            view::history(self.0.clone(), host)
         })
     }
     fn perform(&self, p: Payload, host: &Host) -> Outcome {

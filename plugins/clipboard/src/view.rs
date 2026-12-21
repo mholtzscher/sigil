@@ -2,16 +2,24 @@ use super::{Entry, Inner, Job, Snapshot};
 use sigil_core::*;
 use std::sync::Arc;
 
+pub(crate) const VIEW_LIMIT: usize = 200;
+
 struct History {
     inner: Arc<Inner>,
     entries: Snapshot,
+    load: Latest<(String, Option<String>)>,
+    selected: Option<String>,
+    cached: Option<(String, String)>,
     query: String,
     sections: Vec<Section>,
 }
-pub(super) fn history(inner: Arc<Inner>) -> Box<dyn View> {
+pub(super) fn history(inner: Arc<Inner>, host: Host) -> Box<dyn View> {
     let mut view = History {
         inner,
         entries: Arc::default(),
+        load: host.latest(),
+        selected: None,
+        cached: None,
         query: String::new(),
         sections: vec![],
     };
@@ -136,15 +144,23 @@ impl Entry {
         }
         item
     }
-    fn detail(&self, now: i64) -> Detail {
+    fn detail(&self, now: i64, loaded: Option<&str>) -> Detail {
         let c = &self.clip;
-        let markdown = preview(c);
+        let markdown = match loaded {
+            Some(text) => text.to_owned(),
+            None if self.text_truncated => format!("{}…", preview(c)),
+            None => preview(c),
+        };
         let size = match self.kind {
             "image" => format!("{} bytes", self.image_size),
             "files" => format!("{} files", c.files.len()),
             _ => format!(
                 "{} bytes",
-                c.text.as_ref().or(c.url.as_ref()).map_or(0, String::len)
+                if c.text.is_some() {
+                    self.text_len
+                } else {
+                    c.url.as_ref().map_or(0, String::len)
+                }
             ),
         };
         Detail {
@@ -167,20 +183,31 @@ impl History {
     fn rebuild(&mut self) {
         let now = (self.inner.now)();
         self.sections.clear();
-        for (private, title) in [(true, "Incognito"), (false, "History")] {
-            let items: Vec<_> = self
-                .entries
-                .iter()
-                .filter(|e| e.private() == private && e.matches(&self.query))
-                .map(|e| e.item(now))
-                .collect();
-            if !private || !items.is_empty() {
-                self.sections.push(Section {
-                    title: Some(title.into()),
-                    items,
-                })
+        // Store snapshots already put incognito entries first.
+        let mut private = Vec::new();
+        let mut saved = Vec::new();
+        for entry in self
+            .entries
+            .iter()
+            .filter(|e| e.matches(&self.query))
+            .take(VIEW_LIMIT)
+        {
+            if entry.private() {
+                private.push(entry.item(now));
+            } else {
+                saved.push(entry.item(now));
             }
         }
+        if !private.is_empty() {
+            self.sections.push(Section {
+                title: Some("Incognito".into()),
+                items: private,
+            });
+        }
+        self.sections.push(Section {
+            title: Some("History".into()),
+            items: saved,
+        });
     }
 }
 impl View for History {
@@ -195,9 +222,14 @@ impl View for History {
         self.rebuild()
     }
     fn poll(&mut self) -> bool {
+        let mut changed = false;
+        if let Some((id, Some(text))) = self.load.take() {
+            self.cached = Some((id, text));
+            changed = true;
+        }
         let snapshot = self.inner.snapshot().clone();
         if Arc::ptr_eq(&snapshot, &self.entries) {
-            return false;
+            return changed;
         }
         self.entries = snapshot;
         self.rebuild();
@@ -208,11 +240,48 @@ impl View for History {
             sections: &self.sections,
         }
     }
+    fn selected(&mut self, key: Option<&ItemKey>) {
+        let id = key
+            .and_then(|key| {
+                self.entries
+                    .iter()
+                    .find(|e| e.id == key.as_str() && e.text_truncated)
+            })
+            .map(|e| &e.id);
+        if id == self.selected.as_ref() {
+            return;
+        }
+        self.selected = id.cloned();
+        self.load.cancel();
+        let Some(id) = id else { return };
+        if self.cached.as_ref().is_some_and(|(cached, _)| cached == id) {
+            return;
+        }
+        let id = id.clone();
+        let inner = self.inner.clone();
+        self.load.request(move || {
+            let text = inner
+                .store
+                .lock()
+                .ok()
+                .and_then(|store| store.as_ref()?.detail_text(&id))
+                .map(|text| {
+                    preview(&Clip {
+                        text: Some(text),
+                        ..Default::default()
+                    })
+                });
+            (id, text)
+        });
+    }
     fn detail(&self, key: &ItemKey) -> Option<Detail> {
-        self.entries
-            .iter()
-            .find(|e| e.id == key.as_str())
-            .map(|e| e.detail((self.inner.now)()))
+        let entry = self.entries.iter().find(|e| e.id == key.as_str())?;
+        let loaded = self
+            .cached
+            .as_ref()
+            .filter(|(id, _)| *id == entry.id)
+            .map(|(_, text)| text.as_str());
+        Some(entry.detail((self.inner.now)(), loaded))
     }
     fn perform(&mut self, p: Payload, host: &Host) -> Outcome {
         if p.0.as_ref() == "delete-all" {
@@ -235,24 +304,27 @@ impl View for History {
                     Effect::Copy
                 };
                 let bump = Job::Bump(id.into(), (self.inner.now)());
-                if let Some(path) = entry.path.clone() {
-                    let clip = entry.clip.clone();
+                if entry.path.is_some() || entry.deferred {
+                    let entry = entry.clone();
                     let inner = self.inner.clone();
                     let worker = host.clone();
                     host.spawn(move || {
                         if inner.stopped.load(std::sync::atomic::Ordering::Acquire) {
                             return;
                         }
-                        let result = std::fs::read(path);
+                        let result = inner.full_clip(&entry).and_then(|mut clip| {
+                            if let Some(path) = &entry.path {
+                                clip.image_png = Some(std::fs::read(path)?.into());
+                            }
+                            Ok(clip)
+                        });
                         if inner.stopped.load(std::sync::atomic::Ordering::Acquire) {
                             return;
                         }
-                        let Ok(bytes) = result else {
-                            worker.emit(vec![Effect::Hud("Clipboard image unavailable".into())]);
+                        let Ok(clip) = result else {
+                            worker.emit(vec![Effect::Hud("Clipboard entry unavailable".into())]);
                             return;
                         };
-                        let mut clip = (*clip).clone();
-                        clip.image_png = Some(bytes.into());
                         inner.submit(&worker, bump);
                         worker.emit(vec![effect(clip)]);
                     });
