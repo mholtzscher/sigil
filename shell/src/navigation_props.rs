@@ -893,3 +893,51 @@ fn navigation_query_hooks() {
     .check();
     eprintln!("{} runs", report.runs);
 }
+
+#[tear_pbt::test]
+fn section_header_never_inherits_a_result_icon() {
+    property(gens::usize_range(420..=720), |_, width| {
+        let mut rt = App::new(spec())
+            .with_state(Shell::new(
+                None,
+                vec![Arc::new(Recorder::default())],
+                vec![],
+            ))
+            .headless_runtime((width as f32, SIZE.1), Env::new(true, 1.));
+        rt.frame(0.);
+        let mut previous_icon = None;
+        for titled in [false, true, false] {
+            let view = QueryView {
+                multiline: false,
+                log: Log::default(),
+                rows: [sigil_core::Section {
+                    title: titled.then(|| "Environments".into()),
+                    items: vec![
+                        Item::new("aws", "AWS", Action::new("Open", Effect::Close))
+                            .icon(sigil_core::Icon::Symbol("cloud")),
+                    ],
+                }],
+            };
+            rt.update(|s, tx| s.push(ID, Box::new(view), tx));
+            rt.frame(1. / 60.);
+            let elements = rt.elements();
+            let icon = elements
+                .iter()
+                .find(|e| !e.exiting && e.rect[2..] == [28., 28.])
+                .unwrap();
+            if let Some(previous) = previous_icon {
+                assert_eq!(icon.path, previous, "section changed the icon identity");
+            }
+            previous_icon = Some(icon.path.clone());
+            assert_eq!(
+                elements
+                    .iter()
+                    .any(|e| !e.exiting && e.text.as_deref() == Some("Environments")),
+                titled
+            );
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
