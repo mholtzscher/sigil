@@ -1,5 +1,8 @@
 //! Desktop entry point and isolated headless scene.
 #![deny(unsafe_code)]
+mod calendar;
+#[cfg(test)]
+mod calendar_props;
 mod capture;
 mod config;
 mod effects;
@@ -70,6 +73,8 @@ fn spec() -> AppSpec<Shell> {
         poll: Some(Shell::poll),
         on_key: Some(Shell::preview_key),
         scenes: &[
+            ("calendar", |s| fixture::calendar(s, false)),
+            ("calendar-streamer", |s| fixture::calendar(s, true)),
             ("dev", |s| fixture::search(s, "dev")),
             ("uuid", |s| fixture::search(s, "uuid")),
             ("dev-jwt", |s| fixture::tool(s, "jwt")),
@@ -234,6 +239,7 @@ fn main() {
         let app = app
             .init(move || {
                 let mut shell = Shell::new(Some(handle), plugins, config.errors);
+                shell.calendar = config.calendar;
                 shell.updates.settings = config.updates;
                 shell.toast = Some(toast);
                 shell.desktop = Some(desktop);

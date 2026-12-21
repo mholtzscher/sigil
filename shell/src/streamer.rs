@@ -136,9 +136,27 @@ impl Shell {
         failure
     }
 
+    fn calendar_rows(&self) -> Vec<Hit> {
+        self.calendar.as_ref().map_or_else(Vec::new, |calendar| {
+            calendar.rows(&Query::new(&self.input.text))
+        })
+    }
+
     /// Always project from the original search snapshot, including on toggle and pop.
     pub(super) fn project_root(&mut self) {
         let mut hits = self.root_hits.clone();
+        self.calendar_version = self.calendar.as_ref().map_or(0, |c| c.version());
+        if !self.streamer {
+            let meetings = self.calendar_rows();
+            // An empty completed read also ends the cold-start window.
+            if !self.calendar_interacted && (self.calendar_version > 0 || !meetings.is_empty()) {
+                if !meetings.is_empty() {
+                    self.list = Default::default();
+                }
+                self.calendar_interacted = true;
+            }
+            hits.splice(..0, meetings);
+        }
         if self.streamer {
             for hit in &mut hits {
                 if hit.data.sensitive.is_some() {

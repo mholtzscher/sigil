@@ -365,6 +365,8 @@ pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
     k.c.submit_fg = Color::srgb(theme::ON_ACCENT);
     let page = &s.pages[s.page];
     let compact = cx.window_height() < 620.;
+    // Leave room for the heading and macOS title bar just above compact height.
+    let tight = !compact && cx.window_height() < 650.;
     let mut nav = col()
         .key("settings-nav")
         .scroll(ScrollSpec {
@@ -374,8 +376,8 @@ pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
         .h_full()
         .fill(Color::srgb(theme::SIDEBAR))
         .px(12.)
-        .py(if compact { 8. } else { 18. })
-        .gap(2.);
+        .py(if compact || tight { 8. } else { 18. })
+        .gap(if tight { 1. } else { 2. });
     if !compact {
         nav = nav.child(
             text("Settings")
@@ -531,6 +533,25 @@ pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
         ));
     }
     body = body.child(group(fields));
+    if page.id == "calendar" {
+        use sigil_calendar::Access;
+        let access = if s.native.is_some() {
+            crate::calendar::access()
+        } else {
+            Access::Denied
+        };
+        let message = match access {
+            Access::Unsupported => "Calendar requires macOS.",
+            Access::Readable => "Sigil can read your calendars. It never changes events.",
+            Access::Unknown => {
+                "Enable Calendar and allow full access so Sigil can read meetings. Sigil never changes events."
+            }
+            Access::Denied | Access::Restricted | Access::WriteOnly => {
+                "Calendar access is blocked. Allow full access in System Settings → Privacy & Security → Calendars. Sigil only reads events."
+            }
+        };
+        body = body.child(small(message).w_full());
+    }
     if page.id == "clipboard" {
         body = body.child(
             small("Changing clipboard settings clears the current incognito history.").w_full(),

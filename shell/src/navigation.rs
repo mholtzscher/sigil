@@ -307,6 +307,8 @@ impl Shell {
             self.cancel_preview_reveal();
         }
         let Some(frame) = self.stack.last_mut() else {
+            // Root keyboard and pointer selection changes share this path.
+            self.calendar_interacted = true;
             return;
         };
         if !frame.host.is_active() {

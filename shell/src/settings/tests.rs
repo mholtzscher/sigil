@@ -920,6 +920,80 @@ fn disabled_at_startup_keeps_only_sigil_active() {
     );
 }
 
+#[tear_pbt::test]
+fn calendar_config_round_trips_switch_and_reset() {
+    use tear_pbt::prelude::*;
+
+    let initial = gens::constant_from([
+        "",
+        "calendar = []",
+        "calendar = { enabled = 'true' }",
+        "[plugins.calendar]\nunused = true",
+        "[plugins.calendar]\nenabled = true",
+    ]);
+    let report = property(
+        (initial, gens::vec(gens::bool(), 1..=5)),
+        |_, (section, edits)| {
+            let (dir, store) = temporary(&format!(
+                "[plugins]\napps = {{ enabled = false }}\n{section}\n"
+            ));
+            let schema = store::schema("calendar");
+            let [switch] = schema.fields.as_slice() else {
+                panic!("expected only a switch")
+            };
+            assert_eq!(switch.key, "enabled");
+            assert_eq!(switch.default, V::Bool(false));
+            for value in edits
+                .into_iter()
+                .map(V::Bool)
+                .chain([V::Bool(true), switch.default.clone()])
+            {
+                let enabled = value == V::Bool(true);
+                let (before, _) = store.read().unwrap();
+                let saved = store
+                    .save("calendar", &schema, "enabled", &Change::Field(value), &[])
+                    .unwrap();
+                assert_eq!(
+                    saved.repaired.is_some(),
+                    before.section_errors.contains_key("calendar")
+                );
+                assert!(saved.calendar_changed);
+                assert_eq!(saved.config.enabled("calendar"), enabled);
+                assert_eq!(saved.config.calendar.is_some(), enabled);
+                let manifest = saved.replacement.unwrap().manifest();
+                assert_eq!(manifest.id, sigil_calendar::ID);
+                assert_eq!(
+                    manifest
+                        .subscriptions
+                        .contains(&sigil_core::Topic::PanelShown),
+                    enabled
+                );
+                assert!(manifest.commands.is_empty());
+                let (config, raw) = store.read().unwrap();
+                assert!(config.errors.is_empty());
+                assert_eq!(config.enabled("calendar"), enabled);
+                assert!(!config.enabled("apps"));
+                let table = raw["plugins"]["calendar"].as_table().unwrap();
+                assert_eq!(table.len(), usize::from(enabled));
+                assert_eq!(
+                    table.get("enabled"),
+                    enabled.then_some(&toml::Value::Boolean(true))
+                );
+                let prefs = Preferences::new(vec![manifest], &config, &raw);
+                assert_eq!(
+                    prefs.pages[prefs.page_index("calendar")].rows[0].value,
+                    V::Bool(enabled)
+                );
+                assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+            }
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+    eprintln!("{} runs", report.runs);
+}
+
 #[test]
 fn switch_replaces_non_table_plugin_sections() {
     for enabled in [false, true] {

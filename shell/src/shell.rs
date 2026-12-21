@@ -73,6 +73,11 @@ pub(crate) struct Shell {
     pub(super) next_frame_id: u64,
     pub(super) action_frame: Option<u64>,
     pub streamer: bool,
+    pub(crate) calendar: Option<Arc<crate::calendar::Calendar>>,
+    pub(crate) calendar_version: u64,
+    pub(crate) calendar_interacted: bool,
+    #[cfg(test)]
+    pub(crate) calendar_open_failure: bool,
     pub updates: crate::update::app::Updates,
     pub login: crate::login::Login,
     pub root_hits: Vec<Hit>,
@@ -153,6 +158,11 @@ impl Shell {
             next_frame_id: 0,
             action_frame: None,
             root_hits: vec![],
+            calendar: None,
+            calendar_version: 0,
+            calendar_interacted: false,
+            #[cfg(test)]
+            calendar_open_failure: false,
             preview_hold: Default::default(),
             updates: crate::update::app::Updates::new(fixture),
             login: Default::default(),
@@ -243,6 +253,7 @@ impl Shell {
     }
     /// Record a real activation before dispatch so spawned work inherits its generation.
     pub fn begin_action(&mut self) {
+        self.calendar_interacted = true;
         self.cancel_preview_reveal();
         self.action_frame = self.stack.last().map(|frame| frame.id);
         self.generation = self.generation.wrapping_add(1);
@@ -261,6 +272,10 @@ impl Shell {
         self.chip_input.focused = matches!(self.query_mode, QueryMode::Chip { .. });
         self.input.focused = !self.chip_input.focused;
         self.registry.dispatch(&Event::PanelShown);
+        self.calendar_interacted = self.calendar.is_none() || self.streamer;
+        if self.stack.is_empty() && self.calendar.is_some() {
+            self.project_root();
+        }
     }
     /// Place the panel before requesting native activation.
     pub fn toggle(&mut self, tx: &mut Tx) {
@@ -372,7 +387,15 @@ impl Shell {
         }
         hits.extend(self.errors.iter().cloned());
         if !self.is_search_current() {
-            self.list = Selection::default();
+            // Filtering out every meeting must not change selection rules mid-edit.
+            let has_calls = !self.streamer
+                && self
+                    .calendar
+                    .as_ref()
+                    .is_some_and(|calendar| !calendar.rows(&Query::new("")).is_empty());
+            if !has_calls {
+                self.list = Selection::default();
+            }
         }
         self.root_hits = hits;
         self.project_root();
@@ -384,6 +407,7 @@ impl Shell {
     }
 
     pub fn tab_to_args(&mut self, tx: &mut Tx) {
+        self.calendar_interacted = true;
         if self.is_search_current() {
             self.focus_inline_arg(0, tx);
         } else {
@@ -401,6 +425,7 @@ impl Shell {
     }
     /// Defer modified keys during edits without consulting the stale selection.
     pub fn shortcut(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        self.calendar_interacted = true;
         let modified = event.mods.cmd || event.mods.ctrl || event.mods.alt;
         if !self.is_search_current() && !modified {
             return false;
@@ -434,6 +459,7 @@ impl Shell {
 
     /// Keep old rows painted until Latest delivers this edit's result.
     pub fn changed(&mut self, tx: &mut Tx) {
+        self.calendar_interacted = true;
         self.cancel_preview_reveal();
         if self.query_mode == QueryMode::Bar
             && self.supports_multiline_query()
@@ -477,7 +503,23 @@ impl Shell {
             self.scroll(tx);
         }
         let completed = self.collect(Some(tx));
+        let mut calendar_updated = false;
+        if self.visible
+            && let Some(calendar) = &self.calendar
+        {
+            calendar.tick();
+            if self.stack.is_empty()
+                && self.is_search_current()
+                && self.calendar_version != calendar.version()
+            {
+                self.project_root();
+                self.sync_inline_args(Some(tx));
+                self.scroll(tx);
+                calendar_updated = true;
+            }
+        }
         let updated = self.favicons.collect()
+            || calendar_updated
             || self.images_changed.swap(false, Ordering::Relaxed)
             || changed
             || completed.is_some()

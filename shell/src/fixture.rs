@@ -150,6 +150,39 @@ impl View for Notebook {
     }
 }
 
+pub(crate) fn calendar(s: &mut crate::Shell, streamer: bool) {
+    let now = crate::calendar::now();
+    let event = |title: &str, start, links: &str| sigil_calendar::Event {
+        id: title.into(),
+        title: title.into(),
+        start,
+        end: start + 1800,
+        all_day: false,
+        cancelled: false,
+        declined: false,
+        url: None,
+        location: None,
+        notes: Some(links.into()),
+    };
+    s.calendar = Some(crate::calendar::Calendar::fixture(vec![
+        event(
+            "Design review",
+            now - 300,
+            "https://meet.google.com/abc-defg-hij",
+        ),
+        event(
+            "Project kickoff",
+            now + 240,
+            "https://zoom.us/j/123456789 https://zoom.us/j/987654321",
+        ),
+    ]));
+    s.streamer = streamer;
+    if streamer {
+        s.seed = Some(seed_clipboard);
+    }
+    s.shown();
+}
+
 pub(crate) fn history(shell: &mut crate::Shell, streamer: bool, seed: fn(&crate::Shell)) {
     shell.registry.start();
     shell.shown();

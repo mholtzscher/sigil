@@ -203,7 +203,8 @@ fn aws_settings_layout_across_window_sizes() {
                     .any(|e| !e.exiting && e.text.as_deref() == Some("Settings")),
                 !compact
             );
-            assert_eq!(rt.state.pages.len(), 13);
+            assert_eq!(rt.state.pages.len(), 3 + PLUGINS.len());
+            assert!(rt.state.pages.iter().any(|page| page.id == "calendar"));
             for page in &rt.state.pages {
                 let [x, y, w, h] = rect(&format!("page-{}", page.id));
                 assert!(

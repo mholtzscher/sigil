@@ -39,6 +39,17 @@ To turn off a plugin in `config.toml`, set `enabled = false` under `[plugins.<id
 
 Sigil keeps your saved data and restores your shortcuts when you turn the plugin back on.
 
+## Join a meeting on macOS
+
+Calendar is off by default. Open **Settings → Calendar**, turn on **Enabled**, and allow calendar access.
+On macOS 14 or later, choose **Full Access**. Sigil needs this permission to read events across all accounts
+synced to Apple Calendar. It never edits events. If you denied access, change it in
+**System Settings → Privacy & Security → Calendars**.
+
+Open Sigil to see ongoing calls first, followed by meetings starting in the next 30 minutes.
+Type a title or provider to filter calls from Slack Huddles, Google Meet, Microsoft Teams, or Zoom.
+Select a call and press Enter to join. Streamer mode hides meetings.
+
 ## GitHub
 
 Open **Search Repositories** to find your repositories. **Pull Requests** shows open pull requests you created, those assigned to you, and those awaiting your review. In root search, type `github` to list both commands. Use `gh <terms>` to filter repositories or `gh pr <terms>` to filter pull requests.

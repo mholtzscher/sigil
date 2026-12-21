@@ -7,8 +7,8 @@ Name: Sigil (renamed from "launcher" 2026-12-18; clean break, no data migration)
 
 A keyboard-driven launcher on Rune (Rust GPU UI, https://github.com/anomalyco/rune, pinned rev
 e3d4646fecabbf0f40554cc13dc5ba7749964a4d; local read-only clone at /tmp/opencode/rune-eval/rune).
-macOS primary, Linux secondary. Planned plugins: apps, clipboard history, gif search, quicklinks,
-scripts (custom shell scripts/integrations), emoji. Slice 1 builds: core + shell + apps plugin.
+macOS primary, Linux secondary. Plugins: Apps, AWS Environments, Calendar (macOS only), Clipboard History,
+Dev Tools, Emoji, GIF search, GitHub, Processes, Quicklinks, and Scripts. Slice 1 builds: core + shell + apps plugin.
 
 ## Architecture
 - One Rust `Plugin` trait. Plugins return DATA (Items, Actions, Effects, Screens), never Rune elements.
@@ -387,7 +387,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   symbol tile (no image thumbnails); the detail pane shows "Hidden in streamer mode" instead of markdown/image, metadata
   rows stay.
 - Search stays enabled in streamer mode (user decision 2026-12-18, replacing the earlier "search disabled" rule):
-  queries still filter sensitive items, and matching items stay masked. Sensitive items are not excluded from root search.
+  queries still filter sensitive items, and matching items stay masked. The shell omits Calendar rows entirely.
 - Query masking (user decision 2026-12-18): while streamer mode is on, in any view whose screen contains sensitive
   items, the search field renders the typed query as "•" per character (input, caret and editing still work; the real
   text is still sent to set_query). Root search text stays visible.
@@ -803,9 +803,8 @@ systemd to restart only when the service’s `MainPID` matches Sigil.
 
 When updates are enabled and an update is staged, the shell pins “Restart to
 Update Sigil (vX)” once above recent items in the root list for an empty or
-whitespace-only query. The shell selects this first row by default, so pressing
-Enter on an empty query restarts Sigil to apply the update. Typed queries use
-normal search ranking.
+whitespace-only query. The update is the default selection unless Calendar shows a meeting above it.
+Typed queries remove the pin.
 
 Streamer mode, updates and launch at login share one catalog slot. Disabling updates
 leaves login controls available in desktop release builds.
@@ -855,16 +854,17 @@ after 10 s if enabled.
 ## Plugin enable switch (approved 2026-12-19)
 
 The shell prepends an **Enabled** switch (`FieldKind::Toggle`) to each plugin's settings schema.
-Apps and Processes have only this switch. The built-in `sigil` plugin stays enabled so Settings, Quit,
+Apps, Calendar, and Processes have only this switch. The built-in `sigil` plugin stays enabled so Settings, Quit,
 Check for Updates, streamer mode, and launch at login remain available.
 
 In `config.toml`, `enabled = false` under `[plugins.<id>]` turns the plugin off.
-Direct edits take effect at the next launch. A missing key means
-enabled. A non-boolean value is a section error. The shell reads and removes the key before the
+Direct edits take effect at the next launch. A missing key enables every plugin except Calendar.
+Calendar requires explicit `enabled = true`. Missing, invalid, or reset settings leave it off.
+A non-boolean value is a section error. The shell reads and removes the key before the
 plugin decodes the remaining fields, so plugin crates and their `Settings` structs stay unchanged.
-`[plugins.apps]` and `[plugins.processes]` accept only `enabled`.
+`[plugins.apps]`, `[plugins.calendar]`, and `[plugins.processes]` accept only `enabled`.
 You can turn off a plugin even if its section has an error. The switch normally writes only
-`enabled`. For Apps and Processes, it rewrites a broken section and drops unsupported keys.
+`enabled`. For Apps, Calendar, and Processes, it rewrites a broken section and drops unsupported keys.
 
 At startup, the shell builds the `Disabled` placeholder with an empty manifest for each disabled
 plugin. Turning the switch off calls `Registry::replace` to install the same placeholder immediately
@@ -996,3 +996,25 @@ the plugin back on, just as it does at startup.
 - Favicons share one HTTP agent, bound worker concurrency to 2 in-flight jobs and 32 pending origins (evicting oldest pending reservations on overflow), and release reservations via a `Drop` guard on spawn failure or panic.
 - Heavy plugin list views (`plugins/clipboard`, `plugins/github`, `plugins/scripts`) filter and rank the full catalog first, then cap materialized rows at 200 shared across sections.
 - Clipboard keeps saved `Entry` previews compact (320-byte text prefix, 4 KiB search text, exact `text_len` metadata) and loads full text/HTML from SQLite off the UI thread (copy/paste on worker, 8 KiB detail preview via `View::selected` + `Latest`, keeping `View::detail` pure). Incognito PNG bytes are bounded to 128 MiB with oldest-first image eviction.
+
+## Calendar quick join (approved 2026-12-21)
+
+The shell injects a read-only EventKit provider into Calendar. Only an explicit enable in
+**Settings → Calendar** can prompt for access. macOS 13 requires calendar access and macOS 14+
+requires full access to read events. For blocked access, Settings points to
+**System Settings → Privacy & Security → Calendars**. Linux returns no meetings.
+
+A serial worker checks access before reading all synced calendars at startup, on panel show,
+and every 60 seconds while visible. The shell coalesces reads and discards stale completions.
+Denial, failure, disable, or stop clears the in-memory snapshot.
+
+The shell prepends meetings to the root display without changing `root_hits`, ranking, or result limits.
+Ongoing meetings precede those starting within 30 minutes. Each distinct supported link per occurrence
+gets a row. The displayed query filters titles and providers by case-insensitive substring.
+The first meeting is the initial selection. A late first read can select it only before user interaction.
+Refresh preserves the selected item by identity and falls back to the first row if it disappears.
+
+Enter rechecks the root view, streamer mode, active instance, access, opaque destination key, and time.
+The shell opens the selected URL once and hides on success. Failure shows only "Couldn't open meeting".
+Sigil never logs event data or records meeting usage. See the [Calendar specification](../specs/calendar-quick-join.md)
+for link formats and occurrence identity.
