@@ -15,30 +15,37 @@ fn entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> + use<> {
 
 pub(crate) fn bundles(roots: &[PathBuf]) -> Vec<Item> {
     let mut seen = HashSet::new();
-    roots
-        .iter()
-        .flat_map(|dir| entries(dir))
-        .filter_map(|entry| {
+    let mut items = Vec::new();
+    let mut pending: Vec<_> = roots.iter().rev().cloned().collect();
+    while let Some(dir) = pending.pop() {
+        for entry in entries(&dir) {
             let path = entry.path();
-            if path.extension()? != "app" || !path.is_dir() || !seen.insert(path.clone()) {
-                return None;
+            if path.extension().is_none_or(|ext| ext != "app") {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    pending.push(path);
+                }
+                continue;
             }
-            let key = path.to_str()?;
-            Some(
-                Item::new(
-                    key,
-                    path.file_stem()?.to_str()?,
-                    Action::new("Open", Effect::Open(path.clone())),
-                )
-                .icon(Icon::App(path.clone()))
-                .action(
-                    Action::new("Show in Finder", Effect::Reveal(path.clone()))
-                        .shortcut(Shortcut("cmd+enter")),
-                )
-                .action(copy_path(key)),
-            )
-        })
-        .collect()
+            if !path.is_dir() || !seen.insert(path.clone()) {
+                continue;
+            }
+            let (Some(key), Some(title)) =
+                (path.to_str(), path.file_stem().and_then(|s| s.to_str()))
+            else {
+                continue;
+            };
+            items.push(
+                Item::new(key, title, Action::new("Open", Effect::Open(path.clone())))
+                    .icon(Icon::App(path.clone()))
+                    .action(
+                        Action::new("Show in Finder", Effect::Reveal(path.clone()))
+                            .shortcut(Shortcut("cmd+enter")),
+                    )
+                    .action(copy_path(key)),
+            );
+        }
+    }
+    items
 }
 
 pub(crate) fn desktop_id(root: &Path, path: &Path) -> Option<String> {

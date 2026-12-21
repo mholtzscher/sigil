@@ -28,29 +28,43 @@ fn check_copy(item: &Item, path: &Path) {
 #[test]
 fn bundles_keep_distinct_paths_and_stop_at_bundle_boundary() {
     let tmp = Temp::new();
+    let root = tmp.0.path();
+    let motiv = "Shure/MOTIV Mix/MOTIV Mix.app";
     for dir in [
         "Editor.app/Contents/Helper.app",
         "Utilities/Editor.app",
+        motiv,
         "Other",
     ] {
-        fs::create_dir_all(tmp.0.path().join(dir)).unwrap();
+        fs::create_dir_all(root.join(dir)).unwrap();
     }
     tmp.write("file.app", "");
-    assert_eq!(scan::bundles(&[tmp.0.path().to_owned()]).len(), 1);
-    let items = scan::bundles(&[tmp.0.path().to_owned(), tmp.0.path().join("Utilities")]);
-    assert_eq!(items.len(), 2);
-    for item in items {
-        let path = Path::new(item.key.as_str());
-        assert_eq!(item.title, "Editor");
-        assert!(matches!(&item.icon,Icon::App(p) if p==path));
-        let actions: Vec<_> = item.actions.iter().collect();
-        assert_eq!(actions.len(), 3);
-        assert_eq!(actions[0].title, "Open");
-        assert!(matches!(&actions[0].run, Run::Effect(Effect::Open(p)) if p==path));
-        assert_eq!(actions[1].title, "Show in Finder");
-        assert_eq!(actions[1].shortcut, Some(Shortcut("cmd+enter")));
-        assert!(matches!(&actions[1].run,Run::Effect(Effect::Reveal(p)) if p==path));
-        check_copy(&item, path);
+    let expected = [
+        root.join("Editor.app"),
+        root.join(motiv),
+        root.join("Utilities/Editor.app"),
+    ];
+    for roots in [
+        vec![root.to_owned()],
+        vec![root.to_owned(), root.join("Utilities")],
+    ] {
+        let items = scan::bundles(&roots);
+        let mut paths: Vec<_> = items.iter().map(|i| Path::new(i.key.as_str())).collect();
+        paths.sort();
+        assert_eq!(paths, expected);
+        for item in items {
+            let path = Path::new(item.key.as_str());
+            assert_eq!(item.title, path.file_stem().unwrap().to_str().unwrap());
+            assert!(matches!(&item.icon,Icon::App(p) if p==path));
+            let actions: Vec<_> = item.actions.iter().collect();
+            assert_eq!(actions.len(), 3);
+            assert_eq!(actions[0].title, "Open");
+            assert!(matches!(&actions[0].run, Run::Effect(Effect::Open(p)) if p==path));
+            assert_eq!(actions[1].title, "Show in Finder");
+            assert_eq!(actions[1].shortcut, Some(Shortcut("cmd+enter")));
+            assert!(matches!(&actions[1].run,Run::Effect(Effect::Reveal(p)) if p==path));
+            check_copy(&item, path);
+        }
     }
 }
 
