@@ -148,7 +148,14 @@ fn installed_version_survives_settings_actions() {
         gens::constant_from([Updates, Stable, Dev, Check]),
         gens::constant_from([Streamer, Notice, Broken, Reload, Resize]),
     ]);
-    let mut prop = property((versions(), gens::vec(op, 1..=12)), exercise);
+    // Cover the page-dependent actions together so Tear rarely needs another 100 runs.
+    let on_updates = gens::vec(op.clone(), 1..=6).map(|tail| {
+        let mut ops = vec![Updates, Resize, Notice, Streamer, Broken, Reload];
+        ops.extend(tail);
+        ops
+    });
+    let sequences = gens::one_of([gens::vec(op, 1..=12), on_updates]);
+    let mut prop = property((versions(), sequences), exercise);
     for label in [
         "page",
         "updates",
