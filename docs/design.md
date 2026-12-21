@@ -395,7 +395,9 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   selected sensitive item's hidden preview in the active view. Sensitive rows and masked queries stay masked.
   Require a fresh physical press while the preview is eligible. Holding Alt as part of the opening shortcut
   never starts a preview. Release, other input, navigation, a mode or selection change, hiding the panel,
-  or loss of focus ends the hold. Showing a preview again requires another press.
+  or loss of focus ends the hold. Pointer presses anywhere and wheel scrolling outside the preview count
+  as other input. Passive pointer movement and scrolling inside the preview to read long clips keep
+  the hold active. Showing a preview again requires another press.
 - Actions (Paste/Copy) still work on masked items.
 - Auto-enable while the screen is shared/recorded: LATER slice (best effort, macOS detection research needed).
   Related idea for later: Rune's WindowSpec::exclude_from_capture to hide the panel from capture entirely.

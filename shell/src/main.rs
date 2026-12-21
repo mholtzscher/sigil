@@ -134,6 +134,9 @@ fn spec() -> AppSpec<Shell> {
             ("clipboard-text-streamer", |s| {
                 fixture::history(s, true, fixture::seed_clipboard)
             }),
+            ("clipboard-long-streamer", |s| {
+                fixture::history(s, true, fixture::seed_long_clipboard)
+            }),
         ],
         ..AppSpec::new(
             "Sigil",

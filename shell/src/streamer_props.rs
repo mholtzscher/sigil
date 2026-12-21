@@ -293,6 +293,88 @@ fn view_privacy() {
 }
 
 #[tear_pbt::test]
+fn pointer_privacy() {
+    use rune::WheelEvent;
+    let report = property(
+        (
+            gens::constant_from(["query", "history-preview", "Source", "footer-actions"]),
+            gens::bool(),
+            gens::bool(),
+        ),
+        |cx, (target, press, same_frame)| {
+            let mut rt = crate::launcher().headless_runtime(SIZE, Env::new(true, 1.));
+            rt.update(|s, _| fixture::history(s, true, fixture::seed_long_clipboard));
+            rt.frame(0.);
+            rt.key(Key::Text("PROJECT".into()).into());
+            rt.frame(0.02);
+            let check = |rt: &mut rune::Runtime<Shell>, visible| {
+                rt.frame(0.02);
+                let tree = format!("{:?}", rt.accessibility_json());
+                assert!(tree.contains("Text ••••••") && !tree.contains("PROJECT"));
+                assert_eq!(rt.state.list.selected().unwrap().data.title, "Text ••••••");
+                assert_eq!(tree.contains("Project handoff"), visible);
+                assert_eq!(rt.state.preview_hold.is_some(), visible);
+            };
+            let (x, y) = if target == "Source" {
+                let [x, y, w, h] = rt
+                    .elements()
+                    .iter()
+                    .find(|e| e.text.as_deref() == Some(target))
+                    .unwrap()
+                    .rect;
+                (x + w / 2., y + h / 2.)
+            } else {
+                rt.find(target).unwrap()
+            };
+            cx.collect(format!("{target} press={press} same_frame={same_frame}"));
+            alt(&mut rt, Code::AltLeft, true);
+            if !same_frame {
+                rt.pointer_move(x, y);
+                check(&mut rt, true);
+            }
+            if press {
+                rt.pointer_down(x, y);
+                check(&mut rt, false);
+                rt.pointer_up(x, y);
+            } else {
+                rt.wheel_event(WheelEvent::new(0., -48.).at(x, y).mods(Mods::ALT));
+            }
+            flags(&mut rt, Mods::ALT);
+            check(&mut rt, !press && target == "history-preview");
+            if press && target == "footer-actions" {
+                assert!(rt.find("actions").is_some());
+                rt.key(Key::Escape.into());
+                check(&mut rt, false);
+            }
+            alt(&mut rt, Code::AltLeft, false);
+            check(&mut rt, false);
+            alt(&mut rt, Code::AltLeft, true);
+            check(&mut rt, true);
+            let line_y = |rt: &rune::Runtime<Shell>| {
+                rt.elements()
+                    .iter()
+                    .find(|e| {
+                        e.text
+                            .as_deref()
+                            .is_some_and(|t| t.contains("Project handoff"))
+                    })
+                    .unwrap()
+                    .rect[1]
+            };
+            let before = line_y(&rt);
+            let (x, y) = rt.find("history-preview").unwrap();
+            rt.wheel_event(WheelEvent::new(0., -48.).at(x, y).mods(Mods::ALT));
+            check(&mut rt, true);
+            assert!(line_y(&rt) < before, "long clip must scroll");
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+    eprintln!("{} runs: {:?}", report.runs, report.statistics);
+}
+
+#[tear_pbt::test]
 fn empty_history_query_privacy() {
     let report = property(
         gens::vec(gens::constant_from(["§xyz", "私密", "🦆🔏"]), 1..=3),

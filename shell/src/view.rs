@@ -334,7 +334,7 @@ fn actions(item: &Item, selected: usize) -> El {
 }
 
 /// The editor retains keyboard focus while either list is navigated.
-pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
+pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
     let empty = Query::new(&s.input.text).is_empty();
     let frame = s.stack.last();
     let title = frame.map(|f| f.view.title());
@@ -349,6 +349,39 @@ pub(crate) fn panel(s: &Shell, _: &mut Cx<Shell>) -> El {
         .border(1., Color::WHITE.alpha(0.16))
         .child(query_header(s))
         .child(divider().key("header-divider"));
+    // Alt and pointer input can arrive before the next render.
+    if s.streamer
+        && let Some(frame) = frame.filter(|f| f.preview.is_some())
+    {
+        let detail = cx.window_layout("detail");
+        let preview = if frame.is_history() {
+            cx.window_layout("history-preview")
+        } else {
+            detail
+        };
+        panel = panel
+            .on_any_press(|s: &mut Shell, _, _, tx| {
+                if s.preview_hold.is_some() {
+                    s.cancel_preview_reveal();
+                } else {
+                    tx.live_only();
+                }
+            })
+            .on_wheel(move |s: &mut Shell, event, tx| {
+                let inside = |[x, y, w, h]: [f32; 4]| {
+                    (x..x + w).contains(&event.x) && (y..y + h).contains(&event.y)
+                };
+                if s.preview_hold.is_none()
+                    || (detail.is_some_and(inside) && preview.is_some_and(inside))
+                {
+                    return false;
+                }
+                s.cancel_preview_reveal();
+                // Commit the mask and let Rune route this same delta to the scroll view.
+                tx.release_wheel_owner();
+                true
+            });
+    }
     let mut footer = row().key("footer").h(42.).px(20.).center_y().gap(16.);
     if s.streamer {
         if frame.is_some_and(|f| f.is_history() || f.preview.is_some()) {
