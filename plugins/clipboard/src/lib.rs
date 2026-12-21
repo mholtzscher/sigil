@@ -166,22 +166,61 @@ impl Drop for Drainer {
 }
 impl Drainer {
     fn run(mut self, host: Host) {
+        let mut missing = Vec::<std::path::PathBuf>::new();
+        let mut processed = 0usize;
         loop {
             let mut queue = self.inner.queue();
             let Some(job) = queue.jobs.pop_front() else {
+                // Yield to user actions between images, decoding outside both locks.
+                if !self.inner.stopped.load(Ordering::Acquire)
+                    && let Some(path) = missing.pop()
+                {
+                    drop(queue);
+                    if let Err(err) = self.inner.backfill(&path) {
+                        eprintln!("Clipboard thumbnail: {err}");
+                    }
+                    // Publish the newest rows early, then grow batches to avoid
+                    // cloning the whole history per image. User jobs also publish.
+                    processed += 1;
+                    if (missing.is_empty() || (processed >= 8 && processed.is_power_of_two()))
+                        && let Ok(slot) = self.inner.store.lock()
+                        && let Some(store) = slot.as_ref()
+                    {
+                        *self.inner.snapshot() = store.snapshot();
+                        drop(slot);
+                        host.wake();
+                    }
+                    continue;
+                }
                 queue.running = false;
                 self.armed = false;
                 return;
             };
             drop(queue);
+            let start = matches!(job, Job::Start);
             if let Err(err) = self.inner.apply(job, &host) {
                 eprintln!("Clipboard history: {err}");
+            } else if start
+                && let Ok(slot) = self.inner.store.lock()
+                && let Some(store) = slot.as_ref()
+            {
+                missing = store.missing_thumbnails();
             }
         }
     }
 }
 
 impl Inner {
+    fn backfill(&self, path: &std::path::Path) -> store::Result<()> {
+        let bytes = store::regenerate(path)?;
+        let mut slot = self.store.lock().map_err(|_| "store poisoned")?;
+        if !self.stopped.load(Ordering::Acquire)
+            && let Some(store) = slot.as_mut()
+        {
+            store.install_thumbnail(path, &bytes)?;
+        }
+        Ok(())
+    }
     // Snapshots are immutable and queue operations preserve FIFO order.
     // Never reuse a poisoned store: its privacy state may be inconsistent.
     fn snapshot(&self) -> std::sync::MutexGuard<'_, Snapshot> {

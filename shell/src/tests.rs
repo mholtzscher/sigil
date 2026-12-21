@@ -1111,7 +1111,7 @@ fn clipboard_preview_stays_put_across_streamer_toggles() {
 
 #[tear_pbt::test]
 fn clipboard_previews_survive_rapid_navigation() {
-    use sigil_core::{Event, Icon, ImageSrc};
+    use sigil_core::{Event, ImageSrc};
     use tear_pbt::prelude::*;
 
     property(gens::vec(gens::bool(), 1..=6), |_, moves| {
@@ -1131,14 +1131,17 @@ fn clipboard_previews_survive_rapid_navigation() {
         for down in moves {
             press(&mut rt, if down { Key::Down } else { Key::Up });
             let list = &rt.state.list;
+            let frame = rt.state.stack.last().unwrap();
+            let cache = rt.state.icons.as_ref().unwrap();
             for (i, hit) in list.hits.iter().enumerate() {
                 if i.abs_diff(list.index) > 1 {
                     continue;
                 }
-                let Icon::Image(ImageSrc::File(path)) = &hit.data.icon else {
+                let detail = frame.view.detail(&hit.item.key).unwrap();
+                let Some(ImageSrc::File(path)) = detail.image else {
                     panic!("expected saved image")
                 };
-                let preview = || rt.state.icons.as_ref().unwrap().file_scaled(path, 385., 2.);
+                let preview = || cache.file_scaled(&path, 385., 2.);
                 let size = preview().wait().unwrap();
                 assert_eq!(preview().size(), Some(size), "cold preview at {i}");
             }
@@ -1180,12 +1183,16 @@ fn clipboard_detail_shows_thumbnail_until_full_image_is_ready() {
     press(&mut rt, Key::Text("clipboard history".into()));
     press(&mut rt, Key::Enter);
 
-    let Icon::Image(ImageSrc::File(path)) = &rt.state.list.hits[1].data.icon else {
+    let hit = &rt.state.list.hits[1];
+    let Icon::Image(ImageSrc::File(thumbnail_path)) = &hit.data.icon else {
+        panic!("expected saved thumbnail")
+    };
+    let frame = rt.state.stack.last().unwrap();
+    let Some(ImageSrc::File(path)) = frame.view.detail(&hit.item.key).unwrap().image else {
         panic!("expected saved clipboard image")
     };
-    let path = path.clone();
     let cache = rt.state.icons.as_ref().unwrap();
-    let thumbnail = cache.file_scaled(&path, 28., 2.);
+    let thumbnail = cache.file_scaled(thumbnail_path, 28., 2.);
     let full = cache.file_scaled(&path, 385., 2.);
     thumbnail.wait().unwrap();
     full.wait().unwrap();
@@ -1245,7 +1252,7 @@ fn clipboard_image_sources_and_masking() {
             (0, ImageSrc::Bytes { id, .. }, Some(ImageSrc::Bytes { id: preview, .. })) => {
                 assert_ne!(*id, preview)
             }
-            (1, ImageSrc::File(path), Some(ImageSrc::File(preview))) => assert_eq!(*path, preview),
+            (1, ImageSrc::File(path), Some(ImageSrc::File(preview))) => assert_ne!(*path, preview),
             _ => panic!("unexpected image source"),
         }
     }

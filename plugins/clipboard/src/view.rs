@@ -65,6 +65,11 @@ impl Entry {
     }
     fn image(&self, thumbnail: bool) -> Option<ImageSrc> {
         if let Some(path) = &self.path {
+            let path = if thumbnail {
+                self.thumbnail_path.as_ref().unwrap_or(path)
+            } else {
+                path
+            };
             return Some(ImageSrc::File(path.clone()));
         }
         // First eight bytes of the decoded-pixel SHA-256, in big-endian order.

@@ -27,6 +27,7 @@ pub(super) struct Entry {
     pub text_truncated: bool,
     pub search: Arc<str>,
     pub path: Option<PathBuf>,
+    pub thumbnail_path: Option<PathBuf>,
     pub thumbnail: Option<Arc<[u8]>>,
     pub image_size: u64,
     pub dimensions: Option<(u32, u32)>,
@@ -36,6 +37,7 @@ pub(super) struct Entry {
 pub(super) struct Store {
     db: Connection,
     images: PathBuf,
+    thumbnails: Option<PathBuf>,
     pub private: bool,
     serial: i64,
     saved: Vec<Entry>,
@@ -48,6 +50,9 @@ fn private_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     builder.mode(0o700);
     builder.recursive(true).create(path)?;
+    if !path.symlink_metadata()?.is_dir() {
+        return Err("Expected a regular clipboard directory".into());
+    }
     #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     Ok(())
@@ -169,10 +174,18 @@ impl Thumbnail {
 struct Decoded {
     hash: String,
     dimensions: (u32, u32),
-    thumbnail: Option<Arc<[u8]>>,
+    thumbnail: Arc<[u8]>,
 }
 
-fn decode_image(bytes: &[u8], private: bool) -> Result<Decoded> {
+pub(super) fn regenerate(path: &Path) -> Result<Arc<[u8]>> {
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() || metadata.len() > super::IMAGE_LIMIT as u64 {
+        return Err("Invalid clipboard image".into());
+    }
+    Ok(decode_image(&fs::read(path)?)?.thumbnail)
+}
+
+fn decode_image(bytes: &[u8]) -> Result<Decoded> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder.read_info()?;
@@ -186,7 +199,7 @@ fn decode_image(bytes: &[u8], private: bool) -> Result<Decoded> {
 
     // Normalize to RGBA16, retaining low bits and treating e.g. 8-bit 0xab
     // and 16-bit 0xabab as the same sample.
-    let mut thumbnail = private.then(|| Thumbnail::new(width, height));
+    let mut thumbnail = Thumbnail::new(width, height);
     let mut y = 0;
     let mut rgba = Vec::new();
     let mut hash_row = |row: &[u8]| -> Result<()> {
@@ -215,10 +228,8 @@ fn decode_image(bytes: &[u8], private: bool) -> Result<Decoded> {
             };
             rgba.extend_from_slice(channels.as_flattened());
         }
-        if let Some(thumb) = &mut thumbnail {
-            thumb.add_row(&rgba, y, width, height);
-            y += 1;
-        }
+        thumbnail.add_row(&rgba, y, width, height);
+        y += 1;
         digest.update(&rgba);
         Ok(())
     };
@@ -242,7 +253,7 @@ fn decode_image(bytes: &[u8], private: bool) -> Result<Decoded> {
     Ok(Decoded {
         hash: format!("{:x}", digest.finalize()),
         dimensions: (width, height),
-        thumbnail: thumbnail.map(Thumbnail::encode).transpose()?,
+        thumbnail: thumbnail.encode()?,
     })
 }
 
@@ -295,13 +306,13 @@ impl Entry {
         }
     }
 
-    fn capture(clip: Clip, now: i64, private: bool) -> Result<Option<Self>> {
+    fn capture(clip: Clip, now: i64) -> Result<Option<Self>> {
         let mut thumbnail = None;
         let mut dimensions = None;
         let (kind, hash) = if let Some(bytes) = &clip.image_png {
-            let image = decode_image(bytes, private)?;
+            let image = decode_image(bytes)?;
             dimensions = Some(image.dimensions);
-            thumbnail = image.thumbnail;
+            thumbnail = Some(image.thumbnail);
             ("image", image.hash)
         } else if !clip.files.is_empty() {
             let mut digest = Sha256::new();
@@ -340,6 +351,7 @@ impl Entry {
             dimensions,
             thumbnail,
             path: None,
+            thumbnail_path: None,
             created: now,
             used: now,
         }))
@@ -347,10 +359,40 @@ impl Entry {
 }
 
 impl Store {
+    pub fn missing_thumbnails(&self) -> Vec<PathBuf> {
+        if self.thumbnails.is_none() {
+            return vec![];
+        }
+        self.saved
+            .iter()
+            .rev()
+            .filter(|entry| entry.thumbnail_path.is_none())
+            .filter_map(|entry| entry.path.clone())
+            .collect()
+    }
+
+    pub fn install_thumbnail(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let Some(entry) = self
+            .saved
+            .iter_mut()
+            .find(|e| e.path.as_deref() == Some(path))
+        else {
+            return Ok(());
+        };
+        let Some(dir) = &self.thumbnails else {
+            return Ok(());
+        };
+        let target = dir.join(format!("{}.png", entry.hash));
+        write_image(&target, bytes)?;
+        entry.thumbnail_path = Some(target);
+        Ok(())
+    }
     pub fn open(dir: PathBuf, settings: &Settings, now: i64) -> Result<Self> {
         let images = dir.join("images");
+        let thumbnails = dir.join("thumbnails");
         private_dir(&dir)?;
         private_dir(&images)?;
+        let thumbnails = private_dir(&thumbnails).ok().map(|()| thumbnails);
         let db = open_db(&dir)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
@@ -371,6 +413,7 @@ impl Store {
         let mut store = Self {
             db,
             images,
+            thumbnails,
             private,
             serial: 0,
             saved: vec![],
@@ -409,6 +452,7 @@ impl Store {
                 ..Default::default()
             };
             let mut path = None;
+            let mut thumbnail_path = None;
             let mut image_size = 0;
             let mut dimensions = None;
             if kind == "image" {
@@ -428,6 +472,11 @@ impl Store {
                     continue;
                 }
                 path = Some(file);
+                thumbnail_path = self
+                    .thumbnails
+                    .as_ref()
+                    .map(|dir| dir.join(format!("{hash}.png")))
+                    .filter(|cached| private_file(cached).is_ok());
                 dimensions = Some((row.get(11)?, row.get(12)?));
             }
             self.serial = self.serial.max(row.get(10)?);
@@ -441,6 +490,7 @@ impl Store {
                 search: search_text(&clip),
                 clip: Arc::new(clip),
                 path,
+                thumbnail_path,
                 thumbnail: None,
                 image_size,
                 dimensions,
@@ -454,14 +504,27 @@ impl Store {
         for id in invalid {
             self.db.execute("DELETE FROM history WHERE id=?", [id])?;
         }
-        for file in fs::read_dir(&self.images)? {
-            let path = file?.path();
-            if path.to_string_lossy().ends_with(".png.tmp")
-                || path.extension().is_some_and(|ext| ext == "png")
-                    && !self.saved.iter().any(|e| e.path.as_ref() == Some(&path))
-            {
-                fs::remove_file(path)?;
+        let retained: std::collections::HashSet<_> = self
+            .saved
+            .iter()
+            .flat_map(|e| e.path.iter().chain(&e.thumbnail_path))
+            .collect();
+        let cleanup = |dir: &Path| -> std::io::Result<()> {
+            for file in fs::read_dir(dir)? {
+                let path = file?.path();
+                if path.to_string_lossy().ends_with(".png.tmp")
+                    || path.extension().is_some_and(|ext| ext == "png") && !retained.contains(&path)
+                {
+                    fs::remove_file(path)?;
+                }
             }
+            Ok(())
+        };
+        cleanup(&self.images)?;
+        if let Some(dir) = &self.thumbnails
+            && let Err(err) = cleanup(dir)
+        {
+            eprintln!("Clipboard thumbnail cleanup failed: {err}");
         }
         Ok(())
     }
@@ -503,7 +566,7 @@ impl Store {
                 self.db.execute("UPDATE settings SET incognito=?", [on])?;
             }
             Job::Capture(clip, now) => {
-                let Some(mut entry) = Entry::capture(clip, now, self.private)? else {
+                let Some(mut entry) = Entry::capture(clip, now)? else {
                     return Ok(());
                 };
                 if let Some(index) = self.active().iter().position(|e| e.hash == entry.hash) {
@@ -570,6 +633,14 @@ impl Store {
             return Err(err.into());
         }
         entry.id = self.db.last_insert_rowid().to_string();
+        if let (Some(dir), Some(name), Some(bytes)) =
+            (&self.thumbnails, name, entry.thumbnail.take())
+        {
+            let target = dir.join(name);
+            if write_image(&target, &bytes).is_ok() {
+                entry.thumbnail_path = Some(target);
+            }
+        }
         entry.compact();
         place(&mut self.saved, entry);
         Ok(())
@@ -631,10 +702,10 @@ impl Store {
         }
         tx.commit()?;
         for e in self.saved.drain(range) {
-            if let Some(path) = e.path
-                && let Err(err) = fs::remove_file(path)
-            {
-                eprintln!("Clipboard image removal failed: {err}");
+            for path in e.path.into_iter().chain(e.thumbnail_path) {
+                if let Err(err) = fs::remove_file(path) {
+                    eprintln!("Clipboard image removal failed: {err}");
+                }
             }
         }
         Ok(())
@@ -642,6 +713,29 @@ impl Store {
 }
 fn place(entries: &mut Vec<Entry>, entry: Entry) {
     entries.insert(entries.partition_point(|e| e.used > entry.used), entry);
+}
+
+#[cfg(test)]
+#[test]
+fn blocked_thumbnail_does_not_hide_saved_history() {
+    let dir = crate::test_support::test_dir();
+    let settings = Settings::default();
+    let open = || Store::open(dir.path().into(), &settings, 1).unwrap();
+    let mut store = open();
+    store
+        .update(
+            Job::Capture(crate::view_props::image(128, 42, false), 1),
+            &settings,
+        )
+        .unwrap();
+    let thumbnail = store.saved[0].thumbnail_path.clone().unwrap();
+    let original = store.saved[0].path.clone();
+    drop(store);
+    fs::remove_file(&thumbnail).unwrap();
+    fs::create_dir(&thumbnail).unwrap();
+    let reopened = open();
+    assert_eq!(reopened.saved[0].path, original);
+    assert!(reopened.saved[0].thumbnail_path.is_none());
 }
 
 #[cfg(test)]

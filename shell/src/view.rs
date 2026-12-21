@@ -777,14 +777,16 @@ fn results(s: &Shell) -> El {
         .child(list.w(width))
         .child(el().w(1.).h_full().fill(Color::WHITE.alpha(0.1)))
         .child(pane);
-    if !s.streamer {
+    if !s.streamer
+        && let Some(frame) = s.stack.last().filter(|f| f.is_history())
+    {
         for offset in [-1, 1] {
             if let Some(index) = s.list.index.checked_add_signed(offset)
                 && let Some(hit) = s.list.hits.get(index)
-                && hit.item.plugin == sigil_core::PluginId("clipboard")
-                // Only saved rows share their source with the preview. Private originals
-                // stay out of the decode queue until selected.
-                && let Icon::Image(source @ ImageSrc::File(_)) = &hit.data.icon
+                // Saved row icons may point to thumbnails. Only warm their originals.
+                && let Icon::Image(ImageSrc::File(_)) = &hit.data.icon
+                && let Some(detail) = frame.view.detail(&hit.item.key)
+                && let Some(source @ ImageSrc::File(_)) = &detail.image
                 && let Some(image) = image_source(s, source, LIST_PREVIEW_WIDTH)
             {
                 // Rune's cache uses weak references; keep only the neighboring previews warm.

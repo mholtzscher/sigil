@@ -811,6 +811,7 @@ fn private_thumbnails_are_downscaled_and_saved_previews_stay_files() {
     };
     assert_ne!(*id, preview_id);
     assert!(Arc::ptr_eq(&preview, &png));
+    let thumbnail = data.clone();
     assert_eq!(t.images(), 0);
     assert!(t.rows().is_empty());
 
@@ -820,13 +821,49 @@ fn private_thumbnails_are_downscaled_and_saved_previews_stay_files() {
     let Icon::Image(ImageSrc::File(path)) = &item.icon else {
         panic!("expected saved thumbnail")
     };
-    assert!(path.exists());
-    assert!(
-        matches!(t.view.detail(&item.key).unwrap().image, Some(ImageSrc::File(ref p)) if p == path)
-    );
+    assert_eq!(std::fs::read(path).unwrap(), thumbnail.as_ref());
+    let Some(ImageSrc::File(full)) = t.view.detail(&item.key).unwrap().image else {
+        panic!("expected saved preview")
+    };
+    assert_ne!(path, &full);
+    assert_eq!(std::fs::read(full).unwrap(), png.as_ref());
     let hash = path.file_stem().unwrap().to_str().unwrap();
     assert_eq!(preview_id, u64::from_str_radix(&hash[..16], 16).unwrap());
     assert_eq!(t.images(), 1);
+}
+
+#[test]
+fn restart_backfills_missing_thumbnail_and_cleans_up_orphans() {
+    use std::fs;
+
+    let mut t = Test::new(Settings::default());
+    let clip = super::view_props::image(192, 42, false);
+    t.capture(clip.clone());
+    let key = t.sections()[0].items[0].key.clone();
+    let Some(ImageSrc::File(full)) = t.view.detail(&key).unwrap().image else {
+        panic!("expected saved preview")
+    };
+    let dir = t.dir.path().join("clipboard/thumbnails");
+    let thumbnail = dir.join(full.file_name().unwrap());
+    let orphan = dir.join("orphan.png");
+    let expected = fs::read(&thumbnail).unwrap();
+    fs::rename(&thumbnail, &orphan).unwrap();
+
+    for now in [102, 103] {
+        t = Test::open(t.dir, Settings::default(), now);
+        let item = &t.sections()[0].items[0];
+        assert_eq!(item.key, key);
+        assert!(matches!(&item.icon, Icon::Image(ImageSrc::File(p)) if p == &thumbnail));
+        assert!(matches!(t.view.detail(&key).unwrap().image, Some(ImageSrc::File(p)) if p == full));
+        assert_eq!(fs::read(&thumbnail).unwrap(), expected);
+        assert_eq!(fs::read(&full).unwrap(), clip.image_png.as_deref().unwrap());
+        assert!(!orphan.exists());
+    }
+    assert!(t.action("Image (192x1)", "Delete").is_empty());
+    assert!(!thumbnail.exists());
+    assert!(!full.exists());
+    let reopened = Test::open(t.dir, Settings::default(), 105);
+    assert!(reopened.rows().is_empty());
 }
 
 // Reparse through core and bridge the two clipboard field types to Serde.
