@@ -40,8 +40,71 @@ static PROCESS_TEST_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    /// Additional directories containing trusted executable scripts.
+    /// Additional trusted script directories. A leading `~` component denotes home.
     pub extra_dirs: Vec<PathBuf>,
+}
+
+fn expand_home(path: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let rest = path.strip_prefix("~").ok()?;
+    Some(home?.join(rest))
+}
+
+#[cfg(test)]
+#[tear_pbt::test]
+fn configured_home_folders_publish_scripts() {
+    use catalog_props::{Service, executable};
+    use sigil_core::Registry;
+    use tear_pbt::prelude::*;
+
+    property(
+        gens::constant_from([
+            ("~", ""),
+            ("~/tools", "tools"),
+            ("~/my tools/bin", "my tools/bin"),
+        ]),
+        |_, (configured, suffix)| {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path();
+            let folder = home.join(suffix);
+            fs::create_dir_all(&folder).unwrap();
+            let script = folder.join("hello");
+            executable(&script, "# @sigil.title Hello\n");
+            let settings = Settings {
+                extra_dirs: vec![
+                    configured.into(),
+                    "~other/bin".into(),
+                    "local/~/bin".into(),
+                    home.join("absolute"),
+                ],
+            };
+            let mut scripts = Scripts::with_home(settings, Some(home));
+            assert_eq!(
+                &scripts.dirs[1..],
+                [
+                    folder,
+                    "~other/bin".into(),
+                    "local/~/bin".into(),
+                    home.join("absolute")
+                ]
+            );
+            scripts.dirs.retain(|dir| dir.starts_with(home));
+            let plugin = Arc::new(scripts);
+            let registry =
+                Registry::new(vec![plugin.clone()], Arc::new(Service::default())).unwrap();
+            registry.start();
+            assert!(
+                plugin
+                    .state
+                    .lock()
+                    .unwrap()
+                    .entries
+                    .contains_key(script.to_str().unwrap())
+            );
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
 }
 
 /// Controls for the Scripts settings page.
@@ -286,6 +349,10 @@ impl Scripts {
     /// Scan Sigil's platform config directory's `scripts` folder plus
     /// [Settings::extra_dirs]. Missing directories are never created.
     pub fn new(settings: Settings) -> Self {
+        Self::with_home(settings, env::home_dir().as_deref())
+    }
+
+    fn with_home(settings: Settings, home: Option<&Path>) -> Self {
         let config = if cfg!(target_os = "macos") {
             None
         } else {
@@ -293,12 +360,16 @@ impl Scripts {
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
         }
-        .or_else(|| env::home_dir().map(|p| p.join(".config")));
+        .or_else(|| home.map(|p| p.join(".config")));
+        let extra_dirs = settings
+            .extra_dirs
+            .into_iter()
+            .map(|dir| expand_home(&dir, home).unwrap_or(dir));
         Self::from_dirs(
             config
                 .into_iter()
                 .map(|p| p.join("sigil/scripts"))
-                .chain(settings.extra_dirs)
+                .chain(extra_dirs)
                 .collect(),
         )
     }

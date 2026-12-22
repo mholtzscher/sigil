@@ -31,12 +31,8 @@ pub struct Process(pub Duration);
 
 pub fn working_dir(script: &Script) -> PathBuf {
     let path = Path::new(script.header.cwd.as_deref().unwrap_or("."));
-    if let Ok(rest) = path.strip_prefix("~")
-        && let Some(home) = std::env::home_dir()
-    {
-        return home.join(rest);
-    }
-    script.dir().join(path)
+    super::expand_home(path, std::env::home_dir().as_deref())
+        .unwrap_or_else(|| script.dir().join(path))
 }
 
 fn nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
