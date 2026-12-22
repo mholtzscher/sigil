@@ -11,11 +11,13 @@ const ID: PluginId = PluginId("clipboard");
 
 fn disk(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut files = vec![dir.join("history.sqlite3")];
-    files.extend(
-        fs::read_dir(dir.join("images"))
-            .unwrap()
-            .map(|f| f.unwrap().path()),
-    );
+    for folder in ["images", "thumbnails"] {
+        files.extend(
+            fs::read_dir(dir.join(folder))
+                .unwrap()
+                .map(|f| f.unwrap().path()),
+        );
+    }
     files.sort();
     files
         .into_iter()
@@ -43,6 +45,107 @@ fn plugin(clock: &Arc<AtomicI64>, age: u32, count: u32, ignore: bool) -> Arc<Cli
     Arc::new(Clipboard::with_clock(settings, move || {
         now.load(Ordering::Relaxed)
     }))
+}
+
+#[tear_pbt::test]
+fn thumbnail_backfill_across_queued_mutations() {
+    let action = gens::tuple((gens::u8_range(0..=3), gens::usize_range(0..=2)));
+    let batch = gens::tuple((gens::vec(action, 1..=5), gens::bool()));
+    property(gens::vec(batch, 1..=3), |cx, batches| {
+        let workers = Arc::new(ReloadWorkers::new());
+        let clock = Arc::new(AtomicI64::new(1_000_000));
+        let mut p = plugin(&clock, 30, 0, false);
+        let registry = Registry::new(vec![p.clone()], workers.clone()).unwrap();
+        registry.start();
+        let dir = registry.host(ID).data_dir();
+        let images = [10, 80, 200].map(|v| view_props::image(193, v, false));
+        for clip in images.iter().rev() {
+            registry.dispatch(&Event::ClipboardChanged(clip.clone()));
+        }
+        workers.drain_reverse();
+        let seed = p.0.snapshot().clone();
+        assert_eq!(seed.len(), images.len());
+        let thumbnails: Vec<_> = seed
+            .iter()
+            .map(|e| fs::read(e.thumbnail_path.as_ref().unwrap()).unwrap())
+            .collect();
+        let mut expected = vec![0, 1, 2];
+        for (actions, stop) in batches {
+            let before = p.0.snapshot().clone();
+            for e in before.iter() {
+                fs::remove_file(e.thumbnail_path.as_ref().unwrap()).unwrap();
+            }
+            p = plugin(&clock, 30, 0, false);
+            registry.replace(p.clone()).unwrap();
+            let host = registry.host(ID);
+            let committed = expected.clone();
+            let mut targets: Vec<_> = before.iter().zip(&committed).collect();
+            for (op, i) in actions {
+                match op {
+                    0 | 1 => {
+                        cx.collect(if expected.contains(&i) {
+                            "reorder"
+                        } else {
+                            "capture"
+                        });
+                        registry.dispatch(&Event::ClipboardChanged(images[i].clone()));
+                        expected.retain(|&j| j != i);
+                        expected.insert(0, i);
+                    }
+                    2 if !targets.is_empty() => {
+                        cx.collect("delete");
+                        let (row, &image) = targets.remove(i % targets.len());
+                        p.0.submit(&host, Job::Delete(row.id.clone()));
+                        expected.retain(|&j| j != image);
+                    }
+                    3 => {
+                        cx.collect("clear");
+                        p.0.submit(&host, Job::Clear);
+                        expected.clear();
+                        targets.clear();
+                    }
+                    _ => {}
+                }
+            }
+            let mut stale = vec![];
+            if stop {
+                cx.collect("stop before drain");
+                stale = workers.take();
+                p = plugin(&clock, 30, 0, false);
+                registry.replace(p.clone()).unwrap();
+                expected = committed;
+            }
+            workers.drain_reverse();
+            let rows = p.0.snapshot().clone();
+            assert_eq!(rows.len(), expected.len());
+            for (row, &i) in rows.iter().zip(&expected) {
+                let original = row.path.as_ref().unwrap();
+                let thumb = row
+                    .thumbnail_path
+                    .as_ref()
+                    .expect("missing backfilled thumbnail");
+                assert_eq!(original, seed[i].path.as_ref().unwrap());
+                assert_eq!(thumb, seed[i].thumbnail_path.as_ref().unwrap());
+                assert_eq!(
+                    fs::read(original).unwrap(),
+                    images[i].image_png.as_deref().unwrap()
+                );
+                assert_eq!(fs::read(thumb).unwrap(), thumbnails[i]);
+            }
+            for folder in ["images", "thumbnails"] {
+                assert_eq!(fs::read_dir(dir.join(folder)).unwrap().count(), rows.len());
+            }
+            for job in stale {
+                let files = disk(&dir);
+                job();
+                assert!(files == disk(&dir), "retired backfill changed disk");
+            }
+        }
+    })
+    .runs(32)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
 }
 
 #[tear_pbt::test]
@@ -226,6 +329,103 @@ fn history_across_replacements() {
         assert_eq!(restart.0.enabled.load(Ordering::Acquire), private);
     })
     .runs(32)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn startup_defers_cache_validation_and_reuses_valid_files() {
+    property(gens::vec(gens::bool(), 1..=4), |_, stops| {
+        let workers = Arc::new(ReloadWorkers::new());
+        let clock = Arc::new(AtomicI64::new(1));
+        let p = plugin(&clock, 30, 0, false);
+        let registry = Registry::new(vec![p.clone()], workers.clone()).unwrap();
+        let host = registry.host(ID);
+        registry.start();
+        registry.dispatch(&Event::ClipboardChanged(view_props::image(97, 1, false)));
+        workers.drain_reverse();
+        let seed = p.0.snapshot().clone();
+        let original = seed[0].path.as_ref().unwrap();
+        let cache = seed[0].thumbnail_path.as_ref().unwrap();
+        let valid = fs::read(cache).unwrap();
+        p.stop();
+        // A cache hit must work even when regeneration would fail.
+        fs::write(original, b"broken original").unwrap();
+        for stop in stops.into_iter().chain([false]) {
+            let next = plugin(&clock, 30, 0, false);
+            next.0.apply(Job::Start, &host).unwrap();
+            let first = next.0.snapshot().clone();
+            assert_eq!(first[0].path.as_ref(), Some(original));
+            assert!(first[0].thumbnail_path.is_none());
+            assert_eq!(fs::read(cache).unwrap(), valid);
+            let mut jobs = next
+                .0
+                .store
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .thumbnail_jobs();
+            assert_eq!(jobs.len(), 1);
+            if stop {
+                fs::write(cache, b"invalid").unwrap();
+                next.stop();
+                next.0.backfill(jobs.pop().unwrap()).unwrap();
+                assert!(next.0.snapshot().is_empty());
+                assert_eq!(fs::read(cache).unwrap(), b"invalid");
+                fs::write(cache, &valid).unwrap();
+            } else {
+                next.0.backfill(jobs.pop().unwrap()).unwrap();
+                let slot = next.0.store.lock().unwrap();
+                assert_eq!(
+                    slot.as_ref().unwrap().snapshot()[0].thumbnail_path.as_ref(),
+                    Some(cache)
+                );
+                assert_eq!(fs::read(cache).unwrap(), valid);
+            }
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn removal_rechecks_restored_thumbnail_directory() {
+    property(gens::vec(gens::u8_range(0..=2), 1..=4), |_, actions| {
+        let dir = test_support::test_dir();
+        let settings = Settings::default();
+        let open = || Store::open(dir.path().into(), &settings, 1).unwrap();
+        let cache = dir.path().join("thumbnails");
+        let hidden = dir.path().join("hidden");
+        let mut store = open();
+        for action in actions {
+            store
+                .update(Job::Capture(view_props::image(97, 1, false), 1), &settings)
+                .unwrap();
+            let rows = store.snapshot();
+            let original = rows[0].path.as_ref().unwrap();
+            let thumbnail = rows[0].thumbnail_path.as_ref().unwrap();
+            drop(store);
+            fs::rename(&cache, &hidden).unwrap();
+            fs::write(&cache, b"blocked").unwrap();
+            store = open();
+            assert!(store.snapshot()[0].thumbnail_path.is_none());
+            fs::remove_file(&cache).unwrap();
+            fs::rename(&hidden, &cache).unwrap();
+            assert!(thumbnail.is_file());
+            let job = match action {
+                0 => Job::Delete(rows[0].id.clone()),
+                1 => Job::Clear,
+                _ => Job::Prune(31 * 86400),
+            };
+            store.update(job, &settings).unwrap();
+            assert!(store.snapshot().is_empty());
+            assert!(!original.exists());
+            assert!(!thumbnail.exists());
+        }
+    })
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();

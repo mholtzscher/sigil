@@ -518,6 +518,15 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   content hash used as the shell's image-cache key.
 - Clipboard: saved images keep ImageSrc::File; incognito images (memory only) use ImageSrc::Bytes for both the row
   thumbnail and the detail preview. Streamer mode still masks both.
+- Saved rows use thumbnails up to 96 px on the longest side from `<data_dir>/thumbnails/<hash>.png`, alongside
+  the `images/` directory. At startup, Clipboard publishes history after pruning without waiting for cached
+  PNGs to decode. It validates thumbnails in the background and attempts to regenerate missing or invalid ones.
+  Rows use the original image path until the thumbnail passes validation and fall back to the original if
+  the thumbnail disappears or Rune fails to decode it. Deleting, clearing or pruning history removes originals
+  and thumbnails, even if the thumbnail directory was unavailable at startup and restored before deletion.
+- Detail previews always use the original. For row fallback and neighboring preview warmup, the shell borrows
+  the original path via `View::original_image` without building detail content. Clipboard indexes only visible
+  saved images by item key for constant-time lookup.
 - Shell: render ImageSrc::Bytes via Rune ImageCache::load_keyed/load_scaled (row icon and detail pane). Row thumbnails
   for image items render at the full icon slot with Fit; the detail pane shows the image at up to the pane width.
   Headless evidence must include a clipboard scene with a saved image entry and an incognito image entry.

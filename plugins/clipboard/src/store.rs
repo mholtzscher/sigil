@@ -6,7 +6,7 @@ use sigil_core::Clip;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::{
     fs,
-    io::{Cursor, Write},
+    io::{Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -27,6 +27,7 @@ pub(super) struct Entry {
     pub text_truncated: bool,
     pub search: Arc<str>,
     pub path: Option<PathBuf>,
+    pub thumbnail_path: Option<PathBuf>,
     pub thumbnail: Option<Arc<[u8]>>,
     pub image_size: u64,
     pub dimensions: Option<(u32, u32)>,
@@ -36,6 +37,7 @@ pub(super) struct Entry {
 pub(super) struct Store {
     db: Connection,
     images: PathBuf,
+    thumbnails: PathBuf,
     pub private: bool,
     serial: i64,
     saved: Vec<Entry>,
@@ -43,19 +45,34 @@ pub(super) struct Store {
     pub(super) image_budget: usize,
 }
 
+fn regular_dir(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+fn remove_image(path: &Path) {
+    if let Err(err) = fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("Clipboard image removal failed: {err}");
+    }
+}
+
 fn private_dir(path: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);
     builder.recursive(true).create(path)?;
+    if !path.symlink_metadata()?.is_dir() {
+        return Err("Expected a regular clipboard directory".into());
+    }
     #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
-fn private_file(path: &Path) -> Result<()> {
+fn private_file(path: &Path) -> std::io::Result<()> {
     if !path.symlink_metadata()?.is_file() {
-        return Err("Expected a regular clipboard file".into());
+        return Err(std::io::Error::other("Expected a regular clipboard file"));
     }
     #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
@@ -169,10 +186,79 @@ impl Thumbnail {
 struct Decoded {
     hash: String,
     dimensions: (u32, u32),
-    thumbnail: Option<Arc<[u8]>>,
+    thumbnail: Arc<[u8]>,
 }
 
-fn decode_image(bytes: &[u8], private: bool) -> Result<Decoded> {
+pub(super) struct ThumbnailJob {
+    index: usize,
+    original: PathBuf,
+    cached: PathBuf,
+}
+
+pub(super) enum Prepared {
+    Cached,
+    Generated(Arc<[u8]>),
+    Invalid(Box<dyn std::error::Error>),
+}
+
+impl ThumbnailJob {
+    // Permission changes must finish before stop can release the store.
+    pub fn open_cache(&self) -> Result<Option<fs::File>> {
+        if !self.cached.parent().is_some_and(regular_dir) {
+            return Err("Invalid thumbnail directory".into());
+        }
+        match private_file(&self.cached) {
+            Ok(()) => Ok(Some(fs::File::open(&self.cached)?)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub fn prepare(&self, cache: Option<fs::File>) -> Result<Prepared> {
+        let Some(file) = cache else {
+            return self.regenerate().map(Prepared::Generated);
+        };
+        // Only a completed read can establish corruption. Leave I/O failures alone.
+        let mut bytes = Vec::new();
+        file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+        if validate_thumbnail(&bytes).is_ok() {
+            return Ok(Prepared::Cached);
+        }
+        Ok(match self.regenerate() {
+            Ok(bytes) => Prepared::Generated(bytes),
+            Err(err) => Prepared::Invalid(err),
+        })
+    }
+
+    fn regenerate(&self) -> Result<Arc<[u8]>> {
+        let path = &self.original;
+        let metadata = path.symlink_metadata()?;
+        if !metadata.is_file() || metadata.len() > super::IMAGE_LIMIT as u64 {
+            return Err("Invalid clipboard image".into());
+        }
+        Ok(decode_image(&fs::read(path)?)?.thumbnail)
+    }
+}
+
+fn validate_thumbnail(bytes: &[u8]) -> Result<()> {
+    if bytes.len() > 64 * 1024 {
+        return Err("Invalid thumbnail file".into());
+    }
+    let mut reader = png::Decoder::new(Cursor::new(bytes)).read_info()?;
+    let info = reader.info();
+    if info.width.max(info.height) > 96
+        || info.color_type != png::ColorType::Rgba
+        || info.bit_depth != png::BitDepth::Eight
+    {
+        return Err("Unexpected thumbnail format".into());
+    }
+    let mut pixels = [0; 96 * 96 * 4];
+    reader.next_frame(&mut pixels)?;
+    reader.finish()?;
+    Ok(())
+}
+
+fn decode_image(bytes: &[u8]) -> Result<Decoded> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder.read_info()?;
@@ -186,7 +272,7 @@ fn decode_image(bytes: &[u8], private: bool) -> Result<Decoded> {
 
     // Normalize to RGBA16, retaining low bits and treating e.g. 8-bit 0xab
     // and 16-bit 0xabab as the same sample.
-    let mut thumbnail = private.then(|| Thumbnail::new(width, height));
+    let mut thumbnail = Thumbnail::new(width, height);
     let mut y = 0;
     let mut rgba = Vec::new();
     let mut hash_row = |row: &[u8]| -> Result<()> {
@@ -215,10 +301,8 @@ fn decode_image(bytes: &[u8], private: bool) -> Result<Decoded> {
             };
             rgba.extend_from_slice(channels.as_flattened());
         }
-        if let Some(thumb) = &mut thumbnail {
-            thumb.add_row(&rgba, y, width, height);
-            y += 1;
-        }
+        thumbnail.add_row(&rgba, y, width, height);
+        y += 1;
         digest.update(&rgba);
         Ok(())
     };
@@ -242,7 +326,7 @@ fn decode_image(bytes: &[u8], private: bool) -> Result<Decoded> {
     Ok(Decoded {
         hash: format!("{:x}", digest.finalize()),
         dimensions: (width, height),
-        thumbnail: thumbnail.map(Thumbnail::encode).transpose()?,
+        thumbnail: thumbnail.encode()?,
     })
 }
 
@@ -295,13 +379,13 @@ impl Entry {
         }
     }
 
-    fn capture(clip: Clip, now: i64, private: bool) -> Result<Option<Self>> {
+    fn capture(clip: Clip, now: i64) -> Result<Option<Self>> {
         let mut thumbnail = None;
         let mut dimensions = None;
         let (kind, hash) = if let Some(bytes) = &clip.image_png {
-            let image = decode_image(bytes, private)?;
+            let image = decode_image(bytes)?;
             dimensions = Some(image.dimensions);
-            thumbnail = image.thumbnail;
+            thumbnail = Some(image.thumbnail);
             ("image", image.hash)
         } else if !clip.files.is_empty() {
             let mut digest = Sha256::new();
@@ -340,6 +424,7 @@ impl Entry {
             dimensions,
             thumbnail,
             path: None,
+            thumbnail_path: None,
             created: now,
             used: now,
         }))
@@ -347,10 +432,73 @@ impl Entry {
 }
 
 impl Store {
+    pub fn thumbnail_jobs(&self) -> Vec<ThumbnailJob> {
+        if !regular_dir(&self.thumbnails) {
+            return vec![];
+        }
+        self.saved
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, entry)| entry.thumbnail_path.is_none())
+            .filter_map(|(index, entry)| {
+                Some(ThumbnailJob {
+                    index,
+                    original: entry.path.clone()?,
+                    cached: self.thumbnails.join(format!("{}.png", entry.hash)),
+                })
+            })
+            .collect()
+    }
+
+    pub fn reindex(&self, pending: &mut Vec<ThumbnailJob>) {
+        let positions: std::collections::HashMap<_, _> = self
+            .saved
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| Some((e.path.as_ref()?, i)))
+            .collect();
+        pending.retain_mut(|job| {
+            let Some(&index) = positions.get(&job.original) else {
+                return false;
+            };
+            job.index = index;
+            true
+        });
+    }
+
+    pub fn install_thumbnail(&mut self, job: ThumbnailJob, prepared: Prepared) -> Result<()> {
+        let Some(entry) = self
+            .saved
+            .get_mut(job.index)
+            .filter(|entry| entry.path.as_ref() == Some(&job.original))
+        else {
+            return Ok(());
+        };
+        if !regular_dir(&self.thumbnails) {
+            return Err("Invalid thumbnail directory".into());
+        }
+        match prepared {
+            Prepared::Cached => {
+                if !job.cached.symlink_metadata()?.is_file() {
+                    return Err("Invalid thumbnail file".into());
+                }
+            }
+            Prepared::Generated(bytes) => write_image(&job.cached, &bytes)?,
+            Prepared::Invalid(err) => {
+                remove_image(&job.cached);
+                return Err(err);
+            }
+        }
+        entry.thumbnail_path = Some(job.cached);
+        Ok(())
+    }
     pub fn open(dir: PathBuf, settings: &Settings, now: i64) -> Result<Self> {
         let images = dir.join("images");
+        let thumbnails = dir.join("thumbnails");
         private_dir(&dir)?;
         private_dir(&images)?;
+
         let db = open_db(&dir)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
@@ -371,6 +519,7 @@ impl Store {
         let mut store = Self {
             db,
             images,
+            thumbnails,
             private,
             serial: 0,
             saved: vec![],
@@ -441,6 +590,7 @@ impl Store {
                 search: search_text(&clip),
                 clip: Arc::new(clip),
                 path,
+                thumbnail_path: None,
                 thumbnail: None,
                 image_size,
                 dimensions,
@@ -454,14 +604,31 @@ impl Store {
         for id in invalid {
             self.db.execute("DELETE FROM history WHERE id=?", [id])?;
         }
-        for file in fs::read_dir(&self.images)? {
-            let path = file?.path();
-            if path.to_string_lossy().ends_with(".png.tmp")
-                || path.extension().is_some_and(|ext| ext == "png")
-                    && !self.saved.iter().any(|e| e.path.as_ref() == Some(&path))
-            {
-                fs::remove_file(path)?;
+        let retained: std::collections::HashSet<_> = self
+            .saved
+            .iter()
+            .filter_map(|e| e.path.as_ref()?.file_name())
+            .collect();
+        let cleanup = |dir: &Path| -> std::io::Result<()> {
+            let mut result = Ok(());
+            for file in fs::read_dir(dir)? {
+                let file = file?;
+                let path = file.path();
+                if (path.to_string_lossy().ends_with(".png.tmp")
+                    || path.extension().is_some_and(|ext| ext == "png")
+                        && !retained.contains(file.file_name().as_os_str()))
+                    && let Err(err) = fs::remove_file(path)
+                {
+                    result = Err(err);
+                }
             }
+            result
+        };
+        cleanup(&self.images)?;
+        if private_dir(&self.thumbnails).is_ok()
+            && let Err(err) = cleanup(&self.thumbnails)
+        {
+            eprintln!("Clipboard thumbnail cleanup failed: {err}");
         }
         Ok(())
     }
@@ -503,7 +670,7 @@ impl Store {
                 self.db.execute("UPDATE settings SET incognito=?", [on])?;
             }
             Job::Capture(clip, now) => {
-                let Some(mut entry) = Entry::capture(clip, now, self.private)? else {
+                let Some(mut entry) = Entry::capture(clip, now)? else {
                     return Ok(());
                 };
                 if let Some(index) = self.active().iter().position(|e| e.hash == entry.hash) {
@@ -570,6 +737,14 @@ impl Store {
             return Err(err.into());
         }
         entry.id = self.db.last_insert_rowid().to_string();
+        if let (Some(name), Some(bytes)) = (name, entry.thumbnail.take())
+            && private_dir(&self.thumbnails).is_ok()
+        {
+            let target = self.thumbnails.join(name);
+            if write_image(&target, &bytes).is_ok() {
+                entry.thumbnail_path = Some(target);
+            }
+        }
         entry.compact();
         place(&mut self.saved, entry);
         Ok(())
@@ -631,10 +806,11 @@ impl Store {
         }
         tx.commit()?;
         for e in self.saved.drain(range) {
-            if let Some(path) = e.path
-                && let Err(err) = fs::remove_file(path)
-            {
-                eprintln!("Clipboard image removal failed: {err}");
+            if let Some(original) = e.path {
+                remove_image(&original);
+                if regular_dir(&self.thumbnails) {
+                    remove_image(&self.thumbnails.join(format!("{}.png", e.hash)));
+                }
             }
         }
         Ok(())
@@ -646,6 +822,29 @@ fn place(entries: &mut Vec<Entry>, entry: Entry) {
 
 #[cfg(test)]
 #[test]
+fn blocked_thumbnail_does_not_hide_saved_history() {
+    let dir = crate::test_support::test_dir();
+    let settings = Settings::default();
+    let open = || Store::open(dir.path().into(), &settings, 1).unwrap();
+    let mut store = open();
+    store
+        .update(
+            Job::Capture(crate::view_props::image(128, 42, false), 1),
+            &settings,
+        )
+        .unwrap();
+    let thumbnail = store.saved[0].thumbnail_path.clone().unwrap();
+    let original = store.saved[0].path.clone();
+    drop(store);
+    fs::remove_file(&thumbnail).unwrap();
+    fs::create_dir(&thumbnail).unwrap();
+    let reopened = open();
+    assert_eq!(reopened.saved[0].path, original);
+    assert!(reopened.saved[0].thumbnail_path.is_none());
+}
+
+#[cfg(test)]
+#[test]
 fn secure_delete_is_enabled_on_history_connection() {
     let dir = crate::test_support::test_dir();
     let db = open_db(dir.path()).unwrap();
@@ -653,4 +852,94 @@ fn secure_delete_is_enabled_on_history_connection() {
         .query_row("PRAGMA secure_delete", [], |row| row.get(0))
         .unwrap();
     assert_eq!(enabled, 1);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn removal_skips_thumbnail_directory_replaced_by_symlink() {
+    let dir = crate::test_support::test_dir();
+    let settings = Settings::default();
+    let mut store = Store::open(dir.path().into(), &settings, 1).unwrap();
+    store
+        .update(
+            Job::Capture(crate::view_props::image(128, 42, false), 1),
+            &settings,
+        )
+        .unwrap();
+    let thumbnail = store.saved[0].thumbnail_path.clone().unwrap();
+    let moved = dir.path().join("moved");
+    fs::rename(&store.thumbnails, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &store.thumbnails).unwrap();
+    store.update(Job::Clear, &settings).unwrap();
+    assert!(thumbnail.is_file());
+}
+
+#[cfg(test)]
+fn cached_job() -> (tempfile::TempDir, Store, ThumbnailJob) {
+    let dir = crate::test_support::test_dir();
+    let settings = Settings::default();
+    let open = || Store::open(dir.path().into(), &settings, 1).unwrap();
+    let mut store = open();
+    store
+        .update(
+            Job::Capture(crate::view_props::image(97, 2, false), 1),
+            &settings,
+        )
+        .unwrap();
+    drop(store);
+    let store = open();
+    let job = store.thumbnail_jobs().pop().unwrap();
+    fs::write(&job.original, b"broken original").unwrap();
+    (dir, store, job)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn backfill_permission_repair() {
+    let (_dir, mut store, job) = cached_job();
+    let cache = job.cached.clone();
+    let valid = fs::read(&cache).unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o000)).unwrap();
+    let prepared = job.open_cache().and_then(|file| job.prepare(file));
+    let result = prepared.and_then(|ready| store.install_thumbnail(job, ready));
+    assert!(cache.exists(), "valid mode 000 preview was deleted");
+    result.unwrap();
+    assert_eq!(
+        fs::metadata(&cache).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read(&cache).unwrap(), valid);
+    assert_eq!(store.saved[0].thumbnail_path.as_ref(), Some(&cache));
+}
+
+#[cfg(test)]
+#[test]
+fn backfill_unavailable_directory() {
+    let (dir, mut store, job) = cached_job();
+    let cache = job.cached.clone();
+    let valid = fs::read(&cache).unwrap();
+    let moved = dir.path().join("moved");
+    fs::rename(&store.thumbnails, &moved).unwrap();
+    let prepared = job.open_cache().and_then(|file| job.prepare(file));
+    fs::rename(&moved, &store.thumbnails).unwrap();
+    assert!(
+        prepared
+            .and_then(|ready| store.install_thumbnail(job, ready))
+            .is_err()
+    );
+    assert!(cache.exists(), "unvalidated restored preview was deleted");
+    assert_eq!(fs::read(&cache).unwrap(), valid);
+    assert!(store.saved[0].thumbnail_path.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn expired_images_are_pruned_before_backfill() {
+    let (dir, store, job) = cached_job();
+    drop(store);
+    let reopened = Store::open(dir.path().into(), &Settings::default(), 31 * 86400).unwrap();
+    assert!(reopened.snapshot().is_empty());
+    assert!(reopened.thumbnail_jobs().is_empty());
+    assert!(!job.original.exists());
+    assert!(!job.cached.exists());
 }

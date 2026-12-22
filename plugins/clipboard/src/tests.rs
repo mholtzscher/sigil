@@ -811,6 +811,8 @@ fn private_thumbnails_are_downscaled_and_saved_previews_stay_files() {
     };
     assert_ne!(*id, preview_id);
     assert!(Arc::ptr_eq(&preview, &png));
+    assert_eq!(t.view.original_image(&item.key), None);
+    let thumbnail = data.clone();
     assert_eq!(t.images(), 0);
     assert!(t.rows().is_empty());
 
@@ -820,13 +822,160 @@ fn private_thumbnails_are_downscaled_and_saved_previews_stay_files() {
     let Icon::Image(ImageSrc::File(path)) = &item.icon else {
         panic!("expected saved thumbnail")
     };
-    assert!(path.exists());
-    assert!(
-        matches!(t.view.detail(&item.key).unwrap().image, Some(ImageSrc::File(ref p)) if p == path)
-    );
+    assert_eq!(std::fs::read(path).unwrap(), thumbnail.as_ref());
+    let Some(ImageSrc::File(full)) = t.view.detail(&item.key).unwrap().image else {
+        panic!("expected saved preview")
+    };
+    assert_ne!(path, &full);
+    assert_eq!(t.view.original_image(&item.key), Some(full.as_path()));
+    assert_eq!(std::fs::read(full).unwrap(), png.as_ref());
     let hash = path.file_stem().unwrap().to_str().unwrap();
     assert_eq!(preview_id, u64::from_str_radix(&hash[..16], 16).unwrap());
     assert_eq!(t.images(), 1);
+}
+
+#[tear_pbt::test]
+fn restart_repairs_corrupt_thumbnails_and_falls_back_to_original() {
+    use std::{fs, io::Cursor};
+    use tear_pbt::prelude::*;
+
+    enum Cache {
+        Garbage,
+        Truncated,
+        Blocked,
+        Valid,
+    }
+    let cases = gens::tuple((
+        gens::constant_from([1, 96, 97, 192]),
+        gens::usize_range(0..=3),
+    ));
+    property(cases, |_, (width, offset)| {
+        let mut t = Test::new(Settings::default());
+        let mut expected = Vec::new();
+        let mut caches = [
+            Cache::Garbage,
+            Cache::Truncated,
+            Cache::Blocked,
+            Cache::Valid,
+        ];
+        caches.rotate_left(offset);
+        for (value, damage) in (0..).zip(caches) {
+            let clip = super::view_props::image(width, value, false);
+            t.capture(clip.clone());
+            let item = &t.sections()[0].items[0];
+            let Icon::Image(ImageSrc::File(cache)) = &item.icon else {
+                panic!("expected saved thumbnail")
+            };
+            let Some(ImageSrc::File(full)) = t.view.detail(&item.key).unwrap().image else {
+                panic!("expected saved preview")
+            };
+            assert_ne!(cache, &full);
+            let bytes = fs::read(cache).unwrap();
+            match damage {
+                Cache::Garbage => fs::write(cache, b"not a PNG").unwrap(),
+                Cache::Truncated => {
+                    let idat = bytes.windows(4).position(|w| w == b"IDAT").unwrap();
+                    let truncated = &bytes[..idat + 5];
+                    let mut reader = png::Decoder::new(Cursor::new(truncated))
+                        .read_info()
+                        .unwrap();
+                    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+                    assert!(reader.next_frame(&mut pixels).is_err());
+                    fs::write(cache, truncated).unwrap();
+                }
+                Cache::Blocked => {
+                    fs::remove_file(cache).unwrap();
+                    fs::create_dir(cache).unwrap();
+                }
+                Cache::Valid => {}
+            }
+            let repaired = (!matches!(damage, Cache::Blocked)).then(|| (cache.clone(), bytes));
+            expected.push((item.key.clone(), full, clip, repaired));
+        }
+        t.capture(Clip::text("newest"));
+        t = Test::open(t.dir, Settings::default(), 110);
+        let items = &t.sections()[0].items;
+        assert_eq!(items.len(), 5);
+        assert_eq!(t.view.original_image(&items[0].key), None);
+        for (key, full, clip, repaired) in expected {
+            let item = items.iter().find(|item| item.key == key).unwrap();
+            let row = if let Some((cache, bytes)) = &repaired {
+                assert_eq!(&fs::read(cache).unwrap(), bytes);
+                cache
+            } else {
+                &full
+            };
+            assert!(matches!(&item.icon, Icon::Image(ImageSrc::File(p)) if p == row));
+            assert_eq!(t.view.original_image(&key), Some(full.as_path()));
+            assert!(
+                matches!(t.view.detail(&key).unwrap().image, Some(ImageSrc::File(p)) if p == full)
+            );
+            assert_eq!(fs::read(full).unwrap(), clip.image_png.as_deref().unwrap());
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[test]
+fn restart_drops_corrupt_thumbnail_when_original_cannot_be_decoded() {
+    use std::fs;
+
+    let mut t = Test::new(Settings::default());
+    t.capture(image(true));
+    let item = &t.sections()[0].items[0];
+    let Icon::Image(ImageSrc::File(cache)) = &item.icon else {
+        panic!("expected saved thumbnail")
+    };
+    let full = t.view.original_image(&item.key).unwrap().to_owned();
+    let key = item.key.clone();
+    assert_ne!(cache, &full);
+    fs::write(cache, b"broken thumbnail").unwrap();
+    let cache = cache.clone();
+    fs::write(&full, b"broken original").unwrap();
+
+    let reopened = Test::open(t.dir, Settings::default(), 102);
+    let row = &reopened.sections()[0].items[0];
+    assert_eq!(row.key, key);
+    assert!(matches!(&row.icon, Icon::Image(ImageSrc::File(p)) if p == &full));
+    assert_eq!(reopened.view.original_image(&row.key), Some(full.as_path()));
+    assert_eq!(fs::read(full).unwrap(), b"broken original");
+    assert!(!cache.exists());
+}
+
+#[test]
+fn restart_backfills_missing_thumbnail_and_cleans_up_orphans() {
+    use std::fs;
+
+    let mut t = Test::new(Settings::default());
+    let clip = super::view_props::image(192, 42, false);
+    t.capture(clip.clone());
+    let key = t.sections()[0].items[0].key.clone();
+    let Some(ImageSrc::File(full)) = t.view.detail(&key).unwrap().image else {
+        panic!("expected saved preview")
+    };
+    let dir = t.dir.path().join("clipboard/thumbnails");
+    let thumbnail = dir.join(full.file_name().unwrap());
+    let orphan = dir.join("orphan.png");
+    let expected = fs::read(&thumbnail).unwrap();
+    fs::rename(&thumbnail, &orphan).unwrap();
+
+    for now in [102, 103] {
+        t = Test::open(t.dir, Settings::default(), now);
+        let item = &t.sections()[0].items[0];
+        assert_eq!(item.key, key);
+        assert!(matches!(&item.icon, Icon::Image(ImageSrc::File(p)) if p == &thumbnail));
+        assert!(matches!(t.view.detail(&key).unwrap().image, Some(ImageSrc::File(p)) if p == full));
+        assert_eq!(fs::read(&thumbnail).unwrap(), expected);
+        assert_eq!(fs::read(&full).unwrap(), clip.image_png.as_deref().unwrap());
+        assert!(!orphan.exists());
+    }
+    assert!(t.action("Image (192x1)", "Delete").is_empty());
+    assert!(!thumbnail.exists());
+    assert!(!full.exists());
+    let reopened = Test::open(t.dir, Settings::default(), 105);
+    assert!(reopened.rows().is_empty());
 }
 
 // Reparse through core and bridge the two clipboard field types to Serde.

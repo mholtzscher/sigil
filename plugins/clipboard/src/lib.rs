@@ -166,22 +166,80 @@ impl Drop for Drainer {
 }
 impl Drainer {
     fn run(mut self, host: Host) {
+        let mut pending = Vec::<store::ThumbnailJob>::new();
+        let mut repairs = 0usize;
+        let mut reindex = false;
         loop {
             let mut queue = self.inner.queue();
             let Some(job) = queue.jobs.pop_front() else {
+                // Yield to user actions between images, decoding outside both locks.
+                if !self.inner.stopped.load(Ordering::Acquire) && !pending.is_empty() {
+                    drop(queue);
+                    if reindex {
+                        if let Ok(slot) = self.inner.store.lock()
+                            && let Some(store) = slot.as_ref()
+                        {
+                            store.reindex(&mut pending);
+                        }
+                        reindex = false;
+                    }
+                    let Some(job) = pending.pop() else { continue };
+                    if let Err(err) = self.inner.backfill(job) {
+                        eprintln!("Clipboard thumbnail: {err}");
+                    }
+                    // Publish the newest rows early, then grow batches to avoid
+                    // cloning the whole history per image. User jobs also publish.
+                    repairs += 1;
+                    if (pending.is_empty() || (repairs >= 8 && repairs.is_power_of_two()))
+                        && let Ok(slot) = self.inner.store.lock()
+                        && let Some(store) = slot.as_ref()
+                    {
+                        *self.inner.snapshot() = store.snapshot();
+                        drop(slot);
+                        host.wake();
+                    }
+                    continue;
+                }
                 queue.running = false;
                 self.armed = false;
                 return;
             };
             drop(queue);
+            let start = matches!(job, Job::Start);
             if let Err(err) = self.inner.apply(job, &host) {
                 eprintln!("Clipboard history: {err}");
+            }
+            if start
+                && let Ok(slot) = self.inner.store.lock()
+                && let Some(store) = slot.as_ref()
+            {
+                pending = store.thumbnail_jobs();
+            } else if !pending.is_empty() {
+                // Refresh positions once after a burst of queued edits.
+                reindex = true;
             }
         }
     }
 }
 
 impl Inner {
+    fn backfill(&self, job: store::ThumbnailJob) -> store::Result<()> {
+        let cache = {
+            let slot = self.store.lock().map_err(|_| "store poisoned")?;
+            if self.stopped.load(Ordering::Acquire) || slot.is_none() {
+                return Ok(());
+            }
+            job.open_cache()?
+        };
+        let prepared = job.prepare(cache)?;
+        let mut slot = self.store.lock().map_err(|_| "store poisoned")?;
+        if !self.stopped.load(Ordering::Acquire)
+            && let Some(store) = slot.as_mut()
+        {
+            store.install_thumbnail(job, prepared)?;
+        }
+        Ok(())
+    }
     // Snapshots are immutable and queue operations preserve FIFO order.
     // Never reuse a poisoned store: its privacy state may be inconsistent.
     fn snapshot(&self) -> std::sync::MutexGuard<'_, Snapshot> {

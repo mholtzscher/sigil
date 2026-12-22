@@ -351,16 +351,20 @@ fn pixel_identity() {
         assert_eq!(s.items()[0].key, key, "equivalent image bumped");
         let detail = s.view.detail(&key).unwrap();
         let bytes = first.image_png.unwrap();
-        let files = || {
-            std::fs::read_dir(s.dir.path().join("clipboard/images"))
-                .unwrap()
-                .count()
-        };
-        assert_eq!(files(), if private { 0 } else { 3 });
-        match (&s.items()[0].icon, detail.image) {
+        let dir = s.dir.path().join("clipboard");
+        for folder in ["images", "thumbnails"] {
+            let count = std::fs::read_dir(dir.join(folder)).unwrap().count();
+            assert_eq!(count, if private { 0 } else { 3 }, "{folder}");
+        }
+        let thumbnail: Arc<[u8]> = match (&s.items()[0].icon, detail.image) {
             (Icon::Image(ImageSrc::File(path)), Some(ImageSrc::File(full))) if !private => {
-                assert_eq!(path, &full);
-                assert_eq!(std::fs::read(path).unwrap(), bytes.as_ref());
+                assert_eq!(full.parent().unwrap(), dir.join("images"));
+                assert_eq!(
+                    *path,
+                    dir.join("thumbnails").join(full.file_name().unwrap())
+                );
+                assert_eq!(std::fs::read(full).unwrap(), bytes.as_ref());
+                std::fs::read(path).unwrap().into()
             }
             (
                 Icon::Image(ImageSrc::Bytes { id, data }),
@@ -371,19 +375,20 @@ fn pixel_identity() {
             ) if private => {
                 assert_ne!(*id, full);
                 assert_eq!(original, bytes);
-                let mut reader = png::Decoder::new(std::io::Cursor::new(data.as_ref()))
-                    .read_info()
-                    .unwrap();
-                assert_eq!(reader.info().size(), (width.min(96), 1));
-                let mut buf = vec![0; reader.output_buffer_size().unwrap()];
-                reader.next_frame(&mut buf).unwrap();
-                assert_eq!(
-                    buf,
-                    [value, value, value, 255].repeat(width.min(96) as usize)
-                );
+                data.clone()
             }
             _ => panic!("wrong preview source"),
-        }
+        };
+        let mut reader = png::Decoder::new(std::io::Cursor::new(thumbnail))
+            .read_info()
+            .unwrap();
+        assert_eq!(reader.info().size(), (width.min(96), 1));
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        assert_eq!(
+            buf,
+            [value, value, value, 255].repeat(width.min(96) as usize)
+        );
         if !private {
             let Some(ImageSrc::File(path)) = s.view.detail(&key).unwrap().image else {
                 unreachable!()
@@ -396,7 +401,6 @@ fn pixel_identity() {
             assert_eq!(s.items()[1].key, key, "missing file cannot bump");
         }
     })
-    .runs(48)
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();

@@ -145,19 +145,38 @@ fn icon(s: &Shell, item: &Item) -> El {
     {
         return tile;
     }
+    let mut failed_thumbnail = None;
     let image = s.icons.as_ref().and_then(|cache| match &item.icon {
         Icon::Favicon(url) => s.favicons.image(s, url),
         Icon::App(path) => Some(cache.app_icon_scaled(path, 28., 2.)),
         Icon::Themed(name) => Some(cache.themed_icon(&[name], None, 28., 2.)),
+        Icon::Image(ImageSrc::File(path)) => {
+            let thumbnail = cache.file_scaled(path, 28., 2.);
+            if thumbnail.error().is_some()
+                && !s.streamer
+                && let Some(frame) = s.stack.last().filter(|f| f.is_history())
+                && let Some(original) = frame.view.original_image(&item.key)
+                && original != path
+            {
+                failed_thumbnail = Some(thumbnail);
+                Some(cache.file_scaled(original, 28., 2.))
+            } else {
+                Some(thumbnail)
+            }
+        }
         Icon::Image(src) => image_source(s, src, 28.),
         Icon::File(path) => Some(cache.file_scaled(path, 28., 2.)),
         _ => None,
     });
-    if let Some(image) = image.filter(|i| i.error().is_none()) {
+    // Keep both cache entries mounted even when the original also failed.
+    if let Some(image) = image.filter(|i| i.error().is_none() || failed_thumbnail.is_some()) {
         // Mount the pending pixels: dropping the last handle can cancel the decode.
-        let pixels = el()
+        let mut pixels = el()
             .size(28., 28.)
             .pixels_fit(image.pixels(), SurfaceFit::Fit);
+        if let Some(failed) = failed_thumbnail {
+            pixels = pixels.child(el().size(0., 0.).pixels(failed.pixels()));
+        }
         if image.size().is_some() {
             #[cfg(test)]
             let pixels = pixels.key(format!("loaded-{}", item.key.as_str()));
@@ -777,16 +796,18 @@ fn results(s: &Shell) -> El {
         .child(list.w(width))
         .child(el().w(1.).h_full().fill(Color::WHITE.alpha(0.1)))
         .child(pane);
-    if !s.streamer {
+    if !s.streamer
+        && let Some(frame) = s.stack.last().filter(|f| f.is_history())
+        && let Some(cache) = &s.icons
+    {
         for offset in [-1, 1] {
             if let Some(index) = s.list.index.checked_add_signed(offset)
                 && let Some(hit) = s.list.hits.get(index)
-                && hit.item.plugin == sigil_core::PluginId("clipboard")
-                // Only saved rows share their source with the preview. Private originals
-                // stay out of the decode queue until selected.
-                && let Icon::Image(source @ ImageSrc::File(_)) = &hit.data.icon
-                && let Some(image) = image_source(s, source, LIST_PREVIEW_WIDTH)
+                // Saved row icons may point to thumbnails. Only warm their originals.
+                && let Icon::Image(ImageSrc::File(_)) = &hit.data.icon
+                && let Some(path) = frame.view.original_image(&hit.item.key)
             {
+                let image = cache.file_scaled(path, LIST_PREVIEW_WIDTH, 2.);
                 // Rune's cache uses weak references; keep only the neighboring previews warm.
                 results = results.child(el().size(0., 0.).pixels(image.pixels()));
             }
