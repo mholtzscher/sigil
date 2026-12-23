@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.4.0](https://github.com/mholtzscher/sigil/compare/v0.3.0...v0.4.0) (2026-12-22)
+
+
+### Features
+
+* **calendar:** show current and upcoming calls in the launcher ([#46](https://github.com/mholtzscher/sigil/issues/46)) ([c7a1a51](https://github.com/mholtzscher/sigil/commit/c7a1a51d9d27a1c1a7a20d841edf2a71b38ce127))
+* **clipboard:** keep the history preview stable in streamer mode ([#40](https://github.com/mholtzscher/sigil/issues/40)) ([0815381](https://github.com/mholtzscher/sigil/commit/08153817042203fc7d1a572f22828bc1529b924c))
+* **emoji:** fit 12 emoji per row in the picker ([#42](https://github.com/mholtzscher/sigil/issues/42)) ([01e7bf4](https://github.com/mholtzscher/sigil/commit/01e7bf46105aeb0290e3eef96902af50159a4260))
+* **scripts:** expand leading tilde in extra script directories ([#47](https://github.com/mholtzscher/sigil/issues/47)) ([d34f753](https://github.com/mholtzscher/sigil/commit/d34f753c31e5d9e7de1fe0cf750fe39b65e1b62a))
+* **streamer:** hold Option or Alt to reveal the selected preview ([#41](https://github.com/mholtzscher/sigil/issues/41)) ([18f05c2](https://github.com/mholtzscher/sigil/commit/18f05c2567434e8b41deee90379ecd760515584e))
+
+
+### Bug Fixes
+
+* **apps:** discover macOS apps in nested folders ([#43](https://github.com/mholtzscher/sigil/issues/43)) ([315735c](https://github.com/mholtzscher/sigil/commit/315735ca3bf55320d166263e0283e1c77aaa88dd))
+* **processes:** credit listening ports to every socket holder on Linux ([#32](https://github.com/mholtzscher/sigil/issues/32)) ([89f71a2](https://github.com/mholtzscher/sigil/commit/89f71a2580ddf0fb165c59c721e7cf561cd25e27))
+* **settings:** leave space below macOS window controls ([#37](https://github.com/mholtzscher/sigil/issues/37)) ([0e7c9a3](https://github.com/mholtzscher/sigil/commit/0e7c9a39c3212284b4ed81b560286e0699a605b1))
+* **shell:** keep result icons from flashing across section headers ([#36](https://github.com/mholtzscher/sigil/issues/36)) ([e67a000](https://github.com/mholtzscher/sigil/commit/e67a000c8b4ceb46478a2b697691783a1fa75902))
+
+
+### Performance Improvements
+
+* **clipboard:** improve clipboard history opening and scrolling performance ([#45](https://github.com/mholtzscher/sigil/issues/45)) ([9c2a420](https://github.com/mholtzscher/sigil/commit/9c2a42044d52222583bd97170ba4c9f6338ac728))
+* **clipboard:** preload nearby previews and show thumbnails first ([#35](https://github.com/mholtzscher/sigil/issues/35)) ([f21a3cc](https://github.com/mholtzscher/sigil/commit/f21a3cc6fbee984a73260f1d86eb720ad56ede86))
+* eliminate high-severity UI blocking, worker starvation, and memory bounds ([#34](https://github.com/mholtzscher/sigil/issues/34)) ([3e0ec2d](https://github.com/mholtzscher/sigil/commit/3e0ec2dcf552cd2f66d25a71e0bdddffceea2f71))
+
 ## [0.3.0](https://github.com/mholtzscher/sigil/compare/v0.2.0...v0.3.0) (2026-12-20)
 
 
