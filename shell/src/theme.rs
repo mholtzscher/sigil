@@ -39,6 +39,13 @@ pub const TEXT_MUTED: u32 = 0xa1a1aa;
 /// Text field placeholders.
 pub const PLACEHOLDER: u32 = 0x8b8b94;
 
+/// Attention sweep and badge for `Attention::Important` rows.
+pub const ATTENTION_IMPORTANT: u32 = 0xffc766;
+/// Attention sweep and badge for `Attention::TimeSensitive` rows.
+pub const ATTENTION_TIME_SENSITIVE: u32 = 0x93c5fd;
+/// Attention sweep and badge for `Attention::Critical` rows.
+pub const ATTENTION_CRITICAL: u32 = 0xfca5a5;
+
 /// Error text.
 pub const ERROR: u32 = 0xff9f8f;
 /// Outline of a field with an error.
@@ -87,7 +94,16 @@ mod tests {
             SELECTION,
             POPOVER_SELECTION,
         ];
-        let texts = [0xffffff, TEXT_STRONG, TEXT_MUTED, ERROR, ACCENT];
+        let texts = [
+            0xffffff,
+            TEXT_STRONG,
+            TEXT_MUTED,
+            ERROR,
+            ACCENT,
+            ATTENTION_IMPORTANT,
+            ATTENTION_TIME_SENSITIVE,
+            ATTENTION_CRITICAL,
+        ];
         for bg in backgrounds {
             for fg in texts {
                 let ratio = contrast(fg, bg);

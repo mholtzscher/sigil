@@ -755,6 +755,7 @@ fn staged_restart_first_on_empty_query() {
                     first.data.title,
                     format!("Restart to Update Sigil (v{version})")
                 );
+                assert_eq!(first.data.attention, Some(sigil_core::Attention::Important));
                 assert!(rest.iter().all(|hit| hit.item != restart));
                 hits = rest;
                 expected.retain(|hit| hit.item != restart);
@@ -764,6 +765,15 @@ fn staged_restart_first_on_empty_query() {
                 hits.iter().map(row).collect::<Vec<_>>(),
                 expected.iter().map(row).collect::<Vec<_>>()
             );
+            // Only the enabled staged restart row carries attention; the
+            // download, check, and every other row stay plain.
+            let staged = s.updates.enabled && matches!(s.updates.offer, Some(Offer::Staged { .. }));
+            for hit in &s.list.hits {
+                assert_eq!(
+                    hit.data.attention,
+                    (staged && hit.item == restart).then_some(sigil_core::Attention::Important)
+                );
+            }
         }
     })
     .slow_case_ms(Some(10_000))

@@ -51,6 +51,7 @@ pub struct Item {
     pub keywords: Vec<String>,
     pub icon: Icon,
     pub accessories: Vec<Accessory>,
+    pub attention: Option<Attention>,
     /// Ordered inputs displayed in the root search bar when selected.
     pub arguments: Vec<Argument>,
     pub actions: Actions,
@@ -142,6 +143,13 @@ impl fmt::Debug for ImageSrc {
         }
     }
 }
+/// How urgently an item needs attention.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Attention {
+    Important,
+    TimeSensitive,
+    Critical,
+}
 /// Secondary item annotation.
 #[derive(Clone, Debug)]
 pub enum Accessory {
@@ -216,6 +224,7 @@ impl Item {
             keywords: vec![],
             icon: Icon::None,
             accessories: vec![],
+            attention: None,
             arguments: Vec::new(),
             actions: Actions {
                 primary,
@@ -239,6 +248,10 @@ impl Item {
     }
     pub fn accessory(mut self, a: Accessory) -> Self {
         self.accessories.push(a);
+        self
+    }
+    pub fn attention(mut self, attention: Attention) -> Self {
+        self.attention = Some(attention);
         self
     }
     pub fn arguments(mut self, args: Vec<Argument>) -> Self {

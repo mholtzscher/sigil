@@ -11,6 +11,8 @@ use rune::{
 use rune_kit::{CodeView, Kit};
 use sigil_core::{Accessory, Icon, ImageSrc, Item, Query};
 
+mod attention;
+
 const RESULT_HEIGHT: f32 = 44.;
 const LIST_PREVIEW_WIDTH: f32 = 385.;
 
@@ -214,7 +216,7 @@ fn letter(item: &Item) -> El {
         )
 }
 
-fn result(s: &Shell, i: usize) -> El {
+fn result(s: &Shell, i: usize, reduced: bool) -> El {
     let mut result = col().w_full();
     if let Some(header) = s.stack.last().and_then(|f| f.headers.get(&i)) {
         result = result.child(
@@ -226,9 +228,9 @@ fn result(s: &Shell, i: usize) -> El {
                 .child(muted(header)),
         );
     }
-    result.child(item_row(s, i).key("result-item"))
+    result.child(item_row(s, i, reduced).key("result-item"))
 }
-fn item_row(s: &Shell, i: usize) -> El {
+fn item_row(s: &Shell, i: usize, reduced: bool) -> El {
     let item = &s.list.hits[i].data;
     let mut line = row()
         .h(RESULT_HEIGHT)
@@ -236,13 +238,20 @@ fn item_row(s: &Shell, i: usize) -> El {
         .center_y()
         .gap(12.)
         .px(12.)
-        .radius(8.)
-        .child(icon(s, item));
+        .radius(8.);
+    if let Some(attention) = item.attention {
+        let animate = s.visible && !reduced;
+        line = line.child(attention::overlay(attention, animate));
+    }
+    line = line.child(icon(s, item));
     let title = text(item.title.clone())
         .font(type_::BODY)
         .color(Color::WHITE)
         .truncate_fade();
     let mut info = row().center_y().gap(8.);
+    if let Some(attention) = item.attention {
+        info = info.child(attention::badge(attention));
+    }
     if !s.stack.is_empty()
         && let Some(sub) = &item.subtitle
     {
@@ -356,6 +365,7 @@ fn actions(item: &Item, selected: usize, calendar_picker: bool) -> El {
 
 /// The editor retains keyboard focus while either list is navigated.
 pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
+    let reduced_motion = cx.is_reduced_motion();
     let empty = Query::new(&s.input.text).is_empty();
     let frame = s.stack.last();
     let title = frame.map(|f| f.view.title());
@@ -447,7 +457,7 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
         panel = panel.child(detail_pane(s, detail).w_full());
         footer = footer.child(muted("Esc   Back").key("footer-back"));
     } else if s.query_mode == QueryMode::Editor {
-        panel = panel.child(results(s));
+        panel = panel.child(results(s, reduced_motion));
         footer = footer
             .child(muted(title.unwrap_or("Input")).key("footer-title"))
             .child(spacer().key("footer-spacer"))
@@ -458,7 +468,7 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
                     .on_press(Shell::close_input_editor),
             );
     } else if let Some(hit) = s.list.selected() {
-        panel = panel.child(results(s));
+        panel = panel.child(results(s, reduced_motion));
         let title = if matches!(s.layout(), Layout::Grid(_)) {
             Some(hit.data.title.as_str())
         } else {
@@ -767,7 +777,7 @@ fn input_editor_pane(s: &Shell) -> El {
         )
 }
 
-fn results(s: &Shell) -> El {
+fn results(s: &Shell, reduced: bool) -> El {
     let (list, width) = if s.list.hits.is_empty() {
         (col().min_h(0.).center().child(muted("No items")), 288.)
     } else if let Layout::Grid(grid) = s.layout() {
@@ -786,7 +796,7 @@ fn results(s: &Shell) -> El {
                 s.list.hits.len(),
                 RESULT_HEIGHT,
                 "hit",
-                result,
+                move |s, i| result(s, i, reduced),
             )),
             288.,
         )
@@ -1057,7 +1067,12 @@ fn cell_size(s: &Shell, grid: &Grid) -> f32 {
     };
     (width / grid.columns as f32).min(104.)
 }
-fn viewport(count: usize, height: f32, prefix: &'static str, build: fn(&Shell, usize) -> El) -> El {
+fn viewport(
+    count: usize,
+    height: f32,
+    prefix: &'static str,
+    build: impl Fn(&Shell, usize) -> El + 'static,
+) -> El {
     col()
         .key("viewport")
         .w_full()

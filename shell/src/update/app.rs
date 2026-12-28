@@ -11,7 +11,7 @@ use super::{
 use crate::{Shell, config::UpdateSettings, effects::Hide, services::Workers};
 use rune::Tx;
 use semver::Version;
-use sigil_core::{Action, Effect, Item, Payload, Services};
+use sigil_core::{Action, Attention, Effect, Item, Payload, Services};
 use std::{
     io,
     path::PathBuf,
@@ -183,6 +183,7 @@ impl Updates {
                 title.clone(),
                 Action::new(title, Payload(RESTART.into())),
             )
+            .attention(Attention::Important)
         })
     }
     pub fn append_items(&self, items: &mut Vec<Item>) {

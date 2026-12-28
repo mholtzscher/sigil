@@ -351,3 +351,32 @@ fn refresh_identity() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+#[tear_pbt::test]
+fn time_sensitive_window() {
+    // Explicit (start - now, expected attention) for one meeting per entry.
+    const CASES: [(i64, Option<Attention>); 8] = [
+        (-301, None),
+        (-1, None),
+        (0, None),
+        (1, Some(Attention::TimeSensitive)),
+        (299, Some(Attention::TimeSensitive)),
+        (300, Some(Attention::TimeSensitive)),
+        (301, None),
+        (1800, None),
+    ];
+    property(gens::usize_range(0..=4), |_, base_index| {
+        let now = [0, -7200, 1_700_000_000, i64::MAX - 7200, i64::MIN + 7200][base_index];
+        for (offset, expected) in CASES {
+            let start = now.saturating_add(offset);
+            let mut e = event("meeting", start, ZOOM);
+            e.end = now.saturating_add(3600).max(start.saturating_add(1));
+            let hits = rows(&select(vec![e], now, &[]), &Query::new(""), now);
+            assert_eq!(hits.len(), 1, "start-now={offset}");
+            assert_eq!(hits[0].data.attention, expected, "start-now={offset}");
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
