@@ -123,6 +123,7 @@ fn spec() -> AppSpec<Shell> {
             }),
             ("fixture", |s| s.shown()),
             ("update-ready", fixture::update_ready),
+            ("attention", fixture::attention),
             ("streamer", |s| {
                 s.shown();
                 s.seed = Some(fixture::seed_clipboard);

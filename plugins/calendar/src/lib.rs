@@ -1,5 +1,7 @@
 use linkify::{LinkFinder, LinkKind};
-use sigil_core::{Action, Hit, Icon, Item, ItemKey, ItemRef, Payload, PluginId, Query, Run};
+use sigil_core::{
+    Action, Attention, Hit, Icon, Item, ItemKey, ItemRef, Payload, PluginId, Query, Run,
+};
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicU64, Ordering},
@@ -328,6 +330,12 @@ pub fn rows(meetings: &[Meeting], query: &Query, now: i64) -> Vec<Hit> {
                 .subtitle(subtitle)
                 .icon(Icon::Symbol("link"))
                 .sensitive("Meeting");
+            if m.start
+                .checked_sub(now)
+                .is_some_and(|delta| (1..=300).contains(&delta))
+            {
+                data = data.attention(Attention::TimeSensitive);
+            }
             for action in actions {
                 data = data.action(action);
             }

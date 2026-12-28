@@ -414,6 +414,89 @@ pub(crate) fn update_ready(shell: &mut crate::Shell) {
     shell.updates.stage_fixture(semver::Version::new(0, 3, 0));
 }
 
+/// Synthetic rows for the `attention` scene, one per urgency plus a plain baseline.
+/// Keys reuse `APPS` entries so the unchanged fixture scores order an empty query.
+struct AttentionFixture;
+
+fn attention_row(
+    index: usize,
+    title: &str,
+    primary: Action,
+    icon: Icon,
+    subtitle: Option<&str>,
+    attention: Option<Attention>,
+) -> Item {
+    let mut item = Item::new(APPS[index].0, title, primary).icon(icon);
+    if let Some(subtitle) = subtitle {
+        item = item.subtitle(subtitle);
+    }
+    if let Some(attention) = attention {
+        item = item.attention(attention);
+    }
+    item
+}
+
+impl Plugin for AttentionFixture {
+    fn manifest(&self) -> Manifest {
+        Manifest::new("fixture", "Applications")
+    }
+
+    fn start(&self, host: Host) {
+        let hud = |text: &str| Effect::Hud(text.into());
+        host.publish(vec![
+            attention_row(
+                0,
+                "Restart to Update Sigil",
+                Action::new("Restart to Update Sigil", hud("Restarting to update Sigil")),
+                Icon::Symbol("update"),
+                None,
+                Some(Attention::Important),
+            ),
+            attention_row(
+                1,
+                "Project kickoff",
+                Action::new("Join meeting", hud("Opening Project kickoff")),
+                Icon::Symbol("link"),
+                Some("In 4 min \u{00b7} 2 join options"),
+                Some(Attention::TimeSensitive),
+            ),
+            attention_row(
+                2,
+                "Renew sign-in",
+                Action::new("Renew sign-in", hud("Renewing sign-in")),
+                Icon::Symbol("key"),
+                Some("Session expires soon"),
+                Some(Attention::Critical),
+            ),
+            attention_row(
+                3,
+                "Notes",
+                Action::new("Open", hud("Opening Notes")),
+                Icon::Symbol("app"),
+                Some("Personal workspace"),
+                None,
+            )
+            .accessory(Accessory::Text("Application".into())),
+        ]);
+    }
+}
+
+/// Show the synthetic attention rows with the kickoff (index 1) selected and the panel visible.
+pub(crate) fn attention(shell: &mut crate::Shell) {
+    *shell = crate::Shell::with_workers(
+        None,
+        vec![std::sync::Arc::new(AttentionFixture)],
+        vec![],
+        shell.workers.clone(),
+    );
+    shell.registry.start();
+    shell.shown();
+    let mut tx = rune::Tx::default();
+    shell.request();
+    shell.poll(0., &mut tx);
+    shell.list.index = 1;
+}
+
 pub(crate) fn emoji(shell: &mut crate::Shell) {
     shell.registry.start();
     shell.shown();

@@ -47,9 +47,10 @@ pub struct Argument { pub placeholder: String, pub optional: bool, pub kind: Fie
 pub struct Item {
     pub key: ItemKey, pub title: String, pub subtitle: Option<String>,
     pub keywords: Vec<String>, pub icon: Icon, pub accessories: Vec<Accessory>,
+    pub attention: Option<Attention>,
     pub arguments: Vec<Argument>, pub actions: Actions,
 }
-// builder: Item::new(key, title, primary: Action) -> Item; .subtitle(..) .keyword(..) .icon(..) .accessory(..) .arguments(..) .action(more)
+// builder: Item::new(key, title, primary: Action) -> Item (attention defaults to None); .subtitle(..) .keyword(..) .icon(..) .accessory(..) .attention(..) .arguments(..) .action(more)
 pub struct Actions { primary: Action, rest: Vec<Action> }   // non-empty by construction; primary(), iter(), len()
 pub struct Action { pub title: Cow<'static, str>, pub shortcut: Option<Shortcut>, pub run: Run }
 // Action::new(title, impl Into<Run>) ; .shortcut(Shortcut)
@@ -64,6 +65,7 @@ pub enum Effect {                                // Clone + Send + Sync + Debug
 pub enum Icon { None, App(PathBuf), File(PathBuf), Themed(String), Emoji(Arc<str>), Image(ImageSrc), Favicon(String), Symbol(&'static str) }
 pub enum ImageSrc { Url(String), File(PathBuf) }
 pub enum Accessory { Text(String), Tag(String) }
+pub enum Attention { Important, TimeSensitive, Critical }  // None on Item = no attention. Critical is currently used only in fixtures.
 pub struct Clip { pub text: Option<String>, pub html: Option<String>, pub image_png: Option<Arc<[u8]>>,
                   pub files: Vec<PathBuf>, pub url: Option<String>, pub custom: Vec<(String, Arc<[u8]>)>,
                   pub source_app: Option<String>, pub concealed: bool }   // Clip::text(s), Clip::default()
@@ -151,6 +153,8 @@ pub fn search(snapshot: &CatalogSnapshot, suggestions: Vec<(PluginId, Vec<Item>)
 //   suggestions are already matched by their plugin and always kept, ranked above catalog items of equal score;
 //   final score = match score + frecency boost; ties broken by shorter title then title asc then ItemRef.
 // - empty query: items with positive frecency (descending, ties by title), then unused commands by title; at most `limit`.
+// - attention never changes ranking: match, score, frecency boost, ordering, tie-breaks and limit are
+//   computed as if it were absent.
 // - deterministic output for identical inputs.
 
 // frecency
@@ -173,6 +177,9 @@ pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_
 - Root UI: search text_input (focused on show), results via `El::virtual_rows`, selection by ItemRef (survives
   refreshes), Up/Down move selection, Enter runs primary action, Cmd+K toggles an action list for the selected item
   (Up/Down/Enter inside it), each action's Shortcut also triggers it while the panel is open.
+- Row attention is display-only: a gold badge for `Important`, blue for `TimeSensitive`, red for `Critical`. The
+  badges stay still; only the row background sweeps synchronize across attention rows on one synced 2 s cycle,
+  peaking at 10% tint in the level's colour. With reduced motion there is no sweep; a static tint is shown.
 - Search runs off the UI thread through core `Latest` + `Registry::search_job`, re-run when query changes or when
   catalogs version changes.
 - Effects: Open -> Rune open_path; OpenUrl -> open_url; Reveal -> reveal_path; Copy -> clipboard write + HUD
@@ -828,7 +835,8 @@ systemd to restart only when the service’s `MainPID` matches Sigil.
 When updates are enabled and an update is staged, the shell pins “Restart to
 Update Sigil (vX)” once above recent items in the root list for an empty or
 whitespace-only query. The update is the default selection unless Calendar shows a meeting above it.
-Typed queries remove the pin.
+Typed queries remove the pin. That restart item carries `Attention::Important` (updates enabled and an update
+staged); attention changes neither this pinning nor the default selection.
 
 Streamer mode, updates and launch at login share one catalog slot. Disabling updates
 leaves login controls available in desktop release builds.
@@ -1033,7 +1041,8 @@ and every 60 seconds while visible. The shell coalesces reads and discards stale
 Denial, failure, disable, or stop clears the in-memory snapshot.
 
 The shell prepends meetings to the root display without changing `root_hits`, ranking, or result limits.
-Ongoing meetings precede those starting within 30 minutes. Each occurrence gets one root row, even when
+Ongoing meetings precede those starting within 30 minutes. A meeting with `0 < start - now <= 300` seconds
+carries `Attention::TimeSensitive` on its row. Each occurrence gets one root row, even when
 it has several destinations. Destination parsing and distinct-destination validation do not change.
 The displayed query filters occurrences, not individual destinations. A case-insensitive substring match
 on the title or on any provider keeps the occurrence and all of its options.

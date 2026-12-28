@@ -187,3 +187,68 @@ fn command_keywords_reach_root_search() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+#[tear_pbt::test]
+fn attention_preserved_without_changing_tied_ranking() {
+    let attention = || {
+        gens::constant_from([
+            None,
+            Some(Attention::Important),
+            Some(Attention::TimeSensitive),
+            Some(Attention::Critical),
+        ])
+    };
+    let catalog = [("x", "a"), ("y", "a"), ("z", "a"), ("w", "a")];
+    property(
+        (attention(), attention(), attention(), attention()),
+        |_, (x, y, z, w)| {
+            let plugin = PluginId("a");
+            let marks = [x, y, z, w];
+            let build = |annotated: bool| -> Vec<Item> {
+                let mut items = Vec::new();
+                for ((key, title), mark) in catalog.iter().zip(marks) {
+                    let item = Item::new(*key, *title, Action::new("Open", Effect::Close));
+                    items.push(match (annotated, mark) {
+                        (true, Some(attention)) => item.attention(attention),
+                        _ => item,
+                    });
+                }
+                items
+            };
+            let plain = build(false);
+            assert!(
+                plain.iter().all(|item| item.attention.is_none()),
+                "default-attention"
+            );
+            let run = |items: Vec<Item>| {
+                let registry =
+                    Registry::new(vec![Arc::new(Source(plugin, vec![]))], Arc::new(NoServices))
+                        .unwrap();
+                registry.start();
+                registry.host(plugin).publish(items);
+                registry.search_job(Query::new("a"), FrecencySnapshot::new(), catalog.len())()
+            };
+            let (base, hits) = (run(plain), run(build(true)));
+            assert_eq!(hits.len(), catalog.len(), "all-tied-items-returned");
+            assert_eq!(
+                hits.iter()
+                    .map(|h| (h.item.clone(), h.score))
+                    .collect::<Vec<_>>(),
+                base.iter()
+                    .map(|h| (h.item.clone(), h.score))
+                    .collect::<Vec<_>>(),
+                "attention-ranking-score-identity"
+            );
+            for hit in &hits {
+                let at = catalog
+                    .iter()
+                    .position(|(key, _)| *key == hit.item.key.as_str())
+                    .expect("hit from fixed catalog");
+                assert_eq!(hit.data.attention, marks[at], "attention-preserved");
+            }
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
