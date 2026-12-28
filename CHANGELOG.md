@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.0](https://github.com/mholtzscher/sigil/compare/v0.4.0...v0.5.0) (2026-12-28)
+
+
+### Features
+
+* **clipboard:** enlarge image previews and show filenames ([#51](https://github.com/mholtzscher/sigil/issues/51)) ([7eae1c3](https://github.com/mholtzscher/sigil/commit/7eae1c3084870a0fd5b7454985f9ae7bcf2de972))
+
+
+### Bug Fixes
+
+* **apps:** index Finder and CoreServices utilities on macOS ([#49](https://github.com/mholtzscher/sigil/issues/49)) ([7cc4ac2](https://github.com/mholtzscher/sigil/commit/7cc4ac25fce0b412082ec7d5590ecb076ba7272c))
+
 ## [0.4.0](https://github.com/mholtzscher/sigil/compare/v0.3.0...v0.4.0) (2026-12-22)
 
 
