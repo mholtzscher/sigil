@@ -398,7 +398,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   In a masked item preview, public metadata rows stay unchanged; a sensitive Metadata row keeps its key and
   geometry with its value replaced by bullets.
 - Search stays enabled in streamer mode (user decision 2026-12-18, replacing the earlier "search disabled" rule):
-  queries still filter sensitive items, and matching items stay masked. The shell omits Calendar rows entirely.
+  queries still filter sensitive items, and matching items stay masked. The shell omits Calendar rows and the calendar Actions picker entirely.
 - Query masking (user decision 2026-12-18): while streamer mode is on, in any view whose screen contains sensitive
   items, the search field renders the typed query as "•" per character (input, caret and editing still work; the real
   text is still sent to set_query). Root search text stays visible.
@@ -1033,12 +1033,24 @@ and every 60 seconds while visible. The shell coalesces reads and discards stale
 Denial, failure, disable, or stop clears the in-memory snapshot.
 
 The shell prepends meetings to the root display without changing `root_hits`, ranking, or result limits.
-Ongoing meetings precede those starting within 30 minutes. Each distinct supported link per occurrence
-gets a row. The displayed query filters titles and providers by case-insensitive substring.
+Ongoing meetings precede those starting within 30 minutes. Each occurrence gets one root row, even when
+it has several destinations. Destination parsing and distinct-destination validation do not change.
+The displayed query filters occurrences, not individual destinations. A case-insensitive substring match
+on the title or on any provider keeps the occurrence and all of its options.
 The first meeting is the initial selection. A late first read can select it only before user interaction.
-Refresh preserves the selected item by identity and falls back to the first row if it disappears.
+Refresh preserves the root selection by the occurrence's opaque key where it survives and falls back to
+the first row if it disappears. While the picker is open, refresh preserves the highlighted link by the
+destination's opaque key where it survives. If the highlighted link or its occurrence disappears, the
+shell dismisses the picker.
 
-Enter rechecks the root view, streamer mode, active instance, access, opaque destination key, and time.
-The shell opens the selected URL once and hides on success. Failure shows only "Couldn't open meeting".
-Sigil never logs event data or records meeting usage. See the [Calendar specification](../specs/calendar-quick-join.md)
-for link formats and occurrence identity.
+Enter on a root row with one destination opens that destination. Enter on a root row with several
+destinations opens the existing Actions picker. Up/Down moves the highlight in the picker, and Enter
+opens the highlighted destination. Escape dismisses the picker without clearing the query. It restores
+the occurrence selection when that occurrence still exists. Picker labels number links from the same
+provider within an occurrence. A provider with one link in an occurrence gets no number.
+Streamer mode hides calendar rows and the picker.
+
+Opening a destination rechecks the root view, streamer mode, active instance, access, opaque
+destination key, and time. The shell opens the destination URL once and hides on success. Failure shows
+only "Couldn't open meeting". Sigil never logs event data or records meeting usage. See the
+[Calendar specification](../specs/calendar-quick-join.md) for link formats and occurrence identity.

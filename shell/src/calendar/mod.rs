@@ -164,8 +164,13 @@ impl Calendar {
         if state.host.as_ref().is_some_and(|host| !host.is_active()) {
             return None;
         }
-        let meeting = state.meetings.iter().find(|m| &m.key == key)?;
-        sigil_calendar::destination(meeting, now()).map(str::to_owned)
+        let now = now();
+        for meeting in &state.meetings {
+            if let Some(url) = sigil_calendar::destination(meeting, key, now) {
+                return Some(url.to_owned());
+            }
+        }
+        None
     }
 
     // Only the settings worker calls this after an explicit enable.

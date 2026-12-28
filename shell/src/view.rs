@@ -303,7 +303,7 @@ fn activate(index: usize) -> impl Fn(&mut Shell, &mut Tx) {
     }
 }
 
-fn actions(item: &Item, selected: usize) -> El {
+fn actions(item: &Item, selected: usize, calendar_picker: bool) -> El {
     let mut list = col()
         .key("actions")
         .pin(None, None, Some(12.), Some(50.))
@@ -317,11 +317,13 @@ fn actions(item: &Item, selected: usize) -> El {
             stick_bottom: false,
         })
         .child(row().h(32.).center_y().px(10.).child(muted(&item.title)));
+    // Only the calendar picker follows its highlight; other panels hint Enter on the primary action.
+    let enter = if calendar_picker { selected } else { 0 };
     for (i, a) in item.actions.iter().enumerate() {
         let hint = a
             .shortcut
             .map(|k| k.0)
-            .unwrap_or(if i == 0 { "Enter" } else { "" });
+            .unwrap_or(if i == enter { "Enter" } else { "" });
         list = list.child(
             row()
                 .key(format!("action-{i}"))
@@ -477,18 +479,25 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
                 .key("footer-inline-args"),
             );
         }
+        let calendar_picker = hit.item.plugin == sigil_calendar::ID && hit.data.actions.len() > 1;
+        let primary = if calendar_picker {
+            if s.list.action.is_none() {
+                "Choose link"
+            } else {
+                "Join"
+            }
+        } else {
+            hit.data.actions.primary().title.as_ref()
+        };
         footer = footer
-            .child(
-                muted(format!("{}   Enter", hit.data.actions.primary().title))
-                    .key("footer-primary"),
-            )
+            .child(muted(format!("{primary}   Enter")).key("footer-primary"))
             .child(
                 muted("Actions   Cmd+K")
                     .key("footer-actions")
                     .on_press(Shell::toggle_actions),
             );
         if let Some(i) = s.list.action {
-            panel = panel.child(actions(&hit.data, i))
+            panel = panel.child(actions(&hit.data, i, calendar_picker))
         }
     } else {
         panel = panel.child(col().key("empty-results").grow(1.).center().child(muted(

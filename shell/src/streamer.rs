@@ -164,7 +164,29 @@ impl Shell {
                 }
             }
         }
+        // A calendar menu highlights a destination by its opaque payload,
+        // so a refresh or reorder keeps the same choice, never the same index.
+        let highlighted = self.list.action.and_then(|action| {
+            let hit = self.list.selected()?;
+            if hit.item.plugin != sigil_calendar::ID {
+                return None;
+            }
+            match &hit.data.actions.iter().nth(action)?.run {
+                Run::Plugin(payload) => Some((hit.item.clone(), payload.clone())),
+                Run::Effect(_) => None,
+            }
+        });
         self.list.replace(hits);
+        if let Some((item, payload)) = highlighted {
+            self.list.action = match self.list.selected() {
+                Some(hit) if hit.item == item => hit
+                    .data
+                    .actions
+                    .iter()
+                    .position(|action| matches!(&action.run, Run::Plugin(p) if *p == payload)),
+                _ => None,
+            };
+        }
     }
 }
 #[cfg(test)]

@@ -51,6 +51,7 @@ impl Shell {
         };
         let item = hit.item.clone();
         let run = action.run.clone();
+        let action_count = hit.data.actions.len();
         let args = if self.stack.is_empty() && index == 0 && !hit.data.arguments.is_empty() {
             self.list.action = None;
             let Some(args) = self.try_take_inline_args(tx) else {
@@ -62,7 +63,17 @@ impl Shell {
         };
         self.begin_action();
         if item.plugin == sigil_calendar::ID {
-            return self.open_meeting(&item.key, tx);
+            // A primary activation with no menu open only expands a
+            // multi-link invite; launching waits for the chosen destination.
+            // Non-plugin actions fail closed in open_meeting.
+            let (destination_key, choose) = match &run {
+                Run::Plugin(payload) => (
+                    Some(ItemKey::from(&*payload.0)),
+                    action_count > 1 && index == 0 && self.list.action.is_none(),
+                ),
+                Run::Effect(_) => (None, false),
+            };
+            return self.open_meeting(destination_key.as_ref(), choose, tx);
         }
         if item.plugin == crate::streamer::ID
             && let Run::Plugin(payload) = &run
@@ -121,7 +132,7 @@ impl Shell {
             other => self.finish(item.plugin, other, tx),
         }
     }
-    fn open_meeting(&mut self, key: &ItemKey, tx: &mut Tx) {
+    fn open_meeting(&mut self, key: Option<&ItemKey>, choose: bool, tx: &mut Tx) {
         const FAILURE: &str = "Couldn't open meeting";
         let generation = self.generation;
         self.list.action = None;
@@ -129,9 +140,14 @@ impl Shell {
             && self.stack.is_empty()
             && self.is_search_current()
             && !self.streamer
+            && let Some(key) = key
             && let Some(calendar) = &self.calendar
             && let Some(url) = calendar.destination(key)
         {
+            if choose {
+                self.list.action = Some(0);
+                return;
+            }
             let queued = tx.open_url_redacted_then(&url, move |s: &mut Shell, result, tx| {
                 if !s.visible || s.generation != generation {
                     return;

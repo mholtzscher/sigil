@@ -43,15 +43,21 @@ pub enum Service {
     Zoom,
 }
 #[derive(Clone)]
+struct Destination {
+    key: ItemKey,
+    service: Service,
+    ordinal: Option<usize>,
+    url: url::Url,
+}
+
+#[derive(Clone)]
 pub struct Meeting {
     pub key: ItemKey,
     pub title: String,
     pub start: i64,
     pub end: i64,
-    pub service: Service,
-    pub ordinal: Option<usize>,
+    destinations: Vec<Destination>,
     id: String,
-    url: url::Url,
 }
 
 pub trait Provider: Send + Sync + 'static {
@@ -175,13 +181,21 @@ fn safe_title(title: &str) -> &str {
 }
 
 pub fn select(events: Vec<Event>, now: i64, previous: &[Meeting]) -> Vec<Meeting> {
-    let keys: HashMap<_, _> = previous
+    let occurrence_keys: HashMap<_, _> = previous
         .iter()
-        .map(|m| ((m.id.as_str(), m.start, &m.url), &m.key))
+        .map(|m| ((m.id.as_str(), m.start), &m.key))
+        .collect();
+    let destination_keys: HashMap<_, _> = previous
+        .iter()
+        .flat_map(|m| {
+            m.destinations
+                .iter()
+                .map(move |d| ((m.id.as_str(), m.start, &d.url), &d.key))
+        })
         .collect();
     let mut finder = LinkFinder::new();
     finder.kinds(&[LinkKind::Url]);
-    let mut groups: HashMap<_, Vec<Meeting>> = HashMap::new();
+    let mut groups: HashMap<(String, i64), Meeting> = HashMap::new();
     for e in events {
         if e.id.trim().is_empty()
             || e.cancelled
@@ -191,7 +205,6 @@ pub fn select(events: Vec<Event>, now: i64, previous: &[Meeting]) -> Vec<Meeting
         {
             continue;
         }
-        let group = groups.entry((e.id.clone(), e.start)).or_default();
         for source in [e.url, e.location, e.notes] {
             let Some(text) = source.as_deref().map(str::trim) else {
                 continue;
@@ -211,48 +224,68 @@ pub fn select(events: Vec<Event>, now: i64, previous: &[Meeting]) -> Vec<Meeting
                 let Some((service, url)) = call(raw) else {
                     continue;
                 };
-                if group.iter().any(|m| m.url == url) {
+                let group = groups
+                    .entry((e.id.clone(), e.start))
+                    .or_insert_with(|| Meeting {
+                        key: occurrence_keys
+                            .get(&(e.id.as_str(), e.start))
+                            .map_or_else(fresh_key, |k| (*k).clone()),
+                        title: safe_title(&e.title).into(),
+                        start: e.start,
+                        end: e.end,
+                        destinations: Vec::new(),
+                        id: e.id.clone(),
+                    });
+                if group.destinations.iter().any(|d| d.url == url) {
                     continue;
                 }
-                let (title, end) = match group.first() {
-                    Some(first) => (first.title.clone(), first.end),
-                    None => (safe_title(&e.title).into(), e.end),
-                };
-                let key = keys
+                let key = destination_keys
                     .get(&(e.id.as_str(), e.start, &url))
                     .map_or_else(fresh_key, |k| (*k).clone());
-                group.push(Meeting {
+                group.destinations.push(Destination {
                     key,
-                    title,
-                    start: e.start,
-                    end,
                     service,
                     ordinal: None,
-                    id: e.id.clone(),
                     url,
                 });
             }
         }
     }
-    let mut meetings = Vec::new();
-    for mut group in groups.into_values() {
+    let mut meetings: Vec<Meeting> = groups.into_values().collect();
+    for meeting in &mut meetings {
         let mut positions = HashMap::<Service, (usize, usize)>::new();
-        for i in 0..group.len() {
-            let (first, count) = positions.entry(group[i].service).or_insert((i, 0));
+        for i in 0..meeting.destinations.len() {
+            let (first, count) = positions
+                .entry(meeting.destinations[i].service)
+                .or_insert((i, 0));
             *count += 1;
             if *count > 1 {
-                group[*first].ordinal = Some(1);
-                group[i].ordinal = Some(*count);
+                meeting.destinations[*first].ordinal = Some(1);
+                meeting.destinations[i].ordinal = Some(*count);
             }
         }
-        meetings.extend(group);
     }
     meetings.sort_by(|a, b| (a.start, &a.title, &a.id).cmp(&(b.start, &b.title, &b.id)));
     meetings
 }
 
-pub fn destination(meeting: &Meeting, now: i64) -> Option<&str> {
-    eligible(meeting.start, meeting.end, now).then_some(meeting.url.as_str())
+pub fn destination<'a>(meeting: &'a Meeting, key: &ItemKey, now: i64) -> Option<&'a str> {
+    if !eligible(meeting.start, meeting.end, now) {
+        return None;
+    }
+    meeting
+        .destinations
+        .iter()
+        .find(|d| &d.key == key)
+        .map(|d| d.url.as_str())
+}
+
+fn provider(destination: &Destination) -> String {
+    let label = destination.service.label();
+    match destination.ordinal {
+        Some(n) => format!("{label} {n}"),
+        None => label.into(),
+    }
 }
 
 pub fn rows(meetings: &[Meeting], query: &Query, now: i64) -> Vec<Hit> {
@@ -260,11 +293,15 @@ pub fn rows(meetings: &[Meeting], query: &Query, now: i64) -> Vec<Hit> {
     meetings
         .iter()
         .filter_map(|m| {
-            destination(m, now)?;
-            let label = m.service.label();
+            if m.destinations.is_empty() || !eligible(m.start, m.end, now) {
+                return None;
+            }
             if !query.is_empty()
-                && !label.to_lowercase().contains(&query)
                 && !m.title.to_lowercase().contains(&query)
+                && !m
+                    .destinations
+                    .iter()
+                    .any(|d| d.service.label().to_lowercase().contains(&query))
             {
                 return None;
             }
@@ -273,15 +310,27 @@ pub fn rows(meetings: &[Meeting], query: &Query, now: i64) -> Vec<Hit> {
             } else {
                 format!("In {} min", m.start.abs_diff(now).div_ceil(60))
             };
-            let provider = match m.ordinal {
-                Some(n) => format!("{label} {n}"),
-                None => label.into(),
+            let subtitle = if m.destinations.len() == 1 {
+                format!("{when} · {}", provider(&m.destinations[0]))
+            } else {
+                format!("{when} · {} join options", m.destinations.len())
             };
-            let action = Action::new("Join", Run::Plugin(Payload(m.key.as_str().into())));
-            let data = Item::new(m.key.clone(), m.title.clone(), action)
-                .subtitle(format!("{when} · {provider}"))
+            let multi = m.destinations.len() > 1;
+            let mut actions = m.destinations.iter().map(|d| {
+                let title: std::borrow::Cow<'static, str> = if multi {
+                    provider(d).into()
+                } else {
+                    "Join".into()
+                };
+                Action::new(title, Run::Plugin(Payload(d.key.as_str().into())))
+            });
+            let mut data = Item::new(m.key.clone(), m.title.clone(), actions.next().unwrap())
+                .subtitle(subtitle)
                 .icon(Icon::Symbol("link"))
                 .sensitive("Meeting");
+            for action in actions {
+                data = data.action(action);
+            }
             Some(Hit {
                 item: ItemRef {
                     plugin: ID,
