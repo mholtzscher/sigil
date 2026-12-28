@@ -188,7 +188,9 @@ pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_
 - start(): scan on a background thread via host.spawn, publish. Subscribes to PanelShown; rescans when the last
   scan is older than 60 s.
 - macOS: `*.app` bundles in /Applications, /Applications/Utilities, /System/Applications,
-  /System/Applications/Utilities, ~/Applications (non-recursive into bundles). Title = bundle folder stem.
+  /System/Applications/Utilities, /System/Library/CoreServices/Applications, ~/Applications, plus the explicit
+  bundle /System/Library/CoreServices/Finder.app. The scanner never descends into bundles and never scans
+  /System/Library/CoreServices itself. Title = bundle folder stem.
   Key = bundle path. Icon::App(path). Primary: "Open" Effect::Open(path). Extra: "Show in Finder" Reveal (cmd+enter),
   "Copy Path" Copy (cmd+shift+c).
 - Linux: XDG `applications/` dirs ($XDG_DATA_HOME, $XDG_DATA_DIRS), `*.desktop` (recursive, desktop-file-id rules:

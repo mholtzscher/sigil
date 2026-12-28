@@ -188,3 +188,40 @@ fn bundles_descend_only_into_ordinary_directories() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+#[tear_pbt::test]
+fn bundles_mixed_explicit_roots_and_dirs() {
+    property(gens::vec(gens::usize_range(0..=3), 0..=3), |_, extras| {
+        let dir = tempfile::tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let base = dir.path();
+        let library = base.join("Library");
+        let editor = library.join("Editor.app");
+        let solo = base.join("Explicit/Solo.app");
+        for app in [
+            editor.clone(),
+            solo.clone(),
+            base.join("Explicit/Neighbor.app"),
+        ] {
+            fs::create_dir_all(app.join("Contents/Helpers/Embedded.app")).unwrap();
+        }
+        let choices = [
+            library.clone(),
+            solo.clone(),
+            base.join("Missing.app"),
+            editor.clone(),
+        ];
+        let mut roots = vec![library, solo.clone()];
+        roots.extend(extras.iter().map(|&i| choices[i].clone()));
+        let items = scan::bundles(&roots);
+        let mut paths: Vec<_> = items.iter().map(|i| Path::new(i.key.as_str())).collect();
+        paths.sort();
+        let mut expected = [editor.as_path(), solo.as_path()];
+        expected.sort();
+        assert_eq!(paths, expected);
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
