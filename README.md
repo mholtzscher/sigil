@@ -47,8 +47,17 @@ synced to Apple Calendar. It never edits events. If you denied access, change it
 **System Settings → Privacy & Security → Calendars**.
 
 Open Sigil to see ongoing calls first, followed by meetings starting in the next 30 minutes.
-Type a title or provider to filter calls from Slack Huddles, Google Meet, Microsoft Teams, or Zoom.
-Select a call and press Enter to join. Streamer mode hides meetings.
+Each meeting gets one row, even when its invitation contains several call links.
+
+Type a title or provider name (Slack Huddle, Google Meet, Microsoft Teams, or Zoom) to
+filter meetings. Matching ignores case. A match on the title or on any provider keeps
+the meeting and all of its call options.
+
+Press Enter on a meeting with one call link to open that link. If a meeting has several
+call links, Enter opens the Actions picker instead. Use Up/Down to choose a link and
+Enter to open it. Press Escape to close the picker and return to the meeting with your
+typed query preserved. Links from the same provider are numbered. Streamer mode hides
+meeting rows and the picker.
 
 ## GitHub
 

@@ -157,7 +157,17 @@ impl Shell {
             self.calendar_interacted = true;
         }
         self.cancel_preview_reveal();
-        self.list.toggle();
+        // A pending edit leaves calendar hits stale; never open (or keep) its picker then.
+        let stale_calendar = !self.is_search_current()
+            && self
+                .list
+                .selected()
+                .is_some_and(|hit| hit.item.plugin == sigil_calendar::ID);
+        if stale_calendar {
+            self.list.action = None;
+        } else {
+            self.list.toggle();
+        }
         if self.stack.is_empty() {
             self.focus_root_query(false, tx);
         } else {

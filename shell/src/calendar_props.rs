@@ -18,6 +18,7 @@ struct Feed {
     prompt: Option<Prompt>,
     empty: bool,
     fail: bool,
+    single: bool,
     reversed: bool,
     reads: usize,
 }
@@ -71,9 +72,10 @@ impl Provider for Fake {
             notes,
         };
         let first = usize::from(feed.reversed);
+        let notes = (!feed.single).then(|| LINKS[1 - first].into());
         Ok(vec![
             event("Planning", 900, LINKS[2], None),
-            event("Review", -300, LINKS[first], Some(LINKS[1 - first].into())),
+            event("Review", -300, LINKS[first], notes),
         ])
     }
 }
@@ -116,32 +118,33 @@ fn edit(rt: &mut Runtime<Shell>, text: &str) {
     });
 }
 
-fn check(s: &Shell, populated: bool, reversed: bool) {
-    let zoom = if reversed { [1, 0] } else { [0, 1] };
-    let expected: &[usize] = match s.input.text.as_str() {
+fn press(rt: &mut Runtime<Shell>, key: Key) {
+    rt.key(key.into());
+    rt.frame(0.02);
+}
+
+fn refresh(rt: &mut Runtime<Shell>, jobs: &mpsc::Receiver<Job>) {
+    rt.state.registry.dispatch(&sigil_core::Event::PanelShown);
+    settle(rt, jobs);
+}
+
+// One root row per occurrence, in start order, with every link as an
+// action; destination payloads and labels are covered by the plugin property.
+fn check(s: &Shell, populated: bool) {
+    let expected: &[(&str, usize)] = match s.input.text.as_str() {
         _ if !populated || s.streamer => &[],
-        "" | "e" => &[zoom[0], zoom[1], 2],
-        "OoM" => &zoom,
-        "ANN" => &[2],
+        "" | "e" => &[("Review", 2), ("Planning", 1)],
+        "OoM" => &[("Review", 2)],
+        "ANN" => &[("Planning", 1)],
         "secret" => &[],
         _ => unreachable!(),
     };
     let (calls, other) = s.list.hits.split_at(expected.len());
-    for (hit, &index) in calls.iter().zip(expected) {
+    for (hit, (title, links)) in calls.iter().zip(expected) {
         assert_eq!(hit.item.plugin, ID);
-        assert!(hit.data.sensitive.is_some());
-        assert_eq!(
-            hit.data.title,
-            if index == 2 { "Planning" } else { "Review" }
-        );
-        assert_eq!(
-            s.calendar
-                .as_ref()
-                .unwrap()
-                .destination(&hit.item.key)
-                .as_deref(),
-            Some(LINKS[index])
-        );
+        assert_eq!(hit.item.key, hit.data.key);
+        assert_eq!(hit.data.title, *title);
+        assert_eq!(hit.data.actions.len(), *links);
     }
     assert!(s.root_hits.iter().all(|h| h.item.plugin != ID));
     assert!(
@@ -163,6 +166,14 @@ enum Step {
     Down,
     Type(&'static str),
     Show,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Picker {
+    Rev,
+    Link,
+    Invite,
+    Streamer,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -206,10 +217,12 @@ fn calendar_session() {
     property(
         (
             gens::vec(steps, 1..=12),
-            gens::constant_from([0usize, 1, 2]),
+            gens::constant_from([0usize, 1]),
+            gens::bool(),
+            gens::constant_from([Picker::Rev, Picker::Link, Picker::Invite, Picker::Streamer]),
             activation,
         ),
-        |_, (steps, index, activation)| {
+        |_, (steps, index, second, picker, activation)| {
             let fake = Arc::new(Fake::new());
             let install = || Arc::new(Calendar::new(fake.clone(), Default::default()));
             let calendar = install();
@@ -235,7 +248,7 @@ fn calendar_session() {
             assert_eq!(fake.feed.lock().unwrap().reads, 1);
             let mut populated = true;
             let mut reversed = false;
-            check(&rt.state, populated, reversed);
+            check(&rt.state, populated);
             assert_eq!(rt.state.list.index, 0);
             for step in steps.into_iter().chain([Type(""), Refresh]) {
                 let selected = rt.state.list.selected().map(|h| h.item.clone());
@@ -280,7 +293,7 @@ fn calendar_session() {
                 }
                 settle(&mut rt, &jobs);
                 assert_eq!(fake.feed.lock().unwrap().reads, reads + usize::from(read));
-                check(&rt.state, populated, reversed);
+                check(&rt.state, populated);
                 if matches!(step, Refresh | Reverse | Deny | Fail) {
                     let list = &rt.state.list;
                     let retained = list
@@ -309,11 +322,84 @@ fn calendar_session() {
                 rt.frame(0.02);
             }
             assert_eq!(rt.state.list.index, index);
-            let target = match (index, reversed) {
-                (0, true) => 1,
-                (1, true) => 0,
-                _ => index,
+            if index == 0 {
+                // OoM keeps Review on top; Escape must retain the actual query.
+                // Pending search must not let toggle_actions open the stale
+                // Calendar menu; deferred submit opens the chooser, no launch.
+                edit(&mut rt, "OoM");
+                rt.update(|s, tx| s.toggle_actions(tx));
+                assert_eq!(rt.state.list.action, None);
+                rt.update(|s, tx| s.submit(tx));
+                assert!(rt.take_url_requests().is_empty());
+                settle(&mut rt, &jobs);
+                assert_eq!(rt.state.list.selected().unwrap().data.title, "Review");
+                assert_eq!(rt.state.list.action, Some(0));
+                assert!(rt.take_url_requests().is_empty());
+                press(&mut rt, Key::Down);
+                assert_eq!(rt.state.list.action, Some(1));
+                press(&mut rt, Key::Escape);
+                assert_eq!(rt.state.list.action, None);
+                assert_eq!(rt.state.input.text, "OoM");
+                match picker {
+                    // Highlight follows the destination, not the index.
+                    Picker::Rev => {
+                        press(&mut rt, Key::Enter);
+                        press(&mut rt, Key::Down);
+                        fake.feed.lock().unwrap().reversed = !reversed;
+                        reversed = !reversed;
+                        refresh(&mut rt, &jobs);
+                        assert_eq!(rt.state.list.action, Some(0));
+                        press(&mut rt, Key::Escape);
+                    }
+                    Picker::Link => {
+                        press(&mut rt, Key::Enter);
+                        press(&mut rt, Key::Down);
+                        fake.feed.lock().unwrap().single = true;
+                        refresh(&mut rt, &jobs);
+                        assert_eq!(rt.state.list.action, None);
+                        fake.feed.lock().unwrap().single = false;
+                        refresh(&mut rt, &jobs);
+                    }
+                    Picker::Invite => {
+                        press(&mut rt, Key::Enter);
+                        fake.feed.lock().unwrap().fail = true;
+                        refresh(&mut rt, &jobs);
+                        assert_eq!(rt.state.list.action, None);
+                        fake.feed.lock().unwrap().fail = false;
+                        refresh(&mut rt, &jobs);
+                        rt.state.shown();
+                        settle(&mut rt, &jobs);
+                    }
+                    Picker::Streamer => {
+                        press(&mut rt, Key::Enter);
+                        rt.state.toggle_streamer();
+                        settle(&mut rt, &jobs);
+                        assert_eq!(rt.state.list.action, None);
+                        rt.state.toggle_streamer();
+                        settle(&mut rt, &jobs);
+                        rt.state.shown();
+                        settle(&mut rt, &jobs);
+                    }
+                }
+                assert_eq!(rt.state.list.selected().unwrap().data.title, "Review");
+            }
+            let zoom = if reversed { [1, 0] } else { [0, 1] };
+            let target = if index == 0 {
+                zoom[usize::from(second)]
+            } else {
+                2
             };
+            // Open and highlight while valid, then invalidate; synchronous
+            // submit runs the stale action through the destination recheck.
+            if index == 0 {
+                press(&mut rt, Key::Enter);
+                assert_eq!(rt.state.list.action, Some(0));
+                assert!(rt.take_url_requests().is_empty());
+                if second {
+                    press(&mut rt, Key::Down);
+                }
+                assert_eq!(rt.state.list.action, Some(usize::from(second)));
+            }
             match activation {
                 Activation::Open => {}
                 Activation::OpenError => rt.state.calendar_open_failure = true,
@@ -416,13 +502,13 @@ fn cold_refresh() {
             initial();
             settle(&mut rt, &jobs);
             assert_eq!(fake.feed.lock().unwrap().reads, 1);
-            check(&rt.state, !empty, false);
+            check(&rt.state, !empty);
             if empty {
                 assert_eq!(rt.state.list.selected().unwrap().item, selected);
                 fake.feed.lock().unwrap().empty = false;
                 calendar.advance_interval();
                 settle(&mut rt, &jobs);
-                check(&rt.state, true, false);
+                check(&rt.state, true);
             }
             if !empty && matches!(interaction, Interaction::None) {
                 assert_eq!(rt.state.list.index, 0);
@@ -450,12 +536,12 @@ fn cold_refresh() {
                 } else {
                     drop(job);
                     settle(&mut rt, &jobs);
-                    check(&rt.state, false, false);
+                    check(&rt.state, false);
                     assert_eq!(fake.feed.lock().unwrap().reads, reads);
                     calendar.advance_interval();
                 }
                 settle(&mut rt, &jobs);
-                check(&rt.state, true, false);
+                check(&rt.state, true);
                 assert_eq!(fake.feed.lock().unwrap().reads, reads + 1);
             }
         },
@@ -512,7 +598,7 @@ fn permission_lifecycle() {
             assert_eq!(fake.feed.lock().unwrap().reads, usize::from(readable));
             assert_eq!(
                 calendar.rows(&Query::new("")).len(),
-                if readable { 3 } else { 0 }
+                if readable { 2 } else { 0 }
             );
         },
     )

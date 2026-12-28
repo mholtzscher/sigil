@@ -27,7 +27,10 @@ fn check_standalone_link(field: usize, title: &str) {
     fields[field].replace(LINK.into());
     let single = select(vec![e.clone()], 0, &[]);
     assert_eq!(single.len(), 1);
-    assert_eq!(destination(&single[0], 0), Some(LINK));
+    assert_eq!(
+        destination(&single[0], &single[0].destinations[0].key, 0),
+        Some(LINK)
+    );
 
     for wrapped in [format!("Join <{LINK}>"), format!("Join \"{LINK}\"")] {
         let mut embedded = e.clone();
@@ -39,7 +42,12 @@ fn check_standalone_link(field: usize, title: &str) {
             .replace(wrapped);
         let parsed = select(vec![embedded], 0, &single);
         assert_eq!(parsed.len(), 1);
-        assert_eq!(destination(&parsed[0], 0), Some(LINK));
+        assert_eq!(parsed[0].key, single[0].key);
+        assert_eq!(parsed[0].destinations[0].key, single[0].destinations[0].key);
+        assert_eq!(
+            destination(&parsed[0], &parsed[0].destinations[0].key, 0),
+            Some(LINK)
+        );
     }
 
     e.url = Some(LINK.into());
@@ -48,8 +56,12 @@ fn check_standalone_link(field: usize, title: &str) {
     let merged = select(vec![e], 0, &single);
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].key, single[0].key);
-    assert_eq!(merged[0].ordinal, None);
-    assert_eq!(destination(&merged[0], 0), Some(LINK));
+    assert_eq!(merged[0].destinations.len(), 1);
+    assert_eq!(merged[0].destinations[0].key, single[0].destinations[0].key);
+    assert_eq!(
+        destination(&merged[0], &merged[0].destinations[0].key, 0),
+        Some(LINK)
+    );
     assert_eq!(merged[0].title, "Untitled meeting");
     let hits = rows(&merged, &Query::new(""), 0);
     assert_eq!(hits.len(), 1);
@@ -117,8 +129,11 @@ fn links_and_rows() {
         let meetings = select(vec![e], 0, &[]);
         assert_eq!(meetings.len(), 1);
         let m = &meetings[0];
-        assert_eq!(m.service, service);
-        assert_eq!(destination(m, 0), Some(url.as_str()));
+        assert_eq!(m.destinations.len(), 1);
+        let destination_row = &m.destinations[0];
+        assert_eq!(destination_row.service, service);
+        assert_eq!(destination_row.ordinal, None);
+        assert_eq!(destination(m, &destination_row.key, 0), Some(url.as_str()));
         for q in ["", "IGN rev", &label[1..].to_uppercase()] {
             let hits = rows(&meetings, &Query::new(q), 0);
             assert_eq!(hits.len(), 1);
@@ -129,10 +144,13 @@ fn links_and_rows() {
             assert_eq!(hit.data.title, "Design Review");
             assert_eq!(hit.data.subtitle, Some(format!("Now · {label}")));
             assert!(hit.data.sensitive.is_some());
-            assert!(matches!(&hit.data.actions.primary().run, Run::Plugin(p) if p.0.as_ref() == m.key.as_str()));
+            assert_eq!(hit.data.actions.len(), 1);
+            assert_eq!(hit.data.actions.primary().title, "Join");
+            assert!(matches!(&hit.data.actions.primary().run, Run::Plugin(p) if p.0.as_ref() == destination_row.key.as_str()));
         }
         for q in ["private", "source-id", "anchor", "https", "Now"] {
             assert!(!m.key.as_str().contains(q));
+            assert!(!destination_row.key.as_str().contains(q));
             assert!(rows(&meetings, &Query::new(q), 0).is_empty());
         }
     }).slow_case_ms(Some(10_000)).total_generation_timeout_ms(Some(120_000)).check();
@@ -220,11 +238,17 @@ fn time_and_order() {
             ]) {
                 assert_eq!(hit.item.key, m.key);
                 assert_eq!(hit.data.subtitle, Some(format!("{when} · Zoom")));
-                assert_eq!(destination(m, now + 1800), Some(ZOOM));
-                assert_eq!(destination(m, now + 1801), None);
+                assert_eq!(
+                    destination(m, &m.destinations[0].key, now + 1800),
+                    Some(ZOOM)
+                );
+                assert_eq!(destination(m, &m.destinations[0].key, now + 1801), None);
             }
             assert!(rows(&ms, &Query::new(""), now + 1801).is_empty());
-            assert_eq!(destination(&ms[7], now - 1), None);
+            assert_eq!(
+                destination(&ms[7], &ms[7].destinations[0].key, now - 1),
+                None
+            );
             assert_eq!(rows(&ms, &Query::new(""), now - 1).len(), 7);
         },
     )
@@ -240,46 +264,86 @@ fn refresh_identity() {
         let fragment = "https://zoom.us/j/123?pwd=private#alt";
         let mut previous = Vec::new();
         let mut seen = HashMap::new();
+        let mut seen_occurrences = HashMap::new();
         for step in steps {
             let mut e = event("series", 0, ZOOM);
             e.location = Some(format!("{MEET} https://ZOOM.US:443/j/123?pwd=private"));
             e.notes = Some(format!("{other} {MEET}"));
             let duplicate = event("series", 0, fragment);
-            let (events, expected) = match step {
-                0 => (vec![e, duplicate], vec![ZOOM, MEET, other, fragment]),
-                1 => (vec![duplicate, e], vec![fragment, ZOOM, MEET, other]),
-                2 => (vec![duplicate], vec![fragment]),
-                3 => (vec![event("replacement", 0, ZOOM)], vec![ZOOM]),
-                _ => (vec![], vec![]),
+            let (events, expected, titles, subtitle) = match step {
+                0 => (
+                    vec![e, duplicate],
+                    vec![ZOOM, MEET, other, fragment],
+                    vec!["Zoom 1", "Google Meet", "Zoom 2", "Zoom 3"],
+                    "Now · 4 join options",
+                ),
+                1 => (
+                    vec![duplicate, e],
+                    vec![fragment, ZOOM, MEET, other],
+                    vec!["Zoom 1", "Zoom 2", "Google Meet", "Zoom 3"],
+                    "Now · 4 join options",
+                ),
+                2 => (vec![duplicate], vec![fragment], vec!["Join"], "Now · Zoom"),
+                3 => (
+                    vec![event("replacement", 0, ZOOM)],
+                    vec![ZOOM],
+                    vec!["Join"],
+                    "Now · Zoom",
+                ),
+                _ => (vec![], vec![], vec![], ""),
             };
             let current = select(events, 0, &previous);
-            assert_eq!(current.len(), expected.len());
-            let hits = rows(&current, &Query::new("OOm"), 0);
-            let mut zoom = 0;
-            for (m, url) in current.iter().zip(expected) {
-                assert_eq!(destination(m, 0), Some(url));
-                let identity = (m.id.clone(), m.start, url);
-                if let Some(old) = seen.insert(m.key.clone(), identity.clone()) {
-                    assert_eq!(old, identity);
+            assert_eq!(current.len(), usize::from(!expected.is_empty()));
+            let query = if matches!(step, 0 | 1) {
+                "oogle"
+            } else {
+                "OOm"
+            };
+            let hits = rows(&current, &Query::new(query), 0);
+            assert_eq!(hits.len(), usize::from(!expected.is_empty()));
+            if let Some(m) = current.first() {
+                let hit = &hits[0];
+                assert_eq!(hit.item.key, m.key);
+                assert_eq!(hit.data.actions.len(), expected.len());
+                assert_eq!(
+                    hit.data
+                        .actions
+                        .iter()
+                        .map(|a| a.title.as_ref())
+                        .collect::<Vec<_>>(),
+                    titles
+                );
+                assert_eq!(hit.data.subtitle.as_deref(), Some(subtitle));
+                assert_eq!(destination(m, &m.key, 0), None);
+                let occurrence = (m.id.clone(), m.start);
+                if let Some(old) = seen_occurrences.insert(m.key.clone(), occurrence.clone()) {
+                    assert_eq!(old, occurrence);
                 }
-                for old in &previous {
-                    if old.id == m.id && destination(old, 0) == Some(url) {
-                        assert_eq!(old.key, m.key);
+                let previous_occurrence = previous
+                    .first()
+                    .filter(|old| old.id == m.id && old.start == m.start);
+                if let Some(old) = previous_occurrence {
+                    assert_eq!(old.key, m.key);
+                }
+                for (action, &url) in hit.data.actions.iter().zip(&expected) {
+                    let Run::Plugin(payload) = &action.run else {
+                        panic!("calendar action must carry a destination payload");
+                    };
+                    let payload_key: ItemKey = payload.0.as_ref().into();
+                    assert_eq!(destination(m, &payload_key, 0), Some(url));
+                    let identity = (m.id.clone(), m.start, url);
+                    if let Some(old) = seen.insert(payload_key.clone(), identity.clone()) {
+                        assert_eq!(old, identity);
+                    }
+                    if let Some(old) = previous_occurrence {
+                        for old_destination in &old.destinations {
+                            if destination(old, &old_destination.key, 0) == Some(url) {
+                                assert_eq!(old_destination.key, payload_key);
+                            }
+                        }
                     }
                 }
-                if url == MEET {
-                    assert_eq!(m.ordinal, None);
-                } else {
-                    let hit = &hits[zoom];
-                    zoom += 1;
-                    assert_eq!(hit.item.key, m.key);
-                    let ordinal = (current.len() > 1).then_some(zoom);
-                    assert_eq!(m.ordinal, ordinal);
-                    let suffix = ordinal.map_or_else(String::new, |n| format!(" {n}"));
-                    assert_eq!(hit.data.subtitle, Some(format!("Now · Zoom{suffix}")));
-                }
             }
-            assert_eq!(hits.len(), zoom);
             previous = current;
         }
     })
