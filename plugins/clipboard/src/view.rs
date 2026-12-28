@@ -206,7 +206,7 @@ impl Entry {
             }
         }
     }
-    fn detail(&self, now: i64, loaded: Option<&str>) -> Detail {
+    fn detail(&self, loaded: Option<&str>) -> Detail {
         let c = &self.clip;
         let markdown = self.detail_markdown(loaded);
         let size = match self.kind {
@@ -226,8 +226,6 @@ impl Entry {
                 "Source",
                 c.source_app.clone().unwrap_or_else(|| "Unknown".into()),
             ),
-            Metadata::new("Copied", age(now.saturating_sub(self.created))),
-            Metadata::new("Last used", age(now.saturating_sub(self.used))),
             Metadata::new("Type", self.kind),
             Metadata::new("Size", size),
         ];
@@ -357,7 +355,7 @@ impl View for History {
             .as_ref()
             .filter(|(id, _)| *id == entry.id)
             .map(|(_, text)| text.as_str());
-        Some(entry.detail((self.inner.now)(), loaded))
+        Some(entry.detail(loaded))
     }
     fn perform(&mut self, p: Payload, host: &Host) -> Outcome {
         if p.0.as_ref() == "delete-all" {

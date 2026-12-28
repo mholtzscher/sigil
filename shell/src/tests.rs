@@ -960,13 +960,19 @@ fn confirmation_without_fields_routes_enter_and_dismisses() {
 
 fn clipboard_layout(
     elements: &[rune::runtime::ElementInfo],
-) -> ([f32; 4], [[f32; 4]; 5], Option<[f32; 4]>) {
+) -> ([f32; 4], [[f32; 4]; 3], Option<[f32; 4]>) {
+    assert!(
+        !elements
+            .iter()
+            .any(|e| { !e.exiting && matches!(e.text.as_deref(), Some("Copied" | "Last used")) }),
+        "date metadata labels absent from clipboard detail tree"
+    );
     let preview = elements
         .iter()
         .find(|e| !e.exiting && e.key.as_deref() == Some("history-preview"))
         .expect("history preview card")
         .rect;
-    let rows = ["Source", "Copied", "Last used", "Type", "Size"].map(|label| {
+    let rows = ["Source", "Type", "Size"].map(|label| {
         elements
             .iter()
             .find(|e| !e.exiting && e.text.as_deref() == Some(label))
@@ -1085,6 +1091,21 @@ fn clipboard_preview_stays_put_across_selections() {
                     assert!(
                         !rows.iter().any(|row| row[1] == y),
                         "filename row occupies its own reserved slot"
+                    );
+                    // The named image has all four reserved rows
+                    // (Source/Type/Size/Filename), so its final row ends
+                    // at the detail pane's inner bottom (22 padding). A
+                    // six-row reserve would leave two blank rows below it.
+                    let detail = rt
+                        .elements()
+                        .iter()
+                        .find(|e| !e.exiting && e.key.as_deref() == Some("detail"))
+                        .expect("detail pane")
+                        .rect;
+                    let gap = detail[1] + detail[3] - 22. - (y + h);
+                    assert!(
+                        gap.abs() <= 2.,
+                        "filename row reclaims reserved space at {width}x{height}: gap {gap}"
                     );
                     let shows_basename = rt
                         .elements()

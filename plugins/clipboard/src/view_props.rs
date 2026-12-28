@@ -126,6 +126,18 @@ impl Session {
     }
 }
 
+fn assert_metadata_keys(detail: &Detail, expected: &[&str]) {
+    assert_eq!(
+        detail
+            .metadata
+            .iter()
+            .map(|row| row.key.as_str())
+            .collect::<Vec<_>>(),
+        expected,
+        "exact metadata keys without date rows"
+    );
+}
+
 fn payload(item: &Item, name: &str) -> Payload {
     let action = item.actions.iter().find(|a| a.title == name).unwrap();
     let Run::Plugin(p) = &action.run else {
@@ -277,7 +289,7 @@ fn published_actions() {
             );
             assert!(d.metadata.contains(&Metadata::new("Type", ty)));
             assert!(d.metadata.contains(&Metadata::new("Source", "writer")));
-            assert!(d.metadata.contains(&Metadata::new("Last used", "1m ago")));
+            assert_metadata_keys(&d, &["Source", "Type", "Size"]);
             let p = payload(row, action);
             let mut effects = s.start(p);
             if (kind == 4 || c.html.is_some()) && !private {
@@ -1143,6 +1155,14 @@ fn image_filename_display_contract() {
         .deferred(""),
     ];
     let check_filename = |detail: &Detail, case: &Case| {
+        assert_metadata_keys(
+            detail,
+            if case.filename.is_some() {
+                &["Source", "Type", "Size", "Filename"]
+            } else {
+                &["Source", "Type", "Size"]
+            },
+        );
         let rows: Vec<_> = detail
             .metadata
             .iter()

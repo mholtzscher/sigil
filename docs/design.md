@@ -362,7 +362,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   subtitle = relative time; accessories: Tag("Incognito") for incognito entries, Text(source app) if known.
   Icon: Icon::Image(ImageSrc::File(path)) for saved images, else Symbol per kind.
   detail(key): markdown = full text (or url / file list), image = ImageSrc::File for saved images, metadata:
-  Source, Copied (first seen), Last used, Type, Size. Image entries only: plus a Filename row iff the original
+  Source, Type, Size. Image entries only: plus a Filename row iff the original
   Clip.files yields at least one usable basename — the basename(s) only (never directories), as a sensitive
   Metadata row; omit the row when no usable basename exists (never invent a name). Clip text that only duplicates
   the file list (allowing trailing line endings) is stripped from an image entry's markdown; genuinely different
@@ -418,7 +418,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   opens, even when history starts empty or a query matches nothing.
 - At a fixed window size, Clipboard History keeps the same preview bounds and metadata position for
   short and long text, files, images, and URLs, whether masked or visible. Overflow scrolls within
-  the preview, and images scale to fit. History reserves capacity for six metadata rows (the five public
+  the preview, and images scale to fit. History reserves capacity for four metadata rows (the three public
   rows plus Filename) across all selections, so omitting Filename or masking it never moves the card or
   the public rows.
 

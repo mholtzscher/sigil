@@ -1017,12 +1017,12 @@ pub(super) fn detail_pane_with_size(
                 })
         };
         if history {
-            // Reserve six rows so the optional Filename row never moves
+            // Reserve four rows so the optional Filename row never moves
             // the preview or public metadata; more rows grow past it.
             let mut rows = col()
                 .w_full()
                 .gap(12.)
-                .min_h(1. + 6. * type_::LABEL.line_px() + 6. * 12.);
+                .min_h(1. + 4. * type_::LABEL.line_px() + 4. * 12.);
             rows = rows.child(divider());
             for (key, value, _) in &detail.metadata {
                 rows = rows.child(meta_row(key, value));
