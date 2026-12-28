@@ -431,7 +431,7 @@ impl View for Grid {
         Some(Detail {
             markdown: item.title.clone(),
             image,
-            metadata: vec![("Source".into(), CREDIT.into())],
+            metadata: vec![Metadata::new("Source", CREDIT)],
         })
     }
     fn perform(&mut self, p: Payload, host: &Host) -> Outcome {

@@ -1,6 +1,6 @@
 use super::{header::Kind, *};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use sigil_core::{Detail, Form, Screen, Section, View};
+use sigil_core::{Detail, Form, Metadata, Screen, Section, View};
 
 struct Confirm {
     script: Arc<Script>,
@@ -98,7 +98,7 @@ struct ListItem {
 }
 
 enum Update {
-    Finished(Vec<(String, String)>),
+    Finished(Vec<Metadata>),
     List(Vec<ListItem>),
     Error(String),
 }
@@ -190,11 +190,11 @@ fn launch(script: Arc<Script>, manual: Manual, args: Vec<String>, host: &Host) -
                 .append(format!("\n{error}").as_bytes());
         }
         let _ = tx.send(Update::Finished(vec![
-            (
-                "Exit code".into(),
+            Metadata::new(
+                "Exit code",
                 status.map(|c| c.to_string()).unwrap_or_else(|e| e),
             ),
-            ("Duration".into(), format!("{} ms", duration.as_millis())),
+            Metadata::new("Duration", format!("{} ms", duration.as_millis())),
         ]));
         // Ensure a final redraw even if the last burst was too short to trigger one.
         if let Some(last_wake) = last_wake {
@@ -207,7 +207,7 @@ fn launch(script: Arc<Script>, manual: Manual, args: Vec<String>, host: &Host) -
         rx,
         stream,
         markdown: String::new(),
-        metadata: vec![("Status".into(), "Running…".into())],
+        metadata: vec![Metadata::new("Status", "Running…")],
         items: None,
         sections: vec![],
         query: String::new(),
@@ -250,7 +250,7 @@ struct Output {
     rx: mpsc::Receiver<Update>,
     stream: Arc<Mutex<Tail>>,
     markdown: String,
-    metadata: Vec<(String, String)>,
+    metadata: Vec<Metadata>,
     items: Option<Vec<ListItem>>,
     sections: Vec<Section>,
     query: String,

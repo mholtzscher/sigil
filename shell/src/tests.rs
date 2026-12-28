@@ -958,7 +958,9 @@ fn confirmation_without_fields_routes_enter_and_dismisses() {
     assert!(!rt.state.visible);
 }
 
-fn clipboard_layout(elements: &[rune::runtime::ElementInfo]) -> ([f32; 4], [[f32; 4]; 5]) {
+fn clipboard_layout(
+    elements: &[rune::runtime::ElementInfo],
+) -> ([f32; 4], [[f32; 4]; 5], Option<[f32; 4]>) {
     let preview = elements
         .iter()
         .find(|e| !e.exiting && e.key.as_deref() == Some("history-preview"))
@@ -971,7 +973,14 @@ fn clipboard_layout(elements: &[rune::runtime::ElementInfo]) -> ([f32; 4], [[f32
             .unwrap_or_else(|| panic!("missing {label}"))
             .rect
     });
-    (preview, rows)
+    // The optional sensitive Filename row (present only for named images);
+    // its rect is returned separately so card/public rows can be compared
+    // across clips with and without it.
+    let filename = elements
+        .iter()
+        .find(|e| !e.exiting && e.text.as_deref() == Some("Filename"))
+        .map(|e| e.rect);
+    (preview, rows, filename)
 }
 
 #[tear_pbt::test]
@@ -990,6 +999,11 @@ fn clipboard_preview_stays_put_across_selections() {
             rt.update(|s, _| {
                 fixture::history(s, masked, |s| {
                     let image = rune::ClipboardImage::from_rgba(2, 1, &[255; 8]).unwrap();
+                    // Distinct dimensions/pixels from the plain image above
+                    // so image dedup keeps this named image as its own
+                    // entry; its text duplicates the file path, as Finder
+                    // copies do, so the basename belongs in metadata.
+                    let named_image = rune::ClipboardImage::from_rgba(3, 2, &[7; 24]).unwrap();
                     for clip in [
                         Clip {
                             url: Some("https://example.org/notes".into()),
@@ -1005,6 +1019,13 @@ fn clipboard_preview_stays_put_across_selections() {
                             image_png: Some(image.png().into()),
                             ..Default::default()
                         },
+                        Clip {
+                            text: Some("/tmp/private-screenshot.png".into()),
+                            files: vec!["/tmp/private-screenshot.png".into()],
+                            image_png: Some(named_image.png().into()),
+                            source_app: Some("Finder".into()),
+                            ..Default::default()
+                        },
                         Clip::text("fn main() {\n    println!(\"hello\");\n}\n".repeat(8)),
                         Clip::text("A line of text.\n".repeat(20)),
                         Clip::text("Hi"),
@@ -1015,27 +1036,73 @@ fn clipboard_preview_stays_put_across_selections() {
                 });
             });
             rt.frame(0.);
-            assert_eq!(rt.state.list.hits.len(), 6);
+            assert_eq!(rt.state.list.hits.len(), 7);
             let original = clipboard_layout(&rt.elements());
-            for index in 1..6 {
+            let mut saw_named_image = false;
+            let mut saw_plain_image = false;
+            for index in 1..7 {
                 let previous = rt.state.list.selected().unwrap().item.clone();
                 press(&mut rt, Key::Down);
                 assert_ne!(rt.state.list.selected().unwrap().item, previous);
                 assert_eq!(rt.state.list.index, index);
+                // Identify the named/plain-image clips from the real cached
+                // detail (list titles are masked in streamer mode).
+                let (named_image, plain_image) = {
+                    let preview = rt.state.stack.last().unwrap().preview.as_ref().unwrap();
+                    let named = preview
+                        .metadata
+                        .iter()
+                        .any(|(key, _, _)| key.as_ref() == "Filename");
+                    let image = preview
+                        .metadata
+                        .iter()
+                        .any(|(key, value, _)| key.as_ref() == "Type" && value.as_ref() == "image");
+                    (named, image && !named)
+                };
+                saw_named_image |= named_image;
+                saw_plain_image |= plain_image;
+                let (preview, rows, filename) = clipboard_layout(&rt.elements());
+                // Card and public metadata rows stay put whether or not the
+                // optional Filename row is present (reserved capacity, no
+                // visible placeholder row for the other clips).
                 assert_eq!(
-                    clipboard_layout(&rt.elements()),
-                    original,
+                    (preview, rows),
+                    (original.0, original.1),
                     "selection {index}"
                 );
+                assert_eq!(
+                    filename.is_some(),
+                    named_image,
+                    "filename row only for the named image at {index}"
+                );
+                if let Some([x, y, w, h]) = filename {
+                    let [rx, _, rw, rh] = rows[0];
+                    assert_eq!(
+                        (x, w, h),
+                        (rx, rw, rh),
+                        "filename row aligns with metadata rows"
+                    );
+                    assert!(
+                        !rows.iter().any(|row| row[1] == y),
+                        "filename row occupies its own reserved slot"
+                    );
+                    let shows_basename = rt
+                        .elements()
+                        .iter()
+                        .any(|e| !e.exiting && e.text.as_deref() == Some("private-screenshot.png"));
+                    assert_eq!(
+                        shows_basename, !masked,
+                        "sensitive basename shown only when revealed"
+                    );
+                }
             }
+            assert!(saw_named_image, "named image was selected");
+            assert!(saw_plain_image, "unnamed image was selected");
             rt.update(|s, _| assert!(s.toggle_streamer().is_none()));
             rt.frame(0.02);
             assert_eq!(rt.state.streamer, !masked);
-            assert_eq!(
-                clipboard_layout(&rt.elements()),
-                original,
-                "streamer toggle"
-            );
+            let (preview, rows, _) = clipboard_layout(&rt.elements());
+            assert_eq!((preview, rows), (original.0, original.1), "streamer toggle");
         },
     )
     .slow_case_ms(Some(10_000))
@@ -1065,6 +1132,7 @@ fn clipboard_preview_stays_put_across_streamer_toggles() {
                     let image = rune::ClipboardImage::from_rgba(2, 1, &[255; 8]).unwrap();
                     let mut clip = Clip::text("Small caption");
                     clip.image_png = Some(image.png().into());
+                    clip.files = vec!["/tmp/private-toggle.png".into()];
                     s.registry
                         .dispatch(&sigil_core::Event::ClipboardChanged(clip));
                 });
@@ -1083,7 +1151,7 @@ fn clipboard_preview_stays_put_across_streamer_toggles() {
                 assert_eq!(rt.state.input.text, query);
                 assert_eq!(rt.state.input.is_secure(), masked);
                 let elements = rt.elements();
-                let layout @ (preview, _) = clipboard_layout(&elements);
+                let layout @ (preview, _, _) = clipboard_layout(&elements);
                 let [x, y, w, h] = preview;
                 assert!(
                     x > 0. && y >= 0. && w > 0. && h > 0. && x + w <= size.0 && y + h <= size.1
@@ -1101,6 +1169,17 @@ fn clipboard_preview_stays_put_across_streamer_toggles() {
                 };
                 assert_eq!(shows("Hidden in streamer mode"), masked);
                 assert_eq!(shows(content), !masked, "{content}");
+                // The named image keeps its (masked) Filename row in both
+                // modes; the basename itself appears only when revealed.
+                // The other selections have no filename at all.
+                let shows_basename = elements
+                    .iter()
+                    .any(|e| !e.exiting && e.text.as_deref() == Some("private-toggle.png"));
+                assert_eq!(
+                    shows_basename,
+                    !masked && query == "image",
+                    "sensitive filename present only when revealed"
+                );
             }
         },
     )

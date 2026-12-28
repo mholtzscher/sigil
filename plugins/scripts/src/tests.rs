@@ -314,8 +314,8 @@ fn full_output_has_both_streams_and_metadata() {
         panic!()
     };
     assert_eq!(d.markdown, "result\ndiagnostic");
-    assert_eq!(d.metadata[0].1, "2");
-    assert_eq!(d.metadata[1].0, "Duration");
+    assert_eq!(d.metadata[0].value, "2");
+    assert_eq!(d.metadata[1].key, "Duration");
 }
 
 #[tear_pbt::test]

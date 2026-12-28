@@ -71,7 +71,8 @@ pub struct Clip { pub text: Option<String>, pub html: Option<String>, pub image_
 // screens (for View plugins; slice 1 defines them, shell may render only List)
 pub struct Section { pub title: Option<String>, pub items: Vec<Item> }
 pub enum Screen<'a> { List { sections: &'a [Section] }, Grid { columns: u8, sections: &'a [Section] }, Detail(Detail) }
-pub struct Detail { pub markdown: String, pub image: Option<ImageSrc>, pub metadata: Vec<(String, String)> }
+pub struct Metadata { pub key: String, pub value: String, pub sensitive: bool }  // Metadata::new(key, value); .sensitive() marks the value for masking while its item preview is masked
+pub struct Detail { pub markdown: String, pub image: Option<ImageSrc>, pub metadata: Vec<Metadata> }
 
 // plugin contract
 pub struct Manifest { pub id: PluginId, pub name: &'static str, pub commands: Vec<Command>, pub subscriptions: Vec<Topic> }
@@ -361,7 +362,14 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   subtitle = relative time; accessories: Tag("Incognito") for incognito entries, Text(source app) if known.
   Icon: Icon::Image(ImageSrc::File(path)) for saved images, else Symbol per kind.
   detail(key): markdown = full text (or url / file list), image = ImageSrc::File for saved images, metadata:
-  Source, Copied (first seen), Last used, Type, Size.
+  Source, Copied (first seen), Last used, Type, Size. Image entries only: plus a Filename row iff the original
+  Clip.files yields at least one usable basename — the basename(s) only (never directories), as a sensitive
+  Metadata row; omit the row when no usable basename exists (never invent a name). Clip text that only duplicates
+  the file list (allowing trailing line endings) is stripped from an image entry's markdown; genuinely different
+  text and URLs are retained, and the entry still gets its Filename row from Clip.files. Non-image file entries
+  keep the full-path file list as markdown and get no Filename row. While a saved image's compact (truncated)
+  text has file provenance but the full text has not loaded yet, the preview waits for the full-text comparison
+  without showing a path prefix; a genuine caption or URL is restored once that comparison completes.
   Actions: "Paste" (primary) -> Effect::Paste(clip) + bump last_used (bump-on-use; incognito entries bump in memory);
   "Copy" (cmd+enter) -> Effect::Copy(clip) + bump; "Delete" (ctrl+x) -> delete row/image, refresh, stay open;
   "Delete All History" (ctrl+shift+x) -> clears saved + incognito entries, stay open.
@@ -386,15 +394,17 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   While on, show a small "Streamer" badge in the panel footer.
 - Masking while on: a sensitive item's title renders as its label followed by "••••••"; subtitle (time) and
   accessories stay (they're not sensitive by contract — plugins must not put content there); icon becomes a generic
-  symbol tile (no image thumbnails); the detail pane shows "Hidden in streamer mode" instead of markdown/image, metadata
-  rows stay.
+  symbol tile (no image thumbnails); the detail pane shows "Hidden in streamer mode" instead of markdown/image.
+  In a masked item preview, public metadata rows stay unchanged; a sensitive Metadata row keeps its key and
+  geometry with its value replaced by bullets.
 - Search stays enabled in streamer mode (user decision 2026-12-18, replacing the earlier "search disabled" rule):
   queries still filter sensitive items, and matching items stay masked. The shell omits Calendar rows entirely.
 - Query masking (user decision 2026-12-18): while streamer mode is on, in any view whose screen contains sensitive
   items, the search field renders the typed query as "•" per character (input, caret and editing still work; the real
   text is still sent to set_query). Root search text stays visible.
 - Hold to preview: while streamer mode is on, press and hold Alt (Option on macOS) alone to show only the
-  selected sensitive item's hidden preview in the active view. Sensitive rows and masked queries stay masked.
+  selected sensitive item's hidden preview in the active view, including its sensitive metadata values.
+  Sensitive rows and masked queries stay masked.
   Require a fresh physical press while the preview is eligible. Holding Alt as part of the opening shortcut
   never starts a preview. Release, other input, navigation, a mode or selection change, hiding the panel,
   or loss of focus ends the hold. Pointer presses anywhere and wheel scrolling outside the preview count
@@ -408,7 +418,9 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   opens, even when history starts empty or a query matches nothing.
 - At a fixed window size, Clipboard History keeps the same preview bounds and metadata position for
   short and long text, files, images, and URLs, whether masked or visible. Overflow scrolls within
-  the preview, and images scale to fit.
+  the preview, and images scale to fit. History reserves capacity for six metadata rows (the five public
+  rows plus Filename) across all selections, so omitting Filename or masking it never moves the card or
+  the public rows.
 
 ### Slice 2 review decisions (root)
 - Config is parsed per section: an error in one section (e.g. [hotkeys]) must not reset others. If [plugins.clipboard]
@@ -531,6 +543,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   saved images by item key for constant-time lookup.
 - Shell: render ImageSrc::Bytes via Rune ImageCache::load_keyed/load_scaled (row icon and detail pane). Row thumbnails
   for image items render at the full icon slot with Fit; the detail pane shows the image at up to the pane width.
+  When a history image preview's markdown is empty, the image fills the whole preview card with Fit, uncropped.
   Headless evidence must include a clipboard scene with a saved image entry and an incognito image entry.
 
 ### Slice 3 review decisions (root)

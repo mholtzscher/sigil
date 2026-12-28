@@ -135,8 +135,8 @@ impl View for Notebook {
                 key.as_str()
             ),
             metadata: vec![
-                ("Notebook".into(), "Studio".into()),
-                ("Edited".into(), "Thursday, 10:30".into()),
+                Metadata::new("Notebook", "Studio"),
+                Metadata::new("Edited", "Thursday, 10:30"),
             ],
             image: None,
         })
@@ -195,6 +195,23 @@ pub(crate) fn history(shell: &mut crate::Shell, streamer: bool, seed: fn(&crate:
         },
         &mut rune::Tx::default(),
     ));
+}
+
+/// Open masked image history and hold Alt through the real preview-key path.
+pub(crate) fn reveal_image(shell: &mut crate::Shell) {
+    history(shell, true, seed_images);
+    let mut tx = rune::Tx::default();
+    assert!(shell.preview_key(
+        &rune::KeyEvent {
+            key: rune::Key::Modifier {
+                modifier: rune::Modifier::AltLeft,
+                pressed: true,
+            },
+            mods: rune::Mods::ALT,
+        },
+        &mut tx,
+    ));
+    assert!(shell.preview_hold.is_some());
 }
 
 /// Seed the real history plugin through the same event path as desktop capture.
@@ -276,15 +293,27 @@ impl View for BuildLog {
     fn screen(&self) -> Screen<'_> {
         Screen::Detail(Detail{
             markdown:"Release 1.8.0 is ready\n\nCompiled 24 packages and ran 186 tests. All tests passed.\n\nThe release archive was signed and uploaded to the staging environment. The previous release will remain available for rollback for seven days.".into(),
-            metadata:vec![("Exit code".into(),"0".into()),("Duration".into(),"12.4 seconds".into()),("Target".into(),"Staging".into())],image:None
+            metadata:vec![Metadata::new("Exit code","0"),Metadata::new("Duration","12.4 seconds"),Metadata::new("Target","Staging")],image:None
         })
     }
 }
 
 /// Exercise both storage paths in an isolated fixture database.
 pub(crate) fn seed_images(shell: &crate::Shell) {
+    seed_image_set(shell, true);
+}
+
+/// Seed only the saved image, so it is the default (first) selection.
+pub(crate) fn seed_saved_image(shell: &crate::Shell) {
+    seed_image_set(shell, false);
+}
+
+fn seed_image_set(shell: &crate::Shell, include_private: bool) {
     seed_clipboard(shell);
     for private in [false, true] {
+        if private && !include_private {
+            continue;
+        }
         if private {
             let toggle = ItemRef {
                 plugin: PluginId("clipboard"),
@@ -295,6 +324,12 @@ pub(crate) fn seed_images(shell: &crate::Shell) {
                 .perform(&toggle, Payload("toggle-incognito".into()));
         }
         let (width, height) = if private { (768, 384) } else { (480, 320) };
+        // Synthetic only: a file path also carried as the clip's text, as Finder copies do.
+        let path = if private {
+            "/fixtures/screenshots/Evening study extended.png"
+        } else {
+            "/fixtures/screenshots/Quarterly review final.png"
+        };
         let mut rgba = Vec::with_capacity(width * height * 4);
         for y in 0..height {
             for x in 0..width {
@@ -306,7 +341,9 @@ pub(crate) fn seed_images(shell: &crate::Shell) {
         }
         if let Some(image) = rune::ClipboardImage::from_rgba(width as u32, height as u32, &rgba) {
             shell.registry.dispatch(&Event::ClipboardChanged(Clip {
+                text: Some(format!("{path}\n")),
                 image_png: Some(image.png().into()),
+                files: vec![std::path::PathBuf::from(path)],
                 source_app: Some(if private { "Studio" } else { "Photos" }.into()),
                 ..Default::default()
             }));
