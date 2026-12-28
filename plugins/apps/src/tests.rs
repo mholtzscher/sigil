@@ -25,6 +25,15 @@ fn check_copy(item: &Item, path: &Path) {
     assert!(matches!(&copy.run,Run::Effect(Effect::Copy(c)) if c.text.as_deref()==path.to_str()));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn platform_default_includes_macos_coreservices_roots() {
+    let roots = AppRoots::platform_default().0;
+    assert!(roots.contains(&PathBuf::from("/System/Library/CoreServices/Finder.app")));
+    assert!(roots.contains(&PathBuf::from("/System/Library/CoreServices/Applications")));
+    assert!(!roots.contains(&PathBuf::from("/System/Library/CoreServices")));
+}
+
 #[test]
 fn bundles_keep_distinct_paths_and_stop_at_bundle_boundary() {
     let tmp = Temp::new();
@@ -47,6 +56,7 @@ fn bundles_keep_distinct_paths_and_stop_at_bundle_boundary() {
     for roots in [
         vec![root.to_owned()],
         vec![root.to_owned(), root.join("Utilities")],
+        expected.to_vec(),
     ] {
         let items = scan::bundles(&roots);
         let mut paths: Vec<_> = items.iter().map(|i| Path::new(i.key.as_str())).collect();

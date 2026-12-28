@@ -13,36 +13,45 @@ fn entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> + use<> {
     fs::read_dir(dir).into_iter().flatten().flatten()
 }
 
+fn push_bundle(path: &Path, seen: &mut HashSet<PathBuf>, items: &mut Vec<Item>) {
+    if !path.is_dir() || !seen.insert(path.to_path_buf()) {
+        return;
+    }
+    let (Some(key), Some(title)) = (path.to_str(), path.file_stem().and_then(|s| s.to_str()))
+    else {
+        return;
+    };
+    items.push(
+        Item::new(
+            key,
+            title,
+            Action::new("Open", Effect::Open(path.to_path_buf())),
+        )
+        .icon(Icon::App(path.to_path_buf()))
+        .action(
+            Action::new("Show in Finder", Effect::Reveal(path.to_path_buf()))
+                .shortcut(Shortcut("cmd+enter")),
+        )
+        .action(copy_path(key)),
+    );
+}
+
 pub(crate) fn bundles(roots: &[PathBuf]) -> Vec<Item> {
     let mut seen = HashSet::new();
     let mut items = Vec::new();
     let mut pending: Vec<_> = roots.iter().rev().cloned().collect();
     while let Some(dir) = pending.pop() {
+        if dir.extension().is_some_and(|ext| ext == "app") {
+            push_bundle(&dir, &mut seen, &mut items);
+            continue;
+        }
         for entry in entries(&dir) {
             let path = entry.path();
-            if path.extension().is_none_or(|ext| ext != "app") {
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    pending.push(path);
-                }
-                continue;
+            if path.extension().is_some_and(|ext| ext == "app") {
+                push_bundle(&path, &mut seen, &mut items);
+            } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push(path);
             }
-            if !path.is_dir() || !seen.insert(path.clone()) {
-                continue;
-            }
-            let (Some(key), Some(title)) =
-                (path.to_str(), path.file_stem().and_then(|s| s.to_str()))
-            else {
-                continue;
-            };
-            items.push(
-                Item::new(key, title, Action::new("Open", Effect::Open(path.clone())))
-                    .icon(Icon::App(path.clone()))
-                    .action(
-                        Action::new("Show in Finder", Effect::Reveal(path.clone()))
-                            .shortcut(Shortcut("cmd+enter")),
-                    )
-                    .action(copy_path(key)),
-            );
         }
     }
     items

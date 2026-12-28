@@ -24,7 +24,7 @@ impl AppRoots {
         Self(dirs)
     }
 
-    /// Search system and user applications, including both system Utilities directories.
+    /// Search application directories and the Finder bundle on macOS.
     #[cfg(target_os = "macos")]
     pub fn platform_default() -> Self {
         let mut dirs = vec![
@@ -32,6 +32,8 @@ impl AppRoots {
             PathBuf::from("/Applications/Utilities"),
             PathBuf::from("/System/Applications"),
             PathBuf::from("/System/Applications/Utilities"),
+            PathBuf::from("/System/Library/CoreServices/Applications"),
+            PathBuf::from("/System/Library/CoreServices/Finder.app"),
         ];
         dirs.extend(env::home_dir().map(|home| home.join("Applications")));
         Self(dirs)
