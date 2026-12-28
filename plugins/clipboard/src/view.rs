@@ -151,13 +151,64 @@ impl Entry {
         }
         item
     }
-    fn detail(&self, now: i64, loaded: Option<&str>) -> Detail {
+    fn detail_markdown(&self, loaded: Option<&str>) -> String {
         let c = &self.clip;
-        let markdown = match loaded {
-            Some(text) => text.to_owned(),
-            None if self.text_truncated => format!("{}…", preview(c)),
-            None => preview(c),
+        // For images, file paths corroborated by c.files are not preview
+        // content: the basename(s) appear as sensitive metadata below.
+        // A path-like text with no matching c.files entry is left alone.
+        let joined_files = (self.kind == "image" && !c.files.is_empty()).then(|| {
+            c.files
+                .iter()
+                .map(|p| p.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        let matches_joined = |text: &str| {
+            joined_files
+                .as_deref()
+                .is_some_and(|joined| text.trim_end_matches(&['\r', '\n'][..]) == joined)
         };
+        // Truncated compact text may be a file-path prefix or genuine
+        // prose sharing it; until the full text loads, show only the
+        // URL-or-empty fallback rather than the uncertain prefix.
+        let pending_truncated_text =
+            loaded.is_none() && self.text_truncated && joined_files.is_some();
+        let duplicate_text = pending_truncated_text
+            || match loaded {
+                Some(text) => matches_joined(text),
+                None if !self.text_truncated => c.text.as_deref().is_some_and(matches_joined),
+                None => false,
+            };
+        if duplicate_text {
+            match c.url.as_deref() {
+                Some(url) if !matches_joined(url) => preview(&Clip {
+                    url: Some(url.to_owned()),
+                    ..Default::default()
+                }),
+                _ => String::new(),
+            }
+        } else if loaded.is_none()
+            && joined_files.is_some()
+            && c.text.is_none()
+            && c.url.as_deref().is_none_or(matches_joined)
+        {
+            // Files-only fallback would list full paths; suppress it for
+            // images before preview() can cap it and leave an ellipsis.
+            String::new()
+        } else {
+            match loaded {
+                Some(text) => preview(&Clip {
+                    text: Some(text.to_owned()),
+                    ..Default::default()
+                }),
+                None if self.text_truncated => format!("{}…", preview(c)),
+                None => preview(c),
+            }
+        }
+    }
+    fn detail(&self, loaded: Option<&str>) -> Detail {
+        let c = &self.clip;
+        let markdown = self.detail_markdown(loaded);
         let size = match self.kind {
             "image" => format!("{} bytes", self.image_size),
             "files" => format!("{} files", c.files.len()),
@@ -170,19 +221,29 @@ impl Entry {
                 }
             ),
         };
+        let mut metadata = vec![
+            Metadata::new(
+                "Source",
+                c.source_app.clone().unwrap_or_else(|| "Unknown".into()),
+            ),
+            Metadata::new("Type", self.kind),
+            Metadata::new("Size", size),
+        ];
+        if self.kind == "image" {
+            let names = c
+                .files
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|name| name.to_string_lossy())
+                .collect::<Vec<_>>();
+            if !names.is_empty() {
+                metadata.push(Metadata::new("Filename", names.join(", ")).sensitive());
+            }
+        }
         Detail {
             markdown,
             image: self.image(false),
-            metadata: vec![
-                (
-                    "Source".into(),
-                    c.source_app.clone().unwrap_or_else(|| "Unknown".into()),
-                ),
-                ("Copied".into(), age(now.saturating_sub(self.created))),
-                ("Last used".into(), age(now.saturating_sub(self.used))),
-                ("Type".into(), self.kind.into()),
-                ("Size".into(), size),
-            ],
+            metadata,
         }
     }
 }
@@ -254,13 +315,12 @@ impl View for History {
         }
     }
     fn selected(&mut self, key: Option<&ItemKey>) {
-        let id = key
-            .and_then(|key| {
-                self.entries
-                    .iter()
-                    .find(|e| e.id == key.as_str() && e.text_truncated)
-            })
-            .map(|e| &e.id);
+        let found = key.and_then(|key| {
+            self.entries
+                .iter()
+                .find(|e| e.id == key.as_str() && e.text_truncated)
+        });
+        let id = found.map(|e| &e.id);
         if id == self.selected.as_ref() {
             return;
         }
@@ -271,6 +331,9 @@ impl View for History {
             return;
         }
         let id = id.clone();
+        // The worker compares the full text against this compact entry
+        // (files/url provenance) and caches only the capped preview.
+        let entry = found.unwrap().clone();
         let inner = self.inner.clone();
         self.load.request(move || {
             let text = inner
@@ -278,12 +341,7 @@ impl View for History {
                 .lock()
                 .ok()
                 .and_then(|store| store.as_ref()?.detail_text(&id))
-                .map(|text| {
-                    preview(&Clip {
-                        text: Some(text),
-                        ..Default::default()
-                    })
-                });
+                .map(|text| entry.detail_markdown(Some(&text)));
             (id, text)
         });
     }
@@ -297,7 +355,7 @@ impl View for History {
             .as_ref()
             .filter(|(id, _)| *id == entry.id)
             .map(|(_, text)| text.as_str());
-        Some(entry.detail((self.inner.now)(), loaded))
+        Some(entry.detail(loaded))
     }
     fn perform(&mut self, p: Payload, host: &Host) -> Outcome {
         if p.0.as_ref() == "delete-all" {

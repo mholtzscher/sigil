@@ -993,30 +993,46 @@ pub(super) fn detail_pane_with_size(
         pane = reveal_hint(s, pane);
     }
     if !detail.metadata.is_empty() {
-        pane = pane.child(el().w_full().h(1.).fill(Color::WHITE.alpha(0.1)));
-        for (key, value) in &detail.metadata {
+        let divider = || el().w_full().h(1.).fill(Color::WHITE.alpha(0.1));
+        let meta_row = |key: &std::rc::Rc<str>, value: &std::rc::Rc<str>| {
             let value = text(value)
                 .font(type_::LABEL)
                 .color(Color::WHITE)
                 .grow(1.)
                 .min_w(0.);
-            pane = pane.child(
-                row()
-                    .gap(12.)
-                    .w_full()
-                    .child(
-                        text(key)
-                            .font(type_::LABEL)
-                            .color(Color::srgb(theme::TEXT_MUTED))
-                            .truncate_fade()
-                            .w(96.),
-                    )
-                    .child(if history {
-                        value.truncate_fade()
-                    } else {
-                        value.wrap_anywhere()
-                    }),
-            );
+            row()
+                .gap(12.)
+                .w_full()
+                .child(
+                    text(key)
+                        .font(type_::LABEL)
+                        .color(Color::srgb(theme::TEXT_MUTED))
+                        .truncate_fade()
+                        .w(96.),
+                )
+                .child(if history {
+                    value.truncate_fade()
+                } else {
+                    value.wrap_anywhere()
+                })
+        };
+        if history {
+            // Reserve four rows so the optional Filename row never moves
+            // the preview or public metadata; more rows grow past it.
+            let mut rows = col()
+                .w_full()
+                .gap(12.)
+                .min_h(1. + 4. * type_::LABEL.line_px() + 4. * 12.);
+            rows = rows.child(divider());
+            for (key, value, _) in &detail.metadata {
+                rows = rows.child(meta_row(key, value));
+            }
+            pane = pane.child(rows);
+        } else {
+            pane = pane.child(divider());
+            for (key, value, _) in &detail.metadata {
+                pane = pane.child(meta_row(key, value));
+            }
         }
     }
     pane

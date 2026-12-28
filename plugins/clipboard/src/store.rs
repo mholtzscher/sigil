@@ -31,7 +31,6 @@ pub(super) struct Entry {
     pub thumbnail: Option<Arc<[u8]>>,
     pub image_size: u64,
     pub dimensions: Option<(u32, u32)>,
-    pub created: i64,
     pub used: i64,
 }
 pub(super) struct Store {
@@ -425,7 +424,6 @@ impl Entry {
             thumbnail,
             path: None,
             thumbnail_path: None,
-            created: now,
             used: now,
         }))
     }
@@ -533,7 +531,7 @@ impl Store {
 
     fn load(&mut self) -> Result<()> {
         let mut stmt = self.db.prepare(
-            "SELECT id,hash,kind,text,html IS NOT NULL,url,files,source_app,created_at,last_used_at,sequence,width,height
+            "SELECT id,hash,kind,text,html IS NOT NULL,url,files,source_app,last_used_at,sequence,width,height
             FROM history ORDER BY last_used_at DESC,sequence DESC",
         )?;
         let mut invalid = Vec::new();
@@ -577,9 +575,9 @@ impl Store {
                     continue;
                 }
                 path = Some(file);
-                dimensions = Some((row.get(11)?, row.get(12)?));
+                dimensions = Some((row.get(10)?, row.get(11)?));
             }
-            self.serial = self.serial.max(row.get(10)?);
+            self.serial = self.serial.max(row.get(9)?);
             let mut entry = Entry {
                 id: row.get::<_, i64>(0)?.to_string(),
                 hash,
@@ -594,8 +592,7 @@ impl Store {
                 thumbnail: None,
                 image_size,
                 dimensions,
-                created: row.get(8)?,
-                used: row.get(9)?,
+                used: row.get(8)?,
             };
             entry.compact();
             entry.deferred |= row.get::<_, bool>(4)?;
@@ -711,6 +708,7 @@ impl Store {
             write_image(&path, &bytes)?;
             entry.path = Some(path);
         }
+        // v1 schema keeps created_at; fresh captures bind capture time for both.
         let result = self.db.execute(
             "INSERT INTO history(hash,kind,text,html,url,files,image_file,source_app,
                 created_at,last_used_at,sequence,width,height)
@@ -724,7 +722,7 @@ impl Store {
                 files,
                 name,
                 c.source_app,
-                entry.created,
+                entry.used,
                 self.serial,
                 entry.dimensions.map(|d| d.0),
                 entry.dimensions.map(|d| d.1)

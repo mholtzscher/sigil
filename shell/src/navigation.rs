@@ -408,7 +408,7 @@ pub(crate) struct CachedDetail {
     pub hidden: bool,
     pub markdown: Rc<str>,
     pub language: Option<&'static str>,
-    pub metadata: Vec<(Rc<str>, Rc<str>)>,
+    pub metadata: Vec<(Rc<str>, Rc<str>, bool)>,
     pub image: Option<ImageSrc>,
 }
 impl CachedDetail {
@@ -417,6 +417,11 @@ impl CachedDetail {
         self.markdown = "Hidden in streamer mode".into();
         self.language = None;
         self.image = None;
+        for (_, value, sensitive) in &mut self.metadata {
+            if *sensitive {
+                *value = "••••••".into();
+            }
+        }
     }
 }
 impl From<Detail> for CachedDetail {
@@ -428,7 +433,7 @@ impl From<Detail> for CachedDetail {
             metadata: detail
                 .metadata
                 .into_iter()
-                .map(|(k, v)| (k.into(), v.into()))
+                .map(|row| (row.key.into(), row.value.into(), row.sensitive))
                 .collect(),
             image: detail.image,
         }

@@ -126,6 +126,18 @@ impl Session {
     }
 }
 
+fn assert_metadata_keys(detail: &Detail, expected: &[&str]) {
+    assert_eq!(
+        detail
+            .metadata
+            .iter()
+            .map(|row| row.key.as_str())
+            .collect::<Vec<_>>(),
+        expected,
+        "exact metadata keys without date rows"
+    );
+}
+
 fn payload(item: &Item, name: &str) -> Payload {
     let action = item.actions.iter().find(|a| a.title == name).unwrap();
     let Run::Plugin(p) = &action.run else {
@@ -275,9 +287,9 @@ fn published_actions() {
                     .or(c.url.as_deref())
                     .unwrap_or(if kind == 2 { "/a/one\n/b/Two" } else { "" })
             );
-            assert!(d.metadata.contains(&("Type".into(), ty.into())));
-            assert!(d.metadata.contains(&("Source".into(), "writer".into())));
-            assert!(d.metadata.contains(&("Last used".into(), "1m ago".into())));
+            assert!(d.metadata.contains(&Metadata::new("Type", ty)));
+            assert!(d.metadata.contains(&Metadata::new("Source", "writer")));
+            assert_metadata_keys(&d, &["Source", "Type", "Size"]);
             let p = payload(row, action);
             let mut effects = s.start(p);
             if (kind == 4 || c.html.is_some()) && !private {
@@ -523,7 +535,7 @@ fn bounded_saved_payload() {
             assert!(
                 detail
                     .metadata
-                    .contains(&("Size".into(), format!("{} bytes", text.len())))
+                    .contains(&Metadata::new("Size", format!("{} bytes", text.len())))
             );
             for action in ["Copy", "Paste"] {
                 let effects = s.run(0, action);
@@ -573,7 +585,7 @@ fn delayed_detail_follows_selection() {
         assert!(
             detail
                 .metadata
-                .contains(&("Size".into(), "700 bytes".into()))
+                .contains(&Metadata::new("Size", "700 bytes"))
         );
     }
     let mut jobs = std::mem::take(&mut *s.workers.pending.lock().unwrap());
@@ -610,7 +622,7 @@ fn delayed_detail_follows_selection() {
     assert!(
         fallback
             .metadata
-            .contains(&("Size".into(), "600 bytes".into()))
+            .contains(&Metadata::new("Size", "600 bytes"))
     );
 }
 
@@ -923,9 +935,10 @@ fn deferred_detail_state_machine() {
                         .detail(&entry.key)
                         .expect("detail must exist for every snapshot entry");
                     assert!(
-                        detail
-                            .metadata
-                            .contains(&("Size".into(), format!("{} bytes", entry.full_text.len()))),
+                        detail.metadata.contains(&Metadata::new(
+                            "Size",
+                            format!("{} bytes", entry.full_text.len())
+                        )),
                         "size metadata must always match full text length"
                     );
                     let expected_markdown = if cached == Some(idx) {
@@ -941,6 +954,288 @@ fn deferred_detail_state_machine() {
             }
         }
     })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+    eprintln!("{} runs: {:?}", report.runs, report.statistics);
+}
+
+#[tear_pbt::test]
+fn image_filename_display_contract() {
+    struct Case {
+        name: &'static str,
+        image: bool,
+        files: Vec<PathBuf>,
+        text: Option<String>,
+        url: Option<String>,
+        markdown: String,
+        // Pre-load markdown for saved/reopened deferred (compacted) cases;
+        // None means the pending markdown is the final markdown.
+        pending: Option<String>,
+        filename: Option<&'static str>,
+    }
+    impl Case {
+        fn new(
+            name: &'static str,
+            image: bool,
+            files: &[&str],
+            text: Option<&str>,
+            url: Option<&str>,
+            markdown: &str,
+            filename: Option<&'static str>,
+        ) -> Self {
+            Self {
+                name,
+                image,
+                files: files.iter().map(PathBuf::from).collect(),
+                text: text.map(Into::into),
+                url: url.map(Into::into),
+                markdown: markdown.into(),
+                pending: None,
+                filename,
+            }
+        }
+        fn deferred(mut self, pending: &str) -> Self {
+            self.pending = Some(pending.into());
+            self
+        }
+    }
+    let long_prose = format!("Edited /shots/one.png before posting {}", "x".repeat(400));
+    let long_duplicate = format!("/shots/one.png\n/shots/two.png{}", "\n".repeat(400));
+    let url = Some("https://example.test/pic");
+    let both = &["/shots/one.png", "/shots/two.png"][..];
+    let one = &["/shots/one.png"][..];
+    let cases = vec![
+        Case::new(
+            "image duplicate text",
+            true,
+            both,
+            Some("/shots/one.png\n/shots/two.png"),
+            None,
+            "",
+            Some("one.png, two.png"),
+        ),
+        Case::new(
+            "image duplicate text trailing CRLF",
+            true,
+            both,
+            Some("/shots/one.png\n/shots/two.png\r\n"),
+            None,
+            "",
+            Some("one.png, two.png"),
+        ),
+        Case::new(
+            "image files only",
+            true,
+            one,
+            None,
+            None,
+            "",
+            Some("one.png"),
+        ),
+        Case::new(
+            "image duplicate text with url",
+            true,
+            one,
+            Some("/shots/one.png"),
+            url,
+            "https://example.test/pic",
+            Some("one.png"),
+        ),
+        Case::new(
+            "image files with url only",
+            true,
+            one,
+            None,
+            url,
+            "https://example.test/pic",
+            Some("one.png"),
+        ),
+        Case::new(
+            "image genuine prose mentioning path",
+            true,
+            both,
+            Some("Edited /shots/one.png before posting"),
+            None,
+            "Edited /shots/one.png before posting",
+            Some("one.png, two.png"),
+        ),
+        Case::new(
+            "image path first line with caption",
+            true,
+            one,
+            Some("/shots/one.png\ncaption"),
+            None,
+            "/shots/one.png\ncaption",
+            Some("one.png"),
+        ),
+        Case::new(
+            "image path-like text without files",
+            true,
+            &[],
+            Some("/shots/one.png"),
+            None,
+            "/shots/one.png",
+            None,
+        ),
+        Case::new(
+            "image url without files",
+            true,
+            &[],
+            None,
+            url,
+            "https://example.test/pic",
+            None,
+        ),
+        Case::new(
+            "image unusable filename mixed",
+            true,
+            &["/shots/one.png", "/"],
+            Some("/shots/one.png\n/"),
+            None,
+            "",
+            Some("one.png"),
+        ),
+        Case::new(
+            "image no usable filename",
+            true,
+            &["/"],
+            Some("/"),
+            None,
+            "",
+            None,
+        ),
+        Case::new(
+            "files entry keeps paths",
+            false,
+            &["/a/Notes.txt", "/b/README"],
+            None,
+            None,
+            "/a/Notes.txt\n/b/README",
+            None,
+        ),
+        Case::new(
+            "text entry keeps path-like text",
+            false,
+            &[],
+            Some("/shots/one.png"),
+            None,
+            "/shots/one.png",
+            None,
+        ),
+        Case::new(
+            "long image duplicate text",
+            true,
+            both,
+            Some(&long_duplicate),
+            None,
+            "",
+            Some("one.png, two.png"),
+        )
+        .deferred(""),
+        Case::new(
+            "long image duplicate text with url",
+            true,
+            both,
+            Some(&long_duplicate),
+            url,
+            "https://example.test/pic",
+            Some("one.png, two.png"),
+        )
+        .deferred("https://example.test/pic"),
+        Case::new(
+            "long image genuine prose",
+            true,
+            one,
+            Some(&long_prose),
+            None,
+            &long_prose,
+            Some("one.png"),
+        )
+        .deferred(""),
+    ];
+    let check_filename = |detail: &Detail, case: &Case| {
+        assert_metadata_keys(
+            detail,
+            if case.filename.is_some() {
+                &["Source", "Type", "Size", "Filename"]
+            } else {
+                &["Source", "Type", "Size"]
+            },
+        );
+        let rows: Vec<_> = detail
+            .metadata
+            .iter()
+            .filter(|row| row.key == "Filename")
+            .collect();
+        match case.filename {
+            Some(expected) => {
+                assert_eq!(rows.len(), 1, "exactly one Filename row");
+                assert_eq!(
+                    detail.metadata.last(),
+                    Some(&Metadata::new("Filename", expected).sensitive()),
+                    "Filename row is sensitive and last"
+                );
+            }
+            None => assert!(rows.is_empty(), "no Filename row"),
+        }
+    };
+    let report = property(
+        gens::tuple((
+            gens::usize_range(0..=cases.len() - 1),
+            gens::constant_from([0, 1, 2]),
+        )),
+        |cx, (index, storage)| {
+            let case = &cases[index];
+            cx.collect(case.name);
+            cx.collect(["saved", "incognito", "reopened"][storage]);
+            let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 100);
+            if storage == 1 {
+                s.toggle(true);
+            }
+            let clip = Clip {
+                text: case.text.clone(),
+                url: case.url.clone(),
+                files: case.files.clone(),
+                image_png: case.image.then(|| image(1, 42, false).image_png.unwrap()),
+                ..Default::default()
+            };
+            s.capture(clip.clone());
+            if storage == 2 {
+                s = Session::open(s.dir, Settings::default(), 100);
+            }
+            let key = s.items()[0].key.clone();
+            let before = s.view.detail(&key).unwrap();
+            // Incognito entries are never compacted, so their pending
+            // markdown is already the final markdown.
+            let expected_pending = match (&case.pending, storage) {
+                (Some(pending), 0 | 2) => pending.as_str(),
+                _ => case.markdown.as_str(),
+            };
+            assert_eq!(
+                before.markdown, expected_pending,
+                "detail markdown before deferred load"
+            );
+            check_filename(&before, case);
+            s.view.selected(Some(&key));
+            s.flush();
+            let detail = s.view.detail(&key).unwrap();
+            assert_eq!(
+                detail.markdown, case.markdown,
+                "detail markdown after flush"
+            );
+            check_filename(&detail, case);
+            let effects = s.run(0, "Copy");
+            let out = match effects.as_slice() {
+                [Effect::Copy(out)] => out,
+                _ => panic!("copy payload"),
+            };
+            assert_eq!(out.text, clip.text, "copy keeps text");
+            assert_eq!(out.url, clip.url, "copy keeps url");
+            assert_eq!(out.files, clip.files, "copy keeps files");
+            assert_eq!(out.image_png, clip.image_png, "copy keeps image");
+        },
+    )
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();

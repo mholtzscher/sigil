@@ -3,8 +3,8 @@
 use super::*;
 use rune::{Env, Key, Mods, PhysicalInput, PhysicalKeyCode as Code};
 use sigil_core::{
-    Action, Detail, Effect, Field, Form, Icon, ImageSrc, Item, ItemKey, Outcome, PluginId, Screen,
-    Section, View,
+    Action, Detail, Effect, Field, Form, Icon, ImageSrc, Item, ItemKey, Metadata, Outcome,
+    PluginId, Screen, Section, View,
 };
 use tear_pbt::prelude::*;
 
@@ -32,7 +32,10 @@ impl View for Rows {
         Some(Detail {
             markdown: format!("Body{}", key.as_str()),
             image: Some(image()),
-            metadata: vec![("Time".into(), "Yesterday".into())],
+            metadata: vec![
+                Metadata::new("Time", "Yesterday"),
+                Metadata::new("Filename", "private-name.png").sensitive(),
+            ],
         })
     }
 }
@@ -270,6 +273,30 @@ fn view_privacy() {
                         );
                         assert!(tree.contains("Yesterday"));
                         assert!(tree.contains(&hit.data.title));
+                        // The Filename row is retained while hidden, but its
+                        // sensitive basename appears in the tree only when the
+                        // preview is revealed (or was never masked). Every
+                        // step above (press/release, navigation, blur,
+                        // toggle, cancel/edit/menu) re-checks this.
+                        assert!(tree.contains("Filename"), "filename row retained");
+                        assert_eq!(
+                            tree.contains("private-name.png"),
+                            !hidden,
+                            "sensitive basename visible only when revealed"
+                        );
+                        assert!(preview.metadata.iter().any(|(key, value, sensitive)| {
+                            key.as_ref() == "Time" && value.as_ref() == "Yesterday" && !sensitive
+                        }));
+                        assert!(preview.metadata.iter().any(|(key, value, sensitive)| {
+                            key.as_ref() == "Filename"
+                                && *sensitive
+                                && value.as_ref()
+                                    == if hidden {
+                                        "••••••"
+                                    } else {
+                                        "private-name.png"
+                                    }
+                        }));
                     }
                 }
             }

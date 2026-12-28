@@ -416,7 +416,7 @@ fn saved_images_read_on_worker_and_emit_effects() {
     assert!(
         detail
             .metadata
-            .contains(&("Size".into(), format!("{} bytes", bytes.len())))
+            .contains(&Metadata::new("Size", format!("{} bytes", bytes.len())))
     );
     let Some(ImageSrc::File(path)) = detail.image else {
         panic!()
@@ -433,11 +433,10 @@ fn saved_images_read_on_worker_and_emit_effects() {
 
     let mut t = Test::open(t.dir, Settings::default(), 110);
     let detail = t.view.detail(&t.sections()[0].items[0].key).unwrap();
-    assert!(
-        detail
-            .metadata
-            .contains(&("Size".into(), format!("{} bytes", replacement.len())))
-    );
+    assert!(detail.metadata.contains(&Metadata::new(
+        "Size",
+        format!("{} bytes", replacement.len())
+    )));
     t.start_image_action("Copy");
     std::fs::write(&path, &bytes).unwrap();
     assert!(
@@ -714,7 +713,7 @@ fn bounded_unicode_search_and_preview_preserve_full_copy() {
     assert!(
         detail
             .metadata
-            .contains(&("Size".into(), format!("{} bytes", text.len())))
+            .contains(&Metadata::new("Size", format!("{} bytes", text.len())))
     );
     t.view.set_query("needle");
     assert!(t.titles().is_empty());

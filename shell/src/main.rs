@@ -134,6 +134,13 @@ fn spec() -> AppSpec<Shell> {
             ("clipboard-images-streamer", |s| {
                 fixture::history(s, true, fixture::seed_images)
             }),
+            ("clipboard-image-saved", |s| {
+                fixture::history(s, false, fixture::seed_saved_image)
+            }),
+            ("clipboard-image-incognito", |s| {
+                fixture::history(s, false, fixture::seed_images)
+            }),
+            ("clipboard-image-revealed", fixture::reveal_image),
             ("clipboard-text", |s| {
                 fixture::history(s, false, fixture::seed_clipboard)
             }),

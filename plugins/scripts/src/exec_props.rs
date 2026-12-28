@@ -2,7 +2,7 @@ use super::{
     catalog_props::{Service, executable},
     *,
 };
-use sigil_core::{PluginId, Registry, Run, Screen};
+use sigil_core::{Metadata, PluginId, Registry, Run, Screen};
 use tear_pbt::prelude::*;
 
 const LIST_JSON: &str = r#"{
@@ -121,8 +121,11 @@ fn output_effects() {
                 };
                 assert_eq!(detail.markdown.len(), expected.len(), "tail length");
                 assert_eq!(detail.markdown, expected);
-                assert_eq!(detail.metadata[0], ("Exit code".into(), code.to_string()));
-                assert_eq!(detail.metadata[1].0, "Duration");
+                assert_eq!(
+                    detail.metadata[0],
+                    Metadata::new("Exit code", code.to_string())
+                );
+                assert_eq!(detail.metadata[1].key, "Duration");
             }
             Screen::Detail(detail) if bad || empty => {
                 cx.collect("list error");

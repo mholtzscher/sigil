@@ -103,12 +103,37 @@ impl Field {
     }
 }
 
+/// One labelled metadata row in a detail pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Metadata {
+    pub key: String,
+    pub value: String,
+    pub sensitive: bool,
+}
+
+impl Metadata {
+    /// Create a public metadata row.
+    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            value: value.into(),
+            sensitive: false,
+        }
+    }
+
+    /// Mark this row sensitive while its item preview is masked; the shell then shows bullets instead of the value.
+    pub fn sensitive(mut self) -> Self {
+        self.sensitive = true;
+        self
+    }
+}
+
 /// Rich content for a detail pane.
 #[derive(Clone, Debug)]
 pub struct Detail {
     pub markdown: String,
     pub image: Option<ImageSrc>,
-    pub metadata: Vec<(String, String)>,
+    pub metadata: Vec<Metadata>,
 }
 
 /// Plugin identity and registrations.
