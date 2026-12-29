@@ -211,6 +211,14 @@ fn spec() -> AppSpec<Shell> {
             ("theme-reminder-swiss", |s| {
                 fixture::theme_reminder(s, theme::ThemeId::Swiss)
             }),
+            ("theme-reminder-swiss-busy", |s| {
+                fixture::reminder(s, false, true, false);
+                s.appearance.theme = theme::ThemeId::Swiss;
+            }),
+            ("theme-reminder-swiss-multi", |s| {
+                fixture::reminder(s, true, false, false);
+                s.appearance.theme = theme::ThemeId::Swiss;
+            }),
             ("theme-reminder-classic", |s| {
                 fixture::theme_reminder(s, theme::ThemeId::Classic)
             }),

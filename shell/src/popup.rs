@@ -31,8 +31,9 @@ fn button(
     let c = &theme.colors;
     let (fill, foreground, hover) = match (primary, busy) {
         (true, false) => (c.accent, c.on_accent, c.accent),
-        (_, true) => (c.popover_selection, c.text_muted, c.popover_selection),
-        (false, false) => (c.popover, c.text_strong, c.popover_selection),
+        (_, true) => (c.popover_selection, c.selected_muted, c.popover_selection),
+        // Hover changes only the fill, so use the selection colour paired with text_strong.
+        (false, false) => (c.popover, c.text_strong, c.text_selection),
     };
     row()
         .key(key)
@@ -207,6 +208,39 @@ impl Popup {
 mod tests {
     use super::*;
     use crate::calendar::Calendar;
+
+    #[tear_pbt::test]
+    fn appearance_reminder_button_contrast() {
+        use tear_pbt::prelude::*;
+        property(gens::bool(), |_, primary| {
+            for id in ThemeId::ALL {
+                for busy in [false, true] {
+                    let el = button(
+                        id.theme(),
+                        "action".into(),
+                        "Join".into(),
+                        primary,
+                        busy,
+                        TxHandler::any(|_| {}),
+                    );
+                    let text = el.children[0].text.as_ref().unwrap().color.luminance();
+                    for (state, fill) in [("rest", el.vis.fill), ("hover", el.vis.hover())] {
+                        let bg = fill.luminance();
+                        let ratio = (text.max(bg) + 0.05) / (text.min(bg) + 0.05);
+                        assert!(
+                            ratio >= 4.5,
+                            "{id:?} primary={primary} busy={busy} {state}: {ratio:.2}:1"
+                        );
+                    }
+                }
+            }
+        })
+        .example(false)
+        .example(true)
+        .slow_case_ms(Some(10_000))
+        .total_generation_timeout_ms(Some(120_000))
+        .check();
+    }
 
     #[tear_pbt::test]
     fn subtitle_is_starts_at_local_start_with_link_detail() {
