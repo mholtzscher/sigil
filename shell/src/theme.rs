@@ -107,69 +107,74 @@ pub(crate) struct Theme {
     pub name: &'static str,
     pub slug: &'static str,
     pub colors: Palette,
+    surfaces: Surfaces,
     pub window_radius: f32,
     pub row_radius: f32,
     pub key_radius: f32,
 }
 
-// PI is top-to-bottom; 1.719686 is atan2(1, -0.15), the studies' diagonal.
-const VERTICAL: f32 = std::f32::consts::PI;
-const DIAGONAL: f32 = 1.719_686;
+/// Most surfaces use their flat palette colour. A study can override just
+/// the surfaces it paints differently, without changing shared text roles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Surfaces {
+    window: Paint,
+    header: Paint,
+    footer: Paint,
+    selection: Paint,
+    keycap: Paint,
+    icon_backing: Option<Paint>,
+}
 
-fn gradient<const N: usize>(el: El, angle: f32, colors: [u32; N]) -> El {
-    el.linear_gradient(
-        angle,
-        std::array::from_fn::<(f32, Color), N, _>(|i| {
-            (i as f32 / (N - 1).max(1) as f32, Color::srgb(colors[i]))
-        }),
-    )
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Paint {
+    Window,
+    Header,
+    Selection,
+    Surface,
+    Preserve,
+    Transparent,
+    Solid(u32),
+    Linear2(f32, [u32; 2]),
+    Linear3(f32, [u32; 3]),
 }
 
 impl Theme {
-    fn metal(&self, el: El) -> El {
-        gradient(el, VERTICAL, [self.colors.header, 0x2c2927])
+    fn paint(&self, el: El, paint: Paint) -> El {
+        let rgb = match paint {
+            Paint::Window => self.colors.window,
+            Paint::Header => self.colors.header,
+            Paint::Selection => self.colors.selection,
+            Paint::Surface => self.colors.surface,
+            Paint::Preserve => return el,
+            Paint::Transparent => return el.fill(Color::TRANSPARENT),
+            Paint::Solid(rgb) => rgb,
+            Paint::Linear2(angle, [a, b]) => {
+                return el.linear_gradient(angle, [(0., Color::srgb(a)), (1., Color::srgb(b))]);
+            }
+            Paint::Linear3(angle, [a, b, c]) => {
+                return el.linear_gradient(
+                    angle,
+                    [
+                        (0., Color::srgb(a)),
+                        (0.5, Color::srgb(b)),
+                        (1., Color::srgb(c)),
+                    ],
+                );
+            }
+        };
+        el.fill(Color::srgb(rgb))
     }
 
     pub fn paint_window(&self, el: El) -> El {
-        match self.id {
-            ThemeId::CutGlass => gradient(el, VERTICAL, [0x19253b, 0x111927, 0x0e1521]),
-            ThemeId::Astral => gradient(el, DIAGONAL, [0x152047, 0x101935, 0x0d142a]),
-            _ => el.fill(Color::srgb(self.colors.window)),
-        }
+        self.paint(el, self.surfaces.window)
     }
 
-    // Classic keeps the plain window showing through: el is left untouched.
     pub fn paint_header(&self, el: El) -> El {
-        match self.id {
-            ThemeId::Classic => el,
-            ThemeId::CutGlass => el.fill(Color::TRANSPARENT),
-            ThemeId::Miniatures => self.metal(el),
-            ThemeId::Occult => gradient(el, DIAGONAL, [0x372135, 0x291c31, 0x211829]),
-            ThemeId::Astral => gradient(el, DIAGONAL, [0x1b3356, 0x17244b, 0x26244b]),
-            _ => el.fill(Color::srgb(self.colors.header)),
-        }
+        self.paint(el, self.surfaces.header)
     }
 
     pub fn paint_footer(&self, el: El) -> El {
-        match self.id {
-            ThemeId::Classic => el,
-            ThemeId::Miniatures => self.metal(el),
-            _ => el.fill(Color::srgb(self.colors.header)),
-        }
-    }
-
-    /// Tile behind a selected icon where the row fill would swallow the
-    /// glyph: Swiss on its window colour, the rest on the selection shade.
-    pub fn selected_icon_backing(&self) -> Option<u32> {
-        match self.id {
-            ThemeId::Swiss => Some(self.colors.window),
-            ThemeId::CutGlass
-            | ThemeId::Miniatures
-            | ThemeId::Astral
-            | ThemeId::Industrial
-            | ThemeId::Origami => Some(self.colors.selection),
-            _ => None,
-        }
+        self.paint(el, self.surfaces.footer)
     }
 
     /// Style row as the selected entry: theme geometry and fill, plus the
@@ -193,15 +198,7 @@ impl Theme {
         };
         // The selection shade stays underneath so solid surfaces share it.
         let row = row.radius(self.row_radius).fill(Color::srgb(c.selection));
-        let row = match self.id {
-            ThemeId::CutGlass => gradient(row, DIAGONAL, [0x234b72, 0x223450, 0x272f51]),
-            ThemeId::Miniatures => gradient(row, VERTICAL, [0x37658f, 0x2d4f72]),
-            ThemeId::Astral => gradient(row, DIAGONAL, [0x273e7c, 0x213963, 0x263153]),
-            ThemeId::Arcane => gradient(row, DIAGONAL, [0x392d43, 0x2c2438]),
-            ThemeId::Industrial => row.fill(Color::srgb(0x434446)),
-            ThemeId::Origami => row.fill(Color::srgb(0x24494d)),
-            _ => row,
-        };
+        let row = self.paint(row, self.surfaces.selection);
         match self.id {
             // Flat vermilion fill, square corners, no rail or outline.
             ThemeId::Swiss => row,
@@ -236,20 +233,13 @@ impl Theme {
         }
     }
 
-    /// On a backing tile (see selected_icon_backing) when selected.
+    /// Back the glyph only where the selected fill would obscure it.
     pub fn selected_icon(&self, icon: El, selected: bool, side: f32) -> El {
-        if !selected {
+        let Some(paint) = self.surfaces.icon_backing.filter(|_| selected) else {
             return icon;
-        }
-        match self.selected_icon_backing() {
-            Some(bg) => el()
-                .size(side, side)
-                .radius(self.key_radius)
-                .fill(Color::srgb(bg))
-                .center()
-                .child(icon),
-            None => icon,
-        }
+        };
+        let tile = el().size(side, side).radius(self.key_radius);
+        self.paint(tile, paint).center().child(icon)
     }
 
     /// A keyboard keycap in this theme's shape. Primary keycaps use the
@@ -269,10 +259,8 @@ impl Theme {
             .border(1., Color::srgb(border));
         let key = if primary {
             key.fill(Color::srgb(c.accent))
-        } else if self.id == ThemeId::Miniatures {
-            gradient(key, VERTICAL, [0x5d5956, 0x3a3634])
         } else {
-            key.fill(Color::srgb(c.surface))
+            self.paint(key, self.surfaces.keycap)
         };
         key.child(
             text(label.to_owned())

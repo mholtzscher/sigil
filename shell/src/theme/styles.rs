@@ -1,19 +1,34 @@
-//! Per-theme catalogue values: one row per ThemeId, in catalogue order.
-//! Anchors come from the approved launcher studies. colors.header is a
-//! colour that is actually painted: the flat header/footer band, the
-//! footer flat under a gradient header, or (Miniatures) the metal
-//! gradient's first stop. colors.selection is the safe solid shade under
-//! selected gradients and behind selected icons. The remaining roles are
-//! derived shades of those anchors that keep text at WCAG AA over the
-//! actual gradient stops.
+//! Per-theme catalogue in ThemeId order. The flat selection colour also
+//! backs icons where the study's brighter selection would obscure them.
 
-use super::{Palette, Theme, ThemeId};
+use super::{Paint, Palette, Surfaces, Theme, ThemeId};
+
+// Rune uses CSS angles. The diagonal follows the studies' (100%, 15%) vector.
+const VERTICAL: f32 = std::f32::consts::PI;
+const DIAGONAL: f32 = 1.719_686;
+const METAL_TOP: u32 = 0x3f3b38;
+const METAL: Paint = Paint::Linear2(VERTICAL, [METAL_TOP, 0x2c2927]);
+const FLAT: Surfaces = Surfaces {
+    window: Paint::Window,
+    header: Paint::Header,
+    footer: Paint::Header,
+    selection: Paint::Preserve,
+    keycap: Paint::Surface,
+    icon_backing: None,
+};
 
 pub(super) const THEMES: [Theme; 13] = [
     Theme {
         id: ThemeId::CutGlass,
         name: "Cut Glass",
         slug: "cut-glass",
+        surfaces: Surfaces {
+            window: Paint::Linear3(VERTICAL, [0x19253b, 0x111927, 0x0e1521]),
+            header: Paint::Transparent,
+            selection: Paint::Linear3(DIAGONAL, [0x234b72, 0x223450, 0x272f51]),
+            icon_backing: Some(Paint::Selection),
+            ..FLAT
+        },
         colors: Palette {
             window: 0x101621,
             sidebar: 0x141b2a,
@@ -50,6 +65,7 @@ pub(super) const THEMES: [Theme; 13] = [
         id: ThemeId::Sigils,
         name: "Sigils",
         slug: "sigils",
+        surfaces: FLAT,
         colors: Palette {
             window: 0x0f1516,
             sidebar: 0x131b1c,
@@ -86,10 +102,18 @@ pub(super) const THEMES: [Theme; 13] = [
         id: ThemeId::Miniatures,
         name: "Miniatures",
         slug: "miniatures",
+        surfaces: Surfaces {
+            header: METAL,
+            footer: METAL,
+            selection: Paint::Linear2(VERTICAL, [0x37658f, 0x2d4f72]),
+            keycap: Paint::Linear2(VERTICAL, [0x5d5956, 0x3a3634]),
+            icon_backing: Some(Paint::Selection),
+            ..FLAT
+        },
         colors: Palette {
             window: 0x24211f,
             sidebar: 0x292320,
-            header: 0x3f3b38,
+            header: METAL_TOP,
             surface: 0x332c26,
             popover: 0x3b332b,
             field: 0x1a1919,
@@ -122,6 +146,7 @@ pub(super) const THEMES: [Theme; 13] = [
         id: ThemeId::Graphite,
         name: "Graphite",
         slug: "graphite",
+        surfaces: FLAT,
         colors: Palette {
             window: 0x151517,
             sidebar: 0x1a1a1d,
@@ -158,6 +183,10 @@ pub(super) const THEMES: [Theme; 13] = [
         id: ThemeId::Occult,
         name: "Occult Geometry",
         slug: "occult",
+        surfaces: Surfaces {
+            header: Paint::Linear3(DIAGONAL, [0x372135, 0x291c31, 0x211829]),
+            ..FLAT
+        },
         colors: Palette {
             window: 0x17101e,
             sidebar: 0x1c1426,
@@ -194,6 +223,11 @@ pub(super) const THEMES: [Theme; 13] = [
         id: ThemeId::Industrial,
         name: "Industrial",
         slug: "industrial",
+        surfaces: Surfaces {
+            selection: Paint::Solid(0x434446),
+            icon_backing: Some(Paint::Selection),
+            ..FLAT
+        },
         colors: Palette {
             window: 0x252729,
             sidebar: 0x292c2e,
@@ -230,6 +264,7 @@ pub(super) const THEMES: [Theme; 13] = [
         id: ThemeId::Risograph,
         name: "Risograph",
         slug: "risograph",
+        surfaces: FLAT,
         colors: Palette {
             window: 0x181e39,
             sidebar: 0x1d2442,
@@ -266,6 +301,10 @@ pub(super) const THEMES: [Theme; 13] = [
         id: ThemeId::Swiss,
         name: "Swiss Modernist",
         slug: "swiss",
+        surfaces: Surfaces {
+            icon_backing: Some(Paint::Window),
+            ..FLAT
+        },
         colors: Palette {
             window: 0x101010,
             sidebar: 0x141414,
@@ -302,6 +341,7 @@ pub(super) const THEMES: [Theme; 13] = [
         id: ThemeId::Mon,
         name: "Japanese Mon",
         slug: "mon",
+        surfaces: FLAT,
         colors: Palette {
             window: 0x111a1d,
             sidebar: 0x151f23,
@@ -338,6 +378,13 @@ pub(super) const THEMES: [Theme; 13] = [
         id: ThemeId::Astral,
         name: "Astral",
         slug: "astral",
+        surfaces: Surfaces {
+            window: Paint::Linear3(DIAGONAL, [0x152047, 0x101935, 0x0d142a]),
+            header: Paint::Linear3(DIAGONAL, [0x1b3356, 0x17244b, 0x26244b]),
+            selection: Paint::Linear3(DIAGONAL, [0x273e7c, 0x213963, 0x263153]),
+            icon_backing: Some(Paint::Selection),
+            ..FLAT
+        },
         colors: Palette {
             window: 0x0d1530,
             sidebar: 0x111a38,
@@ -374,6 +421,11 @@ pub(super) const THEMES: [Theme; 13] = [
         id: ThemeId::Origami,
         name: "Origami",
         slug: "origami",
+        surfaces: Surfaces {
+            selection: Paint::Solid(0x24494d),
+            icon_backing: Some(Paint::Selection),
+            ..FLAT
+        },
         colors: Palette {
             window: 0x1a2536,
             sidebar: 0x1f2c41,
@@ -410,6 +462,10 @@ pub(super) const THEMES: [Theme; 13] = [
         id: ThemeId::Arcane,
         name: "Arcane Minimalism",
         slug: "arcane",
+        surfaces: Surfaces {
+            selection: Paint::Linear2(DIAGONAL, [0x392d43, 0x2c2438]),
+            ..FLAT
+        },
         colors: Palette {
             window: 0x16131d,
             sidebar: 0x1b1725,
@@ -446,6 +502,11 @@ pub(super) const THEMES: [Theme; 13] = [
         id: ThemeId::Classic,
         name: "Classic",
         slug: "classic",
+        surfaces: Surfaces {
+            header: Paint::Preserve,
+            footer: Paint::Preserve,
+            ..FLAT
+        },
         colors: Palette {
             window: 0x0e0e11,
             sidebar: 0x121215,

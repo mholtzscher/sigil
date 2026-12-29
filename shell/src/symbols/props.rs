@@ -150,16 +150,14 @@ fn appearance_all_312_render_nonblank_and_contrast() {
             .collect();
         assert!(!backgrounds.is_empty(), "window paint for {theme:?}");
         backgrounds.push(("other", palette.window));
-        match th.selected_icon_backing() {
-            Some(bg) => backgrounds.push(("selected-backing", bg)),
-            None => {
-                let selected = painted(&th.selected(rune::el()));
-                assert!(!selected.is_empty(), "selected paint for {theme:?}");
-                backgrounds.extend(selected.into_iter().map(|bg| ("selected", bg)));
-                // Grid cells fill with the solid selection shade instead
-                // of the selected-row paint, so unbacked icons sit on it.
-                backgrounds.push(("other", palette.selection));
-            }
+        let backing = painted(&th.selected_icon(rune::el(), true, 28.));
+        if backing.is_empty() {
+            let selected = painted(&th.selected(rune::el()));
+            assert!(!selected.is_empty(), "selected paint for {theme:?}");
+            backgrounds.extend(selected.into_iter().map(|bg| ("selected", bg)));
+            backgrounds.push(("grid", palette.selection));
+        } else {
+            backgrounds.extend(backing.into_iter().map(|bg| ("selected-backing", bg)));
         }
         let mut seen: HashSet<u32> = HashSet::new();
         backgrounds.retain(|&(_, bg)| seen.insert(bg));
