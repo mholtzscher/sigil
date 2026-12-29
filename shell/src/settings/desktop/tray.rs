@@ -3,10 +3,22 @@
 
 use super::Active;
 use crate::Shell;
-use rune::{AppHandle, Tray, TrayItem};
+use rune::AppHandle;
+#[cfg(target_os = "macos")]
+use rune::Tray;
+#[cfg(any(target_os = "macos", test))]
+use rune::TrayItem;
 #[cfg(target_os = "macos")]
 use rune::{TrayEvent, TrayIcon, TraySpec};
 use std::sync::Arc;
+
+/// Retained tray handle. Linux rune::Tray is not Send and cannot be
+/// captured by the settings worker, so off macOS this is an inert Send
+/// placeholder that is never constructed (install returns None).
+#[cfg(target_os = "macos")]
+pub(super) type Handle = Arc<Tray>;
+#[cfg(not(target_os = "macos"))]
+pub(super) type Handle = Arc<()>;
 #[cfg(target_os = "macos")]
 use std::{
     ffi::OsStr,
@@ -15,6 +27,7 @@ use std::{
 
 /// Menu for the bindings live in `active`: only the main binding appears,
 /// as a display-only label suffix (no native key equivalent registered).
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn menu(active: &Active) -> Vec<TrayItem> {
     let show = match active.get(&None) {
         Some((shortcut, _)) => format!("Show Sigil \u{2014} {}", shortcut.menu_display()),
@@ -30,10 +43,13 @@ pub(super) fn menu(active: &Active) -> Vec<TrayItem> {
     ]
 }
 
-pub(super) fn refresh(tray: &Option<Arc<Tray>>, active: &Active) {
+pub(super) fn refresh(tray: &Option<Handle>, active: &Active) {
+    #[cfg(target_os = "macos")]
     if let Some(tray) = tray {
         tray.set_menu(menu(active));
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (tray, active);
 }
 
 #[cfg(target_os = "macos")]
@@ -49,7 +65,7 @@ pub(super) fn running_bundle(exe: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn install(panel: AppHandle<Shell>) -> Option<Arc<Tray>> {
+pub(super) fn install(panel: AppHandle<Shell>) -> Option<Handle> {
     let icon = TrayIcon::from_png_resized(include_bytes!("../../../assets/icon/sigil.png"), 44)
         .inspect_err(|e| eprintln!("Could not load Sigil tray icon: {e}"))
         .ok()?;
@@ -81,7 +97,7 @@ pub(super) fn install(panel: AppHandle<Shell>) -> Option<Arc<Tray>> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn install(_panel: AppHandle<Shell>) -> Option<Arc<Tray>> {
+pub(super) fn install(_panel: AppHandle<Shell>) -> Option<Handle> {
     None
 }
 

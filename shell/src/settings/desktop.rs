@@ -1,6 +1,6 @@
 use super::*;
 mod tray;
-use rune::{Shortcut, ShortcutId, Tray, WindowSpec};
+use rune::{Shortcut, ShortcutId, WindowSpec};
 use sigil_core::{CommandId, CommandRef, Plugin, PluginId, Registry};
 use std::{collections::HashMap, ops::ControlFlow, sync::mpsc};
 
@@ -226,7 +226,7 @@ pub(crate) struct Desktop {
     gif: Option<sigil_gif::Settings>,
     github: Option<sigil_github::Settings>,
     initial: Vec<(Option<CommandRef>, Shortcut)>,
-    tray: Option<Arc<Tray>>,
+    tray: Option<tray::Handle>,
 }
 
 fn desired(config: &Config, manifests: &[Manifest]) -> Vec<(Option<CommandRef>, Shortcut)> {
@@ -415,7 +415,7 @@ pub(super) struct Native {
     window: AppHandle<Preferences>,
     jobs: Jobs,
     store: Store,
-    tray: Option<Arc<Tray>>,
+    tray: Option<tray::Handle>,
 }
 impl Native {
     #[cfg(test)]
