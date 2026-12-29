@@ -764,6 +764,7 @@ impl Shell {
     }
 
     pub fn handle_bar_paste(&mut self, content: &rune::ClipboardContent, tx: &mut Tx) -> bool {
+        const LINE_BREAKS: [char; 4] = ['\r', '\n', '\u{2028}', '\u{2029}'];
         if !content.has_plain() {
             return false;
         }
@@ -776,10 +777,10 @@ impl Shell {
                 },
             );
         } else if matches!(self.query_mode, QueryMode::Chip { .. }) {
-            self.replace_query(
-                raw.replace(['\r', '\n', '\u{2028}', '\u{2029}'], ""),
-                QueryMode::Bar,
-            );
+            self.replace_query(raw.replace(LINE_BREAKS, ""), QueryMode::Bar);
+        } else if matches!(self.query_mode, QueryMode::Bar) && raw.contains(LINE_BREAKS) {
+            self.input.paste(&raw.replace(LINE_BREAKS, ""));
+            return true;
         } else {
             return false;
         }

@@ -1725,7 +1725,7 @@ fn clipboard_saved_row_uses_original_after_thumbnail_decode_failure() {
     let assert_original = |rt: &rune::Runtime<Shell>| {
         let tree = &rt.core().tree;
         let row = tree.selects_index(&key).expect("saved row image");
-        let pixels = tree.nodes[row].vis.cold.pixels.as_ref().unwrap();
+        let pixels = tree.node(row).vis.cold.pixels.as_ref().unwrap();
         assert_eq!(pixels.signature().0, original_id);
     };
     rt.frame(0.02);

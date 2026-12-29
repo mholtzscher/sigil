@@ -6,7 +6,7 @@ Approved by the user on 2026-12-18. This file is the contract for writers. Devia
 Name: Sigil (renamed from "launcher" 2026-12-18; clean break, no data migration).
 
 A keyboard-driven launcher on Rune (Rust GPU UI, https://github.com/anomalyco/rune, pinned rev
-e3d4646fecabbf0f40554cc13dc5ba7749964a4d; local read-only clone at /tmp/opencode/rune-eval/rune).
+a0fe85fd88fafac697e5b502072a240e8b04ac69; local read-only clone at /tmp/opencode/rune-eval/rune).
 macOS primary, Linux secondary. Plugins: Apps, AWS Environments, Calendar (macOS only), Clipboard History,
 Dev Tools, Emoji, GIF search, GitHub, Processes, Quicklinks, and Scripts. Slice 1 builds: core + shell + apps plugin.
 
