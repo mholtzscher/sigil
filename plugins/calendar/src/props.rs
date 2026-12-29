@@ -211,6 +211,8 @@ fn time_and_order() {
             if reverse {
                 events.reverse();
             }
+            let mut reordered = events.clone();
+            reordered.reverse();
             let ms = select(events, now, &[]);
             assert_eq!(
                 ms.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
@@ -223,6 +225,22 @@ fn time_and_order() {
                     .collect::<std::collections::HashSet<_>>()
                     .len(),
                 ms.len()
+            );
+            // Repeated ids ("series") and repeated starts ("z"/"a"/"b") must not collide.
+            assert_eq!(
+                ms.iter()
+                    .map(|m| m.identity())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                ms.len()
+            );
+            // Reordered input with empty previous (a cleared failed read)
+            // reproduces the same sorted identities.
+            assert!(
+                select(reordered, now, &[])
+                    .iter()
+                    .map(|m| m.identity())
+                    .eq(ms.iter().map(|m| m.identity()))
             );
             let hits = rows(&ms, &Query::new(""), now);
             assert_eq!(hits.len(), ms.len());
@@ -265,6 +283,7 @@ fn refresh_identity() {
         let mut previous = Vec::new();
         let mut seen = HashMap::new();
         let mut seen_occurrences = HashMap::new();
+        let mut identities = HashMap::new();
         for step in steps {
             let mut e = event("series", 0, ZOOM);
             e.location = Some(format!("{MEET} https://ZOOM.US:443/j/123?pwd=private"));
@@ -315,7 +334,29 @@ fn refresh_identity() {
                 );
                 assert_eq!(hit.data.subtitle.as_deref(), Some(subtitle));
                 assert_eq!(destination(m, &m.key, 0), None);
+                // A sole destination's label is "Zoom"; its action title is "Join".
+                let labeled = m.labeled_destinations();
+                let want: Vec<&str> = titles
+                    .iter()
+                    .map(|t| if expected.len() == 1 { "Zoom" } else { t })
+                    .collect();
+                assert_eq!(
+                    labeled
+                        .iter()
+                        .map(|(_, label)| label.as_str())
+                        .collect::<Vec<_>>(),
+                    want
+                );
+                for ((key, _), &url) in labeled.iter().zip(&expected) {
+                    assert_eq!(destination(m, key, 0), Some(url));
+                }
                 let occurrence = (m.id.clone(), m.start);
+                if let Some(old) = identities.insert(occurrence.clone(), m.identity()) {
+                    assert!(
+                        old == m.identity(),
+                        "identity survives link changes and clears"
+                    );
+                }
                 if let Some(old) = seen_occurrences.insert(m.key.clone(), occurrence.clone()) {
                     assert_eq!(old, occurrence);
                 }
@@ -347,6 +388,7 @@ fn refresh_identity() {
             previous = current;
         }
     })
+    .example(vec![0, 1, 4, 2])
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();

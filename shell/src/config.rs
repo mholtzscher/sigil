@@ -14,6 +14,8 @@ pub(crate) struct Config {
     pub hotkeys: HashMap<String, String>,
     /// The active instance built alongside the registry's plugin list.
     pub calendar: Option<std::sync::Arc<crate::calendar::Calendar>>,
+    /// Meeting reminder lead in seconds; `None` means reminders are off.
+    pub calendar_reminder_seconds: Option<u64>,
     pub clipboard: sigil_clipboard::Settings,
     pub aws: Option<sigil_aws::Settings>,
     pub devtools: Option<sigil_devtools::Config>,
@@ -50,6 +52,7 @@ impl Default for Config {
             hotkey: "alt+space".into(),
             hotkeys: HashMap::new(),
             calendar: None,
+            calendar_reminder_seconds: Some(60),
             clipboard: Default::default(),
             aws: Some(Default::default()),
             devtools: Some(Default::default()),
@@ -154,6 +157,7 @@ impl Config {
                         }
                     }
                     match id.as_str() {
+                        "calendar" => calendar_reminder(settings, &mut config),
                         id if crate::settings::SWITCH_ONLY.contains(&id) => {
                             if !settings.as_table().is_some_and(|t| t.is_empty()) {
                                 config.section_error(
@@ -260,6 +264,47 @@ impl Config {
             .collect()
     }
 }
+/// Stored strings, labels and leads for the Calendar meeting reminder.
+pub(crate) const CALENDAR_REMINDER_OPTIONS: [(&str, &str, Option<u64>); 7] = [
+    ("off", "Off", None),
+    ("0", "At start", Some(0)),
+    ("30", "30 sec", Some(30)),
+    ("60", "1 min", Some(60)),
+    ("120", "2 min", Some(120)),
+    ("300", "5 min", Some(300)),
+    ("600", "10 min", Some(600)),
+];
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ReminderSettings {
+    reminder_seconds: Option<String>,
+}
+
+fn calendar_reminder(settings: toml::Value, config: &mut Config) {
+    let Some(settings) = decode::<ReminderSettings>("calendar", settings, config) else {
+        config.disabled.insert("calendar".into());
+        return;
+    };
+    let Some(value) = settings.reminder_seconds else {
+        return;
+    };
+    match CALENDAR_REMINDER_OPTIONS
+        .iter()
+        .find(|(s, _, _)| *s == value)
+    {
+        Some((_, _, seconds)) => config.calendar_reminder_seconds = *seconds,
+        None => {
+            let valid = CALENDAR_REMINDER_OPTIONS.map(|(v, _, _)| v).join(", ");
+            config.section_error(
+                "calendar",
+                format!("[plugins.calendar] reminder_seconds must be one of {valid}"),
+            );
+            config.disabled.insert("calendar".into());
+        }
+    }
+}
+
 fn valid_shortcut(spec: &str) -> bool {
     spec.parse::<rune::Shortcut>()
         .is_ok_and(|key| key.require_modifier().is_ok())
@@ -334,15 +379,47 @@ mod tests {
             ("[plugins.calendar]\nenabled=1", false, true),
             ("[plugins.calendar]\nunknown=true", false, true),
         ]);
+        // (fragment, expected lead); outer None = invalid.
+        let reminder = gens::constant_from([
+            (None, Some(Some(60))),
+            (Some("'off'"), Some(None)),
+            (Some("'0'"), Some(Some(0))),
+            (Some("'30'"), Some(Some(30))),
+            (Some("'60'"), Some(Some(60))),
+            (Some("'120'"), Some(Some(120))),
+            (Some("'300'"), Some(Some(300))),
+            (Some("'600'"), Some(Some(600))),
+            (Some("'45'"), None),
+            (Some("60"), None),
+        ]);
         let report = property(
-            (calendar, gens::bool(), gens::constant_from(["\n", "\r\n"])),
-            |_, ((section, enabled, broken), apps, newline)| {
+            (
+                calendar,
+                reminder,
+                gens::bool(),
+                gens::constant_from(["\n", "\r\n"]),
+            ),
+            |_, ((section, enabled, broken), (fragment, expected), apps, newline)| {
+                let applies = section.starts_with("[plugins.calendar]");
+                let mut section = section.to_string();
+                if applies && let Some(fragment) = fragment {
+                    section += &format!("\nreminder_seconds={fragment}");
+                }
+                let broken = broken || applies && expected.is_none();
                 let text =
                     format!("{section}\n[plugins.apps]\nenabled={apps}\n").replace('\n', newline);
                 let config = Config::parse(&text);
-                assert_eq!(config.enabled("calendar"), enabled);
+                assert_eq!(config.enabled("calendar"), enabled && !broken);
                 assert_eq!(config.section_errors.contains_key("calendar"), broken);
                 assert_eq!(config.errors.len(), usize::from(broken));
+                assert_eq!(
+                    config.calendar_reminder_seconds,
+                    if applies && !broken {
+                        expected.unwrap()
+                    } else {
+                        Some(60)
+                    }
+                );
                 assert_eq!(config.enabled("apps"), apps);
                 assert!(config.enabled("processes"));
                 assert!(config.calendar.is_none());

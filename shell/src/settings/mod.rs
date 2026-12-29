@@ -55,7 +55,7 @@ pub(crate) const PLUGINS: [(&str, &str, &str); 11] = [
     ("quicklinks", "Quicklinks", "link"),
     ("scripts", "Scripts", "terminal"),
 ];
-pub(crate) const SWITCH_ONLY: [&str; 3] = ["apps", "calendar", "processes"];
+pub(crate) const SWITCH_ONLY: [&str; 2] = ["apps", "processes"];
 const SIZE: (f32, f32) = (850., 680.);
 type Index = (usize, usize);
 

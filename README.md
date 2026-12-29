@@ -46,6 +46,18 @@ On macOS 14 or later, choose **Full Access**. Sigil needs this permission to rea
 synced to Apple Calendar. It never edits events. If you denied access, change it in
 **System Settings → Privacy & Security → Calendars**.
 
+While Sigil is running and the launcher is hidden, a small top-center popup reminds you one
+minute before a meeting starts; it does not steal focus and never asks for calendar permission.
+In **Settings → Calendar**, choose **Off**, **At start**, **30 seconds**, **1 minute**, **2 minutes**,
+**5 minutes**, or **10 minutes** (the default is 1 minute); or set `reminder_seconds = "60"` in
+`[plugins.calendar]` in `config.toml`. An invalid value turns Calendar off until you fix it.
+
+The popup shows one meeting at a time until the meeting ends or five minutes after it starts,
+whichever comes first. Join its only link directly, or choose a provider link when there are
+several. Opening the launcher hides it without dismissing the meeting; it returns when you
+close the launcher if still due. Dismissing hides it for that meeting only. Streamer mode and
+losing calendar access also hide it. Sigil never logs meeting links or records meeting joins.
+
 Open Sigil to see ongoing calls first, followed by meetings starting in the next 30 minutes.
 Each meeting gets one row, even when its invitation contains several call links.
 

@@ -3,7 +3,7 @@
 #[allow(unsafe_code)]
 mod macos;
 
-use sigil_calendar::{Access, Event, Failure, Meeting, Provider};
+use sigil_calendar::{Access, Event, Failure, Meeting, MeetingIdentity, Provider};
 use sigil_core::{Hit, Host, ItemKey, Manifest, Plugin, Query, Topic};
 use std::{
     sync::{Arc, Mutex},
@@ -84,8 +84,35 @@ impl Snapshot {
     }
 }
 
+/// A snapshot meeting without any URL; `identity` survives snapshot clears
+/// that reissue the opaque `key`/`links` keys.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Reminder {
+    pub(crate) title: String,
+    pub(crate) start: i64,
+    pub(crate) end: i64,
+    pub(crate) key: ItemKey,
+    pub(crate) links: Vec<(ItemKey, String)>,
+    pub(crate) identity: MeetingIdentity,
+}
+
+/// Meetings exist only around a validated destination, so this cannot fail.
+impl From<&Meeting> for Reminder {
+    fn from(meeting: &Meeting) -> Self {
+        Self {
+            title: meeting.title.clone(),
+            start: meeting.start,
+            end: meeting.end,
+            key: meeting.key.clone(),
+            links: meeting.labeled_destinations(),
+            identity: meeting.identity(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Calendar {
+    pub(crate) reminder_seconds: Option<u64>,
     provider: Arc<dyn Provider>,
     state: Arc<Mutex<Snapshot>>,
 }
@@ -119,7 +146,11 @@ impl Calendar {
     }
 
     pub(crate) fn new(provider: Arc<dyn Provider>, state: Arc<Mutex<Snapshot>>) -> Self {
-        Self { provider, state }
+        Self {
+            reminder_seconds: Some(60),
+            provider,
+            state,
+        }
     }
     pub(crate) fn fixture(events: Vec<Event>) -> Arc<Self> {
         let snapshot = Snapshot {
@@ -137,14 +168,41 @@ impl Calendar {
         self.state.lock().unwrap().version
     }
 
-    pub(crate) fn rows(&self, query: &Query) -> Vec<Hit> {
+    /// Rechecks access (never prompts) and the active instance; clears a
+    /// stale readable snapshot if access was lost, but leaves an
+    /// already-denied snapshot alone so pending reads keep running.
+    pub(crate) fn recheck_reminder_access(&self) -> bool {
+        let access = self.provider.access();
+        let mut state = self.state.lock().unwrap();
+        if access != Access::Readable {
+            if state.access == Access::Readable {
+                state.clear(access);
+            }
+            return false;
+        }
+        state.access == Access::Readable
+            && !state.host.as_ref().is_some_and(|host| !host.is_active())
+    }
+
+    /// Runs `f` over the active snapshot's meetings under a short lock
+    /// (empty if unreadable/inactive); `f` must not call back in.
+    pub(crate) fn with_meetings<R>(&self, f: impl FnOnce(&[Meeting]) -> R) -> R {
         let state = self.state.lock().unwrap();
         if state.access != Access::Readable
             || state.host.as_ref().is_some_and(|host| !host.is_active())
         {
-            return Vec::new();
+            return f(&[]);
         }
-        sigil_calendar::rows(&state.meetings, query, now())
+        f(&state.meetings)
+    }
+
+    /// Fixture/test projection of all meetings; scheduling uses `with_meetings`.
+    pub(crate) fn reminders(&self) -> Vec<Reminder> {
+        self.with_meetings(|meetings| meetings.iter().map(Reminder::from).collect())
+    }
+
+    pub(crate) fn rows(&self, query: &Query) -> Vec<Hit> {
+        self.with_meetings(|meetings| sigil_calendar::rows(meetings, query, now()))
     }
 
     pub(crate) fn destination(&self, key: &ItemKey) -> Option<String> {

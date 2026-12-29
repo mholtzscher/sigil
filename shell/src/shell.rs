@@ -76,6 +76,9 @@ pub(crate) struct Shell {
     pub(crate) calendar: Option<Arc<crate::calendar::Calendar>>,
     pub(crate) calendar_version: u64,
     pub(crate) calendar_interacted: bool,
+    pub(crate) reminders: crate::reminders::Reminders,
+    pub(crate) reminder_fixture: Option<(crate::calendar::Reminder, bool, bool)>,
+    pub(crate) popup: Option<rune::OverlayHandle<crate::popup::Popup>>,
     #[cfg(test)]
     pub(crate) calendar_open_failure: bool,
     pub updates: crate::update::app::Updates,
@@ -162,6 +165,9 @@ impl Shell {
             calendar: None,
             calendar_version: 0,
             calendar_interacted: false,
+            reminders: Default::default(),
+            reminder_fixture: None,
+            popup: None,
             #[cfg(test)]
             calendar_open_failure: false,
             preview_hold: Default::default(),
@@ -269,6 +275,7 @@ impl Shell {
         if let Some(toast) = &self.toast {
             crate::toast::Toast::dismiss(toast);
         }
+        self.hide_reminder();
         self.visible = true;
         self.inline_args = None;
         self.chip_input.focused = matches!(self.query_mode, QueryMode::Chip { .. });
@@ -339,6 +346,7 @@ impl Shell {
     pub fn dismiss(&mut self, tx: &mut Tx) {
         self.visible = false;
         self.reset();
+        self.poll_reminders(tx);
         tx.close_window();
     }
     fn reset(&mut self) {
@@ -521,7 +529,9 @@ impl Shell {
             self.scroll(tx);
             calendar_updated = true;
         }
-        let updated = self.favicons.collect()
+        let reminder_changed = self.poll_reminders(tx);
+        let updated = reminder_changed
+            || self.favicons.collect()
             || calendar_updated
             || self.images_changed.swap(false, Ordering::Relaxed)
             || changed

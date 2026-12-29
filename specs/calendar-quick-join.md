@@ -22,12 +22,12 @@ The shell injects a read-only EventKit provider into Calendar. Read all accounts
 | D1 | Define provider, eligibility, and row identity | M | `plugins/calendar/`, `Cargo.lock`, `docs/design.md` | Approval | A1, A2 |
 | D2 | Read authorized calendars off the UI thread | L | `shell/Cargo.toml`, `shell/src/calendar/macos.rs`, `packaging/macos/Info.plist` | D1 | A3 |
 | D3 | Enable, replace, and refresh Calendar | L | `shell/src/{config.rs,settings/,calendar/mod.rs}` | D1, D2 | A3, A4 |
-| D4 | Merge rows and open the selected call privately | M | `shell/src/{shell,streamer,effects}.rs` | D3 | A2, A4, A5 |
+| D4 | Merge rows, show the reminder popup, and open the selected call privately | M | `shell/src/{shell,streamer,effects,popup,reminders}.rs` | D3 | A2, A4, A5 |
 | D5 | Verify integration and capture fixtures | M | `shell/src/{main,fixture,calendar_props,settings/mod}.rs`, workspace | D1–D4 | A1–A6 |
 
 ## Non-goals
 
-No Join command, hotkey, calendar browser, event edits, reminders, direct account sign-in, cloud API, meeting history, persistent event cache, or calendar integration outside macOS. Exclude unsupported providers, generic web links, and native app URL schemes. Sigil never contacts a host to check a link.
+No Join command, hotkey, calendar browser, event edits, direct account sign-in, cloud API, meeting history, persistent event cache, or calendar integration outside macOS. Exclude unsupported providers, generic web links, and native app URL schemes. Sigil never contacts a host to check a link.
 
 ## Types
 
@@ -69,7 +69,7 @@ D3, `shell/src/calendar/mod.rs`. Each installed instance owns a fresh shared sna
 struct Snapshot { generation: u64, access: Access, meetings: Vec<Meeting> }
 ```
 
-`[plugins.calendar] enabled = true` opts in. Missing or invalid values leave Calendar off. Add `calendar` to `PLUGINS` and `SWITCH_ONLY`. Initialize `Config::disabled` with Calendar and remove it on explicit true. Default the schema switch to false. Save explicit true and reset to off. Other plugins retain their defaults. No event storage or migration.
+`[plugins.calendar] enabled = true` opts in. Missing or invalid `enabled` values leave Calendar off. Add `calendar` to `PLUGINS`, with the Enabled switch plus a reminder choice. Initialize `Config::disabled` with Calendar and remove it on explicit true. Default the schema switch to false. Save explicit true and reset to off. `reminder_seconds` is a string: `"off"` or `"0"`, `"30"`, `"60"`, `"120"`, `"300"`, or `"600"`, defaulting to `"60"` when absent; Settings presents Off, At start, 30 seconds, 1, 2, 5, or 10 minutes. An invalid `reminder_seconds` value or an unsupported key is a section error and fails closed: Calendar stays off, with no rows or popup. Other plugins retain their defaults. No event storage or migration.
 
 ## Interfaces
 
@@ -98,7 +98,9 @@ diff --git a/packaging/macos/Info.plist b/packaging/macos/Info.plist
 
 D3: `settings/store.rs::plugin` constructs `Calendar::new(provider: Arc<dyn Provider>, state: Arc<Mutex<Snapshot>>)`. Define `Calendar` in `shell/src/calendar/mod.rs`. Pass the same state through the installed settings result to `Shell::apply_settings` and startup. Keep permission requests separate from manifest construction. Inject an inert provider in fixtures.
 
-`Plugin::start` warms authorized data. `Event::PanelShown` triggers an immediate refresh. While Calendar is enabled, it refreshes every 60 seconds even when the panel is hidden. The shell updates the root list only when the panel is visible. Coalesce pending reads. Check request generation and active instance before replacing the snapshot. Wake the shell and reproject on the next visible UI tick. Clear on denial, failure, disable, or stop. Retry on the next refresh. Discard late completions. Never wait on EventKit in the UI.
+`Plugin::start` warms authorized data. `Event::PanelShown` triggers an immediate refresh. While Calendar is enabled, it refreshes every 60 seconds even when the panel is hidden. The shell updates the root list only when the panel is visible. Coalesce pending reads. Check request generation and active instance before replacing the snapshot. Wake the shell, reproject on the next visible UI tick, and evaluate the reminder popup on wake. Clear on denial, failure, disable, or stop. Retry on the next refresh. Discard late completions. Never wait on EventKit in the UI.
+
+The reminder popup uses the same readable snapshot while the app is running. It is shown only while the launcher panel is hidden: opening the launcher hides it without dismissing the occurrence, and it returns when the panel closes if still due. It becomes eligible at `start - reminder_seconds`, shows one meeting at a time in a non-focus-stealing top-center popup, and stays joinable until the earlier of `end` and `start + 300`. With one destination it joins directly; with several, the provider links are selectable in the popup. Dismissing suppresses only that occurrence. Streamer mode or non-readable access hides it. Joining rechecks streamer mode, access, active instance, opaque key, and time, opens once, and follows the same sanitized-failure and no-logging rules as launcher opening.
 
 D4: `Shell::collect` already inserts update rows and appends errors. Keep `root_hits` unchanged. Project Calendar ahead of those hits on the root only. Within each time group sort occurrences by start, title, then stable occurrence identity. Keep destinations in discovery order within each occurrence. Round positive minutes up. For typed queries use case-insensitive substring matching on title or provider only. Mark items sensitive and use `Run::Plugin` with the opaque key.
 
@@ -173,7 +175,7 @@ diff --git a/shell/src/effects.rs b/shell/src/effects.rs
 |---|---|---|---|---|
 | A1–A2 | Generate ongoing, end = now, +1800/+1801, cancelled, declined, all-day, and recurring events | Exact eligible occurrences and time order | `env -u RUSTUP_TOOLCHAIN cargo test -p sigil-calendar` | Local |
 | A1–A2 | Mix all four providers and every listed format across URL, location, and notes. Repeat links, vary passcodes, include misleading hosts, and filter by title or provider | One row per destination per occurrence, numbered alternatives, intact encoded URLs, no false hosts | `env -u RUSTUP_TOOLCHAIN cargo test -p sigil-calendar` | Local |
-| A3–A5 | Generate enable, show, type, navigate, reorder same-provider links and jobs, expire, deny, fail, toggle streamer, stop, replace, and activate | Assert no reads before opt-in, stable selected destination, exact opener URL, sanitized errors, no event files, and unchanged frecency | `env -u RUSTUP_TOOLCHAIN cargo test -p sigil calendar` | Local fake provider, clock, opener, temporary data directory |
+| A3–A5 | Generate enable, show, type, navigate, reorder same-provider links and jobs, expire, deny, fail, toggle streamer, stop, replace, activate, reach each reminder boundary, dismiss an occurrence, and make several meetings eligible | Assert no reads or permission prompt before opt-in, stable selected destination, exact opener URL, sanitized errors, no event files, unchanged frecency, exactly one popup, dismissal affecting only its occurrence, no popup while the launcher is open (restored on close if still due, without dismissal), and no popup in streamer mode or without readable access | `env -u RUSTUP_TOOLCHAIN cargo test -p sigil calendar` | Local fake provider, clock, opener, temporary data directory |
 | A3 | In a packaged test app on 13 and 14+, enable, grant, revoke, and reopen with synthetic invitations in two synced accounts | Correct prompt, rows from both accounts after grant, no row after revocation | Manual on isolated test accounts | External Mac access |
 | A6 | Run formatting, Clippy, workspace tests, and fixture review | Clean checks, no clipping or private content | Follow [AGENTS.md](../AGENTS.md) with proposed `calendar` and `calendar-streamer` launcher scenes and `calendar` settings scene | Local, PR captures before and after |
 

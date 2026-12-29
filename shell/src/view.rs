@@ -365,6 +365,18 @@ fn actions(item: &Item, selected: usize, calendar_picker: bool) -> El {
 
 /// The editor retains keyboard focus while either list is navigated.
 pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
+    // Fixture scenes only: render the exact live reminder card at its
+    // overlay bounds (430x144), with no panel around it and no live data.
+    if let Some((meeting, busy, failed)) = &s.reminder_fixture {
+        let key = meeting.key.clone();
+        return crate::popup::card(meeting, *busy, *failed, move |choice| {
+            let key = key.clone();
+            rune::TxHandler::new::<Shell>(move |s, tx| {
+                s.reminder_action(key.clone(), choice.clone(), tx)
+            })
+        })
+        .size(430., 144.);
+    }
     let reduced_motion = cx.is_reduced_motion();
     let empty = Query::new(&s.input.text).is_empty();
     let frame = s.stack.last();

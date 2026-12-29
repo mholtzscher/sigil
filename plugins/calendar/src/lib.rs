@@ -62,6 +62,24 @@ pub struct Meeting {
     id: String,
 }
 
+/// Per-occurrence identity from event id and start only; opaque and not `Debug`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct MeetingIdentity(String, i64);
+
+impl Meeting {
+    pub fn identity(&self) -> MeetingIdentity {
+        MeetingIdentity(self.id.clone(), self.start)
+    }
+
+    /// Destination keys with provider labels (incl. numbering), without URLs.
+    pub fn labeled_destinations(&self) -> Vec<(ItemKey, String)> {
+        self.destinations
+            .iter()
+            .map(|d| (d.key.clone(), provider(d)))
+            .collect()
+    }
+}
+
 pub trait Provider: Send + Sync + 'static {
     fn access(&self) -> Access;
     fn request(&self, done: Box<dyn FnOnce(Result<Access, Failure>) + Send>);

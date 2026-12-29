@@ -932,34 +932,64 @@ fn calendar_config_round_trips_switch_and_reset() {
         "[plugins.calendar]\nenabled = true",
     ]);
     let report = property(
-        (initial, gens::vec(gens::bool(), 1..=5)),
-        |_, (section, edits)| {
+        (
+            initial,
+            gens::vec(gens::bool(), 1..=5),
+            gens::vec(gens::usize_range(0..=6), 1..=7),
+        ),
+        |_, (section, edits, order)| {
             let (dir, store) = temporary(&format!(
                 "[plugins]\napps = {{ enabled = false }}\n{section}\n"
             ));
             let schema = store::schema("calendar");
-            let [switch] = schema.fields.as_slice() else {
-                panic!("expected only a switch")
+            let [switch, choice] = schema.fields.as_slice() else {
+                panic!("expected a switch and a reminder choice")
             };
             assert_eq!(switch.key, "enabled");
             assert_eq!(switch.default, V::Bool(false));
-            for value in edits
+            assert_eq!(choice.key, "reminder_seconds");
+            assert_eq!(choice.default, V::String("60".into()));
+            let leads = ["off", "0", "30", "60", "120", "300", "600"];
+            let changes = edits
                 .into_iter()
                 .map(V::Bool)
-                .chain([V::Bool(true), switch.default.clone()])
-            {
-                let enabled = value == V::Bool(true);
+                .chain([
+                    switch.default.clone(),
+                    V::String("30".into()),
+                    V::Bool(true),
+                ])
+                .chain(order.into_iter().map(|i| V::String(leads[i].into())))
+                .chain([V::Bool(false), V::Bool(true), choice.default.clone()]);
+            let mut reminder = String::from("60");
+            for value in changes {
                 let (before, _) = store.read().unwrap();
+                let (key, enabled) = match &value {
+                    V::Bool(on) => (switch.key.as_str(), *on),
+                    V::String(lead) => {
+                        reminder.clone_from(lead);
+                        (choice.key.as_str(), before.enabled("calendar"))
+                    }
+                    _ => unreachable!(),
+                };
+                let seconds = reminder.parse::<u64>().ok();
                 let saved = store
-                    .save("calendar", &schema, "enabled", &Change::Field(value), &[])
+                    .save("calendar", &schema, key, &Change::Field(value), &[])
                     .unwrap();
                 assert_eq!(
                     saved.repaired.is_some(),
                     before.section_errors.contains_key("calendar")
                 );
                 assert!(saved.calendar_changed);
+                assert_eq!(
+                    saved.calendar_prompt,
+                    enabled && !before.enabled("calendar")
+                );
+                assert_eq!(saved.config.calendar_reminder_seconds, seconds);
                 assert_eq!(saved.config.enabled("calendar"), enabled);
                 assert_eq!(saved.config.calendar.is_some(), enabled);
+                if let Some(calendar) = saved.config.calendar {
+                    assert_eq!(calendar.reminder_seconds, seconds);
+                }
                 let manifest = saved.replacement.unwrap().manifest();
                 assert_eq!(manifest.id, sigil_calendar::ID);
                 assert_eq!(
@@ -972,17 +1002,29 @@ fn calendar_config_round_trips_switch_and_reset() {
                 let (config, raw) = store.read().unwrap();
                 assert!(config.errors.is_empty());
                 assert_eq!(config.enabled("calendar"), enabled);
+                assert_eq!(config.calendar_reminder_seconds, seconds);
                 assert!(!config.enabled("apps"));
                 let table = raw["plugins"]["calendar"].as_table().unwrap();
-                assert_eq!(table.len(), usize::from(enabled));
+                assert_eq!(
+                    table.len(),
+                    usize::from(enabled) + usize::from(reminder != "60")
+                );
                 assert_eq!(
                     table.get("enabled"),
                     enabled.then_some(&toml::Value::Boolean(true))
+                );
+                assert_eq!(
+                    table.get("reminder_seconds").and_then(toml::Value::as_str),
+                    (reminder != "60").then_some(reminder.as_str())
                 );
                 let prefs = Preferences::new(vec![manifest], &config, &raw);
                 assert_eq!(
                     prefs.pages[prefs.page_index("calendar")].rows[0].value,
                     V::Bool(enabled)
+                );
+                assert_eq!(
+                    prefs.pages[prefs.page_index("calendar")].rows[1].value,
+                    V::String(reminder.clone())
                 );
                 assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
             }

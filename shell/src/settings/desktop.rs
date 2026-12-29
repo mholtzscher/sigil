@@ -134,6 +134,7 @@ pub(super) fn read_and_reconcile(
 // never a plugin that still needs to stop or start.
 pub(super) struct Installed {
     calendar_changed: bool,
+    calendar_prompt: bool,
     repaired: Option<toml::Table>,
     config: Config,
     manifests: Vec<Manifest>,
@@ -160,6 +161,7 @@ impl store::Saved {
         self.config.validate_plugins(&manifests);
         Ok(Installed {
             calendar_changed: self.calendar_changed,
+            calendar_prompt: self.calendar_prompt,
             repaired: self.repaired,
             config: self.config,
             manifests,
@@ -459,7 +461,9 @@ impl Native {
                         }
                     }),
                     Ok(mut installed) => {
-                        if let Some(calendar) = &installed.config.calendar {
+                        if installed.calendar_prompt
+                            && let Some(calendar) = &installed.config.calendar
+                        {
                             let settings = window.clone();
                             calendar.request_access(move || settings.update(|_, _| {}));
                         }
