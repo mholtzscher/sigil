@@ -99,6 +99,7 @@ pub(crate) struct Shell {
     images_changed: Arc<AtomicBool>,
     pub visible: bool,
     pub toast: Option<rune::OverlayHandle<crate::toast::Toast>>,
+    pub celebration: Option<rune::OverlayHandle<crate::celebration::Celebration>>,
     pub hud: Option<Hud>,
     pub registry: Arc<Registry>,
     pub history: Option<Frecency>,
@@ -184,6 +185,7 @@ impl Shell {
             images_changed: Default::default(),
             visible: fixture,
             toast: None,
+            celebration: None,
             hud: None,
             registry: Arc::new(registry),
             history,
@@ -289,6 +291,10 @@ impl Shell {
     pub fn show_command(&mut self, cmd: CommandRef, tx: &mut Tx) {
         if cmd == crate::settings::COMMAND {
             self.open_settings(tx);
+            return;
+        }
+        // A celebration hotkey fires the effect directly, bypassing the panel.
+        if self.celebrate_command(&cmd, tx) {
             return;
         }
         self.reset();

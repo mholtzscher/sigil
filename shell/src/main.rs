@@ -4,6 +4,7 @@ mod calendar;
 #[cfg(test)]
 mod calendar_props;
 mod capture;
+mod celebration;
 mod config;
 mod effects;
 #[cfg(test)]
@@ -30,6 +31,7 @@ mod replacement_tests;
 mod services;
 mod settings;
 mod shell;
+mod showcase;
 mod state;
 mod streamer;
 #[cfg(test)]
@@ -197,6 +199,10 @@ pub(crate) fn launcher() -> App<Shell> {
 }
 
 fn main() {
+    if std::env::var_os("SIGIL_SHOWCASE").is_some() {
+        showcase::run();
+        return;
+    }
     if std::env::args_os().skip(1).any(|arg| arg == "--version") {
         println!("sigil {}", update::running_version());
         return;
@@ -243,6 +249,7 @@ fn main() {
             .accessory()
             .on_clipboard_change(Shell::clipboard_changed);
         let toast = toast::Toast::install(&mut app);
+        let celebration = celebration::Celebration::install(&mut app);
         let handle = app.handle();
         let app = app
             .init(move || {
@@ -250,6 +257,7 @@ fn main() {
                 shell.calendar = config.calendar;
                 shell.updates.settings = config.updates;
                 shell.toast = Some(toast);
+                shell.celebration = Some(celebration);
                 shell.desktop = Some(desktop);
                 shell.capture_enabled = capture_enabled;
                 shell

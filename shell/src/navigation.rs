@@ -54,6 +54,9 @@ impl Shell {
             self.open_settings(tx);
             return true;
         }
+        if self.celebrate_command(&cmd, tx) {
+            return true;
+        }
         let opened = self.registry.open(&cmd);
         self.finish_command(cmd, opened, tx)
     }
