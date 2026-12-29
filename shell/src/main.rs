@@ -79,13 +79,17 @@ fn spec() -> AppSpec<Shell> {
         scenes: &[
             ("calendar", |s| fixture::calendar(s, false)),
             ("calendar-streamer", |s| fixture::calendar(s, true)),
-            ("calendar-reminder", |s| fixture::reminder(s, false)),
-            ("calendar-reminder-multi", |s| fixture::reminder(s, true)),
+            ("calendar-reminder", |s| {
+                fixture::reminder(s, false, false, false)
+            }),
+            ("calendar-reminder-multi", |s| {
+                fixture::reminder(s, true, false, false)
+            }),
             ("calendar-reminder-busy", |s| {
-                fixture::reminder_status(s, false, true, false)
+                fixture::reminder(s, false, true, false)
             }),
             ("calendar-reminder-failed", |s| {
-                fixture::reminder_status(s, false, false, true)
+                fixture::reminder(s, false, false, true)
             }),
             ("dev", |s| fixture::search(s, "dev")),
             ("uuid", |s| fixture::search(s, "uuid")),

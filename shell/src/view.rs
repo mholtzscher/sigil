@@ -375,8 +375,7 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
                 s.reminder_action(key.clone(), choice.clone(), tx)
             })
         })
-        .w(430.)
-        .h(144.);
+        .size(430., 144.);
     }
     let reduced_motion = cx.is_reduced_motion();
     let empty = Query::new(&s.input.text).is_empty();

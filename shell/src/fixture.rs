@@ -150,9 +150,8 @@ impl View for Notebook {
     }
 }
 
-pub(crate) fn calendar(s: &mut crate::Shell, streamer: bool) {
-    let now = crate::calendar::now();
-    let event = |title: &str, start, links: &str| sigil_calendar::Event {
+pub(crate) fn event(title: &str, start: i64, links: &str) -> sigil_calendar::Event {
+    sigil_calendar::Event {
         id: title.into(),
         title: title.into(),
         start,
@@ -163,11 +162,24 @@ pub(crate) fn calendar(s: &mut crate::Shell, streamer: bool) {
         url: None,
         location: None,
         notes: Some(links.into()),
-    };
+    }
+}
+
+pub(crate) fn calendar(s: &mut crate::Shell, streamer: bool) {
+    seed_calendar(s, -300);
+    s.streamer = streamer;
+    if streamer {
+        s.seed = Some(seed_clipboard);
+    }
+    s.shown();
+}
+
+fn seed_calendar(s: &mut crate::Shell, offset: i64) {
+    let now = crate::calendar::now();
     s.calendar = Some(crate::calendar::Calendar::fixture(vec![
         event(
             "Design review",
-            now - 300,
+            now + offset,
             "https://meet.google.com/abc-defg-hij",
         ),
         event(
@@ -176,55 +188,12 @@ pub(crate) fn calendar(s: &mut crate::Shell, streamer: bool) {
             "https://zoom.us/j/123456789 https://zoom.us/j/987654321",
         ),
     ]));
-    s.streamer = streamer;
-    if streamer {
-        s.seed = Some(seed_clipboard);
-    }
-    s.shown();
 }
 
-/// Seed the panel's reminder card from a fixture calendar: one meeting with
-/// a single join link, or (when `multiple`) two numbered Zoom links. The
-/// card renders from `reminder_fixture` alone, never from live data.
-pub(crate) fn reminder(s: &mut crate::Shell, multiple: bool) {
-    reminder_status(s, multiple, false, false);
-}
-
-/// As [`reminder`], with the card's busy/failed status flags for the
-/// status fixture scenes.
-pub(crate) fn reminder_status(s: &mut crate::Shell, multiple: bool, busy: bool, failed: bool) {
-    let now = crate::calendar::now();
-    let (title, start, links) = if multiple {
-        (
-            "Project kickoff",
-            now + 240,
-            "https://zoom.us/j/123456789 https://zoom.us/j/987654321",
-        )
-    } else {
-        (
-            "Design review",
-            now + 60,
-            "https://meet.google.com/abc-defg-hij",
-        )
-    };
-    let calendar = crate::calendar::Calendar::fixture(vec![sigil_calendar::Event {
-        id: title.into(),
-        title: title.into(),
-        start,
-        end: start + 1800,
-        all_day: false,
-        cancelled: false,
-        declined: false,
-        url: None,
-        location: None,
-        notes: Some(links.into()),
-    }]);
-    s.reminder_fixture = calendar
-        .reminders()
-        .into_iter()
-        .next()
-        .map(|meeting| (meeting, busy, failed));
-    s.calendar = Some(calendar);
+pub(crate) fn reminder(s: &mut crate::Shell, multiple: bool, busy: bool, failed: bool) {
+    seed_calendar(s, 60);
+    let meetings = s.calendar.as_ref().unwrap().reminders();
+    s.reminder_fixture = Some((meetings[multiple as usize].clone(), busy, failed));
     s.shown();
 }
 

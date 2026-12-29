@@ -1,5 +1,4 @@
 //! A non-focus-stealing top-center reminder for an imminent meeting.
-//!
 use crate::{Shell, calendar::Reminder, theme};
 use rune::{
     Align, App, AppHandle, Availability, Color, Cx, DisplayTarget, El, KeyPolicy, LocalTime,
@@ -8,26 +7,26 @@ use rune::{
 };
 use sigil_core::ItemKey;
 
-/// "Starts at 14:32 · Google Meet" for one link, "Starts at 14:32 · 2 join
-/// options" for several: the meeting's local start only, so the label can
-/// never go stale while the popup is up.
 fn subtitle(meeting: &Reminder) -> String {
     let t = LocalTime::at(meeting.start.saturating_mul(1000));
-    let detail = match meeting.links.len() {
-        0 => String::new(),
-        1 => format!(" \u{00b7} {}", meeting.links[0].1),
-        n => format!(" \u{00b7} {n} join options"),
+    let detail = match meeting.links.as_slice() {
+        [(_, provider)] => provider.clone(),
+        links => format!("{} join options", links.len()),
     };
-    format!("Starts at {:02}:{:02}{detail}", t.hour, t.minute)
+    format!("Starts at {:02}:{:02} · {detail}", t.hour, t.minute)
 }
 
 fn button(key: String, label: String, primary: bool, busy: bool, handler: TxHandler) -> El {
-    let (fill, foreground) = match (primary, busy) {
-        (true, false) => (theme::ACCENT, theme::ON_ACCENT),
-        (_, true) => (theme::POPOVER_SELECTION, theme::TEXT_MUTED),
-        (false, false) => (theme::POPOVER, 0xffffff),
+    let (fill, foreground, hover) = match (primary, busy) {
+        (true, false) => (theme::ACCENT, theme::ON_ACCENT, theme::ACCENT),
+        (_, true) => (
+            theme::POPOVER_SELECTION,
+            theme::TEXT_MUTED,
+            theme::POPOVER_SELECTION,
+        ),
+        (false, false) => (theme::POPOVER, 0xffffff, theme::POPOVER_SELECTION),
     };
-    let mut button = row()
+    row()
         .key(key)
         .role("button")
         .label(label.clone())
@@ -38,6 +37,7 @@ fn button(key: String, label: String, primary: bool, busy: bool, handler: TxHand
         .center()
         .radius(9.)
         .fill(Color::srgb(fill))
+        .hover(Color::srgb(hover))
         .border(1., Color::WHITE.alpha(0.17))
         .on_press(handler)
         .child(
@@ -45,18 +45,10 @@ fn button(key: String, label: String, primary: bool, busy: bool, handler: TxHand
                 .font(type_::BODY)
                 .color(Color::srgb(foreground))
                 .truncate_fade(),
-        );
-    if !primary && !busy {
-        button = button.hover(Color::srgb(theme::POPOVER_SELECTION));
-    }
-    button
+        )
 }
 
-/// The reminder card, shared by the live overlay and the fixture scene in
-/// the panel: title first, one muted subtitle line, then a single action
-/// row (Dismiss, then Join or the provider buttons). `action` builds the
-/// press handler for a click: `None` dismisses, `Some(destination)` joins
-/// through that destination.
+/// None dismisses; Some(key) joins that destination.
 pub(crate) fn card<F>(meeting: &Reminder, busy: bool, failed: bool, action: F) -> El
 where
     F: Fn(Option<ItemKey>) -> TxHandler,
@@ -81,13 +73,8 @@ where
             (true, false) => "Join meeting".into(),
             (false, _) => label.clone(),
         };
-        let join = button(
-            key,
-            join_label,
-            single,
-            busy,
-            action(Some(destination.clone())),
-        );
+        let click = action(Some(destination.clone()));
+        let join = button(key, join_label, single, busy, click);
         joins = joins.child(if single {
             join.grow(1.)
         } else {
@@ -146,46 +133,34 @@ where
 
 /// Overlay state for the one meeting currently being offered.
 pub(crate) struct Popup {
-    meeting: Option<Reminder>,
-    busy: bool,
-    failed: bool,
+    offer: Option<(Reminder, bool, bool)>,
     shell: AppHandle<Shell>,
 }
 
 impl Popup {
-    /// Register once, top-center on the display under the pointer, without
-    /// taking keyboard focus. Clicks land only on the card's buttons.
     pub fn install(app: &mut App<Shell>, shell: AppHandle<Shell>) -> OverlayHandle<Popup> {
-        let options = OverlayOptions {
-            display: DisplayTarget::UnderPointer,
-            keys: KeyPolicy::None,
-            input: OverlayInput::Regions,
-            ..Default::default()
-        };
         app.overlay(
             OverlaySpec::new("sigil-reminder", (430., 144.), Self::view)
                 .edge(ScreenEdge::Top)
                 .align(Align::Center)
                 .margin(16.)
-                .options(options),
-            Popup {
-                meeting: None,
-                busy: false,
-                failed: false,
-                shell,
-            },
+                .options(OverlayOptions {
+                    display: DisplayTarget::UnderPointer,
+                    keys: KeyPolicy::None,
+                    input: OverlayInput::Regions,
+                    ..Default::default()
+                }),
+            Popup { offer: None, shell },
         )
     }
 
     fn view(&self, _: &mut Cx<Self>) -> El {
-        let Some(meeting) = &self.meeting else {
+        let Some((meeting, busy, failed)) = &self.offer else {
             return el().w_full().h_full();
         };
-        let shell = self.shell.clone();
-        let key = meeting.key.clone();
-        card(meeting, self.busy, self.failed, move |choice| {
-            let shell = shell.clone();
-            let key = key.clone();
+        card(meeting, *busy, *failed, |choice| {
+            let shell = self.shell.clone();
+            let key = meeting.key.clone();
             TxHandler::any(move |_tx| {
                 let key = key.clone();
                 let choice = choice.clone();
@@ -194,27 +169,17 @@ impl Popup {
         })
     }
 
-    /// Offer `meeting`, replacing any current offer.
     pub fn show(handle: &OverlayHandle<Popup>, meeting: Reminder, busy: bool, failed: bool) {
         if handle.availability() == Availability::Unavailable {
             return;
         }
-        handle.update(move |s, _| {
-            s.meeting = Some(meeting);
-            s.busy = busy;
-            s.failed = failed;
-        });
+        handle.update(move |s, _| s.offer = Some((meeting, busy, failed)));
         handle.show();
     }
 
-    /// Withdraw the offer and clear its state.
     pub fn hide(handle: &OverlayHandle<Popup>) {
         handle.hide();
-        handle.update(|s, _| {
-            s.meeting = None;
-            s.busy = false;
-            s.failed = false;
-        });
+        handle.update(|s, _| s.offer = None);
     }
 }
 
@@ -222,7 +187,6 @@ impl Popup {
 mod tests {
     use super::*;
     use crate::calendar::Calendar;
-    use sigil_calendar::Event;
 
     #[tear_pbt::test]
     fn subtitle_is_starts_at_local_start_with_link_detail() {
@@ -231,36 +195,23 @@ mod tests {
             (gens::i64_range(1..=600), gens::bool()),
             |_, (offset, multi)| {
                 let start = crate::calendar::now() + offset;
-                let calendar = Calendar::fixture(vec![Event {
-                    id: "fixture".into(),
-                    title: "Design review".into(),
-                    start,
-                    end: start + 1800,
-                    all_day: false,
-                    cancelled: false,
-                    declined: false,
-                    url: Some("https://meet.google.com/abc-defg-hij".into()),
-                    location: None,
-                    notes: multi.then(|| "https://zoom.us/j/123456789".into()),
-                }]);
-                let label = subtitle(&calendar.reminders()[0]);
-                let (time, detail) = label
-                    .strip_prefix("Starts at ")
-                    .unwrap()
-                    .split_once(" · ")
-                    .unwrap();
-                assert_eq!(
-                    detail,
-                    if multi {
-                        "2 join options"
-                    } else {
-                        "Google Meet"
-                    }
-                );
+                let links = if multi {
+                    "https://meet.google.com/abc-defg-hij https://zoom.us/j/123456789"
+                } else {
+                    "https://meet.google.com/abc-defg-hij"
+                };
+                let calendar =
+                    Calendar::fixture(vec![crate::fixture::event("Design review", start, links)]);
                 let local = LocalTime::at(start * 1000);
-                let (hour, minute) = time.split_once(':').unwrap();
-                assert_eq!(hour.parse::<u32>().unwrap(), local.hour);
-                assert_eq!(minute.parse::<u32>().unwrap(), local.minute);
+                let detail = if multi {
+                    "2 join options"
+                } else {
+                    "Google Meet"
+                };
+                assert_eq!(
+                    subtitle(&calendar.reminders()[0]),
+                    format!("Starts at {:02}:{:02} · {detail}", local.hour, local.minute)
+                );
             },
         )
         .slow_case_ms(Some(10_000))
@@ -269,38 +220,32 @@ mod tests {
     }
 
     #[test]
-    fn fixture_card_renders_single_join_and_dismiss() {
-        let mut rt =
-            App::new(crate::spec()).headless_runtime(crate::SIZE, rune::Env::new(true, 1.));
-        crate::fixture::reminder(&mut rt.state, false);
-        rt.frame(0.);
-        let tree = format!("{:?}", rt.accessibility_json());
-        assert!(tree.contains("Design review"), "title shown: {tree}");
-        assert!(tree.contains("Starts at"), "subtitle shown: {tree}");
-        assert!(tree.contains("Google Meet"), "provider shown: {tree}");
-        assert!(tree.contains("Join meeting"), "single join shown: {tree}");
-        assert!(tree.contains("Dismiss"), "dismiss shown: {tree}");
-        assert!(
-            !tree.contains("Zoom"),
-            "no provider buttons for one link: {tree}"
-        );
-    }
-
-    #[test]
-    fn fixture_card_renders_numbered_provider_buttons() {
-        let mut rt =
-            App::new(crate::spec()).headless_runtime(crate::SIZE, rune::Env::new(true, 1.));
-        crate::fixture::reminder(&mut rt.state, true);
-        rt.frame(0.);
-        let tree = format!("{:?}", rt.accessibility_json());
-        assert!(tree.contains("Project kickoff"), "title shown: {tree}");
-        assert!(tree.contains("Starts at"), "subtitle shown: {tree}");
-        assert!(
-            tree.contains("2 join options"),
-            "option count shown: {tree}"
-        );
-        assert!(tree.contains("Zoom 1"), "first provider shown: {tree}");
-        assert!(tree.contains("Zoom 2"), "second provider shown: {tree}");
-        assert!(tree.contains("Dismiss"), "dismiss shown: {tree}");
+    fn reminder_scenes_render_their_cards() {
+        let render = |name: &str| {
+            let spec = crate::spec();
+            let scene = spec.scenes.iter().find(|(n, _)| *n == name).unwrap().1;
+            let mut rt = App::new(spec).headless_runtime(crate::SIZE, rune::Env::new(true, 1.));
+            scene(&mut rt.state);
+            rt.frame(0.);
+            let tree = format!("{:?}", rt.accessibility_json());
+            assert!(
+                tree.contains("Starts at") && tree.contains("Dismiss"),
+                "{tree}"
+            );
+            tree
+        };
+        let single = render("calendar-reminder");
+        assert!(single.contains("Design review") && single.contains("Google Meet"));
+        assert!(single.contains("Join meeting") && !single.contains("Zoom"));
+        let multi = render("calendar-reminder-multi");
+        for label in ["Project kickoff", "2 join options", "Zoom 1", "Zoom 2"] {
+            assert!(multi.contains(label), "{multi}");
+        }
+        assert!(!multi.contains("Join meeting"));
+        let busy = render("calendar-reminder-busy");
+        assert!(busy.contains("Opening…") && !busy.contains("Join meeting"));
+        let failed = render("calendar-reminder-failed");
+        assert!(failed.contains("Couldn't open meeting") && failed.contains("Join meeting"));
+        assert!(!failed.contains("Opening"));
     }
 }
