@@ -1,5 +1,6 @@
 use super::*;
-use rune::{Shortcut, ShortcutId, WindowSpec};
+mod tray;
+use rune::{Shortcut, ShortcutId, Tray, WindowSpec};
 use sigil_core::{CommandId, CommandRef, Plugin, PluginId, Registry};
 use std::{collections::HashMap, ops::ControlFlow, sync::mpsc};
 
@@ -225,6 +226,7 @@ pub(crate) struct Desktop {
     gif: Option<sigil_gif::Settings>,
     github: Option<sigil_github::Settings>,
     initial: Vec<(Option<CommandRef>, Shortcut)>,
+    tray: Option<Arc<Tray>>,
 }
 
 fn desired(config: &Config, manifests: &[Manifest]) -> Vec<(Option<CommandRef>, Shortcut)> {
@@ -271,6 +273,7 @@ impl Desktop {
         let state = Preferences::new(manifests, config, &toml::Table::new());
         Self {
             jobs,
+            tray: None,
             initial,
             gif,
             github: config.github.clone().filter(|_| config.enabled("github")),
@@ -284,6 +287,10 @@ impl Desktop {
     }
     pub(crate) fn start(&mut self, panel: AppHandle<Shell>, registry: Arc<Registry>) {
         let keys = std::mem::take(&mut self.initial);
+        if self.tray.is_none() {
+            self.tray = tray::install(panel.clone());
+        }
+        let tray = self.tray.clone();
         let vault = self.store.vault.clone();
         let gif = self.gif.take();
         let github = self.github.take();
@@ -293,6 +300,7 @@ impl Desktop {
                     eprintln!("{e}")
                 }
             }
+            tray::refresh(&tray, active);
             if let Some(mut settings) = gif
                 && let Ok(Some(key)) = store::secret(vault.as_ref(), "gif")
             {
@@ -341,6 +349,7 @@ impl Desktop {
                 window: window.clone(),
                 jobs: self.jobs.clone(),
                 store: self.store.clone(),
+                tray: self.tray.clone(),
             });
             self.window = Some(window);
             rune::open_window(
@@ -406,6 +415,7 @@ pub(super) struct Native {
     window: AppHandle<Preferences>,
     jobs: Jobs,
     store: Store,
+    tray: Option<Arc<Tray>>,
 }
 impl Native {
     #[cfg(test)]
@@ -421,6 +431,7 @@ impl Native {
             registry,
             store,
             jobs: mpsc::channel().0,
+            tray: None,
         }
     }
     pub(super) fn path(&self) -> Option<&std::path::Path> {
@@ -438,6 +449,7 @@ impl Native {
         let registry = self.registry.clone();
         let panel = self.panel.clone();
         let window = self.window.clone();
+        let tray = self.tray.clone();
         if self
             .jobs
             .send(Box::new(move |active| {
@@ -449,6 +461,7 @@ impl Native {
                             .install(&registry, active, &panel)
                             .map_err(SaveError::Edit)
                     });
+                tray::refresh(&tray, active);
                 let value = edit.change.completion();
                 match result {
                     Err(e) => window.update(move |s, _| {
@@ -617,10 +630,13 @@ impl Preferences {
         let panel = n.panel.clone();
         let window = n.window.clone();
         let registry = n.registry.clone();
+        let tray = n.tray.clone();
         // Read and apply one snapshot in order with edits on the settings worker.
         if n.jobs
             .send(Box::new(move |active| {
-                match read_and_reconcile(&store, active, &panel, &registry.manifests()) {
+                let outcome = read_and_reconcile(&store, active, &panel, &registry.manifests());
+                tray::refresh(&tray, active);
+                match outcome {
                     Ok(Reload {
                         config,
                         raw,
@@ -736,6 +752,7 @@ fn reload_applies_external_updates_to_running_shell() {
         registry,
         jobs,
         store: store.clone(),
+        tray: None,
     });
     let mut rt = panel.headless_runtime(crate::SIZE, rune::Env::new(true, 1.));
     assert_eq!(rt.state.updates.settings, UpdateSettings::default());

@@ -200,12 +200,18 @@ pub struct FrecencySnapshot { /* usage: HashMap<ItemRef, f64>, affinity: HashMap
 - Config: `~/.config/sigil/config.toml` (Linux: $XDG_CONFIG_HOME) with `hotkey = "alt+space"` default
   (cmd+space conflicts with Spotlight). Missing file => defaults. Parse errors => defaults + an error item in results.
 - Data dir: macOS `~/Library/Application Support/sigil`, Linux `$XDG_DATA_HOME/sigil`. Cache similarly.
-- Rune app: windowless accessory host (macOS: no Dock icon or menu bar) + launcher panel window. App icon
+- Rune app: windowless accessory host (macOS: menu-bar icon, no Dock icon) + launcher panel window. App icon
   `shell/assets/icon/sigil.png` set at startup (`.icns` and `.svg` sources alongside); Linux app id "sigil".
   A built-in root item "Quit Sigil" (keyword exit) requests quit. macOS: `WindowOptions::launcher_panel()`; Linux: hidden,
   borderless, transparent window (as in rune examples/launcher). Global shortcut toggles show/hide and places the
   panel near top-center of the display under the pointer. Hide on blur and on Escape (Escape closes the action
   panel if open, else hides).
+- macOS only: the menu-bar menu is **Show Sigil** (with the current main shortcut when one is available),
+  **Settings…**, **Show in Finder** (revealing the bundle the running process actually came from), and
+  **Quit Sigil**. Closing Settings hides it; Sigil keeps running. A manual Finder/Spotlight open starts
+  Sigil and shows the launcher when stopped; while running it shows/focuses the launcher and preserves
+  the current query. Launch-at-Login and update relaunches start quietly in the background. The global
+  shortcut toggle is unchanged.
 - Root UI: search text_input (focused on show), results via `El::virtual_rows`, selection by ItemRef (survives
   refreshes), Up/Down move selection, Enter runs primary action, Cmd+K toggles an action list for the selected item
   (Up/Down/Enter inside it), each action's Shortcut also triggers it while the panel is open.
@@ -872,9 +878,13 @@ dev. A feed 404 means no release yet. Failures retry after one minute, doubling 
 an hour. In `[updates]`, `check = false` leaves manual checks available. Debug builds,
 fixtures, headless scenes and `SIGIL_DISABLE_UPDATES=1` skip all checks.
 
-Sigil can update itself only when its installation path matches the receipt that `install.sh` wrote.
-Other copies link to the release page. Sigil verifies size, SHA-256 and Ed25519
-signature before staging each download in a unique cache directory. Failed checks
+On macOS, new script installs prefer `/Applications/Sigil.app` when `/Applications` is writable,
+otherwise `~/Applications/Sigil.app`; the installer never prompts for administrator privileges or
+knowingly overwrites an unrelated app. A shared `/Applications` bundle is visible to all accounts, but
+the receipt (`~/Library/Application Support/sigil/install.json`) is per-account. Sigil can update itself
+only when its installation path matches its account's receipt; existing script installs stay at their
+recorded path and update in place. Other copies link to the release page. Sigil verifies size, SHA-256
+and Ed25519 signature before staging each download in a unique cache directory. Failed checks
 preserve the last offer. Restart installs and relaunches on a worker; normal quit
 installs synchronously. macOS swaps bundles. Linux switches `current` and relies on
 systemd to restart only when the service’s `MainPID` matches Sigil.
