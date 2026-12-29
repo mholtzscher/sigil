@@ -39,11 +39,12 @@ pub(crate) struct Frame {
     pub headers: HashMap<usize, String>,
     pub layout: Layout,
     pub preview: Option<CachedDetail>,
+    history: bool,
 }
 
 impl Frame {
     pub fn is_history(&self) -> bool {
-        self.host.plugin() == PluginId("clipboard")
+        self.history
     }
 }
 
@@ -115,6 +116,10 @@ impl Shell {
             view.set_query(&query);
         }
         let input = TextEdit::new(query);
+        // History is a clipboard frame not pushed by a clipboard parent
+        // (its message child shares the plugin); set before refresh_view.
+        let history = plugin == PluginId("clipboard")
+            && !self.stack.last().is_some_and(|f| f.host.plugin() == plugin);
         self.stack.push(Frame {
             id: self.next_frame_id,
             generation,
@@ -126,6 +131,7 @@ impl Shell {
             headers: HashMap::new(),
             layout: Layout::List,
             preview: None,
+            history,
         });
         self.set_query_mode(self.query_mode);
         if !self.take_view_query(tx) {

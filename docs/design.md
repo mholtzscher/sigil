@@ -15,7 +15,10 @@ Dev Tools, Emoji, GIF search, GitHub, Processes, Quicklinks, and Scripts. Slice 
 - `core` crate: domain types, Plugin/View traits, Host, Registry (owns catalogs), search/ranking, frecency, Latest.
   core has NO Rune dependency.
 - `shell` crate: the only crate depending on Rune. Panel, root search UI, effect execution, hotkey, config.
-- `plugins/<name>` crates depend on core only (+ their own small deps).
+- `plugins/<name>` crates depend on core only (+ their own small deps). Dev Tools and Clipboard
+  History also depend on `sigil-message`.
+- `message` (`sigil-message`): internal shared library for encrypted-text operations. It is not
+  a plugin: it registers no commands, publishes no items, and owns no catalog slot.
 - Each plugin writes only its own catalog slot (via its Host). Catalogs merged at search time.
 - Core `Frecency` owns usage history. The shell writes it at root activation (gates below).
 
@@ -27,6 +30,7 @@ Dev Tools, Emoji, GIF search, GitHub, Processes, Quicklinks, and Scripts. Slice 
   .gitignore                 /target
   core/                      package name "sigil-core", lib name sigil_core
   model/                     package name "sigil-model", workspace-only binary serving tear model tests (TEAR_DET=1 tear test model/Cargo.toml)
+  message/                   package name "sigil-message" (internal shared library, not a plugin)
   shell/                     package name "sigil" (binary), the Rune app
   plugins/apps/              package name "sigil-apps"
 ```
@@ -273,7 +277,8 @@ pub struct FrecencySnapshot { /* usage: HashMap<ItemRef, f64>, affinity: HashMap
 ## plugins/devtools
 
 - One plugin, `devtools`. In `[plugins.devtools]`, `enabled` controls the suite. The booleans
-  `uuid`, `jwt`, `timestamp`, `url`, `json`, `base64`, and `case` each control all commands for that tool.
+  `uuid`, `jwt`, `timestamp`, `url`, `json`, `base64`, `case`, and `message` each control all
+  commands for that tool.
   All switches default to true. Remove the old UUID section manually; there is no migration.
 - Every command includes the `dev` keyword. Disabling a tool removes all its commands.
 - Generate UUID v4 (Random) or v7 (Time-ordered). Enter pastes; Cmd+Enter copies. Each action generates
@@ -287,6 +292,8 @@ pub struct FrecencySnapshot { /* usage: HashMap<ItemRef, f64>, affinity: HashMap
     Stringify JSON, Unstringify JSON).
   - `base64` **Base64** (b64, encode, decode, Encode Base64, Decode Base64).
   - `case` **Convert Case** (camel, snake, kebab, pascal, uppercase, lowercase).
+- `message` **Encrypt or Decrypt Text** (encrypt, decrypt, age, secret, github). The `message`
+  toggle gates this command. It is not one of the six live commands.
 - JSON validates up to 64 levels of nesting. Scalars show only **Minified JSON**, preceded by
   **Unstringified text** for strings. Objects and arrays show **Formatted JSON · 2 spaces**, **Minified JSON**,
   **Formatted JSON · 4 spaces**, **Formatted JSON · tabs**, **Sorted keys**, then **Stringified JSON**.
@@ -317,6 +324,19 @@ pub struct FrecencySnapshot { /* usage: HashMap<ItemRef, f64>, affinity: HashMap
 - JWT sections **Header** and **Claims · signature not verified** start with **Decoded header** and
   **Decoded claims** JSON respectively, then one row per field. Previews for `exp`, `iat`, and `nbf`
   show dates, plus expiry status for `exp`. Copy uses the raw number.
+- The message view takes composed or pasted text. It auto-offers clipboard text only when that
+  text is an armored age message. It does not load other clipboard text automatically.
+- Size limits: plaintext is at most 1 MiB. Pasted armored age text is at most 4 MiB. Clipboard
+  History keeps its existing 1 MiB text capture cap.
+- **Encrypt for GitHub User…** asks for a GitHub login. Sigil fetches the public `login.keys`
+  resource for that login and sends no token. It lists all supported RSA and Ed25519 keys with
+  their fingerprints. The user confirms that full list together; Sigil offers no per-key
+  selector. Sigil encrypts locally with age to all listed keys only after that confirmation.
+  It then copies the armored result.
+- **Decrypt Message** requires the user to confirm the SSH private key file to use. If that file
+  is passphrase-protected, Sigil asks for the passphrase in a password field. Sigil decrypts
+  locally and shows readable text. It copies that text only on request.
+- Sigil saves no messages and no passphrases from these flows.
 
 ## Toolchain note
 The user's environment sets RUSTUP_TOOLCHAIN=1.100.1, which overrides rust-toolchain.toml. Run every cargo command
@@ -416,6 +436,12 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   Actions: "Paste" (primary) -> Effect::Paste(clip) + bump last_used (bump-on-use; incognito entries bump in memory);
   "Copy" (cmd+enter) -> Effect::Copy(clip) + bump; "Delete" (ctrl+x) -> delete row/image, refresh, stay open;
   "Delete All History" (ctrl+shift+x) -> clears saved + incognito entries, stay open.
+  Text and URL entries also have one independent contextual action: **Encrypt for GitHub User…**,
+  or **Decrypt Message** when the entry's full text is an armored age message. The action uses the
+  full text, not the truncated preview or search text. It makes no clipboard write before the
+  result is ready. Encryption then copies its result. Decryption copies only on request.
+  Encryption and decryption do not delete or rewrite the entry. Plaintext already in saved
+  history remains until the user deletes it or retention prunes it.
 - Threading: on_event runs on the UI thread; do disk work (SQLite writes, PNG decode/hash, image file writes) via
   host.spawn and wake the view (host.wake) when done; keep a single DB connection owned by one worker-side mutex.
   The view reads a snapshot (Arc<Vec<Entry>>) refreshed after each write.
@@ -461,6 +487,8 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Clipboard plugin: every history entry (saved and incognito) is sensitive with label by kind: "Text", "Image",
   "Link", "Files". In streamer mode, Clipboard History uses a secure search field from the moment it
   opens, even when history starts empty or a query matches nothing.
+- Decrypted text from Dev Tools or Clipboard History is sensitive readable text. Streamer mode
+  masks it. The user can still request a copy while it is masked.
 - At a fixed window size, Clipboard History keeps the same preview bounds and metadata position for
   short and long text, files, images, and URLs, whether masked or visible. Overflow scrolls within
   the preview, and images scale to fit. History reserves capacity for four metadata rows (the three public

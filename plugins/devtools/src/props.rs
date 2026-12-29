@@ -20,8 +20,8 @@ impl Services for Inline {
 
 #[tear_pbt::test]
 fn tool_visibility() {
-    property(gens::u8_range(0..=127), |_, disabled| {
-        let groups: [(&str, &[&str]); 7] = [
+    property(gens::u8_range(0..=255), |_, disabled| {
+        let groups: [(&str, &[&str]); 8] = [
             ("uuid", &["v4", "v7"]),
             ("jwt", &["jwt"]),
             ("timestamp", &["timestamp"]),
@@ -29,6 +29,7 @@ fn tool_visibility() {
             ("json", &["json"]),
             ("base64", &["base64"]),
             ("case", &["case"]),
+            ("message", &["message"]),
         ];
         let schema = settings_schema();
         assert_eq!(schema.fields.len(), groups.len());
@@ -80,6 +81,9 @@ fn tool_visibility() {
         expected.sort();
         assert_eq!(actual, expected);
         for command in plugin.manifest().commands {
+            if command.id.0 == "message" {
+                assert_eq!(command.title, "Encrypt or Decrypt Text");
+            }
             let aliases = match command.id.0 {
                 "jwt" => "decode,token,claims",
                 "timestamp" => "unix,epoch,date,time",
@@ -91,6 +95,7 @@ fn tool_visibility() {
                 ),
                 "base64" => "b64,encode,decode,Encode Base64,Decode Base64",
                 "case" => "camel,snake,kebab,pascal,uppercase,lowercase",
+                "message" => "encrypt,decrypt,secret,age,github",
                 id => panic!("unexpected command {id}"),
             };
             for alias in aliases.split(',').chain(["dev"]) {

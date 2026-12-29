@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use tear_pbt::prelude::*;
 
 const ID: &str = "devtools";
-const GROUPS: [(&str, &[&str]); 7] = [
+const GROUPS: [(&str, &[&str]); 8] = [
     ("uuid", &[]),
     ("jwt", &["jwt"]),
     ("timestamp", &["timestamp"]),
@@ -12,6 +12,7 @@ const GROUPS: [(&str, &[&str]); 7] = [
     ("json", &["json"]),
     ("base64", &["base64"]),
     ("case", &["case"]),
+    ("message", &["message"]),
 ];
 
 #[tear_pbt::test]
@@ -28,6 +29,7 @@ fn saved_switches_control_replacements() {
                 "json",
                 "base64",
                 "case",
+                "message",
             ]),
             gens::constant_from([false, true]),
         )),

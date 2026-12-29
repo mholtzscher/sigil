@@ -8,6 +8,8 @@ mod text;
 mod uuid;
 mod view;
 
+pub use sigil_message::fixture as message_fixture;
+
 use serde::{Deserialize, Serialize};
 use sigil_core::{
     Command, CommandId, Effect, Host, Icon, Manifest, Outcome, Payload, Plugin, View,
@@ -24,6 +26,7 @@ pub struct Config {
     pub json: bool,
     pub base64: bool,
     pub case: bool,
+    pub message: bool,
 }
 
 impl Default for Config {
@@ -36,6 +39,7 @@ impl Default for Config {
             json: true,
             base64: true,
             case: true,
+            message: true,
         }
     }
 }
@@ -119,6 +123,11 @@ pub fn settings_schema() -> SettingsSchema {
         ),
         ("base64", "Base64", "Encode and decode text."),
         ("case", "Case", "Convert text between naming conventions."),
+        (
+            "message",
+            "Encrypt or Decrypt Text",
+            "Show the launcher command. Clipboard History keeps its own action.",
+        ),
     ]
     .into_iter()
     .map(|(key, label, help)| SettingField {
@@ -258,6 +267,18 @@ impl Plugin for DevTools {
             command.keywords.extend_from_slice(aliases);
             manifest.commands.push(command);
         }
+        if self.config.message {
+            manifest.commands.push(
+                Command::view("message", "Encrypt or Decrypt Text")
+                    .keyword("dev")
+                    .keyword("encrypt")
+                    .keyword("decrypt")
+                    .keyword("secret")
+                    .keyword("age")
+                    .keyword("github")
+                    .icon(Icon::Symbol("terminal")),
+            );
+        }
         manifest
     }
     fn start(&self, host: Host) {
@@ -266,6 +287,9 @@ impl Plugin for DevTools {
         }
     }
     fn open(&self, cmd: &CommandId, host: Host) -> Option<Box<dyn View>> {
+        if cmd.0 == "message" {
+            return self.config.message.then(|| sigil_message::compose(host));
+        }
         self.operations()
             .find(|op| op.registration().0 == cmd.0)
             .map(|op| view::open(op, host))

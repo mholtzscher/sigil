@@ -745,6 +745,111 @@ fn view_poll_preserves_streamer_query_and_dispatches_trailing_action() {
 }
 
 #[test]
+fn clipboard_crypto_scenes_open_the_message_action_on_the_selected_entry() {
+    for (armored, title) in [
+        (false, "Encrypt for GitHub User\u{2026}"),
+        (true, "Decrypt Message"),
+    ] {
+        let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+        rt.frame(0.);
+        rt.update(|s, _| fixture::clipboard_crypto(s, armored));
+        rt.frame(0.02);
+        assert_eq!(rt.state.list.action, Some(2), "actions menu open: {title}");
+        let selected = rt.state.list.selected().unwrap();
+        assert_eq!(selected.data.actions.iter().nth(2).unwrap().title, title);
+        assert!(
+            format!("{:?}", rt.accessibility_json()).contains(title),
+            "menu shows {title}"
+        );
+    }
+}
+
+#[test]
+fn message_command_search_finds_the_encrypt_command() {
+    let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    rt.key(Key::Text("encrypt".into()).into());
+    rt.frame(0.02);
+    assert!(
+        format!("{:?}", rt.accessibility_json()).contains("Encrypt or Decrypt Text"),
+        "root search for encrypt finds the message command"
+    );
+}
+
+#[tear_pbt::test]
+fn clipboard_message_action_focuses_the_async_form_field() {
+    use tear_pbt::prelude::*;
+    let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    // (armored entry?, generated field input). One runtime is reused like
+    // the emoji property; each case pops back to the root first.
+    let cases = gens::tuple((
+        gens::bool(),
+        gens::vec(gens::constant_from(['a', 'b', 'x', '0', '-', '_']), 0..=5),
+    ));
+    property(cases, |_, (armored, chars)| {
+        rt.update(|s, tx| while s.pop(tx) {});
+        rt.frame(0.02);
+        // Real history, its message action selected, as in the scenes.
+        rt.update(|s, _| fixture::clipboard_crypto(s, armored));
+        rt.frame(0.02);
+        assert!(
+            rt.state.stack.last().is_some_and(|f| f.is_history()),
+            "history frame is history before its action runs"
+        );
+        rt.update(|s, tx| s.execute(2, tx));
+        // The history load completes asynchronously and swaps the compose
+        // list for the username (encrypt) or key-path (decrypt) form.
+        // Typing only ever goes into that field; nothing is submitted, so
+        // no GitHub lookup or local key is touched.
+        for _ in 0..8 {
+            rt.frame(0.02);
+            if matches!(rt.state.layout(), navigation::Layout::Form(_)) {
+                break;
+            }
+        }
+        // The pushed message view shares the clipboard plugin, but it is a
+        // child of history, not history itself: its preview selection must
+        // not copy plaintext through the history (watcher-visible) path.
+        let frames = &rt.state.stack;
+        assert!(
+            !frames.last().is_some_and(|f| f.is_history()),
+            "message child frame is not history"
+        );
+        assert!(
+            frames.iter().rev().nth(1).is_some_and(|f| f.is_history()),
+            "parent history frame stays history"
+        );
+        let f = fields(&rt);
+        assert_eq!(f.form.fields.len(), 1, "single entry field");
+        assert_eq!(
+            f.form.fields[0].id,
+            if armored { "key_path" } else { "username" }
+        );
+        assert!(f.edits[0].focused, "field model focus after async swap");
+        let field = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("field-0"))
+            .expect("entry field rendered");
+        assert!(field.focused, "native focus on the entry field");
+        let before = f.form.fields[0].value.clone();
+        let text: String = chars.iter().collect();
+        if !text.is_empty() {
+            press(&mut rt, Key::Text(text.clone()));
+        }
+        assert_eq!(
+            fields(&rt).form.fields[0].value,
+            format!("{before}{text}"),
+            "generated input reaches the async field"
+        );
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[test]
 fn failed_clipboard_write_reports_error_without_dismissal() {
     let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
     rt.frame(0.);

@@ -1,0 +1,307 @@
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use age::secrecy::SecretString;
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
+
+pub(crate) struct Recipient {
+    pub(crate) login: String,
+    pub(crate) fingerprints: Vec<String>,
+    pub(crate) keys: Vec<age::ssh::Recipient>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DecryptError {
+    PassphraseRequired,
+    Failed(&'static str),
+}
+
+#[cfg(test)]
+mod tests;
+
+const MAX_RESPONSE_BYTES: u64 = 128 * 1024;
+const MAX_KEYS: usize = 100;
+const MAX_KEY_LINES: usize = 1_000;
+const MAX_KEY_FILE_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_ARMOR_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_PLAINTEXT_BYTES: usize = 1024 * 1024;
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) fn lookup(login: &str) -> Result<Recipient, &'static str> {
+    let login = valid_login(login)?;
+    let url = format!("https://github.com/{login}.keys");
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(LOOKUP_TIMEOUT))
+        .https_only(true)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let mut response = match agent.get(&url).header("Accept", "text/plain").call() {
+        Ok(response) => response,
+        Err(ureq::Error::TooManyRedirects | ureq::Error::RedirectFailed) => {
+            return Err("GitHub returned an unexpected response");
+        }
+        Err(_) => return Err("Couldn't reach GitHub to fetch SSH keys"),
+    };
+    match response.status().as_u16() {
+        200 => {}
+        404 => return Err("No public SSH keys found for that GitHub user"),
+        _ => return Err("GitHub returned an unexpected response"),
+    }
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_RESPONSE_BYTES)
+        .read_to_vec()
+        .map_err(|err| match err {
+            ureq::Error::BodyExceedsLimit(_) => "GitHub returned too many SSH keys",
+            _ => "Couldn't reach GitHub to fetch SSH keys",
+        })?;
+    let body = String::from_utf8(bytes).map_err(|_| "GitHub returned an unexpected response")?;
+    parse_recipient_keys(login, &body)
+}
+
+pub(crate) fn encrypt(recipient: &Recipient, plaintext: &str) -> Result<String, &'static str> {
+    if recipient.keys.is_empty() {
+        return Err("No SSH keys to encrypt to");
+    }
+    let encryptor = age::Encryptor::with_recipients(
+        recipient.keys.iter().map(|key| key as &dyn age::Recipient),
+    )
+    .map_err(|_| "Couldn't encrypt that text")?;
+    let mut armored = Vec::new();
+    let mut writer = encryptor
+        .wrap_output(
+            age::armor::ArmoredWriter::wrap_output(&mut armored, age::armor::Format::AsciiArmor)
+                .map_err(|_| "Couldn't encrypt that text")?,
+        )
+        .map_err(|_| "Couldn't encrypt that text")?;
+    writer
+        .write_all(plaintext.as_bytes())
+        .map_err(|_| "Couldn't encrypt that text")?;
+    writer
+        .finish()
+        .and_then(|writer| writer.finish())
+        .map_err(|_| "Couldn't encrypt that text")?;
+    String::from_utf8(armored).map_err(|_| "Couldn't encrypt that text")
+}
+
+pub(crate) fn decrypt(
+    armor: &str,
+    path: &str,
+    passphrase: Option<&str>,
+) -> Result<String, DecryptError> {
+    let key_path = expand_tilde(
+        path,
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .as_deref()
+            .map(Path::new),
+    )
+    .map_err(DecryptError::Failed)?;
+    if armor.len() > MAX_ARMOR_BYTES {
+        return Err(DecryptError::Failed("Encrypted text is too large"));
+    }
+    // Pasted armor may carry surrounding whitespace; trim only the transport.
+    let armor = armor.trim();
+    let mut key_text = read_key_file(&key_path)?;
+    let parsed =
+        age::ssh::Identity::from_buffer(BufReader::new(Cursor::new(key_text.as_bytes())), None);
+    key_text.zeroize();
+    let parsed =
+        parsed.map_err(|_| DecryptError::Failed("That file isn't a readable SSH private key"))?;
+    if let age::ssh::Identity::Unsupported(unsupported) = &parsed {
+        return Err(DecryptError::Failed(match unsupported {
+            age::ssh::UnsupportedKey::EncryptedPem => {
+                "That SSH key uses an old encrypted PEM format; convert it with ssh-keygen -o -p"
+            }
+            age::ssh::UnsupportedKey::EncryptedSsh(_) => {
+                "That SSH key's encryption isn't supported; save a new key with ssh-keygen"
+            }
+            age::ssh::UnsupportedKey::Hardware(_) | age::ssh::UnsupportedKey::Type(_) => {
+                "That SSH key type isn't supported; use an RSA or Ed25519 key"
+            }
+        }));
+    }
+    let identity = if let age::ssh::Identity::Encrypted(encrypted) = &parsed {
+        let passphrase = passphrase.ok_or(DecryptError::PassphraseRequired)?;
+        let secret = SecretString::from(passphrase.to_owned());
+        match encrypted.decrypt(secret) {
+            Ok(unencrypted) => age::ssh::Identity::from(unencrypted),
+            Err(_) => {
+                return Err(DecryptError::Failed("Wrong passphrase for that SSH key"));
+            }
+        }
+    } else {
+        parsed
+    };
+    let decryptor = age::Decryptor::new_buffered(age::armor::ArmoredReader::new(armor.as_bytes()))
+        .map_err(age_decrypt_error)?;
+    let reader = decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .map_err(age_decrypt_error)?;
+    let mut plaintext = Vec::new();
+    reader
+        .take(MAX_PLAINTEXT_BYTES as u64 + 1)
+        .read_to_end(&mut plaintext)
+        .map_err(|_| DecryptError::Failed("Couldn't decrypt that text; it may be corrupted"))?;
+    if plaintext.len() > MAX_PLAINTEXT_BYTES {
+        plaintext.zeroize();
+        return Err(DecryptError::Failed("Decrypted text is larger than 1 MiB"));
+    }
+    String::from_utf8(plaintext).map_err(|err| {
+        let mut bytes = err.into_bytes();
+        bytes.zeroize();
+        DecryptError::Failed("Decrypted text isn't UTF-8 text")
+    })
+}
+
+fn age_decrypt_error(err: age::DecryptError) -> DecryptError {
+    DecryptError::Failed(match err {
+        age::DecryptError::NoMatchingKeys => {
+            "This SSH key doesn't match the encrypted text; choose the key it was encrypted to"
+        }
+        age::DecryptError::KeyDecryptionFailed => "Wrong passphrase for that SSH key",
+        age::DecryptError::InvalidHeader
+        | age::DecryptError::InvalidMac
+        | age::DecryptError::UnknownFormat
+        | age::DecryptError::Io(_) => "That doesn't look like age-encrypted text",
+        age::DecryptError::ExcessiveWork { .. } => {
+            "That encrypted text needs too much work to decrypt"
+        }
+        _ => "Couldn't decrypt that text; it may be corrupted",
+    })
+}
+
+fn read_key_file(path: &Path) -> Result<String, DecryptError> {
+    let metadata = std::fs::metadata(path).map_err(|err| {
+        DecryptError::Failed(if err.kind() == std::io::ErrorKind::NotFound {
+            "SSH key file not found; check the path and try again"
+        } else {
+            "Couldn't read the SSH key file; check the path and try again"
+        })
+    })?;
+    if !metadata.is_file() {
+        return Err(DecryptError::Failed("That SSH key path isn't a file"));
+    }
+    if metadata.len() > MAX_KEY_FILE_BYTES {
+        return Err(DecryptError::Failed("That SSH key file is too large"));
+    }
+    let file = File::open(path).map_err(|_| {
+        DecryptError::Failed("Couldn't read the SSH key file; check the path and try again")
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| {
+            DecryptError::Failed("Couldn't read the SSH key file; check the path and try again")
+        })?;
+    if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
+        bytes.zeroize();
+        return Err(DecryptError::Failed("That SSH key file is too large"));
+    }
+    String::from_utf8(bytes).map_err(|err| {
+        let mut bytes = err.into_bytes();
+        bytes.zeroize();
+        DecryptError::Failed("That file isn't a readable SSH private key")
+    })
+}
+
+fn expand_tilde(path: &str, home: Option<&Path>) -> Result<PathBuf, &'static str> {
+    if path.is_empty() {
+        return Err("Choose an SSH key file");
+    }
+    if path == "~" || path.starts_with("~/") {
+        let home = home.ok_or("Couldn't find your home directory to expand that path")?;
+        return Ok(match path.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => home.to_path_buf(),
+        });
+    }
+    if path.starts_with('~') {
+        return Err("Paths like ~user aren't supported; use ~/... or a full path");
+    }
+    Ok(PathBuf::from(path))
+}
+
+pub(crate) fn valid_login(input: &str) -> Result<String, &'static str> {
+    let trimmed = input.trim();
+    let login = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    if login.is_empty()
+        || login.len() > 39
+        || !login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || login.starts_with('-')
+        || login.ends_with('-')
+        || login.contains("--")
+    {
+        return Err("That isn't a valid GitHub username");
+    }
+    Ok(login.to_owned())
+}
+
+fn parse_recipient_keys(login: String, body: &str) -> Result<Recipient, &'static str> {
+    if body.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err("GitHub returned too many SSH keys");
+    }
+    let mut keys = Vec::new();
+    let mut fingerprints = Vec::new();
+    let mut seen = HashSet::new();
+    let mut lines = 0usize;
+    for line in body.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        lines += 1;
+        if lines > MAX_KEY_LINES {
+            return Err("GitHub returned too many SSH keys");
+        }
+        let Some((key, fingerprint)) = supported_key(line) else {
+            continue;
+        };
+        if seen.insert(fingerprint.clone()) {
+            keys.push(key);
+            fingerprints.push(fingerprint);
+            if keys.len() > MAX_KEYS {
+                return Err("GitHub returned too many SSH keys");
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Err(if lines == 0 {
+            "No public SSH keys found for that GitHub user"
+        } else {
+            "No supported SSH keys found. Use an RSA or Ed25519 key."
+        });
+    }
+    Ok(Recipient {
+        login,
+        fingerprints,
+        keys,
+    })
+}
+
+fn supported_key(line: &str) -> Option<(age::ssh::Recipient, String)> {
+    let mut fields = line.split_whitespace();
+    let key_type = fields.next()?;
+    let blob = fields.next()?;
+    if key_type != "ssh-rsa" && key_type != "ssh-ed25519" {
+        return None;
+    }
+    let key: age::ssh::Recipient = format!("{key_type} {blob}").parse().ok()?;
+    let canonical_blob = key.to_string().split_whitespace().nth(1)?.to_owned();
+    let decoded = STANDARD.decode(&canonical_blob).ok()?;
+    Some((key, fingerprint(&decoded)))
+}
+
+fn fingerprint(blob: &[u8]) -> String {
+    format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(blob)))
+}
