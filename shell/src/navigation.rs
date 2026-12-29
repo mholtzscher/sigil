@@ -39,17 +39,28 @@ pub(crate) struct Frame {
     pub headers: HashMap<usize, String>,
     pub layout: Layout,
     pub preview: Option<CachedDetail>,
+    history: bool,
 }
 
 impl Frame {
     pub fn is_history(&self) -> bool {
-        self.host.plugin() == PluginId("clipboard")
+        self.history
     }
 }
 
 impl Shell {
     /// Open a plugin command in the current panel.
     pub fn open_command(&mut self, cmd: CommandRef, tx: &mut Tx) -> bool {
+        self.open_command_with_query(cmd, None, tx)
+    }
+
+    /// Open a plugin command, passing an explicit root query to this activation only.
+    pub(crate) fn open_command_with_query(
+        &mut self,
+        cmd: CommandRef,
+        query: Option<&Query>,
+        tx: &mut Tx,
+    ) -> bool {
         if cmd == crate::settings::COMMAND {
             self.open_settings(tx);
             return true;
@@ -57,7 +68,10 @@ impl Shell {
         if self.celebrate_command(&cmd, tx) {
             return true;
         }
-        let opened = self.registry.open(&cmd);
+        let opened = match query {
+            Some(query) => self.registry.open_with_query(&cmd, query),
+            None => self.registry.open(&cmd),
+        };
         self.finish_command(cmd, opened, tx)
     }
 
@@ -115,6 +129,10 @@ impl Shell {
             view.set_query(&query);
         }
         let input = TextEdit::new(query);
+        // History is a clipboard frame not pushed by a clipboard parent
+        // (its message child shares the plugin); set before refresh_view.
+        let history = plugin == PluginId("clipboard")
+            && !self.stack.last().is_some_and(|f| f.host.plugin() == plugin);
         self.stack.push(Frame {
             id: self.next_frame_id,
             generation,
@@ -126,6 +144,7 @@ impl Shell {
             headers: HashMap::new(),
             layout: Layout::List,
             preview: None,
+            history,
         });
         self.set_query_mode(self.query_mode);
         if !self.take_view_query(tx) {
@@ -287,7 +306,7 @@ impl Shell {
             Screen::Detail(detail) => layout = Layout::Detail(detail.into()),
             Screen::Form(form) => {
                 let old = mem::take(&mut frame.layout);
-                layout = Layout::Form(crate::form::Fields::sync(form, old));
+                layout = Layout::Form(crate::form::Fields::sync(form, old, self.streamer));
             }
         }
         frame.layout = layout;

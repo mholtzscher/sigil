@@ -8,11 +8,18 @@ mod text;
 mod uuid;
 mod view;
 
+pub use sigil_message::fixture as message_fixture;
+
+/// Keychain account for the SSH key passphrase. The secret itself is
+/// never part of [`Config`].
+pub const SSH_ACCOUNT: &str = "devtools.ssh_passphrase";
+
 use serde::{Deserialize, Serialize};
 use sigil_core::{
     Command, CommandId, Effect, Host, Icon, Manifest, Outcome, Payload, Plugin, View,
     settings::{FieldKind, SettingField, SettingValue, SettingsSchema},
 };
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -24,6 +31,8 @@ pub struct Config {
     pub json: bool,
     pub base64: bool,
     pub case: bool,
+    pub message: bool,
+    pub ssh_key_path: String,
 }
 
 impl Default for Config {
@@ -36,18 +45,38 @@ impl Default for Config {
             json: true,
             base64: true,
             case: true,
+            message: true,
+            ssh_key_path: sigil_message::DEFAULT_KEY_PATH.into(),
         }
     }
 }
 
-#[derive(Default)]
 pub struct DevTools {
     config: Config,
+    message_keys: Arc<dyn sigil_message::KeySource>,
+}
+
+impl Default for DevTools {
+    fn default() -> Self {
+        Self::new(Config::default())
+    }
 }
 
 impl DevTools {
     pub fn new(config: Config) -> Self {
-        Self { config }
+        let keys = Arc::new(config.ssh_key_path.clone());
+        Self::with_message_keys(config, keys)
+    }
+
+    /// Resolve the decryption key from `message_keys` instead of `config.ssh_key_path`.
+    pub fn with_message_keys(
+        config: Config,
+        message_keys: Arc<dyn sigil_message::KeySource>,
+    ) -> Self {
+        Self {
+            config,
+            message_keys,
+        }
     }
 }
 
@@ -99,7 +128,7 @@ impl Row {
 type Output = Result<Vec<Row>, String>;
 
 pub fn settings_schema() -> SettingsSchema {
-    let fields = [
+    let mut fields: Vec<SettingField> = [
         ("uuid", "UUID", "Generate random or time-ordered UUIDs."),
         (
             "jwt",
@@ -119,6 +148,11 @@ pub fn settings_schema() -> SettingsSchema {
         ),
         ("base64", "Base64", "Encode and decode text."),
         ("case", "Case", "Convert text between naming conventions."),
+        (
+            "message",
+            "Encrypt or Decrypt Text",
+            "Show the launcher command. Clipboard History keeps its own action.",
+        ),
     ]
     .into_iter()
     .map(|(key, label, help)| SettingField {
@@ -129,6 +163,25 @@ pub fn settings_schema() -> SettingsSchema {
         default: SettingValue::Bool(true),
     })
     .collect();
+    fields.push(SettingField {
+        key: "ssh_key_path".into(),
+        label: "SSH private key".into(),
+        help: "Decrypt text in Dev Tools and Clipboard History with this key.".into(),
+        kind: FieldKind::File,
+        default: SettingValue::String(sigil_message::DEFAULT_KEY_PATH.into()),
+    });
+    #[cfg(target_os = "macos")]
+    fields.push(SettingField {
+        key: "ssh_passphrase".into(),
+        label: "SSH key passphrase".into(),
+        help:
+            "Optional. Save one passphrase in macOS Keychain. It works only with the matching key."
+                .into(),
+        kind: FieldKind::Secret {
+            account: SSH_ACCOUNT.into(),
+        },
+        default: SettingValue::String(String::new()),
+    });
     SettingsSchema { fields }
 }
 
@@ -258,6 +311,18 @@ impl Plugin for DevTools {
             command.keywords.extend_from_slice(aliases);
             manifest.commands.push(command);
         }
+        if self.config.message {
+            manifest.commands.push(
+                Command::view("message", "Encrypt or Decrypt Text")
+                    .keyword("dev")
+                    .keyword("encrypt")
+                    .keyword("decrypt")
+                    .keyword("secret")
+                    .keyword("age")
+                    .keyword("github")
+                    .icon(Icon::Symbol("terminal")),
+            );
+        }
         manifest
     }
     fn start(&self, host: Host) {
@@ -266,6 +331,19 @@ impl Plugin for DevTools {
         }
     }
     fn open(&self, cmd: &CommandId, host: Host) -> Option<Box<dyn View>> {
+        self.open_with_query(cmd, host, &sigil_core::Query::new(""))
+    }
+    fn open_with_query(
+        &self,
+        cmd: &CommandId,
+        host: Host,
+        query: &sigil_core::Query,
+    ) -> Option<Box<dyn View>> {
+        if cmd.0 == "message" {
+            return self.config.message.then(|| {
+                sigil_message::compose_with_query(host, query.as_str(), self.message_keys.clone())
+            });
+        }
         self.operations()
             .find(|op| op.registration().0 == cmd.0)
             .map(|op| view::open(op, host))

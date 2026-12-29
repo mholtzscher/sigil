@@ -25,6 +25,7 @@ pub(super) struct Entry {
     pub deferred: bool,
     pub text_len: usize,
     pub text_truncated: bool,
+    pub armored: bool,
     pub search: Arc<str>,
     pub path: Option<PathBuf>,
     pub thumbnail_path: Option<PathBuf>,
@@ -363,6 +364,15 @@ fn search_text(clip: &Clip) -> Arc<str> {
     lower.into()
 }
 
+pub(super) fn message_source(clip: &Clip) -> Option<&str> {
+    clip.text
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .or_else(|| clip.url.as_deref().filter(|url| !url.is_empty()))
+}
+fn classify_armored(kind: &str, clip: &Clip) -> bool {
+    matches!(kind, "text" | "url") && message_source(clip).is_some_and(sigil_message::is_armored)
+}
 impl Entry {
     fn compact(&mut self) {
         let clip = Arc::make_mut(&mut self.clip);
@@ -407,6 +417,7 @@ impl Entry {
         } else {
             return Ok(None);
         };
+        let armored = classify_armored(kind, &clip);
         Ok(Some(Self {
             id: String::new(),
             hash,
@@ -418,6 +429,7 @@ impl Entry {
             deferred: false,
             text_len: clip.text.as_ref().map_or(0, String::len),
             text_truncated: false,
+            armored,
             search: search_text(&clip),
             clip: Arc::new(clip),
             dimensions,
@@ -578,6 +590,7 @@ impl Store {
                 dimensions = Some((row.get(10)?, row.get(11)?));
             }
             self.serial = self.serial.max(row.get(9)?);
+            let armored = classify_armored(kind, &clip);
             let mut entry = Entry {
                 id: row.get::<_, i64>(0)?.to_string(),
                 hash,
@@ -585,6 +598,7 @@ impl Store {
                 deferred: false,
                 text_len: clip.text.as_ref().map_or(0, String::len),
                 text_truncated: false,
+                armored,
                 search: search_text(&clip),
                 clip: Arc::new(clip),
                 path,

@@ -28,7 +28,8 @@ fn controls() -> Page {
             K::Validated { check: |_| Ok(()) },
             empty.clone(),
         ),
-        ("Folder", K::Folder, empty),
+        ("Folder", K::Folder, empty.clone()),
+        ("File", K::File, V::String("~/.ssh/id_ed25519".into())),
         ("List", K::List, V::List(vec![])),
         ("Toggle", K::Toggle, V::Bool(true)),
     ]
@@ -76,9 +77,12 @@ fn check(elements: &[ElementInfo], width: f32, p: usize, page: &Page) {
                     removes += 1;
                 }
             }
-            K::Text | K::Number { .. } | K::Validated { .. } | K::Folder | K::Secret { .. } => {
-                editor(format!("edit-{p}-{i}"))
-            }
+            K::Text
+            | K::Number { .. }
+            | K::Validated { .. }
+            | K::Folder
+            | K::File
+            | K::Secret { .. } => editor(format!("edit-{p}-{i}")),
             _ => {}
         }
         let key = format!("setting-{}", field.key);
@@ -95,7 +99,8 @@ fn check(elements: &[ElementInfo], width: f32, p: usize, page: &Page) {
         }
     }
     if page.id == "test" {
-        assert_eq!(live().filter(|e| e.role == "textbox").count(), 8);
+        assert_eq!(live().filter(|e| e.role == "textbox").count(), 9);
+        assert_eq!(buttons("Browse…"), 1);
 
         assert!(live().any(|e| e.role == "switch"));
     }
@@ -118,6 +123,7 @@ fn settings_overflow() {
                         | K::Number { .. }
                         | K::Validated { .. }
                         | K::Folder
+                        | K::File
                         | K::Secret { .. } => {
                             row.editing = matches!(field.kind, K::Secret { .. });
                             row.edit.replace_text(value.clone());

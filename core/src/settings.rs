@@ -57,6 +57,8 @@ pub enum FieldKind {
     List,
     /// Directory path stored as text.
     Folder,
+    /// File path stored as text: empty (reset), absolute, or ~/...
+    File,
     /// Keyboard accelerator. Empty disables a command binding.
     Hotkey,
 }
@@ -80,6 +82,7 @@ impl PartialEq for FieldKind {
             | (Toggle, Toggle)
             | (List, List)
             | (Folder, Folder)
+            | (File, File)
             | (Hotkey, Hotkey) => true,
             _ => false,
         }
@@ -115,6 +118,7 @@ pub fn validate(schema: &SettingsSchema, key: &str, value: &SettingValue) -> Res
         (K::Text | K::Folder | K::Hotkey | K::Secret { .. }, V::String(_))
         | (K::Toggle, V::Bool(_))
         | (K::List, V::List(_)) => Ok(()),
+        (K::File, V::String(s)) => validate_file_path(s),
         (K::Validated { check }, V::String(s)) => check(s),
         (K::Choice(options), V::String(s)) => options
             .iter()
@@ -142,6 +146,21 @@ pub fn validate(schema: &SettingsSchema, key: &str, value: &SettingValue) -> Res
         }
         _ => Err("Wrong value type for this setting".into()),
     }
+}
+
+/// A file path is empty (reset to the default), absolute, or ~/... .
+/// The error never echoes the entered text.
+fn validate_file_path(s: &str) -> Result<(), String> {
+    const ERROR: &str = "Enter an absolute path or a path starting with ~/";
+    if s.is_empty() {
+        return Ok(());
+    }
+    if s.trim() != s || s.chars().any(char::is_control) {
+        return Err(ERROR.into());
+    }
+    let accepted = s.strip_prefix("~/").is_some_and(|rest| !rest.is_empty())
+        || (s.starts_with('/') && s.len() > 1);
+    accepted.then_some(()).ok_or_else(|| ERROR.into())
 }
 
 /// Write a validated, non-secret setting to a table, retaining surrounding comments.

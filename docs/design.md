@@ -15,7 +15,10 @@ Dev Tools, Emoji, GIF search, GitHub, Processes, Quicklinks, and Scripts. Slice 
 - `core` crate: domain types, Plugin/View traits, Host, Registry (owns catalogs), search/ranking, frecency, Latest.
   core has NO Rune dependency.
 - `shell` crate: the only crate depending on Rune. Panel, root search UI, effect execution, hotkey, config.
-- `plugins/<name>` crates depend on core only (+ their own small deps).
+- `plugins/<name>` crates depend on core only (+ their own small deps). Dev Tools and Clipboard
+  History also depend on `sigil-message`.
+- `message` (`sigil-message`): internal shared library for encrypted-text operations. It is not
+  a plugin: it registers no commands, publishes no items, and owns no catalog slot.
 - Each plugin writes only its own catalog slot (via its Host). Catalogs merged at search time.
 - Core `Frecency` owns usage history. The shell writes it at root activation (gates below).
 
@@ -27,6 +30,7 @@ Dev Tools, Emoji, GIF search, GitHub, Processes, Quicklinks, and Scripts. Slice 
   .gitignore                 /target
   core/                      package name "sigil-core", lib name sigil_core
   model/                     package name "sigil-model", workspace-only binary serving tear model tests (TEAR_DET=1 tear test model/Cargo.toml)
+  message/                   package name "sigil-message" (internal shared library, not a plugin)
   shell/                     package name "sigil" (binary), the Rune app
   plugins/apps/              package name "sigil-apps"
 ```
@@ -90,6 +94,8 @@ pub trait Plugin: Send + Sync + 'static {
     fn start(&self, host: Host) {}
     fn suggest(&self, q: &Query) -> Vec<Item> { Vec::new() }   // runs OFF the UI thread inside the search job
     fn open(&self, cmd: &CommandId, host: Host) -> Option<Box<dyn View>> { None }
+    // open_with_query(cmd, host, query) defaults to open(cmd, host); only explicit root command
+    // activation supplies the search query.
     fn perform(&self, p: Payload, host: &Host) -> Outcome { Outcome::Done(Vec::new()) }
     fn perform_with_args(&self, p: Payload, _args: Vec<String>, host: &Host) -> Outcome { self.perform(p, host) }
     fn on_event(&self, ev: &Event, host: &Host) {}
@@ -273,8 +279,13 @@ pub struct FrecencySnapshot { /* usage: HashMap<ItemRef, f64>, affinity: HashMap
 ## plugins/devtools
 
 - One plugin, `devtools`. In `[plugins.devtools]`, `enabled` controls the suite. The booleans
-  `uuid`, `jwt`, `timestamp`, `url`, `json`, `base64`, and `case` each control all commands for that tool.
+  `uuid`, `jwt`, `timestamp`, `url`, `json`, `base64`, `case`, and `message` each control all
+  commands for that tool.
   All switches default to true. Remove the old UUID section manually; there is no migration.
+- `[plugins.devtools] ssh_key_path` sets the SSH key for explicit decryption in Dev Tools and
+  Clipboard History. Its default, and its value after clearing, is `~/.ssh/id_ed25519`. Text
+  accepts an absolute path or a `~/` path; **Browse…** opens a file picker. A changed value
+  applies from the next explicit decrypt. Clipboard History uses it even when Dev Tools is disabled.
 - Every command includes the `dev` keyword. Disabling a tool removes all its commands.
 - Generate UUID v4 (Random) or v7 (Time-ordered). Enter pastes; Cmd+Enter copies. Each action generates
   one fresh lowercase, hyphenated UUID. Keep the `uuid` and `guid` keywords plus `v4`/`random` or `v7`/`time`/`sortable`.
@@ -287,6 +298,8 @@ pub struct FrecencySnapshot { /* usage: HashMap<ItemRef, f64>, affinity: HashMap
     Stringify JSON, Unstringify JSON).
   - `base64` **Base64** (b64, encode, decode, Encode Base64, Decode Base64).
   - `case` **Convert Case** (camel, snake, kebab, pascal, uppercase, lowercase).
+- `message` **Encrypt or Decrypt Text** (encrypt, decrypt, age, secret, github). The `message`
+  toggle gates this one command. It is not one of the six live commands.
 - JSON validates up to 64 levels of nesting. Scalars show only **Minified JSON**, preceded by
   **Unstringified text** for strings. Objects and arrays show **Formatted JSON · 2 spaces**, **Minified JSON**,
   **Formatted JSON · 4 spaces**, **Formatted JSON · tabs**, **Sorted keys**, then **Stringified JSON**.
@@ -317,6 +330,33 @@ pub struct FrecencySnapshot { /* usage: HashMap<ItemRef, f64>, affinity: HashMap
 - JWT sections **Header** and **Claims · signature not verified** start with **Decoded header** and
   **Decoded claims** JSON respectively, then one row per field. Previews for `exp`, `iat`, and `nbf`
   show dates, plus expiry status for `exp`. Copy uses the raw number.
+- Root activation decides the starting state. Sigil trims the root query and compares it
+  case-insensitively. `decrypt` starts local decryption when the complete clipboard text is an
+  armored age message; otherwise it opens a focused paste form. `encrypt` opens the combined
+  form blank. Any other open merely offers armored clipboard text and preloads no plaintext.
+  Passive selection and copying ciphertext never decrypt.
+- Streamer mode masks plaintext in the message field and masks decrypted results.
+- Size limits: plaintext is at most 1 MiB. Pasted armored age text is at most 4 MiB. Clipboard
+  History keeps its existing 1 MiB text capture cap.
+- The combined form holds a GitHub username field and a multiline message field. Submitting
+  armored age text goes straight to local decryption below, with no username required and no
+  GitHub lookup. Submitting plaintext fetches the public `login.keys` resource for that
+  username and sends no token. Sigil lists all supported RSA and Ed25519 keys with their
+  fingerprints for review. The user confirms that full list together; Sigil offers no per-key
+  selector. Sigil encrypts locally with age to all listed keys only after that review and
+  confirmation, then copies the armored result.
+- Decryption is explicit only. Every explicit decrypt (exact `decrypt`, submitting pasted armor,
+  or Clipboard History's **Decrypt Message**) first tries the configured `ssh_key_path` with no
+  extra confirmation. On macOS, a stored Settings passphrase is used only when its bound digest
+  matches the exact key file. A missing, denied, stale, different-key, or rejected stored
+  passphrase falls back to the manual prompt. If the key is passphrase-protected, Sigil prompts
+  for the passphrase in a masked field with a path override; a wrong passphrase retries that
+  prompt. If the key is missing, unreadable, or does not decrypt the message, Sigil opens an
+  editable SSH key-path field prefilled with the configured path and shows an inline error
+  there. Manual path and passphrase overrides are temporary and never auto-save. On success
+  Sigil decrypts locally, shows readable text, and copies it only on request.
+- These flows save no messages and auto-save no passphrases. Only explicit Settings Save stores
+  an SSH passphrase, in Keychain (see Settings).
 
 ## Toolchain note
 The user's environment sets RUSTUP_TOOLCHAIN=1.100.1, which overrides rust-toolchain.toml. Run every cargo command
@@ -416,6 +456,16 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   Actions: "Paste" (primary) -> Effect::Paste(clip) + bump last_used (bump-on-use; incognito entries bump in memory);
   "Copy" (cmd+enter) -> Effect::Copy(clip) + bump; "Delete" (ctrl+x) -> delete row/image, refresh, stay open;
   "Delete All History" (ctrl+shift+x) -> clears saved + incognito entries, stay open.
+  Text and URL entries also have one independent contextual action (Cmd+E):
+  **Encrypt for GitHub User…**, or **Decrypt Message** when the entry's full text is an armored
+  age message. The action uses the full text, not the truncated preview or search text, and does
+  not bump `last_used_at`. Selecting an entry or copying its ciphertext never decrypts it. For
+  plaintext it goes straight to a username-only prompt and uses the entry text as the message.
+  For armor it tries the configured Dev Tools `ssh_key_path` with no extra confirmation, even
+  when Dev Tools is disabled, under the Dev Tools decrypt rules above. It makes no clipboard write before the result is ready. Encryption then copies
+  its result. Decryption copies only on request. Encryption and decryption do not delete or
+  rewrite the entry. Plaintext already in saved history remains until the user deletes it or
+  retention prunes it.
 - Threading: on_event runs on the UI thread; do disk work (SQLite writes, PNG decode/hash, image file writes) via
   host.spawn and wake the view (host.wake) when done; keep a single DB connection owned by one worker-side mutex.
   The view reads a snapshot (Arc<Vec<Entry>>) refreshed after each write.
@@ -461,6 +511,9 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Clipboard plugin: every history entry (saved and incognito) is sensitive with label by kind: "Text", "Image",
   "Link", "Files". In streamer mode, Clipboard History uses a secure search field from the moment it
   opens, even when history starts empty or a query matches nothing.
+- Plaintext in the Dev Tools message field and decrypted text from Dev Tools or Clipboard
+  History are sensitive readable text. Streamer mode masks both. The user can still request a
+  copy of decrypted text while it is masked.
 - At a fixed window size, Clipboard History keeps the same preview bounds and metadata position for
   short and long text, files, images, and URLs, whether masked or visible. Overflow scrolls within
   the preview, and images scale to fit. History reserves capacity for four metadata rows (the three public
@@ -485,7 +538,8 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 ### Core additions
 - `Screen::Form(Form)`: `Form { fields: Vec<Field>, submit_title: String }`,
   `Field { id: &'static str, label: String, value: String, placeholder: String, error: Option<String>,
-  kind: FieldKind }`, `FieldKind { Text, Password, Dropdown(Vec<(String /*value*/, String /*label*/)>) }`.
+  kind: FieldKind }`,
+  `FieldKind { Text, Password, Multiline, Dropdown(Vec<(String /*value*/, String /*label*/)>) }`.
   View methods (default no-ops): `fn set_field(&mut self, id: &str, value: String)` and
   `fn submit(&mut self, host: &Host) -> Outcome` (default Done(vec![])). The view owns field values and errors.
 - `Item.arguments`: ordered inline inputs for the root primary action (default empty). `FieldKind: PartialEq + Eq`.
@@ -502,7 +556,10 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Render `Screen::Detail(Detail)` (markdown as wrapped text, metadata rows; used by script fullOutput).
 - Render `Screen::Form`: one labelled input per field (Password = secure input, Dropdown = cycling picker with
   Left/Right or a popup), Tab/Shift-Tab move between fields, the first field focused on push, Cmd+Enter (and Enter on
-  the last field) calls `View::submit`; field errors shown under each field.
+  the last field other than a `Multiline` field) calls `View::submit`; field errors shown under each field.
+  `Multiline` is a multiline text field:
+  Enter inserts a newline and Cmd+Enter submits. Tab or Enter in the preceding text field moves focus into it.
+  Streamer mode renders it as secure input.
 - Root search: show the selected item's arguments as pills beside the query in the search bar.
   - Tab/Shift+Tab cycle through the query and pills. With a search pending, Tab defers focus to the first
     argument of the fresh result (`SearchState::FocusArgs`). Backspace on an empty pill steps back.
@@ -780,7 +837,8 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
     at defaults; saving a valid field rewrites the section.
 - Core: `sigil_core::settings` — `SettingsSchema { fields: Vec<SettingField> }`, `SettingField { key, label, help,
   kind, default }`, `FieldKind { Text, Number{min,max,integer}, Toggle, Choice(Vec<(value,label)>), Secret{account},
-  List (strings), Folder, Hotkey }`, `SettingValue` (toml-compatible), and `validate(&schema, key, &value)`. Each
+  List (strings), Folder, File, Hotkey }`, `SettingValue` (toml-compatible), and `validate(&schema, key, &value)`. `File`
+  renders as a text field with a **Browse…** file picker. Each
   plugin crate exposes `pub fn settings_schema() -> SettingsSchema` matching its Settings struct exactly (a test per
   plugin deserializes a section built from all defaults and from changed values).
 - Core: `sigil_core::config_file` — process-wide locked edit of config.toml with toml_edit: read → closure edits the
@@ -793,8 +851,15 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Secrets: OS keychain via the `keyring` crate (approved dep; macOS Keychain, Linux Secret Service), service
   "sigil", account "<plugin>.<field>". Resolution: keychain → config value → env (GIF: KLIPY_API_KEY). The shell
   injects resolved secrets into the plugin's settings at build time; secrets never written to config.toml, logs or
-  HUDs; the field shows "Stored in Keychain" with Reveal/Replace/Remove; masked in streamer mode. Keychain unavailable →
-  inline error, fall back to config/env.
+  HUDs; the field shows "Stored in Keychain" with Reveal/Replace/Remove (SSH passphrase
+  exception below); masked in streamer mode. Keychain unavailable → inline error, fall back to
+  config/env.
+- SSH exception (Dev Tools, macOS only): Settings offers Set/Replace/Remove, with no Reveal, for
+  a masked SSH passphrase. It lives only in Keychain account `devtools.ssh_passphrase`; no
+  config or env value is used and nothing is written to TOML. Explicit Save verifies the
+  passphrase against the encrypted key at `ssh_key_path`, preserves entered whitespace exactly
+  (no trimming), and binds the stored passphrase to a digest of the exact encrypted key file's
+  bytes. Manual decrypt prompts never save.
 - Evidence: headless screenshots of the settings window pages (General, Hotkeys with a conflict, Clipboard, GIF with a
   stored key masked, a broken section) under /tmp/opencode/sigil-evidence/settings/.
 
@@ -953,7 +1018,8 @@ or global hotkeys and run no background work. Turning off Clipboard also stops c
 Saving settings reuses the shortcut
 reconciliation logic to unregister shortcuts for commands that disappeared and register new ones.
 
-The other settings stay visible and editable. Saved changes apply when the plugin starts again.
+The other settings stay visible and editable. Saved changes apply when the plugin starts again,
+  except Dev Tools `ssh_key_path`, which Clipboard History uses while Dev Tools is disabled.
 Sigil keeps clipboard history, the GIF cache, emoji recents, frecency, and `[hotkeys]` overrides.
 **Hotkeys** hides the plugin's commands until you turn it back on, then shows their saved shortcuts.
 When you edit shortcuts in **Settings**, conflict checks include disabled plugins' commands.

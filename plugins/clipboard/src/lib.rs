@@ -111,6 +111,7 @@ struct Inner {
     snapshot: Mutex<Snapshot>,
     queue: Mutex<Queue>,
     store: Mutex<Option<Store>>,
+    message_keys: Arc<dyn sigil_message::KeySource>,
 }
 #[derive(Default)]
 struct Queue {
@@ -131,14 +132,33 @@ impl Clipboard {
     /// Construct without I/O. Plugin startup opens storage on a worker and
     /// restores the incognito flag before processing queued captures.
     pub fn new(settings: Settings) -> Self {
-        Self::with_clock(settings, || {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64
-        })
+        Self::with_message_keys(settings, Arc::new(String::new()))
     }
+
+    /// Construct with an injected live key source (e.g. the shell vault
+    /// provider). The default source resolves to the default key path.
+    pub fn with_message_keys(settings: Settings, keys: Arc<dyn sigil_message::KeySource>) -> Self {
+        Self::with_clock_and_keys(
+            settings,
+            || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64
+            },
+            keys,
+        )
+    }
+    #[cfg(test)]
     fn with_clock(settings: Settings, now: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        Self::with_clock_and_keys(settings, now, Arc::new(String::new()))
+    }
+
+    fn with_clock_and_keys(
+        settings: Settings,
+        now: impl Fn() -> i64 + Send + Sync + 'static,
+        keys: Arc<dyn sigil_message::KeySource>,
+    ) -> Self {
         Self(Arc::new(Inner {
             settings,
             now: Box::new(now),
@@ -147,6 +167,7 @@ impl Clipboard {
             snapshot: Mutex::default(),
             queue: Mutex::default(),
             store: Mutex::default(),
+            message_keys: keys,
         }))
     }
 }
@@ -223,6 +244,9 @@ impl Drainer {
 }
 
 impl Inner {
+    fn message_key_source(&self) -> Arc<dyn sigil_message::KeySource> {
+        self.message_keys.clone()
+    }
     fn backfill(&self, job: store::ThumbnailJob) -> store::Result<()> {
         let cache = {
             let slot = self.store.lock().map_err(|_| "store poisoned")?;

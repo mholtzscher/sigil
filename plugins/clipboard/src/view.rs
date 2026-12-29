@@ -1,3 +1,4 @@
+use super::store::message_source;
 use super::{Entry, Inner, Job, Snapshot};
 use sigil_core::*;
 use std::{collections::HashMap, sync::Arc};
@@ -92,6 +93,17 @@ impl Entry {
     fn matches(&self, q: &str) -> bool {
         q.is_empty() || (self.kind == "image" && "image".contains(q)) || self.search.contains(q)
     }
+    fn message_title(&self) -> Option<&'static str> {
+        if !matches!(self.kind, "text" | "url") {
+            return None;
+        }
+        message_source(&self.clip)?;
+        Some(if self.armored {
+            "Decrypt Message"
+        } else {
+            "Encrypt for GitHub User\u{2026}"
+        })
+    }
     fn item(&self, now: i64) -> Item {
         let c = &self.clip;
         let title = if let Some((w, h)) = self.dimensions {
@@ -122,27 +134,31 @@ impl Entry {
             title,
             Action::new("Paste", payload("paste")),
         )
-        .action(Action::new("Copy", payload("copy")).shortcut(Shortcut("cmd+enter")))
-        .action(Action::new("Delete", payload("delete")).shortcut(Shortcut("ctrl+x")))
-        .action(
-            Action::new("Delete All History", Payload("delete-all".into()))
-                .shortcut(Shortcut("ctrl+shift+x")),
-        )
-        .sensitive(match self.kind {
-            "image" => "Image",
-            "files" => "Files",
-            "url" => "Link",
-            _ => "Text",
-        })
-        .subtitle(age(now.saturating_sub(self.used)))
-        .icon(
-            self.image(true)
-                .map(Icon::Image)
-                .unwrap_or(Icon::Symbol(match self.kind {
-                    "url" => "link",
-                    _ => "clipboard",
-                })),
-        );
+        .action(Action::new("Copy", payload("copy")).shortcut(Shortcut("cmd+enter")));
+        if let Some(title) = self.message_title() {
+            item = item.action(Action::new(title, payload("message")).shortcut(Shortcut("cmd+e")));
+        }
+        let mut item = item
+            .action(Action::new("Delete", payload("delete")).shortcut(Shortcut("ctrl+x")))
+            .action(
+                Action::new("Delete All History", Payload("delete-all".into()))
+                    .shortcut(Shortcut("ctrl+shift+x")),
+            )
+            .sensitive(match self.kind {
+                "image" => "Image",
+                "files" => "Files",
+                "url" => "Link",
+                _ => "Text",
+            })
+            .subtitle(age(now.saturating_sub(self.used)))
+            .icon(
+                self.image(true)
+                    .map(Icon::Image)
+                    .unwrap_or(Icon::Symbol(match self.kind {
+                        "url" => "link",
+                        _ => "clipboard",
+                    })),
+            );
         if self.private() {
             item = item.accessory(Accessory::Tag("Incognito".into()))
         }
@@ -246,6 +262,21 @@ impl Entry {
             metadata,
         }
     }
+}
+pub(super) fn load_message_text(inner: &Inner, entry: &Entry) -> Option<String> {
+    if inner.stopped.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    entry.message_title()?;
+    if !inner.snapshot().iter().any(|e| e.id == entry.id) {
+        return None;
+    }
+    let clip = if entry.private() {
+        (*entry.clip).clone()
+    } else {
+        inner.full_clip(entry).ok()?
+    };
+    message_source(&clip).map(|text| text.to_owned())
 }
 impl History {
     fn rebuild(&mut self) {
@@ -406,6 +437,18 @@ impl View for History {
                 }
                 self.inner.submit(host, bump);
                 Outcome::Done(vec![effect((*entry.clip).clone())])
+            }
+            "message" => {
+                if entry.message_title().is_none() {
+                    return invalid();
+                }
+                let entry = entry.clone();
+                let inner = self.inner.clone();
+                Outcome::Push(sigil_message::from_history(
+                    host.clone(),
+                    inner.message_key_source(),
+                    move || load_message_text(&inner, &entry),
+                ))
             }
             "delete" => {
                 self.inner.submit(host, Job::Delete(id.into()));

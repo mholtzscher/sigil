@@ -267,17 +267,18 @@ fn published_actions() {
                     .any(|a| matches!(a,Accessory::Text(t) if t=="writer"))
             );
             assert_eq!(row.actions.primary().title, "Paste");
+            let mut expected_actions = vec![("Paste", None), ("Copy", Some(Shortcut("cmd+enter")))];
+            if matches!(kind, 0 | 1 | 3) {
+                expected_actions.push(("Encrypt for GitHub User\u{2026}", Some(Shortcut("cmd+e"))));
+            }
+            expected_actions.push(("Delete", Some(Shortcut("ctrl+x"))));
+            expected_actions.push(("Delete All History", Some(Shortcut("ctrl+shift+x"))));
             assert_eq!(
                 row.actions
                     .iter()
                     .map(|a| (a.title.as_ref(), a.shortcut))
                     .collect::<Vec<_>>(),
-                [
-                    ("Paste", None),
-                    ("Copy", Some(Shortcut("cmd+enter"))),
-                    ("Delete", Some(Shortcut("ctrl+x"))),
-                    ("Delete All History", Some(Shortcut("ctrl+shift+x")))
-                ]
+                expected_actions
             );
             let d = s.view.detail(&key).unwrap();
             assert_eq!(
@@ -1236,6 +1237,162 @@ fn image_filename_display_contract() {
             assert_eq!(out.image_png, clip.image_png, "copy keeps image");
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+    eprintln!("{} runs: {:?}", report.runs, report.statistics);
+}
+
+#[tear_pbt::test]
+fn contextual_message_action() {
+    // kind: 0 plain, 1 armored, 2 url, 3 files, 4 image, 5 BEGIN without END.
+    let cases = gens::tuple((
+        gens::constant_from([false, true]),
+        gens::constant_from([false, true]),
+        gens::usize_range(0..=5),
+        gens::constant_from([false, true]),
+        gens::constant_from([false, true]),
+    ));
+    let report = property(cases, |cx, (private, reopen, kind, long, padded)| {
+        let mut s = Session::open(crate::test_support::test_dir(), Settings::default(), 100);
+        if private {
+            s.toggle(true);
+        }
+        cx.collect(if private { "incognito" } else { "saved" });
+        cx.collect(if long { "long" } else { "short" });
+        cx.collect(format!("kind={kind}"));
+        let pad = if long { "x".repeat(400) } else { "tail".to_owned() };
+        let prefix = if padded { " \n\t" } else { "" };
+        let (clip, expected_text, expected_title) = match kind {
+            0 => {
+                let text = format!("{prefix}hello-{pad}");
+                (Clip::text(text.clone()), Some(text), Some("Encrypt for GitHub User\u{2026}"))
+            }
+            1 => {
+                let text = format!(
+                    "{prefix}-----BEGIN AGE ENCRYPTED FILE-----\n{pad}\n-----END AGE ENCRYPTED FILE-----"
+                );
+                (Clip::text(text.clone()), Some(text), Some("Decrypt Message"))
+            }
+            2 => {
+                let url = format!("https://example.test/{pad}");
+                (Clip { url: Some(url.clone()), ..Default::default() }, Some(url), Some("Encrypt for GitHub User\u{2026}"))
+            }
+            3 => (Clip { files: vec!["/a/one".into()], ..Default::default() }, None, None),
+            5 => {
+                let text = format!("{prefix}-----BEGIN AGE ENCRYPTED FILE-----\n{pad}");
+                (Clip::text(text.clone()), Some(text), Some("Encrypt for GitHub User\u{2026}"))
+            }
+            _ => (image(1, 7, false), None, None),
+        };
+        s.capture(clip);
+        if reopen && !private {
+            cx.collect("reopen");
+            s = Session::open(s.dir, Settings::default(), 100);
+        }
+        let item = s.items()[0].clone();
+        let mut titles = vec!["Paste", "Copy"];
+        titles.extend(expected_title);
+        titles.extend(["Delete", "Delete All History"]);
+        assert_eq!(
+            item.actions.iter().map(|a| a.title.as_ref()).collect::<Vec<_>>(),
+            titles,
+            "message action position"
+        );
+        let drain_pushed = |s: &mut Session, mut pushed: Box<dyn View>| {
+            for _ in 0..8 {
+                loop {
+                    let job = s.workers.pending.lock().unwrap().pop_front();
+                    let Some(job) = job else { break };
+                    job();
+                }
+                if !pushed.poll() {
+                    break;
+                }
+            }
+            assert!(s.workers.emitted.lock().unwrap().is_empty(), "message emits nothing");
+            pushed
+        };
+        let used = |s: &Session| {
+            s.inner.snapshot().iter().find(|e| e.id == item.key.as_str()).unwrap().used
+        };
+        if let Some(title) = expected_title {
+            let entry = s
+                .inner
+                .snapshot()
+                .iter()
+                .find(|e| e.id == item.key.as_str())
+                .unwrap()
+                .clone();
+            // The form never shows the text, so exact loading is proven on the
+            // loader the perform closure runs; the screen asserts stay secret-free.
+            assert_eq!(
+                view::load_message_text(&s.inner, &entry),
+                expected_text,
+                "exact full message text"
+            );
+            let action = item.actions.iter().find(|a| a.title == title).unwrap();
+            assert_eq!(action.shortcut, Some(Shortcut("cmd+e")), "message shortcut");
+            let p = payload(&item, title);
+            s.now.fetch_add(60, Ordering::Relaxed);
+            let before = used(&s);
+            let Outcome::Push(pushed) = s.view.perform(p.clone(), &s.registry.host(ID)) else {
+                panic!("message action pushes a view");
+            };
+            let mut pushed = drain_pushed(&mut s, pushed);
+            assert_eq!(pushed.take_query(), None, "history text is not offered as a query");
+            let Screen::Form(form) = pushed.screen() else {
+                panic!("loaded text opens its form stage");
+            };
+            let want_field = if kind == 1 { "key_path" } else { "username" };
+            assert_eq!(form.fields.len(), 1, "one prompt field");
+            assert_eq!(form.fields[0].id, want_field, "prompt field for stage");
+            if kind == 1 {
+                assert!(form.fields[0].error.is_some(), "malformed armor shows an inline error");
+            } else {
+                assert!(form.fields[0].error.is_none(), "prompt field is clean");
+            }
+            let visible = format!("{:?}", form.fields);
+            assert!(!visible.contains(&pad), "message text stays out of the form");
+            assert_eq!(used(&s), before, "message action does not bump");
+            if long && !private && kind <= 1 {
+                *s.inner.store.lock().unwrap() = None;
+                assert_eq!(view::load_message_text(&s.inner, &entry), None, "unavailable saved text loads nothing");
+                let Outcome::Push(pushed) = s.view.perform(p.clone(), &s.registry.host(ID)) else {
+                    panic!("message action pushes a view");
+                };
+                let mut pushed = drain_pushed(&mut s, pushed);
+                assert_eq!(pushed.take_query(), None, "failed load is not offered as a query");
+                let Screen::List { sections } = pushed.screen() else {
+                    panic!("unavailable load shows an error list");
+                };
+                let error = &sections[0].items[0];
+                assert_eq!(
+                    (error.key.as_str(), error.title.as_str(), error.subtitle.as_deref()),
+                    (
+                        "error",
+                        "Couldn't load that text",
+                        Some("Go back and try again.")
+                    ),
+                    "visible load error"
+                );
+            } else {
+                assert!(s.run(0, "Delete").is_empty(), "delete setup");
+                assert!(
+                    matches!(s.view.perform(p, &s.registry.host(ID)), Outcome::Done(e) if matches!(e.as_slice(), [Effect::Hud(_)])),
+
+                    "stale message payload"
+                );
+            }
+        } else {
+            let forged = Payload(format!("message:{}", item.key.as_str()).into());
+            assert!(
+                matches!(s.view.perform(forged, &s.registry.host(ID)), Outcome::Done(e) if matches!(e.as_slice(), [Effect::Hud(_)])),
+                "ineligible message payload"
+            );
+        }
+    })
+    .runs(48)
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();

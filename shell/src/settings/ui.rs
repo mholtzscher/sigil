@@ -106,11 +106,16 @@ fn entry(s: &Preferences, index: Index, item: Option<usize>, theme: &Theme) -> E
     let field = &s.pages[p].schema.fields[i];
     let r = &s.pages[p].rows[i];
     let secret = matches!(field.kind, K::Secret { .. });
-    let hint = match field.kind {
-        K::Secret { .. } => "New key",
-        K::List => "New entry",
-        K::Folder => "Folder path",
-        _ => "Default",
+    let hint = if is_ssh_passphrase(field) {
+        "Passphrase"
+    } else {
+        match field.kind {
+            K::Secret { .. } => "New key",
+            K::List => "New entry",
+            K::Folder => "Folder path",
+            K::File => "File path",
+            _ => "Default",
+        }
     };
     let edit = item.map_or(&r.edit, |n| &r.entries[n]);
     let input = text_input(edit, type_::BODY.lh(22.))
@@ -159,6 +164,7 @@ fn secret(s: &Preferences, index: Index, f: &SettingField, r: &Row, k: &Kit, the
         .gap(9.)
         .child(title(&f.label, theme))
         .child(small(&f.help, theme).w_full());
+    let ssh = is_ssh_passphrase(f);
     let mut actions = row().w_full().gap(8.).center_y();
     if r.editing {
         actions = actions
@@ -184,38 +190,45 @@ fn secret(s: &Preferences, index: Index, f: &SettingField, r: &Row, k: &Kit, the
         let shown = s
             .revealed
             .as_ref()
-            .filter(|(id, _)| *id == index && !s.streamer);
+            .filter(|(id, _)| *id == index && !s.streamer && !ssh);
         if r.stored {
             body = body.child(small("Stored in Keychain", theme));
-            actions = actions
-                .child(
-                    title(
-                        shown.map_or("••••••••••••", |(_, value)| {
-                            value.as_str()
-                        }),
-                        theme,
-                    )
-                    .truncate_fade()
-                    .grow(1.)
-                    .min_w(0.),
+            actions = actions.child(
+                title(
+                    shown.map_or("••••••••••••", |(_, value)| {
+                        value.as_str()
+                    }),
+                    theme,
                 )
-                .child(
+                .truncate_fade()
+                .grow(1.)
+                .min_w(0.),
+            );
+            if !ssh {
+                actions = actions.child(
                     Button::new(if shown.is_some() { "Hide" } else { "Reveal" })
                         .disabled(s.streamer)
                         .on_press(move |s: &mut Preferences| s.reveal(index))
                         .build(k),
                 );
+            }
         }
         actions = actions.child(
-            Button::new(if r.stored { "Replace" } else { "Set key" })
-                .on_press(move |s: &mut Preferences, tx: &mut Tx| {
-                    s.conceal();
-                    let r = s.row(index);
-                    r.revision += 1;
-                    r.editing = true;
-                    tx.focus(format!("edit-{}-{}", index.0, index.1), true);
-                })
-                .build(k),
+            Button::new(if ssh && !r.stored {
+                "Set passphrase"
+            } else if r.stored {
+                "Replace"
+            } else {
+                "Set key"
+            })
+            .on_press(move |s: &mut Preferences, tx: &mut Tx| {
+                s.conceal();
+                let r = s.row(index);
+                r.revision += 1;
+                r.editing = true;
+                tx.focus(format!("edit-{}-{}", index.0, index.1), true);
+            })
+            .build(k),
         );
         if r.stored {
             actions = actions.child(
@@ -353,6 +366,28 @@ fn control(s: &Preferences, index: Index, k: &Kit, theme: &Theme) -> El {
                     ),
                 )
             }
+        }
+        K::File => {
+            let fields = col()
+                .w_full()
+                .gap(8.)
+                .child(title(&f.label, theme))
+                .child(small(&f.help, theme).w_full());
+            fields.child(
+                row()
+                    .w_full()
+                    .gap(8.)
+                    .center_y()
+                    .child(editor(s, index, theme).grow(1.).min_w(0.))
+                    .child(
+                        Button::new("Browse…")
+                            .disabled(r.browse.is_some())
+                            .on_press(move |s: &mut Preferences, tx: &mut Tx| {
+                                s.browse_file(index, tx)
+                            })
+                            .build(k),
+                    ),
+            )
         }
         K::Number { .. } => line(&f.label, &f.help, editor(s, index, theme).w(134.), theme),
     };

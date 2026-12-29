@@ -128,6 +128,7 @@ fn secret_accounts() {
             "available"
         });
         for (id, _, _) in PLUGINS {
+            // macOS Dev Tools SSH passphrase is schema-only: generic secret() never reads it.
             let (account, expected) = match id {
                 "github" => (Some("github.token"), gh),
                 "gif" => (Some("gif.api_key"), gif),
@@ -141,7 +142,12 @@ fn secret_accounts() {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(accounts, account.into_iter().collect::<Vec<_>>());
+            let schema_accounts: Vec<_> = if id == "devtools" && cfg!(target_os = "macos") {
+                vec!["devtools.ssh_passphrase"]
+            } else {
+                account.into_iter().collect()
+            };
+            assert_eq!(accounts, schema_accounts);
             let result = store::secret(&vault, id);
             assert_eq!(
                 result
@@ -150,7 +156,10 @@ fn secret_accounts() {
                     .map_err(String::as_str),
                 expected
             );
-            assert_eq!(std::mem::take(&mut *vault.reads.lock().unwrap()), accounts);
+            assert_eq!(
+                std::mem::take(&mut *vault.reads.lock().unwrap()),
+                account.into_iter().collect::<Vec<_>>()
+            );
         }
     })
     .cover("locked", 10.)

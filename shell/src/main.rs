@@ -99,6 +99,7 @@ fn spec() -> AppSpec<Shell> {
             ("calendar-reminder-long", fixture::reminder_long),
             ("dev", |s| fixture::search(s, "dev")),
             ("uuid", |s| fixture::search(s, "uuid")),
+            ("message-command", |s| fixture::search(s, "encrypt")),
             ("dev-jwt", |s| fixture::tool(s, "jwt")),
             ("dev-timestamp", |s| fixture::tool(s, "timestamp")),
             ("dev-url", |s| fixture::tool(s, "url")),
@@ -113,6 +114,26 @@ fn spec() -> AppSpec<Shell> {
             ("dev-base64", |s| fixture::tool(s, "base64")),
             ("dev-clipboard", |s| fixture::tool(s, "clipboard")),
             ("dev-case", |s| fixture::tool(s, "case")),
+            ("message-compose", |s| {
+                fixture::message(s, "message-compose")
+            }),
+            ("message-keys", |s| fixture::message(s, "message-keys")),
+            ("message-identity", |s| {
+                fixture::message(s, "message-identity")
+            }),
+            ("message-path", |s| fixture::message(s, "message-path")),
+            ("message-cancelled", |s| {
+                fixture::message(s, "message-cancelled")
+            }),
+            ("message-passphrase", |s| {
+                fixture::message(s, "message-passphrase")
+            }),
+            ("message-result", |s| fixture::message(s, "message-result")),
+            ("message-masked", |s| fixture::message(s, "message-masked")),
+            ("message-paste", |s| fixture::message(s, "message-paste")),
+            ("message-compose-masked", |s| {
+                fixture::message(s, "message-compose-masked")
+            }),
             ("icons", |s| fixture::scene(s, "icons")),
             ("emoji", fixture::emoji),
             ("quicklinks", |s| fixture::scene(s, "quicklinks")),
@@ -226,6 +247,8 @@ fn spec() -> AppSpec<Shell> {
             ("theme-reminder-classic", |s| {
                 fixture::theme_reminder(s, theme::ThemeId::Classic)
             }),
+            ("clipboard-encrypt", |s| fixture::clipboard_crypto(s, false)),
+            ("clipboard-decrypt", |s| fixture::clipboard_crypto(s, true)),
         ],
         ..AppSpec::new(
             "Sigil",

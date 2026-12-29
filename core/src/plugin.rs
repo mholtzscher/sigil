@@ -47,6 +47,8 @@ pub enum FieldKind {
     Text,
     /// Secure input whose characters are masked on screen.
     Password,
+    /// Multiline form text, masked in Streamer Mode.
+    Multiline,
     /// Ordered pairs of stored value and visible label.
     Dropdown(Vec<(String, String)>),
 }
@@ -68,6 +70,14 @@ impl Field {
     pub fn password(id: &'static str, label: impl Into<String>) -> Self {
         Self {
             kind: FieldKind::Password,
+            ..Self::text(id, label)
+        }
+    }
+
+    /// Create an empty multiline text field.
+    pub fn multiline(id: &'static str, label: impl Into<String>) -> Self {
+        Self {
+            kind: FieldKind::Multiline,
             ..Self::text(id, label)
         }
     }
@@ -204,6 +214,15 @@ pub trait Plugin: Send + Sync + 'static {
     /// Create a UI-thread view for a command, transferring ownership to the shell.
     fn open(&self, _cmd: &CommandId, _host: Host) -> Option<Box<dyn View>> {
         None
+    }
+    /// Create a view with the query captured at explicit activation; generic/hotkey opens pass an empty query. Defaults to [`Self::open`].
+    fn open_with_query(
+        &self,
+        cmd: &CommandId,
+        host: Host,
+        _query: &Query,
+    ) -> Option<Box<dyn View>> {
+        self.open(cmd, host)
     }
     /// Handle an owned action payload on the UI thread. Spawn blocking work through the host.
     fn perform(&self, _p: Payload, _host: &Host) -> Outcome {

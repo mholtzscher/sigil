@@ -404,6 +404,49 @@ pub(crate) fn history(shell: &mut crate::Shell, streamer: bool, seed: fn(&crate:
     ));
 }
 
+/// Push a deterministic message fixture as the devtools plugin. Only the
+/// masked scene runs in streamer mode; the rest show the fixture's
+/// unmasked values and result text.
+pub(crate) fn message(shell: &mut crate::Shell, scene: &str) {
+    shell.registry.start();
+    shell.shown();
+    shell.streamer = scene.ends_with("masked");
+    let mut tx = rune::Tx::default();
+    shell.push(
+        PluginId("devtools"),
+        sigil_devtools::message_fixture(scene),
+        &mut tx,
+    );
+}
+
+/// Deterministic age armor used only to select the decrypt entry in
+/// clipboard history. The body is placeholder text, not a real ciphertext.
+pub(crate) const AGE_ARMOR: &str = concat!(
+    "-----BEGIN AGE ENCRYPTED FILE-----\n",
+    "aGVsbG8gd29ybGQgdGhpcyBpcyBmaXh0dXJlIHRleHQK\n",
+    "Zm9yIHNjcmVlbnNob3RzIG9ubHkK\n",
+    "-----END AGE ENCRYPTED FILE-----",
+);
+
+/// Seed the armor last so it is the selected history entry.
+fn seed_armor(s: &crate::Shell) {
+    seed_clipboard(s);
+    let mut clip = Clip::text(AGE_ARMOR);
+    clip.source_app = Some("org.example.Notes".into());
+    s.registry.dispatch(&Event::ClipboardChanged(clip));
+}
+
+/// Open real history with the text (or armor) entry selected and its
+/// actions menu open on the message action (Paste, Copy, message, ...).
+pub(crate) fn clipboard_crypto(shell: &mut crate::Shell, armored: bool) {
+    history(
+        shell,
+        false,
+        if armored { seed_armor } else { seed_clipboard },
+    );
+    shell.list.action = Some(2);
+}
+
 /// Open masked image history and hold Alt through the real preview-key path.
 pub(crate) fn reveal_image(shell: &mut crate::Shell) {
     history(shell, true, seed_images);

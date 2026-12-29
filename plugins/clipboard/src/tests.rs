@@ -138,6 +138,7 @@ impl Test {
             "Copy" => Some(Shortcut("cmd+enter")),
             "Delete" => Some(Shortcut("ctrl+x")),
             "Delete All History" => Some(Shortcut("ctrl+shift+x")),
+            "Encrypt for GitHub User\u{2026}" | "Decrypt Message" => Some(Shortcut("cmd+e")),
             _ => panic!("unexpected action"),
         };
         assert_eq!(action.shortcut, shortcut);
