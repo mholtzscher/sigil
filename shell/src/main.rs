@@ -93,6 +93,10 @@ fn spec() -> AppSpec<Shell> {
             ("calendar-reminder-failed", |s| {
                 fixture::reminder(s, false, false, true)
             }),
+            ("calendar-reminder-three", fixture::reminder_three),
+            ("calendar-reminder-six", fixture::reminder_six),
+            ("calendar-reminder-six-failed", fixture::reminder_six_failed),
+            ("calendar-reminder-long", fixture::reminder_long),
             ("dev", |s| fixture::search(s, "dev")),
             ("uuid", |s| fixture::search(s, "uuid")),
             ("dev-jwt", |s| fixture::tool(s, "jwt")),

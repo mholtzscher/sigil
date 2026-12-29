@@ -62,7 +62,7 @@ impl Reminders {
             return None;
         }
         let s = self.live(key)?;
-        if !s.meeting.links.iter().any(|(k, _)| k == choice) {
+        if !s.meeting.links.iter().any(|link| &link.key == choice) {
             return None;
         }
         s.phase = Phase::Busy;
@@ -197,11 +197,7 @@ impl Shell {
         }
         let (identity, start) = self.calendar.as_ref()?.with_meetings(|ms| {
             ms.iter()
-                .find(|m| {
-                    m.labeled_destinations()
-                        .iter()
-                        .any(|(k, _)| k == destination)
-                })
+                .find(|m| m.links().iter().any(|link| &link.key == destination))
                 .map(|m| (m.identity(), m.start))
         })?;
         Some(self.reminders.track_join(identity, start))

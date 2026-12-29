@@ -44,6 +44,23 @@ pub enum Service {
     Teams,
     Zoom,
 }
+/// URL-free projection of one destination: opaque key, provider service,
+/// and its 1-based ordinal when the same service appears more than once
+/// in the occurrence (None for a sole link of that service).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeetingLink {
+    pub key: ItemKey,
+    pub service: Service,
+    pub ordinal: Option<usize>,
+}
+
+impl MeetingLink {
+    /// Provider label, numbered (e.g. "Zoom 2") when ordinal is set.
+    pub fn label(&self) -> String {
+        labeled(self.service, self.ordinal)
+    }
+}
+
 #[derive(Clone)]
 struct Destination {
     key: ItemKey,
@@ -71,11 +88,15 @@ impl Meeting {
         MeetingIdentity(self.id.clone(), self.start)
     }
 
-    /// Destination keys with provider labels (incl. numbering), without URLs.
-    pub fn labeled_destinations(&self) -> Vec<(ItemKey, String)> {
+    /// URL-free links for this occurrence, in destination order.
+    pub fn links(&self) -> Vec<MeetingLink> {
         self.destinations
             .iter()
-            .map(|d| (d.key.clone(), provider(d)))
+            .map(|d| MeetingLink {
+                key: d.key.clone(),
+                service: d.service,
+                ordinal: d.ordinal,
+            })
             .collect()
     }
 }
@@ -300,12 +321,16 @@ pub fn destination<'a>(meeting: &'a Meeting, key: &ItemKey, now: i64) -> Option<
         .map(|d| d.url.as_str())
 }
 
-fn provider(destination: &Destination) -> String {
-    let label = destination.service.label();
-    match destination.ordinal {
+fn labeled(service: Service, ordinal: Option<usize>) -> String {
+    let label = service.label();
+    match ordinal {
         Some(n) => format!("{label} {n}"),
         None => label.into(),
     }
+}
+
+fn provider(destination: &Destination) -> String {
+    labeled(destination.service, destination.ordinal)
 }
 
 pub fn rows(meetings: &[Meeting], query: &Query, now: i64) -> Vec<Hit> {

@@ -3,7 +3,7 @@
 #[allow(unsafe_code)]
 mod macos;
 
-use sigil_calendar::{Access, Event, Failure, Meeting, MeetingIdentity, Provider};
+use sigil_calendar::{Access, Event, Failure, Meeting, MeetingIdentity, MeetingLink, Provider};
 use sigil_core::{Hit, Host, ItemKey, Manifest, Plugin, Query, Topic};
 use std::{
     sync::{Arc, Mutex},
@@ -92,7 +92,7 @@ pub(crate) struct Reminder {
     pub(crate) start: i64,
     pub(crate) end: i64,
     pub(crate) key: ItemKey,
-    pub(crate) links: Vec<(ItemKey, String)>,
+    pub(crate) links: Vec<MeetingLink>,
     pub(crate) identity: MeetingIdentity,
 }
 
@@ -104,7 +104,7 @@ impl From<&Meeting> for Reminder {
             start: meeting.start,
             end: meeting.end,
             key: meeting.key.clone(),
-            links: meeting.labeled_destinations(),
+            links: meeting.links(),
             identity: meeting.identity(),
         }
     }

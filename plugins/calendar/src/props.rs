@@ -134,6 +134,12 @@ fn links_and_rows() {
         assert_eq!(destination_row.service, service);
         assert_eq!(destination_row.ordinal, None);
         assert_eq!(destination(m, &destination_row.key, 0), Some(url.as_str()));
+        let projected = m.links();
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].key, destination_row.key);
+        assert_eq!(projected[0].service, service);
+        assert_eq!(projected[0].ordinal, None);
+        assert_eq!(projected[0].label(), label);
         for q in ["", "IGN rev", &label[1..].to_uppercase()] {
             let hits = rows(&meetings, &Query::new(q), 0);
             assert_eq!(hits.len(), 1);
@@ -289,27 +295,40 @@ fn refresh_identity() {
             e.location = Some(format!("{MEET} https://ZOOM.US:443/j/123?pwd=private"));
             e.notes = Some(format!("{other} {MEET}"));
             let duplicate = event("series", 0, fragment);
-            let (events, expected, titles, subtitle) = match step {
+            // One ordered expectation per destination:
+            // (url, service, ordinal, provider label).
+            let (events, expected, subtitle) = match step {
                 0 => (
                     vec![e, duplicate],
-                    vec![ZOOM, MEET, other, fragment],
-                    vec!["Zoom 1", "Google Meet", "Zoom 2", "Zoom 3"],
+                    vec![
+                        (ZOOM, Service::Zoom, Some(1), "Zoom 1"),
+                        (MEET, Service::GoogleMeet, None, "Google Meet"),
+                        (other, Service::Zoom, Some(2), "Zoom 2"),
+                        (fragment, Service::Zoom, Some(3), "Zoom 3"),
+                    ],
                     "Now · 4 join options",
                 ),
                 1 => (
                     vec![duplicate, e],
-                    vec![fragment, ZOOM, MEET, other],
-                    vec!["Zoom 1", "Zoom 2", "Google Meet", "Zoom 3"],
+                    vec![
+                        (fragment, Service::Zoom, Some(1), "Zoom 1"),
+                        (ZOOM, Service::Zoom, Some(2), "Zoom 2"),
+                        (MEET, Service::GoogleMeet, None, "Google Meet"),
+                        (other, Service::Zoom, Some(3), "Zoom 3"),
+                    ],
                     "Now · 4 join options",
                 ),
-                2 => (vec![duplicate], vec![fragment], vec!["Join"], "Now · Zoom"),
-                3 => (
-                    vec![event("replacement", 0, ZOOM)],
-                    vec![ZOOM],
-                    vec!["Join"],
+                2 => (
+                    vec![duplicate],
+                    vec![(fragment, Service::Zoom, None, "Zoom")],
                     "Now · Zoom",
                 ),
-                _ => (vec![], vec![], vec![], ""),
+                3 => (
+                    vec![event("replacement", 0, ZOOM)],
+                    vec![(ZOOM, Service::Zoom, None, "Zoom")],
+                    "Now · Zoom",
+                ),
+                _ => (vec![], vec![], ""),
             };
             let current = select(events, 0, &previous);
             assert_eq!(current.len(), usize::from(!expected.is_empty()));
@@ -324,6 +343,13 @@ fn refresh_identity() {
                 let hit = &hits[0];
                 assert_eq!(hit.item.key, m.key);
                 assert_eq!(hit.data.actions.len(), expected.len());
+                // A sole destination's row action is "Join"; with several,
+                // action titles are the provider labels.
+                let titles: Vec<&str> = if expected.len() == 1 {
+                    vec!["Join"]
+                } else {
+                    expected.iter().map(|&(_, _, _, label)| label).collect()
+                };
                 assert_eq!(
                     hit.data
                         .actions
@@ -334,21 +360,13 @@ fn refresh_identity() {
                 );
                 assert_eq!(hit.data.subtitle.as_deref(), Some(subtitle));
                 assert_eq!(destination(m, &m.key, 0), None);
-                // A sole destination's label is "Zoom"; its action title is "Join".
-                let labeled = m.labeled_destinations();
-                let want: Vec<&str> = titles
-                    .iter()
-                    .map(|t| if expected.len() == 1 { "Zoom" } else { t })
-                    .collect();
-                assert_eq!(
-                    labeled
-                        .iter()
-                        .map(|(_, label)| label.as_str())
-                        .collect::<Vec<_>>(),
-                    want
-                );
-                for ((key, _), &url) in labeled.iter().zip(&expected) {
-                    assert_eq!(destination(m, key, 0), Some(url));
+                let links = m.links();
+                assert_eq!(links.len(), expected.len());
+                for (link, &(url, service, ordinal, label)) in links.iter().zip(&expected) {
+                    assert_eq!(link.service, service);
+                    assert_eq!(link.ordinal, ordinal);
+                    assert_eq!(link.label(), label);
+                    assert_eq!(destination(m, &link.key, 0), Some(url));
                 }
                 let occurrence = (m.id.clone(), m.start);
                 if let Some(old) = identities.insert(occurrence.clone(), m.identity()) {
@@ -366,7 +384,7 @@ fn refresh_identity() {
                 if let Some(old) = previous_occurrence {
                     assert_eq!(old.key, m.key);
                 }
-                for (action, &url) in hit.data.actions.iter().zip(&expected) {
+                for (action, &(url, ..)) in hit.data.actions.iter().zip(&expected) {
                     let Run::Plugin(payload) = &action.run else {
                         panic!("calendar action must carry a destination payload");
                     };

@@ -431,12 +431,24 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
     // Reminder fixtures use the scene viewport as the display.
     if let Some((meeting, busy, failed)) = &s.reminder_fixture {
         let key = meeting.key.clone();
-        let card = crate::popup::card(th, meeting, *busy, *failed, move |choice| {
-            let key = key.clone();
-            rune::TxHandler::new::<Shell>(move |s, tx| {
-                s.reminder_action(key.clone(), choice.clone(), tx)
-            })
-        })
+        let card = crate::popup::card(
+            th,
+            meeting,
+            *busy,
+            *failed,
+            s.reminder_page,
+            move |action| match action {
+                crate::popup::CardAction::Page(target) => {
+                    rune::TxHandler::new::<Shell>(move |s, _tx| s.reminder_page = target)
+                }
+                crate::popup::CardAction::Choose(choice) => {
+                    let key = key.clone();
+                    rune::TxHandler::new::<Shell>(move |s, tx| {
+                        s.reminder_action(key.clone(), choice.clone(), tx)
+                    })
+                }
+            },
+        )
         .size(crate::popup::SIZE.0, crate::popup::SIZE.1);
         return col()
             .w_full()
