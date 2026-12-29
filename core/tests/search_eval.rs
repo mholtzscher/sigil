@@ -1,6 +1,6 @@
 //! Deterministic ranking eval over a synthetic catalog (120 apps, 17 built-ins,
 //! 10 quicklinks, 10 scripts). Rank cases feed Hit@1/Hit@3/MRR; boolean contract
-//! checks are reported separately as gates and never counted as ranks. Cold
+//! checks are separate assertions and never counted as ranks. Cold
 //! cases (empty history) are measured, not required; warm cases assert the
 //! rank the design contract requires.
 use sigil_core::*;

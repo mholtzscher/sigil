@@ -387,6 +387,80 @@ fn pending_save_eviction_keeps_highest_ranked() {
     .check();
 }
 
+#[test]
+fn affinity_query_boundaries_count_trimmed_characters() {
+    let dir = tempdir().unwrap();
+    let a = item("p", "a1");
+    for (text, valid) in [
+        ("", false),
+        ("a", false),
+        ("ab", true),
+        (" ab ", true),
+        ("aé", true),
+        (&"a".repeat(32), true),
+        (&"a".repeat(33), false),
+        (&"é".repeat(32), true),
+        (&"é".repeat(33), false),
+        ("CAL", true),
+    ] {
+        let mut f = Frecency::load(dir.path().join("gate"));
+        let q = Query::new(text);
+        f.record(&a, Some(&q), 1000);
+        let snap = f.snapshot(1000);
+        assert_eq!(snap.usage(&a), 1.0);
+        assert_eq!(snap.affinity(&q, &a), f64::from(valid), "{text:?}");
+        assert_eq!(snap.query_affinities(&q).is_empty(), !valid);
+    }
+}
+
+fn pick(f: &mut Frecency, target: &ItemRef, query: &Query, times: usize) {
+    for _ in 0..times {
+        f.record(target, Some(query), 1000);
+    }
+}
+
+#[test]
+fn prefix_credit_and_inhibition() {
+    let dir = tempdir().unwrap();
+    let a = item("p", "a1");
+    let b = item("p", "a2");
+    let [ca, cal, calendar] = ["ca", "cal", "calendar"].map(Query::new);
+    let mut f = Frecency::load(dir.path().join("scope"));
+    pick(&mut f, &a, &ca, 4);
+    pick(&mut f, &a, &calendar, 8);
+    pick(&mut f, &b, &cal, 1);
+    let snap = f.snapshot(1000);
+    assert_eq!(snap.affinity(&ca, &a), 4.0, "shorter query unchanged");
+    assert!(approx(
+        snap.affinity(&calendar, &a),
+        8.0 * (-1.5_f64).exp2()
+    ));
+    pick(&mut f, &b, &ca, 1);
+    assert!(approx(
+        f.snapshot(1000).affinity(&ca, &a),
+        4.0 * (-1.5_f64).exp2()
+    ));
+
+    let mut f = Frecency::load(dir.path().join("prefix"));
+    pick(&mut f, &a, &calendar, 6);
+    let snap = f.snapshot(1000);
+    assert_eq!(snap.affinity(&calendar, &a), 6.0);
+    assert_eq!(snap.affinity(&ca, &a), 0.0);
+    assert_eq!(snap.affinity(&cal, &a), 6.0 / 64.0);
+    pick(&mut f, &a, &Query::new("calx"), 8);
+    let snap = f.snapshot(1000);
+    assert_eq!(snap.affinity(&cal, &a), 2.0, "take maximum, not sum");
+    assert!(snap.is_latched(&cal, &a));
+    pick(&mut f, &a, &Query::new("caféx"), 8);
+    let snap = f.snapshot(1000);
+    assert_eq!(
+        snap.affinity(&Query::new("caf"), &a),
+        1.0,
+        "count chars, not bytes"
+    );
+    assert_eq!(snap.affinity(&ca, &a), 0.0);
+}
+
 #[tear_pbt::test(runs = 40)]
 fn query_affinity_dynamics() {
     let action = gens::tuple((
@@ -397,194 +471,45 @@ fn query_affinity_dynamics() {
     property(
         gens::tuple((gens::usize_range(8..=60usize), gens::vec(action, 0..=16))),
         |_, (veteran_picks, actions)| {
+            let scratch = tempdir().unwrap();
+            let mut f = Frecency::load(scratch.path().join("habit"));
             let a = item("p", "a1");
             let b = item("p", "a2");
-            let scratch = tempdir().unwrap();
-            let fresh = |name: &str| Frecency::load(scratch.path().join(name));
-
-            let probes: Vec<String> = vec![
-                String::new(),
-                "a".into(),
-                "ab".into(),
-                " ab ".into(),
-                "aé".into(),
-                "a".repeat(32),
-                "a".repeat(33),
-                "é".repeat(32),
-                "é".repeat(33),
-                "CAL".into(),
-            ];
-            for probe in &probes {
-                let mut f = fresh("gate");
-                let q = Query::new(probe);
-                f.record(&a, Some(&q), 1000);
-                let snap = f.snapshot(1000);
-                let chars = probe.trim().to_lowercase().chars().count();
-                assert!(approx(snap.usage(&a), 1.0), "global usage always records");
-                let valid = (2..=32).contains(&chars);
-                assert!(
-                    approx(snap.affinity(&q, &a), f64::from(valid)),
-                    "affinity gating for {probe:?} ({chars} chars)"
-                );
-                if !valid {
-                    assert!(snap.query_affinities(&q).is_empty(), "ignored {probe:?}");
-                }
-            }
-
-            let mut f = fresh("cap");
             let cal = Query::new("cal");
-            for _ in 0..veteran_picks {
-                f.record(&a, Some(&cal), 10_000);
+            pick(&mut f, &a, &cal, veteran_picks);
+            for (halves, expected, latched) in [(0, 8.0, true), (1, 4.0, true), (3, 1.0, false)] {
+                let snap = f.snapshot(1000 + halves * AFFINITY_HALF);
+                assert!(approx(snap.affinity(&cal, &a), expected));
+                assert_eq!(snap.is_latched(&cal, &a), latched);
             }
-            assert!(
-                approx(f.snapshot(10_000).affinity(&cal, &a), AFFINITY_SCORE_CAP),
-                "cap 8.0"
-            );
-            assert!(
-                f.snapshot(10_000).is_latched(&cal, &a),
-                "capped veteran latched"
-            );
-            assert!(
-                approx(f.snapshot(10_000 + AFFINITY_HALF).affinity(&cal, &a), 4.0),
-                "30-day half life"
-            );
-            let eighth = f.snapshot(10_000 + 3 * AFFINITY_HALF);
-            assert!(approx(eighth.affinity(&cal, &a), 1.0), "three half lives");
-            assert!(!eighth.is_latched(&cal, &a), "below latch threshold");
+            // The first pick is a misclick; the second changes the habit.
+            for (old, new, flipped) in [(8.0 * (-1.5_f64).exp2(), 1.0, false), (1.0, 2.0, true)] {
+                pick(&mut f, &b, &cal, 1);
+                let snap = f.snapshot(1000);
+                assert!(approx(snap.affinity(&cal, &a), old));
+                assert!(approx(snap.affinity(&cal, &b), new));
+                assert_eq!(snap.is_latched(&cal, &a), !flipped);
+                assert_eq!(snap.is_latched(&cal, &b), flipped);
+            }
 
-            let mut f = fresh("flip");
-            for _ in 0..veteran_picks {
-                f.record(&a, Some(&cal), 5000);
-            }
-            let inhibit = (-1.5f64).exp2();
-            f.record(&b, Some(&cal), 5000);
-            let after_one = f.snapshot(5000);
-            assert!(
-                approx(after_one.affinity(&cal, &a), AFFINITY_SCORE_CAP * inhibit),
-                "misclick contrastive decay"
-            );
-            assert!(
-                approx(after_one.affinity(&cal, &b), 1.0),
-                "misclick credited"
-            );
-            assert!(
-                after_one.affinity(&cal, &a) > after_one.affinity(&cal, &b),
-                "veteran survives one misclick"
-            );
-            assert!(after_one.is_latched(&cal, &a), "veteran still latched");
-            f.record(&b, Some(&cal), 5000);
-            let after_two = f.snapshot(5000);
-            assert!(
-                approx(
-                    after_two.affinity(&cal, &a),
-                    AFFINITY_SCORE_CAP * inhibit * inhibit
-                ),
-                "second pick decays veteran again"
-            );
-            assert!(
-                approx(after_two.affinity(&cal, &b), 2.0),
-                "second pick credited"
-            );
-            assert!(
-                after_two.affinity(&cal, &b) > after_two.affinity(&cal, &a),
-                "challenger flips habit on second pick"
-            );
-            assert!(!after_two.is_latched(&cal, &a), "veteran unlatched");
-            assert!(after_two.is_latched(&cal, &b), "challenger latched");
-
-            let mut f = fresh("scope");
-            let ca = Query::new("ca");
-            let calendar = Query::new("calendar");
-            for _ in 0..4 {
-                f.record(&a, Some(&ca), 7000);
-            }
-            for _ in 0..8 {
-                f.record(&a, Some(&calendar), 7000);
-            }
-            f.record(&b, Some(&cal), 7000);
-            let scoped = f.snapshot(7000);
-            assert!(
-                approx(scoped.affinity(&ca, &a), 4.0),
-                "shorter prefix untouched"
-            );
-            assert!(
-                approx(scoped.affinity(&calendar, &a), AFFINITY_SCORE_CAP * inhibit),
-                "longer stored query inhibited"
-            );
-            f.record(&b, Some(&ca), 7000);
-            let scoped2 = f.snapshot(7000);
-            assert!(
-                approx(scoped2.affinity(&ca, &a), 4.0 * inhibit),
-                "equal stored query inhibited"
-            );
-
-            let mut f = fresh("prefix");
-            for _ in 0..6 {
-                f.record(&a, Some(&calendar), 9000);
-            }
-            let snap = f.snapshot(9000);
-            let exact = snap.affinity(&calendar, &a);
-            assert!(approx(exact, 6.0), "exact stored score");
-            assert_eq!(
-                snap.affinity(&ca, &a),
-                0.0,
-                "no prefix credit below 3 chars"
-            );
-            assert!(
-                approx(snap.affinity(&cal, &a), exact * 0.5 * (-5f64).exp2()),
-                "attenuated prefix credit cal"
-            );
-            let calx = Query::new("calx");
-            for _ in 0..8 {
-                f.record(&a, Some(&calx), 9000);
-            }
-            assert!(
-                approx(
-                    f.snapshot(9000).affinity(&cal, &a),
-                    AFFINITY_SCORE_CAP * 0.5 * 0.5
-                ),
-                "prefix credit keeps per-item maximum"
-            );
-            assert!(
-                f.snapshot(9000).is_latched(&cal, &a),
-                "prefix credit can latch"
-            );
-            let cafex = Query::new("caféx");
-            for _ in 0..8 {
-                f.record(&a, Some(&cafex), 9000);
-            }
-            let snap3 = f.snapshot(9000);
-            assert!(
-                approx(
-                    snap3.affinity(&Query::new("caf"), &a),
-                    AFFINITY_SCORE_CAP * 0.5 * 0.25
-                ),
-                "multibyte prefix credit counts chars not bytes"
-            );
-            assert_eq!(
-                snap3.affinity(&ca, &a),
-                0.0,
-                "no multibyte credit below 3 chars"
-            );
-
-            let choices: Vec<String> = vec![
-                "c".into(),
-                "ca".into(),
-                "cal".into(),
-                "call".into(),
-                "calendar".into(),
-                "sl".into(),
-                "s".into(),
-                "z".repeat(33),
+            let choices = [
+                "c",
+                "ca",
+                "cal",
+                "call",
+                "calendar",
+                "sl",
+                "s",
+                &"z".repeat(33),
             ];
-            let items = [item("p", "a1"), item("p", "a2"), item("p", "a3")];
-            let mut f = fresh("seq");
+            let items = [a, b, item("p", "a3")];
+            let mut f = Frecency::load(scratch.path().join("seq"));
             let mut t: u64 = 20_000;
             for (key, pick, advance) in actions {
                 t = t.saturating_add(advance);
                 let chosen = item("p", key);
-                let q = Query::new(&choices[pick]);
-                let valid = (2..=32).contains(&q.as_str().trim().to_lowercase().chars().count());
+                let q = Query::new(choices[pick]);
+                let valid = matches!(choices[pick], "ca" | "cal" | "call" | "calendar" | "sl");
                 let before = f.snapshot(t);
                 f.record(&chosen, Some(&q), t);
                 let after = f.snapshot(t);
@@ -645,31 +570,20 @@ fn from_usage_drops_invalid_and_nonpositive() {
 fn eviction_ties_keep_lowest_keys_deterministically() {
     let scratch = tempdir().unwrap();
     let path = scratch.path().join("history");
-    let mut usage = serde_json::Map::new();
-    for i in 0..700 {
-        usage.insert(
-            format!("a/u{i:04}"),
-            serde_json::json!({"score": 1.0, "at_unix_secs": 7}),
-        );
-        usage.insert(
-            format!("b/u{i:04}"),
-            serde_json::json!({"score": 1.0, "at_unix_secs": 7}),
-        );
-    }
-    let mut qa = serde_json::Map::new();
-    let mut qb = serde_json::Map::new();
-    for i in 0..1500 {
-        qa.insert(
-            format!("p/a{i:04}"),
-            serde_json::json!({"score": 1.0, "at_unix_secs": 7}),
-        );
-    }
-    for i in 0..1000 {
-        qb.insert(
-            format!("p/b{i:04}"),
-            serde_json::json!({"score": 1.0, "at_unix_secs": 7}),
-        );
-    }
+    let tied = |prefix: &str, count| -> serde_json::Map<_, _> {
+        (0..count)
+            .map(|i| {
+                (
+                    format!("{prefix}{i:04}"),
+                    serde_json::json!({"score":1.0,"at_unix_secs":7}),
+                )
+            })
+            .collect()
+    };
+    let mut usage = tied("a/u", 700);
+    usage.extend(tied("b/u", 700));
+    let qa = tied("p/a", 1500);
+    let qb = tied("p/b", 1000);
     let seed = serde_json::json!({"version": 2, "usage": usage, "affinity": {"qa": qa, "qb": qb}});
     fs::write(&path, seed.to_string()).unwrap();
     Frecency::load(&path)
@@ -732,42 +646,26 @@ fn live_caps_bound_on_record_including_none() {
         let q = Query::new(&format!("q{i:04}"));
         f.record(&a, Some(&q), 1000);
     }
+    let check_affinity = |snap: &FrecencySnapshot| {
+        for i in 0..2050 {
+            let q = Query::new(&format!("q{i:04}"));
+            let entries = snap.query_affinities(&q);
+            assert_eq!(
+                entries.len(),
+                usize::from(i < MAX_AFFINITY_ENTRIES),
+                "{q:?}"
+            );
+            if i < MAX_AFFINITY_ENTRIES {
+                assert_eq!(entries[&a], 1.0);
+            }
+        }
+    };
+    check_affinity(&f.snapshot(1000));
+    let after = item("p", "after");
+    f.record(&after, None, 1000);
     let snap = f.snapshot(1000);
-    let total: usize = (0..2050)
-        .map(|i| {
-            snap.query_affinities(&Query::new(&format!("q{i:04}")))
-                .len()
-        })
-        .sum();
-    assert_eq!(total, MAX_AFFINITY_ENTRIES, "live affinity cap");
-    assert!(
-        approx(snap.affinity(&Query::new("q0000"), &a), 1.0),
-        "lowest query survives"
-    );
-    assert!(
-        approx(snap.affinity(&Query::new("q2047"), &a), 1.0),
-        "boundary query survives"
-    );
-    assert_eq!(
-        snap.affinity(&Query::new("q2048"), &a),
-        0.0,
-        "2049th query evicted live"
-    );
-    f.record(&item("p", "after"), None, 1000);
-    let snap = f.snapshot(1000);
-    assert_eq!(
-        (0..2050)
-            .map(|i| snap
-                .query_affinities(&Query::new(&format!("q{i:04}")))
-                .len())
-            .sum::<usize>(),
-        MAX_AFFINITY_ENTRIES,
-        "affinity cap after None record"
-    );
-    assert!(
-        snap.contains_usage(&item("p", "after")),
-        "None record still records usage"
-    );
+    check_affinity(&snap);
+    assert!(snap.contains_usage(&after));
     f.pending_save().unwrap().write().unwrap();
     assert_eq!(
         Frecency::load(&path).snapshot(1000),
