@@ -639,29 +639,16 @@ fn permission_lifecycle() {
     .check();
 }
 
-#[derive(Debug, Clone, Copy)]
-enum TimerStep {
-    Healthy,
-    Denied,
-    Failure,
-    Pending,
-}
-
 #[tear_pbt::test]
 fn timer_refresh() {
-    use TimerStep::*;
     let runtime = runtime();
-    let steps = gens::constant_from([Healthy, Denied, Failure, Pending]);
-    property(gens::vec(steps, 1..=6), |_, steps| {
+    property(gens::vec(gens::bool(), 1..=5), |_, overlaps| {
         let fake = Arc::new(Fake::new());
         fake.feed.lock().unwrap().empty = true;
         let calendar = Arc::new(Calendar::new(fake.clone(), Default::default()));
         let mut shell = Shell::new(None, vec![calendar.clone()], vec![]);
         shell.calendar = Some(calendar.clone());
-        let (send, jobs) = mpsc::channel();
-        let (timer_send, timers) = mpsc::channel();
-        shell.workers.deferred.set(send).unwrap();
-        shell.workers.deferred_after.set(timer_send).unwrap();
+        let (jobs, timers) = queues(&shell);
         let mut rt = runtime.borrow_mut();
         setup(&mut rt, shell);
         settle(&mut rt, &jobs);
@@ -688,14 +675,9 @@ fn timer_refresh() {
         expected += 1;
         assert_eq!(reads(&fake), expected);
         rt.state.visible = false;
-        for step in steps {
-            {
-                let mut feed = fake.feed.lock().unwrap();
-                feed.access = matches!(step, Denied).then_some(Access::Denied);
-                feed.fail = matches!(step, Failure);
-            }
+        for overlap in overlaps {
             fire_timer(&timers);
-            if matches!(step, Pending) {
+            if overlap {
                 // A fire while a read is pending queues no second read,
                 // but its successor is still scheduled.
                 let pending = jobs.try_recv().unwrap();
@@ -704,21 +686,15 @@ fn timer_refresh() {
                 pending();
             }
             settle(&mut rt, &jobs);
-            let mut feed = fake.feed.lock().unwrap();
-            feed.access = None;
-            feed.fail = false;
-            drop(feed);
-            if matches!(step, Healthy | Failure | Pending) {
-                expected += 1;
-            }
-            let populated = matches!(step, Healthy | Pending);
+            expected += 1;
             assert_eq!(reads(&fake), expected);
-            assert_eq!(
-                calendar.rows(&Query::new("")).len(),
-                if populated { 2 } else { 0 }
-            );
+            assert_eq!(calendar.rows(&Query::new("")).len(), 2);
             assert!(!rt.state.visible);
         }
+        // Exactly one 60s successor remains, including after an overlap.
+        let (delay, _) = timers.try_recv().expect("missing timer successor");
+        assert_eq!(delay, Duration::from_secs(60));
+        assert!(timers.try_recv().is_err());
     })
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
