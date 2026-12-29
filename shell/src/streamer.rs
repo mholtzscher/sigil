@@ -11,8 +11,12 @@ const FLAG: &str = "streamer";
 pub(crate) struct Sigil;
 impl Plugin for Sigil {
     fn manifest(&self) -> Manifest {
-        Manifest::new(ID.0, "Sigil")
-            .command(Command::view("settings", "Settings").icon(Icon::Symbol("settings")))
+        let mut manifest = Manifest::new(ID.0, "Sigil")
+            .command(Command::view("settings", "Settings").icon(Icon::Symbol("settings")));
+        for kind in crate::celebration::Kind::ALL {
+            manifest = manifest.command(kind.spec());
+        }
+        manifest
     }
 }
 
