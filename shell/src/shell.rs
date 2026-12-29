@@ -506,17 +506,14 @@ impl Shell {
         let mut calendar_updated = false;
         if self.visible
             && let Some(calendar) = &self.calendar
+            && self.stack.is_empty()
+            && self.is_search_current()
+            && self.calendar_version != calendar.version()
         {
-            calendar.tick();
-            if self.stack.is_empty()
-                && self.is_search_current()
-                && self.calendar_version != calendar.version()
-            {
-                self.project_root();
-                self.sync_inline_args(Some(tx));
-                self.scroll(tx);
-                calendar_updated = true;
-            }
+            self.project_root();
+            self.sync_inline_args(Some(tx));
+            self.scroll(tx);
+            calendar_updated = true;
         }
         let updated = self.favicons.collect()
             || calendar_updated

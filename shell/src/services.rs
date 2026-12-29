@@ -9,6 +9,8 @@ use std::{
     time::Duration,
 };
 type Batch = (u64, PluginId, Vec<Effect>);
+#[cfg(test)]
+type DelayedJob = (Duration, Box<dyn FnOnce() + Send>);
 
 // Host::emit carries only a plugin ID. Propagate the originating action through
 // Host::spawn, including nested jobs; direct emits use the last executed action.
@@ -27,6 +29,10 @@ pub(crate) struct Workers {
     pub sandbox: Option<tempfile::TempDir>,
     /// Optional scheduler for hosts that control when queued work runs.
     pub deferred: OnceLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+    /// Test-only delayed queue, separate so settling immediate work cannot
+    /// spin on a repeating timer.
+    #[cfg(test)]
+    pub deferred_after: OnceLock<std::sync::mpsc::Sender<DelayedJob>>,
 }
 
 impl Workers {
@@ -98,6 +104,13 @@ impl Services for Workers {
             job();
             JOB_ACTION.set(previous);
         });
+        #[cfg(test)]
+        if !delay.is_zero()
+            && let Some(queue) = self.deferred_after.get()
+        {
+            let _ = queue.send((delay, job));
+            return;
+        }
         if let Some(queue) = self.deferred.get() {
             // A closed scheduler has stopped accepting work.
             let _ = queue.send(job);
