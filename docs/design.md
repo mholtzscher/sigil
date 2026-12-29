@@ -17,7 +17,7 @@ Dev Tools, Emoji, GIF search, GitHub, Processes, Quicklinks, and Scripts. Slice 
 - `shell` crate: the only crate depending on Rune. Panel, root search UI, effect execution, hotkey, config.
 - `plugins/<name>` crates depend on core only (+ their own small deps).
 - Each plugin writes only its own catalog slot (via its Host). Catalogs merged at search time.
-- Frecency has one owner (core `Frecency`), written by the shell when an action runs.
+- Core `Frecency` owns usage history. The shell writes it at root activation (gates below).
 
 ## Workspace layout
 ```
@@ -147,21 +147,53 @@ impl Registry {
 
 // search
 pub struct Query { /* raw, trimmed */ }  // Query::new(&str); as_str(); is_empty(); split_keyword() -> Option<(&str, &str)> (first word, rest; rest non-empty)
-pub struct Hit { pub item: ItemRef, pub data: Arc<Item>, pub score: i64 }
+pub enum Stratum { Typo, Normal, Latched, Suggested }  // ordered lowest to highest; non-compensable ranking tier
+pub struct Hit { pub item: ItemRef, pub data: Arc<Item>, pub stratum: Stratum, pub score: i64 }
 pub fn search(snapshot: &CatalogSnapshot, suggestions: Vec<(PluginId, Vec<Item>)>, q: &Query, frecency: &FrecencySnapshot, limit: usize) -> Vec<Hit>;
-// - non-empty query: fuzzy match (nucleo-matcher) on title (full weight) and keywords (lower weight); drop non-matches;
-//   suggestions are already matched by their plugin and always kept, ranked above catalog items of equal score;
-//   final score = match score + frecency boost; ties broken by shorter title then title asc then ItemRef.
-// - empty query: items with positive frecency (descending, ties by title), then unused commands by title; at most `limit`.
-// - attention never changes ranking: match, score, frecency boost, ordering, tie-breaks and limit are
-//   computed as if it were absent.
-// - deterministic output for identical inputs.
+// - Candidates: suggestions, then catalog, deduped by ItemRef (suggestion wins).
+// - Sensitive items (data.sensitive.is_some()) rank at usage = affinity = 0.0. They never latch, boost, or lead an empty query.
+// - Empty query: every unique item (suggestions, then catalog), Stratum::Normal, score = round(usage * 1000).
+//   Order: usage desc, title asc, plugin id, key. Used items lead; unused items follow by title. Cap: limit.
+// - Non-empty query: order by stratum (Suggested > Latched > Normal > Typo), score desc, title char count asc,
+//   title asc, plugin id asc, key asc. Cap: limit.
+//   Nucleo matches title (full score) and keywords (score / 2). Other non-matches drop, except typo hits below.
+//   Boosts on the Nucleo scale: frecency = clamp(round(12 * log2(1 + usage)), 0, 48), and 0 if usage <= 0.001;
+//   affinity = clamp(round(36 * log2(1 + effective)), 0, 60), and 0 if effective <= 0.01. Resolve affinities once per query.
+//   Suggested: always kept. Score = matched.unwrap_or_default() + frecency boost. No affinity boost.
+//   Latched/Normal: a Nucleo hit, Latched iff effective affinity >= 1.85 (AFFINITY_LATCH_THRESHOLD).
+//   Score = match + frecency boost + affinity boost.
+//   TypoSwap (Normal): one term, 5+ chars. One adjacent swap of distinct chars in the lowercased query equals
+//   the lowercased title prefix of query length. Score = 12 * len + both boosts.
+//   TypoOsa1 (Typo): one term, 4+ chars. OSA distance <= 1 between the lowercased query and the lowercased title,
+//   its prefixes of length query_len - 1..=query_len + 1, or alphanumeric words of 4+ chars (full word or prefix).
+//   Fires only if no higher stratum hit. Score = frecency boost only. Cap: limit.min(2) (MAX_TYPO_RESULTS).
+// - Attention changes nothing. Stratum, match, score, boosts, order, tie-breaks, and limit all ignore it.
+// - Identical inputs give identical output.
 
 // frecency
-pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_unix_secs}> */ }
-// Frecency::load(path) -> Self (missing/corrupt file => empty, never panics); record(&ItemRef, now_unix_secs);
-// save() -> io::Result<()> atomic (write tmp + rename); snapshot(now_unix_secs) -> FrecencySnapshot (ItemRef -> f64 score)
-// score = count weighted by recency decay (half-life 3 days is fine). Pure/deterministic given `now`.
+struct Decayed { score: f64, at_unix_secs: u64 }  // private; persisted per entry
+pub struct FrecencySnapshot { /* usage: HashMap<ItemRef, f64>, affinity: HashMap<String, HashMap<ItemRef, f64>> */ }
+// FrecencySnapshot: usage(item); query_affinities(q) (exact scores, plus prefix credit at qlen >= 3:
+//   score * 2^-extra * 0.5 from longer stored queries starting with q, max per item); affinity(q, item);
+//   is_latched(q, item) at >= 1.85. FromIterator and From<[(ItemRef, f64); N]> build usage-only snapshots.
+// Frecency::load(path): a missing, corrupt, or unknown-version file gives empty history. Load never panics.
+//   Load enforces the entry caps below on the in-memory maps, deterministically.
+// record(item, query: Option<&Query>, now): decay, then add 1.0 (below). Record clears the snapshot cache
+//   and enforces the same caps after the update.
+// pending_save(): serializes v2 JSON; PendingSave::write writes it through write_atomic_private.
+//   The newest sequence wins. snapshot(now): scores at now.
+// snapshot_shared(now): an Arc snapshot cached per 60s bucket until the next record.
+// Global usage: 10-day half-life (GLOBAL_HALF_LIFE_SECS = 864_000), decay before each increment.
+// Affinity: 30-day half-life (2_592_000s), cap 8.0 (AFFINITY_SCORE_CAP). Record only if the trimmed,
+//   lowercased query has 2..=32 chars (AFFINITY_MIN_CHARS..=AFFINITY_MAX_CHARS). Competing items under the
+//   same or a longer stored query starting with it decay to now and multiply by 2^-1.5 first; prune scores
+//   <= 0.0 or non-finite and empty maps. Shorter stored queries stay untouched. Then increment the chosen item.
+// Disk: <data_dir>/frecency.json, version 2, nested query -> item -> Decayed. Load migrates v1
+//   {count, last_used_unix_secs} entries to Decayed { score: count as f64, at_unix_secs: last_used_unix_secs }.
+//   V1 affinity starts empty. In-memory and persisted maps hold at most 1,024 usage entries
+//   (MAX_USAGE_ENTRIES) and 2,048 affinity pairs (MAX_AFFINITY_ENTRIES), kept by decayed value; ties break
+//   on key. On Unix, the history write sets mode 0600 before writing any bytes. Stored queries stay private.
+// Scores depend only on now. Clock rollback gives age 0.
 ```
 
 ## shell (slice 1)
@@ -186,7 +218,11 @@ pub struct Frecency { /* path, entries: HashMap<ItemRef, Entry{count, last_used_
   "Copied"; Paste -> slice 1: copy + HUD "Copied (paste not yet supported)"; Hud -> transient toast;
   OpenCommand -> HUD "Not yet supported" (view stack is slice 2). Run::Plugin -> Registry::perform, then execute
   the returned effects; Outcome::Push -> HUD "Not yet supported". Open/OpenUrl/Reveal/Paste hide the panel; Copy
-  hides after HUD. Every executed action records frecency for its item.
+  hides after HUD. At activation, the shell applies the frecency gates. It reads hit sensitivity,
+  `hit.stratum`, and Streamer state, captures the root query text, and records global usage plus affinity.
+  Sensitive hits record nothing and get no boosts. Suggested hits and hits activated in Streamer mode record
+  global usage only (query = None). Calendar, update, login, and quit hits record nothing. Synthetic shell
+  config-error rows record nothing. The shell stores eligible queries only in `frecency.json`.
 - Headless: a deterministic scene (e.g. `--scene fixture`) that registers a fake plugin with fixed items so
   `--snap` and `--script` produce stable output without scanning the real machine.
 - Event::PanelShown dispatched to subscribers each time the panel opens.
@@ -317,7 +353,7 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   Masked previews always use plain text.
   Screen::Grid and Screen::Detail: render a "Not yet supported" placeholder for now (emoji slice adds Grid).
 - Executing a view item's action: Run::Effect -> same effect executor as root; Run::Plugin(p) -> View::perform(p, host)
-  (NOT Registry::perform). Frecency is recorded only for root items.
+  (NOT Registry::perform). Frecency records root hits only, under the activation gates above.
 - Panel hide resets the stack to root (next open starts at root) unless opened via a command hotkey.
 - Command hotkeys: every Manifest Command with default_hotkey registers a global shortcut that shows the panel
   directly on that command's view. Config override: [hotkeys] table mapping "<plugin>.<command>" to an accelerator
@@ -406,6 +442,8 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   geometry with its value replaced by bullets.
 - Search stays enabled in streamer mode (user decision 2026-12-18, replacing the earlier "search disabled" rule):
   queries still filter sensitive items, and matching items stay masked. The shell omits Calendar rows and the calendar Actions picker entirely.
+- At activation, Streamer mode records global usage only (query = None). No affinity and no search text
+  reach `frecency.json`. Sensitive items record nothing.
 - Query masking (user decision 2026-12-18): while streamer mode is on, in any view whose screen contains sensitive
   items, the search field renders the typed query as "•" per character (input, caret and editing still work; the real
   text is still sent to set_query). Root search text stays visible.
@@ -476,7 +514,8 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
     primary action with `Registry::perform_with_args`. Secondary actions skip argument validation and collection.
   - Catalog refresh preserves values and focus only for the same `ItemRef` and equal argument descriptors.
     Clear inline values on selection change, view push, panel hide or submission. Mask passwords with Rune
-    `TextEdit::set_secure(true)`; keep raw passwords out of accessibility and all argument values out of frecency.
+    `TextEdit::set_secure(true)`; keep raw passwords out of accessibility. Argument values never enter
+    frecency. Only gated root search text may enter it.
 - Async effects: drain `Services::emit` in poll and execute. A HUD while the panel is hidden shows in a small
   non-activating overlay toast near the bottom-center of the active display for ~1.5 s (Rune App::overlay /
   OverlaySpec; see examples/background HUD). If overlays are unavailable (some Linux compositors), drop it.

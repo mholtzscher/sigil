@@ -275,6 +275,7 @@ impl Shell {
                                 key: item.key.clone(),
                             },
                             data: streamer::project(self.streamer, item).into(),
+                            stratum: Stratum::Normal,
                             score: 0,
                         }
                     }));

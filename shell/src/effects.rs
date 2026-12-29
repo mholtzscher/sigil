@@ -50,6 +50,14 @@ impl Shell {
             return;
         };
         let item = hit.item.clone();
+        let sensitive = hit.data.sensitive.is_some();
+        let config_error =
+            item.plugin == PluginId("shell") && item.key.as_str().starts_with("config/");
+        let suggested = hit.stratum == sigil_core::Stratum::Suggested;
+        let root_query = self
+            .stack
+            .is_empty()
+            .then(|| sigil_core::Query::new(&self.input.text));
         let run = action.run.clone();
         let action_count = hit.data.actions.len();
         let args = if self.stack.is_empty() && index == 0 && !hit.data.arguments.is_empty() {
@@ -112,9 +120,14 @@ impl Shell {
             }
         };
         if self.stack.is_empty()
+            && !sensitive
+            && !config_error
             && let Some(history) = &mut self.history
         {
-            history.record(&item, now());
+            let query = (!suggested && !self.streamer)
+                .then_some(root_query.as_ref())
+                .flatten();
+            history.record(&item, query, now());
             match history.pending_save() {
                 Ok(save) => self.workers.spawn(Box::new(move || {
                     if let Err(e) = save.write() {

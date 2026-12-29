@@ -3,8 +3,8 @@
 use super::*;
 use rune::{Env, Key, Mods, PhysicalInput, PhysicalKeyCode as Code};
 use sigil_core::{
-    Action, Detail, Effect, Field, Form, Icon, ImageSrc, Item, ItemKey, Metadata, Outcome,
-    PluginId, Screen, Section, View,
+    Action, Detail, Effect, Field, Form, Frecency, Hit, Icon, ImageSrc, Item, ItemKey, ItemRef,
+    Metadata, Outcome, PluginId, Query, Screen, Section, Stratum, View,
 };
 use tear_pbt::prelude::*;
 
@@ -593,6 +593,109 @@ fn feedback_privacy() {
     .runs(12)
     .slow_case_ms(Some(8_000))
     .total_generation_timeout_ms(Some(60_000))
+    .check();
+    eprintln!("{} runs: {:?}", report.runs, report.statistics);
+}
+
+#[tear_pbt::test]
+fn root_execution_privacy_and_affinity_gates() {
+    let query = "zqx7";
+    let report = property(
+        (gens::bool(), gens::bool(), gens::bool()),
+        |cx, (sensitive, suggested, streamer)| {
+            cx.collect(format!(
+                "sensitive={sensitive} suggested={suggested} streamer={streamer}"
+            ));
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("frecency.json");
+            let item_ref = ItemRef {
+                plugin: ID,
+                key: "gate-item".into(),
+            };
+            let mut item = Item::new(
+                "gate-item",
+                "Gate Item",
+                Action::new("Open", Effect::Hud("ran".into())),
+            );
+            if sensitive {
+                item = item.sensitive("Key");
+            }
+            let hit = Hit {
+                item: item_ref.clone(),
+                data: std::sync::Arc::new(item),
+                stratum: if suggested {
+                    Stratum::Suggested
+                } else {
+                    Stratum::Normal
+                },
+                score: 0,
+            };
+            let mut rt = runtime();
+            rt.state.history = Some(Frecency::load(&path));
+            rt.frame(0.);
+            rt.key(Key::Text(query.into()).into());
+            for _ in 0..3 {
+                rt.frame(0.02);
+            }
+            rt.state.streamer = streamer;
+            rt.update(|s, _| s.list.replace(vec![hit]));
+            rt.key(Key::Enter.into());
+            for _ in 0..3 {
+                rt.frame(0.02);
+            }
+            let expect_affinity = !sensitive && !suggested && !streamer;
+            let expect_usage = if sensitive { 0. } else { 1. };
+            let snapshot = rt.state.history.as_ref().unwrap().snapshot(0);
+            assert_eq!(
+                snapshot.usage(&item_ref),
+                expect_usage,
+                "global usage for sensitive={sensitive} suggested={suggested} streamer={streamer}"
+            );
+            let affinity = snapshot.affinity(&Query::new(query), &item_ref);
+            if expect_affinity {
+                assert!(
+                    affinity > 0.,
+                    "normal execution records affinity for query {query:?}"
+                );
+            } else {
+                assert_eq!(
+                    affinity, 0.,
+                    "no affinity for sensitive={sensitive} suggested={suggested} streamer={streamer} query={query:?}"
+                );
+            }
+            if sensitive {
+                assert!(
+                    !path.exists(),
+                    "sensitive execution records neither usage nor affinity"
+                );
+                return;
+            }
+            let raw = std::fs::read_to_string(&path).expect("non-sensitive execution saves");
+            let loaded = Frecency::load(&path).snapshot(0);
+            assert_eq!(
+                loaded.usage(&item_ref),
+                expect_usage,
+                "persisted global usage"
+            );
+            let loaded_affinity = loaded.affinity(&Query::new(query), &item_ref);
+            if expect_affinity {
+                assert!(loaded_affinity > 0., "persisted affinity for {query:?}");
+                assert!(raw.contains(query), "raw history stores affinity query");
+            } else {
+                assert_eq!(loaded_affinity, 0., "persisted affinity absent for {query:?}");
+                assert!(
+                    !raw.contains(query),
+                    "raw history must not leak query {query:?} (suggested={suggested} streamer={streamer})"
+                );
+            }
+        },
+    )
+    .example((false, false, false))
+    .example((true, false, false))
+    .example((false, true, false))
+    .example((false, false, true))
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }

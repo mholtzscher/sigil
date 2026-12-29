@@ -1,8 +1,8 @@
 use super::*;
 use rune::{Env, Key, KeyEvent, Mods};
 use sigil_core::{
-    Action, Clip, Effect, Frecency, Host, Item, Manifest, Outcome, Payload, Plugin, PluginId,
-    Shortcut,
+    Action, Clip, Effect, Frecency, Host, Item, ItemRef, Manifest, Outcome, Payload, Plugin,
+    PluginId, Query, Shortcut, Stratum,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -36,7 +36,7 @@ fn exit_requests_quit_without_recording_history() {
             .as_ref()
             .unwrap()
             .snapshot(0)
-            .contains_key(&id)
+            .contains_usage(&id)
     );
 }
 
@@ -277,7 +277,7 @@ fn plugin_effect_lists_and_persistence() {
         assert!(!path.exists());
         std::thread::spawn(jobs.try_recv().unwrap()).join().unwrap();
         assert!(jobs.try_recv().is_err());
-        assert_eq!(Frecency::load(&path).snapshot(0)[&id], 1.);
+        assert_eq!(Frecency::load(&path).snapshot(0).usage(&id), 1.);
         for _ in 0..80 {
             rt.frame(0.02);
         }
@@ -287,19 +287,19 @@ fn plugin_effect_lists_and_persistence() {
 }
 
 #[test]
-fn whitespace_shows_recent_items_then_commands() {
+fn whitespace_shows_recent_items_then_catalog() {
     let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
     rt.frame(0.);
     rt.key(Key::Text("   ".into()).into());
     rt.frame(0.02);
     let scores = fixture::scores();
-    let (recent, commands) = rt.state.list.hits.split_at(scores.len());
-    assert!(recent.iter().all(|hit| scores.contains_key(&hit.item)));
-    assert!(!commands.is_empty());
+    let (recent, rest) = rt.state.list.hits.split_at(scores.usage_len());
+    assert!(recent.iter().all(|hit| scores.contains_usage(&hit.item)));
+    assert!(!rest.is_empty());
+    assert!(rest.iter().all(|hit| !scores.contains_usage(&hit.item)));
     assert!(
-        commands
-            .iter()
-            .all(|hit| hit.item.key.as_str().starts_with("command/"))
+        rest.iter()
+            .any(|hit| hit.item.key.as_str().starts_with("command/"))
     );
     assert!(format!("{:?}", rt.accessibility_json()).contains("Suggestions"));
 }
@@ -507,8 +507,8 @@ fn view_stack_preserves_queries_routes_actions_and_limits_history_to_root() {
     assert!(rt.state.stack.is_empty());
     assert_eq!(rt.state.input.text, "notebook");
     let scores = Frecency::load(path).snapshot(0);
-    assert_eq!(scores.len(), 1);
-    assert_eq!(scores[&root], 1.);
+    assert_eq!(scores.usage_len(), 1);
+    assert_eq!(scores.usage(&root), 1.);
     press(&mut rt, Key::Escape);
     assert!(!rt.state.visible);
 }
@@ -2201,11 +2201,211 @@ fn inline_args_frecency_records_only_the_item() {
     press(&mut rt, Key::Enter);
     // Fixture workers finish the shell's real pending save before returning.
     let saved = std::fs::read_to_string(&path).unwrap();
-    assert!(Frecency::load(path).snapshot(0).contains_key(&item));
+    assert!(Frecency::load(path).snapshot(0).contains_usage(&item));
     assert!(!saved.contains(text));
     assert!(!saved.contains(password));
 }
 
+struct Ranking;
+impl Plugin for Ranking {
+    fn manifest(&self) -> Manifest {
+        Manifest::new("ranking", "Ranking test plugin")
+    }
+    fn start(&self, host: Host) {
+        host.publish(vec![
+            Item::new(
+                "preferred",
+                "Signal",
+                Action::new("Open", Effect::Hud("Opening Signal".to_string())),
+            ),
+            Item::new(
+                "competing",
+                "Slack",
+                Action::new("Open", Effect::Hud("Opening Slack".to_string())),
+            ),
+        ]);
+    }
+}
+
+fn ranking_ref(key: &str) -> ItemRef {
+    ItemRef {
+        plugin: PluginId("ranking"),
+        key: key.into(),
+    }
+}
+
+fn ranking_runtime(path: &std::path::Path) -> rune::Runtime<Shell> {
+    let mut shell = Shell::new(None, vec![Arc::new(Ranking)], vec![]);
+    shell.history = Some(Frecency::load(path));
+    let mut rt = App::new(spec())
+        .with_state(shell)
+        .headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    for _ in 0..3 {
+        rt.frame(0.02);
+    }
+    rt
+}
+
+fn ranking_settle(rt: &mut rune::Runtime<Shell>) {
+    for _ in 0..5 {
+        rt.frame(0.02);
+    }
+}
+
+fn ranking_select(rt: &mut rune::Runtime<Shell>, item: &ItemRef) {
+    let index = rt
+        .state
+        .list
+        .hits
+        .iter()
+        .position(|hit| &hit.item == item)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing {item:?} among {:?}",
+                rt.state
+                    .list
+                    .hits
+                    .iter()
+                    .map(|hit| hit.item.key.as_str().to_owned())
+                    .collect::<Vec<_>>()
+            )
+        });
+    rt.update(|s, _| s.list.index = index);
+}
+
+fn ranking_research(rt: &mut rune::Runtime<Shell>) {
+    rt.update(|s, _| s.request());
+    ranking_settle(rt);
+}
+
+#[test]
+fn root_execution_latches_preferred_item_for_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frecency.json");
+    let mut rt = ranking_runtime(&path);
+    let preferred = ranking_ref("preferred");
+    let competing = ranking_ref("competing");
+    press(&mut rt, Key::Text("sl".into()));
+    ranking_settle(&mut rt);
+    assert_eq!(
+        rt.state.list.hits[0].item, competing,
+        "competing starts first"
+    );
+    assert!(rt.state.list.hits.iter().any(|hit| hit.item == preferred));
+    for activation in 1..=2 {
+        ranking_select(&mut rt, &preferred);
+        press(&mut rt, Key::Enter);
+        ranking_settle(&mut rt);
+        let snapshot = rt.state.history.as_ref().unwrap().snapshot(0);
+        assert_eq!(
+            snapshot.usage(&preferred),
+            f64::from(activation),
+            "usage after activation {activation}"
+        );
+        ranking_research(&mut rt);
+    }
+    let snapshot = rt.state.history.as_ref().unwrap().snapshot(0);
+    assert!(
+        snapshot.affinity(&Query::new("sl"), &preferred) >= sigil_core::AFFINITY_LATCH_THRESHOLD,
+        "affinity latches preferred"
+    );
+    assert_eq!(
+        rt.state.list.hits[0].item, preferred,
+        "latched item at row 0"
+    );
+    assert_eq!(rt.state.list.hits[0].stratum, Stratum::Latched);
+    assert!(
+        rt.state.list.hits[1..]
+            .iter()
+            .any(|hit| hit.item == competing),
+        "competing item remains below latched item"
+    );
+}
+
+#[test]
+fn legacy_v1_history_saves_as_v2_on_next_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frecency.json");
+    let preferred = ranking_ref("preferred");
+    let legacy_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(
+        &path,
+        format!("{{\"ranking/preferred\":{{\"count\":3,\"last_used_unix_secs\":{legacy_ts}}}}}"),
+    )
+    .unwrap();
+    let mut rt = ranking_runtime(&path);
+    assert_eq!(
+        rt.state
+            .history
+            .as_ref()
+            .unwrap()
+            .snapshot(legacy_ts)
+            .usage(&preferred),
+        3.,
+        "legacy v1 usage count preserved on load"
+    );
+    press(&mut rt, Key::Text("sl".into()));
+    ranking_settle(&mut rt);
+    ranking_select(&mut rt, &preferred);
+    press(&mut rt, Key::Enter);
+    ranking_settle(&mut rt);
+    let raw = std::fs::read_to_string(&path).expect("execution saves migrated history");
+    assert!(raw.contains("\"version\":2"), "saved history is v2: {raw}");
+    let reloaded = Frecency::load(&path).snapshot(0);
+    let usage = reloaded.usage(&preferred);
+    assert!(
+        (usage - 4.).abs() < 0.01,
+        "legacy usage plus new execution: {usage}"
+    );
+}
+
+#[test]
+fn root_config_error_row_executes_without_recording_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frecency.json");
+    let mut shell = Shell::new(
+        None,
+        vec![Arc::new(Ranking)],
+        vec!["synthetic config error".into()],
+    );
+    shell.history = Some(Frecency::load(&path));
+    let mut rt = App::new(spec())
+        .with_state(shell)
+        .headless_runtime(SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    ranking_settle(&mut rt);
+    let error_ref = ItemRef {
+        plugin: PluginId("shell"),
+        key: "config/0".into(),
+    };
+    press(&mut rt, Key::Text("sl".into()));
+    ranking_settle(&mut rt);
+    ranking_select(&mut rt, &error_ref);
+    press(&mut rt, Key::Enter);
+    ranking_settle(&mut rt);
+    assert_eq!(
+        rt.state.hud.as_ref().map(|hud| hud.message.as_str()),
+        Some("synthetic config error"),
+        "config error HUD action still runs"
+    );
+    assert!(rt.state.stack.is_empty());
+    let snapshot = rt.state.history.as_ref().unwrap().snapshot(0);
+    assert_eq!(
+        snapshot.usage(&error_ref),
+        0.,
+        "config error records no usage"
+    );
+    assert_eq!(
+        snapshot.affinity(&Query::new("sl"), &error_ref),
+        0.,
+        "config error records no affinity"
+    );
+    assert!(!path.exists(), "config error execution saves no history");
+}
 #[test]
 fn inline_args_dropdown_pointer_toggle_select_and_blur() {
     let mut rt = inline_args_props::runtime();
