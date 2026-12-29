@@ -1,0 +1,97 @@
+namespace sigil_apps
+
+// macOS *.app discovery: real-dir bundles only, never descend into a
+// bundle or through a symlink, unreadable roots skipped, deduped by path.
+
+priv fn listed(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn is_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind == std.sys.FileKind.Dir
+}
+
+priv fn leaf_name(path: str) -> Option<str> {
+    match std.path.file_name_view(path) {
+        .Some(name) => .Some(name.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn is_app_name(name: str) -> bool {
+    name.ends_with(".app") && name.len() > 4
+}
+
+priv fn bundle_title(name: str) -> str {
+    let end: u64 = name.len() - 4
+    name[0..end].clone()
+}
+
+priv fn push_bundle(path: str, name: str, mut seen: Set<str>, mut items: Vec<sigil_core.launcher.Item>) {
+    if seen.insert_str_view(path) {
+        items.push(sigil_core.launcher.Item.new(path, bundle_title(name)))
+    }
+}
+
+priv fn walk_dir(dir: str, mut seen: Set<str>, mut items: Vec<sigil_core.launcher.Item>) needs { std.sys.Fs } {
+    for entry in listed(dir) {
+        if entry.kind == std.sys.FileKind.Symlink {
+            continue
+        }
+        let name: str = entry.name.clone()
+        let child: str = std.path.join(dir, name)
+        if is_app_name(name) {
+            if entry.kind == std.sys.FileKind.Dir {
+                push_bundle(child, name, mut seen, mut items)
+            }
+            continue
+        }
+        if entry.kind == std.sys.FileKind.Dir {
+            walk_dir(child, mut seen, mut items)
+        }
+    }
+}
+
+pub fn scan_roots(roots: [str]) -> Vec<sigil_core.launcher.Item> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let items: Vec<sigil_core.launcher.Item> = []
+    for i in 0..roots.len() {
+        let root: str = roots[i].clone()
+        match leaf_name(root) {
+            .Some(name) => {
+                if is_app_name(name) {
+                    // Explicit bundle root (Finder.app): count it, never descend.
+                    if is_real_dir(root) {
+                        push_bundle(root, name, mut seen, mut items)
+                    }
+                    continue
+                }
+            }
+            .None => {}
+        }
+        if is_real_dir(root) {
+            walk_dir(root, mut seen, mut items)
+        }
+    }
+    items
+}
+
+pub fn scan() -> Vec<sigil_core.launcher.Item> needs { std.sys.Fs, std.sys.Env } {
+    let roots: Vec<str> = []
+    roots.push("/Applications")
+    roots.push("/Applications/Utilities")
+    roots.push("/System/Applications")
+    roots.push("/System/Applications/Utilities")
+    roots.push("/System/Library/CoreServices/Applications")
+    roots.push("/System/Library/CoreServices/Finder.app")
+    match std.sys.home_dir() {
+        .Some(home) => {
+            if !home.is_empty() {
+                roots.push(std.path.join(home, "Applications"))
+            }
+        }
+        .None => {}
+    }
+    scan_roots(roots.view_of())
+}

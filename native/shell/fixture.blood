@@ -1,0 +1,170 @@
+namespace sigil
+
+priv const USAGE: str = "usage: --scene NAME --snap PATH [--size WxH] | --list-scenes"
+priv const MAX_DIM: u64 = 8192u64
+
+priv enum Parsed {
+    List
+    Snap(str, str, u64, u64)
+    Bad(str)
+}
+
+priv struct ArgSlots {
+    list: bool = false
+    scene: Option<str> = .None
+    snap: Option<str> = .None
+    size: Option<str> = .None
+}
+
+priv fn parse_size(text: str) -> Option<(u64, u64)> {
+    let parts: Vec<str> = text.split("x")
+    if parts.len() != 2u64 {
+        return .None
+    }
+    let w_opt: Option<u64> = try std.num.parse_u64(parts[0])
+    let h_opt: Option<u64> = try std.num.parse_u64(parts[1])
+    let .Some(w) = w_opt else { return .None }
+    let .Some(h) = h_opt else { return .None }
+    if w == 0u64 || h == 0u64 || w > MAX_DIM || h > MAX_DIM {
+        return .None
+    }
+    .Some((w, h))
+}
+
+priv fn parse_args(args: [str]) -> Parsed {
+    let slots: ArgSlots = ArgSlots {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--list-scenes" {
+            if slots.list {
+                return .Bad("duplicate --list-scenes")
+            }
+            slots.list = true
+            i += 1u64
+        } else if arg == "--scene" || arg == "--snap" || arg == "--size" {
+            if i + 1u64 >= args.len() || args[i + 1u64].starts_with("--") {
+                return .Bad("missing value for ${arg}")
+            }
+            let value: str = args[i + 1u64].clone()
+            let slot: Option<str> = if arg == "--scene" { slots.scene } else if arg == "--snap" { slots.snap } else { slots.size }
+            if slot.is_some() {
+                return .Bad("duplicate ${arg}")
+            }
+            if arg == "--scene" {
+                slots.scene = .Some(value)
+            } else if arg == "--snap" {
+                slots.snap = .Some(value)
+            } else {
+                slots.size = .Some(value)
+            }
+            i += 2u64
+        } else {
+            return .Bad("unknown argument: ${arg}")
+        }
+    }
+    if slots.list {
+        if slots.scene.is_some() || slots.snap.is_some() || slots.size.is_some() {
+            return .Bad("--list-scenes takes no other arguments")
+        }
+        return .List
+    }
+    let .Some(scene) = slots.scene else { return .Bad("--scene is required") }
+    if scene != "fixture" && scene != "wrapped" && scene != "filtered" {
+        return .Bad("unknown scene: ${scene}")
+    }
+    let .Some(path) = slots.snap else { return .Bad("--snap is required") }
+    if path.is_empty() {
+        return .Bad("--snap path is empty")
+    }
+    let w: u64 = 720u64
+    let h: u64 = 560u64
+    match slots.size {
+        .Some(text) => {
+            match parse_size(text) {
+                .Some((sw, sh)) => {
+                    w = sw
+                    h = sh
+                }
+                .None => return .Bad("invalid --size: ${text} (expected WxH points, 1..8192)")
+            }
+        }
+        .None => {}
+    }
+    .Snap(scene, path, w, h)
+}
+
+priv fn fixture_hits() -> Vec<sigil_core.launcher.Hit> {
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    for title in ["Calendar", "Calculator", "Camera", "Maps", "Mail", "Notes", "Music", "Terminal", "Preview", "Weather"] {
+        hits.push(sigil_core.launcher.Hit.new(sigil_core.launcher.Item.new("/fixtures/${title}.app", title)))
+    }
+    hits
+}
+
+priv fn fixture_panel(scene: str) -> Panel {
+    let panel: Panel = Panel.new()
+    handle(mut panel, .Toggle)
+    match panel.pending {
+        .Some(req) => receive(mut panel, req.generation, fixture_hits())
+        .None => {}
+    }
+    if scene == "wrapped" {
+        handle(mut panel, .Up)
+    } else if scene == "filtered" {
+        handle(mut panel, .Edit("cal"))
+        match panel.pending {
+            .Some(req) => {
+                let catalog: Vec<sigil_core.launcher.Item> = []
+                for hit in fixture_hits() {
+                    catalog.push(hit.item.clone())
+                }
+                receive(mut panel, req.generation, sigil_core.launcher.search(catalog.view_of(), req.query))
+            }
+            .None => {}
+        }
+    }
+    panel
+}
+
+priv fn capture(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    match parse_args(args) {
+        .Bad(msg) => {
+            std.sys.Stdio.eprintln("sigil fixture: ${msg}")
+            std.sys.Stdio.eprintln(USAGE)
+            2u8
+        }
+        .List => {
+            match try std.sys.Stdio.write_out("fixture\nwrapped\nfiltered\n") {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            0u8
+        }
+        .Snap(scene_name, path, w_pt, h_pt) => {
+            let state: Panel = fixture_panel(scene_name)
+            let w: f32 = w_pt.to_f32()
+            let h: f32 = h_pt.to_f32()
+            let sh: ui.Window = ui.Window.open(w, h, "Sigil fixture", .Dark, .Headless {})
+            if !sh.is_open() {
+                std.sys.Stdio.eprintln("sigil fixture: cannot open headless window")
+                return 1u8
+            }
+            defer sh.close()
+            let scene: ui.Scene<Msg> = ui.Scene.open<Msg>(256u64, w, h)
+            scene.prefer(.Instant)
+            let _ = scene.step_host_with(state, mut sh, draw)
+            let _ = scene.eph.focus_to(query_id())
+            let _ = scene.eph.caret_to(query_id(), state.launcher.query().len().to_u32())
+            scene.invalidate()
+            let kind: ui.engine.FrameKind = scene.step_host_with(state, mut sh, draw)
+            let _ = sh.present_offscreen(mut scene, kind, false)
+            if sh.screenshot(path) {
+                0u8
+            } else {
+                std.sys.Stdio.eprintln("sigil fixture: screenshot failed for ${path}")
+                1u8
+            }
+        }
+    }
+}

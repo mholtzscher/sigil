@@ -1,0 +1,54 @@
+namespace sigil
+
+priv enum WorkerRequest {
+    Search { generation: u64, query: str, on_show: bool }
+    Stop
+}
+
+priv enum WorkerReply {
+    Results { generation: u64, hits: Vec<sigil_core.launcher.Hit>, refresh_pending: bool }
+    CatalogChanged
+}
+
+priv const RESCAN_NS: u64 = 60_000_000_000u64
+
+priv fn rescan_due(scanned_at: u64, now: u64, on_show: bool) -> bool {
+    on_show && now >= scanned_at && now - scanned_at > RESCAN_NS
+}
+
+priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let catalog: Vec<sigil_core.launcher.Item> = sigil_apps.scan()
+    let scanned_at: u64 = std.sys.Clock.now()
+    let done: bool = false
+    while !done {
+        let req: WorkerRequest = try { rx.recv()? } catch { std.sync.ChannelClosed {} => WorkerRequest.Stop }
+        match move req {
+            .Stop => {
+                done = true
+            }
+            .Search { generation, query, on_show } => {
+                // Answer from the current catalog first. Only a show whose
+                // scan is more than 60s old then rescans and signals
+                // CatalogChanged, so the UI can refresh its displayed query.
+                let due: bool = rescan_due(scanned_at, std.sys.Clock.now(), on_show)
+                let hits: Vec<sigil_core.launcher.Hit> = sigil_core.launcher.search(catalog.view_of(), query)
+                match reply.send(.Results { generation: generation, hits: move hits, refresh_pending: due }) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        done = true
+                    }
+                }
+                if due && !done {
+                    catalog = sigil_apps.scan()
+                    scanned_at = std.sys.Clock.now()
+                    match reply.send(.CatalogChanged) {
+                        .Ok(()) => {}
+                        .Err(_) => {
+                            done = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

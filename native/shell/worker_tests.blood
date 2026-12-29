@@ -1,0 +1,119 @@
+namespace sigil
+
+priv fn worker_describe(move reply: Option<WorkerReply>) -> (u64, Vec<str>, bool, bool) {
+    match move reply {
+        .Some(.Results { generation, hits, refresh_pending }) => {
+            let titles: Vec<str> = []
+            for i in 0..hits.len() {
+                titles.push(hits[i].item.title.clone())
+            }
+            (generation, titles, refresh_pending, false)
+        }
+        .Some(.CatalogChanged) => (0u64, [], false, true)
+        .None => (u64.MAX, [], false, false)
+    }
+}
+
+priv fn worker_recv(replies: std.sync.Channel<WorkerReply>) -> Option<WorkerReply> {
+    match try replies.recv() {
+        .Ok(reply) => .Some(move reply)
+        .Err(_) => .None
+    }
+}
+
+priv fn worker_no_extra(replies: std.sync.Channel<WorkerReply>) -> bool {
+    match replies.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => true
+        _ => false
+    }
+}
+
+test "worker answers edits from the initial catalog with no catalog signal" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/Applications/Foo.app")?
+        std.sys.Fs.make_dir_all("/Applications/Notes.app")?
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink) }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 3u64, query: "foo", on_show: false })
+            let (gen, titles, refresh_pending, changed) = worker_describe(worker_recv(replies))
+            assert gen == 3u64
+            assert titles == ["Foo"]
+            assert !refresh_pending
+            assert !changed
+            assert worker_no_extra(replies)
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 4u64, query: "", on_show: true })
+            let (gen2, titles2, refresh_pending2, changed2) = worker_describe(worker_recv(replies))
+            assert gen2 == 4u64
+            assert titles2 == ["Foo", "Notes"]
+            assert !refresh_pending2
+            assert !changed2
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "worker show past 60s answers old catalog then signals catalog changed" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/Applications/Foo.app")?
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink) }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "", on_show: false })
+            let first = worker_describe(worker_recv(replies))
+            assert first.0 == 1u64
+            assert first.1 == ["Foo"]
+            assert !first.2
+            assert !first.3
+            std.sys.Clock.Test.advance(std.time.seconds(61i64))
+            let made_new: bool = try { std.sys.Fs.make_dir_all("/Applications/New.app")?; true } catch { std.sys.IoError { .. } => false }
+            assert made_new
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "", on_show: true })
+            let second = worker_describe(worker_recv(replies))
+            assert second.0 == 2u64
+            assert second.1 == ["Foo"]
+            assert second.2
+            assert !second.3
+            let third = worker_describe(worker_recv(replies))
+            assert third.3
+            let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 3u64, query: "new", on_show: false })
+            let fourth = worker_describe(worker_recv(replies))
+            assert fourth.0 == 3u64
+            assert fourth.1 == ["New"]
+            assert !fourth.2
+            assert !fourth.3
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "worker rescan is due only on show at or past 60s" {
+    assert !rescan_due(0u64, 0u64, true)
+    assert !rescan_due(0u64, 59_999_999_999u64, true)
+    assert !rescan_due(0u64, 60_000_000_000u64, true)
+    assert rescan_due(0u64, 60_000_000_001u64, true)
+    assert rescan_due(1_000_000_000u64, 61_000_000_001u64, true)
+    assert !rescan_due(1_000_000_000u64, 61_000_000_000u64, true)
+    assert !rescan_due(1_000_000_000u64, 60_999_999_999u64, true)
+    assert !rescan_due(0u64, 3_600_000_000_000u64, false)
+    assert !rescan_due(100u64, 50u64, true)
+    assert !rescan_due(100u64, 50u64, false)
+}

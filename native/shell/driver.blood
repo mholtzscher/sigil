@@ -1,0 +1,215 @@
+namespace sigil
+
+// Test-only stdin JSON-lines driver over the real shared panel handlers.
+// Fail-closed fixture gate: it only runs when SIGIL_BLOOD_DRIVER is set to
+// an absolute path and HOME holds a .sigil-fixture marker, and then it only
+// scans $HOME/Applications via the real sigil_apps scanner. It never opens
+// a window or launches apps: panel.open_path is consumed and reported as
+// data, and Escape only reports previous_app focus.
+
+@derive(std.Json)
+pub struct DriverInput {
+    pub event: str = ""
+    pub text: str = ""
+    pub generation: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct DriverOutput {
+    pub state: str
+    pub generation: u64
+    pub selected: Option<str>
+    pub launched: Option<str>
+    pub focus: Option<str>
+    pub error: Option<str>
+}
+
+priv fn wire_path(path: str, home: str) -> str {
+    let base: str = if home.ends_with("/") { home.clone() } else { "${home}/" }
+    if path.starts_with(base) {
+        "/${path[base.len()..]}"
+    } else {
+        path.clone()
+    }
+}
+
+priv fn load_catalog() -> Option<Vec<sigil_core.launcher.Item>> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    let .Some(gate) = std.sys.Env.var("SIGIL_BLOOD_DRIVER") else { return .None }
+    if home.is_empty() || !gate.starts_with("/") {
+        return .None
+    }
+    let marker: str = std.path.join(home, ".sigil-fixture")
+    let marked: bool = try { std.sys.Fs.exists(marker)? } catch { std.sys.IoError { .. } => false }
+    if !marked {
+        return .None
+    }
+    let roots: Vec<str> = []
+    roots.push(std.path.join(home, "Applications"))
+    let raw: Vec<sigil_core.launcher.Item> = sigil_apps.scan_roots(roots.view_of())
+    let catalog: Vec<sigil_core.launcher.Item> = []
+    for i in 0..raw.len() {
+        catalog.push(sigil_core.launcher.Item.new(wire_path(raw[i].path, home), raw[i].title))
+    }
+    .Some(catalog)
+}
+
+priv fn snapshot(panel: Panel, move launched: Option<str>, move focus: Option<str>, move error: Option<str>) -> DriverOutput {
+    let state: str = if !panel.launcher.visible() {
+        "hidden"
+    } else if panel.launcher.is_current() {
+        "current"
+    } else {
+        "waiting"
+    }
+    let selected: Option<str> = match panel.launcher.selected_path() {
+        .Some(path) => .Some("apps/${path}")
+        .None => .None
+    }
+    let err: Option<str> = match error {
+        .Some(msg) => .Some(msg.clone())
+        .None => panel.error.clone()
+    }
+    DriverOutput {
+        state: state
+        generation: panel.launcher.generation()
+        selected: selected
+        launched: launched
+        focus: focus
+        error: err
+    }
+}
+
+priv fn take_pending(mut panel: Panel, mut store: Vec<sigil_core.launcher.SearchRequest>) {
+    match std.mem.replace(mut panel.pending, .None) {
+        .Some(req) => store.push(move req)
+        .None => {}
+    }
+}
+
+priv fn apply_event(mut panel: Panel, mut store: Vec<sigil_core.launcher.SearchRequest>, catalog: [sigil_core.launcher.Item], input: DriverInput) -> Option<str> {
+    let was_visible: bool = panel.launcher.visible()
+    if input.event == "reset" {
+        panel = Panel.new()
+        store.clear()
+        return .None
+    }
+    if input.event == "hotkey" {
+        handle(mut panel, .Toggle)
+    } else if input.event == "type" {
+        handle(mut panel, .Edit(input.text.clone()))
+    } else if input.event == "enter" {
+        handle(mut panel, .Accept)
+    } else if input.event == "escape" {
+        handle(mut panel, .Escape)
+        if was_visible {
+            return .Some("previous_app")
+        }
+        return .None
+    } else if input.event == "blur" {
+        handle(mut panel, .Blur)
+    } else if input.event == "up" {
+        handle(mut panel, .Up)
+    } else if input.event == "down" {
+        handle(mut panel, .Down)
+    } else if input.event == "refresh" {
+        match panel.launcher.refresh() {
+            .Some(req) => store.push(move req)
+            .None => {}
+        }
+    } else if input.event == "reply" {
+        let found: Option<u64> = .None
+        for i in 0..store.len() {
+            if found.is_none() && store[i].generation == input.generation {
+                found = .Some(i)
+            }
+        }
+        match found {
+            .Some(at) => {
+                let query: str = store[at].query.clone()
+                let hits: Vec<sigil_core.launcher.Hit> = sigil_core.launcher.search(catalog, query)
+                let kept: Vec<sigil_core.launcher.SearchRequest> = []
+                for j in 0..store.len() {
+                    if j != at {
+                        kept.push(sigil_core.launcher.SearchRequest { generation: store[j].generation, query: store[j].query.clone() })
+                    }
+                }
+                store = kept
+                receive(mut panel, input.generation, move hits)
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn process_line(mut panel: Panel, mut store: Vec<sigil_core.launcher.SearchRequest>, catalog: [sigil_core.launcher.Item], line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let focus: Option<str> = .None
+    let decode_error: Option<str> = .None
+    match try std.json.decode<DriverInput>(line) {
+        .Ok(input) => {
+            focus = apply_event(mut panel, mut store, catalog, input)
+        }
+        .Err(bad) => {
+            decode_error = .Some(bad.format())
+        }
+    }
+    take_pending(mut panel, mut store)
+    let launched: Option<str> = std.mem.replace(mut panel.open_path, .None)
+    let out: DriverOutput = snapshot(panel, move launched, move focus, move decode_error)
+    let text: str = std.json.encode(out)
+    std.sys.Stdio.write_out("${text}\n")?
+}
+
+priv fn newline_at(buf: std.bytes.Bytes) -> Option<u64> {
+    for i in 0..buf.len() {
+        if buf.byte(i) == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn run_driver() -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let .Some(catalog) = load_catalog() else {
+        std.sys.Stdio.eprintln("sigil driver: refusing non-fixture HOME (need SIGIL_BLOOD_DRIVER and .sigil-fixture)")
+        return false
+    }
+    let panel: Panel = Panel.new()
+    let store: Vec<sigil_core.launcher.SearchRequest> = []
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while true {
+        let n: u64 = std.sys.Stdio.read_in(mut buf)?
+        if n == 0u64 {
+            if !buf.is_empty() {
+                let line: str = buf.to_str()?
+                buf.clear()
+                if !line.trim().is_empty() {
+                    process_line(mut panel, mut store, catalog.view_of(), line)?
+                }
+            }
+            break
+        }
+        loop {
+            match newline_at(buf) {
+                .Some(at) => {
+                    let line: str = buf.to_str_range(0u64, at)?
+                    buf.consume(at + 1u64)
+                    if !line.trim().is_empty() {
+                        process_line(mut panel, mut store, catalog.view_of(), line)?
+                    }
+                }
+                .None => break
+            }
+        }
+    }
+    true
+}
+
+namespace sigil.driver
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        if sigil.run_driver()? { 0u8 } else { 1u8 }
+    }
+}

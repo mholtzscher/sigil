@@ -1,0 +1,230 @@
+namespace sigil
+
+priv const PANEL_W: f32 = 720.0
+priv const PANEL_H: f32 = 560.0
+
+priv fn panel_spec(visible: bool) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .FloatingPanel {
+            size: ui.Size.new(PANEL_W, PANEL_H)
+            focus: .NonActivating
+            close: .Hide
+            visible: visible
+        }
+    }
+}
+
+priv fn live_shell(s: Panel, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Sigil", panel_spec(s.launcher.visible() && !s.place_pending))
+    sh.on_close(Msg.Blur)
+    sh.on_change { _w => Msg.Poll }
+    sh.on_quit(Msg.Quit)
+    if s.awaiting {
+        sh.every("poll", std.time.millis(25i64), Msg.Poll)
+    }
+}
+
+priv fn live_draw(_id: ui.app.Main, s: Panel, mut v: ui.View<Msg>) {
+    draw(s, mut v)
+}
+
+priv fn live_on(mut s: Panel, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let quitting: bool = msg is .Quit
+    let toggling: bool = msg is .Toggle
+    handle(mut s, move msg)
+    if quitting {
+        cmds.quit()
+    } else if toggling && s.launcher.visible() {
+        cmds.focus(query_id())
+    }
+}
+
+// Cocoa origins are bottom-left: top-centre means y = vis.y + vis.h - PANEL_H.
+priv fn place_panel(mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost } {
+    let placed: bool = false
+    let found: bool = r.with_window(ui.app.MAIN, { mut w =>
+        match w.display_at_pointer() {
+            .Some(dm) => {
+                let shown: ui.Rect = dm.visible_rect()
+                let x: f32 = if shown.w > PANEL_W { shown.x + (shown.w - PANEL_W) / 2.0 } else { shown.x }
+                let y: f32 = if shown.h > PANEL_H { shown.y + shown.h - PANEL_H } else { shown.y }
+                placed = w.set_panel_origin(x, y)
+            }
+            .None => {}
+        }
+    })
+    found && placed
+}
+
+priv fn hide_host(mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let _ = r.with_window(ui.app.MAIN, { mut w =>
+        let _ = w.set_visible(false)
+    })
+}
+
+priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+
+    r.sh.window_with(ui.app.MAIN, "Sigil", panel_spec(false))
+    r.reconcile_windows()
+    if !r.is_open(ui.app.MAIN) {
+        std.sys.Stdio.eprintln("sigil: could not open launcher panel")
+        return 1u8
+    }
+    let host_handle: u64 = 0u64
+    let dock_ok: bool = false
+    let booted: bool = r.with_window(ui.app.MAIN, { mut w =>
+        dock_ok = w.set_dock_icon_visible(false)
+        host_handle = w.host_handle()
+    })
+    if !booted {
+        std.sys.Stdio.eprintln("sigil: could not open launcher panel")
+        return 1u8
+    }
+    if !sigil_host.Hotkey.register(host_handle, ui.engine.EV_HOTKEY) {
+        std.sys.Stdio.eprintln("sigil: could not register global hotkey Ctrl+Option+Shift+Space")
+        return 1u8
+    }
+    defer {
+        let _gone: bool = sigil_host.Hotkey.unregister()
+    }
+    if !dock_ok {
+        std.sys.Stdio.eprintln("sigil: could not hide Dock icon")
+    }
+
+    let panel: Panel = Panel.new()
+    scope {
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        let saw_focus: bool = false
+        let expected: u64 = 0u64
+        let worker = fork { worker_loop(requests, reply_sink) }
+
+        let cont: bool = true
+        while cont {
+            cont = r.next(mut panel, live_shell, live_draw, live_on)
+            let changed: bool = false
+
+            // Capture the show before clearing place_pending: the pending
+            // search consumed below is this show's PanelShown search.
+            let on_show: bool = panel.place_pending
+            if on_show {
+                panel.place_pending = false
+                if !place_panel(mut r) {
+                    std.sys.Stdio.eprintln("sigil: could not place panel")
+                }
+                saw_focus = false
+                changed = true
+            }
+
+            // Blur guard. panel_has_key_focus reads true while the window
+            // is physically hidden, so never arm or judge it on the
+            // placement turn; afterwards, losing focus hides.
+            if !on_show && panel.launcher.visible() {
+                let focused: bool = false
+                let probed: bool = r.with_window(ui.app.MAIN, { mut w =>
+                    focused = w.panel_has_key_focus()
+                })
+                if probed {
+                    if focused {
+                        saw_focus = true
+                    } else if saw_focus {
+                        handle(mut panel, .Blur)
+                        saw_focus = false
+                        changed = true
+                    }
+                }
+            }
+            if !panel.launcher.visible() {
+                saw_focus = false
+            }
+
+            // Drain every reply in order; receive() drops stale generations.
+            let draining: bool = true
+            while draining {
+                match replies.try_recv() {
+                    .Ok(reply) => {
+                        changed = true
+                        match move reply {
+                            .Results { generation, hits, refresh_pending } => {
+                                if expected > 0u64 {
+                                    expected -= 1u64
+                                }
+                                if refresh_pending {
+                                    expected += 1u64
+                                }
+                                receive(mut panel, generation, move hits)
+                            }
+                            .CatalogChanged => {
+                                if expected > 0u64 {
+                                    expected -= 1u64
+                                }
+                                if panel.launcher.visible() {
+                                    match panel.launcher.refresh() {
+                                        .Some(req) => {
+                                            panel.pending = .Some(move req)
+                                            on_show = false
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        draining = false
+                    }
+                }
+            }
+
+            let opened: Option<str> = std.mem.replace(mut panel.open_path, .None)
+            match move opened {
+                .Some(path) => {
+                    hide_host(mut r)
+                    if sigil_host.open_app(path) {
+                        panel.error = .None
+                    } else {
+                        panel.error = .Some("Could not open the selected app")
+                        std.sys.Stdio.eprintln("sigil: could not open the selected app")
+                    }
+                    changed = true
+                }
+                .None => {}
+            }
+
+            let pending: Option<sigil_core.launcher.SearchRequest> = std.mem.replace(mut panel.pending, .None)
+            match move pending {
+                .Some(req) => {
+                    match request_sink.send(.Search { generation: req.generation, query: req.query.clone(), on_show: on_show }) {
+                        .Ok(()) => {
+                            expected += 1u64
+                        }
+                        .Err(_) => {
+                            panel.error = .Some("Search worker stopped")
+                        }
+                    }
+                    changed = true
+                }
+                .None => {}
+            }
+
+            panel.awaiting = expected > 0u64
+            if changed {
+                r.invalidate(ui.app.MAIN)
+                r.wake_now()
+            }
+        }
+
+        let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+        std.tasks.Task.join_ok(move worker)
+        std.sync.Sink.release(move request_sink)
+        std.sync.Channel.release(move requests)
+        std.sync.Sink.release(move reply_sink)
+        std.sync.Channel.release(move replies)
+    }
+    0u8
+}

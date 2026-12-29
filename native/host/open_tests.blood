@@ -1,0 +1,103 @@
+namespace sigil_host
+
+// A Process layer that records the command open_app built, so tests assert
+// the observable program and argv instead of trusting a mock's success.
+// "/bad/Bad.app" exits 1 and any path containing "iofail" fails to spawn.
+
+priv struct Recorded {
+    pub program: str
+    pub args: Vec<str>
+}
+
+priv layer CapturingProcess(move box: std.sync.Shared<std.sync.Mutex<Recorded>>): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let bad: bool = cmd.args.contains("/bad/Bad.app")
+        let iofail: bool = cmd.args.contains("/bad/iofail.app")
+        std.sync.Shared.with_mutex<Recorded, ()>(box, |mut r: Recorded| {
+            r.program = cmd.program.clone()
+            r.args = cmd.args.clone()
+        })
+        if iofail {
+            fail std.sys.io(std.sys.IoKind.NotFound, cmd.program)
+        }
+        let code: u8 = if bad { 1 } else { 0 }
+        std.sys.Output { status: std.sys.Exit.Code { code }, stdout: "", stderr: "" }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 {
+        1
+    }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() {
+        ()
+    }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+priv fn record_box() -> std.sync.Shared<std.sync.Mutex<Recorded>> {
+    std.sync.Shared.new_mutex<Recorded>(Recorded { program: "", args: [] })
+}
+
+priv fn snapshot(box: std.sync.Shared<std.sync.Mutex<Recorded>>) -> (str, Vec<str>) {
+    std.sync.Shared.with_mutex<Recorded, (str, Vec<str>)>(box, |mut r: Recorded| (r.program.clone(), r.args.clone()))
+}
+
+test "open_app runs /usr/bin/open with the path as its only argv" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert open_app("/Applications/Foo Bar.app")
+        let (program, args) = snapshot(box)
+        assert program == "/usr/bin/open"
+        assert args == ["/Applications/Foo Bar.app"]
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "open_app passes shell metacharacters through as one argv entry" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert open_app("/tmp/Foo'; rm -rf ~.app")
+        let (program, args) = snapshot(box)
+        assert program == "/usr/bin/open"
+        assert args == ["/tmp/Foo'; rm -rf ~.app"]
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "open_app reports a nonzero exit and a spawn failure as false" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert open_app("/bad/Bad.app") == false
+        assert open_app("/bad/iofail.app") == false
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "open_app refuses an empty path without running anything" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert open_app("") == false
+        let (program, args) = snapshot(box)
+        assert program == ""
+        assert args.len() == 0
+    }
+    std.sync.Shared.release_mutex(move box)
+}
