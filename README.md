@@ -54,8 +54,10 @@ On macOS 14 or later, choose **Full Access**. Sigil needs this permission to rea
 synced to Apple Calendar. It never edits events. If you denied access, change it in
 **System Settings → Privacy & Security → Calendars**.
 
-While Sigil is running and the launcher is hidden, a small top-center popup reminds you one
-minute before a meeting starts; it does not steal focus and never asks for calendar permission.
+While Sigil is running and the launcher is hidden, a small popup reminds you one minute
+before a meeting starts. Its center lies one-third of the way down the full display
+under your pointer when it opens, centered horizontally. It does not steal focus and
+never asks for calendar permission.
 In **Settings → Calendar**, choose **Off**, **At start**, **30 seconds**, **1 minute**, **2 minutes**,
 **5 minutes**, or **10 minutes** (the default is 1 minute); or set `reminder_seconds = "60"` in
 `[plugins.calendar]` in `config.toml`. An invalid value turns Calendar off until you fix it.

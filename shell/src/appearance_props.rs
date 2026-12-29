@@ -108,7 +108,7 @@ fn appearance_steps_preserve_state_and_restyling_overlays() {
         rt.state.toast = Some(toast_handle.clone());
         rt.state.popup = Some(popup_handle.clone());
         toast::Toast::show(&toast_handle, "Quicklink saved".into());
-        popup::Popup::show(&popup_handle, popup_meeting(), false, false);
+        popup::Popup::show(&popup_handle, popup_meeting(), false, false, true);
         macro_rules! drain {
             () => {{
                 toast_host.app.drain_updates();
@@ -164,8 +164,8 @@ fn appearance_steps_preserve_state_and_restyling_overlays() {
                     toast::Toast::dismiss(&toast_handle);
                 }
                 Popup(0) => {
+                    popup::Popup::show(&popup_handle, popup_meeting(), false, false, !popup_on);
                     popup_on = true;
-                    popup::Popup::show(&popup_handle, popup_meeting(), false, false);
                 }
                 Popup(_) => {
                     popup_on = false;

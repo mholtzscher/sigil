@@ -1,4 +1,5 @@
-//! A non-focus-stealing top-center reminder for an imminent meeting.
+//! A non-focus-stealing reminder for an imminent meeting, centered
+//! horizontally at one third of the display height under the pointer.
 use crate::{
     Shell,
     calendar::Reminder,
@@ -10,6 +11,51 @@ use rune::{
     spacer, text, tok::type_,
 };
 use sigil_core::ItemKey;
+
+/// Reminder size in points, shared by production placement and fixture scenes.
+pub(crate) const SIZE: (f32, f32) = (430., 144.);
+const DEFAULT_MARGIN: f32 = 16.;
+
+/// Top margin that centers the reminder vertically at one third of a screen
+/// `screen_height` points tall, clamped so the margin is never negative.
+pub(crate) fn top_margin(screen_height: f32) -> f32 {
+    (screen_height / 3. - SIZE.1 / 2.).max(0.)
+}
+
+/// Index of the display whose half-open bounds `[x, x + w) x [y, y + h)`
+/// contain `point` (top-down), so a shared edge belongs to the display below
+/// or right of it.
+#[cfg(any(target_os = "macos", test))]
+fn display_index_at(bounds: &[[f64; 4]], point: (f64, f64)) -> Option<usize> {
+    bounds.iter().position(|[x, y, w, h]| {
+        point.0 >= *x && point.0 < x + w && point.1 >= *y && point.1 < y + h
+    })
+}
+
+/// Display target and top margin from one pointer sample, resetting to the
+/// defaults when no display contains the pointer.
+#[cfg(target_os = "macos")]
+fn pointer_placement() -> (DisplayTarget, f32) {
+    let fallback = (DisplayTarget::UnderPointer, DEFAULT_MARGIN);
+    if !rune_objc::foundation::NSThread::is_main_thread() {
+        return fallback;
+    }
+    let displays = rune::displays();
+    let bounds: Vec<[f64; 4]> = displays.iter().map(|d| d.native_bounds()).collect();
+    let mouse = rune_objc::app_kit::NSEvent::mouse_location();
+    let primary = displays.iter().position(|d| d.primary).unwrap_or(0);
+    let Some(primary_height) = bounds.get(primary).map(|b| b[3]) else {
+        return fallback;
+    };
+    let point = (mouse.x, primary_height - mouse.y);
+    let Some(index) = display_index_at(&bounds, point) else {
+        return fallback;
+    };
+    let Some(id) = displays.get(index).and_then(|d| d.id.clone()) else {
+        return fallback;
+    };
+    (DisplayTarget::Id(id), top_margin(bounds[index][3] as f32))
+}
 
 fn subtitle(meeting: &Reminder) -> String {
     let t = LocalTime::at(meeting.start.saturating_mul(1000));
@@ -152,10 +198,10 @@ pub(crate) struct Popup {
 impl Popup {
     pub fn install(app: &mut App<Shell>, shell: AppHandle<Shell>) -> OverlayHandle<Popup> {
         app.overlay(
-            OverlaySpec::new("sigil-reminder", (430., 144.), Self::view)
+            OverlaySpec::new("sigil-reminder", SIZE, Self::view)
                 .edge(ScreenEdge::Top)
                 .align(Align::Center)
-                .margin(16.)
+                .margin(DEFAULT_MARGIN)
                 .options(OverlayOptions {
                     display: DisplayTarget::UnderPointer,
                     keys: KeyPolicy::None,
@@ -190,12 +236,26 @@ impl Popup {
         handle.update(move |s, _| s.theme = theme);
     }
 
-    pub fn show(handle: &OverlayHandle<Popup>, meeting: Reminder, busy: bool, failed: bool) {
+    pub fn show(
+        handle: &OverlayHandle<Popup>,
+        meeting: Reminder,
+        busy: bool,
+        failed: bool,
+        opening: bool,
+    ) {
         if handle.availability() == Availability::Unavailable {
             return;
         }
         handle.update(move |s, _| s.offer = Some((meeting, busy, failed)));
-        handle.show();
+        if opening {
+            #[cfg(target_os = "macos")]
+            {
+                let (display, margin) = pointer_placement();
+                handle.set_display(display);
+                handle.place(ScreenEdge::Top, margin);
+            }
+            handle.show();
+        }
     }
 
     pub fn hide(handle: &OverlayHandle<Popup>) {
@@ -268,6 +328,68 @@ mod tests {
                 );
             },
         )
+        .slow_case_ms(Some(10_000))
+        .total_generation_timeout_ms(Some(120_000))
+        .check();
+    }
+
+    #[tear_pbt::test]
+    fn top_margin_centers_reminder_at_a_third_of_screen_height() {
+        use tear_pbt::prelude::*;
+        let heights = gens::one_of([
+            gens::i64_range(100..=5000),
+            gens::constant_from([100, 200, 215, 216, 217, 432]),
+        ]);
+        property(heights, |_, height| {
+            let height = height as f32;
+            let margin = top_margin(height);
+            assert!(
+                margin >= 0. && margin.is_finite(),
+                "margin {margin} for height {height}"
+            );
+            let center = margin + SIZE.1 / 2.;
+            if height >= SIZE.1 * 1.5 {
+                // Unclamped: distance below the center is twice the distance above it.
+                assert!(
+                    ((height - center) - 2. * center).abs() < 0.01,
+                    "center {center} for height {height}"
+                );
+            } else {
+                assert_eq!(margin, 0., "clamped margin for height {height}");
+            }
+        })
+        .slow_case_ms(Some(10_000))
+        .total_generation_timeout_ms(Some(120_000))
+        .check();
+    }
+
+    #[tear_pbt::test]
+    fn display_index_at_selects_by_half_open_bounds() {
+        use tear_pbt::prelude::*;
+        let heights = gens::tuple((gens::i64_range(100..=2000), gens::i64_range(100..=2000)));
+        property(heights, |_, (upper, lower)| {
+            let (upper, lower) = (upper as f64, lower as f64);
+            // Stacked displays sharing the edge y == upper, of differing heights:
+            // the upper spans y in [0, upper), the lower [upper, upper + lower).
+            let bounds = [[0., 0., 1000., upper], [0., upper, 500., lower]];
+            let cases = [
+                ((0., 0.), Some(0)),
+                ((999., upper - 1.), Some(0)),
+                ((0., upper), Some(1)),
+                ((499., upper + lower - 1.), Some(1)),
+                ((500., upper), None),
+                ((999., upper), None),
+                ((0., upper + lower), None),
+                ((-1., 0.), None),
+            ];
+            for (point, expected) in cases {
+                assert_eq!(
+                    display_index_at(&bounds, point),
+                    expected,
+                    "point {point:?} for heights ({upper}, {lower})"
+                );
+            }
+        })
         .slow_case_ms(Some(10_000))
         .total_generation_timeout_ms(Some(120_000))
         .check();
