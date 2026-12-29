@@ -426,7 +426,7 @@ impl Preferences {
     fn select(&mut self, i: usize, tx: &mut Tx) {
         self.leave();
         self.page = i;
-        self.refresh_ssh_status();
+        self.refresh_status(desktop::StatusRefresh::PageSelected);
         self.notice = None;
         tx.scroll_to_y("settings-body", 0.);
     }

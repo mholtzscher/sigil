@@ -216,19 +216,20 @@ pub(super) fn github_settings(
     settings
 }
 
+// Conflict manifests and tests use an inert key source, never the user's vault.
 pub(super) fn plugin(
     config: &mut Config,
     id: &'static str,
     secret: Option<&str>,
 ) -> Arc<dyn Plugin> {
-    plugin_with_keys(config, id, secret, None)
+    plugin_with_keys(config, id, secret, Arc::new(String::new()))
 }
 
 pub(super) fn plugin_with_keys(
     config: &mut Config,
     id: &'static str,
     secret: Option<&str>,
-    keys: Option<Arc<dyn sigil_message::KeySource>>,
+    keys: Arc<dyn sigil_message::KeySource>,
 ) -> Arc<dyn Plugin> {
     if !config.enabled(id) {
         return Arc::new(Disabled(id));
@@ -246,21 +247,14 @@ pub(super) fn plugin_with_keys(
         "processes" => return Arc::new(crate::Processes::new()),
         "devtools" => {
             if let Some(settings) = config.devtools.take() {
-                let devtools = crate::DevTools::new(settings);
-                let devtools = match keys {
-                    Some(keys) => devtools.with_message_keys(keys),
-                    None => devtools,
-                };
-                return Arc::new(devtools);
+                return Arc::new(crate::DevTools::with_message_keys(settings, keys));
             }
         }
         "clipboard" => {
             let settings = std::mem::take(&mut config.clipboard);
-            let clipboard = match keys {
-                Some(keys) => sigil_clipboard::Clipboard::with_message_keys(settings, keys),
-                None => sigil_clipboard::Clipboard::new(settings),
-            };
-            return Arc::new(clipboard);
+            return Arc::new(sigil_clipboard::Clipboard::with_message_keys(
+                settings, keys,
+            ));
         }
         "gif" => {
             if let Some(mut settings) = config.gif.take() {
@@ -530,7 +524,7 @@ impl Store {
                 &mut config,
                 page,
                 key.as_ref().map(|k| k.as_str()),
-                Some(Arc::new(self.clone())),
+                Arc::new(self.clone()),
             )
         });
         let calendar_prompt = enabling && config.enabled("calendar") && config.calendar.is_some();

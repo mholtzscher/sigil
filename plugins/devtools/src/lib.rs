@@ -19,6 +19,7 @@ use sigil_core::{
     Command, CommandId, Effect, Host, Icon, Manifest, Outcome, Payload, Plugin, View,
     settings::{FieldKind, SettingField, SettingValue, SettingsSchema},
 };
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -52,7 +53,7 @@ impl Default for Config {
 
 pub struct DevTools {
     config: Config,
-    message_keys: std::sync::Arc<dyn sigil_message::KeySource>,
+    message_keys: Arc<dyn sigil_message::KeySource>,
 }
 
 impl Default for DevTools {
@@ -63,19 +64,19 @@ impl Default for DevTools {
 
 impl DevTools {
     pub fn new(config: Config) -> Self {
-        let message_keys: std::sync::Arc<dyn sigil_message::KeySource> =
-            std::sync::Arc::new(config.ssh_key_path.clone());
+        let keys = Arc::new(config.ssh_key_path.clone());
+        Self::with_message_keys(config, keys)
+    }
+
+    /// Resolve the decryption key from `message_keys` instead of `config.ssh_key_path`.
+    pub fn with_message_keys(
+        config: Config,
+        message_keys: Arc<dyn sigil_message::KeySource>,
+    ) -> Self {
         Self {
             config,
             message_keys,
         }
-    }
-
-    /// Inject the live key source (e.g. the shell vault provider),
-    /// overriding the configured `ssh_key_path` string source.
-    pub fn with_message_keys(mut self, keys: std::sync::Arc<dyn sigil_message::KeySource>) -> Self {
-        self.message_keys = keys;
-        self
     }
 }
 
