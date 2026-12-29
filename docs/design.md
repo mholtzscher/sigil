@@ -878,12 +878,16 @@ dev. A feed 404 means no release yet. Failures retry after one minute, doubling 
 an hour. In `[updates]`, `check = false` leaves manual checks available. Debug builds,
 fixtures, headless scenes and `SIGIL_DISABLE_UPDATES=1` skip all checks.
 
-On macOS, new script installs prefer `/Applications/Sigil.app` when `/Applications` is writable,
-otherwise `~/Applications/Sigil.app`; the installer never prompts for administrator privileges or
-knowingly overwrites an unrelated app. A shared `/Applications` bundle is visible to all accounts, but
-the receipt (`~/Library/Application Support/sigil/install.json`) is per-account. Sigil can update itself
-only when its installation path matches its account's receipt; existing script installs stay at their
-recorded path and update in place. Other copies link to the release page. Sigil verifies size, SHA-256
+On macOS, new script installs prefer a writable, free `/Applications/Sigil.app`, otherwise
+`~/Applications/Sigil.app`. The installer never prompts for administrator privileges or knowingly
+overwrites an unrelated app. A shared `/Applications` bundle is visible to all accounts, but the receipt
+(`~/Library/Application Support/sigil/install.json`) is per-account. Sigil can update itself only when its
+installation path matches its account's receipt. Self-updates stay at that recorded path. Rerunning
+`install.sh` may migrate a validated, receipt-backed current-user `~/Applications/Sigil.app` to a
+writable, free `/Applications/Sigil.app`, with no duplicate or overwrite. Settings are preserved, the
+receipt is updated, and Launch at Login is restored if it was enabled. macOS may require approval again;
+failure rolls back. Migration requires a release with the login helper. Older downloads install in place
+instead. Other copies link to the release page. Sigil verifies size, SHA-256
 and Ed25519 signature before staging each download in a unique cache directory. Failed checks
 preserve the last offer. Restart installs and relaunches on a worker; normal quit
 installs synchronously. macOS swaps bundles. Linux switches `current` and relies on
