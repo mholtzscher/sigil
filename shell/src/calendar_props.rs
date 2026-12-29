@@ -639,16 +639,42 @@ fn permission_lifecycle() {
     .check();
 }
 
+pub(super) fn reminder_tree(shell: &mut Shell) -> impl FnMut() -> String + use<> {
+    let mut app = App::new(spec());
+    let handle = app.handle();
+    shell.popup = Some(popup::Popup::install(&mut app, handle));
+    let mut overlay = app.overlays.pop().unwrap().into_overlay_host();
+    move || {
+        overlay.app.drain_updates();
+        overlay.app.frame_split(0., 0.02);
+        format!("{:?}", overlay.app.rt().accessibility_json())
+    }
+}
+
 #[tear_pbt::test]
 fn timer_refresh() {
+    use Invalidation::*;
+    #[derive(Clone, Copy, Debug)]
+    enum Invalidation {
+        Revoke,
+        Fail,
+        Stop,
+        Replace,
+    }
     let runtime = runtime();
-    property(gens::vec(gens::bool(), 1..=5), |_, overlaps| {
-        let fake = Arc::new(Fake::new());
+    let overlaps = gens::vec(gens::bool(), 1..=5);
+    let invalidate = gens::constant_from([Revoke, Fail, Stop, Replace]);
+    property((overlaps, invalidate), |_, (overlaps, change)| {
+        let mut provider = Fake::new();
+        provider.epoch += 300; // Review starts now.
+        let fake = Arc::new(provider);
         fake.feed.lock().unwrap().empty = true;
         let calendar = Arc::new(Calendar::new(fake.clone(), Default::default()));
         let mut shell = Shell::new(None, vec![calendar.clone()], vec![]);
         shell.calendar = Some(calendar.clone());
         let (jobs, timers) = queues(&shell);
+        let mut tree = reminder_tree(&mut shell);
+        let mut visible = || tree().contains("Review");
         let mut rt = runtime.borrow_mut();
         setup(&mut rt, shell);
         settle(&mut rt, &jobs);
@@ -666,12 +692,14 @@ fn timer_refresh() {
         assert_eq!(calendar.rows(&Query::new("")).len(), 2);
         // The hidden snapshot is not projected into the root list.
         check(&rt.state, false);
+        assert!(visible());
         // Showing projects the cached rows before the fresh PanelShown
         // read (still queued) completes.
         rt.state.shown();
         assert_eq!(reads(&fake), expected);
         check(&rt.state, true);
         settle(&mut rt, &jobs);
+        assert!(!visible());
         expected += 1;
         assert_eq!(reads(&fake), expected);
         rt.state.visible = false;
@@ -690,11 +718,38 @@ fn timer_refresh() {
             assert_eq!(reads(&fake), expected);
             assert_eq!(calendar.rows(&Query::new("")).len(), 2);
             assert!(!rt.state.visible);
+            assert!(visible());
         }
         // Exactly one 60s successor remains, including after an overlap.
-        let (delay, _) = timers.try_recv().expect("missing timer successor");
+        let (delay, fire) = timers.try_recv().expect("missing timer successor");
         assert_eq!(delay, Duration::from_secs(60));
         assert!(timers.try_recv().is_err());
+
+        // Hold the old read until after replacement or revocation.
+        let old = calendar.reminders().remove(0);
+        fire();
+        let pending = jobs.try_recv().unwrap();
+        match change {
+            Revoke => fake.feed.lock().unwrap().access = Some(Access::Denied),
+            Fail => fake.feed.lock().unwrap().fail = true,
+            Stop => calendar.stop(),
+            Replace => {
+                fake.feed.lock().unwrap().empty = true;
+                let next = Arc::new(Calendar::new(fake.clone(), Default::default()));
+                rt.state.registry.replace(next.clone()).unwrap();
+                rt.state.calendar = Some(next);
+            }
+        }
+        settle(&mut rt, &jobs);
+        assert_eq!(visible(), matches!(change, Fail), "{change:?} before read");
+        let before = reads(&fake);
+        pending();
+        settle(&mut rt, &jobs);
+        assert_eq!(reads(&fake), before + usize::from(matches!(change, Fail)));
+        assert!(!visible(), "{change:?} after read");
+        rt.update(|s, tx| s.reminder_action(old.key, Some(old.links[0].0.clone()), tx));
+        rt.frame(0.02);
+        assert!(rt.take_url_requests().is_empty());
     })
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
