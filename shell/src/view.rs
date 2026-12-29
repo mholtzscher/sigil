@@ -44,33 +44,33 @@ fn key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(s.layout(), Layout::Form(_)) {
         return s.form_key(0, ev, tx);
     }
-    if !s.streamer
-        && s.stack.last().is_some_and(Frame::is_history)
-        && let Some(selection) = tx.text_selection()
-        && ShortcutKey::capture(ev, tx).matches("cmd+c")
-    {
-        // A user selection should reach the normal clipboard watcher, unlike Copy/Paste effects.
-        let generation = s.generation;
-        tx.copy_then(
-            selection.text().to_owned(),
-            move |s: &mut Shell, result, tx| {
-                if s.visible && s.generation == generation {
-                    let message = match result {
-                        Ok(()) => "Copied",
-                        Err(rune::CopyError::Superseded) => return,
-                        Err(_) => "Clipboard write failed",
-                    };
-                    s.feedback(message.into(), crate::effects::Hide::Never, tx);
-                }
-            },
-        );
-        return true;
-    }
     let chip = matches!(s.query_mode, QueryMode::Chip { .. });
-    if chip {
+    let preview = tx
+        .text_selection()
+        .filter(|_| !s.streamer && s.stack.last().is_some_and(Frame::is_history));
+    if chip || preview.is_some() {
         let shortcut = ShortcutKey::capture(ev, tx);
+        let copy = shortcut.matches("cmd+c");
+        if copy && let Some(selection) = preview {
+            // A user selection should reach the normal clipboard watcher, unlike Copy/Paste effects.
+            let generation = s.generation;
+            tx.copy_then(
+                selection.text().to_owned(),
+                move |s: &mut Shell, result, tx| {
+                    if s.visible && s.generation == generation {
+                        let message = match result {
+                            Ok(()) => "Copied",
+                            Err(rune::CopyError::Superseded) => return,
+                            Err(_) => "Clipboard write failed",
+                        };
+                        s.feedback(message.into(), crate::effects::Hide::Never, tx);
+                    }
+                },
+            );
+            return true;
+        }
         let cut = shortcut.matches("cmd+x");
-        if cut || shortcut.matches("cmd+c") {
+        if chip && (copy || cut) {
             s.copy_chip_input(cut, tx);
             return true;
         }
