@@ -46,6 +46,27 @@ On macOS 14 or later, choose **Full Access**. Sigil needs this permission to rea
 synced to Apple Calendar. It never edits events. If you denied access, change it in
 **System Settings → Privacy & Security → Calendars**.
 
+While Sigil is running and the launcher is hidden, a small top-center popup reminds you one
+minute before a meeting starts. It does not steal focus, and it never asks for calendar
+permission on its own. In **Settings → Calendar**, choose **Off**, **At start**, **30 seconds**,
+**1 minute**, **2 minutes**, **5 minutes**, or **10 minutes** (the default is 1 minute). Or set
+it in `config.toml`:
+
+```toml
+[plugins.calendar]
+enabled = true
+reminder_seconds = "60" # default; "off", "0", "30", "120", "300", and "600" are also valid
+```
+
+An invalid `reminder_seconds` value turns Calendar off until you fix it.
+
+The popup shows one meeting at a time, until the meeting ends or five minutes after it starts,
+whichever comes first. Join its only link directly, or choose a provider link when there are
+several. Opening the launcher hides the popup without dismissing the meeting; it comes back when
+you close the launcher, if it is still due. Dismissing it hides it for that meeting only; later
+meetings still remind you. Streamer mode hides the popup, as does losing calendar access. Sigil
+never logs meeting links or records meeting joins.
+
 Open Sigil to see ongoing calls first, followed by meetings starting in the next 30 minutes.
 Each meeting gets one row, even when its invitation contains several call links.
 
@@ -57,7 +78,7 @@ Press Enter on a meeting with one call link to open that link. If a meeting has 
 call links, Enter opens the Actions picker instead. Use Up/Down to choose a link and
 Enter to open it. Press Escape to close the picker and return to the meeting with your
 typed query preserved. Links from the same provider are numbered. Streamer mode hides
-meeting rows and the picker.
+meeting rows, the picker, and the reminder popup.
 
 ## GitHub
 

@@ -62,6 +62,32 @@ pub struct Meeting {
     id: String,
 }
 
+/// Stable per-occurrence identity derived only from the event id and start.
+/// Opaque: fields are private and it is intentionally not `Debug`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct MeetingIdentity {
+    id: String,
+    start: i64,
+}
+
+impl Meeting {
+    pub fn identity(&self) -> MeetingIdentity {
+        MeetingIdentity {
+            id: self.id.clone(),
+            start: self.start,
+        }
+    }
+
+    /// Opaque destination keys paired with their provider labels
+    /// (including per-provider numbering), without exposing URLs.
+    pub fn labeled_destinations(&self) -> Vec<(ItemKey, String)> {
+        self.destinations
+            .iter()
+            .map(|d| (d.key.clone(), provider(d)))
+            .collect()
+    }
+}
+
 pub trait Provider: Send + Sync + 'static {
     fn access(&self) -> Access;
     fn request(&self, done: Box<dyn FnOnce(Result<Access, Failure>) + Send>);

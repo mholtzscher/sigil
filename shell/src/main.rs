@@ -26,6 +26,8 @@ mod navigation_props;
 mod os;
 #[cfg(test)]
 mod overflow_props;
+mod popup;
+mod reminders;
 #[cfg(test)]
 mod replacement_tests;
 mod services;
@@ -77,6 +79,14 @@ fn spec() -> AppSpec<Shell> {
         scenes: &[
             ("calendar", |s| fixture::calendar(s, false)),
             ("calendar-streamer", |s| fixture::calendar(s, true)),
+            ("calendar-reminder", |s| fixture::reminder(s, false)),
+            ("calendar-reminder-multi", |s| fixture::reminder(s, true)),
+            ("calendar-reminder-busy", |s| {
+                fixture::reminder_status(s, false, true, false)
+            }),
+            ("calendar-reminder-failed", |s| {
+                fixture::reminder_status(s, false, false, true)
+            }),
             ("dev", |s| fixture::search(s, "dev")),
             ("uuid", |s| fixture::search(s, "uuid")),
             ("dev-jwt", |s| fixture::tool(s, "jwt")),
@@ -251,6 +261,7 @@ fn main() {
         let toast = toast::Toast::install(&mut app);
         let celebration = celebration::Celebration::install(&mut app);
         let handle = app.handle();
+        let popup = popup::Popup::install(&mut app, handle.clone());
         let app = app
             .init(move || {
                 let mut shell = Shell::new(Some(handle), plugins, config.errors);
@@ -258,6 +269,7 @@ fn main() {
                 shell.updates.settings = config.updates;
                 shell.toast = Some(toast);
                 shell.celebration = Some(celebration);
+                shell.popup = Some(popup);
                 shell.desktop = Some(desktop);
                 shell.capture_enabled = capture_enabled;
                 shell

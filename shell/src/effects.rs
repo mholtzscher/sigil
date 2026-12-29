@@ -148,13 +148,17 @@ impl Shell {
                 self.list.action = Some(0);
                 return;
             }
+            let Some(token) = self.begin_launcher_join(key) else {
+                return;
+            };
             let queued = tx.open_url_redacted_then(&url, move |s: &mut Shell, result, tx| {
-                if !s.visible || s.generation != generation {
-                    return;
-                }
                 let opened = result.is_ok();
                 #[cfg(test)]
                 let opened = opened && !s.calendar_open_failure;
+                s.complete_join(token, opened, tx);
+                if !s.visible || s.generation != generation {
+                    return;
+                }
                 if opened {
                     s.dismiss(tx);
                 } else {
@@ -164,6 +168,7 @@ impl Shell {
             if queued.is_ok() {
                 return;
             }
+            self.complete_join(token, false, tx);
         }
         self.feedback(FAILURE.into(), Hide::Never, tx);
     }

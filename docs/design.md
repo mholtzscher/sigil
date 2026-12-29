@@ -886,17 +886,20 @@ after 10 s if enabled.
 ## Plugin enable switch (approved 2026-12-19)
 
 The shell prepends an **Enabled** switch (`FieldKind::Toggle`) to each plugin's settings schema.
-Apps, Calendar, and Processes have only this switch. The built-in `sigil` plugin stays enabled so Settings, Quit,
+Apps and Processes have only this switch. Calendar also has a reminder choice (see Calendar quick
+join). The built-in `sigil` plugin stays enabled so Settings, Quit,
 Check for Updates, streamer mode, and launch at login remain available.
 
 In `config.toml`, `enabled = false` under `[plugins.<id>]` turns the plugin off.
 Direct edits take effect at the next launch. A missing key enables every plugin except Calendar.
-Calendar requires explicit `enabled = true`. Missing, invalid, or reset settings leave it off.
+Calendar requires explicit `enabled = true`. Missing, invalid, or reset `enabled` settings leave it
+off, as do an invalid `reminder_seconds` value or an unsupported key (fail closed).
 A non-boolean value is a section error. The shell reads and removes the key before the
 plugin decodes the remaining fields, so plugin crates and their `Settings` structs stay unchanged.
-`[plugins.apps]`, `[plugins.calendar]`, and `[plugins.processes]` accept only `enabled`.
+`[plugins.apps]` and `[plugins.processes]` accept only `enabled`; `[plugins.calendar]` accepts
+`enabled` and `reminder_seconds` (see Calendar quick join).
 You can turn off a plugin even if its section has an error. The switch normally writes only
-`enabled`. For Apps, Calendar, and Processes, it rewrites a broken section and drops unsupported keys.
+`enabled`. For Apps and Processes, it rewrites a broken section and drops unsupported keys.
 
 At startup, the shell builds the `Disabled` placeholder with an empty manifest for each disabled
 plugin. Turning the switch off calls `Registry::replace` to install the same placeholder immediately
@@ -1042,6 +1045,18 @@ The shell updates the root list only when the panel is visible. The shell coales
 discards stale completions.
 Denial, failure, disable, or stop clears the in-memory snapshot.
 
+While Sigil is running, a reminder popup shows only when the launcher panel is hidden. It appears
+by default 60 seconds before a meeting starts: **Settings → Calendar** offers Off, At start, 30
+seconds, 1, 2, 5, or 10 minutes, stored in `[plugins.calendar]` as `reminder_seconds = "off"` or
+`"0"`, `"30"`, `"60"`, `"120"`, `"300"`, or `"600"` (missing means `"60"`). An invalid value or
+unsupported key is a section error and fails closed: Calendar stays off, with no rows or popup.
+The popup is non-focus-stealing and top-center and shows one meeting at a time. It is joinable from
+`start - reminder_seconds` until the earlier of the meeting's end and five minutes after its start.
+Opening the launcher hides the popup without dismissing the occurrence; it returns when the panel
+closes if still due. One destination joins directly; several destinations can be selected directly
+in the popup. Dismiss suppresses only that occurrence. The popup respects streamer mode and
+calendar access and never requests permission.
+
 The shell prepends meetings to the root display without changing `root_hits`, ranking, or result limits.
 Ongoing meetings precede those starting within 30 minutes. A meeting with `0 < start - now <= 300` seconds
 carries `Attention::TimeSensitive` on its row. Each occurrence gets one root row, even when
@@ -1059,9 +1074,10 @@ destinations opens the existing Actions picker. Up/Down moves the highlight in t
 opens the highlighted destination. Escape dismisses the picker without clearing the query. It restores
 the occurrence selection when that occurrence still exists. Picker labels number links from the same
 provider within an occurrence. A provider with one link in an occurrence gets no number.
-Streamer mode hides calendar rows and the picker.
+Streamer mode hides calendar rows, the picker, and the reminder popup.
 
-Opening a destination rechecks the root view, streamer mode, active instance, access, opaque
-destination key, and time. The shell opens the destination URL once and hides on success. Failure shows
-only "Couldn't open meeting". Sigil never logs event data or records meeting usage. See the
+Opening a destination rechecks streamer mode, active instance, access, opaque destination key,
+and time — from the launcher, the root view too. The shell opens the destination URL once and hides
+on success (from the launcher). Failure shows only "Couldn't open meeting". Sigil never logs meeting
+URLs or event data and records no meeting usage. See the
 [Calendar specification](../specs/calendar-quick-join.md) for link formats and occurrence identity.

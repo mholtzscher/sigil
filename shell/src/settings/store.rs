@@ -95,6 +95,20 @@ pub(super) fn schema(id: &str) -> SettingsSchema {
             default: V::Bool(id != "calendar"),
         },
     );
+    if id == "calendar" {
+        schema.fields.push(SettingField {
+            key: "reminder_seconds".into(),
+            label: "Meeting reminder".into(),
+            help: "Show a reminder before a meeting starts.".into(),
+            kind: K::Choice(
+                crate::config::CALENDAR_REMINDER_OPTIONS
+                    .iter()
+                    .map(|(value, label, _)| (value.to_string(), label.to_string()))
+                    .collect(),
+            ),
+            default: V::String("60".into()),
+        });
+    }
     schema
 }
 
@@ -180,10 +194,10 @@ pub(super) fn plugin(
     }
     match id {
         "calendar" => {
-            let calendar = Arc::new(crate::calendar::Calendar::new(
-                crate::calendar::provider(),
-                Default::default(),
-            ));
+            let mut calendar =
+                crate::calendar::Calendar::new(crate::calendar::provider(), Default::default());
+            calendar.reminder_seconds = config.calendar_reminder_seconds;
+            let calendar = Arc::new(calendar);
             config.calendar = Some(calendar.clone());
             return calendar;
         }
@@ -255,6 +269,7 @@ fn table<'a>(parent: &'a mut dyn TableLike, key: &str) -> Result<&'a mut dyn Tab
 
 pub(super) struct Saved {
     pub calendar_changed: bool,
+    pub calendar_prompt: bool,
     pub repaired: Option<toml::Table>,
     pub config: Config,
     pub replacement: Option<Arc<dyn Plugin>>,
@@ -329,8 +344,10 @@ impl Store {
         let plugin_page = !matches!(page, "general" | "hotkeys" | "updates");
         let mut staged = None;
         let mut repaired = None;
+        let mut was_enabled = false;
         config_file::edit(path, |doc| {
             let current = Config::parse(&doc.to_string());
+            was_enabled = current.enabled(page);
             if matches!(field.kind, K::Hotkey)
                 && let V::String(accel) = value
             {
@@ -371,6 +388,7 @@ impl Store {
                     if broken(&current, page).is_some()
                         && (key != "enabled"
                             || SWITCH_ONLY.contains(&page)
+                            || page == "calendar"
                             || !plugins.get(page).is_some_and(Item::is_table_like))
                     {
                         plugins.remove(page);
@@ -382,7 +400,10 @@ impl Store {
                 }
             };
             // Quicklinks also rereads its table directly on start. Omit the default.
-            if unset || (key == "enabled" && value == &field.default) {
+            if unset
+                || ((key == "enabled" || (page == "calendar" && key == "reminder_seconds"))
+                    && value == &field.default)
+            {
                 section.remove(key);
             } else if rollback.is_none() {
                 set_value(section, key, value);
@@ -417,6 +438,8 @@ impl Store {
         let mut config = staged.expect("successful edit staged the configuration");
         // A successful write is authoritative, even if the vault becomes unavailable
         // immediately afterwards. Other field edits need a fresh lookup.
+        let enabling =
+            page == "calendar" && key == "enabled" && value == &V::Bool(true) && !was_enabled;
         let (key, lookup_error) = match change {
             Change::Set(raw) => (Some(Secret::new(raw.trim().to_owned())), None),
             Change::Field(_) if plugin_page && config.enabled(page) => {
@@ -429,8 +452,13 @@ impl Store {
         };
         let replacement =
             plugin_page.then(|| plugin(&mut config, page, key.as_ref().map(|k| k.as_str())));
+        let calendar_prompt = enabling
+            && config.enabled("calendar")
+            && config.calendar.is_some()
+            && broken(&config, "calendar").is_none();
         Ok(Saved {
             calendar_changed: page == "calendar",
+            calendar_prompt,
             repaired,
             config,
             replacement,

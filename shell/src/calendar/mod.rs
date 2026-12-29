@@ -3,7 +3,7 @@
 #[allow(unsafe_code)]
 mod macos;
 
-use sigil_calendar::{Access, Event, Failure, Meeting, Provider};
+use sigil_calendar::{Access, Event, Failure, Meeting, MeetingIdentity, Provider};
 use sigil_core::{Hit, Host, ItemKey, Manifest, Plugin, Query, Topic};
 use std::{
     sync::{Arc, Mutex},
@@ -84,8 +84,22 @@ impl Snapshot {
     }
 }
 
+/// One meeting from the readable snapshot, without any URL.
+/// `identity` (event id + start) stays stable across failed reads that
+/// clear the snapshot and reissue opaque keys; `key`/`links` keys do not.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Reminder {
+    pub(crate) title: String,
+    pub(crate) start: i64,
+    pub(crate) end: i64,
+    pub(crate) key: ItemKey,
+    pub(crate) links: Vec<(ItemKey, String)>,
+    pub(crate) identity: MeetingIdentity,
+}
+
 #[derive(Clone)]
 pub(crate) struct Calendar {
+    pub(crate) reminder_seconds: Option<u64>,
     provider: Arc<dyn Provider>,
     state: Arc<Mutex<Snapshot>>,
 }
@@ -119,7 +133,11 @@ impl Calendar {
     }
 
     pub(crate) fn new(provider: Arc<dyn Provider>, state: Arc<Mutex<Snapshot>>) -> Self {
-        Self { provider, state }
+        Self {
+            reminder_seconds: Some(60),
+            provider,
+            state,
+        }
     }
     pub(crate) fn fixture(events: Vec<Event>) -> Arc<Self> {
         let snapshot = Snapshot {
@@ -135,6 +153,53 @@ impl Calendar {
     }
     pub(crate) fn version(&self) -> u64 {
         self.state.lock().unwrap().version
+    }
+
+    /// Whether reminder access is still valid. Rechecks current access
+    /// (never prompts) and the active instance; called while the popup is
+    /// displayed and may clear a stale readable snapshot if permission was
+    /// lost. An already-denied snapshot is left alone so pending reads
+    /// keep running.
+    pub(crate) fn recheck_reminder_access(&self) -> bool {
+        let access = self.provider.access();
+        let mut state = self.state.lock().unwrap();
+        if access != Access::Readable {
+            if state.access == Access::Readable {
+                state.clear(access);
+            }
+            return false;
+        }
+        state.access == Access::Readable
+            && !state.host.as_ref().is_some_and(|host| !host.is_active())
+    }
+
+    /// Meetings from the active readable snapshot, for the reminder popup.
+    /// Only meaningful when `version()` changed; carries no URLs.
+    pub(crate) fn reminders(&self) -> Vec<Reminder> {
+        let state = self.state.lock().unwrap();
+        if state.access != Access::Readable
+            || state.host.as_ref().is_some_and(|host| !host.is_active())
+        {
+            return Vec::new();
+        }
+        state
+            .meetings
+            .iter()
+            .filter_map(|meeting| {
+                let links = meeting.labeled_destinations();
+                if links.is_empty() {
+                    return None;
+                }
+                Some(Reminder {
+                    title: meeting.title.clone(),
+                    start: meeting.start,
+                    end: meeting.end,
+                    key: meeting.key.clone(),
+                    links,
+                    identity: meeting.identity(),
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn rows(&self, query: &Query) -> Vec<Hit> {

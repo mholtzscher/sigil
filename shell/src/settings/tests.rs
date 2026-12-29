@@ -938,11 +938,13 @@ fn calendar_config_round_trips_switch_and_reset() {
                 "[plugins]\napps = {{ enabled = false }}\n{section}\n"
             ));
             let schema = store::schema("calendar");
-            let [switch] = schema.fields.as_slice() else {
-                panic!("expected only a switch")
+            let [switch, reminder] = schema.fields.as_slice() else {
+                panic!("expected a switch and a reminder choice")
             };
             assert_eq!(switch.key, "enabled");
             assert_eq!(switch.default, V::Bool(false));
+            assert_eq!(reminder.key, "reminder_seconds");
+            assert_eq!(reminder.default, V::String("60".into()));
             for value in edits
                 .into_iter()
                 .map(V::Bool)
@@ -958,6 +960,11 @@ fn calendar_config_round_trips_switch_and_reset() {
                     before.section_errors.contains_key("calendar")
                 );
                 assert!(saved.calendar_changed);
+                assert_eq!(
+                    saved.calendar_prompt,
+                    enabled && !before.enabled("calendar")
+                );
+                assert_eq!(saved.config.calendar_reminder_seconds, Some(60));
                 assert_eq!(saved.config.enabled("calendar"), enabled);
                 assert_eq!(saved.config.calendar.is_some(), enabled);
                 let manifest = saved.replacement.unwrap().manifest();
@@ -984,10 +991,110 @@ fn calendar_config_round_trips_switch_and_reset() {
                     prefs.pages[prefs.page_index("calendar")].rows[0].value,
                     V::Bool(enabled)
                 );
+                assert_eq!(
+                    prefs.pages[prefs.page_index("calendar")].rows[1].value,
+                    V::String("60".into())
+                );
+                assert!(table.get("reminder_seconds").is_none());
                 assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
             }
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+    eprintln!("{} runs", report.runs);
+}
+
+#[tear_pbt::test]
+fn calendar_reminder_edits_round_trip_without_prompting() {
+    use tear_pbt::prelude::*;
+
+    let order = gens::vec(gens::usize_range(0..=6), 1..=7);
+    let report = property((order, gens::bool()), |_, (order, start_enabled)| {
+        let initial = if start_enabled {
+            "[plugins.calendar]\nenabled = true\n"
+        } else {
+            "[plugins.calendar]\n"
+        };
+        let (dir, store) = temporary(initial);
+        let schema = store::schema("calendar");
+        let check = |saved: &store::Saved,
+                     stored: &str,
+                     seconds: Option<u64>,
+                     enabled: bool,
+                     prompt: bool| {
+            assert!(saved.calendar_changed);
+            assert_eq!(saved.calendar_prompt, prompt);
+            assert_eq!(saved.config.calendar_reminder_seconds, seconds);
+            assert_eq!(saved.config.enabled("calendar"), enabled);
+            assert_eq!(saved.config.calendar.is_some(), enabled);
+            if enabled {
+                assert_eq!(
+                    saved.config.calendar.clone().unwrap().reminder_seconds,
+                    seconds
+                );
+            }
+            let (config, raw) = store.read().unwrap();
+            assert!(config.errors.is_empty());
+            assert_eq!(config.calendar_reminder_seconds, seconds);
+            let table = raw["plugins"]["calendar"].as_table().unwrap();
+            if stored == "60" {
+                assert!(table.get("reminder_seconds").is_none());
+            } else {
+                assert_eq!(
+                    table.get("reminder_seconds"),
+                    Some(&toml::Value::String(stored.into()))
+                );
+            }
+            let prefs = Preferences::new(vec![], &config, &raw);
+            assert_eq!(
+                prefs.pages[prefs.page_index("calendar")].rows[1].value,
+                V::String(stored.into())
+            );
+        };
+        let mut enabled = start_enabled;
+        let mut last = ("60", Some(60));
+        for &index in &order {
+            let (stored, _, seconds) = crate::config::CALENDAR_REMINDER_OPTIONS[index];
+            last = (stored, seconds);
+            let saved = store
+                .save(
+                    "calendar",
+                    &schema,
+                    "reminder_seconds",
+                    &Change::Field(V::String(stored.into())),
+                    &[],
+                )
+                .unwrap();
+            check(&saved, stored, seconds, enabled, false);
+        }
+        for enable in [false, true, false, true] {
+            let was = enabled;
+            let saved = store
+                .save(
+                    "calendar",
+                    &schema,
+                    "enabled",
+                    &Change::Field(V::Bool(enable)),
+                    &[],
+                )
+                .unwrap();
+            enabled = enable;
+            check(&saved, last.0, last.1, enabled, enable && !was);
+        }
+        let saved = store
+            .save(
+                "calendar",
+                &schema,
+                "reminder_seconds",
+                &Change::Field(V::String("60".into())),
+                &[],
+            )
+            .unwrap();
+        check(&saved, "60", Some(60), true, false);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    })
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();

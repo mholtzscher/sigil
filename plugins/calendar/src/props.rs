@@ -211,6 +211,8 @@ fn time_and_order() {
             if reverse {
                 events.reverse();
             }
+            let mut reordered = events.clone();
+            reordered.reverse();
             let ms = select(events, now, &[]);
             assert_eq!(
                 ms.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
@@ -224,6 +226,38 @@ fn time_and_order() {
                     .len(),
                 ms.len()
             );
+            // Ids above repeat with different starts ("series") and starts
+            // repeat with different ids ("z"/"a"/"b"): identities must all differ.
+            assert_eq!(
+                ms.iter()
+                    .map(|m| m.identity())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                ms.len()
+            );
+            for m in &ms {
+                let labeled = m.labeled_destinations();
+                assert_eq!(
+                    labeled,
+                    vec![(m.destinations[0].key.clone(), "Zoom".to_string())]
+                );
+                assert_eq!(destination(m, &labeled[0].0, now), Some(ZOOM));
+            }
+            // Empty previous (as after a cleared failed read) and reordered
+            // input must reproduce the same identity for the same occurrence.
+            let reselected = select(reordered, now, &[]);
+            assert_eq!(reselected.len(), ms.len());
+            for m in &ms {
+                let again = reselected
+                    .iter()
+                    .find(|r| r.id == m.id && r.start == m.start)
+                    .unwrap();
+                assert!(again.identity() == m.identity());
+                assert_eq!(
+                    destination(again, &again.labeled_destinations()[0].0, now),
+                    Some(ZOOM)
+                );
+            }
             let hits = rows(&ms, &Query::new(""), now);
             assert_eq!(hits.len(), ms.len());
             for ((hit, m), when) in hits.iter().zip(&ms).zip([
@@ -265,15 +299,18 @@ fn refresh_identity() {
         let mut previous = Vec::new();
         let mut seen = HashMap::new();
         let mut seen_occurrences = HashMap::new();
+        let mut identities_by_occurrence: HashMap<(String, i64), MeetingIdentity> = HashMap::new();
+        let mut occurrences_by_identity: HashMap<MeetingIdentity, (String, i64)> = HashMap::new();
         for step in steps {
             let mut e = event("series", 0, ZOOM);
             e.location = Some(format!("{MEET} https://ZOOM.US:443/j/123?pwd=private"));
             e.notes = Some(format!("{other} {MEET}"));
             let duplicate = event("series", 0, fragment);
-            let (events, expected, titles, subtitle) = match step {
+            let (events, expected, titles, labels, subtitle) = match step {
                 0 => (
                     vec![e, duplicate],
                     vec![ZOOM, MEET, other, fragment],
+                    vec!["Zoom 1", "Google Meet", "Zoom 2", "Zoom 3"],
                     vec!["Zoom 1", "Google Meet", "Zoom 2", "Zoom 3"],
                     "Now · 4 join options",
                 ),
@@ -281,16 +318,24 @@ fn refresh_identity() {
                     vec![duplicate, e],
                     vec![fragment, ZOOM, MEET, other],
                     vec!["Zoom 1", "Zoom 2", "Google Meet", "Zoom 3"],
+                    vec!["Zoom 1", "Zoom 2", "Google Meet", "Zoom 3"],
                     "Now · 4 join options",
                 ),
-                2 => (vec![duplicate], vec![fragment], vec!["Join"], "Now · Zoom"),
+                2 => (
+                    vec![duplicate],
+                    vec![fragment],
+                    vec!["Join"],
+                    vec!["Zoom"],
+                    "Now · Zoom",
+                ),
                 3 => (
                     vec![event("replacement", 0, ZOOM)],
                     vec![ZOOM],
                     vec!["Join"],
+                    vec!["Zoom"],
                     "Now · Zoom",
                 ),
-                _ => (vec![], vec![], vec![], ""),
+                _ => (vec![], vec![], vec![], vec![], ""),
             };
             let current = select(events, 0, &previous);
             assert_eq!(current.len(), usize::from(!expected.is_empty()));
@@ -315,7 +360,34 @@ fn refresh_identity() {
                 );
                 assert_eq!(hit.data.subtitle.as_deref(), Some(subtitle));
                 assert_eq!(destination(m, &m.key, 0), None);
+                let labeled = m.labeled_destinations();
+                assert_eq!(
+                    labeled
+                        .iter()
+                        .map(|(_, label)| label.as_str())
+                        .collect::<Vec<_>>(),
+                    labels
+                );
+                assert_eq!(
+                    labeled.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+                    m.destinations.iter().map(|d| &d.key).collect::<Vec<_>>()
+                );
+                for ((key, _), &url) in labeled.iter().zip(&expected) {
+                    assert_eq!(destination(m, key, 0), Some(url));
+                }
                 let occurrence = (m.id.clone(), m.start);
+                // Same occurrence keeps its identity even when the previous
+                // step was empty (previous cleared, as after a failed read);
+                // a new occurrence (other id, same start) must not reuse one.
+                let occurrence_identity = m.identity();
+                if let Some(old) =
+                    identities_by_occurrence.insert(occurrence.clone(), occurrence_identity.clone())
+                {
+                    assert!(old == occurrence_identity);
+                } else {
+                    assert!(!occurrences_by_identity.contains_key(&occurrence_identity));
+                }
+                occurrences_by_identity.insert(occurrence_identity, occurrence.clone());
                 if let Some(old) = seen_occurrences.insert(m.key.clone(), occurrence.clone()) {
                     assert_eq!(old, occurrence);
                 }

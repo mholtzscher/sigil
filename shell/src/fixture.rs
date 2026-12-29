@@ -183,6 +183,51 @@ pub(crate) fn calendar(s: &mut crate::Shell, streamer: bool) {
     s.shown();
 }
 
+/// Seed the panel's reminder card from a fixture calendar: one meeting with
+/// a single join link, or (when `multiple`) two numbered Zoom links. The
+/// card renders from `reminder_fixture` alone, never from live data.
+pub(crate) fn reminder(s: &mut crate::Shell, multiple: bool) {
+    reminder_status(s, multiple, false, false);
+}
+
+/// As [`reminder`], with the card's busy/failed status flags for the
+/// status fixture scenes.
+pub(crate) fn reminder_status(s: &mut crate::Shell, multiple: bool, busy: bool, failed: bool) {
+    let now = crate::calendar::now();
+    let (title, start, links) = if multiple {
+        (
+            "Project kickoff",
+            now + 240,
+            "https://zoom.us/j/123456789 https://zoom.us/j/987654321",
+        )
+    } else {
+        (
+            "Design review",
+            now + 60,
+            "https://meet.google.com/abc-defg-hij",
+        )
+    };
+    let calendar = crate::calendar::Calendar::fixture(vec![sigil_calendar::Event {
+        id: title.into(),
+        title: title.into(),
+        start,
+        end: start + 1800,
+        all_day: false,
+        cancelled: false,
+        declined: false,
+        url: None,
+        location: None,
+        notes: Some(links.into()),
+    }]);
+    s.reminder_fixture = calendar
+        .reminders()
+        .into_iter()
+        .next()
+        .map(|meeting| (meeting, busy, failed));
+    s.calendar = Some(calendar);
+    s.shown();
+}
+
 pub(crate) fn history(shell: &mut crate::Shell, streamer: bool, seed: fn(&crate::Shell)) {
     shell.registry.start();
     shell.shown();

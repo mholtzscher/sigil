@@ -119,6 +119,9 @@ impl Shell {
     pub fn toggle_streamer(&mut self) -> Option<String> {
         self.cancel_preview_reveal();
         let next = !self.streamer;
+        if next {
+            self.hide_reminder();
+        }
         self.streamer = next;
         if let Some(desktop) = &self.desktop {
             desktop.streamer(next)
