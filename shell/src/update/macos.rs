@@ -49,12 +49,15 @@ pub fn install(staged_app: &Path, installed_app: &Path) -> io::Result<()> {
 }
 
 pub fn relaunch_after_exit(installed_app: &Path) -> io::Result<()> {
+    // The `--args` marker tells the new process to stay quiet (no env changes).
+    let script = format!(
+        r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open "$2" --args {}"#,
+        crate::os::launch::UPDATE_RELAUNCH_ARG
+    );
     Command::new("/bin/sh")
-        .args([
-            "-c",
-            r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open "$2""#,
-            "sh",
-        ])
+        .arg("-c")
+        .arg(&script)
+        .arg("sh")
         .arg(std::process::id().to_string())
         .arg(installed_app)
         .process_group(0)

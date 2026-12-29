@@ -8,10 +8,14 @@ Sigil is a keyboard-driven app launcher built on Rune. Search for apps and comma
 curl -fsSL https://raw.githubusercontent.com/mholtzscher/sigil/main/install.sh | sh
 ```
 
-The script verifies the download's size and SHA-256 checksum and installs Sigil for your account. It starts Sigil on macOS, and on Linux when your graphical session is managed by systemd.
+The script verifies the download's size and SHA-256 checksum and installs Sigil. It starts Sigil on macOS, and on Linux when your graphical session is managed by systemd.
 
-- **Apple Silicon, macOS 13+:** `~/Applications/Sigil.app`. Search for **Launch at Login** to start it automatically.
+- **Apple Silicon, macOS 13+:** `/Applications/Sigil.app` when it is writable and free, otherwise `~/Applications/Sigil.app`. Search for **Launch at Login** to start it automatically.
 - **Linux x86_64:** `~/.local/share/sigil/versions/<version>/sigil`. The `current` link selects the active version. The script links `~/.local/bin/sigil` and enables `~/.config/systemd/user/sigil.service`. If systemd lacks a display, run `systemctl --user import-environment WAYLAND_DISPLAY DISPLAY` from your graphical session, then `systemctl --user restart sigil.service`. Without systemd, add `~/.local/bin/sigil` to your compositor’s autostart.
+
+**Moving Sigil on macOS:** Rerun the install command to move Sigil from `~/Applications` to `/Applications`. This works when this account installed Sigil with the script, `/Applications` is writable, and no Sigil is there yet. Your settings stay, and Launch at Login is restored if it was on (macOS may ask you to approve it again). Older releases and normal updates stay where they are.
+
+If you quit Sigil, open it from Finder or Spotlight. While it is running, use its menu-bar icon (there is no Dock icon) or your shortcut to show the launcher; **Show in Finder** reveals the running bundle. Login and update restarts start in the background.
 
 **macOS Accessibility:** To paste from Sigil, allow Sigil in System Settings → Privacy & Security → Accessibility. Grant access again after each update. Launch at Login may also need approval again after an update (System Settings → General → Login Items).
 

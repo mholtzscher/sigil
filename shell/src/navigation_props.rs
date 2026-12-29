@@ -70,6 +70,8 @@ enum Step {
     Emit,
     Blur,
     Show,
+    Open,
+    Toggle,
 }
 
 enum RootAction {
@@ -103,7 +105,7 @@ fn navigation_contract() {
     use Step::*;
     let step = gens::constant_from([
         U, L, Back, Deliver, Up, Down, Enter, Modified, Menu, Escape, Notebook, Emit, Blur, Show,
-        Enter, Deliver, Emit,
+        Enter, Deliver, Emit, Open, Open, Toggle,
     ]);
     let contract = property(gens::vec(step, 0..=12), |cx, steps| {
         let plugin = Arc::new(Recorder::default());
@@ -123,6 +125,7 @@ fn navigation_contract() {
             let s = &rt.state;
             let streamer_before = s.streamer;
             let generation_before = s.generation;
+            let visible_before = s.visible;
             let depth = s.stack.len();
             let text = s.input.text.clone();
             let selected = s.list.selected().map(|h| h.item.clone());
@@ -206,6 +209,34 @@ fn navigation_contract() {
                     });
                     rt.frame(0.02);
                     assert_eq!(rt.state.stack.len(), 1, "command-pushed");
+                    invalidate = true;
+                }
+                Open => {
+                    // Collect first: `continue` arms may have left jobs queued.
+                    searches.extend(jobs.try_iter());
+                    rt.update(|s, tx| s.open_launcher(tx));
+                    rt.frame(0.02);
+                    assert!(rt.state.visible, "open-shows");
+                    if visible_before {
+                        assert_eq!(rt.state.input.text, text, "open-preserves-query");
+                        assert_eq!(
+                            rt.state.generation, generation_before,
+                            "open-preserves-generation"
+                        );
+                        assert_eq!(
+                            rt.state.list.selected().map(|h| &h.item),
+                            selected.as_ref(),
+                            "open-preserves-selection"
+                        );
+                        assert!(jobs.try_recv().is_err(), "open-issues-no-search");
+                    } else {
+                        invalidate = true;
+                    }
+                }
+                Toggle => {
+                    rt.update(Shell::toggle);
+                    rt.frame(0.02);
+                    assert_eq!(rt.state.visible, !visible_before, "toggle-flips-visibility");
                     invalidate = true;
                 }
                 Show if !s.visible => {
@@ -359,9 +390,12 @@ fn navigation_contract() {
         .example(vec![U, Modified, L, Deliver])
         .example(vec![Enter, Blur, Show, Emit])
         .example(vec![Notebook, Enter, Escape])
+        .example(vec![Toggle, Open, U, Deliver, Down, Open])
+        .example(vec![U, Deliver, Down, Open, Open, Toggle])
+        .example(vec![Enter, Open, Emit])
         .runs(16)
-        .slow_case_ms(Some(8_000))
-        .total_generation_timeout_ms(Some(60_000))
+        .slow_case_ms(Some(10_000))
+        .total_generation_timeout_ms(Some(120_000))
         .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }
