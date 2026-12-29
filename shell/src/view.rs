@@ -44,6 +44,28 @@ fn key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(s.layout(), Layout::Form(_)) {
         return s.form_key(0, ev, tx);
     }
+    if !s.streamer
+        && s.stack.last().is_some_and(Frame::is_history)
+        && let Some(selection) = tx.text_selection()
+        && ShortcutKey::capture(ev, tx).matches("cmd+c")
+    {
+        // A user selection should reach the normal clipboard watcher, unlike Copy/Paste effects.
+        let generation = s.generation;
+        tx.copy_then(
+            selection.text().to_owned(),
+            move |s: &mut Shell, result, tx| {
+                if s.visible && s.generation == generation {
+                    let message = match result {
+                        Ok(()) => "Copied",
+                        Err(rune::CopyError::Superseded) => return,
+                        Err(_) => "Clipboard write failed",
+                    };
+                    s.feedback(message.into(), crate::effects::Hide::Never, tx);
+                }
+            },
+        );
+        return true;
+    }
     let chip = matches!(s.query_mode, QueryMode::Chip { .. });
     if chip {
         let shortcut = ShortcutKey::capture(ev, tx);
@@ -950,6 +972,8 @@ fn history_preview(
     card.child(
         content.child(
             text(&detail.markdown)
+                .selectable(!s.streamer)
+                .preserve_focus_on_press(true)
                 .w_full()
                 .wrap_anywhere()
                 .font(type_::BODY.lh(22.))

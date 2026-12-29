@@ -990,6 +990,88 @@ fn clipboard_layout(
 }
 
 #[tear_pbt::test]
+fn clipboard_preview_copies_mouse_selection() {
+    use tear_pbt::prelude::*;
+
+    const COMMAND: &str = "env -u RUSTUP_TOOLCHAIN cargo run -p sigil";
+    property(
+        gens::tuple((gens::usize_range(600..=720), gens::bool(), gens::bool())),
+        |_, (width, backwards, word)| {
+            let mut rt =
+                App::new(spec()).headless_runtime((width as f32, 560.), Env::new(true, 1.));
+            let board = rune::clipboard::memory();
+            rt.use_clipboard(&board);
+            rt.update(|s, _| {
+                fixture::history(s, false, |s| {
+                    for entry in [Clip::text(COMMAND), Clip::text("Résumé\nsecond line")] {
+                        s.registry
+                            .dispatch(&sigil_core::Event::ClipboardChanged(entry));
+                    }
+                })
+            });
+            rt.frame(0.);
+            let [x, y, width, _] = clipboard_layout(&rt.elements()).0;
+            let (left, right) = (x + 17., x + width - 24.);
+            let (from, to) = if backwards {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            let expected = if word {
+                press(&mut rt, Key::Down);
+                for _ in 0..2 {
+                    rt.pointer_down(left + 80., y + 26.);
+                    rt.pointer_up(left + 80., y + 26.);
+                }
+                "RUSTUP_TOOLCHAIN"
+            } else {
+                rt.pointer_down(from, y + 26.);
+                rt.pointer_move(to, y + 26.);
+                rt.pointer_up(to, y + 26.);
+                "Résumé"
+            };
+            rt.frame(0.02);
+            assert_eq!(rt.selected_text().as_deref(), Some(expected));
+            press(
+                &mut rt,
+                KeyEvent {
+                    key: Key::Command('c'),
+                    mods: Mods::CMD,
+                },
+            );
+            assert_eq!(board.text().unwrap().as_str(), expected);
+            press(&mut rt, if word { Key::Up } else { Key::Down });
+            assert_eq!(rt.state.list.index, usize::from(!word));
+            assert_eq!(rt.selected_text(), None);
+            rt.update(Shell::clipboard_changed);
+            rt.frame(0.02);
+            rt.update(|s, tx| {
+                s.show_command(
+                    sigil_core::CommandRef {
+                        plugin: PluginId("clipboard"),
+                        command: sigil_core::CommandId("history"),
+                    },
+                    tx,
+                )
+            });
+            assert_eq!(rt.state.list.hits.len(), 3);
+            let preview = rt.state.stack.last().unwrap().preview.as_ref().unwrap();
+            assert_eq!(preview.markdown.as_ref(), expected);
+            assert!(
+                rt.state
+                    .list
+                    .hits
+                    .iter()
+                    .any(|hit| hit.data.title == COMMAND)
+            );
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
 fn clipboard_preview_stays_put_across_selections() {
     use tear_pbt::prelude::*;
 
