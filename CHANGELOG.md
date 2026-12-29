@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.6.0](https://github.com/mholtzscher/sigil/compare/v0.5.0...v0.6.0) (2026-12-29)
+
+
+### Features
+
+* **calendar:** pick a call link from one invite row ([#52](https://github.com/mholtzscher/sigil/issues/52)) ([f8c6470](https://github.com/mholtzscher/sigil/commit/f8c647067e5ed3acc1ae704d84cabfa1578a7991))
+* **calendar:** refresh meetings while the launcher is hidden ([#55](https://github.com/mholtzscher/sigil/issues/55)) ([b69b09d](https://github.com/mholtzscher/sigil/commit/b69b09d9cfb08557a04f3848ef0eb9e11487bf2f))
+* **calendar:** show configurable meeting reminders while the launcher is hidden ([#56](https://github.com/mholtzscher/sigil/issues/56)) ([98a2100](https://github.com/mholtzscher/sigil/commit/98a2100e090a79ba972591f4a79acb24b0756727))
+* **launcher:** highlight important and time-sensitive results ([#54](https://github.com/mholtzscher/sigil/issues/54)) ([bff615f](https://github.com/mholtzscher/sigil/commit/bff615ff3ed30fe5524a4a5c5963cb770efda33d))
+* **shell:** add eight screen effects to the launcher ([#57](https://github.com/mholtzscher/sigil/issues/57)) ([0278db2](https://github.com/mholtzscher/sigil/commit/0278db28f580f58f524d8d7ae089571826b046b0))
+
 ## [0.5.0](https://github.com/mholtzscher/sigil/compare/v0.4.0...v0.5.0) (2026-12-28)
 
 
