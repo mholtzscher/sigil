@@ -376,6 +376,10 @@ mod props {
 }
 
 #[cfg(test)]
+mod actions;
+#[cfg(test)]
+mod bindings;
+#[cfg(test)]
 mod history;
 #[cfg(test)]
 mod rank;

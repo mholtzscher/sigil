@@ -1,0 +1,117 @@
+namespace sigil
+
+priv fn driven_panel() -> Panel needs { sigil_core.launcher.Nucleo } {
+    let panel: Panel = Panel.new()
+    handle(mut panel, .Toggle)
+    match panel.pending {
+        .Some(req) => {
+            let hits: Vec<sigil_core.launcher.Hit> = []
+            hits.push(sigil_core.launcher.Hit.new(sigil_apps.app_item("/fixtures/Calendar.app", "Calendar")))
+            hits.push(sigil_core.launcher.Hit.new(sigil_apps.app_item("/fixtures/Calculator.app", "Calculator")))
+            receive(mut panel, req.generation, hits)
+        }
+        .None => {}
+    }
+    panel
+}
+
+test "load_catalog builds wire paths through app_item and refuses without marker" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/fix")
+        std.sys.Env.Test.set("SIGIL_BLOOD_DRIVER", "/tmp/sigil-driver")
+        assert load_catalog().is_none()
+        std.sys.Fs.make_dir_all("/home/fix/Applications/Foo Bar.app")?
+        std.sys.Fs.write("/home/fix/.sigil-fixture", [])?
+        let found = load_catalog()
+        assert found.is_some()
+        let .Some(catalog) = found else { return }
+        assert catalog.len() == 1u64
+        let item = catalog[0u64].clone()
+        assert item.id == sigil_core.launcher.ItemRef.new("apps", "/Applications/Foo Bar.app")
+        assert item.title == "Foo Bar"
+        assert item.icon == .App("/Applications/Foo Bar.app")
+        assert item.actions.len() == 3u64
+        let primary = item.actions.primary()
+        assert primary.title == "Open"
+        assert primary.shortcut == .None
+        assert primary.run == .Effect(.Open("/Applications/Foo Bar.app"))
+        let rest = item.actions.rest()
+        assert rest[0u64].title == "Show in Finder"
+        assert rest[0u64].shortcut == .Some("cmd+enter")
+        assert rest[0u64].run == .Effect(.Reveal("/Applications/Foo Bar.app"))
+        assert rest[1u64].title == "Copy Path"
+        assert rest[1u64].shortcut == .Some("cmd+shift+c")
+        assert rest[1u64].run == .Effect(.Copy(sigil_core.launcher.Clip.text("/Applications/Foo Bar.app")))
+    }
+}
+
+test "driver actions shortcut and pick_action events drive the shared panel" {
+    provide { sigil_core.launcher.Nucleo } {
+        let panel: Panel = driven_panel()
+        let store: Vec<sigil_core.launcher.SearchRequest> = []
+        let catalog: Vec<sigil_core.launcher.Item> = []
+        let focus = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "actions" }, 0u64)
+        assert focus == .None
+        assert panel.launcher.menu_open()
+        assert panel.launcher.selected_action_index() == .Some(0u64)
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "down" }, 0u64)
+        assert panel.launcher.selected_action_index() == .Some(1u64)
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "open" }, 0u64)
+        assert panel.launcher.visible()
+        assert panel.refocus_pending
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "pick_action", index: 2u64 }, 0u64)
+        match panel.pending_activation.clone() {
+            .Some(act) => assert act.run() == .Effect(.Copy(sigil_core.launcher.Clip.text("/fixtures/Calendar.app")))
+            .None => assert false
+        }
+        let _ = panel.take_activation()
+        assert panel.launcher.visible()
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "actions" }, 0u64)
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "shortcut", text: "cmd+enter" }, 0u64)
+        match panel.pending_activation.clone() {
+            .Some(act) => assert act.run() == .Effect(.Reveal("/fixtures/Calendar.app"))
+            .None => assert false
+        }
+        let _ = panel.take_activation()
+        assert panel.launcher.visible() == false
+    }
+}
+
+test "driver escape closes menu without focus and hides with previous_app" {
+    provide { sigil_core.launcher.Nucleo } {
+        let panel: Panel = driven_panel()
+        let store: Vec<sigil_core.launcher.SearchRequest> = []
+        let catalog: Vec<sigil_core.launcher.Item> = []
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "actions" }, 0u64)
+        assert panel.launcher.menu_open()
+        let focus = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "escape" }, 0u64)
+        assert focus == .None
+        assert panel.launcher.visible()
+        assert panel.launcher.menu_open() == false
+        let hide_focus = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "escape" }, 0u64)
+        assert hide_focus == .Some("previous_app")
+        assert panel.launcher.visible() == false
+    }
+}
+
+test "driver tick expires hud on synthetic clock and snapshot reports menu query hud" {
+    provide { sigil_core.launcher.Nucleo } {
+        let panel: Panel = driven_panel()
+        let store: Vec<sigil_core.launcher.SearchRequest> = []
+        let catalog: Vec<sigil_core.launcher.Item> = []
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "actions" }, 0u64)
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "down" }, 0u64)
+        feedback(mut panel, "Copied", true, 0u64)
+        let snap = snapshot(panel, .None, .None, .None, .None, .None)
+        assert snap.state == "current"
+        assert snap.action_index == .Some(1u64)
+        assert snap.query == ""
+        assert snap.hud == .Some("Copied")
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "tick", now_ns: 1299999999u64 }, 1299999999u64)
+        assert panel.launcher.visible()
+        assert panel.hud.is_some()
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "tick", now_ns: 1300000000u64 }, 1300000000u64)
+        assert panel.launcher.visible() == false
+        assert panel.hud.is_none()
+    }
+}

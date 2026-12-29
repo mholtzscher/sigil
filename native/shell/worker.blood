@@ -2,6 +2,8 @@ namespace sigil
 
 priv enum WorkerRequest {
     Search { generation: u64, query: str, on_show: bool }
+    Record { id: sigil_core.launcher.ItemRef, policy: sigil_core.launcher.Recording }
+    SetStreamer { on: bool }
     Stop
 }
 
@@ -16,9 +18,129 @@ priv fn rescan_due(scanned_at: u64, now: u64, on_show: bool) -> bool {
     on_show && now >= scanned_at && now - scanned_at > RESCAN_NS
 }
 
-priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sigil_core.launcher.Nucleo } {
-    let catalog: Vec<sigil_core.launcher.Item> = sigil_apps.scan()
+/// Wall-clock seconds for frecency timestamps. Clock.now stays the
+/// monotonic clock for the rescan window; history must use wall time.
+priv fn wall_secs() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { 0u64 } else { (ns / 1000000000).to_u64() }
+}
+
+/// Applies one Record to the owned history and writes its save
+/// serially, returning the history and whether that write failed.
+/// Policy arrives already decided, so Skip is a no-op here too.
+priv fn worker_record(move hist: Option<sigil_store.History>, id: sigil_core.launcher.ItemRef, policy: sigil_core.launcher.Recording, now: u64) -> (Option<sigil_store.History>, bool) needs { std.sys.Fs, std.os.Libc } {
+    match move hist {
+        .Some(h) => {
+            let failed: bool = false
+            match sigil_store.History.record(mut h, id, policy, now) {
+                .Some(save) => {
+                    match try sigil_store.PendingSave.write(move save) {
+                        .Ok(()) => { failed = false }
+                        .Err(_) => { failed = true }
+                    }
+                }
+                .None => {}
+            }
+            (.Some(move h), failed)
+        }
+        .None => (.None, false)
+    }
+}
+
+/// Publishes one plugin catalog into the registry, returning both
+/// for the next request. A missing host (disabled or failed start)
+/// publishes nothing.
+priv fn worker_publish(move reg: sigil_core.launcher.Registry, move host: Option<sigil_core.launcher.Host>, move items: Vec<sigil_core.launcher.Item>) -> (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) {
+    match move host {
+        .Some(h) => {
+            let _ok: bool = sigil_core.launcher.Registry.publish(mut reg, h, move items)
+            (reg, .Some(move h))
+        }
+        .None => (reg, .None)
+    }
+}
+
+priv fn worker_ready(move reg: sigil_core.launcher.Registry, move host: Option<sigil_core.launcher.Host>) -> (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) {
+    match move host {
+        .Some(h) => {
+            let _ready: bool = sigil_core.launcher.Registry.ready(mut reg, h)
+            (reg, .Some(move h))
+        }
+        .None => (reg, .None)
+    }
+}
+
+priv fn apps_manifest() -> sigil_core.launcher.Manifest {
+    sigil_core.launcher.Manifest.new("apps", "Apps")
+}
+
+/// Ranks against the borrowed catalog snapshot with the owned
+/// history borrowed through Shared.with (never cloned); without
+/// history the empty-history search runs over the same catalog.
+/// The caller refreshes the catalog only on Registry.version change,
+/// so no snapshot clone happens per keypress.
+priv fn rank_with_hist(move hist: Option<sigil_store.History>, catalog: [sigil_core.launcher.Item], query: str, now: u64) -> (Option<sigil_store.History>, Vec<sigil_core.launcher.Hit>) needs { sigil_core.launcher.Nucleo } {
+    match move hist {
+        .Some(h) => {
+            let snap: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = sigil_store.History.snapshot_shared(mut h, now)
+            let ranked: Vec<sigil_core.launcher.Hit> = std.sync.Shared.with(snap) { s => sigil_core.launcher.rank(catalog, [], query, s, 100u64) }
+            std.sync.Shared.release(move snap)
+            (.Some(move h), ranked)
+        }
+        .None => {
+            let hits: Vec<sigil_core.launcher.Hit> = sigil_core.launcher.search(catalog, query)
+            (.None, hits)
+        }
+    }
+}
+
+priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>, apps_enabled: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_core.launcher.Nucleo } {
+    let streamer: bool = read_streamer()
     let scanned_at: u64 = std.sys.Clock.now()
+    // The single Registry owner lives here: apps (only when enabled,
+    // so a disabled plugin is never scanned) and the sigil slot with
+    // the toggle and quit items. The sigil manifest registers with
+    // no commands, so no Settings command item is published until
+    // the settings window step makes it actionable.
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let sigil_host: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, sigil_core.launcher.Manifest.new("sigil", "Sigil"), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+    let apps_host: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, apps_manifest(), apps_enabled) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+    let stepped: (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) = worker_publish(move reg, sigil_host, builtin_items(streamer))
+    reg = stepped.0
+    sigil_host = stepped.1
+    let ready_stepped: (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) = worker_ready(move reg, sigil_host)
+    reg = ready_stepped.0
+    sigil_host = ready_stepped.1
+    if apps_enabled {
+        let stepped2: (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) = worker_publish(move reg, apps_host, sigil_apps.scan())
+        reg = stepped2.0
+        apps_host = stepped2.1
+        let ready_stepped2: (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) = worker_ready(move reg, apps_host)
+        reg = ready_stepped2.0
+        apps_host = ready_stepped2.1
+    }
+    let catalog: Vec<sigil_core.launcher.Item> = []
+    let cached_version: u64 = u64.MAX
+    // The single History owner also lives here, on the worker thread:
+    // the UI thread only sends Record verdicts, never raw queries for
+    // Skip/Global, snapshots, or saves. None disables history.
+    let hist: Option<sigil_store.History> = match profile_dir() {
+        .Some(dir) => {
+            if ensure_profile_dir(dir.clone()) {
+                .Some(sigil_store.History.load(std.path.join(dir, "frecency.json")))
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let save_failed: bool = false
     let done: bool = false
     while !done {
         let req: WorkerRequest = try { rx.recv()? } catch { std.sync.ChannelClosed {} => WorkerRequest.Stop }
@@ -26,12 +148,42 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
             .Stop => {
                 done = true
             }
+            .Record { id, policy } => {
+                // Serial here: record and its write finish before the
+                // next Search is read, so ordering is channel order.
+                let rec_stepped: (Option<sigil_store.History>, bool) = worker_record(move hist, id, policy, wall_secs())
+                hist = rec_stepped.0
+                save_failed = rec_stepped.1
+            }
+            .SetStreamer { on } => {
+                // Republish the sigil slot with the flipped toggle,
+                // then signal the catalog change so the UI refreshes
+                // its displayed query against the new toggle item.
+                streamer = on
+                let pub_stepped: (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) = worker_publish(move reg, sigil_host, builtin_items(on))
+                reg = pub_stepped.0
+                sigil_host = pub_stepped.1
+                match reply.send(.CatalogChanged) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        done = true
+                    }
+                }
+            }
             .Search { generation, query, on_show } => {
                 // Answer from the current catalog first. Only a show whose
                 // scan is more than 60s old then rescans and signals
                 // CatalogChanged, so the UI can refresh its displayed query.
-                let due: bool = rescan_due(scanned_at, std.sys.Clock.now(), on_show)
-                let hits: Vec<sigil_core.launcher.Hit> = sigil_core.launcher.search(catalog.view_of(), query)
+                // A disabled apps plugin is never scanned or rescanned.
+                let due: bool = apps_enabled && rescan_due(scanned_at, std.sys.Clock.now(), on_show)
+                let version: u64 = sigil_core.launcher.Registry.version(reg)
+                if version != cached_version {
+                    catalog = sigil_core.launcher.Registry.snapshot(reg)
+                    cached_version = version
+                }
+                let stepped3: (Option<sigil_store.History>, Vec<sigil_core.launcher.Hit>) = rank_with_hist(move hist, catalog.view_of(), query, wall_secs())
+                hist = stepped3.0
+                let hits: Vec<sigil_core.launcher.Hit> = stepped3.1
                 match reply.send(.Results { generation: generation, hits: move hits, refresh_pending: due }) {
                     .Ok(()) => {}
                     .Err(_) => {
@@ -39,7 +191,9 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                     }
                 }
                 if due && !done {
-                    catalog = sigil_apps.scan()
+                    let stepped4: (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) = worker_publish(move reg, apps_host, sigil_apps.scan())
+                    reg = stepped4.0
+                    apps_host = stepped4.1
                     scanned_at = std.sys.Clock.now()
                     match reply.send(.CatalogChanged) {
                         .Ok(()) => {}
@@ -50,5 +204,17 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                 }
             }
         }
+    }
+    // Flush once, only when the last write failed; FIFO order means
+    // every queued Record was already applied and written above.
+    match move hist {
+        .Some(h) => {
+            if save_failed {
+                let retry: sigil_store.PendingSave = sigil_store.History.pending_save(mut h)
+                let _flushed: Result<(), sigil_store.Error> = try sigil_store.PendingSave.write(move retry)
+            }
+            sigil_store.History.release(move h)
+        }
+        .None => {}
     }
 }

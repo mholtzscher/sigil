@@ -4,12 +4,81 @@ priv fn hide_panel(mut s: Panel) {
     s.launcher.hide()
     s.pending = .None
     s.place_pending = false
+    s.refocus_pending = false
+    s.hud = .None
 }
 
-priv fn handoff(mut s: Panel, path: str) {
-    s.open_path = .Some(path.clone())
-    s.pending = .None
-    s.place_pending = false
+priv fn show_panel(mut s: Panel) {
+    let req = s.launcher.show()
+    if req is .Some(r) {
+        s.pending = .Some(r)
+        s.place_pending = true
+        s.error = .None
+        s.hud = .None
+    }
+}
+
+/// Shell action boundary: core never hides. Open and Reveal dismiss
+/// here, before the executor runs the effect from the one pending
+/// activation slot; other runs stay visible for the executor.
+priv fn activate(mut s: Panel, move act: sigil_core.launcher.Activation) {
+    let run = act.run()
+    let dismiss: bool = match move run {
+        .Effect(.Open(_)) => true
+        .Effect(.Reveal(_)) => true
+        _ => false
+    }
+    s.pending_activation = .Some(act)
+    if dismiss {
+        hide_panel(mut s)
+    } else {
+        let _ = s.launcher.close_actions()
+    }
+}
+
+/// Arm feedback for 1.3s. hide=true dismisses the panel when it
+/// expires; hide=false only clears the message. Explicit Open, hide
+/// and edit cancel armed feedback (see handle/hide_panel); a catalog
+/// refresh does not. Caller supplies the real clock.
+priv fn feedback(mut s: Panel, message: str, hide: bool, now_ns: u64) {
+    s.hud = .Some(Hud { message: message.clone(), until_ns: now_ns + 1300000000, hide: hide })
+}
+
+@derive(Copy)
+priv enum CopyOutcome {
+    NoText
+    Failed
+    Copied
+}
+
+/// The one copy HUD policy, shared by the live executor (real
+/// clipboard_write result) and the driver (simulated result): success
+/// arms dismiss-on-expiry feedback and clears any error; failure and
+/// no-text stay open. Callers pass .NoText only for absent text --
+/// like Rune, Some("") still attempts the write.
+priv fn copy_feedback(mut s: Panel, outcome: CopyOutcome, now_ns: u64) {
+    match outcome {
+        .NoText => feedback(mut s, "Nothing to copy", false, now_ns)
+        .Failed => feedback(mut s, "Clipboard write failed", false, now_ns)
+        .Copied => {
+            feedback(mut s, "Copied", true, now_ns)
+            s.error = .None
+        }
+    }
+}
+
+/// Clear feedback once due; returns true when anything expired (so
+/// the caller redraws), hiding the panel only when it was armed to.
+priv fn expire_hud(mut s: Panel, now_ns: u64) -> bool {
+    let .Some(hud) = s.hud.clone() else { return false }
+    if now_ns < hud.until_ns {
+        return false
+    }
+    s.hud = .None
+    if hud.hide {
+        hide_panel(mut s)
+    }
+    true
 }
 
 priv fn handle(mut s: Panel, move msg: Msg) {
@@ -18,18 +87,23 @@ priv fn handle(mut s: Panel, move msg: Msg) {
             if s.launcher.visible() {
                 hide_panel(mut s)
             } else {
-                let req = s.launcher.show()
-                if req is .Some(r) {
-                    s.pending = .Some(r)
-                    s.place_pending = true
-                    s.error = .None
-                }
+                show_panel(mut s)
+            }
+        }
+        .Open => {
+            if s.launcher.visible() {
+                s.hud = .None
+                s.refocus_pending = true
+            } else {
+                show_panel(mut s)
             }
         }
         .Edit(text) => {
             let req = s.launcher.set_query(text)
             if req is .Some(r) {
                 s.pending = .Some(r)
+                s.pending_activation = .None
+                s.hud = .None
             }
         }
         .Up => {
@@ -39,13 +113,24 @@ priv fn handle(mut s: Panel, move msg: Msg) {
             s.launcher.move_down()
         }
         .Accept => {
-            let opened = s.launcher.accept()
-            if opened is .Some(path) {
-                handoff(mut s, path)
+            let act = s.launcher.accept()
+            if act is .Some(a) {
+                activate(mut s, move a)
+            }
+        }
+        .ToggleActions => {
+            let _ = s.launcher.toggle_actions()
+        }
+        .Shortcut(text) => {
+            let act = s.launcher.shortcut(text)
+            if act is .Some(a) {
+                activate(mut s, move a)
             }
         }
         .Escape => {
-            hide_panel(mut s)
+            if !s.launcher.close_actions() {
+                hide_panel(mut s)
+            }
         }
         .Blur => {
             hide_panel(mut s)
@@ -55,18 +140,46 @@ priv fn handle(mut s: Panel, move msg: Msg) {
             hide_panel(mut s)
         }
         .Pick(index) => {
-            let opened = s.launcher.pick(index)
-            if opened is .Some(path) {
-                handoff(mut s, path)
+            let act = s.launcher.pick(index)
+            if act is .Some(a) {
+                activate(mut s, move a)
+            }
+        }
+        .PickAction(index) => {
+            let act = s.launcher.pick_action(index)
+            if act is .Some(a) {
+                activate(mut s, move a)
+            }
+        }
+        .OpenSettings => {
+            s.desktop_requests.push(DesktopRequest.OpenSettings)
+        }
+        .CloseSettings => {
+            s.desktop_requests.push(DesktopRequest.CloseSettings)
+        }
+        .Global(id) => {
+            s.desktop_requests.push(DesktopRequest.Global(id))
+        }
+        .Settings(sm) => {
+            let taken = std.mem.replace(mut s.preferences, .None)
+            match move taken {
+                .Some(prefs) => {
+                    match Preferences.handle(mut prefs, sm) {
+                        .Some(edit) => s.desktop_requests.push(DesktopRequest.Edit(edit))
+                        .None => {}
+                    }
+                    s.preferences = .Some(prefs)
+                }
+                .None => {}
             }
         }
     }
 }
 
 priv fn receive(mut s: Panel, generation: u64, move hits: Vec<sigil_core.launcher.Hit>) {
-    let opened = s.launcher.apply_reply(generation, move hits)
-    if opened is .Some(path) {
-        handoff(mut s, path)
+    let act = s.launcher.apply_reply(generation, move hits)
+    if act is .Some(a) {
+        activate(mut s, move a)
     } else if !s.launcher.visible() {
         s.pending = .None
         s.place_pending = false

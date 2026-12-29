@@ -1,0 +1,583 @@
+namespace sigil
+
+// Shell configuration, mirroring shell/src/config.rs parse/load and the
+// shortcut conflict check of shell/src/settings/store.rs. Sections decode
+// independently: one bad section never erases its siblings, and invalid
+// TOML or a broken clipboard section fails closed for capture. Plugin
+// sections are preserved raw in sections for the schema consumers that own
+// their fields; only the enable switches, calendar reminder, clipboard
+// shape, switch-only plugins, updates and appearance are read here.
+
+pub struct UpdateSettings {
+    pub channel: str
+    pub check: bool
+}
+
+pub fn UpdateSettings.default() -> UpdateSettings {
+    UpdateSettings { channel: "stable", check: true }
+}
+
+pub struct Config {
+    pub path: Option<str>
+    pub hotkey: str
+    pub hotkeys: Map<str, str>
+    pub updates: UpdateSettings
+    pub appearance: Appearance
+    pub disabled: Set<str>
+    pub sections: Map<str, toml.Value>
+    pub plugin_ids: Vec<str>
+    pub section_errors: Map<str, str>
+    pub errors: Vec<str>
+    pub calendar_reminder_seconds: Option<u64>
+    capture_off: bool
+}
+
+pub fn Config.default() -> Config {
+    let disabled: Set<str> = Set.new<str>()
+    disabled.insert("calendar")
+    Config {
+        path: .None
+        hotkey: "alt+space"
+        hotkeys: Map.new<str, str>()
+        updates: UpdateSettings.default()
+        appearance: Appearance.default()
+        disabled: disabled
+        sections: Map.new<str, toml.Value>()
+        plugin_ids: []
+        section_errors: Map.new<str, str>()
+        errors: []
+        calendar_reminder_seconds: .Some(60u64)
+        capture_off: false
+    }
+}
+
+priv fn Config.section_error(mut c: Config, id: str, message: str) {
+    c.section_errors.insert(id.clone(), message.clone())
+    c.errors.push(message.clone())
+}
+
+priv fn Config.disable_capture(mut c: Config, reason: str) {
+    c.capture_off = true
+    c.section_error("clipboard", "Clipboard capture is off: $reason")
+}
+
+priv fn unreadable(reason: str) -> Config {
+    let c: Config = Config.default()
+    c.disable_capture(reason)
+    c
+}
+
+pub fn Config.enabled(c: Config, id: str) -> bool {
+    !c.disabled.contains(id)
+}
+
+pub fn Config.capture_enabled(c: Config, manifests: [sigil_core.launcher.Manifest]) -> bool {
+    if c.capture_off || !c.enabled("clipboard") {
+        return false
+    }
+    for m in manifests {
+        for t in m.subscriptions {
+            match t {
+                sigil_core.launcher.Topic.Clipboard => return true
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+pub fn Config.validate_plugins(mut c: Config, manifests: [sigil_core.launcher.Manifest]) {
+    let ids: Vec<str> = std.mem.take(mut c.plugin_ids)
+    for id in ids {
+        let known: bool = id != "sigil" && manifest_known(manifests, id)
+        if !known {
+            c.errors.push("Unknown plugin: [plugins.$id]")
+        }
+    }
+}
+
+priv fn manifest_known(manifests: [sigil_core.launcher.Manifest], id: str) -> bool {
+    for m in manifests {
+        if m.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_plugin_id(id: str) -> bool {
+    match id {
+        "apps" | "aws" | "calendar" | "clipboard" | "devtools" | "emoji" | "gif" | "github" | "processes" | "quicklinks" | "scripts" => true
+        _ => false
+    }
+}
+
+priv fn is_table(v: toml.Value) -> bool {
+    match v {
+        .Table { .. } => true
+        _ => false
+    }
+}
+
+priv fn table_entries(move v: toml.Value) -> Option<Vec<toml.Entry>> {
+    match v {
+        .Table(es) => .Some(es)
+        _ => .None
+    }
+}
+
+priv fn take_enabled(move settings: toml.Value) -> (toml.Value, Option<toml.Value>) {
+    match settings {
+        .Table(es) => {
+            let rest: Vec<toml.Entry> = []
+            let enabled: Option<toml.Value> = .None
+            for en in move es {
+                if en.key == "enabled" {
+                    enabled = .Some(en.value)
+                } else {
+                    rest.push(en)
+                }
+            }
+            (.Table(rest), enabled)
+        }
+        other => (other, .None)
+    }
+}
+
+pub fn Config.parse(text: str) -> Config {
+    let root: toml.Value = match try toml.parse(text) {
+        .Ok(v) => v
+        .Err(_) => return unreadable("Invalid TOML in config.toml")
+    }
+    let entries: Vec<toml.Entry> = match move root {
+        .Table(es) => es
+        _ => return unreadable("Invalid TOML in config.toml")
+    }
+    let config: Config = Config.default()
+    let hotkey_v: Option<toml.Value> = .None
+    let hotkeys_v: Option<toml.Value> = .None
+    let plugins_v: Option<toml.Value> = .None
+    let updates_v: Option<toml.Value> = .None
+    let appearance_v: Option<toml.Value> = .None
+    let unknown: Vec<str> = []
+    for e in move entries {
+        if e.key == "hotkey" {
+            hotkey_v = .Some(e.value)
+        } else if e.key == "hotkeys" {
+            hotkeys_v = .Some(e.value)
+        } else if e.key == "plugins" {
+            plugins_v = .Some(e.value)
+        } else if e.key == "updates" {
+            updates_v = .Some(e.value)
+        } else if e.key == "appearance" {
+            appearance_v = .Some(e.value)
+        } else {
+            unknown.push(e.key.clone())
+        }
+    }
+    match move hotkey_v {
+        .Some(v) => config.apply_hotkey(move v)
+        .None => {}
+    }
+    match move hotkeys_v {
+        .Some(v) => config.apply_hotkeys(move v)
+        .None => {}
+    }
+    match move plugins_v {
+        .Some(v) => config.apply_plugins(move v)
+        .None => {}
+    }
+    match move updates_v {
+        .Some(v) => config.apply_updates(move v)
+        .None => {}
+    }
+    match move appearance_v {
+        .Some(v) => config.apply_appearance(move v)
+        .None => {}
+    }
+    for key in unknown {
+        config.errors.push("Unknown setting: $key")
+    }
+    config
+}
+
+pub fn Config.load_from(path: str) -> Config needs { std.sys.Fs } {
+    let config: Config = try { Config.parse(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => Config.default()
+        std.sys.IoError { .. } => unreadable("Cannot read config.toml")
+        std.Malformed { .. } => unreadable("Cannot read config.toml")
+    }
+    config.path = .Some(path.clone())
+    config
+}
+
+priv fn Config.apply_hotkey(mut c: Config, move v: toml.Value) {
+    match v {
+        .Str(s) => {
+            if Shortcut.is_valid(s) {
+                c.hotkey = s
+            } else {
+                c.section_error("general", "Invalid main hotkey")
+            }
+        }
+        _ => c.section_error("general", "Invalid main hotkey")
+    }
+}
+
+priv fn Config.apply_hotkeys(mut c: Config, move v: toml.Value) {
+    match table_entries(move v) {
+        .None => c.section_error("hotkeys", "Expected a [hotkeys] table")
+        .Some(es) => {
+            for en in move es {
+                let k: str = en.key.clone()
+                match move en.value {
+                    .Str(s) => {
+                        if s.is_empty() || Shortcut.is_valid(s) {
+                            c.hotkeys.insert(k.clone(), s)
+                        } else {
+                            c.section_error("hotkeys", "Invalid hotkey for $k")
+                        }
+                    }
+                    _ => c.section_error("hotkeys", "Invalid hotkey for $k")
+                }
+            }
+        }
+    }
+}
+
+priv fn Config.apply_plugins(mut c: Config, move v: toml.Value) {
+    let entries: Vec<toml.Entry> = match table_entries(move v) {
+        .Some(es) => es
+        .None => {
+            c.disable_capture("Expected a [plugins] table")
+            return
+        }
+    }
+    for e in move entries {
+        let id: str = e.key.clone()
+        let (settings, enabled_raw) = take_enabled(move e.value)
+        let skip: bool = false
+        if is_plugin_id(id) {
+            match move enabled_raw {
+                .Some(raw) => match raw {
+                    .Bool(true) => {
+                        let _ = c.disabled.remove(id)
+                    }
+                    .Bool(false) => {
+                        let _ = c.disabled.insert(id.clone())
+                    }
+                    _ => {
+                        c.section_error(id, "[plugins.$id] enabled must be a boolean")
+                        let _ = c.disabled.insert(id.clone())
+                        skip = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        if skip {
+            continue
+        }
+        if id == "calendar" {
+            c.apply_calendar(move settings)
+        } else if id == "apps" || id == "processes" {
+            c.apply_switch_only(id, move settings)
+        } else if id == "clipboard" {
+            c.apply_clipboard(move settings)
+        } else if is_plugin_id(id) {
+            if is_table(settings) {
+                c.sections.insert(id.clone(), move settings)
+            } else {
+                c.section_error(id, "[plugins.$id] disabled: expected a table")
+            }
+        } else if is_table(settings) {
+            c.plugin_ids.push(id.clone())
+            c.sections.insert(id.clone(), move settings)
+        } else {
+            c.errors.push("Expected a [plugins.$id] table")
+        }
+    }
+}
+
+priv fn Config.apply_switch_only(mut c: Config, id: str, move settings: toml.Value) {
+    let empty: bool = match table_entries(move settings) {
+        .Some(es) => es.is_empty()
+        .None => false
+    }
+    if !empty {
+        c.section_error(id, "Only `enabled` is supported in [plugins.$id]")
+        let _ = c.disabled.insert(id.clone())
+    }
+}
+
+priv fn Config.apply_calendar(mut c: Config, move settings: toml.Value) {
+    let entries: Option<Vec<toml.Entry>> = table_entries(settings.clone())
+    match entries {
+        .None => {
+            c.section_error("calendar", "[plugins.calendar] disabled: expected a table")
+            let _ = c.disabled.insert("calendar")
+            return
+        }
+        .Some(es) => {
+            c.sections.insert("calendar", move settings)
+            let reminder: Option<toml.Value> = .None
+            let bad: bool = false
+            for en in move es {
+                if en.key == "reminder_seconds" {
+                    reminder = .Some(en.value)
+                } else {
+                    bad = true
+                }
+            }
+            if bad {
+                c.section_error("calendar", "[plugins.calendar] disabled: unknown field")
+                let _ = c.disabled.insert("calendar")
+                return
+            }
+            match move reminder {
+                .None => {}
+                .Some(v) => match v {
+                    .Str(s) => match s {
+                        "off" => c.calendar_reminder_seconds = .None
+                        "0" => c.calendar_reminder_seconds = .Some(0u64)
+                        "30" => c.calendar_reminder_seconds = .Some(30u64)
+                        "60" => c.calendar_reminder_seconds = .Some(60u64)
+                        "120" => c.calendar_reminder_seconds = .Some(120u64)
+                        "300" => c.calendar_reminder_seconds = .Some(300u64)
+                        "600" => c.calendar_reminder_seconds = .Some(600u64)
+                        _ => {
+                            c.section_error("calendar", "[plugins.calendar] reminder_seconds must be one of off, 0, 30, 60, 120, 300, 600")
+                            let _ = c.disabled.insert("calendar")
+                        }
+                    }
+                    _ => {
+                        c.section_error("calendar", "[plugins.calendar] disabled: invalid type")
+                        let _ = c.disabled.insert("calendar")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn Config.apply_clipboard(mut c: Config, move settings: toml.Value) {
+    match table_entries(settings.clone()) {
+        .None => c.disable_capture("Expected a [plugins.clipboard] table")
+        .Some(es) => match clipboard_bad(es) {
+            .Some(detail) => c.disable_capture("[plugins.clipboard] $detail")
+            .None => {
+                c.sections.insert("clipboard", move settings)
+            }
+        }
+    }
+}
+
+priv fn clipboard_bad(entries: Vec<toml.Entry>) -> Option<str> {
+    for en in entries {
+        let k: str = en.key.clone()
+        if en.key == "max_age_days" || en.key == "max_entries" {
+            match en.value {
+                .Int(n) => {
+                    if n < 0i64 || n > 4294967295i64 {
+                        return .Some("invalid value for $k")
+                    }
+                }
+                _ => return .Some("invalid type for $k")
+            }
+        } else if en.key == "ignore_apps" {
+            match en.value {
+                .Array(items) => {
+                    for item in items {
+                        match item {
+                            .Str(_) => {}
+                            _ => return .Some("invalid type for ignore_apps")
+                        }
+                    }
+                }
+                _ => return .Some("invalid type for ignore_apps")
+            }
+        } else {
+            return .Some("unknown field")
+        }
+    }
+    .None
+}
+
+priv fn Config.apply_updates(mut c: Config, move v: toml.Value) {
+    let entries: Vec<toml.Entry> = match table_entries(move v) {
+        .Some(es) => es
+        .None => {
+            c.section_error("updates", "Expected an [updates] table")
+            return
+        }
+    }
+    let channel_raw: Option<toml.Value> = .None
+    let check_raw: Option<toml.Value> = .None
+    let unknown: Option<str> = .None
+    for en in move entries {
+        if en.key == "channel" {
+            channel_raw = .Some(en.value)
+        } else if en.key == "check" {
+            check_raw = .Some(en.value)
+        } else if unknown.is_none() {
+            unknown = .Some(en.key.clone())
+        }
+    }
+    match channel_raw.clone() {
+        .Some(raw) => match raw {
+            .Str(_) => {}
+            _ => {
+                c.section_error("updates", "[updates] channel must be a string")
+                return
+            }
+        }
+        .None => {}
+    }
+    match move unknown {
+        .Some(k) => {
+            c.section_error("updates", "[updates] unknown field `$k`")
+            return
+        }
+        .None => {}
+    }
+    let upd: UpdateSettings = UpdateSettings.default()
+    match move channel_raw {
+        .Some(raw) => match raw {
+            .Str(s) => {
+                if s == "stable" || s == "dev" {
+                    upd.channel = s
+                } else {
+                    c.section_error("updates", "[updates] invalid channel")
+                    return
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    match move check_raw {
+        .Some(raw) => match raw {
+            .Bool(b) => upd.check = b
+            _ => {
+                c.section_error("updates", "[updates] check must be a boolean")
+                return
+            }
+        }
+        .None => {}
+    }
+    c.updates = upd
+}
+
+priv fn Config.apply_appearance(mut c: Config, move v: toml.Value) {
+    match table_entries(move v) {
+        .None => c.section_error("appearance", "Expected an [appearance] table")
+        .Some(es) => {
+            let invalid: bool = false
+            for en in es {
+                if en.key == "theme" {
+                    match en.value {
+                        .Str(s) => match ThemeId.decode(s) {
+                            .Some(id) => c.appearance.theme = id
+                            .None => invalid = true
+                        }
+                        _ => invalid = true
+                    }
+                } else if en.key == "icon_set" {
+                    match en.value {
+                        .Str(s) => match ThemeId.decode(s) {
+                            .Some(id) => c.appearance.icon_set = .Some(id)
+                            .None => invalid = true
+                        }
+                        _ => invalid = true
+                    }
+                }
+            }
+            if invalid {
+                c.section_error("appearance", "Invalid appearance settings")
+            }
+        }
+    }
+}
+
+/// One effective shortcut row for display and conflict checks: the main
+/// toggle first ("hotkey"), then every manifest command with its override
+/// or default spec ("" when disabled or unset). Disabled plugin commands
+/// stay listed so conflict checks see them, as in Rust.
+pub struct ShortcutRecord {
+    pub key: str
+    pub title: str
+    pub owner: Option<sigil_core.launcher.CommandRef>
+    pub spec: str
+}
+
+pub fn Config.effective(c: Config, manifests: [sigil_core.launcher.Manifest]) -> Vec<ShortcutRecord> {
+    let out: Vec<ShortcutRecord> = []
+    out.push(ShortcutRecord { key: "hotkey", title: "Show Sigil", owner: .None, spec: c.hotkey.clone() })
+    for m in manifests {
+        for cmd in m.commands {
+            let key: str = ""
+            key.push(m.id)
+            key.push(".")
+            key.push(cmd.id)
+            let spec: str = match c.hotkeys.lookup(key) {
+                .Some(s) => s.clone()
+                .None => match cmd.default_hotkey {
+                    .Some(d) => d.clone()
+                    .None => ""
+                }
+            }
+            out.push(ShortcutRecord {
+                key: key
+                title: cmd.title.clone()
+                owner: .Some(sigil_core.launcher.CommandRef { plugin: m.id.clone(), command: cmd.id.clone() })
+                spec: spec
+            })
+        }
+    }
+    out
+}
+
+/// The active registration subset: main first, then every effective
+/// command whose spec parses, as Rust desired()/bindings() computed it.
+pub fn Config.desired(c: Config, manifests: [sigil_core.launcher.Manifest]) -> Vec<DesiredBinding> {
+    let out: Vec<DesiredBinding> = []
+    for rec in c.effective(manifests) {
+        let active: bool = match rec.owner {
+            .Some(cmdref) => c.enabled(cmdref.plugin)
+            .None => true
+        }
+        if !active {
+            continue
+        }
+        match Shortcut.parse(rec.spec) {
+            .Some(s) => out.push(DesiredBinding { owner: rec.owner.clone(), shortcut: s })
+            .None => {}
+        }
+    }
+    out
+}
+
+/// The settings save gate for one shortcut edit, mirroring store.rs
+/// check_shortcut over the effective records (main included).
+pub fn Config.check_shortcut(c: Config, manifests: [sigil_core.launcher.Manifest], key: str, value: str) -> Result<(), str> {
+    if key == "hotkey" && value.is_empty() {
+        return .Err("The Sigil shortcut is required.")
+    }
+    if value.is_empty() {
+        return .Ok(())
+    }
+    let want: Shortcut = match Shortcut.parse(value) {
+        .Some(s) => s
+        .None => return .Err("Invalid shortcut")
+    }
+    if !want.require_modifier() {
+        return .Err("Include a modifier key or choose a function key")
+    }
+    for rec in c.effective(manifests) {
+        if rec.key != key && Shortcut.conflicts(rec.spec, value) {
+            let title: str = rec.title.clone()
+            return .Err("Already used by $title. Choose another shortcut.")
+        }
+    }
+    .Ok(())
+}

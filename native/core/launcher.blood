@@ -26,11 +26,32 @@ pub struct SearchRequest {
     pub query: str
 }
 
-@derive(Copy, Eq)
+/// One chosen action on one hit, with the query that produced it.
+/// The shell executes the chosen run and decides dismissal; a Plugin
+/// payload here is never a path.
+pub struct Activation {
+    pub hit: Hit
+    pub action_index: u64
+    pub query: str
+}
+
+pub fn Activation.action(a: Activation) -> Action {
+    match a.hit.item.actions.at(a.action_index) {
+        .Some(action) => action
+        .None => a.hit.item.actions.primary()
+    }
+}
+
+pub fn Activation.run(a: Activation) -> Run {
+    a.action().run.clone()
+}
+
+@derive(Eq)
 priv enum SearchState {
     Current
     Edited
     Submit
+    Shortcut(str)
 }
 
 pub struct Launcher {
@@ -40,6 +61,8 @@ pub struct Launcher {
     priv selected: Option<u64>
     priv generation: u64
     priv state: SearchState
+    priv menu_open: bool
+    priv action_index: u64
 }
 
 pub fn Launcher.new() -> Launcher {
@@ -50,6 +73,8 @@ pub fn Launcher.new() -> Launcher {
         selected: .None
         generation: 0
         state: .Current
+        menu_open: false
+        action_index: 0
     }
 }
 
@@ -64,6 +89,8 @@ priv fn Launcher.hide_now(mut l: Launcher) {
     l.hits = []
     l.selected = .None
     l.state = .Current
+    l.menu_open = false
+    l.action_index = 0
     l.generation += 1
 }
 
@@ -145,6 +172,8 @@ pub fn Launcher.show(mut l: Launcher) -> Option<SearchRequest> {
     l.hits = []
     l.selected = .None
     l.state = .Edited
+    l.menu_open = false
+    l.action_index = 0
     .Some(l.next_request())
 }
 
@@ -168,8 +197,11 @@ pub fn Launcher.set_query(mut l: Launcher, query: str) -> Option<SearchRequest> 
         return .None
     }
     l.query = query.clone()
-    // Any edit supersedes a deferred Enter: pending intent never survives it.
+    // Any edit supersedes deferred Enter/shortcut intent and closes the
+    // actions menu: pending intent never survives it.
     l.state = .Edited
+    l.menu_open = false
+    l.action_index = 0
     .Some(l.next_request())
 }
 
@@ -183,52 +215,165 @@ pub fn Launcher.refresh(mut l: Launcher) -> Option<SearchRequest> {
 }
 
 pub fn Launcher.move_up(mut l: Launcher) {
-    if !l.visible || l.hits.is_empty() || l.state is .Edited || l.state is .Submit {
+    if !l.visible || l.hits.is_empty() || !(l.state is .Current) {
         return
     }
     let .Some(i) = l.selected else { return }
+    if l.menu_open {
+        let n: u64 = l.hits[i].item.actions.len()
+        l.action_index = (l.action_index + n - 1) % n
+        return
+    }
     l.selected = .Some((i + l.hits.len() - 1) % l.hits.len())
 }
 
 pub fn Launcher.move_down(mut l: Launcher) {
-    if !l.visible || l.hits.is_empty() || l.state is .Edited || l.state is .Submit {
+    if !l.visible || l.hits.is_empty() || !(l.state is .Current) {
         return
     }
     let .Some(i) = l.selected else { return }
+    if l.menu_open {
+        let n: u64 = l.hits[i].item.actions.len()
+        l.action_index = (l.action_index + 1) % n
+        return
+    }
     l.selected = .Some((i + 1) % l.hits.len())
 }
 
-pub fn Launcher.accept(mut l: Launcher) -> Option<str> {
+priv fn make_activation(l: Launcher, row: u64, action_index: u64) -> Activation {
+    Activation { hit: l.hits[row].clone(), action_index: action_index, query: l.query.clone() }
+}
+
+pub fn Launcher.menu_open(l: Launcher) -> bool {
+    l.menu_open
+}
+
+pub fn Launcher.selected_action_index(l: Launcher) -> Option<u64> {
+    if l.menu_open { .Some(l.action_index) } else { .None }
+}
+
+pub fn Launcher.toggle_actions(mut l: Launcher) -> bool {
+    if !l.visible || !(l.state is .Current) {
+        return l.menu_open
+    }
+    let .Some(i) = l.selected else {
+        l.menu_open = false
+        l.action_index = 0
+        return false
+    }
+    if i >= l.hits.len() {
+        l.menu_open = false
+        l.action_index = 0
+        return false
+    }
+    if l.menu_open {
+        l.menu_open = false
+        l.action_index = 0
+        return false
+    }
+    l.menu_open = true
+    l.action_index = 0
+    true
+}
+
+pub fn Launcher.close_actions(mut l: Launcher) -> bool {
+    let was: bool = l.menu_open
+    l.menu_open = false
+    l.action_index = 0
+    was
+}
+
+pub fn Launcher.accept(mut l: Launcher) -> Option<Activation> {
     if !l.visible {
         return .None
     }
     if l.state is .Current {
-        let .Some(path) = l.selected_path() else { return .None }
-        l.hide_now()
-        return .Some(path)
+        let .Some(i) = l.selected else { return .None }
+        if i >= l.hits.len() {
+            return .None
+        }
+        let action_index: u64 = 0
+        if l.menu_open && l.action_index < l.hits[i].item.actions.len() {
+            action_index = l.action_index
+        }
+        return .Some(make_activation(l, i, action_index))
     }
     l.state = .Submit
     .None
 }
 
-pub fn Launcher.pick(mut l: Launcher, index: u64) -> Option<str> {
-    if !l.visible || l.state is .Edited || l.state is .Submit {
+pub fn Launcher.pick(l: Launcher, index: u64) -> Option<Activation> {
+    if !l.visible || !(l.state is .Current) {
         return .None
     }
     if index >= l.hits.len() {
         return .None
     }
-    let .Some(path) = open_app_path(l.hits[index].item) else { return .None }
-    l.hide_now()
-    .Some(path)
+    .Some(make_activation(l, index, 0))
 }
 
-pub fn Launcher.apply_reply(mut l: Launcher, generation: u64, move hits: Vec<Hit>) -> Option<str> {
+pub fn Launcher.pick_action(l: Launcher, index: u64) -> Option<Activation> {
+    if !l.visible || !(l.state is .Current) || !l.menu_open {
+        return .None
+    }
+    let .Some(i) = l.selected else { return .None }
+    if i >= l.hits.len() || index >= l.hits[i].item.actions.len() {
+        return .None
+    }
+    .Some(make_activation(l, i, index))
+}
+
+/// Canonical shortcut string (for example "cmd+enter"). When current,
+/// runs the matching action of the selected hit now; otherwise the
+/// shortcut pends against the latest reply, superseded by any edit,
+/// hide or Enter.
+pub fn Launcher.shortcut(mut l: Launcher, shortcut: str) -> Option<Activation> {
+    if !l.visible {
+        return .None
+    }
+    if l.state is .Current {
+        let .Some(i) = l.selected else { return .None }
+        if i >= l.hits.len() {
+            return .None
+        }
+        let n: u64 = l.hits[i].item.actions.len()
+        for a in 0..n {
+            let action = l.hits[i].item.actions.at(a)
+            match move action {
+                .Some(act) => {
+                    let sc: Option<str> = act.shortcut.clone()
+                    match move sc {
+                        .Some(s) => {
+                            if s == shortcut {
+                                return .Some(make_activation(l, i, a))
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        return .None
+    }
+    l.state = .Shortcut(shortcut.clone())
+    .None
+}
+
+pub fn Launcher.apply_reply(mut l: Launcher, generation: u64, move hits: Vec<Hit>) -> Option<Activation> {
     if !l.visible || generation != l.generation {
         return .None
     }
     let preserve = l.state is .Current
     let pending_submit = l.state is .Submit
+    let pending_shortcut: Option<str> = match l.state {
+        .Current => .None
+        .Edited => .None
+        .Submit => .None
+        .Shortcut(s) => .Some(s.clone())
+    }
+    let was_menu: bool = l.menu_open
+    let old_action: u64 = l.action_index
     let old_id: Option<ItemRef> = if preserve { l.selected_id() } else { .None }
     l.hits = hits
     let found: Option<u64> = .None
@@ -244,15 +389,31 @@ pub fn Launcher.apply_reply(mut l: Launcher, generation: u64, move hits: Vec<Hit
             .None => {}
         }
     }
+    let retained_hit: bool = found.is_some()
     if found.is_none() && !l.hits.is_empty() {
         found = .Some(0)
     }
     l.selected = found
     l.state = .Current
-    if pending_submit {
-        let .Some(path) = l.selected_path() else { return .None }
-        l.hide_now()
-        return .Some(path)
+    l.menu_open = false
+    l.action_index = 0
+    if preserve && was_menu && retained_hit {
+        if found is .Some(row) {
+            if old_action < l.hits[row].item.actions.len() {
+                l.menu_open = true
+                l.action_index = old_action
+            }
+        }
     }
-    .None
+    if pending_submit {
+        let .Some(i) = l.selected else { return .None }
+        if i >= l.hits.len() {
+            return .None
+        }
+        return .Some(make_activation(l, i, 0))
+    }
+    match move pending_shortcut {
+        .Some(s) => l.shortcut(s)
+        .None => .None
+    }
 }

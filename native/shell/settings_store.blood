@@ -1,0 +1,421 @@
+namespace sigil
+
+// Settings persistence over the shared sigil_store.ConfigFile editor:
+// appearance edits and shortcut edits only, applied as stock toml CST ops
+// so comments, quoting and unknown keys survive. Every save re-reads the
+// latest document under the ConfigFile lock and validates against that
+// parse; the staged Config is returned only after the write lands.
+// Shortcut saves bind before writing (register-first) and revert the
+// registration when the save fails; disabled owners never bind live but
+// their overrides still persist. No secrets are stored here.
+
+@derive(Copy, Eq)
+pub enum AppearanceEdit {
+    Theme(ThemeId)
+    Icons(Option<ThemeId>)
+    Reset
+}
+
+priv fn config_error_text(move e: sigil_store.ConfigError) -> str {
+    match move e {
+        .Refused { message } => message
+        .Parse | .InvalidOutput => "Invalid TOML or cannot apply setting"
+        .Changed => "config.toml changed on disk — try again"
+        .Io { .. } => "I/O error applying setting"
+    }
+}
+
+priv fn path_of(parts: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    toml.write_toml_key_path(mut out, parts)
+    match try out.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn staged_config(path: str, text: str) -> Config {
+    let c: Config = Config.parse(text)
+    c.path = .Some(path.clone())
+    c
+}
+
+priv fn entry_value(text: str, key: str) -> Option<toml.Value> {
+    let root: toml.Value = match try toml.parse(text) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    match move root {
+        .Table(es) => {
+            for en in move es {
+                if en.key == key {
+                    return .Some(en.value)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn appearance_edit_text(text: str, edit: AppearanceEdit) -> Result<str, sigil_store.ConfigError> {
+    let ops: Vec<toml.EditOp> = []
+    let theme_present: bool = false
+    let icon_present: bool = false
+    match entry_value(text, "appearance") {
+        .Some(v) => match v {
+            .Table(es) => {
+                for en in es {
+                    if en.key == "theme" {
+                        theme_present = true
+                    } else if en.key == "icon_set" {
+                        icon_present = true
+                    }
+                }
+            }
+            _ => ops.push(toml.EditOp.Del { path: path_of(["appearance"]), if_exists: true })
+        }
+        .None => {}
+    }
+    match edit {
+        .Theme(id) => ops.push(toml.EditOp.Set { path: path_of(["appearance", "theme"]), raw_value: toml.format_toml_string(id.slug()), as_string: false })
+        .Icons(.Some(id)) => ops.push(toml.EditOp.Set { path: path_of(["appearance", "icon_set"]), raw_value: toml.format_toml_string(id.slug()), as_string: false })
+        .Icons(.None) => {
+            if icon_present {
+                ops.push(toml.EditOp.Del { path: path_of(["appearance", "icon_set"]), if_exists: true })
+            }
+        }
+        .Reset => {
+            if theme_present {
+                ops.push(toml.EditOp.Del { path: path_of(["appearance", "theme"]), if_exists: true })
+            }
+            if icon_present {
+                ops.push(toml.EditOp.Del { path: path_of(["appearance", "icon_set"]), if_exists: true })
+            }
+        }
+    }
+    match try sigil_store.apply_ops(text, ops) {
+        .Ok(edited) => .Ok(edited)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Saves one appearance edit (set theme, pin or match the icon set, or
+/// reset both in one edit) through the shared editor. A non-table
+/// appearance section is repaired by replacement on this deliberate edit;
+/// sibling keys, valid or not, stay in place. Invalid whole TOML fails
+/// Parse and writes nothing.
+pub fn save_appearance(file: sigil_store.ConfigFile, edit: AppearanceEdit) -> Config needs { std.sys.Fs, std.os.Libc } fails { sigil_store.ConfigError } {
+    let path: str = sigil_store.ConfigFile.path(file)
+    let staged: Option<Config> = .None
+    file.edit { text =>
+        match appearance_edit_text(text, edit) {
+            .Ok(edited) => {
+                staged = .Some(staged_config(path, edited))
+                .Ok(edited)
+            }
+            .Err(e) => .Err(e)
+        }
+    }?
+    match move staged {
+        .Some(c) => c
+        .None => fail sigil_store.ConfigError.Refused { message: "appearance edit did not stage" }
+    }
+}
+
+priv fn shortcut_edit_text(text: str, manifests: [sigil_core.launcher.Manifest], key: str, spec: str) -> Result<str, sigil_store.ConfigError> {
+    let current: Config = Config.parse(text)
+    match current.check_shortcut(manifests, key, spec) {
+        .Ok(()) => {}
+        .Err(m) => return .Err(sigil_store.ConfigError.Refused { message: m })
+    }
+    let ops: Vec<toml.EditOp> = []
+    if key == "hotkey" {
+        ops.push(toml.EditOp.Set { path: path_of(["hotkey"]), raw_value: toml.format_toml_string(spec), as_string: false })
+    } else {
+        match current.section_errors.lookup("hotkeys") {
+            .Some(_) => match entry_value(text, "hotkeys") {
+                .Some(v) => match v {
+                    .Table(es) => {
+                        for en in es {
+                            if current.hotkeys.lookup(en.key).is_none() {
+                                ops.push(toml.EditOp.Del { path: path_of(["hotkeys", en.key.clone()]), if_exists: true })
+                            }
+                        }
+                    }
+                    _ => ops.push(toml.EditOp.Del { path: path_of(["hotkeys"]), if_exists: true })
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        ops.push(toml.EditOp.Set { path: path_of(["hotkeys", key.clone()]), raw_value: toml.format_toml_string(spec), as_string: false })
+    }
+    match try sigil_store.apply_ops(text, ops) {
+        .Ok(edited) => {
+            let staged: Config = Config.parse(edited.clone())
+            let page: str = if key == "hotkey" { "general" } else { "hotkeys" }
+            match staged.section_errors.lookup(page) {
+                .Some(msg) => .Err(sigil_store.ConfigError.Refused { message: msg.clone() })
+                .None => .Ok(edited)
+            }
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn find_owner_record(c: Config, manifests: [sigil_core.launcher.Manifest], key: str) -> Option<Option<sigil_core.launcher.CommandRef>> {
+    for rec in c.effective(manifests) {
+        if rec.key == key {
+            return .Some(rec.owner.clone())
+        }
+    }
+    .None
+}
+
+priv fn live_shortcut(b: Bindings, owner: Option<sigil_core.launcher.CommandRef>) -> Option<Shortcut> {
+    for a in Bindings.active(b) {
+        if a.owner == owner {
+            return .Some(a.shortcut)
+        }
+    }
+    .None
+}
+
+/// Saves one shortcut edit (key "hotkey" for the main toggle, otherwise
+/// "plugin.command"). The latest effective shortcut is validated first
+/// (disabled owners included, so their specs stay reserved), the new
+/// registration is bound before the write (skipped for disabled owners),
+/// and a failed save reverts the registration. Returns the staged Config
+/// only when the write lands.
+pub fn save_shortcut(file: sigil_store.ConfigFile, mut bindings: Bindings, manifests: [sigil_core.launcher.Manifest], key: str, spec: str) -> Result<Config, str> needs { std.sys.Fs, std.os.Libc, BindingHost } {
+    let path: str = sigil_store.ConfigFile.path(file)
+    let current: Config = match try sigil_store.read_optional(path) {
+        .Ok(t) => match t {
+            .Some(text) => Config.parse(text)
+            .None => Config.default()
+        }
+        .Err(sigil_store.Error.Malformed) => return .Err("Invalid TOML or cannot apply setting")
+        .Err(_) => return .Err("I/O error applying setting")
+    }
+    match current.check_shortcut(manifests, key, spec) {
+        .Ok(()) => {}
+        .Err(m) => return .Err(m)
+    }
+    let owner: Option<sigil_core.launcher.CommandRef> = if key == "hotkey" {
+        .None
+    } else {
+        match find_owner_record(current, manifests, key) {
+            .Some(o) => o
+            .None => return .Err("Unknown command")
+        }
+    }
+    let enabled_owner: bool = match owner {
+        .Some(r) => current.enabled(r.plugin)
+        .None => true
+    }
+    let previous: Option<Shortcut> = live_shortcut(bindings, owner)
+    let did_bind: bool = false
+    if enabled_owner {
+        let next: Option<Shortcut> = if spec.is_empty() {
+            .None
+        } else {
+            match Shortcut.parse(spec) {
+                .Some(s) => .Some(s)
+                .None => return .Err("Invalid shortcut")
+            }
+        }
+        match Bindings.switch(mut bindings, owner, next) {
+            .Ok(()) => did_bind = true
+            .Err(m) => return .Err(m)
+        }
+    }
+    let staged: Option<Config> = .None
+    let edited_result: Result<(), sigil_store.ConfigError> = try file.edit { text =>
+        match shortcut_edit_text(text, manifests, key, spec) {
+            .Ok(edited) => {
+                staged = .Some(staged_config(path, edited))
+                .Ok(edited)
+            }
+            .Err(e) => .Err(e)
+        }
+    }
+    match edited_result {
+        .Ok(()) => {}
+        .Err(e) => {
+            if did_bind {
+                match Bindings.switch(mut bindings, owner, previous) {
+                    .Ok(()) => {}
+                    .Err(m) => return .Err(m)
+                }
+            }
+            return .Err(config_error_text(move e))
+        }
+    }
+    match move staged {
+        .Some(c) => .Ok(c)
+        .None => .Err("shortcut edit did not stage")
+    }
+}
+
+priv fn switch_only_plugin(id: str) -> bool {
+    id == "apps" || id == "processes"
+}
+
+priv fn section_msg(c: Config, id: str) -> Option<str> {
+    match c.section_errors.lookup(id) {
+        .Some(m) => .Some(m.clone())
+        .None => .None
+    }
+}
+
+priv fn plugin_section(text: str, plugin: str) -> Option<toml.Value> {
+    match entry_value(text, "plugins") {
+        .Some(v) => match v {
+            .Table(es) => {
+                for en in move es {
+                    if en.key == plugin {
+                        return .Some(en.value)
+                    }
+                }
+                .None
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn bool_raw(on: bool) -> str {
+    if on { "true" } else { "false" }
+}
+
+priv fn enabled_edit_text(text: str, plugin: str, on: bool) -> Result<str, sigil_store.ConfigError> {
+    let current: Config = Config.parse(text)
+    let before: Option<str> = section_msg(current, plugin)
+    let section_table: bool = match plugin_section(text, plugin) {
+        .Some(v) => is_table(v)
+        .None => false
+    }
+    let ops: Vec<toml.EditOp> = []
+    if before.is_some() && (switch_only_plugin(plugin) || plugin == "calendar" || !section_table) {
+        ops.push(toml.EditOp.Del { path: path_of(["plugins", plugin.clone()]), if_exists: true })
+        if !current.enabled(plugin) {
+            ops.push(toml.EditOp.Set { path: path_of(["plugins", plugin.clone(), "enabled"]), raw_value: "false", as_string: false })
+        }
+    }
+    if on == (plugin != "calendar") {
+        ops.push(toml.EditOp.Del { path: path_of(["plugins", plugin.clone(), "enabled"]), if_exists: true })
+    } else {
+        ops.push(toml.EditOp.Set { path: path_of(["plugins", plugin.clone(), "enabled"]), raw_value: bool_raw(on), as_string: false })
+    }
+    match try sigil_store.apply_ops(text, ops) {
+        .Ok(edited) => {
+            let staged: Config = Config.parse(edited.clone())
+            match section_msg(staged, plugin) {
+                .Some(msg) => match before {
+                    .Some(old) => {
+                        if msg == old {
+                            .Ok(edited)
+                        } else {
+                            .Err(sigil_store.ConfigError.Refused { message: msg })
+                        }
+                    }
+                    .None => .Err(sigil_store.ConfigError.Refused { message: msg })
+                }
+                .None => .Ok(edited)
+            }
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Saves one plugin enable switch, mirroring Rune Store.save for the
+/// enabled field: writing only "enabled" (removed when it equals the
+/// default, Calendar defaulting off), preserving siblings and comments.
+/// A broken Apps/Processes or Calendar section, or a non-table section,
+/// is rewritten dropping unsupported keys; a broken regular table is
+/// kept, and toggling it with the identical section error still saves.
+pub fn save_enabled(file: sigil_store.ConfigFile, plugin: str, on: bool) -> Config needs { std.sys.Fs, std.os.Libc } fails { sigil_store.ConfigError } {
+    let path: str = sigil_store.ConfigFile.path(file)
+    let staged: Option<Config> = .None
+    file.edit { text =>
+        match enabled_edit_text(text, plugin, on) {
+            .Ok(edited) => {
+                staged = .Some(staged_config(path, edited))
+                .Ok(edited)
+            }
+            .Err(e) => .Err(e)
+        }
+    }?
+    match move staged {
+        .Some(c) => c
+        .None => fail sigil_store.ConfigError.Refused { message: "enabled edit did not stage" }
+    }
+}
+
+priv fn updates_edit_text(text: str, channel: str, check_on: bool) -> Result<str, sigil_store.ConfigError> {
+    if channel != "stable" && channel != "dev" {
+        return .Err(sigil_store.ConfigError.Refused { message: "Choose an available option" })
+    }
+    let current: Config = Config.parse(text)
+    let ops: Vec<toml.EditOp> = []
+    match current.section_errors.lookup("updates") {
+        .Some(_) => {
+            ops.push(toml.EditOp.Del { path: path_of(["updates"]), if_exists: true })
+            if channel != "stable" {
+                ops.push(toml.EditOp.Set { path: path_of(["updates", "channel"]), raw_value: toml.format_toml_string(channel), as_string: false })
+            }
+            if !check_on {
+                ops.push(toml.EditOp.Set { path: path_of(["updates", "check"]), raw_value: "false", as_string: false })
+            }
+        }
+        .None => {
+            if channel == "stable" {
+                ops.push(toml.EditOp.Del { path: path_of(["updates", "channel"]), if_exists: true })
+            } else {
+                ops.push(toml.EditOp.Set { path: path_of(["updates", "channel"]), raw_value: toml.format_toml_string(channel), as_string: false })
+            }
+            if check_on {
+                ops.push(toml.EditOp.Del { path: path_of(["updates", "check"]), if_exists: true })
+            } else {
+                ops.push(toml.EditOp.Set { path: path_of(["updates", "check"]), raw_value: "false", as_string: false })
+            }
+        }
+    }
+    match try sigil_store.apply_ops(text, ops) {
+        .Ok(edited) => {
+            let staged: Config = Config.parse(edited.clone())
+            match section_msg(staged, "updates") {
+                .Some(msg) => .Err(sigil_store.ConfigError.Refused { message: msg })
+                .None => .Ok(edited)
+            }
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Saves the updates choices (channel and automatic check) in one edit.
+/// Default values are omitted from the file; unknown sibling keys are
+/// preserved unless the section is broken, in which case the deliberate
+/// edit rewrites it from the supplied choices. Unsupported channels are
+/// refused before anything is written.
+pub fn save_updates(file: sigil_store.ConfigFile, updates: UpdateSettings) -> Config needs { std.sys.Fs, std.os.Libc } fails { sigil_store.ConfigError } {
+    let path: str = sigil_store.ConfigFile.path(file)
+    let channel: str = updates.channel.clone()
+    let check_on: bool = updates.check
+    let staged: Option<Config> = .None
+    file.edit { text =>
+        match updates_edit_text(text, channel, check_on) {
+            .Ok(edited) => {
+                staged = .Some(staged_config(path, edited))
+                .Ok(edited)
+            }
+            .Err(e) => .Err(e)
+        }
+    }?
+    match move staged {
+        .Some(c) => c
+        .None => fail sigil_store.ConfigError.Refused { message: "updates edit did not stage" }
+    }
+}

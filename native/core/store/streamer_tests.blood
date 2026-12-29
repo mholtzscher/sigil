@@ -1,0 +1,96 @@
+namespace sigil_store
+
+// Synthetic TempDir files only: missing-first-launch, exact-bytes reload,
+// malformed contents, and denied paths fail closed / propagate.
+
+priv fn flag_path(dir: str) -> str {
+    std.path.join(dir, "streamer")
+}
+
+priv fn is_err(r: Result<(), Error>) -> bool {
+    match r {
+        .Ok(()) => false
+        .Err(_) => true
+    }
+}
+
+test "missing flag and missing directory load as first-launch off" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-store-streamer-missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        assert load_streamer(dir) == false
+        assert load_streamer(std.path.join(dir, "absent")) == false
+    }
+}
+
+test "save then load reloads both ways with exact bytes on disk" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-store-streamer-reload")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = flag_path(dir)
+        save_streamer(dir, true)?
+        assert load_streamer(dir) == true
+        assert read_optional(path)? == .Some("on")
+        save_streamer(dir, false)?
+        assert load_streamer(dir) == false
+        assert read_optional(path)? == .Some("off")
+        save_streamer(dir, true)?
+        assert load_streamer(dir) == true
+        assert read_optional(path)? == .Some("on")
+    }
+}
+
+test "save creates missing parent directories" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-store-streamer-parents")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.path.join(std.path.join(std.r#test.TempDir.path(td), "deep"), "deeper")
+        save_streamer(dir, false)?
+        assert load_streamer(dir) == false
+        assert read_optional(flag_path(dir))? == .Some("off")
+    }
+}
+
+test "only exact off bytes read as off; everything else reads as on" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-store-streamer-bytes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = flag_path(dir)
+        let cases: Vec<Vec<u8>> = []
+        cases.push(std.bytes.of_str("off"))
+        cases.push(std.bytes.of_str("on"))
+        cases.push(std.bytes.of_str(""))
+        cases.push(std.bytes.of_str("off\n"))
+        cases.push(std.bytes.of_str("off "))
+        cases.push(std.bytes.of_str("OFF"))
+        cases.push([255u8, 0u8])
+        cases.push(std.bytes.of_str("x"))
+        let want: Vec<bool> = [false, true, true, true, true, true, true, true]
+        for i in 0..cases.len() {
+            std.sys.Fs.write(path, cases[i].clone())?
+            assert load_streamer(dir) == want[i]
+        }
+    }
+}
+
+test "denied paths fail closed on load and propagate on save" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-store-streamer-denied")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let blocker: str = std.path.join(dir, "blocker")
+        std.sys.Fs.write(blocker, std.bytes.of_str("x"))?
+        assert load_streamer(blocker) == true
+        let denied: Result<(), Error> = try {
+            save_streamer(blocker, true)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        assert is_err(denied)
+        let flag_dir: str = flag_path(dir)
+        std.sys.Fs.make_dir_all(flag_dir)?
+        assert load_streamer(dir) == true
+    }
+}

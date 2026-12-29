@@ -1,0 +1,128 @@
+namespace sigil
+
+// Shared isolated profile for shell state (history, streamer flag,
+// config path). One gate for every consumer: history is enabled only
+// for an isolated dev home, an absolute HOME carrying the
+// .sigil-fixture marker (the driver gate). Any other home, missing or
+// relative, yields None everywhere: no read, no write, and no fallback
+// path is ever derived from it, so a real profile is never touched.
+
+priv const PROFILE_DIR_MODE: u32 = 448u32
+priv const PROFILE_PARENT_MODE: u32 = 493u32
+
+priv fn profile_home() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if home.is_empty() || !home.starts_with("/") {
+        return .None
+    }
+    let marked: bool = try { std.sys.Fs.exists(std.path.join(home, ".sigil-fixture"))? } catch { std.sys.IoError { .. } => false }
+    if marked { .Some(home) } else { .None }
+}
+
+/// The shell data dir inside the gated home:
+/// $HOME/Library/Application Support/sigil on macOS.
+pub fn profile_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(home) = profile_home() else { return .None }
+    .Some(std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "sigil"))
+}
+
+/// The canonical config path inside the gated home: $HOME/.config/sigil/config.toml.
+pub fn profile_config_path() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(home) = profile_home() else { return .None }
+    .Some(std.path.join(std.path.join(std.path.join(home, ".config"), "sigil"), "config.toml"))
+}
+
+/// Creates the profile dir chain when missing and tightens the final
+/// sigil directory to mode 0700 when it is not already. Fails closed
+/// (false, no chmod, no creation through the offending entry) when
+/// any component exists as a non-directory, including a symlink.
+pub fn ensure_profile_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let support: str = match try std.path.parent(dir) {
+        .Ok(p) => p
+        .Err(_) => { return false }
+    }
+    let library: str = match try std.path.parent(support.clone()) {
+        .Ok(p) => p
+        .Err(_) => { return false }
+    }
+    let prefixes: Vec<str> = [library, support, dir.clone()]
+    let modes: Vec<u32> = [PROFILE_PARENT_MODE, PROFILE_PARENT_MODE, PROFILE_DIR_MODE]
+    let made: bool = true
+    for i in 0..3u64 {
+        let prefix: str = prefixes[i].clone()
+        let last: bool = i == 2u64
+        let mode: u32 = modes[i]
+        match try std.sys.Fs.lstat(prefix.clone()) {
+            .Ok(st) => {
+                if st.kind is .Dir {
+                    if last && st.mode != 0u16 {
+                        let perms: u64 = (st.mode & 4095u16).to_u64()
+                        if perms != PROFILE_DIR_MODE.to_u64() {
+                            let fd: Option<std.os.Fd> = match try std.sys.Fs.open(prefix.clone(), std.sys.OpenHow.Read) {
+                                .Ok(f) => .Some(move f)
+                                .Err(_) => .None
+                            }
+                            match move fd {
+                                .Some(f) => {
+                                    let set: Result<(), std.sys.IoError> = try std.sys.set_file_mode(f, PROFILE_DIR_MODE)
+                                    std.sys.Fs.close_quiet(move f)
+                                    match set {
+                                        .Ok(()) => {}
+                                        .Err(_) => { made = false }
+                                    }
+                                }
+                                .None => { made = false }
+                            }
+                        }
+                    }
+                } else {
+                    made = false
+                }
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => {
+                match try std.sys.Fs.create_dir_mode(prefix.clone(), mode) {
+                    .Ok(()) => {}
+                    .Err(_) => { made = false }
+                }
+            }
+            .Err(_) => { made = false }
+        }
+        if !made {
+            return false
+        }
+    }
+    made
+}
+
+/// Streamer flag for the gated profile, fail closed: unreadable,
+/// malformed, or a non-directory profile entry reads as on; only a
+/// missing flag (or missing profile dir) reads as off. Outside the
+/// gate there is no profile, so this is false and touches nothing.
+pub fn read_streamer() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = profile_dir() else { return false }
+    match try std.sys.Fs.lstat(dir.clone()) {
+        .Ok(st) => {
+            if st.kind is .Dir {
+                sigil_store.load_streamer(dir)
+            } else {
+                true
+            }
+        }
+        .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => false
+        .Err(_) => true
+    }
+}
+
+/// Persists the streamer flag (exactly "on"/"off") through the store,
+/// creating the private profile dir first. False outside the gate or
+/// on any failure; the error is never surfaced with path details.
+pub fn persist_streamer(on: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let .Some(dir) = profile_dir() else { return false }
+    if !ensure_profile_dir(dir.clone()) {
+        return false
+    }
+    match try sigil_store.save_streamer(dir, on) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}

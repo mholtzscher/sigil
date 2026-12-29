@@ -1,0 +1,365 @@
+namespace sigil
+
+// Shared Settings window state (D3): one separate window's pure typed
+// state — current page, selected row, the config snapshot taken on
+// open, the in-progress shortcut capture, the last field error, and
+// the appearance preview. Transitions only ever return an EditIntent
+// for the integrator to persist and apply; nothing here saves, binds,
+// or touches the OS. Plugin schema fields land in a later slice: the
+// Plugin page carries navigation only until then.
+
+@derive(Eq)
+pub enum Page {
+    General
+    Hotkeys
+    Updates
+    Appearance
+    Plugin(str)
+}
+
+// One field's inline save error, keyed as in Config ("hotkey" for the
+// main toggle, "plugin.command" for a command shortcut).
+@derive(Eq)
+pub struct FieldError {
+    pub key: str
+    pub message: str
+}
+
+// The single typed hand-off to the integrator, returned by handle()
+// on an explicit commit/toggle action only. Appearance reuses
+// settings_store's AppearanceEdit so the saver needs no translation.
+@derive(Eq)
+pub enum EditIntent {
+    Appearance(AppearanceEdit)
+    Shortcut { key: str, spec: str }
+    PluginEnable { plugin: str, enabled: bool }
+    UpdatesChannel { channel: str }
+    CheckUpdates
+    Streamer { enabled: bool }
+    Login { enabled: bool }
+}
+
+// Every input the renderer may send. Key carries raw delivered keys
+// and is consumed only while recording; preview moves never save.
+pub enum SettingsMsg {
+    Page(Page)
+    Up
+    Down
+    Activate
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    BeginRecord { key: str }
+    ToggleStreamer
+    ToggleLogin
+    SetChannel { channel: str }
+    CheckUpdates
+    TogglePlugin { plugin: str }
+    PreviewTheme(ThemeId)
+    PreviewIcons(Option<ThemeId>)
+    ChooseAppearance(AppearanceEdit)
+    CommitPreview
+    MatchAppearance
+    ResetAppearance
+}
+
+pub struct Preferences {
+    pub config: Config
+    pub manifests: Vec<sigil_core.launcher.Manifest>
+    pub page: Page = .General
+    pub selected: u64 = 0u64
+    pub recording: Option<str> = .None
+    pub error: Option<FieldError> = .None
+    pub streamer: bool = false
+    pub login: bool = false
+    pub preview: Option<AppearanceEdit> = .None
+    pub symbols: SymbolCache
+}
+
+// One window's state, built fresh on every open (reload-on-open):
+// the caller supplies the config snapshot, the full manifests (for
+// shortcut conflict checks), the asset root for this window's glyph
+// cache, and the current streamer/login states.
+@derive(Copy, Eq)
+pub struct SystemToggles {
+    pub streamer: bool = false
+    pub login: bool = false
+}
+
+pub fn Preferences.new(config: Config, manifests: Vec<sigil_core.launcher.Manifest>, root: str, toggles: SystemToggles) -> Preferences {
+    Preferences {
+        config: config.clone()
+        manifests: manifests.clone()
+        streamer: toggles.streamer
+        login: toggles.login
+        symbols: SymbolCache.new(root)
+    }
+}
+
+// The appearance the renderer should draw: the single focused
+// preview wins over the saved config (theme or icons, never both —
+// moving focus replaces the preview, so a stale theme choice can
+// never commit behind an icons choice).
+pub fn Preferences.preview_appearance(p: Preferences) -> Appearance {
+    match p.preview {
+        .Some(AppearanceEdit.Theme(id)) => Appearance { theme: id, icon_set: p.config.appearance.icon_set }
+        .Some(AppearanceEdit.Icons(set)) => Appearance { theme: p.config.appearance.theme, icon_set: set }
+        .Some(AppearanceEdit.Reset) => Appearance.default()
+        .None => p.config.appearance
+    }
+}
+
+// The Hotkeys page rows: every command shortcut whose plugin is
+// enabled, in manifest order. Disabled plugins' commands are hidden
+// here (and cannot be activated) but Config.effective still sees
+// them, so conflict checks reserve their shortcuts.
+pub fn Preferences.command_rows(p: Preferences) -> Vec<ShortcutRecord> {
+    let out: Vec<ShortcutRecord> = []
+    let records = p.config.effective(p.manifests.view_of())
+    for i in 0..records.len() {
+        match records[i].owner.clone() {
+            .Some(owner) => {
+                if p.config.enabled(owner.plugin) {
+                    out.push(records[i].clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn row_count(p: Preferences) -> u64 {
+    match p.page {
+        .General => 3u64
+        .Hotkeys => Preferences.command_rows(p).len()
+        .Updates => 2u64
+        _ => 0u64
+    }
+}
+
+priv fn toggle_streamer(mut p: Preferences) -> Option<EditIntent> {
+    p.streamer = !p.streamer
+    .Some(EditIntent.Streamer { enabled: p.streamer })
+}
+
+priv fn toggle_login(mut p: Preferences) -> Option<EditIntent> {
+    p.login = !p.login
+    .Some(EditIntent.Login { enabled: p.login })
+}
+
+pub fn Preferences.handle(mut p: Preferences, move msg: SettingsMsg) -> Option<EditIntent> {
+    match move msg {
+        .Page(page) => {
+            p.page = page
+            p.selected = 0u64
+            p.recording = .None
+            .None
+        }
+        .Up => {
+            if p.recording.is_none() && p.selected > 0u64 {
+                p.selected = p.selected - 1u64
+            }
+            .None
+        }
+        .Down => {
+            if p.recording.is_none() {
+                let rows = row_count(p)
+                if rows > 0u64 && p.selected + 1u64 < rows {
+                    p.selected = p.selected + 1u64
+                }
+            }
+            .None
+        }
+        .BeginRecord { key } => {
+            p.error = .None
+            p.recording = .Some(key)
+            .None
+        }
+        .Key { key, mods } => {
+            match p.recording.clone() {
+                .Some(target) => {
+                    match recorder_event(key, mods, target != "hotkey") {
+                        RecorderEvent.Cancel => {
+                            p.recording = .None
+                            .None
+                        }
+                        RecorderEvent.Clear => {
+                            p.recording = .None
+                            p.error = .None
+                            .Some(EditIntent.Shortcut { key: target, spec: "" })
+                        }
+                        RecorderEvent.Ignore => .None
+                        RecorderEvent.Refused { .. } => {
+                            p.recording = .None
+                            p.error = .Some(FieldError { key: target, message: "Include a modifier key or choose a function key" })
+                            .None
+                        }
+                        RecorderEvent.Shortcut { shortcut } => {
+                            let spec = shortcut.canonical()
+                            match p.config.check_shortcut(p.manifests.view_of(), target, spec) {
+                                .Ok(_) => {
+                                    p.recording = .None
+                                    p.error = .None
+                                    .Some(EditIntent.Shortcut { key: target, spec: spec })
+                                }
+                                .Err(message) => {
+                                    p.recording = .None
+                                    p.error = .Some(FieldError { key: target, message: message })
+                                    .None
+                                }
+                            }
+                        }
+                    }
+                }
+                .None => .None
+            }
+        }
+        .Activate => {
+            match p.page {
+                .General => {
+                    if p.selected == 0u64 {
+                        p.error = .None
+                        p.recording = .Some("hotkey")
+                        .None
+                    } else if p.selected == 1u64 {
+                        toggle_streamer(mut p)
+                    } else {
+                        toggle_login(mut p)
+                    }
+                }
+                .Hotkeys => {
+                    let rows = Preferences.command_rows(p)
+                    if p.selected < rows.len() {
+                        p.error = .None
+                        p.recording = .Some(rows[p.selected].key.clone())
+                    }
+                    .None
+                }
+                .Updates => {
+                    if p.selected == 1u64 {
+                        .Some(EditIntent.CheckUpdates)
+                    } else {
+                        .None
+                    }
+                }
+                .Appearance => commit_preview(mut p)
+                .Plugin(_) => .None
+            }
+        }
+        .ToggleStreamer => toggle_streamer(mut p)
+        .ToggleLogin => toggle_login(mut p)
+        .SetChannel { channel } => {
+            if (channel == "stable" || channel == "dev") && channel != p.config.updates.channel {
+                .Some(EditIntent.UpdatesChannel { channel: channel })
+            } else {
+                .None
+            }
+        }
+        .CheckUpdates => .Some(EditIntent.CheckUpdates)
+        .TogglePlugin { plugin } => {
+            if plugin.is_empty() || plugin == "sigil" {
+                .None
+            } else {
+                .Some(EditIntent.PluginEnable { plugin: plugin, enabled: !p.config.enabled(plugin) })
+            }
+        }
+        .PreviewTheme(id) => {
+            p.preview = .Some(AppearanceEdit.Theme(id))
+            .None
+        }
+        .PreviewIcons(set) => {
+            p.preview = .Some(AppearanceEdit.Icons(set))
+            .None
+        }
+        .ChooseAppearance(edit) => {
+            p.preview = .None
+            .Some(EditIntent.Appearance(edit))
+        }
+        .CommitPreview => commit_preview(mut p)
+        .MatchAppearance => {
+            p.preview = .None
+            .Some(EditIntent.Appearance(AppearanceEdit.Icons(.None)))
+        }
+        .ResetAppearance => {
+            p.preview = .None
+            .Some(EditIntent.Appearance(AppearanceEdit.Reset))
+        }
+    }
+}
+
+priv fn commit_preview(mut p: Preferences) -> Option<EditIntent> {
+    match p.preview {
+        .Some(edit) => {
+            p.preview = .None
+            .Some(EditIntent.Appearance(edit))
+        }
+        .None => .None
+    }
+}
+
+priv fn key_glyph(k: KeyCode) -> str {
+    match k {
+        .Char { ch } => {
+            let buf = std.bytes.Bytes.new()
+            if ch >= 'a' && ch <= 'z' {
+                buf.push_byte((ch - 'a' + 'A').to_u8())
+            } else if ch < 128u32 {
+                buf.push_byte(ch.to_u8())
+            }
+            match try buf.to_str() {
+                .Ok(t) => t
+                .Err(_) => ""
+            }
+        }
+        .F { n } => {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("F")
+            buf.push_u64(n.to_u64())
+            match try buf.to_str() {
+                .Ok(t) => t
+                .Err(_) => ""
+            }
+        }
+        .Escape => "⎋"
+        .Enter => "↩"
+        .Space => "Space"
+        .Tab => "⇥"
+        .Backspace => "⌫"
+        .Delete => "⌦"
+        .Insert => "Insert"
+        .Home => "↖"
+        .End => "↘"
+        .PageUp => "⇞"
+        .PageDown => "⇟"
+        .Left => "←"
+        .Right => "→"
+        .Up => "↑"
+        .Down => "↓"
+        .PrintScreen => "Print Screen"
+    }
+}
+
+// macOS glyph form (⌃⌥⇧⌘ order) for display only; persistence uses
+// Shortcut.canonical. An unparseable spec displays as written, as
+// Rune's hotkey label fell back to the raw value.
+pub fn shortcut_glyphs(spec: str) -> str {
+    match Shortcut.parse(spec) {
+        .Some(s) => {
+            let out = ""
+            if s.ctrl {
+                out.push("⌃")
+            }
+            if s.opt {
+                out.push("⌥")
+            }
+            if s.shift {
+                out.push("⇧")
+            }
+            if s.cmd {
+                out.push("⌘")
+            }
+            out.push(key_glyph(s.key))
+            out
+        }
+        .None => spec.clone()
+    }
+}

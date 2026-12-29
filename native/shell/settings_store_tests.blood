@@ -1,0 +1,667 @@
+namespace sigil
+
+// Synthetic TempDir config files plus the shared BindingHost.Fake only:
+// appearance and shortcut saves, register-first binding, rollback, and
+// repair of broken sections. No real user data is touched.
+
+priv fn settings_manifests() -> Vec<sigil_core.launcher.Manifest> {
+    let cal: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new("calendar", "Calendar")
+    let next: sigil_core.launcher.Command = sigil_core.launcher.Command.view("next", "Next Meeting")
+    next.default_hotkey = .Some("ctrl+shift+c")
+    cal.add_command(next)
+    let clip: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new("clipboard", "Clipboard")
+    let history: sigil_core.launcher.Command = sigil_core.launcher.Command.view("history", "History")
+    history.default_hotkey = .Some("cmd+alt+v")
+    clip.add_command(history)
+    let other: sigil_core.launcher.Command = sigil_core.launcher.Command.view("other", "Other")
+    other.default_hotkey = .Some("cmd+o")
+    clip.add_command(other)
+    clip.add_subscription(sigil_core.launcher.Topic.Clipboard)
+    [cal, clip]
+}
+
+priv fn disk_text(path: str) -> str needs { std.sys.Fs } {
+    match try sigil_store.read_optional(path) {
+        .Ok(t) => match t {
+            .Some(x) => x
+            .None => ""
+        }
+        .Err(_) => ""
+    }
+}
+
+priv fn has_section_error(c: Config, id: str) -> bool {
+    match c.section_errors.lookup(id) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn ok_config(r: Result<Config, str>) -> Option<Config> {
+    match r {
+        .Ok(c) => .Some(c.clone())
+        .Err(_) => .None
+    }
+}
+
+priv fn err_text(r: Result<Config, str>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(m) => m.clone()
+    }
+}
+
+priv fn must_switch(mut b: Bindings, owner: Option<sigil_core.launcher.CommandRef>, next: Option<Shortcut>) -> bool needs { BindingHost } {
+    match Bindings.switch(mut b, owner, next) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}
+
+priv fn live_spec(b: Bindings, plugin: str, command: str) -> str {
+    for a in Bindings.active(b) {
+        match a.owner {
+            .Some(r) => {
+                if r.plugin == plugin && r.command == command {
+                    return a.shortcut.canonical()
+                }
+            }
+            .None => {}
+        }
+    }
+    ""
+}
+
+priv fn live_main_spec(b: Bindings) -> str {
+    for a in Bindings.active(b) {
+        match a.owner {
+            .Some(_) => {}
+            .None => return a.shortcut.canonical()
+        }
+    }
+    ""
+}
+
+test "appearance theme save keeps sibling, unknown key and comment" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-appearance")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("# keep me\n[appearance]\ntheme='arcane'\nicon_set='mon'\nfuture_key=1\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let c: Config = save_appearance(file, .Theme(.Swiss))?
+        assert c.appearance.theme == .Swiss
+        assert c.appearance.icon_set == .Some(.Mon)
+        assert c.path == .Some(path.clone())
+        let disk: str = disk_text(path)
+        assert disk.contains("# keep me")
+        assert disk.contains("future_key")
+        assert disk.contains("swiss")
+    }
+}
+
+test "appearance icons pin then match removes the override" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-icons")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("[appearance]\ntheme='swiss'\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let pinned: Config = save_appearance(file, .Icons(.Some(.Mon)))?
+        assert pinned.appearance.icon_set == .Some(.Mon)
+        assert disk_text(path).contains("icon_set")
+        let matched: Config = save_appearance(file, .Icons(.None))?
+        assert matched.appearance.icon_set == .None
+        assert matched.appearance.theme == .Swiss
+        assert disk_text(path).contains("icon_set") == false
+    }
+}
+
+test "appearance reset clears both keys in one edit and keeps unknowns" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-reset")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("[appearance]\ntheme='swiss'\nicon_set='mon'\nfuture_key=1\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let c: Config = save_appearance(file, .Reset)?
+        assert c.appearance.theme == .Arcane
+        assert c.appearance.icon_set == .None
+        let disk: str = disk_text(path)
+        assert disk.contains("icon_set") == false
+        assert disk.contains("theme=") == false
+        assert disk.contains("future_key")
+    }
+}
+
+test "scalar appearance section is repaired on a deliberate edit" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-scalar")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("appearance='broken'\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let c: Config = save_appearance(file, .Theme(.Classic))?
+        assert c.appearance.theme == .Classic
+        assert has_section_error(c, "appearance") == false
+        let disk: str = disk_text(path)
+        assert disk.contains("classic")
+        assert disk.contains("broken") == false
+    }
+}
+
+test "invalid appearance sibling stays on disk as a warning only" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-sibling")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("[appearance]\ntheme='arcane'\nicon_set='bogus'\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let c: Config = save_appearance(file, .Theme(.Swiss))?
+        assert c.appearance.theme == .Swiss
+        assert c.appearance.icon_set == .None
+        assert has_section_error(c, "appearance")
+        assert disk_text(path).contains("bogus")
+    }
+}
+
+test "invalid whole TOML refuses the appearance save and writes nothing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-invalid")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let seeded: str = "[appearance\ntheme='swiss'\n"
+        sigil_store.write_private(path, std.bytes.of_str(seeded))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let r: Result<Config, sigil_store.ConfigError> = try {
+            let c: Config = save_appearance(file, .Theme(.Swiss))?
+            .Ok(c)
+        } catch { e => .Err(e) }
+        match r {
+            .Err(sigil_store.ConfigError.Parse) => {}
+            .Err(_) => assert false
+            .Ok(_) => assert false
+        }
+        assert disk_text(path) == seeded
+    }
+}
+
+test "successful shortcut change binds first and persists with comments" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-shortcut-ok")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("# top\n[hotkeys]\n# note\n'clipboard.history'='cmd+alt+v'\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let manifests: Vec<sigil_core.launcher.Manifest> = settings_manifests()
+        let b: Bindings = Bindings.new(0u64)
+        let owner: Option<sigil_core.launcher.CommandRef> = .Some(sigil_core.launcher.CommandRef { plugin: "clipboard", command: "history" })
+        assert must_switch(mut b, owner, Shortcut.parse("cmd+alt+v"))
+        let saved: Option<Config> = ok_config(save_shortcut(file, mut b, manifests.view_of(), "clipboard.history", "ctrl+shift+v"))
+        match saved {
+            .Some(c) => {
+                assert c.hotkeys.lookup("clipboard.history") == .Some("ctrl+shift+v")
+                assert c.path == .Some(path.clone())
+            }
+            .None => assert false
+        }
+        let disk: str = disk_text(path)
+        assert disk.contains("# top")
+        assert disk.contains("# note")
+        assert disk.contains("ctrl+shift+v")
+        assert live_spec(b, "clipboard", "history") == "ctrl+shift+v"
+        assert live_count(state) == 1u64
+    }
+}
+
+test "failed registration leaves disk and live binding untouched" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-shortcut-refused")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let seeded: str = "[hotkeys]\n'clipboard.history'='cmd+alt+v'\n"
+        sigil_store.write_private(path, std.bytes.of_str(seeded))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let manifests: Vec<sigil_core.launcher.Manifest> = settings_manifests()
+        let b: Bindings = Bindings.new(0u64)
+        let owner: Option<sigil_core.launcher.CommandRef> = .Some(sigil_core.launcher.CommandRef { plugin: "clipboard", command: "history" })
+        assert must_switch(mut b, owner, Shortcut.parse("cmd+alt+v"))
+        let reg: Option<MacRegistration> = match Shortcut.parse("ctrl+shift+v") {
+            .Some(s) => s.mac_registration()
+            .None => .None
+        }
+        set_refuse(state, reg)
+        assert err_text(save_shortcut(file, mut b, manifests.view_of(), "clipboard.history", "ctrl+shift+v")) == "Could not register ctrl+shift+v"
+        set_refuse(state, .None)
+        assert disk_text(path) == seeded
+        assert live_spec(b, "clipboard", "history") == "alt+super+v"
+        assert live_count(state) == 1u64
+    }
+}
+
+test "save failure after binding rolls the registration back" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-shortcut-rollback")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let seeded: str = "[hotkeys\n'clipboard.history'='cmd+alt+v'\n"
+        sigil_store.write_private(path, std.bytes.of_str(seeded))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let manifests: Vec<sigil_core.launcher.Manifest> = settings_manifests()
+        let b: Bindings = Bindings.new(0u64)
+        let owner: Option<sigil_core.launcher.CommandRef> = .Some(sigil_core.launcher.CommandRef { plugin: "clipboard", command: "history" })
+        assert must_switch(mut b, owner, Shortcut.parse("cmd+alt+v"))
+        assert err_text(save_shortcut(file, mut b, manifests.view_of(), "clipboard.history", "ctrl+shift+v")) == "Invalid TOML or cannot apply setting"
+        assert disk_text(path) == seeded
+        assert live_spec(b, "clipboard", "history") == "alt+super+v"
+        assert live_count(state) == 1u64
+    }
+}
+
+test "conflict with a disabled calendar reservation writes and binds nothing" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-shortcut-conflict")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let manifests: Vec<sigil_core.launcher.Manifest> = settings_manifests()
+        let b: Bindings = Bindings.new(0u64)
+        assert err_text(save_shortcut(file, mut b, manifests.view_of(), "clipboard.history", "ctrl+shift+c")) == "Already used by Next Meeting. Choose another shortcut."
+        assert calls(state).is_empty()
+        assert disk_text(path) == ""
+    }
+}
+
+test "disabled owner override persists without a live bind" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-shortcut-disabled")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("[plugins.calendar]\nenabled=false\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let manifests: Vec<sigil_core.launcher.Manifest> = settings_manifests()
+        let b: Bindings = Bindings.new(0u64)
+        let saved: Option<Config> = ok_config(save_shortcut(file, mut b, manifests.view_of(), "calendar.next", "ctrl+alt+c"))
+        match saved {
+            .Some(c) => assert c.hotkeys.lookup("calendar.next") == .Some("ctrl+alt+c")
+            .None => assert false
+        }
+        assert live_spec(b, "calendar", "next") == ""
+        assert live_count(state) == 0u64
+        assert disk_text(path).contains("ctrl+alt+c")
+    }
+}
+
+test "empty clear unbinds the command and main empty is refused" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-shortcut-clear")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("[hotkeys]\n'clipboard.history'='cmd+alt+v'\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let manifests: Vec<sigil_core.launcher.Manifest> = settings_manifests()
+        let b: Bindings = Bindings.new(0u64)
+        let owner: Option<sigil_core.launcher.CommandRef> = .Some(sigil_core.launcher.CommandRef { plugin: "clipboard", command: "history" })
+        assert must_switch(mut b, owner, Shortcut.parse("cmd+alt+v"))
+        assert must_switch(mut b, .None, Shortcut.parse("alt+space"))
+        let saved: Option<Config> = ok_config(save_shortcut(file, mut b, manifests.view_of(), "clipboard.history", ""))
+        match saved {
+            .Some(c) => assert c.hotkeys.lookup("clipboard.history") == .Some("")
+            .None => assert false
+        }
+        assert live_spec(b, "clipboard", "history") == ""
+        assert live_main_spec(b) == "alt+space"
+        let after_clear: str = disk_text(path)
+        assert err_text(save_shortcut(file, mut b, manifests.view_of(), "hotkey", "")) == "The Sigil shortcut is required."
+        assert live_main_spec(b) == "alt+space"
+        assert disk_text(path) == after_clear
+    }
+}
+
+test "main hotkey change binds and persists" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-main")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("hotkey='alt+space'\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let manifests: Vec<sigil_core.launcher.Manifest> = settings_manifests()
+        let b: Bindings = Bindings.new(0u64)
+        assert must_switch(mut b, .None, Shortcut.parse("alt+space"))
+        let saved: Option<Config> = ok_config(save_shortcut(file, mut b, manifests.view_of(), "hotkey", "ctrl+space"))
+        match saved {
+            .Some(c) => assert c.hotkey == "ctrl+space"
+            .None => assert false
+        }
+        assert disk_text(path).contains("ctrl+space")
+        assert live_main_spec(b) == "ctrl+space"
+    }
+}
+
+test "broken hotkeys entries are repaired on a deliberate edit" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-repair")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("# c1\n[hotkeys]\n'clipboard.history'='broken-key'\n'clipboard.other'='cmd+o'\n[plugins.future]\nfoo=1\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let manifests: Vec<sigil_core.launcher.Manifest> = settings_manifests()
+        let b: Bindings = Bindings.new(0u64)
+        let saved: Option<Config> = ok_config(save_shortcut(file, mut b, manifests.view_of(), "clipboard.history", "ctrl+shift+v"))
+        match saved {
+            .Some(c) => {
+                assert c.hotkeys.lookup("clipboard.history") == .Some("ctrl+shift+v")
+                assert c.hotkeys.lookup("clipboard.other") == .Some("cmd+o")
+                assert has_section_error(c, "hotkeys") == false
+            }
+            .None => assert false
+        }
+        let disk: str = disk_text(path)
+        assert disk.contains("broken-key") == false
+        assert disk.contains("# c1")
+        assert disk.contains("foo")
+    }
+}
+
+test "scalar hotkeys section is repaired on a deliberate edit" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-scalar-hotkeys")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("hotkeys='nope'\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let manifests: Vec<sigil_core.launcher.Manifest> = settings_manifests()
+        let b: Bindings = Bindings.new(0u64)
+        let saved: Option<Config> = ok_config(save_shortcut(file, mut b, manifests.view_of(), "clipboard.other", "ctrl+o"))
+        match saved {
+            .Some(c) => assert c.hotkeys.lookup("clipboard.other") == .Some("ctrl+o")
+            .None => assert false
+        }
+        let disk: str = disk_text(path)
+        assert disk.contains("nope") == false
+        assert disk.contains("ctrl+o")
+    }
+}
+
+test "enabled round trip writes the switch and omits it at the default" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-enabled-roundtrip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("[plugins.github]\ntoken='fallback'\n# keep\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let off: Config = save_enabled(file, "github", false)?
+        assert off.enabled("github") == false
+        let disk1: str = disk_text(path)
+        assert disk1.contains("enabled")
+        assert disk1.contains("fallback")
+        assert disk1.contains("# keep")
+        let on: Config = save_enabled(file, "github", true)?
+        assert on.enabled("github") == true
+        assert disk_text(path).contains("enabled") == false
+    }
+}
+
+test "calendar defaults off: explicit true writes, false omits" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-calendar-switch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let on: Config = save_enabled(file, "calendar", true)?
+        assert on.enabled("calendar") == true
+        assert disk_text(path).contains("enabled")
+        assert disk_text(path).contains("true")
+        let off: Config = save_enabled(file, "calendar", false)?
+        assert off.enabled("calendar") == false
+        assert disk_text(path).contains("enabled") == false
+    }
+}
+
+test "malformed enabled on a regular plugin is overwritten, siblings kept" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-enabled-malformed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("[plugins.clipboard]\nmax_age_days=5\nenabled=1\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let on: Config = save_enabled(file, "clipboard", true)?
+        assert on.enabled("clipboard") == true
+        assert has_section_error(on, "clipboard") == false
+        match on.sections.lookup("clipboard") {
+            .Some(v) => assert v.get_int("max_age_days") == .Some(5i64)
+            .None => assert false
+        }
+        assert disk_text(path).contains("max_age_days")
+    }
+}
+
+test "turning off a plugin whose section has another error still saves" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-enabled-other-error")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("[plugins.clipboard]\nunknown=1\nmax_age_days=5\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let off: Config = save_enabled(file, "clipboard", false)?
+        assert off.enabled("clipboard") == false
+        assert has_section_error(off, "clipboard")
+        let disk: str = disk_text(path)
+        assert disk.contains("unknown")
+        assert disk.contains("max_age_days")
+    }
+}
+
+test "broken switch-only sections drop unsupported keys on toggle" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-switch-only")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("[plugins.apps]\nother=true\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let on: Config = save_enabled(file, "apps", true)?
+        assert on.enabled("apps") == true
+        assert has_section_error(on, "apps") == false
+        assert disk_text(path).contains("other") == false
+        let path2: str = std.path.join(dir, "second.toml")
+        sigil_store.write_private(path2, std.bytes.of_str("[plugins.processes]\nother=1\nenabled=false\n"))?
+        let file2: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path2)?
+        defer sigil_store.ConfigFile.release(move file2)
+        let off: Config = save_enabled(file2, "processes", false)?
+        assert off.enabled("processes") == false
+        let disk2: str = disk_text(path2)
+        assert disk2.contains("other") == false
+        assert disk2.contains("enabled")
+    }
+}
+
+test "broken calendar section is rewritten when toggled on" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-calendar-broken")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("[plugins.calendar]\nreminder_seconds='45'\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let on: Config = save_enabled(file, "calendar", true)?
+        assert on.enabled("calendar") == true
+        assert on.calendar_reminder_seconds == .Some(60u64)
+        assert has_section_error(on, "calendar") == false
+        assert disk_text(path).contains("45") == false
+    }
+}
+
+test "enabled save preserves unknown keys and comments" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-enabled-unknowns")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("# hi\n[plugins.github]\ntoken='x'\nfuture=2\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let off: Config = save_enabled(file, "github", false)?
+        assert off.enabled("github") == false
+        let disk: str = disk_text(path)
+        assert disk.contains("# hi")
+        assert disk.contains("future")
+        assert disk.contains("token")
+    }
+}
+
+test "invalid whole TOML refuses the enabled save and writes nothing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-enabled-invalid")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let seeded: str = "[plugins.github\nenabled=false\n"
+        sigil_store.write_private(path, std.bytes.of_str(seeded))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let r: Result<Config, sigil_store.ConfigError> = try {
+            let c: Config = save_enabled(file, "github", true)?
+            .Ok(c)
+        } catch { e => .Err(e) }
+        match r {
+            .Err(sigil_store.ConfigError.Parse) => {}
+            .Err(_) => assert false
+            .Ok(_) => assert false
+        }
+        assert disk_text(path) == seeded
+    }
+}
+
+test "updates save omits defaults and preserves siblings and comments" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-updates-ok")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("# upd\n[updates]\nchannel='dev'\ncheck=false\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let c: Config = save_updates(file, UpdateSettings { channel: "dev", check: true })?
+        assert c.updates.channel == "dev"
+        assert c.updates.check == true
+        let disk1: str = disk_text(path)
+        assert disk1.contains("# upd")
+        assert disk1.contains("dev")
+        assert disk1.contains("check") == false
+        let d: Config = save_updates(file, UpdateSettings.default())?
+        assert d.updates.channel == "stable"
+        assert d.updates.check == true
+        let disk2: str = disk_text(path)
+        assert disk2.contains("channel") == false
+        assert disk2.contains("# upd")
+    }
+}
+
+test "broken updates section is rewritten from the supplied choices" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-updates-broken")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        sigil_store.write_private(path, std.bytes.of_str("[updates]\nchannel='dev'\nextra_key=1\n"))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let c: Config = save_updates(file, UpdateSettings { channel: "dev", check: false })?
+        assert c.updates.channel == "dev"
+        assert c.updates.check == false
+        assert has_section_error(c, "updates") == false
+        let disk: str = disk_text(path)
+        assert disk.contains("extra_key") == false
+        assert disk.contains("dev")
+        let path2: str = std.path.join(dir, "second.toml")
+        sigil_store.write_private(path2, std.bytes.of_str("updates='x'\n"))?
+        let file2: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path2)?
+        defer sigil_store.ConfigFile.release(move file2)
+        let c2: Config = save_updates(file2, UpdateSettings { channel: "dev", check: true })?
+        assert c2.updates.channel == "dev"
+        assert has_section_error(c2, "updates") == false
+        assert disk_text(path2).contains("dev")
+    }
+}
+
+test "unsupported update channel is refused and writes nothing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-updates-channel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let seeded: str = "[updates]\nchannel='stable'\n"
+        sigil_store.write_private(path, std.bytes.of_str(seeded))?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let r: Result<Config, sigil_store.ConfigError> = try {
+            let c: Config = save_updates(file, UpdateSettings { channel: "beta", check: true })?
+            .Ok(c)
+        } catch { e => .Err(e) }
+        match r {
+            .Err(sigil_store.ConfigError.Refused { message }) => assert message == "Choose an available option"
+            .Err(_) => assert false
+            .Ok(_) => assert false
+        }
+        assert disk_text(path) == seeded
+    }
+}

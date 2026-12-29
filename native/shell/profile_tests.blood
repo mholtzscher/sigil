@@ -1,0 +1,89 @@
+namespace sigil
+
+priv fn prof_mode_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    (st.mode & 4095u16).to_u64()
+}
+
+test "profile paths need an absolute marked HOME" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        assert profile_dir().is_none()
+        assert profile_config_path().is_none()
+        assert !read_streamer()
+        assert !persist_streamer(true)
+        std.sys.Env.Test.set("HOME", "relative/home")
+        assert profile_dir().is_none()
+        assert profile_config_path().is_none()
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        assert profile_dir().is_none()
+        assert profile_config_path().is_none()
+        assert !persist_streamer(true)
+        std.sys.Fs.make_dir_all("/synthetic")?
+        std.sys.write_text("/synthetic/.sigil-fixture", "")?
+        assert profile_dir() == .Some("/synthetic/Library/Application Support/sigil")
+        assert profile_config_path() == .Some("/synthetic/.config/sigil/config.toml")
+    }
+}
+
+test "streamer persists through the private profile dir and fails closed" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-profile-streamer")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home.clone())
+        let dir: str = std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "sigil")
+        assert profile_dir() == .Some(dir.clone())
+        assert !read_streamer()
+        assert persist_streamer(true)
+        assert read_streamer()
+        assert prof_mode_of(dir.clone())? == 448u64
+        assert std.sys.Fs.read_text(std.path.join(dir.clone(), "streamer"))? == "on"
+        assert persist_streamer(false)
+        assert !read_streamer()
+        assert std.sys.Fs.read_text(std.path.join(dir.clone(), "streamer"))? == "off"
+        std.sys.write_text(std.path.join(dir.clone(), "streamer"), "junk")?
+        assert read_streamer()
+    }
+}
+
+test "unreadable streamer flag fails closed on read and refuses persist" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-profile-unreadable")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home.clone())
+        assert persist_streamer(true)
+        let dir: str = std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "sigil")
+        std.sys.Fs.remove(std.path.join(dir.clone(), "streamer"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir.clone(), "streamer"))?
+        assert read_streamer()
+        assert !persist_streamer(false)
+        assert read_streamer()
+    }
+}
+
+test "ensure refuses a symlinked or non-directory profile dir without chmod" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-profile-symlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home.clone())
+        let support: str = std.path.join(std.path.join(home, "Library"), "Application Support")
+        std.sys.Fs.make_dir_all(support.clone())?
+        let target: str = std.path.join(home, "elsewhere")
+        std.sys.Fs.make_dir_all(target.clone())?
+        std.sys.Fs.symlink(target.clone(), std.path.join(support.clone(), "sigil"))?
+        let dir: str = std.path.join(support.clone(), "sigil")
+        assert !ensure_profile_dir(dir.clone())
+        assert prof_mode_of(target.clone())? == 493u64
+        assert read_streamer()
+        assert !persist_streamer(true)
+        std.sys.Fs.remove(dir.clone())?
+        std.sys.write_text(dir.clone(), "file")?
+        assert !ensure_profile_dir(dir.clone())
+        assert read_streamer()
+    }
+}

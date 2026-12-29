@@ -19,7 +19,7 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.on_close(Msg.Blur)
     sh.on_change { _w => Msg.Poll }
     sh.on_quit(Msg.Quit)
-    if s.awaiting {
+    if s.awaiting || s.hud.is_some() {
         sh.every("poll", std.time.millis(25i64), Msg.Poll)
     }
 }
@@ -31,10 +31,13 @@ priv fn live_draw(_id: ui.app.Main, s: Panel, mut v: ui.View<Msg>) {
 priv fn live_on(mut s: Panel, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let quitting: bool = msg is .Quit
     let toggling: bool = msg is .Toggle
+    let opening: bool = msg is .Open
+    let acting: bool = msg is .ToggleActions
+    let escaping: bool = msg is .Escape
     handle(mut s, move msg)
     if quitting {
         cmds.quit()
-    } else if toggling && s.launcher.visible() {
+    } else if (toggling || opening || acting || escaping) && s.launcher.visible() {
         cmds.focus(query_id())
     }
 }
@@ -56,13 +59,51 @@ priv fn place_panel(mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.W
     found && placed
 }
 
+priv fn copy_activation(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Panel, move clip: sigil_core.launcher.Clip) needs { ui.WindowHost } {
+    match move clip.text {
+        .Some(text) => {
+            let ok: bool = false
+            let probed: bool = r.with_window(ui.app.MAIN, { mut w =>
+                ok = w.clipboard_write(text)
+            })
+            let outcome: CopyOutcome = .Failed
+            if probed && ok {
+                outcome = .Copied
+            }
+            copy_feedback(mut s, outcome, std.perf.now_ns())
+        }
+        .None => copy_feedback(mut s, .NoText, std.perf.now_ns())
+    }
+}
+
+/// Boot config, read once from the gated profile config path;
+/// defaults when unmarked (profile_config_path is None).
+priv fn load_boot_config() -> Config needs { std.sys.Fs, std.sys.Env } {
+    match profile_config_path() {
+        .Some(path) => Config.load_from(path)
+        .None => Config.default()
+    }
+}
+
+/// Turns a taken activation into the worker Record request. The verdict
+/// is computed here, before dispatch, so a Skip sends nothing and a
+/// Global carries no query; only Affinity forwards the root query, to
+/// the worker-owned History. The activation stays intact for execution.
+priv fn record_request(hit: sigil_core.launcher.Hit, chosen: sigil_core.launcher.Run, query: str, streamer: bool) -> Option<WorkerRequest> {
+    let id: sigil_core.launcher.ItemRef = hit.item.id.clone()
+    match sigil_core.launcher.recording(hit, chosen, .Some(query.clone()), streamer) {
+        .Skip => .None
+        policy => .Some(.Record { id: id, policy: move policy })
+    }
+}
+
 priv fn hide_host(mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
     let _ = r.with_window(ui.app.MAIN, { mut w =>
         let _ = w.set_visible(false)
     })
 }
 
-priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, sigil_core.launcher.Nucleo } {
+priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, sigil_host.Desktop, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     r.set_quit_policy(.Explicit)
@@ -95,6 +136,21 @@ priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, std.sys.Fs, s
     }
 
     let panel: Panel = Panel.new()
+    let config: Config = load_boot_config()
+    panel.theme = config.appearance.theme
+    panel.icon_set = config.appearance.icon_set
+    panel.streamer = read_streamer()
+    let apps_enabled: bool = Config.enabled(config, "apps")
+    match asset_root() {
+        .Some(root) => {
+            let _old: SymbolCache = std.mem.replace(mut panel.symbols, SymbolCache.new(root))
+            let set: ThemeId = panel.appearance().icons()
+            let _prob: bool = r.with_window(ui.app.MAIN, { mut w =>
+                let _n: u64 = panel.symbols.load_set(mut w, set)
+            })
+        }
+        .None => {}
+    }
     scope {
         let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
         let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
@@ -102,7 +158,7 @@ priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, std.sys.Fs, s
         let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
         let saw_focus: bool = false
         let expected: u64 = 0u64
-        let worker = fork { worker_loop(requests, reply_sink) }
+        let worker = fork { worker_loop(requests, reply_sink, apps_enabled) }
 
         let cont: bool = true
         while cont {
@@ -118,6 +174,16 @@ priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, std.sys.Fs, s
                     std.sys.Stdio.eprintln("sigil: could not place panel")
                 }
                 saw_focus = false
+                changed = true
+            }
+
+            // Visible reopen refocuses and replaces only: no fresh-show
+            // placement turn, no PanelShown rescan.
+            if panel.refocus_pending {
+                panel.refocus_pending = false
+                if !place_panel(mut r) {
+                    std.sys.Stdio.eprintln("sigil: could not place panel")
+                }
                 changed = true
             }
 
@@ -181,17 +247,65 @@ priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, std.sys.Fs, s
                 }
             }
 
-            let opened: Option<str> = std.mem.replace(mut panel.open_path, .None)
-            match move opened {
-                .Some(path) => {
+            if expire_hud(mut panel, std.perf.now_ns()) {
+                changed = true
+                if !panel.launcher.visible() {
                     hide_host(mut r)
-                    if sigil_host.open_app(path) {
-                        panel.error = .None
-                    } else {
-                        panel.error = .Some("Could not open the selected app")
-                        std.sys.Stdio.eprintln("sigil: could not open the selected app")
-                    }
+                }
+            }
+
+            let act = panel.take_activation()
+            match move act {
+                .Some(a) => {
                     changed = true
+                    match record_request(a.hit, a.run(), a.query, panel.streamer) {
+                        .Some(rec) => {
+                            let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(move rec)
+                        }
+                        .None => {}
+                    }
+                    let quit_now: bool = false
+                    match move a.run() {
+                        .Effect(.Open(path)) => {
+                            hide_host(mut r)
+                            if sigil_host.open_app(path) {
+                                panel.error = .None
+                            } else {
+                                panel.error = .Some("Could not open the selected app")
+                                std.sys.Stdio.eprintln("sigil: could not open the selected app")
+                            }
+                        }
+                        .Effect(.Reveal(path)) => {
+                            hide_host(mut r)
+                            if sigil_host.reveal_path(path) {
+                                panel.error = .None
+                            } else {
+                                panel.error = .Some("Could not reveal the selected item")
+                                std.sys.Stdio.eprintln("sigil: could not reveal the selected item")
+                            }
+                        }
+                        .Effect(.Copy(clip)) => {
+                            copy_activation(mut r, mut panel, move clip)
+                        }
+                        .Effect(.ToggleStreamerMode) => {
+                            let next: bool = !panel.streamer
+                            panel.streamer = next
+                            if !persist_streamer(next) {
+                                let msg: str = if next { "Streamer mode on (not saved)" } else { "Streamer mode off (not saved)" }
+                                feedback(mut panel, msg, false, std.perf.now_ns())
+                            }
+                            let _sent2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetStreamer { on: next })
+                        }
+                        .Plugin(payload) => {
+                            if payload == "\0sigil/quit" && a.hit.item.id.plugin == "sigil" {
+                                quit_now = true
+                            }
+                        }
+                        _ => {}
+                    }
+                    if quit_now {
+                        cont = false
+                    }
                 }
                 .None => {}
             }
@@ -226,5 +340,6 @@ priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, std.sys.Fs, s
         std.sync.Sink.release(move reply_sink)
         std.sync.Channel.release(move replies)
     }
+    let _gone: bool = r.with_window(ui.app.MAIN, { mut w => panel.symbols.release_all(mut w) })
     0u8
 }

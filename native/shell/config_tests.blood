@@ -1,0 +1,256 @@
+namespace sigil
+
+priv fn clipboard_manifest() -> sigil_core.launcher.Manifest {
+    let m: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new("clipboard", "Clipboard")
+    let history: sigil_core.launcher.Command = sigil_core.launcher.Command.view("history", "History")
+    history.default_hotkey = .Some("cmd+alt+v")
+    m.add_command(history)
+    let other: sigil_core.launcher.Command = sigil_core.launcher.Command.view("other", "Other")
+    other.default_hotkey = .Some("cmd+o")
+    m.add_command(other)
+    m.add_command(sigil_core.launcher.Command.view("extra", "Extra"))
+    m.add_subscription(sigil_core.launcher.Topic.Clipboard)
+    m
+}
+
+priv fn has_section(c: Config, id: str) -> bool {
+    match c.section_errors.lookup(id) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+test "defaults: alt+space, calendar off, capture on, reminder 60" {
+    let c: Config = Config.parse("")
+    assert c.hotkey == "alt+space"
+    assert c.errors.is_empty()
+    assert c.enabled("calendar") == false
+    assert c.calendar_reminder_seconds == .Some(60u64)
+    assert c.updates.channel == "stable"
+    assert c.updates.check == true
+    assert c.appearance.theme == .Arcane
+    assert c.appearance.icon_set == .None
+    let manifests: Vec<sigil_core.launcher.Manifest> = [clipboard_manifest()]
+    assert c.capture_enabled(manifests.view_of()) == true
+    assert c.path == .None
+}
+
+test "plugin switches: defaults, explicit bool, non-bool fails closed" {
+    let ids: Vec<str> = ["apps", "aws", "calendar", "clipboard", "devtools", "emoji", "gif", "github", "processes", "quicklinks", "scripts"]
+    for id in ids {
+        let c0: Config = Config.parse("")
+        assert c0.enabled(id) == (id != "calendar")
+        let on: Config = Config.parse("[plugins.$id]\nenabled=true")
+        assert on.errors.is_empty()
+        assert on.enabled(id) == true
+        let off: Config = Config.parse("[plugins.$id]\nenabled=false")
+        assert off.enabled(id) == false
+        let bad: Config = Config.parse("[plugins.$id]\nenabled=1")
+        assert has_section(bad, id)
+        assert bad.enabled(id) == false
+    }
+}
+
+test "bad sections keep good siblings and preserve plugin values" {
+    let c: Config = Config.parse("hotkey=123\n[appearance]\ntheme='swiss'\nicon_set='bogus'\n[hotkeys]\n'clipboard.history'='ctrl+h'\n'clipboard.other'='broken-key'\n[plugins.github]\ntoken='fallback'\nrefresh_minutes=5\n")
+    assert c.hotkey == "alt+space"
+    assert has_section(c, "general")
+    assert has_section(c, "hotkeys")
+    assert c.hotkeys.lookup("clipboard.history") == .Some("ctrl+h")
+    assert c.hotkeys.lookup("clipboard.other") == .None
+    assert c.appearance.theme == .Swiss
+    assert c.appearance.icon_set == .None
+    assert has_section(c, "appearance")
+    match c.sections.lookup("github") {
+        .Some(v) => assert v.get_str("token") == .Some("fallback")
+        .None => assert false
+    }
+    assert c.errors.len() == 3u64
+    let u: Config = Config.parse("bogus=1")
+    assert u.errors.len() == 1u64
+    assert u.errors[0] == "Unknown setting: bogus"
+}
+
+test "invalid TOML and broken clipboard fail closed for capture" {
+    let manifests: Vec<sigil_core.launcher.Manifest> = [clipboard_manifest()]
+    let bad: Config = Config.parse("[plugins.clipboard")
+    assert bad.capture_enabled(manifests.view_of()) == false
+    assert has_section(bad, "clipboard")
+    assert bad.hotkey == "alt+space"
+    let unknown_field: Config = Config.parse("[plugins.clipboard]\nunknown=1")
+    assert unknown_field.capture_enabled(manifests.view_of()) == false
+    let wrong_type: Config = Config.parse("[plugins.clipboard]\nmax_entries='many'")
+    assert wrong_type.capture_enabled(manifests.view_of()) == false
+    let non_table: Config = Config.parse("[plugins]\nclipboard=[]")
+    assert non_table.capture_enabled(manifests.view_of()) == false
+    let good: Config = Config.parse("[plugins.clipboard]\nmax_age_days=5\nignore_apps=['private']")
+    assert good.capture_enabled(manifests.view_of()) == true
+    assert has_section(good, "clipboard") == false
+}
+
+test "overrides drive effective, desired and conflict checks" {
+    let manifests: Vec<sigil_core.launcher.Manifest> = [clipboard_manifest()]
+    let c: Config = Config.parse("[hotkeys]\n'clipboard.history'='ctrl+shift+v'\n'clipboard.other'=''\n'clipboard.extra'='alt+o'\n")
+    assert c.errors.is_empty()
+    let eff: Vec<ShortcutRecord> = c.effective(manifests.view_of())
+    assert eff.len() == 4u64
+    assert eff[0].key == "hotkey"
+    assert eff[0].spec == "alt+space"
+    assert eff[0].owner == .None
+    assert eff[1].spec == "ctrl+shift+v"
+    assert eff[2].spec == ""
+    assert eff[3].spec == "alt+o"
+    assert eff[2].owner == .Some(sigil_core.launcher.CommandRef { plugin: "clipboard", command: "other" })
+    let want: Vec<DesiredBinding> = c.desired(manifests.view_of())
+    assert want.len() == 3u64
+    assert want[0].owner == .None
+    assert want[0].shortcut.canonical() == "alt+space"
+    assert want[1].shortcut.canonical() == "ctrl+shift+v"
+    assert want[2].shortcut.canonical() == "alt+o"
+    assert c.check_shortcut(manifests.view_of(), "hotkey", "") == .Err("The Sigil shortcut is required.")
+    assert c.check_shortcut(manifests.view_of(), "clipboard.extra", "") == .Ok(())
+    assert c.check_shortcut(manifests.view_of(), "clipboard.history", "ctrl+shift+v") == .Ok(())
+    assert c.check_shortcut(manifests.view_of(), "clipboard.history", "alt+o") == .Err("Already used by Extra. Choose another shortcut.")
+    assert c.check_shortcut(manifests.view_of(), "clipboard.history", "alt+space") == .Err("Already used by Show Sigil. Choose another shortcut.")
+    assert c.check_shortcut(manifests.view_of(), "clipboard.history", "space") == .Err("Include a modifier key or choose a function key")
+    assert c.check_shortcut(manifests.view_of(), "clipboard.history", "broken-key") == .Err("Invalid shortcut")
+    assert c.check_shortcut(manifests.view_of(), "clipboard.history", "cmd+o") == .Ok(())
+}
+
+test "calendar needs explicit opt-in and a valid reminder" {
+    assert Config.parse("").enabled("calendar") == false
+    let on: Config = Config.parse("[plugins.calendar]\nenabled=true")
+    assert on.enabled("calendar") == true
+    assert on.calendar_reminder_seconds == .Some(60u64)
+    let off: Config = Config.parse("[plugins.calendar]\nenabled=true\nreminder_seconds='off'")
+    assert off.calendar_reminder_seconds == .None
+    assert off.enabled("calendar") == true
+    let mins: Config = Config.parse("[plugins.calendar]\nenabled=true\nreminder_seconds='30'")
+    assert mins.calendar_reminder_seconds == .Some(30u64)
+    let bad: Config = Config.parse("[plugins.calendar]\nenabled=true\nreminder_seconds='45'")
+    assert bad.enabled("calendar") == false
+    assert has_section(bad, "calendar")
+    let bare: Config = Config.parse("[plugins]\ncalendar=true")
+    assert bare.enabled("calendar") == false
+    assert has_section(bare, "calendar")
+}
+
+test "apps and processes are switch-only" {
+    let c: Config = Config.parse("[plugins.apps]\nother=true")
+    assert has_section(c, "apps")
+    assert c.enabled("apps") == false
+    let d: Config = Config.parse("[plugins.processes]\nenabled=false")
+    assert d.errors.is_empty()
+    assert d.enabled("processes") == false
+}
+
+test "updates validate independently" {
+    let c: Config = Config.parse("[updates]\nchannel='dev'\ncheck=false")
+    assert c.errors.is_empty()
+    assert c.updates.channel == "dev"
+    assert c.updates.check == false
+    for text in ["[updates]\nchannel='beta'", "[updates]\ncheck=1", "[updates]\nunknown=false"] {
+        let bad: Config = Config.parse(text)
+        assert has_section(bad, "updates")
+        assert bad.updates.channel == "stable"
+        assert bad.updates.check == true
+    }
+}
+
+test "appearance keeps the valid sibling and ignores unknown fields" {
+    let c: Config = Config.parse("[appearance]\ntheme='bogus'\nicon_set='mon'\nextra=true")
+    assert c.appearance.theme == .Arcane
+    assert c.appearance.icon_set == .Some(.Mon)
+    assert has_section(c, "appearance")
+    let d: Config = Config.parse("[appearance]\nextra=true")
+    assert d.errors.is_empty()
+}
+
+test "unknown plugin sections are preserved then flagged" {
+    let c: Config = Config.parse("[plugins.future]\nfoo=true")
+    assert c.errors.is_empty()
+    assert c.plugin_ids.len() == 1u64
+    assert c.plugin_ids[0] == "future"
+    match c.sections.lookup("future") {
+        .Some(v) => assert v.get_bool("foo") == .Some(true)
+        .None => assert false
+    }
+    let manifests: Vec<sigil_core.launcher.Manifest> = [clipboard_manifest()]
+    c.validate_plugins(manifests.view_of())
+    assert c.errors.len() == 1u64
+    assert c.errors[0] == "Unknown plugin: [plugins.future]"
+    let s: Config = Config.parse("[plugins.sigil]\nenabled=false")
+    assert s.enabled("sigil") == true
+    s.validate_plugins(manifests.view_of())
+    assert s.errors.len() == 1u64
+    assert s.errors[0] == "Unknown plugin: [plugins.sigil]"
+}
+
+test "load_from reads a synthetic file and defaults when missing" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sigil-config-load")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        std.sys.Fs.write(path, std.bytes.of_str("hotkey='ctrl+space'\n[plugins.calendar]\nenabled=true\n"))?
+        let c: Config = Config.load_from(path)
+        assert c.hotkey == "ctrl+space"
+        assert c.enabled("calendar") == true
+        assert c.path == .Some(path.clone())
+        let missing: Config = Config.load_from(std.path.join(dir, "absent.toml"))
+        assert missing.hotkey == "alt+space"
+        assert missing.path.is_some()
+    }
+}
+
+priv fn calendar_manifest() -> sigil_core.launcher.Manifest {
+    let m: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new("calendar", "Calendar")
+    let next: sigil_core.launcher.Command = sigil_core.launcher.Command.view("next", "Next Meeting")
+    next.default_hotkey = .Some("ctrl+shift+c")
+    m.add_command(next)
+    m
+}
+
+test "desired excludes disabled calendar but effective reserves its spec" {
+    let manifests: Vec<sigil_core.launcher.Manifest> = [calendar_manifest(), clipboard_manifest()]
+    let c: Config = Config.parse("")
+    let eff: Vec<ShortcutRecord> = c.effective(manifests.view_of())
+    assert eff[1].key == "calendar.next"
+    assert eff[1].spec == "ctrl+shift+c"
+    let want: Vec<DesiredBinding> = c.desired(manifests.view_of())
+    assert want.len() == 3u64
+    for w in want {
+        match w.owner {
+            .Some(cmdref) => assert cmdref.plugin != "calendar"
+            .None => {}
+        }
+    }
+    assert c.check_shortcut(manifests.view_of(), "clipboard.history", "ctrl+shift+c") == .Err("Already used by Next Meeting. Choose another shortcut.")
+}
+
+test "re-enabled calendar becomes desired until its override empties it" {
+    let manifests: Vec<sigil_core.launcher.Manifest> = [calendar_manifest()]
+    let on: Config = Config.parse("[plugins.calendar]\nenabled=true")
+    let want: Vec<DesiredBinding> = on.desired(manifests.view_of())
+    assert want.len() == 2u64
+    assert want[1].owner == .Some(sigil_core.launcher.CommandRef { plugin: "calendar", command: "next" })
+    assert want[1].shortcut.canonical() == "ctrl+shift+c"
+    let off: Config = Config.parse("[plugins.calendar]\nenabled=true\n[hotkeys]\n'calendar.next'=''")
+    let eff: Vec<ShortcutRecord> = off.effective(manifests.view_of())
+    assert eff[1].spec == ""
+    assert off.desired(manifests.view_of()).len() == 1u64
+}
+
+test "unsupported update channels are rejected" {
+    for ch in ["beta", "Stable", "DEV", "nightly", ""] {
+        let bad: Config = Config.parse("[updates]\nchannel='$ch'")
+        assert has_section(bad, "updates")
+        assert bad.updates.channel == "stable"
+        assert bad.updates.check == true
+    }
+    for ch in ["stable", "dev"] {
+        let ok: Config = Config.parse("[updates]\nchannel='$ch'")
+        assert ok.errors.is_empty()
+        assert ok.updates.channel == ch
+    }
+}

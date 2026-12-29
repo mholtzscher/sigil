@@ -3,7 +3,7 @@ namespace sigil
 // Synthetic ui.Input through the real draw bindings and live_on.
 
 priv fn fake_hit(path: str, title: str) -> sigil_core.launcher.Hit {
-    sigil_core.launcher.Hit.new(sigil_core.launcher.Item.new(path, title))
+    sigil_core.launcher.Hit.new(sigil_apps.app_item(path, title))
 }
 
 priv fn fake_hits() -> Vec<sigil_core.launcher.Hit> {
@@ -37,6 +37,46 @@ priv fn open() -> (ui.Scene<Msg>, Panel, ui.FakeShell) {
     (move w, move s, move sh)
 }
 
+priv fn open_shown() -> (ui.Scene<Msg>, Panel, ui.FakeShell) {
+    let (w, s, sh) = open()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Hotkey { id: 1u32 } })
+    receive(mut s, s.launcher.generation(), fake_hits())
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Up })
+    (move w, move s, move sh)
+}
+
+priv fn click_rect(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, id: ui.Id) {
+    let .Some(rect) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let x: f32 = rect.x + rect.w / 2.0
+    let y: f32 = rect.y + rect.h / 2.0
+    send(mut w, mut s, mut sh, ui.Input.Down { x: x, y: y })
+    send(mut w, mut s, mut sh, ui.Input.Up { x: x, y: y })
+}
+
+priv fn actions_pill_id() -> ui.Id {
+    ui.key("panel").child("base").child("footer").child("footer-row").child("actions")
+}
+
+priv fn actions_popup_id() -> ui.Id {
+    ui.key("panel").child("actions-overlay").child("actions")
+}
+
+priv fn action_row_id(i: u64) -> ui.Id {
+    actions_popup_id().index(i)
+}
+
+priv fn actions_title_id() -> ui.Id {
+    actions_popup_id().child("actions-title")
+}
+
+priv fn hud_id() -> ui.Id {
+    ui.key("panel").child("hud-overlay").child("hud")
+}
+
 test "hidden hotkey shows and focuses the query, typing edits, arrows select, Enter opens the selected hit" {
     let (w, s, sh) = open()
     assert s.launcher.visible() == false
@@ -58,7 +98,12 @@ test "hidden hotkey shows and focuses the query, typing edits, arrows select, En
     send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
     assert s.launcher.selected_path() == .Some("/b.app")
     send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
-    assert s.open_path == .Some("/b.app")
+    let first = s.take_activation()
+    match first {
+        .Some(act) => assert act.run() == .Effect(.Open("/b.app"))
+        .None => assert false
+    }
+    assert s.take_activation().is_none()
     assert s.launcher.visible() == false
     assert s.pending.is_none()
 }
@@ -73,6 +118,308 @@ test "Escape from the focused query dismisses without opening" {
     assert s.launcher.query() == "x"
     send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
     assert s.launcher.visible() == false
-    assert s.open_path == .None
+    assert s.take_activation().is_none()
     assert s.pending.is_none()
+}
+
+test "Cmd+K opens actions, arrows stay in the menu, Escape closes then hides" {
+    let (w, s, sh) = open_shown()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'k' }, mods: ui.Mods { cmd: true } })
+    assert s.launcher.visible()
+    assert s.launcher.menu_open()
+    assert s.launcher.selected_action_index() == .Some(0u64)
+    assert w.focused() == query_id()
+    assert s.pending_activation.is_none()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert s.launcher.selected_action_index() == .Some(1u64)
+    assert w.focused() == query_id()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert s.launcher.selected_action_index() == .Some(2u64)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert s.launcher.selected_action_index() == .Some(0u64)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Up })
+    assert s.launcher.selected_action_index() == .Some(2u64)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert s.launcher.menu_open() == false
+    assert s.launcher.visible()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert s.launcher.visible() == false
+    assert s.take_activation().is_none()
+}
+
+test "Enter inside the actions menu runs the highlighted action" {
+    let (w, s, sh) = open_shown()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'k' }, mods: ui.Mods { cmd: true } })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+    match s.take_activation() {
+        .Some(act) => assert act.run() == .Effect(.Reveal("/a.app"))
+        .None => assert false
+    }
+    assert s.launcher.visible() == false
+}
+
+test "footer Actions button toggles the actions popup" {
+    let (w, s, sh) = open_shown()
+    click_rect(mut w, mut s, mut sh, actions_pill_id())
+    assert s.launcher.menu_open()
+    // Stock ui focuses the clicked control; panel-level keys must still
+    // drive the menu (the query field keeps focus on the Cmd+K path).
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert s.launcher.selected_action_index() == .Some(1u64)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert s.launcher.menu_open() == false
+    assert s.launcher.visible()
+    click_rect(mut w, mut s, mut sh, actions_pill_id())
+    assert s.launcher.menu_open()
+    assert s.launcher.visible()
+}
+
+test "clicking a popup action row runs it and the popup blocks click-through" {
+    let (w, s, sh) = open_shown()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'k' }, mods: ui.Mods { cmd: true } })
+    assert s.launcher.menu_open()
+    click_rect(mut w, mut s, mut sh, actions_title_id())
+    assert s.launcher.menu_open()
+    assert s.pending_activation.is_none()
+    click_rect(mut w, mut s, mut sh, action_row_id(2u64))
+    assert s.launcher.menu_open() == false
+    assert s.launcher.visible()
+    match s.take_activation() {
+        .Some(act) => assert act.run() == .Effect(.Copy(sigil_core.launcher.Clip.text("/a.app")))
+        .None => assert false
+    }
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert s.launcher.visible() == false
+}
+
+test "Cmd+Shift+C during a pending search defers without typing" {
+    let (w, s, sh) = open_shown()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'b' } })
+    assert s.launcher.query() == "b"
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'c' }, mods: ui.Mods { cmd: true, shift: true } })
+    assert s.launcher.query() == "b"
+    assert s.pending_activation.is_none()
+    receive(mut s, s.launcher.generation(), fake_hits())
+    match s.take_activation() {
+        .Some(act) => assert act.run() == .Effect(.Copy(sigil_core.launcher.Clip.text("/a.app")))
+        .None => assert false
+    }
+}
+
+test "Cmd+Enter during a pending search defers to the latest reply" {
+    let (w, s, sh) = open_shown()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'x' } })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods { cmd: true } })
+    assert s.launcher.query() == "x"
+    assert s.pending_activation.is_none()
+    receive(mut s, s.launcher.generation(), fake_hits())
+    match s.take_activation() {
+        .Some(act) => assert act.run() == .Effect(.Reveal("/a.app"))
+        .None => assert false
+    }
+    assert s.launcher.visible() == false
+}
+
+test "a dynamic selected-hit shortcut fires its raw spec" {
+    let (w, s, sh) = open()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Hotkey { id: 1u32 } })
+    let item = sigil_apps.app_item("/z.app", "Z")
+    item.actions.add(sigil_core.launcher.Action { title: "Custom", shortcut: .Some("cmd+opt+r"), run: .Effect(.Hud("custom")) })
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    hits.push(sigil_core.launcher.Hit.new(item))
+    receive(mut s, s.launcher.generation(), hits)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'r' }, mods: ui.Mods { cmd: true, opt: true } })
+    assert s.launcher.query() == ""
+    match s.take_activation() {
+        .Some(act) => assert act.run() == .Effect(.Hud("custom"))
+        .None => assert false
+    }
+}
+
+test "an armed HUD toast renders over the panel" {
+    let (w, s, sh) = open_shown()
+    s.hud = .Some(Hud { message: "Copied", until_ns: 9999999999, hide: true })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.rect_of(hud_id()).is_some()
+    assert s.launcher.visible()
+}
+
+test "a non-ASCII first title letter draws without trapping" {
+    let (w, s, sh) = open()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Hotkey { id: 1u32 } })
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    hits.push(fake_hit("/e.app", "Éclair"))
+    hits.push(fake_hit("/o.app", "Ωmega"))
+    receive(mut s, s.launcher.generation(), hits)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert s.launcher.selected_path() == .Some("/o.app")
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Up })
+    assert s.launcher.selected_path() == .Some("/e.app")
+}
+
+priv fn latest_b_hits() -> Vec<sigil_core.launcher.Hit> {
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    hits.push(fake_hit("/b.app", "B"))
+    hits
+}
+
+test "Cmd+Enter before the first reply pends for the latest reply" {
+    let (w, s, sh) = open()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Hotkey { id: 1u32 } })
+    assert s.launcher.visible()
+    assert s.launcher.selected_index() == .None
+    assert s.launcher.hits_view().is_empty()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods { cmd: true } })
+    assert s.pending_activation.is_none()
+    assert s.launcher.query() == ""
+    receive(mut s, s.launcher.generation(), latest_b_hits())
+    match s.take_activation() {
+        .Some(act) => assert act.run() == .Effect(.Reveal("/b.app"))
+        .None => assert false
+    }
+    assert s.launcher.visible() == false
+}
+
+test "Cmd+Shift+C before the first reply pends for the latest reply" {
+    let (w, s, sh) = open()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Hotkey { id: 1u32 } })
+    assert s.launcher.visible()
+    assert s.launcher.selected_index() == .None
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'c' }, mods: ui.Mods { cmd: true, shift: true } })
+    assert s.pending_activation.is_none()
+    assert s.launcher.query() == ""
+    receive(mut s, s.launcher.generation(), latest_b_hits())
+    match s.take_activation() {
+        .Some(act) => assert act.run() == .Effect(.Copy(sigil_core.launcher.Clip.text("/b.app")))
+        .None => assert false
+    }
+    assert s.launcher.visible()
+}
+
+test "Cmd+Shift+C after a no-hit reply and an edit pends for the next reply" {
+    let (w, s, sh) = open()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Hotkey { id: 1u32 } })
+    receive(mut s, s.launcher.generation(), [])
+    assert s.launcher.selected_index() == .None
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'x' } })
+    assert s.launcher.query() == "x"
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'c' }, mods: ui.Mods { cmd: true, shift: true } })
+    assert s.launcher.query() == "x"
+    assert s.pending_activation.is_none()
+    receive(mut s, s.launcher.generation(), latest_b_hits())
+    match s.take_activation() {
+        .Some(act) => assert act.run() == .Effect(.Copy(sigil_core.launcher.Clip.text("/b.app")))
+        .None => assert false
+    }
+}
+
+test "Cmd+Enter after a no-hit reply and an edit pends for the next reply" {
+    let (w, s, sh) = open()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Hotkey { id: 1u32 } })
+    receive(mut s, s.launcher.generation(), [])
+    assert s.launcher.selected_index() == .None
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'y' } })
+    assert s.launcher.query() == "y"
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods { cmd: true } })
+    assert s.launcher.query() == "y"
+    assert s.pending_activation.is_none()
+    receive(mut s, s.launcher.generation(), latest_b_hits())
+    match s.take_activation() {
+        .Some(act) => assert act.run() == .Effect(.Reveal("/b.app"))
+        .None => assert false
+    }
+    assert s.launcher.visible() == false
+}
+
+test "rows align icon at x20 title at x60 starting y69" {
+    let (w, s, sh) = open_shown()
+    let row = ui.key("panel").child("base").child("results").child("rows").index(0u64).child("sel-row")
+    let .Some(icon_rect) = w.rect_of(row.child("icon")) else { assert false; return }
+    let .Some(title_rect) = w.rect_of(row.child("title")) else { assert false; return }
+    let .Some(row_rect) = w.rect_of(row) else { assert false; return }
+    assert icon_rect.x > 19.0 && icon_rect.x < 21.0
+    assert title_rect.x > 59.0 && title_rect.x < 61.0
+    assert row_rect.y > 68.0 && row_rect.y < 70.0
+    assert row_rect.h > 43.0 && row_rect.h < 45.0
+    assert w.focused() == query_id()
+}
+
+test "gradient window paint appears for a gradient theme" {
+    let (w, s, sh) = open_shown()
+    assert w.rect_of(ui.key("panel").child("window-paint")).is_none()
+    s.theme = .Astral
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.rect_of(ui.key("panel").child("window-paint")).is_some()
+    assert w.focused() == query_id()
+    assert s.launcher.visible()
+}
+
+test "a symbol icon hit draws its slot with the letter fallback unloaded" {
+    let (w, s, sh) = open()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Hotkey { id: 1u32 } })
+    let item = sigil_apps.app_item("/s.app", "Symbols")
+    item.icon = .Symbol("calendar")
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    hits.push(sigil_core.launcher.Hit.new(item))
+    receive(mut s, s.launcher.generation(), hits)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    let row = ui.key("panel").child("base").child("results").child("rows").index(0u64).child("sel-row")
+    assert w.rect_of(row.child("icon")).is_some()
+    assert s.launcher.selected_path() == .Some("/s.app")
+}
+
+test "streamer masks sensitive rows pending edits and the popup title" {
+    let (w, s, sh) = open()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Hotkey { id: 1u32 } })
+    let item = sigil_apps.app_item("/secret.app", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    item.sensitive = .Some("Hidden")
+    let secret_hits: Vec<sigil_core.launcher.Hit> = []
+    secret_hits.push(sigil_core.launcher.Hit.new(item))
+    let row = ui.key("panel").child("base").child("results").child("rows").index(0u64).child("sel-row")
+    let badge = ui.key("panel").child("base").child("footer").child("footer-row").child("streamer-badge")
+    let popup_title = actions_popup_id().child("actions-title").child("title")
+    receive(mut s, s.launcher.generation(), secret_hits)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.rect_of(row.child("icon").child("app")).is_some()
+    assert w.rect_of(badge).is_none()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'k' }, mods: ui.Mods { cmd: true } })
+    assert s.launcher.menu_open()
+    let .Some(off_rect) = w.rect_of(popup_title) else { assert false; return }
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert s.launcher.menu_open() == false
+    // Toggle streamer during a pending edit: retained rows mask at draw.
+    s.streamer = true
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'x' } })
+    assert s.launcher.query() == "x"
+    assert w.rect_of(row.child("icon").child("tile")).is_some()
+    assert w.rect_of(row.child("icon").child("app")).is_none()
+    assert w.rect_of(badge).is_some()
+    let item2 = sigil_apps.app_item("/secret.app", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    item2.sensitive = .Some("Hidden")
+    let latest: Vec<sigil_core.launcher.Hit> = []
+    latest.push(sigil_core.launcher.Hit.new(item2))
+    receive(mut s, s.launcher.generation(), latest)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'k' }, mods: ui.Mods { cmd: true } })
+    assert s.launcher.menu_open()
+    let .Some(on_rect) = w.rect_of(popup_title) else { assert false; return }
+    assert on_rect.w < off_rect.w
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert s.launcher.visible()
+    assert s.take_activation().is_none()
+}
+
+test "every theme focuses the stable query id and types into it" {
+    for id in ThemeId.all() {
+        let (w, s, sh) = open()
+        s.theme = id
+        send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Hotkey { id: 1u32 } })
+        assert s.launcher.visible()
+        assert w.focused() == query_id()
+        assert w.rect_of(query_id()).is_some()
+        send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'q' } })
+        assert s.launcher.query() == "q"
+        assert w.focused() == query_id()
+    }
 }

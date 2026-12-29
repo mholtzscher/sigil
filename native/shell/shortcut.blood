@@ -1,0 +1,682 @@
+namespace sigil
+
+// D3 keyboard foundation: a pure accelerator parser mirroring Rune's
+// Shortcut syntax (rune-el shortcuts/parse.rs + keys.rs), platform-
+// independent capture from stock ui.KeyIn/ui.Mods, and conversion to the
+// macOS Carbon virtual key codes + separate modifier flags that
+// ui.Window.register_hotkey takes. No registration, settings state, or
+// OS calls live here; callers own those.
+
+// The physical (US-layout) key a Shortcut names. Char holds the scalar
+// of the key's unshifted US character ('a', '7', '['), never a shifted
+// variant ('A', '!', '{'). This is Rune's Shortcut key list exactly:
+// media, browser, lock, and menu keys are not shortcuts.
+@derive(Copy, Eq, Hash, Show)
+pub enum KeyCode {
+    Char { ch: u32 }
+    F { n: u8 }
+    Escape
+    Enter
+    Space
+    Tab
+    Backspace
+    Delete
+    Insert
+    Home
+    End
+    PageUp
+    PageDown
+    Left
+    Right
+    Up
+    Down
+    PrintScreen
+}
+
+// A parsed accelerator: one physical key plus the four modifier flags,
+// kept separate (no bitmask). cmd is Rune's super (the Command key on
+// macOS, ui.Mods.cmd); opt is Rune's alt (Option); mod/primary fold into
+// cmd so parsing needs no platform: Blood's ui.Mods.cmd is already the
+// primary modifier on every host.
+@derive(Copy, Eq, Hash, Show)
+pub struct Shortcut {
+    pub key: KeyCode
+    pub ctrl: bool = false
+    pub opt: bool = false
+    pub shift: bool = false
+    pub cmd: bool = false
+}
+
+// Modifier name bits for duplicate detection, mirroring Rune: each NAME
+// is its own bit (mod and ctrl may co-occur though both may fold to the
+// same flag), so "cmd+super" and "ctrl+control" are invalid but
+// "mod+ctrl" is not.
+priv const NAME_CTRL: u64 = 1
+priv const NAME_ALT: u64 = 2
+priv const NAME_SHIFT: u64 = 4
+priv const NAME_SUPER: u64 = 8
+priv const NAME_PRIMARY: u64 = 16
+
+priv fn modifier_named(part: str) -> u64 {
+    match part {
+        "ctrl" | "control" => NAME_CTRL
+        "alt" | "option" | "opt" => NAME_ALT
+        "shift" => NAME_SHIFT
+        "super" | "cmd" | "command" | "meta" | "win" | "logo" => NAME_SUPER
+        "mod" | "primary" => NAME_PRIMARY
+        _ => 0u64
+    }
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b - 'A' + 'a')
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    match try buf.to_str() {
+        .Ok(t) => t
+        .Err(_) => ""
+    }
+}
+
+// "f1".."f24", rejecting "f0", "f01", and "f25" (Rune parse_function_key).
+priv fn function_key(part: str) -> Option<KeyCode> {
+    if part.len() == 2u64 && part.byte(0u64) == 'f' {
+        let d = part.byte(1u64)
+        if d >= '1' && d <= '9' {
+            return .Some(KeyCode.F { n: d - '0' })
+        }
+        return .None
+    }
+    if part.len() == 3u64 && part.byte(0u64) == 'f' {
+        let d1 = part.byte(1u64)
+        let d2 = part.byte(2u64)
+        if (d1 == '1' || d1 == '2') && d2 >= '0' && d2 <= '9' {
+            let v = (d1 - '0') * 10u8 + (d2 - '0')
+            if v <= 24u8 {
+                return .Some(KeyCode.F { n: v })
+            }
+        }
+    }
+    .None
+}
+
+// "keya" / "digit7" DOM-code spellings, then function keys.
+priv fn prefixed_key(part: str) -> Option<KeyCode> {
+    if part.len() == 4u64 && part.starts_with("key") {
+        let b = part.byte(3u64)
+        if b >= 'a' && b <= 'z' {
+            return .Some(KeyCode.Char { ch: b.to_u32() })
+        }
+        return .None
+    }
+    if part.len() == 6u64 && part.starts_with("digit") {
+        let b = part.byte(5u64)
+        if b >= '0' && b <= '9' {
+            return .Some(KeyCode.Char { ch: b.to_u32() })
+        }
+        return .None
+    }
+    function_key(part)
+}
+
+// One "+"-separated part (already trimmed and ASCII-lowercased) as a
+// key, in Rune Shortcut::parse_on's resolution order: single characters
+// first (the common case), then the named/alias table, then prefixes.
+priv fn key_named(part: str) -> Option<KeyCode> {
+    if part.len() == 1u64 {
+        let b = part.byte(0u64)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            return .Some(KeyCode.Char { ch: b.to_u32() })
+        }
+        return match b {
+            '-' => .Some(KeyCode.Char { ch: '-' })
+            '=' => .Some(KeyCode.Char { ch: '=' })
+            ',' => .Some(KeyCode.Char { ch: ',' })
+            '.' => .Some(KeyCode.Char { ch: '.' })
+            '/' => .Some(KeyCode.Char { ch: '/' })
+            ';' => .Some(KeyCode.Char { ch: ';' })
+            '\'' => .Some(KeyCode.Char { ch: '\'' })
+            '[' => .Some(KeyCode.Char { ch: '[' })
+            ']' => .Some(KeyCode.Char { ch: ']' })
+            '\\' => .Some(KeyCode.Char { ch: '\\' })
+            '`' => .Some(KeyCode.Char { ch: '`' })
+            _ => .None
+        }
+    }
+    match part {
+        "numpadenter" | "return" | "enter" => .Some(KeyCode.Enter)
+        "spacebar" | "space" => .Some(KeyCode.Space)
+        "plus" | "equal" => .Some(KeyCode.Char { ch: '=' })
+        "print" | "prtsc" | "printscreen" => .Some(KeyCode.PrintScreen)
+        "esc" | "escape" => .Some(KeyCode.Escape)
+        "del" | "delete" => .Some(KeyCode.Delete)
+        "ins" | "insert" => .Some(KeyCode.Insert)
+        "pgup" | "pageup" => .Some(KeyCode.PageUp)
+        "pgdn" | "pagedown" => .Some(KeyCode.PageDown)
+        "arrowleft" | "left" => .Some(KeyCode.Left)
+        "arrowright" | "right" => .Some(KeyCode.Right)
+        "arrowup" | "up" => .Some(KeyCode.Up)
+        "arrowdown" | "down" => .Some(KeyCode.Down)
+        "tab" => .Some(KeyCode.Tab)
+        "backspace" => .Some(KeyCode.Backspace)
+        "home" => .Some(KeyCode.Home)
+        "end" => .Some(KeyCode.End)
+        "minus" => .Some(KeyCode.Char { ch: '-' })
+        "comma" => .Some(KeyCode.Char { ch: ',' })
+        "period" => .Some(KeyCode.Char { ch: '.' })
+        "slash" => .Some(KeyCode.Char { ch: '/' })
+        "semicolon" => .Some(KeyCode.Char { ch: ';' })
+        "quote" => .Some(KeyCode.Char { ch: '\'' })
+        "bracketleft" => .Some(KeyCode.Char { ch: '[' })
+        "bracketright" => .Some(KeyCode.Char { ch: ']' })
+        "backslash" => .Some(KeyCode.Char { ch: '\\' })
+        "backquote" => .Some(KeyCode.Char { ch: '`' })
+        _ => prefixed_key(part)
+    }
+}
+
+/// Parse an accelerator spec with Rune Shortcut's syntax. Parts are
+/// trimmed and ASCII-lowercased; each modifier name may appear once
+/// (aliases of one name collide), exactly one key is required, and a
+/// modifier may not follow the key. "mod"/"primary" resolve to the cmd
+/// flag on every platform. None for anything else: empty parts, a
+/// second key, "hyper", shifted symbols such as "{" or "?", media or
+/// lock keys, and function keys outside f1-f24 (no leading zeros).
+pub fn Shortcut.parse(spec: str) -> Option<Shortcut> {
+    let named: u64 = 0u64
+    let ctrl: bool = false
+    let opt: bool = false
+    let shift: bool = false
+    let cmd: bool = false
+    let key: Option<KeyCode> = .None
+    for raw in spec.split("+") {
+        let part = lower_ascii(raw.trim())
+        let m = modifier_named(part)
+        if m != 0u64 {
+            if key.is_some() || (named & m) != 0u64 {
+                return .None
+            }
+            named = named | m
+            if m == NAME_CTRL {
+                ctrl = true
+            } else if m == NAME_ALT {
+                opt = true
+            } else if m == NAME_SHIFT {
+                shift = true
+            } else {
+                cmd = true
+            }
+        } else {
+            if key.is_some() {
+                return .None
+            }
+            match key_named(part) {
+                .Some(k) => key = .Some(k)
+                .None => return .None
+            }
+        }
+    }
+    match key {
+        .Some(k) => .Some(Shortcut { key: k, ctrl: ctrl, opt: opt, shift: shift, cmd: cmd })
+        .None => .None
+    }
+}
+
+/// Whether the chord could take its key from typing everywhere:
+/// PrintScreen and f1-f24 stand alone; every other key needs ctrl, opt
+/// (alt), or cmd (super). Shift alone never suffices. Mirrors Rune's
+/// Shortcut::require_modifier.
+pub fn Shortcut.require_modifier(s: Shortcut) -> bool {
+    match s.key {
+        .PrintScreen => true
+        .F { .. } => true
+        _ => s.ctrl || s.opt || s.cmd
+    }
+}
+
+/// The config-file validity rule (Rune Sigil's valid_shortcut):
+/// the spec parses and passes require_modifier.
+pub fn Shortcut.is_valid(spec: str) -> bool {
+    match Shortcut.parse(spec) {
+        .Some(s) => s.require_modifier()
+        .None => false
+    }
+}
+
+/// Conflict equality over parsed accelerators: both specs parse and
+/// name the same key with the same flags, however spelled (aliases,
+/// case, spacing, modifier order). An unparseable spec conflicts with
+/// nothing, as in Rune Sigil's check_shortcut.
+pub fn Shortcut.conflicts(a: str, b: str) -> bool {
+    match Shortcut.parse(a) {
+        .Some(x) => match Shortcut.parse(b) {
+            .Some(y) => x == y
+            .None => false
+        }
+        .None => false
+    }
+}
+
+priv fn char_name(ch: u32) -> str {
+    let named: Option<str> = match ch {
+        '-' => .Some("minus")
+        '=' => .Some("equal")
+        ',' => .Some("comma")
+        '.' => .Some("period")
+        '/' => .Some("slash")
+        ';' => .Some("semicolon")
+        '\'' => .Some("quote")
+        '[' => .Some("bracketleft")
+        ']' => .Some("bracketright")
+        '\\' => .Some("backslash")
+        '`' => .Some("backquote")
+        _ => .None
+    }
+    match named {
+        .Some(n) => n
+        .None => {
+            let buf = std.bytes.Bytes.new()
+            if ch < 128u32 {
+                buf.push_byte(ch.to_u8())
+            }
+            match try buf.to_str() {
+                .Ok(t) => t
+                .Err(_) => ""
+            }
+        }
+    }
+}
+
+priv fn key_name(k: KeyCode) -> str {
+    match k {
+        .Char { ch } => char_name(ch)
+        .F { n } => {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("f")
+            buf.push_u64(n.to_u64())
+            match try buf.to_str() {
+                .Ok(t) => t
+                .Err(_) => ""
+            }
+        }
+        .Escape => "escape"
+        .Enter => "enter"
+        .Space => "space"
+        .Tab => "tab"
+        .Backspace => "backspace"
+        .Delete => "delete"
+        .Insert => "insert"
+        .Home => "home"
+        .End => "end"
+        .PageUp => "pageup"
+        .PageDown => "pagedown"
+        .Left => "left"
+        .Right => "right"
+        .Up => "up"
+        .Down => "down"
+        .PrintScreen => "printscreen"
+    }
+}
+
+/// Rune Shortcut's Display form: ctrl, alt, shift, super in that order,
+/// then the lowercase key name. The recorder persists this form, and
+/// parse(canonical(s)) == s for every parsed s. Bindings and launcher
+/// matching use the original spec string, never this form.
+pub fn Shortcut.canonical(s: Shortcut) -> str {
+    let out = ""
+    if s.ctrl {
+        out.push("ctrl+")
+    }
+    if s.opt {
+        out.push("alt+")
+    }
+    if s.shift {
+        out.push("shift+")
+    }
+    if s.cmd {
+        out.push("super+")
+    }
+    out.push(key_name(s.key))
+    out
+}
+
+/// The four flags as stock ui.Mods (cmd is Rune's super).
+pub fn Shortcut.to_ui_mods(s: Shortcut) -> ui.Mods {
+    ui.Mods { cmd: s.cmd, shift: s.shift, opt: s.opt, ctrl: s.ctrl }
+}
+
+// The physical US key behind a typed character: ASCII letters fold to
+// lowercase, and shifted digit/punctuation symbols fold to the key that
+// types them unshifted on a US layout ('!' is Digit1, '{' is '[').
+// Anything non-ASCII has no recoverable physical key in ui.KeyIn.
+priv fn physical_char(ch: u32) -> Option<u32> {
+    if ch >= 'A' && ch <= 'Z' {
+        return .Some(ch - 'A' + 'a')
+    }
+    if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+        return .Some(ch)
+    }
+    match ch {
+        '!' => .Some('1')
+        '@' => .Some('2')
+        '#' => .Some('3')
+        '$' => .Some('4')
+        '%' => .Some('5')
+        '^' => .Some('6')
+        '&' => .Some('7')
+        '*' => .Some('8')
+        '(' => .Some('9')
+        ')' => .Some('0')
+        '_' => .Some('-')
+        '+' => .Some('=')
+        '{' => .Some('[')
+        '}' => .Some(']')
+        '|' => .Some('\\')
+        ':' => .Some(';')
+        '"' => .Some('\'')
+        '<' => .Some(',')
+        '>' => .Some('.')
+        '?' => .Some('/')
+        '-' | '=' | ',' | '.' | '/' | ';' | '\'' | '[' | ']' | '\\' | '`' => .Some(ch)
+        _ => .None
+    }
+}
+
+priv fn function_key_code(n: u8) -> Option<KeyCode> {
+    if n >= 1u8 && n <= 24u8 {
+        return .Some(KeyCode.F { n: n })
+    }
+    .None
+}
+
+priv fn char_key_code(ch: u32) -> Option<KeyCode> {
+    if ch == ' ' {
+        return .Some(KeyCode.Space)
+    }
+    match physical_char(ch) {
+        .Some(c) => .Some(KeyCode.Char { ch: c })
+        .None => .None
+    }
+}
+
+priv fn key_code_of(key: ui.KeyIn) -> Option<KeyCode> {
+    match key {
+        ui.KeyIn.Tab => .Some(KeyCode.Tab)
+        ui.KeyIn.Enter => .Some(KeyCode.Enter)
+        ui.KeyIn.Escape => .Some(KeyCode.Escape)
+        ui.KeyIn.Backspace => .Some(KeyCode.Backspace)
+        ui.KeyIn.Space => .Some(KeyCode.Space)
+        ui.KeyIn.Insert => .Some(KeyCode.Insert)
+        ui.KeyIn.Delete => .Some(KeyCode.Delete)
+        ui.KeyIn.Home => .Some(KeyCode.Home)
+        ui.KeyIn.End => .Some(KeyCode.End)
+        ui.KeyIn.PageUp => .Some(KeyCode.PageUp)
+        ui.KeyIn.PageDown => .Some(KeyCode.PageDown)
+        ui.KeyIn.Left => .Some(KeyCode.Left)
+        ui.KeyIn.Right => .Some(KeyCode.Right)
+        ui.KeyIn.Up => .Some(KeyCode.Up)
+        ui.KeyIn.Down => .Some(KeyCode.Down)
+        ui.KeyIn.F { n } => function_key_code(n)
+        ui.KeyIn.Char { ch } => char_key_code(ch)
+        ui.KeyIn.Hotkey { .. } => .None
+    }
+}
+
+/// Capture a delivered key event as a Shortcut, platform-independently:
+/// the ui.Mods flags carry over as-is and the key is normalized to its
+/// physical US position. None when the event names no Shortcut key
+/// (a system Hotkey id, F0/F25+, or a non-ASCII character). This is the
+/// Blood counterpart of Rune's Shortcut::from_physical_key(key, mods),
+/// minus require_modifier: bare keys capture fine and are refused by
+/// require_modifier, exactly as the recorder's propose-then-check flow
+/// needs. ui.KeyIn carries no physical position, so on a non-US layout
+/// a Char event yields the typed character's US reading (ASCII letters
+/// and digits are position-stable only on QWERTY-like layouts).
+pub fn Shortcut.from_ui(key: ui.KeyIn, mods: ui.Mods) -> Option<Shortcut> {
+    match key_code_of(key) {
+        .Some(k) => .Some(Shortcut { key: k, ctrl: mods.ctrl, opt: mods.opt, shift: mods.shift, cmd: mods.cmd })
+        .None => .None
+    }
+}
+
+/// The ui.KeyIn to bind with v.key alongside to_ui_mods(): the inverse
+/// of from_ui for every key Shortcut can name except PrintScreen,
+/// which ui.KeyIn has no variant for. Char keys emit their stored
+/// lowercase unshifted scalar ('c' for cmd+shift+c): stock delivery
+/// applies Shift but lowercases under Cmd/Ctrl (ui.KeyIn's contract),
+/// and from_ui folds either case back. F13-F24 bind as F{n} although
+/// hosts deliver only F1-F12 as F keys, so those bindings stay inert
+/// there. The renderer binds with this key and mods and sends the
+/// original spec string to launcher matching, not canonical().
+pub fn Shortcut.ui_key(s: Shortcut) -> Option<ui.KeyIn> {
+    match s.key {
+        .Char { ch } => .Some(ui.KeyIn.Char { ch: ch })
+        .F { n } => {
+            if n >= 1u8 && n <= 24u8 {
+                return .Some(ui.KeyIn.F { n: n })
+            }
+            .None
+        }
+        .Escape => .Some(ui.KeyIn.Escape)
+        .Enter => .Some(ui.KeyIn.Enter)
+        .Space => .Some(ui.KeyIn.Space)
+        .Tab => .Some(ui.KeyIn.Tab)
+        .Backspace => .Some(ui.KeyIn.Backspace)
+        .Delete => .Some(ui.KeyIn.Delete)
+        .Insert => .Some(ui.KeyIn.Insert)
+        .Home => .Some(ui.KeyIn.Home)
+        .End => .Some(ui.KeyIn.End)
+        .PageUp => .Some(ui.KeyIn.PageUp)
+        .PageDown => .Some(ui.KeyIn.PageDown)
+        .Left => .Some(ui.KeyIn.Left)
+        .Right => .Some(ui.KeyIn.Right)
+        .Up => .Some(ui.KeyIn.Up)
+        .Down => .Some(ui.KeyIn.Down)
+        .PrintScreen => .None
+    }
+}
+
+/// A key event held for later matching, the counterpart of Rune Sigil's
+/// ShortcutKey::capture: later polls no longer carry the original
+/// event, so the event is kept whole and matched after the fact.
+@derive(Copy, Eq, Hash, Show)
+pub struct ShortcutKey {
+    pub key: ui.KeyIn
+    pub mods: ui.Mods
+}
+
+pub fn ShortcutKey.capture(key: ui.KeyIn, mods: ui.Mods) -> ShortcutKey {
+    ShortcutKey { key: key, mods: mods }
+}
+
+/// Whether the captured event is the named accelerator. The spec parses
+/// with Shortcut syntax ("cmd+k", "mod+enter", "cmd+shift+c"); cmd, mod,
+/// and super all name the cmd flag, so no platform fallback is needed.
+/// An unparseable spec or an unmappable captured key never matches.
+pub fn ShortcutKey.matches(s: ShortcutKey, spec: str) -> bool {
+    match Shortcut.parse(spec) {
+        .Some(want) => match Shortcut.from_ui(s.key, s.mods) {
+            .Some(got) => got == want
+            .None => false
+        }
+        .None => false
+    }
+}
+
+/// Whether a delivered key event is this accelerator (the inverse
+/// reading of ShortcutKey.matches).
+pub fn Shortcut.matches_key(s: Shortcut, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match Shortcut.from_ui(key, mods) {
+        .Some(got) => got == s
+        .None => false
+    }
+}
+
+/// One recorder key press, mirroring Rune Sigil's settings recorder:
+/// Escape cancels, Backspace clears (except on the main-hotkey row,
+/// where it is ignored), a registrable chord proposes its Shortcut, a
+/// chord without a required modifier is refused, and a key naming no
+/// Shortcut is ignored (consumed, still recording). Key repeat has no
+/// ui.KeyIn signal; the caller drops repeats before calling.
+@derive(Copy, Eq, Hash, Show)
+pub enum RecorderEvent {
+    Cancel
+    Clear
+    Ignore
+    Shortcut { shortcut: Shortcut }
+    Refused { shortcut: Shortcut }
+}
+
+pub fn recorder_event(key: ui.KeyIn, mods: ui.Mods, allow_clear: bool) -> RecorderEvent {
+    if key is ui.KeyIn.Escape {
+        return RecorderEvent.Cancel
+    }
+    if key is ui.KeyIn.Backspace {
+        if allow_clear {
+            return RecorderEvent.Clear
+        }
+        return RecorderEvent.Ignore
+    }
+    match Shortcut.from_ui(key, mods) {
+        .Some(s) => {
+            if s.require_modifier() {
+                RecorderEvent.Shortcut { shortcut: s }
+            } else {
+                RecorderEvent.Refused { shortcut: s }
+            }
+        }
+        .None => RecorderEvent.Ignore
+    }
+}
+
+// Carbon virtual key codes (kVK_*) by unshifted US character.
+priv fn mac_char_code(ch: u32) -> Option<u32> {
+    match ch {
+        'a' => .Some(0x00u32)
+        's' => .Some(0x01u32)
+        'd' => .Some(0x02u32)
+        'f' => .Some(0x03u32)
+        'h' => .Some(0x04u32)
+        'g' => .Some(0x05u32)
+        'z' => .Some(0x06u32)
+        'x' => .Some(0x07u32)
+        'c' => .Some(0x08u32)
+        'v' => .Some(0x09u32)
+        'b' => .Some(0x0Bu32)
+        'q' => .Some(0x0Cu32)
+        'w' => .Some(0x0Du32)
+        'e' => .Some(0x0Eu32)
+        'r' => .Some(0x0Fu32)
+        'y' => .Some(0x10u32)
+        't' => .Some(0x11u32)
+        '1' => .Some(0x12u32)
+        '2' => .Some(0x13u32)
+        '3' => .Some(0x14u32)
+        '4' => .Some(0x15u32)
+        '6' => .Some(0x16u32)
+        '5' => .Some(0x17u32)
+        '=' => .Some(0x18u32)
+        '9' => .Some(0x19u32)
+        '7' => .Some(0x1Au32)
+        '-' => .Some(0x1Bu32)
+        '8' => .Some(0x1Cu32)
+        '0' => .Some(0x1Du32)
+        ']' => .Some(0x1Eu32)
+        'o' => .Some(0x1Fu32)
+        'u' => .Some(0x20u32)
+        '[' => .Some(0x21u32)
+        'i' => .Some(0x22u32)
+        'p' => .Some(0x23u32)
+        'l' => .Some(0x25u32)
+        'j' => .Some(0x26u32)
+        '\'' => .Some(0x27u32)
+        'k' => .Some(0x28u32)
+        ';' => .Some(0x29u32)
+        '\\' => .Some(0x2Au32)
+        ',' => .Some(0x2Bu32)
+        '/' => .Some(0x2Cu32)
+        'n' => .Some(0x2Du32)
+        'm' => .Some(0x2Eu32)
+        '.' => .Some(0x2Fu32)
+        '`' => .Some(0x32u32)
+        _ => .None
+    }
+}
+
+priv fn mac_function_code(n: u8) -> Option<u32> {
+    match n {
+        1u8 => .Some(0x7Au32)
+        2u8 => .Some(0x78u32)
+        3u8 => .Some(0x63u32)
+        4u8 => .Some(0x76u32)
+        5u8 => .Some(0x60u32)
+        6u8 => .Some(0x61u32)
+        7u8 => .Some(0x62u32)
+        8u8 => .Some(0x64u32)
+        9u8 => .Some(0x65u32)
+        10u8 => .Some(0x6Du32)
+        11u8 => .Some(0x67u32)
+        12u8 => .Some(0x6Fu32)
+        13u8 => .Some(0x69u32)
+        14u8 => .Some(0x6Bu32)
+        15u8 => .Some(0x71u32)
+        16u8 => .Some(0x6Au32)
+        17u8 => .Some(0x40u32)
+        18u8 => .Some(0x4Fu32)
+        19u8 => .Some(0x50u32)
+        20u8 => .Some(0x5Au32)
+        _ => .None
+    }
+}
+
+/// The macOS Carbon virtual key code (kVK_*) of a Shortcut key, the
+/// key_code ui.Window.register_hotkey expects. None where Carbon has
+/// no code: PrintScreen and F21-F24 (the SDK defines neither).
+pub fn KeyCode.mac_key_code(k: KeyCode) -> Option<u32> {
+    match k {
+        .Escape => .Some(0x35u32)
+        .Enter => .Some(0x24u32)
+        .Space => .Some(0x31u32)
+        .Tab => .Some(0x30u32)
+        .Backspace => .Some(0x33u32)
+        .Delete => .Some(0x75u32)
+        .Insert => .Some(0x72u32)
+        .Home => .Some(0x73u32)
+        .End => .Some(0x77u32)
+        .PageUp => .Some(0x74u32)
+        .PageDown => .Some(0x79u32)
+        .Left => .Some(0x7Bu32)
+        .Right => .Some(0x7Cu32)
+        .Up => .Some(0x7Eu32)
+        .Down => .Some(0x7Du32)
+        .PrintScreen => .None
+        .F { n } => mac_function_code(n)
+        .Char { ch } => mac_char_code(ch)
+    }
+}
+
+/// Everything needed to register a Shortcut as a system-wide hotkey on
+/// macOS: the Carbon virtual key code plus the four modifier flags,
+/// kept separate. ui.Mods values are built from the flags with
+/// Shortcut.to_ui_mods.
+@derive(Copy, Eq, Hash, Show)
+pub struct MacRegistration {
+    pub key_code: u32
+    pub ctrl: bool = false
+    pub opt: bool = false
+    pub shift: bool = false
+    pub cmd: bool = false
+}
+
+pub fn Shortcut.mac_registration(s: Shortcut) -> Option<MacRegistration> {
+    match s.key.mac_key_code() {
+        .Some(code) => .Some(MacRegistration { key_code: code, ctrl: s.ctrl, opt: s.opt, shift: s.shift, cmd: s.cmd })
+        .None => .None
+    }
+}
