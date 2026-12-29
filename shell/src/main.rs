@@ -248,7 +248,7 @@ fn options() -> WindowOptions {
 }
 
 pub(crate) fn launcher() -> App<Shell> {
-    App::new(spec())
+    let app = App::new(spec())
         .modifier_keys()
         // Snapshots can include Alt inherited from the launcher hotkey.
         .on_modifiers(|s, mods, _| {
@@ -264,7 +264,14 @@ pub(crate) fn launcher() -> App<Shell> {
             if !focused && s.visible {
                 s.hide(tx)
             }
-        })
+        });
+    // macOS only: re-opening the running app focuses, never toggles.
+    #[cfg(target_os = "macos")]
+    let app = app.on_reopen(|s, _has_visible, tx| {
+        s.open_launcher(tx);
+        true
+    });
+    app
 }
 
 fn main() {
@@ -325,6 +332,8 @@ fn main() {
         let popup = popup::Popup::install(&mut app, handle.clone());
         let app = app
             .init(move || {
+                #[cfg(target_os = "macos")]
+                let manual_open = handle.clone();
                 let mut shell = Shell::new(Some(handle), plugins, config.errors);
                 shell.calendar = config.calendar;
                 shell.updates.settings = config.updates;
@@ -337,6 +346,11 @@ fn main() {
                 // both overlays; the warning joins the other diagnostics once.
                 shell.apply_appearance(appearance);
                 shell.set_appearance_warning(appearance_warning);
+                // Manual cold start shows once; login/update launches stay quiet.
+                #[cfg(target_os = "macos")]
+                if os::launch::manual_launch() {
+                    manual_open.update(|s, tx| s.open_launcher(tx));
+                }
                 shell
             })
             .on_quit(Shell::install_on_quit);

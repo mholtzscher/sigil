@@ -12,6 +12,10 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod launch;
+#[cfg(test)]
+mod launch_props;
+
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;

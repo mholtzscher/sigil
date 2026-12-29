@@ -368,6 +368,16 @@ impl Shell {
         if self.visible {
             return self.hide(tx);
         }
+        self.open_launcher(tx);
+    }
+    /// Open the launcher for a manual open or tray activation. When hidden
+    /// this is exactly a toggle-on; when already visible it only
+    /// focuses/activates, leaving any search, input and generation intact.
+    pub(crate) fn open_launcher(&mut self, tx: &mut Tx) {
+        if self.visible {
+            self.focus_and_activate(tx);
+            return;
+        }
         self.show(tx);
         self.request();
     }
@@ -396,6 +406,9 @@ impl Shell {
             // A command hotkey can replace an already visible panel.
             self.generation = self.generation.wrapping_add(1);
         }
+        self.focus_and_activate(tx);
+    }
+    fn focus_and_activate(&mut self, tx: &mut Tx) {
         tx.focus_when_shown("query", false);
         if let Some(handle) = &self.handle {
             handle.place(
