@@ -199,12 +199,12 @@ pub(crate) fn launcher() -> App<Shell> {
 }
 
 fn main() {
-    if std::env::var_os("SIGIL_SHOWCASE").is_some() {
-        showcase::run();
-        return;
-    }
     if std::env::args_os().skip(1).any(|arg| arg == "--version") {
         println!("sigil {}", update::running_version());
+        return;
+    }
+    if std::env::var("SIGIL_SHOWCASE").as_deref() == Ok("1") {
+        showcase::run();
         return;
     }
     if rune::is_headless() && std::env::args().any(|arg| arg == "--settings-fixture") {

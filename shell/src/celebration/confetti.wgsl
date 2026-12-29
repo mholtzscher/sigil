@@ -1,6 +1,6 @@
 // Confetti cannons from the two bottom corners (4 s effect).
 //
-// A few hundred paper rectangles are shot high at staggered launch times,
+// A few hundred paper and foil strips are shot high at staggered launch times,
 // tumble under linear drag, then flutter down at the drag terminal speed.
 // Every pixel enumerates all 14 launch slots (a) per cannon exactly: an
 // inverse age/angle estimate has two solutions near the arc apex (the same
@@ -35,14 +35,14 @@ fn hash01(n: u32) -> f32 {
 }
 
 fn palette(idx: u32) -> vec3<f32> {
-    if (idx == 0u) { return vec3<f32>(0.96, 0.16, 0.58); }
-    if (idx == 1u) { return vec3<f32>(0.05, 0.75, 0.95); }
-    if (idx == 2u) { return vec3<f32>(1.00, 0.80, 0.05); }
-    if (idx == 3u) { return vec3<f32>(0.35, 0.90, 0.20); }
-    if (idx == 4u) { return vec3<f32>(1.00, 0.45, 0.05); }
-    if (idx == 5u) { return vec3<f32>(0.55, 0.25, 0.95); }
-    if (idx == 6u) { return vec3<f32>(0.95, 0.20, 0.25); }
-    return vec3<f32>(0.18, 0.38, 1.00);
+    if (idx == 0u) { return vec3<f32>(0.98, 0.18, 0.49); }
+    if (idx == 1u) { return vec3<f32>(0.08, 0.79, 0.94); }
+    if (idx == 2u) { return vec3<f32>(1.00, 0.76, 0.19); }
+    if (idx == 3u) { return vec3<f32>(0.13, 0.88, 0.59); }
+    if (idx == 4u) { return vec3<f32>(1.00, 0.49, 0.21); }
+    if (idx == 5u) { return vec3<f32>(0.65, 0.39, 0.99); }
+    if (idx == 6u) { return vec3<f32>(1.00, 0.28, 0.29); }
+    return vec3<f32>(0.25, 0.47, 1.00);
 }
 
 fn nominal_speed(b: i32) -> f32 {
@@ -74,26 +74,55 @@ fn eval_piece(id: u32, sx: f32, ox: f32, a: i32, b: i32, t: f32, q: vec2<f32>, a
             let py = 1.03 - cos(theta) * speed * adv + TERM_V * (s - adv) + sway_y;
             let dx = q.x - px;
             let dy = q.y - py;
-            if (py < 1.045 && abs(dx) < 0.055 && abs(dy) < 0.055) {
-                let spin_ph = h6 * 6.2831 + s * (h5 * 2.0 - 1.0) * (2.2 + 2.6 * h6);
-                let spin_ph2 = h3 * 6.2831 + s * (h4 * 2.0 - 1.0) * (1.8 + 2.2 * h2);
-                let fore_x = 0.22 + 0.78 * abs(cos(spin_ph));
-                let fore_y = 0.22 + 0.78 * abs(cos(spin_ph2));
-                let hw = (0.0135 + 0.0045 * h1) * fore_x;
-                let hh = (0.0085 + 0.0030 * h2) * fore_y;
-                let rot = h4 * 6.2831 + s * (h6 * 2.0 - 1.0) * (1.2 + 1.8 * h3);
+            if (py < 1.045 && abs(dx) < 0.030 + 2.0 * aa && abs(dy) < 0.030 + 2.0 * aa) {
+                let foil = smoothstep(0.32, 0.54, hash01(id * 29u + 173u));
+                let flutter = sin(s * (3.1 + h6 * 2.4) + h1 * 19.0);
+                let roll = h3 * 6.2831 + s * (h4 * 2.0 - 1.0) * (2.8 + 3.2 * h2) + 0.42 * flutter;
+                let pitch = 1.22 * sin(h6 * 6.2831 + s * (h5 * 2.0 - 1.0) * (2.2 + 2.6 * h6));
+                let rot = h4 * 6.2831 + s * (h6 * 2.0 - 1.0) * (1.2 + 1.8 * h3) + 0.23 * flutter;
                 let cr = cos(rot);
                 let sr = sin(rot);
                 let lx = dx * cr + dy * sr;
                 let ly = -dx * sr + dy * cr;
-                let cov = smoothstep(-aa, aa, hw - abs(lx)) * smoothstep(-aa, aa, hh - abs(ly));
+
+                // Project a bowed strip with a twist along its length. Keep the
+                // centreline within 0.0038, leaving 0.0077 for either edge.
+                let hw = (0.0135 + 0.0045 * h1) * cos(pitch);
+                let u = clamp(lx / hw, -1.0, 1.0);
+                let bend = (0.45 + 0.55 * h5) * select(-1.0, 1.0, h2 > 0.5);
+                let twist = (h6 - 0.5) * 1.35;
+                let bow = 0.0046 * bend * sin(roll) * (u * u - 0.4);
+                let offset_y = ly - bow - 0.001 * sin(pitch) * cos(roll) * u;
+                let local_roll = roll + twist * u;
+                let face = cos(local_roll);
+                let hh = (0.0047 + 0.003 * h2) * sqrt(0.016 + 0.984 * face * face);
+                let cov = smoothstep(-aa, aa, hw - abs(lx)) * smoothstep(-aa, aa, hh - abs(offset_y));
                 if (cov > 0.001) {
-                    let facing = 0.5 + 0.5 * sin(spin_ph * 1.7 + spin_ph2);
-                    let light = 0.55 + 0.50 * facing;
-                    let glint = pow(0.5 + 0.5 * sin(spin_ph2 * 2.3 + spin_ph), 14.0) * 0.85;
-                    let base = palette(min(u32(h7 * 8.0), 7u));
-                    let col = clamp(base * light + vec3<f32>(glint), vec3<f32>(0.0), vec3<f32>(1.0));
-                    result = vec4<f32>(col, cov);
+                    // Rotate the overhead light into the folded strip's frame.
+                    let v = clamp(offset_y / hh, -1.0, 1.0);
+                    let fold = smoothstep(-0.16, 0.16, u + 0.18 * v + h4 - 0.5) - 0.5;
+                    let tilt = pitch + bend * (0.74 * u + 0.52 * fold) + 0.16 * twist * v;
+                    let bank = local_roll + 0.22 * v;
+                    let along = vec3<f32>(cos(tilt), 0.0, -sin(tilt));
+                    let across = vec3<f32>(sin(tilt) * sin(bank), cos(bank), cos(tilt) * sin(bank));
+                    let normal = vec3<f32>(sin(tilt) * cos(bank), -sin(bank), cos(tilt) * cos(bank));
+                    let key = vec3<f32>(-0.42 * cr - 0.64 * sr, 0.42 * sr - 0.64 * cr, 0.644);
+                    let half_dir = normalize(key + vec3<f32>(0.0, 0.0, 1.0));
+                    let diffuse = abs(dot(normal, key));
+                    // Two-sided reflection, narrow along the curl and broad
+                    // across it. Paper scatters the same light more widely.
+                    let ax = dot(along, half_dir);
+                    let ay = dot(across, half_dir);
+                    let streak = exp(-mix(6.0, 52.0, foil) * ax * ax - 3.2 * ay * ay);
+                    let sheen = exp(-9.0 * ax * ax - 1.8 * ay * ay);
+                    let rim = smoothstep(0.78, 1.0, abs(v)) * (0.2 + 0.8 * diffuse);
+                    let pigment = palette(min(u32(h7 * 8.0), 7u));
+                    let base = mix(pigment, vec3<f32>(1.0, 0.94, 0.88), 0.04 + 0.22 * h3 * h3);
+                    let fill = vec3<f32>(0.54, 0.56, 0.66) - vec3<f32>(0.16 * foil);
+                    let body = base * (fill + vec3<f32>(0.54, 0.51, 0.43) * diffuse);
+                    let shine = mix(0.12, 0.84, foil) * streak + foil * (0.29 * sheen + 0.19 * rim);
+                    let col = body + mix(base, vec3<f32>(1.0, 0.986, 0.95), 0.68) * shine;
+                    result = vec4<f32>(min(col, vec3<f32>(1.0)), cov);
                 }
             }
         }

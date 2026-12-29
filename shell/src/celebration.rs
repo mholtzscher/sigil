@@ -1,6 +1,6 @@
-//! Timed fullscreen celebration overlays: six built-in effects shown on a
-//! click-through, non-focus Rune overlay under the pointer (the toast surface
-//! pattern in toast.rs), replaced in place when a new one starts.
+//! Timed fullscreen celebration overlays: eight built-in effects shown on a
+//! click-through, non-focus Rune overlay under the pointer (see toast.rs),
+//! replaced in place when a new one starts.
 //!
 //! Each effect's shader reads elapsed seconds from rune_param(0u). The
 //! overlay poll stamps that from the same logical clock Tx::clock reports
@@ -18,9 +18,9 @@ use std::cell::Cell;
 const EXPIRY: WakeKey = WakeKey::new(1);
 const TICK: WakeKey = WakeKey::new(2);
 /// Poll cadence while an effect animates; the expiry wake always fires alone.
-const TICK_DT: f64 = 1.0 / 60.0;
+pub(crate) const TICK_DT: f64 = 1.0 / 60.0;
 
-/// The six built-in celebrations. Ids are the manifest command ids, the
+/// The eight built-in celebrations. Ids are the manifest command ids, the
 /// frame lookup keys, and the shader file stems.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -30,29 +30,21 @@ pub(crate) enum Kind {
     Spell,
     Fire,
     Blood,
+    Wasted,
+    Rage,
 }
 
 impl Kind {
-    pub(crate) const ALL: [Kind; 6] = [
+    pub(crate) const ALL: [Kind; 8] = [
         Kind::Confetti,
         Kind::Fireworks,
         Kind::Snow,
         Kind::Spell,
         Kind::Fire,
         Kind::Blood,
+        Kind::Wasted,
+        Kind::Rage,
     ];
-
-    pub(crate) fn from_id(id: &str) -> Option<Self> {
-        Some(match id {
-            "confetti" => Kind::Confetti,
-            "fireworks" => Kind::Fireworks,
-            "snow" => Kind::Snow,
-            "spell" => Kind::Spell,
-            "fire" => Kind::Fire,
-            "blood" => Kind::Blood,
-            _ => return None,
-        })
-    }
 
     pub(crate) fn id(self) -> &'static str {
         match self {
@@ -62,6 +54,8 @@ impl Kind {
             Kind::Spell => "spell",
             Kind::Fire => "fire",
             Kind::Blood => "blood",
+            Kind::Wasted => "wasted",
+            Kind::Rage => "rage",
         }
     }
 
@@ -73,6 +67,8 @@ impl Kind {
             Kind::Spell => "Cast a Spell",
             Kind::Fire => "This Is Fine",
             Kind::Blood => "Blood Rain",
+            Kind::Wasted => "Wasted",
+            Kind::Rage => "Corporate Rage",
         }
     }
 
@@ -85,6 +81,8 @@ impl Kind {
             Kind::Spell => 3.,
             Kind::Fire => 8.,
             Kind::Blood => 12.,
+            Kind::Wasted => 6.,
+            Kind::Rage => 15.,
         }
     }
 
@@ -98,6 +96,8 @@ impl Kind {
             Kind::Spell => 1.,
             Kind::Fire => 2.5,
             Kind::Blood => 6.,
+            Kind::Wasted => 2.5,
+            Kind::Rage => 9.68,
         }
     }
 
@@ -109,6 +109,8 @@ impl Kind {
             Kind::Spell => &["celebration", "magic", "sparkle", "spell"],
             Kind::Fire => &["celebration", "fire", "fine"],
             Kind::Blood => &["celebration", "blood", "rain"],
+            Kind::Wasted => &["celebration", "wasted"],
+            Kind::Rage => &["celebration", "corporate", "rage", "printer", "stapler"],
         }
     }
 
@@ -125,7 +127,11 @@ impl Kind {
 
     pub(crate) fn from_command(command: &CommandRef) -> Option<Self> {
         (command.plugin == crate::streamer::ID)
-            .then(|| Kind::from_id(command.command.0))
+            .then(|| {
+                Kind::ALL
+                    .into_iter()
+                    .find(|kind| kind.id() == command.command.0)
+            })
             .flatten()
     }
 }
@@ -140,21 +146,25 @@ fn source(kind: Kind) -> &'static str {
         Kind::Spell => include_str!("celebration/spell.wgsl"),
         Kind::Fire => include_str!("celebration/fire.wgsl"),
         Kind::Blood => include_str!("celebration/blood.wgsl"),
+        Kind::Wasted => include_str!("celebration/wasted.wgsl"),
+        Kind::Rage => concat!(
+            include_str!("celebration/rage_printer.wgsl"),
+            "\n",
+            include_str!("celebration/rage_paper.wgsl"),
+            "\n",
+            include_str!("celebration/rage_stapler.wgsl"),
+            "\n",
+            include_str!("celebration/rage_debris.wgsl"),
+            "\n",
+            include_str!("celebration/rage.wgsl"),
+        ),
     }
 }
 
-fn frame_kind(kind: Kind, elapsed: f32) -> El {
+pub(crate) fn frame_kind(kind: Kind, elapsed: f32) -> El {
     el().w_full()
         .h_full()
         .shader(ElementShader::new(source(kind)).uniform_f32(elapsed.max(0.)))
-}
-
-/// One celebration frame for fixture/preview reuse. id is one of
-/// confetti, fireworks, snow, spell, fire, blood; unknown ids fall back to
-/// confetti. elapsed is seconds since the effect started and reaches the
-/// shader as rune_param(0u).
-pub(crate) fn frame(id: &str, elapsed: f32) -> El {
-    frame_kind(Kind::from_id(id).unwrap_or(Kind::Confetti), elapsed)
 }
 
 /// Live overlay state. Starting a new effect replaces the current one and

@@ -1,54 +1,62 @@
-// Fireworks celebration: staggered rockets climb, then pink, gold and cyan
-// chrysanthemum bursts expand, droop under gravity and fade before 5s.
-// Analytic angular sectors only: no per-particle iteration, one atan2 per burst.
-
+// Invert the curved trajectories once per pixel, then look up only
+// the local stars of each shell. Distances are in overlay heights.
 fn hash1(n: f32) -> f32 {
-    return fract(sin(n) * 43758.5453123);
+    let x = fract(n * 0.1031);
+    let y = x * (x + 33.33);
+    return fract(y * (y + y));
 }
 
-// One burst shell: discrete radial rays (angular sectors), each ray with its
-// own hashed speed and brightness, a bright pinpoint head and a segmented,
-// droplet-like trail behind it. Returns intensity for this shell.
 fn shell(
     r: f32,
-    ang01: f32,
+    angle: f32,
     tau: f32,
-    v0: f32,
-    rays: f32,
-    trail_len: f32,
+    reach: f32,
+    count: f32,
     seed: f32,
-    amp: f32,
-) -> f32 {
-    let drag: f32 = 0.85;
-    let base_r: f32 = v0 * (1.0 - exp(-drag * tau)) / drag;
-    let sector_f: f32 = ang01 * rays;
-    let sector_id: f32 = floor(sector_f);
-    let local: f32 = fract(sector_f) - 0.5;
-    let hv: f32 = hash1(sector_id + seed * 131.7);
-    let rad: f32 = base_r * (0.76 + 0.38 * hv);
-    let behind: f32 = rad - r;
-    let sector_bright: f32 = 0.55 + 0.65 * hash1(sector_id * 1.37 + seed * 57.3);
-    // Lateral distance from this ray's centre line, in height units.
-    let sector_angle: f32 = 6.2831853 / rays;
-    let ang_lat: f32 = local * sector_angle * max(r, 0.02);
-    let ray_width: f32 = 0.0028 + 0.20 * sector_angle * max(r, 0.02);
-    let ray_profile: f32 = exp(-(ang_lat * ang_lat) / (ray_width * ray_width));
-    // Droplets along the trail: radial cells with hashed brightness.
-    let cell: f32 = floor(max(behind, 0.0) * 42.0 + hv * 17.0);
-    let drop: f32 = 0.28 + 0.72 * hash1(cell * 3.71 + sector_id * 0.913 + seed);
-    var trail: f32 = 0.0;
-    if (behind >= 0.0) {
-        trail = exp(-behind / trail_len) * drop;
+    tint: vec3<f32>,
+) -> vec3<f32> {
+    if (r > reach * 1.16 + 0.028) {
+        return vec3<f32>(0.0);
     }
-    let head_d: f32 = behind / 0.0085;
-    let head: f32 = exp(-head_d * head_d);
-    let twinkle: f32 = 0.84 + 0.16 * sin(tau * 22.0 + hv * 43.0);
-    return amp * sector_bright * ray_profile * (trail * 0.62 + head * 1.15) * twinkle;
+    let sector = fract(angle + seed * 0.217) * count;
+    let id = floor(sector) + seed * 71.3;
+    let speed = hash1(id);
+    let heat = hash1(id * 2.13);
+    let jitter = hash1(id * 4.71);
+    let behind = reach * (0.61 + 0.55 * speed) - r;
+    let tail = reach * (0.26 + 0.55 * hash1(id * 7.91));
+    if (behind < -0.028 || behind > tail + 0.018) {
+        return vec3<f32>(0.0);
+    }
+    let local = fract(sector) - 0.5;
+    let lateral = (local + 0.73 * (jitter - 0.5)) * 6.2831853 * r / count;
+    let edge = 1.0 - smoothstep(0.40, 0.50, abs(local));
+    let age = max(behind, 0.0) / max(tail, 0.001);
+    let burn = 1.0 - smoothstep(0.53 + heat * 0.74, 1.56, tau);
+    let light = edge * burn * (0.55 + heat * 0.65)
+        * (0.87 + 0.13 * sin(31.0 * tau + id));
+
+    // Short white exposure streak inside a saturated envelope.
+    let along = behind - clamp(behind, 0.0, 0.008 * exp(-tau));
+    let d2 = lateral * lateral + along * along;
+    let core = exp(-d2 / 0.0000038);
+    let halo = 0.88 * exp(-d2 / 0.000024) + 0.23 * exp(-d2 / 0.00016);
+
+    // Cinders drift outward more slowly than the burning star.
+    let cell = r / (0.006 + jitter * 0.006) - tau * (3.0 + 5.0 * speed) + heat;
+    let grain = hash1(floor(cell) * 3.73 + id);
+    let offset = lateral + (grain - 0.5) * min(age, 1.0) * 0.012;
+    let gap = fract(cell) - 0.5;
+    let fleck = exp(-gap * gap * 18.0 - offset * offset / 0.0000024);
+    let filament = exp(-lateral * lateral / 0.0000016);
+    let haze = exp(-lateral * lateral / 0.000030);
+    let cooling = smoothstep(0.0, 0.004, behind) * (1.0 - smoothstep(0.0, 1.0, age));
+    let ember = mix(tint, vec3<f32>(1.0, 0.43, 0.09), min(age * 1.25, 1.0));
+    let trail = ember * (filament * 0.63 + haze * 0.25) * (0.25 + grain)
+        + vec3<f32>(1.0, 0.83, 0.54) * fleck * grain * grain * 2.9;
+    return light * (vec3<f32>(1.0, 0.97, 0.88) * core * 1.95 + tint * halo + cooling * trail);
 }
 
-// Chrysanthemum burst at burst_t: an outer long-trail shell plus a denser,
-// slower inner shell, over a brief white-hot flash. The whole burst sinks
-// under gravity (same fall applied to every particle), so trails droop like willow.
 fn burst(
     p: vec2<f32>,
     t: f32,
@@ -64,24 +72,36 @@ fn burst(
     if (tau < 0.0 || tau > life) {
         return vec3<f32>(0.0);
     }
-    let fall: f32 = 0.09 * tau * tau;
-    let d: vec2<f32> = p - vec2<f32>(ctr.x, ctr.y + fall);
-    let r: f32 = length(d);
-    if (r > 0.75 * scale) {
+    let reach = scale * 0.71 * (1.0 - exp(-0.94 * tau));
+    let fall = 0.09 * tau * tau;
+    let pos = p - ctr;
+    let bounds = reach * 1.16 + 0.03;
+    let nearest = pos - vec2<f32>(0.0, clamp(pos.y, 0.0, fall * 1.35));
+    if (dot(nearest, nearest) > bounds * bounds) {
         return vec3<f32>(0.0);
     }
-    let ang01: f32 = (atan2(d.y, d.x) + 3.14159265) * 0.15915494;
-    let life_fade: f32 = 1.0 - smoothstep(0.95, life, tau);
-    let outer: f32 = shell(r, ang01, tau, 0.60 * scale, 72.0, 0.20 * scale, seed, 0.85);
-    let inner: f32 = shell(r, ang01, tau, 0.34 * scale, 48.0, 0.10 * scale, seed + 40.0, 1.0);
-    let flash: f32 = exp(-r / (0.015 + 0.10 * tau)) * exp(-tau * 5.5);
-    let col: vec3<f32> = tint * outer + inner_tint * inner
-        + mix(tint, vec3<f32>(1.0), 0.55) * flash * 0.9;
-    return col * life_fade;
+
+    // Older parts of the trail record earlier positions on the arc.
+    // Estimate flight time from radius, then refine after removing fall.
+    let inv = 1.0 / max(reach, 0.001);
+    let u = min(length(pos - vec2<f32>(0.0, fall)) * inv, 1.16);
+    let v = min(length(pos - vec2<f32>(0.0, fall * u * u)) * inv, 1.16);
+    let d = pos - vec2<f32>(0.0, fall * v * v);
+    let r = length(d);
+    let angle = atan2(d.y, d.x + 0.000001) * 0.15915494;
+    let outer = shell(r, angle, tau, reach, 49.0, seed, tint);
+    let middle = shell(r, angle, tau, reach * 0.84, 37.0, seed + 21.0, tint);
+    let inner = shell(r, angle, tau, reach * 0.54, 41.0, seed + 40.0, inner_tint);
+
+    let ignition = exp(-tau * 8.0);
+    let flash = vec3<f32>(1.0, 0.93, 0.76) * 2.6 * exp(-r / 0.013)
+        + inner_tint * 0.86 * exp(-r / (0.029 + 0.13 * tau));
+    let life_fade = 1.0 - smoothstep(0.95, life, tau);
+    return (outer + middle * 0.83 + inner + flash * ignition) * life_fade;
 }
 
-// Ascending rocket: a bright head with a short halo and a segmented golden
-// spark trail along its (slightly slanted) path from the bottom edge.
+// Evaluate the launch path at each spark's height so the trail stays
+// behind as the head turns.
 fn rocket(
     p: vec2<f32>,
     t: f32,
@@ -98,25 +118,26 @@ fn rocket(
     }
     let s: f32 = tau / fly;
     let ease: f32 = 1.0 - (1.0 - s) * (1.0 - s);
-    var head_pos: vec2<f32> = vec2<f32>(
-        mix(from_x, ctr.x, ease) + sin(s * 9.0 + seed) * 0.010 * (1.0 - s),
-        mix(1.04, ctr.y, ease),
-    );
-    let dh: vec2<f32> = p - head_pos;
-    let head_core: f32 = exp(-dot(dh, dh) / 0.000036);
-    let head_halo: f32 = exp(-dot(dh, dh) / 0.000625);
-    // Trail along the straight launch-to-head segment.
-    let seg_a: vec2<f32> = vec2<f32>(from_x, 1.04);
-    let seg_b: vec2<f32> = head_pos;
-    let ab: vec2<f32> = seg_b - seg_a;
-    let u: f32 = clamp(dot(p - seg_a, ab) / max(dot(ab, ab), 0.00001), 0.0, 1.0);
-    let closest: vec2<f32> = seg_a + ab * u;
-    let lat: vec2<f32> = p - closest;
-    let cell: f32 = floor(u * 46.0 + seed);
-    let flick: f32 = 0.35 + 0.65 * hash1(cell * 2.39 + floor(t * 18.0) * 0.37);
-    let trail: f32 = exp(-dot(lat, lat) / 0.000100) * exp(-(1.0 - u) * 3.5) * flick;
-    let col: vec3<f32> = mix(vec3<f32>(1.0, 0.62, 0.15), vec3<f32>(1.0, 0.90, 0.55), head_core);
-    return col * (head_core * 1.2 + head_halo * 0.35 + trail * 0.8);
+    let behind = p.y - mix(1.04, ctr.y, ease);
+    let u = clamp((1.04 - p.y) / (1.04 - ctr.y), 0.0, ease);
+    let x = mix(from_x, ctr.x, u) + sin(u * 7.0 + seed) * 0.008 * (1.0 - u);
+    let dx = p.x - x;
+    if (abs(dx) > 0.06 || behind < -0.06 || behind > 0.56) {
+        return vec3<f32>(0.0);
+    }
+    let d2 = dx * dx + behind * behind;
+    let hot = vec3<f32>(1.0, 0.95, 0.78);
+    let amber = vec3<f32>(1.0, 0.49, 0.08);
+    let head = hot * 2.2 * exp(-d2 / 0.000011)
+        + amber * (0.95 * exp(-d2 / 0.000065) + 0.32 * exp(-d2 / 0.00047));
+    let cell = p.y * 115.0 - tau * 5.0 + seed;
+    let grain = hash1(floor(cell) + seed * 67.1);
+    let offset = dx + (grain - 0.5) * behind * 0.16;
+    let gap = fract(cell) - 0.5;
+    let sparks = exp(-offset * offset / 0.000003 - gap * gap * 14.0);
+    let trail = hot * sparks * grain * 2.1
+        + amber * (0.85 * exp(-dx * dx / 0.000004) + 0.29 * exp(-dx * dx / 0.000052));
+    return head + trail * smoothstep(0.0, 0.004, behind) * exp(-behind * 8.5);
 }
 
 @fragment
