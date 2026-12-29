@@ -1,5 +1,5 @@
 //! Root command argument editors live only for the selected item and schema.
-use crate::{Shell, theme};
+use crate::{Shell, theme::Theme};
 use rune::{
     Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, row, text, text_input, tok::type_,
 };
@@ -323,18 +323,71 @@ fn width(n: usize) -> f32 {
     if n >= 3 { 112. } else { 140. }
 }
 
-pub(crate) fn render_pills(s: &Shell) -> Option<El> {
+/// Header metrics for the inline-arg pills at a given panel width. Wide
+/// windows keep the original metrics; narrow ones shrink the pills first,
+/// then the header inset/gaps and the query minimum, so the query field
+/// and the Esc hint always fit.
+pub(crate) struct HeaderLayout {
+    pub(crate) pill_width: f32,
+    pub(crate) pill_gap: f32,
+    pub(crate) header_px: f32,
+    pub(crate) header_gap: f32,
+    pub(crate) field_min: f32,
+    pub(crate) esc_width: f32,
+}
+
+pub(crate) fn pill_layout(theme: &Theme, n: usize, panel_width: f32) -> HeaderLayout {
+    let esc_width = if theme.id == crate::theme::ThemeId::Classic {
+        22.
+    } else {
+        40.
+    };
+    let normal = width(n);
+    for (header_px, header_gap, pill_gap, field_min) in [(22., 10., 8., 72.), (12., 6., 6., 48.)] {
+        let available = panel_width
+            - 2. * header_px
+            - field_min
+            - 2. * header_gap
+            - esc_width
+            - (n.saturating_sub(1) as f32) * pill_gap;
+        let pill_width = available / (n.max(1) as f32);
+        if pill_width >= 80. {
+            return HeaderLayout {
+                pill_width: pill_width.min(normal),
+                pill_gap,
+                header_px,
+                header_gap,
+                field_min,
+                esc_width,
+            };
+        }
+    }
+    let available = panel_width - 24. - 48. - 12. - esc_width - (n.saturating_sub(1) as f32) * 6.;
+    HeaderLayout {
+        pill_width: (available / (n.max(1) as f32)).clamp(56., normal),
+        pill_gap: 6.,
+        header_px: 12.,
+        header_gap: 6.,
+        field_min: 48.,
+        esc_width,
+    }
+}
+
+pub(crate) fn render_pills(s: &Shell, panel_width: f32) -> Option<El> {
+    let theme = s.appearance.theme.theme();
+    let colors = &theme.colors;
     let args = s.inline_args.as_ref()?;
-    let mut pills = row().gap(8.).min_w(0.);
+    let layout = pill_layout(theme, args.fields.len(), panel_width);
+    let mut pills = row().gap(layout.pill_gap).min_w(0.);
     for (i, f) in args.fields.iter().enumerate() {
         let edit = &f.edit;
         let dropdown = matches!(f.spec.kind, FieldKind::Dropdown(_));
         let border = if f.error {
-            theme::ERROR_BORDER
+            colors.error_border
         } else if edit.focused {
-            theme::ACCENT
+            colors.accent
         } else {
-            theme::FIELD_BORDER
+            colors.field_border
         };
         let input = text_input(edit, type_::BODY.lh(20.))
             .key(format!("inline-arg-{i}"))
@@ -343,8 +396,9 @@ pub(crate) fn render_pills(s: &Shell) -> Option<El> {
             .read_only(dropdown)
             .grow(1.)
             .min_w(0.)
-            .color(Color::WHITE)
-            .placeholder(f.spec.placeholder.clone(), Color::srgb(theme::PLACEHOLDER))
+            .color(Color::srgb(colors.text_strong))
+            .selection_color(Color::srgb(colors.text_selection))
+            .placeholder(f.spec.placeholder.clone(), Color::srgb(colors.placeholder))
             .on_edit_opt(move |s: &mut Shell| {
                 Some(&mut s.inline_args.as_mut()?.fields.get_mut(i)?.edit)
             })
@@ -378,13 +432,13 @@ pub(crate) fn render_pills(s: &Shell) -> Option<El> {
             input
         };
         let mut pill = row()
-            .w(width(args.fields.len()))
+            .w(layout.pill_width)
             .min_w(0.)
             .h(34.)
             .px(10.)
-            .radius(7.)
+            .radius((theme.row_radius - 1.).max(0.))
             .center_y()
-            .fill(Color::srgb(theme::FIELD))
+            .fill(Color::srgb(colors.field))
             .border(1., Color::srgb(border))
             .child(input)
             .preserve_focus_on_press(dropdown)
@@ -400,11 +454,14 @@ pub(crate) fn render_pills(s: &Shell) -> Option<El> {
             let chevron = s
                 .icons
                 .as_ref()
-                .and_then(|cache| s.symbols.chevron(cache, s.workers.fixture))
+                .and_then(|cache| {
+                    s.symbols
+                        .chevron(cache, s.appearance.theme, s.workers.fixture)
+                })
                 .unwrap_or_else(|| {
                     text("v")
                         .font(type_::LABEL)
-                        .color(Color::srgb(theme::TEXT_MUTED))
+                        .color(Color::srgb(colors.text_muted))
                 });
             pill = pill.child(chevron);
         }
@@ -413,7 +470,9 @@ pub(crate) fn render_pills(s: &Shell) -> Option<El> {
     Some(pills)
 }
 
-pub(crate) fn render_dropdown_popup(s: &Shell) -> Option<El> {
+pub(crate) fn render_dropdown_popup(s: &Shell, panel_width: f32) -> Option<El> {
+    let theme = s.appearance.theme.theme();
+    let colors = &theme.colors;
     if !s.stack.is_empty() || s.list.action.is_some() {
         return None;
     }
@@ -422,8 +481,13 @@ pub(crate) fn render_dropdown_popup(s: &Shell) -> Option<El> {
     let field = args.fields.get(arg)?;
     let options = field.options()?;
     let n = args.fields.len();
-    // Header inset, Esc label and gap, followed by the remaining pills.
-    let right = 22. + 22. + 10. + (n - arg - 1) as f32 * (width(n) + 8.);
+    // Header inset, Esc hint and gap, followed by the remaining pills,
+    // using the same metrics the pills were actually laid out with.
+    let layout = pill_layout(theme, n, panel_width);
+    let right = layout.header_px
+        + layout.esc_width
+        + layout.header_gap
+        + (n - arg - 1) as f32 * (layout.pill_width + layout.pill_gap);
     let mut popup = col()
         .key("inline-dropdown")
         .preserve_focus_on_press(true)
@@ -431,9 +495,9 @@ pub(crate) fn render_dropdown_popup(s: &Shell) -> Option<El> {
         .w(220.)
         .max_h(240.)
         .padding(6.)
-        .radius(10.)
-        .fill(Color::srgb(theme::POPOVER))
-        .border(1., Color::WHITE.alpha(0.17))
+        .radius((theme.row_radius + 2.).max(0.))
+        .fill(Color::srgb(colors.popover))
+        .border(1., Color::srgb(colors.border))
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
@@ -444,17 +508,19 @@ pub(crate) fn render_dropdown_popup(s: &Shell) -> Option<El> {
         .into_iter()
         .chain(options.iter().map(|o| o.1.as_str()));
     for (i, label) in labels.enumerate() {
-        let color = if Some(i) == field.selected_row() {
-            Color::srgb(theme::ACCENT)
+        let color = if i == highlight {
+            Color::srgb(colors.on_selection)
+        } else if Some(i) == field.selected_row() {
+            Color::srgb(colors.accent_text)
         } else {
-            Color::WHITE
+            Color::srgb(colors.text_strong)
         };
         let mut choice = row()
             .key(format!("inline-option-{i}"))
             .w_full()
             .h(34.)
             .px(10.)
-            .radius(6.)
+            .radius(theme.key_radius)
             .center_y()
             .child(
                 text(label.to_owned())
@@ -472,7 +538,7 @@ pub(crate) fn render_dropdown_popup(s: &Shell) -> Option<El> {
                 }
             });
         if i == highlight {
-            choice = choice.fill(Color::srgb(theme::POPOVER_SELECTION));
+            choice = choice.fill(Color::srgb(colors.popover_selection));
         }
         popup = popup.child(choice);
     }

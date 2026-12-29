@@ -1,58 +1,214 @@
-//! The shell's colour palette: neutral near-black chrome with the app icon's amber
-//! (`assets/icon/sigil.svg`, `#F4B740`) as the only accent. Selection is a neutral grey
-//! marked by an amber rail. Views use these names instead of raw hex so the launcher,
-//! Settings and toasts stay in one family. Symbol and letter tiles keep their own
-//! categorical colours (`symbols.rs`).
+//! The shell's theme catalogue: thirteen immutable themes (the twelve studies
+//! plus Classic) resolved from `[appearance]` config. Views take a `Theme`
+//! (via `ThemeId::theme()`) and read named colour roles and radii from it.
+//! Selection and keycap drawing live here so previews and production share
+//! them. Only Classic symbol tiles and letter tiles keep their own
+//! categorical colours (`symbols.rs`); the study marks are self-coloured.
 
-/// The icon's amber: the selection rail, focus rings, switches, the primary button.
-pub const ACCENT: u32 = 0xf4b740;
-/// Text drawn on an `ACCENT` fill (the icon's background).
-pub const ON_ACCENT: u32 = 0x15131c;
+mod styles;
 
-/// Launcher panel and Settings window background.
-pub const WINDOW: u32 = 0x0e0e11;
-/// Settings navigation sidebar.
-pub const SIDEBAR: u32 = 0x121215;
-/// Cards, toasts and other raised surfaces.
-pub const SURFACE: u32 = 0x18181c;
-/// Popovers drawn over the panel (the action menu, the HUD).
-pub const POPOVER: u32 = 0x1f1f24;
-/// Text field background, an inset well below every surface.
-pub const FIELD: u32 = 0x0a0a0c;
+use rune::{Color, El, el, row, text, tok::type_};
 
-/// Card outline.
-pub const BORDER: u32 = 0x27272d;
-/// Hairline separators.
-pub const DIVIDER: u32 = 0x1d1d22;
-/// Unfocused text field outline.
-pub const FIELD_BORDER: u32 = 0x34343c;
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) enum ThemeId {
+    CutGlass,
+    Sigils,
+    Miniatures,
+    Graphite,
+    Occult,
+    Industrial,
+    Risograph,
+    Swiss,
+    Mon,
+    Astral,
+    Origami,
+    #[default]
+    Arcane,
+    Classic,
+}
 
-/// Selected row or navigation entry, drawn with an `ACCENT` rail on its leading edge.
-pub const SELECTION: u32 = 0x222227;
-/// Selected entry inside a `POPOVER`.
-pub const POPOVER_SELECTION: u32 = 0x2a2a30;
+impl ThemeId {
+    pub const ALL: [Self; 13] = [
+        Self::CutGlass,
+        Self::Sigils,
+        Self::Miniatures,
+        Self::Graphite,
+        Self::Occult,
+        Self::Industrial,
+        Self::Risograph,
+        Self::Swiss,
+        Self::Mon,
+        Self::Astral,
+        Self::Origami,
+        Self::Arcane,
+        Self::Classic,
+    ];
 
-/// Headings and emphasised text.
-pub const TEXT_STRONG: u32 = 0xf4f4f5;
-/// Secondary labels and descriptions.
-pub const TEXT_MUTED: u32 = 0xa1a1aa;
-/// Text field placeholders.
-pub const PLACEHOLDER: u32 = 0x8b8b94;
+    pub fn parse(id: &str) -> Option<Self> {
+        styles::THEMES.iter().find(|t| t.slug == id).map(|t| t.id)
+    }
 
-/// Attention sweep and badge for `Attention::Important` rows.
-pub const ATTENTION_IMPORTANT: u32 = 0xffc766;
-/// Attention sweep and badge for `Attention::TimeSensitive` rows.
-pub const ATTENTION_TIME_SENSITIVE: u32 = 0x93c5fd;
-/// Attention sweep and badge for `Attention::Critical` rows.
-pub const ATTENTION_CRITICAL: u32 = 0xfca5a5;
+    pub fn theme(self) -> &'static Theme {
+        // Catalogue order matches the declaration order above; the catalogue
+        // property tests assert THEMES[i].id for every ThemeId.
+        &styles::THEMES[self as usize]
+    }
 
-/// Error text.
-pub const ERROR: u32 = 0xff9f8f;
-/// Outline of a field with an error.
-pub const ERROR_BORDER: u32 = 0xe0806f;
-/// Background behind an error message.
-pub const ERROR_SURFACE: u32 = 0x2e1a1a;
+    pub fn slug(self) -> &'static str {
+        self.theme().slug
+    }
+}
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Appearance {
+    pub theme: ThemeId,
+    pub icon_set: Option<ThemeId>,
+}
+
+impl Appearance {
+    pub fn icons(self) -> ThemeId {
+        self.icon_set.unwrap_or(self.theme)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Palette {
+    pub window: u32,
+    pub sidebar: u32,
+    pub header: u32,
+    pub surface: u32,
+    pub popover: u32,
+    pub field: u32,
+    pub border: u32,
+    pub divider: u32,
+    pub field_border: u32,
+    pub accent: u32,
+    pub accent_text: u32,
+    pub on_accent: u32,
+    pub selection: u32,
+    pub on_selection: u32,
+    pub selected_muted: u32,
+    pub popover_selection: u32,
+    pub text_selection: u32,
+    pub text_strong: u32,
+    pub text_muted: u32,
+    pub placeholder: u32,
+    pub attention_important: u32,
+    pub attention_time_sensitive: u32,
+    pub attention_critical: u32,
+    pub error: u32,
+    pub error_border: u32,
+    pub error_surface: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Theme {
+    pub id: ThemeId,
+    pub name: &'static str,
+    pub slug: &'static str,
+    pub colors: Palette,
+    pub window_radius: f32,
+    pub row_radius: f32,
+    pub key_radius: f32,
+}
+
+impl Theme {
+    /// Style row as the selected entry: theme geometry and fill, plus the
+    /// leading rail (or outline) that marks selection in this theme. Callers
+    /// pair this with colors.on_selection / colors.selected_muted text.
+    pub fn selected(&self, row: El) -> El {
+        let c = &self.colors;
+        let rail = |w: f32, fill: Color, top: f32, bottom: f32| {
+            el().w(w)
+                .radius(w / 2.)
+                .fill(fill)
+                .pin(Some(0.), Some(top), None, Some(bottom))
+        };
+        // A small rotated square: the diamond that ends the Arcane and Occult
+        // outlines (rows are 44 pt, so 18 pt from the top centres a 7 pt mark).
+        let diamond = |fill: Color| {
+            el().size(7., 7.)
+                .radius(1.)
+                .fill(fill)
+                .rotate(std::f32::consts::FRAC_PI_4)
+        };
+        let row = row.radius(self.row_radius).fill(Color::srgb(c.selection));
+        match self.id {
+            // Flat vermilion fill, square corners, no rail or outline.
+            ThemeId::Swiss => row,
+            // Gold diamond-ended outline around a dark plum fill.
+            ThemeId::Occult => row
+                .border(1., Color::srgb(c.accent))
+                .child(diamond(Color::srgb(c.accent)).pin(Some(-4.), Some(18.), None, None))
+                .child(diamond(Color::srgb(c.accent)).pin(None, Some(18.), Some(-4.), None)),
+            // Amber diamond marker on the leading edge of the dark fill.
+            ThemeId::Arcane => {
+                row.child(diamond(Color::srgb(c.accent)).pin(Some(-3.), Some(18.), None, None))
+            }
+            // Neutral grey fill with a full-height orange stripe.
+            ThemeId::Industrial => row.child(rail(4., Color::srgb(c.accent), 0., 0.)),
+            // Layered offset-ink selection: soft coral edge plus rail.
+            ThemeId::Risograph => row
+                .border(1., Color::srgb(c.accent).alpha(0.65))
+                .child(rail(3., Color::srgb(c.accent).alpha(0.85), 6., 6.)),
+            // Faceted light edge over the blue fill, plus the rail.
+            ThemeId::CutGlass => row
+                .border(1., Color::srgb(c.accent).alpha(0.55))
+                .child(rail(3., Color::srgb(c.accent), 8., 8.)),
+            // Pale top edge over the blue fill; no rail.
+            ThemeId::Miniatures => row.border(1., Color::srgb(c.accent).alpha(0.6)),
+            // Midnight-blue fill with a faint constellation edge; no rail.
+            ThemeId::Astral => row.border(1., Color::srgb(c.accent).alpha(0.35)),
+            // Folded-plane fill: a short mint fold at the leading top corner.
+            ThemeId::Origami => row.child(rail(4., Color::srgb(c.accent), 0., 26.)),
+            // Rounded seal-brown fill with a thin coral outline; no rail.
+            ThemeId::Mon => row.border(1., Color::srgb(c.accent).alpha(0.45)),
+            _ => row.child(rail(3., Color::srgb(c.accent), 8., 8.)),
+        }
+    }
+
+    /// Put `icon` on a neutral backing when it sits on a selected row.
+    /// Only Swiss needs it: its vermilion selection fill swallows most
+    /// glyphs, so a selected Swiss icon gets a window-coloured tile of
+    /// `side` x `side` (the caller picks the size, inset included).
+    pub fn selected_icon(&self, icon: El, selected: bool, side: f32) -> El {
+        if !selected || self.id != ThemeId::Swiss {
+            return icon;
+        }
+        el().size(side, side)
+            .radius(self.key_radius)
+            .fill(Color::srgb(self.colors.window))
+            .center()
+            .child(icon)
+    }
+
+    /// A keyboard keycap in this theme's shape. Primary keycaps use the
+    /// accent fill with on_accent text; others sit on the raised surface.
+    pub fn keycap(&self, label: &str, primary: bool) -> El {
+        let c = &self.colors;
+        let (fill, fg, border) = if primary {
+            (c.accent, c.on_accent, c.accent)
+        } else {
+            (c.surface, c.text_strong, c.field_border)
+        };
+        row()
+            .h(22.)
+            .px(7.)
+            .center_y()
+            .radius(self.key_radius)
+            .fill(Color::srgb(fill))
+            .border(1., Color::srgb(border))
+            .child(
+                text(label.to_owned())
+                    .font(type_::LABEL)
+                    .color(Color::srgb(fg)),
+            )
+    }
+}
+#[cfg(test)]
+mod props;
+#[cfg(test)]
+pub(crate) use tests::{blend, contrast};
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,57 +225,143 @@ mod tests {
         0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
     }
 
-    fn contrast(a: u32, b: u32) -> f64 {
+    pub(crate) fn contrast(a: u32, b: u32) -> f64 {
         let (la, lb) = (luminance(a), luminance(b));
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
     }
 
-    /// `rgb` with white at `alpha` painted over it.
-    fn over_white(rgb: u32, alpha: f64) -> u32 {
+    /// `fg` painted at `alpha` over `bg` (the 8% white hover wash, the 10%
+    /// attention sweep and the 15% badge fill are all blends of this shape).
+    pub(crate) fn blend(fg: u32, bg: u32, alpha: f64) -> u32 {
         [16, 8, 0].iter().fold(0, |out, shift| {
-            let c = f64::from((rgb >> shift) & 0xff);
-            out | (((c + (255.0 - c) * alpha).round() as u32) << shift)
+            let f = f64::from((fg >> shift) & 0xff);
+            let b = f64::from((bg >> shift) & 0xff);
+            out | (((f * alpha + b * (1. - alpha)).round() as u32) << shift)
         })
     }
 
-    /// Every text colour stays readable (WCAG AA, 4.5:1) on every background it is drawn on.
+    fn check(theme: &Theme, what: &str, fg: u32, bg: u32, min: f64) {
+        let ratio = contrast(fg, bg);
+        assert!(
+            ratio >= min,
+            "{} {what}: {fg:06x} on {bg:06x} is {ratio:.2}:1, want >={min}",
+            theme.slug
+        );
+    }
+
+    /// Every theme's text stays readable (WCAG AA, 4.5:1) on the paint it is
+    /// actually drawn on: window chrome, hover washes, fields and their
+    /// selection, selected and popover rows, error surfaces, and rows under
+    /// the attention sweep. Functional indicators (focus accent, error
+    /// border, attention colours) aim for 3:1. The attention badge gets a
+    /// renderer backing on strongly coloured selections, so its colour is
+    /// only contracted on the plain row background.
     #[test]
-    fn text_meets_aa_contrast_on_its_backgrounds() {
-        let backgrounds = [
-            WINDOW,
-            SIDEBAR,
-            SURFACE,
-            POPOVER,
-            FIELD,
-            SELECTION,
-            POPOVER_SELECTION,
-        ];
-        let texts = [
-            0xffffff,
-            TEXT_STRONG,
-            TEXT_MUTED,
-            ERROR,
-            ACCENT,
-            ATTENTION_IMPORTANT,
-            ATTENTION_TIME_SENSITIVE,
-            ATTENTION_CRITICAL,
-        ];
-        for bg in backgrounds {
-            for fg in texts {
-                let ratio = contrast(fg, bg);
-                assert!(ratio >= 4.5, "{fg:06x} on {bg:06x} is {ratio:.2}:1");
+    fn every_theme_text_meets_aa_on_its_paint() {
+        for id in ThemeId::ALL {
+            let theme = id.theme();
+            let c = &theme.colors;
+            for bg in [c.window, c.sidebar, c.header, c.surface, c.popover, c.field] {
+                check(theme, "strong", c.text_strong, bg, 4.5);
+                check(theme, "muted", c.text_muted, bg, 4.5);
             }
-        }
-        for bg in [WINDOW, FIELD] {
-            assert!(contrast(PLACEHOLDER, bg) >= 4.5, "placeholder on {bg:06x}");
-        }
-        assert!(contrast(ON_ACCENT, ACCENT) >= 4.5);
-        assert!(contrast(ERROR, ERROR_SURFACE) >= 4.5);
-        assert!(contrast(TEXT_MUTED, ERROR_SURFACE) >= 4.5);
-        // Accessory tags draw muted text on an 8% white pill over the row.
-        for row in [WINDOW, SELECTION] {
-            let pill = over_white(row, 0.08);
-            assert!(contrast(TEXT_MUTED, pill) >= 4.5, "tag on {pill:06x}");
+            // Hovered list rows and nav entries wash the background with white.
+            for bg in [c.window, c.sidebar] {
+                let hover = blend(0xffffff, bg, 0.08);
+                check(theme, "strong on hover", c.text_strong, hover, 4.5);
+                check(theme, "muted on hover", c.text_muted, hover, 4.5);
+            }
+            for bg in [c.window, c.surface, c.popover, c.field] {
+                check(theme, "accent text", c.accent_text, bg, 4.5);
+            }
+            check(theme, "placeholder", c.placeholder, c.field, 4.5);
+            check(theme, "on accent", c.on_accent, c.accent, 4.5);
+            check(theme, "accent focus on field", c.accent, c.field, 3.);
+            check(theme, "accent focus on window", c.accent, c.window, 3.);
+            check(
+                theme,
+                "error on error surface",
+                c.error,
+                c.error_surface,
+                4.5,
+            );
+            check(theme, "error on window", c.error, c.window, 4.5);
+            check(theme, "error on surface", c.error, c.surface, 4.5);
+            check(
+                theme,
+                "muted on error surface",
+                c.text_muted,
+                c.error_surface,
+                4.5,
+            );
+            check(
+                theme,
+                "strong on error surface",
+                c.text_strong,
+                c.error_surface,
+                4.5,
+            );
+            check(theme, "error border", c.error_border, c.surface, 3.);
+            check(theme, "selected text", c.on_selection, c.selection, 4.5);
+            check(theme, "selected muted", c.selected_muted, c.selection, 4.5);
+            check(
+                theme,
+                "popover selected text",
+                c.on_selection,
+                c.popover_selection,
+                4.5,
+            );
+            check(
+                theme,
+                "popover selected muted",
+                c.selected_muted,
+                c.popover_selection,
+                4.5,
+            );
+            check(
+                theme,
+                "field text on text selection",
+                c.text_strong,
+                c.text_selection,
+                4.5,
+            );
+            // A hovered selected row washes its fill with white too.
+            let hover = blend(0xffffff, c.selection, 0.08);
+            check(theme, "selected text on hover", c.on_selection, hover, 4.5);
+            check(
+                theme,
+                "selected muted on hover",
+                c.selected_muted,
+                hover,
+                4.5,
+            );
+            for attention in [
+                c.attention_important,
+                c.attention_time_sensitive,
+                c.attention_critical,
+            ] {
+                check(theme, "attention on window", attention, c.window, 3.);
+                let badge = blend(attention, c.window, 0.15);
+                check(theme, "attention badge text", attention, badge, 4.5);
+                let sweep = blend(attention, c.window, 0.10);
+                check(theme, "strong over sweep", c.text_strong, sweep, 4.5);
+                check(theme, "muted over sweep", c.text_muted, sweep, 4.5);
+                let sel_sweep = blend(attention, c.selection, 0.10);
+                check(
+                    theme,
+                    "selected text over sweep",
+                    c.on_selection,
+                    sel_sweep,
+                    4.5,
+                );
+                check(
+                    theme,
+                    "selected muted over sweep",
+                    c.selected_muted,
+                    sel_sweep,
+                    4.5,
+                );
+            }
         }
     }
 }

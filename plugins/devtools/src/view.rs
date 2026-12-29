@@ -100,7 +100,7 @@ impl Tool {
                         title,
                         Action::new("Copy", Effect::Copy(clip.clone())),
                     )
-                    .icon(Icon::Symbol("terminal"))
+                    .icon(Icon::Symbol("devtools"))
                     .action(
                         Action::new("Paste", Effect::Paste(clip)).shortcut(Shortcut("cmd+enter")),
                     );

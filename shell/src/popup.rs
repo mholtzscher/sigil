@@ -1,5 +1,9 @@
 //! A non-focus-stealing top-center reminder for an imminent meeting.
-use crate::{Shell, calendar::Reminder, theme};
+use crate::{
+    Shell,
+    calendar::Reminder,
+    theme::{Theme, ThemeId},
+};
 use rune::{
     Align, App, AppHandle, Availability, Color, Cx, DisplayTarget, El, KeyPolicy, LocalTime,
     OverlayHandle, OverlayInput, OverlayOptions, OverlaySpec, ScreenEdge, TxHandler, col, el, row,
@@ -16,15 +20,19 @@ fn subtitle(meeting: &Reminder) -> String {
     format!("Starts at {:02}:{:02} · {detail}", t.hour, t.minute)
 }
 
-fn button(key: String, label: String, primary: bool, busy: bool, handler: TxHandler) -> El {
+fn button(
+    theme: &Theme,
+    key: String,
+    label: String,
+    primary: bool,
+    busy: bool,
+    handler: TxHandler,
+) -> El {
+    let c = &theme.colors;
     let (fill, foreground, hover) = match (primary, busy) {
-        (true, false) => (theme::ACCENT, theme::ON_ACCENT, theme::ACCENT),
-        (_, true) => (
-            theme::POPOVER_SELECTION,
-            theme::TEXT_MUTED,
-            theme::POPOVER_SELECTION,
-        ),
-        (false, false) => (theme::POPOVER, 0xffffff, theme::POPOVER_SELECTION),
+        (true, false) => (c.accent, c.on_accent, c.accent),
+        (_, true) => (c.popover_selection, c.text_muted, c.popover_selection),
+        (false, false) => (c.popover, c.text_strong, c.popover_selection),
     };
     row()
         .key(key)
@@ -38,7 +46,7 @@ fn button(key: String, label: String, primary: bool, busy: bool, handler: TxHand
         .radius(9.)
         .fill(Color::srgb(fill))
         .hover(Color::srgb(hover))
-        .border(1., Color::WHITE.alpha(0.17))
+        .border(1., Color::srgb(c.border))
         .on_press(handler)
         .child(
             text(label)
@@ -49,10 +57,11 @@ fn button(key: String, label: String, primary: bool, busy: bool, handler: TxHand
 }
 
 /// None dismisses; Some(key) joins that destination.
-pub(crate) fn card<F>(meeting: &Reminder, busy: bool, failed: bool, action: F) -> El
+pub(crate) fn card<F>(theme: &Theme, meeting: &Reminder, busy: bool, failed: bool, action: F) -> El
 where
     F: Fn(Option<ItemKey>) -> TxHandler,
 {
+    let c = &theme.colors;
     let mut joins = row()
         .key("reminder-joins")
         .grow(1.)
@@ -74,7 +83,7 @@ where
             (false, _) => label.clone(),
         };
         let click = action(Some(destination.clone()));
-        let join = button(key, join_label, single, busy, click);
+        let join = button(theme, key, join_label, single, busy, click);
         joins = joins.child(if single {
             join.grow(1.)
         } else {
@@ -89,20 +98,20 @@ where
         .padding(12.)
         .gap(6.)
         .radius(14.)
-        .fill(Color::srgb(theme::SURFACE))
-        .border(1., Color::srgb(theme::ACCENT).alpha(0.55))
+        .fill(Color::srgb(c.surface))
+        .border(1., Color::srgb(c.accent).alpha(0.55))
         .child(
             text(meeting.title.clone())
                 .key("reminder-title")
                 .font(type_::TITLE.lh(24.))
-                .color(Color::WHITE)
+                .color(Color::srgb(c.text_strong))
                 .truncate_fade(),
         )
         .child(
             text(subtitle(meeting))
                 .key("reminder-subtitle")
                 .font(type_::LABEL)
-                .color(Color::srgb(theme::TEXT_MUTED))
+                .color(Color::srgb(c.text_muted))
                 .truncate_fade(),
         );
     if failed {
@@ -110,7 +119,7 @@ where
             text("Couldn't open meeting")
                 .key("reminder-failed")
                 .font(type_::LABEL)
-                .color(Color::srgb(theme::ERROR)),
+                .color(Color::srgb(c.error)),
         );
     }
     card.child(spacer()).child(
@@ -121,6 +130,7 @@ where
             .gap(8.)
             .center_y()
             .child(button(
+                theme,
                 "reminder-dismiss".into(),
                 "Dismiss".into(),
                 false,
@@ -133,6 +143,7 @@ where
 
 /// Overlay state for the one meeting currently being offered.
 pub(crate) struct Popup {
+    pub(crate) theme: ThemeId,
     offer: Option<(Reminder, bool, bool)>,
     shell: AppHandle<Shell>,
 }
@@ -150,7 +161,11 @@ impl Popup {
                     input: OverlayInput::Regions,
                     ..Default::default()
                 }),
-            Popup { offer: None, shell },
+            Popup {
+                theme: ThemeId::default(),
+                offer: None,
+                shell,
+            },
         )
     }
 
@@ -158,7 +173,7 @@ impl Popup {
         let Some((meeting, busy, failed)) = &self.offer else {
             return el().w_full().h_full();
         };
-        card(meeting, *busy, *failed, |choice| {
+        card(self.theme.theme(), meeting, *busy, *failed, |choice| {
             let shell = self.shell.clone();
             let key = meeting.key.clone();
             TxHandler::any(move |_tx| {
@@ -167,6 +182,11 @@ impl Popup {
                 shell.update(move |s, tx| s.reminder_action(key, choice, tx));
             })
         })
+    }
+
+    /// Restyle in place: the offer, deadlines and callbacks stay untouched.
+    pub(crate) fn set_theme(handle: &OverlayHandle<Popup>, theme: ThemeId) {
+        handle.update(move |s, _| s.theme = theme);
     }
 
     pub fn show(handle: &OverlayHandle<Popup>, meeting: Reminder, busy: bool, failed: bool) {

@@ -78,6 +78,11 @@ pub(crate) struct Shell {
     pub(crate) calendar_interacted: bool,
     pub(crate) reminders: crate::reminders::Reminders,
     pub(crate) reminder_fixture: Option<(crate::calendar::Reminder, bool, bool)>,
+    /// Fixture-only toast body rendered by the panel; real toasts use the overlay.
+    pub(crate) toast_fixture: Option<String>,
+    /// Fixture scenes only: root results keep just the fixture plugin's own
+    /// rows, dropping the shell's Quit/Streamer items added by setup.
+    pub(crate) fixture_rows_only: bool,
     pub(crate) popup: Option<rune::OverlayHandle<crate::popup::Popup>>,
     #[cfg(test)]
     pub(crate) calendar_open_failure: bool,
@@ -96,6 +101,7 @@ pub(crate) struct Shell {
     pub chip_input: TextEdit,
     pub list: Selection,
     pub symbols: crate::symbols::Symbols,
+    pub appearance: crate::theme::Appearance,
     pub favicons: crate::favicon::Favicons,
     pub icon_scene: bool,
     pub icons: Option<ImageCache>,
@@ -112,6 +118,7 @@ pub(crate) struct Shell {
     search: Latest<(bool, Vec<Hit>)>,
     version: u64,
     errors: Vec<Hit>,
+    appearance_warning: Option<String>,
 }
 
 /// Unix seconds shared by usage recording and ranking.
@@ -167,6 +174,8 @@ impl Shell {
             calendar_interacted: false,
             reminders: Default::default(),
             reminder_fixture: None,
+            toast_fixture: None,
+            fixture_rows_only: false,
             popup: None,
             #[cfg(test)]
             calendar_open_failure: false,
@@ -185,6 +194,7 @@ impl Shell {
             chip_input: empty_bar(),
             list: Selection::default(),
             symbols: Default::default(),
+            appearance: Default::default(),
             favicons: Default::default(),
             icon_scene: false,
             icons: None,
@@ -201,34 +211,100 @@ impl Shell {
             pending: SearchState::Current,
             version: 0,
             errors,
+            appearance_warning: None,
+        }
+    }
+    fn diagnostic_hit(key: String, message: String) -> Hit {
+        let data = Item::new(
+            key,
+            message.clone(),
+            Action::new("Show Error", Effect::Hud(message)),
+        )
+        .icon(sigil_core::Icon::Symbol("warning"))
+        .subtitle("config.toml");
+        Hit {
+            item: ItemRef {
+                plugin: PluginId("shell"),
+                key: data.key.clone(),
+            },
+            data: Arc::new(data),
+            stratum: Stratum::Normal,
+            score: i64::MAX,
         }
     }
     fn error_hits(errors: Vec<String>) -> Vec<Hit> {
         errors
             .into_iter()
             .enumerate()
-            .map(|(i, message)| {
-                let data = Item::new(
-                    format!("config/{i}"),
-                    message.clone(),
-                    Action::new("Show Error", Effect::Hud(message.clone())),
-                )
-                .icon(sigil_core::Icon::Symbol("warning"))
-                .subtitle("config.toml");
-                Hit {
-                    item: ItemRef {
-                        plugin: PluginId("shell"),
-                        key: data.key.clone(),
-                    },
-                    data: Arc::new(data),
-                    stratum: Stratum::Normal,
-                    score: i64::MAX,
-                }
-            })
+            .map(|(i, message)| Self::diagnostic_hit(format!("config/{i}"), message))
             .collect()
     }
+    fn warning_hit(message: String) -> Hit {
+        Self::diagnostic_hit("config/appearance".into(), message)
+    }
+    /// Replace the config diagnostics, keeping any appearance warning alive
+    /// exactly once even when the new list already carries its text.
     pub(crate) fn set_errors(&mut self, errors: Vec<String>) {
+        let warning = self.appearance_warning().map(str::to_owned);
+        let errors: Vec<String> = errors
+            .into_iter()
+            .filter(|e| warning.as_deref() != Some(e.as_str()))
+            .collect();
         self.errors = Self::error_hits(errors);
+        if let Some(message) = warning {
+            self.errors.push(Self::warning_hit(message));
+        }
+    }
+    /// Diagnostic titles currently held, in display order (tests).
+    #[cfg(test)]
+    pub(crate) fn diagnostics(&self) -> Vec<String> {
+        self.errors.iter().map(|h| h.data.title.clone()).collect()
+    }
+    pub(crate) fn appearance_warning(&self) -> Option<&str> {
+        self.appearance_warning.as_deref()
+    }
+    /// Apply a saved or reloaded appearance without touching the query,
+    /// selection, scroll, menus, privacy state or in-flight search. Installed
+    /// overlays are restyled in place (never re-shown), keeping their
+    /// messages, deadlines and callbacks; hidden ones use it next time.
+    pub fn apply_appearance(&mut self, value: crate::theme::Appearance) {
+        self.appearance = value;
+        if let Some(popup) = &self.popup {
+            crate::popup::Popup::set_theme(popup, value.theme);
+        }
+        if let Some(toast) = &self.toast {
+            crate::toast::Toast::set_theme(toast, value.theme);
+        }
+    }
+    /// Show or clear the [appearance] config warning without disturbing
+    /// other diagnostics. An unchanged warning is a no-op (no re-search);
+    /// a change syncs the root projection directly, with no registry work.
+    pub(crate) fn set_appearance_warning(&mut self, warning: Option<String>) {
+        if warning == self.appearance_warning {
+            return;
+        }
+        let old = self.appearance_warning.take();
+        // Only actual shell diagnostics are warning hits: an ordinary item
+        // from any plugin (or a non-config shell item) that happens to share
+        // the warning's title or key is never removed.
+        let is_warning = |hit: &Hit| {
+            hit.item.plugin == PluginId("shell")
+                && hit.item.key.as_str().starts_with("config/")
+                && (hit.item.key.as_str() == "config/appearance"
+                    || old.as_deref() == Some(hit.data.title.as_str())
+                    || warning.as_deref() == Some(hit.data.title.as_str()))
+        };
+        self.errors.retain(|hit| !is_warning(hit));
+        self.root_hits.retain(|hit| !is_warning(hit));
+        if let Some(message) = &warning {
+            let hit = Self::warning_hit(message.clone());
+            self.errors.push(hit.clone());
+            self.root_hits.push(hit);
+        }
+        self.appearance_warning = warning;
+        if self.stack.is_empty() {
+            self.project_root();
+        }
     }
     pub(crate) fn setup_images(&mut self, redraw: Waker) {
         // Decodes can change preview aspect ratios without a plugin snapshot change.
@@ -402,6 +478,9 @@ impl Shell {
             );
         }
         hits.extend(self.errors.iter().cloned());
+        if self.fixture_rows_only {
+            hits.retain(|hit| hit.item.plugin == PluginId("fixture"));
+        }
         if !self.is_search_current() {
             // Filtering out every meeting must not change selection rules mid-edit.
             let has_calls = !self.streamer

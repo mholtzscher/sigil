@@ -31,6 +31,7 @@ impl Change {
         }
     }
 }
+use crate::theme::ThemeId;
 use toml_edit::{Item, Table, TableLike};
 
 pub(super) trait Vault: Send + Sync {
@@ -268,6 +269,13 @@ fn table<'a>(parent: &'a mut dyn TableLike, key: &str) -> Result<&'a mut dyn Tab
         .ok_or_else(|| format!("Expected a table for {key}"))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AppearanceEdit {
+    Theme(ThemeId),
+    Icons(Option<ThemeId>),
+    Reset,
+}
+
 pub(super) struct Saved {
     pub calendar_changed: bool,
     pub calendar_prompt: bool,
@@ -462,6 +470,57 @@ impl Store {
             replacement,
             lookup_error,
         })
+    }
+
+    /// Edit only the requested appearance key in the latest document. Reset
+    /// removes both keys in this one edit. A table section keeps its other
+    /// keys (valid, invalid or unknown) and comments; a non-table section
+    /// has no sibling to keep, so an explicit edit replaces it. The staged
+    /// parse is returned only after the write succeeds, so a remaining
+    /// invalid sibling still yields its warning instead of failing the save.
+    pub(super) fn save_appearance(&self, edit: AppearanceEdit) -> Result<Config, SaveError> {
+        let path = self
+            .path
+            .as_ref()
+            .ok_or_else(|| SaveError::Edit("Configuration folder unavailable".into()))?;
+        let mut staged = None;
+        config_file::edit(path, |doc| {
+            let root = doc.as_table_mut();
+            // Normalize a non-table section once; every edit then sees a
+            // table (or nothing) and needs no scalar re-checks.
+            if root
+                .get("appearance")
+                .is_some_and(|item| !item.is_table_like())
+            {
+                root.remove("appearance");
+            }
+            let set = match edit {
+                AppearanceEdit::Theme(id) => Some(("theme", id)),
+                AppearanceEdit::Icons(Some(id)) => Some(("icon_set", id)),
+                _ => None,
+            };
+            let remove: &[&str] = match edit {
+                AppearanceEdit::Reset => &["theme", "icon_set"],
+                AppearanceEdit::Icons(None) => &["icon_set"],
+                _ => &[],
+            };
+            if let Some((key, id)) = set {
+                let section = table(root, "appearance")?;
+                set_value(section, key, &V::String(id.slug().into()));
+            } else if let Some(section) =
+                root.get_mut("appearance").and_then(Item::as_table_like_mut)
+            {
+                for key in remove {
+                    section.remove(key);
+                }
+            }
+            let text = doc.to_string();
+            let mut config = Config::parse(&text);
+            config.path = Some(path.clone());
+            staged = Some(config);
+            Ok(())
+        })?;
+        Ok(staged.expect("successful edit staged the configuration"))
     }
 }
 

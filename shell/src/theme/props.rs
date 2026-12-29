@@ -1,0 +1,148 @@
+//! Catalogue and appearance-matching properties over the real theme and
+//! config code: every ID round-trips through its slug, and every one of the
+//! 169 theme/icon-set pairs resolves the same through `Appearance::icons`
+//! and through `[appearance]` config decoding.
+use super::{Appearance, ThemeId};
+use crate::config::Config;
+use tear_pbt::prelude::*;
+
+#[tear_pbt::test]
+fn appearance_catalogue_round_trips() {
+    let generator = gens::tuple((
+        gens::constant_from(ThemeId::ALL),
+        gens::constant_from(["upper", "suffix", "empty", "space"]),
+    ));
+    property(generator, |_, (id, mutation)| {
+        assert_eq!(ThemeId::parse(id.slug()), Some(id), "parse slug of {id:?}");
+        assert_eq!(id.theme().id, id, "theme of {id:?} is itself");
+        assert_eq!(id.theme().slug, id.slug(), "catalogue slug of {id:?}");
+        assert!(!id.theme().name.is_empty(), "{id:?} has a display name");
+        assert_eq!(
+            ThemeId::ALL.iter().filter(|t| **t == id).count(),
+            1,
+            "{id:?} appears once in ALL"
+        );
+        let mutated = match mutation {
+            "upper" => id.slug().to_uppercase(),
+            "suffix" => format!("{}-x", id.slug()),
+            "empty" => String::new(),
+            _ => format!(" {}", id.slug()),
+        };
+        assert_ne!(
+            ThemeId::parse(&mutated),
+            Some(id),
+            "mutated slug {mutated:?} must not parse as {id:?}"
+        );
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn appearance_matching_covers_all_theme_icon_pairs() {
+    // One generated theme per case; icon choices sweep every pair (169 total).
+    let generator = gens::constant_from(ThemeId::ALL);
+    property(generator, |_, theme| {
+        let mut options = vec![None];
+        options.extend(ThemeId::ALL.iter().copied().map(Some));
+        for icon_set in options {
+            let appearance = Appearance { theme, icon_set };
+            let expected_icons = icon_set.unwrap_or(theme);
+            assert_eq!(
+                appearance.icons(),
+                expected_icons,
+                "icons for theme={theme:?} icon_set={icon_set:?}"
+            );
+            let mut text = format!("[appearance]\ntheme='{}'\n", theme.slug());
+            if let Some(icon) = icon_set {
+                text += &format!("icon_set='{}'\n", icon.slug());
+            }
+            let config = Config::parse(&text);
+            assert_eq!(
+                config.appearance, appearance,
+                "decoded appearance for theme={theme:?} icon_set={icon_set:?}"
+            );
+            assert_eq!(
+                config.appearance.icons(),
+                expected_icons,
+                "decoded icons for theme={theme:?} icon_set={icon_set:?}"
+            );
+            assert!(!config.section_errors.contains_key("appearance"));
+        }
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn appearance_invalid_fields_keep_valid_siblings() {
+    let generator = gens::tuple((
+        gens::constant_from(ThemeId::ALL),
+        gens::constant_from(["theme", "icons", "both", "theme-int", "nontable", "unknown"]),
+    ));
+    property(generator, |_, (theme, kind)| {
+        let slug = theme.slug();
+        let (text, want_theme, want_icon, want_error) = match kind {
+            "theme" => (
+                format!("[appearance]\ntheme='nope'\nicon_set='{slug}'\n"),
+                ThemeId::Arcane,
+                Some(theme),
+                true,
+            ),
+            "icons" => (
+                format!("[appearance]\ntheme='{slug}'\nicon_set='nope'\n"),
+                theme,
+                None,
+                true,
+            ),
+            "both" => (
+                "[appearance]\ntheme='nope'\nicon_set='nah'\n".to_string(),
+                ThemeId::Arcane,
+                None,
+                true,
+            ),
+            "theme-int" => (
+                format!("[appearance]\ntheme=1\nicon_set='{slug}'\n"),
+                ThemeId::Arcane,
+                Some(theme),
+                true,
+            ),
+            "nontable" => (
+                "appearance='private'\n".to_string(),
+                ThemeId::Arcane,
+                None,
+                true,
+            ),
+            _ => (
+                format!("[appearance]\ntheme='{slug}'\nextra='private'\n"),
+                theme,
+                None,
+                false,
+            ),
+        };
+        let config = Config::parse(&text);
+        assert_eq!(
+            config.appearance.theme, want_theme,
+            "theme for [{kind}] {text:?}"
+        );
+        assert_eq!(
+            config.appearance.icon_set, want_icon,
+            "icon_set for [{kind}] {text:?}"
+        );
+        assert_eq!(
+            config.appearance.icons(),
+            want_icon.unwrap_or(want_theme),
+            "icons for [{kind}] {text:?}"
+        );
+        assert_eq!(
+            config.section_errors.contains_key("appearance"),
+            want_error,
+            "appearance error for [{kind}] {text:?}"
+        );
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}

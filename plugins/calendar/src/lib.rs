@@ -346,7 +346,7 @@ pub fn rows(meetings: &[Meeting], query: &Query, now: i64) -> Vec<Hit> {
             });
             let mut data = Item::new(m.key.clone(), m.title.clone(), actions.next().unwrap())
                 .subtitle(subtitle)
-                .icon(Icon::Symbol("link"))
+                .icon(Icon::Symbol("calendar"))
                 .sensitive("Meeting");
             if m.start
                 .checked_sub(now)

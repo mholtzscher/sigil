@@ -14,8 +14,13 @@
 //! backdrop for 12s, 6s and 15s respectively, without pauses or gaps.
 use crate::{
     celebration::{self, Kind, TICK_DT},
-    theme,
+    theme::ThemeId,
 };
+
+/// The standalone showcase is independent of user config: always Classic.
+fn classic() -> crate::theme::Theme {
+    *ThemeId::Classic.theme()
+}
 use rune::{
     App, AppSpec, Color, Cx, El, ElementShader, ImageCache, Key, KeyEvent, SurfaceFit, TextStyle,
     Tx, WakeKey, col, el, row, text,
@@ -200,9 +205,9 @@ fn legend(current: Kind) -> El {
         .fill(Color::BLACK.alpha(0.40));
     for (i, kind) in Kind::ALL.iter().enumerate() {
         let color = if *kind == current {
-            theme::TEXT_STRONG
+            classic().colors.text_strong
         } else {
-            theme::TEXT_MUTED
+            classic().colors.text_muted
         };
         bar = bar.child(
             text(format!("{} {}", i + 1, kind.title()))
@@ -213,7 +218,7 @@ fn legend(current: Kind) -> El {
     bar.child(
         text("Esc quit")
             .font(TextStyle::new(12., 400.))
-            .color(Color::srgb(theme::TEXT_MUTED)),
+            .color(Color::srgb(classic().colors.text_muted)),
     )
     .pin(Some(16.), Some(12.), None, None)
 }
@@ -268,7 +273,7 @@ fn demo_view(s: &Showcase) -> El {
     let mut frame = col()
         .w_full()
         .h_full()
-        .fill(Color::srgb(theme::WINDOW))
+        .fill(Color::srgb(classic().colors.window))
         .child(desktop(s));
     if let Some((kind, elapsed)) = s.demo_frame {
         frame = frame.child(
@@ -295,7 +300,7 @@ fn view(s: &Showcase, cx: &mut Cx<Showcase>) -> El {
     col()
         .w_full()
         .h_full()
-        .fill(Color::srgb(theme::WINDOW))
+        .fill(Color::srgb(classic().colors.window))
         .child(celebration::frame_kind(s.kind, elapsed))
         .child(legend(s.kind))
 }

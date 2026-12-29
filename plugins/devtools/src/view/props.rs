@@ -61,7 +61,7 @@ fn snapshot(view: &dyn View, seen: &mut HashSet<ItemKey>) -> Vec<ItemKey> {
             assert!(seen.insert(item.key.clone()), "reused item key");
             let symbol = match &item.actions.primary().run {
                 Run::Effect(Effect::EditInput) => "warning",
-                Run::Effect(Effect::Copy(_)) => "terminal",
+                Run::Effect(Effect::Copy(_)) => "devtools",
                 _ => panic!("unexpected action"),
             };
             assert!(matches!(item.icon, Icon::Symbol(name) if name == symbol));

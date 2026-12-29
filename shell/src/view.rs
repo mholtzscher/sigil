@@ -2,7 +2,7 @@ use crate::{
     Shell,
     navigation::{CachedDetail, Frame, Grid, Layout, QueryMode},
     shell::ShortcutKey,
-    theme,
+    theme::{Theme, ThemeId},
 };
 use rune::{
     Color, Cx, El, Key, KeyEvent, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text,
@@ -12,6 +12,7 @@ use rune_kit::{CodeView, Kit};
 use sigil_core::{Accessory, Icon, ImageSrc, Item, Query};
 
 mod attention;
+mod chrome;
 
 const RESULT_HEIGHT: f32 = 44.;
 const LIST_PREVIEW_WIDTH: f32 = 385.;
@@ -131,11 +132,38 @@ fn key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-fn muted(label: impl Into<String>) -> El {
+fn theme(s: &Shell) -> &'static Theme {
+    s.appearance.theme.theme()
+}
+
+fn muted(theme: &Theme, label: impl Into<String>) -> El {
     text(label.into())
         .font(type_::LABEL)
-        .color(Color::srgb(theme::TEXT_MUTED))
+        .color(Color::srgb(theme.colors.text_muted))
         .truncate_fade()
+}
+
+/// Muted row text that stays readable on this row's actual background.
+fn muted_on(theme: &Theme, selected: bool, label: impl Into<String>) -> El {
+    text(label.into())
+        .font(type_::LABEL)
+        .color(Color::srgb(if selected {
+            theme.colors.selected_muted
+        } else {
+            theme.colors.text_muted
+        }))
+        .truncate_fade()
+}
+
+/// The header Esc hint: a keycap in themed designs, but Classic keeps the
+/// plain muted text exactly as before.
+fn esc_hint(theme: &Theme) -> El {
+    let hint = if theme.id == ThemeId::Classic {
+        muted(theme, "Esc")
+    } else {
+        theme.keycap("Esc", false)
+    };
+    hint.key("query-esc").shrink_by(0.)
 }
 
 /// Encoded images have stable content IDs, including separate thumbnail IDs.
@@ -163,7 +191,14 @@ fn icon(s: &Shell, item: &Item) -> El {
             .font(rune::TextStyle::new(23., 400.))
             .color(Color::WHITE);
     }
-    let tile = |name| s.symbols.tile(s.icons.as_ref()?, name, s.workers.fixture);
+    let tile = |name| {
+        s.symbols.tile(
+            s.icons.as_ref()?,
+            s.appearance.icons(),
+            name,
+            s.workers.fixture,
+        )
+    };
     if let Icon::Symbol(name) = item.icon
         && let Some(tile) = tile(name)
     {
@@ -239,6 +274,7 @@ fn letter(item: &Item) -> El {
 }
 
 fn result(s: &Shell, i: usize, reduced: bool) -> El {
+    let theme = theme(s);
     let mut result = col().w_full();
     if let Some(header) = s.stack.last().and_then(|f| f.headers.get(&i)) {
         result = result.child(
@@ -247,12 +283,15 @@ fn result(s: &Shell, i: usize, reduced: bool) -> El {
                 .px(12.)
                 .h(30.)
                 .center_y()
-                .child(muted(header)),
+                .child(muted(theme, header)),
         );
     }
     result.child(item_row(s, i, reduced).key("result-item"))
 }
 fn item_row(s: &Shell, i: usize, reduced: bool) -> El {
+    let theme = theme(s);
+    let colors = &theme.colors;
+    let selected = s.list.index == i;
     let item = &s.list.hits[i].data;
     let mut line = row()
         .h(RESULT_HEIGHT)
@@ -260,33 +299,42 @@ fn item_row(s: &Shell, i: usize, reduced: bool) -> El {
         .center_y()
         .gap(12.)
         .px(12.)
-        .radius(8.);
+        .radius(theme.row_radius);
     if let Some(attention) = item.attention {
         let animate = s.visible && !reduced;
-        line = line.child(attention::overlay(attention, animate));
+        line = line.child(attention::overlay(theme, attention, animate));
     }
-    line = line.child(icon(s, item));
+    let icon_el = icon(s, item);
+    // Swiss fills the selected row with vermilion, under which any icon set
+    // or user content can vanish. A neutral dark backing keeps the glyph
+    // readable without touching the row geometry.
+    let icon_el = theme.selected_icon(icon_el, selected, 28.);
+    line = line.child(icon_el);
     let title = text(item.title.clone())
         .font(type_::BODY)
-        .color(Color::WHITE)
+        .color(Color::srgb(if selected {
+            colors.on_selection
+        } else {
+            colors.text_strong
+        }))
         .truncate_fade();
     let mut info = row().center_y().gap(8.);
     if let Some(attention) = item.attention {
-        info = info.child(attention::badge(attention));
+        info = info.child(attention::badge(theme, attention, selected));
     }
     if !s.stack.is_empty()
         && let Some(sub) = &item.subtitle
     {
-        info = info.child(muted(sub));
+        info = info.child(muted_on(theme, selected, sub));
     }
     for accessory in &item.accessories {
         info = info.child(match accessory {
-            Accessory::Text(t) => muted(t),
+            Accessory::Text(t) => muted_on(theme, selected, t),
             Accessory::Tag(t) => row()
                 .px(7.)
-                .radius(5.)
+                .radius((theme.key_radius - 1.).max(0.))
                 .fill(Color::WHITE.alpha(0.08))
-                .child(muted(t)),
+                .child(muted_on(theme, selected, t)),
         });
     }
     if !s.stack.is_empty() && (item.subtitle.is_some() || !item.accessories.is_empty()) {
@@ -302,19 +350,12 @@ fn item_row(s: &Shell, i: usize, reduced: bool) -> El {
     } else {
         line = line.child(title);
         if let Some(sub) = &item.subtitle {
-            line = line.child(muted(sub));
+            line = line.child(muted_on(theme, selected, sub));
         }
         line = line.child(spacer()).child(info);
     }
-    if s.list.index == i {
-        line = line.fill(Color::srgb(theme::SELECTION)).child(
-            el().w(3.).radius(1.5).fill(Color::srgb(theme::ACCENT)).pin(
-                Some(0.),
-                Some(8.),
-                None,
-                Some(8.),
-            ),
-        );
+    if selected {
+        line = theme.selected(line);
     }
     line.on_press(activate(i))
 }
@@ -334,20 +375,27 @@ fn activate(index: usize) -> impl Fn(&mut Shell, &mut Tx) {
     }
 }
 
-fn actions(item: &Item, selected: usize, calendar_picker: bool) -> El {
+fn actions(theme: &Theme, item: &Item, selected: usize, calendar_picker: bool) -> El {
+    let colors = &theme.colors;
     let mut list = col()
         .key("actions")
         .pin(None, None, Some(12.), Some(50.))
         .w(310.)
         .max_h(360.)
         .padding(8.)
-        .radius(12.)
-        .fill(Color::srgb(theme::POPOVER))
-        .border(1., Color::WHITE.alpha(0.17))
+        .radius((theme.row_radius + 4.).max(0.))
+        .fill(Color::srgb(colors.popover))
+        .border(1., Color::srgb(colors.border))
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(row().h(32.).center_y().px(10.).child(muted(&item.title)));
+        .child(
+            row()
+                .h(32.)
+                .center_y()
+                .px(10.)
+                .child(muted(theme, &item.title)),
+        );
     // Only the calendar picker follows its highlight; other panels hint Enter on the primary action.
     let enter = if calendar_picker { selected } else { 0 };
     for (i, a) in item.actions.iter().enumerate() {
@@ -362,19 +410,23 @@ fn actions(item: &Item, selected: usize, calendar_picker: bool) -> El {
                 .h(38.)
                 .px(10.)
                 .center_y()
-                .radius(7.)
+                .radius((theme.row_radius - 1.).max(0.))
                 .fill(if i == selected {
-                    Color::srgb(theme::POPOVER_SELECTION)
+                    Color::srgb(colors.popover_selection)
                 } else {
                     Color::TRANSPARENT
                 })
                 .child(
                     text(a.title.to_string())
                         .font(type_::BODY)
-                        .color(Color::WHITE),
+                        .color(Color::srgb(if i == selected {
+                            colors.on_selection
+                        } else {
+                            colors.text_strong
+                        })),
                 )
                 .child(spacer())
-                .child(muted(hint))
+                .child(muted_on(theme, i == selected, hint))
                 .on_press(move |s: &mut Shell, tx: &mut Tx| {
                     if !s.stack.is_empty() || s.is_search_current() {
                         s.execute(i, tx);
@@ -387,11 +439,13 @@ fn actions(item: &Item, selected: usize, calendar_picker: bool) -> El {
 
 /// The editor retains keyboard focus while either list is navigated.
 pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
+    let th = theme(s);
+    let colors = &th.colors;
     // Fixture scenes only: render the exact live reminder card at its
     // overlay bounds (430x144), with no panel around it and no live data.
     if let Some((meeting, busy, failed)) = &s.reminder_fixture {
         let key = meeting.key.clone();
-        return crate::popup::card(meeting, *busy, *failed, move |choice| {
+        return crate::popup::card(th, meeting, *busy, *failed, move |choice| {
             let key = key.clone();
             rune::TxHandler::new::<Shell>(move |s, tx| {
                 s.reminder_action(key.clone(), choice.clone(), tx)
@@ -399,20 +453,26 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
         })
         .size(430., 144.);
     }
+    // Fixture scenes only: render the exact live toast body at its overlay
+    // bounds (390x50), with no panel around it.
+    if let Some(message) = &s.toast_fixture {
+        return crate::toast::card(th, message).size(390., 50.);
+    }
     let reduced_motion = cx.is_reduced_motion();
     let empty = Query::new(&s.input.text).is_empty();
     let frame = s.stack.last();
     let title = frame.map(|f| f.view.title());
-    let divider = || el().w_full().h(1.).fill(Color::WHITE.alpha(0.10));
+    let divider = || el().w_full().h(1.).fill(Color::srgb(colors.divider));
+    let panel_width = cx.window_layout("panel").map(|r| r[2]);
     let mut panel = col()
         .key("panel")
         .w_full()
         .h_full()
-        .radius(16.)
-        .clip_rounded(16.)
-        .fill(Color::srgb(theme::WINDOW))
-        .border(1., Color::WHITE.alpha(0.16))
-        .child(query_header(s))
+        .radius(th.window_radius)
+        .clip_rounded(th.window_radius)
+        .fill(Color::srgb(colors.window))
+        .border(1., Color::srgb(colors.border))
+        .child(query_header(s, th, panel_width))
         .child(divider().key("header-divider"));
     // Alt and pointer input can arrive before the next render.
     if s.streamer
@@ -457,47 +517,47 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
                 .key("streamer-badge")
                 .h(24.)
                 .px(8.)
-                .radius(6.)
+                .radius(th.key_radius)
                 .center_y()
-                .fill(Color::srgb(theme::SURFACE))
+                .fill(Color::srgb(colors.surface))
                 .child(
                     text("Streamer")
                         .font(type_::LABEL)
-                        .color(Color::srgb(theme::ACCENT)),
+                        .color(Color::srgb(colors.accent_text)),
                 ),
         );
     }
     if let Layout::Form(fields) = s.layout() {
-        panel = panel.child(crate::form::body(fields));
+        panel = panel.child(crate::form::body(th, fields));
         if !fields.edits.is_empty() {
-            footer = footer.child(muted("Tab   Next field").key("footer-form-next"));
+            footer = footer.child(muted(th, "Tab   Next field").key("footer-form-next"));
         }
         footer = footer.child(spacer().key("footer-spacer")).child(
             row()
                 .key("footer-form-submit")
                 .px(12.)
                 .h(30.)
-                .radius(6.)
+                .radius(th.key_radius)
                 .center_y()
-                .fill(Color::srgb(theme::ACCENT))
+                .fill(Color::srgb(colors.accent))
                 .child(
                     text(format!("{}    ⌘ ↵", fields.form.submit_title))
                         .font(type_::LABEL)
-                        .color(Color::srgb(theme::ON_ACCENT)),
+                        .color(Color::srgb(colors.on_accent)),
                 )
                 .on_press(Shell::submit_form),
         );
     } else if let Layout::Detail(detail) = s.layout() {
         panel = panel.child(detail_pane(s, detail).w_full());
-        footer = footer.child(muted("Esc   Back").key("footer-back"));
+        footer = footer.child(muted(th, "Esc   Back").key("footer-back"));
     } else if s.query_mode == QueryMode::Editor {
         panel = panel.child(results(s, reduced_motion));
         footer = footer
-            .child(muted(title.unwrap_or("Input")).key("footer-title"))
+            .child(muted(th, title.unwrap_or("Input")).key("footer-title"))
             .child(spacer().key("footer-spacer"))
-            .child(muted("New line   Enter").key("footer-editor-enter"))
+            .child(muted(th, "New line   Enter").key("footer-editor-enter"))
             .child(
-                muted("Done   Esc")
+                muted(th, "Done   Esc")
                     .key("footer-editor-done")
                     .on_press(Shell::close_input_editor),
             );
@@ -510,16 +570,22 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
         };
         footer = footer
             .child(
-                muted(title.unwrap_or(if empty { "Suggestions" } else { "Results" }))
-                    .key("footer-title"),
+                muted(
+                    th,
+                    title.unwrap_or(if empty { "Suggestions" } else { "Results" }),
+                )
+                .key("footer-title"),
             )
             .child(spacer().key("footer-spacer"));
         if let Some(args) = &s.inline_args {
             footer = footer.child(
-                muted(match args.focus {
-                    crate::inline_args::Focus::Query => "Tab   Arguments",
-                    crate::inline_args::Focus::Arg(_) => "Tab   Next",
-                })
+                muted(
+                    th,
+                    match args.focus {
+                        crate::inline_args::Focus::Query => "Tab   Arguments",
+                        crate::inline_args::Focus::Arg(_) => "Tab   Next",
+                    },
+                )
                 .key("footer-inline-args"),
             );
         }
@@ -533,18 +599,46 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
         } else {
             hit.data.actions.primary().title.as_ref()
         };
-        footer = footer
-            .child(muted(format!("{primary}   Enter")).key("footer-primary"))
-            .child(
-                muted("Actions   Cmd+K")
-                    .key("footer-actions")
-                    .on_press(Shell::toggle_actions),
-            );
+        // Classic keeps the original plain hints exactly; other themes get
+        // the label plus an accent Enter keycap and a pill Actions button.
+        // The footer keys and combined hint text stay the same either way.
+        footer = if th.id == ThemeId::Classic {
+            footer
+                .child(muted(th, format!("{primary}   Enter")).key("footer-primary"))
+                .child(
+                    muted(th, "Actions   Cmd+K")
+                        .key("footer-actions")
+                        .on_press(Shell::toggle_actions),
+                )
+        } else {
+            footer
+                .child(
+                    row()
+                        .key("footer-primary")
+                        .gap(6.)
+                        .center_y()
+                        .child(muted(th, primary))
+                        .child(th.keycap("Enter", true)),
+                )
+                .child(
+                    row()
+                        .key("footer-actions")
+                        .px(10.)
+                        .h(24.)
+                        .center_y()
+                        .radius(th.key_radius)
+                        .fill(Color::srgb(colors.surface))
+                        .border(1., Color::srgb(colors.border))
+                        .child(muted(th, "Actions   Cmd+K"))
+                        .on_press(Shell::toggle_actions),
+                )
+        };
         if let Some(i) = s.list.action {
-            panel = panel.child(actions(&hit.data, i, calendar_picker))
+            panel = panel.child(actions(th, &hit.data, i, calendar_picker))
         }
     } else {
         panel = panel.child(col().key("empty-results").grow(1.).center().child(muted(
+            th,
             if frame.is_some() && empty {
                 "No items"
             } else if empty {
@@ -555,7 +649,7 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
         )));
     }
     panel = panel.child(divider().key("footer-divider")).child(footer);
-    if let Some(popup) = crate::inline_args::render_dropdown_popup(s) {
+    if let Some(popup) = crate::inline_args::render_dropdown_popup(s, panel_width.unwrap_or(720.)) {
         panel = panel.child(popup);
     }
     if let Some(hud) = &s.hud {
@@ -564,20 +658,22 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
             .h(40.)
             .px(18.)
             .center_y()
-            .radius(10.)
-            .fill(Color::srgb(theme::POPOVER))
-            .border(1., Color::WHITE.alpha(0.17))
+            .radius((th.row_radius + 2.).max(0.))
+            .fill(Color::srgb(colors.popover))
+            .border(1., Color::srgb(colors.border))
             .child(
                 text(hud.message.clone())
                     .font(type_::BODY)
-                    .color(Color::WHITE),
+                    .color(Color::srgb(colors.text_strong)),
             );
         panel = panel.child(toast.pin(Some(16.), None, None, Some(52.)))
     }
     panel
 }
 
-fn query_header(s: &Shell) -> El {
+fn query_header(s: &Shell, theme: &Theme, panel_width: Option<f32>) -> El {
+    let colors = &theme.colors;
+    let motif_space = panel_width.is_none_or(|w| w >= 560.);
     let frame = s.stack.last();
     let title = frame.map(|f| f.view.title());
     let static_header = matches!(s.layout(), Layout::Form(_) | Layout::Detail(_));
@@ -598,11 +694,13 @@ fn query_header(s: &Shell) -> El {
         .min_w(0.)
         .center_y();
     if let Some(title) = title {
-        group = group.child(muted(format!("‹  {title}")).key("query-title").on_press(
-            |s: &mut Shell, tx: &mut Tx| {
-                s.pop(tx);
-            },
-        ));
+        group = group.child(
+            muted(theme, format!("‹  {title}"))
+                .key("query-title")
+                .on_press(|s: &mut Shell, tx: &mut Tx| {
+                    s.pop(tx);
+                }),
+        );
     }
     let mode = if static_header || frame.is_none() {
         QueryMode::Bar
@@ -620,30 +718,34 @@ fn query_header(s: &Shell) -> El {
                                 .h(26.)
                                 .px(10.)
                                 .center_y()
-                                .radius(6.)
-                                .fill(Color::srgb(theme::SURFACE))
-                                .border(1., Color::srgb(theme::BORDER))
-                                .child(muted("Editing input")),
+                                .radius(theme.key_radius)
+                                .fill(Color::srgb(colors.surface))
+                                .border(1., Color::srgb(colors.border))
+                                .child(muted(theme, "Editing input")),
                         )
                         .child(spacer().key("query-spacer")),
                 )
                 .child(
-                    muted("Esc")
-                        .key("query-done")
-                        .on_press(Shell::close_input_editor),
+                    (if theme.id == ThemeId::Classic {
+                        muted(theme, "Esc")
+                    } else {
+                        theme.keycap("Esc", false)
+                    })
+                    .key("query-done")
+                    .on_press(Shell::close_input_editor),
                 );
         }
         QueryMode::Chip { .. } => {
             group = group.child(query_chip(s));
             text_input(&s.chip_input, type_::TITLE.lh(28.))
-                .placeholder("Type or paste to replace…", Color::srgb(theme::PLACEHOLDER))
+                .placeholder("Type or paste to replace…", Color::srgb(colors.placeholder))
                 .on_edit(|s: &mut Shell| &mut s.chip_input)
                 .on_input_change(Shell::handle_chip_input_change)
         }
         QueryMode::Bar => {
             let field = text_input(&s.input, type_::TITLE.lh(28.))
                 .read_only(static_header)
-                .placeholder(prompt.clone(), Color::srgb(theme::PLACEHOLDER))
+                .placeholder(prompt.clone(), Color::srgb(colors.placeholder))
                 .on_edit(|s: &mut Shell| &mut s.input)
                 .on_focus_change(|s: &mut Shell, focused, _| {
                     if focused && s.stack.is_empty() {
@@ -663,19 +765,27 @@ fn query_header(s: &Shell) -> El {
         .label(prompt)
         .single_line()
         .grow(1.)
-        .color(Color::WHITE)
-        .selection_color(Color::srgb(theme::SELECTION))
+        .color(Color::srgb(colors.text_strong))
+        .selection_color(Color::srgb(colors.text_selection))
         .on_input_key(key)
         .on_input_paste(Shell::handle_bar_paste)
         .on_submit(Shell::submit);
     if frame.is_none()
-        && let Some(pills) = crate::inline_args::render_pills(s)
+        && let Some(pills) = crate::inline_args::render_pills(s, panel_width.unwrap_or(720.))
     {
+        // Narrow windows shrink the pills first, then the header padding,
+        // gaps and query minimum, so the query and the Esc hint always fit.
+        let layout = crate::inline_args::pill_layout(
+            theme,
+            s.inline_args.as_ref().unwrap().fields.len(),
+            panel_width.unwrap_or(720.),
+        );
         return header
-            .gap(10.)
-            .child(field.min_w(72.))
+            .px(layout.header_px)
+            .gap(layout.header_gap)
+            .child(field.min_w(layout.field_min))
             .child(pills.key("query-args"))
-            .child(muted("Esc").key("query-esc"));
+            .child(esc_hint(theme));
     }
     let content = if title.is_none() {
         field
@@ -688,10 +798,45 @@ fn query_header(s: &Shell) -> El {
             120.
         }))
     };
-    header.child(content).child(muted("Esc").key("query-esc"))
+    // Themes whose studies inset the search in a well get one on the root
+    // bar; every other theme (and Classic) keeps the bare field.
+    let content = if title.is_none()
+        && matches!(mode, QueryMode::Bar)
+        && matches!(
+            theme.id,
+            ThemeId::CutGlass | ThemeId::Sigils | ThemeId::Industrial
+        ) {
+        row()
+            .key("query-well")
+            .grow(1.)
+            .min_w(0.)
+            .h(38.)
+            .px(12.)
+            .center_y()
+            .radius(theme.row_radius)
+            .fill(Color::srgb(colors.field))
+            .border(1., Color::srgb(colors.field_border))
+            .child(content)
+    } else {
+        content
+    };
+    let mut header = header.child(content);
+    // Approved header detail, only in the spare space beside an empty root
+    // query: never over pills, a view title, or a short window.
+    if motif_space
+        && frame.is_none()
+        && matches!(mode, QueryMode::Bar)
+        && s.input.text.trim().is_empty()
+        && let Some(motif) = chrome::motif(theme)
+    {
+        header = header.child(motif);
+    }
+    header.child(esc_hint(theme))
 }
 
 fn query_chip(s: &Shell) -> El {
+    let theme = theme(s);
+    let colors = &theme.colors;
     row()
         .key("query-chip")
         .min_w(0.)
@@ -700,9 +845,9 @@ fn query_chip(s: &Shell) -> El {
         .pr(4.)
         .gap(4.)
         .center_y()
-        .radius(7.)
-        .fill(Color::srgb(theme::SELECTION))
-        .border(1., Color::srgb(theme::FIELD_BORDER))
+        .radius((theme.key_radius + 1.).max(0.))
+        .fill(Color::srgb(colors.surface))
+        .border(1., Color::srgb(colors.field_border))
         .child(
             row()
                 .key("query-chip-edit")
@@ -713,7 +858,7 @@ fn query_chip(s: &Shell) -> El {
                 .child(
                     text(s.chip_summary())
                         .font(type_::LABEL)
-                        .color(Color::srgb(theme::TEXT_STRONG))
+                        .color(Color::srgb(colors.text_strong))
                         .truncate_fade(),
                 )
                 .on_press(|s: &mut Shell, tx: &mut Tx| {
@@ -725,17 +870,18 @@ fn query_chip(s: &Shell) -> El {
                 .key("query-chip-clear")
                 .size(20., 20.)
                 .center()
-                .radius(4.)
+                .radius((theme.key_radius - 2.).max(0.))
                 .child(
                     text("×")
                         .font(type_::LABEL)
-                        .color(Color::srgb(theme::TEXT_MUTED)),
+                        .color(Color::srgb(colors.text_muted)),
                 )
                 .on_press(Shell::clear_multiline_chip),
         )
 }
 
-fn input_editor_pane(s: &Shell) -> El {
+fn input_editor_pane(s: &Shell, theme: &Theme) -> El {
+    let colors = &theme.colors;
     let prompt = s
         .stack
         .last()
@@ -754,7 +900,7 @@ fn input_editor_pane(s: &Shell) -> El {
         .w_full()
         .center_y()
         .gap(8.)
-        .child(muted(label))
+        .child(muted(theme, label))
         .child(spacer())
         .child(
             row()
@@ -763,7 +909,7 @@ fn input_editor_pane(s: &Shell) -> El {
                 .child(
                     text("Done")
                         .font(type_::LABEL)
-                        .color(Color::srgb(theme::ACCENT)),
+                        .color(Color::srgb(colors.accent_text)),
                 )
                 .on_press(Shell::close_input_editor),
         );
@@ -773,9 +919,9 @@ fn input_editor_pane(s: &Shell) -> El {
         .label("Input")
         .w_full()
         .min_h(20.)
-        .color(Color::WHITE)
-        .selection_color(Color::srgb(theme::SELECTION))
-        .placeholder(prompt, Color::srgb(theme::PLACEHOLDER))
+        .color(Color::srgb(colors.text_strong))
+        .selection_color(Color::srgb(colors.text_selection))
+        .placeholder(prompt, Color::srgb(colors.placeholder))
         .on_edit(|s: &mut Shell| &mut s.input)
         .on_input_key(editor_key)
         .on_input_change(Shell::changed);
@@ -794,9 +940,9 @@ fn input_editor_pane(s: &Shell) -> El {
                 .min_h(0.)
                 .w_full()
                 .padding(12.)
-                .radius(8.)
-                .fill(Color::srgb(theme::FIELD))
-                .border(1., Color::srgb(theme::FIELD_BORDER))
+                .radius(theme.row_radius)
+                .fill(Color::srgb(colors.field))
+                .border(1., Color::srgb(colors.field_border))
                 .child(
                     col()
                         .key("query-editor-scroll")
@@ -812,8 +958,9 @@ fn input_editor_pane(s: &Shell) -> El {
 }
 
 fn results(s: &Shell, reduced: bool) -> El {
+    let th = theme(s);
     let (list, width) = if s.list.hits.is_empty() {
-        (col().min_h(0.).center().child(muted("No items")), 288.)
+        (col().min_h(0.).center().child(muted(th, "No items")), 288.)
     } else if let Layout::Grid(grid) = s.layout() {
         (
             col().min_h(0.).child(viewport(
@@ -836,7 +983,7 @@ fn results(s: &Shell, reduced: bool) -> El {
         )
     };
     let pane = if s.query_mode == QueryMode::Editor {
-        input_editor_pane(s)
+        input_editor_pane(s, th)
     } else if let Some(detail) = s.stack.last().and_then(|f| f.preview.as_ref()) {
         detail_pane(s, detail)
     } else {
@@ -847,7 +994,7 @@ fn results(s: &Shell, reduced: bool) -> El {
         .grow(1.)
         .min_h(0.)
         .child(list.w(width))
-        .child(el().w(1.).h_full().fill(Color::WHITE.alpha(0.1)))
+        .child(el().w(1.).h_full().fill(Color::srgb(th.colors.divider)))
         .child(pane);
     if !s.streamer
         && let Some(frame) = s.stack.last().filter(|f| f.is_history())
@@ -876,6 +1023,7 @@ static EYE_OFF: rune::Icon = rune::Icon {
 };
 
 fn reveal_hint(s: &Shell, pane: El) -> El {
+    let colors = &theme(s).colors;
     if s.query_mode == QueryMode::Editor || s.list.action.is_some() {
         return pane;
     }
@@ -887,13 +1035,13 @@ fn reveal_hint(s: &Shell, pane: El) -> El {
     pane.child(
         text(hint)
             .font(type_::BODY)
-            .color(Color::srgb(theme::ACCENT))
+            .color(Color::srgb(colors.accent_text))
             .wrap_anywhere(),
     )
     .child(
         text("Others can see it on screen.")
             .font(type_::LABEL)
-            .color(Color::srgb(theme::TEXT_MUTED))
+            .color(Color::srgb(colors.text_muted))
             .wrap_anywhere(),
     )
 }
@@ -903,19 +1051,22 @@ fn history_preview(
     detail: &CachedDetail,
     preview_size: impl FnOnce(&rune::Image) -> Option<[u32; 2]>,
 ) -> El {
+    let th = theme(s);
+    let colors = &th.colors;
     let mut card = col()
         .w_full()
-        .radius(12.)
-        .clip_rounded(12.)
-        .fill(Color::srgb(theme::SURFACE))
-        .border(1., Color::srgb(theme::BORDER))
+        .radius((th.row_radius + 4.).max(0.))
+        .clip_rounded((th.row_radius + 4.).max(0.))
+        .fill(Color::srgb(colors.surface))
+        .border(1., Color::srgb(colors.border))
         .key("history-preview")
         .h(0.)
         .grow(1.)
         .min_h(178.)
         .center();
     if detail.hidden {
-        let accent = Color::srgb(theme::ACCENT);
+        let accent = Color::srgb(colors.accent);
+        let accent_text = Color::srgb(colors.accent_text);
         return reveal_hint(
             s,
             card.gap(8.)
@@ -924,12 +1075,12 @@ fn history_preview(
                         .radius(24.)
                         .center()
                         .fill(accent.alpha(0.10))
-                        .child(rune::icon(&EYE_OFF, 24.).color(accent)),
+                        .child(rune::icon(&EYE_OFF, 24.).color(accent_text)),
                 )
                 .child(
                     text(&detail.markdown)
                         .font(type_::BODY)
-                        .color(Color::WHITE)
+                        .color(Color::srgb(colors.text_strong))
                         .wrap_anywhere(),
                 ),
         );
@@ -962,7 +1113,7 @@ fn history_preview(
                 .h(108.)
                 .pixels_fit(visible.pixels(), SurfaceFit::Fit)
         } else {
-            muted("Image unavailable")
+            muted(th, "Image unavailable")
         };
         if detail.markdown.is_empty() {
             return card.child(preview);
@@ -977,7 +1128,7 @@ fn history_preview(
                 .w_full()
                 .wrap_anywhere()
                 .font(type_::BODY.lh(22.))
-                .color(Color::WHITE),
+                .color(Color::srgb(colors.text_strong)),
         ),
     )
 }
@@ -991,6 +1142,8 @@ pub(super) fn detail_pane_with_size(
     detail: &CachedDetail,
     preview_size: impl FnOnce(&rune::Image) -> Option<[u32; 2]>,
 ) -> El {
+    let th = theme(s);
+    let colors = &th.colors;
     let history = s.stack.last().is_some_and(Frame::is_history);
     let mut pane = col()
         .key("detail")
@@ -1032,7 +1185,7 @@ pub(super) fn detail_pane_with_size(
         pane = pane.child(match detail.language {
             Some(language) => CodeView::shared(detail.markdown.clone())
                 .plain()
-                .selection_color(Color::srgb(theme::SELECTION))
+                .selection_color(Color::srgb(colors.text_selection))
                 .language(language)
                 .wrap_anywhere(true)
                 .line_numbers(false)
@@ -1041,18 +1194,18 @@ pub(super) fn detail_pane_with_size(
                 .w_full()
                 .wrap_anywhere()
                 .font(type_::BODY.lh(22.))
-                .color(Color::WHITE),
+                .color(Color::srgb(colors.text_strong)),
         });
     }
     if !history && detail.hidden {
         pane = reveal_hint(s, pane);
     }
     if !detail.metadata.is_empty() {
-        let divider = || el().w_full().h(1.).fill(Color::WHITE.alpha(0.1));
+        let divider = || el().w_full().h(1.).fill(Color::srgb(colors.divider));
         let meta_row = |key: &std::rc::Rc<str>, value: &std::rc::Rc<str>| {
             let value = text(value)
                 .font(type_::LABEL)
-                .color(Color::WHITE)
+                .color(Color::srgb(colors.text_strong))
                 .grow(1.)
                 .min_w(0.);
             row()
@@ -1061,7 +1214,7 @@ pub(super) fn detail_pane_with_size(
                 .child(
                     text(key)
                         .font(type_::LABEL)
-                        .color(Color::srgb(theme::TEXT_MUTED))
+                        .color(Color::srgb(colors.text_muted))
                         .truncate_fade()
                         .w(96.),
                 )
@@ -1130,6 +1283,8 @@ fn viewport(
         )
 }
 fn grid_row(s: &Shell, i: usize) -> El {
+    let th = theme(s);
+    let colors = &th.colors;
     let Layout::Grid(grid) = s.layout() else {
         return el();
     };
@@ -1141,11 +1296,15 @@ fn grid_row(s: &Shell, i: usize) -> El {
     {
         let mut message = col().w_full().h(260.).center().gap(14.);
         if let Some(header) = s.stack.last().and_then(|f| f.headers.get(&0)) {
-            message = message.child(muted(header))
+            message = message.child(muted(th, header))
         }
         return message
             .child(icon(s, &hit.data))
-            .child(text(&hit.data.title).font(type_::BODY).color(Color::WHITE))
+            .child(
+                text(&hit.data.title)
+                    .font(type_::BODY)
+                    .color(Color::srgb(colors.text_strong)),
+            )
             .on_press(activate(0));
     }
     let side = cell_size(s, grid);
@@ -1165,14 +1324,20 @@ fn grid_row(s: &Shell, i: usize) -> El {
             ),
             _ => icon(s, item),
         };
-        let fill = if s.list.index == j {
-            Color::srgb(theme::SELECTION)
+        let cell_selected = s.list.index == j;
+        let fill = if cell_selected {
+            Color::srgb(colors.selection)
         } else {
             Color::TRANSPARENT
         };
+        let glyph = th.selected_icon(glyph, cell_selected, side - 8.);
         line = line.child(
             el().size(side, side)
-                .radius((side * 0.14).clamp(6., 12.))
+                .radius(if th.id == ThemeId::Swiss {
+                    0.
+                } else {
+                    (side * 0.14).clamp(6., 12.)
+                })
                 .fill(fill)
                 .center()
                 .label(item.title.clone())
@@ -1183,7 +1348,7 @@ fn grid_row(s: &Shell, i: usize) -> El {
     if let Some(header) = s.stack.last().and_then(|f| f.headers.get(&range.start)) {
         col()
             .w_full()
-            .child(row().px(20.).h(30.).center_y().child(muted(header)))
+            .child(row().px(20.).h(30.).center_y().child(muted(th, header)))
             .child(line)
     } else {
         line

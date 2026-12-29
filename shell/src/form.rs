@@ -1,5 +1,5 @@
 //! Keep editor state by field ID while the plugin owns values and errors.
-use crate::{Shell, navigation::Layout, theme};
+use crate::{Shell, navigation::Layout, theme::Theme};
 use rune::{
     Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, row, text, text_input, tok::type_,
 };
@@ -168,7 +168,8 @@ impl Shell {
     }
 }
 /// Scrollable field controls and inline validation messages.
-pub(crate) fn body(fields: &Fields) -> El {
+pub(crate) fn body(theme: &Theme, fields: &Fields) -> El {
+    let colors = &theme.colors;
     let mut body = col()
         .key("viewport")
         .grow(1.)
@@ -183,7 +184,7 @@ pub(crate) fn body(fields: &Fields) -> El {
         return body.center().child(
             text(format!("{}?", fields.form.submit_title))
                 .font(type_::TITLE)
-                .color(Color::WHITE),
+                .color(Color::srgb(colors.text_strong)),
         );
     }
     for (i, (f, edit)) in fields.form.fields.iter().zip(&fields.edits).enumerate() {
@@ -194,8 +195,9 @@ pub(crate) fn body(fields: &Fields) -> El {
             .single_line()
             .read_only(picker)
             .grow(1.)
-            .color(Color::WHITE)
-            .placeholder(f.placeholder.clone(), Color::srgb(theme::PLACEHOLDER))
+            .color(Color::srgb(colors.text_strong))
+            .selection_color(Color::srgb(colors.text_selection))
+            .placeholder(f.placeholder.clone(), Color::srgb(colors.placeholder))
             .on_edit_opt(move |s: &mut Shell| s.fields_mut()?.edits.get_mut(i))
             .on_input_key(move |s: &mut Shell, ev, tx| s.form_key(i, ev, tx))
             .on_input_change(move |s: &mut Shell, _| {
@@ -206,19 +208,19 @@ pub(crate) fn body(fields: &Fields) -> El {
                 }
             });
         let border = if f.error.is_some() {
-            theme::ERROR_BORDER
+            colors.error_border
         } else if edit.focused {
-            theme::ACCENT
+            colors.accent
         } else {
-            theme::FIELD_BORDER
+            colors.field_border
         };
         let mut control = row()
             .w_full()
             .h(44.)
             .px(13.)
             .center_y()
-            .radius(8.)
-            .fill(Color::srgb(theme::FIELD))
+            .radius(theme.row_radius)
+            .fill(Color::srgb(colors.field))
             .border(1., Color::srgb(border))
             .child(input);
         if picker {
@@ -226,7 +228,7 @@ pub(crate) fn body(fields: &Fields) -> El {
                 control = control.child(
                     text(label)
                         .font(type_::TITLE)
-                        .color(Color::WHITE)
+                        .color(Color::srgb(colors.text_strong))
                         .w(26.)
                         .on_press(move |s: &mut Shell, tx: &mut Tx| {
                             s.focus_field(i, tx);
@@ -238,13 +240,17 @@ pub(crate) fn body(fields: &Fields) -> El {
         let mut group = col()
             .w_full()
             .gap(7.)
-            .child(text(f.label.clone()).font(type_::BODY).color(Color::WHITE))
+            .child(
+                text(f.label.clone())
+                    .font(type_::BODY)
+                    .color(Color::srgb(colors.text_strong)),
+            )
             .child(control);
         if let Some(error) = &f.error {
             group = group.child(
                 text(error.clone())
                     .font(type_::LABEL)
-                    .color(Color::srgb(theme::ERROR))
+                    .color(Color::srgb(colors.error))
                     .wrap_anywhere(),
             );
         }
