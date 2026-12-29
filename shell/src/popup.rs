@@ -21,20 +21,6 @@ fn subtitle(meeting: &Reminder) -> String {
     format!("Starts at {:02}:{:02}{detail}", t.hour, t.minute)
 }
 
-fn click_handler(
-    shell: Option<AppHandle<Shell>>,
-    key: ItemKey,
-    choice: Option<ItemKey>,
-) -> TxHandler {
-    TxHandler::any(move |_tx| {
-        if let Some(shell) = &shell {
-            let key = key.clone();
-            let choice = choice.clone();
-            shell.update(move |s, tx| s.reminder_action(key, choice, tx));
-        }
-    })
-}
-
 fn button(key: String, label: String, primary: bool, busy: bool, handler: TxHandler) -> El {
     let (fill, foreground) = match (primary, busy) {
         (true, false) => (theme::ACCENT, theme::ON_ACCENT),
@@ -83,36 +69,31 @@ where
         .hit()
         .scroll_x()
         .scroll_x_wheel(true);
-    if meeting.links.len() == 1 {
-        let (destination, _) = &meeting.links[0];
-        joins = joins.child(
-            button(
-                "reminder-join".into(),
-                if busy {
-                    "Opening\u{2026}".into()
-                } else {
-                    "Join meeting".into()
-                },
-                true,
-                busy,
-                action(Some(destination.clone())),
-            )
-            .grow(1.),
+    let single = meeting.links.len() == 1;
+    for (i, (destination, label)) in meeting.links.iter().enumerate() {
+        let key = if single {
+            "reminder-join".into()
+        } else {
+            format!("reminder-join-{i}")
+        };
+        let join_label = match (single, busy) {
+            (true, true) => "Opening\u{2026}".into(),
+            (true, false) => "Join meeting".into(),
+            (false, _) => label.clone(),
+        };
+        let join = button(
+            key,
+            join_label,
+            single,
+            busy,
+            action(Some(destination.clone())),
         );
-    } else {
-        for (i, (destination, label)) in meeting.links.iter().enumerate() {
-            joins = joins.child(
-                button(
-                    format!("reminder-join-{i}"),
-                    label.clone(),
-                    false,
-                    busy,
-                    action(Some(destination.clone())),
-                )
-                .w(if meeting.links.len() == 3 { 101. } else { 148. })
-                .shrink_by(0.),
-            );
-        }
+        joins = joins.child(if single {
+            join.grow(1.)
+        } else {
+            join.w(if meeting.links.len() == 3 { 101. } else { 148. })
+                .shrink_by(0.)
+        });
     }
     let mut card = col()
         .key("reminder-card")
@@ -164,12 +145,11 @@ where
 }
 
 /// Overlay state for the one meeting currently being offered.
-#[derive(Default)]
 pub(crate) struct Popup {
     meeting: Option<Reminder>,
     busy: bool,
     failed: bool,
-    shell: Option<AppHandle<Shell>>,
+    shell: AppHandle<Shell>,
 }
 
 impl Popup {
@@ -189,8 +169,10 @@ impl Popup {
                 .margin(16.)
                 .options(options),
             Popup {
-                shell: Some(shell),
-                ..Self::default()
+                meeting: None,
+                busy: false,
+                failed: false,
+                shell,
             },
         )
     }
@@ -202,7 +184,13 @@ impl Popup {
         let shell = self.shell.clone();
         let key = meeting.key.clone();
         card(meeting, self.busy, self.failed, move |choice| {
-            click_handler(shell.clone(), key.clone(), choice)
+            let shell = shell.clone();
+            let key = key.clone();
+            TxHandler::any(move |_tx| {
+                let key = key.clone();
+                let choice = choice.clone();
+                shell.update(move |s, tx| s.reminder_action(key, choice, tx));
+            })
         })
     }
 

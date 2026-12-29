@@ -164,29 +164,31 @@ impl Config {
                                 reminder_seconds: Option<String>,
                             }
                             match decode::<ReminderSettings>("calendar", settings, &mut config) {
-                                Some(settings) => {
-                                    if let Some(value) = &settings.reminder_seconds {
-                                        match calendar_reminder_seconds(value) {
-                                            Some(seconds) => {
-                                                config.calendar_reminder_seconds = seconds;
-                                            }
-                                            None => {
-                                                config.section_error(
-                                                    "calendar",
-                                                    format!(
-                                                        "[plugins.calendar] reminder_seconds must be one of {}",
-                                                        CALENDAR_REMINDER_OPTIONS
-                                                            .iter()
-                                                            .map(|(value, _, _)| *value)
-                                                            .collect::<Vec<_>>()
-                                                            .join(", ")
-                                                    ),
-                                                );
-                                                config.disabled.insert("calendar".into());
-                                            }
+                                Some(ReminderSettings {
+                                    reminder_seconds: Some(value),
+                                }) => {
+                                    match CALENDAR_REMINDER_OPTIONS
+                                        .iter()
+                                        .find(|(stored, _, _)| *stored == value)
+                                    {
+                                        Some((_, _, seconds)) => {
+                                            config.calendar_reminder_seconds = *seconds;
+                                        }
+                                        None => {
+                                            config.section_error(
+                                                "calendar",
+                                                format!(
+                                                    "[plugins.calendar] reminder_seconds must be one of {}",
+                                                    CALENDAR_REMINDER_OPTIONS
+                                                        .map(|(value, _, _)| value)
+                                                        .join(", ")
+                                                ),
+                                            );
+                                            config.disabled.insert("calendar".into());
                                         }
                                     }
                                 }
+                                Some(_) => {}
                                 None => {
                                     config.disabled.insert("calendar".into());
                                 }
@@ -308,14 +310,6 @@ pub(crate) const CALENDAR_REMINDER_OPTIONS: [(&str, &str, Option<u64>); 7] = [
     ("300", "5 min", Some(300)),
     ("600", "10 min", Some(600)),
 ];
-
-/// Parse a stored reminder lead: Some(None) is off, outer None is invalid.
-pub(crate) fn calendar_reminder_seconds(value: &str) -> Option<Option<u64>> {
-    CALENDAR_REMINDER_OPTIONS
-        .iter()
-        .find(|(stored, _, _)| *stored == value)
-        .map(|(_, _, seconds)| *seconds)
-}
 
 fn valid_shortcut(spec: &str) -> bool {
     spec.parse::<rune::Shortcut>()
