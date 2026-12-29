@@ -1,7 +1,7 @@
 use crate::{ItemRef, Query, atomic::write_atomic_private};
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs, io,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
@@ -18,20 +18,20 @@ pub const PREFIX_CREDIT_MIN_CHARS: usize = 3;
 pub const MAX_USAGE_ENTRIES: usize = 1_024;
 pub const MAX_AFFINITY_ENTRIES: usize = 2_048;
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Decayed {
     score: f64,
     at_unix_secs: u64,
 }
 
 impl Decayed {
+    fn valid(&self) -> bool {
+        self.score.is_finite() && self.score > 0.0
+    }
+
     fn value_at(&self, now_unix_secs: u64, half_life_secs: f64) -> f64 {
-        if !self.score.is_finite() || self.score <= 0.0 {
-            return 0.0;
-        }
         let age = now_unix_secs.saturating_sub(self.at_unix_secs) as f64;
-        let value = self.score * (-age / half_life_secs).exp2();
-        if value.is_finite() { value } else { 0.0 }
+        self.score * (-age / half_life_secs).exp2()
     }
 
     fn bump(&mut self, now_unix_secs: u64, half_life_secs: f64, cap: f64) {
@@ -59,18 +59,14 @@ fn normalize_affinity_query(raw: &str) -> Option<String> {
         .then_some(normalized)
 }
 
-#[derive(serde::Deserialize)]
-struct PersistedV2 {
-    version: u32,
-    usage: HashMap<ItemRef, Decayed>,
-    affinity: HashMap<String, HashMap<ItemRef, Decayed>>,
-}
+type Entries = HashMap<ItemRef, Decayed>;
 
-#[derive(serde::Serialize)]
-struct PersistedV2Ref<'a> {
+/// The bounded live history is also the v2 file format.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct History {
     version: u32,
-    usage: &'a HashMap<ItemRef, Decayed>,
-    affinity: &'a HashMap<String, HashMap<ItemRef, Decayed>>,
+    usage: Entries,
+    affinity: HashMap<String, Entries>,
 }
 
 #[derive(serde::Deserialize)]
@@ -82,96 +78,101 @@ struct LegacyEntry {
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 enum OnDisk {
-    V2(PersistedV2),
+    V2(History),
     V1(HashMap<ItemRef, LegacyEntry>),
 }
 
-fn sanitize_v2(
-    persisted: PersistedV2,
-) -> (
-    HashMap<ItemRef, Decayed>,
-    HashMap<String, HashMap<ItemRef, Decayed>>,
-) {
-    let usage = persisted
-        .usage
-        .into_iter()
-        .filter(|(_, decayed)| decayed.score.is_finite() && decayed.score > 0.0)
-        .collect();
-    let mut affinity: HashMap<String, HashMap<ItemRef, Decayed>> = HashMap::new();
-    for (raw_query, inner) in persisted.affinity {
-        let Some(query) = normalize_affinity_query(&raw_query) else {
-            continue;
+impl History {
+    fn load(bytes: &[u8]) -> Self {
+        let mut history = Self {
+            version: 2,
+            usage: HashMap::new(),
+            affinity: HashMap::new(),
         };
-        let map = affinity.entry(query).or_default();
-        for (item, mut decayed) in inner {
-            if !decayed.score.is_finite() || decayed.score <= 0.0 {
-                continue;
+        match serde_json::from_slice(bytes) {
+            Ok(OnDisk::V2(saved)) if saved.version == 2 => {
+                history.usage = saved.usage;
+                for (raw, items) in saved.affinity {
+                    let Some(query) = normalize_affinity_query(&raw) else {
+                        continue;
+                    };
+                    let scores = history.affinity.entry(query).or_default();
+                    for (item, mut score) in items {
+                        if !score.valid() {
+                            continue;
+                        }
+                        score.score = score.score.min(AFFINITY_SCORE_CAP);
+                        // Case variants may collapse onto the same (query, item).
+                        let best = scores.entry(item).or_insert(score);
+                        if cmp_decayed(&score, best, AFFINITY_HALF_LIFE_SECS).is_gt() {
+                            *best = score;
+                        }
+                    }
+                }
+                history.affinity.retain(|_, items| !items.is_empty());
             }
-            decayed.score = decayed.score.min(AFFINITY_SCORE_CAP);
-            let keep_existing = map.get(&item).is_some_and(|existing| {
-                cmp_decayed(&decayed, existing, AFFINITY_HALF_LIFE_SECS) != Ordering::Greater
-            });
-            if !keep_existing {
-                map.insert(item, decayed);
+            Ok(OnDisk::V1(legacy)) => {
+                for (item, entry) in legacy {
+                    history.usage.insert(
+                        item,
+                        Decayed {
+                            score: entry.count as f64,
+                            at_unix_secs: entry.last_used_unix_secs,
+                        },
+                    );
+                }
+            }
+            _ => return history,
+        }
+        history.usage.retain(|_, score| score.valid());
+        history.trim();
+        history
+    }
+
+    fn trim(&mut self) {
+        if self.usage.len() > MAX_USAGE_ENTRIES {
+            let rows = self.usage.iter().map(|(item, score)| ("", item, score));
+            for (_, item) in excess(rows, MAX_USAGE_ENTRIES, GLOBAL_HALF_LIFE_SECS) {
+                self.usage.remove(&item);
             }
         }
+        if self.affinity.values().map(Entries::len).sum::<usize>() > MAX_AFFINITY_ENTRIES {
+            let rows = self.affinity.iter().flat_map(|(q, items)| {
+                items
+                    .iter()
+                    .map(move |(item, score)| (q.as_str(), item, score))
+            });
+            for (q, item) in excess(rows, MAX_AFFINITY_ENTRIES, AFFINITY_HALF_LIFE_SECS) {
+                if let Some(items) = self.affinity.get_mut(&q) {
+                    items.remove(&item);
+                }
+            }
+            self.affinity.retain(|_, items| !items.is_empty());
+        }
     }
-    affinity.retain(|_, inner| !inner.is_empty());
-    (usage, affinity)
 }
 
-fn evict_usage(entries: &mut HashMap<ItemRef, Decayed>) {
-    if entries.len() <= MAX_USAGE_ENTRIES {
-        return;
-    }
-    let mut ranked: Vec<(&ItemRef, &Decayed)> = entries.iter().collect();
-    ranked.select_nth_unstable_by(MAX_USAGE_ENTRIES - 1, |a, b| {
-        cmp_decayed(b.1, a.1, GLOBAL_HALF_LIFE_SECS)
-            .then_with(|| a.0.plugin.0.cmp(b.0.plugin.0))
-            .then_with(|| a.0.key.as_str().cmp(b.0.key.as_str()))
+// Called only over capacity. A normal activation evicts just one entry.
+fn excess<'a>(
+    rows: impl Iterator<Item = (&'a str, &'a ItemRef, &'a Decayed)>,
+    limit: usize,
+    half_life: f64,
+) -> Vec<(String, ItemRef)> {
+    let mut ranked: Vec<_> = rows.collect();
+    ranked.select_nth_unstable_by(limit, |&(qa, a, x), &(qb, b, y)| {
+        cmp_decayed(y, x, half_life)
+            .then_with(|| (qa, a.plugin.0, a.key.as_str()).cmp(&(qb, b.plugin.0, b.key.as_str())))
     });
-    ranked.truncate(MAX_USAGE_ENTRIES);
-    let keep: HashSet<ItemRef> = ranked.into_iter().map(|(item, _)| item.clone()).collect();
-    entries.retain(|item, _| keep.contains(item));
-}
-
-/// Keep only the top MAX_AFFINITY_ENTRIES (query, item) pairs by decayed
-/// value (key tie-break), pruning empty inner maps. No-op without sorting
-/// when already within the cap.
-fn evict_affinity(affinity: &mut HashMap<String, HashMap<ItemRef, Decayed>>) {
-    if affinity.values().map(HashMap::len).sum::<usize>() <= MAX_AFFINITY_ENTRIES {
-        return;
-    }
-    let mut ranked: Vec<(&String, &ItemRef, &Decayed)> = affinity
+    ranked[limit..]
         .iter()
-        .flat_map(|(query, inner)| {
-            inner
-                .iter()
-                .map(move |(item, decayed)| (query, item, decayed))
-        })
-        .collect();
-    ranked.select_nth_unstable_by(MAX_AFFINITY_ENTRIES - 1, |a, b| {
-        cmp_decayed(b.2, a.2, AFFINITY_HALF_LIFE_SECS)
-            .then_with(|| a.0.cmp(b.0))
-            .then_with(|| a.1.plugin.0.cmp(b.1.plugin.0))
-            .then_with(|| a.1.key.as_str().cmp(b.1.key.as_str()))
-    });
-    ranked.truncate(MAX_AFFINITY_ENTRIES);
-    let mut keep: HashMap<String, HashSet<ItemRef>> = HashMap::new();
-    for (query, item, _) in ranked {
-        keep.entry(query.clone()).or_default().insert(item.clone());
-    }
-    affinity.retain(|query, inner| {
-        inner.retain(|item, _| keep.get(query).is_some_and(|items| items.contains(item)));
-        !inner.is_empty()
-    });
+        .map(|&(q, item, _)| (q.to_owned(), item.clone()))
+        .collect()
 }
 
 /// Persistent usage history owned by the shell.
 pub struct Frecency {
     path: PathBuf,
-    entries: HashMap<ItemRef, Decayed>,
-    affinity: HashMap<String, HashMap<ItemRef, Decayed>>,
+    history: History,
     cached: Option<(u64, Arc<FrecencySnapshot>)>,
     next: AtomicU64,
     committed: Arc<Mutex<u64>>,
@@ -200,11 +201,7 @@ impl FrecencySnapshot {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.usage.is_empty()
-            && self
-                .affinity
-                .values()
-                .all(std::collections::HashMap::is_empty)
+        self.usage.is_empty() && self.affinity.is_empty()
     }
 
     pub fn usage_len(&self) -> usize {
@@ -223,30 +220,21 @@ impl FrecencySnapshot {
         let Some(normalized) = normalize_affinity_query(query.as_str()) else {
             return HashMap::new();
         };
-        let mut affinities: HashMap<ItemRef, f64> = self
-            .affinity
-            .get(&normalized)
-            .map(|inner| {
-                inner
-                    .iter()
-                    .map(|(item, score)| (item.clone(), *score))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let query_chars = normalized.chars().count();
-        if query_chars >= PREFIX_CREDIT_MIN_CHARS {
-            for (stored_query, inner) in &self.affinity {
-                if stored_query.len() > normalized.len() && stored_query.starts_with(&normalized) {
-                    let diff = stored_query.chars().count() - query_chars;
-                    let factor = (-(diff as f64)).exp2() * 0.5;
-                    for (item, score) in inner {
-                        let credited = score * factor;
-                        let entry = affinities.entry(item.clone()).or_insert(credited);
-                        if credited > *entry {
-                            *entry = credited;
-                        }
-                    }
-                }
+        let mut affinities = self.affinity.get(&normalized).cloned().unwrap_or_default();
+        if normalized.chars().count() < PREFIX_CREDIT_MIN_CHARS {
+            return affinities;
+        }
+        for (stored, scores) in &self.affinity {
+            let Some(extra) = stored.strip_prefix(&normalized) else {
+                continue;
+            };
+            if extra.is_empty() {
+                continue;
+            }
+            let factor = (-(extra.chars().count() as f64)).exp2() * 0.5;
+            for (item, score) in scores {
+                let best = affinities.entry(item.clone()).or_default();
+                *best = best.max(score * factor);
             }
         }
         affinities
@@ -280,35 +268,10 @@ impl Frecency {
     /// Treat inaccessible or malformed history as a fresh start.
     pub fn load(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let (mut entries, mut affinity) = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<OnDisk>(&bytes).ok())
-            .map(|disk| match disk {
-                OnDisk::V2(persisted) if persisted.version == 2 => sanitize_v2(persisted),
-                OnDisk::V2(_) => (HashMap::new(), HashMap::new()),
-                OnDisk::V1(legacy) => (
-                    legacy
-                        .into_iter()
-                        .filter_map(|(item, entry)| {
-                            (entry.count > 0).then_some((
-                                item,
-                                Decayed {
-                                    score: entry.count as f64,
-                                    at_unix_secs: entry.last_used_unix_secs,
-                                },
-                            ))
-                        })
-                        .collect(),
-                    HashMap::new(),
-                ),
-            })
-            .unwrap_or_default();
-        evict_usage(&mut entries);
-        evict_affinity(&mut affinity);
+        let history = History::load(&fs::read(&path).unwrap_or_default());
         Self {
             path,
-            entries,
-            affinity,
+            history,
             cached: None,
             next: AtomicU64::new(1),
             committed: Default::default(),
@@ -318,58 +281,43 @@ impl Frecency {
     /// Update usage in memory without touching the filesystem.
     pub fn record(&mut self, item: &ItemRef, query: Option<&Query>, now_unix_secs: u64) {
         self.cached = None;
-        let entry = self.entries.entry(item.clone()).or_insert(Decayed {
-            score: 0.0,
-            at_unix_secs: now_unix_secs,
-        });
-        entry.bump(now_unix_secs, GLOBAL_HALF_LIFE_SECS, f64::INFINITY);
+        self.history.usage.entry(item.clone()).or_default().bump(
+            now_unix_secs,
+            GLOBAL_HALF_LIFE_SECS,
+            f64::INFINITY,
+        );
 
-        if let Some(normalized) = query.and_then(|query| normalize_affinity_query(query.as_str())) {
-            let inhibition = (-1.5_f64).exp2();
-            self.affinity.retain(|stored_query, inner| {
-                if stored_query == &normalized || stored_query.starts_with(&normalized) {
-                    inner.retain(|other, decayed| {
+        if let Some(query) = query.and_then(|q| normalize_affinity_query(q.as_str())) {
+            let affinity = &mut self.history.affinity;
+            affinity.retain(|stored, items| {
+                if stored.starts_with(&query) {
+                    items.retain(|other, score| {
                         if other == item {
                             return true;
                         }
-                        let inhibited =
-                            decayed.value_at(now_unix_secs, AFFINITY_HALF_LIFE_SECS) * inhibition;
-                        if inhibited <= 0.0 || !inhibited.is_finite() {
-                            return false;
-                        }
-                        decayed.score = inhibited;
-                        decayed.at_unix_secs = now_unix_secs;
-                        true
+                        score.score = score.value_at(now_unix_secs, AFFINITY_HALF_LIFE_SECS)
+                            * (-1.5_f64).exp2();
+                        score.at_unix_secs = now_unix_secs;
+                        score.valid()
                     });
                 }
-                !inner.is_empty()
+                !items.is_empty()
             });
-            let entry = self
-                .affinity
-                .entry(normalized)
+            affinity
+                .entry(query)
                 .or_default()
                 .entry(item.clone())
-                .or_insert(Decayed {
-                    score: 0.0,
-                    at_unix_secs: now_unix_secs,
-                });
-            entry.bump(now_unix_secs, AFFINITY_HALF_LIFE_SECS, AFFINITY_SCORE_CAP);
+                .or_default()
+                .bump(now_unix_secs, AFFINITY_HALF_LIFE_SECS, AFFINITY_SCORE_CAP);
         }
-        evict_usage(&mut self.entries);
-        evict_affinity(&mut self.affinity);
+        self.history.trim();
     }
 
     /// Serialize on the caller's thread. Move the resulting save to a worker for disk I/O.
     pub fn pending_save(&self) -> io::Result<PendingSave> {
-        // Load and record keep the live maps within caps, so serialize them
-        // in place below: no sorting or cloning on the save path.
         Ok(PendingSave {
             path: self.path.clone(),
-            bytes: serde_json::to_vec(&PersistedV2Ref {
-                version: 2,
-                usage: &self.entries,
-                affinity: &self.affinity,
-            })?,
+            bytes: serde_json::to_vec(&self.history)?,
             sequence: self.next.fetch_add(1, AtomicOrdering::Relaxed),
             committed: self.committed.clone(),
         })
@@ -390,26 +338,23 @@ impl Frecency {
 
     /// Evaluate decayed usage and affinity at an instant, omitting non-positive scores.
     pub fn snapshot(&self, now_unix_secs: u64) -> FrecencySnapshot {
-        let usage = self
-            .entries
-            .iter()
-            .filter_map(|(item, decayed)| {
-                let value = decayed.value_at(now_unix_secs, GLOBAL_HALF_LIFE_SECS);
-                (value > 0.0).then_some((item.clone(), value))
-            })
-            .collect();
+        let scores = |items: &Entries, half_life| -> HashMap<_, _> {
+            items
+                .iter()
+                .filter_map(|(item, score)| {
+                    let value = score.value_at(now_unix_secs, half_life);
+                    (value > 0.0).then(|| (item.clone(), value))
+                })
+                .collect()
+        };
+        let usage = scores(&self.history.usage, GLOBAL_HALF_LIFE_SECS);
         let affinity = self
+            .history
             .affinity
             .iter()
-            .filter_map(|(query, inner)| {
-                let scores: HashMap<ItemRef, f64> = inner
-                    .iter()
-                    .filter_map(|(item, decayed)| {
-                        let value = decayed.value_at(now_unix_secs, AFFINITY_HALF_LIFE_SECS);
-                        (value > 0.0).then_some((item.clone(), value))
-                    })
-                    .collect();
-                (!scores.is_empty()).then_some((query.clone(), scores))
+            .filter_map(|(query, items)| {
+                let values = scores(items, AFFINITY_HALF_LIFE_SECS);
+                (!values.is_empty()).then(|| (query.clone(), values))
             })
             .collect();
         FrecencySnapshot { usage, affinity }
