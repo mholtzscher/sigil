@@ -10,6 +10,17 @@ use std::{
 /// Retries name collisions and removes the temporary file on failure.
 /// This blocks on filesystem I/O; call it on a worker thread.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_inner(path, bytes, false)
+}
+
+/// Like [`write_atomic`], but creates the temporary file with mode `0600` on
+/// Unix so the contents stay owner-only from creation, before any bytes are
+/// written. Other callers keep the default permissions.
+pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_inner(path, bytes, true)
+}
+
+fn write_atomic_inner(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a file path"))?;
@@ -21,7 +32,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         if tmp == path {
             continue;
         }
-        match fs::File::create_new(&tmp) {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
             Ok(file) => break (tmp, file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),

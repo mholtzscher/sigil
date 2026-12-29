@@ -221,6 +221,7 @@ impl Shell {
                         key: data.key.clone(),
                     },
                     data: Arc::new(data),
+                    stratum: Stratum::Normal,
                     score: i64::MAX,
                 }
             })
@@ -395,6 +396,7 @@ impl Shell {
                 Hit {
                     item,
                     data: Arc::new(data),
+                    stratum: Stratum::Normal,
                     score: i64::MAX,
                 },
             );

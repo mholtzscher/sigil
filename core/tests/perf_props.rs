@@ -100,6 +100,7 @@ fn shared_scores_follow_history() {
                         plugin: PluginId("p"),
                         key: key.into(),
                     },
+                    None,
                     now,
                 );
             }
@@ -130,9 +131,9 @@ fn shared_scores_preserve_same_minute_recency() {
         plugin: PluginId("p"),
         key: "z".into(),
     };
-    history.record(&older, 121);
+    history.record(&older, None, 121);
     history.snapshot_shared(121);
-    history.record(&newer, 135);
+    history.record(&newer, None, 135);
     let scores = history.snapshot_shared(140);
-    assert!(scores[&newer] > scores[&older]);
+    assert!(scores.usage(&newer) > scores.usage(&older));
 }

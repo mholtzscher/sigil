@@ -662,7 +662,7 @@ fn staged_restart_first_on_empty_query() {
         let restart = item("update/restart");
         let mut history = Frecency::load(s.workers.data_dir().join("history.json"));
         // A future timestamp keeps scores independent of wall-clock decay.
-        history.record(&item("quit"), u64::MAX);
+        history.record(&item("quit"), None, u64::MAX);
         s.history = Some(history);
         // Select a regular row before staging so the pin must preserve selection.
         for edit in [ClearOffer, Stage(1)].into_iter().chain(edits) {
@@ -714,7 +714,7 @@ fn staged_restart_first_on_empty_query() {
                         assert_ne!(rt.state.list.selected().unwrap().item, restart);
                     }
                 }
-                UseRestart => s.history.as_mut().unwrap().record(&restart, u64::MAX),
+                UseRestart => s.history.as_mut().unwrap().record(&restart, None, u64::MAX),
             }
             if !editing {
                 rt.state.publish_sigil();

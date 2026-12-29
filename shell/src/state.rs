@@ -59,6 +59,7 @@ mod tests {
                 plugin: PluginId("test"),
                 key: name.into(),
             },
+            stratum: Stratum::Normal,
             score: 0,
             data: Item::new(name, name, action.clone()).action(action).into(),
         }

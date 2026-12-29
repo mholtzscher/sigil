@@ -68,15 +68,21 @@ fn fuzzy_keywords_suggestions_and_stable_ties() {
             &Default::default(),
             10,
         );
+        // Suggested stratum dominates catalog matches regardless of score;
+        // within Normal, exact title ties break by plugin then key, and the
+        // halved keyword score ranks below a real title match.
         assert_eq!(
             hits.iter().map(|h| h.item.key.as_str()).collect::<Vec<_>>(),
-            ["suggest", "a", "z", "b", "kw", "free"]
+            ["suggest", "free", "a", "z", "b", "kw"]
         );
-        assert!(hits[3].score > hits[4].score);
+        assert_eq!(hits[0].stratum, Stratum::Suggested);
+        assert_eq!(hits[1].stratum, Stratum::Suggested);
+        assert!(hits[2..].iter().all(|h| h.stratum == Stratum::Normal));
+        assert!(hits[2].score > hits[5].score);
     }
 }
 #[test]
-fn empty_query_uses_positive_history_and_limit() {
+fn empty_query_shows_all_used_first_then_unused_alphabetically() {
     let c = Catalogs::default();
     c.publish(
         A,
@@ -89,13 +95,18 @@ fn empty_query_uses_positive_history_and_limit() {
     );
     let f = FrecencySnapshot::from([(id("x"), 1.001), (id("y"), 1.), (id("z"), 1.)]);
     let run = |limit| {
-        search(&c.snapshot(), vec![], &Query::new(""), &f, limit)
-            .into_iter()
-            .map(|h| h.item)
-            .collect::<Vec<_>>()
+        let hits = search(&c.snapshot(), vec![], &Query::new(""), &f, limit);
+        assert!(
+            hits.iter().all(|h| h.stratum == Stratum::Normal),
+            "empty query stratum"
+        );
+        hits.into_iter().map(|h| h.item).collect::<Vec<_>>()
     };
-    assert_eq!(run(10), [id("x"), id("z"), id("y")]);
+    // Used items first by descending usage (x, then Alpha/Beta tie at 1.0),
+    // then every unused catalog item alphabetically by title, up to limit.
+    assert_eq!(run(10), [id("x"), id("z"), id("y"), id("never")]);
     assert_eq!(run(2), [id("x"), id("z")]);
+    assert_eq!(run(0), Vec::<ItemRef>::new());
 }
 #[test]
 fn publication_is_scoped_and_snapshots_are_stable() {
@@ -413,11 +424,13 @@ fn history_recovers_round_trips_and_decays() {
     let old = id("/one/two");
     let new = id("new");
     assert_eq!(serde_json::to_string(&old).unwrap(), r#""a//one/two""#);
-    history.record(&old, 0);
-    history.record(&old, 0);
+    history.record(&old, None, 0);
+    history.record(&old, None, 0);
+    history.record(&old, None, 0);
+    history.record(&old, None, 0);
     let stale = history.pending_save().unwrap();
-    let now = 6 * 86400;
-    history.record(&new, now);
+    let now = 10 * 86400;
+    history.record(&new, None, now);
     let newest = history.pending_save().unwrap();
     std::thread::spawn(move || newest.write())
         .join()
@@ -425,8 +438,10 @@ fn history_recovers_round_trips_and_decays() {
         .unwrap();
     stale.write().unwrap();
     let scores = Frecency::load(&path).snapshot(now);
-    assert_eq!(scores[&old], 0.5);
-    assert_eq!(scores[&new], 1.);
+    // 4 launches decayed over one 10-day half-life: 4 * 0.5 = 2.
+    assert_eq!(scores.usage(&old), 2.);
+    assert_eq!(scores.usage(&new), 1.);
+    assert!(scores.query_affinities(&Query::new("cal")).is_empty());
     assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
 }
 
@@ -524,21 +539,46 @@ fn empty_query_lists_commands_after_used_items() {
     .unwrap();
     registry.start();
     let run = |history, limit| {
-        registry.search_job(Query::new(""), history, limit)()
-            .into_iter()
-            .map(|hit| hit.item.key.as_str().to_owned())
+        let hits = registry.search_job(Query::new(""), history, limit)();
+        assert!(
+            hits.iter().all(|hit| hit.stratum == Stratum::Normal),
+            "empty query stratum"
+        );
+        hits.into_iter()
+            .map(|hit| {
+                format!(
+                    "{}:{}:{}",
+                    hit.item.plugin,
+                    hit.item.key.as_str(),
+                    hit.data.title
+                )
+            })
             .collect::<Vec<_>>()
     };
+    // Show-all: with no history every item (live catalog entries and commands)
+    // appears alphabetically by title, then plugin id, then key.
     assert_eq!(
         run(Default::default(), 10),
-        ["command/Alpha", "command/Zulu"]
+        [
+            "b:command/Alpha:Alpha",
+            "b:live:Alpha",
+            "a:command/Zulu:Zulu",
+            "a:live:Zulu",
+        ]
     );
+    // Used items rise first by descending usage; the remaining unused items
+    // (commands included) follow alphabetically.
     let history = FrecencySnapshot::from([(id("live"), 2.), (id("command/Zulu"), 1.)]);
     assert_eq!(
         run(history.clone(), 10),
-        ["live", "command/Zulu", "command/Alpha"]
+        [
+            "a:live:Zulu",
+            "a:command/Zulu:Zulu",
+            "b:command/Alpha:Alpha",
+            "b:live:Alpha",
+        ]
     );
-    assert_eq!(run(history, 2), ["live", "command/Zulu"]);
+    assert_eq!(run(history, 2), ["a:live:Zulu", "a:command/Zulu:Zulu"]);
 }
 
 #[test]

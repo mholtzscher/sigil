@@ -363,6 +363,7 @@ pub fn rows(meetings: &[Meeting], query: &Query, now: i64) -> Vec<Hit> {
                     key: m.key.clone(),
                 },
                 data: data.into(),
+                stratum: sigil_core::Stratum::Normal,
                 score: 0,
             })
         })
