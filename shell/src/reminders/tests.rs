@@ -1,10 +1,11 @@
 use super::*;
+use crate::calendar::Calendar;
 use tear_pbt::prelude::*;
 
 const BASE: i64 = 1_760_000_000;
 
-fn meeting(id: &str, start: i64, end: i64) -> Reminder {
-    let events = vec![sigil_calendar::Event {
+fn event(id: &str, start: i64, end: i64) -> sigil_calendar::Event {
+    sigil_calendar::Event {
         id: id.into(),
         title: id.into(),
         start,
@@ -14,23 +15,20 @@ fn meeting(id: &str, start: i64, end: i64) -> Reminder {
         declined: false,
         url: Some("https://zoom.us/j/123456789".into()),
         location: None,
-        notes: Some("https://meet.google.com/abc-defg-hij".into()),
-    }];
-    let meeting = sigil_calendar::select(events, start - 1_000, &[])
-        .into_iter()
-        .next()
-        .expect("one meeting");
-    Reminder {
-        title: meeting.title.clone(),
-        start: meeting.start,
-        end: meeting.end,
-        key: meeting.key.clone(),
-        links: meeting.labeled_destinations(),
-        identity: meeting.identity(),
+        notes: None,
     }
 }
 
-fn meetings() -> Vec<Reminder> {
+fn meeting(id: &str, start: i64, end: i64) -> Meeting {
+    let mut event = event(id, start, end);
+    event.notes = Some("https://meet.google.com/abc-defg-hij".into());
+    sigil_calendar::select(vec![event], start - 1_000, &[])
+        .into_iter()
+        .next()
+        .expect("one meeting")
+}
+
+fn meetings() -> Vec<Meeting> {
     vec![
         meeting("Alpha", BASE + 600, BASE + 2400),
         meeting("Beta", BASE + 660, BASE + 2460),
@@ -38,36 +36,73 @@ fn meetings() -> Vec<Reminder> {
     ]
 }
 
+fn subset(meets: &[Meeting], mask: u64) -> Vec<Meeting> {
+    meets
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| mask & (1u64 << i) != 0)
+        .map(|(_, m)| m.clone())
+        .collect()
+}
+
+/// Fixture calendar (no network) with 30-minute meetings at `start`.
+fn fixture_calendar(specs: &[(&str, i64)]) -> std::sync::Arc<Calendar> {
+    Calendar::fixture(
+        specs
+            .iter()
+            .map(|(id, start)| event(id, *start, start + 1800))
+            .collect(),
+    )
+}
+
 fn title(r: &Reminders) -> Option<String> {
     r.displayed.as_ref().map(|s| s.meeting.title.clone())
+}
+
+/// Evaluate one poll and report what is displayed afterwards.
+fn shown(r: &mut Reminders, meetings: &[Meeting], now: f64, lead: Option<u64>) -> Option<String> {
+    r.evaluate(now, lead, meetings);
+    title(r)
 }
 
 #[test]
 fn thirty_second_boundary_and_expiry() {
     let meets = meetings();
-    let mut r = Reminders {
-        snapshot: meets.clone(),
-        ..Default::default()
-    };
-    let due = due_at(&meets[0], 30);
-    assert!(!r.evaluate(due - 0.5, true, Some(30)), "before due");
-    assert_eq!(r.wake, Some(due), "wake at due");
-    assert!(r.evaluate(due, true, Some(30)), "at due shows");
+    let mut r = Reminders::default();
+    // Independent of the code under test: Alpha starts at BASE+600 and
+    // expires at BASE+900 (start+300); Beta expires at BASE+960.
+    let (due, alpha_end, beta_end) = (
+        (BASE + 570) as f64,
+        (BASE + 900) as f64,
+        (BASE + 960) as f64,
+    );
+    assert_eq!(
+        r.evaluate(due - 0.5, Some(30), &meets),
+        (false, Some(due)),
+        "before due"
+    );
+    assert_eq!(
+        r.evaluate(due, Some(30), &meets),
+        (true, Some(alpha_end)),
+        "at due shows"
+    );
     assert_eq!(title(&r).as_deref(), Some("Alpha"));
-    assert_eq!(r.wake, Some(expiry(&meets[0])), "wake at expiry");
-    assert!(
-        !r.evaluate(expiry(&meets[0]) - 0.5, true, Some(30)),
+    assert_eq!(
+        r.evaluate(alpha_end - 0.5, Some(30), &meets),
+        (false, Some(alpha_end)),
         "before expiry"
     );
     // At Alpha's expiry it settles and Beta (due earlier) takes over.
-    assert!(
-        r.evaluate(expiry(&meets[0]), true, Some(30)),
+    assert_eq!(
+        r.evaluate(alpha_end, Some(30), &meets),
+        (true, Some(beta_end)),
         "expiry reveals next"
     );
     assert_eq!(title(&r).as_deref(), Some("Beta"));
-    assert!(r.is_settled(&meets[0].identity), "expired settles");
-    assert!(
-        !r.evaluate(expiry(&meets[0]) + 1., true, Some(30)),
+    assert!(r.is_settled(&meets[0].identity()), "expired settles");
+    assert_eq!(
+        r.evaluate(alpha_end + 1., Some(30), &meets),
+        (false, Some(beta_end)),
         "next stays"
     );
 }
@@ -75,36 +110,44 @@ fn thirty_second_boundary_and_expiry() {
 #[test]
 fn transient_loss_reshows_but_settled_stays() {
     let meets = meetings();
-    let mut r = Reminders {
-        snapshot: meets.clone(),
-        ..Default::default()
-    };
-    let now = due_at(&meets[1], 60) + 1.;
-    assert!(r.evaluate(now, true, Some(60)));
-    assert_eq!(title(&r).as_deref(), Some("Alpha"));
+    let mut r = Reminders::default();
+    let now = (BASE + 601) as f64; // Beta due (660-60) plus a second; Alpha first.
+    assert_eq!(
+        shown(&mut r, &meets, now, Some(60)).as_deref(),
+        Some("Alpha")
+    );
     // Failed read clears the snapshot: hides, but does not settle.
-    r.snapshot = Vec::new();
-    assert!(r.evaluate(now, true, Some(60)), "loss hides");
-    assert!(!r.is_settled(&meets[0].identity), "loss does not settle");
-    r.snapshot = meets.clone();
-    assert!(r.evaluate(now, true, Some(60)), "restored reshows");
-    assert_eq!(title(&r).as_deref(), Some("Alpha"));
+    assert_eq!(r.evaluate(now, Some(60), &[]), (true, None), "loss hides");
+    assert!(!r.is_settled(&meets[0].identity()), "loss does not settle");
+    assert_eq!(
+        shown(&mut r, &meets, now, Some(60)).as_deref(),
+        Some("Alpha"),
+        "restored reshows"
+    );
     // Streamer/disable likewise hide without settling.
-    assert!(r.evaluate(now, false, Some(60)), "disabled hides");
-    assert!(!r.evaluate(now, true, None), "no lead stays hidden");
-    assert!(r.evaluate(now, true, Some(60)), "re-enabled reshows");
-    assert_eq!(title(&r).as_deref(), Some("Alpha"));
+    assert_eq!(
+        r.evaluate(now, None, &meets),
+        (true, None),
+        "disabled hides"
+    );
+    assert_eq!(
+        shown(&mut r, &meets, now, None),
+        None,
+        "no lead stays hidden"
+    );
+    assert_eq!(
+        shown(&mut r, &meets, now, Some(60)).as_deref(),
+        Some("Alpha"),
+        "re-enabled reshows"
+    );
 }
 
 #[test]
 fn join_failure_retry_dismiss_and_stale_completion() {
     let meets = meetings();
-    let mut r = Reminders {
-        snapshot: meets.clone(),
-        ..Default::default()
-    };
-    let now = due_at(&meets[0], 60) + 10.;
-    r.evaluate(now, true, Some(60));
+    let mut r = Reminders::default();
+    let now = (BASE + 550) as f64; // Alpha due (600-60) plus ten seconds.
+    r.evaluate(now, Some(60), &meets);
     let showing = r.displayed.clone().expect("showing");
     assert_eq!(showing.meeting.title, "Alpha");
     let bogus = ItemKey::from("stale");
@@ -128,32 +171,37 @@ fn join_failure_retry_dismiss_and_stale_completion() {
     );
     assert!(r.finish_join(token, false), "failure completes");
     let failed = r.displayed.clone().expect("still showing");
-    assert!(!failed.busy && failed.failed, "failed state");
-    assert!(!r.is_settled(&meets[0].identity), "failure does not settle");
+    assert_eq!(failed.phase, Phase::Failed, "failed state");
+    assert!(
+        !r.is_settled(&meets[0].identity()),
+        "failure does not settle"
+    );
     // Retry succeeds and settles; next due-none stays hidden until Beta due.
     let token = r
         .begin_join(&showing.meeting.key, &showing.meeting.links[1].0)
         .expect("retry");
     assert!(r.finish_join(token, true), "retry completes");
-    assert!(r.is_settled(&meets[0].identity), "joined settles");
+    assert!(r.is_settled(&meets[0].identity()), "joined settles");
     // Settled stays settled even if the snapshot is lost and restored.
-    r.snapshot = Vec::new();
-    r.evaluate(now, true, Some(60));
-    r.snapshot = meets.clone();
-    r.evaluate(now, true, Some(60));
-    assert_eq!(title(&r), None, "joined not reshown after loss");
+    assert_eq!(
+        shown(&mut r, &meets, now, Some(60)),
+        None,
+        "joined stays settled"
+    );
     // Dismiss settles Beta and reveals nothing (Gamma not due).
-    let beta_now = due_at(&meets[1], 60) + 1.;
-    r.evaluate(beta_now, true, Some(60));
+    let beta_now = (BASE + 601) as f64;
+    r.evaluate(beta_now, Some(60), &meets);
     let beta = r.displayed.clone().expect("beta");
     assert!(r.dismiss(&beta.meeting.key), "dismiss beta");
     assert!(!r.dismiss(&beta.meeting.key), "second dismiss stale");
-    r.evaluate(beta_now, true, Some(60));
-    assert!(r.is_settled(&meets[1].identity), "dismissed settles");
+    r.evaluate(beta_now, Some(60), &meets);
+    assert!(r.is_settled(&meets[1].identity()), "dismissed settles");
     // A stale completion for Alpha cannot close Gamma, the next displayed.
-    let gamma_now = due_at(&meets[2], 60) + 1.;
-    r.evaluate(gamma_now, true, Some(60));
-    assert_eq!(title(&r).as_deref(), Some("Gamma"));
+    let gamma_now = (BASE + 1141) as f64; // Gamma due (1200-60) plus a second.
+    assert_eq!(
+        shown(&mut r, &meets, gamma_now, Some(60)).as_deref(),
+        Some("Gamma")
+    );
     assert!(!r.finish_join(token, true), "stale token refused");
     assert_eq!(
         title(&r).as_deref(),
@@ -161,7 +209,7 @@ fn join_failure_retry_dismiss_and_stale_completion() {
         "next meeting untouched"
     );
     assert!(
-        !r.is_settled(&meets[2].identity),
+        !r.is_settled(&meets[2].identity()),
         "next not settled by stale"
     );
 }
@@ -169,64 +217,13 @@ fn join_failure_retry_dismiss_and_stale_completion() {
 #[derive(Clone, Copy, Debug)]
 enum Step {
     Advance,
-    Snapshot,
+    Meetings,
     Dismiss,
     Join,
     StaleJoin,
     ToggleEnabled,
     SetLead,
-    ClearSnapshot,
-    Suppress,
-}
-
-fn check(r: &Reminders, now: f64, enabled: bool, lead: Option<u64>, settled_titles: &[String]) {
-    if let Some(showing) = &r.displayed {
-        assert!(enabled && lead.is_some(), "displayed while disabled");
-        let lead = lead.unwrap();
-        let meeting = &showing.meeting;
-        assert!(due_at(meeting, lead) <= now, "displayed before due");
-        assert!(now < expiry(meeting), "displayed after expiry");
-        assert!(
-            r.snapshot.iter().any(|m| m.identity == meeting.identity),
-            "displayed removed occurrence"
-        );
-        assert!(
-            !r.is_settled(&meeting.identity),
-            "displayed settled occurrence"
-        );
-        assert!(
-            !settled_titles.contains(&meeting.title),
-            "settled occurrence reshown: {}",
-            meeting.title
-        );
-        assert_eq!(r.wake, Some(expiry(meeting)), "wake at displayed expiry");
-        assert!(!(showing.busy && showing.failed), "busy and failed");
-    } else if enabled && let Some(lead) = lead {
-        for meeting in &r.snapshot {
-            if !r.is_settled(&meeting.identity)
-                && due_at(meeting, lead) <= now
-                && now < expiry(meeting)
-            {
-                panic!("due unsettled occurrence not displayed: {}", meeting.title);
-            }
-        }
-        if let Some(wake) = r.wake {
-            let boundaries = [
-                600. - lead as f64,
-                660. - lead as f64,
-                1200. - lead as f64,
-                900.,
-                960.,
-                1500.,
-            ];
-            assert!(
-                wake > now && boundaries.iter().any(|o| wake == BASE as f64 + o),
-                "wake at a literal boundary"
-            );
-        }
-    } else {
-        assert_eq!(r.wake, None, "disabled has no wake");
-    }
+    ClearMeetings,
 }
 
 #[tear_pbt::test]
@@ -234,14 +231,13 @@ fn reminder_scheduling_stateful() {
     use Step::*;
     let step = gens::constant_from([
         Advance,
-        Snapshot,
+        Meetings,
         Dismiss,
         Join,
         StaleJoin,
         ToggleEnabled,
         SetLead,
-        ClearSnapshot,
-        Suppress,
+        ClearMeetings,
     ]);
     property(
         (
@@ -250,15 +246,8 @@ fn reminder_scheduling_stateful() {
         ),
         |_, (steps, snapshot_mask)| {
             let meets = meetings();
-            let mut r = Reminders {
-                snapshot: meets
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| snapshot_mask & (1u64 << i) != 0)
-                    .map(|(_, m)| m.clone())
-                    .collect(),
-                ..Default::default()
-            };
+            let mut r = Reminders::default();
+            let mut present = subset(&meets, snapshot_mask);
             let mut now = BASE as f64 + 500.;
             let mut enabled = true;
             let mut lead: Option<u64> = Some(60);
@@ -266,28 +255,14 @@ fn reminder_scheduling_stateful() {
             for (kind, arg) in steps {
                 match kind {
                     Advance => now += (arg % 601) as f64 + if arg % 2 == 0 { 0.5 } else { 0. },
-                    Snapshot => {
-                        let mask = arg % 8;
-                        r.snapshot = meets
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| mask & (1u64 << i) != 0)
-                            .map(|(_, m)| m.clone())
-                            .collect();
-                    }
-                    ClearSnapshot => r.snapshot = Vec::new(),
+                    Meetings => present = subset(&meets, arg % 8),
+                    ClearMeetings => present.clear(),
                     SetLead => lead = [None, Some(0), Some(30), Some(60)][(arg % 4) as usize],
                     ToggleEnabled => enabled = !enabled,
                     Dismiss => {
                         if let Some(showing) = r.displayed.clone() {
                             settled_titles.push(showing.meeting.title.clone());
                             assert!(r.dismiss(&showing.meeting.key), "dismiss displayed");
-                        }
-                    }
-                    Suppress => {
-                        if let Some(showing) = r.displayed.clone() {
-                            settled_titles.push(showing.meeting.title.clone());
-                            r.suppress(&showing.meeting.identity);
                         }
                     }
                     Join => {
@@ -318,15 +293,58 @@ fn reminder_scheduling_stateful() {
                         }
                     }
                 }
-                r.evaluate(now, enabled, lead);
-                check(&r, now, enabled, lead, &settled_titles);
+                let effective = if enabled { lead } else { None };
+                let (_, wake) = r.evaluate(now, effective, &present);
+                if let Some(showing) = &r.displayed {
+                    let lead = effective.expect("displayed while disabled");
+                    let meeting = &showing.meeting;
+                    let ends = meeting.end.min(meeting.start + 300) as f64;
+                    assert!(
+                        meeting.start as f64 - lead as f64 <= now,
+                        "displayed before due"
+                    );
+                    assert!(now < ends, "displayed after expiry");
+                    assert!(
+                        present.iter().any(|m| m.identity() == meeting.identity),
+                        "displayed removed occurrence"
+                    );
+                    assert!(
+                        !r.is_settled(&meeting.identity)
+                            && !settled_titles.contains(&meeting.title),
+                        "settled occurrence reshown: {}",
+                        meeting.title
+                    );
+                    assert_eq!(wake, Some(ends), "wake at displayed expiry");
+                } else if let Some(lead) = effective {
+                    for meeting in &present {
+                        let ends = meeting.end.min(meeting.start + 300) as f64;
+                        if !r.is_settled(&meeting.identity())
+                            && meeting.start as f64 - lead as f64 <= now
+                            && now < ends
+                        {
+                            panic!("due unsettled occurrence not displayed: {}", meeting.title);
+                        }
+                    }
+                    if let Some(wake) = wake {
+                        let dues: Vec<f64> = present
+                            .iter()
+                            .map(|m| m.start as f64 - lead as f64)
+                            .collect();
+                        assert!(
+                            wake > now && dues.contains(&wake),
+                            "wake at a future due time"
+                        );
+                    }
+                } else {
+                    assert_eq!(wake, None, "disabled has no wake");
+                }
             }
         },
     )
     .example((
         vec![
             (SetLead, 2),
-            (Snapshot, 7),
+            (Meetings, 7),
             (Advance, 70),
             (Join, 1),
             (Advance, 600),
@@ -335,16 +353,16 @@ fn reminder_scheduling_stateful() {
         7,
     ))
     .example((
-        vec![(SetLead, 3), (Snapshot, 7), (Advance, 40), (Dismiss, 0)],
+        vec![(SetLead, 3), (Meetings, 7), (Advance, 40), (Dismiss, 0)],
         7,
     ))
     .example((
         vec![
-            (Snapshot, 7),
+            (Meetings, 7),
             (Advance, 100),
-            (ClearSnapshot, 0),
-            (Snapshot, 7),
-            (Suppress, 0),
+            (ClearMeetings, 0),
+            (Meetings, 7),
+            (Dismiss, 0),
             (ToggleEnabled, 0),
             (Advance, 900),
         ],
@@ -387,25 +405,10 @@ fn overlay_follows_shell_actions_while_hidden() {
         ),
         |_, steps| {
             let now = crate::calendar::now();
-            let event = |id: &str, start: i64| sigil_calendar::Event {
-                id: id.into(),
-                title: id.into(),
-                start,
-                end: start + 1800,
-                all_day: false,
-                cancelled: false,
-                declined: false,
-                url: Some("https://zoom.us/j/123456789".into()),
-                location: None,
-                notes: None,
-            };
             let mut rt = rune::App::new(crate::spec())
                 .with_state(Shell::new(None, vec![], vec![]))
                 .headless_runtime(crate::SIZE, rune::Env::new(true, 1.));
-            rt.state.calendar = Some(crate::calendar::Calendar::fixture(vec![
-                event("Alpha", now + 30),
-                event("Beta", now + 40),
-            ]));
+            rt.state.calendar = Some(fixture_calendar(&[("Alpha", now + 30), ("Beta", now + 40)]));
             let mut app = rune::App::new(crate::spec());
             let handle = app.handle();
             rt.state.popup = Some(crate::popup::Popup::install(&mut app, handle));
@@ -501,20 +504,7 @@ fn overlay_follows_shell_actions_while_hidden() {
 #[test]
 fn launcher_join_completion_settles_before_hide_guard() {
     let now = crate::calendar::now();
-    let event = |id: &str, start: i64| sigil_calendar::Event {
-        id: id.into(),
-        title: id.into(),
-        start,
-        end: start + 1800,
-        all_day: false,
-        cancelled: false,
-        declined: false,
-        url: Some("https://zoom.us/j/123456789".into()),
-        location: None,
-        notes: None,
-    };
-    let calendar =
-        crate::calendar::Calendar::fixture(vec![event("Alpha", now + 30), event("Beta", now + 40)]);
+    let calendar = fixture_calendar(&[("Alpha", now + 30), ("Beta", now + 40)]);
     let alpha = calendar.reminders()[0].identity.clone();
     let mut rt = rune::App::new(crate::spec())
         .with_state(Shell::new(None, vec![], vec![]))

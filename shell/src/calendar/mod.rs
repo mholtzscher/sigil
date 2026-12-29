@@ -97,6 +97,21 @@ pub(crate) struct Reminder {
     pub(crate) identity: MeetingIdentity,
 }
 
+/// `select` only builds a Meeting around a validated destination, so
+/// every Meeting is joinable and this projection cannot fail.
+impl From<&Meeting> for Reminder {
+    fn from(meeting: &Meeting) -> Self {
+        Self {
+            title: meeting.title.clone(),
+            start: meeting.start,
+            end: meeting.end,
+            key: meeting.key.clone(),
+            links: meeting.labeled_destinations(),
+            identity: meeting.identity(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Calendar {
     pub(crate) reminder_seconds: Option<u64>,
@@ -173,43 +188,28 @@ impl Calendar {
             && !state.host.as_ref().is_some_and(|host| !host.is_active())
     }
 
-    /// Meetings from the active readable snapshot, for the reminder popup.
-    /// Only meaningful when `version()` changed; carries no URLs.
-    pub(crate) fn reminders(&self) -> Vec<Reminder> {
+    /// Run `f` over the active snapshot's meetings (sorted by start)
+    /// under a short lock. Unreadable or inactive snapshots read as empty.
+    /// `f` must not call back into Calendar or the provider: no URLs are
+    /// read and no clones are made unless `f` asks for them.
+    pub(crate) fn with_meetings<R>(&self, f: impl FnOnce(&[Meeting]) -> R) -> R {
         let state = self.state.lock().unwrap();
         if state.access != Access::Readable
             || state.host.as_ref().is_some_and(|host| !host.is_active())
         {
-            return Vec::new();
+            return f(&[]);
         }
-        state
-            .meetings
-            .iter()
-            .filter_map(|meeting| {
-                let links = meeting.labeled_destinations();
-                if links.is_empty() {
-                    return None;
-                }
-                Some(Reminder {
-                    title: meeting.title.clone(),
-                    start: meeting.start,
-                    end: meeting.end,
-                    key: meeting.key.clone(),
-                    links,
-                    identity: meeting.identity(),
-                })
-            })
-            .collect()
+        f(&state.meetings)
+    }
+
+    /// Fixture/test snapshot of every meeting. Production reminder
+    /// scheduling uses `with_meetings` and projects only the chosen meeting.
+    pub(crate) fn reminders(&self) -> Vec<Reminder> {
+        self.with_meetings(|meetings| meetings.iter().map(Reminder::from).collect())
     }
 
     pub(crate) fn rows(&self, query: &Query) -> Vec<Hit> {
-        let state = self.state.lock().unwrap();
-        if state.access != Access::Readable
-            || state.host.as_ref().is_some_and(|host| !host.is_active())
-        {
-            return Vec::new();
-        }
-        sigil_calendar::rows(&state.meetings, query, now())
+        self.with_meetings(|meetings| sigil_calendar::rows(meetings, query, now()))
     }
 
     pub(crate) fn destination(&self, key: &ItemKey) -> Option<String> {

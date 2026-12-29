@@ -2,17 +2,20 @@
 //! configured lead and expired at min(end, start + 300s). Shell::poll drives
 //! it with fractional wall time and a keyed wake, so reminders fire while the
 //! launcher panel is hidden. An occurrence is settled only when dismissed,
-//! joined, suppressed or expired; transient snapshot loss (failed read,
-//! streamer mode, lead change) hides it without settling, so it can show
-//! again while still due.
-use crate::calendar::{Calendar, Reminder};
+//! joined, suppressed or expired; transient loss of the readable snapshot
+//! (failed read, streamer mode, lead change) hides it without settling, so
+//! it can show again while still due.
+//!
+//! Display and wake deadline are derived on every evaluate from Calendar's
+//! sorted snapshot (read under a short lock via `Calendar::with_meetings`);
+//! only the chosen meeting is projected into a `Reminder`.
+use crate::calendar::Reminder;
 use crate::shell::Shell;
 use rune::Tx;
-use sigil_calendar::MeetingIdentity;
+use sigil_calendar::{Meeting, MeetingIdentity};
 use sigil_core::ItemKey;
 use std::{
     collections::HashMap,
-    sync::{Arc, Weak},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -26,68 +29,43 @@ fn now_frac() -> f64 {
         .unwrap_or(0.)
 }
 
-fn due_at(meeting: &Reminder, lead: u64) -> f64 {
-    meeting.start as f64 - lead as f64
+fn due_at(start: i64, lead: u64) -> f64 {
+    start as f64 - lead as f64
 }
 
-fn expiry(meeting: &Reminder) -> f64 {
-    meeting.end.min(meeting.start.saturating_add(300)) as f64
+fn expiry(start: i64, end: i64) -> f64 {
+    end.min(start.saturating_add(300)) as f64
+}
+
+/// Join state of the displayed card; busy and failed are mutually exclusive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Phase {
+    Ready,
+    Busy,
+    Failed,
 }
 
 #[derive(Clone, PartialEq)]
 struct Showing {
     meeting: Reminder,
-    busy: bool,
-    failed: bool,
+    phase: Phase,
 }
 
-/// Reminder state. `snapshot` keeps Calendar order (by start).
 #[derive(Default)]
 pub(crate) struct Reminders {
-    snapshot: Vec<Reminder>,
     settled: HashMap<MeetingIdentity, f64>,
     displayed: Option<Showing>,
     attempt: Option<(MeetingIdentity, f64)>,
     next_attempt: u64,
-    wake: Option<f64>,
-    observed: Option<(Weak<Calendar>, u64)>,
 }
 
 impl Reminders {
-    fn sync(&mut self, calendar: Option<&Arc<Calendar>>) {
-        // Read the version first. A concurrent publication must invalidate this
-        // snapshot on the next poll, not stamp stale data with the new version.
-        let observed = calendar.map(|c| (Arc::downgrade(c), c.version()));
-        match (&self.observed, &observed) {
-            (None, None) => return,
-            (Some((old, v)), Some((new, nv))) if old.ptr_eq(new) && v == nv => return,
-            _ => {}
-        }
-        self.snapshot = calendar.map_or_else(Vec::new, |c| c.reminders());
-        self.observed = observed;
-    }
-
     fn is_settled(&self, identity: &MeetingIdentity) -> bool {
         self.settled.contains_key(identity)
     }
 
-    fn settle(&mut self, identity: &MeetingIdentity) {
-        if let Some(meeting) = self.snapshot.iter().find(|m| &m.identity == identity) {
-            self.settled
-                .insert(identity.clone(), meeting.start as f64 + 300.);
-        }
-    }
-
-    /// Suppress an occurrence (joined via the launcher).
-    fn suppress(&mut self, identity: &MeetingIdentity) {
-        self.settle(identity);
-        if self
-            .displayed
-            .as_ref()
-            .is_some_and(|s| &s.meeting.identity == identity)
-        {
-            self.displayed = None;
-        }
+    fn settle(&mut self, identity: &MeetingIdentity, start: i64) {
+        self.settled.insert(identity.clone(), start as f64 + 300.);
     }
 
     /// Dismiss the displayed occurrence by its current opaque key.
@@ -95,11 +73,12 @@ impl Reminders {
         let Some(showing) = &self.displayed else {
             return false;
         };
-        if showing.busy || &showing.meeting.key != key {
+        if showing.phase == Phase::Busy || &showing.meeting.key != key {
             return false;
         }
-        let identity = showing.meeting.identity.clone();
-        self.suppress(&identity);
+        let (identity, start) = (showing.meeting.identity.clone(), showing.meeting.start);
+        self.settle(&identity, start);
+        self.displayed = None;
         true
     }
 
@@ -110,13 +89,12 @@ impl Reminders {
         }
         let showing = self.displayed.as_mut()?;
         if &showing.meeting.key != key
-            || showing.busy
+            || showing.phase == Phase::Busy
             || !showing.meeting.links.iter().any(|(k, _)| k == choice)
         {
             return None;
         }
-        showing.busy = true;
-        showing.failed = false;
+        showing.phase = Phase::Busy;
         let identity = showing.meeting.identity.clone();
         let start = showing.meeting.start;
         Some(self.track_join(identity, start))
@@ -147,61 +125,73 @@ impl Reminders {
                 self.displayed = None;
             }
         } else if let Some(showing) = same {
-            showing.busy = false;
-            showing.failed = true;
+            showing.phase = Phase::Failed;
         }
         true
     }
 
-    /// Derive the next displayed state for `now` (fractional unix seconds).
-    /// Returns whether the displayed state changed. The wake deadline is the
-    /// displayed occurrence's expiry, else the earliest unsettled due time.
-    fn evaluate(&mut self, now: f64, enabled: bool, lead: Option<u64>) -> bool {
+    /// Derive the displayed state and wake deadline for `now` (fractional
+    /// unix seconds) from Calendar's sorted `meetings`. Returns whether the
+    /// displayed state changed, plus the wake: the displayed occurrence's
+    /// expiry, else the earliest unsettled due time, else None. The current
+    /// meeting is kept until it expires, leaves the snapshot, or is no
+    /// longer due; a settled or unsuitable one never displaces it.
+    fn evaluate(
+        &mut self,
+        now: f64,
+        lead: Option<u64>,
+        meetings: &[Meeting],
+    ) -> (bool, Option<f64>) {
         self.settled.retain(|_, until| *until >= now);
-        let Some(lead) = lead.filter(|_| enabled) else {
-            self.wake = None;
-            return self.displayed.take().is_some();
+        let Some(lead) = lead else {
+            return (self.displayed.take().is_some(), None);
         };
         let was_visible = self.displayed.is_some();
         if let Some(mut showing) = self.displayed.take() {
-            let identity = &showing.meeting.identity;
-            match self.snapshot.iter().find(|m| &m.identity == identity) {
-                Some(fresh) if now >= expiry(fresh) => self.settle(identity),
-                Some(fresh) if due_at(fresh, lead) <= now => {
-                    self.wake = Some(expiry(fresh));
-                    let changed = showing.meeting != *fresh;
-                    if changed {
-                        showing.meeting = fresh.clone();
-                    }
+            // Identity includes start, so the cheap start check comes first.
+            let fresh = meetings.iter().find(|m| {
+                m.start == showing.meeting.start && m.identity() == showing.meeting.identity
+            });
+            match fresh {
+                Some(fresh) if now >= expiry(fresh.start, fresh.end) => {
+                    let identity = fresh.identity();
+                    self.settle(&identity, fresh.start);
+                }
+                Some(fresh) if due_at(fresh.start, lead) <= now => {
+                    let projected = Reminder::from(fresh);
+                    let changed = showing.meeting != projected;
+                    showing.meeting = projected;
+                    let wake = expiry(fresh.start, fresh.end);
                     self.displayed = Some(showing);
-                    return changed;
+                    return (changed, Some(wake));
                 }
                 _ => {}
             }
         }
-        if let Some(meeting) = self
-            .snapshot
+        // Meetings are sorted by start and due time grows with start, so
+        // the first unexpired unsettled meeting is due now or is the next wake.
+        let wake = match meetings
             .iter()
-            .find(|m| !self.is_settled(&m.identity) && due_at(m, lead) <= now && now < expiry(m))
+            .find(|m| now < expiry(m.start, m.end) && !self.is_settled(&m.identity()))
         {
-            self.displayed = Some(Showing {
-                meeting: meeting.clone(),
-                busy: self
+            Some(m) if due_at(m.start, lead) <= now => {
+                let meeting = Reminder::from(m);
+                let phase = if self
                     .attempt
                     .as_ref()
-                    .is_some_and(|(id, _)| *id == meeting.identity),
-                failed: false,
-            });
-        }
-        self.wake = match &self.displayed {
-            Some(showing) => Some(expiry(&showing.meeting)),
-            None => self
-                .snapshot
-                .iter()
-                .find(|m| !self.is_settled(&m.identity) && now < expiry(m))
-                .map(|m| due_at(m, lead)),
+                    .is_some_and(|(id, _)| *id == meeting.identity)
+                {
+                    Phase::Busy
+                } else {
+                    Phase::Ready
+                };
+                self.displayed = Some(Showing { meeting, phase });
+                Some(expiry(m.start, m.end))
+            }
+            Some(m) => Some(due_at(m.start, lead)),
+            None => None,
         };
-        was_visible || self.displayed.is_some()
+        (was_visible || self.displayed.is_some(), wake)
     }
 }
 
@@ -217,24 +207,33 @@ impl Shell {
             .calendar
             .as_ref()
             .filter(|c| !self.visible && !self.streamer && c.reminder_seconds.is_some());
-        self.reminders.sync(calendar);
         let lead = calendar.and_then(|c| c.reminder_seconds);
-        let mut changed =
-            self.reminders.evaluate(now_frac(), !self.streamer, lead) || action_changed;
+        let now = now_frac();
+        let (mut changed, mut wake) = match calendar {
+            Some(c) => c.with_meetings(|meetings| self.reminders.evaluate(now, lead, meetings)),
+            None => self.reminders.evaluate(now, None, &[]),
+        };
+        changed |= action_changed;
         if self.reminders.displayed.is_some()
             && !calendar.is_some_and(|c| c.recheck_reminder_access())
         {
-            self.reminders.sync(None);
-            changed = self.reminders.evaluate(now_frac(), false, None);
+            let (lost, _) = self.reminders.evaluate(now, None, &[]);
+            changed |= lost;
+            wake = None;
         }
         if changed && let Some(handle) = &self.popup {
             match &self.reminders.displayed {
-                Some(s) => crate::popup::Popup::show(handle, s.meeting.clone(), s.busy, s.failed),
+                Some(s) => crate::popup::Popup::show(
+                    handle,
+                    s.meeting.clone(),
+                    s.phase == Phase::Busy,
+                    s.phase == Phase::Failed,
+                ),
                 None => crate::popup::Popup::hide(handle),
             }
         }
-        if let Some(due) = self.reminders.wake {
-            tx.wake_at_key(WAKE, tx.clock() + (due - now_frac()).max(0.));
+        if let Some(due) = wake {
+            tx.wake_at_key(WAKE, tx.clock() + (due - now).max(0.));
         } else {
             tx.cancel_wake(WAKE);
         }
@@ -252,16 +251,17 @@ impl Shell {
         if self.reminders.attempt.is_some() {
             return None;
         }
-        self.reminders.sync(self.calendar.as_ref());
-        let meeting = self
-            .reminders
-            .snapshot
-            .iter()
-            .find(|m| m.links.iter().any(|(key, _)| key == destination))?;
-        Some(
-            self.reminders
-                .track_join(meeting.identity.clone(), meeting.start),
-        )
+        let (identity, start) = self.calendar.as_ref()?.with_meetings(|meetings| {
+            meetings
+                .iter()
+                .find(|m| {
+                    m.labeled_destinations()
+                        .iter()
+                        .any(|(key, _)| key == destination)
+                })
+                .map(|m| (m.identity(), m.start))
+        })?;
+        Some(self.reminders.track_join(identity, start))
     }
 
     pub(crate) fn complete_join(&mut self, token: u64, opened: bool, tx: &mut Tx) {
