@@ -254,7 +254,7 @@ impl Plugin for DevTools {
             let (id, aliases) = op.registration();
             let mut command = Command::view(id, op.title())
                 .keyword("dev")
-                .icon(Icon::Symbol("terminal"));
+                .icon(Icon::Symbol("devtools"));
             command.keywords.extend_from_slice(aliases);
             manifest.commands.push(command);
         }

@@ -8,7 +8,7 @@
 //! never keep the window animating. Reduced motion (or a hidden panel) gets a
 //! static tint at the same 10% peak alpha instead.
 
-use crate::theme;
+use crate::theme::Theme;
 use rune::{Color, El, ElementShader, el, row, text, tok::type_};
 use sigil_core::Attention;
 
@@ -39,11 +39,11 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
 "#;
 
 /// The theme colour for an attention level.
-pub(super) fn color(attention: Attention) -> Color {
+pub(super) fn color(theme: &Theme, attention: Attention) -> Color {
     Color::srgb(match attention {
-        Attention::Important => theme::ATTENTION_IMPORTANT,
-        Attention::TimeSensitive => theme::ATTENTION_TIME_SENSITIVE,
-        Attention::Critical => theme::ATTENTION_CRITICAL,
+        Attention::Important => theme.colors.attention_important,
+        Attention::TimeSensitive => theme.colors.attention_time_sensitive,
+        Attention::Critical => theme.colors.attention_critical,
     })
 }
 
@@ -59,11 +59,12 @@ pub(super) fn label(attention: Attention) -> &'static str {
 /// Full-row attention wash, drawn as the row's first (rearmost) child and
 /// clipped to the row's rounded corners. When `animate` is false (reduced
 /// motion or hidden panel) it is a static tint at the sweep's peak alpha.
-pub(super) fn overlay(attention: Attention, animate: bool) -> El {
-    let tint = color(attention);
+pub(super) fn overlay(theme: &Theme, attention: Attention, animate: bool) -> El {
+    let tint = color(theme, attention);
+    let radius = theme.row_radius;
     let clipped = |wash: El| {
-        el().radius(8.)
-            .clip_rounded(8.)
+        el().radius(radius)
+            .clip_rounded(radius)
             .pin(Some(0.), Some(0.), Some(0.), Some(0.))
             .child(wash.w_full().h_full())
     };
@@ -81,14 +82,26 @@ pub(super) fn overlay(attention: Attention, animate: bool) -> El {
 }
 
 /// Compact label badge in the attention colour, shown alongside accessories.
-pub(super) fn badge(attention: Attention) -> El {
-    let tint = color(attention);
-    row().px(7.).radius(5.).fill(tint.alpha(BADGE_ALPHA)).child(
-        text(label(attention))
-            .font(type_::LABEL)
-            .color(tint)
-            .truncate_fade(),
-    )
+/// On a selected row the strong selection fill can swallow the tint, so the
+/// badge sits on an opaque window-coloured backing that keeps its text at
+/// readable contrast over any theme's selection.
+pub(super) fn badge(theme: &Theme, attention: Attention, selected: bool) -> El {
+    let tint = color(theme, attention);
+    let fill = if selected {
+        Color::srgb(theme.colors.window)
+    } else {
+        tint.alpha(BADGE_ALPHA)
+    };
+    row()
+        .px(7.)
+        .radius((theme.key_radius - 1.).max(0.))
+        .fill(fill)
+        .child(
+            text(label(attention))
+                .font(type_::LABEL)
+                .color(tint)
+                .truncate_fade(),
+        )
 }
 
 #[cfg(test)]

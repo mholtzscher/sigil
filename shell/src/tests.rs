@@ -59,6 +59,8 @@ fn command_titles_keep_transparent_backgrounds_during_navigation() {
 
     property(gens::vec(gens::bool(), 1..=4), |_, moves| {
         let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+        // The constants asserted below are the Classic palette values.
+        rt.state.appearance.theme = theme::ThemeId::Classic;
         rt.frame(0.);
         rt.key(Key::Text("dev".into()).into());
         rt.frame(0.2);
@@ -86,11 +88,14 @@ fn command_titles_keep_transparent_backgrounds_during_navigation() {
         let spans_title = |[_, y, _, h]: [f32; 4]| y <= center && center < y + h;
         let row = elements
             .iter()
-            .find(|el| el.fill == Color::srgb(theme::SELECTION) && spans_title(el.rect))
+            .find(|el| {
+                el.fill == Color::srgb(theme::ThemeId::Classic.theme().colors.selection)
+                    && spans_title(el.rect)
+            })
             .expect("selected row background");
         assert!(
             elements.iter().any(|el| {
-                el.fill == Color::srgb(theme::ACCENT)
+                el.fill == Color::srgb(theme::ThemeId::Classic.theme().colors.accent)
                     && el.rect[0] == row.rect[0]
                     && el.rect[2] == 3.
                     && spans_title(el.rect)
@@ -785,6 +790,8 @@ fn emoji_grid_geometry() {
     use tear_pbt::prelude::*;
 
     let mut rt = command("emoji", "pick");
+    // The selection fill and cell radius asserted below are Classic values.
+    rt.state.appearance.theme = theme::ThemeId::Classic;
     property(gens::usize_range(0..=11), |_, column| {
         rt.update(move |s, _| s.list.index = column);
         press(&mut rt, Key::Right);
@@ -810,7 +817,10 @@ fn emoji_grid_geometry() {
         assert_eq!([w, h], [58., 58.]);
         let selected = tile(next + 12);
         assert_eq!(selected.rect, [x, y + h, w, h]);
-        assert_eq!(selected.fill, rune::Color::srgb(theme::SELECTION));
+        assert_eq!(
+            selected.fill,
+            rune::Color::srgb(theme::ThemeId::Classic.theme().colors.selection)
+        );
         assert!((selected.radius - 8.12).abs() < 0.01);
         let sigil_core::Icon::Emoji(glyph) = &rt.state.list.hits[next + 12].data.icon else {
             panic!("expected emoji")

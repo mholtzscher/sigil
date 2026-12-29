@@ -679,19 +679,25 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   rule applies).
 
 ## Theme
-- Neutral near-black window (#0E0E11). Amber (#F4B740) from the app icon is the only accent.
-- Selection: neutral grey (#222227) with a 3pt amber rail on the leading edge of the selected launcher list row
-  and active Settings nav entry. Grid cells and popovers keep a plain fill.
-- UI chrome colours come only from `shell/src/theme.rs`. Views use named constants, never raw hex.
-- Text colours meet WCAG AA (4.5:1) on their backgrounds, enforced by the contrast test in `theme.rs`.
-- Symbol and letter tiles keep their categorical colours.
+- The launcher, Settings, menus, toasts and meeting reminders use the active theme's named colours and geometry
+  from `shell/src/theme.rs`. Keep text contrast at least 4.5:1, including secondary text on selected rows.
+  Keep the search field usable at narrow sizes. Decoration must not cover query text, arguments or focus indicators.
+- The existing settings store saves optional `theme` and `icon_set` strings under `[appearance]`. Both use the same
+  IDs: `cut-glass`, `sigils`, `miniatures`, `graphite`, `occult`, `industrial`, `risograph`, `swiss`, `mon`, `astral`,
+  `origami`, `arcane` and `classic`. Missing fields need no migration or startup write.
+- Default to Arcane Minimalism (`arcane`). An absent icon override follows the theme. An explicit override stays
+  pinned even if it names the current theme. Invalid values warn and use the corresponding default without
+  discarding a valid sibling. Classic keeps the previous near-black window, grey selection and amber rail.
+- Apply the saved appearance to all windows without restarting plugins, clearing the query or resetting overlay
+  lifetimes. Hand edits take effect on Settings reload or restart. A failed write leaves the last saved choice active.
 
-## Icons — approved 2026-12-18
-- Symbol icons: `Icon::Symbol(name)` renders as a rounded coloured tile (28pt, radius 8) with a white Lucide line glyph
-  (bundled SVGs via include_bytes!, ISC licence file shipped alongside; rendered with Rune's SVG support, cached per
-  name/size). The shell owns the name → (Lucide glyph, tile colour) table; unknown names fall back to the letter tile.
-  Vocabulary (plugins use only these): app, clipboard, clipboard-off (incognito), emoji, uuid, link, link-plus,
-  terminal, cloud, gif, streamer, private (masked item; keeps eye-off glyph), settings, trash, warning (error items), key.
+## Icons
+- The shell maps `Icon::Symbol(name)` to embedded SVGs in the effective set. Fit each mark in a 28pt slot.
+  Classic uses coloured tiles with 18pt white glyphs. Keep the bundled Lucide licence. Cache by set, name and
+  raster size. All sets cover every built-in symbol. Unknown names retain the letter fallback.
+- Vocabulary: app, update, clipboard, clipboard-off (incognito), emoji, uuid, process, link, link-plus, terminal,
+  gif, repo, pull-request, streamer, private (masked item, eye-off), settings, trash, warning, key (credentials),
+  cloud, calendar, devtools, hotkeys and appearance. Do not replace native app icons, file icons, emoji or thumbnails.
 - Every manifest Command and every plugin item that isn't app/file/emoji/image content sets a Symbol icon (no Icon::None).
 - App icons: Icon::App/Themed/File loads are asynchronous; the row must not fall back permanently when the first
   frame has no size yet. Show the fallback while loading and re-render when the image is ready (Rune redraw/wake on
@@ -759,11 +765,13 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 ## Settings window — approved 2026-12-18
 - Separate window (Rune WindowSpec; base on Rune's examples/settings and rune_kit controls), opened by a "Settings"
   command (plugin "sigil", Symbol "settings") and ⌘, in the panel. If Rune can't open windows after startup, create
-  it hidden at launch and show/focus on demand. Sidebar: General, Hotkeys, Updates, then one page per configurable
+  it hidden at launch and show/focus on demand. Sidebar: General, Hotkeys, Updates, Appearance, then one page per configurable
   plugin (title + icon), including Apps, Processes, and Dev Tools.
   - General: main hotkey (recorder), streamer mode toggle, launch at login (only if Rune exposes it).
   - Hotkeys: every manifest command with a shortcut recorder (click → press keys → saved; Backspace clears = disabled
     ""; Escape cancels); conflicts (same accelerator twice, incl. main hotkey) shown inline and not saved.
+  - Appearance: preview themes with synthetic data only. Moving focus never saves. Enter, Space or a click commits
+    a choice. Match theme removes the icon override. Reset appearance clears both preferences in one edit.
   - Plugin pages generated from the plugin's settings schema. Quicklinks page: its schema fields plus a list of links
     with Add/Edit/Delete reusing the quicklinks plugin's form/actions (via its View) — or, if that's awkward in a
     second window, a button "Manage in Sigil" that opens the quicklinks command (writer's choice, report which).

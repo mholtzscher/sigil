@@ -10,6 +10,7 @@ pub(crate) struct Config {
     /// Exact source used at startup, also used for conflict-checked quicklink edits.
     pub path: Option<PathBuf>,
     pub updates: UpdateSettings,
+    pub appearance: crate::theme::Appearance,
     pub hotkey: String,
     pub hotkeys: HashMap<String, String>,
     /// The active instance built alongside the registry's plugin list.
@@ -48,6 +49,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             updates: Default::default(),
+            appearance: Default::default(),
             path: None,
             hotkey: "alt+space".into(),
             hotkeys: HashMap::new(),
@@ -206,6 +208,30 @@ impl Config {
                     Ok(settings) => config.updates = settings,
                     Err(e) => config.section_error("updates", format!("[updates] {}", e.message())),
                 }
+            }
+        }
+        if let Some(value) = table.remove("appearance") {
+            match value {
+                toml::Value::Table(fields) => {
+                    // Unknown keys are preserved on disk; only known values report.
+                    let mut invalid = false;
+                    if let Some(v) = fields.get("theme") {
+                        match v.as_str().and_then(crate::theme::ThemeId::parse) {
+                            Some(id) => config.appearance.theme = id,
+                            None => invalid = true,
+                        }
+                    }
+                    if let Some(v) = fields.get("icon_set") {
+                        match v.as_str().and_then(crate::theme::ThemeId::parse) {
+                            Some(id) => config.appearance.icon_set = Some(id),
+                            None => invalid = true,
+                        }
+                    }
+                    if invalid {
+                        config.section_error("appearance", "Invalid appearance settings".into());
+                    }
+                }
+                _ => config.section_error("appearance", "Expected an [appearance] table".into()),
             }
         }
         for key in table.keys() {

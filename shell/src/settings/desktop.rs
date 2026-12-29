@@ -467,8 +467,21 @@ impl Native {
                             let settings = window.clone();
                             calendar.request_access(move || settings.update(|_, _| {}));
                         }
+                        // Appearance follows Updates on full installs (the staged
+                        // parse may reflect an external hand edit). Post it
+                        // independently from this worker, in the same order
+                        // as appearance saves and reloads, rather than from
+                        // the nested window callback below: that callback is
+                        // only posted once the panel runs it, so a delayed
+                        // panel could let it overwrite a later snapshot.
+                        let appearance = installed.config.appearance;
+                        let warning = store::broken(&installed.config, "appearance");
+                        let panel_warning = warning.clone();
+                        let appearance_window = window.clone();
                         panel.update(move |shell, _| {
                             shell.apply_settings(&mut installed);
+                            shell.apply_appearance(appearance);
+                            shell.set_appearance_warning(panel_warning);
                             let Installed {
                                 config,
                                 manifests,
@@ -496,6 +509,8 @@ impl Native {
                                 }
                             });
                         });
+                        appearance_window
+                            .update(move |s, _| s.sync_appearance(appearance, warning));
                     }
                 }
             }))
@@ -507,6 +522,64 @@ impl Native {
                     row.dirty = true;
                     row.error = Some("Settings worker unavailable".into());
                 }
+            });
+        }
+    }
+    pub(super) fn save_appearance(
+        &self,
+        edit: store::AppearanceEdit,
+        index: Index,
+        revision: Revision,
+    ) {
+        let store = self.store.clone();
+        let panel = self.panel.clone();
+        let window = self.window.clone();
+        if self
+            .jobs
+            .send(Box::new(move |_active| {
+                // Appearance writes run on the same serial worker as reloads
+                // and never touch the registry, shortcuts or search state.
+                match store.save_appearance(edit) {
+                    Err(e) if matches!(e, SaveError::Changed) => {
+                        let message = e.to_string();
+                        window.update(move |s, _| {
+                            if s.finish_save(index, revision).is_some() {
+                                s.reload(Some(message));
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        let warning = store.read().ok().and_then(|(config, _)| {
+                            config.section_errors.get("appearance").cloned()
+                        });
+                        let message = e.to_string();
+                        window.update(move |s, _| {
+                            s.appearance_saved(index, revision, Err(message), warning)
+                        });
+                    }
+                    Ok(config) => {
+                        let value = config.appearance;
+                        let warning = config.section_errors.get("appearance").cloned();
+                        let panel_warning = warning.clone();
+                        panel.update(move |shell, _| {
+                            shell.apply_appearance(value);
+                            shell.set_appearance_warning(panel_warning);
+                        });
+                        window.update(move |s, _| {
+                            s.appearance_saved(index, revision, Ok(value), warning)
+                        });
+                    }
+                }
+            }))
+            .is_err()
+        {
+            self.window.update(move |s, _| {
+                s.appearance_saved(
+                    index,
+                    revision,
+                    Err("Settings worker unavailable".into()),
+                    None,
+                )
             });
         }
     }
@@ -554,7 +627,13 @@ impl Preferences {
                         bindings,
                     }) => {
                         let updates = config.updates;
-                        panel.update(move |shell, _| shell.apply_update_settings(updates));
+                        let appearance = config.appearance;
+                        let warning = config.section_errors.get("appearance").cloned();
+                        panel.update(move |shell, _| {
+                            shell.apply_appearance(appearance);
+                            shell.set_appearance_warning(warning);
+                            shell.apply_update_settings(updates);
+                        });
                         window.update(move |s, _| {
                             s.merge_reload(snapshot, &config, &raw);
                             s.notice = notice;

@@ -1,6 +1,6 @@
 //! Rune controls for built-in and schema-defined preferences.
 use super::*;
-use crate::theme;
+use crate::theme::Theme;
 use rune::{
     Color, Cx, El, Key, KeyEvent, ScrollSpec, Shortcut, TextStyle, col, el, row, spacer, text,
     text_input, tok::type_,
@@ -45,28 +45,28 @@ pub(super) fn record(s: &mut Preferences, event: &KeyEvent, tx: &mut Tx) -> bool
     true
 }
 
-fn small(label: &str) -> El {
+fn small(label: &str, theme: &Theme) -> El {
     text(label)
         .font(TextStyle::new(13., 400.).lh(18.))
-        .color(Color::srgb(theme::TEXT_MUTED))
+        .color(Color::srgb(theme.colors.text_muted))
         .wrap_anywhere()
 }
-fn title(label: &str) -> El {
+fn title(label: &str, theme: &Theme) -> El {
     text(label)
         .font(TextStyle::new(15., 500.))
-        .color(Color::srgb(theme::TEXT_STRONG))
+        .color(Color::srgb(theme.colors.text_strong))
 }
-fn warning(message: &str) -> El {
+pub(super) fn warning(message: &str, theme: &Theme) -> El {
     text(message)
         .font(type_::LABEL.lh(18.))
-        .color(Color::srgb(theme::ERROR))
+        .color(Color::srgb(theme.colors.error))
         .w_full()
         .wrap_anywhere()
 }
-fn line(label: &str, help: &str, control: El) -> El {
-    let mut info = col().min_w(0.).grow(1.).gap(5.).child(title(label));
+fn line(label: &str, help: &str, control: El, theme: &Theme) -> El {
+    let mut info = col().min_w(0.).grow(1.).gap(5.).child(title(label, theme));
     if !help.is_empty() {
-        info = info.child(small(help).w_full());
+        info = info.child(small(help, theme).w_full());
     }
     row()
         .w_full()
@@ -75,16 +75,16 @@ fn line(label: &str, help: &str, control: El) -> El {
         .child(info)
         .child(control)
 }
-fn group(body: El) -> El {
+fn group(body: El, theme: &Theme) -> El {
     body.w_full()
         .px(18.)
         .py(16.)
         .radius(12.)
-        .fill(Color::srgb(theme::SURFACE))
-        .border(1., Color::srgb(theme::BORDER))
+        .fill(Color::srgb(theme.colors.surface))
+        .border(1., Color::srgb(theme.colors.border))
 }
-fn divider() -> El {
-    el().w_full().h(1.).fill(Color::srgb(theme::DIVIDER))
+fn divider(theme: &Theme) -> El {
+    el().w_full().h(1.).fill(Color::srgb(theme.colors.divider))
 }
 fn hotkey_label(value: &str) -> String {
     if value.is_empty() {
@@ -98,10 +98,10 @@ fn hotkey_label(value: &str) -> String {
         })
         .unwrap_or_else(|_| value.into())
 }
-fn editor(s: &Preferences, index: Index) -> El {
-    entry(s, index, None)
+fn editor(s: &Preferences, index: Index, theme: &Theme) -> El {
+    entry(s, index, None, theme)
 }
-fn entry(s: &Preferences, index: Index, item: Option<usize>) -> El {
+fn entry(s: &Preferences, index: Index, item: Option<usize>, theme: &Theme) -> El {
     let (p, i) = index;
     let field = &s.pages[p].schema.fields[i];
     let r = &s.pages[p].rows[i];
@@ -119,8 +119,8 @@ fn entry(s: &Preferences, index: Index, item: Option<usize>) -> El {
         .single_line()
         .grow(1.)
         .min_w(0.)
-        .color(Color::WHITE)
-        .placeholder(hint, Color::srgb(theme::PLACEHOLDER))
+        .color(Color::srgb(theme.colors.text_strong))
+        .placeholder(hint, Color::srgb(theme.colors.placeholder))
         .on_edit(move |s: &mut Preferences| {
             let r = s.row(index);
             item.and_then(|n| r.entries.get_mut(n))
@@ -137,11 +137,11 @@ fn entry(s: &Preferences, index: Index, item: Option<usize>) -> El {
             }
         });
     let border = if r.error.is_some() {
-        theme::ERROR_BORDER
+        theme.colors.error_border
     } else if edit.focused {
-        theme::ACCENT
+        theme.colors.accent
     } else {
-        theme::FIELD_BORDER
+        theme.colors.field_border
     };
     row()
         .min_w(0.)
@@ -149,20 +149,20 @@ fn entry(s: &Preferences, index: Index, item: Option<usize>) -> El {
         .h(34.)
         .radius(7.)
         .center_y()
-        .fill(Color::srgb(theme::FIELD))
+        .fill(Color::srgb(theme.colors.field))
         .border(1., Color::srgb(border))
         .child(input)
 }
-fn secret(s: &Preferences, index: Index, f: &SettingField, r: &Row, k: &Kit) -> El {
+fn secret(s: &Preferences, index: Index, f: &SettingField, r: &Row, k: &Kit, theme: &Theme) -> El {
     let mut body = col()
         .w_full()
         .gap(9.)
-        .child(title(&f.label))
-        .child(small(&f.help).w_full());
+        .child(title(&f.label, theme))
+        .child(small(&f.help, theme).w_full());
     let mut actions = row().w_full().gap(8.).center_y();
     if r.editing {
         actions = actions
-            .child(editor(s, index).grow(1.))
+            .child(editor(s, index, theme).grow(1.))
             .child(
                 Button::new("Cancel")
                     .on_press(move |s: &mut Preferences| {
@@ -186,21 +186,25 @@ fn secret(s: &Preferences, index: Index, f: &SettingField, r: &Row, k: &Kit) -> 
             .as_ref()
             .filter(|(id, _)| *id == index && !s.streamer);
         if r.stored {
-            body = body.child(small("Stored in Keychain"));
-            actions =
-                actions
-                    .child(
-                        title(shown.map_or("••••••••••••", |(_, value)| value.as_str()))
-                            .truncate_fade()
-                            .grow(1.)
-                            .min_w(0.),
+            body = body.child(small("Stored in Keychain", theme));
+            actions = actions
+                .child(
+                    title(
+                        shown.map_or("••••••••••••", |(_, value)| {
+                            value.as_str()
+                        }),
+                        theme,
                     )
-                    .child(
-                        Button::new(if shown.is_some() { "Hide" } else { "Reveal" })
-                            .disabled(s.streamer)
-                            .on_press(move |s: &mut Preferences| s.reveal(index))
-                            .build(k),
-                    );
+                    .truncate_fade()
+                    .grow(1.)
+                    .min_w(0.),
+                )
+                .child(
+                    Button::new(if shown.is_some() { "Hide" } else { "Reveal" })
+                        .disabled(s.streamer)
+                        .on_press(move |s: &mut Preferences| s.reveal(index))
+                        .build(k),
+                );
         }
         actions = actions.child(
             Button::new(if r.stored { "Replace" } else { "Set key" })
@@ -224,13 +228,13 @@ fn secret(s: &Preferences, index: Index, f: &SettingField, r: &Row, k: &Kit) -> 
     }
     body.child(actions)
 }
-fn control(s: &Preferences, index: Index, k: &Kit) -> El {
+fn control(s: &Preferences, index: Index, k: &Kit, theme: &Theme) -> El {
     let (p, i) = index;
     let page = &s.pages[p];
     let r = &page.rows[i];
     let f = &page.schema.fields[i];
     let body = match &f.kind {
-        K::Secret { .. } => secret(s, index, f, r, k),
+        K::Secret { .. } => secret(s, index, f, r, k, theme),
         K::Toggle => {
             let on = r.value == V::Bool(true);
             line(
@@ -241,6 +245,7 @@ fn control(s: &Preferences, index: Index, k: &Kit) -> El {
                     .hide_label()
                     .on_toggle(move |s: &mut Preferences| s.save(index, V::Bool(!on)))
                     .build(k),
+                theme,
             )
         }
         K::Hotkey => {
@@ -274,14 +279,15 @@ fn control(s: &Preferences, index: Index, k: &Kit) -> El {
                     })
                     .build(k)
                     .key(format!("record-{}", f.key)),
+                theme,
             )
         }
         K::Choice(options) => {
             let mut group = col()
                 .w_full()
                 .gap(8.)
-                .child(title(&f.label))
-                .child(small(&f.help).w_full());
+                .child(title(&f.label, theme))
+                .child(small(&f.help, theme).w_full());
             for chunk in options.chunks(4) {
                 let mut buttons = row().gap(6.);
                 for (value, label) in chunk {
@@ -307,10 +313,10 @@ fn control(s: &Preferences, index: Index, k: &Kit) -> El {
             let mut fields = col()
                 .w_full()
                 .gap(8.)
-                .child(title(&f.label))
-                .child(small(&f.help).w_full());
+                .child(title(&f.label, theme))
+                .child(small(&f.help, theme).w_full());
             if !matches!(f.kind, K::List) {
-                fields.child(editor(s, index).w_full())
+                fields.child(editor(s, index, theme).w_full())
             } else {
                 for n in 0..r.entries.len() {
                     fields = fields.child(
@@ -318,7 +324,7 @@ fn control(s: &Preferences, index: Index, k: &Kit) -> El {
                             .w_full()
                             .gap(10.)
                             .center_y()
-                            .child(entry(s, index, Some(n)).grow(1.))
+                            .child(entry(s, index, Some(n), theme).grow(1.))
                             .child(
                                 Button::new("Remove")
                                     .on_press(move |s: &mut Preferences| {
@@ -348,21 +354,55 @@ fn control(s: &Preferences, index: Index, k: &Kit) -> El {
                 )
             }
         }
-        K::Number { .. } => line(&f.label, &f.help, editor(s, index).w(134.)),
+        K::Number { .. } => line(&f.label, &f.help, editor(s, index, theme).w(134.), theme),
     };
     let mut content = col().w_full().gap(7.).child(body);
     if let Some(error) = &r.error {
-        content = content.child(warning(error));
+        content = content.child(warning(error, theme));
     }
     content.key(format!("setting-{}", f.key))
 }
 
 pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
+    let theme = s.appearance.theme.theme();
+    let c = &theme.colors;
     let mut k = Kit::neutral(true);
-    k.c.bg_accent = Color::srgb(theme::ACCENT);
-    k.c.border_focus = Color::srgb(theme::ACCENT);
-    k.c.text_accent = Color::srgb(theme::ACCENT);
-    k.c.submit_fg = Color::srgb(theme::ON_ACCENT);
+    k.c.page = Color::srgb(c.window);
+    k.c.bg_base = Color::srgb(c.window);
+    k.c.bg_deep = Color::srgb(c.field);
+    k.c.layer_01 = Color::srgb(c.surface);
+    k.c.layer_02 = Color::srgb(c.popover);
+    k.c.text_base = Color::srgb(c.text_strong);
+    k.c.text_muted = Color::srgb(c.text_muted);
+    k.c.text_faint = Color::srgb(c.placeholder);
+    k.c.icon_base = Color::srgb(c.text_strong);
+    k.c.icon_muted = Color::srgb(c.text_muted);
+    k.c.icon_accent = Color::srgb(c.accent_text);
+    k.c.border_muted = Color::srgb(c.divider);
+    k.c.border_base = Color::srgb(c.border);
+    k.c.border_strong = Color::srgb(c.field_border);
+    k.c.surface_base = Color::srgb(c.surface);
+    k.c.surface_raised = Color::srgb(c.popover);
+    k.c.bg_accent = Color::srgb(c.accent);
+    k.c.border_focus = Color::srgb(c.accent);
+    k.c.text_accent = Color::srgb(c.accent_text);
+    k.c.text_contrast = Color::srgb(c.on_accent);
+    k.c.submit_fg = Color::srgb(c.on_accent);
+    k.c.submit_icon = Color::srgb(c.on_accent);
+    // Tokens actually read by the controls used here (Switch raised path,
+    // Neutral/Submit/Danger buttons): knob + off-track layer, neutral and
+    // solid button fills, hover/press overlays, danger ink.
+    k.c.knob = Color::srgb(c.text_strong);
+    k.c.knob_on = Color::srgb(c.on_accent);
+    k.c.layer_04 = Color::srgb(c.field);
+    k.c.bg_button_neutral = Color::srgb(c.surface);
+    k.c.bg_contrast = Color::srgb(c.accent);
+    k.c.bg_icon_button_contrast = Color::srgb(c.accent);
+    k.c.hover = Color::WHITE.alpha(0.08);
+    k.c.pressed = Color::WHITE.alpha(0.14);
+    k.c.contrast_hover = Color::WHITE.alpha(0.10);
+    k.c.contrast_pressed = Color::WHITE.alpha(0.20);
+    k.c.danger.fg = Color::srgb(c.error);
     let page = &s.pages[s.page];
     let compact = cx.window_height() < 620.;
     // Leave room for the heading and macOS title bar just above compact height.
@@ -374,29 +414,39 @@ pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
         })
         .w(204.)
         .h_full()
-        .fill(Color::srgb(theme::SIDEBAR))
+        .fill(Color::srgb(c.sidebar))
         .px(12.)
-        .py(if compact || tight { 8. } else { 18. })
-        .gap(if tight { 1. } else { 2. });
+        .py(if compact || tight { 4. } else { 10. })
+        .gap(1.);
     if !compact {
         nav = nav.child(
             text("Settings")
                 .font(TextStyle::new(19., 600.))
-                .color(Color::WHITE)
-                .mt(if cfg!(target_os = "macos") { 12. } else { 0. })
+                .color(Color::srgb(theme.colors.text_strong))
+                .mt(if cfg!(target_os = "macos") {
+                    if tight { 2. } else { 8. }
+                } else {
+                    0.
+                })
                 .ml(10.)
-                .mb(12.),
+                .mb(if tight { 4. } else { 8. }),
         );
     }
     for (i, tab) in s.pages.iter().enumerate() {
         if tab.id == PLUGINS[0].0 {
-            nav = nav.child(small("Plugins").ml(10.).mt(12.).mb(5.));
+            nav = nav.child(
+                small("Plugins", theme)
+                    .ml(10.)
+                    .mt(if compact || tight { 6. } else { 8. })
+                    .mb(if compact || tight { 2. } else { 3. }),
+            );
         }
         let active = s.page == i;
         let icon = s
             .symbols
-            .tile(&s.icons, tab.icon, s.native.is_none())
+            .tile(&s.icons, s.appearance.icons(), tab.icon, s.native.is_none())
             .unwrap_or_else(el);
+        let icon = theme.selected_icon(icon, active, 28.);
         let entry = row()
             .key(format!("page-{}", tab.id))
             .role("button")
@@ -410,18 +460,17 @@ pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
             .radius(9.)
             .hover(Color::WHITE.alpha(0.08))
             .child(icon)
-            .child(title(tab.title))
-            .on_press(move |s: &mut Preferences, tx: &mut Tx| s.select(i, tx));
-        nav = nav.child(if active {
-            entry.fill(Color::srgb(theme::SELECTION)).child(
-                el().pin(Some(0.), Some(8.), None, Some(8.))
-                    .w(3.)
-                    .radius(1.5)
-                    .fill(Color::srgb(theme::ACCENT)),
+            .child(
+                text(tab.title)
+                    .font(TextStyle::new(15., 500.))
+                    .color(Color::srgb(if active {
+                        c.on_selection
+                    } else {
+                        c.text_strong
+                    })),
             )
-        } else {
-            entry
-        });
+            .on_press(move |s: &mut Preferences, tx: &mut Tx| s.select(i, tx));
+        nav = nav.child(if active { theme.selected(entry) } else { entry });
     }
     let mut heading = row()
         .w_full()
@@ -429,11 +478,11 @@ pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
         .child(
             text(page.title)
                 .font(TextStyle::new(25., 600.))
-                .color(Color::WHITE),
+                .color(Color::srgb(theme.colors.text_strong)),
         )
         .child(spacer());
     if s.streamer {
-        heading = heading.child(small("Streamer mode on"))
+        heading = heading.child(small("Streamer mode on", theme))
     }
     let mut body = col()
         .key("settings-body")
@@ -448,28 +497,41 @@ pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
         .child(heading);
     if let Some(reason) = &page.broken {
         let banner = col()
+            .key("settings-banner")
             .w_full()
             .padding(14.)
             .radius(9.)
             .gap(6.)
-            .fill(Color::srgb(theme::ERROR_SURFACE))
-            .child(warning(reason));
+            .fill(Color::srgb(c.error_surface))
+            .child(warning(reason, theme));
         body=body.child(if page.id=="quicklinks"{
-            banner.child(small("Repair [plugins.quicklinks] in config.toml, then restart Sigil to enable Quicklinks.").w_full())
+            banner.child(small("Repair [plugins.quicklinks] in config.toml, then restart Sigil to enable Quicklinks.", theme).w_full())
                 .child(row().child(Button::new("Reveal config.toml").on_press(|s:&mut Preferences,tx:&mut Tx|{
                     if let Some(path)=s.native.as_ref().and_then(|n|n.path()) && tx.reveal_path(path).is_err(){
                         s.notice=Some("Could not reveal config.toml.".into());
                     }
                 }).build(&k)))
-        }else{banner.child(small("Showing defaults. Save a setting to repair this section.").w_full())});
+        }else if page.id=="appearance"{
+            banner.child(small("The invalid value was ignored and the valid choice is shown. It stays in config.toml until you save that setting or reset appearance.", theme).w_full())
+        }else{banner.child(small("Showing defaults. Save a setting to repair this section.", theme).w_full())});
     }
     if let Some(note) = &s.notice {
-        body = body.child(warning(note))
+        body = body.child(warning(note, theme).key("settings-notice"))
+    }
+    if page.id == "appearance" {
+        for (i, row) in page.rows.iter().enumerate() {
+            if let Some(error) = &row.error {
+                body = body.child(warning(error, theme).key(format!("appearance-error-{i}")));
+            }
+        }
     }
     if page.id == "hotkeys" {
         body = body.child(
-            small("Select a shortcut and press the new keys. Backspace clears it. Escape cancels.")
-                .w_full(),
+            small(
+                "Select a shortcut and press the new keys. Backspace clears it. Escape cancels.",
+                theme,
+            )
+            .w_full(),
         );
     }
     let mut fields = col().gap(15.);
@@ -479,18 +541,23 @@ pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
             .child(line(
                 "Installed version",
                 "",
-                title(&version).max_w(300.).wrap_anywhere(),
+                title(&version, theme).max_w(300.).wrap_anywhere(),
+                theme,
             ))
-            .child(divider());
+            .child(divider(theme));
     }
-    for i in 0..page.rows.len() {
-        if i > 0 {
-            fields = fields.child(divider());
+    if page.id == "appearance" {
+        fields = fields.child(super::appearance::view(s, &k));
+    } else {
+        for i in 0..page.rows.len() {
+            if i > 0 {
+                fields = fields.child(divider(theme));
+            }
+            fields = fields.child(control(s, (s.page, i), &k, theme));
         }
-        fields = fields.child(control(s, (s.page, i), &k));
     }
     if page.id == "general" {
-        fields = fields.child(divider()).child(line(
+        fields = fields.child(divider(theme)).child(line(
             "Streamer mode",
             "Mask sensitive results, queries and feedback.",
             Switch::new(s.streamer)
@@ -498,6 +565,7 @@ pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
                 .hide_label()
                 .on_toggle(Preferences::toggle_streamer)
                 .build(&k),
+            theme,
         ));
         if s.login.is_supported() {
             let help = match s.login {
@@ -505,7 +573,7 @@ pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
                 LoginItemStatus::NotFound => "Install the application to enable this option.",
                 _ => "Start Sigil in the background when you sign in.",
             };
-            fields = fields.child(divider()).child(line(
+            fields = fields.child(divider(theme)).child(line(
                 "Launch at login",
                 help,
                 Switch::new(s.login.is_enabled())
@@ -513,6 +581,7 @@ pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
                     .hide_label()
                     .on_toggle(Preferences::toggle_login)
                     .build(&k),
+                theme,
             ));
         }
     }
@@ -530,9 +599,10 @@ pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
                 )
                 .on_press(Preferences::manage)
                 .build(&k),
+            theme,
         ));
     }
-    body = body.child(group(fields));
+    body = body.child(group(fields, theme).key(format!("settings-fields-{}", page.id)));
     if page.id == "calendar" {
         use sigil_calendar::Access;
         let access = if s.native.is_some() {
@@ -550,18 +620,22 @@ pub(super) fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
                 "Calendar access is blocked. Allow full access in System Settings → Privacy & Security → Calendars. Sigil only reads events."
             }
         };
-        body = body.child(small(message).w_full());
+        body = body.child(small(message, theme).w_full());
     }
     if page.id == "clipboard" {
         body = body.child(
-            small("Changing clipboard settings clears the current incognito history.").w_full(),
+            small(
+                "Changing clipboard settings clears the current incognito history.",
+                theme,
+            )
+            .w_full(),
         );
     }
     row()
         .w_full()
         .h_full()
-        .fill(Color::srgb(theme::WINDOW))
+        .fill(Color::srgb(c.window))
         .child(nav)
-        .child(el().w(1.).h_full().fill(Color::srgb(theme::DIVIDER)))
+        .child(el().w(1.).h_full().fill(Color::srgb(c.divider)))
         .child(body)
 }

@@ -1,5 +1,7 @@
 //! Desktop entry point and isolated headless scene.
 #![deny(unsafe_code)]
+#[cfg(test)]
+mod appearance_props;
 mod calendar;
 #[cfg(test)]
 mod calendar_props;
@@ -167,6 +169,59 @@ fn spec() -> AppSpec<Shell> {
             ("clipboard-long-streamer", |s| {
                 fixture::history(s, true, fixture::seed_long_clipboard)
             }),
+            ("theme-cut-glass", |s| {
+                fixture::theme(s, theme::ThemeId::CutGlass)
+            }),
+            ("theme-sigils", |s| {
+                fixture::theme(s, theme::ThemeId::Sigils)
+            }),
+            ("theme-miniatures", |s| {
+                fixture::theme(s, theme::ThemeId::Miniatures)
+            }),
+            ("theme-graphite", |s| {
+                fixture::theme(s, theme::ThemeId::Graphite)
+            }),
+            ("theme-occult", |s| {
+                fixture::theme(s, theme::ThemeId::Occult)
+            }),
+            ("theme-industrial", |s| {
+                fixture::theme(s, theme::ThemeId::Industrial)
+            }),
+            ("theme-risograph", |s| {
+                fixture::theme(s, theme::ThemeId::Risograph)
+            }),
+            ("theme-swiss", |s| fixture::theme(s, theme::ThemeId::Swiss)),
+            ("theme-mon", |s| fixture::theme(s, theme::ThemeId::Mon)),
+            ("theme-astral", |s| {
+                fixture::theme(s, theme::ThemeId::Astral)
+            }),
+            ("theme-origami", |s| {
+                fixture::theme(s, theme::ThemeId::Origami)
+            }),
+            ("theme-arcane", |s| {
+                fixture::theme(s, theme::ThemeId::Arcane)
+            }),
+            ("theme-classic", |s| {
+                fixture::theme(s, theme::ThemeId::Classic)
+            }),
+            ("theme-mixed", fixture::theme_mixed),
+            ("symbols", |s| fixture::symbols(s, 0)),
+            ("symbols-2", |s| fixture::symbols(s, 1)),
+            ("theme-toast", |s| fixture::toast(s, theme::ThemeId::Swiss)),
+            ("theme-reminder-swiss", |s| {
+                fixture::theme_reminder(s, theme::ThemeId::Swiss)
+            }),
+            ("theme-reminder-swiss-busy", |s| {
+                fixture::reminder(s, false, true, false);
+                s.appearance.theme = theme::ThemeId::Swiss;
+            }),
+            ("theme-reminder-swiss-multi", |s| {
+                fixture::reminder(s, true, false, false);
+                s.appearance.theme = theme::ThemeId::Swiss;
+            }),
+            ("theme-reminder-classic", |s| {
+                fixture::theme_reminder(s, theme::ThemeId::Classic)
+            }),
         ],
         ..AppSpec::new(
             "Sigil",
@@ -251,6 +306,8 @@ fn main() {
     let manifests: Vec<_> = plugins.iter().map(|p| p.manifest()).collect();
     config.validate_plugins(&manifests);
     let capture_enabled = config.capture_enabled(&manifests);
+    let appearance = config.appearance;
+    let appearance_warning = config.section_errors.get("appearance").cloned();
     let desktop = settings::Desktop::new(&config, manifests, gif);
     rune::set_app_id("sigil");
     if let Err(err) = rune::set_app_icon(include_bytes!("../assets/icon/sigil.png")) {
@@ -276,6 +333,10 @@ fn main() {
                 shell.popup = Some(popup);
                 shell.desktop = Some(desktop);
                 shell.capture_enabled = capture_enabled;
+                // Startup appearance (no config write): styles the panel and
+                // both overlays; the warning joins the other diagnostics once.
+                shell.apply_appearance(appearance);
+                shell.set_appearance_warning(appearance_warning);
                 shell
             })
             .on_quit(Shell::install_on_quit);

@@ -1,3 +1,4 @@
+use crate::theme::{Appearance, ThemeId};
 use sigil_core::*;
 
 /// Stable catalog with no external launch operations.
@@ -195,6 +196,143 @@ pub(crate) fn reminder(s: &mut crate::Shell, multiple: bool, busy: bool, failed:
     let meetings = s.calendar.as_ref().unwrap().reminders();
     s.reminder_fixture = Some((meetings[multiple as usize].clone(), busy, failed));
     s.shown();
+}
+
+/// The reminder card pinned to one theme, for overlay evidence.
+pub(crate) fn theme_reminder(s: &mut crate::Shell, id: ThemeId) {
+    seed_calendar(s, 60);
+    let meetings = s.calendar.as_ref().unwrap().reminders();
+    s.reminder_fixture = Some((meetings[0].clone(), false, false));
+    s.apply_appearance(Appearance {
+        theme: id,
+        icon_set: None,
+    });
+    s.shown();
+}
+
+/// The toast body pinned to one theme, rendered in the panel by the view.
+pub(crate) fn toast(s: &mut crate::Shell, id: ThemeId) {
+    s.toast_fixture = Some("Quicklink saved".into());
+    s.apply_appearance(Appearance {
+        theme: id,
+        icon_set: None,
+    });
+    s.shown();
+}
+
+/// Synthetic launcher rows matching the approved theme studies: the eight
+/// reference subjects in study order, Clipboard History selected. Keys reuse
+/// APPS entries so fixture scores keep this order for the empty query.
+const THEME_ROWS: [(&str, &str, Option<&str>, Option<&str>); 8] = [
+    (
+        "Design review",
+        "calendar",
+        Some("Google Meet"),
+        Some("In 10 min"),
+    ),
+    (
+        "Clipboard History",
+        "clipboard",
+        None,
+        Some("\u{2325}\u{2318}V"),
+    ),
+    ("Manage Quicklinks", "link", None, Some("Quicklinks")),
+    ("JSON", "devtools", None, Some("Dev Tools")),
+    ("Build log", "terminal", Some("Release"), Some("Scripts")),
+    ("Hotkeys", "hotkeys", None, Some("Settings")),
+    ("Access tokens", "key", None, Some("GitHub")),
+    ("Kill Process", "process", None, Some("Processes")),
+];
+
+pub(crate) enum PreviewRows {
+    Theme,
+    Symbols(usize),
+}
+
+impl Plugin for PreviewRows {
+    fn manifest(&self) -> Manifest {
+        Manifest::new("fixture", "Applications")
+    }
+
+    fn start(&self, host: Host) {
+        let row = |key: &str, title: &str, symbol: &'static str| {
+            Item::new(
+                key,
+                title,
+                Action::new("Open", Effect::Hud(format!("Opening {title}"))),
+            )
+            .icon(Icon::Symbol(symbol))
+        };
+        host.publish(match self {
+            Self::Theme => THEME_ROWS
+                .iter()
+                .enumerate()
+                .map(|(i, &(title, symbol, subtitle, accessory))| {
+                    let mut item = row(APPS[i].0, title, symbol);
+                    if let Some(subtitle) = subtitle {
+                        item = item.subtitle(subtitle);
+                    }
+                    if let Some(accessory) = accessory {
+                        item = item.accessory(Accessory::Text(accessory.into()));
+                    }
+                    item
+                })
+                .collect(),
+            Self::Symbols(chunk) => crate::symbols::NAMES
+                .iter()
+                .skip(chunk * 12)
+                .take(12)
+                .map(|name| row(name, name, name))
+                .collect(),
+        });
+    }
+}
+
+fn preview_scene(shell: &mut crate::Shell, rows: PreviewRows, appearance: Appearance) {
+    *shell = crate::Shell::with_workers(
+        None,
+        vec![std::sync::Arc::new(rows)],
+        vec![],
+        shell.workers.clone(),
+    );
+    shell.fixture_rows_only = true;
+    shell.apply_appearance(appearance);
+    shell.registry.start();
+    shell.shown();
+    shell.request();
+    shell.poll(0., &mut rune::Tx::default());
+}
+
+fn theme_scene(shell: &mut crate::Shell, appearance: Appearance) {
+    preview_scene(shell, PreviewRows::Theme, appearance);
+    shell.list.index = 1;
+}
+
+/// One approved study as the live launcher: reference rows, Clipboard History selected.
+pub(crate) fn theme(shell: &mut crate::Shell, id: crate::theme::ThemeId) {
+    theme_scene(
+        shell,
+        Appearance {
+            theme: id,
+            icon_set: None,
+        },
+    );
+}
+
+/// A pinned icon override: Swiss chrome drawn with Graphite symbols.
+pub(crate) fn theme_mixed(shell: &mut crate::Shell) {
+    theme_scene(
+        shell,
+        Appearance {
+            theme: ThemeId::Swiss,
+            icon_set: Some(ThemeId::Graphite),
+        },
+    );
+}
+
+/// All 24 built-in symbols in Arcane, twelve rows per scene (chunk 0 or 1).
+pub(crate) fn symbols(shell: &mut crate::Shell, chunk: usize) {
+    preview_scene(shell, PreviewRows::Symbols(chunk), Appearance::default());
 }
 
 pub(crate) fn history(shell: &mut crate::Shell, streamer: bool, seed: fn(&crate::Shell)) {

@@ -1,9 +1,14 @@
 //! A retained, independently focused settings window. Only plain data crosses windows.
+mod appearance;
+#[cfg(test)]
+mod appearance_props;
 #[cfg(test)]
 mod aws_props;
 mod desktop;
 #[cfg(test)]
 mod devtools_props;
+#[cfg(test)]
+mod gallery_props;
 #[cfg(test)]
 mod github_props;
 #[cfg(test)]
@@ -45,9 +50,9 @@ pub(crate) use desktop::{Desktop, desktop_plugins};
 pub(crate) const PLUGINS: [(&str, &str, &str); 11] = [
     ("apps", "Apps", "app"),
     ("aws", "AWS", "cloud"),
-    ("calendar", "Calendar", "link"),
+    ("calendar", "Calendar", "calendar"),
     ("clipboard", "Clipboard", "clipboard"),
-    ("devtools", "Dev Tools", "terminal"),
+    ("devtools", "Dev Tools", "devtools"),
     ("emoji", "Emoji", "emoji"),
     ("gif", "GIFs", "gif"),
     ("github", "GitHub", "repo"),
@@ -144,7 +149,7 @@ impl Page {
     ) -> Self {
         let broken = store::broken(config, id);
         let section = match id {
-            "updates" => raw.get(id),
+            "updates" | "appearance" => raw.get(id),
             _ => raw.get("plugins").and_then(|t| t.get(id)),
         };
         let rows = schema
@@ -154,7 +159,7 @@ impl Page {
                 let secret = matches!(f.kind, K::Secret { .. });
                 let v = if f.key == "enabled" {
                     Some(V::Bool(config.enabled(id)))
-                } else if secret || broken.is_some() {
+                } else if secret || broken.is_some() || id == "appearance" {
                     None
                 } else {
                     section.and_then(|t| t.get(&f.key)).and_then(value)
@@ -205,6 +210,9 @@ struct Preferences {
     reveal_epoch: u64,
     icons: ImageCache,
     symbols: Symbols,
+    appearance: crate::theme::Appearance,
+    appearance_pending: Option<crate::theme::Appearance>,
+    gallery_focus: Option<appearance::GalleryFocus>,
     native: Option<Native>,
     manifests: Vec<Manifest>,
     overrides: std::collections::HashMap<String, String>,
@@ -235,12 +243,20 @@ impl Preferences {
         };
         let mut pages = vec![
             Page::new("general", "General", "settings", main, config, raw),
-            Page::new("hotkeys", "Hotkeys", "key", commands, config, raw),
+            Page::new("hotkeys", "Hotkeys", "hotkeys", commands, config, raw),
             Page::new(
                 "updates",
                 "Updates",
                 "update",
                 store::schema("updates"),
+                config,
+                raw,
+            ),
+            Page::new(
+                "appearance",
+                "Appearance",
+                "appearance",
+                appearance::schema(config.appearance),
                 config,
                 raw,
             ),
@@ -260,6 +276,9 @@ impl Preferences {
             reveal_epoch: 0,
             icons: ImageCache::new(Arc::new(|| {})),
             symbols: Default::default(),
+            appearance: config.appearance,
+            appearance_pending: None,
+            gallery_focus: None,
             native: None,
             submit: None,
             overrides: config.hotkeys.clone(),
@@ -339,6 +358,7 @@ impl Preferences {
             new.generation = generation + 1;
             *old = new;
         }
+        self.sync_appearance(config.appearance, store::broken(config, "appearance"));
     }
     fn conceal(&mut self) {
         self.reveal_epoch = self.reveal_epoch.wrapping_add(1);
@@ -353,6 +373,7 @@ impl Preferences {
     fn leave(&mut self) {
         self.conceal();
         self.recording = None;
+        self.gallery_focus = None;
         for row in &mut self.pages[self.page].rows {
             if row.editing {
                 row.edit.replace_text("");
@@ -630,6 +651,55 @@ fn spec() -> AppSpec<Preferences> {
                         .unwrap();
             }),
             ("devtools", |s| s.page = s.page_index("devtools")),
+            ("appearance", |s| s.page = s.page_index("appearance")),
+            ("appearance-mixed", |s| {
+                use crate::theme::{Appearance, ThemeId};
+                s.sync_appearance(
+                    Appearance {
+                        theme: ThemeId::Swiss,
+                        icon_set: Some(ThemeId::Graphite),
+                    },
+                    None,
+                );
+                s.gallery_focus = Some(appearance::GalleryFocus::Theme(ThemeId::Arcane));
+                s.page = s.page_index("appearance");
+            }),
+            ("appearance-pinned", |s| {
+                use crate::theme::{Appearance, ThemeId};
+                s.sync_appearance(
+                    Appearance {
+                        theme: ThemeId::Arcane,
+                        icon_set: Some(ThemeId::Arcane),
+                    },
+                    None,
+                );
+                s.page = s.page_index("appearance");
+            }),
+            ("appearance-pending", |s| {
+                use crate::theme::{Appearance, ThemeId};
+                s.page = s.page_index("appearance");
+                s.gallery_focus = Some(appearance::GalleryFocus::Theme(ThemeId::Graphite));
+                s.appearance_pending = Some(Appearance {
+                    theme: ThemeId::Graphite,
+                    icon_set: None,
+                });
+                s.begin_save(s.index("appearance", "theme"));
+            }),
+            ("appearance-error", |s| {
+                use crate::theme::ThemeId;
+                let config = Config::parse("[appearance]\ntheme='bogus'\nicon_set='swiss'");
+                s.sync_appearance(config.appearance, store::broken(&config, "appearance"));
+                s.gallery_focus = Some(appearance::GalleryFocus::Theme(ThemeId::Swiss));
+                let index = s.index("appearance", "theme");
+                let revision = s.begin_save(index);
+                s.appearance_saved(
+                    index,
+                    revision,
+                    Err("Settings worker unavailable".into()),
+                    None,
+                );
+                s.page = s.page_index("appearance");
+            }),
             ("calendar", |s| {
                 s.page = s.page_index("calendar");
                 s.save(s.index("calendar", "enabled"), V::Bool(true));
@@ -693,14 +763,20 @@ fn spec() -> AppSpec<Preferences> {
 }
 fn app() -> App<Preferences> {
     App::new(spec())
-        .on_key_capture(ui::record)
+        .on_key_capture(|s, ev, tx| ui::record(s, ev, tx) || appearance::gallery_key(s, ev, tx))
         .on_focus(|s, focused, _| {
             if !focused {
                 s.conceal();
                 s.recording = None;
             }
         })
-        .on_close(|s, _| s.leave())
+        .on_close(|s, tx| {
+            // Blur before closing so refocusing the same tile fires its callback.
+            if s.gallery_focus.is_some() {
+                tx.blur();
+            }
+            s.leave()
+        })
 }
 pub(crate) fn headless() {
     app()

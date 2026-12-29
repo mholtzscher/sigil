@@ -31,6 +31,14 @@ check = true       # false disables automatic checks
 
 **Check for Updates** still works with automatic checks off.
 
+## Change the theme
+
+Open **Settings → Appearance** and click a preview to apply it. To use the keyboard, press Tab to reach the gallery, browse with the arrow keys, then press Enter or Space. Sigil saves the choice with your other settings. You don't need to edit a file or restart.
+
+**Arcane Minimalism** is the default, including after an upgrade. To restore the previous look, choose **Classic** and **Match theme**.
+
+You can also choose a different icon set. Sigil keeps that choice when you switch themes until you select **Match theme**. **Reset appearance** restores Arcane Minimalism and its matching icons.
+
 ## Turning off plugins
 
 In **Settings**, open the plugin's page and turn off **Enabled**. The change takes effect immediately.
