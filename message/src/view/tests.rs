@@ -1,9 +1,10 @@
 use super::{MessageView, Ops};
 use crate::crypto::{DecryptError, MAX_ARMOR_BYTES, MAX_PLAINTEXT_BYTES, Recipient};
 use sigil_core::{
-    Accessory, Effect, FieldKind, Host, ItemKey, Outcome, Payload, PluginId, Registry, Run, Screen,
-    Services, View,
+    Accessory, Effect, FieldKind, Host, ItemKey, Manifest, Outcome, Payload, Plugin, PluginId,
+    Registry, Run, Screen, Services, View,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tear_pbt::prelude::*;
 
@@ -45,6 +46,13 @@ impl Fake {
     }
     fn effect_count(&self) -> usize {
         self.effects.lock().unwrap().len()
+    }
+    fn pending(&self) -> usize {
+        self.jobs.lock().unwrap().len()
+    }
+    fn run_at(&self, index: usize) {
+        let job = self.jobs.lock().unwrap().remove(index);
+        job();
     }
 }
 
@@ -120,6 +128,21 @@ const OPS: Ops = Ops {
     encrypt: fake_encrypt,
     decrypt: fake_decrypt,
 };
+
+/// Minimal registered plugin so hosts come from a real Registry instance
+/// (replace() retires them and calls stop(), unlike an unregistered host).
+struct Harness {
+    stops: Arc<AtomicUsize>,
+}
+
+impl Plugin for Harness {
+    fn manifest(&self) -> Manifest {
+        Manifest::new("message", "Message")
+    }
+    fn stop(&self) {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 fn host(service: &Arc<Fake>) -> Host {
     Registry::new(vec![], service.clone())
@@ -218,9 +241,7 @@ fn ensure_username_form(view: &mut dyn View, h: &Host) {
 }
 
 fn fresh_encrypt_child(h: &Host, service: &Fake, login: &str) -> Box<dyn View> {
-    let mut parent: Box<dyn View> = Box::new(MessageView::compose(OPS, None, None));
-    parent.set_query(SECRET);
-    let mut child = pushed(&mut *parent, "encrypt", h);
+    let mut child = encrypt_form(h);
     child.set_field("username", login.to_string());
     child.submit(h);
     pump(&mut *child, service);
@@ -508,6 +529,165 @@ fn encrypt_decrypt_workflow_through_perform() {
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();
+}
+
+fn encrypt_form(h: &Host) -> Box<dyn View> {
+    let mut parent: Box<dyn View> = Box::new(MessageView::compose(OPS, None, None));
+    parent.set_query(SECRET);
+    pushed(&mut *parent, "encrypt", h)
+}
+
+#[tear_pbt::test]
+fn job_reordering_rounds_never_deliver_stale_work() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Step {
+        Finish,
+        CancelEncrypt,
+        DropView,
+        ReplaceEncrypt,
+        CancelLookup,
+        ReplaceLookup,
+    }
+    use Step::*;
+
+    property(
+        gens::vec(
+            gens::tuple((
+                gens::constant_from(["bob", "carol", "failuser"]),
+                gens::bool(),
+                gens::constant_from([Finish, CancelEncrypt, DropView, ReplaceEncrypt, CancelLookup, ReplaceLookup]),
+            )),
+            1..=6usize,
+        ),
+        |_, rounds| {
+            let service = Arc::new(Fake::default());
+            let stops = Arc::new(AtomicUsize::new(0));
+            let registry = Registry::new(
+                vec![Arc::new(Harness {
+                    stops: stops.clone(),
+                })],
+                service.clone(),
+            )
+            .unwrap();
+            registry.start();
+            let replace = |old: &Host| {
+                let before = stops.load(Ordering::SeqCst);
+                registry.replace(Arc::new(Harness { stops: stops.clone() })).unwrap();
+                assert!(!old.is_active(), "replaced host retired");
+                assert_eq!(stops.load(Ordering::SeqCst), before + 1, "stop on replace");
+            };
+            for (login_b, newest_first, intervention) in rounds {
+                let h = registry.host(PluginId("message"));
+                assert_eq!(service.pending(), 0, "queue empty at round boundary");
+                let effects_start = service.effect_count();
+                let mut child = encrypt_form(&h);
+                child.set_field("username", "alice".to_string());
+                child.submit(&h);
+                perform(&mut *child, "cancel", &h);
+                child.set_field("username", login_b.to_string());
+                child.submit(&h);
+                assert_eq!(service.pending(), 2, "alice and live lookups queued");
+                assert_eq!(service.effect_count(), effects_start, "submits emit nothing");
+                if intervention == CancelLookup {
+                    perform(&mut *child, "cancel", &h);
+                } else if intervention == ReplaceLookup {
+                    replace(&h);
+                }
+                let assert_outcome = |view: &dyn View| {
+                    if login_b == "failuser" {
+                        assert_eq!(items(view)[0].title, "Key lookup failed");
+                    } else {
+                        let subtitle = items(view)[0].subtitle.clone().unwrap_or_default();
+                        assert!(subtitle.contains(&format!("@{login_b}")), "keys for @{login_b}: {subtitle}");
+                    }
+                };
+                // The queue starts with the cancelled lookup for alice.
+                for (index, live_ran) in [(usize::from(newest_first), newest_first), (0, true)] {
+                    service.run_at(index);
+                    child.poll();
+                    assert_eq!(service.effect_count(), effects_start, "lookup completion emits nothing");
+                    if intervention == CancelLookup {
+                        assert!(matches!(child.screen(), Screen::Form(_)), "cancelled lookup stays form");
+                    } else if intervention != ReplaceLookup {
+                        if live_ran {
+                            assert_outcome(&*child);
+                        } else {
+                            assert!(items(&*child)[0].title.contains("Looking up"), "stale first job changes nothing");
+                        }
+                    }
+                }
+                assert_eq!(service.pending(), 0, "both lookup jobs consumed");
+                if login_b == "failuser" || matches!(intervention, CancelLookup | ReplaceLookup) {
+                    continue;
+                }
+                perform(&mut *child, "confirm", &h);
+                assert_eq!(service.pending(), 1, "one encrypt job queued");
+                assert_eq!(service.effect_count(), effects_start, "confirm alone emits nothing");
+                if intervention == DropView {
+                    drop(child);
+                    service.run_at(0);
+                    assert_eq!(service.effect_count(), effects_start, "dropped encrypt emits nothing");
+                    continue;
+                }
+                if intervention == CancelEncrypt {
+                    perform(&mut *child, "cancel", &h);
+                } else if intervention == ReplaceEncrypt {
+                    replace(&h);
+                }
+                service.run_at(0);
+                child.poll();
+                child.poll();
+                if intervention == Finish {
+                    assert_eq!(service.effect_count(), effects_start + 1, "one live armor copy");
+                    let emitted = service.effects.lock().unwrap();
+                    assert!(matches!(emitted.last(), Some(Effect::Copy(c)) if c.text.as_deref() == Some(ARMOR)));
+                    assert_eq!(items(&*child)[0].title, "Encrypted message");
+                } else {
+                    assert_eq!(service.effect_count(), effects_start, "stale encrypt emits nothing");
+                    if intervention == CancelEncrypt {
+                        assert!(matches!(child.screen(), Screen::Form(_)));
+                    }
+                }
+                assert_no_secrets(&*child);
+            }
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[test]
+fn decrypt_resubmit_reversed_old_job_is_stale() {
+    let service = Arc::new(Fake::default());
+    let h = host(&service);
+    let mut parent: Box<dyn View> = Box::new(MessageView::compose(OPS, None, None));
+    parent.set_query(PASS_ARMOR);
+    let mut dec = pushed(&mut *parent, "decrypt", &h);
+    dec.set_field("key_path", "good-key".to_string());
+    dec.submit(&h);
+    service.run_at(0);
+    dec.poll();
+    dec.set_field("passphrase", "correct".to_string());
+    dec.submit(&h);
+    perform(&mut *dec, "cancel", &h);
+    dec.set_field("key_path", "good-key".to_string());
+    dec.submit(&h);
+    assert_eq!(service.pending(), 2);
+    service.run_at(1);
+    dec.poll();
+    let Screen::Form(form) = dec.screen() else {
+        panic!("passphrase form")
+    };
+    assert_eq!(form.fields[0].id, "passphrase");
+    service.run_at(0);
+    dec.poll();
+    assert!(
+        matches!(dec.screen(), Screen::Form(_)),
+        "stale decrypt delivers nothing"
+    );
+    assert_eq!(service.pending(), 0);
+    assert_eq!(service.effect_count(), 0);
 }
 
 #[test]
