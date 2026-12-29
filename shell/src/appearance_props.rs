@@ -93,7 +93,7 @@ fn appearance_steps_preserve_state_and_restyling_overlays() {
         let mut rt = crate::launcher()
             .with_state(Shell::new(
                 None,
-                vec![Arc::new(fixture::ThemeFixture)],
+                vec![Arc::new(fixture::PreviewRows::Theme)],
                 vec!["Other error".into()],
             ))
             .headless_runtime(SIZE, Env::new(true, 1.));

@@ -223,8 +223,6 @@ pub(crate) fn toast(s: &mut crate::Shell, id: ThemeId) {
 /// Synthetic launcher rows matching the approved theme studies: the eight
 /// reference subjects in study order, Clipboard History selected. Keys reuse
 /// APPS entries so fixture scores keep this order for the empty query.
-pub(crate) struct ThemeFixture;
-
 const THEME_ROWS: [(&str, &str, Option<&str>, Option<&str>); 8] = [
     (
         "Design review",
@@ -246,22 +244,31 @@ const THEME_ROWS: [(&str, &str, Option<&str>, Option<&str>); 8] = [
     ("Kill Process", "process", None, Some("Processes")),
 ];
 
-impl Plugin for ThemeFixture {
+pub(crate) enum PreviewRows {
+    Theme,
+    Symbols(usize),
+}
+
+impl Plugin for PreviewRows {
     fn manifest(&self) -> Manifest {
         Manifest::new("fixture", "Applications")
     }
+
     fn start(&self, host: Host) {
-        host.publish(
-            THEME_ROWS
+        let row = |key: &str, title: &str, symbol: &'static str| {
+            Item::new(
+                key,
+                title,
+                Action::new("Open", Effect::Hud(format!("Opening {title}"))),
+            )
+            .icon(Icon::Symbol(symbol))
+        };
+        host.publish(match self {
+            Self::Theme => THEME_ROWS
                 .iter()
                 .enumerate()
                 .map(|(i, &(title, symbol, subtitle, accessory))| {
-                    let mut item = Item::new(
-                        APPS[i].0,
-                        title,
-                        Action::new("Open", Effect::Hud(format!("Opening {title}"))),
-                    )
-                    .icon(Icon::Symbol(symbol));
+                    let mut item = row(APPS[i].0, title, symbol);
                     if let Some(subtitle) = subtitle {
                         item = item.subtitle(subtitle);
                     }
@@ -271,14 +278,20 @@ impl Plugin for ThemeFixture {
                     item
                 })
                 .collect(),
-        );
+            Self::Symbols(chunk) => crate::symbols::NAMES
+                .iter()
+                .skip(chunk * 12)
+                .take(12)
+                .map(|name| row(name, name, name))
+                .collect(),
+        });
     }
 }
 
-fn theme_scene(shell: &mut crate::Shell, appearance: Appearance) {
+fn preview_scene(shell: &mut crate::Shell, rows: PreviewRows, appearance: Appearance) {
     *shell = crate::Shell::with_workers(
         None,
-        vec![std::sync::Arc::new(ThemeFixture)],
+        vec![std::sync::Arc::new(rows)],
         vec![],
         shell.workers.clone(),
     );
@@ -286,9 +299,12 @@ fn theme_scene(shell: &mut crate::Shell, appearance: Appearance) {
     shell.apply_appearance(appearance);
     shell.registry.start();
     shell.shown();
-    let mut tx = rune::Tx::default();
     shell.request();
-    shell.poll(0., &mut tx);
+    shell.poll(0., &mut rune::Tx::default());
+}
+
+fn theme_scene(shell: &mut crate::Shell, appearance: Appearance) {
+    preview_scene(shell, PreviewRows::Theme, appearance);
     shell.list.index = 1;
 }
 
@@ -314,49 +330,9 @@ pub(crate) fn theme_mixed(shell: &mut crate::Shell) {
     );
 }
 
-struct SymbolRows(Vec<&'static str>);
-impl Plugin for SymbolRows {
-    fn manifest(&self) -> Manifest {
-        Manifest::new("fixture", "Applications")
-    }
-    fn start(&self, host: Host) {
-        host.publish(
-            self.0
-                .iter()
-                .map(|name| {
-                    Item::new(
-                        *name,
-                        *name,
-                        Action::new("Open", Effect::Hud(format!("Opening {name}"))),
-                    )
-                    .icon(Icon::Symbol(name))
-                })
-                .collect(),
-        );
-    }
-}
-
 /// All 24 built-in symbols in Arcane, twelve rows per scene (chunk 0 or 1).
 pub(crate) fn symbols(shell: &mut crate::Shell, chunk: usize) {
-    let names: Vec<&'static str> = crate::symbols::NAMES
-        .iter()
-        .skip(chunk * 12)
-        .take(12)
-        .copied()
-        .collect();
-    *shell = crate::Shell::with_workers(
-        None,
-        vec![std::sync::Arc::new(SymbolRows(names))],
-        vec![],
-        shell.workers.clone(),
-    );
-    shell.fixture_rows_only = true;
-    shell.apply_appearance(Appearance::default());
-    shell.registry.start();
-    shell.shown();
-    let mut tx = rune::Tx::default();
-    shell.request();
-    shell.poll(0., &mut tx);
+    preview_scene(shell, PreviewRows::Symbols(chunk), Appearance::default());
 }
 
 pub(crate) fn history(shell: &mut crate::Shell, streamer: bool, seed: fn(&crate::Shell)) {

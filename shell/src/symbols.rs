@@ -86,44 +86,37 @@ fn classic(name: &str) -> Option<Artwork> {
     macro_rules! glyph {
         ($file:literal, $color:literal) => {
             Some(Artwork::Tile {
-                svg: include_bytes!(concat!("../assets/lucide/", $file)).as_slice(),
+                svg: include_bytes!(concat!("../assets/", $file, ".svg")).as_slice(),
                 background: $color,
             })
         };
     }
-    macro_rules! themed {
-        ($name:literal, $color:literal) => {
-            Some(Artwork::Tile {
-                svg: include_bytes!(concat!("../assets/themes/classic/", $name, ".svg")).as_slice(),
-                background: $color,
-            })
-        };
-    }
+
     match name {
-        "app" => glyph!("app-window.svg", 0x466ba3),
-        "update" => glyph!("refresh-cw.svg", 0x37866c),
-        "clipboard" => glyph!("clipboard.svg", 0x367f79),
-        "clipboard-off" => glyph!("clipboard-x.svg", 0x59657e),
-        "emoji" => glyph!("face-slightly-smiling.svg", 0xb37a36),
-        "uuid" => glyph!("hash.svg", 0x7262a4),
-        "process" => glyph!("cpu.svg", 0x387e92),
-        "link" => glyph!("link.svg", 0x4276a3),
-        "link-plus" => glyph!("bookmark-plus.svg", 0x37866c),
-        "terminal" => glyph!("square-terminal.svg", 0x51637a),
-        "gif" => glyph!("film.svg", 0x985781),
-        "repo" => glyph!("folder-git-2.svg", 0x4a6fa5),
-        "pull-request" => glyph!("git-pull-request.svg", 0x37866c),
-        "streamer" => glyph!("video.svg", 0x895ba2),
-        "private" => glyph!("eye-off.svg", 0x444c60),
-        "settings" => glyph!("settings.svg", 0x636d80),
-        "trash" => glyph!("trash.svg", 0xa05155),
-        "warning" => glyph!("triangle-exclamation-point.svg", 0xb05e39),
-        "key" => glyph!("key-round.svg", 0x927337),
-        "cloud" => glyph!("cloud.svg", 0xb86b2a),
-        "calendar" => themed!("calendar", 0x3d6e91),
-        "devtools" => themed!("devtools", 0x51637a),
-        "hotkeys" => themed!("hotkeys", 0x8c6140),
-        "appearance" => themed!("appearance", 0x7a4a63),
+        "app" => glyph!("lucide/app-window", 0x466ba3),
+        "update" => glyph!("lucide/refresh-cw", 0x37866c),
+        "clipboard" => glyph!("lucide/clipboard", 0x367f79),
+        "clipboard-off" => glyph!("lucide/clipboard-x", 0x59657e),
+        "emoji" => glyph!("lucide/face-slightly-smiling", 0xb37a36),
+        "uuid" => glyph!("lucide/hash", 0x7262a4),
+        "process" => glyph!("lucide/cpu", 0x387e92),
+        "link" => glyph!("lucide/link", 0x4276a3),
+        "link-plus" => glyph!("lucide/bookmark-plus", 0x37866c),
+        "terminal" => glyph!("lucide/square-terminal", 0x51637a),
+        "gif" => glyph!("lucide/film", 0x985781),
+        "repo" => glyph!("lucide/folder-git-2", 0x4a6fa5),
+        "pull-request" => glyph!("lucide/git-pull-request", 0x37866c),
+        "streamer" => glyph!("lucide/video", 0x895ba2),
+        "private" => glyph!("lucide/eye-off", 0x444c60),
+        "settings" => glyph!("lucide/settings", 0x636d80),
+        "trash" => glyph!("lucide/trash", 0xa05155),
+        "warning" => glyph!("lucide/triangle-exclamation-point", 0xb05e39),
+        "key" => glyph!("lucide/key-round", 0x927337),
+        "cloud" => glyph!("lucide/cloud", 0xb86b2a),
+        "calendar" => glyph!("themes/classic/calendar", 0x3d6e91),
+        "devtools" => glyph!("themes/classic/devtools", 0x51637a),
+        "hotkeys" => glyph!("themes/classic/hotkeys", 0x8c6140),
+        "appearance" => glyph!("themes/classic/appearance", 0x7a4a63),
         _ => None,
     }
 }
@@ -136,14 +129,15 @@ fn chevron_svg(theme: ThemeId) -> String {
 }
 
 impl Symbols {
-    /// UI chevron follows the window theme (not the icon-set override),
-    /// tinted with that theme's muted-text colour.
-    pub fn chevron(&self, cache: &ImageCache, theme: ThemeId, fixture: bool) -> Option<El> {
-        let svg = chevron_svg(theme);
+    fn cached_glyph(
+        &self,
+        key: (ThemeId, &'static str, u32),
+        fixture: bool,
+        load: impl FnOnce(f32) -> Image,
+    ) -> Option<El> {
+        let size = key.2 as f32;
         let mut images = self.0.borrow_mut();
-        let image = images
-            .entry((theme, "chevron-down", 14))
-            .or_insert_with(|| cache.svg(svg.as_bytes(), 14., 2.));
+        let image = images.entry(key).or_insert_with(|| load(size));
         if fixture {
             image.wait().ok()?;
         }
@@ -151,9 +145,17 @@ impl Symbols {
             return None;
         }
         Some(
-            el().size(14., 14.)
+            el().size(size, size)
                 .pixels_fit(image.pixels(), SurfaceFit::Fit),
         )
+    }
+
+    /// UI chevron follows the window theme (not the icon-set override),
+    /// tinted with that theme's muted-text colour.
+    pub fn chevron(&self, cache: &ImageCache, theme: ThemeId, fixture: bool) -> Option<El> {
+        self.cached_glyph((theme, "chevron-down", 14), fixture, |size| {
+            cache.svg(chevron_svg(theme).as_bytes(), size, 2.)
+        })
     }
 
     pub fn tile(
@@ -164,22 +166,12 @@ impl Symbols {
         fixture: bool,
     ) -> Option<El> {
         let (svg, raster, background) = match artwork(set, name)? {
-            Artwork::Tile { svg, background } => (svg, 18., Some(background)),
-            Artwork::Mark(svg) => (svg, 28., None),
+            Artwork::Tile { svg, background } => (svg, 18, Some(background)),
+            Artwork::Mark(svg) => (svg, 28, None),
         };
-        let mut images = self.0.borrow_mut();
-        let image = images
-            .entry((set, name, raster as u32))
-            .or_insert_with(|| cache.svg(svg, raster, 2.));
-        if fixture {
-            image.wait().ok()?;
-        }
-        if image.error().is_some() {
-            return None;
-        }
-        let glyph = el()
-            .size(raster, raster)
-            .pixels_fit(image.pixels(), SurfaceFit::Fit);
+        let glyph = self.cached_glyph((set, name, raster), fixture, |size| {
+            cache.svg(svg, size, 2.)
+        })?;
         Some(match background {
             Some(color) => el()
                 .size(28., 28.)
