@@ -176,20 +176,20 @@ fn appearance_contact_sheet_surfaces_readable_on_actual_paint() {
         };
         let panel = theme.paint_window(el());
         let window = painted(&panel);
-        let normal = &[c.text_strong, c.text_muted][..];
-        let header = &[c.text_strong, c.text_muted, c.placeholder];
-        let selected = &[c.on_selection, c.selected_muted];
+        let strong = ("strong", c.text_strong);
+        let muted = ("muted", c.text_muted);
+        let normal = &[strong, muted][..];
+        let header = &[strong, muted, ("placeholder", c.placeholder)];
+        let selected = &[
+            ("on_selection", c.on_selection),
+            ("selected_muted", c.selected_muted),
+        ];
         let surfaces = [
             ("window", panel, normal, true),
             ("header", theme.paint_header(el()), header, false),
             ("footer", theme.paint_footer(el()), normal, false),
             ("selected", theme.selected(el()), selected, true),
-            (
-                "keycap",
-                theme.keycap("Esc", false),
-                &[c.text_strong],
-                false,
-            ),
+            ("keycap", theme.keycap("Esc", false), &[strong], false),
         ];
         for ((name, element, foregrounds, interactive), finish) in
             surfaces.into_iter().zip(expected)
@@ -210,29 +210,33 @@ fn appearance_contact_sheet_surfaces_readable_on_actual_paint() {
                     } else {
                         angle > pi / 2. + 0.05 && angle < pi - 0.05
                     };
-                    direction && stops.windows(2).any(|pair| pair[0] != pair[1])
+                    assert!(
+                        direction,
+                        "{id:?} {name} expected {finish:?}, got angle {angle}"
+                    );
+                    stops.windows(2).any(|pair| pair[0] != pair[1])
                 }
             };
             assert!(correct, "{id:?} {name} expected {finish:?}, got {stops:?}");
             let backgrounds = if stops.is_empty() { &window } else { &stops };
             for &bg in backgrounds {
-                let check = |fg, bg| {
-                    let ratio = contrast(fg, bg);
-                    assert!(
-                        ratio >= 4.5,
-                        "{id:?} {name}: {fg:06x} on {bg:06x} is {ratio:.2}:1"
-                    );
-                };
-                for &fg in foregrounds {
-                    check(fg, bg);
+                for &(role, fg) in foregrounds {
+                    let check = |layer: &str, bg| {
+                        let ratio = contrast(fg, bg);
+                        assert!(
+                            ratio >= 4.5,
+                            "{id:?} {name} {layer}: {role} {fg:06x} on {bg:06x} is {ratio:.2}:1"
+                        );
+                    };
+                    check("base", bg);
                     if interactive {
-                        check(fg, blend(0xffffff, bg, 0.08));
+                        check("8% wash", blend(0xffffff, bg, 0.08));
                         for tint in [
                             c.attention_important,
                             c.attention_time_sensitive,
                             c.attention_critical,
                         ] {
-                            check(fg, blend(tint, bg, 0.10));
+                            check("10% sweep", blend(tint, bg, 0.10));
                         }
                     }
                 }

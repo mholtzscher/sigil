@@ -1,5 +1,6 @@
-//! Per-theme catalogue in ThemeId order. The flat selection colour also
-//! backs icons where the study's brighter selection would obscure them.
+//! Per-theme catalogue in ThemeId order. The solid selection shade sits
+//! under gradients and backs icons on bright rows, except Swiss uses its
+//! window colour for icons. Keep text contrast at 4.5:1 on every stop.
 
 use super::{Paint, Palette, Surfaces, Theme, ThemeId};
 

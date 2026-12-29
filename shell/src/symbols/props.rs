@@ -155,6 +155,7 @@ fn appearance_all_312_render_nonblank_and_contrast() {
             let selected = painted(&th.selected(rune::el()));
             assert!(!selected.is_empty(), "selected paint for {theme:?}");
             backgrounds.extend(selected.into_iter().map(|bg| ("selected", bg)));
+            // Grid cells use the solid selection shade instead of the row gradient.
             backgrounds.push(("grid", palette.selection));
         } else {
             backgrounds.extend(backing.into_iter().map(|bg| ("selected-backing", bg)));

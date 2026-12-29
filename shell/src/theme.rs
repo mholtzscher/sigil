@@ -131,6 +131,7 @@ enum Paint {
     Header,
     Selection,
     Surface,
+    /// Keep the row's selection fill or leave Classic's header and footer bare.
     Preserve,
     Transparent,
     Solid(u32),
