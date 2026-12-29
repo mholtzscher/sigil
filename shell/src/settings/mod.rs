@@ -31,15 +31,20 @@ mod version_props;
 mod version_sequence_props;
 
 use crate::{Shell, config::Config, symbols::Symbols};
-use rune::{App, AppHandle, AppSpec, ImageCache, LoginItemStatus, TextEdit, Tx};
+use rune::{
+    App, AppHandle, AppSpec, FileDialogOptions, FileDialogResult, ImageCache, LoginItemStatus,
+    TextEdit, Tx,
+};
 use sigil_core::{
     Manifest,
     settings::{FieldKind as K, SettingField, SettingValue as V, SettingsSchema},
 };
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use store::{Change, SaveError, Store};
 type Secret = zeroize::Zeroizing<String>;
 const EMPTY_SECRET: &str = "Enter a non-empty key or choose Remove.";
+const EMPTY_PASSPHRASE: &str = "Enter a passphrase or choose Remove.";
 pub(crate) const COMMAND: sigil_core::CommandRef = sigil_core::CommandRef {
     plugin: crate::streamer::ID,
     command: sigil_core::CommandId("settings"),
@@ -88,6 +93,40 @@ struct Row {
     dirty: bool,
     revision: u64,
     pending: Option<u64>,
+    browse: Option<Revision>,
+}
+/// The SSH passphrase is write-only here: never revealed, never shown raw.
+fn is_ssh_passphrase(field: &SettingField) -> bool {
+    matches!(&field.kind, K::Secret { account } if store::is_ssh_account(account))
+}
+/// Expand ~/... or absolute path text; anything else is not a picker start (no I/O).
+fn expanded_path(text: &str) -> Option<PathBuf> {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix("~/") {
+        dirs::home_dir().map(|home| home.join(rest))
+    } else if Path::new(text).is_absolute() {
+        Some(PathBuf::from(text))
+    } else {
+        None
+    }
+}
+/// Start directory: parent of the expanded current path, else of the schema default.
+fn browse_start_directory(field: &SettingField, current: &str) -> Option<PathBuf> {
+    let parent_of =
+        |text: &str| expanded_path(text).and_then(|p| p.parent().map(Path::to_path_buf));
+    parent_of(current).or_else(|| match &field.default {
+        V::String(default) => parent_of(default),
+        _ => None,
+    })
+}
+fn file_dialog_options(field: &SettingField, current: &str) -> FileDialogOptions {
+    FileDialogOptions {
+        title: format!("Choose {}", field.label),
+        directory: browse_start_directory(field, current),
+        confirm_label: Some("Choose".into()),
+        allow_directories: false,
+        ..FileDialogOptions::default()
+    }
 }
 impl Row {
     fn changed(&mut self) {
@@ -96,7 +135,7 @@ impl Row {
         self.error = None;
     }
     fn busy(&self) -> bool {
-        self.dirty || self.editing || self.pending.is_some()
+        self.dirty || self.editing || self.pending.is_some() || self.browse.is_some()
     }
 }
 fn display(v: &V) -> String {
@@ -181,6 +220,7 @@ impl Page {
                     dirty: false,
                     revision: 0,
                     pending: None,
+                    browse: None,
                 }
             })
             .collect();
@@ -375,6 +415,7 @@ impl Preferences {
         self.recording = None;
         self.gallery_focus = None;
         for row in &mut self.pages[self.page].rows {
+            row.browse = None;
             if row.editing {
                 row.edit.replace_text("");
                 row.editing = false;
@@ -385,6 +426,7 @@ impl Preferences {
     fn select(&mut self, i: usize, tx: &mut Tx) {
         self.leave();
         self.page = i;
+        self.refresh_ssh_status();
         self.notice = None;
         tx.scroll_to_y("settings-body", 0.);
     }
@@ -427,6 +469,16 @@ impl Preferences {
             return;
         }
         if matches!(kind, K::Secret { .. }) {
+            if is_ssh_passphrase(&self.pages[p].schema.fields[i]) {
+                // Passphrases may start or end with spaces: pass the exact text.
+                if r.edit.text.is_empty() {
+                    self.row(index).error = Some(EMPTY_PASSPHRASE.into());
+                    return;
+                }
+                let key = Secret::new(r.edit.text.clone());
+                self.submit_change(index, Change::Set(key));
+                return;
+            }
             let Some(key) = store::credential(Secret::new(r.edit.text.clone())) else {
                 self.row(index).error = Some(EMPTY_SECRET.into());
                 return;
@@ -590,7 +642,9 @@ impl Preferences {
             row.edit.replace_text("");
         } else {
             row.value = match (&f.kind, &v) {
-                (K::Text | K::Validated { .. }, V::String(s)) if s.is_empty() => f.default.clone(),
+                (K::Text | K::Validated { .. } | K::File, V::String(s)) if s.is_empty() => {
+                    f.default.clone()
+                }
                 (K::List, V::List(a)) if a.is_empty() => {
                     if let V::List(defaults) = &f.default {
                         row.entries = defaults.iter().map(TextEdit::new).collect();
@@ -604,10 +658,64 @@ impl Preferences {
             }
         }
     }
+    /// Fence a picker dialog to the current draft: bump the row revision so each
+    /// opening mints a fresh token, and remember that token on the row.
+    fn begin_browse(&mut self, index: Index) -> Revision {
+        let (p, i) = index;
+        self.pages[p].rows[i].revision = self.pages[p].rows[i].revision.wrapping_add(1);
+        let token = self.revision(index);
+        self.pages[p].rows[i].browse = Some(token);
+        token
+    }
+    /// Open the native file picker for a File row (files only, no filter).
+    fn browse_file(&mut self, index: Index, tx: &mut Tx) {
+        let (p, i) = index;
+        let field = &self.pages[p].schema.fields[i];
+        if !matches!(field.kind, K::File) || self.pages[p].rows[i].browse.is_some() {
+            return;
+        }
+        let options = file_dialog_options(field, &self.pages[p].rows[i].edit.text);
+        let token = self.begin_browse(index);
+        tx.open_file(options, move |s: &mut Preferences, result, _| {
+            s.file_dialog_answer(index, token, result);
+        });
+    }
+    /// Apply a picker answer. Headless tests call this directly with a fabricated result.
+    /// A stale callback must not consume a later dialog, and a late answer (the draft
+    /// changed, the page reloaded, or the row was left) must not overwrite newer edits.
+    fn file_dialog_answer(&mut self, index: Index, token: Revision, result: FileDialogResult) {
+        let (p, i) = index;
+        if self.pages[p].rows[i].browse != Some(token) {
+            return;
+        }
+        self.pages[p].rows[i].browse = None;
+        if self.revision(index) != token {
+            return;
+        }
+        match result {
+            Err(_) => {
+                self.row(index).error =
+                    Some("The file picker is unavailable. Type the path instead.".into());
+            }
+            Ok(None) => {}
+            Ok(Some(path)) => match path.to_str() {
+                Some(text) if !text.is_empty() => {
+                    let row = self.row(index);
+                    row.edit.replace_text(text);
+                    row.changed();
+                    self.commit(index);
+                }
+                _ => {
+                    self.row(index).error =
+                        Some("Chosen path is not valid text. Type the path instead.".into());
+                }
+            },
+        }
+    }
     fn reveal(&mut self, index: Index) {
         let open = self.revealed.is_some();
         self.conceal();
-        if open || self.streamer {
+        if open || self.streamer || is_ssh_passphrase(&self.pages[index.0].schema.fields[index.1]) {
             return;
         }
         let K::Secret { account } = &self.pages[index.0].schema.fields[index.1].kind else {
@@ -699,6 +807,26 @@ fn spec() -> AppSpec<Preferences> {
                     None,
                 );
                 s.page = s.page_index("appearance");
+            }),
+            ("devtools-key", |s| {
+                s.page = s.page_index("devtools");
+                let index = s.index("devtools", "ssh_key_path");
+                let row = s.row(index);
+                row.value = V::String("~/.ssh/fixture_key".into());
+                row.edit.replace_text("~/.ssh/fixture_key");
+                #[cfg(target_os = "macos")]
+                {
+                    s.row(s.index("devtools", "ssh_passphrase")).stored = true;
+                }
+            }),
+            #[cfg(target_os = "macos")]
+            ("devtools-passphrase", |s| {
+                s.page = s.page_index("devtools");
+                let index = s.index("devtools", "ssh_passphrase");
+                let row = s.row(index);
+                row.stored = true;
+                row.editing = true;
+                row.edit.replace_text("fixture passphrase");
             }),
             ("calendar", |s| {
                 s.page = s.page_index("calendar");

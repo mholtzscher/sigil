@@ -100,13 +100,49 @@ fn fake_encrypt(recipient: &Recipient, _plaintext: &str) -> Result<String, &'sta
     }
 }
 
-fn fake_decrypt(armor: &str, path: &str, pass: Option<&str>) -> Result<String, DecryptError> {
+const CONFIGURED_KEY: &str = "configured-key";
+
+struct FakeKeys {
+    path: String,
+    calls: Mutex<Vec<String>>,
+}
+
+impl FakeKeys {
+    fn new(path: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl crate::KeySource for FakeKeys {
+    fn key_path(&self) -> String {
+        self.calls.lock().unwrap().push(self.path.clone());
+        self.path.clone()
+    }
+}
+
+fn key_calls(keys: &FakeKeys) -> Vec<String> {
+    keys.calls.lock().unwrap().clone()
+}
+
+fn fake_decrypt(
+    armor: &str,
+    path: &str,
+    pass: Option<&str>,
+    _keys: &dyn crate::KeySource,
+) -> Result<String, DecryptError> {
     if path == "bad-path" {
         return Err(DecryptError::Failed("bad path"));
     }
     if armor.contains("needs-pass") {
         return match pass {
-            Some("correct") if path == "good-key" || path == DEFAULT_KEY => Ok(SECRET.to_string()),
+            Some("correct")
+                if path == "good-key" || path == DEFAULT_KEY || path == CONFIGURED_KEY =>
+            {
+                Ok(SECRET.to_string())
+            }
             Some("correct") => Err(DecryptError::Failed("key does not match this text")),
             Some(_) => Err(DecryptError::WrongPassphrase),
             None => Err(DecryptError::PassphraseRequired),
@@ -220,8 +256,8 @@ fn perform(view: &mut dyn View, action: &str, h: &Host) -> Outcome {
     view.perform(Payload(action.into()), h)
 }
 
-fn fake_compose(h: &Host, query: &str) -> Box<dyn View> {
-    Box::new(MessageView::compose(OPS, h.clone(), query))
+fn fake_compose(h: &Host, query: &str, keys: Arc<dyn crate::KeySource>) -> Box<dyn View> {
+    Box::new(MessageView::compose(OPS, h.clone(), query, keys))
 }
 
 fn form(view: &dyn View) -> Form {
@@ -281,8 +317,13 @@ fn submit_encrypt_form(child: &mut dyn View, h: &Host, login: &str, message: &st
     child.submit(h);
 }
 
-fn fresh_encrypt_child(h: &Host, service: &Fake, login: &str) -> Box<dyn View> {
-    let mut child = fake_compose(h, "encrypt");
+fn fresh_encrypt_child(
+    h: &Host,
+    service: &Fake,
+    login: &str,
+    keys: &Arc<FakeKeys>,
+) -> Box<dyn View> {
+    let mut child = fake_compose(h, "encrypt", keys.clone());
     submit_encrypt_form(&mut *child, h, login, "hello");
     pump(&mut *child, service);
     child
@@ -329,14 +370,15 @@ fn armor_detection_requires_complete_markers() {
 
 #[tear_pbt::test]
 fn compose_clipboard_and_history_workflow() {
-    property(gens::vec(gens::usize_range(0..=13usize), 1..=24usize), |_, steps| {
+    property(gens::vec(gens::usize_range(0..=15usize), 1..=24usize), |_, steps| {
         let service = Arc::new(Fake::default());
         let h = host(&service);
-        let mut view = super::compose_with_query(h.clone(), "");
-        for step in steps.into_iter().chain([13]) {
+        let keys = Arc::new(FakeKeys::new(CONFIGURED_KEY));
+        let mut view = super::compose_with_query(h.clone(), "", keys.clone());
+        for step in steps.into_iter().chain([15]) {
             match step {
                 0 => {
-                    view = super::compose_with_query(h.clone(), "");
+                    view = super::compose_with_query(h.clone(), "", keys.clone());
                     service.deliver_clipboard(Some(
                         "-----BEGIN AGE ENCRYPTED FILE-----\nZm9v".to_string(),
                     ));
@@ -348,8 +390,9 @@ fn compose_clipboard_and_history_workflow() {
                 }
                 1 => {
                     // Generic launch offers complete armor; it never auto-decrypts.
-                    view = super::compose_with_query(h.clone(), "");
+                    view = super::compose_with_query(h.clone(), "", keys.clone());
                     let before = service.effect_count();
+                    let calls = key_calls(&keys).len();
                     service.deliver_clipboard(Some(ARMOR_CRLF.to_string()));
                     assert_eq!(pump(&mut *view, &service), None);
                     assert_eq!(view.title(), "Encrypt Message", "generic launch stays combined");
@@ -358,11 +401,12 @@ fn compose_clipboard_and_history_workflow() {
                     assert_eq!(offered.submit_title, "Decrypt Message", "offer, not auto-decrypt");
                     assert_eq!(service.pending(), 0, "generic launch never auto-decrypts");
                     assert_eq!(service.effect_count(), before);
+                    assert_eq!(key_calls(&keys).len(), calls, "passive offer reads no key");
                 }
                 2 => {
                     // A username edit is encryption intent: late armor must not
                     // fill the message or switch the submit to Decrypt.
-                    view = fake_compose(&h, "");
+                    view = fake_compose(&h, "", keys.clone());
                     view.set_field("username", "octocat".to_string());
                     service.deliver_clipboard(Some(ARMOR.to_string()));
                     pump(&mut *view, &service);
@@ -378,8 +422,9 @@ fn compose_clipboard_and_history_workflow() {
                 3 => {
                     let commands = ["decrypt", " Decrypt ", "\tDECRYPT\n", "dEcRyPt"];
                     let before = service.effect_count();
+                    let calls = key_calls(&keys).len();
                     for (index, command) in commands.iter().enumerate() {
-                        view = fake_compose(&h, command);
+                        view = fake_compose(&h, command, keys.clone());
                         service.deliver_clipboard(Some(ARMOR.to_string()));
                         view.poll();
                         assert_eq!(service.pending(), 1, "{command:?} auto-starts decrypt");
@@ -392,6 +437,11 @@ fn compose_clipboard_and_history_workflow() {
                     let rows = items(&*view);
                     assert_eq!(view.detail(&rows[0].key.clone()).unwrap().markdown, "normalized bytes");
                     assert_eq!(service.effect_count(), before, "copies only on request");
+                    assert_eq!(
+                        key_calls(&keys)[calls..],
+                        commands.iter().map(|_| CONFIGURED_KEY.to_string()).collect::<Vec<_>>(),
+                        "configured path on explicit decrypt"
+                    );
                 }
                 4 => {
                     for clipboard in [
@@ -399,7 +449,7 @@ fn compose_clipboard_and_history_workflow() {
                         Some("plain text".to_string()),
                         Some("-----BEGIN AGE ENCRYPTED FILE-----\nZm9v".to_string()),
                     ] {
-                        view = fake_compose(&h, "decrypt");
+                        view = fake_compose(&h, "decrypt", keys.clone());
                         service.deliver_clipboard(clipboard);
                         pump(&mut *view, &service);
                         let paste = form(&*view);
@@ -414,7 +464,7 @@ fn compose_clipboard_and_history_workflow() {
                     let pass_form = form(&*view);
                     assert_eq!(pass_form.fields[0].id, "passphrase", "password first");
                     assert!(pass_form.fields[0].error.is_none(), "required prompt is not an error");
-                    assert_eq!(field(&pass_form, "key_path").value, DEFAULT_KEY);
+                    assert_eq!(field(&pass_form, "key_path").value, CONFIGURED_KEY);
                     view.set_field("passphrase", "correct".to_string());
                     view.submit(&h);
                     pump(&mut *view, &service);
@@ -422,7 +472,7 @@ fn compose_clipboard_and_history_workflow() {
                     assert_eq!(view.detail(&rows[0].key.clone()).unwrap().markdown, SECRET);
                 }
                 5 => {
-                    view = fake_compose(&h, "  EnCrYpT\t");
+                    view = fake_compose(&h, "  EnCrYpT\t", keys.clone());
                     assert_combined_encrypt_form(&*view);
                     assert_eq!(view.title(), "Encrypt Message");
                     let blank = form(&*view);
@@ -437,23 +487,25 @@ fn compose_clipboard_and_history_workflow() {
                     assert_eq!(form(&*view).submit_title, "Review Keys");
                 }
                 6 => {
+                    let calls = key_calls(&keys).len();
                     for query in ["decryptx", "xdecrypt", "decryp", "encryptt"] {
-                        view = fake_compose(&h, query);
+                        view = fake_compose(&h, query, keys.clone());
                         service.deliver_clipboard(Some(ARMOR.to_string()));
                         pump(&mut *view, &service);
                         assert_eq!(view.title(), "Encrypt Message", "{query:?} is not a command");
                         assert_eq!(service.pending(), 0, "{query:?} never auto-decrypts");
                     }
+                    assert_eq!(key_calls(&keys).len(), calls, "passive offers read no key");
                 }
                 7 => {
-                    view = super::from_history(h.clone(), || Some("one\r\ntwo".to_string()));
+                    view = super::from_history(h.clone(), keys.clone(), || Some("one\r\ntwo".to_string()));
                     pump(&mut *view, &service);
                     let history_form = form(&*view);
                     assert_eq!(history_form.fields.len(), 1, "username only");
                     assert_eq!(history_form.fields[0].id, "username");
                 }
                 8 => {
-                    view = super::from_history(h.clone(), || None);
+                    view = super::from_history(h.clone(), keys.clone(), || None);
                     pump(&mut *view, &service);
                     assert_eq!(items(&*view)[0].title, "Couldn't load that text");
                     assert!(items(&*view)[0]
@@ -464,7 +516,7 @@ fn compose_clipboard_and_history_workflow() {
                 }
                 9 => {
                     let big = "a".repeat(MAX_PLAINTEXT_BYTES + 1);
-                    view = super::from_history(h.clone(), move || Some(big));
+                    view = super::from_history(h.clone(), keys.clone(), move || Some(big));
                     pump(&mut *view, &service);
                     assert_eq!(items(&*view)[0].title, "Couldn't load that text");
                     assert!(items(&*view)[0]
@@ -474,18 +526,28 @@ fn compose_clipboard_and_history_workflow() {
                         .contains("1 MiB"));
                 }
                 10 => {
+                    let calls = key_calls(&keys).len();
+                    let history = h.latest::<Option<String>>();
+                    history.request(|| Some(ARMOR.to_string()));
+                    let mut hview: Box<dyn View> =
+                        Box::new(MessageView::loading(OPS, h.clone(), keys.clone(), history));
+                    pump(&mut *hview, &service);
+                    let rows = items(&*hview);
+                    assert_eq!(hview.detail(&rows[0].key.clone()).unwrap().markdown, "normalized bytes");
+                    assert_eq!(key_calls(&keys)[calls..], [CONFIGURED_KEY.to_string()], "configured path on history decrypt");
                     // Run only the load job; never run the queued real decrypt.
-                    view = super::from_history(h.clone(), || Some(ARMOR.to_string()));
+                    view = super::from_history(h.clone(), keys.clone(), || Some(ARMOR.to_string()));
                     service.run_at(0);
                     view.poll();
                     assert_eq!(view.title(), "Decrypt Message");
                     assert_eq!(service.pending(), 1, "default decrypt queued, unrun");
+                    assert_eq!(key_calls(&keys).len(), calls + 1, "queued job has not read a key");
                     drop(view);
                     service.jobs.lock().unwrap().clear();
-                    view = super::compose_with_query(h.clone(), "");
+                    view = super::compose_with_query(h.clone(), "", keys.clone());
                 }
                 11 => {
-                    view = fake_compose(&h, "");
+                    view = fake_compose(&h, "", keys.clone());
                     view.set_field("message", ARMOR_CRLF.to_string());
                     assert_eq!(form(&*view).submit_title, "Decrypt Message");
                     view.submit(&h);
@@ -498,7 +560,7 @@ fn compose_clipboard_and_history_workflow() {
                 }
                 12 => {
                     for (query, label) in [("", "Review Keys"), ("decrypt", "Decrypt Message")] {
-                        view = fake_compose(&h, query);
+                        view = fake_compose(&h, query, keys.clone());
                         view.set_field("message", "typed by user".to_string());
                         assert_eq!(form(&*view).submit_title, label);
                         service.deliver_clipboard(Some(ARMOR.to_string()));
@@ -508,7 +570,7 @@ fn compose_clipboard_and_history_workflow() {
                         assert_eq!(edited.submit_title, label);
                         assert_eq!(service.pending(), 0);
 
-                        view = fake_compose(&h, query);
+                        view = fake_compose(&h, query, keys.clone());
                         view.submit(&h);
                         let submitted = form(&*view);
                         assert_eq!(submitted.submit_title, label, "{query:?} in error");
@@ -522,10 +584,73 @@ fn compose_clipboard_and_history_workflow() {
                         assert_eq!(service.pending(), 0);
                     }
                 }
+                13 => {
+                    let bad_keys = Arc::new(FakeKeys::new("bad-path"));
+                    view = fake_compose(&h, "decrypt", bad_keys.clone());
+                    service.deliver_clipboard(Some(ARMOR.to_string()));
+                    pump(&mut *view, &service);
+                    let failed = form(&*view);
+                    assert_eq!(key_calls(&bad_keys), ["bad-path".to_string()]);
+                    assert_eq!(failed.fields.len(), 1);
+                    assert_eq!(field(&failed, "key_path").value, "bad-path");
+                    assert!(field(&failed, "key_path").error.is_some());
+                    view.set_field("key_path", "good-key".to_string());
+                    view.submit(&h);
+                    pump(&mut *view, &service);
+                    assert_eq!(key_calls(&bad_keys), ["bad-path".to_string()], "retry uses the edited path");
+                    let rows = items(&*view);
+                    assert_eq!(view.detail(&rows[0].key.clone()).unwrap().markdown, "normalized bytes");
+                }
+                14 => {
+                    // Cancel before worker delivery keeps the path
+                    // unresolved; retry reads the configured source again.
+                    // An edited path then wins over the configured one.
+                    let calls = key_calls(&keys).len();
+                    view = fake_compose(&h, "decrypt", keys.clone());
+                    service.deliver_clipboard(Some(PASS_ARMOR.to_string()));
+                    view.poll();
+                    assert_eq!(service.pending(), 1, "auto decrypt queued");
+                    assert_eq!(key_calls(&keys).len(), calls, "key not read on UI thread");
+                    perform(&mut *view, "cancel", &h);
+                    let cancelled = form(&*view);
+                    assert_eq!(field(&cancelled, "key_path").value, "", "unresolved path empty");
+                    assert_eq!(
+                        field(&cancelled, "key_path").placeholder,
+                        "Use key from Settings"
+                    );
+                    view.submit(&h);
+                    assert_eq!(service.pending(), 2, "stale job plus retry queued");
+                    service.run_at(1);
+                    view.poll();
+                    assert_eq!(
+                        key_calls(&keys)[calls..],
+                        [CONFIGURED_KEY.to_string()],
+                        "retry resolves the configured path"
+                    );
+                    let pass_form = form(&*view);
+                    assert_eq!(pass_form.fields[0].id, "passphrase");
+                    assert_eq!(field(&pass_form, "key_path").value, CONFIGURED_KEY);
+                    view.set_field("key_path", "bad-path".to_string());
+                    view.submit(&h);
+                    service.run_at(1);
+                    view.poll();
+                    let edited = form(&*view);
+                    assert_eq!(field(&edited, "key_path").value, "bad-path", "edited path wins");
+                    assert!(field(&edited, "key_path").error.is_some());
+                    assert_eq!(key_calls(&keys).len(), calls + 1, "edited path reads no configured key");
+                    service.run_at(0);
+                    view.poll();
+                    assert_eq!(
+                        field(&form(&*view), "key_path").value,
+                        "bad-path",
+                        "stale job changes nothing"
+                    );
+                    assert_eq!(service.pending(), 0);
+                }
                 _ => {
                     // Oversize clipboard armor in decrypt mode errors inline;
                     // poll() must report the change so it is redrawn.
-                    view = fake_compose(&h, "decrypt");
+                    view = fake_compose(&h, "decrypt", keys.clone());
                     let big_armor = format!(
                         "-----BEGIN AGE ENCRYPTED FILE-----\n{}\n-----END AGE ENCRYPTED FILE-----",
                         "a".repeat(MAX_ARMOR_BYTES)
@@ -552,7 +677,8 @@ fn encrypt_decrypt_workflow_through_perform() {
     property(gens::vec(gens::usize_range(0..=9usize), 1..=24usize), |_, steps| {
         let service = Arc::new(Fake::default());
         let h = host(&service);
-        let mut child: Box<dyn View> = fake_compose(&h, "encrypt");
+        let keys = Arc::new(FakeKeys::new(CONFIGURED_KEY));
+        let mut child: Box<dyn View> = fake_compose(&h, "encrypt", keys.clone());
         child.set_field("message", "hello".to_string());
         for step in steps.into_iter().chain([9]) {
             match step {
@@ -615,7 +741,7 @@ fn encrypt_decrypt_workflow_through_perform() {
                     }
                 }
                 4 => {
-                    let mut stale = fake_compose(&h, "encrypt");
+                    let mut stale = fake_compose(&h, "encrypt", keys.clone());
                     submit_encrypt_form(&mut *stale, &h, "octocat", SECRET);
                     let before = service.effect_count();
                     perform(&mut *stale, "cancel", &h);
@@ -627,7 +753,7 @@ fn encrypt_decrypt_workflow_through_perform() {
                     assert_eq!(service.effect_count(), before, "cancelled lookup emits nothing");
                 }
                 5 => {
-                    let mut failing = fresh_encrypt_child(&h, &service, "failuser");
+                    let mut failing = fresh_encrypt_child(&h, &service, "failuser", &keys);
                     assert_eq!(items(&*failing)[0].title, "Key lookup failed");
                     perform(&mut *failing, "retry-lookup", &h);
                     pump(&mut *failing, &service);
@@ -638,7 +764,7 @@ fn encrypt_decrypt_workflow_through_perform() {
                     assert_eq!(field(&back, "message").value, "hello");
                 }
                 6 => {
-                    let mut failing = fresh_encrypt_child(&h, &service, "encfail");
+                    let mut failing = fresh_encrypt_child(&h, &service, "encfail", &keys);
                     perform(&mut *failing, "confirm", &h);
                     pump(&mut *failing, &service);
                     assert_eq!(items(&*failing)[0].title, "Encryption failed");
@@ -650,7 +776,7 @@ fn encrypt_decrypt_workflow_through_perform() {
                 }
                 7 => {
                     let mut dec: Box<dyn View> =
-                        Box::new(MessageView::decrypt(PASS_ARMOR.to_string(), OPS));
+                        Box::new(MessageView::decrypt(PASS_ARMOR.to_string(), OPS, Arc::new(String::new())));
                     let path_form = form(&*dec);
                     assert_eq!(field(&path_form, "key_path").value, DEFAULT_KEY);
                     dec.set_field("key_path", String::new());
@@ -706,7 +832,7 @@ fn encrypt_decrypt_workflow_through_perform() {
                 8 => {
                     let before = service.effect_count();
                     let mut dec: Box<dyn View> =
-                        Box::new(MessageView::decrypt(PASS_ARMOR.to_string(), OPS));
+                        Box::new(MessageView::decrypt(PASS_ARMOR.to_string(), OPS, Arc::new(String::new())));
                     dec.set_field("key_path", "good-key".to_string());
                     dec.submit(&h);
                     drop(dec);
@@ -717,7 +843,7 @@ fn encrypt_decrypt_workflow_through_perform() {
                     // Correct passphrase, nonmatching key: key_path error,
                     // no passphrase prompt; fixing the path prompts again.
                     let mut dec: Box<dyn View> =
-                        Box::new(MessageView::decrypt(PASS_ARMOR.to_string(), OPS));
+                        Box::new(MessageView::decrypt(PASS_ARMOR.to_string(), OPS, Arc::new(String::new())));
                     dec.set_field("key_path", "other-key".to_string());
                     dec.submit(&h);
                     pump(&mut *dec, &service);
@@ -778,6 +904,7 @@ fn job_reordering_rounds_never_deliver_stale_work() {
             )
             .unwrap();
             registry.start();
+            let keys = Arc::new(FakeKeys::new(CONFIGURED_KEY));
             let replace = |old: &Host| {
                 let before = stops.load(Ordering::SeqCst);
                 registry.replace(Arc::new(Harness { stops: stops.clone() })).unwrap();
@@ -788,7 +915,7 @@ fn job_reordering_rounds_never_deliver_stale_work() {
                 let h = registry.host(PluginId("message"));
                 assert_eq!(service.pending(), 0, "queue empty at round boundary");
                 let effects_start = service.effect_count();
-                let mut child = fake_compose(&h, "encrypt");
+                let mut child = fake_compose(&h, "encrypt", keys.clone());
                 child.set_field("message", "hello".to_string());
                 child.set_field("username", "alice".to_string());
                 child.submit(&h);
@@ -870,7 +997,11 @@ fn job_reordering_rounds_never_deliver_stale_work() {
 fn decrypt_resubmit_reversed_old_job_is_stale() {
     let service = Arc::new(Fake::default());
     let h = host(&service);
-    let mut dec: Box<dyn View> = Box::new(MessageView::decrypt(PASS_ARMOR.to_string(), OPS));
+    let mut dec: Box<dyn View> = Box::new(MessageView::decrypt(
+        PASS_ARMOR.to_string(),
+        OPS,
+        Arc::new(String::new()),
+    ));
     dec.set_field("key_path", "good-key".to_string());
     dec.submit(&h);
     service.run_at(0);

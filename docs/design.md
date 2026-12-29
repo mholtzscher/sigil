@@ -282,6 +282,10 @@ pub struct FrecencySnapshot { /* usage: HashMap<ItemRef, f64>, affinity: HashMap
   `uuid`, `jwt`, `timestamp`, `url`, `json`, `base64`, `case`, and `message` each control all
   commands for that tool.
   All switches default to true. Remove the old UUID section manually; there is no migration.
+- `[plugins.devtools] ssh_key_path` sets the SSH key for explicit decryption in Dev Tools and
+  Clipboard History. Its default, and its value after clearing, is `~/.ssh/id_ed25519`. Text
+  accepts an absolute path or a `~/` path; **Browse…** opens a file picker. A changed value
+  applies from the next explicit decrypt. Clipboard History uses it even when Dev Tools is disabled.
 - Every command includes the `dev` keyword. Disabling a tool removes all its commands.
 - Generate UUID v4 (Random) or v7 (Time-ordered). Enter pastes; Cmd+Enter copies. Each action generates
   one fresh lowercase, hyphenated UUID. Keep the `uuid` and `guid` keywords plus `v4`/`random` or `v7`/`time`/`sortable`.
@@ -342,13 +346,17 @@ pub struct FrecencySnapshot { /* usage: HashMap<ItemRef, f64>, affinity: HashMap
   selector. Sigil encrypts locally with age to all listed keys only after that review and
   confirmation, then copies the armored result.
 - Decryption is explicit only. Every explicit decrypt (exact `decrypt`, submitting pasted armor,
-  or Clipboard History's **Decrypt Message**) first tries `~/.ssh/id_ed25519` with no extra
-  confirmation. If that key is passphrase-protected, Sigil prompts for the passphrase in a
-  masked field with a path override; a wrong passphrase retries that prompt. If the key is
-  missing, unreadable, or does not decrypt the message, Sigil opens an editable SSH key-path
-  field prefilled with `~/.ssh/id_ed25519` and shows an inline error there. On success Sigil
-  decrypts locally, shows readable text, and copies it only on request.
-- Sigil saves no messages and no passphrases from these flows.
+  or Clipboard History's **Decrypt Message**) first tries the configured `ssh_key_path` with no
+  extra confirmation. On macOS, a stored Settings passphrase is used only when its bound digest
+  matches the exact key file. A missing, denied, stale, different-key, or rejected stored
+  passphrase falls back to the manual prompt. If the key is passphrase-protected, Sigil prompts
+  for the passphrase in a masked field with a path override; a wrong passphrase retries that
+  prompt. If the key is missing, unreadable, or does not decrypt the message, Sigil opens an
+  editable SSH key-path field prefilled with the configured path and shows an inline error
+  there. Manual path and passphrase overrides are temporary and never auto-save. On success
+  Sigil decrypts locally, shows readable text, and copies it only on request.
+- These flows save no messages and auto-save no passphrases. Only explicit Settings Save stores
+  an SSH passphrase, in Keychain (see Settings).
 
 ## Toolchain note
 The user's environment sets RUSTUP_TOOLCHAIN=1.100.1, which overrides rust-toolchain.toml. Run every cargo command
@@ -453,8 +461,8 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
   age message. The action uses the full text, not the truncated preview or search text, and does
   not bump `last_used_at`. Selecting an entry or copying its ciphertext never decrypts it. For
   plaintext it goes straight to a username-only prompt and uses the entry text as the message.
-  For armor it tries `~/.ssh/id_ed25519` with no extra confirmation, under the Dev Tools decrypt
-  rules above. It makes no clipboard write before the result is ready. Encryption then copies
+  For armor it tries the configured Dev Tools `ssh_key_path` with no extra confirmation, even
+  when Dev Tools is disabled, under the Dev Tools decrypt rules above. It makes no clipboard write before the result is ready. Encryption then copies
   its result. Decryption copies only on request. Encryption and decryption do not delete or
   rewrite the entry. Plaintext already in saved history remains until the user deletes it or
   retention prunes it.
@@ -829,7 +837,8 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
     at defaults; saving a valid field rewrites the section.
 - Core: `sigil_core::settings` — `SettingsSchema { fields: Vec<SettingField> }`, `SettingField { key, label, help,
   kind, default }`, `FieldKind { Text, Number{min,max,integer}, Toggle, Choice(Vec<(value,label)>), Secret{account},
-  List (strings), Folder, Hotkey }`, `SettingValue` (toml-compatible), and `validate(&schema, key, &value)`. Each
+  List (strings), Folder, File, Hotkey }`, `SettingValue` (toml-compatible), and `validate(&schema, key, &value)`. `File`
+  renders as a text field with a **Browse…** file picker. Each
   plugin crate exposes `pub fn settings_schema() -> SettingsSchema` matching its Settings struct exactly (a test per
   plugin deserializes a section built from all defaults and from changed values).
 - Core: `sigil_core::config_file` — process-wide locked edit of config.toml with toml_edit: read → closure edits the
@@ -842,8 +851,15 @@ with `env -u RUSTUP_TOOLCHAIN` so the pinned 1.99.1 is used. macOS compile check
 - Secrets: OS keychain via the `keyring` crate (approved dep; macOS Keychain, Linux Secret Service), service
   "sigil", account "<plugin>.<field>". Resolution: keychain → config value → env (GIF: KLIPY_API_KEY). The shell
   injects resolved secrets into the plugin's settings at build time; secrets never written to config.toml, logs or
-  HUDs; the field shows "Stored in Keychain" with Reveal/Replace/Remove; masked in streamer mode. Keychain unavailable →
-  inline error, fall back to config/env.
+  HUDs; the field shows "Stored in Keychain" with Reveal/Replace/Remove (SSH passphrase
+  exception below); masked in streamer mode. Keychain unavailable → inline error, fall back to
+  config/env.
+- SSH exception (Dev Tools, macOS only): Settings offers Set/Replace/Remove, with no Reveal, for
+  a masked SSH passphrase. It lives only in Keychain account `devtools.ssh_passphrase`; no
+  config or env value is used and nothing is written to TOML. Explicit Save verifies the
+  passphrase against the encrypted key at `ssh_key_path`, preserves entered whitespace exactly
+  (no trimming), and binds the stored passphrase to a digest of the exact encrypted key file's
+  bytes. Manual decrypt prompts never save.
 - Evidence: headless screenshots of the settings window pages (General, Hotkeys with a conflict, Clipboard, GIF with a
   stored key masked, a broken section) under /tmp/opencode/sigil-evidence/settings/.
 
@@ -1002,7 +1018,8 @@ or global hotkeys and run no background work. Turning off Clipboard also stops c
 Saving settings reuses the shortcut
 reconciliation logic to unregister shortcuts for commands that disappeared and register new ones.
 
-The other settings stay visible and editable. Saved changes apply when the plugin starts again.
+The other settings stay visible and editable. Saved changes apply when the plugin starts again,
+  except Dev Tools `ssh_key_path`, which Clipboard History uses while Dev Tools is disabled.
 Sigil keeps clipboard history, the GIF cache, emoji recents, frecency, and `[hotkeys]` overrides.
 **Hotkeys** hides the plugin's commands until you turn it back on, then shows their saved shortcuts.
 When you edit shortcuts in **Settings**, conflict checks include disabled plugins' commands.

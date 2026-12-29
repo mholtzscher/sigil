@@ -14,34 +14,43 @@ mod tests;
 
 pub use self::fixture::fixture;
 
-const DEFAULT_KEY_PATH: &str = "~/.ssh/id_ed25519";
+use crate::DEFAULT_KEY_PATH;
+use std::sync::Arc;
 
 /// External crypto operations. Production uses crypto.rs; tests and fixtures
 /// substitute fakes so no network or user key is ever touched.
+type DecryptFn =
+    fn(&str, &str, Option<&str>, &dyn crate::KeySource) -> Result<String, DecryptError>;
+
 #[derive(Clone, Copy)]
 struct Ops {
     lookup: fn(&str) -> Result<Recipient, &'static str>,
     encrypt: fn(&Recipient, &str) -> Result<String, &'static str>,
-    decrypt: fn(&str, &str, Option<&str>) -> Result<String, DecryptError>,
+    decrypt: DecryptFn,
 }
 
 const REAL_OPS: Ops = Ops {
     lookup: crate::crypto::lookup,
     encrypt: crate::crypto::encrypt,
-    decrypt: crate::crypto::decrypt,
+    decrypt: crate::crypto::decrypt_with_keys,
 };
 
-pub fn compose_with_query(host: Host, query: &str) -> Box<dyn View> {
-    Box::new(MessageView::compose(REAL_OPS, host, query))
+pub fn compose_with_query(
+    host: Host,
+    query: &str,
+    keys: Arc<dyn crate::KeySource>,
+) -> Box<dyn View> {
+    Box::new(MessageView::compose(REAL_OPS, host, query, keys))
 }
 
 pub fn from_history(
     host: Host,
+    keys: Arc<dyn crate::KeySource>,
     load: impl FnOnce() -> Option<String> + Send + 'static,
 ) -> Box<dyn View> {
     let history = host.latest::<Option<String>>();
     history.request(load);
-    Box::new(MessageView::loading(REAL_OPS, host, history))
+    Box::new(MessageView::loading(REAL_OPS, host, keys, history))
 }
 
 /// A pending clipboard read carrying the host that issued it, so an arrival
@@ -189,19 +198,22 @@ enum DecryptPhase {
 
 struct Decrypt {
     armor: String,
-    key_path: String,
+    /// None = unresolved configured (Settings) path; Some = typed/resolved.
+    key_path: Option<String>,
     path_error: Option<String>,
     passphrase: String,
     passphrase_error: Option<String>,
     passphrase_needed: bool,
     phase: DecryptPhase,
-    job: Option<Latest<Result<String, DecryptError>>>,
+    job: Option<Latest<(String, Result<String, DecryptError>)>>,
 }
 
 impl Decrypt {
-    fn start(&mut self, host: &Host, ops: Ops) {
-        self.key_path = self.key_path.trim().to_string();
-        let path = self.key_path.clone();
+    fn start(&mut self, host: &Host, ops: Ops, keys: Arc<dyn crate::KeySource>) {
+        if let Some(path) = &mut self.key_path {
+            *path = path.trim().to_string();
+        }
+        let field_path = self.key_path.clone();
         let passphrase = if self.passphrase_needed && !self.passphrase.is_empty() {
             Some(std::mem::take(&mut self.passphrase))
         } else {
@@ -214,13 +226,17 @@ impl Decrypt {
         let armor = self.armor.clone();
         let decrypt = ops.decrypt;
         self.job
-            .get_or_insert_with(|| host.latest::<Result<String, DecryptError>>())
+            .get_or_insert_with(|| host.latest::<(String, Result<String, DecryptError>)>())
             .request(move || {
-                let result = decrypt(&armor, &path, passphrase.as_deref());
+                // First explicit default decrypt resolves the configured
+                // path on this worker (never the UI thread); followups
+                // retain the chosen path from the field.
+                let path = field_path.unwrap_or_else(|| keys.key_path());
+                let result = decrypt(&armor, &path, passphrase.as_deref(), &*keys);
                 if let Some(mut owned) = passphrase {
                     owned.zeroize();
                 }
-                result
+                (path, result)
             });
     }
 }
@@ -241,6 +257,7 @@ enum Stage {
 struct MessageView {
     stage: Stage,
     ops: Ops,
+    keys: Arc<dyn crate::KeySource>,
     sections: Vec<Section>,
 }
 
@@ -249,7 +266,7 @@ impl MessageView {
     /// starts the paste form and auto-decrypts complete clipboard armor on
     /// arrival; explicit "encrypt" ignores the clipboard; anything else is
     /// the combined form with an optional armor clipboard offer.
-    fn compose(ops: Ops, host: Host, query: &str) -> Self {
+    fn compose(ops: Ops, host: Host, query: &str, keys: Arc<dyn crate::KeySource>) -> Self {
         let word = query.trim();
         let explicit_decrypt = word.eq_ignore_ascii_case("decrypt");
         let explicit_encrypt = word.eq_ignore_ascii_case("encrypt");
@@ -263,13 +280,19 @@ impl MessageView {
         } else {
             InputMode::Combined
         };
-        Self::draft(mode, String::new(), clipboard, ops)
+        Self::draft(mode, String::new(), clipboard, ops, keys)
     }
 
-    fn loading(ops: Ops, host: Host, history: Latest<Option<String>>) -> Self {
+    fn loading(
+        ops: Ops,
+        host: Host,
+        keys: Arc<dyn crate::KeySource>,
+        history: Latest<Option<String>>,
+    ) -> Self {
         let mut view = Self {
             stage: Stage::Loading { history, host },
             ops,
+            keys,
             sections: Vec::new(),
         };
         view.rebuild();
@@ -281,6 +304,7 @@ impl MessageView {
         plaintext: String,
         clipboard: Option<PendingClipboard>,
         ops: Ops,
+        keys: Arc<dyn crate::KeySource>,
     ) -> Self {
         let mut view = Self {
             stage: Stage::Encrypt(Box::new(Encrypt {
@@ -294,6 +318,7 @@ impl MessageView {
                 job: None,
             })),
             ops,
+            keys,
             sections: Vec::new(),
         };
         view.rebuild();
@@ -301,11 +326,11 @@ impl MessageView {
     }
 
     /// Manual decrypt path fallback form (no auto-start).
-    fn decrypt(armor: String, ops: Ops) -> Self {
+    fn decrypt(armor: String, ops: Ops, keys: Arc<dyn crate::KeySource>) -> Self {
         let mut view = Self {
             stage: Stage::Decrypt(Box::new(Decrypt {
                 armor,
-                key_path: DEFAULT_KEY_PATH.to_string(),
+                key_path: Some(DEFAULT_KEY_PATH.to_string()),
                 path_error: None,
                 passphrase: String::new(),
                 passphrase_error: None,
@@ -314,17 +339,19 @@ impl MessageView {
                 job: None,
             })),
             ops,
+            keys,
             sections: Vec::new(),
         };
         view.rebuild();
         view
     }
 
-    /// Decrypt stage that immediately tries the default key path.
-    fn auto_decrypt(armor: String, ops: Ops, host: &Host) -> Self {
-        let mut view = Self::decrypt(armor, ops);
+    /// Decrypt stage that immediately tries the configured default path.
+    fn auto_decrypt(armor: String, ops: Ops, host: &Host, keys: Arc<dyn crate::KeySource>) -> Self {
+        let mut view = Self::decrypt(armor, ops, keys.clone());
         if let Stage::Decrypt(d) = &mut view.stage {
-            d.start(host, ops);
+            d.key_path = None;
+            d.start(host, ops, keys);
         }
         view.rebuild();
         view
@@ -491,7 +518,7 @@ impl View for MessageView {
             }
             Stage::Decrypt(d) => match id {
                 "key_path" => {
-                    d.key_path = value;
+                    d.key_path = Some(value);
                     d.path_error = None;
                     // A different key may not need the passphrase.
                     d.passphrase_needed = false;
@@ -530,8 +557,12 @@ impl View for MessageView {
                         return Outcome::Done(Vec::new());
                     }
                     if e.decrypting() {
-                        *self =
-                            Self::auto_decrypt(std::mem::take(&mut e.plaintext), self.ops, host);
+                        *self = Self::auto_decrypt(
+                            std::mem::take(&mut e.plaintext),
+                            self.ops,
+                            host,
+                            self.keys.clone(),
+                        );
                         return Outcome::Done(Vec::new());
                     }
                 }
@@ -547,12 +578,12 @@ impl View for MessageView {
                 if !matches!(d.phase, DecryptPhase::Path) {
                     return Outcome::Done(Vec::new());
                 }
-                if d.key_path.trim().is_empty() {
+                if matches!(&d.key_path, Some(p) if p.trim().is_empty()) {
                     d.path_error = Some("Enter the path to your SSH private key".to_string());
                 } else if d.passphrase_needed && d.passphrase.is_empty() {
                     d.passphrase_error = Some("Enter the passphrase for this key".to_string());
                 } else {
-                    d.start(host, self.ops);
+                    d.start(host, self.ops, self.keys.clone());
                 }
             }
             Stage::Loading { .. } | Stage::LoadFailed(_) | Stage::Encrypt(_) => {}
@@ -606,8 +637,12 @@ impl View for MessageView {
             Stage::Decrypt(d) => {
                 if matches!(d.phase, DecryptPhase::Path) {
                     let mut path = Field::text("key_path", "SSH private key path")
-                        .value(d.key_path.clone())
-                        .placeholder(DEFAULT_KEY_PATH);
+                        .value(d.key_path.clone().unwrap_or_default())
+                        .placeholder(if d.key_path.is_none() {
+                            "Use key from Settings"
+                        } else {
+                            DEFAULT_KEY_PATH
+                        });
                     path.error = d.path_error.clone();
                     // Passphrase first so it takes focus when it is needed.
                     let fields = if d.passphrase_needed {
@@ -714,10 +749,16 @@ impl View for MessageView {
                                 self.stage = Stage::LoadFailed(message.to_string());
                             }
                             None if is_armored(&text) => {
-                                *self = Self::auto_decrypt(text, ops, &host);
+                                *self = Self::auto_decrypt(text, ops, &host, self.keys.clone());
                             }
                             None => {
-                                *self = Self::draft(InputMode::History, text, None, ops);
+                                *self = Self::draft(
+                                    InputMode::History,
+                                    text,
+                                    None,
+                                    ops,
+                                    self.keys.clone(),
+                                );
                             }
                         },
                     }
@@ -735,7 +776,12 @@ impl View for MessageView {
                                 changed = true;
                             }
                             None if e.mode == InputMode::DecryptOnly => {
-                                *self = Self::auto_decrypt(text, self.ops, &pending.host);
+                                *self = Self::auto_decrypt(
+                                    text,
+                                    self.ops,
+                                    &pending.host,
+                                    self.keys.clone(),
+                                );
                                 return true;
                             }
                             None => {
@@ -776,8 +822,9 @@ impl View for MessageView {
             }
             Stage::Decrypt(d) => {
                 if let Some(job) = &d.job
-                    && let Some(result) = job.take()
+                    && let Some((path, result)) = job.take()
                 {
+                    d.key_path = Some(path);
                     match result {
                         Ok(plaintext) => {
                             d.armor.clear();

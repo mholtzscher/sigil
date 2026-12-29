@@ -1,10 +1,12 @@
 use super::*;
+use crate::KeySource;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tear_pbt::prelude::*;
 
 const PASSPHRASE: &str = "correct horse battery staple";
@@ -65,6 +67,35 @@ fn expected_fingerprint(public_line: &str) -> String {
     let blob = public_line.split_whitespace().nth(1).expect("blob field");
     let decoded = STANDARD.decode(blob).expect("decode public blob");
     format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(decoded)))
+}
+
+struct FakeKeys {
+    record: Option<Zeroizing<String>>,
+    calls: AtomicUsize,
+}
+
+impl FakeKeys {
+    fn new(record: Option<Zeroizing<String>>) -> Self {
+        Self {
+            record,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl KeySource for FakeKeys {
+    fn key_path(&self) -> String {
+        String::new()
+    }
+
+    fn stored_passphrase(&self) -> Option<Zeroizing<String>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.record.clone()
+    }
 }
 
 #[tear_pbt::test]
@@ -304,6 +335,173 @@ fn passphrase_protected_key_requires_and_accepts_passphrase() {
         )),
         "correct passphrase for a nonmatching encrypted key is not a wrong passphrase"
     );
+}
+
+#[test]
+fn spaced_passphrase_workflow() {
+    let spaced = "  spaced horse  ";
+    let protected = generate_key("ed25519", spaced);
+    let path = key_path(&protected);
+    let armor = encrypt(&recipient_for(&protected.public_line), "locked text").expect("encrypt");
+    assert_eq!(
+        passphrase_record(path, "wrong"),
+        Err("That passphrase doesn't unlock this SSH key"),
+        "wrong on save"
+    );
+    let record = passphrase_record(path, spaced).expect("register");
+    let (digest, rest) = record.split_once('\n').expect("digest line");
+    let expected = format!(
+        "{:x}",
+        Sha256::digest(fs::read(&protected.private).unwrap())
+    );
+    assert_eq!(digest, expected, "digest binds key bytes");
+    assert_eq!(rest, spaced, "passphrase preserved exactly");
+    let private_text = fs::read_to_string(&protected.private).unwrap();
+    assert!(
+        !record.contains("PRIVATE KEY") && !record.contains(&private_text),
+        "no key material in record"
+    );
+    let fake = FakeKeys::new(Some(record.clone()));
+    assert_eq!(
+        decrypt_with_keys(&armor, path, None, &fake),
+        Ok("locked text".to_string()),
+        "stored record decrypts"
+    );
+    assert_eq!(fake.calls(), 1, "vault consulted once");
+    let stored_wrong = FakeKeys::new(Some(Zeroizing::new(format!("{digest}\nwrong"))));
+    assert_eq!(
+        decrypt_with_keys(&armor, path, None, &stored_wrong),
+        Err(DecryptError::PassphraseRequired),
+        "stored wrong passphrase falls back"
+    );
+    assert_eq!(stored_wrong.calls(), 1, "vault consulted once");
+    assert_eq!(
+        decrypt_with_keys(&armor, path, Some(spaced), &fake),
+        Ok("locked text".to_string()),
+        "typed overrides stored"
+    );
+    assert_eq!(
+        decrypt_with_keys(&armor, path, Some("wrong"), &fake),
+        Err(DecryptError::WrongPassphrase),
+        "wrong typed passphrase"
+    );
+    assert_eq!(fake.calls(), 1, "typed attempts skip vault");
+}
+
+#[test]
+fn passphrase_record_rejects_unencrypted_key() {
+    let plain = generate_key("ed25519", "");
+    assert_eq!(
+        passphrase_record(key_path(&plain), "anything"),
+        Err("That SSH key isn't encrypted"),
+        "unencrypted key rejected"
+    );
+}
+
+#[test]
+fn replaced_key_at_same_path_invalidates_stored_record() {
+    let first = generate_key("ed25519", PASSPHRASE);
+    let record = passphrase_record(key_path(&first), PASSPHRASE).expect("register");
+    let second = generate_key("ed25519", PASSPHRASE);
+    fs::copy(&second.private, &first.private).expect("replace key at same path");
+    let armor = encrypt(&recipient_for(&second.public_line), "replaced text").expect("encrypt");
+    let fake = FakeKeys::new(Some(record));
+    assert_eq!(
+        decrypt_with_keys(&armor, key_path(&first), None, &fake),
+        Err(DecryptError::PassphraseRequired),
+        "stale record falls back"
+    );
+    assert_eq!(fake.calls(), 1, "vault consulted once");
+    let unavailable = FakeKeys::new(None);
+    assert_eq!(
+        decrypt_with_keys(&armor, key_path(&first), None, &unavailable),
+        Err(DecryptError::PassphraseRequired),
+        "unavailable record falls back"
+    );
+    assert_eq!(unavailable.calls(), 1, "vault consulted once");
+    assert_eq!(
+        decrypt_with_keys(&armor, key_path(&first), Some(PASSPHRASE), &fake),
+        Ok("replaced text".to_string()),
+        "typed overrides stale record"
+    );
+    assert_eq!(fake.calls(), 1, "typed attempt skips vault");
+}
+
+#[test]
+fn no_vault_calls_for_unencrypted_or_malformed() {
+    let plain = generate_key("ed25519", "");
+    let fake = FakeKeys::new(Some(Zeroizing::new("garbage".to_string())));
+    let armor = encrypt(&recipient_for(&plain.public_line), "open text").expect("encrypt");
+    assert_eq!(
+        decrypt_with_keys(&armor, key_path(&plain), None, &fake),
+        Ok("open text".to_string()),
+        "unencrypted skips vault"
+    );
+    assert_eq!(
+        decrypt_with_keys("hello", key_path(&plain), None, &fake),
+        Err(DecryptError::Failed(
+            "That doesn't look like age-encrypted text"
+        )),
+        "malformed skips vault"
+    );
+    assert_eq!(fake.calls(), 0, "vault never consulted");
+}
+
+#[tear_pbt::test]
+fn record_passphrase_preserves_exact_passphrase_and_rejects_other_digests() {
+    property(
+        gens::tuple((
+            gens::vec(gens::constant_from(['0', 'a', 'f', '-']), 0..=8),
+            gens::string().max_len(12),
+        )),
+        |_, (digest_chars, passphrase)| {
+            let digest: String = digest_chars.into_iter().collect();
+            let record = format!("{digest}\n{passphrase}");
+            assert_eq!(
+                record_passphrase(&record, &digest),
+                Some(passphrase.as_str()),
+                "matching digest preserves the exact passphrase"
+            );
+            assert_eq!(
+                record_passphrase(&record, &format!("{digest}x")),
+                None,
+                "other digest rejected"
+            );
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn unusable_stored_records_fall_back_to_prompting() {
+    let protected = generate_key("ed25519", PASSPHRASE);
+    let armor = encrypt(&recipient_for(&protected.public_line), "locked text").expect("encrypt");
+    property(
+        gens::tuple((
+            gens::vec(gens::constant_from(['a', 'b', '\n', ' ']), 0..=8),
+            gens::u8_range(0..=2),
+        )),
+        |_, (chars, variant)| {
+            let head: String = chars.into_iter().collect();
+            let record = match variant {
+                0 => head.clone(),
+                1 => format!("{head}\n{PASSPHRASE}"),
+                _ => format!("{:0>64}\n{PASSPHRASE}", head.len()),
+            };
+            let fake = FakeKeys::new(Some(Zeroizing::new(record)));
+            assert_eq!(
+                decrypt_with_keys(&armor, key_path(&protected), None, &fake),
+                Err(DecryptError::PassphraseRequired),
+                "unusable stored record falls back to prompting"
+            );
+            assert_eq!(fake.calls(), 1, "stored record consulted once per attempt");
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
 }
 
 #[tear_pbt::test]

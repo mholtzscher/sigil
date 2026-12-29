@@ -42,22 +42,34 @@ pub(super) trait Vault: Send + Sync {
 pub(super) struct Keychain;
 const UNAVAILABLE: &str =
     "Keychain unavailable. Check access or use config.toml or KLIPY_API_KEY (GIFs only).";
+pub(super) fn is_ssh_account(account: &str) -> bool {
+    account == sigil_devtools::SSH_ACCOUNT
+}
+fn unavailable(account: &str) -> String {
+    if is_ssh_account(account) {
+        "Keychain unavailable.".into()
+    } else {
+        UNAVAILABLE.into()
+    }
+}
 impl Vault for Keychain {
     fn get(&self, account: &str) -> Result<Option<Secret>, String> {
-        let entry = keyring::Entry::new("sigil", account).map_err(|_| UNAVAILABLE)?;
+        let entry = keyring::Entry::new("sigil", account).map_err(|_| unavailable(account))?;
         match entry.get_password() {
+            // SSH records bind the exact passphrase after a digest line; never trim them.
+            Ok(key) if is_ssh_account(account) => Ok(Some(Secret::new(key))),
             Ok(key) => Ok(credential(Secret::new(key))),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err(UNAVAILABLE.into()),
+            Err(_) => Err(unavailable(account)),
         }
     }
     fn put(&self, account: &str, value: Option<&str>) -> Result<(), String> {
-        let entry = keyring::Entry::new("sigil", account).map_err(|_| UNAVAILABLE)?;
+        let entry = keyring::Entry::new("sigil", account).map_err(|_| unavailable(account))?;
         match value {
-            Some(value) => entry.set_password(value).map_err(|_| UNAVAILABLE.into()),
+            Some(value) => entry.set_password(value).map_err(|_| unavailable(account)),
             None => match entry.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(_) => Err(UNAVAILABLE.into()),
+                Err(_) => Err(unavailable(account)),
             },
         }
     }
@@ -67,6 +79,22 @@ impl Vault for Keychain {
 pub(super) struct Store {
     pub path: Option<PathBuf>,
     pub vault: Arc<dyn Vault>,
+}
+
+impl sigil_message::KeySource for Store {
+    fn key_path(&self) -> String {
+        let configured = self
+            .read()
+            .ok()
+            .and_then(|(config, _)| config.devtools.map(|devtools| devtools.ssh_key_path))
+            .unwrap_or_default();
+        sigil_message::KeySource::key_path(&configured)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn stored_passphrase(&self) -> Option<Secret> {
+        self.vault.get(sigil_devtools::SSH_ACCOUNT).ok().flatten()
+    }
 }
 
 pub(super) fn schema(id: &str) -> SettingsSchema {
@@ -169,7 +197,9 @@ impl Plugin for Disabled {
 
 pub(super) fn secret(vault: &dyn Vault, id: &str) -> Result<Option<Secret>, String> {
     for field in schema(id).fields {
-        if let K::Secret { account } = field.kind {
+        if let K::Secret { account } = field.kind
+            && !is_ssh_account(&account)
+        {
             return vault.get(&account);
         }
     }
@@ -191,6 +221,15 @@ pub(super) fn plugin(
     id: &'static str,
     secret: Option<&str>,
 ) -> Arc<dyn Plugin> {
+    plugin_with_keys(config, id, secret, None)
+}
+
+pub(super) fn plugin_with_keys(
+    config: &mut Config,
+    id: &'static str,
+    secret: Option<&str>,
+    keys: Option<Arc<dyn sigil_message::KeySource>>,
+) -> Arc<dyn Plugin> {
     if !config.enabled(id) {
         return Arc::new(Disabled(id));
     }
@@ -207,13 +246,21 @@ pub(super) fn plugin(
         "processes" => return Arc::new(crate::Processes::new()),
         "devtools" => {
             if let Some(settings) = config.devtools.take() {
-                return Arc::new(crate::DevTools::new(settings));
+                let devtools = crate::DevTools::new(settings);
+                let devtools = match keys {
+                    Some(keys) => devtools.with_message_keys(keys),
+                    None => devtools,
+                };
+                return Arc::new(devtools);
             }
         }
         "clipboard" => {
-            return Arc::new(sigil_clipboard::Clipboard::new(std::mem::take(
-                &mut config.clipboard,
-            )));
+            let settings = std::mem::take(&mut config.clipboard);
+            let clipboard = match keys {
+                Some(keys) => sigil_clipboard::Clipboard::with_message_keys(settings, keys),
+                None => sigil_clipboard::Clipboard::new(settings),
+            };
+            return Arc::new(clipboard);
         }
         "gif" => {
             if let Some(mut settings) = config.gif.take() {
@@ -327,25 +374,40 @@ impl Store {
             _ => &placeholder,
         };
         validate(schema, key, value).map_err(SaveError::Edit)?;
+        let ssh_secret = matches!(&field.kind, K::Secret { account } if is_ssh_account(account));
         let mut rollback = None;
         let unset = match (&field.kind, change) {
             (K::Secret { account }, Change::Set(_) | Change::Remove) => {
                 let next = match change {
+                    Change::Set(raw) if ssh_secret => {
+                        if raw.is_empty() {
+                            return Err(SaveError::Edit(EMPTY_PASSPHRASE.into()));
+                        }
+                        // Verify before any write; store only the bound record, never TOML.
+                        let record = sigil_message::passphrase_record(
+                            &sigil_message::KeySource::key_path(self),
+                            raw.as_str(),
+                        )
+                        .map_err(|e| SaveError::Edit(e.to_string()))?;
+                        Some(record)
+                    }
                     Change::Set(raw) if raw.trim().is_empty() => {
                         return Err(SaveError::Edit(EMPTY_SECRET.into()));
                     }
-                    Change::Set(raw) => Some(raw.trim()),
+                    Change::Set(raw) => Some(Secret::new(raw.trim().to_owned())),
                     _ => None,
                 };
                 let old = self.vault.get(account).map_err(SaveError::Edit)?;
-                self.vault.put(account, next).map_err(SaveError::Edit)?;
+                self.vault
+                    .put(account, next.as_ref().map(|v| v.as_str()))
+                    .map_err(SaveError::Edit)?;
                 rollback = Some((account, old));
                 next.is_none()
             }
             (K::Secret { .. }, _) => {
                 return Err(SaveError::Edit("Use the credential editor".into()));
             }
-            (K::Text | K::Validated { .. }, Change::Field(V::String(v))) => v.is_empty(),
+            (K::Text | K::Validated { .. } | K::File, Change::Field(V::String(v))) => v.is_empty(),
             (K::List, Change::Field(V::List(v))) => v.is_empty(),
             (_, Change::Field(_)) => false,
             _ => return Err(SaveError::Edit("Invalid credential field".into())),
@@ -438,9 +500,12 @@ impl Store {
                     .put(account, old.as_ref().map(|v| v.as_str()))
                     .is_err()
             {
-                return SaveError::Edit(
-                    "Save failed and Keychain could not be restored. Check the stored key.".into(),
-                );
+                return SaveError::Edit(if is_ssh_account(account) {
+                    "Save failed and Keychain could not be restored. Check the stored passphrase."
+                        .into()
+                } else {
+                    "Save failed and Keychain could not be restored. Check the stored key.".into()
+                });
             }
             e
         })?;
@@ -450,6 +515,7 @@ impl Store {
         let enabling =
             page == "calendar" && key == "enabled" && value == &V::Bool(true) && !was_enabled;
         let (key, lookup_error) = match change {
+            Change::Set(_) if ssh_secret => (None, None),
             Change::Set(raw) => (Some(Secret::new(raw.trim().to_owned())), None),
             Change::Field(_) if plugin_page && config.enabled(page) => {
                 match secret(self.vault.as_ref(), page) {
@@ -459,8 +525,14 @@ impl Store {
             }
             _ => (None, None),
         };
-        let replacement =
-            plugin_page.then(|| plugin(&mut config, page, key.as_ref().map(|k| k.as_str())));
+        let replacement = plugin_page.then(|| {
+            plugin_with_keys(
+                &mut config,
+                page,
+                key.as_ref().map(|k| k.as_str()),
+                Some(Arc::new(self.clone())),
+            )
+        });
         let calendar_prompt = enabling && config.enabled("calendar") && config.calendar.is_some();
         Ok(Saved {
             calendar_changed: page == "calendar",

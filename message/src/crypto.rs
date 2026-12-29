@@ -8,7 +8,7 @@ use age::secrecy::SecretString;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) struct Recipient {
     pub(crate) login: String,
@@ -94,10 +94,85 @@ pub(crate) fn encrypt(recipient: &Recipient, plaintext: &str) -> Result<String, 
     String::from_utf8(armored).map_err(|_| "Couldn't encrypt that text")
 }
 
+struct LoadedKey {
+    digest: String,
+    identity: age::ssh::Identity,
+}
+
+/// Read and parse the key at `path` once, retaining only a digest of its
+/// exact bytes alongside the parsed identity. The raw bytes are zeroized
+/// when this returns.
+fn load_key(path: &str) -> Result<LoadedKey, &'static str> {
+    let key_path = expand_tilde(
+        path,
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .as_deref()
+            .map(Path::new),
+    )?;
+    let bytes = read_key_bytes(&key_path)?;
+    let digest = format!("{:x}", Sha256::digest(&*bytes));
+    let parsed = age::ssh::Identity::from_buffer(BufReader::new(Cursor::new(&*bytes)), None)
+        .map_err(|_| "That file isn't a readable SSH private key")?;
+    if let age::ssh::Identity::Unsupported(unsupported) = &parsed {
+        return Err(match unsupported {
+            age::ssh::UnsupportedKey::EncryptedPem => {
+                "That SSH key uses an old encrypted PEM format; convert it with ssh-keygen -o -p"
+            }
+            age::ssh::UnsupportedKey::EncryptedSsh(_) => {
+                "That SSH key's encryption isn't supported; save a new key with ssh-keygen"
+            }
+            age::ssh::UnsupportedKey::Hardware(_) | age::ssh::UnsupportedKey::Type(_) => {
+                "That SSH key type isn't supported; use an RSA or Ed25519 key"
+            }
+        });
+    }
+    Ok(LoadedKey {
+        digest,
+        identity: parsed,
+    })
+}
+
+/// Extract the passphrase from a record made by [`passphrase_record`] when
+/// its digest line binds it to exactly these key bytes.
+fn record_passphrase<'a>(record: &'a str, digest: &str) -> Option<&'a str> {
+    let (line, rest) = record.split_once('\n')?;
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    (line == digest).then_some(rest)
+}
+
+/// For an explicit Settings save only: verify the key at `path` is
+/// encrypted and `passphrase` unlocks it, then return an opaque record
+/// holding only the SHA256 digest of the exact key bytes and the
+/// passphrase, separated by one newline. No key material is included.
+pub fn passphrase_record(path: &str, passphrase: &str) -> Result<Zeroizing<String>, &'static str> {
+    let loaded = load_key(path)?;
+    let digest = loaded.digest;
+    match loaded.identity {
+        age::ssh::Identity::Encrypted(encrypted) => {
+            match encrypted.decrypt(SecretString::from(passphrase.to_owned())) {
+                Ok(_unlocked) => Ok(Zeroizing::new(format!("{digest}\n{passphrase}"))),
+                Err(_) => Err("That passphrase doesn't unlock this SSH key"),
+            }
+        }
+        _ => Err("That SSH key isn't encrypted"),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn decrypt(
     armor: &str,
     path: &str,
     passphrase: Option<&str>,
+) -> Result<String, DecryptError> {
+    decrypt_with_keys(armor, path, passphrase, &String::new())
+}
+
+pub(crate) fn decrypt_with_keys(
+    armor: &str,
+    path: &str,
+    passphrase: Option<&str>,
+    keys: &dyn crate::KeySource,
 ) -> Result<String, DecryptError> {
     if armor.len() > MAX_ARMOR_BYTES {
         return Err(DecryptError::Failed("Encrypted text is too large"));
@@ -108,42 +183,31 @@ pub(crate) fn decrypt(
     // later, during decrypt, so malformed headers never touch the filesystem.
     let decryptor = age::Decryptor::new_buffered(age::armor::ArmoredReader::new(armor.as_bytes()))
         .map_err(age_decrypt_error)?;
-    let key_path = expand_tilde(
-        path,
-        std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .as_deref()
-            .map(Path::new),
-    )
-    .map_err(DecryptError::Failed)?;
-    let mut key_text = read_key_file(&key_path)?;
-    let parsed =
-        age::ssh::Identity::from_buffer(BufReader::new(Cursor::new(key_text.as_bytes())), None);
-    key_text.zeroize();
-    let parsed =
-        parsed.map_err(|_| DecryptError::Failed("That file isn't a readable SSH private key"))?;
-    if let age::ssh::Identity::Unsupported(unsupported) = &parsed {
-        return Err(DecryptError::Failed(match unsupported {
-            age::ssh::UnsupportedKey::EncryptedPem => {
-                "That SSH key uses an old encrypted PEM format; convert it with ssh-keygen -o -p"
+    let loaded = load_key(path).map_err(DecryptError::Failed)?;
+    let LoadedKey { digest, identity } = loaded;
+    let identity = match identity {
+        age::ssh::Identity::Encrypted(encrypted) => {
+            if let Some(passphrase) = passphrase {
+                match encrypted.decrypt(SecretString::from(passphrase.to_owned())) {
+                    Ok(unencrypted) => age::ssh::Identity::from(unencrypted),
+                    Err(_) => return Err(DecryptError::WrongPassphrase),
+                }
+            } else {
+                // Only now, with no typed passphrase, consult the stored
+                // record. A stale, malformed or wrong stored passphrase
+                // asks again rather than reporting a wrong passphrase.
+                let record = keys
+                    .stored_passphrase()
+                    .ok_or(DecryptError::PassphraseRequired)?;
+                let stored =
+                    record_passphrase(&record, &digest).ok_or(DecryptError::PassphraseRequired)?;
+                match encrypted.decrypt(SecretString::from(stored.to_owned())) {
+                    Ok(unencrypted) => age::ssh::Identity::from(unencrypted),
+                    Err(_) => return Err(DecryptError::PassphraseRequired),
+                }
             }
-            age::ssh::UnsupportedKey::EncryptedSsh(_) => {
-                "That SSH key's encryption isn't supported; save a new key with ssh-keygen"
-            }
-            age::ssh::UnsupportedKey::Hardware(_) | age::ssh::UnsupportedKey::Type(_) => {
-                "That SSH key type isn't supported; use an RSA or Ed25519 key"
-            }
-        }));
-    }
-    let identity = if let age::ssh::Identity::Encrypted(encrypted) = &parsed {
-        let passphrase = passphrase.ok_or(DecryptError::PassphraseRequired)?;
-        let secret = SecretString::from(passphrase.to_owned());
-        match encrypted.decrypt(secret) {
-            Ok(unencrypted) => age::ssh::Identity::from(unencrypted),
-            Err(_) => return Err(DecryptError::WrongPassphrase),
         }
-    } else {
-        parsed
+        other => other,
     };
     let reader = decryptor
         .decrypt(std::iter::once(&identity as &dyn age::Identity))
@@ -183,38 +247,30 @@ fn age_decrypt_error(err: age::DecryptError) -> DecryptError {
     }
 }
 
-fn read_key_file(path: &Path) -> Result<String, DecryptError> {
+fn read_key_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     let metadata = std::fs::metadata(path).map_err(|err| {
-        DecryptError::Failed(if err.kind() == std::io::ErrorKind::NotFound {
+        if err.kind() == std::io::ErrorKind::NotFound {
             "SSH key file not found; check the path and try again"
         } else {
             "Couldn't read the SSH key file; check the path and try again"
-        })
+        }
     })?;
     if !metadata.is_file() {
-        return Err(DecryptError::Failed("That SSH key path isn't a file"));
+        return Err("That SSH key path isn't a file");
     }
     if metadata.len() > MAX_KEY_FILE_BYTES {
-        return Err(DecryptError::Failed("That SSH key file is too large"));
+        return Err("That SSH key file is too large");
     }
-    let file = File::open(path).map_err(|_| {
-        DecryptError::Failed("Couldn't read the SSH key file; check the path and try again")
-    })?;
-    let mut bytes = Vec::new();
+    let file = File::open(path)
+        .map_err(|_| "Couldn't read the SSH key file; check the path and try again")?;
+    let mut bytes = Zeroizing::new(Vec::new());
     file.take(MAX_KEY_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| {
-            DecryptError::Failed("Couldn't read the SSH key file; check the path and try again")
-        })?;
+        .map_err(|_| "Couldn't read the SSH key file; check the path and try again")?;
     if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
-        bytes.zeroize();
-        return Err(DecryptError::Failed("That SSH key file is too large"));
+        return Err("That SSH key file is too large");
     }
-    String::from_utf8(bytes).map_err(|err| {
-        let mut bytes = err.into_bytes();
-        bytes.zeroize();
-        DecryptError::Failed("That file isn't a readable SSH private key")
-    })
+    Ok(bytes)
 }
 
 fn expand_tilde(path: &str, home: Option<&Path>) -> Result<PathBuf, &'static str> {

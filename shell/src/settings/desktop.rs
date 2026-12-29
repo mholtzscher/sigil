@@ -5,8 +5,17 @@ use std::{collections::HashMap, ops::ControlFlow, sync::mpsc};
 
 pub(crate) fn desktop_plugins(config: &mut Config) -> Vec<Arc<dyn Plugin>> {
     let mut plugins: Vec<Arc<dyn Plugin>> = vec![Arc::new(crate::streamer::Sigil)];
+    let keys: Arc<dyn sigil_message::KeySource> = Arc::new(Store {
+        path: config.path.clone(),
+        vault: Arc::new(store::Keychain),
+    });
     for (id, _, _) in PLUGINS {
-        plugins.push(store::plugin(config, id, None));
+        plugins.push(store::plugin_with_keys(
+            config,
+            id,
+            None,
+            Some(keys.clone()),
+        ));
     }
     plugins
 }
@@ -651,31 +660,58 @@ impl Preferences {
             self.notice = Some("Settings worker unavailable".into());
         }
     }
+    fn probe_secret_status(&self, n: &Native, p: usize, i: usize, account: &str) {
+        let revision = self.revision((p, i));
+        let account = account.to_owned();
+        let vault = n.store.vault.clone();
+        n.dispatch(move |window| {
+            let status = vault.get(&account).map(|key| key.is_some());
+            window.update(move |s, _| {
+                if s.revision((p, i)) != revision || s.row((p, i)).busy() {
+                    return;
+                }
+                let row = s.row((p, i));
+                match status {
+                    Ok(stored) => {
+                        row.stored = stored;
+                        row.error = None;
+                    }
+                    Err(e) => {
+                        row.error = Some(e);
+                    }
+                }
+            });
+        });
+    }
     fn refresh_status(&self) {
         let Some(n) = &self.native else { return };
         n.panel.update(|s, _| s.request_login(None));
         for (p, page) in self.pages.iter().enumerate() {
             for (i, f) in page.schema.fields.iter().enumerate() {
                 if let K::Secret { account } = &f.kind {
-                    let revision = self.revision((p, i));
-                    let account = account.clone();
-                    let vault = n.store.vault.clone();
-                    n.dispatch(move |window| {
-                        let status = vault.get(&account).map(|key| key.is_some());
-                        window.update(move |s, _| {
-                            if s.revision((p, i)) != revision || s.row((p, i)).busy() {
-                                return;
-                            }
-                            let row = s.row((p, i));
-                            match status {
-                                Ok(stored) => {
-                                    row.stored = stored;
-                                    row.error = None;
-                                }
-                                Err(e) => row.error = Some(e),
-                            }
-                        });
-                    });
+                    // Do not touch the SSH entry until its own page is open;
+                    // refresh_ssh_status probes it when Dev Tools is selected.
+                    if store::is_ssh_account(account) && p != self.page {
+                        continue;
+                    }
+                    self.probe_secret_status(n, p, i, account);
+                }
+            }
+        }
+    }
+    pub(super) fn refresh_ssh_status(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(n) = &self.native else { return };
+            let p = self.page;
+            if self.pages[p].id != "devtools" {
+                return;
+            }
+            for (i, f) in self.pages[p].schema.fields.iter().enumerate() {
+                if let K::Secret { account } = &f.kind
+                    && store::is_ssh_account(account)
+                {
+                    self.probe_secret_status(n, p, i, account);
                 }
             }
         }

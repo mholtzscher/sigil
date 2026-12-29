@@ -444,9 +444,11 @@ impl View for History {
                 }
                 let entry = entry.clone();
                 let inner = self.inner.clone();
-                Outcome::Push(sigil_message::from_history(host.clone(), move || {
-                    load_message_text(&inner, &entry)
-                }))
+                Outcome::Push(sigil_message::from_history(
+                    host.clone(),
+                    inner.message_key_source(),
+                    move || load_message_text(&inner, &entry),
+                ))
             }
             "delete" => {
                 self.inner.submit(host, Job::Delete(id.into()));

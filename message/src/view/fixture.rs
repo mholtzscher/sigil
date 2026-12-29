@@ -1,6 +1,8 @@
 use super::{DecryptPhase, EncryptPhase, InputMode, MessageView, Ops, Stage};
+use crate::KeySource;
 use crate::crypto::{DecryptError, Recipient};
 use sigil_core::View;
+use std::sync::Arc;
 
 fn fixture_lookup(_login: &str) -> Result<Recipient, &'static str> {
     Err("fixture data only")
@@ -10,7 +12,12 @@ fn fixture_encrypt(_recipient: &Recipient, _plaintext: &str) -> Result<String, &
     Err("fixture data only")
 }
 
-fn fixture_decrypt(_armor: &str, _path: &str, _pass: Option<&str>) -> Result<String, DecryptError> {
+fn fixture_decrypt(
+    _armor: &str,
+    _path: &str,
+    _pass: Option<&str>,
+    _keys: &dyn KeySource,
+) -> Result<String, DecryptError> {
     Err(DecryptError::Failed("fixture data only"))
 }
 
@@ -24,7 +31,15 @@ const FIXTURE_ARMOR: &str =
     "-----BEGIN AGE ENCRYPTED FILE-----\nZm9v\n-----END AGE ENCRYPTED FILE-----";
 
 pub fn fixture(scene: &str) -> Box<dyn View> {
-    let draft = |mode, text: &str| MessageView::draft(mode, text.to_string(), None, FIXTURE_OPS);
+    let draft = |mode, text: &str| {
+        MessageView::draft(
+            mode,
+            text.to_string(),
+            None,
+            FIXTURE_OPS,
+            Arc::new(String::new()),
+        )
+    };
     match scene {
         "message-identity" => Box::new(draft(InputMode::History, "Fixture message")),
         "message-keys" => {
@@ -46,14 +61,22 @@ pub fn fixture(scene: &str) -> Box<dyn View> {
             Box::new(view)
         }
         "message-passphrase" => {
-            let mut view = MessageView::decrypt(FIXTURE_ARMOR.to_string(), FIXTURE_OPS);
+            let mut view = MessageView::decrypt(
+                FIXTURE_ARMOR.to_string(),
+                FIXTURE_OPS,
+                Arc::new(String::new()),
+            );
             if let Stage::Decrypt(d) = &mut view.stage {
                 d.passphrase_needed = true;
             }
             Box::new(view)
         }
         "message-result" | "message-masked" => {
-            let mut view = MessageView::decrypt(FIXTURE_ARMOR.to_string(), FIXTURE_OPS);
+            let mut view = MessageView::decrypt(
+                FIXTURE_ARMOR.to_string(),
+                FIXTURE_OPS,
+                Arc::new(String::new()),
+            );
             if let Stage::Decrypt(d) = &mut view.stage {
                 d.armor.clear();
                 d.phase = DecryptPhase::Result {
@@ -64,10 +87,25 @@ pub fn fixture(scene: &str) -> Box<dyn View> {
             Box::new(view)
         }
         "message-path" => {
-            let mut view = MessageView::decrypt(FIXTURE_ARMOR.to_string(), FIXTURE_OPS);
+            let mut view = MessageView::decrypt(
+                FIXTURE_ARMOR.to_string(),
+                FIXTURE_OPS,
+                Arc::new(String::new()),
+            );
             if let Stage::Decrypt(d) = &mut view.stage {
                 d.path_error =
                     Some("SSH key file not found; check the path and try again.".to_string());
+            }
+            Box::new(view)
+        }
+        "message-cancelled" => {
+            let mut view = MessageView::decrypt(
+                FIXTURE_ARMOR.to_string(),
+                FIXTURE_OPS,
+                Arc::new(String::new()),
+            );
+            if let Stage::Decrypt(d) = &mut view.stage {
+                d.key_path = None;
             }
             Box::new(view)
         }

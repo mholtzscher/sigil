@@ -118,6 +118,9 @@ fn spec() -> AppSpec<Shell> {
                 fixture::message(s, "message-identity")
             }),
             ("message-path", |s| fixture::message(s, "message-path")),
+            ("message-cancelled", |s| {
+                fixture::message(s, "message-cancelled")
+            }),
             ("message-passphrase", |s| {
                 fixture::message(s, "message-passphrase")
             }),

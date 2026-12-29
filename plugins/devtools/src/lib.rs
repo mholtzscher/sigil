@@ -10,6 +10,10 @@ mod view;
 
 pub use sigil_message::fixture as message_fixture;
 
+/// Keychain account for the SSH key passphrase. The secret itself is
+/// never part of [`Config`].
+pub const SSH_ACCOUNT: &str = "devtools.ssh_passphrase";
+
 use serde::{Deserialize, Serialize};
 use sigil_core::{
     Command, CommandId, Effect, Host, Icon, Manifest, Outcome, Payload, Plugin, View,
@@ -27,6 +31,7 @@ pub struct Config {
     pub base64: bool,
     pub case: bool,
     pub message: bool,
+    pub ssh_key_path: String,
 }
 
 impl Default for Config {
@@ -40,18 +45,37 @@ impl Default for Config {
             base64: true,
             case: true,
             message: true,
+            ssh_key_path: sigil_message::DEFAULT_KEY_PATH.into(),
         }
     }
 }
 
-#[derive(Default)]
 pub struct DevTools {
     config: Config,
+    message_keys: std::sync::Arc<dyn sigil_message::KeySource>,
+}
+
+impl Default for DevTools {
+    fn default() -> Self {
+        Self::new(Config::default())
+    }
 }
 
 impl DevTools {
     pub fn new(config: Config) -> Self {
-        Self { config }
+        let message_keys: std::sync::Arc<dyn sigil_message::KeySource> =
+            std::sync::Arc::new(config.ssh_key_path.clone());
+        Self {
+            config,
+            message_keys,
+        }
+    }
+
+    /// Inject the live key source (e.g. the shell vault provider),
+    /// overriding the configured `ssh_key_path` string source.
+    pub fn with_message_keys(mut self, keys: std::sync::Arc<dyn sigil_message::KeySource>) -> Self {
+        self.message_keys = keys;
+        self
     }
 }
 
@@ -103,7 +127,7 @@ impl Row {
 type Output = Result<Vec<Row>, String>;
 
 pub fn settings_schema() -> SettingsSchema {
-    let fields = [
+    let mut fields: Vec<SettingField> = [
         ("uuid", "UUID", "Generate random or time-ordered UUIDs."),
         (
             "jwt",
@@ -138,6 +162,25 @@ pub fn settings_schema() -> SettingsSchema {
         default: SettingValue::Bool(true),
     })
     .collect();
+    fields.push(SettingField {
+        key: "ssh_key_path".into(),
+        label: "SSH private key".into(),
+        help: "Decrypt text in Dev Tools and Clipboard History with this key.".into(),
+        kind: FieldKind::File,
+        default: SettingValue::String(sigil_message::DEFAULT_KEY_PATH.into()),
+    });
+    #[cfg(target_os = "macos")]
+    fields.push(SettingField {
+        key: "ssh_passphrase".into(),
+        label: "SSH key passphrase".into(),
+        help:
+            "Optional. Save one passphrase in macOS Keychain. It works only with the matching key."
+                .into(),
+        kind: FieldKind::Secret {
+            account: SSH_ACCOUNT.into(),
+        },
+        default: SettingValue::String(String::new()),
+    });
     SettingsSchema { fields }
 }
 
@@ -296,10 +339,9 @@ impl Plugin for DevTools {
         query: &sigil_core::Query,
     ) -> Option<Box<dyn View>> {
         if cmd.0 == "message" {
-            return self
-                .config
-                .message
-                .then(|| sigil_message::compose_with_query(host, query.as_str()));
+            return self.config.message.then(|| {
+                sigil_message::compose_with_query(host, query.as_str(), self.message_keys.clone())
+            });
         }
         self.operations()
             .find(|op| op.registration().0 == cmd.0)
