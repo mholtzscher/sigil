@@ -107,6 +107,46 @@ fn set(enabled: bool) -> Result<LoginItemStatus, String> {
     Ok(state)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn installer_login() -> Option<Result<&'static str, String>> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if !args.iter().any(|arg| arg == "--installer-login") {
+        return None;
+    }
+    // Unlike the interactive toggle, the installer must never open System Settings.
+    let apply = |enabled: bool| -> Result<LoginItemStatus, String> {
+        let wanted = if enabled {
+            LoginItemStatus::Enabled
+        } else {
+            LoginItemStatus::Disabled
+        };
+        if rune::login_item_status() == wanted {
+            return Ok(wanted);
+        }
+        rune::set_login_item(enabled).map_err(|e| e.to_string())?;
+        let verified = rune::login_item_status();
+        (verified == wanted || (enabled && verified == LoginItemStatus::RequiresApproval))
+            .then_some(verified)
+            .ok_or_else(|| format!("sigil: login still {verified:?}, expected {wanted:?}"))
+    };
+    let usage = Err("usage: sigil --installer-login status|enable|disable".to_string());
+    let result = match args.as_slice() {
+        [_, flag, verb] if flag == "--installer-login" => match verb.to_str() {
+            Some("status") => Ok(rune::login_item_status()),
+            Some("enable") => apply(true),
+            Some("disable") => apply(false),
+            _ => usage,
+        },
+        _ => usage,
+    };
+    Some(result.and_then(|state| match state {
+        LoginItemStatus::Enabled => Ok("enabled"),
+        LoginItemStatus::Disabled => Ok("disabled"),
+        LoginItemStatus::RequiresApproval => Ok("requires-approval"),
+        _ => Err("sigil: launch at login unavailable".into()),
+    }))
+}
+
 #[cfg(not(target_os = "macos"))]
 fn systemctl(action: &str) -> Result<std::process::Output, String> {
     std::process::Command::new("systemctl")

@@ -275,6 +275,17 @@ pub(crate) fn launcher() -> App<Shell> {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if let Some(result) = login::installer_login() {
+        match result {
+            Ok(token) => println!("{token}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if std::env::args_os().skip(1).any(|arg| arg == "--version") {
         println!("sigil {}", update::running_version());
         return;
