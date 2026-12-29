@@ -15,8 +15,6 @@ Calendar is off by default. When enabled on macOS, Sigil opens with ongoing meet
 
 The shell injects a read-only EventKit provider into Calendar. Read all accounts synced to Apple Calendar. Keep a short-lived snapshot in memory and merge rows during root projection. This leaves normal ranking intact and lets streamer mode omit meetings entirely.
 
-While Sigil is running, a non-focus-stealing top-center reminder popup appears by default one minute before a meeting starts, shown only while the launcher panel is hidden. Opening the launcher hides it without dismissing the occurrence; it returns when the panel closes if still due. It shows one meeting at a time, can be joined or dismissed for that occurrence only, and respects streamer mode and calendar access.
-
 ## Scope and deliverables
 
 | ID | Outcome | Effort | Owning paths | Depends on | Acceptance |
@@ -71,9 +69,7 @@ D3, `shell/src/calendar/mod.rs`. Each installed instance owns a fresh shared sna
 struct Snapshot { generation: u64, access: Access, meetings: Vec<Meeting> }
 ```
 
-`[plugins.calendar] enabled = true` opts in. Missing or invalid `enabled` values leave Calendar off. Add `calendar` to `PLUGINS`, with the Enabled switch plus a reminder choice. Initialize `Config::disabled` with Calendar and remove it on explicit true. Default the schema switch to false. Save explicit true and reset to off.
-
-`reminder_seconds` is a string: `"off"` or `"0"`, `"30"`, `"60"`, `"120"`, `"300"`, or `"600"`, defaulting to `"60"` when absent; Settings presents Off, At start, 30 seconds, 1, 2, 5, or 10 minutes. An invalid `reminder_seconds` value or an unsupported key is a section error and fails closed: Calendar stays off, with no rows or popup. Other plugins retain their defaults. No event storage or migration.
+`[plugins.calendar] enabled = true` opts in. Missing or invalid `enabled` values leave Calendar off. Add `calendar` to `PLUGINS`, with the Enabled switch plus a reminder choice. Initialize `Config::disabled` with Calendar and remove it on explicit true. Default the schema switch to false. Save explicit true and reset to off. `reminder_seconds` is a string: `"off"` or `"0"`, `"30"`, `"60"`, `"120"`, `"300"`, or `"600"`, defaulting to `"60"` when absent; Settings presents Off, At start, 30 seconds, 1, 2, 5, or 10 minutes. An invalid `reminder_seconds` value or an unsupported key is a section error and fails closed: Calendar stays off, with no rows or popup. Other plugins retain their defaults. No event storage or migration.
 
 ## Interfaces
 
@@ -90,7 +86,7 @@ pub fn rows(meetings: &[Meeting], query: &Query, now: i64) -> Vec<Hit>;
 pub fn destination(meeting: &Meeting, now: i64) -> Option<&str>;
 ```
 
-Follow Apple's [Accessing the event store](https://developer.apple.com/documentation/eventkit/accessing-the-event-store). Keep one store on a serial worker. On macOS 13 use `requestAccess(to: .event)` and `.authorized`. On 14+ use `requestFullAccessToEvents` and `.fullAccess`. Write-only access cannot read events. Request once on explicit enable when unknown or eligible for upgrade. Never prompt on search, startup, or from the reminder popup. Show blocked access and **System Settings → Privacy & Security → Calendars** guidance in Calendar settings. Full access is the macOS permission required to read events. Never write to EventKit. Check access before each read. Query all calendars for occurrences overlapping `[now, now + 1801)` so ongoing calls count. Linux returns `Unsupported` without linking EventKit.
+Follow Apple's [Accessing the event store](https://developer.apple.com/documentation/eventkit/accessing-the-event-store). Keep one store on a serial worker. On macOS 13 use `requestAccess(to: .event)` and `.authorized`. On 14+ use `requestFullAccessToEvents` and `.fullAccess`. Write-only access cannot read events. Request once on explicit enable when unknown or eligible for upgrade. Never prompt on search or startup. Show blocked access and **System Settings → Privacy & Security → Calendars** guidance in Calendar settings. Full access is the macOS permission required to read events. Never write to EventKit. Check access before each read. Query all calendars for occurrences overlapping `[now, now + 1801)` so ongoing calls count. Linux returns `Unsupported` without linking EventKit.
 
 ```diff
 diff --git a/packaging/macos/Info.plist b/packaging/macos/Info.plist
@@ -102,7 +98,7 @@ diff --git a/packaging/macos/Info.plist b/packaging/macos/Info.plist
 
 D3: `settings/store.rs::plugin` constructs `Calendar::new(provider: Arc<dyn Provider>, state: Arc<Mutex<Snapshot>>)`. Define `Calendar` in `shell/src/calendar/mod.rs`. Pass the same state through the installed settings result to `Shell::apply_settings` and startup. Keep permission requests separate from manifest construction. Inject an inert provider in fixtures.
 
-`Plugin::start` warms authorized data. `Event::PanelShown` triggers an immediate refresh. While Calendar is enabled, it refreshes every 60 seconds even when the panel is hidden. The shell updates the root list only when the panel is visible. Coalesce pending reads. Check request generation and active instance before replacing the snapshot. Wake the shell, reproject on the next visible UI tick, and evaluate the reminder popup on wake — shown only while the panel is hidden; opening the panel hides it without dismissal, and it returns on close if still due. Clear on denial, failure, disable, or stop. Retry on the next refresh. Discard late completions. Never wait on EventKit in the UI.
+`Plugin::start` warms authorized data. `Event::PanelShown` triggers an immediate refresh. While Calendar is enabled, it refreshes every 60 seconds even when the panel is hidden. The shell updates the root list only when the panel is visible. Coalesce pending reads. Check request generation and active instance before replacing the snapshot. Wake the shell, reproject on the next visible UI tick, and evaluate the reminder popup on wake. Clear on denial, failure, disable, or stop. Retry on the next refresh. Discard late completions. Never wait on EventKit in the UI.
 
 The reminder popup uses the same readable snapshot while the app is running. It is shown only while the launcher panel is hidden: opening the launcher hides it without dismissing the occurrence, and it returns when the panel closes if still due. It becomes eligible at `start - reminder_seconds`, shows one meeting at a time in a non-focus-stealing top-center popup, and stays joinable until the earlier of `end` and `start + 300`. With one destination it joins directly; with several, the provider links are selectable in the popup. Dismissing suppresses only that occurrence. Streamer mode or non-readable access hides it. Joining rechecks streamer mode, access, active instance, opaque key, and time, opens once, and follows the same sanitized-failure and no-logging rules as launcher opening.
 
@@ -159,8 +155,6 @@ diff --git a/shell/src/effects.rs b/shell/src/effects.rs
         ├── shell.rs                   modify D4 presentation and selection
         ├── streamer.rs                modify D4 root projection
         ├── effects.rs                 modify D4 private activation
-        ├── popup.rs                   modify D4 reminder popup window
-        ├── reminders.rs               modify D4 reminder scheduling
         ├── main.rs                    modify D5 modules and scenes
         ├── fixture.rs                 modify D5 synthetic meetings
         └── calendar_props.rs          new D5 fake provider and lifecycle tests
@@ -170,10 +164,10 @@ diff --git a/shell/src/effects.rs b/shell/src/effects.rs
 
 - [ ] A1. Include ongoing events and starts at +1800 seconds. Exclude +1801, ended, cancelled, declined, and all-day events. Show one row per distinct supported destination per occurrence.
 - [ ] A2. Opening shows ongoing then upcoming meetings. Distinguish same-provider options. Typed matches use title or provider. No calls leaves ordinary hits unchanged.
-- [ ] A3. Calendar starts off. Enabling reads Apple Calendar synced accounts on macOS only. Settings round-trip opt-in and `reminder_seconds` (`"off"`, `"0"`/`"30"`/`"60"`/`"120"`/`"300"`/`"600"`, default `"60"`). Only explicit enable can prompt; the popup never prompts. Unsupported or blocked providers return no rows and no popup; an invalid `reminder_seconds` or unsupported key fails closed (Calendar off).
+- [ ] A3. Calendar starts off. Enabling reads Apple Calendar synced accounts on macOS only. Settings round-trip opt-in. Only explicit enable can prompt. Unsupported or blocked providers return no rows.
 - [ ] A4. Refresh preserves selection. No stale completion restores a retired row or exposes meetings in streamer mode.
-- [ ] A5. Enter opens only the selected valid URL once with its passcode intact. Failed and stale actions expose no event data. Calendar never records usage. The popup (shown only while the panel is hidden, one meeting at a time) joins a single destination directly or a selected provider link, dismisses only its occurrence, is hidden while the launcher is open without dismissal and returns on close if still due, ends at the earlier of end and start + 300, and is hidden by streamer mode and non-readable access.
-- [ ] A6. Workspace checks pass and fixture captures show legible rows, reminder popup, and settings.
+- [ ] A5. Enter opens only the selected valid URL once with its passcode intact. Failed and stale actions expose no event data. Calendar never records usage.
+- [ ] A6. Workspace checks pass and fixture captures show legible rows and settings.
 
 ## Validation plan
 

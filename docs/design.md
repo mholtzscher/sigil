@@ -886,14 +886,12 @@ after 10 s if enabled.
 ## Plugin enable switch (approved 2026-12-19)
 
 The shell prepends an **Enabled** switch (`FieldKind::Toggle`) to each plugin's settings schema.
-Apps and Processes have only this switch. Calendar also has a reminder choice (see Calendar quick
-join). The built-in `sigil` plugin stays enabled so Settings, Quit,
+Apps and Processes have only this switch. The built-in `sigil` plugin stays enabled so Settings, Quit,
 Check for Updates, streamer mode, and launch at login remain available.
 
 In `config.toml`, `enabled = false` under `[plugins.<id>]` turns the plugin off.
 Direct edits take effect at the next launch. A missing key enables every plugin except Calendar.
-Calendar requires explicit `enabled = true`. Missing, invalid, or reset `enabled` settings leave it
-off, as do an invalid `reminder_seconds` value or an unsupported key (fail closed).
+Calendar requires explicit `enabled = true`. Missing, invalid, or reset settings leave it off.
 A non-boolean value is a section error. The shell reads and removes the key before the
 plugin decodes the remaining fields, so plugin crates and their `Settings` structs stay unchanged.
 `[plugins.apps]` and `[plugins.processes]` accept only `enabled`; `[plugins.calendar]` accepts
@@ -1045,17 +1043,15 @@ The shell updates the root list only when the panel is visible. The shell coales
 discards stale completions.
 Denial, failure, disable, or stop clears the in-memory snapshot.
 
-While Sigil is running, a reminder popup shows only when the launcher panel is hidden. It appears
-by default 60 seconds before a meeting starts: **Settings → Calendar** offers Off, At start, 30
+While Sigil is running, a reminder popup shows only while the launcher panel is hidden, by
+default 60 seconds before a meeting starts. **Settings → Calendar** offers Off, At start, 30
 seconds, 1, 2, 5, or 10 minutes, stored in `[plugins.calendar]` as `reminder_seconds = "off"` or
 `"0"`, `"30"`, `"60"`, `"120"`, `"300"`, or `"600"` (missing means `"60"`). An invalid value or
-unsupported key is a section error and fails closed: Calendar stays off, with no rows or popup.
-The popup is non-focus-stealing and top-center and shows one meeting at a time. It is joinable from
-`start - reminder_seconds` until the earlier of the meeting's end and five minutes after its start.
-Opening the launcher hides the popup without dismissing the occurrence; it returns when the panel
-closes if still due. One destination joins directly; several destinations can be selected directly
-in the popup. Dismiss suppresses only that occurrence. The popup respects streamer mode and
-calendar access and never requests permission.
+unsupported key is a section error and fails closed: no rows or popup. The popup is
+non-focus-stealing, top-center, one meeting at a time, joinable from `start - reminder_seconds`
+until the earlier of the meeting's end and `start + 300`. Opening the launcher hides it without
+dismissing the occurrence; it returns on close if still due. One destination joins directly;
+several are selectable in the popup. Dismiss suppresses only that occurrence.
 
 The shell prepends meetings to the root display without changing `root_hits`, ranking, or result limits.
 Ongoing meetings precede those starting within 30 minutes. A meeting with `0 < start - now <= 300` seconds
@@ -1076,8 +1072,7 @@ the occurrence selection when that occurrence still exists. Picker labels number
 provider within an occurrence. A provider with one link in an occurrence gets no number.
 Streamer mode hides calendar rows, the picker, and the reminder popup.
 
-Opening a destination rechecks streamer mode, active instance, access, opaque destination key,
-and time — from the launcher, the root view too. The shell opens the destination URL once and hides
-on success (from the launcher). Failure shows only "Couldn't open meeting". Sigil never logs meeting
-URLs or event data and records no meeting usage. See the
+Opening a destination rechecks the root view, streamer mode, active instance, access, opaque
+destination key, and time. The shell opens the destination URL once and hides on success. Failure shows
+only "Couldn't open meeting". Sigil never logs event data or records meeting usage. See the
 [Calendar specification](../specs/calendar-quick-join.md) for link formats and occurrence identity.
