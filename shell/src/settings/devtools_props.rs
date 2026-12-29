@@ -1,7 +1,6 @@
 use super::*;
 use sigil_core::{Query, Registry};
 use std::collections::BTreeSet;
-use std::fs;
 use tear_pbt::prelude::*;
 
 const ID: &str = "devtools";
@@ -108,10 +107,6 @@ fn save_ssh(store: &Store, key: &str, value: V) -> store::Saved {
         .save(ID, &store::schema(ID), key, &Change::Field(value), &[])
         .unwrap()
 }
-fn toml_text(store: &Store) -> String {
-    fs::read_to_string(store.path.as_ref().unwrap()).unwrap()
-}
-
 #[tear_pbt::test]
 fn ssh_key_path_live_persists_and_resets_even_disabled() {
     const PATHS: [&str; 3] = ["/fixture/keys/a", "~/fixture/keys/b", "/fixture/keys/a"];
@@ -172,7 +167,7 @@ fn ssh_key_path_live_persists_and_resets_even_disabled() {
 #[cfg(target_os = "macos")]
 mod ssh {
     use super::*;
-    use std::{path::Path, process::Command, sync::Mutex};
+    use std::{fs, path::Path, process::Command, sync::Mutex};
     #[derive(Default)]
     pub struct Mem {
         value: Option<String>,
@@ -254,12 +249,13 @@ fn ssh_passphrase_verified_exact_denied_removed_and_reused() {
             &[],
         )
     };
-    let clean = |s: &Store, before: &str| {
-        let text = toml_text(s);
+    let toml_text = || std::fs::read_to_string(store.path.as_ref().unwrap()).unwrap();
+    let clean = |before: &str| {
+        let text = toml_text();
         assert_eq!(text, before);
         assert!(!text.contains("ssh_passphrase") && !text.contains("fixture horse"));
     };
-    let before = toml_text(&store);
+    let before = toml_text();
     for wrong in [" wrong ", "   "] {
         assert!(
             set(wrong)
@@ -269,7 +265,7 @@ fn ssh_passphrase_verified_exact_denied_removed_and_reused() {
                 .contains("doesn't unlock")
         );
         assert_eq!(vault.value(), None);
-        clean(&store, &before);
+        clean(&before);
     }
     let saved = set(PASS).unwrap();
     assert!(
@@ -285,7 +281,7 @@ fn ssh_passphrase_verified_exact_denied_removed_and_reused() {
     let (digest, exact) = record.split_once('\n').unwrap();
     assert_eq!(exact, PASS);
     assert_eq!(digest.len(), 64);
-    clean(&store, &before);
+    clean(&before);
     // Positive use: a cloned Store as KeySource hands back the bound record,
     // and its exact passphrase re-verifies against the same key file.
     let keys: Arc<dyn sigil_message::KeySource> = Arc::new(store.clone());
@@ -326,7 +322,7 @@ fn ssh_passphrase_verified_exact_denied_removed_and_reused() {
     assert_eq!(vault.value(), None);
     assert!(sigil_message::KeySource::stored_passphrase(&store).is_none());
     assert_eq!(sigil_message::KeySource::key_path(&store), key_path);
-    clean(&store, &before);
+    clean(&before);
 }
 
 #[cfg(target_os = "macos")]
