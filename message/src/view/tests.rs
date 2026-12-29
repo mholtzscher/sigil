@@ -1,4 +1,4 @@
-use super::{MessageView, Ops};
+use super::{Decrypt, MessageView, Ops, Stage};
 use crate::crypto::{DecryptError, MAX_ARMOR_BYTES, MAX_PLAINTEXT_BYTES, Recipient};
 use sigil_core::{
     Accessory, Effect, Field, FieldKind, Form, Host, ItemKey, Manifest, Outcome, Payload, Plugin,
@@ -254,6 +254,15 @@ fn assert_no_secrets(view: &dyn View) {
 
 fn perform(view: &mut dyn View, action: &str, h: &Host) -> Outcome {
     view.perform(Payload(action.into()), h)
+}
+
+fn manual_decrypt() -> Box<dyn View> {
+    let decrypt = Decrypt::new(PASS_ARMOR.into(), Some(crate::DEFAULT_KEY_PATH.into()));
+    Box::new(MessageView::new(
+        Stage::Decrypt(Box::new(decrypt)),
+        OPS,
+        Arc::new(String::new()),
+    ))
 }
 
 fn fake_compose(h: &Host, query: &str, keys: Arc<dyn crate::KeySource>) -> Box<dyn View> {
@@ -529,10 +538,10 @@ fn compose_clipboard_and_history_workflow() {
                     let calls = key_calls(&keys).len();
                     let history = h.latest::<Option<String>>();
                     history.request(|| Some(ARMOR.to_string()));
-                    let mut hview: Box<dyn View> =
-                        Box::new(MessageView::loading(OPS, h.clone(), keys.clone(), history));
-                    pump(&mut *hview, &service);
-                    let rows = items(&*hview);
+                    let stage = Stage::Loading { history, host: h.clone() };
+                    let mut hview = MessageView::new(stage, OPS, keys.clone());
+                    pump(&mut hview, &service);
+                    let rows = items(&hview);
                     assert_eq!(hview.detail(&rows[0].key.clone()).unwrap().markdown, "normalized bytes");
                     assert_eq!(key_calls(&keys)[calls..], [CONFIGURED_KEY.to_string()], "configured path on history decrypt");
                     // Run only the load job; never run the queued real decrypt.
@@ -775,8 +784,7 @@ fn encrypt_decrypt_workflow_through_perform() {
                     assert!(matches!(failing.screen(), Screen::Form(_)));
                 }
                 7 => {
-                    let mut dec: Box<dyn View> =
-                        Box::new(MessageView::decrypt(PASS_ARMOR.to_string(), OPS, Arc::new(String::new())));
+                    let mut dec = manual_decrypt();
                     let path_form = form(&*dec);
                     assert_eq!(field(&path_form, "key_path").value, DEFAULT_KEY);
                     dec.set_field("key_path", String::new());
@@ -831,8 +839,7 @@ fn encrypt_decrypt_workflow_through_perform() {
                 }
                 8 => {
                     let before = service.effect_count();
-                    let mut dec: Box<dyn View> =
-                        Box::new(MessageView::decrypt(PASS_ARMOR.to_string(), OPS, Arc::new(String::new())));
+                    let mut dec = manual_decrypt();
                     dec.set_field("key_path", "good-key".to_string());
                     dec.submit(&h);
                     drop(dec);
@@ -842,8 +849,7 @@ fn encrypt_decrypt_workflow_through_perform() {
                 9 => {
                     // Correct passphrase, nonmatching key: key_path error,
                     // no passphrase prompt; fixing the path prompts again.
-                    let mut dec: Box<dyn View> =
-                        Box::new(MessageView::decrypt(PASS_ARMOR.to_string(), OPS, Arc::new(String::new())));
+                    let mut dec = manual_decrypt();
                     dec.set_field("key_path", "other-key".to_string());
                     dec.submit(&h);
                     pump(&mut *dec, &service);
@@ -997,11 +1003,7 @@ fn job_reordering_rounds_never_deliver_stale_work() {
 fn decrypt_resubmit_reversed_old_job_is_stale() {
     let service = Arc::new(Fake::default());
     let h = host(&service);
-    let mut dec: Box<dyn View> = Box::new(MessageView::decrypt(
-        PASS_ARMOR.to_string(),
-        OPS,
-        Arc::new(String::new()),
-    ));
+    let mut dec = manual_decrypt();
     dec.set_field("key_path", "good-key".to_string());
     dec.submit(&h);
     service.run_at(0);

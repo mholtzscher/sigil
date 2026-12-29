@@ -50,7 +50,11 @@ pub fn from_history(
 ) -> Box<dyn View> {
     let history = host.latest::<Option<String>>();
     history.request(load);
-    Box::new(MessageView::loading(REAL_OPS, host, keys, history))
+    Box::new(MessageView::new(
+        Stage::Loading { history, host },
+        REAL_OPS,
+        keys,
+    ))
 }
 
 /// A pending clipboard read carrying the host that issued it, so an arrival
@@ -138,6 +142,19 @@ struct Encrypt {
 }
 
 impl Encrypt {
+    fn new(mode: InputMode, plaintext: String) -> Self {
+        Self {
+            plaintext,
+            mode,
+            message_error: None,
+            clipboard: None,
+            username: String::new(),
+            username_error: None,
+            phase: EncryptPhase::Username,
+            job: None,
+        }
+    }
+
     fn start_lookup(&mut self, host: &Host, ops: Ops) {
         self.phase = EncryptPhase::LookingUp;
         self.username_error = None;
@@ -209,6 +226,19 @@ struct Decrypt {
 }
 
 impl Decrypt {
+    fn new(armor: String, key_path: Option<String>) -> Self {
+        Self {
+            armor,
+            key_path,
+            path_error: None,
+            passphrase: String::new(),
+            passphrase_error: None,
+            passphrase_needed: false,
+            phase: DecryptPhase::Path,
+            job: None,
+        }
+    }
+
     fn start(&mut self, host: &Host, ops: Ops, keys: Arc<dyn crate::KeySource>) {
         if let Some(path) = &mut self.key_path {
             *path = path.trim().to_string();
@@ -262,99 +292,36 @@ struct MessageView {
 }
 
 impl MessageView {
-    /// Generic/explicit entry. Explicit "decrypt" (trimmed, case-insensitive)
-    /// starts the paste form and auto-decrypts complete clipboard armor on
-    /// arrival; explicit "encrypt" ignores the clipboard; anything else is
-    /// the combined form with an optional armor clipboard offer.
+    fn new(stage: Stage, ops: Ops, keys: Arc<dyn crate::KeySource>) -> Self {
+        let mut view = Self {
+            stage,
+            ops,
+            keys,
+            sections: Vec::new(),
+        };
+        view.rebuild();
+        view
+    }
+
     fn compose(ops: Ops, host: Host, query: &str, keys: Arc<dyn crate::KeySource>) -> Self {
         let word = query.trim();
-        let explicit_decrypt = word.eq_ignore_ascii_case("decrypt");
-        let explicit_encrypt = word.eq_ignore_ascii_case("encrypt");
-        let clipboard = if explicit_encrypt {
-            None
-        } else {
-            Some(PendingClipboard::request(&host))
-        };
-        let mode = if explicit_decrypt {
+        let mode = if word.eq_ignore_ascii_case("decrypt") {
             InputMode::DecryptOnly
         } else {
             InputMode::Combined
         };
-        Self::draft(mode, String::new(), clipboard, ops, keys)
-    }
-
-    fn loading(
-        ops: Ops,
-        host: Host,
-        keys: Arc<dyn crate::KeySource>,
-        history: Latest<Option<String>>,
-    ) -> Self {
-        let mut view = Self {
-            stage: Stage::Loading { history, host },
-            ops,
-            keys,
-            sections: Vec::new(),
-        };
-        view.rebuild();
-        view
-    }
-
-    fn draft(
-        mode: InputMode,
-        plaintext: String,
-        clipboard: Option<PendingClipboard>,
-        ops: Ops,
-        keys: Arc<dyn crate::KeySource>,
-    ) -> Self {
-        let mut view = Self {
-            stage: Stage::Encrypt(Box::new(Encrypt {
-                plaintext,
-                mode,
-                message_error: None,
-                clipboard,
-                username: String::new(),
-                username_error: None,
-                phase: EncryptPhase::Username,
-                job: None,
-            })),
-            ops,
-            keys,
-            sections: Vec::new(),
-        };
-        view.rebuild();
-        view
-    }
-
-    /// Manual decrypt path fallback form (no auto-start).
-    fn decrypt(armor: String, ops: Ops, keys: Arc<dyn crate::KeySource>) -> Self {
-        let mut view = Self {
-            stage: Stage::Decrypt(Box::new(Decrypt {
-                armor,
-                key_path: Some(DEFAULT_KEY_PATH.to_string()),
-                path_error: None,
-                passphrase: String::new(),
-                passphrase_error: None,
-                passphrase_needed: false,
-                phase: DecryptPhase::Path,
-                job: None,
-            })),
-            ops,
-            keys,
-            sections: Vec::new(),
-        };
-        view.rebuild();
-        view
-    }
-
-    /// Decrypt stage that immediately tries the configured default path.
-    fn auto_decrypt(armor: String, ops: Ops, host: &Host, keys: Arc<dyn crate::KeySource>) -> Self {
-        let mut view = Self::decrypt(armor, ops, keys.clone());
-        if let Stage::Decrypt(d) = &mut view.stage {
-            d.key_path = None;
-            d.start(host, ops, keys);
+        let mut draft = Encrypt::new(mode, String::new());
+        if !word.eq_ignore_ascii_case("encrypt") {
+            draft.clipboard = Some(PendingClipboard::request(&host));
         }
-        view.rebuild();
-        view
+        Self::new(Stage::Encrypt(Box::new(draft)), ops, keys)
+    }
+
+    fn start_decrypt(&mut self, armor: String, host: &Host) {
+        let mut decrypt = Decrypt::new(armor, None);
+        decrypt.start(host, self.ops, self.keys.clone());
+        self.stage = Stage::Decrypt(Box::new(decrypt));
+        self.rebuild();
     }
 
     fn rebuild(&mut self) {
@@ -557,12 +524,8 @@ impl View for MessageView {
                         return Outcome::Done(Vec::new());
                     }
                     if e.decrypting() {
-                        *self = Self::auto_decrypt(
-                            std::mem::take(&mut e.plaintext),
-                            self.ops,
-                            host,
-                            self.keys.clone(),
-                        );
+                        let armor = std::mem::take(&mut e.plaintext);
+                        self.start_decrypt(armor, host);
                         return Outcome::Done(Vec::new());
                     }
                 }
@@ -736,33 +699,22 @@ impl View for MessageView {
         let mut changed = false;
         match &mut self.stage {
             Stage::Loading { history, host } => {
-                if let Some(loaded) = history.take() {
-                    changed = true;
-                    let ops = self.ops;
-                    let host = host.clone();
-                    match loaded {
-                        None => {
-                            self.stage = Stage::LoadFailed("Go back and try again.".to_string());
+                let Some(loaded) = history.take() else {
+                    return false;
+                };
+                self.stage = match loaded {
+                    None => Stage::LoadFailed("Go back and try again.".to_string()),
+                    Some(text) => match too_large(&text) {
+                        Some(message) => Stage::LoadFailed(message.to_string()),
+                        None if is_armored(&text) => {
+                            let host = host.clone();
+                            self.start_decrypt(text, &host);
+                            return true;
                         }
-                        Some(text) => match too_large(&text) {
-                            Some(message) => {
-                                self.stage = Stage::LoadFailed(message.to_string());
-                            }
-                            None if is_armored(&text) => {
-                                *self = Self::auto_decrypt(text, ops, &host, self.keys.clone());
-                            }
-                            None => {
-                                *self = Self::draft(
-                                    InputMode::History,
-                                    text,
-                                    None,
-                                    ops,
-                                    self.keys.clone(),
-                                );
-                            }
-                        },
-                    }
-                }
+                        None => Stage::Encrypt(Box::new(Encrypt::new(InputMode::History, text))),
+                    },
+                };
+                changed = true;
             }
             Stage::LoadFailed(_) => {}
             Stage::Encrypt(e) => {
@@ -776,12 +728,7 @@ impl View for MessageView {
                                 changed = true;
                             }
                             None if e.mode == InputMode::DecryptOnly => {
-                                *self = Self::auto_decrypt(
-                                    text,
-                                    self.ops,
-                                    &pending.host,
-                                    self.keys.clone(),
-                                );
+                                self.start_decrypt(text, &pending.host);
                                 return true;
                             }
                             None => {
