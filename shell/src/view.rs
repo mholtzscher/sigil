@@ -305,9 +305,7 @@ fn item_row(s: &Shell, i: usize, reduced: bool) -> El {
         line = line.child(attention::overlay(theme, attention, animate));
     }
     let icon_el = icon(s, item);
-    // Swiss fills the selected row with vermilion, under which any icon set
-    // or user content can vanish. A neutral dark backing keeps the glyph
-    // readable without touching the row geometry.
+    // Shared backing tile where the selected fill would swallow the glyph.
     let icon_el = theme.selected_icon(icon_el, selected, 28.);
     line = line.child(icon_el);
     let title = text(item.title.clone())
@@ -464,13 +462,15 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
     let title = frame.map(|f| f.view.title());
     let divider = || el().w_full().h(1.).fill(Color::srgb(colors.divider));
     let panel_width = cx.window_layout("panel").map(|r| r[2]);
-    let mut panel = col()
-        .key("panel")
-        .w_full()
-        .h_full()
-        .radius(th.window_radius)
-        .clip_rounded(th.window_radius)
-        .fill(Color::srgb(colors.window))
+    let mut panel = th
+        .paint_window(
+            col()
+                .key("panel")
+                .w_full()
+                .h_full()
+                .radius(th.window_radius)
+                .clip_rounded(th.window_radius),
+        )
         .border(1., Color::srgb(colors.border))
         .child(query_header(s, th, panel_width))
         .child(divider().key("header-divider"));
@@ -648,7 +648,9 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
             },
         )));
     }
-    panel = panel.child(divider().key("footer-divider")).child(footer);
+    panel = panel
+        .child(divider().key("footer-divider"))
+        .child(th.paint_footer(footer));
     if let Some(popup) = crate::inline_args::render_dropdown_popup(s, panel_width.unwrap_or(720.)) {
         panel = panel.child(popup);
     }
@@ -686,7 +688,7 @@ fn query_header(s: &Shell, theme: &Theme, panel_width: Option<f32>) -> El {
             }
         })
         .to_owned();
-    let header = row().key("query-header").h(60.).px(22.).gap(12.).center_y();
+    let header = theme.paint_header(row().key("query-header").h(60.).px(22.).gap(12.).center_y());
     let mut group = row()
         .key("query-group")
         .gap(12.)
@@ -760,7 +762,7 @@ fn query_header(s: &Shell, theme: &Theme, panel_width: Option<f32>) -> El {
             }
         }
     };
-    let field = field
+    let mut field = field
         .key("query")
         .label(prompt)
         .single_line()
@@ -770,6 +772,9 @@ fn query_header(s: &Shell, theme: &Theme, panel_width: Option<f32>) -> El {
         .on_input_key(key)
         .on_input_paste(Shell::handle_bar_paste)
         .on_submit(Shell::submit);
+    if frame.is_none() && theme.id != ThemeId::Classic {
+        field = field.caret_color(Color::srgb(colors.accent));
+    }
     if frame.is_none()
         && let Some(pills) = crate::inline_args::render_pills(s, panel_width.unwrap_or(720.))
     {
@@ -804,7 +809,7 @@ fn query_header(s: &Shell, theme: &Theme, panel_width: Option<f32>) -> El {
         && matches!(mode, QueryMode::Bar)
         && matches!(
             theme.id,
-            ThemeId::CutGlass | ThemeId::Sigils | ThemeId::Industrial
+            ThemeId::CutGlass | ThemeId::Sigils | ThemeId::Industrial | ThemeId::Miniatures
         ) {
         row()
             .key("query-well")

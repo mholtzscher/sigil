@@ -152,6 +152,7 @@ fn miniature(s: &Preferences, theme: &Theme) -> El {
                 .min_w(0.),
         )
         .child(theme.keycap("Esc", false));
+    let header = theme.paint_header(header);
     let footer = row()
         .w_full()
         .h(22.)
@@ -161,13 +162,13 @@ fn miniature(s: &Preferences, theme: &Theme) -> El {
         .child(spacer())
         .child(plain("Open", 10., 400., c.text_muted))
         .child(theme.keycap("Enter", true));
-    col()
+    let footer = theme.paint_footer(footer);
+    let panel = col()
         .w_full()
         .gap(3.)
         .px(5.)
         .py(5.)
         .radius(theme.window_radius)
-        .fill(Color::srgb(c.window))
         .border(1., Color::srgb(c.border))
         .child(header)
         .child(mini_row(
@@ -183,12 +184,13 @@ fn miniature(s: &Preferences, theme: &Theme) -> El {
             theme,
             "clipboard",
             "Clipboard",
-            Some(theme.keycap("\u{2325}V", true)),
+            Some(theme.keycap("\u{2325}V", theme.id == ThemeId::Classic)),
             true,
         ))
         .child(mini_row(s, theme, "link", "Quicklinks", None, false))
         .child(mini_row(s, theme, "devtools", "JSON", None, false))
-        .child(footer)
+        .child(footer);
+    theme.paint_window(panel)
 }
 
 fn badge(s: &Preferences, label: &str) -> El {

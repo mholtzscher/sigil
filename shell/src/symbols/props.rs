@@ -2,7 +2,7 @@
 //! cache switches (cold and warm) return the same raster, unknown names
 //! fall back, and each mark contrasts with the backgrounds it can sit on.
 use super::*;
-use crate::theme::{blend, contrast};
+use crate::theme::{blend, contrast, painted};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -139,28 +139,41 @@ fn appearance_all_312_render_nonblank_and_contrast() {
     }
 
     let mut failures: Vec<String> = Vec::new();
-    // Every mixed theme/set pair: the mark stays readable on the normal
-    // background and on the selected background. Swiss selection is a
-    // strong vermilion fill, so its selected icon sits on the neutral
-    // dark backing instead. Classic marks sit on their own tile colour.
+    // All 169 theme/set pairs: readable on window, selected/backing and solid
+    // anchor paints; Classic marks on their own tile colour.
     for theme in ThemeId::ALL {
-        let palette = &theme.theme().colors;
+        let th = theme.theme();
+        let palette = &th.colors;
+        let mut backgrounds: Vec<(&str, u32)> = painted(&th.paint_window(rune::el()))
+            .into_iter()
+            .map(|bg| ("normal", bg))
+            .collect();
+        assert!(!backgrounds.is_empty(), "window paint for {theme:?}");
+        backgrounds.push(("other", palette.window));
+        match th.selected_icon_backing() {
+            Some(bg) => backgrounds.push(("selected-backing", bg)),
+            None => {
+                let selected = painted(&th.selected(rune::el()));
+                assert!(!selected.is_empty(), "selected paint for {theme:?}");
+                backgrounds.extend(selected.into_iter().map(|bg| ("selected", bg)));
+                // Grid cells fill with the solid selection shade instead
+                // of the selected-row paint, so unbacked icons sit on it.
+                backgrounds.push(("other", palette.selection));
+            }
+        }
+        let mut seen: HashSet<u32> = HashSet::new();
+        backgrounds.retain(|&(_, bg)| seen.insert(bg));
         for set in ThemeId::ALL {
             for &name in NAMES {
                 let rgba = &first[&(set, name)];
-                let (normal, selected) = if set == ThemeId::Classic {
-                    let bg = classic_background(name);
-                    (bg, bg)
+                let classic = [("classic-tile", classic_background(name))];
+                let surfaces: &[(&str, u32)] = if set == ThemeId::Classic {
+                    &classic
                 } else {
-                    let selected = if theme == ThemeId::Swiss {
-                        palette.window
-                    } else {
-                        palette.selection
-                    };
-                    (palette.window, selected)
+                    &backgrounds
                 };
                 let floor = floor(set);
-                for (label, bg) in [("normal", normal), ("selected", selected)] {
+                for &(label, bg) in surfaces {
                     let share = readable_share(rgba, bg);
                     if share < floor {
                         failures.push(format!(
