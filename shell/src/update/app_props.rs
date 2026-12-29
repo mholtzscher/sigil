@@ -85,7 +85,7 @@ fn collect(rt: &mut Runtime<Shell>) {
 }
 
 fn catalog(s: &Shell) {
-    // Empty searches are limited to scored items. Only Quit lacks an "a".
+    // Check Quit separately. All eight effects match "a" via "celebration".
     assert!(
         s.registry.search_job(
             sigil_core::Query::new("exit"),
@@ -108,6 +108,14 @@ fn catalog(s: &Shell) {
             "Turn Streamer Mode {}",
             if s.streamer { "Off" } else { "On" }
         ),
+        "Confetti".to_string(),
+        "Fireworks".to_string(),
+        "Let It Snow".to_string(),
+        "Cast a Spell".to_string(),
+        "This Is Fine".to_string(),
+        "Blood Rain".to_string(),
+        "Wasted".to_string(),
+        "Corporate Rage".to_string(),
     ];
     if let Some(on) = s.login.enabled {
         expected.push(format!(

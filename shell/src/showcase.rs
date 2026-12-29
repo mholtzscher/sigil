@@ -112,8 +112,6 @@ impl Showcase {
         if self.reduced.get() {
             return false;
         }
-        // Elapsed comes from the transaction clock, never from poll's dt,
-        // so headless virtual time steps the same animation.
         let now = tx.clock();
         let started = self.started.get_or_insert(now);
         let duration = self.kind.duration();

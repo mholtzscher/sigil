@@ -248,19 +248,25 @@ impl Celebration {
             return;
         }
         let control = handle.clone();
-        handle.update(move |s, tx| {
-            s.kind = Some(kind);
-            s.started = tx.clock();
-            s.deadline = s.started + kind.duration();
-            s.elapsed = 0.;
-            s.reduced.set(false);
-            tx.wake_at_key(EXPIRY, s.deadline);
-            tx.wake_at_key(TICK, (s.started + TICK_DT).min(s.deadline));
-            s.handle = Some(control);
-        });
+        handle.update(move |s, tx| s.begin(kind, control, tx));
         handle.show();
     }
+
+    // (Re)start from the transaction clock: the body of show's overlay update.
+    fn begin(&mut self, kind: Kind, control: OverlayHandle<Self>, tx: &mut Tx) {
+        self.kind = Some(kind);
+        self.started = tx.clock();
+        self.deadline = self.started + kind.duration();
+        self.elapsed = 0.;
+        self.reduced.set(false);
+        tx.wake_at_key(EXPIRY, self.deadline);
+        tx.wake_at_key(TICK, (self.started + TICK_DT).min(self.deadline));
+        self.handle = Some(control);
+    }
 }
+
+#[cfg(test)]
+mod props;
 
 impl Shell {
     /// Start (or replace) a celebration on the overlay and hide the launcher.
