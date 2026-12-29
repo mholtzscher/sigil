@@ -123,8 +123,7 @@ pub(crate) fn rank(
         if !seen.insert(item.clone()) {
             continue;
         }
-        let sensitive = data.sensitive.is_some();
-        let (usage, affinity) = if sensitive {
+        let (usage, affinity) = if data.sensitive.is_some() {
             (0.0, 0.0)
         } else {
             (
@@ -132,115 +131,92 @@ pub(crate) fn rank(
                 affinities.get(&item).copied().unwrap_or_default(),
             )
         };
-        if empty {
-            hits.push((
-                Hit {
-                    item,
-                    data,
-                    stratum: Stratum::Normal,
-                    score: (usage * 1000.0).round() as i64,
-                },
-                usage,
-            ));
-            continue;
-        }
-        let title = score(&data.title);
-        let keyword = data
-            .keywords
-            .iter()
-            .filter_map(|s| score(s))
-            .max()
-            .map(|n| n / 2);
-        let matched = title.max(keyword);
-        if suggested {
-            hits.push((
-                Hit {
-                    item,
-                    data,
-                    stratum: Stratum::Suggested,
-                    score: matched
-                        .unwrap_or_default()
-                        .saturating_add(frecency_boost(usage)),
-                },
-                usage,
-            ));
-        } else if let Some(lexical) = matched {
-            let stratum = if affinity >= AFFINITY_LATCH_THRESHOLD {
-                Stratum::Latched
-            } else {
-                Stratum::Normal
-            };
-            hits.push((
-                Hit {
-                    item,
-                    data,
-                    stratum,
-                    score: lexical
-                        .saturating_add(frecency_boost(usage))
-                        .saturating_add(affinity_boost(affinity)),
-                },
-                usage,
-            ));
-        } else if single_term && is_typo_swap(&q_chars, &data.title) {
-            hits.push((
-                Hit {
-                    item,
-                    data,
-                    stratum: Stratum::Normal,
-                    score: (TYPO_SWAP_BASE_PER_CHAR * q_chars.len() as i64)
-                        .saturating_add(frecency_boost(usage))
-                        .saturating_add(affinity_boost(affinity)),
-                },
-                usage,
-            ));
-        } else if single_term && q_chars.len() >= TYPO_OSA1_MIN_CHARS {
-            osa_candidates.push((item, data, usage));
-        }
+        let matched = if empty {
+            None
+        } else {
+            let title = score(&data.title);
+            let keyword = data
+                .keywords
+                .iter()
+                .filter_map(|s| score(s))
+                .max()
+                .map(|n| n / 2);
+            title.max(keyword)
+        };
+        let boosted = |base: i64| {
+            base.saturating_add(frecency_boost(usage))
+                .saturating_add(affinity_boost(affinity))
+        };
+        let (stratum, score) = match matched {
+            _ if empty => (Stratum::Normal, (usage * 1000.0).round() as i64),
+            _ if suggested => (
+                Stratum::Suggested,
+                matched
+                    .unwrap_or_default()
+                    .saturating_add(frecency_boost(usage)),
+            ),
+            Some(base) => {
+                let tier = if affinity >= AFFINITY_LATCH_THRESHOLD {
+                    Stratum::Latched
+                } else {
+                    Stratum::Normal
+                };
+                (tier, boosted(base))
+            }
+            None if single_term && is_typo_swap(&q_chars, &data.title) => {
+                let base = TYPO_SWAP_BASE_PER_CHAR * q_chars.len() as i64;
+                (Stratum::Normal, boosted(base))
+            }
+            None => {
+                if hits.is_empty() && single_term && q_chars.len() >= TYPO_OSA1_MIN_CHARS {
+                    osa_candidates.push((item, data, usage));
+                }
+                continue;
+            }
+        };
+        hits.push((
+            Hit {
+                item,
+                data,
+                stratum,
+                score,
+            },
+            usage,
+        ));
     }
 
-    if empty {
-        hits.sort_by(|(a, usage_a), (b, usage_b)| {
-            usage_b
-                .total_cmp(usage_a)
-                .then_with(|| a.data.title.cmp(&b.data.title))
-                .then_with(|| a.item.plugin.0.cmp(b.item.plugin.0))
-                .then_with(|| a.item.key.as_str().cmp(b.item.key.as_str()))
-        });
-        return hits.into_iter().take(limit).map(|(hit, _)| hit).collect();
-    }
-
-    // Typo hits share the non-empty ordering: their stratum is constant, so
-    // stratum-first sorting reduces to score/title ordering for them.
-    let typo_only = hits.is_empty();
+    let typo_only = !empty && hits.is_empty();
     if typo_only {
-        hits.extend(
-            osa_candidates
-                .into_iter()
-                .filter(|(_, data, _)| is_typo_osa1(&q_chars, &data.title))
-                .map(|(item, data, usage)| {
-                    (
-                        Hit {
-                            item,
-                            data,
-                            stratum: Stratum::Typo,
-                            score: frecency_boost(usage),
-                        },
-                        usage,
-                    )
-                }),
-        );
+        for (item, data, usage) in osa_candidates {
+            if is_typo_osa1(&q_chars, &data.title) {
+                hits.push((
+                    Hit {
+                        item,
+                        data,
+                        stratum: Stratum::Typo,
+                        score: frecency_boost(usage),
+                    },
+                    usage,
+                ));
+            }
+        }
     }
-    hits.sort_by(|(a, _), (b, _)| {
-        b.stratum
-            .cmp(&a.stratum)
-            .then_with(|| b.score.cmp(&a.score))
-            .then_with(|| {
-                a.data
-                    .title
-                    .chars()
-                    .count()
-                    .cmp(&b.data.title.chars().count())
-            })
+    hits.sort_by(|(a, usage_a), (b, usage_b)| {
+        let priority = if empty {
+            usage_b.total_cmp(usage_a)
+        } else {
+            b.stratum
+                .cmp(&a.stratum)
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| {
+                    a.data
+                        .title
+                        .chars()
+                        .count()
+                        .cmp(&b.data.title.chars().count())
+                })
+        };
+        priority
             .then_with(|| a.data.title.cmp(&b.data.title))
             .then_with(|| a.item.plugin.0.cmp(b.item.plugin.0))
             .then_with(|| a.item.key.as_str().cmp(b.item.key.as_str()))
