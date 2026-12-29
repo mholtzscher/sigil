@@ -319,10 +319,6 @@ impl Shell {
     }
 }
 
-fn width(n: usize) -> f32 {
-    if n >= 3 { 112. } else { 140. }
-}
-
 /// Header metrics for the inline-arg pills at a given panel width. Wide
 /// windows keep the original metrics; narrow ones shrink the pills first,
 /// then the header inset/gaps and the query minimum, so the query field
@@ -339,8 +335,8 @@ pub(crate) struct HeaderLayout<'a> {
 
 pub(crate) fn pill_layout(args: &InlineArgs, panel_width: f32, esc_width: f32) -> HeaderLayout<'_> {
     let n = args.fields.len();
-    let normal = width(n);
-    for (header_px, header_gap, pill_gap, field_min) in [(22., 10., 8., 72.), (12., 6., 6., 48.)] {
+    let normal = if n >= 3 { 112. } else { 140. };
+    let fit = |header_px: f32, header_gap: f32, pill_gap: f32, field_min: f32| {
         let available = panel_width
             - 2. * header_px
             - field_min
@@ -348,27 +344,21 @@ pub(crate) fn pill_layout(args: &InlineArgs, panel_width: f32, esc_width: f32) -
             - esc_width
             - (n.saturating_sub(1) as f32) * pill_gap;
         let pill_width = available / (n.max(1) as f32);
-        if pill_width >= 80. {
-            return HeaderLayout {
-                args,
-                pill_width: pill_width.min(normal),
-                pill_gap,
-                header_px,
-                header_gap,
-                field_min,
-                esc_width,
-            };
+        HeaderLayout {
+            args,
+            pill_width: pill_width.clamp(56., normal),
+            pill_gap,
+            header_px,
+            header_gap,
+            field_min,
+            esc_width,
         }
-    }
-    let available = panel_width - 24. - 48. - 12. - esc_width - (n.saturating_sub(1) as f32) * 6.;
-    HeaderLayout {
-        args,
-        pill_width: (available / (n.max(1) as f32)).clamp(56., normal),
-        pill_gap: 6.,
-        header_px: 12.,
-        header_gap: 6.,
-        field_min: 48.,
-        esc_width,
+    };
+    let wide = fit(22., 10., 8., 72.);
+    if wide.pill_width >= 80. {
+        wide
+    } else {
+        fit(12., 6., 6., 48.)
     }
 }
 
