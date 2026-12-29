@@ -1,0 +1,265 @@
+namespace sigil_core.settings
+
+// Declarative settings types, mirroring core/src/settings.rs, plus
+// validate(): the Rust per-field rules, with the plugin-supplied check for
+// .Validated fields passed per call so the schema stays plain data.
+
+pub enum FieldKind {
+    Text
+    Validated
+    Number { min: f64, max: f64, integer: bool }
+    Toggle
+    Choice(Vec<(str, str)>)
+    Secret { account: str }
+    List
+    Folder
+    File
+    Hotkey
+}
+
+pub enum SettingValue {
+    String(str)
+    Integer(i64)
+    Float(f64)
+    Bool(bool)
+    List(Vec<str>)
+}
+
+pub struct SettingField {
+    pub key: str
+    pub label: str
+    pub help: str
+    pub kind: FieldKind
+    pub default: SettingValue
+}
+
+pub struct SettingsSchema {
+    pub fields: Vec<SettingField> = []
+}
+
+/// Validate one field without echoing its contents in error messages.
+/// The check callback runs only for .Validated string fields and receives
+/// the key and text; accelerator syntax and conflicts are the shell's job,
+/// so .Hotkey here checks only that the value is a string.
+pub fn validate(schema: SettingsSchema, key: str, value: SettingValue, check: (str, str) -> Result<(), str>) -> Result<(), str> {
+    for field in schema.fields {
+        if field.key == key {
+            return validate_field(field, key, value, check)
+        }
+    }
+    .Err("Unknown setting")
+}
+
+priv fn validate_field(field: SettingField, key: str, value: SettingValue, check: (str, str) -> Result<(), str>) -> Result<(), str> {
+    match field.kind {
+        .Text | .Folder | .Hotkey | .Secret { .. } => match value {
+            .String(_) => .Ok(())
+            _ => .Err("Wrong value type for this setting")
+        }
+        .Toggle => match value {
+            .Bool(_) => .Ok(())
+            _ => .Err("Wrong value type for this setting")
+        }
+        .List => match value {
+            .List(_) => .Ok(())
+            _ => .Err("Wrong value type for this setting")
+        }
+        .File => match value {
+            .String(s) => validate_file_path(s)
+            _ => .Err("Wrong value type for this setting")
+        }
+        .Validated => match value {
+            .String(s) => check(key, s)
+            _ => .Err("Wrong value type for this setting")
+        }
+        .Choice(options) => match value {
+            .String(s) => {
+                for option in options {
+                    if option.0 == s {
+                        return .Ok(())
+                    }
+                }
+                .Err("Choose an available option")
+            }
+            _ => .Err("Wrong value type for this setting")
+        }
+        .Number { min, max, integer } => validate_number(min, max, integer, value)
+    }
+}
+
+priv fn validate_number(min: f64, max: f64, integer: bool, value: SettingValue) -> Result<(), str> {
+    match value {
+        .Integer(n) => if integer_in_range(min, max, n) {
+            .Ok(())
+        } else {
+            range_error(min, max)
+        }
+        .Float(n) => {
+            if integer {
+                .Err("Expected an integer")
+            } else if n.is_finite() && min <= n && n <= max {
+                .Ok(())
+            } else {
+                range_error(min, max)
+            }
+        }
+        _ => if integer {
+            .Err("Expected an integer")
+        } else {
+            .Err("Expected a number")
+        }
+    }
+}
+
+// Rust f64 Display never uses an exponent or a trailing .0, while Blood's
+// Show uses both (1e20, 1.0). Expand the shortest form to the plain form so
+// range errors carry the same bound text as core/src/settings.rs.
+priv fn range_error(min: f64, max: f64) -> Result<(), str> {
+    let m: str = "Enter a value between "
+    m.push(show_bound(min))
+    m.push(" and ")
+    m.push(show_bound(max))
+    .Err(m)
+}
+
+priv fn trim_fraction(s: str) -> str {
+    let dot: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == 46u8 {
+            dot = .Some(i)
+        }
+    }
+    let .Some(d) = dot else { return s.clone() }
+    loop (e: u64 = s.len()) {
+        if e > d + 1u64 && s.byte(e - 1u64) == 48u8 {
+            continue(e - 1u64)
+        }
+        if e > d && s.byte(e - 1u64) == 46u8 {
+            continue(e - 1u64)
+        }
+        break s[0..e].clone()
+    }
+}
+
+priv fn zeros(n: u64) -> str {
+    let z: str = ""
+    for _ in 0..n {
+        z.push("0")
+    }
+    z
+}
+
+priv fn show_bound(x: f64) -> str {
+    let raw: str = "$x"
+    let epos: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw.byte(i) == 101u8 {
+            epos = .Some(i)
+        }
+    }
+    let .Some(e) = epos else { return trim_fraction(raw) }
+    let mant: str = raw[0..e].clone()
+    let neg: bool = mant.starts_with("-")
+    let core: str = if neg { mant[1..mant.len()].clone() } else { mant.clone() }
+    let dot: Option<u64> = .None
+    for i in 0..core.len() {
+        if core.byte(i) == 46u8 {
+            dot = .Some(i)
+        }
+    }
+    let intpart: str = match dot {
+        .Some(d) => core[0..d].clone()
+        .None => core.clone()
+    }
+    let fracpart: str = match dot {
+        .Some(d) => core[d + 1u64..core.len()].clone()
+        .None => ""
+    }
+    let exp_part: str = raw[e + 1u64..raw.len()].clone()
+    let exp_neg: bool = exp_part.starts_with("-")
+    let exp_abs: u64 = 0u64
+    for i in 0..exp_part.len() {
+        let b: u8 = exp_part.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            exp_abs = exp_abs * 10u64 + (b - 48u8).to_u64()
+        }
+    }
+    let exp: i64 = if exp_neg { -(exp_abs.to_i64()) } else { exp_abs.to_i64() }
+    let digits: str = ""
+    digits.push(intpart)
+    digits.push(fracpart)
+    let point: i64 = intpart.len().to_i64() + exp
+    let count: u64 = digits.len()
+    let body: str = ""
+    if point <= 0i64 {
+        body.push("0.")
+        body.push(zeros((-point).to_u64()))
+        body.push(digits)
+    } else if point >= count.to_i64() {
+        body.push(digits)
+        body.push(zeros((point - count.to_i64()).to_u64()))
+    } else {
+        body.push(digits[0..point.to_u64()].clone())
+        body.push(".")
+        body.push(digits[point.to_u64()..count].clone())
+    }
+    let signed: str = ""
+    if neg {
+        signed.push("-")
+    }
+    signed.push(body)
+    trim_fraction(signed)
+}
+
+// Round the bounds inward, never the input: an integer n is in range iff
+// ceil(min) <= n <= floor(max). Bounds at or beyond +/-2^63 saturate to the
+// i64 endpoints; a bound past the far endpoint admits no i64 at all. NaN
+// bounds admit nothing, as in Rust.
+priv fn integer_in_range(min: f64, max: f64, n: i64) -> bool {
+    if min.is_nan() || max.is_nan() {
+        return false
+    }
+    let lo: f64 = min.ceil()
+    let hi: f64 = max.floor()
+    if lo >= 9223372036854775808.0 || hi < -9223372036854775808.0 {
+        return false
+    }
+    let lo_i: i64 = if lo <= -9223372036854775808.0 { i64.MIN } else { lo.to_i64() }
+    let hi_i: i64 = if hi >= 9223372036854775808.0 { i64.MAX } else { hi.to_i64() }
+    lo_i <= n && n <= hi_i
+}
+
+priv fn is_white_space(c: u32) -> bool {
+    (c >= 9u32 && c <= 13u32) || c == 32u32 || c == 133u32 || c == 160u32 || c == 5760u32 || (c >= 8192u32 && c <= 8202u32) || c == 8232u32 || c == 8233u32 || c == 8239u32 || c == 8287u32 || c == 12288u32
+}
+
+// A file path is empty (reset to the default), absolute, or ~/... .
+// The error never echoes the entered text.
+priv fn validate_file_path(s: str) -> Result<(), str> {
+    if s.is_empty() {
+        return .Ok(())
+    }
+    // Rust trim() removes Unicode White_Space at both ends; Blood's trim()
+    // is ASCII-only, so check the first and last code points directly.
+    let first_char: bool = true
+    let ends_space: bool = false
+    for c in s.chars() {
+        if c < 32u32 || (c >= 127u32 && c <= 159u32) {
+            return .Err("Enter an absolute path or a path starting with ~/")
+        }
+        if first_char && is_white_space(c) {
+            return .Err("Enter an absolute path or a path starting with ~/")
+        }
+        first_char = false
+        ends_space = is_white_space(c)
+    }
+    if ends_space {
+        return .Err("Enter an absolute path or a path starting with ~/")
+    }
+    let accepted: bool = (s.starts_with("~/") && s.len() > 2u64) || (s.starts_with("/") && s.len() > 1u64)
+    if accepted {
+        .Ok(())
+    } else {
+        .Err("Enter an absolute path or a path starting with ~/")
+    }
+}

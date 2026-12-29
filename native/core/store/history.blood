@@ -1,0 +1,151 @@
+namespace sigil_store
+
+// Disk-facing owner of frecency.json: the single owner of one
+// sigil_core.launcher.Frecency plus its path, per-minute snapshot cache,
+// and save sequencing. Mirrors core/src/frecency.rs Frecency/PendingSave:
+// load never fails (missing, corrupt, or unknown-version history starts
+// empty), record mutates memory only and clears the snapshot cache, and
+// pending saves serialize on the owner's thread before dispatch to a
+// worker, where a shared commit cursor lets only the newest save publish.
+
+pub struct History {
+    priv path: str
+    priv frecency: sigil_core.launcher.Frecency
+    priv cached: Option<(u64, std.sync.Shared<sigil_core.launcher.FrecencySnapshot>)>
+    priv next: u64
+    priv committed: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+pub struct PendingSave {
+    priv path: str
+    priv bytes: Vec<u8>
+    priv sequence: u64
+    priv committed: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+/// Loads the history at path. A missing, unreadable, corrupt, or
+/// unknown-version file gives an empty history (v1 files migrate inside
+/// the core codec); loading never fails.
+pub fn History.load(path: str) -> History needs { std.sys.Fs } {
+    let loaded: Option<str> = try std.sys.Fs.read_text(path)
+    let text: str = match loaded {
+        .Some(t) => t
+        .None => ""
+    }
+    History {
+        path: path.clone()
+        frecency: sigil_core.launcher.Frecency.decode(text)
+        cached: .None
+        next: 1u64
+        committed: std.sync.Shared.new_mutex(0u64)
+    }
+}
+
+priv fn clear_cache(mut h: History) {
+    let old: Option<(u64, std.sync.Shared<sigil_core.launcher.FrecencySnapshot>)> = std.mem.take(mut h.cached)
+    match move old {
+        .Some((_, snap)) => std.sync.Shared.release(move snap)
+        .None => {}
+    }
+}
+
+priv fn History.make_pending(mut h: History) -> PendingSave {
+    let sequence: u64 = h.next
+    h.next += 1u64
+    PendingSave {
+        path: h.path.clone()
+        bytes: std.bytes.of_str(sigil_core.launcher.Frecency.encode(h.frecency))
+        sequence: sequence
+        committed: h.committed.share()
+    }
+}
+
+/// Serializes the current history now, on this thread, for dispatch to a
+/// worker. Each call takes the next sequence for this owner.
+pub fn History.pending_save(mut h: History) -> PendingSave {
+    History.make_pending(mut h)
+}
+
+/// Applies one activation verdict (sigil_core.launcher.Recording) in
+/// memory and returns the save to dispatch, or None on Skip: a skipped
+/// activation records nothing, touches no cache, and retains no query.
+/// Global records usage only and never retains a query anywhere;
+/// Affinity forwards its query to the core, which normalizes and gates
+/// it. Any recording invalidates the cached snapshot.
+pub fn History.record(mut h: History, id: sigil_core.launcher.ItemRef, policy: sigil_core.launcher.Recording, now: u64) -> Option<PendingSave> {
+    match policy {
+        .Skip => return .None
+        .Global => {
+            clear_cache(mut h)
+            sigil_core.launcher.Frecency.record(mut h.frecency, id, .None, now)
+        }
+        .Affinity(q) => {
+            clear_cache(mut h)
+            sigil_core.launcher.Frecency.record(mut h.frecency, id, .Some(q.clone()), now)
+        }
+    }
+    .Some(History.make_pending(mut h))
+}
+
+/// Scores evaluated at now, shared and reused within the same 60-second
+/// bucket until the next recording. Search workers receive this handle
+/// and read it with std.sync.Shared.with; no snapshot is cloned.
+pub fn History.snapshot_shared(mut h: History, now: u64) -> std.sync.Shared<sigil_core.launcher.FrecencySnapshot> {
+    let bucket: u64 = now / 60u64
+    if h.cached is .Some(pair) && pair.0 == bucket {
+        return pair.1.share()
+    }
+    let snap: sigil_core.launcher.FrecencySnapshot = sigil_core.launcher.Frecency.snapshot(h.frecency, now)
+    let shared: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = std.sync.Shared.new(move snap)
+    let old: Option<(u64, std.sync.Shared<sigil_core.launcher.FrecencySnapshot>)> = move h.cached
+    h.cached = .Some((bucket, shared.share()))
+    match move old {
+        .Some((_, snap)) => std.sync.Shared.release(move snap)
+        .None => {}
+    }
+    shared
+}
+
+/// Releases the owner's shared handles (the commit cursor and any cached
+/// snapshot). Pending saves already dispatched keep their own cursor
+/// share and can still publish.
+pub fn History.release(move h: History) {
+    std.sync.Shared.release_mutex(move h.committed)
+    match move h.cached {
+        .Some((_, snap)) => std.sync.Shared.release(move snap)
+        .None => {}
+    }
+}
+
+/// Publishes this save with write_private (mode 0600) unless a newer save
+/// from the same owner already committed, in which case it is skipped.
+/// The shared cursor advances only after a successful write, so a failed
+/// save never blocks a later retry; the cursor is held across the write
+/// so publications from one owner cannot overtake each other.
+pub fn PendingSave.write(move s: PendingSave) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let r: Result<(), Error> = std.sync.Shared.with_mutex(s.committed) { mut committed =>
+        if s.sequence <= committed {
+            .Ok(())
+        } else {
+            let written: Result<(), Error> = try write_private(s.path, s.bytes.view_of())
+            match written {
+                .Ok(()) => {
+                    committed = s.sequence
+                    .Ok(())
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move s.committed)
+    match r {
+        .Err(e) => fail e
+        .Ok(()) => {}
+    }
+}
+/// Discards this save without publishing it and releases its cursor
+/// share. A superseded save that will never be dispatched is dropped
+/// this way; write itself releases the share on every path.
+pub fn PendingSave.release(move s: PendingSave) {
+    std.sync.Shared.release_mutex(move s.committed)
+}

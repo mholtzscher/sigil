@@ -1,0 +1,426 @@
+namespace sigil_core.launcher
+
+// Pure in-memory frecency history: decayed global usage plus per-query
+// affinity, with the v1/v2 JSON codec. Filesystem, save sequencing, and
+// the minute-cached shared snapshot belong to the storage/consumer layer.
+
+priv const GLOBAL_HALF_LIFE_SECS: f64 = 864000.0
+priv const AFFINITY_HALF_LIFE_SECS: f64 = 2592000.0
+priv const AFFINITY_SCORE_CAP: f64 = 8.0
+priv const AFFINITY_MIN_CHARS: u64 = 2u64
+priv const AFFINITY_MAX_CHARS: u64 = 32u64
+priv const PREFIX_CREDIT_MIN_CHARS: u64 = 3u64
+priv const MAX_USAGE_ENTRIES: u64 = 1024u64
+priv const MAX_AFFINITY_ENTRIES: u64 = 2048u64
+
+@derive(Copy, std.Json)
+priv struct Decayed {
+    pub score: f64
+    pub at_unix_secs: u64
+}
+
+@derive(Copy, std.Json)
+priv struct LegacyEntry {
+    pub count: u64
+    pub last_used_unix_secs: u64
+}
+
+@derive(std.Json)
+priv struct HistoryWire {
+    pub version: u64
+    pub usage: Map<str, Decayed>
+    pub affinity: Map<str, Map<str, Decayed>>
+}
+
+priv struct TrimRow {
+    priv query: str
+    priv id: ItemRef
+    priv entry: Decayed
+}
+
+pub struct Frecency {
+    priv usage: Map<ItemRef, Decayed>
+    priv affinity: Map<str, Map<ItemRef, Decayed>>
+}
+
+pub fn Frecency.new() -> Frecency {
+    Frecency { usage: Map.new(), affinity: Map.new() }
+}
+
+pub struct FrecencySnapshot {
+    priv usage: Map<ItemRef, f64>
+    priv affinity: Map<str, Map<ItemRef, f64>>
+}
+
+pub fn FrecencySnapshot.new() -> FrecencySnapshot {
+    FrecencySnapshot { usage: Map.new(), affinity: Map.new() }
+}
+
+priv fn decayed_new(score: f64, at_unix_secs: u64) -> Decayed {
+    Decayed { score: score, at_unix_secs: at_unix_secs }
+}
+
+priv fn decayed_valid(d: Decayed) -> bool {
+    std.f64.is_finite(d.score) && d.score > 0.0
+}
+
+priv fn value_at(d: Decayed, now: u64, half_life_secs: f64) -> f64 {
+    let age: u64 = if now >= d.at_unix_secs { now - d.at_unix_secs } else { 0u64 }
+    d.score * std.f64.exp2(0.0 - age.to_f64() / half_life_secs)
+}
+
+priv fn bumped(d: Decayed, now: u64, half_life_secs: f64, cap: f64) -> Decayed {
+    let next: f64 = value_at(d, now, half_life_secs) + 1.0
+    let score: f64 = if next < cap { next } else { cap }
+    decayed_new(score, now)
+}
+
+priv fn time_diff(a: u64, b: u64) -> f64 {
+    if a >= b { (a - b).to_f64() } else { 0.0 - (b - a).to_f64() }
+}
+
+priv fn cmp_decayed(a: Decayed, b: Decayed, half_life_secs: f64) -> std.Ordering {
+    let delta: f64 = time_diff(a.at_unix_secs, b.at_unix_secs) / half_life_secs + std.f64.log2(a.score) - std.f64.log2(b.score)
+    if delta > 0.0 {
+        std.Ordering.Greater
+    } else if delta < 0.0 {
+        std.Ordering.Less
+    } else if a.at_unix_secs != b.at_unix_secs {
+        if a.at_unix_secs < b.at_unix_secs { std.Ordering.Less } else { std.Ordering.Greater }
+    } else if a.score < b.score {
+        std.Ordering.Less
+    } else if a.score > b.score {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn normalize_affinity_query(raw: str) -> Option<str> {
+    let q: Query = Query.new(raw)
+    let chars: Vec<std.text.Char> = q.lower_chars()
+    if chars.len() < AFFINITY_MIN_CHARS || chars.len() > AFFINITY_MAX_CHARS {
+        return .None
+    }
+    let lowered: str = ""
+    for c in chars.view_of() {
+        lowered.push_char(c)
+    }
+    .Some(lowered)
+}
+
+priv fn key_order(a_query: str, a: ItemRef, b_query: str, b: ItemRef) -> std.Ordering {
+    if a_query < b_query {
+        std.Ordering.Less
+    } else if a_query > b_query {
+        std.Ordering.Greater
+    } else if a.plugin < b.plugin {
+        std.Ordering.Less
+    } else if a.plugin > b.plugin {
+        std.Ordering.Greater
+    } else if a.key < b.key {
+        std.Ordering.Less
+    } else if a.key > b.key {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn trim_maps(move usage: Map<ItemRef, Decayed>, move affinity: Map<str, Map<ItemRef, Decayed>>) -> (Map<ItemRef, Decayed>, Map<str, Map<ItemRef, Decayed>>) {
+    if usage.len() > MAX_USAGE_ENTRIES {
+        let rows: Vec<TrimRow> = []
+        for (id, entry) in usage.entries() {
+            rows.push(TrimRow { query: "", id: id.clone(), entry: entry })
+        }
+        rows.sort_by({ (a: TrimRow, b: TrimRow) -> std.Ordering =>
+            match cmp_decayed(a.entry, b.entry, GLOBAL_HALF_LIFE_SECS) {
+                .Greater => std.Ordering.Less
+                .Less => std.Ordering.Greater
+                .Equal => key_order(a.query, a.id, b.query, b.id)
+            }
+        })
+        for i in MAX_USAGE_ENTRIES..rows.len() {
+            usage.remove(rows[i].id.clone())
+        }
+    }
+    let total: u64 = 0u64
+    for (_, items) in affinity.entries() {
+        total += items.len()
+    }
+    if total > MAX_AFFINITY_ENTRIES {
+        let rows: Vec<TrimRow> = []
+        for (query, items) in affinity.entries() {
+            for (id, entry) in items.entries() {
+                rows.push(TrimRow { query: query.clone(), id: id.clone(), entry: entry })
+            }
+        }
+        rows.sort_by({ (a: TrimRow, b: TrimRow) -> std.Ordering =>
+            match cmp_decayed(a.entry, b.entry, AFFINITY_HALF_LIFE_SECS) {
+                .Greater => std.Ordering.Less
+                .Less => std.Ordering.Greater
+                .Equal => key_order(a.query, a.id, b.query, b.id)
+            }
+        })
+        for i in MAX_AFFINITY_ENTRIES..rows.len() {
+            let query: str = rows[i].query.clone()
+            let id: ItemRef = rows[i].id.clone()
+            match affinity.lookup(query.clone()) {
+                .Some(items) => {
+                    let kept: Map<ItemRef, Decayed> = Map.new()
+                    for (other, entry) in items.entries() {
+                        if other != id {
+                            kept.insert(other.clone(), entry)
+                        }
+                    }
+                    if kept.is_empty() {
+                        affinity.remove(query.clone())
+                    } else {
+                        affinity.insert(query.clone(), kept)
+                    }
+                }
+                .None => {}
+            }
+        }
+        let empty_queries: Vec<str> = []
+        for (query, items) in affinity.entries() {
+            if items.is_empty() {
+                empty_queries.push(query.clone())
+            }
+        }
+        for q in empty_queries {
+            affinity.remove(q)
+        }
+    }
+    (usage, affinity)
+}
+
+priv fn frecency_from_wire(wire: HistoryWire) -> Frecency {
+    let usage: Map<ItemRef, Decayed> = Map.new()
+    for (wire_id, entry) in wire.usage.entries() {
+        match ItemRef.parse(wire_id) {
+            .Some(id) => {
+                if decayed_valid(entry) {
+                    usage.insert(id.clone(), entry)
+                }
+            }
+            .None => return Frecency.new()
+        }
+    }
+    let affinity: Map<str, Map<ItemRef, Decayed>> = Map.new()
+    for (raw_query, items) in wire.affinity.entries() {
+        for (wire_id, entry) in items.entries() {
+            match ItemRef.parse(wire_id) {
+                .Some(id) => {
+                    if decayed_valid(entry) {
+                        match normalize_affinity_query(raw_query) {
+                            .Some(query) => {
+                                let clamped: Decayed = decayed_new(if entry.score < AFFINITY_SCORE_CAP { entry.score } else { AFFINITY_SCORE_CAP }, entry.at_unix_secs)
+                                match affinity.lookup(query.clone()) {
+                                    .Some(existing_items) => {
+                                        let next_items: Map<ItemRef, Decayed> = Map.new()
+                                        for (other, other_entry) in existing_items.entries() {
+                                            next_items.insert(other.clone(), other_entry)
+                                        }
+                                        match existing_items.lookup(id.clone()) {
+                                            .Some(best) => {
+                                                if cmp_decayed(clamped, best, AFFINITY_HALF_LIFE_SECS) is std.Ordering.Greater {
+                                                    next_items.insert(id.clone(), clamped)
+                                                }
+                                            }
+                                            .None => next_items.insert(id.clone(), clamped)
+                                        }
+                                        affinity.insert(query.clone(), next_items)
+                                    }
+                                    .None => {
+                                        let fresh: Map<ItemRef, Decayed> = Map.new()
+                                        fresh.insert(id.clone(), clamped)
+                                        affinity.insert(query.clone(), fresh)
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => return Frecency.new()
+            }
+        }
+    }
+    let trimmed = trim_maps(move usage, move affinity)
+    Frecency { usage: trimmed.0, affinity: trimmed.1 }
+}
+
+priv fn frecency_from_legacy(entries: Map<str, LegacyEntry>) -> Frecency {
+    let usage: Map<ItemRef, Decayed> = Map.new()
+    for (wire_id, entry) in entries.entries() {
+        match ItemRef.parse(wire_id) {
+            .Some(id) => {
+                let d: Decayed = decayed_new(entry.count.to_f64(), entry.last_used_unix_secs)
+                if decayed_valid(d) {
+                    usage.insert(id.clone(), d)
+                }
+            }
+            .None => return Frecency.new()
+        }
+    }
+    let trimmed = trim_maps(move usage, Map.new())
+    Frecency { usage: trimmed.0, affinity: trimmed.1 }
+}
+
+pub fn Frecency.decode(text: str) -> Frecency {
+    match try std.json.decode<HistoryWire>(text) {
+        .Ok(wire) => {
+            if wire.version == 2u64 {
+                return frecency_from_wire(wire)
+            }
+        }
+        .Err(_) => {}
+    }
+    match try std.json.decode<Map<str, LegacyEntry>>(text) {
+        .Ok(entries) => frecency_from_legacy(entries)
+        .Err(_) => Frecency.new()
+    }
+}
+
+pub fn Frecency.encode(f: Frecency) -> str {
+    let usage: Map<str, Decayed> = Map.new()
+    for (id, entry) in f.usage.entries() {
+        usage.insert(id.wire(), entry)
+    }
+    let affinity: Map<str, Map<str, Decayed>> = Map.new()
+    for (query, items) in f.affinity.entries() {
+        let inner: Map<str, Decayed> = Map.new()
+        for (id, entry) in items.entries() {
+            inner.insert(id.wire(), entry)
+        }
+        affinity.insert(query.clone(), inner)
+    }
+    std.json.encode(HistoryWire { version: 2u64, usage: usage, affinity: affinity })
+}
+
+pub fn Frecency.record(mut f: Frecency, id: ItemRef, query: Option<str>, now: u64) {
+    let usage_map: Map<ItemRef, Decayed> = std.mem.take(mut f.usage)
+    let affinity_map: Map<str, Map<ItemRef, Decayed>> = std.mem.take(mut f.affinity)
+    let current_usage: Decayed = match usage_map.lookup(id.clone()) {
+        .Some(d) => d
+        .None => decayed_new(0.0, 0u64)
+    }
+    usage_map.insert(id.clone(), bumped(current_usage, now, GLOBAL_HALF_LIFE_SECS, std.f64.INFINITY))
+    match query {
+        .Some(raw) => {
+            match normalize_affinity_query(raw) {
+                .Some(q) => {
+                    let stored_queries: Vec<str> = affinity_map.keys()
+                    for stored in stored_queries {
+                        if stored.starts_with(q) {
+                            match affinity_map.lookup(stored) {
+                                .Some(items) => {
+                                    let kept: Map<ItemRef, Decayed> = Map.new()
+                                    for (other, entry) in items.entries() {
+                                        if other == id {
+                                            kept.insert(other.clone(), entry)
+                                        } else {
+                                            let inhibited: Decayed = decayed_new(value_at(entry, now, AFFINITY_HALF_LIFE_SECS) * std.f64.exp2(0.0 - 1.5), now)
+                                            if decayed_valid(inhibited) {
+                                                kept.insert(other.clone(), inhibited)
+                                            }
+                                        }
+                                    }
+                                    if kept.is_empty() {
+                                        affinity_map.remove(stored.clone())
+                                    } else {
+                                        affinity_map.insert(stored.clone(), kept)
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    let inner: Map<ItemRef, Decayed> = match affinity_map.lookup(q.clone()) {
+                        .Some(items) => items
+                        .None => Map.new()
+                    }
+                    let current_affinity: Decayed = match inner.lookup(id.clone()) {
+                        .Some(d) => d
+                        .None => decayed_new(0.0, 0u64)
+                    }
+                    inner.insert(id.clone(), bumped(current_affinity, now, AFFINITY_HALF_LIFE_SECS, AFFINITY_SCORE_CAP))
+                    affinity_map.insert(q.clone(), inner)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let trimmed = trim_maps(move usage_map, move affinity_map)
+    f.usage = trimmed.0
+    f.affinity = trimmed.1
+}
+
+pub fn Frecency.snapshot(f: Frecency, now: u64) -> FrecencySnapshot {
+    let usage: Map<ItemRef, f64> = Map.new()
+    for (id, entry) in f.usage.entries() {
+        let value: f64 = value_at(entry, now, GLOBAL_HALF_LIFE_SECS)
+        if value > 0.0 {
+            usage.insert(id.clone(), value)
+        }
+    }
+    let affinity: Map<str, Map<ItemRef, f64>> = Map.new()
+    for (query, items) in f.affinity.entries() {
+        let inner: Map<ItemRef, f64> = Map.new()
+        for (id, entry) in items.entries() {
+            let value: f64 = value_at(entry, now, AFFINITY_HALF_LIFE_SECS)
+            if value > 0.0 {
+                inner.insert(id.clone(), value)
+            }
+        }
+        if !inner.is_empty() {
+            affinity.insert(query.clone(), inner)
+        }
+    }
+    FrecencySnapshot { usage: usage, affinity: affinity }
+}
+
+pub fn FrecencySnapshot.usage(s: FrecencySnapshot, id: ItemRef) -> f64 {
+    match s.usage.lookup(id) {
+        .Some(v) => v
+        .None => 0.0
+    }
+}
+
+pub fn FrecencySnapshot.query_affinities(s: FrecencySnapshot, query: str) -> Map<ItemRef, f64> {
+    match normalize_affinity_query(query) {
+        .Some(q) => {
+            let out: Map<ItemRef, f64> = match s.affinity.lookup(q.clone()) {
+                .Some(items) => items
+                .None => Map.new()
+            }
+            if std.text.char_count(q) < PREFIX_CREDIT_MIN_CHARS {
+                return out
+            }
+            let q_chars: u64 = std.text.char_count(q)
+            for (stored, scores) in s.affinity.entries() {
+                if stored == q {
+                    continue
+                }
+                if stored.starts_with(q) {
+                    let extra: u64 = std.text.char_count(stored) - q_chars
+                    let factor: f64 = std.f64.exp2(0.0 - extra.to_f64()) * 0.5
+                    for (id, score) in scores.entries() {
+                        let candidate: f64 = score * factor
+                        let best: f64 = match out.lookup(id.clone()) {
+                            .Some(v) => v
+                            .None => 0.0
+                        }
+                        if candidate > best {
+                            out.insert(id.clone(), candidate)
+                        }
+                    }
+                }
+            }
+            out
+        }
+        .None => Map.new()
+    }
+}

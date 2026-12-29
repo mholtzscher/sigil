@@ -1,0 +1,149 @@
+namespace sigil_store
+
+// Real-Fs tests in a synthetic TempDir only: mode bits, Changed detection,
+// no-op, dangling-symlink refusal, and no orphan staging files on failure.
+
+priv fn mode_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    (st.mode & 4095u16).to_u64()
+}
+
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn has_temp_orphan(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    for entry in entries {
+        if entry.name.contains("blood-tmp") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_changed(r: Result<(), Error>) -> bool {
+    match r {
+        .Ok(()) => false
+        .Err(Error.Changed) => true
+        .Err(_) => false
+    }
+}
+
+test "write_private creates parents, writes bytes, lands mode 0600 exactly" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-store-private")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(std.path.join(dir, "deep"), "frecency.json")
+        write_private(path, "v2\n")?
+        assert read_optional(path)? == .Some("v2\n")
+        assert mode_of(path)? == 384u64
+        set_mode(path, 436u32)?
+        assert mode_of(path)? == 436u64
+        write_private(path, "v3\n")?
+        assert read_optional(path)? == .Some("v3\n")
+        assert mode_of(path)? == 384u64
+        assert has_temp_orphan(dir)? == false
+    }
+}
+
+test "replace_config creates a new file at 0600 and preserves an existing 0664 exactly" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-store-config")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let fresh: str = std.path.join(dir, "fresh.toml")
+        replace_config(fresh, .None, "a = 1\n")?
+        assert read_optional(fresh)? == .Some("a = 1\n")
+        assert mode_of(fresh)? == 384u64
+        let path: str = std.path.join(dir, "config.toml")
+        std.sys.Fs.write(path, std.bytes.of_str("a = 1\n"))?
+        set_mode(path, 436u32)?
+        let original: Option<str> = read_optional(path)?
+        replace_config(path, original, "a = 2\n")?
+        assert read_optional(path)? == .Some("a = 2\n")
+        assert mode_of(path)? == 436u64
+        assert has_temp_orphan(dir)? == false
+    }
+}
+
+test "replace_config reports Changed and leaves target and directory clean" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-store-changed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        std.sys.Fs.write(path, std.bytes.of_str("mine\n"))?
+        let original: Option<str> = read_optional(path)?
+        std.sys.Fs.write(path, std.bytes.of_str("theirs\n"))?
+        let r = try replace_config(path, original, "mine-again\n")
+        assert is_changed(r)
+        assert read_optional(path)? == .Some("theirs\n")
+        assert has_temp_orphan(dir)? == false
+    }
+}
+
+test "identical no-op writes nothing but still reports a concurrent change" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-store-noop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        std.sys.Fs.write(path, std.bytes.of_str("same\n"))?
+        replace_config(path, .Some("same\n"), "same\n")?
+        assert read_optional(path)? == .Some("same\n")
+        std.sys.Fs.write(path, std.bytes.of_str("moved\n"))?
+        let r = try replace_config(path, .Some("same\n"), "same\n")
+        assert is_changed(r)
+        assert read_optional(path)? == .Some("moved\n")
+    }
+}
+
+test "read_optional is None only for missing and fails Io for a directory" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-store-read")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        assert read_optional(std.path.join(dir, "missing.toml"))? == .None
+        let r = try read_optional(dir)
+        assert r.is_err()
+    }
+}
+
+test "config_path resolves real files, passes missing through, refuses dangling links" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-store-path")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let missing: str = std.path.join(dir, "missing.toml")
+        assert config_path(missing)? == missing
+        let target: str = std.path.join(dir, "real.toml")
+        std.sys.Fs.write(target, std.bytes.of_str("x = 1\n"))?
+        assert config_path(target)? == std.sys.Fs.resolve(target)?
+        let link: str = std.path.join(dir, "link.toml")
+        std.sys.Fs.symlink(target, link)?
+        assert config_path(link)? == std.sys.Fs.resolve(target)?
+        let dangling: str = std.path.join(dir, "dangling.toml")
+        std.sys.Fs.symlink(std.path.join(dir, "gone.toml"), dangling)?
+        let r = try config_path(dangling)
+        assert r.is_err()
+    }
+}
+
+test "write_private and replace_config fail Io cleanly on a blocked parent" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-store-blocked")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let blocker: str = std.path.join(dir, "blocker")
+        std.sys.Fs.write(blocker, std.bytes.of_str("file\n"))?
+        let blocked: str = std.path.join(blocker, "config.toml")
+        assert (try write_private(blocked, "x\n")).is_err()
+        assert (try replace_config(blocked, .None, "x\n")).is_err()
+        assert read_optional(blocker)? == .Some("file\n")
+        assert has_temp_orphan(dir)? == false
+    }
+}

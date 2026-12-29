@@ -88,6 +88,7 @@ impl Driver {
             .stderr(Stdio::inherit())
             .current_dir(&home)
             .env("HOME", &home)
+            .env("CFFIXED_USER_HOME", &home)
             .env("XDG_CONFIG_HOME", &cfg_dir)
             .env("XDG_DATA_HOME", &data_dir)
             .env("XDG_CACHE_HOME", &cache_dir)
@@ -105,16 +106,25 @@ impl Driver {
         d.send("reset", "", 0)?;
         Ok(d)
     }
+    fn request<R: serde::de::DeserializeOwned>(
+        &mut self,
+        req: serde_json::Value,
+    ) -> Result<R, Failure> {
+        writeln!(self.stdin, "{req}").map_err(|e| fail("driver-request", e.to_string()))?;
+        self.stdin
+            .flush()
+            .map_err(|e| fail("driver-request", e.to_string()))?;
+        let mut line = String::new();
+        match self.stdout.read_line(&mut line) {
+            Err(e) => return Err(fail("driver-response", e.to_string())),
+            Ok(0) => return Err(fail("driver-response", "closed")),
+            Ok(_) => {}
+        }
+        serde_json::from_str(line.trim()).map_err(|e| fail("response-decode", e.to_string()))
+    }
     fn send(&mut self, event: &str, text: &str, generation: u64) -> Result<Response, Failure> {
         let req = serde_json::json!({"event": event, "text": text, "generation": generation});
-        let _ = writeln!(self.stdin, "{req}");
-        let _ = self.stdin.flush();
-        let mut line = String::new();
-        if !matches!(self.stdout.read_line(&mut line), Ok(n) if n > 0) {
-            return Err(fail("driver-response", format!("closed after {event}")));
-        }
-        let resp: Response = serde_json::from_str(line.trim())
-            .map_err(|e| fail("response-decode", e.to_string()))?;
+        let resp: Response = self.request(req)?;
         if !self.last.state.is_empty() && resp.generation != self.last.generation {
             self.superseded.push(self.last.generation);
         }
@@ -364,3 +374,12 @@ mod props {
         .check();
     }
 }
+
+#[cfg(test)]
+mod history;
+#[cfg(test)]
+mod rank;
+#[cfg(test)]
+mod registry;
+#[cfg(test)]
+mod settings;

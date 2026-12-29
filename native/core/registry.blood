@@ -1,0 +1,334 @@
+namespace sigil_core.launcher
+
+// Pure single-owner registry for use inside the worker: registrations,
+// lifecycle tokens and catalogs as owned values. No threads or traits;
+// the worker calls these in lifecycle order on one owner.
+
+@derive(Copy, Eq)
+pub enum RegistryError {
+    DuplicatePlugin
+    DuplicateCommand
+    UnknownPlugin
+}
+
+/// Opaque lifecycle token minted only by begin_start/replace. The plugin
+/// id is readable; the generation is not a public capability.
+@derive(Eq)
+pub struct Host {
+    priv plugin: str
+    priv generation: u64
+}
+
+pub fn Host.plugin(h: Host) -> str {
+    h.plugin.clone()
+}
+
+@derive(Copy, Eq)
+priv enum Lifecycle {
+    Starting
+    Ready
+    Disabled
+}
+
+priv struct Registration {
+    priv manifest: Manifest
+    priv generation: u64
+    priv lifecycle: Lifecycle
+    priv own_items: Vec<Item>
+    priv queue: Vec<Event>
+}
+
+pub struct Registry {
+    priv registrations: Vec<Registration>
+    priv next_generation: u64
+    priv version: u64
+}
+
+pub fn Registry.new() -> Registry {
+    Registry { registrations: [], next_generation: 0, version: 0 }
+}
+
+priv fn Registry.find_plugin(r: Registry, plugin: str) -> Option<u64> {
+    for i in 0..r.registrations.len() {
+        if r.registrations[i].manifest.id == plugin {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn Registry.find_host(r: Registry, h: Host) -> Option<u64> {
+    for i in 0..r.registrations.len() {
+        let reg = r.registrations[i]
+        if reg.manifest.id == h.plugin && reg.generation == h.generation {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn Registry.remove_at(mut r: Registry, at: u64) {
+    let kept: Vec<Registration> = []
+    for i in 0..r.registrations.len() {
+        if i != at {
+            kept.push(r.registrations[i].clone())
+        }
+    }
+    r.registrations = kept
+}
+
+priv fn has_duplicate_commands(m: Manifest) -> bool {
+    for i in 0..m.commands.len() {
+        for j in i + 1..m.commands.len() {
+            if m.commands[i].id == m.commands[j].id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn acceptable(item: Item, plugin: str) -> bool {
+    item.id.plugin == plugin && !item.id.key.starts_with("command/")
+}
+
+priv fn topic_of(event: Event) -> Topic {
+    match event {
+        .ClipboardChanged(_) => .Clipboard
+        .PanelShown => .PanelShown
+    }
+}
+
+priv fn subscribed(m: Manifest, topic: Topic) -> bool {
+    m.subscriptions.contains(topic)
+}
+
+/// Register a plugin in registration order. Enabled plugins start in
+/// Starting phase and yield a host token; disabled plugins stay
+/// registered (same position, replaceable back to enabled) with no
+/// host, items, events or routes, and yield None.
+pub fn Registry.begin_start(mut r: Registry, manifest: Manifest, enabled: bool) -> Result<Option<Host>, RegistryError> {
+    if r.find_plugin(manifest.id).is_some() {
+        return .Err(.DuplicatePlugin)
+    }
+    if has_duplicate_commands(manifest) {
+        return .Err(.DuplicateCommand)
+    }
+    r.next_generation += 1
+    let generation: u64 = r.next_generation
+    let host = Host { plugin: manifest.id.clone(), generation: generation }
+    let lifecycle: Lifecycle = if enabled { .Starting } else { .Disabled }
+    r.registrations.push(Registration {
+        manifest: manifest.clone()
+        generation: generation
+        lifecycle: lifecycle
+        own_items: []
+        queue: []
+    })
+    if enabled { .Ok(.Some(host)) } else { .Ok(.None) }
+}
+
+/// Replace the registration at its existing position: the old host and
+/// its queued events retire with the old instance. Unknown ids and
+/// duplicate commands in the new manifest leave it untouched. A
+/// disabled replacement keeps the registration, inert, with no host.
+pub fn Registry.replace(mut r: Registry, manifest: Manifest, enabled: bool) -> Result<Option<Host>, RegistryError> {
+    let .Some(at) = r.find_plugin(manifest.id) else { return .Err(.UnknownPlugin) }
+    if has_duplicate_commands(manifest) {
+        return .Err(.DuplicateCommand)
+    }
+    r.next_generation += 1
+    let generation: u64 = r.next_generation
+    let lifecycle: Lifecycle = if enabled { .Starting } else { .Disabled }
+    r.registrations[at] = Registration {
+        manifest: manifest.clone()
+        generation: generation
+        lifecycle: lifecycle
+        own_items: []
+        queue: []
+    }
+    r.version += 1
+    if enabled {
+        .Ok(.Some(Host { plugin: manifest.id.clone(), generation: generation }))
+    } else {
+        .Ok(.None)
+    }
+}
+
+/// Starting -> Ready. Always bumps the catalog version: startup
+/// publishes and command items only become visible in snapshot here.
+/// Replay queued events before making the new instance routable.
+pub fn Registry.ready(mut r: Registry, h: Host) -> bool {
+    let .Some(at) = r.find_host(h) else { return false }
+    let lifecycle: Lifecycle = r.registrations[at].lifecycle
+    if lifecycle is .Disabled || !r.registrations[at].queue.is_empty() {
+        return false
+    }
+    if lifecycle is .Ready {
+        return true
+    }
+    r.registrations[at].lifecycle = .Ready
+    r.version += 1
+    true
+}
+
+pub fn Registry.stop(mut r: Registry, h: Host) -> bool {
+    let .Some(at) = r.find_host(h) else { return false }
+    r.remove_at(at)
+    r.version += 1
+    true
+}
+
+pub fn Registry.is_active(r: Registry, h: Host) -> bool {
+    let .Some(at) = r.find_host(h) else { return false }
+    !(r.registrations[at].lifecycle is .Disabled)
+}
+
+pub fn Registry.is_ready(r: Registry, h: Host) -> bool {
+    let .Some(at) = r.find_host(h) else { return false }
+    r.registrations[at].lifecycle is .Ready
+}
+
+/// Replace this plugin's own catalog. Accepted in Starting and Ready;
+/// stale tokens publish nothing. Spoofed-plugin and reserved command/
+/// items are dropped, later duplicates of an accepted id are dropped.
+pub fn Registry.publish(mut r: Registry, h: Host, move items: Vec<Item>) -> bool {
+    let .Some(at) = r.find_host(h) else { return false }
+    if r.registrations[at].lifecycle is .Disabled {
+        return false
+    }
+    let plugin: str = r.registrations[at].manifest.id.clone()
+    let seen: Set<ItemRef> = Set.new()
+    let kept: Vec<Item> = []
+    for it in move items {
+        if acceptable(it, plugin) && seen.insert(it.id.clone()) {
+            kept.push(it)
+        }
+    }
+    r.registrations[at].own_items = kept
+    r.version += 1
+    true
+}
+
+/// Filter one suggestions batch from a Ready host; stale, starting or
+/// disabled hosts contribute nothing. Reserved/spoofed items drop out.
+pub fn Registry.accept_suggestions(r: Registry, h: Host, move items: Vec<Item>) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if !r.is_ready(h) {
+        return out
+    }
+    let plugin: str = h.plugin.clone()
+    for it in move items {
+        if acceptable(it, plugin) {
+            out.push(it)
+        }
+    }
+    out
+}
+
+pub fn Registry.version(r: Registry) -> u64 {
+    r.version
+}
+
+/// Owned searchable items: Ready registrations only, in registration
+/// order, command items (derived from the manifest) before own items.
+/// Cache by version() instead of re-snapshotting per query.
+pub fn Registry.snapshot(r: Registry) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for reg in r.registrations.view_of() {
+        if reg.lifecycle is .Ready {
+            for c in reg.manifest.commands.view_of() {
+                let cmd: Command = c.clone()
+                out.push(reg.manifest.command_item(cmd))
+            }
+            for it in reg.own_items.view_of() {
+                out.push(it.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Plugin ids subscribed to a topic and currently Ready, in order.
+pub fn Registry.subscribers(r: Registry, topic: Topic) -> Vec<str> {
+    let out: Vec<str> = []
+    for reg in r.registrations.view_of() {
+        if reg.lifecycle is .Ready && subscribed(reg.manifest, topic) {
+            out.push(reg.manifest.id.clone())
+        }
+    }
+    out
+}
+
+/// Deliver to Ready subscribers now (returned as hosts, in registration
+/// order) and queue a clone for subscribed Starting registrations.
+/// Disabled registrations take nothing.
+pub fn Registry.dispatch(mut r: Registry, event: Event) -> Vec<Host> {
+    let topic: Topic = topic_of(event)
+    let out: Vec<Host> = []
+    for i in 0..r.registrations.len() {
+        if subscribed(r.registrations[i].manifest, topic) {
+            match r.registrations[i].lifecycle {
+                .Ready => out.push(Host {
+                    plugin: r.registrations[i].manifest.id.clone()
+                    generation: r.registrations[i].generation
+                })
+                .Starting => r.registrations[i].queue.push(event.clone())
+                .Disabled => {}
+            }
+        }
+    }
+    out
+}
+
+/// Take all events queued for a Starting host, in order, leaving the
+/// queue empty. Call until empty, then ready(host) to replay in order
+/// before the instance goes live. Stale, Ready or Disabled hosts: [].
+pub fn Registry.drain(mut r: Registry, h: Host) -> Vec<Event> {
+    let .Some(at) = r.find_host(h) else { return [] }
+    if !(r.registrations[at].lifecycle is .Starting) {
+        return []
+    }
+    std.mem.take(mut r.registrations[at].queue)
+}
+
+/// A command route needs the live Ready host of its own plugin and a
+/// declared command; stale hosts never route.
+pub fn Registry.command_routable(r: Registry, h: Host, command: str) -> bool {
+    let .Some(at) = r.find_host(h) else { return false }
+    let reg = r.registrations[at]
+    if !(reg.lifecycle is .Ready) {
+        return false
+    }
+    for c in reg.manifest.commands.view_of() {
+        if c.id == command {
+            return true
+        }
+    }
+    false
+}
+
+/// An action route needs the live Ready host of the item's own plugin.
+/// Non-command ids route as catalog items or transient suggestions;
+/// command/ ids additionally require the declared command.
+pub fn Registry.action_routable(r: Registry, h: Host, id: ItemRef) -> bool {
+    let .Some(at) = r.find_host(h) else { return false }
+    let reg = r.registrations[at]
+    if !(reg.lifecycle is .Ready) {
+        return false
+    }
+    if id.plugin != h.plugin {
+        return false
+    }
+    if id.key.starts_with("command/") {
+        for c in reg.manifest.commands.view_of() {
+            let key = "command/"
+            key.push(c.id)
+            if id.key == key {
+                return true
+            }
+        }
+        return false
+    }
+    true
+}
