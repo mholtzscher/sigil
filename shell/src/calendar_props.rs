@@ -3,7 +3,10 @@ use calendar::Calendar;
 use rune::{Env, Key, Runtime};
 use sigil_calendar::{Access, Event, Failure, ID, Provider};
 use sigil_core::{Frecency, Query};
-use std::sync::{Mutex, mpsc};
+use std::{
+    sync::{Mutex, mpsc},
+    time::Duration,
+};
 use tear_pbt::prelude::*;
 
 const LINKS: [&str; 3] = [
@@ -109,6 +112,24 @@ fn settle(rt: &mut Runtime<Shell>, jobs: &mpsc::Receiver<Job>) {
     }
     assert!(rt.state.is_search_current());
     assert!(jobs.try_recv().is_err());
+}
+
+/// Run the next scheduled refresh, asserting the production 60s delay.
+/// Timer jobs live on their own queue so `settle` never turns one fire
+/// into an endless chain.
+fn fire_timer(timers: &mpsc::Receiver<(Duration, Job)>) {
+    let (delay, job) = timers.try_recv().expect("missing timer successor");
+    assert_eq!(delay, Duration::from_secs(60));
+    job();
+}
+
+/// Install controllable immediate and delayed queues on a shell's workers.
+fn queues(shell: &Shell) -> (mpsc::Receiver<Job>, mpsc::Receiver<(Duration, Job)>) {
+    let (send, jobs) = mpsc::channel();
+    let (timer_send, timers) = mpsc::channel();
+    shell.workers.deferred.set(send).unwrap();
+    shell.workers.deferred_after.set(timer_send).unwrap();
+    (jobs, timers)
 }
 
 fn edit(rt: &mut Runtime<Shell>, text: &str) {
@@ -240,11 +261,11 @@ fn calendar_session() {
                 .path()
                 .join("frecency.json");
             shell.history = Some(Frecency::load(&path));
+            let (jobs, timers) = queues(&shell);
             let mut rt = runtime.borrow_mut();
             setup(&mut rt, shell);
             rt.frame(0.01);
-            let (send, jobs) = mpsc::channel();
-            rt.state.workers.deferred.set(send).unwrap();
+            settle(&mut rt, &jobs);
             assert_eq!(fake.feed.lock().unwrap().reads, 1);
             let mut populated = true;
             let mut reversed = false;
@@ -280,6 +301,12 @@ fn calendar_session() {
                                 .unwrap();
                             settle(&mut rt, &jobs);
                             assert!(old.rows(&Query::new("")).is_empty());
+                            // The replaced calendar's queued timer is stale:
+                            // firing it queues no read and no successor.
+                            let reads = fake.feed.lock().unwrap().reads;
+                            fire_timer(&timers);
+                            assert!(jobs.try_recv().is_err());
+                            assert_eq!(fake.feed.lock().unwrap().reads, reads);
                         }
                     }
                     Toggle => {
@@ -474,8 +501,7 @@ fn cold_refresh() {
                 vec!["One".into(), "Two".into()],
             );
             shell.calendar = Some(calendar.clone());
-            let (send, jobs) = mpsc::channel();
-            shell.workers.deferred.set(send).unwrap();
+            let (jobs, timers) = queues(&shell);
             let mut rt = runtime.borrow_mut();
             setup(&mut rt, shell);
             let initial = jobs.try_recv().unwrap();
@@ -506,7 +532,7 @@ fn cold_refresh() {
             if empty {
                 assert_eq!(rt.state.list.selected().unwrap().item, selected);
                 fake.feed.lock().unwrap().empty = false;
-                calendar.advance_interval();
+                fire_timer(&timers);
                 settle(&mut rt, &jobs);
                 check(&rt.state, true);
             }
@@ -522,8 +548,7 @@ fn cold_refresh() {
             // must neither clear a newer snapshot nor release its reservation.
             for stale in drops {
                 let reads = fake.feed.lock().unwrap().reads;
-                calendar.advance_interval();
-                calendar.tick();
+                fire_timer(&timers);
                 let job = jobs.try_recv().unwrap();
                 if stale {
                     fake.feed.lock().unwrap().access = Some(Access::Denied);
@@ -538,7 +563,7 @@ fn cold_refresh() {
                     settle(&mut rt, &jobs);
                     check(&rt.state, false);
                     assert_eq!(fake.feed.lock().unwrap().reads, reads);
-                    calendar.advance_interval();
+                    fire_timer(&timers);
                 }
                 settle(&mut rt, &jobs);
                 check(&rt.state, true);
@@ -565,8 +590,7 @@ fn permission_lifecycle() {
             let install = || Arc::new(Calendar::new(fake.clone(), Default::default()));
             let calendar = install();
             let shell = Shell::new(None, vec![calendar.clone()], vec![]);
-            let (send, jobs) = mpsc::channel();
-            shell.workers.deferred.set(send).unwrap();
+            let (jobs, timers) = queues(&shell);
             shell.registry.start();
             jobs.try_recv().unwrap()();
             shell.registry.dispatch(&sigil_core::Event::PanelShown);
@@ -580,6 +604,10 @@ fn permission_lifecycle() {
                 if replace {
                     shell.registry.replace(install()).unwrap();
                     jobs.try_recv().unwrap()();
+                    // The replaced calendar's queued timer must not read
+                    // or reschedule; the replacement's timer stays queued.
+                    fire_timer(&timers);
+                    assert!(jobs.try_recv().is_err());
                 }
                 let access = if grant {
                     Access::Readable
@@ -600,8 +628,74 @@ fn permission_lifecycle() {
                 calendar.rows(&Query::new("")).len(),
                 if readable { 2 } else { 0 }
             );
+            // Exactly one 60s timer remains pending for the live calendar.
+            let (delay, _) = timers.try_recv().unwrap();
+            assert_eq!(delay, Duration::from_secs(60));
+            assert!(timers.try_recv().is_err());
         },
     )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn timer_refresh() {
+    let runtime = runtime();
+    property(gens::vec(gens::bool(), 1..=5), |_, overlaps| {
+        let fake = Arc::new(Fake::new());
+        fake.feed.lock().unwrap().empty = true;
+        let calendar = Arc::new(Calendar::new(fake.clone(), Default::default()));
+        let mut shell = Shell::new(None, vec![calendar.clone()], vec![]);
+        shell.calendar = Some(calendar.clone());
+        let (jobs, timers) = queues(&shell);
+        let mut rt = runtime.borrow_mut();
+        setup(&mut rt, shell);
+        settle(&mut rt, &jobs);
+        let reads = |fake: &Fake| fake.feed.lock().unwrap().reads;
+        assert_eq!(reads(&fake), 1);
+        assert!(calendar.rows(&Query::new("")).is_empty());
+        // Hidden: nothing dispatches PanelShown, so the timer fire
+        // alone discovers the newly scheduled meeting.
+        rt.state.visible = false;
+        fake.feed.lock().unwrap().empty = false;
+        fire_timer(&timers);
+        settle(&mut rt, &jobs);
+        let mut expected = 2;
+        assert_eq!(reads(&fake), expected);
+        assert_eq!(calendar.rows(&Query::new("")).len(), 2);
+        // The hidden snapshot is not projected into the root list.
+        check(&rt.state, false);
+        // Showing projects the cached rows before the fresh PanelShown
+        // read (still queued) completes.
+        rt.state.shown();
+        assert_eq!(reads(&fake), expected);
+        check(&rt.state, true);
+        settle(&mut rt, &jobs);
+        expected += 1;
+        assert_eq!(reads(&fake), expected);
+        rt.state.visible = false;
+        for overlap in overlaps {
+            fire_timer(&timers);
+            if overlap {
+                // A fire while a read is pending queues no second read,
+                // but its successor is still scheduled.
+                let pending = jobs.try_recv().unwrap();
+                fire_timer(&timers);
+                assert!(jobs.try_recv().is_err());
+                pending();
+            }
+            settle(&mut rt, &jobs);
+            expected += 1;
+            assert_eq!(reads(&fake), expected);
+            assert_eq!(calendar.rows(&Query::new("")).len(), 2);
+            assert!(!rt.state.visible);
+        }
+        // Exactly one 60s successor remains, including after an overlap.
+        let (delay, _) = timers.try_recv().expect("missing timer successor");
+        assert_eq!(delay, Duration::from_secs(60));
+        assert!(timers.try_recv().is_err());
+    })
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();

@@ -1036,8 +1036,10 @@ The shell injects a read-only EventKit provider into Calendar. Only an explicit 
 requires full access to read events. For blocked access, Settings points to
 **System Settings → Privacy & Security → Calendars**. Linux returns no meetings.
 
-A serial worker checks access before reading all synced calendars at startup, on panel show,
-and every 60 seconds while visible. The shell coalesces reads and discards stale completions.
+A serial worker checks access before reading all synced calendars at startup and on panel show.
+While Calendar is enabled, it refreshes every 60 seconds even when the panel is hidden.
+The shell updates the root list only when the panel is visible. The shell coalesces reads and
+discards stale completions.
 Denial, failure, disable, or stop clears the in-memory snapshot.
 
 The shell prepends meetings to the root display without changing `root_hits`, ranking, or result limits.

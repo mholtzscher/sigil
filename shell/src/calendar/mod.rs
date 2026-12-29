@@ -7,7 +7,7 @@ use sigil_calendar::{Access, Event, Failure, Meeting, Provider};
 use sigil_core::{Hit, Host, ItemKey, Manifest, Plugin, Query, Topic};
 use std::{
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) fn now() -> i64 {
@@ -54,7 +54,6 @@ pub(crate) struct Snapshot {
     host: Option<Host>,
     pending: bool,
     requested: bool,
-    last_read: Option<Instant>,
     version: u64,
 }
 
@@ -67,7 +66,6 @@ impl Default for Snapshot {
             host: None,
             pending: false,
             requested: false,
-            last_read: None,
             version: 0,
         }
     }
@@ -113,11 +111,6 @@ impl Drop for ReadJob {
 }
 
 impl Calendar {
-    #[cfg(test)]
-    pub(crate) fn advance_interval(&self) {
-        *self.state.lock().unwrap().last_read.as_mut().unwrap() -= Duration::from_secs(60);
-    }
-
     #[cfg(test)]
     pub(crate) fn expire_meetings(&self) {
         for meeting in &mut self.state.lock().unwrap().meetings {
@@ -198,32 +191,33 @@ impl Calendar {
             state.clear(access);
             drop(state);
             if access == Access::Readable {
-                calendar.refresh(true);
+                calendar.refresh();
             }
             done();
         }));
     }
 
-    pub(crate) fn tick(&self) {
-        self.refresh(false);
+    fn schedule(&self, host: Host) {
+        let calendar = self.clone();
+        let worker = host.clone();
+        host.spawn_after(Duration::from_secs(60), move || {
+            if !worker.is_active() {
+                return;
+            }
+            calendar.refresh();
+            calendar.schedule(worker);
+        });
     }
 
-    fn refresh(&self, immediate: bool) {
+    fn refresh(&self) {
         let mut state = self.state.lock().unwrap();
         let Some(host) = state.host.clone() else {
             return;
         };
-        if !host.is_active()
-            || state.pending
-            || (!immediate
-                && state
-                    .last_read
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(60)))
-        {
+        if !host.is_active() || state.pending {
             return;
         }
         state.pending = true;
-        state.last_read = Some(Instant::now());
         state.generation += 1;
         let generation = state.generation;
         drop(state);
@@ -274,8 +268,9 @@ impl Plugin for Calendar {
         Manifest::new("calendar", "Calendar").subscribe(Topic::PanelShown)
     }
     fn start(&self, host: Host) {
-        self.state.lock().unwrap().host = Some(host);
-        self.refresh(true);
+        self.state.lock().unwrap().host = Some(host.clone());
+        self.refresh();
+        self.schedule(host);
     }
     fn stop(&self) {
         let mut state = self.state.lock().unwrap();
@@ -290,7 +285,7 @@ impl Plugin for Calendar {
                 self.state.lock().unwrap().clear(access);
                 return;
             }
-            self.refresh(true);
+            self.refresh();
         }
     }
 }
