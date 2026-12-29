@@ -1094,9 +1094,11 @@ While Sigil is running, a reminder popup shows only while the launcher panel is 
 default 60 seconds before a meeting starts. **Settings → Calendar** offers Off, At start, 30
 seconds, 1, 2, 5, or 10 minutes, stored in `[plugins.calendar]` as `reminder_seconds = "off"` or
 `"0"`, `"30"`, `"60"`, `"120"`, `"300"`, or `"600"` (missing means `"60"`). An invalid value or
-unsupported key is a section error and fails closed: no rows or popup. The popup is
-non-focus-stealing, top-center, one meeting at a time, joinable from `start - reminder_seconds`
-until the earlier of the meeting's end and `start + 300`. Opening the launcher hides it without
+unsupported key is a section error and fails closed: no rows or popup. The popup does not
+steal focus. Its center lies one-third of the way down the full display under the pointer
+when it opens, centered horizontally. It shows one meeting at a time and is joinable from
+`start - reminder_seconds` until the earlier of the meeting's end and `start + 300`.
+Opening the launcher hides it without
 dismissing the occurrence; it returns on close if still due. One destination joins directly;
 several are selectable in the popup. Dismiss suppresses only that occurrence.
 

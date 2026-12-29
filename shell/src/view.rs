@@ -428,17 +428,22 @@ fn actions(theme: &Theme, item: &Item, selected: usize, calendar_picker: bool) -
 pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
     let th = theme(s);
     let colors = &th.colors;
-    // Fixture scenes only: render the exact live reminder card at its
-    // overlay bounds (430x144), with no panel around it and no live data.
+    // Reminder fixtures use the scene viewport as the display.
     if let Some((meeting, busy, failed)) = &s.reminder_fixture {
         let key = meeting.key.clone();
-        return crate::popup::card(th, meeting, *busy, *failed, move |choice| {
+        let card = crate::popup::card(th, meeting, *busy, *failed, move |choice| {
             let key = key.clone();
             rune::TxHandler::new::<Shell>(move |s, tx| {
                 s.reminder_action(key.clone(), choice.clone(), tx)
             })
         })
-        .size(430., 144.);
+        .size(crate::popup::SIZE.0, crate::popup::SIZE.1);
+        return col()
+            .w_full()
+            .h_full()
+            .pt(crate::popup::top_margin(cx.window_height()))
+            .items_center()
+            .child(card);
     }
     // Fixture scenes only: render the exact live toast body at its overlay
     // bounds (390x50), with no panel around it.

@@ -150,6 +150,11 @@ impl Shell {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.);
+        let previous = self
+            .reminders
+            .displayed
+            .as_ref()
+            .map(|s| s.meeting.identity.clone());
         let (mut changed, mut wake) = match cal {
             Some(c) => c.with_meetings(|ms| self.reminders.evaluate(now, lead, ms)),
             None => self.reminders.evaluate(now, None, &[]),
@@ -167,6 +172,7 @@ impl Shell {
                     s.meeting.clone(),
                     s.phase == Phase::Busy,
                     s.phase == Phase::Failed,
+                    previous.as_ref() != Some(&s.meeting.identity),
                 ),
                 None => crate::popup::Popup::hide(h),
             }
