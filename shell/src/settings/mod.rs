@@ -211,7 +211,6 @@ struct Preferences {
     icons: ImageCache,
     symbols: Symbols,
     appearance: crate::theme::Appearance,
-    preview: Option<crate::theme::ThemeId>,
     appearance_pending: Option<crate::theme::Appearance>,
     gallery_focus: Option<appearance::GalleryFocus>,
     native: Option<Native>,
@@ -278,7 +277,6 @@ impl Preferences {
             icons: ImageCache::new(Arc::new(|| {})),
             symbols: Default::default(),
             appearance: config.appearance,
-            preview: None,
             appearance_pending: None,
             gallery_focus: None,
             native: None,
@@ -360,7 +358,7 @@ impl Preferences {
             new.generation = generation + 1;
             *old = new;
         }
-        self.sync_appearance(config);
+        self.sync_appearance(config.appearance, store::broken(config, "appearance"));
     }
     fn conceal(&mut self) {
         self.reveal_epoch = self.reveal_epoch.wrapping_add(1);
@@ -375,7 +373,6 @@ impl Preferences {
     fn leave(&mut self) {
         self.conceal();
         self.recording = None;
-        self.preview = None;
         self.gallery_focus = None;
         for row in &mut self.pages[self.page].rows {
             if row.editing {
@@ -657,29 +654,31 @@ fn spec() -> AppSpec<Preferences> {
             ("appearance", |s| s.page = s.page_index("appearance")),
             ("appearance-mixed", |s| {
                 use crate::theme::{Appearance, ThemeId};
-                let mut config = Config::default();
-                config.appearance = Appearance {
-                    theme: ThemeId::Swiss,
-                    icon_set: Some(ThemeId::Graphite),
-                };
-                s.sync_appearance(&config);
-                s.preview = Some(ThemeId::Arcane);
+                s.sync_appearance(
+                    Appearance {
+                        theme: ThemeId::Swiss,
+                        icon_set: Some(ThemeId::Graphite),
+                    },
+                    None,
+                );
+                s.gallery_focus = Some(appearance::GalleryFocus::Theme(ThemeId::Arcane));
                 s.page = s.page_index("appearance");
             }),
             ("appearance-pinned", |s| {
                 use crate::theme::{Appearance, ThemeId};
-                let mut config = Config::default();
-                config.appearance = Appearance {
-                    theme: ThemeId::Arcane,
-                    icon_set: Some(ThemeId::Arcane),
-                };
-                s.sync_appearance(&config);
+                s.sync_appearance(
+                    Appearance {
+                        theme: ThemeId::Arcane,
+                        icon_set: Some(ThemeId::Arcane),
+                    },
+                    None,
+                );
                 s.page = s.page_index("appearance");
             }),
             ("appearance-pending", |s| {
                 use crate::theme::{Appearance, ThemeId};
                 s.page = s.page_index("appearance");
-                s.preview = Some(ThemeId::Graphite);
+                s.gallery_focus = Some(appearance::GalleryFocus::Theme(ThemeId::Graphite));
                 s.appearance_pending = Some(Appearance {
                     theme: ThemeId::Graphite,
                     icon_set: None,
@@ -689,8 +688,8 @@ fn spec() -> AppSpec<Preferences> {
             ("appearance-error", |s| {
                 use crate::theme::ThemeId;
                 let config = Config::parse("[appearance]\ntheme='bogus'\nicon_set='swiss'");
-                s.sync_appearance(&config);
-                s.preview = Some(ThemeId::Swiss);
+                s.sync_appearance(config.appearance, store::broken(&config, "appearance"));
+                s.gallery_focus = Some(appearance::GalleryFocus::Theme(ThemeId::Swiss));
                 let index = s.index("appearance", "theme");
                 let revision = s.begin_save(index);
                 s.appearance_saved(
@@ -772,9 +771,7 @@ fn app() -> App<Preferences> {
             }
         })
         .on_close(|s, tx| {
-            // Rune keeps the tile focused across close/reopen, so no focus
-            // callback would fire for the same tile afterwards. Blur first
-            // (gallery only) to keep preview/gallery_focus consistent.
+            // Blur before closing so refocusing the same tile fires its callback.
             if s.gallery_focus.is_some() {
                 tx.blur();
             }

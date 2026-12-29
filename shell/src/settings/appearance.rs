@@ -208,7 +208,7 @@ fn theme_tile(s: &Preferences, id: ThemeId, number: usize) -> El {
     let theme = id.theme();
     let c = &s.appearance.theme.theme().colors;
     let applied = s.appearance.theme == id;
-    let focused = s.preview == Some(id);
+    let focused = s.preview() == Some(id);
     let saving = s.appearance_pending.is_some_and(|a| a.theme == id)
         && s.pages[s.page_index("appearance")].rows[0]
             .pending
@@ -253,19 +253,12 @@ fn theme_tile(s: &Preferences, id: ThemeId, number: usize) -> El {
         .focusable(true)
         .on_focus_change(move |s: &mut Preferences, focused, _| {
             if focused {
-                s.preview = Some(id);
                 s.gallery_focus = Some(GalleryFocus::Theme(id));
-            } else {
-                if s.preview == Some(id) {
-                    s.preview = None;
-                }
-                if s.gallery_focus == Some(GalleryFocus::Theme(id)) {
-                    s.gallery_focus = None;
-                }
+            } else if s.gallery_focus == Some(GalleryFocus::Theme(id)) {
+                s.gallery_focus = None;
             }
         })
         .on_press(move |s: &mut Preferences, _tx: &mut Tx| {
-            s.preview = Some(id);
             s.gallery_focus = Some(GalleryFocus::Theme(id));
             s.choose_appearance(store::AppearanceEdit::Theme(id));
         })
@@ -553,7 +546,6 @@ pub(super) fn gallery_key(s: &mut Preferences, ev: &KeyEvent, tx: &mut Tx) -> bo
             let Some(id) = navigate(&ev.key, &ThemeId::ALL, current, s.appearance.theme) else {
                 return false;
             };
-            s.preview = Some(id);
             s.gallery_focus = Some(GalleryFocus::Theme(id));
             let key = tile_key(id);
             tx.focus(key.clone(), true);
@@ -575,6 +567,13 @@ pub(super) fn gallery_key(s: &mut Preferences, ev: &KeyEvent, tx: &mut Tx) -> bo
 }
 
 impl Preferences {
+    pub(super) fn preview(&self) -> Option<ThemeId> {
+        match self.gallery_focus {
+            Some(GalleryFocus::Theme(id)) => Some(id),
+            _ => None,
+        }
+    }
+
     fn appearance_busy(&self) -> bool {
         let p = self.page_index("appearance");
         self.pages[p].rows.iter().any(|r| r.pending.is_some())
@@ -672,16 +671,16 @@ impl Preferences {
         }
     }
 
-    pub(super) fn sync_appearance(&mut self, config: &Config) {
-        self.appearance = config.appearance;
+    pub(super) fn sync_appearance(&mut self, appearance: Appearance, warning: Option<String>) {
+        self.appearance = appearance;
         let p = self.page_index("appearance");
         if self.pages[p].rows.iter().any(|r| r.pending.is_some()) {
             return;
         }
         self.appearance_pending = None;
-        self.sync_rows(config.appearance);
+        self.sync_rows(appearance);
         let page = &mut self.pages[p];
-        page.broken = store::broken(config, "appearance");
+        page.broken = warning;
         for row in &mut page.rows {
             row.error = None;
             row.dirty = false;

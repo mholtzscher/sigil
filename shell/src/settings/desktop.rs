@@ -474,17 +474,8 @@ impl Native {
                         // the nested window callback below: that callback is
                         // only posted once the panel runs it, so a delayed
                         // panel could let it overwrite a later snapshot.
-                        // sync_appearance reads only these two fields, so a
-                        // minimal snapshot avoids copying the full config.
                         let appearance = installed.config.appearance;
-                        let warning = installed.config.section_errors.get("appearance").cloned();
-                        let mut snapshot = Config::default();
-                        snapshot.appearance = appearance;
-                        if let Some(warning) = &warning {
-                            snapshot
-                                .section_errors
-                                .insert("appearance".into(), warning.clone());
-                        }
+                        let warning = store::broken(&installed.config, "appearance");
                         let panel_warning = warning.clone();
                         let appearance_window = window.clone();
                         panel.update(move |shell, _| {
@@ -518,7 +509,8 @@ impl Native {
                                 }
                             });
                         });
-                        appearance_window.update(move |s, _| s.sync_appearance(&snapshot));
+                        appearance_window
+                            .update(move |s, _| s.sync_appearance(appearance, warning));
                     }
                 }
             }))

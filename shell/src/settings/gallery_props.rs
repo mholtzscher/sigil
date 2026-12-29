@@ -152,10 +152,7 @@ fn dir_key(dir: u8) -> Key {
 
 /// Sends Escape; returns the theme gallery-focus held before the key.
 fn escape_theme(rt: &mut Runtime<Preferences>) -> Option<ThemeId> {
-    let base = match rt.state.gallery_focus {
-        Some(appearance::GalleryFocus::Theme(id)) => Some(id),
-        _ => None,
-    };
+    let base = rt.state.preview();
     rt.key(Key::Escape.into());
     frame(rt);
     base
@@ -392,7 +389,7 @@ fn appearance_gallery_sequences_converge_on_last_commit() {
                     Focus(id) => {
                         rt.focus_by_role("button", &tile(&rt, id).0);
                         frame(&mut rt);
-                        assert_eq!(rt.state.preview, Some(id), "gallery-focus-previews-only");
+                        assert_eq!(rt.state.preview(), Some(id), "gallery-focus-previews-only");
                     }
                     Arrow(case) => {
                         let (from, dir, expected) = MOVES[case as usize];
@@ -401,7 +398,7 @@ fn appearance_gallery_sequences_converge_on_last_commit() {
                         }
                         rt.key(dir_key(dir).into());
                         frame(&mut rt);
-                        assert_eq!(rt.state.preview, Some(expected), "gallery-arrow-preview");
+                        assert_eq!(rt.state.preview(), Some(expected), "gallery-arrow-preview");
                         assert_focused(&mut rt, expected, false);
                     }
                     EscapeKey => {
@@ -409,7 +406,7 @@ fn appearance_gallery_sequences_converge_on_last_commit() {
                             && id != m.applied.theme
                         {
                             assert_eq!(
-                                rt.state.preview,
+                                rt.state.preview(),
                                 Some(m.applied.theme),
                                 "gallery-escape-to-applied"
                             );
@@ -434,7 +431,7 @@ fn appearance_gallery_sequences_converge_on_last_commit() {
                     ClickTheme(id) => {
                         rt.click(&tile_key(id));
                         frame(&mut rt);
-                        assert_eq!(rt.state.preview, Some(id), "gallery-click-previews");
+                        assert_eq!(rt.state.preview(), Some(id), "gallery-click-previews");
                         assert_focused(&mut rt, id, false);
                         m.synced(store::AppearanceEdit::Theme(id));
                     }
@@ -478,7 +475,7 @@ fn appearance_gallery_sequences_converge_on_last_commit() {
                             Some(appearance::GalleryFocus::Theme(first)),
                             "gallery-tab-into-gallery"
                         );
-                        assert_eq!(rt.state.preview, Some(first), "gallery-tab-into-preview");
+                        assert_eq!(rt.state.preview(), Some(first), "gallery-tab-into-preview");
                         assert_focused(&mut rt, first, false);
                     }
                     TabOut => {
@@ -495,7 +492,7 @@ fn appearance_gallery_sequences_converge_on_last_commit() {
                             Some(appearance::GalleryFocus::Icons(None)),
                             "gallery-tab-out-to-icons"
                         );
-                        assert_eq!(rt.state.preview, None, "gallery-tab-out-clears-preview");
+                        assert_eq!(rt.state.preview(), None, "gallery-tab-out-clears-preview");
                     }
                     ClickReset => {
                         m.clicked(&mut rt, "appearance-reset", store::AppearanceEdit::Reset);
@@ -533,7 +530,7 @@ fn appearance_gallery_sequences_converge_on_last_commit() {
                         rt.request_close();
                         frame(&mut rt);
                         assert!(rt.window_closed(), "gallery-close-actually-closed");
-                        assert_eq!(rt.state.preview, None, "gallery-close-clears-preview");
+                        assert_eq!(rt.state.preview(), None, "gallery-close-clears-preview");
                         assert!(
                             !rt.elements().iter().any(|e| e.focused
                                 && e.key
@@ -629,7 +626,7 @@ fn appearance_gallery_focus_scrolls_and_activates_at_minimum_size() {
             let first = ThemeId::ALL[0];
             rt.focus_by_role("button", &tile(&rt, first).0);
             frame(&mut rt);
-            assert_eq!(rt.state.preview, Some(first), "gallery-min-initial-focus");
+            assert_eq!(rt.state.preview(), Some(first), "gallery-min-initial-focus");
             let mut m = Model::new(initial);
             for step in steps {
                 match step {
@@ -642,7 +639,7 @@ fn appearance_gallery_focus_scrolls_and_activates_at_minimum_size() {
                         rt.key(dir_key(dir).into());
                         assert_focused(&mut rt, expected, true);
                         assert_eq!(
-                            rt.state.preview,
+                            rt.state.preview(),
                             Some(expected),
                             "gallery-min-arrow-preview"
                         );
@@ -654,7 +651,7 @@ fn appearance_gallery_focus_scrolls_and_activates_at_minimum_size() {
                         {
                             assert_focused(&mut rt, m.applied.theme, true);
                             assert_eq!(
-                                rt.state.preview,
+                                rt.state.preview(),
                                 Some(m.applied.theme),
                                 "gallery-min-escape-to-applied"
                             );
@@ -672,7 +669,7 @@ fn appearance_gallery_focus_scrolls_and_activates_at_minimum_size() {
                         frame(&mut rt);
                         m.synced(store::AppearanceEdit::Theme(id));
                         assert_eq!(
-                            rt.state.preview,
+                            rt.state.preview(),
                             Some(id),
                             "gallery-min-activate-keeps-preview"
                         );
