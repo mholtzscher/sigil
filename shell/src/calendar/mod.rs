@@ -84,9 +84,8 @@ impl Snapshot {
     }
 }
 
-/// One meeting from the readable snapshot, without any URL.
-/// `identity` (event id + start) stays stable across failed reads that
-/// clear the snapshot and reissue opaque keys; `key`/`links` keys do not.
+/// A snapshot meeting without any URL; `identity` survives snapshot clears
+/// that reissue the opaque `key`/`links` keys.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Reminder {
     pub(crate) title: String,
@@ -97,8 +96,7 @@ pub(crate) struct Reminder {
     pub(crate) identity: MeetingIdentity,
 }
 
-/// `select` only builds a Meeting around a validated destination, so
-/// every Meeting is joinable and this projection cannot fail.
+/// Meetings exist only around a validated destination, so this cannot fail.
 impl From<&Meeting> for Reminder {
     fn from(meeting: &Meeting) -> Self {
         Self {
@@ -170,11 +168,9 @@ impl Calendar {
         self.state.lock().unwrap().version
     }
 
-    /// Whether reminder access is still valid. Rechecks current access
-    /// (never prompts) and the active instance; called while the popup is
-    /// displayed and may clear a stale readable snapshot if permission was
-    /// lost. An already-denied snapshot is left alone so pending reads
-    /// keep running.
+    /// Rechecks access (never prompts) and the active instance; clears a
+    /// stale readable snapshot if access was lost, but leaves an
+    /// already-denied snapshot alone so pending reads keep running.
     pub(crate) fn recheck_reminder_access(&self) -> bool {
         let access = self.provider.access();
         let mut state = self.state.lock().unwrap();
@@ -188,10 +184,8 @@ impl Calendar {
             && !state.host.as_ref().is_some_and(|host| !host.is_active())
     }
 
-    /// Run `f` over the active snapshot's meetings (sorted by start)
-    /// under a short lock. Unreadable or inactive snapshots read as empty.
-    /// `f` must not call back into Calendar or the provider: no URLs are
-    /// read and no clones are made unless `f` asks for them.
+    /// Runs `f` over the active snapshot's meetings under a short lock
+    /// (empty if unreadable/inactive); `f` must not call back in.
     pub(crate) fn with_meetings<R>(&self, f: impl FnOnce(&[Meeting]) -> R) -> R {
         let state = self.state.lock().unwrap();
         if state.access != Access::Readable
@@ -202,8 +196,7 @@ impl Calendar {
         f(&state.meetings)
     }
 
-    /// Fixture/test snapshot of every meeting. Production reminder
-    /// scheduling uses `with_meetings` and projects only the chosen meeting.
+    /// Fixture/test projection of all meetings; scheduling uses `with_meetings`.
     pub(crate) fn reminders(&self) -> Vec<Reminder> {
         self.with_meetings(|meetings| meetings.iter().map(Reminder::from).collect())
     }

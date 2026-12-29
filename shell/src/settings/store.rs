@@ -96,14 +96,15 @@ pub(super) fn schema(id: &str) -> SettingsSchema {
         },
     );
     if id == "calendar" {
+        let options = crate::config::CALENDAR_REMINDER_OPTIONS;
         schema.fields.push(SettingField {
             key: "reminder_seconds".into(),
             label: "Meeting reminder".into(),
             help: "Show a reminder before a meeting starts.".into(),
             kind: K::Choice(
-                crate::config::CALENDAR_REMINDER_OPTIONS
+                options
                     .iter()
-                    .map(|(value, label, _)| (value.to_string(), label.to_string()))
+                    .map(|&(v, l, _)| (v.into(), l.into()))
                     .collect(),
             ),
             default: V::String("60".into()),
@@ -452,10 +453,7 @@ impl Store {
         };
         let replacement =
             plugin_page.then(|| plugin(&mut config, page, key.as_ref().map(|k| k.as_str())));
-        let calendar_prompt = enabling
-            && config.enabled("calendar")
-            && config.calendar.is_some()
-            && broken(&config, "calendar").is_none();
+        let calendar_prompt = enabling && config.enabled("calendar") && config.calendar.is_some();
         Ok(Saved {
             calendar_changed: page == "calendar",
             calendar_prompt,

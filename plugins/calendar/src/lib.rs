@@ -62,24 +62,16 @@ pub struct Meeting {
     id: String,
 }
 
-/// Stable per-occurrence identity derived only from the event id and start.
-/// Opaque: fields are private and it is intentionally not `Debug`.
+/// Per-occurrence identity from event id and start only; opaque and not `Debug`.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct MeetingIdentity {
-    id: String,
-    start: i64,
-}
+pub struct MeetingIdentity(String, i64);
 
 impl Meeting {
     pub fn identity(&self) -> MeetingIdentity {
-        MeetingIdentity {
-            id: self.id.clone(),
-            start: self.start,
-        }
+        MeetingIdentity(self.id.clone(), self.start)
     }
 
-    /// Opaque destination keys paired with their provider labels
-    /// (including per-provider numbering), without exposing URLs.
+    /// Destination keys with provider labels (incl. numbering), without URLs.
     pub fn labeled_destinations(&self) -> Vec<(ItemKey, String)> {
         self.destinations
             .iter()

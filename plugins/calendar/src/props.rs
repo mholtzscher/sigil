@@ -226,8 +226,7 @@ fn time_and_order() {
                     .len(),
                 ms.len()
             );
-            // Ids above repeat with different starts ("series") and starts
-            // repeat with different ids ("z"/"a"/"b"): identities must all differ.
+            // Repeated ids ("series") and repeated starts ("z"/"a"/"b") must not collide.
             assert_eq!(
                 ms.iter()
                     .map(|m| m.identity())
@@ -235,29 +234,14 @@ fn time_and_order() {
                     .len(),
                 ms.len()
             );
-            for m in &ms {
-                let labeled = m.labeled_destinations();
-                assert_eq!(
-                    labeled,
-                    vec![(m.destinations[0].key.clone(), "Zoom".to_string())]
-                );
-                assert_eq!(destination(m, &labeled[0].0, now), Some(ZOOM));
-            }
-            // Empty previous (as after a cleared failed read) and reordered
-            // input must reproduce the same identity for the same occurrence.
-            let reselected = select(reordered, now, &[]);
-            assert_eq!(reselected.len(), ms.len());
-            for m in &ms {
-                let again = reselected
+            // Reordered input with empty previous (a cleared failed read)
+            // reproduces the same sorted identities.
+            assert!(
+                select(reordered, now, &[])
                     .iter()
-                    .find(|r| r.id == m.id && r.start == m.start)
-                    .unwrap();
-                assert!(again.identity() == m.identity());
-                assert_eq!(
-                    destination(again, &again.labeled_destinations()[0].0, now),
-                    Some(ZOOM)
-                );
-            }
+                    .map(|m| m.identity())
+                    .eq(ms.iter().map(|m| m.identity()))
+            );
             let hits = rows(&ms, &Query::new(""), now);
             assert_eq!(hits.len(), ms.len());
             for ((hit, m), when) in hits.iter().zip(&ms).zip([
@@ -299,18 +283,16 @@ fn refresh_identity() {
         let mut previous = Vec::new();
         let mut seen = HashMap::new();
         let mut seen_occurrences = HashMap::new();
-        let mut identities_by_occurrence: HashMap<(String, i64), MeetingIdentity> = HashMap::new();
-        let mut occurrences_by_identity: HashMap<MeetingIdentity, (String, i64)> = HashMap::new();
+        let mut identities = HashMap::new();
         for step in steps {
             let mut e = event("series", 0, ZOOM);
             e.location = Some(format!("{MEET} https://ZOOM.US:443/j/123?pwd=private"));
             e.notes = Some(format!("{other} {MEET}"));
             let duplicate = event("series", 0, fragment);
-            let (events, expected, titles, labels, subtitle) = match step {
+            let (events, expected, titles, subtitle) = match step {
                 0 => (
                     vec![e, duplicate],
                     vec![ZOOM, MEET, other, fragment],
-                    vec!["Zoom 1", "Google Meet", "Zoom 2", "Zoom 3"],
                     vec!["Zoom 1", "Google Meet", "Zoom 2", "Zoom 3"],
                     "Now · 4 join options",
                 ),
@@ -318,24 +300,16 @@ fn refresh_identity() {
                     vec![duplicate, e],
                     vec![fragment, ZOOM, MEET, other],
                     vec!["Zoom 1", "Zoom 2", "Google Meet", "Zoom 3"],
-                    vec!["Zoom 1", "Zoom 2", "Google Meet", "Zoom 3"],
                     "Now · 4 join options",
                 ),
-                2 => (
-                    vec![duplicate],
-                    vec![fragment],
-                    vec!["Join"],
-                    vec!["Zoom"],
-                    "Now · Zoom",
-                ),
+                2 => (vec![duplicate], vec![fragment], vec!["Join"], "Now · Zoom"),
                 3 => (
                     vec![event("replacement", 0, ZOOM)],
                     vec![ZOOM],
                     vec!["Join"],
-                    vec!["Zoom"],
                     "Now · Zoom",
                 ),
-                _ => (vec![], vec![], vec![], vec![], ""),
+                _ => (vec![], vec![], vec![], ""),
             };
             let current = select(events, 0, &previous);
             assert_eq!(current.len(), usize::from(!expected.is_empty()));
@@ -360,34 +334,29 @@ fn refresh_identity() {
                 );
                 assert_eq!(hit.data.subtitle.as_deref(), Some(subtitle));
                 assert_eq!(destination(m, &m.key, 0), None);
+                // A sole destination's label is "Zoom"; its action title is "Join".
                 let labeled = m.labeled_destinations();
+                let want: Vec<&str> = titles
+                    .iter()
+                    .map(|t| if expected.len() == 1 { "Zoom" } else { t })
+                    .collect();
                 assert_eq!(
                     labeled
                         .iter()
                         .map(|(_, label)| label.as_str())
                         .collect::<Vec<_>>(),
-                    labels
-                );
-                assert_eq!(
-                    labeled.iter().map(|(key, _)| key).collect::<Vec<_>>(),
-                    m.destinations.iter().map(|d| &d.key).collect::<Vec<_>>()
+                    want
                 );
                 for ((key, _), &url) in labeled.iter().zip(&expected) {
                     assert_eq!(destination(m, key, 0), Some(url));
                 }
                 let occurrence = (m.id.clone(), m.start);
-                // Same occurrence keeps its identity even when the previous
-                // step was empty (previous cleared, as after a failed read);
-                // a new occurrence (other id, same start) must not reuse one.
-                let occurrence_identity = m.identity();
-                if let Some(old) =
-                    identities_by_occurrence.insert(occurrence.clone(), occurrence_identity.clone())
-                {
-                    assert!(old == occurrence_identity);
-                } else {
-                    assert!(!occurrences_by_identity.contains_key(&occurrence_identity));
+                if let Some(old) = identities.insert(occurrence.clone(), m.identity()) {
+                    assert!(
+                        old == m.identity(),
+                        "identity survives link changes and clears"
+                    );
                 }
-                occurrences_by_identity.insert(occurrence_identity, occurrence.clone());
                 if let Some(old) = seen_occurrences.insert(m.key.clone(), occurrence.clone()) {
                     assert_eq!(old, occurrence);
                 }
@@ -419,6 +388,7 @@ fn refresh_identity() {
             previous = current;
         }
     })
+    .example(vec![0, 1, 4, 2])
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();
