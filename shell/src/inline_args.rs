@@ -1,5 +1,5 @@
 //! Root command argument editors live only for the selected item and schema.
-use crate::{Shell, theme::Theme};
+use crate::Shell;
 use rune::{
     Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, row, text, text_input, tok::type_,
 };
@@ -327,21 +327,18 @@ fn width(n: usize) -> f32 {
 /// windows keep the original metrics; narrow ones shrink the pills first,
 /// then the header inset/gaps and the query minimum, so the query field
 /// and the Esc hint always fit.
-pub(crate) struct HeaderLayout {
-    pub(crate) pill_width: f32,
-    pub(crate) pill_gap: f32,
+pub(crate) struct HeaderLayout<'a> {
+    args: &'a InlineArgs,
+    pill_width: f32,
+    pill_gap: f32,
     pub(crate) header_px: f32,
     pub(crate) header_gap: f32,
     pub(crate) field_min: f32,
-    pub(crate) esc_width: f32,
+    esc_width: f32,
 }
 
-pub(crate) fn pill_layout(theme: &Theme, n: usize, panel_width: f32) -> HeaderLayout {
-    let esc_width = if theme.id == crate::theme::ThemeId::Classic {
-        22.
-    } else {
-        40.
-    };
+pub(crate) fn pill_layout(args: &InlineArgs, panel_width: f32, esc_width: f32) -> HeaderLayout<'_> {
+    let n = args.fields.len();
     let normal = width(n);
     for (header_px, header_gap, pill_gap, field_min) in [(22., 10., 8., 72.), (12., 6., 6., 48.)] {
         let available = panel_width
@@ -353,6 +350,7 @@ pub(crate) fn pill_layout(theme: &Theme, n: usize, panel_width: f32) -> HeaderLa
         let pill_width = available / (n.max(1) as f32);
         if pill_width >= 80. {
             return HeaderLayout {
+                args,
                 pill_width: pill_width.min(normal),
                 pill_gap,
                 header_px,
@@ -364,6 +362,7 @@ pub(crate) fn pill_layout(theme: &Theme, n: usize, panel_width: f32) -> HeaderLa
     }
     let available = panel_width - 24. - 48. - 12. - esc_width - (n.saturating_sub(1) as f32) * 6.;
     HeaderLayout {
+        args,
         pill_width: (available / (n.max(1) as f32)).clamp(56., normal),
         pill_gap: 6.,
         header_px: 12.,
@@ -373,13 +372,11 @@ pub(crate) fn pill_layout(theme: &Theme, n: usize, panel_width: f32) -> HeaderLa
     }
 }
 
-pub(crate) fn render_pills(s: &Shell, panel_width: f32) -> Option<El> {
+pub(crate) fn render_pills(s: &Shell, layout: &HeaderLayout<'_>) -> El {
     let theme = s.appearance.theme.theme();
     let colors = &theme.colors;
-    let args = s.inline_args.as_ref()?;
-    let layout = pill_layout(theme, args.fields.len(), panel_width);
     let mut pills = row().gap(layout.pill_gap).min_w(0.);
-    for (i, f) in args.fields.iter().enumerate() {
+    for (i, f) in layout.args.fields.iter().enumerate() {
         let edit = &f.edit;
         let dropdown = matches!(f.spec.kind, FieldKind::Dropdown(_));
         let border = if f.error {
@@ -467,23 +464,22 @@ pub(crate) fn render_pills(s: &Shell, panel_width: f32) -> Option<El> {
         }
         pills = pills.child(pill);
     }
-    Some(pills)
+    pills
 }
 
-pub(crate) fn render_dropdown_popup(s: &Shell, panel_width: f32) -> Option<El> {
+pub(crate) fn render_dropdown_popup(s: &Shell, layout: &HeaderLayout<'_>) -> Option<El> {
     let theme = s.appearance.theme.theme();
     let colors = &theme.colors;
-    if !s.stack.is_empty() || s.list.action.is_some() {
+    if s.list.action.is_some() {
         return None;
     }
-    let args = s.inline_args.as_ref()?;
+    let args = layout.args;
     let DropdownPopup { arg, highlight } = args.popup?;
     let field = args.fields.get(arg)?;
     let options = field.options()?;
     let n = args.fields.len();
     // Header inset, Esc hint and gap, followed by the remaining pills,
     // using the same metrics the pills were actually laid out with.
-    let layout = pill_layout(theme, n, panel_width);
     let right = layout.header_px
         + layout.esc_width
         + layout.header_gap

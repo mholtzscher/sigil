@@ -1,5 +1,5 @@
 use crate::{
-    Shell,
+    Shell, inline_args,
     navigation::{CachedDetail, Frame, Grid, Layout, QueryMode},
     shell::ShortcutKey,
     theme::{Theme, ThemeId},
@@ -153,17 +153,6 @@ fn muted_on(theme: &Theme, selected: bool, label: impl Into<String>) -> El {
             theme.colors.text_muted
         }))
         .truncate_fade()
-}
-
-/// The header Esc hint: a keycap in themed designs, but Classic keeps the
-/// plain muted text exactly as before.
-fn esc_hint(theme: &Theme) -> El {
-    let hint = if theme.id == ThemeId::Classic {
-        muted(theme, "Esc")
-    } else {
-        theme.keycap("Esc", false)
-    };
-    hint.key("query-esc").shrink_by(0.)
 }
 
 /// Encoded images have stable content IDs, including separate thumbnail IDs.
@@ -461,7 +450,17 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
     let frame = s.stack.last();
     let title = frame.map(|f| f.view.title());
     let divider = || el().w_full().h(1.).fill(Color::srgb(colors.divider));
-    let panel_width = cx.window_layout("panel").map(|r| r[2]);
+    let panel_width = cx.window_layout("panel").map_or(720., |r| r[2]);
+    let (esc, esc_width) = if th.id == ThemeId::Classic {
+        (muted(th, "Esc"), 22.)
+    } else {
+        (th.keycap("Esc", false), 40.)
+    };
+    let inline = s
+        .inline_args
+        .as_ref()
+        .filter(|_| frame.is_none())
+        .map(|args| inline_args::pill_layout(args, panel_width, esc_width));
     let mut panel = th
         .paint_window(
             col()
@@ -472,7 +471,7 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
                 .clip_rounded(th.window_radius),
         )
         .border(1., Color::srgb(colors.border))
-        .child(query_header(s, th, panel_width))
+        .child(query_header(s, panel_width, esc, inline.as_ref()))
         .child(divider().key("header-divider"));
     // Alt and pointer input can arrive before the next render.
     if s.streamer
@@ -651,7 +650,10 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
     panel = panel
         .child(divider().key("footer-divider"))
         .child(th.paint_footer(footer));
-    if let Some(popup) = crate::inline_args::render_dropdown_popup(s, panel_width.unwrap_or(720.)) {
+    if let Some(popup) = inline
+        .as_ref()
+        .and_then(|layout| inline_args::render_dropdown_popup(s, layout))
+    {
         panel = panel.child(popup);
     }
     if let Some(hud) = &s.hud {
@@ -673,9 +675,15 @@ pub(crate) fn panel(s: &Shell, cx: &mut Cx<Shell>) -> El {
     panel
 }
 
-fn query_header(s: &Shell, theme: &Theme, panel_width: Option<f32>) -> El {
+fn query_header(
+    s: &Shell,
+    panel_width: f32,
+    esc: El,
+    inline: Option<&inline_args::HeaderLayout<'_>>,
+) -> El {
+    let theme = theme(s);
     let colors = &theme.colors;
-    let motif_space = panel_width.is_none_or(|w| w >= 560.);
+    let motif_space = panel_width >= 560.;
     let frame = s.stack.last();
     let title = frame.map(|f| f.view.title());
     let static_header = matches!(s.layout(), Layout::Form(_) | Layout::Detail(_));
@@ -727,15 +735,7 @@ fn query_header(s: &Shell, theme: &Theme, panel_width: Option<f32>) -> El {
                         )
                         .child(spacer().key("query-spacer")),
                 )
-                .child(
-                    (if theme.id == ThemeId::Classic {
-                        muted(theme, "Esc")
-                    } else {
-                        theme.keycap("Esc", false)
-                    })
-                    .key("query-done")
-                    .on_press(Shell::close_input_editor),
-                );
+                .child(esc.key("query-done").on_press(Shell::close_input_editor));
         }
         QueryMode::Chip { .. } => {
             group = group.child(query_chip(s));
@@ -775,22 +775,15 @@ fn query_header(s: &Shell, theme: &Theme, panel_width: Option<f32>) -> El {
     if frame.is_none() && theme.id != ThemeId::Classic {
         field = field.caret_color(Color::srgb(colors.accent));
     }
-    if frame.is_none()
-        && let Some(pills) = crate::inline_args::render_pills(s, panel_width.unwrap_or(720.))
-    {
-        // Narrow windows shrink the pills first, then the header padding,
-        // gaps and query minimum, so the query and the Esc hint always fit.
-        let layout = crate::inline_args::pill_layout(
-            theme,
-            s.inline_args.as_ref().unwrap().fields.len(),
-            panel_width.unwrap_or(720.),
-        );
+    let esc = esc.key("query-esc").shrink_by(0.);
+    if let Some(layout) = inline {
+        let pills = inline_args::render_pills(s, layout);
         return header
             .px(layout.header_px)
             .gap(layout.header_gap)
             .child(field.min_w(layout.field_min))
             .child(pills.key("query-args"))
-            .child(esc_hint(theme));
+            .child(esc);
     }
     let content = if title.is_none() {
         field
@@ -836,7 +829,7 @@ fn query_header(s: &Shell, theme: &Theme, panel_width: Option<f32>) -> El {
     {
         header = header.child(motif);
     }
-    header.child(esc_hint(theme))
+    header.child(esc)
 }
 
 fn query_chip(s: &Shell) -> El {
