@@ -287,8 +287,19 @@ impl Plugin for DevTools {
         }
     }
     fn open(&self, cmd: &CommandId, host: Host) -> Option<Box<dyn View>> {
+        self.open_with_query(cmd, host, &sigil_core::Query::new(""))
+    }
+    fn open_with_query(
+        &self,
+        cmd: &CommandId,
+        host: Host,
+        query: &sigil_core::Query,
+    ) -> Option<Box<dyn View>> {
         if cmd.0 == "message" {
-            return self.config.message.then(|| sigil_message::compose(host));
+            return self
+                .config
+                .message
+                .then(|| sigil_message::compose_with_query(host, query.as_str()));
         }
         self.operations()
             .find(|op| op.registration().0 == cmd.0)

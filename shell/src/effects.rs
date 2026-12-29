@@ -94,6 +94,9 @@ impl Shell {
                 _ => {}
             }
         }
+        // Only the selected root command itself receives the captured query.
+        let root_command =
+            self.stack.is_empty() && matches!(run, Run::Effect(Effect::OpenCommand(_)));
         let mut root_generation = None;
         let outcome = match run {
             Run::Effect(e) => Outcome::Done(vec![e]),
@@ -142,7 +145,10 @@ impl Shell {
             Outcome::Push(view) if self.stack.is_empty() => {
                 self.push_frame(item.plugin, root_generation, view, tx)
             }
-            other => self.finish(item.plugin, other, tx),
+            other => {
+                let query = root_command.then_some(root_query.as_ref()).flatten();
+                self.finish_with_query(item.plugin, other, tx, query)
+            }
         }
     }
     fn open_meeting(&mut self, key: Option<&ItemKey>, choose: bool, tx: &mut Tx) {
@@ -188,6 +194,16 @@ impl Shell {
 
     /// Form submissions, actions and worker completions share dismissal and dispatch.
     pub fn finish(&mut self, plugin: PluginId, outcome: Outcome, tx: &mut Tx) {
+        self.finish_with_query(plugin, outcome, tx, None)
+    }
+
+    fn finish_with_query(
+        &mut self,
+        plugin: PluginId,
+        outcome: Outcome,
+        tx: &mut Tx,
+        root_query: Option<&Query>,
+    ) {
         let effects = match outcome {
             Outcome::Done(effects) => effects,
             Outcome::Push(view) => return self.push(plugin, view, tx),
@@ -205,7 +221,7 @@ impl Shell {
                 continue;
             }
             pending.get_or_insert_with(|| self.hud.take().map_or(Hide::Never, |hud| hud.hide));
-            let (dismiss, feedback) = apply(self, effect, tx);
+            let (dismiss, feedback) = apply(self, effect, tx, root_query);
             hide = hide.max(dismiss);
             message = feedback.or(message);
         }
@@ -281,7 +297,12 @@ impl Message {
         }
     }
 }
-fn apply(shell: &mut Shell, effect: Effect, tx: &mut Tx) -> (Hide, Option<Message>) {
+fn apply(
+    shell: &mut Shell,
+    effect: Effect,
+    tx: &mut Tx,
+    root_query: Option<&Query>,
+) -> (Hide, Option<Message>) {
     match effect {
         Effect::EditInput => {
             shell.open_input_editor(tx);
@@ -318,7 +339,8 @@ fn apply(shell: &mut Shell, effect: Effect, tx: &mut Tx) -> (Hide, Option<Messag
         Effect::Paste(clip) => copy(shell, clip, tx, true),
         Effect::OpenCommand(cmd) => (
             Hide::Never,
-            (!shell.open_command(cmd, tx)).then(|| Message::Plain("Command unavailable".into())),
+            (!shell.open_command_with_query(cmd, root_query, tx))
+                .then(|| Message::Plain("Command unavailable".into())),
         ),
         Effect::Hud(message) => (Hide::Never, Some(Message::Plain(message))),
     }

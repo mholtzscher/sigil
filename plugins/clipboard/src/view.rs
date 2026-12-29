@@ -136,7 +136,7 @@ impl Entry {
         )
         .action(Action::new("Copy", payload("copy")).shortcut(Shortcut("cmd+enter")));
         if let Some(title) = self.message_title() {
-            item = item.action(Action::new(title, payload("message")));
+            item = item.action(Action::new(title, payload("message")).shortcut(Shortcut("cmd+e")));
         }
         let mut item = item
             .action(Action::new("Delete", payload("delete")).shortcut(Shortcut("ctrl+x")))

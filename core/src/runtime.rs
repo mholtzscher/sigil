@@ -615,9 +615,14 @@ impl Registry {
     /// Return a bound view, a retry HUD during replacement, or no effects for an unknown command.
     /// The generation and plugin instance are selected under the same route lock.
     pub fn open(&self, cmd: &CommandRef) -> Opened {
+        self.open_with_query(cmd, &Query::new(""))
+    }
+
+    /// Open with `query` from explicit activation. See [`Plugin::open_with_query`].
+    pub fn open_with_query(&self, cmd: &CommandRef, query: &Query) -> Opened {
         self.action(cmd.plugin, |plugin, host| {
             plugin
-                .open(&cmd.command, host.clone())
+                .open_with_query(&cmd.command, host.clone(), query)
                 .map_or_else(|| Outcome::Done(vec![]), Outcome::Push)
         })
     }

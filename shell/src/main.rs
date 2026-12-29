@@ -123,6 +123,10 @@ fn spec() -> AppSpec<Shell> {
             }),
             ("message-result", |s| fixture::message(s, "message-result")),
             ("message-masked", |s| fixture::message(s, "message-masked")),
+            ("message-paste", |s| fixture::message(s, "message-paste")),
+            ("message-compose-masked", |s| {
+                fixture::message(s, "message-compose-masked")
+            }),
             ("icons", |s| fixture::scene(s, "icons")),
             ("emoji", fixture::emoji),
             ("quicklinks", |s| fixture::scene(s, "quicklinks")),

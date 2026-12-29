@@ -1,4 +1,4 @@
-use super::{DecryptPhase, EncryptPhase, MessageView, Ops, Stage};
+use super::{DecryptPhase, EncryptPhase, InputMode, MessageView, Ops, Stage};
 use crate::crypto::{DecryptError, Recipient};
 use sigil_core::View;
 
@@ -24,13 +24,11 @@ const FIXTURE_ARMOR: &str =
     "-----BEGIN AGE ENCRYPTED FILE-----\nZm9v\n-----END AGE ENCRYPTED FILE-----";
 
 pub fn fixture(scene: &str) -> Box<dyn View> {
+    let draft = |mode, text: &str| MessageView::draft(mode, text.to_string(), None, FIXTURE_OPS);
     match scene {
-        "message-identity" => Box::new(MessageView::encrypt(
-            "Fixture message".to_string(),
-            FIXTURE_OPS,
-        )),
+        "message-identity" => Box::new(draft(InputMode::History, "Fixture message")),
         "message-keys" => {
-            let mut view = MessageView::encrypt("Fixture message".to_string(), FIXTURE_OPS);
+            let mut view = draft(InputMode::History, "Fixture message");
             if let Stage::Encrypt(e) = &mut view.stage {
                 e.username = "fixture-user".to_string();
                 e.phase = EncryptPhase::Keys {
@@ -65,15 +63,23 @@ pub fn fixture(scene: &str) -> Box<dyn View> {
             view.rebuild();
             Box::new(view)
         }
-        "message-path" => Box::new(MessageView::decrypt(FIXTURE_ARMOR.to_string(), FIXTURE_OPS)),
-        _ => {
-            let mut view = MessageView::compose(FIXTURE_OPS, None, None);
-            if let Stage::Compose(c) = &mut view.stage {
-                c.text = "Fixture message\nSecond line".to_string();
-                c.edited = true;
+        "message-path" => {
+            let mut view = MessageView::decrypt(FIXTURE_ARMOR.to_string(), FIXTURE_OPS);
+            if let Stage::Decrypt(d) = &mut view.stage {
+                d.path_error =
+                    Some("SSH key file not found; check the path and try again.".to_string());
+            }
+            Box::new(view)
+        }
+        "message-paste" => Box::new(draft(InputMode::DecryptOnly, "")),
+        "message-compose" | "message-compose-masked" => {
+            let mut view = draft(InputMode::Combined, "Fixture message\nSecond line");
+            if let Stage::Encrypt(e) = &mut view.stage {
+                e.username = "fixture-user".to_string();
             }
             view.rebuild();
             Box::new(view)
         }
+        other => panic!("unknown message fixture scene: {other}"),
     }
 }

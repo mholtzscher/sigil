@@ -269,7 +269,7 @@ fn published_actions() {
             assert_eq!(row.actions.primary().title, "Paste");
             let mut expected_actions = vec![("Paste", None), ("Copy", Some(Shortcut("cmd+enter")))];
             if matches!(kind, 0 | 1 | 3) {
-                expected_actions.push(("Encrypt for GitHub User\u{2026}", None));
+                expected_actions.push(("Encrypt for GitHub User\u{2026}", Some(Shortcut("cmd+e"))));
             }
             expected_actions.push(("Delete", Some(Shortcut("ctrl+x"))));
             expected_actions.push(("Delete All History", Some(Shortcut("ctrl+shift+x"))));
@@ -1300,12 +1300,16 @@ fn contextual_message_action() {
             "message action position"
         );
         let drain_pushed = |s: &mut Session, mut pushed: Box<dyn View>| {
-            loop {
-                let job = s.workers.pending.lock().unwrap().pop_front();
-                let Some(job) = job else { break };
-                job();
+            for _ in 0..8 {
+                loop {
+                    let job = s.workers.pending.lock().unwrap().pop_front();
+                    let Some(job) = job else { break };
+                    job();
+                }
+                if !pushed.poll() {
+                    break;
+                }
             }
-            pushed.poll();
             assert!(s.workers.emitted.lock().unwrap().is_empty(), "message emits nothing");
             pushed
         };
@@ -1327,6 +1331,8 @@ fn contextual_message_action() {
                 expected_text,
                 "exact full message text"
             );
+            let action = item.actions.iter().find(|a| a.title == title).unwrap();
+            assert_eq!(action.shortcut, Some(Shortcut("cmd+e")), "message shortcut");
             let p = payload(&item, title);
             s.now.fetch_add(60, Ordering::Relaxed);
             let before = used(&s);
@@ -1341,7 +1347,11 @@ fn contextual_message_action() {
             let want_field = if kind == 1 { "key_path" } else { "username" };
             assert_eq!(form.fields.len(), 1, "one prompt field");
             assert_eq!(form.fields[0].id, want_field, "prompt field for stage");
-            assert!(form.fields[0].error.is_none(), "prompt field is clean");
+            if kind == 1 {
+                assert!(form.fields[0].error.is_some(), "malformed armor shows an inline error");
+            } else {
+                assert!(form.fields[0].error.is_none(), "prompt field is clean");
+            }
             let visible = format!("{:?}", form.fields);
             assert!(!visible.contains(&pad), "message text stays out of the form");
             assert_eq!(used(&s), before, "message action does not bump");
@@ -1362,7 +1372,7 @@ fn contextual_message_action() {
                     (
                         "error",
                         "Couldn't load that text",
-                        Some("Couldn't load that clipboard entry. Go back and try again.")
+                        Some("Go back and try again.")
                     ),
                     "visible load error"
                 );

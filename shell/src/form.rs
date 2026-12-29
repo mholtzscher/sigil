@@ -1,7 +1,8 @@
 //! Keep editor state by field ID while the plugin owns values and errors.
 use crate::{Shell, navigation::Layout, theme::Theme};
 use rune::{
-    Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, row, text, text_input, tok::type_,
+    Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, auto_grow, col, row, text, text_input,
+    tok::type_,
 };
 use sigil_core::{FieldKind, Form};
 
@@ -13,7 +14,7 @@ pub(crate) struct Fields {
 }
 impl Fields {
     /// Preserve caret positions when the view accepts the edit unchanged.
-    pub fn sync(form: Form, old: Layout) -> Self {
+    pub fn sync(form: Form, old: Layout, streamer: bool) -> Self {
         let mut previous = std::collections::HashMap::new();
         let mut active = 0;
         if let Layout::Form(fields) = old {
@@ -43,7 +44,15 @@ impl Fields {
                     .remove(f.id)
                     .filter(|e| e.text == display)
                     .unwrap_or_else(|| TextEdit::new(display));
-                edit.set_secure(matches!(f.kind, FieldKind::Password));
+                let multiline = matches!(f.kind, FieldKind::Multiline);
+                edit.set_secure(matches!(f.kind, FieldKind::Password) || (streamer && multiline));
+                edit.set_single_line(!multiline);
+                edit.set_return_inserts_newline(multiline);
+                if multiline {
+                    // Plugin values are live content, not a pristine secret placeholder:
+                    // masking must not make the first keystroke replace the whole text.
+                    edit.mark_edited();
+                }
                 edit.focused = i == active;
                 edit
             })
@@ -139,6 +148,18 @@ impl Shell {
             return false;
         };
         let n = fields.edits.len();
+        let multiline = fields
+            .form
+            .fields
+            .get(i)
+            .is_some_and(|f| matches!(f.kind, FieldKind::Multiline));
+        // An IME composition owns Enter and Escape; let Rune confirm or cancel it.
+        if multiline
+            && fields.edits.get(i).is_some_and(|e| e.is_composing())
+            && matches!(event.key, Key::Enter | Key::Escape)
+        {
+            return false;
+        }
         match event.key {
             Key::Escape => {
                 self.pop(tx);
@@ -151,7 +172,10 @@ impl Shell {
                 },
                 tx,
             ),
-            Key::Enter if event.mods.cmd || i + 1 >= n => self.submit_form(tx),
+            Key::Enter if event.mods.cmd => self.submit_form(tx),
+            // Rune inserts the newline (plain or Shift+Return) and syncs it back.
+            Key::Enter if multiline => return false,
+            Key::Enter if i + 1 >= n => self.submit_form(tx),
             Key::Enter => self.focus_field(i + 1, tx),
             Key::Left | Key::Right
                 if fields
@@ -189,12 +213,17 @@ pub(crate) fn body(theme: &Theme, fields: &Fields) -> El {
     }
     for (i, (f, edit)) in fields.form.fields.iter().zip(&fields.edits).enumerate() {
         let picker = matches!(f.kind, FieldKind::Dropdown(_));
-        let input = text_input(edit, type_::BODY.lh(24.))
+        let multiline = matches!(f.kind, FieldKind::Multiline);
+        let mut input = text_input(edit, type_::BODY.lh(24.))
             .key(format!("field-{i}"))
-            .label(f.label.clone())
-            .single_line()
+            .label(f.label.clone());
+        input = if multiline {
+            input.return_inserts_newline(true).w_full()
+        } else {
+            input.single_line().grow(1.)
+        };
+        let input = input
             .read_only(picker)
-            .grow(1.)
             .color(Color::srgb(colors.text_strong))
             .selection_color(Color::srgb(colors.text_selection))
             .placeholder(f.placeholder.clone(), Color::srgb(colors.placeholder))
@@ -216,13 +245,15 @@ pub(crate) fn body(theme: &Theme, fields: &Fields) -> El {
         };
         let mut control = row()
             .w_full()
-            .h(44.)
             .px(13.)
-            .center_y()
             .radius(theme.row_radius)
             .fill(Color::srgb(colors.field))
-            .border(1., Color::srgb(border))
-            .child(input);
+            .border(1., Color::srgb(border));
+        control = if multiline {
+            control.py(10.).child(auto_grow(input, 4, 7))
+        } else {
+            control.h(44.).center_y().child(input)
+        };
         if picker {
             for (right, label) in [(false, "‹"), (true, "›")] {
                 control = control.child(

@@ -1,8 +1,8 @@
 use super::{MessageView, Ops};
 use crate::crypto::{DecryptError, MAX_ARMOR_BYTES, MAX_PLAINTEXT_BYTES, Recipient};
 use sigil_core::{
-    Accessory, Effect, FieldKind, Host, ItemKey, Manifest, Outcome, Payload, Plugin, PluginId,
-    Registry, Run, Screen, Services, View,
+    Accessory, Effect, Field, FieldKind, Form, Host, ItemKey, Manifest, Outcome, Payload, Plugin,
+    PluginId, Registry, Run, Screen, Services, View,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,7 @@ const PASS_ARMOR: &str =
     "-----BEGIN AGE ENCRYPTED FILE-----\nneeds-pass\n-----END AGE ENCRYPTED FILE-----";
 const SECRET: &str = "top secret message";
 const WRONG_PASS: &str = "wrong-pass-secret";
+const DEFAULT_KEY: &str = "~/.ssh/id_ed25519";
 
 type Job = Box<dyn FnOnce() + Send>;
 type Reply = Box<dyn FnOnce(Option<String>) + Send>;
@@ -75,7 +76,7 @@ impl Services for Fake {
     }
 }
 
-// Stateless fakes keyed by input; no globals, no filesystem, no real crypto.
+// Fakes keyed by input: no filesystem, network or real keys.
 fn fake_lookup(login: &str) -> Result<Recipient, &'static str> {
     if login == "failuser" {
         Err("No supported keys found for this user")
@@ -105,13 +106,13 @@ fn fake_decrypt(armor: &str, path: &str, pass: Option<&str>) -> Result<String, D
     }
     if armor.contains("needs-pass") {
         return match pass {
-            Some("correct") => Ok(SECRET.to_string()),
-            Some(_) => Err(DecryptError::Failed("Wrong passphrase for this key")),
+            Some("correct") if path == "good-key" || path == DEFAULT_KEY => Ok(SECRET.to_string()),
+            Some("correct") => Err(DecryptError::Failed("key does not match this text")),
+            Some(_) => Err(DecryptError::WrongPassphrase),
             None => Err(DecryptError::PassphraseRequired),
         };
     }
     if armor.contains("Zm9v") {
-        // Reports whether CRLF reached the worker intact.
         Ok(if armor.contains("\r\n") {
             "exact bytes"
         } else {
@@ -215,35 +216,74 @@ fn assert_no_secrets(view: &dyn View) {
     }
 }
 
-fn payload_present(view: &dyn View, action: &str) -> bool {
-    items(view).iter().any(|item| {
-        item.actions
-            .iter()
-            .any(|a| matches!(&a.run, Run::Plugin(Payload(p)) if p.as_ref() == action))
-    })
-}
-
 fn perform(view: &mut dyn View, action: &str, h: &Host) -> Outcome {
     view.perform(Payload(action.into()), h)
 }
 
-fn pushed(view: &mut dyn View, action: &str, h: &Host) -> Box<dyn View> {
-    match perform(view, action, h) {
-        Outcome::Push(child) => child,
-        Outcome::Done(e) => panic!("expected push, got {e:?}"),
+fn fake_compose(h: &Host, query: &str) -> Box<dyn View> {
+    Box::new(MessageView::compose(OPS, h.clone(), query))
+}
+
+fn form(view: &dyn View) -> Form {
+    match view.screen() {
+        Screen::Form(f) => f.clone(),
+        other => panic!("expected form, got {other:?}"),
     }
 }
 
-fn ensure_username_form(view: &mut dyn View, h: &Host) {
+fn field<'a>(form: &'a Form, id: &str) -> &'a Field {
+    form.fields.iter().find(|f| f.id == id).unwrap_or_else(|| {
+        panic!(
+            "field {id} in {:?}",
+            form.fields.iter().map(|f| f.id).collect::<Vec<_>>()
+        )
+    })
+}
+
+fn multiline_field(form: &Form) -> &Field {
+    form.fields
+        .iter()
+        .find(|f| matches!(f.kind, FieldKind::Multiline))
+        .expect("a multiline field")
+}
+
+fn set_multiline(view: &mut dyn View, text: &str) {
+    let id = multiline_field(&form(view)).id;
+    view.set_field(id, text.to_string());
+}
+
+fn assert_combined_encrypt_form(view: &dyn View) {
+    let form = form(view);
+    assert_eq!(
+        form.fields.len(),
+        2,
+        "combined form has username then message"
+    );
+    assert_eq!(form.fields[0].id, "username");
+    assert!(matches!(form.fields[0].kind, FieldKind::Text));
+    assert_eq!(form.fields[1].id, "message");
+    assert!(
+        matches!(form.fields[1].kind, FieldKind::Multiline),
+        "message is multiline (streamer-masked by kind)"
+    );
+}
+
+fn ensure_combined_form(view: &mut dyn View, h: &Host) {
     if !matches!(view.screen(), Screen::Form(_)) {
         view.perform(Payload("change-username".into()), h);
     }
 }
 
-fn fresh_encrypt_child(h: &Host, service: &Fake, login: &str) -> Box<dyn View> {
-    let mut child = encrypt_form(h);
+fn submit_encrypt_form(child: &mut dyn View, h: &Host, login: &str, message: &str) {
+    ensure_combined_form(child, h);
     child.set_field("username", login.to_string());
+    child.set_field("message", message.to_string());
     child.submit(h);
+}
+
+fn fresh_encrypt_child(h: &Host, service: &Fake, login: &str) -> Box<dyn View> {
+    let mut child = fake_compose(h, "encrypt");
+    submit_encrypt_form(&mut *child, h, login, "hello");
     pump(&mut *child, service);
     child
 }
@@ -289,86 +329,214 @@ fn armor_detection_requires_complete_markers() {
 
 #[tear_pbt::test]
 fn compose_clipboard_and_history_workflow() {
-    property(gens::vec(gens::usize_range(0..=10usize), 1..=24usize), |_, steps| {
+    property(gens::vec(gens::usize_range(0..=13usize), 1..=24usize), |_, steps| {
         let service = Arc::new(Fake::default());
         let h = host(&service);
-        let mut view = super::compose(h.clone());
-        for step in steps.into_iter().chain([10]) {
+        let mut view = super::compose_with_query(h.clone(), "");
+        for step in steps.into_iter().chain([13]) {
             match step {
-                0 => view = super::compose(h.clone()),
-                1 => {
+                0 => {
+                    view = super::compose_with_query(h.clone(), "");
                     service.deliver_clipboard(Some(
                         "-----BEGIN AGE ENCRYPTED FILE-----\nZm9v".to_string(),
                     ));
                     assert_eq!(pump(&mut *view, &service), None, "partial armor never offered");
+                    let partial = form(&*view);
+                    assert_eq!(field(&partial, "message").value, "");
+                    assert_eq!(partial.submit_title, "Review Keys");
+                    assert_eq!(service.pending(), 0);
+                }
+                1 => {
+                    // Generic launch offers complete armor; it never auto-decrypts.
+                    view = super::compose_with_query(h.clone(), "");
+                    let before = service.effect_count();
+                    service.deliver_clipboard(Some(ARMOR_CRLF.to_string()));
+                    assert_eq!(pump(&mut *view, &service), None);
+                    assert_eq!(view.title(), "Encrypt Message", "generic launch stays combined");
+                    let offered = form(&*view);
+                    assert_eq!(field(&offered, "message").value, ARMOR_CRLF, "exact bytes offered");
+                    assert_eq!(offered.submit_title, "Decrypt Message", "offer, not auto-decrypt");
+                    assert_eq!(service.pending(), 0, "generic launch never auto-decrypts");
+                    assert_eq!(service.effect_count(), before);
                 }
                 2 => {
-                    view = super::compose(h.clone());
-                    service.deliver_clipboard(Some(ARMOR_CRLF.to_string()));
-                    assert_eq!(pump(&mut *view, &service), Some(ARMOR_CRLF.to_string()));
-                    assert!(payload_present(&*view, "decrypt"));
+                    // A username edit is encryption intent: late armor must not
+                    // fill the message or switch the submit to Decrypt.
+                    view = fake_compose(&h, "");
+                    view.set_field("username", "octocat".to_string());
+                    service.deliver_clipboard(Some(ARMOR.to_string()));
+                    pump(&mut *view, &service);
+                    let kept = form(&*view);
+                    assert_eq!(field(&kept, "message").value, "");
+                    assert_eq!(kept.submit_title, "Review Keys");
+                    assert_eq!(service.pending(), 0);
+                    view.set_field("message", "hello".to_string());
+                    view.submit(&h);
+                    pump(&mut *view, &service);
+                    assert!(items(&*view).iter().any(|i| i.title == "Encrypt & Copy"));
                 }
                 3 => {
-                    view = super::compose(h.clone());
-                    view.set_query(SECRET);
-                    service.deliver_clipboard(Some(ARMOR.to_string()));
-                    assert_eq!(pump(&mut *view, &service), None, "edit never clobbered");
-                    assert!(payload_present(&*view, "encrypt"));
-                    assert!(!payload_present(&*view, "decrypt"));
+                    let commands = ["decrypt", " Decrypt ", "\tDECRYPT\n", "dEcRyPt"];
+                    let before = service.effect_count();
+                    for (index, command) in commands.iter().enumerate() {
+                        view = fake_compose(&h, command);
+                        service.deliver_clipboard(Some(ARMOR.to_string()));
+                        view.poll();
+                        assert_eq!(service.pending(), 1, "{command:?} auto-starts decrypt");
+                        assert_eq!(view.title(), "Decrypt Message");
+                        if index + 1 < commands.len() {
+                            service.drain();
+                        }
+                    }
+                    pump(&mut *view, &service);
+                    let rows = items(&*view);
+                    assert_eq!(view.detail(&rows[0].key.clone()).unwrap().markdown, "normalized bytes");
+                    assert_eq!(service.effect_count(), before, "copies only on request");
                 }
                 4 => {
-                    // Fake ops so decrypt is keyed to the exact armor bytes.
-                    let history = h.latest::<Option<String>>();
-                    history.request(|| Some(ARMOR_CRLF.to_string()));
-                    view = Box::new(MessageView::compose(OPS, None, Some(history)));
-                    let _ = &view;
+                    for clipboard in [
+                        None,
+                        Some("plain text".to_string()),
+                        Some("-----BEGIN AGE ENCRYPTED FILE-----\nZm9v".to_string()),
+                    ] {
+                        view = fake_compose(&h, "decrypt");
+                        service.deliver_clipboard(clipboard);
+                        pump(&mut *view, &service);
+                        let paste = form(&*view);
+                        assert_eq!(paste.submit_title, "Decrypt Message");
+                        assert!(multiline_field(&paste).value.is_empty());
+                        assert!(paste.fields.iter().all(|f| f.id != "username"));
+                        assert_eq!(service.pending(), 0);
+                    }
+                    set_multiline(&mut *view, PASS_ARMOR);
+                    view.submit(&h);
                     pump(&mut *view, &service);
-                    assert_eq!(view.title(), "Decrypt Message");
-                    view.set_field("key_path", "good-key".to_string());
+                    let pass_form = form(&*view);
+                    assert_eq!(pass_form.fields[0].id, "passphrase", "password first");
+                    assert!(pass_form.fields[0].error.is_none(), "required prompt is not an error");
+                    assert_eq!(field(&pass_form, "key_path").value, DEFAULT_KEY);
+                    view.set_field("passphrase", "correct".to_string());
                     view.submit(&h);
                     pump(&mut *view, &service);
                     let rows = items(&*view);
-                    assert_eq!(view.detail(&rows[0].key.clone()).unwrap().markdown, "exact bytes");
+                    assert_eq!(view.detail(&rows[0].key.clone()).unwrap().markdown, SECRET);
                 }
                 5 => {
-                    view = super::from_history(h.clone(), || Some("one\r\ntwo".to_string()));
-                    pump(&mut *view, &service);
+                    view = fake_compose(&h, "  EnCrYpT\t");
+                    assert_combined_encrypt_form(&*view);
                     assert_eq!(view.title(), "Encrypt Message");
-                    assert!(matches!(view.screen(), Screen::Form(_)));
+                    let blank = form(&*view);
+                    assert!(blank.fields.iter().all(|f| f.value.is_empty()));
+                    view.submit(&h);
+                    let after = form(&*view);
+                    assert!(
+                        after.fields.iter().any(|f| f.error.is_some()),
+                        "blank combined submit errors inline"
+                    );
+                    assert_eq!(service.pending(), 0, "invalid form queues no lookup");
+                    assert_eq!(form(&*view).submit_title, "Review Keys");
                 }
                 6 => {
-                    view = super::from_history(h.clone(), || None);
-                    pump(&mut *view, &service);
-                    assert!(items(&*view)[0].title.contains("Couldn't load"));
+                    for query in ["decryptx", "xdecrypt", "decryp", "encryptt"] {
+                        view = fake_compose(&h, query);
+                        service.deliver_clipboard(Some(ARMOR.to_string()));
+                        pump(&mut *view, &service);
+                        assert_eq!(view.title(), "Encrypt Message", "{query:?} is not a command");
+                        assert_eq!(service.pending(), 0, "{query:?} never auto-decrypts");
+                    }
                 }
                 7 => {
+                    view = super::from_history(h.clone(), || Some("one\r\ntwo".to_string()));
+                    pump(&mut *view, &service);
+                    let history_form = form(&*view);
+                    assert_eq!(history_form.fields.len(), 1, "username only");
+                    assert_eq!(history_form.fields[0].id, "username");
+                }
+                8 => {
+                    view = super::from_history(h.clone(), || None);
+                    pump(&mut *view, &service);
+                    assert_eq!(items(&*view)[0].title, "Couldn't load that text");
+                    assert!(items(&*view)[0]
+                        .subtitle
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Go back and try again."));
+                }
+                9 => {
                     let big = "a".repeat(MAX_PLAINTEXT_BYTES + 1);
                     view = super::from_history(h.clone(), move || Some(big));
                     pump(&mut *view, &service);
-                    assert!(items(&*view)[0].subtitle.as_deref().unwrap_or("").contains("1 MiB"));
+                    assert_eq!(items(&*view)[0].title, "Couldn't load that text");
+                    assert!(items(&*view)[0]
+                        .subtitle
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("1 MiB"));
                 }
-                8 => {
+                10 => {
+                    // Run only the load job; never run the queued real decrypt.
                     view = super::from_history(h.clone(), || Some(ARMOR.to_string()));
-                    view.set_query("typed");
-                    pump(&mut *view, &service);
-                    assert!(payload_present(&*view, "encrypt"), "history does not clobber edits");
-                    assert!(!payload_present(&*view, "decrypt"));
+                    service.run_at(0);
+                    view.poll();
+                    assert_eq!(view.title(), "Decrypt Message");
+                    assert_eq!(service.pending(), 1, "default decrypt queued, unrun");
+                    drop(view);
+                    service.jobs.lock().unwrap().clear();
+                    view = super::compose_with_query(h.clone(), "");
                 }
-                9 => {
-                    view = super::compose(h.clone());
+                11 => {
+                    view = fake_compose(&h, "");
+                    view.set_field("message", ARMOR_CRLF.to_string());
+                    assert_eq!(form(&*view).submit_title, "Decrypt Message");
+                    view.submit(&h);
+                    pump(&mut *view, &service);
+                    let rows = items(&*view);
+                    assert_eq!(
+                        view.detail(&rows[0].key.clone()).unwrap().markdown,
+                        "exact bytes"
+                    );
+                }
+                12 => {
+                    for (query, label) in [("", "Review Keys"), ("decrypt", "Decrypt Message")] {
+                        view = fake_compose(&h, query);
+                        view.set_field("message", "typed by user".to_string());
+                        assert_eq!(form(&*view).submit_title, label);
+                        service.deliver_clipboard(Some(ARMOR.to_string()));
+                        pump(&mut *view, &service);
+                        let edited = form(&*view);
+                        assert_eq!(field(&edited, "message").value, "typed by user", "{query:?} edited");
+                        assert_eq!(edited.submit_title, label);
+                        assert_eq!(service.pending(), 0);
+
+                        view = fake_compose(&h, query);
+                        view.submit(&h);
+                        let submitted = form(&*view);
+                        assert_eq!(submitted.submit_title, label, "{query:?} in error");
+                        let error = field(&submitted, "message").error.clone();
+                        service.deliver_clipboard(Some(ARMOR.to_string()));
+                        pump(&mut *view, &service);
+                        let after = form(&*view);
+                        assert_eq!(field(&after, "message").value, "", "{query:?} submitted");
+                        assert_eq!(field(&after, "message").error, error);
+                        assert_eq!(after.submit_title, label);
+                        assert_eq!(service.pending(), 0);
+                    }
+                }
+                _ => {
+                    // Oversize clipboard armor in decrypt mode errors inline;
+                    // poll() must report the change so it is redrawn.
+                    view = fake_compose(&h, "decrypt");
                     let big_armor = format!(
                         "-----BEGIN AGE ENCRYPTED FILE-----\n{}\n-----END AGE ENCRYPTED FILE-----",
                         "a".repeat(MAX_ARMOR_BYTES)
                     );
-                    view.set_query(&big_armor);
-                    let detail = view.detail(&items(&*view)[0].key.clone()).unwrap();
-                    assert_eq!(detail.markdown, "Encrypted text exceeds the 4 MiB limit");
-                }
-                _ => {
-                    drop(view);
-                    service.drain();
-                    view = super::compose(h.clone());
-                    assert_eq!(view.title(), "Message");
+                    service.deliver_clipboard(Some(big_armor));
+                    assert!(view.poll(), "oversize clipboard error is a change");
+                    let paste = form(&*view);
+                    let message = multiline_field(&paste);
+                    assert_eq!(message.value, "");
+                    assert_eq!(message.error.as_deref(), Some("Encrypted text exceeds the 4 MiB limit"));
+                    assert_eq!(service.pending(), 0);
                 }
             }
             assert_no_secrets(&*view);
@@ -381,34 +549,43 @@ fn compose_clipboard_and_history_workflow() {
 
 #[tear_pbt::test]
 fn encrypt_decrypt_workflow_through_perform() {
-    property(gens::vec(gens::usize_range(0..=11usize), 1..=24usize), |_, steps| {
+    property(gens::vec(gens::usize_range(0..=9usize), 1..=24usize), |_, steps| {
         let service = Arc::new(Fake::default());
         let h = host(&service);
-        let mut child: Box<dyn View> = Box::new(MessageView::compose(OPS, None, None));
-        child.set_query(SECRET);
-        child = pushed(&mut *child, "encrypt", &h);
-        for step in steps.into_iter().chain([11]) {
+        let mut child: Box<dyn View> = fake_compose(&h, "encrypt");
+        child.set_field("message", "hello".to_string());
+        for step in steps.into_iter().chain([9]) {
             match step {
                 0 => {
-                    ensure_username_form(&mut *child, &h);
+                    ensure_combined_form(&mut *child, &h);
                     child.set_field("username", "-bad--name".to_string());
+                    child.set_field("message", "hello".to_string());
                     child.submit(&h);
-                    let Screen::Form(form) = child.screen() else { panic!("form") };
-                    assert!(form.fields[0].error.is_some());
+                    let bad = form(&*child);
+                    assert!(field(&bad, "username").error.is_some());
+                    assert_eq!(service.pending(), 0, "invalid username queues no lookup");
                 }
                 1 => {
-                    ensure_username_form(&mut *child, &h);
+                    ensure_combined_form(&mut *child, &h);
                     child.set_field("username", SECRET.to_string());
+                    child.set_field("message", "hello".to_string());
                     child.submit(&h);
-                    let Screen::Form(form) = child.screen() else { panic!("form") };
-                    let err = form.fields[0].error.clone().unwrap();
+                    let secret_name = form(&*child);
+                    let err = field(&secret_name, "username").error.clone().unwrap();
                     assert!(!err.contains(SECRET), "error never echoes the message");
-                    assert!(matches!(child.screen(), Screen::Form(_)));
+                    child.set_field("username", "octocat".to_string());
+                    child.set_field("message", String::new());
+                    child.submit(&h);
+                    assert!(field(&form(&*child), "message").error.is_some());
+                    assert_eq!(service.pending(), 0);
+                    child.set_field("message", "a".repeat(MAX_PLAINTEXT_BYTES + 1));
+                    child.submit(&h);
+                    let too_big = form(&*child);
+                    assert!(field(&too_big, "message").error.is_some(), "1 MiB cap inline");
+                    assert_eq!(service.pending(), 0);
                 }
                 2 => {
-                    ensure_username_form(&mut *child, &h);
-                    child.set_field("username", "octocat".to_string());
-                    child.submit(&h);
+                    submit_encrypt_form(&mut *child, &h, "octocat", SECRET);
                     assert!(items(&*child)[0].title.contains("Looking up"));
                     pump(&mut *child, &service);
                     let rows = items(&*child);
@@ -432,17 +609,22 @@ fn encrypt_decrypt_workflow_through_perform() {
                         let rows = items(&*child);
                         assert_eq!(rows[0].title, "Encrypted message");
                         assert!(rows[0].actions.iter().all(|a| matches!(a.run, Run::Effect(Effect::Close))));
+                        perform(&mut *child, "confirm", &h);
+                        pump(&mut *child, &service);
+                        assert_eq!(service.effect_count(), before + 1);
                     }
                 }
                 4 => {
-                    let mut parent: Box<dyn View> = Box::new(MessageView::compose(OPS, None, None));
-                    parent.set_query(SECRET);
-                    let mut stale = pushed(&mut *parent, "encrypt", &h);
-                    stale.set_field("username", "octocat".to_string());
-                    stale.submit(&h);
+                    let mut stale = fake_compose(&h, "encrypt");
+                    submit_encrypt_form(&mut *stale, &h, "octocat", SECRET);
+                    let before = service.effect_count();
                     perform(&mut *stale, "cancel", &h);
                     pump(&mut *stale, &service);
-                    assert!(matches!(stale.screen(), Screen::Form(_)), "cancel returns to username form");
+                    let back = form(&*stale);
+                    assert_combined_encrypt_form(&*stale);
+                    assert_eq!(field(&back, "username").value, "octocat");
+                    assert_eq!(field(&back, "message").value, SECRET);
+                    assert_eq!(service.effect_count(), before, "cancelled lookup emits nothing");
                 }
                 5 => {
                     let mut failing = fresh_encrypt_child(&h, &service, "failuser");
@@ -451,7 +633,9 @@ fn encrypt_decrypt_workflow_through_perform() {
                     pump(&mut *failing, &service);
                     assert_eq!(items(&*failing)[0].title, "Key lookup failed");
                     perform(&mut *failing, "change-username", &h);
-                    assert!(matches!(failing.screen(), Screen::Form(_)));
+                    let back = form(&*failing);
+                    assert_eq!(field(&back, "username").value, "failuser");
+                    assert_eq!(field(&back, "message").value, "hello");
                 }
                 6 => {
                     let mut failing = fresh_encrypt_child(&h, &service, "encfail");
@@ -461,41 +645,56 @@ fn encrypt_decrypt_workflow_through_perform() {
                     perform(&mut *failing, "confirm", &h);
                     pump(&mut *failing, &service);
                     assert_eq!(items(&*failing)[0].title, "Encryption failed");
+                    perform(&mut *failing, "change-username", &h);
+                    assert!(matches!(failing.screen(), Screen::Form(_)));
                 }
                 7 => {
-                    let mut parent: Box<dyn View> = Box::new(MessageView::compose(OPS, None, None));
-                    parent.set_query(PASS_ARMOR);
-                    let mut dec = pushed(&mut *parent, "decrypt", &h);
-                    let Screen::Form(form) = dec.screen() else { panic!("path form") };
-                    assert_eq!(form.fields.len(), 1);
-                    assert_eq!(form.fields[0].value, "~/.ssh/id_ed25519");
+                    let mut dec: Box<dyn View> =
+                        Box::new(MessageView::decrypt(PASS_ARMOR.to_string(), OPS));
+                    let path_form = form(&*dec);
+                    assert_eq!(field(&path_form, "key_path").value, DEFAULT_KEY);
                     dec.set_field("key_path", String::new());
                     dec.submit(&h);
-                    let Screen::Form(form) = dec.screen() else { panic!("path form") };
-                    assert!(form.fields[0].error.is_some());
+                    let empty = form(&*dec);
+                    assert!(field(&empty, "key_path").error.is_some());
+                    assert_eq!(service.pending(), 0);
+                    dec.set_field("key_path", "bad-path".to_string());
+                    dec.submit(&h);
+                    pump(&mut *dec, &service);
+                    let failed = form(&*dec);
+                    assert!(
+                        field(&failed, "key_path").error.is_some(),
+                        "key failure is an inline path error, not a dead end"
+                    );
+                    assert!(failed.fields.iter().all(|f| f.id != "passphrase"));
                     dec.set_field("key_path", "good-key".to_string());
                     dec.submit(&h);
                     pump(&mut *dec, &service);
-                    let Screen::Form(form) = dec.screen() else { panic!("passphrase form") };
-                    assert_eq!(form.fields[0].id, "passphrase");
-                    assert!(matches!(form.fields[0].kind, FieldKind::Password));
-                    assert_eq!(form.fields[1].value, "good-key");
+                    let pass_form = form(&*dec);
+                    assert_eq!(pass_form.fields[0].id, "passphrase", "password first");
+                    assert!(pass_form.fields[0].error.is_none(), "required prompt has no error");
+                    assert!(matches!(pass_form.fields[0].kind, FieldKind::Password));
+                    assert_eq!(field(&pass_form, "key_path").value, "good-key");
                     dec.set_field("key_path", "other-key".to_string());
-                    let Screen::Form(form) = dec.screen() else { panic!("path form") };
-                    assert_eq!(form.fields.len(), 1, "path edit resets passphrase need");
+                    let reset = form(&*dec);
+                    assert_eq!(reset.fields.len(), 1, "path edit resets passphrase need");
                     dec.set_field("key_path", "good-key".to_string());
                     dec.submit(&h);
                     pump(&mut *dec, &service);
                     dec.set_field("passphrase", WRONG_PASS.to_string());
                     dec.submit(&h);
                     pump(&mut *dec, &service);
-                    assert_eq!(items(&*dec)[0].title, "Decryption failed");
-                    perform(&mut *dec, "retry", &h);
-                    let Screen::Form(form) = dec.screen() else { panic!("passphrase form") };
-                    assert_eq!(form.fields[0].value, "", "passphrase cleared after failure");
+                    let wrong = form(&*dec);
+                    assert_eq!(wrong.fields[0].id, "passphrase", "wrong passphrase retries in-form");
+                    assert!(matches!(wrong.fields[0].kind, FieldKind::Password));
+                    assert!(wrong.fields[0].error.is_some(), "inline error on failure");
+                    assert_eq!(wrong.fields[0].value, "", "passphrase cleared after failure");
+                    assert_eq!(field(&wrong, "key_path").value, "good-key");
                     dec.set_field("passphrase", "correct".to_string());
+                    let before = service.effect_count();
                     dec.submit(&h);
                     pump(&mut *dec, &service);
+                    assert_eq!(service.effect_count(), before, "decrypt result copies only on request");
                     let rows = items(&*dec);
                     assert!(rows[0].sensitive.is_some(), "plaintext result stays masked-capable");
                     assert_eq!(dec.detail(&rows[0].key.clone()).unwrap().markdown, SECRET);
@@ -506,22 +705,37 @@ fn encrypt_decrypt_workflow_through_perform() {
                 }
                 8 => {
                     let before = service.effect_count();
-                    let mut parent: Box<dyn View> = Box::new(MessageView::compose(OPS, None, None));
-                    parent.set_query(PASS_ARMOR);
-                    let mut dec = pushed(&mut *parent, "decrypt", &h);
+                    let mut dec: Box<dyn View> =
+                        Box::new(MessageView::decrypt(PASS_ARMOR.to_string(), OPS));
                     dec.set_field("key_path", "good-key".to_string());
                     dec.submit(&h);
                     drop(dec);
-                    drop(parent);
                     service.drain();
                     assert_eq!(service.effect_count(), before, "dismissal emits nothing");
                 }
-                _ => {
-                    // 9..=11: a fresh compose still works after the flows above.
-                    let mut parent: Box<dyn View> = Box::new(MessageView::compose(OPS, None, None));
-                    parent.set_query(SECRET);
-                    assert!(payload_present(&*parent, "encrypt"));
+                9 => {
+                    // Correct passphrase, nonmatching key: key_path error,
+                    // no passphrase prompt; fixing the path prompts again.
+                    let mut dec: Box<dyn View> =
+                        Box::new(MessageView::decrypt(PASS_ARMOR.to_string(), OPS));
+                    dec.set_field("key_path", "other-key".to_string());
+                    dec.submit(&h);
+                    pump(&mut *dec, &service);
+                    dec.set_field("passphrase", "correct".to_string());
+                    dec.submit(&h);
+                    pump(&mut *dec, &service);
+                    let failed = form(&*dec);
+                    assert_eq!(failed.fields.len(), 1, "no passphrase prompt for a nonmatching key");
+                    assert_eq!(failed.fields[0].id, "key_path");
+                    assert!(failed.fields[0].error.is_some());
+                    dec.set_field("key_path", "good-key".to_string());
+                    dec.submit(&h);
+                    pump(&mut *dec, &service);
+                    let prompt = form(&*dec);
+                    assert_eq!(prompt.fields[0].id, "passphrase");
+                    assert!(prompt.fields[0].error.is_none());
                 }
+                _ => {}
             }
             assert_no_secrets(&*child);
         }
@@ -529,12 +743,6 @@ fn encrypt_decrypt_workflow_through_perform() {
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
     .check();
-}
-
-fn encrypt_form(h: &Host) -> Box<dyn View> {
-    let mut parent: Box<dyn View> = Box::new(MessageView::compose(OPS, None, None));
-    parent.set_query(SECRET);
-    pushed(&mut *parent, "encrypt", h)
 }
 
 #[tear_pbt::test]
@@ -580,11 +788,13 @@ fn job_reordering_rounds_never_deliver_stale_work() {
                 let h = registry.host(PluginId("message"));
                 assert_eq!(service.pending(), 0, "queue empty at round boundary");
                 let effects_start = service.effect_count();
-                let mut child = encrypt_form(&h);
+                let mut child = fake_compose(&h, "encrypt");
+                child.set_field("message", "hello".to_string());
                 child.set_field("username", "alice".to_string());
                 child.submit(&h);
                 perform(&mut *child, "cancel", &h);
                 child.set_field("username", login_b.to_string());
+                child.set_field("message", "hello".to_string());
                 child.submit(&h);
                 assert_eq!(service.pending(), 2, "alice and live lookups queued");
                 assert_eq!(service.effect_count(), effects_start, "submits emit nothing");
@@ -601,7 +811,6 @@ fn job_reordering_rounds_never_deliver_stale_work() {
                         assert!(subtitle.contains(&format!("@{login_b}")), "keys for @{login_b}: {subtitle}");
                     }
                 };
-                // The queue starts with the cancelled lookup for alice.
                 for (index, live_ran) in [(usize::from(newest_first), newest_first), (0, true)] {
                     service.run_at(index);
                     child.poll();
@@ -661,9 +870,7 @@ fn job_reordering_rounds_never_deliver_stale_work() {
 fn decrypt_resubmit_reversed_old_job_is_stale() {
     let service = Arc::new(Fake::default());
     let h = host(&service);
-    let mut parent: Box<dyn View> = Box::new(MessageView::compose(OPS, None, None));
-    parent.set_query(PASS_ARMOR);
-    let mut dec = pushed(&mut *parent, "decrypt", &h);
+    let mut dec: Box<dyn View> = Box::new(MessageView::decrypt(PASS_ARMOR.to_string(), OPS));
     dec.set_field("key_path", "good-key".to_string());
     dec.submit(&h);
     service.run_at(0);
@@ -676,14 +883,18 @@ fn decrypt_resubmit_reversed_old_job_is_stale() {
     assert_eq!(service.pending(), 2);
     service.run_at(1);
     dec.poll();
-    let Screen::Form(form) = dec.screen() else {
-        panic!("passphrase form")
-    };
-    assert_eq!(form.fields[0].id, "passphrase");
+    let newest = form(&*dec);
+    assert_eq!(newest.fields[0].id, "passphrase");
+    assert!(
+        newest.fields[0].error.is_none(),
+        "required prompt has no error"
+    );
+    assert!(matches!(newest.fields[0].kind, FieldKind::Password));
     service.run_at(0);
     dec.poll();
-    assert!(
-        matches!(dec.screen(), Screen::Form(_)),
+    let stale = form(&*dec);
+    assert_eq!(
+        stale.fields[0].id, "passphrase",
         "stale decrypt delivers nothing"
     );
     assert_eq!(service.pending(), 0);
@@ -700,6 +911,8 @@ fn fixtures_match_their_scenes() {
         "message-passphrase",
         "message-result",
         "message-masked",
+        "message-compose-masked",
+        "message-paste",
     ] {
         assert!(!super::fixture(scene).title().is_empty(), "{scene}");
     }

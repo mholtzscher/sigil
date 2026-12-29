@@ -19,6 +19,7 @@ pub(crate) struct Recipient {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DecryptError {
     PassphraseRequired,
+    WrongPassphrase,
     Failed(&'static str),
 }
 
@@ -98,6 +99,15 @@ pub(crate) fn decrypt(
     path: &str,
     passphrase: Option<&str>,
 ) -> Result<String, DecryptError> {
+    if armor.len() > MAX_ARMOR_BYTES {
+        return Err(DecryptError::Failed("Encrypted text is too large"));
+    }
+    // Pasted armor may carry surrounding whitespace; trim only the transport.
+    let armor = armor.trim();
+    // Parse only the header before key access; the payload is authenticated
+    // later, during decrypt, so malformed headers never touch the filesystem.
+    let decryptor = age::Decryptor::new_buffered(age::armor::ArmoredReader::new(armor.as_bytes()))
+        .map_err(age_decrypt_error)?;
     let key_path = expand_tilde(
         path,
         std::env::var_os("HOME")
@@ -106,11 +116,6 @@ pub(crate) fn decrypt(
             .map(Path::new),
     )
     .map_err(DecryptError::Failed)?;
-    if armor.len() > MAX_ARMOR_BYTES {
-        return Err(DecryptError::Failed("Encrypted text is too large"));
-    }
-    // Pasted armor may carry surrounding whitespace; trim only the transport.
-    let armor = armor.trim();
     let mut key_text = read_key_file(&key_path)?;
     let parsed =
         age::ssh::Identity::from_buffer(BufReader::new(Cursor::new(key_text.as_bytes())), None);
@@ -135,15 +140,11 @@ pub(crate) fn decrypt(
         let secret = SecretString::from(passphrase.to_owned());
         match encrypted.decrypt(secret) {
             Ok(unencrypted) => age::ssh::Identity::from(unencrypted),
-            Err(_) => {
-                return Err(DecryptError::Failed("Wrong passphrase for that SSH key"));
-            }
+            Err(_) => return Err(DecryptError::WrongPassphrase),
         }
     } else {
         parsed
     };
-    let decryptor = age::Decryptor::new_buffered(age::armor::ArmoredReader::new(armor.as_bytes()))
-        .map_err(age_decrypt_error)?;
     let reader = decryptor
         .decrypt(std::iter::once(&identity as &dyn age::Identity))
         .map_err(age_decrypt_error)?;
@@ -164,20 +165,22 @@ pub(crate) fn decrypt(
 }
 
 fn age_decrypt_error(err: age::DecryptError) -> DecryptError {
-    DecryptError::Failed(match err {
-        age::DecryptError::NoMatchingKeys => {
-            "This SSH key doesn't match the encrypted text; choose the key it was encrypted to"
-        }
-        age::DecryptError::KeyDecryptionFailed => "Wrong passphrase for that SSH key",
+    match err {
+        age::DecryptError::NoMatchingKeys => DecryptError::Failed(
+            "This SSH key doesn't match the encrypted text; choose the key it was encrypted to",
+        ),
+        age::DecryptError::KeyDecryptionFailed => DecryptError::WrongPassphrase,
         age::DecryptError::InvalidHeader
         | age::DecryptError::InvalidMac
         | age::DecryptError::UnknownFormat
-        | age::DecryptError::Io(_) => "That doesn't look like age-encrypted text",
-        age::DecryptError::ExcessiveWork { .. } => {
-            "That encrypted text needs too much work to decrypt"
+        | age::DecryptError::Io(_) => {
+            DecryptError::Failed("That doesn't look like age-encrypted text")
         }
-        _ => "Couldn't decrypt that text; it may be corrupted",
-    })
+        age::DecryptError::ExcessiveWork { .. } => {
+            DecryptError::Failed("That encrypted text needs too much work to decrypt")
+        }
+        _ => DecryptError::Failed("Couldn't decrypt that text; it may be corrupted"),
+    }
 }
 
 fn read_key_file(path: &Path) -> Result<String, DecryptError> {

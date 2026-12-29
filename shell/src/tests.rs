@@ -797,14 +797,23 @@ fn clipboard_message_action_focuses_the_async_form_field() {
             rt.state.stack.last().is_some_and(|f| f.is_history()),
             "history frame is history before its action runs"
         );
-        rt.update(|s, tx| s.execute(2, tx));
-        // The history load completes asynchronously and swaps the compose
-        // list for the username (encrypt) or key-path (decrypt) form.
-        // Typing only ever goes into that field; nothing is submitted, so
-        // no GitHub lookup or local key is touched.
-        for _ in 0..8 {
+        // Drive the real Cmd+E shortcut with the action menu closed.
+        rt.update(|s, _| s.list.action = None);
+        press(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('e'),
+                mods: Mods::CMD,
+            },
+        );
+        // Armor: automatic decrypt of the malformed fixture fails before
+        // any key file is read, landing on key_path with an inline error.
+        // Plaintext: username-only form. Nothing is submitted.
+        for _ in 0..40 {
             rt.frame(0.02);
-            if matches!(rt.state.layout(), navigation::Layout::Form(_)) {
+            if let navigation::Layout::Form(f) = rt.state.layout()
+                && (!armored || f.form.fields.iter().any(|x| x.error.is_some()))
+            {
                 break;
             }
         }
@@ -826,6 +835,12 @@ fn clipboard_message_action_focuses_the_async_form_field() {
             f.form.fields[0].id,
             if armored { "key_path" } else { "username" }
         );
+        if armored {
+            assert!(
+                f.form.fields[0].error.is_some(),
+                "inline error after the failed automatic decrypt"
+            );
+        }
         assert!(f.edits[0].focused, "field model focus after async swap");
         let field = rt
             .elements()
@@ -843,6 +858,147 @@ fn clipboard_message_action_focuses_the_async_form_field() {
             format!("{before}{text}"),
             "generated input reaches the async field"
         );
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
+
+#[tear_pbt::test]
+fn launcher_intent_opens_only_the_requested_message_flow() {
+    use tear_pbt::prelude::*;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Intent {
+        Decrypt,
+        Encrypt,
+        Hotkey,
+    }
+    // Untouched typing/Tab traversal is covered by form_props; this
+    // property only checks which form each activation opens, and focus.
+    let cases = gens::tuple((
+        gens::constant_from([Intent::Decrypt, Intent::Encrypt, Intent::Hotkey]),
+        gens::bool(),
+        gens::bool(),
+        gens::usize_range(0..=2),
+    ));
+    property(cases, |_, (intent, armored, spaces, casing)| {
+        // Fresh runtime per case: no state leaks between activations.
+        let mut rt = App::new(spec()).headless_runtime(SIZE, Env::new(true, 1.));
+        rt.frame(0.);
+        let offer = if armored {
+            fixture::AGE_ARMOR
+        } else {
+            "fixture plaintext"
+        };
+        rt.state
+            .workers
+            .fixture_clipboard
+            .as_ref()
+            .unwrap()
+            .set_offer(
+                rune::clipboard::ClipboardOffer::new()
+                    .mime("text/plain;charset=utf-8", offer.as_bytes().to_vec()),
+            );
+        if intent == Intent::Hotkey {
+            rt.update(|s, tx| {
+                s.show_command(
+                    sigil_core::CommandRef {
+                        plugin: PluginId("devtools"),
+                        command: sigil_core::CommandId("message"),
+                    },
+                    tx,
+                )
+            });
+        } else {
+            let word = if intent == Intent::Decrypt {
+                "decrypt"
+            } else {
+                "encrypt"
+            };
+            let word = match casing {
+                0 => word.to_string(),
+                1 => word.to_uppercase(),
+                _ => format!("{}{}", word[..1].to_uppercase(), &word[1..]),
+            };
+            let query = if spaces { format!("  {word} ") } else { word };
+            press(&mut rt, Key::Text(query));
+            for _ in 0..8 {
+                rt.frame(0.02);
+                if rt
+                    .state
+                    .list
+                    .selected()
+                    .is_some_and(|h| h.data.title == "Encrypt or Decrypt Text")
+                {
+                    break;
+                }
+            }
+            assert_eq!(
+                rt.state.list.selected().unwrap().data.title,
+                "Encrypt or Decrypt Text",
+                "exact intent search selects the message command"
+            );
+            press(&mut rt, Key::Enter);
+        }
+        for _ in 0..40 {
+            rt.frame(0.02);
+            let ready = match rt.state.layout() {
+                navigation::Layout::Form(f) => match (intent, armored) {
+                    (Intent::Decrypt, true) => f.form.fields.iter().any(|x| x.error.is_some()),
+                    (Intent::Hotkey, true) => {
+                        f.form.fields.get(1).is_some_and(|x| x.value == offer)
+                    }
+                    _ => true,
+                },
+                _ => false,
+            };
+            if ready {
+                break;
+            }
+        }
+        let f = fields(&rt);
+        assert!(f.edits[0].focused, "first field model focus");
+        let field = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("field-0"))
+            .expect("first field rendered");
+        assert!(field.focused, "native focus on the first field");
+        let ids: Vec<&str> = f.form.fields.iter().map(|x| x.id).collect();
+        let values: Vec<&str> = f.form.fields.iter().map(|x| x.value.as_str()).collect();
+        match intent {
+            Intent::Encrypt => {
+                assert_eq!(ids, ["username", "message"]);
+                assert_eq!(values, ["", ""], "encrypt always starts blank");
+                assert!(f.form.fields.iter().all(|x| x.error.is_none()));
+            }
+            Intent::Hotkey => {
+                assert_eq!(ids, ["username", "message"]);
+                assert_eq!(values[0], "", "generic username blank");
+                assert_eq!(
+                    values[1],
+                    if armored { offer } else { "" },
+                    "generic message offers only the clipboard armor/blank"
+                );
+                assert!(
+                    f.form.fields.iter().all(|x| x.error.is_none()),
+                    "hotkey never starts a decrypt"
+                );
+            }
+            Intent::Decrypt if armored => {
+                assert_eq!(ids, ["key_path"]);
+                assert_eq!(values, ["~/.ssh/id_ed25519"], "default key path");
+                assert!(
+                    f.form.fields[0].error.is_some(),
+                    "malformed armor lands on key_path with an inline error"
+                );
+            }
+            Intent::Decrypt => {
+                assert_eq!(ids, ["message"], "plain clipboard: focused paste field");
+                assert_eq!(values, [""], "paste field starts blank");
+                assert!(f.form.fields[0].error.is_none());
+            }
+        }
     })
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))

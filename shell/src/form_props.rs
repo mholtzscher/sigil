@@ -1,7 +1,9 @@
 use super::*;
 use navigation::Layout;
-use rune::{Env, Key, KeyEvent, Mods};
-use sigil_core::{Action, Effect, FieldKind, Item, ItemKey, PluginId, Screen, Section, View};
+use rune::{Env, Ime, Key, KeyEvent, Mods};
+use sigil_core::{
+    Action, Effect, Field, FieldKind, Item, ItemKey, PluginId, Screen, Section, View,
+};
 use std::sync::Mutex;
 use tear_pbt::prelude::*;
 
@@ -346,6 +348,166 @@ fn grid_sequences() {
     .runs(16)
     .slow_case_ms(Some(8_000))
     .total_generation_timeout_ms(Some(60_000))
+    .check();
+    eprintln!("{} runs: {:?}", report.runs, report.statistics);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NoteStep {
+    Type,
+    Enter,
+    ShiftEnter,
+    Paste,
+    Toggle,
+    Compose,
+    Submit,
+}
+// Focus stays on the multiline field: name and password are only probed in setup.
+#[tear_pbt::test]
+fn multiline_sequences() {
+    use NoteStep::*;
+    let steps = gens::vec(
+        gens::constant_from([
+            Type, Type, Enter, ShiftEnter, Paste, Toggle, Compose, Compose, Submit,
+        ]),
+        1..=10,
+    );
+    let report = property(
+        gens::tuple((gens::bool(), steps)),
+        |cx, (via_tab, steps)| {
+            let cmd_enter = || KeyEvent {
+                key: Key::Enter,
+                mods: Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            };
+            let mut view = fixture::Deploy::new();
+            view.0.fields[2] =
+                Field::multiline("message", "Message").value("s3cr3t-seed\nsecond line");
+            let mut model = "s3cr3t-seed\nsecond line".to_owned();
+            let mut rt = push(view);
+            press(&mut rt, cmd_enter()); // empty name rejects the submit
+            assert!(
+                fields(&rt).form.fields[0].error.is_some(),
+                "empty name rejected"
+            );
+            press(&mut rt, Key::Text("a".into()));
+            for key in if via_tab {
+                [Key::Tab, Key::Tab]
+            } else {
+                [Key::Enter, Key::Enter]
+            } {
+                press(&mut rt, key);
+            }
+            assert_eq!(fields(&rt).active, 2, "multiline reached");
+            let mut streamer = false;
+            for step in steps {
+                match step {
+                    Type => press(
+                        &mut rt,
+                        Key::Text(
+                            {
+                                model.push('x');
+                                "x"
+                            }
+                            .into(),
+                        ),
+                    ),
+                    Paste => {
+                        model.push_str("P\nQ");
+                        rt.paste("P\nQ".to_owned());
+                        rt.frame(0.02);
+                    }
+                    Enter | ShiftEnter => {
+                        model.push('\n');
+                        press(
+                            &mut rt,
+                            KeyEvent {
+                                key: Key::Enter,
+                                mods: Mods {
+                                    shift: matches!(step, ShiftEnter),
+                                    ..Default::default()
+                                },
+                            },
+                        );
+                    }
+                    Toggle => {
+                        streamer = !streamer;
+                        rt.update(|s, _| {
+                            s.toggle_streamer();
+                        });
+                        rt.frame(0.02);
+                    }
+                    Compose if !streamer => {
+                        cx.collect("ime");
+                        rt.ime(Ime::Preedit("zz".into(), Some((0, 2)), vec![]));
+                        rt.frame(0.02);
+                        assert!(fields(&rt).edits[2].is_composing(), "composing");
+                        for ev in [KeyEvent::from(Key::Enter), cmd_enter()] {
+                            press(&mut rt, ev);
+                            assert_eq!(fields(&rt).edits[2].text, model, "IME Enter keeps text");
+                        }
+                        rt.ime(Ime::Commit("\u{e9}".into()));
+                        rt.frame(0.02);
+                        model.push('\u{e9}');
+                    }
+                    Compose => {}
+                    Submit => {
+                        cx.collect("submit");
+                        press(&mut rt, cmd_enter());
+                        assert!(
+                            matches!(rt.state.layout(), Layout::Detail(_)),
+                            "submitted view"
+                        );
+                        press(&mut rt, Key::Escape);
+                    }
+                }
+                let f = fields(&rt);
+                assert_eq!(f.active, 2, "focus after {step:?}");
+                assert!(
+                    f.edits[2].focused && !f.edits[0].focused && !f.edits[1].focused,
+                    "exclusive focus"
+                );
+                assert_eq!(f.form.fields[2].value, model, "plugin value");
+                assert_eq!(f.edits[2].text, model, "edit text");
+                assert_eq!(
+                    f.edits[2].range(),
+                    (model.len(), model.len()),
+                    "caret at end"
+                );
+                assert_eq!(f.edits[2].is_secure(), streamer, "streamer mask");
+                assert!(
+                    !f.edits[2].is_single_line() && f.edits[2].return_inserts_newline(),
+                    "multiline flags"
+                );
+                assert!(f.edits[1].is_secure(), "password stays secure");
+                assert_eq!(f.form.fields[0].value, "a", "name preserved");
+                let tree = format!("{:?}", rt.accessibility_json());
+                assert!(
+                    !tree.contains("demo-token"),
+                    "password out of accessibility"
+                );
+                if streamer {
+                    assert!(!tree.contains("s3cr3t-seed"), "streamer masks multiline");
+                } else if model.contains("s3cr3t-seed") {
+                    assert!(
+                        tree.contains("s3cr3t-seed"),
+                        "unmasked multiline in accessibility"
+                    );
+                }
+            }
+        },
+    )
+    .example((
+        false,
+        vec![
+            Toggle, Type, Paste, Enter, ShiftEnter, Toggle, Compose, Submit,
+        ],
+    ))
+    .runs(16)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
     .check();
     eprintln!("{} runs: {:?}", report.runs, report.statistics);
 }

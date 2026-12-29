@@ -31,15 +31,8 @@ const REAL_OPS: Ops = Ops {
     decrypt: crate::crypto::decrypt,
 };
 
-pub fn compose(host: Host) -> Box<dyn View> {
-    let (tx, rx) = mpsc::channel();
-    let wake = host.clone();
-    host.read_clipboard_text(move |text| {
-        if tx.send(text).is_ok() {
-            wake.wake();
-        }
-    });
-    Box::new(MessageView::compose(REAL_OPS, Some(rx), None))
+pub fn compose_with_query(host: Host, query: &str) -> Box<dyn View> {
+    Box::new(MessageView::compose(REAL_OPS, host, query))
 }
 
 pub fn from_history(
@@ -48,7 +41,30 @@ pub fn from_history(
 ) -> Box<dyn View> {
     let history = host.latest::<Option<String>>();
     history.request(load);
-    Box::new(MessageView::compose(REAL_OPS, None, Some(history)))
+    Box::new(MessageView::loading(REAL_OPS, host, history))
+}
+
+/// A pending clipboard read carrying the host that issued it, so an arrival
+/// can start work without any optional-host fallback. Dropped on first edit.
+struct PendingClipboard {
+    rx: Receiver<Option<String>>,
+    host: Host,
+}
+
+impl PendingClipboard {
+    fn request(host: &Host) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let wake = host.clone();
+        host.read_clipboard_text(move |text| {
+            if tx.send(text).is_ok() {
+                wake.wake();
+            }
+        });
+        Self {
+            rx,
+            host: host.clone(),
+        }
+    }
 }
 
 /// Zeroize then clear a passphrase buffer; plain clear() leaves bytes behind.
@@ -69,13 +85,15 @@ fn too_large(text: &str) -> Option<&'static str> {
     }
 }
 
-struct Compose {
-    text: String,
-    edited: bool,
-    clipboard: Option<Receiver<Option<String>>>,
-    history: Option<Latest<Option<String>>>,
-    query: Option<String>,
-    error: Option<String>,
+/// The three draft-form modes sharing one combined state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputMode {
+    /// Clipboard History plaintext: username field only, exact bytes hidden.
+    History,
+    /// Generic/explicit-encrypt launch: username then message fields.
+    Combined,
+    /// Explicit decrypt: message field only, never sent to GitHub.
+    DecryptOnly,
 }
 
 enum JobDone {
@@ -99,7 +117,11 @@ enum EncryptPhase {
 }
 
 struct Encrypt {
+    /// Message field value, or the exact history bytes in History mode.
     plaintext: String,
+    mode: InputMode,
+    message_error: Option<String>,
+    clipboard: Option<PendingClipboard>,
     username: String,
     username_error: Option<String>,
     phase: EncryptPhase,
@@ -138,6 +160,18 @@ impl Encrypt {
             });
     }
 
+    fn shows_message(&self) -> bool {
+        self.mode != InputMode::History
+    }
+
+    fn decrypting(&self) -> bool {
+        match self.mode {
+            InputMode::DecryptOnly => true,
+            InputMode::Combined => is_armored(&self.plaintext),
+            InputMode::History => false,
+        }
+    }
+
     fn back_to_username(&mut self) {
         if let Some(job) = &self.job {
             job.cancel();
@@ -151,7 +185,6 @@ enum DecryptPhase {
     Path,
     Decrypting,
     Result { plaintext: String },
-    Error(String),
 }
 
 struct Decrypt {
@@ -193,7 +226,11 @@ impl Decrypt {
 }
 
 enum Stage {
-    Compose(Compose),
+    Loading {
+        history: Latest<Option<String>>,
+        host: Host,
+    },
+    LoadFailed(String),
     Encrypt(Box<Encrypt>),
     Decrypt(Box<Decrypt>),
 }
@@ -208,20 +245,30 @@ struct MessageView {
 }
 
 impl MessageView {
-    fn compose(
-        ops: Ops,
-        clipboard: Option<Receiver<Option<String>>>,
-        history: Option<Latest<Option<String>>>,
-    ) -> Self {
+    /// Generic/explicit entry. Explicit "decrypt" (trimmed, case-insensitive)
+    /// starts the paste form and auto-decrypts complete clipboard armor on
+    /// arrival; explicit "encrypt" ignores the clipboard; anything else is
+    /// the combined form with an optional armor clipboard offer.
+    fn compose(ops: Ops, host: Host, query: &str) -> Self {
+        let word = query.trim();
+        let explicit_decrypt = word.eq_ignore_ascii_case("decrypt");
+        let explicit_encrypt = word.eq_ignore_ascii_case("encrypt");
+        let clipboard = if explicit_encrypt {
+            None
+        } else {
+            Some(PendingClipboard::request(&host))
+        };
+        let mode = if explicit_decrypt {
+            InputMode::DecryptOnly
+        } else {
+            InputMode::Combined
+        };
+        Self::draft(mode, String::new(), clipboard, ops)
+    }
+
+    fn loading(ops: Ops, host: Host, history: Latest<Option<String>>) -> Self {
         let mut view = Self {
-            stage: Stage::Compose(Compose {
-                text: String::new(),
-                edited: false,
-                clipboard,
-                history,
-                query: None,
-                error: None,
-            }),
+            stage: Stage::Loading { history, host },
             ops,
             sections: Vec::new(),
         };
@@ -229,10 +276,18 @@ impl MessageView {
         view
     }
 
-    fn encrypt(plaintext: String, ops: Ops) -> Self {
+    fn draft(
+        mode: InputMode,
+        plaintext: String,
+        clipboard: Option<PendingClipboard>,
+        ops: Ops,
+    ) -> Self {
         let mut view = Self {
             stage: Stage::Encrypt(Box::new(Encrypt {
                 plaintext,
+                mode,
+                message_error: None,
+                clipboard,
                 username: String::new(),
                 username_error: None,
                 phase: EncryptPhase::Username,
@@ -245,6 +300,7 @@ impl MessageView {
         view
     }
 
+    /// Manual decrypt path fallback form (no auto-start).
     fn decrypt(armor: String, ops: Ops) -> Self {
         let mut view = Self {
             stage: Stage::Decrypt(Box::new(Decrypt {
@@ -264,61 +320,36 @@ impl MessageView {
         view
     }
 
+    /// Decrypt stage that immediately tries the default key path.
+    fn auto_decrypt(armor: String, ops: Ops, host: &Host) -> Self {
+        let mut view = Self::decrypt(armor, ops);
+        if let Stage::Decrypt(d) = &mut view.stage {
+            d.start(host, ops);
+        }
+        view.rebuild();
+        view
+    }
+
     fn rebuild(&mut self) {
         self.sections.clear();
         let items: Vec<Item> = match &self.stage {
-            Stage::Compose(c) => {
-                if let Some(error) = &c.error {
-                    vec![
-                        sym_item(
-                            "error",
-                            "Couldn't load that text",
-                            Action::new("Back", Effect::Pop),
-                            "warning",
-                            "Message",
-                        )
-                        .subtitle(error.clone()),
-                    ]
-                } else if c.text.is_empty() {
-                    vec![sym_item(
-                        "hint",
-                        "Type or paste a message",
-                        Action::new("Edit Input", Effect::EditInput),
-                        "terminal",
-                        "Message",
-                    )]
-                } else if let Some(message) = too_large(&c.text) {
-                    vec![sym_item(
-                        "hint",
-                        message,
-                        Action::new("Edit Input", Effect::EditInput),
-                        "warning",
-                        "Message",
-                    )]
-                } else if is_armored(&c.text) {
-                    vec![
-                        sym_item(
-                            "offer",
-                            "Decrypt Message",
-                            Action::new("Decrypt Message", payload("decrypt")),
-                            "key",
-                            "Encrypted message",
-                        )
-                        .subtitle("Age armor detected"),
-                    ]
-                } else {
-                    vec![
-                        sym_item(
-                            "offer",
-                            "Encrypt Message",
-                            Action::new("Encrypt Message", payload("encrypt")),
-                            "key",
-                            "Message",
-                        )
-                        .subtitle("For a GitHub user"),
-                    ]
-                }
-            }
+            Stage::LoadFailed(message) => vec![
+                sym_item(
+                    "error",
+                    "Couldn't load that text",
+                    Action::new("Back", Effect::Pop),
+                    "warning",
+                    "Message",
+                )
+                .subtitle(message.clone()),
+            ],
+            Stage::Loading { .. } => vec![sym_item(
+                "loading",
+                "Loading message…",
+                Action::new("Close", Effect::Close),
+                "terminal",
+                "Message",
+            )],
             Stage::Encrypt(e) => match &e.phase {
                 EncryptPhase::Username => Vec::new(),
                 EncryptPhase::LookingUp => vec![
@@ -401,68 +432,11 @@ impl MessageView {
                     .subtitle("Decrypted locally")
                     .action(Action::new("Close", Effect::Close)),
                 ],
-                DecryptPhase::Error(message) => vec![error_item(
-                    "error",
-                    "Decryption failed",
-                    message,
-                    Action::new("Try Again", payload("retry")),
-                    Action::new("Close", Effect::Close),
-                )],
             },
         };
         if !items.is_empty() {
             self.sections.push(Section { title: None, items });
         }
-    }
-
-    fn poll_compose(c: &mut Compose) -> (bool, Option<String>) {
-        let mut changed = false;
-        if let Some(rx) = &c.clipboard {
-            match rx.try_recv() {
-                Ok(text) => {
-                    c.clipboard = None;
-                    if !c.edited
-                        && let Some(text) = text
-                    {
-                        if let Some(message) = is_armored(&text).then(|| too_large(&text)).flatten()
-                        {
-                            c.error = Some(message.to_string());
-                            changed = true;
-                        } else if is_armored(&text) {
-                            c.query = Some(text);
-                            changed = true;
-                        }
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => c.clipboard = None,
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(history) = &c.history
-            && let Some(loaded) = history.take()
-        {
-            c.history = None;
-            if c.edited {
-                return (changed, None);
-            }
-            match loaded {
-                None => {
-                    c.error =
-                        Some("Couldn't load that clipboard entry. Go back and try again.".into());
-                    changed = true;
-                }
-                Some(text) => match too_large(&text) {
-                    Some(message) => {
-                        c.error = Some(message.to_string());
-                        changed = true;
-                    }
-                    // Enter the requested step directly with the exact bytes;
-                    // take_query lets the shell normalize CRLF away.
-                    None => return (true, Some(text)),
-                },
-            }
-        }
-        (changed, None)
     }
 }
 
@@ -487,51 +461,20 @@ fn error_item(key: &str, title: &str, message: &str, action: Action, secondary: 
 impl View for MessageView {
     fn title(&self) -> &str {
         match &self.stage {
-            Stage::Compose(_) => "Message",
-            Stage::Encrypt(_) => "Encrypt Message",
+            Stage::Loading { .. } | Stage::LoadFailed(_) => "Message",
             Stage::Decrypt(_) => "Decrypt Message",
+            Stage::Encrypt(e) => {
+                if e.mode == InputMode::DecryptOnly && matches!(e.phase, EncryptPhase::Username) {
+                    "Decrypt Message"
+                } else {
+                    "Encrypt Message"
+                }
+            }
         }
     }
 
     fn placeholder(&self) -> &str {
-        match &self.stage {
-            Stage::Compose(_) => "Type or paste a message…",
-            Stage::Encrypt(_) | Stage::Decrypt(_) => "",
-        }
-    }
-
-    fn initial_query(&self) -> String {
-        match &self.stage {
-            Stage::Compose(c) => c.text.clone(),
-            _ => String::new(),
-        }
-    }
-
-    fn multiline_query(&self) -> bool {
-        matches!(self.stage, Stage::Compose(_))
-    }
-
-    fn take_query(&mut self) -> Option<String> {
-        match &mut self.stage {
-            Stage::Compose(c) => c.query.take(),
-            _ => None,
-        }
-    }
-
-    fn set_query(&mut self, query: &str) {
-        if let Stage::Compose(c) = &mut self.stage {
-            if !query.is_empty() {
-                c.clipboard = None;
-                c.query = None;
-                c.error = None;
-                if let Some(history) = &c.history {
-                    history.cancel();
-                }
-                c.edited = true;
-            }
-            c.text = query.to_string();
-            self.rebuild();
-        }
+        ""
     }
 
     fn set_field(&mut self, id: &str, value: String) {
@@ -539,6 +482,12 @@ impl View for MessageView {
             Stage::Encrypt(e) if id == "username" => {
                 e.username = value;
                 e.username_error = None;
+                e.clipboard = None;
+            }
+            Stage::Encrypt(e) if id == "message" && e.shows_message() => {
+                e.plaintext = value;
+                e.message_error = None;
+                e.clipboard = None;
             }
             Stage::Decrypt(d) => match id {
                 "key_path" => {
@@ -561,9 +510,30 @@ impl View for MessageView {
 
     fn submit(&mut self, host: &Host) -> Outcome {
         match &mut self.stage {
-            Stage::Encrypt(e) => {
-                if !matches!(e.phase, EncryptPhase::Username) {
-                    return Outcome::Done(Vec::new());
+            Stage::Encrypt(e) if matches!(e.phase, EncryptPhase::Username) => {
+                // A delayed read must not replace even a rejected submission.
+                e.clipboard = None;
+                if e.shows_message() {
+                    let error = if e.plaintext.is_empty() {
+                        Some(if e.mode == InputMode::DecryptOnly {
+                            "Paste an encrypted message"
+                        } else {
+                            "Enter a message"
+                        })
+                    } else if e.mode == InputMode::DecryptOnly && !is_armored(&e.plaintext) {
+                        Some("That doesn't look like an encrypted message")
+                    } else {
+                        too_large(&e.plaintext)
+                    };
+                    if let Some(error) = error {
+                        e.message_error = Some(error.to_string());
+                        return Outcome::Done(Vec::new());
+                    }
+                    if e.decrypting() {
+                        *self =
+                            Self::auto_decrypt(std::mem::take(&mut e.plaintext), self.ops, host);
+                        return Outcome::Done(Vec::new());
+                    }
                 }
                 match crate::crypto::valid_login(&e.username) {
                     Ok(login) => {
@@ -585,7 +555,7 @@ impl View for MessageView {
                     d.start(host, self.ops);
                 }
             }
-            Stage::Compose(_) => {}
+            Stage::Loading { .. } | Stage::LoadFailed(_) | Stage::Encrypt(_) => {}
         }
         self.rebuild();
         Outcome::Done(Vec::new())
@@ -593,18 +563,39 @@ impl View for MessageView {
 
     fn screen(&self) -> Screen<'_> {
         match &self.stage {
-            Stage::Compose(_) => Screen::List {
+            Stage::Loading { .. } | Stage::LoadFailed(_) => Screen::List {
                 sections: &self.sections,
             },
             Stage::Encrypt(e) => {
                 if matches!(e.phase, EncryptPhase::Username) {
-                    let mut field = Field::text("username", "GitHub username")
-                        .value(e.username.clone())
-                        .placeholder("octocat");
-                    field.error = e.username_error.clone();
+                    let mut fields = Vec::new();
+                    if e.mode != InputMode::DecryptOnly {
+                        let mut username = Field::text("username", "GitHub username")
+                            .value(e.username.clone())
+                            .placeholder("octocat");
+                        username.error = e.username_error.clone();
+                        fields.push(username);
+                    }
+                    if e.shows_message() {
+                        let (label, hint) = if e.mode == InputMode::DecryptOnly {
+                            ("Encrypted message", "Paste the encrypted message…")
+                        } else {
+                            ("Message", "Type or paste a message…")
+                        };
+                        let mut message = Field::multiline("message", label)
+                            .value(e.plaintext.clone())
+                            .placeholder(hint);
+                        message.error = e.message_error.clone();
+                        fields.push(message);
+                    }
+                    let submit_title = if e.decrypting() {
+                        "Decrypt Message"
+                    } else {
+                        "Review Keys"
+                    };
                     Screen::Form(Form {
-                        fields: vec![field],
-                        submit_title: "Look Up Keys".to_string(),
+                        fields,
+                        submit_title: submit_title.to_string(),
                     })
                 } else {
                     Screen::List {
@@ -647,29 +638,16 @@ impl View for MessageView {
 
     fn detail(&self, key: &ItemKey) -> Option<Detail> {
         match (&self.stage, key.as_str()) {
-            (Stage::Compose(c), _) => {
-                let markdown = if let Some(message) = too_large(&c.text)
-                    .map(str::to_string)
-                    .or_else(|| c.error.clone())
-                {
-                    return Some(Detail {
-                        markdown: message,
-                        image: None,
-                        metadata: Vec::new(),
-                    });
-                } else if c.text.is_empty() {
-                    "Type or paste the message to encrypt, or paste age armor to decrypt it."
-                } else if is_armored(&c.text) {
-                    "This looks like age armor. It is decrypted locally with your SSH key, and the plaintext is shown only in the result."
-                } else {
-                    "Encrypt this message for a GitHub user's SSH keys. You will confirm the exact recipient before anything is copied."
-                };
-                Some(Detail {
-                    markdown: markdown.to_string(),
-                    image: None,
-                    metadata: Vec::new(),
-                })
-            }
+            (Stage::LoadFailed(message), _) => Some(Detail {
+                markdown: message.clone(),
+                image: None,
+                metadata: Vec::new(),
+            }),
+            (Stage::Loading { .. }, _) => Some(Detail {
+                markdown: "Loading…".to_string(),
+                image: None,
+                metadata: Vec::new(),
+            }),
             (Stage::Encrypt(e), "confirm") => {
                 let EncryptPhase::Keys { recipient } = &e.phase else {
                     return None;
@@ -715,16 +693,6 @@ impl View for MessageView {
                     metadata: Vec::new(),
                 })
             }
-            (Stage::Decrypt(d), "error") => {
-                let DecryptPhase::Error(message) = &d.phase else {
-                    return None;
-                };
-                Some(Detail {
-                    markdown: format!("{message}. Try again, or check the key path."),
-                    image: None,
-                    metadata: Vec::new(),
-                })
-            }
             _ => None,
         }
     }
@@ -732,19 +700,53 @@ impl View for MessageView {
     fn poll(&mut self) -> bool {
         let mut changed = false;
         match &mut self.stage {
-            Stage::Compose(c) => {
-                let (ch, loaded) = Self::poll_compose(c);
-                changed = ch;
-                if let Some(text) = loaded {
+            Stage::Loading { history, host } => {
+                if let Some(loaded) = history.take() {
+                    changed = true;
                     let ops = self.ops;
-                    self.stage = if is_armored(&text) {
-                        Self::decrypt(text, ops).stage
-                    } else {
-                        Self::encrypt(text, ops).stage
-                    };
+                    let host = host.clone();
+                    match loaded {
+                        None => {
+                            self.stage = Stage::LoadFailed("Go back and try again.".to_string());
+                        }
+                        Some(text) => match too_large(&text) {
+                            Some(message) => {
+                                self.stage = Stage::LoadFailed(message.to_string());
+                            }
+                            None if is_armored(&text) => {
+                                *self = Self::auto_decrypt(text, ops, &host);
+                            }
+                            None => {
+                                *self = Self::draft(InputMode::History, text, None, ops);
+                            }
+                        },
+                    }
                 }
             }
+            Stage::LoadFailed(_) => {}
             Stage::Encrypt(e) => {
+                if matches!(e.phase, EncryptPhase::Username)
+                    && let Some(pending) = e.clipboard.take()
+                {
+                    match pending.rx.try_recv() {
+                        Ok(Some(text)) if is_armored(&text) => match too_large(&text) {
+                            Some(message) => {
+                                e.message_error = Some(message.to_string());
+                                changed = true;
+                            }
+                            None if e.mode == InputMode::DecryptOnly => {
+                                *self = Self::auto_decrypt(text, self.ops, &pending.host);
+                                return true;
+                            }
+                            None => {
+                                e.plaintext = text;
+                                changed = true;
+                            }
+                        },
+                        Err(mpsc::TryRecvError::Empty) => e.clipboard = Some(pending),
+                        Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {}
+                    }
+                }
                 if let Some(job) = &e.job
                     && let Some(done) = job.take()
                 {
@@ -781,17 +783,26 @@ impl View for MessageView {
                             d.armor.clear();
                             d.phase = DecryptPhase::Result { plaintext };
                         }
-                        Err(DecryptError::PassphraseRequired) => {
+                        Err(error) => {
+                            wipe(&mut d.passphrase);
                             d.phase = DecryptPhase::Path;
-                            d.passphrase_needed = true;
-                            wipe(&mut d.passphrase);
-                            d.passphrase_error = Some(
-                                "This key needs a passphrase. Enter it to decrypt.".to_string(),
-                            );
-                        }
-                        Err(DecryptError::Failed(message)) => {
-                            wipe(&mut d.passphrase);
-                            d.phase = DecryptPhase::Error(message.to_string());
+                            d.passphrase_needed = false;
+                            d.passphrase_error = None;
+                            d.path_error = None;
+                            match error {
+                                // Not an error: the password field simply appears.
+                                DecryptError::PassphraseRequired => {
+                                    d.passphrase_needed = true;
+                                }
+                                DecryptError::WrongPassphrase => {
+                                    d.passphrase_needed = true;
+                                    d.passphrase_error =
+                                        Some("Wrong passphrase for that SSH key".to_string());
+                                }
+                                DecryptError::Failed(message) => {
+                                    d.path_error = Some(message.to_string());
+                                }
+                            }
                         }
                     }
                     changed = true;
@@ -806,23 +817,9 @@ impl View for MessageView {
 
     fn perform(&mut self, p: Payload, host: &Host) -> Outcome {
         match &mut self.stage {
-            Stage::Compose(c) => match p.0.as_ref() {
-                "encrypt"
-                    if !c.text.is_empty()
-                        && too_large(&c.text).is_none()
-                        && !is_armored(&c.text) =>
-                {
-                    return Outcome::Push(Box::new(Self::encrypt(c.text.clone(), self.ops)));
-                }
-                "decrypt"
-                    if !c.text.is_empty()
-                        && too_large(&c.text).is_none()
-                        && is_armored(&c.text) =>
-                {
-                    return Outcome::Push(Box::new(Self::decrypt(c.text.clone(), self.ops)));
-                }
-                _ => return hud_done("Enter a message first"),
-            },
+            Stage::Loading { .. } | Stage::LoadFailed(_) => {
+                return hud_done("Choose an available action");
+            }
             Stage::Encrypt(e) => match p.0.as_ref() {
                 "confirm" => e.start_encrypt(host, self.ops),
                 "retry-lookup" => {
@@ -847,12 +844,6 @@ impl View for MessageView {
                     }
                     wipe(&mut d.passphrase);
                     d.phase = DecryptPhase::Path;
-                }
-                "retry" => {
-                    if matches!(d.phase, DecryptPhase::Error(_)) {
-                        wipe(&mut d.passphrase);
-                        d.phase = DecryptPhase::Path;
-                    }
                 }
                 _ => return hud_done("Choose an available action"),
             },

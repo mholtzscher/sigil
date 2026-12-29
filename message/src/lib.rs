@@ -1,7 +1,7 @@
 mod crypto;
 mod view;
 
-pub use view::{compose, fixture, from_history};
+pub use view::{compose_with_query, fixture, from_history};
 
 /// True only for complete age armor: trimmed BEGIN and END marker lines
 /// with a nonempty body between them. Partial or junk-prefixed text is

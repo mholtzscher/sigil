@@ -274,7 +274,7 @@ fn passphrase_protected_key_requires_and_accepts_passphrase() {
     );
     assert_eq!(
         decrypt(&armor, key_path(&protected), Some("wrong")),
-        Err(DecryptError::Failed("Wrong passphrase for that SSH key")),
+        Err(DecryptError::WrongPassphrase),
         "wrong passphrase is actionable"
     );
     assert_eq!(
@@ -291,6 +291,46 @@ fn passphrase_protected_key_requires_and_accepts_passphrase() {
         "open text",
         "passphrase is ignored for unencrypted keys"
     );
+
+    let other_protected = generate_key("ed25519", "other horse");
+    assert_eq!(
+        decrypt(
+            &plain_armor,
+            key_path(&other_protected),
+            Some("other horse")
+        ),
+        Err(DecryptError::Failed(
+            "This SSH key doesn't match the encrypted text; choose the key it was encrypted to"
+        )),
+        "correct passphrase for a nonmatching encrypted key is not a wrong passphrase"
+    );
+}
+
+#[tear_pbt::test]
+fn malformed_armor_fails_before_key_access_for_generated_text() {
+    let dir = temp_dir();
+    let missing = dir.path().join("id_test");
+    let missing = missing.to_str().expect("temp path is UTF-8");
+    property(
+        gens::tuple((gens::string().max_len(24), gens::u8_range(0..=2))),
+        |_, (tail, variant)| {
+            let malformed = match variant {
+                0 => format!("not age armor: {tail}"),
+                1 => format!("-----BEGIN AGE ENCRYPTED FILE-----\n{tail}"),
+                _ => format!("\n {tail} \n"),
+            };
+            assert_eq!(
+                decrypt(&malformed, missing, None),
+                Err(DecryptError::Failed(
+                    "That doesn't look like age-encrypted text"
+                )),
+                "malformed armor reported before nonexistent key"
+            );
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
 }
 
 #[test]
@@ -330,6 +370,13 @@ fn wrong_key_malformed_armor_and_bad_paths_fail_safely() {
         decrypt(&armor, key._dir.path().to_str().unwrap(), None),
         Err(DecryptError::Failed("That SSH key path isn't a file")),
         "directory as key path reported"
+    );
+    assert_eq!(
+        decrypt("hello", "", None),
+        Err(DecryptError::Failed(
+            "That doesn't look like age-encrypted text"
+        )),
+        "malformed armor reported before empty key path"
     );
     assert_eq!(
         decrypt(&armor, "", None),

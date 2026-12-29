@@ -51,6 +51,16 @@ impl Frame {
 impl Shell {
     /// Open a plugin command in the current panel.
     pub fn open_command(&mut self, cmd: CommandRef, tx: &mut Tx) -> bool {
+        self.open_command_with_query(cmd, None, tx)
+    }
+
+    /// Open a plugin command, passing an explicit root query to this activation only.
+    pub(crate) fn open_command_with_query(
+        &mut self,
+        cmd: CommandRef,
+        query: Option<&Query>,
+        tx: &mut Tx,
+    ) -> bool {
         if cmd == crate::settings::COMMAND {
             self.open_settings(tx);
             return true;
@@ -58,7 +68,10 @@ impl Shell {
         if self.celebrate_command(&cmd, tx) {
             return true;
         }
-        let opened = self.registry.open(&cmd);
+        let opened = match query {
+            Some(query) => self.registry.open_with_query(&cmd, query),
+            None => self.registry.open(&cmd),
+        };
         self.finish_command(cmd, opened, tx)
     }
 
@@ -293,7 +306,7 @@ impl Shell {
             Screen::Detail(detail) => layout = Layout::Detail(detail.into()),
             Screen::Form(form) => {
                 let old = mem::take(&mut frame.layout);
-                layout = Layout::Form(crate::form::Fields::sync(form, old));
+                layout = Layout::Form(crate::form::Fields::sync(form, old, self.streamer));
             }
         }
         frame.layout = layout;

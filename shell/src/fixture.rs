@@ -366,7 +366,7 @@ pub(crate) fn message(shell: &mut crate::Shell, scene: &str) {
 
 /// Deterministic age armor used only to select the decrypt entry in
 /// clipboard history. The body is placeholder text, not a real ciphertext.
-const AGE_ARMOR: &str = concat!(
+pub(crate) const AGE_ARMOR: &str = concat!(
     "-----BEGIN AGE ENCRYPTED FILE-----\n",
     "aGVsbG8gd29ybGQgdGhpcyBpcyBmaXh0dXJlIHRleHQK\n",
     "Zm9yIHNjcmVlbnNob3RzIG9ubHkK\n",
