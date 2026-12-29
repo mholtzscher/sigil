@@ -78,6 +78,7 @@ pub(crate) struct Shell {
     pub(crate) calendar_interacted: bool,
     pub(crate) reminders: crate::reminders::Reminders,
     pub(crate) reminder_fixture: Option<(crate::calendar::Reminder, bool, bool)>,
+    pub(crate) reminder_page: usize,
     /// Fixture-only toast body rendered by the panel; real toasts use the overlay.
     pub(crate) toast_fixture: Option<String>,
     /// Fixture scenes only: root results keep just the fixture plugin's own
@@ -174,6 +175,7 @@ impl Shell {
             calendar_interacted: false,
             reminders: Default::default(),
             reminder_fixture: None,
+            reminder_page: 0,
             toast_fixture: None,
             fixture_rows_only: false,
             popup: None,

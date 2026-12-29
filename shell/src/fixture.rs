@@ -194,20 +194,29 @@ fn seed_calendar(s: &mut crate::Shell, offset: i64) {
 pub(crate) fn reminder(s: &mut crate::Shell, multiple: bool, busy: bool, failed: bool) {
     seed_calendar(s, 60);
     let meetings = s.calendar.as_ref().unwrap().reminders();
-    s.reminder_fixture = Some((meetings[multiple as usize].clone(), busy, failed));
+    set_reminder(s, meetings[multiple as usize].clone(), busy, failed);
+}
+
+fn set_reminder(
+    s: &mut crate::Shell,
+    meeting: crate::calendar::Reminder,
+    busy: bool,
+    failed: bool,
+) {
+    s.reminder_page = 0;
+    s.reminder_fixture = Some((meeting, busy, failed));
     s.shown();
 }
 
 /// The reminder card pinned to one theme, for overlay evidence.
 pub(crate) fn theme_reminder(s: &mut crate::Shell, id: ThemeId) {
     seed_calendar(s, 60);
-    let meetings = s.calendar.as_ref().unwrap().reminders();
-    s.reminder_fixture = Some((meetings[0].clone(), false, false));
+    let meeting = s.calendar.as_ref().unwrap().reminders()[0].clone();
     s.apply_appearance(Appearance {
         theme: id,
         icon_set: None,
     });
-    s.shown();
+    set_reminder(s, meeting, false, false);
 }
 
 /// The toast body pinned to one theme, rendered in the panel by the view.
@@ -333,6 +342,52 @@ pub(crate) fn theme_mixed(shell: &mut crate::Shell) {
 /// All 24 built-in symbols in Arcane, twelve rows per scene (chunk 0 or 1).
 pub(crate) fn symbols(shell: &mut crate::Shell, chunk: usize) {
     preview_scene(shell, PreviewRows::Symbols(chunk), Appearance::default());
+}
+
+fn reminder_custom(s: &mut crate::Shell, title: &str, links: &str, failed: bool) {
+    let now = crate::calendar::now();
+    s.calendar = Some(crate::calendar::Calendar::fixture(vec![event(
+        title,
+        now + 60,
+        links,
+    )]));
+    let meetings = s.calendar.as_ref().unwrap().reminders();
+    set_reminder(s, meetings[0].clone(), false, failed);
+}
+
+pub(crate) fn reminder_three(s: &mut crate::Shell) {
+    reminder_custom(
+        s,
+        "Design review",
+        "https://meet.google.com/abc-defg-hij https://app.slack.com/huddle/T1/C2 https://teams.microsoft.com/meet/42",
+        false,
+    );
+}
+
+fn reminder_six_with(s: &mut crate::Shell, failed: bool) {
+    reminder_custom(
+        s,
+        "Design review",
+        "https://meet.google.com/abc-defg-hij https://meet.google.com/xyz-abcd-wxy https://app.slack.com/huddle/T1/C2 https://teams.microsoft.com/meet/42 https://zoom.us/j/123456789 https://zoom.us/j/987654321",
+        failed,
+    );
+}
+
+pub(crate) fn reminder_six(s: &mut crate::Shell) {
+    reminder_six_with(s, false);
+}
+
+pub(crate) fn reminder_six_failed(s: &mut crate::Shell) {
+    reminder_six_with(s, true);
+}
+
+pub(crate) fn reminder_long(s: &mut crate::Shell) {
+    reminder_custom(
+        s,
+        "Quarterly planning review with design partners, engineering leads, and stakeholders",
+        "https://meet.google.com/abc-defg-hij https://app.slack.com/huddle/T1/C2 https://teams.microsoft.com/meet/42",
+        false,
+    );
 }
 
 pub(crate) fn history(shell: &mut crate::Shell, streamer: bool, seed: fn(&crate::Shell)) {

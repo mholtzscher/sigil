@@ -90,7 +90,7 @@ fn reminder_scheduling_stateful() {
                 }
                 Join(opened) => {
                     if let Some(s) = r.displayed.clone() {
-                        let choice = &s.meeting.links[usize::from(opened)].0;
+                        let choice = &s.meeting.links[usize::from(opened)].key;
                         let token = r.begin_join(&s.meeting.key, choice).expect("join current");
                         assert!(r.begin_join(&s.meeting.key, choice).is_none());
                         last_token = Some(token);
@@ -103,7 +103,7 @@ fn reminder_scheduling_stateful() {
                 Stale => {
                     let bogus = ItemKey::from("stale");
                     if let Some(s) = r.displayed.clone() {
-                        assert!(r.begin_join(&bogus, &s.meeting.links[0].0).is_none());
+                        assert!(r.begin_join(&bogus, &s.meeting.links[0].key).is_none());
                         assert!(r.begin_join(&s.meeting.key, &bogus).is_none());
                     }
                     if let Some(t) = last_token {
@@ -195,7 +195,7 @@ fn overlay_follows_shell_actions_while_hidden() {
                 Dismiss | BusyDismiss | Join => {
                     let Some(card) = shown else { return };
                     let key = card.meeting.key;
-                    let dest = &card.meeting.links[0].0;
+                    let dest = &card.meeting.links[0].key;
                     match step {
                         Join => {
                             let token = s.begin_launcher_join(dest).unwrap();

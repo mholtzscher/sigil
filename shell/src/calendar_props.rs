@@ -747,7 +747,7 @@ fn timer_refresh() {
         settle(&mut rt, &jobs);
         assert_eq!(reads(&fake), before + usize::from(matches!(change, Fail)));
         assert!(!visible(), "{change:?} after read");
-        rt.update(|s, tx| s.reminder_action(old.key, Some(old.links[0].0.clone()), tx));
+        rt.update(|s, tx| s.reminder_action(old.key, Some(old.links[0].key.clone()), tx));
         rt.frame(0.02);
         assert!(rt.take_url_requests().is_empty());
     })
