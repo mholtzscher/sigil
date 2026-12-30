@@ -403,12 +403,14 @@ const INTERVAL_NS: u64 = 250_000_000;
 // observed at revision 77, change 77, sample, next fresh change).
 // External revisions increase monotonically from 78; the upfront
 // prime at revision 5 and own-write sample run before any of them,
-// so the own-write suppression is isolated from the baseline.
+// so the own-write suppression is isolated from the baseline. An
+// outage block instead drops the baseline with a zero sample: the
+// returning revision is silent, the next change emitted.
 #[tear_pbt::test]
 fn blood_driver_clipboard_watcher_scenarios() {
     property(
         gens::vec(
-            gens::tuple((gens::usize_range(0..=2usize), gens::usize_range(0..=2usize))),
+            gens::tuple((gens::usize_range(0..=3usize), gens::usize_range(0..=2usize))),
             1..=6usize,
         ),
         |_cx, blocks| {
@@ -457,6 +459,31 @@ fn blood_driver_clipboard_watcher_scenarios() {
                         want.extend(
                             ["", "", "none", &format!("changed:{rev}"), "none"].map(String::from),
                         );
+                    }
+                    3 => {
+                        let (gap, next) = (fresh, fresh + 1);
+                        fresh += 2;
+                        if *param == 0 {
+                            // Cold prime: re-enable at revision 0 and
+                            // sample 0 before any valid baseline.
+                            steps.extend([
+                                cs("watch", 0),
+                                cs("change", 0),
+                                cs("watch", 1),
+                                cs("sample", 0),
+                            ]);
+                            want.extend(["", "", "", "none"].map(String::from));
+                        } else {
+                            steps.extend([cs("change", 0), cs("sample", INTERVAL_NS)]);
+                            want.extend(["", "none"].map(String::from));
+                        }
+                        steps.extend([
+                            cs("change", gap),
+                            cs("sample", INTERVAL_NS),
+                            cs("change", next),
+                            cs("sample", INTERVAL_NS),
+                        ]);
+                        want.extend(["", "none", "", &format!("changed:{next}")].map(String::from));
                     }
                     _ => {
                         let rev = fresh;
