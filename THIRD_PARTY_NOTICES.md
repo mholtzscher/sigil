@@ -87,3 +87,29 @@ Except as contained in this notice, the name of a copyright holder shall
 not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
+
+## rune-wgsl crate (build-time only)
+
+The `rune-wgsl` crate version 0.0.1 from https://github.com/anomalyco/rune at revision e3d4646fecabbf0f40554cc13dc5ba7749964a4d (`msl` feature only, as pinned in `native/icons/Cargo.toml`) is used only by the build-time rasterizer in `native/icons/src/celebration.rs`, which translates the project-owned celebration WGSL bodies to MSL at build time; the translator itself is never linked into the app, and only the WGSL and generated MSL shader files it emits are staged for use. That file also prepends a simplified, project-authored compatibility prelude that provides the Rune shader names the celebration bodies use (`rune_param`, `rune_from_srgb`, `RuneShaderUniforms`, and `RuneShaderIn`) for offline translation. The `rune-wgsl` crate is licensed under the MIT License; the upstream license text follows.
+
+MIT License
+
+Copyright (c) 2026 Anomaly
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

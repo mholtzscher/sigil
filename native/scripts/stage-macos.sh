@@ -67,6 +67,10 @@ plist="$bundle/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER:-1}" "$plist"
 cp -R "$work/assets/." "$bundle/Contents/Resources/assets/"
+# macOS uses the generated Metal shaders; drop only their WGSL counterparts.
+for shader in confetti fireworks snow spell fire blood wasted rage; do
+    rm -f "$bundle/Contents/Resources/assets/celebration/$shader.wgsl"
+done
 install -m 644 "$work/shell/assets/icon/sigil.png" "$bundle/Contents/Resources/assets/sigil.png"
 install -m 644 "$work/shell/assets/meeting/LICENSE" "$bundle/Contents/Resources/assets/meeting/LICENSE"
 install -m 644 "$work/shell/assets/lucide/LICENSE" "$bundle/Contents/Resources/assets/lucide/LICENSE"

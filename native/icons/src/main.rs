@@ -1,7 +1,8 @@
 // Build-time rasterizer: renders every bundled symbol SVG to a tightly
 // packed straight-alpha sRGB RGBA8 file. Study sets are 56x56; Classic
 // glyphs are 36x36 with no tile background (the shell paints tile colours).
-// Meeting provider logos are 46x46 (2x the 23pt display size).
+// Meeting provider logos are 46x46 (2x the 23pt display size). It also
+// emits the celebration shaders (see celebration.rs).
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -11,6 +12,7 @@ use std::process::ExitCode;
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{Options, Resolvers, Tree};
 
+mod celebration;
 mod emoji;
 
 const SETS: [&str; 13] = [
@@ -68,9 +70,9 @@ const MEETING_SIZE: u32 = 46;
 
 fn main() -> ExitCode {
     match run() {
-        Ok((theme, meeting, emoji_rows, emoji_variants)) => {
+        Ok((theme, meeting, emoji_rows, emoji_variants, celebrations)) => {
             println!(
-                "wrote {} RGBA files ({theme} theme, {meeting} meeting) and emoji.json ({emoji_rows} emoji, {emoji_variants} variants)",
+                "wrote {} RGBA files ({theme} theme, {meeting} meeting), emoji.json ({emoji_rows} emoji, {emoji_variants} variants) and {celebrations} celebration shaders",
                 theme + meeting
             );
             ExitCode::SUCCESS
@@ -82,7 +84,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(usize, usize, usize, usize), String> {
+fn run() -> Result<(usize, usize, usize, usize, usize), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let [root] = args.as_slice() else {
         return Err("usage: sigil-icons <output-root>".to_string());
@@ -152,7 +154,14 @@ fn run() -> Result<(usize, usize, usize, usize), String> {
     }
 
     let (emoji_rows, emoji_variants) = emoji::write(&root)?;
-    Ok((written, meeting_written, emoji_rows, emoji_variants))
+    let celebrations = celebration::write(&root)?;
+    Ok((
+        written,
+        meeting_written,
+        emoji_rows,
+        emoji_variants,
+        celebrations,
+    ))
 }
 
 fn svg_stems(dir: &Path) -> Result<BTreeSet<String>, String> {
