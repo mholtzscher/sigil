@@ -18,6 +18,7 @@ pub struct Frame {
     pub query_protected: bool = false
     pub form_epoch: u64 = 0
     pub form_cursors: Vec<FormCursor> = []
+    pub form_undo: Vec<EditorUndo> = []
     pub form_submit: bool = false
     pub form_focus: Option<u64> = .None
     pub form_scroll: f32 = 0.0
@@ -25,6 +26,7 @@ pub struct Frame {
     pub multiline: bool = false
     pub editor_scroll: Option<f32> = .None
     pub query_mode: QueryMode = .Bar
+    pub query_undo: EditorUndo = EditorUndo {}
     pub preview_detail: Option<sigil_core.launcher.Detail> = .None
     pub preview_format: DetailFormat = .Plain
     pub preview_item: Option<sigil_core.launcher.ItemRef> = .None
@@ -149,6 +151,18 @@ priv fn panel_mask_context(mut p: Panel, preserve_caret: bool) {
     p.query_rev += 1u64
 }
 
+/// Drops every undo snapshot this frame holds. Whole-buffer
+/// history must never survive a programmatic replacement, an
+/// epoch change, or a turn into protected/streamer state: the
+/// stacks are plain text and would otherwise resurrect content
+/// the user can currently only see masked.
+priv fn frame_clear_undo(mut frame: Frame) {
+    frame.query_undo.clear()
+    for i in 0..frame.form_undo.len() {
+        frame.form_undo[i].clear()
+    }
+}
+
 /// Pushes a child frame: lays out the owned screen, clears inline
 /// args, HUD and any pending root work, and swaps the launcher
 /// via enter_view. False (and no frame) when hidden.
@@ -217,6 +231,9 @@ pub fn Panel.update_view(mut p: Panel, query: str, move screen: sigil_core.launc
     let prior = std.mem.replace(mut p.frames[idx].layout, laid.0)
     sync_form(mut p.frames[idx], prior)
     p.frames[idx].query_protected = panel_protected(p, idx)
+    if old_query != query || p.frames[idx].query_protected {
+        p.frames[idx].query_undo.clear()
+    }
     p.frames[idx].multiline = multiline
     if !multiline || old_query != query {
         p.frames[idx].query_mode = query_presentation(multiline, query, .Edited)
@@ -244,6 +261,9 @@ pub fn Panel.pop_view(mut p: Panel) -> Option<sigil_core.launcher.SearchRequest>
     } else {
         let .Some(idx) = panel_top(p) else { return .None }
         p.frames[idx].query_protected = panel_protected(p, idx)
+        if p.frames[idx].query_protected {
+            p.frames[idx].query_undo.clear()
+        }
         panel_sync_preview(mut p)
         .None
     }
@@ -283,6 +303,9 @@ pub fn Panel.retire(mut p: Panel, host: sigil_core.launcher.Host) -> Option<sigi
             } else {
                 let .Some(idx) = panel_top(p) else { return .None }
                 p.frames[idx].query_protected = panel_protected(p, idx)
+                if p.frames[idx].query_protected {
+                    p.frames[idx].query_undo.clear()
+                }
                 panel_sync_preview(mut p)
                 .None
             }
@@ -296,6 +319,13 @@ pub fn Panel.retire(mut p: Panel, host: sigil_core.launcher.Host) -> Option<sigi
 pub fn Panel.set_streamer(mut p: Panel, on: bool) {
     let changed = p.streamer != on
     p.streamer = on
+    if changed && on {
+        // Enabling streamer mode masks every frame buffer, covered
+        // ones included: no plain snapshot survives it.
+        for i in 0..p.frames.len() {
+            frame_clear_undo(mut p.frames[i])
+        }
+    }
     match panel_top(p) {
         .Some(idx) => {
             if changed {

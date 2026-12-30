@@ -1234,6 +1234,12 @@ rules for the Blood app under `native/`.
   not fit on an axis, use the visible origin on that axis. Typing does not move the
   panel. Showing focuses the query without activating Sigil;
   Escape/blur hide without activation, and opening an app never forces focus back.
+- **Wrapped editors.** Visual wraps add no `\n` and do not change logical line
+  counts. Focus, edits, and copied selections refer to the original buffer. Plain
+  multiline editors keep bounded in-memory undo/redo; masked rows wrap by bullet
+  count and keep no undo history.
+- **Highlighted-action footer.** While the actions menu is open, the footer names
+  the highlighted action Enter will run, not the primary action.
 - **Recording, privacy, and paste.** Earlier frecency gates hold: sensitive hits record
   nothing; streamer/suggested record global usage only. Clipboard incognito entries stay
   in memory only (see clipboard section). macOS paste rechecks destination and clipboard

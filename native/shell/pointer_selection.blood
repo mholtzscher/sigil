@@ -7,6 +7,7 @@ namespace sigil
 
 pub struct PointerHint {
     pub stock: Option<(ui.Id, u64, u64)> = .None
+    pub vp_w: f32 = PANEL_W
     pub vp_h: f32 = 560.0
     pub query_rev: u64 = 0
     pub query_anchor: u64 = 0
@@ -68,6 +69,7 @@ priv fn pointer_eligible(s: Panel) -> bool {
 
 priv fn pointer_capture_stock(scene: ui.Scene<Msg>, move hint: PointerHint) -> PointerHint {
     hint.stock = pointer_stock(scene)
+    hint.vp_w = scene.vp().w
     hint.vp_h = scene.vp().h
     hint
 }
@@ -108,42 +110,11 @@ priv fn pointer_select_change(anchor_b: u64, caret_b: u64, basis: u64) -> ui.Fie
     ui.FieldChange { operation: .Select, selection: sel, basis: .Some(basis) }
 }
 
-priv fn pointer_focused_line(text: str, caret: u64) -> u64 {
-    let line: u64 = 0u64
-    let at: u64 = 0u64
-    for c in text.chars() {
-        if at >= caret { break }
-        if c == '\n' { line += 1u64 }
-        at += 1u64
-    }
-    line
-}
-
-priv fn pointer_line_count(text: str) -> u64 {
-    let lines: u64 = 1u64
-    for c in text.chars() {
-        if c == '\n' { lines += 1u64 }
-    }
-    lines
-}
-
-// (scalar start, text) of one logical line, built in one walk.
-priv fn pointer_line_at(text: str, want: u64) -> (u64, str) {
-    let start: u64 = 0u64
-    let line_no: u64 = 0u64
-    let at: u64 = 0u64
-    let built: str = ""
-    for c in text.chars() {
-        if c == '\n' {
-            if line_no == want { break }
-            line_no += 1u64
-            start = at + 1u64
-        } else if line_no == want {
-            built.push_char(c)
-        }
-        at += 1u64
-    }
-    (start, built)
+// Width captured with the stock selection: the rows that were
+// drawn for that click. A missing/non-positive capture keeps
+// the panel default instead of pricing one-unit rows.
+priv fn pointer_width(hint: PointerHint) -> f32 {
+    if hint.vp_w > 0.0 { hint.vp_w } else { PANEL_W }
 }
 
 priv fn pointer_sync_bar(mut s: Panel, field: ui.Id, anchor_b: u64, caret_b: u64, hint: PointerHint) -> bool {
@@ -169,23 +140,23 @@ priv fn pointer_sync_editor(mut s: Panel, field: ui.Id, anchor_b: u64, caret_b: 
     let fid: u64 = frame.id
     let protected: bool = frame.query_protected
     let text: str = s.launcher.query()
-    let focused: u64 = pointer_focused_line(text, hint.query_caret)
+    let rows: Vec<EditorRow> = query_rows(text, pointer_width(hint), protected)
+    let focused: u64 = editor_row_at(rows.view_of(), hint.query_caret)
     let room: f32 = (hint.vp_h - 168.0).max(48.0)
-    let (first, end, _limit) = editor_window(pointer_line_count(text), focused, frame.editor_scroll, room)
-    let line: Option<u64> = .None
+    let (first, end, _limit) = editor_window(rows.len(), focused, frame.editor_scroll, room)
+    let row: Option<EditorRow> = .None
     for n in first..end {
         let id: ui.Id = if protected { query_editor_secure_line_id(n) } else { query_editor_line_id(n) }
-        if id == field { line = .Some(n) }
+        if id == field { row = .Some(rows[n]) }
     }
-    if line.is_none() && (focused < first || focused >= end) {
+    if row.is_none() && (focused < first || focused >= end) {
         let id: ui.Id = if protected { query_editor_secure_line_id(focused) } else { query_editor_line_id(focused) }
-        if id == field { line = .Some(focused) }
+        if id == field { row = .Some(rows[focused]) }
     }
-    let .Some(n) = line else { return false }
-    let (start, line_text) = pointer_line_at(text, n)
-    let shown: str = if protected { mask_text(scalar_count(line_text)) } else { line_text }
+    let .Some(row) = row else { return false }
+    let shown: str = editor_row_shown(text, row, protected)
     let change: ui.FieldChange = pointer_select_change(anchor_b, caret_b, hint.query_rev)
-    let .Some(mc) = multiline_change(fid, start, shown, protected, change) else { return false }
+    let .Some(mc) = multiline_change(fid, row.start, shown, protected, change) else { return false }
     if mc.anchor == hint.query_anchor && mc.caret == hint.query_caret { return false }
     s.query_mask_anchor = mc.anchor
     s.query_mask_caret = mc.caret
@@ -198,7 +169,7 @@ priv fn pointer_sync_form(mut s: Panel, field: ui.Id, anchor_b: u64, caret_b: u6
     let fid: u64 = 0u64
     let secure: bool = s.streamer
     let start: u64 = 0u64
-    let line_text: str = ""
+    let shown: str = ""
     {
         let .Some(frame) = s.active() else { return false }
         let form = match frame.layout {
@@ -209,21 +180,20 @@ priv fn pointer_sync_form(mut s: Panel, field: ui.Id, anchor_b: u64, caret_b: u6
         let f = form.fields[index]
         if !(f.kind is .Multiline) { return false }
         fid = frame.id
-        let focused: u64 = pointer_focused_line(f.value, hint.form_caret)
-        let (first, end) = multiline_window(pointer_line_count(f.value), focused)
+        let rows: Vec<EditorRow> = form_rows(f.value, pointer_width(hint), secure)
+        let focused: u64 = editor_row_at(rows.view_of(), hint.form_caret)
+        let (first, end) = multiline_window(rows.len(), focused)
         let found: bool = false
         for n in first..end {
             let id: ui.Id = if secure { multiline_secure_line_id(fid, index, n) } else { multiline_line_id(fid, index, n) }
             if id == field {
                 found = true
-                let (st, lt) = pointer_line_at(f.value, n)
-                start = st
-                line_text = lt
+                start = rows[n].start
+                shown = editor_row_shown(f.value, rows[n], secure)
             }
         }
         if !found { return false }
     }
-    let shown: str = if secure { mask_text(scalar_count(line_text)) } else { line_text }
     let change: ui.FieldChange = pointer_select_change(anchor_b, caret_b, hint.form_rev)
     let .Some(mc) = multiline_change(fid, start, shown, secure, change) else { return false }
     if mc.anchor == hint.form_anchor && mc.caret == hint.form_caret { return false }

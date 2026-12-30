@@ -408,6 +408,115 @@ mod props {
         .total_generation_timeout_ms(Some(120_000))
         .check();
     }
+
+    #[derive(Debug, Deserialize)]
+    struct EditorRowOut {
+        start: usize,
+        end: usize,
+        line: usize,
+        shown: String,
+        focused: bool,
+    }
+
+    #[tear_pbt::test]
+    fn editor_rows_roundtrip() {
+        // Each token is >=1 scalar and >=1 width unit: ascii,
+        // precomposed, wide CJK, emoji, combining, ZWJ family, space,
+        // tab, carriage return.
+        const TOKENS: [&str; 10] = [
+            "a",
+            "b",
+            "\u{e9}",
+            "\u{4f60}",
+            "\u{1f600}",
+            "e\u{301}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            " ",
+            "\t",
+            "\r",
+        ];
+        let input_gen = gens::tuple((
+            gens::vec(
+                gens::vec(gens::usize_range(0..=TOKENS.len() - 1), 0..=50usize),
+                0..=4usize,
+            ),
+            gens::bool(),
+            gens::bool(),
+            gens::constant_from([420.0, 720.0]),
+            gens::bool(),
+            gens::usize_range(0..=1023usize),
+        ));
+        property(input_gen, |_cx, (lines, secure, form, w, trailing, caret_raw)| {
+            let mut text = lines
+                .iter()
+                .map(|line| line.iter().map(|&i| TOKENS[i]).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if trailing {
+                text.push('\n');
+            }
+            let scalars: Vec<char> = text.chars().collect();
+            let caret = caret_raw % (scalars.len() + 3);
+            let mut d = Driver::open().expect("open driver");
+            let req = serde_json::json!({"event": "editor-rows", "text": text, "w": w, "secure": secure, "form": form, "index": caret});
+            let rows: Vec<EditorRowOut> = d.request(req).expect("editor-rows");
+            assert!(!rows.is_empty(), "at least one row: {text:?}");
+            assert_eq!(rows[0].start, 0, "first row starts at 0: {text:?}");
+            assert_eq!(rows.last().unwrap().end, scalars.len(), "last row ends at scalar count: {text:?}");
+            let mut rebuilt = String::new();
+            let mut focused = None;
+            for (i, row) in rows.iter().enumerate() {
+                assert!(row.end >= row.start && row.end <= scalars.len(), "range in bounds row {i}: {text:?}");
+                let expect_line = scalars[..row.start].iter().filter(|&&c| c == '\n').count();
+                assert_eq!(row.line, expect_line, "line aligned row {i}: {text:?} rows={rows:?}");
+                assert!(!scalars[row.start..row.end].contains(&'\n'), "row range contains no newline row {i}: {text:?}");
+                assert!(!row.shown.contains('\n'), "shown has no newline row {i}: {text:?}");
+                if secure {
+                    assert!(row.shown.chars().all(|c| c == '\u{2022}'), "secure shows bullets only row {i}: {text:?} shown={:?}", row.shown);
+                    assert_eq!(row.shown.chars().count(), row.end - row.start, "secure length preserved row {i}: {text:?}");
+                } else {
+                    let slice: String = scalars[row.start..row.end].iter().collect();
+                    assert_eq!(row.shown, slice, "plain shown is scalar slice row {i}: {text:?}");
+                }
+                if row.focused {
+                    assert!(focused.is_none(), "single focus: {text:?} rows={rows:?}");
+                    focused = Some(i);
+                }
+                if i > 0 {
+                    let prev = &rows[i - 1];
+                    assert!(row.line == prev.line || row.line == prev.line + 1, "line steps by at most one row {i}: {text:?}");
+                    assert_eq!(row.start, prev.end + usize::from(row.line > prev.line), "rows tile row {i}: {text:?}");
+                    if row.line > prev.line {
+                        rebuilt.push('\n');
+                    }
+                }
+                rebuilt.push_str(&row.shown);
+            }
+            if secure {
+                assert_eq!(rebuilt.chars().count(), scalars.len(), "secure roundtrip length: {text:?} rows={rows:?}");
+            } else {
+                assert_eq!(rebuilt, text, "plain roundtrip reinserts only newlines: {text:?} rows={rows:?}");
+            }
+            let want_focus = rows.iter().rposition(|r| r.start <= caret).unwrap_or(0);
+            assert_eq!(focused, Some(want_focus), "single focus correct caret={caret}: {text:?} rows={rows:?}");
+            if caret < scalars.len() && scalars[caret] == '\n' {
+                assert_eq!(rows[want_focus].end, caret, "caret on newline stays on ending row caret={caret}: {text:?} rows={rows:?}");
+            }
+            if caret > 0 && caret < scalars.len() && scalars[caret - 1] != '\n' && rows[want_focus].start == caret {
+                assert!(want_focus > 0 && rows[want_focus - 1].end == caret, "caret at soft break takes following row caret={caret}: {text:?} rows={rows:?}");
+            }
+            // Widest budget at 420/720 (query or form, plain or secure) is
+            // 45 units/scalars, so a line of >=46 tokens must wrap.
+            for (ln, line) in lines.iter().enumerate() {
+                if line.len() >= 46 {
+                    assert!(rows.iter().filter(|r| r.line == ln).count() >= 2, "long line {ln} wraps: {text:?} rows={rows:?}");
+                }
+            }
+        })
+        .slow_case_ms(Some(10_000))
+        .total_generation_timeout_ms(Some(120_000))
+        .check();
+    }
 }
 
 #[cfg(test)]

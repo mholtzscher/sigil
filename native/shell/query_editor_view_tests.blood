@@ -417,3 +417,159 @@ test "chip replace field shows Rune placeholder text at 13pt" {
     let font: ui.Font = w.slab.v.decl.font[node.to_u64()]
     assert font == ui.Font.sized(13.0, ui.FACE_REGULAR)
 }
+
+priv fn qe_test_row(rows: [EditorRow], i: u64) -> EditorRow {
+    if i < rows.len() { rows[i] } else { EditorRow { start: 999u64, end: 999u64, byte_start: 999u64, byte_end: 999u64, line: 999u64 } }
+}
+
+priv fn qe_long_text() -> str {
+    let text: str = ""
+    for _i in 0..20u64 {
+        text.push("ab\u{e9}\u{1f980}\u{6587}")
+    }
+    text
+}
+
+test "wrapped editor inserts at a soft-break boundary owned by the next row" {
+    let s: Panel = ml_panel(true)
+    let text: str = qe_long_text()
+    handle(mut s, .Edit(text.clone()))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    let rows: Vec<EditorRow> = query_rows(text, 720.0, false)
+    let boundary: u64 = qe_test_row(rows.view_of(), 1u64).start
+    assert boundary > 2u64 && boundary < scalar_count(text) - 2u64
+    assert qe_test_row(rows.view_of(), 1u64).line == qe_test_row(rows.view_of(), 0u64).line
+    s.query_mask_anchor = boundary
+    s.query_mask_caret = boundary
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_editor_line_id(1u64)
+    assert query_editor_focus_id(s) == query_editor_line_id(1u64)
+    assert query_editor_focus_id_at(s, 720.0) == query_editor_line_id(1u64)
+    send_live(mut w, mut s, mut sh, key_char('x'))
+    let at: u64 = byte_offset(text, boundary)
+    let want: str = text[0..at].clone()
+    want.push("x")
+    want.push(text[at..])
+    assert s.launcher.query() == want
+    assert (s.query_mask_anchor, s.query_mask_caret) == (boundary + 1u64, boundary + 1u64)
+}
+
+test "wrapped editor Cmd+A selects soft and hard rows, copy queues whole, typing replaces all" {
+    let s: Panel = ml_panel(true)
+    let text: str = qe_long_text()
+    text.push("\nbb")
+    handle(mut s, .Edit(text.clone()))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    let total: u64 = scalar_count(text)
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    let cmd = ui.Mods { cmd: true }
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: cmd })
+    assert (s.query_mask_anchor, s.query_mask_caret) == (0u64, total)
+    assert !s.launcher.menu_open()
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'c' }, mods: cmd })
+    let .Some(.EditorCopy { target, edit, cut }) = s.desktop_requests.get_cloned(0) else { assert false; return }
+    assert target == .Query && !cut && edit.anchor == 0u64 && edit.caret == total
+    send_live(mut w, mut s, mut sh, key_char('Z'))
+    assert s.launcher.query() == "Z"
+    assert (s.query_mask_anchor, s.query_mask_caret) == (1u64, 1u64)
+}
+
+test "wrapped editor Up and Down move by visual row, header counts logical lines" {
+    let s: Panel = ml_panel(true)
+    let text: str = qe_long_text()
+    text.push("\nbb")
+    handle(mut s, .Edit(text.clone()))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    let rows: Vec<EditorRow> = query_rows(text, 720.0, false)
+    let last: u64 = rows.len() - 1u64
+    assert last >= 3u64
+    assert qe_test_row(rows.view_of(), last).line == 1u64
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    let all: str = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert all.contains("Input \u{b7} 2 lines")
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_editor_line_id(last)
+    let col: u64 = 2u64
+    let prev_len: u64 = qe_test_row(rows.view_of(), last - 1u64).end - qe_test_row(rows.view_of(), last - 1u64).start
+    let want_up: u64 = qe_test_row(rows.view_of(), last - 1u64).start + std.num.min(col, prev_len)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Up })
+    assert s.query_mask_caret == want_up
+    assert w.focused() == query_editor_line_id(last - 1u64)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert s.query_mask_caret == qe_test_row(rows.view_of(), last).start + std.num.min(want_up - qe_test_row(rows.view_of(), last - 1u64).start, 2u64)
+    assert w.focused() == query_editor_line_id(last)
+    assert s.launcher.query() == text
+}
+
+priv fn qe_scroll_check(wpt: f32, wheel_x: f32) {
+    let s: Panel = ml_panel(true)
+    let text: str = ""
+    for _i in 0..1000u64 {
+        text.push("a")
+    }
+    handle(mut s, .Edit(text.clone()))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    let rows: Vec<EditorRow> = query_rows(text, wpt, false)
+    let last: u64 = rows.len() - 1u64
+    assert query_editor_focus_id_at(s, wpt) == query_editor_line_id(last)
+    let (w, s, sh) = qe_open(s, wpt, 560.0)
+    let pane = must_rect(w, ui.key("panel").child("base").child("query-editor-split").child("query-editor-pane").child("query-editor").child("query-editor-scroll"))
+    let last_rect = must_rect(w, query_editor_line_id(last))
+    assert last_rect.y >= pane.y && last_rect.y + last_rect.h <= pane.y + pane.h
+    send_live(mut w, mut s, mut sh, ui.Input.Wheel { x: wheel_x, y: 300.0, dy: -9999.0 })
+    let first_rect = must_rect(w, query_editor_line_id(0u64))
+    assert near(first_rect.y, pane.y)
+    let clipped = must_rect(w, query_editor_line_id(last))
+    assert clipped.y >= pane.y + pane.h
+    send_live(mut w, mut s, mut sh, ui.Input.Wheel { x: wheel_x, y: 300.0, dy: 9999.0 })
+    let back = must_rect(w, query_editor_line_id(last))
+    assert back.y >= pane.y && back.y + back.h <= pane.y + pane.h
+    assert s.launcher.query() == text
+}
+
+test "wrapped editor scrolls visual rows at 720 and 420 widths" {
+    qe_scroll_check(720.0, 560.0)
+    qe_scroll_check(420.0, 320.0)
+    let s: Panel = ml_panel(true)
+    let text: str = ""
+    for _i in 0..1000u64 {
+        text.push("a")
+    }
+    handle(mut s, .Edit(text.clone()))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    assert query_editor_focus_id_at(s, 720.0) != query_editor_focus_id_at(s, 420.0)
+    assert query_editor_focus_id(s) == query_editor_focus_id_at(s, 720.0)
+}
+
+test "wrapped secure editor wraps bullets at 420 and never paints plaintext" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let s: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    assert s.push_view(clip, "History", "Search history", "", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), true)
+    assert s.frames[0].query_protected
+    let secret: str = ""
+    for _i in 0..20u64 {
+        secret.push("\u{79d8}")
+    }
+    secret.push("\ny")
+    let (fid, ticket): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid, ticket, .Some(secret.clone()), .Clipboard)
+    assert s.query_mode() == .Chip { source: .Clipboard }
+    let (w, s, sh) = qe_open(s, 420.0, 600.0)
+    click_rect(mut w, mut s, mut sh, chip_pill_id())
+    assert s.query_mode() == .Editor
+    assert query_editor_focus_id_at(s, 420.0) == query_editor_secure_line_id(2u64)
+    assert query_editor_focus_id_at(s, 720.0) == query_editor_secure_line_id(1u64)
+    assert w.rect_of(query_editor_secure_line_id(2u64)).is_some()
+    assert !ime_shown(w).contains("\u{79d8}")
+    assert s.launcher.query() == secret
+    let cmd = ui.Mods { cmd: true }
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: cmd })
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'c' }, mods: cmd })
+    assert s.desktop_requests.is_empty()
+    assert !w.clipboard.contains("\u{79d8}")
+    assert s.launcher.query() == secret
+    assert !ime_shown(w).contains("\u{79d8}")
+}

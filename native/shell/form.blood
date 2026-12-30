@@ -8,6 +8,8 @@ pub enum FormMsg {
     ShiftTab
     Edit(u64, str)
     Change(u64, MaskChange)
+    Undo(u64)
+    Redo(u64)
     Left
     Right
     Enter
@@ -40,6 +42,7 @@ priv fn sync_form(mut frame: Frame, prior: ViewLayout) {
     let old = match as_form(prior) { .Some(f) => f.fields.view_of(), .None => empty.view_of() }
     let fields = match as_form(frame.layout) { .Some(f) => f.fields.view_of(), .None => empty.view_of() }
     let cursors: Vec<FormCursor> = []
+    let undos: Vec<EditorUndo> = []
     let focus: Option<u64> = if fields.len == 0 { .None } else { .Some(0u64) }
     let error: Option<u64> = .None
     for i in 0..fields.len {
@@ -56,9 +59,13 @@ priv fn sync_form(mut frame: Frame, prior: ViewLayout) {
             break
         }
         cursors.push(cursor)
+        // A new form epoch starts every field with empty undo
+        // history; snapshots never carry across a replacement.
+        undos.push(EditorUndo {})
     }
     frame.form_focus = if error.is_some() { error } else { focus }
     frame.form_cursors = move cursors
+    frame.form_undo = move undos
 }
 
 pub fn Panel.take_form_submit(mut p: Panel, frame_id: u64) -> bool {
@@ -128,6 +135,12 @@ priv fn form_message_edit(mut frame: Frame, mut form: sigil_core.launcher.Form, 
                         .Err(_) => {}
                     }
                 }
+                if j < frame.form_undo.len() {
+                    match try frame.form_undo.remove(j) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
                 match frame.form_focus {
                     .Some(f) => {
                         if f > j {
@@ -139,6 +152,9 @@ priv fn form_message_edit(mut frame: Frame, mut form: sigil_core.launcher.Form, 
                     .None => {}
                 }
                 frame.form_epoch += 1
+                for k in 0..frame.form_undo.len() {
+                    frame.form_undo[k].clear()
+                }
                 frame.form_submit = false
                 form.submit_title = "Continue"
             }
@@ -159,7 +175,7 @@ priv fn form_message_edit(mut frame: Frame, mut form: sigil_core.launcher.Form, 
     }
 }
 
-priv fn form_change(mut frame: Frame, mut form: sigil_core.launcher.Form, i: u64, change: MaskChange) {
+priv fn form_change(mut frame: Frame, mut form: sigil_core.launcher.Form, i: u64, change: MaskChange, streamer: bool) {
     if i >= form.fields.len() || change.frame_id != frame.id { return }
     match form.fields[i].kind {
         .Password | .Multiline => {}
@@ -176,11 +192,40 @@ priv fn form_change(mut frame: Frame, mut form: sigil_core.launcher.Form, i: u64
     frame.form_cursors[i].anchor = edit.anchor
     frame.form_cursors[i].caret = edit.caret
     if edit.changed {
+        if form.fields[i].kind is .Multiline && !streamer && i < frame.form_undo.len() {
+            frame.form_undo[i].record(EditSnapshot { text: form.fields[i].value.clone(), anchor: cursor.anchor, caret: cursor.caret })
+        }
         frame.form_cursors[i].rev += 1
         form.fields[i].value = edit.text
         form.fields[i].error = .None
         form_message_edit(mut frame, mut form, i)
     }
+}
+
+/// Restores one whole-buffer snapshot on a plain multiline field
+/// (never password, never streamer-secure rows), bumping the
+/// cursor revision so the wrapped rows repaint the restored text.
+priv fn form_undo_apply(mut frame: Frame, mut form: sigil_core.launcher.Form, i: u64, redo: bool, streamer: bool) {
+    if streamer || i >= form.fields.len() || i >= frame.form_cursors.len() || i >= frame.form_undo.len() { return }
+    if !(form.fields[i].kind is .Multiline) { return }
+    let cursor = frame.form_cursors[i]
+    let current = EditSnapshot { text: form.fields[i].value.clone(), anchor: cursor.anchor, caret: cursor.caret }
+    let target: Option<EditSnapshot> = if redo {
+        frame.form_undo[i].redo(move current)
+    } else {
+        frame.form_undo[i].undo(move current)
+    }
+    let .Some(snap) = target else { return }
+    let anchor: u64 = snap.anchor
+    let caret: u64 = snap.caret
+    frame.form_focus = .Some(i)
+    frame.form_reveal = true
+    frame.form_cursors[i].anchor = anchor
+    frame.form_cursors[i].caret = caret
+    frame.form_cursors[i].rev += 1u64
+    form.fields[i].value = snap.text
+    form.fields[i].error = .None
+    form_message_edit(mut frame, mut form, i)
 }
 
 priv fn form_event(mut frame: Frame, mut form: sigil_core.launcher.Form, move command: FormMsg, streamer: bool) {
@@ -209,10 +254,15 @@ priv fn form_event(mut frame: Frame, mut form: sigil_core.launcher.Form, move co
             frame.form_focus = .Some(i)
             frame.form_reveal = true
             if changed {
+                if i < frame.form_undo.len() {
+                    frame.form_undo[i].clear()
+                }
                 form_message_edit(mut frame, mut form, i)
             }
         }
-        .Change(i, change) => form_change(mut frame, mut form, i, change)
+        .Change(i, change) => form_change(mut frame, mut form, i, change, streamer)
+        .Undo(i) => form_undo_apply(mut frame, mut form, i, false, streamer)
+        .Redo(i) => form_undo_apply(mut frame, mut form, i, true, streamer)
         .Left | .Right => {
             let .Some(i) = frame.form_focus else { return }
             form_cycle(mut form.fields[i], forward)
@@ -224,7 +274,7 @@ priv fn form_event(mut frame: Frame, mut form: sigil_core.launcher.Form, move co
                     form_change(mut frame, mut form, i, MaskChange {
                         frame_id: frame.id, basis: .Some(c.rev), op: .Type,
                         anchor: c.anchor, caret: c.caret, text: "\n"
-                    })
+                    }, streamer)
                     return
                 }
                 if i + 1 < n {

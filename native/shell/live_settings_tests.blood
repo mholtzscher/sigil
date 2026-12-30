@@ -2311,3 +2311,126 @@ test "appearance edit drained without a session refuses and clears pending" {
     }
     std.sync.Shared.release_mutex(move state)
 }
+priv fn ec_panel(text: str, anchor: u64, caret: u64) -> Panel {
+    let s: Panel = ml_panel(true)
+    handle(mut s, .Edit(text.clone()))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    let (fid, rev): (u64, u64) = s.query_editor_ticket()
+    handle(mut s, .QueryEdit(.Change(MaskChange {
+        frame_id: fid, basis: .Some(rev), op: .Select, anchor: anchor, caret: caret,
+    })))
+    s
+}
+
+priv fn ec_ticket(s: Panel, anchor: u64, caret: u64, op: MaskOp) -> MaskChange {
+    let (fid, rev): (u64, u64) = s.query_editor_ticket()
+    MaskChange { frame_id: fid, basis: .Some(rev), op: op, anchor: anchor, caret: caret }
+}
+
+priv fn ec_form(anchor: u64, caret: u64) -> (Panel, PasteTarget, MaskChange) {
+    let panel: Panel = ml_form_panel("abcd\nefgh")
+    let fid: u64 = panel.frames[0].id
+    let epoch: u64 = panel.frames[0].form_epoch
+    let rev: u64 = panel.frames[0].form_cursors[0].rev
+    handle(mut panel, .Form(fid, epoch, .Change(0u64, MaskChange {
+        frame_id: fid, basis: .Some(rev), op: .Select, anchor: anchor, caret: caret,
+    })))
+    let rev2: u64 = panel.frames[0].form_cursors[0].rev
+    (panel, .Form { index: 0u64, epoch: epoch }, MaskChange {
+        frame_id: fid, basis: .Some(rev2), op: .Select, anchor: anchor, caret: caret,
+    })
+}
+
+test "editor copy queue drain writes cross-newline substring, direct resolve covers form stale and failed writes" {
+    let state = fake()
+    let (clip_box, clip_layer) = clipx_setup()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, FakeClipboardExec(move clip_layer) } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        let no_file: Option<sigil_store.ConfigFile> = .None
+        // Real queue->drain cross-row query: selection end crosses the
+        // newline, clipboard gets "cd\ne", cut deletes exactly that range.
+        let panel: Panel = ec_panel("abcd\nefgh", 2u64, 6u64)
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        handle(mut panel, .RequestEditorCopy(.Query, ec_ticket(panel, 2u64, 6u64, .Select), false))
+        assert panel.desktop_requests.len() == 1u64
+        match panel.desktop_requests[0u64].clone() {
+            .EditorCopy { target, edit, cut } => assert target == .Query && !cut && edit.anchor == 2u64 && edit.caret == 6u64 && edit.text.is_empty(),
+            _ => assert false
+        }
+        let (_lc, _sc, _q, _login) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, no_file)
+        assert panel.desktop_requests.is_empty()
+        assert clipx_snapshot(clip_box).staged == ["text:cd\ne"]
+        assert panel.launcher.query() == "abcd\nefgh"
+        handle(mut panel, .RequestEditorCopy(.Query, ec_ticket(panel, 2u64, 6u64, .Cut), true))
+        let (_lc2, _sc2, _q2, _login2) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, no_file)
+        assert clipx_snapshot(clip_box).staged == ["text:cd\ne", "text:cd\ne"]
+        assert panel.launcher.query() == "abfgh"
+        assert panel.query_mask_anchor == 2u64 && panel.query_mask_caret == 2u64
+
+        // Form success: copy leaves the value, cut removes the same range.
+        let (form_panel, form_target, form_edit) = ec_form(2u64, 6u64)
+        let panel2: Panel = form_panel
+        let cut_edit = form_edit.clone()
+        cut_edit.op = .Cut
+        assert resolve_editor_copy(mut panel2, form_target, form_edit, false)
+        assert form_value_of(panel2, 0u64) == "abcd\nefgh"
+        assert resolve_editor_copy(mut panel2, form_target, cut_edit, true)
+        assert form_value_of(panel2, 0u64) == "abfgh"
+
+        // Rejected tickets write nothing and change nothing.
+        let staged_before: Vec<str> = clipx_snapshot(clip_box).staged.clone()
+        let commits_before: u64 = clipx_snapshot(clip_box).commits
+        let stale_panel: Panel = ec_panel("abcd\nefgh", 2u64, 6u64)
+        let stale_edit: MaskChange = ec_ticket(stale_panel, 2u64, 6u64, .Cut)
+        stale_edit.basis = .None
+        assert !resolve_editor_copy(mut stale_panel, .Query, stale_edit, true)
+        let moved_panel: Panel = ec_panel("abcd\nefgh", 2u64, 6u64)
+        assert !resolve_editor_copy(mut moved_panel, .Query, ec_ticket(moved_panel, 0u64, 2u64, .Cut), true)
+        let menu_panel: Panel = ec_panel("abcd\nefgh", 2u64, 6u64)
+        handle(mut menu_panel, .ToggleActions)
+        assert menu_panel.launcher.menu_open()
+        assert !resolve_editor_copy(mut menu_panel, .Query, ec_ticket(menu_panel, 2u64, 6u64, .Cut), true)
+        let bar_panel: Panel = ec_panel("abcdef", 1u64, 5u64)
+        handle(mut bar_panel, .QueryEdit(.CmdEnter))
+        assert bar_panel.query_mode() == .Bar
+        assert !resolve_editor_copy(mut bar_panel, .Query, ec_ticket(bar_panel, 1u64, 5u64, .Cut), true)
+        let prot_panel: Panel = ec_panel("secret\ntext", 0u64, 11u64)
+        prot_panel.set_streamer(true)
+        assert !resolve_editor_copy(mut prot_panel, .Query, ec_ticket(prot_panel, 0u64, 11u64, .Cut), true)
+        assert prot_panel.launcher.query() == "secret\ntext"
+        let (form_prot, form_prot_target, form_prot_edit) = ec_form(2u64, 6u64)
+        let panel3: Panel = form_prot
+        panel3.set_streamer(true)
+        let prot_cut = form_prot_edit.clone()
+        prot_cut.op = .Cut
+        prot_cut.basis = .Some(panel3.frames[0].form_cursors[0].rev)
+        let prot_target: PasteTarget = .Form { index: 0u64, epoch: panel3.frames[0].form_epoch }
+        assert !resolve_editor_copy(mut panel3, prot_target, prot_cut, true)
+        assert form_value_of(panel3, 0u64) == "abcd\nefgh"
+        assert clipx_snapshot(clip_box).staged == staged_before
+        assert clipx_snapshot(clip_box).commits == commits_before
+
+        // Failed clipboard write: text is attempted, cut does not land.
+        let fail_panel: Panel = ec_panel("abcd\nefgh", 2u64, 6u64)
+        let _refused: bool = std.sync.Shared.with_mutex<ClipboardExecSeen, bool>(clip_box, |mut seen: ClipboardExecSeen| { seen.commit_revision = 0u64; true })
+        assert resolve_editor_copy(mut fail_panel, .Query, ec_ticket(fail_panel, 2u64, 6u64, .Cut), true)
+        assert fail_panel.launcher.query() == "abcd\nefgh"
+        assert clipx_snapshot(clip_box).staged.len() == staged_before.len() + 1u64
+        match fail_panel.hud {
+            .Some(h) => assert h.message == "Clipboard write failed"
+            .None => assert false
+        }
+        release_session_config(move no_file)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move clip_box)
+    std.sync.Shared.release_mutex(move state)
+}

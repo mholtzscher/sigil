@@ -286,3 +286,135 @@ fn blood_driver_navigation_sequences() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+#[tear_pbt::test]
+fn navigation_editor_undo_history() {
+    const TOKENS: [&str; 7] = ["x", "\u{e9}", "e\u{301}", "\u{1f600}", "\u{2022}", "ab", ""];
+    let sequence = gens::tuple((
+        gens::tuple((
+            gens::usize_range(0..=6usize),
+            gens::usize_range(0..=6usize),
+            gens::usize_range(0..=6usize),
+            gens::vec(gens::usize_range(0..=5usize), 1..=3usize),
+            gens::usize_range(0..=4usize),
+            gens::usize_range(0..=4usize),
+            gens::usize_range(0..=5usize),
+            gens::usize_range(0..=5usize),
+        )),
+        gens::tuple((
+            gens::vec(gens::usize_range(0..=5usize), 1..=3usize),
+            gens::usize_range(0..=4usize),
+            gens::usize_range(0..=4usize),
+            gens::usize_range(0..=5usize),
+        )),
+    ));
+    property(sequence, |_cx, ((pi, si, xi, q_app, q_undo, q_redo, q_branch, q_str), (f_app, f_undo, f_redo, f_branch))| {
+        let (p_tok, s_tok, x_tok) = (TOKENS[pi], TOKENS[si], TOKENS[xi]);
+        let plen = p_tok.chars().count() as u64;
+        let slen = s_tok.chars().count() as u64;
+        let xlen = x_tok.chars().count() as u64;
+        let tlen = |i: usize| TOKENS[i].chars().count() as u64;
+        let whole = format!("{p_tok}{s_tok}{x_tok}");
+        let mut sent: Vec<serde_json::Value> = vec![serde_json::json!({"edit": "seed"})];
+        push(&mut sent, serde_json::json!({"edit": "push_ml"}));
+        push(&mut sent, serde_json::json!({"edit": "qedit", "text": whole}));
+        push(&mut sent, serde_json::json!({"edit": "qselect", "anchor": plen, "caret": plen + slen}));
+        let i_qopen = push(&mut sent, serde_json::json!({"edit": "qshift_enter"}));
+        let mut q_app_steps = Vec::new();
+        let mut cur = plen + 1;
+        for &ti in &q_app {
+            q_app_steps.push(push(&mut sent, serde_json::json!({"edit": "qtype", "text": TOKENS[ti], "anchor": cur, "caret": cur})));
+            cur += tlen(ti);
+        }
+        let q_n = q_app_steps.len();
+        let q_back = q_n.saturating_sub(q_undo);
+        let q_undo_steps: Vec<usize> = (0..q_undo).map(|_| push(&mut sent, serde_json::json!({"edit": "qundo"}))).collect();
+        let q_redo_steps: Vec<usize> = (0..q_redo).map(|_| push(&mut sent, serde_json::json!({"edit": "qredo"}))).collect();
+        let q_pos = (q_back + q_redo).min(q_n);
+        let q_caret = plen + 1 + q_app[..q_pos].iter().map(|&i| tlen(i)).sum::<u64>();
+        let i_qbranch = push(&mut sent, serde_json::json!({"edit": "qtype", "text": TOKENS[q_branch], "anchor": q_caret, "caret": q_caret}));
+        let i_qbranch_redo = push(&mut sent, serde_json::json!({"edit": "qredo"}));
+        let i_qstr_on = push(&mut sent, serde_json::json!({"edit": "streamer", "index": 1}));
+        let i_qstr_undo = push(&mut sent, serde_json::json!({"edit": "qundo"}));
+        let q_str_caret = q_caret + tlen(q_branch);
+        let i_qstr_type = push(&mut sent, serde_json::json!({"edit": "qtype", "text": TOKENS[q_str], "anchor": q_str_caret, "caret": q_str_caret}));
+        push(&mut sent, serde_json::json!({"edit": "streamer", "index": 0}));
+        let i_qstr_undo2 = push(&mut sent, serde_json::json!({"edit": "qundo"}));
+        push(&mut sent, serde_json::json!({"edit": "push", "index": 3}));
+        push(&mut sent, serde_json::json!({"edit": "form_edit", "text": whole, "anchor": 0, "caret": 0, "index": 0}));
+        let i_fsel = push(&mut sent, serde_json::json!({"edit": "form_select", "text": "", "anchor": plen, "caret": plen + slen, "index": 0}));
+        let i_fopen = push(&mut sent, serde_json::json!({"edit": "form_enter"}));
+        let mut f_app_steps = Vec::new();
+        let mut cur = plen + 1;
+        for &ti in &f_app {
+            f_app_steps.push(push(&mut sent, serde_json::json!({"edit": "form_change", "text": TOKENS[ti], "anchor": cur, "caret": cur, "index": 0})));
+            cur += tlen(ti);
+        }
+        let f_n = f_app_steps.len();
+        // form_enter records like any edit (unlike qshift_enter,
+        // which clears): snapshot list is pre-enter, open, appends.
+        let f_top = f_n + 1;
+        let f_back = f_top.saturating_sub(f_undo);
+        let fundo = |sent: &mut Vec<serde_json::Value>, frame: u64| push(sent, serde_json::json!({"edit": "fundo", "frame": frame}));
+        let fredo = |sent: &mut Vec<serde_json::Value>, frame: u64| push(sent, serde_json::json!({"edit": "fredo", "frame": frame}));
+        let f_undo_steps: Vec<usize> = (0..f_undo).map(|_| fundo(&mut sent, 0)).collect();
+        let f_redo_steps: Vec<usize> = (0..f_redo).map(|_| fredo(&mut sent, 0)).collect();
+        let f_pos = (f_back + f_redo).min(f_top);
+        let f_caret = if f_pos == 0 {
+            plen + slen + xlen
+        } else {
+            plen + 1 + xlen + f_app[..f_pos - 1].iter().map(|&i| tlen(i)).sum::<u64>()
+        };
+        let i_fbranch = push(&mut sent, serde_json::json!({"edit": "form_change", "text": TOKENS[f_branch], "anchor": f_caret, "caret": f_caret, "index": 0}));
+        let i_fbranch_redo = fredo(&mut sent, 0);
+        let i_fstr_on = push(&mut sent, serde_json::json!({"edit": "streamer", "index": 1}));
+        let i_fstr_undo = fundo(&mut sent, 0);
+        let i_fstr_off = push(&mut sent, serde_json::json!({"edit": "streamer", "index": 0}));
+        let i_fstr_undo2 = fundo(&mut sent, 0);
+        let i_frefresh = push(&mut sent, serde_json::json!({"edit": "form_refresh", "index": 0}));
+        let f_seed_caret = f_caret + tlen(f_branch);
+        let i_fseed = push(&mut sent, serde_json::json!({"edit": "form_change", "text": TOKENS[f_branch], "anchor": f_seed_caret, "caret": f_seed_caret, "index": 0}));
+        let i_fstale_undo = fundo(&mut sent, 2);
+        let i_fcur_undo = fundo(&mut sent, 0);
+        let i_fstale_redo = fredo(&mut sent, 2);
+        let i_fcur_redo = fredo(&mut sent, 0);
+        let expected = sent.len();
+        let mut d = Driver::open().expect("open driver");
+        let out: Out = d.request(serde_json::json!({"event": "navigation", "navigation_steps": sent})).expect("navigation request");
+        assert_eq!(out.steps.len(), expected);
+        let s = |i: usize| &out.steps[i];
+        let q = |r: &StepOut| (r.query.clone(), r.caret, r.anchor, r.mode.clone());
+        let f = |r: &StepOut| (r.form_value.clone(), r.form_caret, r.form_anchor);
+        let fe = |r: &StepOut| (r.form_value.clone(), r.form_caret, r.form_anchor, r.form_epoch);
+        let eq_fe = |a: &StepOut, b: &StepOut, msg: &str| assert_eq!(fe(a), fe(b), "{msg}");
+        let q_snaps: Vec<_> = std::iter::once(i_qopen).chain(q_app_steps.iter().copied()).map(|i| q(s(i))).collect();
+        for (j, &idx) in q_undo_steps.iter().enumerate() {
+            assert_eq!(q(s(idx)), q_snaps[q_n.saturating_sub(j + 1)], "query undo {j} restores observed snapshot");
+        }
+        for (j, &idx) in q_redo_steps.iter().enumerate() {
+            assert_eq!(q(s(idx)), q_snaps[(q_back + j + 1).min(q_n)], "query redo {j} restores observed snapshot");
+        }
+        assert_eq!(q(s(i_qbranch_redo)), q(s(i_qbranch)), "query branch edit invalidates redo");
+        assert_eq!(q(s(i_qstr_undo)), q(s(i_qstr_on)), "streamer enable clears query history");
+        assert_eq!(q(s(i_qstr_undo2)), q(s(i_qstr_type)), "streamer-era query edit is not recorded");
+        let f_snaps: Vec<_> = std::iter::once(i_fsel).chain(std::iter::once(i_fopen)).chain(f_app_steps.iter().copied()).map(|i| f(s(i))).collect();
+        for (j, &idx) in f_undo_steps.iter().enumerate() {
+            assert_eq!(f(s(idx)), f_snaps[f_top.saturating_sub(j + 1)], "form undo {j} restores observed snapshot");
+        }
+        for (j, &idx) in f_redo_steps.iter().enumerate() {
+            assert_eq!(f(s(idx)), f_snaps[(f_back + j + 1).min(f_top)], "form redo {j} restores observed snapshot");
+        }
+        assert_eq!(f(s(i_fbranch_redo)), f(s(i_fbranch)), "form branch edit invalidates redo");
+        assert_eq!(fe(s(i_fstr_undo)), fe(s(i_fstr_on)), "streamer enable clears form history");
+        assert_eq!(fe(s(i_fstr_undo2)), fe(s(i_fstr_off)), "streamer enable clears form history after disable");
+        assert!(s(i_frefresh).form_epoch != s(i_fstr_off).form_epoch, "form_refresh bumps epoch so the frame-2 target is stale");
+        assert_ne!(fe(s(i_fseed)), fe(s(i_frefresh)), "seed edit on refreshed form is not a no-op");
+        eq_fe(s(i_fstale_undo), s(i_fseed), "stale form epoch cannot undo a refreshed-form edit");
+        eq_fe(s(i_fcur_undo), s(i_frefresh), "current form undo restores refreshed value");
+        eq_fe(s(i_fstale_redo), s(i_frefresh), "stale form epoch cannot redo");
+        eq_fe(s(i_fcur_redo), s(i_fseed), "current form redo restores seeded edit");
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}

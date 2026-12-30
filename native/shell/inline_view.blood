@@ -31,11 +31,11 @@ priv fn launcher_query_id(s: Panel) -> ui.Id {
     }
 }
 
-/// Stock-focus hook for the integrator (live_on after handle(), and
-/// after receive() in the loop): focuses the query, the focused
-/// pill field, or the masked password pill container, matching the
-/// model focus handle() just produced. No-op while hidden.
-priv fn launcher_focus_id(s: Panel) -> ui.Id {
+/// Width-explicit stock-focus hook (see launcher_focus_id): the
+/// multiline and query-editor lines are the visual rows that fit
+/// this panel width (form_rows/query_editor_focus_id_at over the
+/// shared editor_rows), never a mirrored row state.
+priv fn launcher_focus_id_at(s: Panel, width: f32) -> ui.Id {
     match s.active() {
         .Some(f) => match f.layout {
             .Form(form) => match f.form_focus {
@@ -43,9 +43,10 @@ priv fn launcher_focus_id(s: Panel) -> ui.Id {
                     if i < form.fields.len() {
                         match form.fields[i].kind {
                             .Multiline => {
-                                let cursor: FormCursor = form_cursor(f, i, form.fields[i].value.clone())
-                                let lines: Vec<str> = form.fields[i].value.split("\n")
-                                let line: u64 = ml_focused_line(ml_line_starts(lines.view_of()), cursor.caret)
+                                let text: str = form.fields[i].value.clone()
+                                let cursor: FormCursor = form_cursor(f, i, text)
+                                let rows: Vec<EditorRow> = form_rows(text, width, s.streamer)
+                                let line: u64 = editor_row_at(rows.view_of(), cursor.caret)
                                 if s.streamer {
                                     return multiline_secure_line_id(f.id, i, line)
                                 }
@@ -73,13 +74,18 @@ priv fn launcher_focus_id(s: Panel) -> ui.Id {
         }
         .Query => match s.active() {
             .Some(f) => match f.query_mode {
-                .Editor => query_editor_focus_id(s)
+                .Editor => query_editor_focus_id_at(s, width)
                 .Chip { .. } => if f.query_protected { query_chip_secure_id() } else { query_chip_id() }
                 .Bar => launcher_query_id(s)
             }
             .None => query_id()
         }
     }
+}
+
+/// Live focus at the fixed live panel width (PANEL_W).
+priv fn launcher_focus_id(s: Panel) -> ui.Id {
+    launcher_focus_id_at(s, PANEL_W)
 }
 
 priv fn focus_launcher(s: Panel, mut cmds: ui.Cmds<Msg>) {
@@ -136,10 +142,31 @@ priv struct PillMetrics {
     right_base: f32
 }
 
+// The Esc keycap's footprint in the pill budget. Non-Classic
+// draws a fixed keycap button (view.blood draw_esc_keycap: 13pt
+// medium label, 7pt side pads, 1pt border) whose drawn width is
+// 35pt; measured text width does not reproduce the hug label's
+// width across fonts, so the budget uses that fixed footprint
+// (the layout tests lock it against the drawn esc rect). The
+// Classic keycap is the bare label, measured in its own style.
+priv fn esc_keycap_w(theme: Theme, mut v: ui.View<Msg>) -> f32 {
+    if theme.id == .Classic {
+        v.measure_text("Esc", ui.Font.sized(13.0, ui.FACE_MEDIUM))
+    } else {
+        35.0
+    }
+}
+
 // One responsive measure for pill widths and the popup anchor,
 // mirroring Rune pill_layout: 140pt (112pt for 3+ pills), shrinking
 // toward 56pt as the panel narrows, with the narrow metric set once
-// even the wide fit falls below 80pt per pill.
+// even the wide fit falls below 80pt per pill. Header numbers are
+// the drawn header-row's (view.blood): 22pt side padding and a
+// 12pt gap each side of the pills, so right_base lands the popup
+// on its pill at every width. The narrow set reserves a meaningful
+// query field (112pt with 3+ pills, 88pt below that) ahead of pill
+// width; the 56pt floor keeps each field usable when both cannot
+// fit, and the query (.Fill) takes whatever truly remains.
 priv fn pill_fit(count: u64, panel_w: f32, normal: f32, esc_w: f32, header_px: f32, header_gap: f32, pill_gap: f32, field_min: f32) -> PillMetrics {
     let n: f32 = count.to_f32()
     let avail: f32 = panel_w - 2.0 * header_px - field_min - 2.0 * header_gap - esc_w - (n - 1.0) * pill_gap
@@ -153,11 +180,10 @@ priv fn pill_fit(count: u64, panel_w: f32, normal: f32, esc_w: f32, header_px: f
     PillMetrics { width: w, gap: pill_gap, right_base: header_px + esc_w + header_gap }
 }
 
-priv fn pill_metrics(count: u64, panel_w: f32) -> PillMetrics {
+priv fn pill_metrics(count: u64, panel_w: f32, esc_w: f32) -> PillMetrics {
     let normal: f32 = if count >= 3u64 { 112.0 } else { 140.0 }
-    let esc_w: f32 = 46.0
-    let wide = pill_fit(count, panel_w, normal, esc_w, 22.0, 10.0, 8.0, 72.0)
-    if wide.width >= 80.0 { wide } else { pill_fit(count, panel_w, normal, esc_w, 12.0, 6.0, 6.0, 48.0) }
+    let wide = pill_fit(count, panel_w, normal, esc_w, 22.0, 12.0, 8.0, 72.0)
+    if wide.width >= 80.0 { wide } else { pill_fit(count, panel_w, normal, esc_w, 22.0, 12.0, 6.0, if count >= 3u64 { 112.0 } else { 88.0 }) }
 }
 
 priv fn draw_chevron(muted: ui.Color, mut v: ui.View<Msg>) {
@@ -190,10 +216,8 @@ priv fn draw_pill(s: Panel, theme: Theme, index: u64, width: f32, mut v: ui.View
         border: .Some(border_c)
         radius: radius
     })
-    let text_st = v.style(ui.Style.plain().with_color(theme_rgb(c.text_strong)).with_font(ui.Font.sized(15.0, ui.FACE_REGULAR)))
     let field_c: ui.Color = ui.Color.clear()
     let pill_field_st = v.style(ui.Style { bg: .Some(field_c), hover_bg: .Some(field_c), pressed_bg: .Some(field_c), color: .Some(theme_rgb(c.text_strong)), caret_ink: .Some(theme_rgb(c.accent)), font: ui.Font.sized(15.0, ui.FACE_REGULAR), pad: ui.Insets.xy(2.0, 0.0) })
-    let muted_st = v.style(ui.Style.plain().with_color(theme_rgb(c.placeholder)).with_font(ui.Font.sized(15.0, ui.FACE_REGULAR)))
     match desc.kind {
         .Password => {
             let count: u64 = s.inline_args.scalar_count(index)
@@ -231,16 +255,28 @@ priv fn draw_pill(s: Panel, theme: Theme, index: u64, width: f32, mut v: ui.View
                 .Some(vv) => vv
                 .None => ""
             }
-            v.row("inline-arg-${index}", ui.Box { style: pill_st, w: .Fixed(width), h: .Fixed(34.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            // Compact pills (below the 80pt wide-fit threshold,
+            // e.g. 420pt panels): tighter padding and a 13pt face
+            // so the label stays on one line beside the chevron,
+            // ellipsised by measured fit where it still will not.
+            let compact: bool = width < 80.0
+            let dd_pad: f32 = if compact { 6.0 } else { 10.0 }
+            let dd_font: ui.Font = ui.Font.sized(if compact { 13.0 } else { 15.0 }, ui.FACE_REGULAR)
+            let raw: str = if shown.is_empty() { desc.placeholder.clone() } else { shown.clone() }
+            let avail: f32 = (width - 2.0 * dd_pad - 2.0 - 10.0 - 4.0).max(0.0)
+            let fitted: str = fit_row_text(raw, avail, dd_font, mut v)
+            let dd_text_st = v.style(ui.Style.plain().with_color(theme_rgb(c.text_strong)).with_font(dd_font))
+            let dd_muted_st = v.style(ui.Style.plain().with_color(theme_rgb(c.placeholder)).with_font(dd_font))
+            v.row("inline-arg-${index}", ui.Box { style: pill_st, w: .Fixed(width), h: .Fixed(34.0), align: .Center, pad: ui.Insets.xy(dd_pad, 0.0) }) { mut v =>
                 v.on_click(Msg.Inline(.FocusField(index)))
                 v.on_input { move ev => pill_input_reply(ev, index, shown.is_empty(), focused, true) }
                 v.key(ui.KeyIn.Left, ui.Mods {}, Msg.Inline(.Left))
                 v.key(ui.KeyIn.Right, ui.Mods {}, Msg.Inline(.Right))
                 v.key(ui.KeyIn.Backspace, ui.Mods {}, Msg.Inline(.Backspace))
                 if shown.is_empty() {
-                    v.text("field", desc.placeholder.clone(), muted_st)
+                    v.text("field", fitted, dd_muted_st)
                 } else {
-                    v.text("field", shown, text_st)
+                    v.text("field", fitted, dd_text_st)
                 }
                 v.space()
                 draw_chevron(theme_rgb(c.text_muted), mut v)
@@ -268,7 +304,7 @@ priv fn draw_inline_args(s: Panel, theme: Theme, mut v: ui.View<Msg>) {
     if count == 0u64 {
         return
     }
-    let metrics: PillMetrics = pill_metrics(count, v.vp().w)
+    let metrics: PillMetrics = pill_metrics(count, v.vp().w, esc_keycap_w(theme, mut v))
     v.row("inline-args", ui.Box { w: .Hug, h: .Hug, gap: metrics.gap, align: .Center }) { mut v =>
         for i in 0..count {
             draw_pill(s, theme, i, metrics.width, mut v)
@@ -304,9 +340,14 @@ priv fn draw_inline_popup(s: Panel, theme: Theme, mut v: ui.View<Msg>) {
         }
     }
     let count: u64 = s.inline_args.field_count()
-    let metrics: PillMetrics = pill_metrics(count, v.vp().w)
+    let metrics: PillMetrics = pill_metrics(count, v.vp().w, esc_keycap_w(theme, mut v))
     let remaining: f32 = (count - arg - 1u64).to_f32()
-    let right_pad: f32 = metrics.right_base + remaining * (metrics.width + metrics.gap)
+    let pop_w: f32 = 220.0
+    // Keep the popup on-panel: at least 8pt from either edge.
+    // The wheel handler below reads this same clamped right_pad,
+    // so its hit rect matches the drawn popup exactly.
+    let panel_w: f32 = v.vp().w
+    let right_pad: f32 = std.num.clamp(metrics.right_base + remaining * (metrics.width + metrics.gap), 8.0, (panel_w - 8.0 - pop_w).max(8.0))
     let pop_st = v.style(ui.Style {
         bg: .Some(theme_rgb(c.popover))
         border_w: 1.0
@@ -331,8 +372,7 @@ priv fn draw_inline_popup(s: Panel, theme: Theme, mut v: ui.View<Msg>) {
         // itself (220 wide, right-aligned at right_pad, below the
         // 58pt header pad), never elsewhere on the overlay.
         let pop_h: f32 = (12.0 + (end - first).to_f32() * 34.0 + top).min(240.0)
-        let pop_w: f32 = 220.0
-        v.list("inline-dropdown", ui.Box { style: pop_st, w: .Fixed(220.0), h: .Hug, max_h: 240.0, pad: ui.Insets.all(6.0) }, at) { mut v =>
+        v.list("inline-dropdown", ui.Box { style: pop_st, w: .Fixed(pop_w), h: .Hug, max_h: 240.0, pad: ui.Insets.all(6.0) }, at) { mut v =>
             for r in first..end {
                 let is_hl: bool = r == hl
                 let is_sel: bool = selected_row == .Some(r)
@@ -345,7 +385,10 @@ priv fn draw_inline_popup(s: Panel, theme: Theme, mut v: ui.View<Msg>) {
         }
         v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
             match ev.kind {
-                ui.InputKind.Wheel { dy, .. } => if ev.x >= ev.rect.w - right_pad - pop_w && ev.x < ev.rect.w - right_pad && ev.y >= 58.0 && ev.y < 58.0 + pop_h { ui.Reply.Send(Msg.Inline(.ScrollDropdown(dy))) } else { ui.Reply.Pass },
+                // ev coords are local to ev.rect (the hit node);
+                // rebuild scene coords and test the drawn popup:
+                // right edge at panel_w - right_pad (clamped).
+                ui.InputKind.Wheel { dy, .. } => { let px: f32 = ev.rect.x + ev.x; let py: f32 = ev.rect.y + ev.y; if px >= panel_w - right_pad - pop_w && px < panel_w - right_pad && py >= 58.0 && py < 58.0 + pop_h { ui.Reply.Send(Msg.Inline(.ScrollDropdown(dy))) } else { ui.Reply.Pass } },
                 _ => ui.Reply.Pass
             }
         }

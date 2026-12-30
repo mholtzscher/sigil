@@ -720,6 +720,55 @@ priv fn finish_chip_write(mut s: Panel, cut: bool, success: bool, now: u64) {
     feedback(mut s, "Copied", false, now)
 }
 
+// Cross-row editor copy/cut: paste_current re-validates frame, menu,
+// focus epoch and revision; the live selection must still match the
+// ticket. The clipboard gets the exact whole-buffer substring; a cut
+// applies only after a successful write. Secure/protected tickets
+// never write.
+priv fn resolve_editor_copy(mut s: Panel, target: PasteTarget, edit: MaskChange, cut: bool) -> bool needs { sigil_host.Clipboard } {
+    if !paste_current(s, target, edit) { return false }
+    let .Some(i) = panel_top(s) else { return false }
+    let text: str = match target {
+        .Query => {
+            if s.frames[i].query_protected || s.streamer { return false }
+            if !(s.frames[i].query_mode is .Editor) { return false }
+            if s.query_mask_anchor != edit.anchor || s.query_mask_caret != edit.caret { return false }
+            s.launcher.query()
+        }
+        .Form { index, epoch } => {
+            if s.streamer || s.frames[i].form_epoch != epoch { return false }
+            let .Some(form) = as_form(s.frames[i].layout) else { return false }
+            if index >= form.fields.len() || !(form.fields[index].kind is .Multiline) { return false }
+            let cursor = s.frames[i].form_cursors[index]
+            if cursor.anchor != edit.anchor || cursor.caret != edit.caret { return false }
+            form.fields[index].value.clone()
+        }
+        .Chip => return false
+    }
+    let lo: u64 = std.num.min(edit.anchor, edit.caret)
+    let hi: u64 = std.num.max(edit.anchor, edit.caret)
+    if lo >= hi || hi > scalar_count(text) { return false }
+    let selected: str = text[byte_offset(text, lo)..byte_offset(text, hi)].clone()
+    let success: bool = match s.clipboard_copy(sigil_core.launcher.Clip.text(selected)) {
+        .Copied { .. } => true
+        _ => false
+    }
+    if !success {
+        copy_feedback(mut s, .Failed, std.perf.now_ns())
+        return true
+    }
+    if cut {
+        let change = MaskChange { frame_id: edit.frame_id, basis: edit.basis, op: .Cut, anchor: edit.anchor, caret: edit.caret }
+        match target {
+            .Query => handle(mut s, .QueryEdit(.Change(move change))),
+            .Form { index, epoch } => handle(mut s, .Form(edit.frame_id, epoch, .Change(index, move change))),
+            .Chip => {}
+        }
+    }
+    copy_feedback(mut s, .Copied, std.perf.now_ns())
+    true
+}
+
 // A granted portal edit already committed its config in
 // portal_poll; applying it here never saves again. Without a
 // grant the save stands but the shortcut does not: warn
@@ -815,6 +864,11 @@ priv fn drain_desktop_requests_with_config(mut s: Panel, mut r: ui.app.Runner<Wi
             }
             .CopyQuery { frame, rev, cut } => {
                 if resolve_chip_copy(mut s, frame, rev, cut) {
+                    launcher_changed = true
+                }
+            }
+            .EditorCopy { target, edit, cut } => {
+                if resolve_editor_copy(mut s, target, edit, cut) {
                     launcher_changed = true
                 }
             }
