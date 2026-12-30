@@ -297,3 +297,57 @@ test "production dispatch devtools edit Pick and Accept see latest rows in one b
     }
     std.sync.Shared.release_mutex(move state)
 }
+
+test "production dispatch history edit then Accept targets the newly filtered row" {
+    provide { std.sys.SystemFs, HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-batch-history-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        let (session, reg, host) = ha_start(home)?
+        defer HistorySession.close(move session)
+        let alpha = sigil_core.launcher.Clip { text: .Some("alpha text") }
+        match HistorySession.apply(mut session, mut reg, host, .Capture(alpha, 1000i64)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let beta = sigil_core.launcher.Clip { text: .Some("beta text") }
+        match HistorySession.apply(mut session, mut reg, host, .Capture(beta, 1100i64)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let rows = ha_rows(history_action(mut session, mut reg, host, .Snapshot, 1200i64))
+        assert rows.len() == 2u64
+        let beta_ref = sigil_clipboard.HistoryRow.identity(rows[0u64])
+        let panel: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+        assert open_history(mut panel, host)
+        let fid: u64 = panel.frames[0u64].id
+        assert apply_history_rows(mut panel, host, fid, move rows, 1200i64)
+        assert nav_titles(panel).len() == 2u64
+        let state = fake()
+        provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo, sigil_devtools.Chrono, std.sys.Clock.Test, HsFake, sigil_clipboard.SqliteSys } {
+            std.sys.Env.Test.set("HOME", home)
+            let r = ui.app.Runner.open_headless<WinId, Msg>()
+            defer r.close()
+            r.set_quit_policy(.Explicit)
+            r.wake_now()
+            let (c0, _ch0) = launcher_turn(mut r, mut panel)
+            assert c0
+            assert r.is_open(.Launcher)
+            let .Some(ix) = r.find_slot(.Launcher) else { assert false; return }
+            let hint: Option<PointerHint> = .Some(pointer_capture_runner(panel, mut r))
+            let _p0: ui.app.TurnPump<Msg> = turn_dispatch_on(mut r, mut panel, .Some(ix), .Edit("beta"), mut hint)
+            assert panel.launcher.query() == "beta"
+            assert nav_titles(panel).len() == 1u64
+            assert nav_titles(panel)[0u64].contains("beta")
+            let _p1: ui.app.TurnPump<Msg> = turn_dispatch_on(mut r, mut panel, .Some(ix), .Accept, mut hint)
+            match panel.take_activation() {
+                .Some(act) => match history_plugin_action(panel, act) {
+                    .Some(.Paste(r)) => assert history_ref_eq(r, beta_ref),
+                    _ => assert false
+                }
+                .None => assert false
+            }
+        }
+        std.sync.Shared.release_mutex(move state)
+    }
+}
