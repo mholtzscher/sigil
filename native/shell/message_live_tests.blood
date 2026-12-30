@@ -31,10 +31,10 @@ test "submit pending consumes once and derives configured path while devtools di
     let idx: u64 = panel_top(p).unwrap_or(0u64)
     mv_set_field(mut p.frames[idx], "passphrase", "pw-one")
     p.frames[idx].form_submit = true
-    let cfg: Config = Config.parse("[plugins.devtools]\nmessage=false\nssh_key_path='~/id_cfg'\n")
-    assert p.message_submit_pending(job_sink, cfg)
+    p.message_key_path = .Some("~/id_cfg")
+    assert p.message_submit_pending(job_sink)
     assert p.message_expected == 1u64
-    assert p.message_submit_pending(job_sink, cfg) == false
+    assert p.message_submit_pending(job_sink) == false
     assert p.message_expected == 1u64
     let t2: MessageTicket = match jobs.try_recv() {
         .Ok(.Decrypt { ticket: ticket, key_path: key_path, typed: typed, .. }) => {
@@ -239,7 +239,7 @@ test "clipboard read queues once, delivers exact ticket, edits invalidate" {
         assert p.apply_message_read(job_sink, host, ticket.frame, wrong.revision, .Some(mv_armor()), .None) == false
         let form0: sigil_core.launcher.Form = mv_form_or_empty(p)
         assert form0.fields[1].value == ""
-        assert p.apply_message_read(job_sink, host, ticket.frame, ticket.revision, .Some(mv_armor()), .None) == false
+        assert p.apply_message_read(job_sink, host, ticket.frame, ticket.revision, .Some(mv_armor()), .None)
         let form: sigil_core.launcher.Form = mv_form_or_empty(p)
         assert form.fields[1].value == mv_armor()
         assert form.submit_title == "Decrypt Message"
@@ -459,4 +459,63 @@ test "closed reply lane resets expected and abandons stranded pending" {
     std.sync.Channel.release(move jobs)
     std.sync.Sink.release(move reply_sink)
     std.sync.Channel.release(move replies)
+}
+
+test "deliver read reply routes message flow exact ticket and ordinary devtools" {
+    let cap = cap_box()
+    defer std.sync.Shared.release_mutex(move cap)
+    let cap_layer = cap.share()
+    provide { sigil_devtools.Chrono, std.sys.Clock.Fixed, FakeCapText(move cap_layer), std.tasks.Tasks = std.tasks.PoolTasks } {
+        cap_seed(cap, 7u64, .Some(mv_armor()))
+        let p: Panel = mv_shown_panel()
+        let host: sigil_core.launcher.Host = mw_host()
+        assert p.open_message(host.clone(), "decrypt")
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.new(1u64)
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.new(1u64)
+        let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+        assert p.message_queue_clipboard_read(request_sink)
+        let ticket: MessageTicket = match requests.try_recv() {
+            .Ok(.MessageRead { ticket: ticket, .. }) => ticket
+            _ => {
+                assert false
+                return
+            }
+        }
+        let frame_id: u64 = ticket.frame
+        // An exact ticket cannot authorize a retired or replacing host.
+        assert !p.deliver_read_reply(job_sink, host.clone(), frame_id, ticket.revision, .Some(mv_armor()))
+        p.devtools_host = .Some(host.clone())
+        p.devtools_pending = 1u64
+        assert !p.deliver_read_reply(job_sink, host.clone(), frame_id, ticket.revision, .Some(mv_armor()))
+        p.devtools_pending = 0u64
+        p.message_key_path = .Some("~/id_cfg")
+        assert !p.deliver_read_reply(job_sink, host.clone(), frame_id, ticket.revision + 99u64, .Some(mv_armor()))
+        match jobs.try_recv() {
+            .Err(_) => {}
+            .Ok(_) => assert false
+        }
+        assert p.deliver_read_reply(job_sink, host.clone(), frame_id, ticket.revision, .Some(mv_armor()))
+        match jobs.try_recv() {
+            .Ok(.Decrypt { key_path: key_path, armor: armor, .. }) => {
+                assert key_path == "~/id_cfg"
+                assert armor == mv_armor()
+            }
+            _ => assert false
+        }
+        let dp: Panel = drv_panel(false, host.clone(), .Case)
+        let (fid, dticket): (u64, u64) = dp.query_editor_ticket()
+        dp.devtools_host = .Some(host.clone())
+        assert dp.deliver_read_reply(job_sink, host.clone(), fid, dticket, .Some("hello world"))
+        assert dp.launcher.query() == "hello world"
+        let foreign: sigil_core.launcher.Host = sv_other_host()
+        let dp2: Panel = drv_panel(false, host.clone(), .Case)
+        let (fid2, dticket2): (u64, u64) = dp2.query_editor_ticket()
+        dp2.devtools_host = .Some(host.clone())
+        assert !dp2.deliver_read_reply(job_sink, foreign.clone(), fid2, dticket2, .Some("hello world"))
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Sink.release(move request_sink)
+        std.sync.Channel.release(move requests)
+    }
 }

@@ -12,12 +12,11 @@ priv fn mv_release_expected(mut p: Panel) {
 }
 
 /// Consume the exact top message form's pending submit (once)
-/// and queue its job. The configured SSH path is derived from
-/// `cfg.devtools()` at submit time -- even when the Dev Tools
-/// message tool is disabled -- and passed to the presenter;
-/// a missing/broken devtools section yields no configured path.
-/// Returns true iff a job was queued.
-pub fn Panel.message_submit_pending(mut p: Panel, sink: std.sync.Sink<MessageJob>, cfg: Config) -> bool {
+/// and queue its job, using the stored Panel.message_key_path
+/// (set by configure_devtools from the latest committed config,
+/// even while Dev Tools is disabled; none when the section is
+/// broken or missing). Returns true iff a job was queued.
+pub fn Panel.message_submit_pending(mut p: Panel, sink: std.sync.Sink<MessageJob>) -> bool {
     let .Some(idx) = panel_top(p) else { return false }
     if p.frames[idx].message_flow.is_none() {
         return false
@@ -26,11 +25,7 @@ pub fn Panel.message_submit_pending(mut p: Panel, sink: std.sync.Sink<MessageJob
     if !p.take_form_submit(frame_id) {
         return false
     }
-    let configured: Option<str> = match cfg.devtools() {
-        .Some(settings) => .Some(settings.ssh_key_path)
-        .None => .None
-    }
-    p.message_submit(sink, configured)
+    p.message_submit(sink, p.message_key_path.clone())
 }
 
 /// The top frame's active pending ticket, for the runner
@@ -150,8 +145,11 @@ pub fn Panel.message_queue_clipboard_read(mut p: Panel, sink: std.sync.Sink<Work
 /// Deliver one clipboard read reply (DevtoolsReadDone fields) to
 /// the top message flow: only the exact Waiting revision for
 /// the visible exact host/frame is accepted; anything stale is
-/// wiped without a rebuild. Accepted text goes through the
-/// normal clipboard arrival path (which consumes the read).
+/// wiped without a rebuild. Accepted text (even `.None`, or a
+/// prefill that queues no job) returns true so the caller can
+/// redraw; refused text returns false. Accepted deliveries go
+/// through the normal clipboard arrival path (which consumes
+/// the read).
 pub fn Panel.apply_message_read(mut p: Panel, sink: std.sync.Sink<MessageJob>, host: sigil_core.launcher.Host, frame_id: u64, revision: u64, move text: Option<str>, move configured_key_path: Option<str>) -> bool {
     let .Some(idx) = panel_top(p) else {
         qo_wipe_text(move text)
@@ -172,5 +170,23 @@ pub fn Panel.apply_message_read(mut p: Panel, sink: std.sync.Sink<MessageJob>, h
         qo_wipe_text(move text)
         return false
     }
-    p.apply_message_clipboard(sink, move text, move configured_key_path)
+    let _queued: bool = p.apply_message_clipboard(sink, move text, move configured_key_path)
+    true
+}
+
+/// Both read kinds require the installed Dev Tools generation.
+/// Each recipient then verifies its own frame and ticket.
+pub fn Panel.deliver_read_reply(mut p: Panel, sink: std.sync.Sink<MessageJob>, host: sigil_core.launcher.Host, frame_id: u64, ticket: u64, move text: Option<str>) -> bool needs { sigil_devtools.Chrono, std.sys.Clock } {
+    if !p.launcher.visible() || p.devtools_pending != 0u64 || p.devtools_host != .Some(host.clone()) {
+        qo_wipe_text(move text)
+        return false
+    }
+    let .Some(idx) = panel_top(p) else {
+        qo_wipe_text(move text)
+        return false
+    }
+    if p.frames[idx].message_flow.is_some() {
+        return p.apply_message_read(sink, host, frame_id, ticket, move text, p.message_key_path.clone())
+    }
+    deliver_devtools_clipboard(mut p, host, frame_id, ticket, move text)
 }

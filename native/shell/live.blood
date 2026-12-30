@@ -59,7 +59,7 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     sh.on_quit(Msg.Quit)
     // GitHub running work shares the one 25ms poll heartbeat;
     // a parked Idle runtime keeps only its one-shot deadline.
-    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.gif_fetch_in_flight() || s.gif_download_pending() || s.hud.is_some() || s.preview_pending.is_some() || !s.gif_media.inflight.is_empty() || github_running(s) || aws_running(s) || script_active(s) || s.calendar.pending() || s.calendar.prompt() is .Pending(_) {
+    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.message_expected > 0u64 || s.gif_fetch_in_flight() || s.gif_download_pending() || s.hud.is_some() || s.preview_pending.is_some() || !s.gif_media.inflight.is_empty() || github_running(s) || aws_running(s) || script_active(s) || s.calendar.pending() || s.calendar.prompt() is .Pending(_) {
         sh.every("poll", std.time.millis(25i64), Msg.Poll)
     }
     match github_deadline(s) {
@@ -746,6 +746,11 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                 .None => {}
             }
         } }
+        let message_jobs: std.sync.Channel<MessageJob> = std.sync.Channel.new(1u64)
+        let message_job_sink: std.sync.Sink<MessageJob> = message_jobs.sink()
+        let message_replies: std.sync.Channel<MessageReply> = std.sync.Channel.unbounded()
+        let message_reply_sink: std.sync.Sink<MessageReply> = message_replies.sink()
+        let message_worker = fork { provide { sigil_https.Transport.Live, sigil_message.Age, sigil_host.DigestNative, sigil_host.KeychainStore.Unavailable, StoredPassphrase.Keychain } { message_loop(message_jobs, message_reply_sink) } }
         // Serial Calendar worker: Calendar.Live in this fork
         // only (CalendarNative is supplied by the main provide);
         // reads never run on the UI thread and never prompt.
@@ -893,8 +898,6 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             }
 
             let _paste_posted: bool = panel.clipboard_paste_fire(r.now_ns())
-            let _captured: bool = panel.capture_sample_due(request_sink, r.now_ns())
-
             // Blur guard. panel_has_key_focus reads true while the window
             // is physically hidden, so never arm or judge it on the
             // placement turn; afterwards, losing focus hides.
@@ -1030,20 +1033,14 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                     settings_changed = true
                                 }
                             }
-                            .HistoryDone { result, .. } => {
+                            .HistoryDone { host, frame, generation, action, result } => {
                                 reply_received(mut panel)
-                                wipe_history_result(move result)
+                                let effect: Option<sigil_core.launcher.Effect> = history_finish(mut panel, message_job_sink, panel.message_key_path.clone(), host, frame, generation, move action, move result, wall_secs().to_i64())
+                                let _fb: bool = clipboard_feedback_effect(mut panel, mut r, move effect)
                             }
                             .DevtoolsReadDone { host, frame, ticket, text } => {
                                 reply_received(mut panel)
-                                if panel.devtools_host == .Some(host.clone()) {
-                                    let delivered: bool = deliver_devtools_clipboard(mut panel, host, frame, ticket, move text)
-                                    if delivered {
-                                        changed = true
-                                    }
-                                } else {
-                                    qo_wipe_text(move text)
-                                }
+                                let _delivered: bool = panel.deliver_read_reply(message_job_sink, host, frame, ticket, move text)
                             }
                             .QuicklinksCommitDone { host, frame, result } => {
                                 reply_received(mut panel)
@@ -1234,7 +1231,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                         }
                         .Effect(.OpenCommand(cmdref)) if cmdref.plugin == sigil_devtools.ID => {
                             if a.hit.item.id.plugin == sigil_devtools.ID {
-                                provider_open = devtools_open_command(mut panel, cmdref.command)
+                                provider_open = devtools_open_command_with_query(mut panel, cmdref.command, a.query)
                             }
                         }
                         .Plugin(_) | .Effect(.OpenCommand(_)) => {
@@ -1309,7 +1306,23 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                             }
                         }
                         .Plugin(payload) => {
-                            if a.hit.item.id.plugin == sigil_scripts.ID {
+                            let has_message_flow: bool = match panel_top(panel) {
+                                .Some(i) => panel.frames[i].message_flow.is_some()
+                                .None => false
+                            }
+                            if has_message_flow && a.origin.is_some() && (a.hit.item.id.plugin == sigil_devtools.ID || a.hit.item.id.plugin == sigil_clipboard.ID) {
+                                let effect: Option<sigil_core.launcher.Effect> = panel.message_perform(message_job_sink, payload)
+                                let _fb: bool = clipboard_feedback_effect(mut panel, mut r, move effect)
+                            } else if a.hit.item.id.plugin == sigil_clipboard.ID {
+                                match panel.history_host {
+                                    .Some(installed) => {
+                                        if history_dispatch(mut panel, request_sink, a, installed) {
+                                            changed = true
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            } else if a.hit.item.id.plugin == sigil_scripts.ID {
                                 if script_turn_activation(mut panel, mut r, request_sink, script_job_sink, script_scan_sink, a) {
                                     changed = true
                                 }
@@ -1323,7 +1336,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                     .Some(url) => quicklink_open_url(mut panel, mut r, url)
                                     .None => {}
                                 }
-                            } else if a.hit.item.id.plugin == sigil_devtools.ID {
+                            } else if a.origin.is_none() && a.hit.item.id.plugin == sigil_devtools.ID {
                                 // Root UUID payloads were strictly
                                 // validated by devtools_dispatch_ok
                                 // before recording; generate exactly
@@ -1409,6 +1422,11 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                 .None => {}
             }
 
+            let captured: bool = panel.capture_sample_due(request_sink, r.now_ns())
+            if history_postturn(mut panel, request_sink, panel.history_host, captured) {
+                changed = true
+            }
+
             // Quicklinks postturn submit: takes an armed form submit
             // from the exact top frame at most once this turn; a direct
             // Open URL opens here, a clipboard read or commit is now
@@ -1440,6 +1458,25 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             if devtools_queue_clipboard_read(mut panel, request_sink) {
                 changed = true
             }
+            if panel.message_queue_clipboard_read(request_sink) {
+                changed = true
+            }
+            if panel.message_submit_pending(message_job_sink) {
+                changed = true
+            }
+            let msg_expected_before: u64 = panel.message_expected
+            match panel.drain_message_replies(message_job_sink, message_replies) {
+                .Some(effect) => {
+                    if clipboard_feedback_effect(mut panel, mut r, .Some(effect)) {
+                        changed = true
+                    }
+                }
+                .None => {}
+            }
+            if panel.message_expected != msg_expected_before {
+                changed = true
+            }
+            panel.message_drain_stale(message_jobs, message_replies)
 
             // Credential editor dispatch (session-gated) plus the
             // nonblocking reply drain. A changed batch reloads the
@@ -1626,6 +1663,8 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             focus_id_prev = focus_id_now
         }
 
+        std.sync.Sink.close(message_job_sink)
+        std.sync.Sink.close(message_reply_sink)
         script_shutdown_lanes(mut panel, script_gate, script_scan_sink, script_job_sink, script_events)
         // Close desktop jobs before any join below: a pending
         // Calendar read must not keep the serial launch loop
@@ -1641,6 +1680,14 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.tasks.Task.join_ok(move script_exec_worker2)
         std.tasks.Task.join_ok(move calendar_worker)
         std.tasks.Task.join_ok(move desktop_worker)
+        std.tasks.Task.join_ok(move message_worker)
+        let _msg_drained: u64 = mw_drain_jobs(message_jobs)
+        loop {
+            match message_replies.try_recv() {
+                .Ok(rep) => mw_wipe_reply(move rep),
+                .Err(_) => break (),
+            }
+        }
         media_jobs.close()
         std.tasks.Task.join_ok(move media_worker)
         std.sync.Sink.release(move script_ev_sink_scan)
@@ -1718,6 +1765,10 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.sync.Channel.release(move gif_downloads)
         std.sync.Sink.release(move gif_download_completion_sink)
         std.sync.Channel.release(move gif_download_completions)
+        std.sync.Sink.release(move message_job_sink)
+        std.sync.Channel.release(move message_jobs)
+        std.sync.Sink.release(move message_reply_sink)
+        std.sync.Channel.release(move message_replies)
         std.sync.Sink.release(move calendar_job_sink)
         std.sync.Channel.release(move calendar_jobs)
         std.sync.Sink.release(move calendar_reply_sink)
