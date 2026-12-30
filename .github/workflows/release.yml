@@ -1,23 +1,13 @@
-name: Release check
-# Manual check-only candidate build (workflow_dispatch). There is no
-# automatic publication: no push trigger, no release automation, no tag or
-# release creation, no publication step, and no Apple submission. The
-# Ed25519 sign step produces a `signed` workflow artifact only.
+name: Release
 on:
-  workflow_dispatch:
-    inputs:
-      channel:
-        description: Release channel (check only; publishes nothing)
-        type: choice
-        options: [check]
-        default: check
-        required: true
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-check-${{ github.ref }}
+  group: release-main
   queue: max
   cancel-in-progress: false
 
@@ -26,122 +16,45 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   plan:
-    needs: ci
-    env:
-      INPUT_CHANNEL: ${{ inputs.channel }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
     outputs:
-      channel: ${{ steps.plan.outputs.channel }}
-      version: ${{ steps.plan.outputs.version }}
+      builds: ${{ steps.plan.outputs.builds }}
     steps:
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          skip-github-pull-request: true
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
           persist-credentials: false
-      - id: plan
-        run: .github/release/plan.sh
+      - run: .github/release/plan.sh
+        id: plan
 
-  build-macos:
+  release-pr:
     needs: plan
-    runs-on: macos-26
-    env:
-      SIGIL_VERSION: ${{ needs.plan.outputs.version }}
-      CGO_ENABLED: "1"
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Set up build tools
-        uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
-        with:
-          version: "2026.12.20"
-          install_args: --locked
-      - name: Fetch dependencies
-        run: |
-          blood pkg fetch
-          git -C "$GITHUB_WORKSPACE" diff --exit-code -- package.lock
-      - name: Build and verify app package
-        id: build
-        run: |
-          mise exec -- scripts/stage-macos.sh "$GITHUB_WORKSPACE/dist"
-          (cd dist && shasum -a 256 -c SHA256SUMS)
-          codesign --verify --deep --strict dist/Sigil.app
-          echo "digest=$(shasum -a 256 dist/SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - name: Check signing safeguards
-        run: |
-          signer="$PWD/.github/release/sign-macos.sh"
-          archive="sigil-$SIGIL_VERSION-macos-arm64.zip"
-          work=$(mktemp -d)
-          cp -R dist "$work/macos"
-          cd "$work"
-          home=$(mktemp -d)
-          reject() {
-            local digest
-            digest=$(shasum -a 256 macos/SHA256SUMS | cut -d' ' -f1)
-            if env -i PATH="$PATH" HOME="$home" TMPDIR="$home/" GITHUB_OUTPUT=/dev/null \
-              VERSION="$SIGIL_VERSION" EXPECTED_DIGEST="$digest" \
-              APPLE_TEAM_ID=TESTTEAM00 SIGIL_BLOOD_MACOS=1 CHANNEL="$1" "$signer" >error.log 2>&1; then
-              echo 'Signing unexpectedly succeeded' >&2; exit 1
-            fi
-            grep -Fx "$2" error.log || { cat error.log >&2; exit 1; }
-          }
-          reject check 'Missing APPLE_CERTIFICATE_P12'
-          for channel in stable dev; do
-            reject "$channel" 'SIGIL_BLOOD_MACOS=1 requires CHANNEL=check'
-          done
-          repack() {
-            (cd macos && ditto -c -k --keepParent Sigil.app "$archive" && shasum -a 256 "$archive" > SHA256SUMS)
-          }
-          resources=macos/Sigil.app/Contents/Resources
-          touch "$resources/extra-fixture.txt"
-          repack
-          reject check 'Bundle layout mismatch'
-          rm "$resources/extra-fixture.txt"
-          ditto -c -k error.log "$resources/NOTICE"
-          repack
-          reject check 'Bundle contains a Mach-O or archive file other than Contents/MacOS/sigil: Contents/Resources/NOTICE'
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: macos
-          overwrite: true
-          path: |
-            dist/*.zip
-            dist/SHA256SUMS
-
-  sign-check:
-    needs: [ci, plan, build-macos]
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    environment: release
     permissions:
-      contents: read
-    env:
-      SIGIL_BLOOD_MACOS: "1"
-      CHANNEL: ${{ needs.plan.outputs.channel }}
-      VERSION: ${{ needs.plan.outputs.version }}
+      contents: write
+      pull-requests: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
-          persist-credentials: false
-          sparse-checkout: |
-            /.github/release/
-            /packaging/release-key.bin
-          sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: macos
-          path: macos
-      - run: .github/release/verify-artifacts.sh
-        env:
-          MACOS_DIGEST: ${{ needs.build-macos.outputs.digest }}
-      - run: .github/release/sign.sh
-        env:
-          SIGIL_UPDATE_SIGNING_KEY: ${{ secrets.SIGIL_UPDATE_SIGNING_KEY }}
-      - run: .github/release/feed.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: signed
-          overwrite: true
-          path: dist/
+          skip-github-release: true
+
+  macos:
+    name: Publish ${{ matrix.channel }}
+    needs: [ci, plan]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.builds) }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-macos.yml
+    with:
+      channel: ${{ matrix.channel }}
+      version: ${{ matrix.version }}
+      commit: ${{ matrix.ref }}
