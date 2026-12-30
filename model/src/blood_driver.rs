@@ -75,9 +75,9 @@ impl Driver {
         fs::write(home.join(".sigil-fixture"), "")
             .map_err(|e| fail("driver-home", e.to_string()))?;
         let (cfg_dir, data_dir, cache_dir) = (
-            root.path().join("xdg-config"),
-            root.path().join("xdg-data"),
-            root.path().join("xdg-cache"),
+            home.join("xdg-config"),
+            home.join("xdg-data"),
+            home.join("xdg-cache"),
         );
         for dir in [&cfg_dir, &data_dir, &cache_dir] {
             fs::create_dir_all(dir).map_err(|e| fail("driver-home", e.to_string()))?;
