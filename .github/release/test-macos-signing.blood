@@ -1,0 +1,141 @@
+// Offline check that the real sign-macos.sh keychain/signing segment fails
+// closed unless the selected identity is visible in the search list.
+// Standalone because this file sits outside package discovery (Blood tests
+// themselves can spawn bash); run from the repo root:
+//   blood run --frozen .github/release/test-macos-signing.blood
+
+priv const STUBS: str = r#"uuidgen() { echo dummy; }
+identity() {
+  printf '  %s) %s "Developer ID Application: Sigil (%s)"\n' "$1" "$2" "$APPLE_TEAM_ID"
+}
+security() {
+  case $1 in
+    list-keychains)
+      if [[ ${4:-} == -s ]]; then
+        [[ $scenario != set-fails ]] || return 1
+        shift 4
+        printf '%s\n' "$@" > search
+      elif [[ $scenario == malformed ]]; then
+        echo unquoted
+      else
+        while IFS= read -r path; do printf '    "%s"\n' "$path"; done < search
+      fi ;;
+    delete-keychain)
+      grep -Fxv -- "$2" search > remaining || true
+      mv remaining search ;;
+    find-identity)
+      if [[ $# == 5 ]]; then
+        identity 1 "$fingerprint"
+      else
+        identity 1 2222222222222222222222222222222222222222
+        if [[ $scenario != decoy-only ]] && grep -Fxq -- "$kc" search; then
+          identity 2 "$fingerprint"
+        fi
+      fi ;;
+  esac
+}
+codesign() {
+  while [[ $# -gt 1 && $1 != --sign ]]; do shift; done
+  printf '%s\n' "${2:-missing}"
+  grep -Fxq -- "$kc" search
+}
+"#
+
+priv const FINGERPRINT: str = "1111111111111111111111111111111111111111"
+
+// A missing marker gives empty halves, so a structurally changed script
+// fails this check instead of running a partial one.
+priv fn split_once(s: str, needle: str) -> (str, str) {
+    let at: u64 = s.find(needle) catch { std.NotFound { .. } => return ("", "") }
+    (s[0..at].clone(), s[at + needle.len()..s.len()].clone())
+}
+
+priv fn run_all() -> bool needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let src: str = std.sys.Fs.read_text(".github/release/sign-macos.sh")?
+    let (setup, rest) = split_once(src, "trap cleanup EXIT\n")
+    let (_, rest) = split_once(rest, "APPLE_API_ISSUER_ID:-}")
+    let (_, rest) = split_once(rest, "\n")
+    let (sign, after_sign) = split_once(rest, "\nditto -c -k --keepParent")
+    if setup.is_empty() || sign.is_empty() || after_sign.is_empty() {
+        std.sys.Stdio.write_out("FAIL could not slice sign-macos.sh at the trap, issuer, or sign boundaries\n")?
+        return false
+    }
+    let script: str = "${STUBS}${setup}trap cleanup EXIT\nentitlements_file=x.plist\napp=Sigil.app\n${sign}"
+
+    let td = std.r#test.TempDir.with_prefix("sigil-macos-signing")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root: str = std.r#test.TempDir.path(td)
+
+    let failures: u64 = 0
+    let total: u64 = 0
+    for scenario in ["visible", "decoy-only", "set-fails", "malformed"].to_vec() {
+        let visible: bool = scenario == "visible"
+        let expected_out: str = if visible { "${FINGERPRINT}\n" } else { "" }
+        let expected_err: str = match scenario {
+            "decoy-only" => "Selected Developer ID identity not found in the user keychain search list"
+            "set-fails" => "Failed to add the temporary keychain to the user keychain search list"
+            "malformed" => "Unexpected user keychain search list output"
+            _ => "",
+        }
+        // Every search list the original randomized fixture could draw:
+        // length 0..=2 over the two pool paths, repeats included.
+        for original in [
+            "",
+            "/login\n",
+            "/with space/b\n",
+            "/login\n/login\n",
+            "/login\n/with space/b\n",
+            "/with space/b\n/login\n",
+            "/with space/b\n/with space/b\n",
+        ].to_vec() {
+            total += 1
+            let case_dir: str = "${root}/case-${total}"
+            let tmp: str = "${case_dir}/tmp"
+            std.sys.Fs.make_dir_all("${case_dir}/home")?
+            std.sys.Fs.make_dir_all(tmp)?
+            std.sys.write_text("${case_dir}/home/.sigil-fixture", "")?
+            std.sys.write_text("${case_dir}/search", original)?
+
+            let cmd: std.sys.Command = std.sys.command("/bin/bash")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, script)
+            std.sys.in_dir(mut cmd, case_dir)
+            cmd.env = .Some([
+                "PATH=/usr/bin:/bin",
+                "TMPDIR=${tmp}",
+                "HOME=${case_dir}/home",
+                "scenario=${scenario}",
+                "fingerprint=${FINGERPRINT}",
+                "APPLE_TEAM_ID=ABCDE12345",
+                "APPLE_CERTIFICATE_P12=ZHVtbXk=",
+                "APPLE_CERTIFICATE_PASSWORD=dummy",
+                "APPLE_API_KEY=dummy",
+            ].to_vec())
+            std.sys.timeout(mut cmd, 30_000_000_000u64)
+            let out = std.sys.Process.run_status(cmd)?
+
+            let success: bool = out.status == std.sys.Exit.Code { code: 0 }
+            let err_ok: bool = if visible { out.stderr.is_empty() } else { out.stderr.contains(expected_err) }
+            let restored: str = std.sys.Fs.read_text("${case_dir}/search")?
+            let tmp_empty: bool = std.sys.Fs.list(tmp)?.is_empty()
+            // The codesign stub prints the identity it signs with, so any
+            // signing attempt in a failure case breaks expected_out == "".
+            let ok: bool = success == visible && out.stdout == expected_out && err_ok && restored == original && tmp_empty
+            if !ok {
+                failures += 1
+                std.sys.Stdio.write_out("FAIL case=${total} scenario=${scenario} exit-success=${success} stdout-ok=${out.stdout == expected_out}")?
+                std.sys.Stdio.write_out(" err-ok=${err_ok} restored=${restored == original} tmp-empty=${tmp_empty}\n")?
+            }
+        }
+    }
+    std.sys.Stdio.write_out("macos-signing: ${total - failures}/${total} cases passed\n")?
+    failures == 0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let ok: bool = run_all() catch {
+        std.sys.IoError { .. } => false
+        std.Malformed { .. } => false
+    }
+    if ok { 0u8 } else { 1u8 }
+}
