@@ -1,133 +1,57 @@
 namespace sigil_host
 
-// launch_desktop is never called here: spawn_io fails Denied under
-// test layers and SystemProcess is never provided. Fallback tests
-// read the fake helper's recorded calls; poll tests drive the
-// production poll_loop on Clock.Test with scripted closures.
+// No process launches here: poll tests drive the production
+// poll_loop with scripted closures on Clock.Test, launch-policy
+// tests observe the closure's actual program/argv, and launch()
+// runs only under the stock Process.Test layer, whose sealed
+// native token is None, so spawn_io fails Denied first.
 
-priv struct HelperSeen {
-    pub calls: u64 = 0
-    pub programs: Vec<str> = []
-    pub args_list: Vec<Vec<str>> = []
-    pub results: Vec<bool> = []
-    pub next: u64 = 0
-}
-
-priv layer FakeLaunchHelper(move box: std.sync.Shared<std.sync.Mutex<HelperSeen>>): LaunchHelper {
-    fn run(program: str, args: Vec<str>) -> bool {
-        std.sync.Shared.with_mutex<HelperSeen, bool>(box, |mut s: HelperSeen| {
-            s.calls += 1u64
-            s.programs.push(program.clone())
-            s.args_list.push(args.clone())
-            let scripted: bool = match s.results.get_cloned(s.next) {
-                .Some(r) => r
-                .None => false,
-            }
-            s.next += 1u64
-            scripted
-        })
-    }
-}
-
-priv fn helper_box(results: Vec<bool>) -> std.sync.Shared<std.sync.Mutex<HelperSeen>> {
-    std.sync.Shared.new_mutex<HelperSeen>(HelperSeen { results: results.clone() })
-}
-
-priv fn helper_snapshot(box: std.sync.Shared<std.sync.Mutex<HelperSeen>>) -> HelperSeen {
-    std.sync.Shared.with_mutex<HelperSeen, HelperSeen>(box, |mut s: HelperSeen| s.clone())
-}
-
-test "launch_with falls back to gtk-launch when gio fails" {
-    let box = helper_box([false, true])
-    let layer_box = box.share()
-    provide { FakeLaunchHelper(move layer_box) } {
-        assert launch_with("/usr/share/applications/org.example.Editor.desktop", "org.example.Editor")
-        let s: HelperSeen = helper_snapshot(box)
-        assert s.calls == 2u64
-        assert s.programs == ["gio", "gtk-launch"]
-        assert s.args_list == [["launch", "/usr/share/applications/org.example.Editor.desktop"], ["org.example.Editor"]]
-    }
-    std.sync.Shared.release_mutex(move box)
-}
-
-test "launch_with never runs gtk-launch after gio succeeds" {
-    let box = helper_box([true, true])
-    let layer_box = box.share()
-    provide { FakeLaunchHelper(move layer_box) } {
-        assert launch_with("/usr/share/applications/org.example.Editor.desktop", "org.example.Editor")
-        let s: HelperSeen = helper_snapshot(box)
-        assert s.calls == 1u64
-        assert s.programs == ["gio"]
-        assert s.args_list == [["launch", "/usr/share/applications/org.example.Editor.desktop"]]
-    }
-    std.sync.Shared.release_mutex(move box)
-}
-
-test "launch_with passes spaces and metacharacters as single argv entries" {
-    let box = helper_box([true])
-    let layer_box = box.share()
-    provide { FakeLaunchHelper(move layer_box) } {
-        assert launch_with("/tmp/Foo'; rm -rf ~.desktop", "my editor")
-        let s: HelperSeen = helper_snapshot(box)
-        assert s.calls == 1u64
-        assert s.args_list == [["launch", "/tmp/Foo'; rm -rf ~.desktop"]]
-    }
-    std.sync.Shared.release_mutex(move box)
-}
-
-test "launch_with reports false when both helpers fail" {
-    let box = helper_box([false, false])
-    let layer_box = box.share()
-    provide { FakeLaunchHelper(move layer_box) } {
-        assert launch_with("/usr/share/applications/org.example.Editor.desktop", "org.example.Editor") == false
-        let s: HelperSeen = helper_snapshot(box)
-        assert s.calls == 2u64
-    }
-    std.sync.Shared.release_mutex(move box)
-}
-
-test "launch_with refuses unsafe targets without running anything" {
-    let box = helper_box([true, true])
-    let layer_box = box.share()
-    provide { FakeLaunchHelper(move layer_box) } {
-        assert launch_with("", "org.example.Editor") == false
-        assert launch_with("/", "org.example.Editor") == false
-        assert launch_with("relative/Editor.desktop", "org.example.Editor") == false
-        assert launch_with("-oProxyCommand", "org.example.Editor") == false
-        assert launch_with("/tmp/a\0b.desktop", "org.example.Editor") == false
-        assert launch_with("/tmp/", "org.example.Editor") == false
-        assert launch_with("/tmp/Editor.desktop", "") == false
-        assert launch_with("/tmp/Editor.desktop", "-h") == false
-        assert launch_with("/tmp/Editor.desktop", "a/b") == false
-        assert launch_with("/tmp/Editor.desktop", "a\0b") == false
-        assert launch_with("/tmp/Editor.desktop", "a\nb") == false
-        let s: HelperSeen = helper_snapshot(box)
-        assert s.calls == 0u64
-    }
-    std.sync.Shared.release_mutex(move box)
-}
-
-test "slow helper finishes at the deadline after 10ms polls" {
+test "slow helper returns Pending at the deadline after 10ms polls" {
     provide { std.sys.Clock.Test } {
         let polls: u64 = 0u64
-        let ok: bool = poll_loop(|| {
+        let outcome: PollOutcome = poll_loop(|| {
             polls += 1u64
             PollVerdict.Running
         })
-        assert ok
+        match outcome {
+            PollOutcome.Pending => {}
+            PollOutcome.Exited { .. } => assert false
+            PollOutcome.PollFailed => assert false,
+        }
         assert polls == 100u64
         assert std.sys.Clock.Test.reading() == POLL_LIMIT_NS
     }
 }
 
-test "helper failing at 990ms finishes false before the deadline" {
+test "helper exiting successfully returns Exited, not Pending" {
     provide { std.sys.Clock.Test } {
         let polls: u64 = 0u64
-        let ok: bool = poll_loop(|| {
+        let outcome: PollOutcome = poll_loop(|| {
+            polls += 1u64
+            if polls >= 3u64 { PollVerdict.Exited { ok: true } } else { PollVerdict.Running }
+        })
+        match outcome {
+            PollOutcome.Exited { ok } => assert ok
+            PollOutcome.Pending => assert false
+            PollOutcome.PollFailed => assert false,
+        }
+        assert polls == 3u64
+        assert std.sys.Clock.Test.reading() == 20000000u64
+    }
+}
+
+test "helper failing at 990ms returns Exited false before the deadline" {
+    provide { std.sys.Clock.Test } {
+        let polls: u64 = 0u64
+        let outcome: PollOutcome = poll_loop(|| {
             polls += 1u64
             if polls >= 100u64 { PollVerdict.Exited { ok: false } } else { PollVerdict.Running }
         })
-        assert ok == false
+        match outcome {
+            PollOutcome.Exited { ok } => assert ok == false
+            PollOutcome.Pending => assert false
+            PollOutcome.PollFailed => assert false,
+        }
         assert polls == 100u64
         assert std.sys.Clock.Test.reading() == 990000000u64
     }
@@ -136,11 +60,11 @@ test "helper failing at 990ms finishes false before the deadline" {
 // The clock jumps past the deadline during the first poll. A
 // second poll would report failure, so it must never happen: if
 // poll_step polled before checking the deadline this returns
-// false with polls == 2.
-test "overshot sleep counts as launched without polling again" {
+// Exited{false} with polls == 2.
+test "overshot sleep returns Pending without polling again" {
     provide { std.sys.Clock.Test } {
         let polls: u64 = 0u64
-        let ok: bool = poll_loop(|| {
+        let outcome: PollOutcome = poll_loop(|| {
             polls += 1u64
             if polls >= 2u64 {
                 PollVerdict.Exited { ok: false }
@@ -149,9 +73,30 @@ test "overshot sleep counts as launched without polling again" {
                 PollVerdict.Running
             }
         })
-        assert ok
+        match outcome {
+            PollOutcome.Pending => {}
+            PollOutcome.Exited { .. } => assert false
+            PollOutcome.PollFailed => assert false,
+        }
         assert polls == 1u64
         assert std.sys.Clock.Test.reading() == 1205000000u64
+    }
+}
+
+test "pre-deadline poll error returns PollFailed immediately" {
+    provide { std.sys.Clock.Test } {
+        let polls: u64 = 0u64
+        let outcome: PollOutcome = poll_loop(|| {
+            polls += 1u64
+            PollVerdict.Failed
+        })
+        match outcome {
+            PollOutcome.PollFailed => {}
+            PollOutcome.Exited { .. } => assert false
+            PollOutcome.Pending => assert false,
+        }
+        assert polls == 1u64
+        assert std.sys.Clock.Test.reading() == 0u64
     }
 }
 
@@ -169,12 +114,157 @@ test "poll_step caps sleeps, shrinks near the deadline, and skips polling at it"
         polls += 1u64
         PollVerdict.Exited { ok: false }
     }) {
-        PollStep.Finish { ok } => assert ok
+        PollStep.Finish { outcome: PollOutcome.Pending } => {}
         _ => assert false,
     }
     assert polls == 0u64
     match poll_step(0u64, || PollVerdict.Failed) {
-        PollStep.Finish { ok } => assert ok == false
+        PollStep.Finish { outcome: PollOutcome.PollFailed } => {}
         _ => assert false,
+    }
+}
+
+test "launch_policy success runs gio only, with exact argv" {
+    let calls: u64 = 0u64
+    let programs: Vec<str> = []
+    let args_list: Vec<Vec<str>> = []
+    let results: Vec<bool> = [true]
+    let next: u64 = 0u64
+    let ok: bool = launch_policy(0u64, "/usr/share/applications/org.example.Editor.desktop", "org.example.Editor", |program: str, args: Vec<str>| {
+        calls += 1u64
+        programs.push(program.clone())
+        args_list.push(args.clone())
+        let scripted: bool = match results.get_cloned(next) {
+            .Some(r) => r
+            .None => false,
+        }
+        next += 1u64
+        scripted
+    })
+    assert ok
+    assert calls == 1u64
+    assert programs == ["gio"]
+    assert args_list == [["launch", "/usr/share/applications/org.example.Editor.desktop"]]
+}
+
+test "launch_policy falls back to gtk-launch on gio failure" {
+    let calls: u64 = 0u64
+    let programs: Vec<str> = []
+    let args_list: Vec<Vec<str>> = []
+    let results: Vec<bool> = [false, true]
+    let next: u64 = 0u64
+    let ok: bool = launch_policy(0u64, "/usr/share/applications/org.example.Editor.desktop", "org.example.Editor", |program: str, args: Vec<str>| {
+        calls += 1u64
+        programs.push(program.clone())
+        args_list.push(args.clone())
+        let scripted: bool = match results.get_cloned(next) {
+            .Some(r) => r
+            .None => false,
+        }
+        next += 1u64
+        scripted
+    })
+    assert ok
+    assert calls == 2u64
+    assert programs == ["gio", "gtk-launch"]
+    assert args_list == [["launch", "/usr/share/applications/org.example.Editor.desktop"], ["org.example.Editor"]]
+}
+
+test "launch_policy returns false when both helpers fail" {
+    let calls: u64 = 0u64
+    let results: Vec<bool> = [false, false]
+    let next: u64 = 0u64
+    let ok: bool = launch_policy(0u64, "/tmp/Editor.desktop", "org.example.Editor", |program: str, args: Vec<str>| {
+        let _seen_program: str = program.clone()
+        let _seen_args: Vec<str> = args.clone()
+        calls += 1u64
+        let scripted: bool = match results.get_cloned(next) {
+            .Some(r) => r
+            .None => false,
+        }
+        next += 1u64
+        scripted
+    })
+    assert ok == false
+    assert calls == 2u64
+}
+
+test "launch_policy keeps metacharacters in single argv entries" {
+    let args_list: Vec<Vec<str>> = []
+    let results: Vec<bool> = [false, true]
+    let next: u64 = 0u64
+    let ok: bool = launch_policy(0u64, "/tmp/Foo'; rm -rf ~.desktop", "my editor", |program: str, args: Vec<str>| {
+        let _seen_program: str = program.clone()
+        args_list.push(args.clone())
+        let scripted: bool = match results.get_cloned(next) {
+            .Some(r) => r
+            .None => false,
+        }
+        next += 1u64
+        scripted
+    })
+    assert ok
+    assert args_list == [["launch", "/tmp/Foo'; rm -rf ~.desktop"], ["my editor"]]
+}
+
+test "launch_policy refuses at 32 outstanding and permits at 31" {
+    let calls32: u64 = 0u64
+    let refused: bool = launch_policy(32u64, "/tmp/Editor.desktop", "org.example.Editor", |program: str, args: Vec<str>| {
+        let _seen_program: str = program.clone()
+        let _seen_args: Vec<str> = args.clone()
+        calls32 += 1u64
+        true
+    })
+    assert refused == false
+    assert calls32 == 0u64
+    let calls31: u64 = 0u64
+    let programs31: Vec<str> = []
+    let permitted: bool = launch_policy(31u64, "/tmp/Editor.desktop", "org.example.Editor", |program: str, args: Vec<str>| {
+        let _seen_args: Vec<str> = args.clone()
+        calls31 += 1u64
+        programs31.push(program.clone())
+        true
+    })
+    assert permitted
+    assert calls31 == 1u64
+    assert programs31 == ["gio"]
+    let calls_bad: u64 = 0u64
+    let bad: bool = launch_policy(0u64, "relative/Editor.desktop", "org.example.Editor", |program: str, args: Vec<str>| {
+        let _seen_program: str = program.clone()
+        let _seen_args: Vec<str> = args.clone()
+        calls_bad += 1u64
+        true
+    })
+    assert bad == false
+    assert calls_bad == 0u64
+}
+
+test "empty DesktopLaunches reaps nothing and shuts down cleanly" {
+    provide { std.sys.Process.Test } {
+        let launches: DesktopLaunches = DesktopLaunches.new()
+        assert launches.reap() == false
+        DesktopLaunches.shutdown(move launches)
+    }
+}
+
+test "launch refuses unsafe targets and retains nothing under a denied Process layer" {
+    provide { std.sys.Process.Test, std.sys.Clock.Test } {
+        let launches: DesktopLaunches = DesktopLaunches.new()
+        assert launches.launch("", "org.example.Editor") == false
+        assert launches.launch("/", "org.example.Editor") == false
+        assert launches.launch("relative/Editor.desktop", "org.example.Editor") == false
+        assert launches.launch("-oProxyCommand", "org.example.Editor") == false
+        assert launches.launch("/tmp/a\0b.desktop", "org.example.Editor") == false
+        assert launches.launch("/tmp/", "org.example.Editor") == false
+        assert launches.launch("/tmp/Editor.desktop", "") == false
+        assert launches.launch("/tmp/Editor.desktop", "-h") == false
+        assert launches.launch("/tmp/Editor.desktop", "a/b") == false
+        assert launches.launch("/tmp/Editor.desktop", "a\0b") == false
+        assert launches.launch("/tmp/Editor.desktop", "a\nb") == false
+        // Spawn is Denied under Process.Test, so even a valid
+        // target launches nothing and retains no child.
+        assert launches.launch("/usr/share/applications/org.example.Editor.desktop", "org.example.Editor") == false
+        assert launches.reap() == false
+        DesktopLaunches.shutdown(move launches)
     }
 }
