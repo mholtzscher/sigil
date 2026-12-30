@@ -396,6 +396,8 @@ mod navigation;
 #[cfg(test)]
 mod preferences;
 #[cfg(test)]
+mod processes;
+#[cfg(test)]
 mod providers;
 #[cfg(test)]
 mod quicklinks;
