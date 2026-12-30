@@ -384,6 +384,8 @@ mod calendar;
 #[cfg(test)]
 mod desktops;
 #[cfg(test)]
+mod devtools;
+#[cfg(test)]
 mod emoji;
 #[cfg(test)]
 mod github;
