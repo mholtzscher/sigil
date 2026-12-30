@@ -602,3 +602,39 @@ fn feed_etag_input_bound() {
     assert_eq!(out.code, INVALID);
     assert!(log.borrow().is_empty());
 }
+
+#[test]
+fn update_stop_abandons_blocked_work_promptly() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<()>();
+    let setter = stop.clone();
+    let driver = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        setter.store(true, Ordering::SeqCst);
+    });
+    let started = std::time::Instant::now();
+    let outcome = run_with_stop(&stop, move || {
+        let _ = rx.recv();
+        Outcome::fail(OK)
+    });
+    driver.join().unwrap();
+    drop(tx);
+    assert_eq!(outcome.code, TRANSPORT);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn update_stop_preset_never_runs_work() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let stop = AtomicBool::new(true);
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let outcome = run_with_stop(&stop, move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Outcome::fail(OK)
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.code, TRANSPORT);
+}

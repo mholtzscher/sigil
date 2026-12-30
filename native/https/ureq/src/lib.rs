@@ -23,6 +23,7 @@
 use std::io::Read as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use ureq::http::{HeaderValue, Request, Response, Uri};
 
@@ -198,16 +199,23 @@ impl Inputs<'_> {
     where
         F: FnOnce(Request<String>) -> Result<Response<ureq::Body>, ureq::Error>,
     {
-        let request = match self.prepare() {
-            Ok(request) => request,
-            Err(code) => return Outcome::fail(code),
-        };
-        let Ok(mut response) = send(request) else {
+        match self.prepare() {
+            Ok(request) => Self::finish_response(self.method, self.cap, send(request)),
+            Err(code) => Outcome::fail(code),
+        }
+    }
+
+    fn finish_response(
+        method: u32,
+        cap: usize,
+        result: Result<Response<ureq::Body>, ureq::Error>,
+    ) -> Outcome {
+        let Ok(mut response) = result else {
             return Outcome::fail(TRANSPORT);
         };
         let status = u32::from(response.status().as_u16());
         let headers = response.headers();
-        let etag = if self.method == 5 {
+        let etag = if method == 5 {
             headers
                 .get("etag")
                 .and_then(|v| v.to_str().ok())
@@ -223,17 +231,17 @@ impl Inputs<'_> {
                     .get("x-ratelimit-remaining")
                     .is_some_and(|v| v == "0"),
             ) << 1);
-        let (code, body) = if self.method == 5 && matches!(status, 304 | 404) {
+        let (code, body) = if method == 5 && matches!(status, 304 | 404) {
             // Conditional responses carry no usable body; never let
             // an over-cap 404 body masquerade as an oversize error.
             (OK, Vec::new())
-        } else if self.method == 4 {
+        } else if method == 4 {
             // Prefix fetch: the first cap bytes are the response.
             let mut bytes = Vec::new();
             match response
                 .body_mut()
                 .as_reader()
-                .take(self.cap as u64)
+                .take(cap as u64)
                 .read_to_end(&mut bytes)
             {
                 Ok(_) => (OK, bytes),
@@ -244,10 +252,10 @@ impl Inputs<'_> {
             let read = response
                 .body_mut()
                 .with_config()
-                .limit(self.cap as u64 + 1)
+                .limit(cap as u64 + 1)
                 .read_to_vec();
             match read {
-                Ok(bytes) if bytes.len() <= self.cap => (OK, bytes),
+                Ok(bytes) if bytes.len() <= cap => (OK, bytes),
                 Ok(_) | Err(ureq::Error::BodyExceedsLimit(_)) => (OVERSIZE, Vec::new()),
                 Err(_) => (TRANSPORT, Vec::new()),
             }
@@ -261,6 +269,71 @@ impl Inputs<'_> {
         }
     }
 }
+static STOP_UPDATES: AtomicBool = AtomicBool::new(false);
+
+/// Single-use process-exit signal for update methods (5/6) only:
+/// sets the flag checked by `run_with_stop`. There is deliberately
+/// no reset; live teardown calls this once on shutdown.
+#[unsafe(no_mangle)]
+pub extern "C" fn sigil_https_stop_updates() {
+    STOP_UPDATES.store(true, Ordering::SeqCst);
+}
+
+/// Runs update work on an owned thread, abandoning it promptly
+/// when `stop` is set (checked at least every 100 ms). The work
+/// closure owns its prepared request; on shutdown the thread is
+/// detached and finishes or dies with the process.
+fn run_with_stop<F>(stop: &AtomicBool, work: F) -> Outcome
+where
+    F: FnOnce() -> Outcome + Send + 'static,
+{
+    if stop.load(Ordering::SeqCst) {
+        return Outcome::fail(TRANSPORT);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .is_err()
+    {
+        return Outcome::fail(TRANSPORT);
+    }
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(outcome) => return outcome,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if stop.load(Ordering::SeqCst) {
+                    return Outcome::fail(TRANSPORT);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Outcome::fail(TRANSPORT);
+            }
+        }
+    }
+}
+
+fn update_outcome(inputs: Inputs<'_>) -> Outcome {
+    let request = match inputs.prepare() {
+        Ok(request) => request,
+        Err(code) => return Outcome::fail(code),
+    };
+    let agent = agent_with(
+        Some(Duration::from_secs(inputs.timeout_units)),
+        inputs.redirects,
+        Some(Duration::from_secs(30)),
+    );
+    let method = inputs.method;
+    let cap = inputs.cap;
+    run_with_stop(&STOP_UPDATES, move || {
+        if STOP_UPDATES.load(Ordering::SeqCst) {
+            return Outcome::fail(TRANSPORT);
+        }
+        Inputs::finish_response(method, cap, agent.run(request))
+    })
+}
+
 /// # Safety
 /// `ptr` must be readable for `len` bytes for the returned lifetime, or
 /// null iff `len == 0`; `len` must not exceed `isize::MAX`.
@@ -403,16 +476,13 @@ pub unsafe extern "C" fn sigil_https_request(
                         .timeout_global(Some(Duration::from_millis(timeout_ms)))
                         .run()
                 })
+            } else if matches!(inputs.method, 5 | 6) {
+                update_outcome(inputs)
             } else {
-                let connect = if matches!(inputs.method, 5 | 6) {
-                    Some(Duration::from_secs(30))
-                } else {
-                    None
-                };
                 let agent = agent_with(
                     Some(Duration::from_secs(inputs.timeout_units)),
                     inputs.redirects,
-                    connect,
+                    None,
                 );
                 inputs.execute(|request| agent.run(request))
             };
