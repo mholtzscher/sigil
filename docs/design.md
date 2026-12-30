@@ -1205,3 +1205,41 @@ Opening a destination rechecks the root view, streamer mode, active instance, ac
 destination key, and time. The shell opens the destination URL once and hides on success. Failure shows
 only "Couldn't open meeting". Sigil never logs event data or records meeting usage. See the
 [Calendar specification](../specs/calendar-quick-join.md) for link formats and occurrence identity.
+
+## Native Blood application
+
+Earlier sections govern plugin behavior, search/ranking, frecency, settings, themes,
+clipboard capture, streamer mode, and update staging; this section adds the native-only
+rules for the Blood app under `native/`.
+
+- **Stock Blood, separate workspace.** Pin stock Blood 0.0.26 and prefer stock panel
+  APIs (`set_panel_origin`, `panel_has_key_focus`, hotkey registration). Add a thin
+  native binding only for a recorded stock gap (app discovery/open, macOS paste checks);
+  no fork or other launcher's UI, with adaptations credited in `native/host/NOTICE`.
+  Unsupported capabilities fail closed with the existing HUD/error text.
+- **Platforms.** Apple Silicon macOS 15.0+ and Linux x64 on Debian 12 (no lower macOS,
+  no raised Linux floor without separate approval); Calendar stays macOS-only. Linux is
+  X11-native; Wayland shortcuts use the portal. A failed macOS registration leaves the
+  panel hidden and is reported. On Linux, a failed grab or unavailable portal loses only
+  the shortcut — manual launch stays available. Linux paste is copy-only.
+- **Launcher ordering, intent, and focus.** Each edit or catalog refresh takes a fresh
+  generation; stale or hidden replies drop. Edits defer actions, catalog refresh does
+  not: pending Enter/shortcut intent is consumed once on the next current reply (no hit,
+  no launch), selection is kept by `ItemRef`, and the displayed query is never rewritten.
+  Showing focuses the query top-centre on the pointer's display without activating Sigil;
+  Escape/blur hide without activation, and opening an app never forces focus back.
+- **Recording, privacy, and paste.** Earlier frecency gates hold: sensitive hits record
+  nothing; streamer/suggested record global usage only. Clipboard incognito entries stay
+  in memory only (see clipboard section). macOS paste rechecks destination and clipboard
+  revision before Cmd+V, cancels on change, falls back to copy+HUD without Accessibility,
+  and never reactivates the old process to force focus back. IDs, TOML/JSON/SQLite
+  formats, Keychain accounts, privacy flags, and shortcuts stay compatible both ways.
+- **Signed updates.** Downloaded bytes are verified — size, SHA-256, then Ed25519 under
+  the fixed release key — before staging (see “Releases and updates”). A failed check or
+  download preserves the last offer; starting a restart takes the staged offer, so a
+  failed restart does not restore it and a fresh fetch is rescheduled instead.
+- **Cutover, rollback, publication.** After parity on both platforms and all 11 plugins,
+  switching needs separate approval and is manual and single-owner: quit Rune, back up
+  the profile stopped, start Blood — never both at once. Rollback quits Blood and restarts
+  the last Rune build. No publication, channel change, live-data change, or migration
+  (automatic or via a transitional updater/legacy feed) without separate authorization.
