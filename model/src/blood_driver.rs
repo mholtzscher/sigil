@@ -413,4 +413,5 @@ mod registry;
 mod scripts;
 #[cfg(test)]
 mod settings;
+#[cfg(test)]
 mod updates;
