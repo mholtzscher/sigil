@@ -223,7 +223,8 @@ int64_t sigil_calendar_events(int64_t from, int64_t until, uint8_t *out, uint64_
                             @"end": @((int64_t)[event.endDate timeIntervalSince1970]),
                             @"title": title != nil ? title : @"",
                             @"all_day": @(event.isAllDay),
-                            @"cancelled": @(event.status == EKEventStatusCanceled),
+                            // Boxing a C comparison yields an integer, not a JSON boolean.
+                            @"cancelled": event.status == EKEventStatusCanceled ? @YES : @NO,
                             @"declined": @(declined),
                             @"url": sigil_cal_string_or_null(url),
                             @"location": sigil_cal_string_or_null(location),
