@@ -1,17 +1,15 @@
 namespace sigil
 
-// Caller-side live helpers for the upcoming runner (live.blood):
-// they adapt the existing Panel presenter and worker channels
-// without a new worker, protocol, queue type or Panel fields.
-// The runner retains one bounded(1) job channel + sink and one
-// reply channel; these helpers consume form submits exactly
-// once, report the active pending ticket for heartbeat/stale
-// decisions, drain stale queued work only when nothing is
-// pending, and apply replies until at most one copy effect is
-// produced for the runner to execute. No file is read on the UI
-// path (the configured SSH path is derived from the parsed
-// Config value only), and no clipboard/history input is
-// scheduled here.
+// Caller-side live helpers for the runner: form-submit consumption,
+// pending-ticket reporting, stale queued-work/reply draining with
+// message_expected accounting, reply draining (at most one copy
+// effect), and the one-shot clipboard read queue/delivery below.
+// No file is read on the UI path; the configured SSH path comes
+// from the parsed Config only.
+
+priv fn mv_release_expected(mut p: Panel) {
+    p.message_expected = p.message_expected.saturating_sub(1u64)
+}
 
 /// Consume the exact top message form's pending submit (once)
 /// and queue its job. The configured SSH path is derived from
@@ -49,37 +47,70 @@ pub fn Panel.message_pending_ticket(p: Panel) -> Option<MessageTicket> {
 
 /// Invalidate stale queued work when nothing is pending: drain
 /// and wipe every unstarted job (they can never run) and wipe
-/// every buffered reply. A fresh live job (pending ticket
+/// every buffered reply, releasing one expectation per drained
+/// job and per received reply. A fresh live job (pending ticket
 /// present) is never touched. Running work may still finish;
-/// the runner closes both sinks before joining.
+/// the runner closes both sinks before joining. A closed reply
+/// lane resets the count to zero (no reply can ever arrive).
 pub fn Panel.message_drain_stale(mut p: Panel, jobs: std.sync.Channel<MessageJob>, replies: std.sync.Channel<MessageReply>) {
     if p.message_pending_ticket().is_some() {
         return
     }
-    mw_drain_jobs(jobs)
+    let drained: u64 = mw_drain_jobs(jobs)
+    p.message_expected = p.message_expected.saturating_sub(drained)
     loop {
         match replies.try_recv() {
-            .Ok(reply) => mw_wipe_reply(move reply),
-            .Err(_) => break (),
+            .Ok(reply) => {
+                mv_release_expected(mut p)
+                mw_wipe_reply(move reply)
+            }
+            .Err(e) => {
+                if e is .Closed {
+                    p.message_expected = 0u64
+                }
+                break ()
+            }
         }
     }
 }
 
 /// Drain buffered replies through the presenter until the queue
 /// empties or one matching copy effect is produced (returned
-/// for the runner to execute; at most one per call). Stale
+/// for the runner to execute; at most one per call). Each
+/// received reply releases one expectation before applying (so
+/// followup jobs queued by an apply stay counted); stale
 /// replies are wiped inside apply_message_reply without a
-/// rebuild, and draining continues past them.
+/// rebuild, and draining continues past them. A closed lane
+/// resets the count to zero and abandons + re-presents any
+/// stranded pending flow instead of waiting forever; an empty
+/// lane changes nothing.
 pub fn Panel.drain_message_replies(mut p: Panel, sink: std.sync.Sink<MessageJob>, replies: std.sync.Channel<MessageReply>) -> Option<sigil_core.launcher.Effect> {
     loop {
         match replies.try_recv() {
             .Ok(reply) => {
+                mv_release_expected(mut p)
                 match p.apply_message_reply(sink, move reply) {
                     .Some(effect) => return .Some(effect),
                     .None => {}
                 }
             }
-            .Err(_) => return .None,
+            .Err(e) => {
+                if e is .Empty {
+                    return .None
+                }
+                p.message_expected = 0u64
+                if p.message_pending_ticket().is_some() {
+                    match mv_take_flow(mut p) {
+                        .Some(flow) => {
+                            flow.abandon_pending()
+                            mv_put_flow(mut p, move flow)
+                            p.present_message()
+                        }
+                        .None => {}
+                    }
+                }
+                return .None
+            }
         }
     }
 }
