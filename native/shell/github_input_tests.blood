@@ -102,7 +102,7 @@ test "non-github globals keep prior semantics through live_input" {
         assert gh_send(mut r, mut panel, .Global(4u32))
         assert !panel.launcher.visible()
         assert panel.frames.is_empty()
-        assert panel.github_global_pending.is_none()
+        assert panel.provider_global_pending.is_none()
         assert gh_send(mut r, mut panel, .Global(2u32))
         assert panel.desktop_requests == [DesktopRequest.OpenSettings]
         assert gh_send(mut r, mut panel, .Global(3u32))
@@ -139,9 +139,9 @@ test "github hotkey during pending startup replays on the last ack only" {
         assert gh_send(mut r, mut panel, .Global(11u32))
         assert !panel.launcher.visible()
         assert panel.frames.is_empty()
-        assert panel.github_global_pending.is_some()
-        match panel.github_global_pending {
-            .Some(ticket) => assert ticket.id == 11u32
+        assert panel.provider_global_pending.is_some()
+        match panel.provider_global_pending {
+            .Some(ticket) => assert ticket.provider == .Github && ticket.id == 11u32
             .None => assert false
         }
         let changed: bool = apply_github_ack(mut panel, mut r, .Some(host.clone()), false)
@@ -152,8 +152,8 @@ test "github hotkey during pending startup replays on the last ack only" {
         assert panel.frames[0].github_command == .Some("repos")
         assert panel.place_pending
         assert panel.pending.is_none()
-        assert panel.github_global_pending.is_none()
-        assert !replay_github_global(mut panel, mut r)
+        assert panel.provider_global_pending.is_none()
+        assert !replay_provider_global(mut panel, mut r, .Github)
         assert panel.depth() == 1u64
     }
     std.sync.Sink.release(move sink)
@@ -176,14 +176,14 @@ test "deferred github hotkey is rejected after edit dismissal stale binding and 
         request_github(mut edited, mut r, sink, true)
         gh_next(mut r, mut edited)
         assert gh_send(mut r, mut edited, .Global(11u32))
-        assert edited.github_global_pending.is_some()
+        assert edited.provider_global_pending.is_some()
         assert gh_send(mut r, mut edited, .Edit("bet"))
         let _c1: bool = apply_github_ack(mut edited, mut r, .Some(host.clone()), false)
         assert edited.github.is_some()
         assert edited.frames.is_empty()
         assert edited.launcher.visible()
         assert edited.launcher.query() == "bet"
-        assert edited.github_global_pending.is_none()
+        assert edited.provider_global_pending.is_none()
         // Intervening dismissal rejects the replay.
         let dismissed: Panel = Panel.new()
         let _shown2: Option<sigil_core.launcher.SearchRequest> = dismissed.launcher.show()
@@ -196,7 +196,7 @@ test "deferred github hotkey is rejected after edit dismissal stale binding and 
         let _c2: bool = apply_github_ack(mut dismissed, mut r, .Some(host.clone()), false)
         assert dismissed.frames.is_empty()
         assert !dismissed.launcher.visible()
-        assert dismissed.github_global_pending.is_none()
+        assert dismissed.provider_global_pending.is_none()
         // A binding removed before the ack never replays.
         let stale: Panel = Panel.new()
         gh_bind(mut stale, 11u32, "github", "repos")
@@ -208,7 +208,7 @@ test "deferred github hotkey is rejected after edit dismissal stale binding and 
         assert stale.github.is_some()
         assert stale.frames.is_empty()
         assert !stale.launcher.visible()
-        assert stale.github_global_pending.is_none()
+        assert stale.provider_global_pending.is_none()
         // Disable before the ack clears the press; the superseded
         // enable ack must not resurrect anything.
         let disabled: Panel = Panel.new()
@@ -217,7 +217,7 @@ test "deferred github hotkey is rejected after edit dismissal stale binding and 
         gh_next(mut r, mut disabled)
         assert gh_send(mut r, mut disabled, .Global(11u32))
         request_github(mut disabled, mut r, sink, false)
-        assert disabled.github_global_pending.is_none()
+        assert disabled.provider_global_pending.is_none()
         assert disabled.github_pending == 2u64
         let _c4: bool = apply_github_ack(mut disabled, mut r, .Some(host.clone()), false)
         assert disabled.github.is_none()
@@ -230,4 +230,170 @@ test "deferred github hotkey is rejected after edit dismissal stale binding and 
     }
     std.sync.Sink.release(move sink)
     std.sync.Channel.release(move requests)
+}
+
+priv fn aw_shown(move host: sigil_core.launcher.Host, move catalog: Option<sigil_aws.Catalog>) -> Panel {
+    let s: Panel = Panel.new()
+    let _req: Option<sigil_core.launcher.SearchRequest> = s.launcher.show()
+    let session: AwsSession = AwsSession.new(host.clone(), .Some(aws_portal()))
+    match catalog {
+        .Some(cat) => {
+            let _loaded: Option<u64> = session.catalog(host.clone(), .None, .Some(cat))
+        }
+        .None => {}
+    }
+    s.aws_portal = .Some(aws_portal())
+    s.aws = .Some(session)
+    s
+}
+
+test "aws hotkey opens fresh above clean root and sync hotkey begins the job" {
+    let .Some((first, _second)) = aws_hosts() else { assert false; return }
+    let panel: Panel = aw_shown(first.clone(), .Some(aws_sample_catalog(10i64)))
+    gh_bind(mut panel, 21u32, "aws", "environments")
+    gh_bind(mut panel, 22u32, "aws", "sync")
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        gh_next(mut r, mut panel)
+        assert gh_send(mut r, mut panel, .Global(21u32))
+        assert panel.launcher.visible()
+        assert panel.depth() == 1u64
+        assert panel.frames[0].title == "AWS Environments"
+        match panel.aws {
+            .Some(sess) => assert sess.viewed_frame == .Some(panel.frames[0].id)
+            .None => assert false
+        }
+        assert aws_view_has_title(panel, "Prod")
+        assert panel.aws_job.is_none()
+        assert panel.provider_global_pending.is_none()
+        assert gh_send(mut r, mut panel, .Global(22u32))
+        assert panel.depth() == 1u64
+        assert panel.frames[0].title == "Sync AWS Environments"
+        match panel.aws_job {
+            .Some(.Run { host: h, id: run_id, portal }) => {
+                assert h == first
+                assert run_id == 1u64
+                assert portal == aws_portal()
+            }
+            _ => assert false
+        }
+        match panel.aws {
+            .Some(sess) => assert sess.snapshot.phase == .Starting
+            .None => assert false
+        }
+        assert aws_view_has_title(panel, "Starting AWS sign-in…")
+        assert !aws_view_has_title(panel, "Sync AWS Environments")
+    }
+}
+
+test "deferred aws hotkey survives github ack and drop until its own ack" {
+    let .Some((first, _second)) = aws_hosts() else { assert false; return }
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        gh_bind(mut panel, 21u32, "aws", "environments")
+        panel.aws_pending = 1u64
+        gh_next(mut r, mut panel)
+        assert gh_send(mut r, mut panel, .Global(21u32))
+        assert panel.frames.is_empty()
+        match panel.provider_global_pending {
+            .Some(ticket) => assert ticket.provider == .Aws && ticket.id == 21u32
+            .None => assert false
+        }
+        assert !replay_provider_global(mut panel, mut r, .Github)
+        assert panel.provider_global_pending.is_some()
+        assert !drop_provider_global(mut panel, .Github)
+        assert panel.provider_global_pending.is_some()
+        panel.aws = .Some(AwsSession.new(first.clone(), .Some(aws_portal())))
+        assert replay_provider_global(mut panel, mut r, .Aws)
+        assert panel.depth() == 1u64
+        assert panel.provider_global_pending.is_none()
+        match panel.aws {
+            .Some(sess) => assert sess.viewed_frame == .Some(panel.frames[0].id)
+            .None => assert false
+        }
+        assert !replay_provider_global(mut panel, mut r, .Aws)
+    }
+}
+
+test "deferred github hotkey survives aws ack and drop until its own ack" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        gh_bind(mut panel, 11u32, "github", "repos")
+        panel.github_pending = 1u64
+        gh_next(mut r, mut panel)
+        assert gh_send(mut r, mut panel, .Global(11u32))
+        match panel.provider_global_pending {
+            .Some(ticket) => assert ticket.provider == .Github && ticket.id == 11u32
+            .None => assert false
+        }
+        assert !replay_provider_global(mut panel, mut r, .Aws)
+        assert panel.provider_global_pending.is_some()
+        assert !drop_provider_global(mut panel, .Aws)
+        assert panel.provider_global_pending.is_some()
+        panel.github = .Some(GitHubSession { host: host.clone(), state: .NoToken })
+        assert replay_provider_global(mut panel, mut r, .Github)
+        assert panel.depth() == 1u64
+        assert panel.frames[0].github_command == .Some("repos")
+        assert panel.provider_global_pending.is_none()
+    }
+}
+
+test "deferred aws hotkey is rejected after rebind to github and after edit" {
+    let .Some((first, _second)) = aws_hosts() else { assert false; return }
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let rebound: Panel = Panel.new()
+        gh_bind(mut rebound, 21u32, "aws", "environments")
+        rebound.aws_pending = 1u64
+        gh_next(mut r, mut rebound)
+        assert gh_send(mut r, mut rebound, .Global(21u32))
+        assert rebound.provider_global_pending.is_some()
+        rebound.bindings.active = [ActiveBinding { owner: cmd("github", "repos"), shortcut: spec_shortcut("ctrl+g"), id: 21u32 }]
+        rebound.aws = .Some(AwsSession.new(first.clone(), .Some(aws_portal())))
+        assert !replay_provider_global(mut rebound, mut r, .Aws)
+        assert rebound.frames.is_empty()
+        assert rebound.provider_global_pending.is_none()
+        let edited: Panel = Panel.new()
+        let _shown: Option<sigil_core.launcher.SearchRequest> = edited.launcher.show()
+        gh_bind(mut edited, 21u32, "aws", "environments")
+        edited.aws_pending = 1u64
+        gh_next(mut r, mut edited)
+        assert gh_send(mut r, mut edited, .Global(21u32))
+        assert edited.provider_global_pending.is_some()
+        assert gh_send(mut r, mut edited, .Edit("prod"))
+        edited.aws = .Some(AwsSession.new(first.clone(), .Some(aws_portal())))
+        assert !replay_provider_global(mut edited, mut r, .Aws)
+        assert edited.frames.is_empty()
+        assert edited.provider_global_pending.is_none()
+    }
+}
+
+test "aws edit refreshes the bound frame in the same live_input turn" {
+    let .Some((first, _second)) = aws_hosts() else { assert false; return }
+    let panel: Panel = aw_shown(first.clone(), .Some(aws_view_two_env_catalog()))
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        assert open_aws(mut panel, "environments", "")
+        assert aws_view_has_title(panel, "Dev") && aws_view_has_title(panel, "Prod")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        gh_next(mut r, mut panel)
+        assert gh_send(mut r, mut panel, .Edit("dev"))
+        assert panel.launcher.query() == "dev"
+        assert aws_view_has_title(panel, "Dev")
+        assert !aws_view_has_title(panel, "Prod")
+        assert panel.depth() == 1u64
+    }
 }

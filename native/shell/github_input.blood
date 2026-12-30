@@ -1,11 +1,11 @@
 namespace sigil
 
-// Live GitHub routing for the update callback and root activations.
+// Live provider (GitHub/AWS) routing for the update callback and root activations.
 // Needs Nucleo; call only from inline closures in Nucleo contexts.
 
 priv fn live_input(mut s: Panel, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sigil_core.launcher.Nucleo } {
     if msg is .Global(id) {
-        if route_github_global(mut s, id, mut cmds) {
+        if route_provider_global(mut s, id, mut cmds) {
             return
         }
     }
@@ -13,29 +13,29 @@ priv fn live_input(mut s: Panel, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { 
     live_on(mut s, move msg, mut cmds)
     if s.query_rev != before_rev {
         let _refreshed: bool = refresh_github(mut s)
-    }
-}
-
-priv fn github_global_command(s: Panel, id: u32) -> Option<str> {
-    let .Some(active) = s.bindings.binding_for_id(id) else { return .None }
-    match active.owner {
-        .Some(cmd) => {
-            if cmd.plugin == "github" && (cmd.command == "repos" || cmd.command == "prs") {
-                return .Some(cmd.command.clone())
-            }
-            .None
-        }
-        .None => .None
+        let _refreshed_aws: bool = refresh_aws(mut s)
     }
 }
 
 // Fresh open above a clean root; untouched panel when it cannot open.
-priv fn open_github_fresh(mut s: Panel, command: str) -> bool needs { sigil_core.launcher.Nucleo } {
+priv fn open_provider_fresh(mut s: Panel, provider: ProviderId, command: str) -> bool needs { sigil_core.launcher.Nucleo } {
     let ready: bool = false
-    if s.github is .Some(session) {
-        if sigil_core.launcher.Host.plugin(session.host) == "github" && github_title(command).is_some() {
-            ready = true
+    match provider {
+        .Github => {
+            if s.github is .Some(session) {
+                if sigil_core.launcher.Host.plugin(session.host) == "github" && github_title(command).is_some() {
+                    ready = true
+                }
+            }
         }
+        .Aws => {
+            if s.aws is .Some(session) {
+                if sigil_core.launcher.Host.plugin(session.host) == "aws" && aws_title(command).is_some() {
+                    ready = true
+                }
+            }
+        }
+        .Gif => {}
     }
     if !ready {
         return false
@@ -43,38 +43,94 @@ priv fn open_github_fresh(mut s: Panel, command: str) -> bool needs { sigil_core
     hide_panel(mut s)
     s.pending_activation = .None
     show_panel(mut s)
-    open_github(mut s, command, "")
+    match provider {
+        .Github => open_github(mut s, command, "")
+        .Aws => open_aws(mut s, command, "")
+        .Gif => false
+    }
+}
+priv fn provider_global_command(s: Panel, id: u32) -> Option<(ProviderId, str)> {
+    let .Some(active) = s.bindings.binding_for_id(id) else { return .None }
+    match active.owner {
+        .Some(cmd) => {
+            if cmd.plugin == "github" && github_title(cmd.command).is_some() {
+                return .Some((.Github, cmd.command.clone()))
+            }
+            if cmd.plugin == "aws" && aws_title(cmd.command).is_some() {
+                return .Some((.Aws, cmd.command.clone()))
+            }
+            .None
+        }
+        .None => .None
+    }
 }
 
-// True only for a live github/repos|prs binding: open now when a
-// session is installed, else stamp the press for the startup ack.
-priv fn route_github_global(mut s: Panel, id: u32, mut cmds: ui.Cmds<Msg>) -> bool needs { sigil_core.launcher.Nucleo } {
-    let .Some(command) = github_global_command(s, id) else { return false }
-    if s.github.is_some() {
-        s.github_global_pending = .None
-        let _opened: bool = open_github_fresh(mut s, command)
-    } else if s.github_pending > 0u64 {
-        s.github_global_pending = .Some(GitHubGlobalPending { id: id, generation: s.launcher.generation(), revision: s.query_rev })
+priv fn provider_session_installed(s: Panel, provider: ProviderId) -> bool {
+    match provider {
+        .Github => s.github.is_some()
+        .Aws => s.aws.is_some()
+        .Gif => false
+    }
+}
+
+priv fn provider_startup_pending(s: Panel, provider: ProviderId) -> bool {
+    match provider {
+        .Github => s.github_pending > 0u64
+        .Aws => s.aws_pending > 0u64
+        .Gif => false
+    }
+}
+
+// True only for a live GitHub or AWS manifest-command binding:
+// open now when that provider's session is installed,
+// else stamp the press for its startup ack. The one ticket slot
+// holds the latest routed press.
+priv fn route_provider_global(mut s: Panel, id: u32, mut cmds: ui.Cmds<Msg>) -> bool needs { sigil_core.launcher.Nucleo } {
+    let .Some((provider, command)) = provider_global_command(s, id) else { return false }
+    if provider_session_installed(s, provider) {
+        s.provider_global_pending = .None
+        let _opened: bool = open_provider_fresh(mut s, provider, command)
+    } else if provider_startup_pending(s, provider) {
+        s.provider_global_pending = .Some(ProviderGlobalPending { provider: provider, id: id, generation: s.launcher.generation(), revision: s.query_rev })
     }
     focus_launcher(s, mut cmds)
     true
 }
 
-// Replay a deferred press once the startup ack installs the
-// session; the ticket is consumed whatever the verdict.
-priv fn replay_github_global(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) -> bool needs { ui.WindowHost, sigil_core.launcher.Nucleo } {
-    let .Some(ticket) = std.mem.replace(mut s.github_global_pending, .None) else { return false }
+// Drops the deferred ticket only when it belongs to `provider`;
+// another provider's ack or retirement never clears it.
+priv fn drop_provider_global(mut s: Panel, provider: ProviderId) -> bool {
+    let .Some(ticket) = s.provider_global_pending else { return false }
+    if ticket.provider != provider {
+        return false
+    }
+    s.provider_global_pending = .None
+    true
+}
+
+// Replay a deferred press once its provider's startup ack installs
+// the session. Another provider's ack leaves the ticket untouched;
+// the owning ack consumes it whatever the verdict, resolving the
+// current binding so a rebind or intervening edit rejects.
+priv fn replay_provider_global(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, provider: ProviderId) -> bool needs { ui.WindowHost, sigil_core.launcher.Nucleo } {
+    let .Some(ticket) = s.provider_global_pending else { return false }
+    if ticket.provider != provider {
+        return false
+    }
+    let .Some(ticket) = std.mem.replace(mut s.provider_global_pending, .None) else { return false }
     if s.launcher.generation() != ticket.generation || s.query_rev != ticket.revision {
         return false
     }
-    let .Some(command) = github_global_command(s, ticket.id) else { return false }
-    if !open_github_fresh(mut s, command) {
+    let .Some((current, command)) = provider_global_command(s, ticket.id) else { return false }
+    if current != provider {
+        return false
+    }
+    if !open_provider_fresh(mut s, provider, command) {
         return false
     }
     let _foc: bool = r.send(mut s, .Launcher, .Poll, focus_only)
     true
 }
-
 priv fn github_root(mut s: Panel, a: sigil_core.launcher.Activation) -> bool needs { sigil_core.launcher.Nucleo } {
     if !s.launcher.visible() || !s.frames.is_empty() || a.origin.is_some() || a.frame != 0u64 || a.hit.item.id.plugin != "github" {
         return false
