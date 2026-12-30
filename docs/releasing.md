@@ -62,15 +62,6 @@ that flag set, the signing scripts require `CHANNEL=check` and refuse
 Stable or Dev. `release.yml` does not set the flag; `blood-macos.yml`
 sets it together with `CHANNEL=check`.
 
-On macOS only, run the signing test locally from the repo root:
-
-```sh
-blood run --frozen .github/release/test-macos-signing.blood
-```
-
-It runs the signing logic against stubs in an isolated home. It does
-no real signing or notarization.
-
 Local staging with `scripts/stage-macos.sh` is a third, purely
 local path: it produces an ad-hoc signed bundle and zip on your
 machine. It does not notarize, submit, or publish anything.

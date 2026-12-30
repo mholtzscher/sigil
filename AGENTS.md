@@ -25,13 +25,7 @@ blood build --frozen --release sigil.driver.main -o "$OUT/sigil-driver"
 blood test --frozen --engine native --all-reaching --timeout 60
 ```
 
-On macOS only, also run the signing test:
-
-```sh
-blood run --frozen .github/release/test-macos-signing.blood
-```
-
-`$OUT` must be an empty absolute directory outside the worktree. CI runs these on macOS and Linux; on macOS it also runs the signing test above and `scripts/stage-macos.sh "$OUT/mac"` (ad-hoc signing checks only — never install, notarize, publish, or launch the staged app in checks).
+`$OUT` must be an empty absolute directory outside the worktree. CI runs these on macOS and Linux; on macOS it also runs `scripts/stage-macos.sh "$OUT/mac"` (ad-hoc signing checks only — never install, notarize, publish, or launch the staged app in checks).
 
 ## Test with seeded properties and models
 
