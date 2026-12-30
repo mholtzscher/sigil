@@ -3,7 +3,8 @@ namespace sigil
 // Bounded preview decode for clipboard images: encoded bytes and decoded
 // rasters are capped before allocation, only PNG/JPEG are accepted, and
 // the result fits the presentation edge (96 thumbnail, 1024 display)
-// without upscaling. Url sources are never fetched here.
+// without upscaling. Url sources are never fetched here; GIF remote
+// keys below are identifiers only, for the GIF-owned fetch path.
 
 priv const PREVIEW_MAX_BYTES: u64 = 25 * 1024 * 1024
 priv const PREVIEW_MAX_PIXELS: u64 = 16_777_216
@@ -93,12 +94,14 @@ priv const PREVIEW_CACHE_MAX_ENTRIES: u64 = 64
 pub enum PreviewKey {
     Bytes { id: u64, edge: u64 }
     File { path: str, edge: u64 }
+    Remote { url: str, edge: u64 }
 }
 
 pub fn PreviewKey.edge(k: PreviewKey) -> u64 {
     match k {
         .Bytes { edge, .. } => edge
         .File { edge, .. } => edge
+        .Remote { edge, .. } => edge
     }
 }
 
@@ -106,6 +109,25 @@ priv fn preview_key_clone(k: PreviewKey) -> PreviewKey {
     match k {
         .Bytes { id, edge } => .Bytes { id: id, edge: edge }
         .File { path, edge } => .File { path: path.clone(), edge: edge }
+        .Remote { url, edge } => .Remote { url: url.clone(), edge: edge }
+    }
+}
+
+// The only way a Url source becomes a preview key: https GIF
+// previews, keyed by URL. preview_key_of below still rejects Url
+// outright, and nothing here fetches.
+pub fn preview_gif_remote_key(url: str, edge: u64) -> Option<PreviewKey> {
+    if url.starts_with("https://") {
+        .Some(.Remote { url: url.clone(), edge: edge })
+    } else {
+        .None
+    }
+}
+
+pub fn preview_gif_key_of(src: sigil_core.launcher.ImageSrc, edge: u64) -> Option<PreviewKey> {
+    match src {
+        .Url(url) => preview_gif_remote_key(url, edge)
+        _ => .None
     }
 }
 
@@ -147,6 +169,19 @@ pub enum PreviewEntry {
 pub struct PreviewCacheEntry {
     pub key: PreviewKey
     pub entry: PreviewEntry
+    pub playback: Option<PreviewPlayback> = .None
+}
+
+priv fn preview_entry_bytes(e: PreviewCacheEntry) -> u64 {
+    let uploaded: u64 = match e.entry {
+        .Ready(pi) => preview_account(pi)
+        .Failed => 0u64
+    }
+    let decoded: u64 = match e.playback {
+        .Some(pb) => pb.anim.decoded_bytes
+        .None => 0u64
+    }
+    std.u64.saturating_add(uploaded, decoded)
 }
 
 pub struct PreviewCache {
@@ -188,27 +223,15 @@ pub fn PreviewCache.cached(c: PreviewCache, key: PreviewKey) -> Option<PreviewIm
     }
 }
 
-priv fn preview_entry_clone(e: PreviewCacheEntry) -> PreviewCacheEntry {
-    match e.entry {
-        .Ready(pi) => PreviewCacheEntry { key: preview_key_clone(e.key), entry: .Ready(pi) }
-        .Failed => PreviewCacheEntry { key: preview_key_clone(e.key), entry: .Failed }
-    }
-}
-
-priv fn PreviewCache.touch(mut c: PreviewCache, key: PreviewKey) {
+priv fn preview_cache_touch(mut c: PreviewCache, key: PreviewKey) {
     let .Some(at) = preview_cache_index(c, key) else { return }
-    let ent: PreviewCacheEntry = preview_entry_clone(c.entries[at])
-    let kept: Vec<PreviewCacheEntry> = []
-    for i in 0..c.entries.len() {
-        if i != at {
-            kept.push(preview_entry_clone(c.entries[i]))
-        }
+    match try c.entries.remove(at) {
+        .Ok(ent) => c.entries.push(ent)
+        .Err(_) => {}
     }
-    kept.push(ent)
-    c.entries = move kept
 }
 
-priv fn PreviewCache.evict(mut c: PreviewCache, keep: [PreviewKey]) {
+priv fn preview_cache_evict(mut c: PreviewCache, keep: [PreviewKey]) {
     while c.bytes > c.max_bytes || c.entries.len() > c.max_entries {
         let victim: Option<u64> = .None
         for i in 0..c.entries.len() {
@@ -218,20 +241,19 @@ priv fn PreviewCache.evict(mut c: PreviewCache, keep: [PreviewKey]) {
             }
         }
         let .Some(at) = victim else { return }
-        let ent: PreviewCacheEntry = preview_entry_clone(c.entries[at])
-        let kept: Vec<PreviewCacheEntry> = []
-        for i in 0..c.entries.len() {
-            if i != at {
-                kept.push(preview_entry_clone(c.entries[i]))
-            }
+        let ent: PreviewCacheEntry = match try c.entries.remove(at) {
+            .Ok(e) => e
+            .Err(_) => return
         }
-        c.entries = move kept
+        let accounted: u64 = preview_entry_bytes(ent)
         match ent.entry {
             .Ready(pi) => {
-                c.bytes -= preview_account(pi)
+                c.bytes -= accounted
                 c.releases.push(pi.id)
             }
-            .Failed => {}
+            .Failed => {
+                c.bytes -= accounted
+            }
         }
     }
 }
@@ -245,21 +267,21 @@ pub fn PreviewCache.drain_releases(mut c: PreviewCache, mut sh: ui.Window) needs
 
 pub fn PreviewCache.put_ready(mut c: PreviewCache, key: PreviewKey, pi: PreviewImage, keep: [PreviewKey]) {
     if c.has(key) {
-        c.touch(key)
+        preview_cache_touch(mut c, key)
         return
     }
     c.bytes += preview_account(pi)
     c.entries.push(PreviewCacheEntry { key: preview_key_clone(key), entry: .Ready(pi) })
-    c.evict(keep)
+    preview_cache_evict(mut c, keep)
 }
 
 pub fn PreviewCache.put_failed(mut c: PreviewCache, key: PreviewKey, keep: [PreviewKey]) {
     if c.has(key) {
-        c.touch(key)
+        preview_cache_touch(mut c, key)
         return
     }
     c.entries.push(PreviewCacheEntry { key: preview_key_clone(key), entry: .Failed })
-    c.evict(keep)
+    preview_cache_evict(mut c, keep)
 }
 
 pub fn PreviewCache.release_all(mut c: PreviewCache, mut sh: ui.Window) needs { ui.WindowHost } {
