@@ -1217,8 +1217,10 @@ rules for the Blood app under `native/`.
   native binding only for a recorded stock gap (app discovery/open, macOS paste checks);
   no fork or other launcher's UI, with adaptations credited in `native/host/NOTICE`.
   Unsupported capabilities fail closed with the existing HUD/error text.
-- **Platforms.** Apple Silicon macOS 15.0+ and Linux x64 on Debian 12 (no lower macOS,
-  no raised Linux floor without separate approval); Calendar stays macOS-only. Linux is
+- **Platforms.** The first switch targets Apple Silicon Macs running macOS 15 or
+  later. Keep platform-specific code behind host interfaces so Linux and Windows can
+  follow. Linux x64 targets Debian 12; raising that floor needs separate approval.
+  Linux is not required for the first switch. Calendar stays macOS-only. Linux is
   X11-native; Wayland shortcuts use the portal. A failed macOS registration leaves the
   panel hidden and is reported. On Linux, a failed grab or unavailable portal loses only
   the shortcut — manual launch stays available. Linux paste is copy-only.
@@ -1238,8 +1240,9 @@ rules for the Blood app under `native/`.
   the fixed release key — before staging (see “Releases and updates”). A failed check or
   download preserves the last offer; starting a restart takes the staged offer, so a
   failed restart does not restore it and a fresh fetch is rescheduled instead.
-- **Cutover, rollback, publication.** After parity on both platforms and all 11 plugins,
-  switching needs separate approval and is manual and single-owner: quit Rune, back up
-  the profile stopped, start Blood — never both at once. Rollback quits Blood and restarts
-  the last Rune build. No publication, channel change, live-data change, or migration
-  (automatic or via a transitional updater/legacy feed) without separate authorization.
+- **Cutover, rollback, publication.** After macOS parity across all 11 plugins, get
+  separate approval for a manual, single-owner switch. Quit Rune, back up any existing
+  profile while stopped, then start Blood. Never run both at once. Rollback quits Blood
+  and restarts the last Rune build. No publication, channel change, live-data change, or
+  migration (automatic or via a transitional updater/legacy feed) without separate
+  authorization.
