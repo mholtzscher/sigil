@@ -94,9 +94,12 @@ priv fn entry_index(c: ScriptCatalog, path: str) -> Option<u64> {
 // per entry arms eligible idle entries due at `now_ns`. The next
 // catalog replaces this one only on total success; revision
 // exhaustion aborts with the catalog untouched. Returns whether
-// the published items changed (script, revision or subtitle,
-// including removals), for the caller's republication decision.
+// the published items changed: the length check catches pure
+// additions/removals, any fresh allocation is a changed identity,
+// and unchanged entries carry revision and subtitle over verbatim
+// (timer-only transitions never report a change).
 pub fn ScriptCatalog.apply(mut c: ScriptCatalog, move discoveries: Vec<ScriptFile>, now_ns: u64) -> bool {
+    let changed: bool = c.entries.len() != discoveries.len()
     let next = ScriptCatalog { entries: [], next_revision: c.next_revision }
     let old_at: u64 = 0u64
     for script in move discoveries {
@@ -108,6 +111,7 @@ pub fn ScriptCatalog.apply(mut c: ScriptCatalog, move discoveries: Vec<ScriptFil
             true => ScriptCatalogEntry { script: script, revision: c.entries[old_at].revision, timer: c.entries[old_at].timer, subtitle: c.entries[old_at].subtitle.clone() }
             false => {
                 let .Some(fresh) = fresh_entry(mut next, script) else { return false }
+                changed = true
                 fresh
             }
         }
@@ -116,25 +120,8 @@ pub fn ScriptCatalog.apply(mut c: ScriptCatalog, move discoveries: Vec<ScriptFil
         }
         next.entries.push(entry)
     }
-    let changed: bool = items_changed(c.entries, next.entries)
     c = next
     changed
-}
-
-// Published identity only: script, revision and subtitle. Timer
-// state and deadlines never trigger a republication by themselves.
-priv fn items_changed(old: [ScriptCatalogEntry], new: [ScriptCatalogEntry]) -> bool {
-    if old.len() != new.len() {
-        return true
-    }
-    let index: u64 = 0u64
-    while index < old.len() {
-        if old[index].script != new[index].script || old[index].revision != new[index].revision || old[index].subtitle != new[index].subtitle {
-            return true
-        }
-        index += 1u64
-    }
-    false
 }
 
 priv fn insert_sorted(mut c: ScriptCatalog, move entry: ScriptCatalogEntry) {
@@ -247,21 +234,48 @@ priv fn absolute_dir(path: str) -> Option<str> needs { std.sys.FsSys } {
     .Some("/$joined_parts")
 }
 
+// Discovery boundary for synthetic scopes. With no home scope the
+// caller is explicitly trusted (production dirs, isolated TempDir
+// tests) and every path passes unchanged. With a marked home, the
+// marker must still exist and the fully resolved path (symlinks
+// and .. folded by Fs.resolve, missing trailing components kept
+// after their resolved prefix) must stay inside the resolved
+// home; raw prefix or lexical normalization alone would let a
+// symlinked component or a sibling-prefix path escape.
+priv fn script_path_allowed(home: Option<str>, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(raw_home) = home else { return true }
+    let .Some(clean_home) = clean_abs(raw_home) else { return false }
+    let marked: bool = try { std.sys.Fs.exists(std.path.join(clean_home, ".sigil-fixture"))? } catch { std.sys.IoError { .. } => false }
+    if !marked {
+        return false
+    }
+    let .Ok(canonical) = try std.sys.Fs.resolve(path) else { return false }
+    within_either(clean_home, canonical)
+}
+
 // Scan each directory once, in order: no recursion, nothing
-// created, missing or unreadable directories skipped. Entry names
+// created, missing or unreadable directories skipped. The home
+// scope is checked on each directory before listing and on each
+// entry before reading. Entry names
 // come from Fs.list, documented to exclude names that aren't
 // UTF-8, so no lossy path is ever joined. The cancelled callback
 // is checked between files; a cancel aborts the whole scan.
-priv fn discover_scripts(dirs: [str], cancelled: () -> bool) -> Option<Vec<ScriptFile>> needs { std.sys.Fs, std.sys.FsSys, std.os.Libc, sigil_host.DigestNative } {
+priv fn discover_scripts(home: Option<str>, dirs: [str], cancelled: () -> bool) -> Option<Vec<ScriptFile>> needs { std.sys.Fs, std.sys.FsSys, std.os.Libc, sigil_host.DigestNative } {
     let out: Vec<ScriptFile> = []
     for dir in dirs {
         let .Some(abs) = absolute_dir(dir) else { continue }
+        if !script_path_allowed(home, abs) {
+            continue
+        }
         let .Ok(listed) = try std.sys.Fs.list(abs) else { continue }
         for entry in listed {
             if cancelled() {
                 return .None
             }
             let path: str = std.path.join(abs, entry.name)
+            if !script_path_allowed(home, path) {
+                continue
+            }
             let .Some(script) = read_script(path) else { continue }
             out.push(script)
         }
