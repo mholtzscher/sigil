@@ -13,6 +13,7 @@ priv const CALENDAR_REFRESH_NS: u64 = 60000000000u64
 
 pub enum CalendarJob {
     Read { host: sigil_core.launcher.Host, ticket: u64, previous: Vec<sigil_calendar.Meeting> }
+    Cancel
     Stop
 }
 
@@ -313,18 +314,14 @@ pub fn CalendarState.accept(mut s: CalendarState, move reply: CalendarReply) -> 
     true
 }
 
-// One worker read: recheck access (never prompt), read the window
-// [now, now + 1801) through sigil_host.read_events (which rechecks
-// again natively), then run the real select. next_key is the
+// One worker read of [now, now + 1801) through
+// sigil_host.read_events, which rechecks access and fails
+// closed without prompting, then the real select. next_key is the
 // worker loop's own monotonic counter: it only moves forward, so
 // cleared or replaced snapshots never reuse an opaque key. The
 // failure is the host's already-sanitized Failure, passed through
 // unchanged; no event data rides in it.
 priv fn calendar_read_once(move previous: Vec<sigil_calendar.Meeting>, mut next_key: u64) -> Result<Vec<sigil_calendar.Meeting>, sigil_calendar.Failure> needs { sigil_host.Calendar, std.sys.Clock } {
-    let current: sigil_calendar.Access = sigil_host.Calendar.access()
-    if current != .Readable {
-        return .Err(.Access(current))
-    }
     let from: i64 = wall_secs().to_i64()
     let until: i64 = from.saturating_add(1801i64)
     match sigil_host.read_events(from, until) {
@@ -345,6 +342,7 @@ priv fn calendar_next(rx: std.sync.Channel<CalendarJob>) -> CalendarJob {
 priv fn calendar_ahead(rx: std.sync.Channel<CalendarJob>) -> Option<CalendarJob> {
     match rx.try_recv() {
         .Ok(.Read { host, ticket, previous }) => .Some(.Read { host: host, ticket: ticket, previous: previous }),
+        .Ok(.Cancel) => .Some(.Cancel),
         .Ok(.Stop) => .Some(.Stop),
         .Err(std.sync.TryRecvError.Empty) => .None,
         .Err(std.sync.TryRecvError.Closed) => .Some(.Stop),
@@ -353,10 +351,13 @@ priv fn calendar_ahead(rx: std.sync.Channel<CalendarJob>) -> Option<CalendarJob>
 
 // Serial worker loop: jobs run one at a time in channel order, so
 // reads and key minting never overlap. A read already superseded
-// when it starts -- a Stop or a newer Read is queued behind it,
-// which can only happen after the UI invalidated its ticket (stop,
-// replacement, or lost access) -- is skipped with no provider call
-// and no reply; the UI has already discarded that ticket. Stop (or
+// when it starts -- a Stop, Cancel, or newer Read is queued behind
+// it, which can only happen after the UI invalidated its ticket
+// (disable, stop, replacement, or lost access) -- is skipped with
+// no provider call and no reply; the UI has already discarded
+// that ticket. Cancel at rest waits for the next job and keeps
+// next_key untouched; the caller sends Cancel on disable (the
+// process-lifetime worker otherwise only stops at shutdown). Stop (or
 // a closed job channel) exits; a closed reply sink also exits,
 // dropping the reply. The caller forks this and keeps the job sink.
 priv fn calendar_loop(rx: std.sync.Channel<CalendarJob>, out: std.sync.Sink<CalendarReply>) needs { sigil_host.Calendar, std.sys.Clock } {
@@ -364,6 +365,7 @@ priv fn calendar_loop(rx: std.sync.Channel<CalendarJob>, out: std.sync.Sink<Cale
     loop (job: CalendarJob = calendar_next(rx)) {
         match move job {
             .Stop => break (),
+            .Cancel => continue(calendar_next(rx)),
             .Read { host, ticket, previous } => {
                 match calendar_ahead(rx) {
                     .Some(next) => continue(next),
