@@ -1,0 +1,272 @@
+namespace sigil
+
+// UI delivery for script activation, confirmation, and lane
+// events, around the committed ScriptRuntime/ScriptManual/
+// ScriptView helpers. The caller passes its runtime by move
+// (temporarily taken from the Panel), the Panel, the job and
+// scan sinks, and the exact marked home as a plain str — the
+// trusted .None scope is not expressible here. The caller
+// gates the exact Ready host before calling, publishes the
+// catalog after a CatalogChanged outcome or a Finished with
+// catalog_changed, closes the activation on .Close, and pops
+// on .Pop; this layer returns only those caller obligations.
+// Prepared manuals move exactly once: into a confirmation
+// frame, into the queued job, or into wipe on disposal —
+// password arguments are wiped on every refusal path. HUD
+// deadlines use std.perf.now_ns(); the scheduler clock is
+// only the explicit now_ns handed to the runtime.
+
+@derive(Eq)
+pub enum ScriptDispatchOutcome {
+    Ignored
+    Close
+    Pop
+    Activated { frame: u64 }
+    Confirmation { frame: u64 }
+    Stale
+    HeaderChanged { path: str, revision: u64 }
+    InvalidArgs
+    Refused
+    CatalogChanged
+    ProgressDelivered
+    Finished { id: u64, catalog_changed: bool }
+    ProfileRetired
+}
+
+priv fn sd_frame_index(panel: Panel, frame_id: u64) -> Option<u64> {
+    let at: u64 = 0u64
+    for frame in panel.frames.view_of() {
+        if frame.id == frame_id {
+            return .Some(at)
+        }
+        at += 1u64
+    }
+    .None
+}
+
+priv fn sd_pop_frame(mut panel: Panel, frame_id: u64) {
+    let .Some(top) = panel.active() else { return }
+    if top.id != frame_id {
+        return
+    }
+    match panel.pop_view() {
+        .Some(req) => {
+            if panel.pending.is_none() {
+                panel.pending = .Some(req)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn sd_apply_effect(mut panel: Panel, effect: sigil_core.launcher.Effect) {
+    match effect {
+        .Hud(text) => feedback(mut panel, text, false, std.perf.now_ns()),
+        .SensitiveHud { text, masked } => hud_sensitive(mut panel, text, masked, std.perf.now_ns()),
+        _ => {}
+    }
+}
+
+priv fn sd_top_frame_id(panel: Panel) -> Option<u64> {
+    match panel.active() {
+        .Some(f) => .Some(f.id),
+        .None => .None,
+    }
+}
+
+priv fn sd_refuse(mut panel: Panel, move manual: ScriptManual) {
+    dispose_script_manual(move manual)
+    feedback(mut panel, "Script failed: cancelled", false, std.perf.now_ns())
+}
+
+// Start a prepared manual. With no existing frame and a
+// confirmation header, the manual is armed into a fresh form
+// frame. View targets resolve their frame first (reused
+// confirmation frame or a fresh output frame), then pass the
+// single admission point; a failed admission pops that exact
+// frame again so no fake view is left behind. Non-View
+// targets admit straight to Hud and answer Close — the
+// caller closes the activation, never a stale pop here.
+priv fn sd_start_manual(move runtime: ScriptRuntime, mut panel: Panel, job_sink: std.sync.Sink<ScriptJob>, move manual: ScriptManual, reuse_frame: Option<u64>) -> (ScriptRuntime, ScriptDispatchOutcome) {
+    let needs_view: bool = match manual.script.header.mode {
+        .FullOutput => true,
+        .List => true,
+        _ => false,
+    }
+    if manual.script.header.confirm && reuse_frame.is_none() {
+        if panel.push_view(runtime.session.host, manual.script.header.title, "", "", manual.script.header.confirm_screen(), false) {
+            let .Some(idx) = panel_top(panel) else {
+                sd_refuse(mut panel, move manual)
+                return (runtime, .Refused)
+            }
+            push_script_confirm(mut panel.frames[idx], move manual)
+            let fid: u64 = panel.frames[idx].id
+            return (runtime, .Confirmation { frame: fid })
+        }
+        sd_refuse(mut panel, move manual)
+        return (runtime, .Refused)
+    }
+    if needs_view {
+        let fid: u64 = match reuse_frame {
+            .Some(f) => f,
+            .None => {
+                if !panel.push_view(runtime.session.host, manual.script.header.title, "", "", .Detail(sigil_core.launcher.Detail.new("")), false) {
+                    sd_refuse(mut panel, move manual)
+                    return (runtime, .Refused)
+                }
+                match panel_top(panel) {
+                    .Some(idx) => panel.frames[idx].id,
+                    .None => {
+                        sd_refuse(mut panel, move manual)
+                        return (runtime, .Refused)
+                    }
+                }
+            }
+        }
+        return match runtime.admit_manual(job_sink, manual, .View(fid)) {
+            .Ok(id) => {
+                match sd_frame_index(panel, fid) {
+                    .Some(idx) => push_script_output(mut panel.frames[idx], id),
+                    .None => {}
+                }
+                (runtime, .Activated { frame: fid })
+            }
+            .Err(back) => {
+                sd_refuse(mut panel, move back)
+                sd_pop_frame(mut panel, fid)
+                (runtime, .Refused)
+            }
+        }
+    }
+    match runtime.admit_manual(job_sink, manual, .Hud) {
+        .Ok(_) => (runtime, .Close),
+        .Err(back) => {
+            sd_refuse(mut panel, move back)
+            (runtime, .Refused)
+        }
+    }
+}
+
+// Manual activation from a run payload (root item action). The
+// payload names the exact (revision, path) the catalog
+// published; prepare_script revalidates entry, scope, header,
+// and arguments before anything runs. Stale shows the CHANGED
+// HUD and asks the caller to republish; a header change also
+// requests the targeted reread of that exact pair.
+pub fn dispatch_script_activate(move runtime: ScriptRuntime, mut panel: Panel, job_sink: std.sync.Sink<ScriptJob>, scan_sink: std.sync.Sink<ScriptLaneRequest>, home: str, payload: str, move args: Vec<str>) -> (ScriptRuntime, ScriptDispatchOutcome) needs { std.sys.Fs, std.os.Libc } {
+    match prepare_script(runtime.session, .Some(home.clone()), payload, args) {
+        .Ok(manual) => sd_start_manual(move runtime, mut panel, job_sink, move manual, .None),
+        .Err(.Stale) => {
+            feedback(mut panel, sigil_scripts.CHANGED.clone(), false, std.perf.now_ns())
+            (runtime, .Stale)
+        }
+        .Err(.HeaderChanged { path, revision }) => {
+            feedback(mut panel, sigil_scripts.CHANGED.clone(), false, std.perf.now_ns())
+            runtime.request_refresh(scan_sink, path.clone(), revision)
+            (runtime, .HeaderChanged { path: path, revision: revision })
+        }
+        .Err(.InvalidArgs) => {
+            feedback(mut panel, "Invalid script arguments", false, std.perf.now_ns())
+            (runtime, .InvalidArgs)
+        }
+    }
+}
+
+// Confirmation submit on the top frame. Only an armed exact
+// confirmation is consumed (once); a repeat submit answers
+// Pop for the caller to apply. A stale submit shows CHANGED
+// and leaves the form frame exactly where it is; a header
+// change also requests the targeted reread. The consumed
+// manual is rechecked exactly once and, on Run, admitted to
+// the same target rules as activation.
+pub fn dispatch_script_confirm(move runtime: ScriptRuntime, mut panel: Panel, job_sink: std.sync.Sink<ScriptJob>, scan_sink: std.sync.Sink<ScriptLaneRequest>, home: str) -> (ScriptRuntime, ScriptDispatchOutcome) needs { std.sys.Fs, std.os.Libc } {
+    let top_id: Option<u64> = sd_top_frame_id(panel)
+    match panel.consume_script_confirmation(runtime.session, .Some(home.clone())) {
+        .Pop => (runtime, .Pop),
+        .Run(manual) => sd_start_manual(move runtime, mut panel, job_sink, move manual, top_id),
+        .Stale(.Stale) => {
+            feedback(mut panel, sigil_scripts.CHANGED.clone(), false, std.perf.now_ns())
+            (runtime, .Stale)
+        }
+        .Stale(.HeaderChanged { path, revision }) => {
+            feedback(mut panel, sigil_scripts.CHANGED.clone(), false, std.perf.now_ns())
+            runtime.request_refresh(scan_sink, path.clone(), revision)
+            (runtime, .HeaderChanged { path: path, revision: revision })
+        }
+        .Stale(.InvalidArgs) => {
+            feedback(mut panel, "Invalid script arguments", false, std.perf.now_ns())
+            (runtime, .InvalidArgs)
+        }
+    }
+}
+
+// Deliver one accepted runtime action to the Panel. Catalog
+// changes and profile retirement are returned for the caller
+// to publish/retire; a Finished always carries its
+// catalog_changed flag even when its frame is already gone,
+// and its HUD effect is delivered regardless of the frame.
+// Progress lands only on its exact frame and job.
+pub fn dispatch_script_apply(move runtime: ScriptRuntime, mut panel: Panel, move event: ScriptEvent, scheduler_now_ns: u64) -> (ScriptRuntime, ScriptDispatchOutcome) {
+    match runtime.apply_event(event, scheduler_now_ns) {
+        .Ignored => (runtime, .Ignored),
+        .CatalogChanged => (runtime, .CatalogChanged),
+        .ProfileRetired => (runtime, .ProfileRetired),
+        .Progress { id, frame, text } => {
+            match sd_frame_index(panel, frame) {
+                .Some(idx) => {
+                    if apply_script_progress(mut panel.frames[idx], id, text) {
+                        (runtime, .ProgressDelivered)
+                    } else {
+                        (runtime, .Ignored)
+                    }
+                }
+                .None => (runtime, .Ignored),
+            }
+        }
+        .Finished { id, target, result, catalog_changed } => {
+            match result {
+                .Hud(effect) => {
+                    match effect {
+                        .Some(e) => sd_apply_effect(mut panel, e),
+                        .None => {}
+                    }
+                    (runtime, .Finished { id: id, catalog_changed: catalog_changed })
+                }
+                .InlineSubtitle(_) => (runtime, .Finished { id: id, catalog_changed: catalog_changed }),
+                .List(rows) => {
+                    match target {
+                        .View(fid) => {
+                            finish_script_list(mut panel, fid, id, rows)
+                        }
+                        _ => {}
+                    }
+                    (runtime, .Finished { id: id, catalog_changed: catalog_changed })
+                }
+                .Detail { text, metadata, hud } => {
+                    match target {
+                        .View(fid) => {
+                            match sd_frame_index(panel, fid) {
+                                .Some(idx) => {
+                                    match text {
+                                        .Some(t) => {
+                                            apply_script_progress(mut panel.frames[idx], id, t)
+                                        }
+                                        .None => {}
+                                    }
+                                    finish_script_detail(mut panel.frames[idx], id, metadata)
+                                }
+                                .None => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    match hud {
+                        .Some(e) => sd_apply_effect(mut panel, e),
+                        .None => {}
+                    }
+                    (runtime, .Finished { id: id, catalog_changed: catalog_changed })
+                }
+            }
+        }
+    }
+}
