@@ -104,8 +104,45 @@ pub fn classic_tile_color(name: str) -> Option<u32> {
     }
 }
 
-pub fn symbol_path(root: str, set: ThemeId, name: str) -> str {
-    std.path.join(std.path.join(root, set.slug()), "${name}.rgba")
+priv fn symbol_key(set: ThemeId, name: str) -> str {
+    "${cache_key(set, name)}.rgba"
+}
+
+priv fn symbol_path(root: str, set: ThemeId, name: str) -> str {
+    std.path.join(root, symbol_key(set, name))
+}
+
+/// Decodes one embedded payload (base64 of raw deflate) with the
+/// exact original length as inflate bound. Any failure is None.
+priv fn decode_embedded_asset(b64: str, bound: u64) -> Option<Vec<u8>> {
+    let .Ok(packed) = try std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) else { return .None }
+    let .Ok(out) = try std.compress.deflate.inflate_raw(packed, bound) else { return .None }
+    if out.len() != bound {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Bytes for one relative asset key under `root`. Embedded builds
+/// serve only the logical embedded root, from the generated
+/// payloads, and never fall back to disk — no adjacent untrusted
+/// data can substitute. Disk builds read join(root, key) exactly as
+/// the previous direct reads did; missing or unreadable is None.
+priv fn asset_bytes_for_root(root: str, key: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if EMBEDDED_ASSETS {
+        if root != EMBEDDED_ASSET_ROOT {
+            return .None
+        }
+        return embedded_asset(key)
+    }
+    if root.is_empty() || key.is_empty() || key.contains("..") {
+        return .None
+    }
+    let path: str = std.path.join(root, key)
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => .Some(bytes)
+        .Err(_) => .None
+    }
 }
 
 /// Window-scoped glyph cache. ImageIds belong to one Window: load and
@@ -149,8 +186,7 @@ pub fn SymbolCache.reload(mut c: SymbolCache, mut sh: ui.Window, set: ThemeId, n
         return keep
     }
     let size: u64 = raster_size(set)
-    let path: str = symbol_path(c.root, set, name)
-    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+    let .Some(bytes) = asset_bytes_for_root(c.root, symbol_key(set, name)) else { return keep }
     if bytes.len() != size * size * 4u64 {
         return keep
     }
@@ -272,6 +308,9 @@ pub fn running_path() -> Option<str> needs { sigil_host.Desktop } {
 /// The asset root for the running executable, only when it exists on
 /// disk. None keeps the cache on its no-disk default (all fallbacks).
 pub fn asset_root() -> Option<str> needs { sigil_host.Desktop, std.sys.Fs } {
+    if EMBEDDED_ASSETS {
+        return .Some(EMBEDDED_ASSET_ROOT)
+    }
     let .Some(exe) = running_path() else { return .None }
     let .Some(root) = asset_root_for_executable(exe) else { return .None }
     let there: bool = try { std.sys.Fs.exists(root)? } catch { std.sys.IoError { .. } => false }
