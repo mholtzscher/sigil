@@ -1,0 +1,274 @@
+namespace sigil_devtools
+
+// Timestamp rows, mirroring plugins/devtools/src/inspect.rs and
+// the ConvertTimestamp arm of accepts_clipboard in lib.rs. Unit
+// selection, acceptance, wall-clock reads and relative
+// formatting stay in Blood; only RFC 3339 parse/format cross to
+// chrono (chrono/src/lib.rs), because std.time caps instants at
+// 1677..=2262 and normalises leap seconds away. Instants travel
+// as (secs, nanos) with nanos in 0..2e9 (1e9+ is the leap half,
+// as chrono reports it), so 2016-12-31T23:59:60.5Z round-trips.
+
+/// The chrono binding. parse returns 1 and fills secs/nanos on
+/// success, 0 otherwise. format takes mode 0 (UTC), 1 (system
+/// Local) or 2 (fixed east offset seconds) and returns the
+/// required length, writing only on a full fit, or -1. Every
+/// representable rendering is under 64 bytes.
+pub shareable extern service Chrono {
+    fn parse_rfc3339(input: [u8], mut secs: i64, mut nanos: i64) -> i64 = "sigil_chrono_parse_rfc3339"
+    fn format(secs: i64, nanos: i64, mode: i64, offset: i64, mut out: [u8]) -> i64 = "sigil_chrono_format"
+}
+
+priv const INPUT_ERROR: str = "Enter Unix seconds, milliseconds (ms), or an RFC 3339 date with offset"
+priv const ZONE_ERROR: str = "Local time zone unavailable"
+priv const MODE_UTC: i64 = 0i64
+priv const MODE_LOCAL: i64 = 1i64
+priv const MODE_FIXED: i64 = 2i64
+
+@derive(Copy, Eq)
+priv struct Instant {
+    pub secs: i64
+    pub nanos: i64
+}
+
+priv fn trimmed(input: str) -> str {
+    sigil_core.launcher.Query.new(input).as_str()
+}
+
+// Floor division with euclidean remainder (positive divisor).
+priv fn floor_divmod(ns: i64, d: i64) -> (i64, i64) {
+    let q: i64 = ns / d
+    let r: i64 = ns % d
+    if r < 0i64 {
+        (q - 1i64, r + d)
+    } else {
+        (q, r)
+    }
+}
+
+priv fn instant_from_millis(ms: i64) -> Instant {
+    let (secs, rem) = floor_divmod(ms, 1000i64)
+    Instant { secs: secs, nanos: rem * 1000000i64 }
+}
+
+priv fn instant_from_timestamp(t: std.time.Timestamp) -> Instant {
+    let (secs, nanos) = floor_divmod(t.ns, 1000000000i64)
+    Instant { secs: secs, nanos: nanos }
+}
+
+priv fn parse_rfc3339(s: str) -> Option<Instant> needs { Chrono } {
+    let secs: i64 = 0i64
+    let nanos: i64 = 0i64
+    let code: i64 = Chrono.parse_rfc3339(s, mut secs, mut nanos)
+    if code == 1i64 {
+        .Some(Instant { secs: secs, nanos: nanos })
+    } else {
+        .None
+    }
+}
+
+// The Rust ladder: "ms" is milliseconds even when unparseable;
+// a parseable integer is seconds, promoted to milliseconds at
+// |n| >= 1e11 unless an explicit "s" says seconds; else RFC 3339.
+priv fn select_instant(s: str) -> Option<Instant> needs { Chrono } {
+    if s.ends_with("ms") {
+        let parsed: Option<i64> = try std.num.parse_i64(s[0..s.len() - 2u64])
+        return match parsed {
+            .Some(n) => .Some(instant_from_millis(n))
+            .None => .None
+        }
+    }
+    let explicit: bool = s.ends_with("s")
+    let candidate: str = if explicit { s[0..s.len() - 1u64] } else { s }
+    let parsed: Option<i64> = try std.num.parse_i64(candidate)
+    match parsed {
+        .Some(n) => {
+            if !explicit && (n >= 100000000000i64 || n <= 0i64 - 100000000000i64) {
+                .Some(instant_from_millis(n))
+            } else {
+                .Some(Instant { secs: n, nanos: 0i64 })
+            }
+        }
+        .None => parse_rfc3339(s)
+    }
+}
+
+// One fixed 64-byte call: every representable rendering fits, so
+// an over-long report is a contract fault and fails closed.
+priv fn format_text(secs: i64, nanos: i64, mode: i64, offset: i64) -> Option<str> needs { Chrono } {
+    let buf = Vec.filled<u8>(64u64, 0u8)
+    let n: i64 = Chrono.format(secs, nanos, mode, offset, mut buf)
+    if n < 0i64 || n > 64i64 {
+        return .None
+    }
+    buf.truncate(n.to_u64())
+    match try std.text.from_utf8(buf) {
+        .Ok(text) => .Some(text)
+        .Err(_) => .None
+    }
+}
+
+priv fn utc_text(t: Instant) -> Option<str> needs { Chrono } {
+    format_text(t.secs, t.nanos, MODE_UTC, 0i64)
+}
+
+// As a std.time.Timestamp for clock queries, when it fits (the
+// asymmetric cap keeps secs*1e9 + fill inside i64); leap nanos
+// ride at 999999999 for the query only.
+priv fn query_timestamp(t: Instant) -> Option<std.time.Timestamp> {
+    if t.secs < 0i64 - 9223372036i64 || t.secs > 9223372035i64 {
+        return .None
+    }
+    let fill: i64 = if t.nanos > 999999999i64 { 999999999i64 } else { t.nanos }
+    .Some(std.time.Timestamp { ns: t.secs * 1000000000i64 + fill })
+}
+
+// In the clock's range the offset is the injected clock's at
+// that instant; outside it chrono's system zone answers.
+priv fn local_text(t: Instant) -> Option<str> needs { Chrono, std.sys.Clock } {
+    match query_timestamp(t) {
+        .Some(ts) => {
+            match try std.sys.Clock.zone_offset(ts) {
+                .Ok(offset) => format_text(t.secs, t.nanos, MODE_FIXED, offset)
+                .Err(_) => .None
+            }
+        }
+        .None => format_text(t.secs, t.nanos, MODE_LOCAL, 0i64)
+    }
+}
+
+priv fn all_ascii_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() {
+        return false
+    }
+    let at: u64 = 0u64
+    while at < b.len {
+        if b[at] < 48u8 || b[at] > 57u8 {
+            return false
+        }
+        at += 1u64
+    }
+    true
+}
+
+/// Clipboard filter: 9-14 ASCII digits, digits plus "ms", or a
+/// parseable RFC 3339 date, and representable. Signed counts and
+/// an explicit "s" are typed input, not clipboard input.
+pub fn accepts_timestamp(input: str) -> bool needs { Chrono } {
+    let text: str = trimmed(input)
+    let shape: bool = false
+    if text.len() >= 9u64 && text.len() <= 14u64 && all_ascii_digits(text) {
+        shape = true
+    }
+    if !shape && text.ends_with("ms") && all_ascii_digits(text[0..text.len() - 2u64]) {
+        shape = true
+    }
+    if !shape {
+        shape = parse_rfc3339(text).is_some()
+    }
+    let convertible: bool = match select_instant(text) {
+        .Some(t) => utc_text(t).is_some()
+        .None => false
+    }
+    shape && convertible
+}
+
+// Rust relative(): whole seconds of the signed span truncated
+// toward zero, grouped day/hour/minute/second, "in X" ahead and
+// "X ago" behind. The nanos difference is first normalised into
+// whole seconds, because leap nanos reach 2e9: 23:59:60.5 is 60
+// whole seconds after 23:59:00 and 0 after the next midnight.
+priv fn relative_text(t: Instant, now: Instant) -> str {
+    let dn_raw: i64 = t.nanos - now.nanos
+    let ds: i64 = t.secs - now.secs + dn_raw / 1000000000i64
+    let dn: i64 = dn_raw % 1000000000i64
+    let floored: i64 = if dn < 0i64 { ds - 1i64 } else { ds }
+    let behind: bool = ds < 0i64 || (ds == 0i64 && dn < 0i64)
+    let trunc_secs: i64 = if behind && dn != 0i64 { floored + 1i64 } else { floored }
+    let mag: u64 = if trunc_secs < 0i64 { (0i64 - trunc_secs).to_u64() } else { trunc_secs.to_u64() }
+    let count: u64 = mag
+    let unit: str = "second"
+    if mag >= 86400u64 {
+        count = mag / 86400u64
+        unit = "day"
+    } else if mag >= 3600u64 {
+        count = mag / 3600u64
+        unit = "hour"
+    } else if mag >= 60u64 {
+        count = mag / 60u64
+        unit = "minute"
+    }
+    let span: str = "$count $unit"
+    if count != 1u64 {
+        span.push("s")
+    }
+    if t.secs > now.secs || (t.secs == now.secs && t.nanos > now.nanos) {
+        "in $span"
+    } else {
+        "$span ago"
+    }
+}
+
+/// Convert Timestamp rows: UTC, Local, Unix seconds, Unix
+/// milliseconds, Relative. Unparseable or unrepresentable input
+/// is the one input error; a clock that cannot answer the zone
+/// fails closed rather than inventing an offset.
+pub fn timestamp_rows(input: str) -> Result<Vec<Row>, str> needs { Chrono, std.sys.Clock } {
+    let text: str = trimmed(input)
+    let t: Instant = match select_instant(text) {
+        .Some(t) => t
+        .None => return .Err(INPUT_ERROR)
+    }
+    let utc: str = match utc_text(t) {
+        .Some(text) => text
+        .None => return .Err(INPUT_ERROR)
+    }
+    let local: str = match local_text(t) {
+        .Some(text) => text
+        .None => return .Err(ZONE_ERROR)
+    }
+    let secs: i64 = t.secs
+    let millis: i64 = t.secs * 1000i64 + t.nanos / 1000000i64
+    let rows: Vec<Row> = []
+    rows.push(Row.new("UTC", utc))
+    rows.push(Row.new("Local", local))
+    rows.push(Row.new("Unix seconds", "$secs"))
+    rows.push(Row.new("Unix milliseconds", "$millis"))
+    rows.push(Row.new("Relative", relative_text(t, instant_from_timestamp(std.sys.Clock.wall()))))
+    .Ok(rows)
+}
+
+/// JWT date preview for exp/iat/nbf: numeric seconds floored to
+/// milliseconds, shown in UTC; exp adds expiry status and the
+/// relative span against now. Preview only -- the copied value
+/// stays the raw claim.
+pub fn claim_date(key: str, raw: str, now: std.time.Timestamp) -> Option<str> needs { Chrono } {
+    if key != "exp" && key != "iat" && key != "nbf" {
+        return .None
+    }
+    let seconds: f64 = match try std.num.parse_f64(raw) {
+        .Ok(seconds) => seconds
+        .Err(_) => return .None
+    }
+    if !std.f64.is_finite(seconds) {
+        return .None
+    }
+    let millis_f: f64 = std.f64.floor(seconds * 1000.0)
+    if !std.f64.is_finite(millis_f) || millis_f >= 9223372036854775808.0 || millis_f < 0.0 - 9223372036854775808.0 {
+        return .None
+    }
+    let t: Instant = instant_from_millis(millis_f.to_i64())
+    let date: str = match utc_text(t) {
+        .Some(text) => text
+        .None => return .None
+    }
+    if key == "exp" {
+        let now_i: Instant = instant_from_timestamp(now)
+        let status: str = if t.secs > now_i.secs || (t.secs == now_i.secs && t.nanos > now_i.nanos) { "Expires" } else { "Expired" }
+        let rel: str = relative_text(t, now_i)
+        .Some("$date · $status $rel")
+    } else {
+        .Some(date)
+    }
+}
