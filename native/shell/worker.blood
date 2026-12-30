@@ -12,6 +12,8 @@ priv enum WorkerRequest {
     GithubLoad { host: sigil_core.launcher.Host }
     GithubCache { host: sigil_core.launcher.Host, action: sigil_github.CacheAction, state: sigil_github.State }
     GithubRecent { host: sigil_core.launcher.Host, names: Vec<str> }
+    AwsLoad { host: sigil_core.launcher.Host, portal: sigil_aws.PortalConfig }
+    AwsCommit { host: sigil_core.launcher.Host, portal: sigil_aws.PortalConfig, id: u64, catalog: sigil_aws.Catalog }
     SetLogin { state: LoginState }
     Stop
 }
@@ -22,6 +24,7 @@ priv enum WorkerReply {
     SetAppsDone { retired: Option<sigil_core.launcher.Host>, failed: bool }
     SetProviderDone { provider: ProviderId, ready: Option<sigil_core.launcher.Host>, failed: bool }
     GithubLoaded { host: sigil_core.launcher.Host, snapshot: Option<sigil_github.Snapshot>, recent: Vec<str> }
+    AwsCatalog { host: sigil_core.launcher.Host, id: Option<u64>, catalog: Option<sigil_aws.Catalog> }
 }
 
 priv const RESCAN_NS: u64 = 60_000_000_000u64
@@ -115,6 +118,21 @@ priv fn provider_toggle(mut reg: sigil_core.launcher.Registry, provider: Provide
         }
         .Err(_) => (sigil_core.launcher.Registry.ready_host(reg, provider.id()), true)
     }
+}
+
+/// Exact provider gate: the host must belong to this provider
+/// and still be Ready in the Registry; a retired or
+/// still-Starting token touches nothing.
+priv fn provider_current(reg: sigil_core.launcher.Registry, provider: ProviderId, host: sigil_core.launcher.Host) -> bool {
+    sigil_core.launcher.Host.plugin(host) == provider.id() && sigil_core.launcher.Registry.is_ready(reg, host)
+}
+
+priv fn aws_publish(mut reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host, catalog: sigil_aws.Catalog, portal: sigil_aws.PortalConfig) -> bool {
+    let items: Vec<sigil_core.launcher.Item> = []
+    for i in 0..catalog.environments.len() {
+        items.push(sigil_aws.environment_item(catalog.environments[i], portal))
+    }
+    sigil_core.launcher.Registry.publish(mut reg, host, move items)
 }
 
 priv fn apps_manifest() -> sigil_core.launcher.Manifest {
@@ -273,7 +291,7 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                 // Serialized with every other request; always one
                 // reply, even for a stale host or a missing cache
                 // (then None/[]), so the caller can drop it by host.
-                let (snapshot, recent): (Option<sigil_github.Snapshot>, Vec<str>) = if sigil_core.launcher.Host.plugin(host) == "github" && sigil_core.launcher.Registry.is_ready(reg, host) {
+                let (snapshot, recent): (Option<sigil_github.Snapshot>, Vec<str>) = if provider_current(reg, .Github, host) {
                     match github_files() {
                         .Some(files) => (files.load_catalog(), files.load_recent()),
                         .None => (.None, [])
@@ -290,7 +308,7 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
             }
             .GithubCache { host, action, state } => {
                 // Silent, and Keep never touches the disk at all.
-                if action != .Keep && sigil_core.launcher.Host.plugin(host) == "github" && sigil_core.launcher.Registry.is_ready(reg, host) {
+                if action != .Keep && provider_current(reg, .Github, host) {
                     match github_files() {
                         .Some(files) => {
                             let _ok: bool = files.apply(action, state)
@@ -300,12 +318,50 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                 }
             }
             .GithubRecent { host, names } => {
-                if sigil_core.launcher.Host.plugin(host) == "github" && sigil_core.launcher.Registry.is_ready(reg, host) {
+                if provider_current(reg, .Github, host) {
                     match github_files() {
                         .Some(files) => {
                             let _ok: bool = files.save_recent(names)
                         }
                         .None => {}
+                    }
+                }
+            }
+            .AwsLoad { host, portal } => {
+                // Startup load: compatible cache only, published
+                // like a sync. Always exactly one ack (id None);
+                // a miss signals no CatalogChanged.
+                let loaded: Option<sigil_aws.Catalog> = if provider_current(reg, .Aws, host) { load_aws_catalog(portal) } else { .None }
+                let ack_catalog: Option<sigil_aws.Catalog> = match move loaded {
+                    .Some(cat) => {
+                        let _pub: bool = aws_publish(mut reg, host, cat, portal)
+                        .Some(cat)
+                    }
+                    .None => .None
+                }
+                match reply.send(.AwsCatalog { host: host, id: .None, catalog: ack_catalog }) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        done = true
+                    }
+                }
+            }
+            .AwsCommit { host, portal, id, catalog } => {
+                // The UI owns id and cancellation checks before
+                // handing off; FIFO order is the linearization, so
+                // the worker keeps no shadow sync state. Save
+                // before publish: any failure preserves the
+                // existing disk and registry catalog.
+                let committed: Option<sigil_aws.Catalog> = if provider_current(reg, .Aws, host) && save_aws_catalog(catalog, portal) {
+                    let _pub: bool = aws_publish(mut reg, host, catalog, portal)
+                    .Some(move catalog)
+                } else {
+                    .None
+                }
+                match reply.send(.AwsCatalog { host: host, id: .Some(id), catalog: committed }) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        done = true
                     }
                 }
             }
