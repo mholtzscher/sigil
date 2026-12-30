@@ -40,3 +40,79 @@ jobs:
       - run: mbx check -p sigil
       - run: mbx clippy -p sigil --all-targets -- -D warnings
       - run: mbx test -p sigil update
+
+  blood:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            archive: blood-0.0.26-macos-arm64.tar.gz
+            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+          - os: ubuntu-24.04
+            archive: blood-0.0.26-linux-x86_64.tar.gz
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Python 3.11+
+        run: python3 -c "import sys; assert sys.version_info >= (3, 11), sys.version"
+      - if: runner.os == 'Linux'
+        name: Apt dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers \
+            libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev libxcb-keysyms1-dev \
+            libx11-dev libxkbfile-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev \
+            libdbus-1-dev libglib2.0-dev libsqlite3-dev pkg-config
+      - name: Install Blood 0.0.26 (verified, runner temp only)
+        run: |
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.26/${{ matrix.archive }}" -o "$RUNNER_TEMP/blood-archive.tar.gz"
+          echo "${{ matrix.sha256 }}  $RUNNER_TEMP/blood-archive.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood-extract"
+          tar -xzf "$RUNNER_TEMP/blood-archive.tar.gz" -C "$RUNNER_TEMP/blood-extract"
+          found=$(find "$RUNNER_TEMP/blood-extract" -type f -name blood)
+          test -x "$found"
+          dirname "$found" >> "$GITHUB_PATH"
+          "$found" --version | grep -F 'blood 0.0.26 '
+      - run: rustup toolchain install
+      - name: Build native libraries (prepare-build.sh, no release identity)
+        run: |
+          . native/scripts/prepare-build.sh
+          CARGO_NET_OFFLINE=false build_native_libs "$GITHUB_WORKSPACE/native" "$RUNNER_TEMP/blood-target"
+      - name: Generate stock icons beside the driver output
+        run: |
+          env -u RUSTUP_TOOLCHAIN CARGO_TARGET_DIR="$RUNNER_TEMP/blood-target" cargo build --locked --release --manifest-path native/icons/Cargo.toml
+          mkdir -p "$RUNNER_TEMP/assets"
+          "$RUNNER_TEMP/blood-target/release/sigil-icons" "$RUNNER_TEMP/assets"
+      - name: Fetch Blood deps (lockfile unchanged)
+        working-directory: native
+        run: |
+          blood pkg fetch
+          git -C "$GITHUB_WORKSPACE" diff --exit-code -- native/package.lock
+      - name: Check and lint (frozen)
+        working-directory: native
+        run: |
+          blood --frozen check
+          blood --frozen lint
+      - name: Build native binaries (frozen, release)
+        working-directory: native
+        run: |
+          blood build --frozen --release sigil.main -o "$RUNNER_TEMP/sigil"
+          blood build --frozen --release sigil.driver.main -o "$RUNNER_TEMP/sigil-driver"
+      - name: Native Blood tests
+        working-directory: native
+        run: blood test --frozen --engine native --all-reaching --timeout 60
+      - if: runner.os == 'macOS'
+        name: Install tear (macOS driver runs)
+        run: tear --version 2>/dev/null | grep -qx 'tear 0.4.0' || env -u RUSTUP_TOOLCHAIN cargo install --locked --force --git https://github.com/anomalyco/tear --tag v0.4.0 tear-cli
+      - if: runner.os == 'macOS'
+        name: Blood driver model (cargo test/build + 200 tear runs)
+        env:
+          SIGIL_BLOOD_DRIVER: ${{ runner.temp }}/sigil-driver
+        run: |
+          env -u RUSTUP_TOOLCHAIN cargo test --locked -p sigil-model --features native-blood blood_driver
+          env -u RUSTUP_TOOLCHAIN cargo build --locked -p sigil-model --features native-blood
+          env -u RUSTUP_TOOLCHAIN TEAR_DET=1 tear test --host "$PWD/target/debug/sigil-model" --test blood-driver --runs 200
