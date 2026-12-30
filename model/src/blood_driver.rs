@@ -398,6 +398,8 @@ mod preferences;
 #[cfg(test)]
 mod providers;
 #[cfg(test)]
+mod quicklinks;
+#[cfg(test)]
 mod rank;
 #[cfg(test)]
 mod registry;
