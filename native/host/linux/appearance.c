@@ -17,6 +17,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#define PORTAL_PATH "/org/freedesktop/portal/desktop"
+
 enum { AP_NOT_STARTED, AP_RUNNING, AP_STOPPED };
 static GMainContext *ctx;
 static GDBusConnection *conn;
@@ -50,7 +52,7 @@ static void read_all(void) {
     static const char *const namespaces[] = {"org.freedesktop.appearance",
                                              "org.gnome.desktop.interface", NULL};
     GVariant *params = g_variant_new("(^as)", namespaces);
-    g_dbus_connection_call(conn, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal",
+    g_dbus_connection_call(conn, "org.freedesktop.portal.Desktop", PORTAL_PATH,
                            "org.freedesktop.portal.Settings", "ReadAll", params,
                            G_VARIANT_TYPE("(a{sa{sv}})"), G_DBUS_CALL_FLAGS_NONE, -1, NULL,
                            on_read_all, (gpointer)(uintptr_t)generation);
@@ -126,7 +128,7 @@ static void on_appeared(GDBusConnection *c, const char *name, const char *owner,
     if (signal_id) g_dbus_connection_signal_unsubscribe(conn, signal_id);
     signal_id = g_dbus_connection_signal_subscribe(
         conn, owner, "org.freedesktop.portal.Settings", "SettingChanged",
-        "/org/freedesktop/portal", NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+        PORTAL_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
         on_setting_changed, NULL, NULL);
     read_all();
 }
@@ -147,8 +149,9 @@ static void on_bus_ready(GObject *source, GAsyncResult *res, gpointer data) {
     if (state != AP_RUNNING) { if (c) g_object_unref(c); return; }
     if (!c) return; // no session bus: reduced stays true, never retried
     conn = c; // shared connection: unref only, never close
+    g_dbus_connection_set_exit_on_close(conn, FALSE);
     watch_id = g_bus_watch_name_on_connection(conn, "org.freedesktop.portal.Desktop",
-                                              G_BUS_NAME_WATCHER_FLAGS_NONE, on_appeared,
+                                              G_BUS_NAME_WATCHER_FLAGS_AUTO_START, on_appeared,
                                               on_vanished, NULL, NULL);
 }
 
