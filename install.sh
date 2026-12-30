@@ -301,7 +301,7 @@ install_macos() {
     echo "Sigil stays at $root: this version could not confirm Launch at Login, so it was not moved to $system_root."
   fi
   echo 'Search for "Launch at Login" in Sigil to enable autostart.'
-  echo 'To paste from Sigil, allow Sigil in System Settings → Privacy & Security → Accessibility. Grant access again after each update. Launch at Login may also need approval again after an update (System Settings → General → Login Items).'
+  echo 'Allow Sigil in System Settings → Privacy & Security → Accessibility to paste from Sigil the first time. If you update from an older release, macOS may ask again for Accessibility, Calendar, or Keychain access. Launch at Login may also need approval again after an update (System Settings → General → Login Items).'
 }
 
 main() {

@@ -17,7 +17,7 @@ The script verifies the download's size and SHA-256 checksum and installs Sigil.
 
 If you quit Sigil, open it from Finder or Spotlight. While it is running, use its menu-bar icon (there is no Dock icon) or your shortcut to show the launcher; **Show in Finder** reveals the running bundle. Login and update restarts start in the background.
 
-**macOS Accessibility:** To paste from Sigil, allow Sigil in System Settings → Privacy & Security → Accessibility. Grant access again after each update. Launch at Login may also need approval again after an update (System Settings → General → Login Items).
+**macOS Accessibility:** Allow Sigil in System Settings → Privacy & Security → Accessibility to paste from Sigil the first time. If you update from an older release, macOS may ask again for Accessibility, Calendar, or Keychain access. Launch at Login may also need approval again after an update (System Settings → General → Login Items).
 
 ## Updating
 
