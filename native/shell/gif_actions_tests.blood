@@ -1,0 +1,445 @@
+namespace sigil
+
+// GIF action tests over real channels: the disk worker side is
+// driven by hand (exact acks in chosen order), downloads run the
+// real loop against the synthetic fetch Transport. No key, OS,
+// clipboard, disk, or live dispatch.
+
+priv fn ga_panel(host: sigil_core.launcher.Host, move items: Vec<sigil_gif.GifItem>) -> Panel {
+    let s: Panel = gv_shown(host.clone(), true, "")
+    assert open_gif(mut s, "search", "", 0u64)
+    let req: sigil_gif.GridRequest = gv_fetch_of(s.gif_tick(0u64))
+    assert s.gif_accept(GifCompletion { host: host.clone(), request: req, result: .Ok(gv_page(move items, false)) })
+    s
+}
+
+
+// Classify through gif_view_action (origin/frame gated), then
+// consume the GridAction via gif_perform, as live wiring does.
+priv fn ga_perform(mut s: Panel, key: str, payload: str, disk: std.sync.Sink<WorkerRequest>) -> Option<sigil_core.launcher.Effect> {
+    let a: sigil_core.launcher.Activation = gv_act(s, key, .Plugin(payload.clone()))
+    let action: sigil_gif.GridAction = s.gif_view_action(a, 0u64)
+    s.gif_perform(action, disk)
+}
+
+priv fn ga_download_job_recv(rx: std.sync.Channel<GifDownloadJob>) -> GifDownloadJob {
+    match try rx.recv() {
+        .Ok(job) => move job
+        .Err(_) => assert false
+    }
+}
+
+priv fn ga_clip(slug: str, body: str) -> sigil_core.launcher.Clip {
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    sigil_core.launcher.Clip {
+        files: ["/cache/$slug.gif"]
+        custom: [("com.compuserve.gif", bytes.clone()), ("image/gif", bytes)]
+        url: .Some("https://g/$slug")
+    }
+}
+
+priv fn ga_disk_channels() -> (std.sync.Channel<WorkerRequest>, std.sync.Sink<WorkerRequest>) {
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    (move requests, move sink)
+}
+
+priv fn ga_disk_recv(requests: std.sync.Channel<WorkerRequest>) -> (sigil_core.launcher.Host, GifDiskJob) {
+    match try requests.recv() {
+        .Ok(.GifDisk { host, job }) => (move host, move job),
+        _ => assert false
+    }
+}
+
+priv fn ga_no_disk(requests: std.sync.Channel<WorkerRequest>) -> bool {
+    match requests.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => true
+        _ => false
+    }
+}
+
+priv fn ga_download_channels() -> (std.sync.Channel<GifDownloadJob>, std.sync.Sink<GifDownloadJob>, std.sync.Channel<GifDownloadDone>, std.sync.Sink<GifDownloadDone>) {
+    let jobs: std.sync.Channel<GifDownloadJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<GifDownloadJob> = jobs.sink()
+    let out: std.sync.Channel<GifDownloadDone> = std.sync.Channel.unbounded()
+    let out_sink: std.sync.Sink<GifDownloadDone> = out.sink()
+    (move jobs, move job_sink, move out, move out_sink)
+}
+
+priv fn ga_download_recv(rx: std.sync.Channel<GifDownloadDone>) -> GifDownloadDone {
+    match try rx.recv() {
+        .Ok(done) => move done
+        .Err(_) => assert false
+    }
+}
+
+priv fn ga_no_download(rx: std.sync.Channel<GifDownloadJob>) -> bool {
+    match rx.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => true
+        _ => false
+    }
+}
+
+priv fn ga_pending_len(s: Panel) -> u64 {
+    match s.gif {
+        .Some(sess) => sess.pending_actions.len(),
+        .None => 0u64
+    }
+}
+
+priv fn ga_recent_slugs(s: Panel) -> Vec<str> {
+    let slugs: Vec<str> = []
+    match s.gif {
+        .Some(sess) => {
+            for item in sess.recent {
+                slugs.push(item.slug.clone())
+            }
+        }
+        .None => {}
+    }
+    slugs
+}
+
+priv fn ga_close_disk(move requests: std.sync.Channel<WorkerRequest>, move sink: std.sync.Sink<WorkerRequest>) {
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+priv fn ga_close_download(move jobs: std.sync.Channel<GifDownloadJob>, move job_sink: std.sync.Sink<GifDownloadJob>, move out: std.sync.Channel<GifDownloadDone>, move out_sink: std.sync.Sink<GifDownloadDone>) {
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+    std.sync.Sink.release(move out_sink)
+    std.sync.Channel.release(move out)
+}
+
+test "gif paste lookup miss downloads stores then pastes once" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gv_host(mut reg) else { assert false; return }
+    let s: Panel = ga_panel(host.clone(), [gv_item("cat")])
+    s.pending_activation = .Some(gv_act(s, "Results/cat", .Plugin("paste:cat")))
+    let (dreq, dsink) = ga_disk_channels()
+    let (box, layer_box, jobs, job_sink, inject_sink, out, out_sink) = gif_setup(["GIFDATA"], 0u64, 0u64, .None)
+    let (dl_jobs, dl_sink, dl_out, dl_out_sink) = ga_download_channels()
+    provide { FakeGifTransport(move layer_box, inject_sink), std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { gif_download_loop(dl_jobs, dl_out_sink) }
+            assert ga_perform(mut s, "Trending/cat", "paste:cat", dsink).is_none()
+            assert s.expected_replies == 1u64
+            assert ga_pending_len(s) == 1u64
+            assert s.pending_activation.is_some()
+            let (h, job) = ga_disk_recv(dreq)
+            assert h == host
+            match job {
+                .Lookup { item, id } => {
+                    assert id == 1u64
+                    assert item.slug == "cat"
+                }
+                _ => assert false
+            }
+            assert s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Miss { id: 1u64 } }, dl_sink).is_none()
+            let done: GifDownloadDone = ga_download_recv(dl_out)
+            assert done.host == host
+            assert done.id == 1u64
+            assert s.gif_download_accept(move done, dsink, 1000000u64).is_none()
+            assert s.expected_replies == 2u64
+            let (h2, job2) = ga_disk_recv(dreq)
+            assert h2 == host
+            match move job2 {
+                .Store { item: _i, id, bytes, budget } => {
+                    assert id == 1u64
+                    assert bytes == std.bytes.of_str("GIFDATA")
+                    assert budget == 1000000u64
+                }
+                _ => assert false
+            }
+            let clip: sigil_core.launcher.Clip = ga_clip("cat", "GIFDATA")
+            let effect: Option<sigil_core.launcher.Effect> = s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Clip { id: 1u64, clip: clip.clone(), recent: [gv_item("cat")] } }, dl_sink)
+            assert effect == .Some(.Paste(clip))
+            assert ga_pending_len(s) == 0u64
+            assert ga_recent_slugs(s) == ["cat"]
+            assert s.pending_activation.is_some()
+            let dupe: Option<sigil_core.launcher.Effect> = s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Clip { id: 1u64, clip: ga_clip("cat", "GIFDATA"), recent: [gv_item("zzz")] } }, dl_sink)
+            assert dupe.is_none()
+            assert ga_recent_slugs(s) == ["cat"]
+            assert ga_no_disk(dreq)
+            let _stop: std.Result<(), std.sync.SendError<GifDownloadJob>> = dl_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            ga_close_disk(dreq, dsink)
+            ga_close_download(dl_jobs, dl_sink, dl_out, dl_out_sink)
+            gif_finish_channels(jobs, job_sink, out, out_sink)
+        }
+    }
+    std.sync.Sink.release(move inject_sink)
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "gif two actions complete in reverse order by id" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gv_host(mut reg) else { assert false; return }
+    let s: Panel = ga_panel(host.clone(), [gv_item("cat"), gv_item("dog")])
+    let (dreq, dsink) = ga_disk_channels()
+    let (box, layer_box, jobs, job_sink, inject_sink, out, out_sink) = gif_setup(["DOGDATA", "CATDATA"], 0u64, 0u64, .None)
+    let (dl_jobs, dl_sink, dl_out, dl_out_sink) = ga_download_channels()
+    provide { FakeGifTransport(move layer_box, inject_sink), std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { gif_download_loop(dl_jobs, dl_out_sink) }
+            assert ga_perform(mut s, "Trending/cat", "paste:cat", dsink).is_none()
+            assert ga_perform(mut s, "Trending/dog", "copy:dog", dsink).is_none()
+            assert s.expected_replies == 2u64
+            assert ga_pending_len(s) == 2u64
+            let (_h1, job1) = ga_disk_recv(dreq)
+            let (_h2, job2) = ga_disk_recv(dreq)
+            match (move job1, move job2) {
+                (.Lookup { id: a, .. }, .Lookup { id: b, .. }) => {
+                    assert a == 1u64
+                    assert b == 2u64
+                }
+                _ => assert false
+            }
+            assert s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Miss { id: 2u64 } }, dl_sink).is_none()
+            let done2: GifDownloadDone = ga_download_recv(dl_out)
+            assert done2.id == 2u64
+            assert s.gif_download_accept(move done2, dsink, 1000000u64).is_none()
+            let (_h3, store1) = ga_disk_recv(dreq)
+            match move store1 {
+                .Store { id: a, bytes: ba, .. } => {
+                    assert a == 2u64
+                    assert ba == std.bytes.of_str("DOGDATA")
+                }
+                _ => assert false
+            }
+            assert s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Miss { id: 1u64 } }, dl_sink).is_none()
+            let done1: GifDownloadDone = ga_download_recv(dl_out)
+            assert done1.id == 1u64
+            assert s.gif_download_accept(move done1, dsink, 1000000u64).is_none()
+            assert s.expected_replies == 4u64
+            let (_h4, store2) = ga_disk_recv(dreq)
+            match move store2 {
+                .Store { id: b, bytes: bb, .. } => {
+                    assert b == 1u64
+                    assert bb == std.bytes.of_str("CATDATA")
+                }
+                _ => assert false
+            }
+            let paste_effect: Option<sigil_core.launcher.Effect> = s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Clip { id: 1u64, clip: ga_clip("cat", "CATDATA"), recent: [gv_item("cat")] } }, dl_sink)
+            assert paste_effect == .Some(.Paste(ga_clip("cat", "CATDATA")))
+            let copy_effect: Option<sigil_core.launcher.Effect> = s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Clip { id: 2u64, clip: ga_clip("dog", "DOGDATA"), recent: [gv_item("dog"), gv_item("cat")] } }, dl_sink)
+            assert copy_effect == .Some(.Copy(ga_clip("dog", "DOGDATA")))
+            assert ga_pending_len(s) == 0u64
+            assert ga_recent_slugs(s) == ["dog", "cat"]
+            let dupe: Option<sigil_core.launcher.Effect> = s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Clip { id: 2u64, clip: ga_clip("dog", "DOGDATA"), recent: [] } }, dl_sink)
+            assert dupe.is_none()
+            let _stop: std.Result<(), std.sync.SendError<GifDownloadJob>> = dl_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            ga_close_disk(dreq, dsink)
+            ga_close_download(dl_jobs, dl_sink, dl_out, dl_out_sink)
+            gif_finish_channels(jobs, job_sink, out, out_sink)
+        }
+    }
+    std.sync.Sink.release(move inject_sink)
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "gif url copies immediately and queues one record" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gv_host(mut reg) else { assert false; return }
+    let s: Panel = ga_panel(host.clone(), [gv_item("cat")])
+    let (dreq, dsink) = ga_disk_channels()
+    let (dl_jobs, dl_sink, dl_out, dl_out_sink) = ga_download_channels()
+    let effect: Option<sigil_core.launcher.Effect> = ga_perform(mut s, "Trending/cat", "url:cat", dsink)
+    assert effect == .Some(.Copy(sigil_core.launcher.Clip.text("https://g/cat")))
+    assert s.expected_replies == 1u64
+    assert ga_pending_len(s) == 0u64
+    let (h, job) = ga_disk_recv(dreq)
+    assert h == host
+    match job {
+        .Record { item } => assert item.slug == "cat"
+        _ => assert false
+    }
+    assert s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Recorded { recent: [gv_item("cat")] } }, dl_sink).is_none()
+    assert ga_recent_slugs(s) == ["cat"]
+    assert ga_no_disk(dreq)
+    assert ga_no_download(dl_jobs)
+    ga_close_disk(dreq, dsink)
+    ga_close_download(dl_jobs, dl_sink, dl_out, dl_out_sink)
+}
+
+test "gif download and store failures hud without recording recent" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gv_host(mut reg) else { assert false; return }
+    let s: Panel = ga_panel(host.clone(), [gv_item("cat")])
+    let (dreq, dsink) = ga_disk_channels()
+    let (box, layer_box, jobs, job_sink, inject_sink, out, out_sink) = gif_setup(["CATDATA"], 1u64, 0u64, .None)
+    let (dl_jobs, dl_sink, dl_out, dl_out_sink) = ga_download_channels()
+    provide { FakeGifTransport(move layer_box, inject_sink), std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { gif_download_loop(dl_jobs, dl_out_sink) }
+            assert ga_perform(mut s, "Trending/cat", "copy:cat", dsink).is_none()
+            let (_h, lookup1) = ga_disk_recv(dreq)
+            match lookup1 {
+                .Lookup { id, .. } => assert id == 1u64
+                _ => assert false
+            }
+            assert s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Miss { id: 1u64 } }, dl_sink).is_none()
+            let failed_dl: GifDownloadDone = ga_download_recv(dl_out)
+            let hud1: Option<sigil_core.launcher.Effect> = s.gif_download_accept(failed_dl, dsink, 1000000u64)
+            assert hud1 == .Some(.Hud("Couldn't download GIF"))
+            assert ga_pending_len(s) == 0u64
+            assert ga_no_disk(dreq)
+            assert ga_perform(mut s, "Trending/cat", "paste:cat", dsink).is_none()
+            let (_h2, lookup2) = ga_disk_recv(dreq)
+            match lookup2 {
+                .Lookup { id, .. } => assert id == 2u64
+                _ => assert false
+            }
+            assert s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Miss { id: 2u64 } }, dl_sink).is_none()
+            let ok_dl: GifDownloadDone = ga_download_recv(dl_out)
+            assert s.gif_download_accept(ok_dl, dsink, 1000000u64).is_none()
+            let (_h3, store) = ga_disk_recv(dreq)
+            match store {
+                .Store { id, .. } => assert id == 2u64
+                _ => assert false
+            }
+            let hud2: Option<sigil_core.launcher.Effect> = s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Failed { id: 2u64 } }, dl_sink)
+            assert hud2 == .Some(.Hud("Couldn't download GIF"))
+            assert ga_pending_len(s) == 0u64
+            assert ga_recent_slugs(s).is_empty()
+            assert s.expected_replies == 3u64
+            let _stop: std.Result<(), std.sync.SendError<GifDownloadJob>> = dl_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            ga_close_disk(dreq, dsink)
+            ga_close_download(dl_jobs, dl_sink, dl_out, dl_out_sink)
+            gif_finish_channels(jobs, job_sink, out, out_sink)
+        }
+    }
+    std.sync.Sink.release(move inject_sink)
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "gif stale host acks and post-retirement performs trigger nothing" {
+    let .Some((host, other)) = gif_fetch_hosts() else { assert false; return }
+    let s: Panel = ga_panel(host.clone(), [gv_item("cat")])
+    let (dreq, dsink) = ga_disk_channels()
+    let (dl_jobs, dl_sink, dl_out, dl_out_sink) = ga_download_channels()
+    assert ga_perform(mut s, "Trending/cat", "paste:cat", dsink).is_none()
+    let (_h, lookup) = ga_disk_recv(dreq)
+    match lookup {
+        .Lookup { id, .. } => assert id == 1u64
+        _ => assert false
+    }
+    assert s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Miss { id: 1u64 } }, dl_sink).is_none()
+    match move ga_download_job_recv(dl_jobs) {
+        .Run { id, .. } => assert id == 1u64
+        _ => assert false
+    }
+    let taken: Option<GifSession> = std.mem.replace(mut s.gif, .None)
+    match move taken {
+        .Some(sess) => {
+            sess.host = other.clone()
+            s.gif = .Some(sess)
+        }
+        .None => assert false
+    }
+    assert ga_perform(mut s, "Trending/cat", "paste:cat", dsink).is_none()
+    assert ga_no_disk(dreq)
+    assert s.expected_replies == 1u64
+    assert s.gif_download_accept(GifDownloadDone { host: host.clone(), id: 1u64, result: .Ok(std.bytes.of_str("late")) }, dsink, 1000000u64).is_none()
+    assert ga_no_disk(dreq)
+    assert s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Miss { id: 1u64 } }, dl_sink).is_none()
+    assert ga_no_download(dl_jobs)
+    assert ga_pending_len(s) == 1u64
+    assert s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Clip { id: 1u64, clip: ga_clip("cat", "GIFDATA"), recent: [gv_item("cat")] } }, dl_sink).is_none()
+    assert ga_pending_len(s) == 1u64
+    assert ga_recent_slugs(s).is_empty()
+    ga_close_disk(dreq, dsink)
+    ga_close_download(dl_jobs, dl_sink, dl_out, dl_out_sink)
+}
+
+test "gif download loop runs queued jobs FIFO exactly once before Stop" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gv_host(mut reg) else { assert false; return }
+    let (box, layer_box, jobs, job_sink, inject_sink, out, out_sink) = gif_setup(["ONE", "TWO"], 0u64, 0u64, .None)
+    let (dl_jobs, dl_sink, dl_out, dl_out_sink) = ga_download_channels()
+    let _q1: std.Result<(), std.sync.SendError<GifDownloadJob>> = dl_sink.send(.Run { host: host.clone(), id: 1u64, item: gv_item("one") })
+    let _q2: std.Result<(), std.sync.SendError<GifDownloadJob>> = dl_sink.send(.Run { host: host.clone(), id: 2u64, item: gv_item("two") })
+    let _q3: std.Result<(), std.sync.SendError<GifDownloadJob>> = dl_sink.send(.Stop)
+    provide { FakeGifTransport(move layer_box, inject_sink), std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { gif_download_loop(dl_jobs, dl_out_sink) }
+            std.tasks.Task.join_ok(move worker)
+            let done1: GifDownloadDone = ga_download_recv(dl_out)
+            assert done1.id == 1u64
+            match move done1.result {
+                .Ok(bytes) => assert bytes == std.bytes.of_str("ONE")
+                .Err(_) => assert false
+            }
+            let done2: GifDownloadDone = ga_download_recv(dl_out)
+            assert done2.id == 2u64
+            match move done2.result {
+                .Ok(bytes) => assert bytes == std.bytes.of_str("TWO")
+                .Err(_) => assert false
+            }
+            match dl_out.try_recv() {
+                .Err(std.sync.TryRecvError.Empty) => {}
+                _ => assert false
+            }
+            let seen = gif_fetch_snapshot(box)
+            assert seen.calls == 2u64
+            assert seen.urls[0u64].contains("/one")
+            assert seen.urls[1u64].contains("/two")
+            ga_close_download(dl_jobs, dl_sink, dl_out, dl_out_sink)
+            gif_finish_channels(jobs, job_sink, out, out_sink)
+        }
+    }
+    std.sync.Sink.release(move inject_sink)
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "gif closed sends hud and consume pending without counting" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gv_host(mut reg) else { assert false; return }
+    let s: Panel = ga_panel(host.clone(), [gv_item("cat")])
+    let (dreq, dsink) = ga_disk_channels()
+    let (dl_jobs, dl_sink, dl_out, dl_out_sink) = ga_download_channels()
+    std.sync.Channel.release(move dreq)
+    let hud1: Option<sigil_core.launcher.Effect> = ga_perform(mut s, "Trending/cat", "paste:cat", dsink)
+    assert hud1 == .Some(.Hud("Couldn't download GIF"))
+    assert ga_pending_len(s) == 0u64
+    assert s.expected_replies == 0u64
+    std.sync.Sink.release(move dsink)
+    let (dreq2, dsink2) = ga_disk_channels()
+    assert ga_perform(mut s, "Trending/cat", "copy:cat", dsink2).is_none()
+    let (_h, lookup) = ga_disk_recv(dreq2)
+    match lookup {
+        .Lookup { id, .. } => assert id == 2u64
+        _ => assert false
+    }
+    std.sync.Channel.release(move dl_jobs)
+    let hud2: Option<sigil_core.launcher.Effect> = s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Miss { id: 2u64 } }, dl_sink)
+    assert hud2 == .Some(.Hud("Couldn't download GIF"))
+    assert ga_pending_len(s) == 0u64
+    assert s.expected_replies == 1u64
+    assert ga_no_disk(dreq2)
+    assert ga_perform(mut s, "Trending/cat", "paste:cat", dsink2).is_none()
+    let (_h2, lookup2) = ga_disk_recv(dreq2)
+    match lookup2 {
+        .Lookup { id, .. } => assert id == 3u64
+        _ => assert false
+    }
+    let (dl2_jobs, dl2_sink, dl2_out, dl2_out_sink) = ga_download_channels()
+    assert s.gif_disk_accept(GifDiskAck { host: host.clone(), result: .Miss { id: 3u64 } }, dl2_sink).is_none()
+    let done3: GifDownloadDone = GifDownloadDone { host: host.clone(), id: 3u64, result: .Ok(std.bytes.of_str("late")) }
+    std.sync.Channel.release(move dreq2)
+    let hud3: Option<sigil_core.launcher.Effect> = s.gif_download_accept(done3, dsink2, 1000000u64)
+    assert hud3 == .Some(.Hud("Couldn't download GIF"))
+    assert ga_pending_len(s) == 0u64
+    assert s.expected_replies == 2u64
+    std.sync.Sink.release(move dsink2)
+    std.sync.Sink.release(move dl_sink)
+    std.sync.Sink.release(move dl_out_sink)
+    std.sync.Channel.release(move dl_out)
+    std.sync.Sink.release(move dl2_sink)
+    std.sync.Sink.release(move dl2_out_sink)
+    std.sync.Channel.release(move dl2_jobs)
+    std.sync.Channel.release(move dl2_out)
+}
