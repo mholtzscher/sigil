@@ -15,6 +15,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "clipboard.h"
+
 #define SIGIL_EXE_PROBE_MIN 256u
 #define SIGIL_EXE_PROBE_MAX (4u << 20)
 
@@ -89,7 +91,27 @@ bool sigil_desktop_set_show_title(const uint8_t *show_title, uint64_t show_len) 
     return false;
 }
 
+static bool sigil_use_wayland(void) {
+    const char *display = getenv("WAYLAND_DISPLAY");
+    if (display && *display != '\0') return true;
+    const char *socket = getenv("WAYLAND_SOCKET");
+    return socket && *socket != '\0';
+}
+
+uint64_t sigil_selection_publish(SigilClip *clip) {
+    return sigil_use_wayland() ? sigil_wl_publish(clip) : sigil_x11_publish(clip);
+}
+uint64_t sigil_selection_revision(void) {
+    return sigil_use_wayland() ? sigil_wl_revision() : sigil_x11_revision();
+}
+bool sigil_selection_read(uint64_t expected, bool explicit_text, SigilClip *out) {
+    return sigil_use_wayland() ? sigil_wl_read(expected, explicit_text, out)
+                               : sigil_x11_read(expected, explicit_text, out);
+}
+
 bool sigil_desktop_teardown(void) {
+    sigil_x11_shutdown();
+    sigil_wl_shutdown();
     return false;
 }
 
