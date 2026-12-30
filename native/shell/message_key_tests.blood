@@ -1,0 +1,236 @@
+namespace sigil
+
+// Real native-engine tests: synthetic ssh-keygen keys generated at
+// runtime into a marked TempDir home (never a user key or the real
+// $HOME), Env.Test supplies that home, and a fake StoredPassphrase
+// vault counts consultations. No real HOME, keychain or services.
+
+priv struct MkKey {
+    pub path: str
+    pub private: Vec<u8>
+    pub public: str
+}
+
+priv struct MkSeen {
+    pub calls: u64 = 0
+    pub record: Option<str> = .None
+}
+
+priv layer FakeMkStored(move box: std.sync.Shared<std.sync.Mutex<MkSeen>>): StoredPassphrase {
+    fn get() -> Option<std.Redacted<str>> {
+        std.sync.Shared.with_mutex<MkSeen, Option<std.Redacted<str>>>(box, |mut s: MkSeen| {
+            s.calls += 1
+            match s.record {
+                .Some(r) => .Some(std.Redacted.new(r.clone()))
+                .None => .None
+            }
+        })
+    }
+}
+
+priv fn mk_fake_box() -> std.sync.Shared<std.sync.Mutex<MkSeen>> {
+    std.sync.Shared.new_mutex<MkSeen>(MkSeen { calls: 0 })
+}
+
+priv fn mk_seed(box: std.sync.Shared<std.sync.Mutex<MkSeen>>, move record: Option<str>) {
+    std.sync.Shared.with_mutex<MkSeen, ()>(box, |mut s: MkSeen| {
+        s.record = record
+    })
+}
+
+priv fn mk_calls(box: std.sync.Shared<std.sync.Mutex<MkSeen>>) -> u64 {
+    std.sync.Shared.with_mutex<MkSeen, u64>(box, |mut s: MkSeen| s.calls)
+}
+
+priv fn mk_result_text(move r: Result<std.Redacted<str>, sigil_message.Error>) -> Result<Option<str>, sigil_message.Error> {
+    match move r {
+        .Ok(red) => .Ok(.Some(std.Redacted.expose(red).to_owned()))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn mk_run_ok(program: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(output) => output.status == (std.sys.Exit.Code { code: 0 })
+        .Err(_) => false
+    }
+}
+
+priv fn mk_home(parent: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home: str = std.path.join(parent, name)
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+    home
+}
+
+priv fn mk_gen_key(dir: str, name: str, passphrase: str) -> Result<MkKey, sigil_message.Error> needs { std.sys.Process, std.sys.Fs } {
+    let path: str = std.path.join(dir, name)
+    let cmd: std.sys.Command = std.sys.command("ssh-keygen")
+    for arg in ["-q", "-t", "ed25519", "-N"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.arg(mut cmd, passphrase)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, "")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, path)
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(output) => {
+            if output.status != (std.sys.Exit.Code { code: 0 }) {
+                return .Err(.Failed("ssh-keygen failed"))
+            }
+        }
+        .Err(_) => return .Err(.Failed("ssh-keygen unavailable"))
+    }
+    let private = match try std.sys.Fs.read(path) {
+        .Ok(bytes) => bytes
+        .Err(_) => return .Err(.Failed("generated key unreadable"))
+    }
+    let public_bytes = match try std.sys.Fs.read(std.path.join(dir, "$name.pub")) {
+        .Ok(bytes) => bytes
+        .Err(_) => return .Err(.Failed("generated key unreadable"))
+    }
+    let public = match try std.text.from_utf8(public_bytes) {
+        .Ok(text) => text
+        .Err(_) => return .Err(.Failed("generated key unreadable"))
+    }
+    .Ok(MkKey { path: path, private: private, public: public })
+}
+
+priv fn mk_armor_for(public: str, message: str) -> Result<str, sigil_message.Error> needs { sigil_message.Age } {
+    let canon = sigil_message.canonicalize_public_key(public)?
+    sigil_message.encrypt([canon], message)
+}
+
+test "record binds exact bytes and stored passphrase decrypts only on match" {
+    provide { sigil_message.Age, sigil_host.DigestNative, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("sigil-msgkey-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let home: str = mk_home(dir, "home")?
+        let key = mk_gen_key(home, "id_enc", "  spaced pass  ")?
+        let armor = mk_armor_for(key.public, "secret text")?
+        let record_text: str = provide { std.sys.Env.Test } {
+            fixture_use_home(home)
+            let record = passphrase_record("~/id_enc", std.Redacted.new("  spaced pass  "))?
+            assert mk_result_text(move passphrase_record("~/id_enc", std.Redacted.new("spaced pass"))) == .Err(.Failed("That passphrase doesn't unlock this SSH key"))
+            assert mk_result_text(move passphrase_record(key.path, std.Redacted.new("  spaced pass  "))) == .Ok(.Some(std.Redacted.expose(record).to_owned()))
+            std.Redacted.expose(record).to_owned()
+        }
+        assert record_text.ends_with("\n  spaced pass  ")
+        let box = mk_fake_box()
+        let layer_box = box.share()
+        provide { FakeMkStored(move layer_box) } {
+            mk_seed(box, .Some(record_text.clone()))
+            provide { std.sys.Env.Test } {
+                fixture_use_home(home)
+                assert decrypt_message(armor, "~/id_enc", .None) == .Ok("secret text")
+                assert decrypt_message(armor, key.path, .None) == .Ok("secret text")
+                assert mk_calls(box) == 2u64
+                assert decrypt_message(armor, "~/id_enc", .Some(std.Redacted.new("  spaced pass  "))) == .Ok("secret text")
+                assert decrypt_message(armor, "~/id_enc", .Some(std.Redacted.new("spaced pass"))) == .Err(.WrongPassphrase)
+                assert mk_calls(box) == 2u64
+            }
+        }
+        std.sync.Shared.release_mutex(move box)
+    }
+}
+
+test "stale, mismatched and wrong stored passphrases ask again" {
+    provide { sigil_message.Age, sigil_host.DigestNative, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("sigil-msgkey-stale-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let home: str = mk_home(dir, "home")?
+        let key = mk_gen_key(home, "id_a", "pw-one")?
+        let other = mk_gen_key(home, "id_b", "pw-one")?
+        let armor = mk_armor_for(key.public, "secret text")?
+        let records: (str, str) = provide { std.sys.Env.Test } {
+            fixture_use_home(home)
+            let record_a = passphrase_record(key.path, std.Redacted.new("pw-one"))?
+            let record_b = passphrase_record(other.path, std.Redacted.new("pw-one"))?
+            (std.Redacted.expose(record_a).to_owned(), std.Redacted.expose(record_b).to_owned())
+        }
+        let (record_a_text, record_b_text) = records
+        let digest_a: str = record_a_text.split("\n")[0].clone()
+        let box = mk_fake_box()
+        let layer_box = box.share()
+        provide { FakeMkStored(move layer_box), std.sys.Env.Test } {
+            fixture_use_home(home)
+            mk_seed(box, .Some(record_b_text.clone()))
+            assert decrypt_message(armor, key.path, .None) == .Err(.PassphraseRequired)
+            mk_seed(box, .Some("$digest_a\nwrong-pass"))
+            assert decrypt_message(armor, key.path, .None) == .Err(.PassphraseRequired)
+            mk_seed(box, .Some(record_a_text.clone()))
+            assert decrypt_message(armor, key.path, .None) == .Ok("secret text")
+            match try std.sys.Fs.write(key.path, other.private) {
+                .Ok(_) => {}
+                .Err(_) => assert false
+            }
+            assert decrypt_message(armor, key.path, .None) == .Err(.PassphraseRequired)
+            mk_seed(box, .None)
+            assert decrypt_message(armor, key.path, .None) == .Err(.PassphraseRequired)
+        }
+        std.sync.Shared.release_mutex(move box)
+    }
+}
+
+test "path rules, bounded load and preflight-first errors" {
+    provide { sigil_message.Age, sigil_host.DigestNative, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("sigil-msgkey-paths-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let home: str = mk_home(dir, "home")?
+        let unmarked: str = std.path.join(dir, "unmarked")
+        std.sys.Fs.make_dir_all(unmarked)?
+        let plain = mk_gen_key(home, "id_plain", "")?
+        let sibling = mk_gen_key(dir, "sibling_key", "")?
+        let evil_home: str = std.path.join(dir, "home-evil")
+        std.sys.Fs.make_dir_all(evil_home)?
+        let evil = mk_gen_key(evil_home, "id_evil", "")?
+        let lost_marker = mk_gen_key(unmarked, "id_lost", "")?
+        let outside_dir: str = std.path.join(dir, "outside")
+        std.sys.Fs.make_dir_all(outside_dir)?
+        let outside_key = mk_gen_key(outside_dir, "id_out", "")?
+        std.sys.Fs.symlink(outside_key.path, std.path.join(home, "link_file"))?
+        std.sys.Fs.symlink(outside_dir, std.path.join(home, "linkdir"))?
+        let fifo: str = std.path.join(home, "id_fifo")
+        assert mk_run_ok("mkfifo", [fifo.clone()])
+        let big: str = std.path.join(home, "id_big")
+        std.sys.Fs.write(big, Vec.filled<u8>(262145u64, 65u8))?
+        let junk: str = std.path.join(home, "id_junk")
+        std.sys.Fs.write(junk, std.bytes.of_str("not a key"))?
+        let box = mk_fake_box()
+        let layer_box = box.share()
+        provide { FakeMkStored(move layer_box), std.sys.Env.Test } {
+            fixture_use_home(home)
+            let missing: str = std.path.join(home, "missing")
+            assert mk_result_text(move passphrase_record(missing, std.Redacted.new("x"))) == .Err(.Failed("SSH key file not found; check the path and try again"))
+            assert mk_result_text(move passphrase_record("", std.Redacted.new("x"))) == .Err(.Failed("Choose an SSH key file"))
+            assert mk_result_text(move passphrase_record("~user/id", std.Redacted.new("x"))) == .Err(.Failed("Paths like ~user aren't supported; use ~/... or a full path"))
+            assert mk_result_text(move passphrase_record("id_plain", std.Redacted.new("x"))) == .Err(.Failed("That SSH key path isn't a file"))
+            assert mk_result_text(move passphrase_record("./id_plain", std.Redacted.new("x"))) == .Err(.Failed("That SSH key path isn't a file"))
+            assert mk_result_text(move passphrase_record("~//id_plain", std.Redacted.new("x"))) == .Err(.Failed("That SSH key path isn't a file"))
+            assert mk_result_text(move passphrase_record("~/missing", std.Redacted.new("x"))) == .Err(.Failed("SSH key file not found; check the path and try again"))
+            assert mk_result_text(move passphrase_record(home, std.Redacted.new("x"))) == .Err(.Failed("That SSH key path isn't a file"))
+            assert mk_result_text(move passphrase_record(sibling.path, std.Redacted.new("x"))) == .Err(.Failed("That SSH key path isn't a file"))
+            assert mk_result_text(move passphrase_record(evil.path, std.Redacted.new("x"))) == .Err(.Failed("That SSH key path isn't a file"))
+            assert mk_result_text(move passphrase_record(fifo, std.Redacted.new("x"))) == .Err(.Failed("That SSH key path isn't a file"))
+            assert mk_result_text(move passphrase_record(big, std.Redacted.new("x"))) == .Err(.Failed("That SSH key file is too large"))
+            assert mk_result_text(move passphrase_record(junk, std.Redacted.new("x"))) == .Err(.Failed("That file isn't a readable SSH private key"))
+            assert mk_result_text(move passphrase_record(plain.path, std.Redacted.new("x"))) == .Err(.Failed("That SSH key isn't encrypted"))
+            assert mk_result_text(move passphrase_record(std.path.join(home, "link_file"), std.Redacted.new("x"))) == .Err(.Failed("That SSH key path isn't a file"))
+            assert mk_result_text(move passphrase_record("~/link_file", std.Redacted.new("x"))) == .Err(.Failed("That SSH key path isn't a file"))
+            assert mk_result_text(move passphrase_record(std.path.join(std.path.join(home, "linkdir"), "id_out"), std.Redacted.new("x"))) == .Err(.Failed("That SSH key path isn't a file"))
+            assert decrypt_message("not armor", missing, .None) == .Err(.Failed("That doesn't look like age-encrypted text"))
+            fixture_use_home(unmarked)
+            assert mk_result_text(move passphrase_record("~/id_lost", std.Redacted.new("x"))) == .Err(.Failed("Couldn't find your home directory to expand that path"))
+            assert mk_result_text(move passphrase_record(lost_marker.path, std.Redacted.new("x"))) == .Err(.Failed("That SSH key path isn't a file"))
+        }
+        std.sync.Shared.release_mutex(move box)
+    }
+}
