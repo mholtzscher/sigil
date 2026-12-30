@@ -1,0 +1,366 @@
+namespace sigil_scripts
+
+// Script header parsing, mirroring plugins/scripts/src/header.rs.
+// Pure text in, typed Header out: no files are read, no scripts are
+// discovered or run, and nothing registers with the shell here.
+//
+// Precedence matches the Rust parser exactly. Only comment lines
+// (#, //, --) in the first 64 physical lines count, blanks included.
+// Within one namespace the last line wins; @sigil then overwrites
+// @raycast key by key, even with an empty value. Most fields treat
+// an empty merged value as absent, but needsConfirmation and
+// argument1..3 do not: a present empty value is parsed (and fails)
+// instead of falling back. The text between the namespace prefix
+// and the key is never trimmed away: whitespace there makes the
+// key empty (Rust split_once at offset zero), and such a line is
+// ignored rather than overriding the other namespace.
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Silent
+    Compact
+    FullOutput
+    Inline
+    List
+}
+
+pub fn Mode.parse(text: str) -> Option<Mode> {
+    match text {
+        "silent" => .Some(.Silent)
+        "compact" => .Some(.Compact)
+        "fullOutput" => .Some(.FullOutput)
+        "inline" => .Some(.Inline)
+        "list" => .Some(.List)
+        _ => .None
+    }
+}
+
+/// Parse failures in the Rust parser's check order: title, mode,
+/// arguments in order, then schemaVersion, needsConfirmation, and
+/// refreshTime.
+@derive(Copy, Eq)
+pub enum Error {
+    MissingTitle
+    InvalidMode
+    MissingPrecedingArgument
+    InvalidArgument
+    InvalidDropdown
+    InvalidSchemaVersion
+    InvalidNeedsConfirmation
+    InvalidRefreshTime
+}
+
+/// One script argument. The argument itself is the shared core
+/// descriptor, so it can go straight onto an Item; percent_encoded
+/// is the one script-only field core Argument has no room for.
+@derive(Eq)
+pub struct ScriptArgument {
+    pub argument: sigil_core.launcher.Argument
+    pub percent_encoded: bool = false
+}
+
+@derive(Eq)
+pub struct Header {
+    pub schema: Option<u32> = .None
+    pub title: str
+    pub mode: Mode
+    pub package: Option<str> = .None
+    pub description: Option<str> = .None
+    pub icon: Option<str> = .None
+    pub args: Vec<ScriptArgument> = []
+    pub confirm: bool = false
+    pub cwd: Option<str> = .None
+    pub refresh_secs: u64 = 60u64
+}
+
+priv fn raw_field(local: Map<str, str>, raycast: Map<str, str>, key: str) -> Option<str> {
+    match local.lookup(key) {
+        .Some(v) => .Some(v)
+        .None => raycast.lookup(key)
+    }
+}
+
+priv fn field(local: Map<str, str>, raycast: Map<str, str>, key: str) -> Option<str> {
+    match raw_field(local, raycast, key) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) }
+        .None => .None
+    }
+}
+
+/// Byte length of the Unicode White_Space character at `at`, or 0
+/// (also 0 inside a multi-byte character, where no whitespace can
+/// start).
+priv fn ws_len_at(text: str, at: u64) -> u64 {
+    if at >= text.len() {
+        return 0u64
+    }
+    if !text.is_char_boundary(at) {
+        return 0u64
+    }
+    let decoded: std.text.Decoded = std.text.decode_char(text, at)
+    if std.text.is_whitespace(decoded.c) {
+        return decoded.len
+    }
+    0u64
+}
+
+priv fn trim_start(text: str, start: u64) -> u64 {
+    let at: u64 = start
+    while at < text.len() {
+        let width: u64 = ws_len_at(text, at)
+        if width == 0u64 {
+            break
+        }
+        at += width
+    }
+    at
+}
+
+priv fn trim_end(text: str, start: u64, end: u64) -> u64 {
+    let last: u64 = start
+    let at: u64 = start
+    while at < end {
+        let width: u64 = ws_len_at(text, at)
+        if width > 0u64 {
+            at += width
+        } else {
+            at += 1u64
+            last = at
+        }
+    }
+    last
+}
+
+priv fn is_blank(text: str) -> bool {
+    trim_start(text, 0u64) >= text.len()
+}
+
+/// The key/value split at the first whitespace at or after `start`:
+/// the index where whitespace begins, and where the value begins.
+/// Both are the text length when there is no whitespace.
+priv fn split_key(text: str, start: u64) -> (u64, u64) {
+    let at: u64 = start
+    while at < text.len() {
+        let width: u64 = ws_len_at(text, at)
+        if width > 0u64 {
+            return (at, at + width)
+        }
+        at += 1u64
+    }
+    (text.len(), text.len())
+}
+
+/// Rust u32 parsing via parse_u64: an optional leading + and
+/// leading zeros are accepted there, then the u32 bound applies.
+priv fn parse_schema(text: str) -> Option<u32> {
+    let counted: Option<u64> = try std.num.parse_u64(text)
+    let .Some(n) = counted else { return .None }
+    if n > 4294967295u64 {
+        return .None
+    }
+    .Some(n.to_u32())
+}
+
+/// Rust refresh parsing by suffix: a digit count plus one of
+/// s/m/h/d, a checked multiplication, and a 10 second floor. The
+/// count takes no leading + (parse_u64 would accept one).
+priv fn parse_refresh(text: str) -> Option<u64> {
+    let factor: u64 = 0u64
+    if text.ends_with("s") {
+        factor = 1u64
+    } else if text.ends_with("m") {
+        factor = 60u64
+    } else if text.ends_with("h") {
+        factor = 3600u64
+    } else if text.ends_with("d") {
+        factor = 86400u64
+    } else {
+        return .None
+    }
+    let count_text = text[0..text.len() - 1u64]
+    if count_text.starts_with("+") {
+        return .None
+    }
+    let counted: Option<u64> = try std.num.parse_u64(count_text)
+    let .Some(count) = counted else { return .None }
+    if count > std.u64.MAX / factor {
+        return .None
+    }
+    .Some(std.num.max(count * factor, 10u64))
+}
+
+@derive(std.Json, Eq)
+priv struct WireOption {
+    pub title: str
+    pub value: str
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+priv enum WireKind {
+    Text
+    Password
+    Dropdown
+}
+
+/// The Rust serde shape: type is required, the rest default, a
+/// field given twice or with the wrong type fails, and unknown
+/// keys are skipped.
+@derive(std.Json)
+priv struct WireArgument {
+    @std.Json(rename: "type")
+    pub kind: WireKind
+    pub placeholder: str = ""
+    pub optional: bool = false
+    @std.Json(rename: "percentEncoded")
+    pub percent_encoded: bool = false
+    pub secure: bool = false
+    pub data: Vec<WireOption> = []
+}
+
+priv fn dropdown_options(rows: Vec<WireOption>) -> Option<Vec<(str, str)>> {
+    if rows.is_empty() {
+        return .None
+    }
+    let options: Vec<(str, str)> = []
+    for row in rows.view_of() {
+        if row.value.is_empty() || is_blank(row.title) {
+            return .None
+        }
+        options.push((row.value.clone(), row.title.clone()))
+    }
+    .Some(options)
+}
+
+priv fn parse_argument(text: str) -> Result<ScriptArgument, Error> {
+    // The derived decoder replaces unpaired surrogates from \uXXXX
+    // escapes; Rust serde rejects them. A value containing any
+    // escape must first pass the strict Doc parse.
+    if text.contains("\\") {
+        let strict = try std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject })
+        if strict.is_err() {
+            return .Err(.InvalidArgument)
+        }
+    }
+    let .Ok(wire) = try std.json.decode<WireArgument>(text) else { return .Err(.InvalidArgument) }
+    let kind: sigil_core.launcher.FieldKind = .Text
+    if wire.kind == .Dropdown {
+        let .Some(options) = dropdown_options(wire.data) else { return .Err(.InvalidDropdown) }
+        kind = .Dropdown(options)
+    } else if wire.kind == .Password || wire.secure {
+        kind = .Password
+    }
+    let argument = sigil_core.launcher.Argument {
+        placeholder: wire.placeholder
+        optional: wire.optional
+        kind: kind
+    }
+    .Ok(ScriptArgument { argument: argument, percent_encoded: wire.percent_encoded })
+}
+
+/// Parse the first 64 physical lines of script text, checking
+/// fields in the Rust order (title, mode, arguments,
+/// schemaVersion, needsConfirmation, refreshTime) so the first
+/// failure wins.
+pub fn Header.parse(text: str) -> Result<Header, Error> {
+    let local_fields: Map<str, str> = Map.new()
+    let raycast_fields: Map<str, str> = Map.new()
+    let taken: u64 = 0u64
+    for raw in text.lines() {
+        if taken >= 64u64 {
+            break
+        }
+        taken += 1u64
+        let start: u64 = trim_start(raw, 0u64)
+        if start >= raw.len() {
+            continue
+        }
+        let first: u8 = raw.byte(start)
+        let prefix_len: u64 = 0u64
+        if first == 35u8 {
+            prefix_len = 1u64
+        } else if first == 47u8 && start + 1u64 < raw.len() && raw.byte(start + 1u64) == 47u8 {
+            prefix_len = 2u64
+        } else if first == 45u8 && start + 1u64 < raw.len() && raw.byte(start + 1u64) == 45u8 {
+            prefix_len = 2u64
+        } else {
+            continue
+        }
+        let comment_start: u64 = trim_start(raw, start + prefix_len)
+        if comment_start >= raw.len() {
+            continue
+        }
+        let local: bool = raw[comment_start..raw.len()].starts_with("@sigil.")
+        if !local && !raw[comment_start..raw.len()].starts_with("@raycast.") {
+            continue
+        }
+        let key_start: u64 = comment_start + if local { 7u64 } else { 9u64 }
+        let (key_end, value_start) = split_key(raw, key_start)
+        if key_end <= key_start {
+            continue
+        }
+        let key: str = raw[key_start..key_end].clone()
+        let value_begin: u64 = trim_start(raw, value_start)
+        let value_end: u64 = trim_end(raw, value_begin, raw.len())
+        let value: str = raw[value_begin..value_end].clone()
+        if local {
+            local_fields.insert(key, value)
+        } else {
+            raycast_fields.insert(key, value)
+        }
+    }
+    let .Some(title) = field(local_fields, raycast_fields, "title") else { return .Err(.MissingTitle) }
+    let mode_text: str = match field(local_fields, raycast_fields, "mode") {
+        .Some(v) => v
+        .None => "compact"
+    }
+    let .Some(mode) = Mode.parse(mode_text) else { return .Err(.InvalidMode) }
+    let args: Vec<ScriptArgument> = []
+    let position: u64 = 0u64
+    for arg_key in ["argument1", "argument2", "argument3"] {
+        let at: u64 = position
+        position += 1u64
+        let .Some(raw_arg) = raw_field(local_fields, raycast_fields, arg_key) else { continue }
+        if at != args.len() {
+            return .Err(.MissingPrecedingArgument)
+        }
+        match parse_argument(raw_arg) {
+            .Ok(arg) => args.push(arg)
+            .Err(e) => return .Err(e)
+        }
+    }
+    let schema: Option<u32> = .None
+    if field(local_fields, raycast_fields, "schemaVersion") is .Some(schema_text) {
+        match parse_schema(schema_text) {
+            .Some(n) => schema = .Some(n)
+            .None => return .Err(.InvalidSchemaVersion)
+        }
+    }
+    let confirm_text: str = match raw_field(local_fields, raycast_fields, "needsConfirmation") {
+        .Some(v) => v
+        .None => "false"
+    }
+    let confirm: bool = false
+    if confirm_text == "true" {
+        confirm = true
+    } else if confirm_text != "false" {
+        return .Err(.InvalidNeedsConfirmation)
+    }
+    let refresh_text: str = match field(local_fields, raycast_fields, "refreshTime") {
+        .Some(v) => v
+        .None => "1m"
+    }
+    let .Some(refresh_secs) = parse_refresh(refresh_text) else { return .Err(.InvalidRefreshTime) }
+    .Ok(Header {
+        schema: schema
+        title: title
+        mode: mode
+        package: field(local_fields, raycast_fields, "packageName")
+        description: field(local_fields, raycast_fields, "description")
+        icon: field(local_fields, raycast_fields, "icon")
+        args: args
+        confirm: confirm
+        cwd: field(local_fields, raycast_fields, "currentDirectoryPath")
+        refresh_secs: refresh_secs
+    })
+}

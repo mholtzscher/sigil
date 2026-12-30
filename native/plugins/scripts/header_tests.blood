@@ -1,0 +1,224 @@
+namespace sigil_scripts
+
+// Synthetic header tests only: every input is a string literal
+// built here, so nothing reads a user script from disk.
+
+priv fn parsed(text: str) -> Header {
+    let .Ok(header) = Header.parse(text) else { assert false }
+    header
+}
+
+test "sigil wins over raycast per key and later lines win within a namespace" {
+    let text = "# @raycast.title Old name\n-- @raycast.packageName Tools\n// @sigil.title First name\n# @raycast.mode inline\n  // @sigil.title   Hello  Script  \n# @sigil.mode fullOutput\n# @raycast.schemaVersion 1\n# @sigil.icon icons/test.png\n# @sigil.currentDirectoryPath work\n-- @raycast.needsConfirmation true\n# @sigil.description Some text\n# @sigil.unknown anything\n# @raycast.unknown other\n"
+    let header: Header = parsed(text)
+    assert header.title == "Hello  Script"
+    assert header.mode == .FullOutput
+    assert header.schema == .Some(1u32)
+    assert header.package == .Some("Tools")
+    assert header.description == .Some("Some text")
+    assert header.icon == .Some("icons/test.png")
+    assert header.args.is_empty()
+    assert header.confirm
+    assert header.cwd == .Some("work")
+    assert header.refresh_secs == 60u64
+}
+
+test "only the first 64 lines count and non-comment mentions never do" {
+    let last: str = ""
+    let line_no: u64 = 0u64
+    while line_no < 63u64 {
+        last.push("\n")
+        line_no += 1u64
+    }
+    last.push("# @sigil.title Last\n")
+    assert parsed(last).title == "Last"
+    let late: str = ""
+    let late_no: u64 = 0u64
+    while late_no < 64u64 {
+        late.push("\n")
+        late_no += 1u64
+    }
+    late.push("# @sigil.title Late\n")
+    assert Header.parse(late) == .Err(.MissingTitle)
+    assert Header.parse("echo '# @sigil.title no'\n# @sigil.title  \n") == .Err(.MissingTitle)
+    assert Header.parse("# @launcher.title Legacy\n") == .Err(.MissingTitle)
+    let mixed: str = ""
+    let mixed_no: u64 = 0u64
+    while mixed_no < 62u64 {
+        mixed.push("\n")
+        mixed_no += 1u64
+    }
+    mixed.push("echo not a comment\n")
+    mixed.push("# @sigil.title Mixed\n")
+    assert parsed(mixed).title == "Mixed"
+    let mixed_late: str = ""
+    let late_mixed_no: u64 = 0u64
+    while late_mixed_no < 63u64 {
+        mixed_late.push("\n")
+        late_mixed_no += 1u64
+    }
+    mixed_late.push("echo not a comment\n")
+    mixed_late.push("# @sigil.title Too Late\n")
+    assert Header.parse(mixed_late) == .Err(.MissingTitle)
+}
+
+test "defaults apply and empty values are absent except where rust keeps them" {
+    let plain: Header = parsed("# @sigil.title T\n")
+    assert plain.mode == .Compact
+    assert plain.schema == .None
+    assert plain.package == .None
+    assert plain.description == .None
+    assert plain.icon == .None
+    assert plain.confirm == false
+    assert plain.cwd == .None
+    assert plain.refresh_secs == 60u64
+    let empties: Header = parsed("# @sigil.title T\n# @sigil.mode \n# @sigil.packageName \n# @sigil.refreshTime \n")
+    assert empties.mode == .Compact
+    assert empties.package == .None
+    assert empties.refresh_secs == 60u64
+    // A present-but-empty @sigil value overwrites @raycast and is
+    // then filtered, never falling back to the raycast value.
+    assert Header.parse("# @raycast.title Ray\n# @sigil.title \n") == .Err(.MissingTitle)
+    let schema_shadow: Header = parsed("# @raycast.title T\n# @raycast.schemaVersion 3\n# @sigil.schemaVersion \n")
+    assert schema_shadow.schema == .None
+    // needsConfirmation and arguments keep the empty value instead:
+    // both are parsed and fail rather than defaulting.
+    assert Header.parse("# @sigil.title T\n# @raycast.needsConfirmation true\n# @sigil.needsConfirmation\n") == .Err(.InvalidNeedsConfirmation)
+    assert Header.parse("# @sigil.title T\n# @sigil.argument1\n") == .Err(.InvalidArgument)
+}
+
+test "whitespace after the namespace leaves the key empty and the line ignored" {
+    let shaded: Header = parsed("# @raycast.title Ray\n# @raycast.needsConfirmation true\n# @sigil. needsConfirmation false\n# @sigil.\ttitle Other\n")
+    assert shaded.title == "Ray"
+    assert shaded.confirm
+    let spaced_mode: Header = parsed("# @sigil.title T\n# @sigil. mode inline\n# @raycast. refreshTime 2\n")
+    assert spaced_mode.mode == .Compact
+    assert spaced_mode.refresh_secs == 60u64
+    // U+00A0 and U+2003 between the namespace and the key behave
+    // like an ASCII space: the Rust split_once key is empty.
+    assert Header.parse("# @sigil. title T\n") == .Err(.MissingTitle)
+    assert parsed("# @sigil.title T\n# @sigil. mode inline\n").mode == .Compact
+}
+
+test "mode spellings parse and invalid mode follows missing title" {
+    let cases: Vec<(str, Mode)> = [("silent", .Silent), ("compact", .Compact), ("fullOutput", .FullOutput), ("inline", .Inline), ("list", .List)]
+    for (word, want) in cases {
+        let text: str = ""
+        text.push("# @sigil.title T\n# @sigil.mode ")
+        text.push(word)
+        text.push("\n")
+        assert parsed(text).mode == want
+    }
+    for bad in ["FULL", "fulloutput", "FullOutput", "bogus", "full Output"] {
+        let text: str = ""
+        text.push("# @sigil.title T\n# @sigil.mode ")
+        text.push(bad)
+        text.push("\n")
+        assert Header.parse(text) == .Err(.InvalidMode)
+    }
+    assert Header.parse("# @sigil.mode bogus\n") == .Err(.MissingTitle)
+    assert Header.parse("# @sigil.title T\n# @sigil.mode bogus\n# @sigil.argument1 {\n") == .Err(.InvalidMode)
+}
+
+test "refresh units clamp at ten seconds and reject overflow" {
+    let good: Vec<(str, u64)> = [("0s", 10u64), ("9s", 10u64), ("10s", 10u64), ("11s", 11u64), ("1m", 60u64), ("001m", 60u64), ("2h", 7200u64), ("1d", 86400u64)]
+    for (value, want) in good {
+        let text: str = ""
+        text.push("# @sigil.title T\n# @sigil.refreshTime ")
+        text.push(value)
+        text.push("\n")
+        assert parsed(text).refresh_secs == want
+    }
+    for bad in ["2", "-1m", "+1m", "1ms", "1.5m", "m", "1 m", "18446744073709551615d", "18446744073709551616s"] {
+        let text: str = ""
+        text.push("# @sigil.title T\n# @sigil.refreshTime ")
+        text.push(bad)
+        text.push("\n")
+        assert Header.parse(text) == .Err(.InvalidRefreshTime)
+    }
+}
+
+test "schema version is a u32 and confirmation is a strict bool" {
+    let cases: Vec<(str, u32)> = [("0", 0u32), ("+1", 1u32), ("007", 7u32), ("4294967295", 4294967295u32)]
+    for (value, want) in cases {
+        let text: str = ""
+        text.push("# @sigil.title T\n# @sigil.schemaVersion ")
+        text.push(value)
+        text.push("\n")
+        assert parsed(text).schema == .Some(want)
+    }
+    for bad in ["x", "-1", "1.0", "+", "++1", "4294967296"] {
+        let text: str = ""
+        text.push("# @sigil.title T\n# @sigil.schemaVersion ")
+        text.push(bad)
+        text.push("\n")
+        assert Header.parse(text) == .Err(.InvalidSchemaVersion)
+    }
+    assert parsed("# @sigil.title T\n# @sigil.needsConfirmation true\n").confirm
+    assert parsed("# @sigil.title T\n# @sigil.needsConfirmation false\n").confirm == false
+    for bad in ["yes", "1", "True", "TRUE"] {
+        let text: str = ""
+        text.push("# @sigil.title T\n# @sigil.needsConfirmation ")
+        text.push(bad)
+        text.push("\n")
+        assert Header.parse(text) == .Err(.InvalidNeedsConfirmation)
+    }
+    // Error order within the tail fields: schema, confirmation, refresh.
+    assert Header.parse("# @sigil.title T\n# @sigil.schemaVersion x\n# @sigil.needsConfirmation yes\n# @sigil.refreshTime 2\n") == .Err(.InvalidSchemaVersion)
+    assert Header.parse("# @sigil.title T\n# @sigil.needsConfirmation yes\n# @sigil.refreshTime 2\n") == .Err(.InvalidNeedsConfirmation)
+}
+
+test "arguments carry core descriptors, percent encoding, and legacy secure" {
+    let text = "# @raycast.title T\n# @raycast.argument1 {\"type\":\"text\",\"placeholder\":\"Old\"}\n# @sigil.argument1 {\"type\":\"text\",\"placeholder\":\"Name\",\"optional\":true,\"percentEncoded\":true,\"extra\":1}\n# @sigil.argument2 {\"type\":\"text\",\"secure\":true}\n# @raycast.argument3 {\"type\":\"dropdown\",\"data\":[{\"title\":\"Red\",\"value\":\"r\"},{\"title\":\"Blue\",\"value\":\"b\"}]}\n"
+    let header: Header = parsed(text)
+    assert header.args.len() == 3u64
+    assert header.args[0u64].argument == sigil_core.launcher.Argument { placeholder: "Name", optional: true, kind: .Text }
+    assert header.args[0u64].percent_encoded
+    assert header.args[1u64].argument == sigil_core.launcher.Argument { placeholder: "", optional: false, kind: .Password }
+    assert header.args[1u64].percent_encoded == false
+    assert header.args[2u64].argument.kind == .Dropdown([("r", "Red"), ("b", "Blue")])
+    assert header.args[2u64].argument.placeholder == ""
+    assert header.args[2u64].argument.optional == false
+}
+
+test "malformed argument json and gaps are rejected in order" {
+    assert Header.parse("# @sigil.title T\n# @sigil.argument2 {\"type\":\"text\"}\n") == .Err(.MissingPrecedingArgument)
+    assert Header.parse("# @sigil.title T\n# @sigil.argument2 {\n") == .Err(.MissingPrecedingArgument)
+    assert Header.parse("# @sigil.title T\n# @raycast.argument1 {\"type\":\"text\"}\n# @sigil.argument1\n") == .Err(.InvalidArgument)
+    let bad_json: Vec<str> = [
+        "# @sigil.title T\n# @sigil.argument1 {\n",
+        "# @sigil.title T\n# @sigil.argument1 {}\n",
+        "# @sigil.title T\n# @sigil.argument1 []\n",
+        "# @sigil.title T\n# @sigil.argument1 {\"type\":\"unknown\"}\n",
+        "# @sigil.title T\n# @sigil.argument1 {\"type\":123}\n",
+        "# @sigil.title T\n# @sigil.argument1 {\"type\":\"text\",\"optional\":1}\n",
+        "# @sigil.title T\n# @sigil.argument1 {\"type\":\"text\",\"placeholder\":7}\n",
+        "# @sigil.title T\n# @sigil.argument1 {\"type\":\"text\"}!\n",
+        "# @sigil.title T\n# @sigil.argument1 {\"type\":\"text\",\"data\":[{\"title\":\"A\"}]}\n",
+        "# @sigil.title T\n# @sigil.argument1 {\"type\":\"text\",\"type\":\"password\"}\n"
+    ]
+    for text in bad_json {
+        assert Header.parse(text) == .Err(.InvalidArgument)
+    }
+    assert Header.parse("# @sigil.title T\n# @sigil.argument1 {\"type\":\"text\",\"placeholder\":\"\\ud800\"}\n") == .Err(.InvalidArgument)
+}
+
+test "dropdown rows need non-empty data, titles, and values" {
+    let bad_dropdowns: Vec<str> = [
+        "# @sigil.title T\n# @sigil.argument1 {\"type\":\"dropdown\"}\n",
+        "# @sigil.title T\n# @sigil.argument1 {\"type\":\"dropdown\",\"data\":[]}\n",
+        "# @sigil.title T\n# @sigil.argument1 {\"type\":\"dropdown\",\"data\":[{\"title\":\"\",\"value\":\"v\"}]}\n",
+        "# @sigil.title T\n# @sigil.argument1 {\"type\":\"dropdown\",\"data\":[{\"title\":\"   \",\"value\":\"v\"}]}\n",
+        "# @sigil.title T\n# @sigil.argument1 {\"type\":\"dropdown\",\"data\":[{\"title\":\"T\",\"value\":\"\"}]}\n"
+    ]
+    for text in bad_dropdowns {
+        assert Header.parse(text) == .Err(.InvalidDropdown)
+    }
+    // A whitespace value is still a value, legacy secure does not
+    // demote a dropdown, and row shape is only dropdown-checked
+    // for dropdowns (a text argument may carry unused data).
+    let spaced: Header = parsed("# @sigil.title T\n# @sigil.argument1 {\"type\":\"dropdown\",\"secure\":true,\"data\":[{\"title\":\"Space\",\"value\":\" \"}]}\n")
+    assert spaced.args[0u64].argument.kind == .Dropdown([(" ", "Space")])
+    let text_arg: Header = parsed("# @sigil.title T\n# @sigil.argument1 {\"type\":\"text\",\"data\":[{\"title\":\"\",\"value\":\"\"}]}\n")
+    assert text_arg.args[0u64].argument.kind == .Text
+}
