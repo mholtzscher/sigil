@@ -592,3 +592,147 @@ test "unsupported update channel is refused and writes nothing" {
         assert disk_text(path) == seeded
     }
 }
+
+priv fn plugin_field_try(file: sigil_store.ConfigFile, plugin: str, key: str, value: sigil_core.settings.SettingValue) -> Result<Config, sigil_store.ConfigError> needs { std.sys.Fs, std.os.Libc } {
+    try {
+        let c: Config = save_plugin_field(file, plugin, key, value)?
+        .Ok(c)
+    } catch { e => .Err(e) }
+}
+
+priv fn refused_message(move r: Result<Config, sigil_store.ConfigError>) -> str {
+    match move r {
+        .Err(sigil_store.ConfigError.Refused { message }) => message
+        .Err(_) => "<other>"
+        .Ok(_) => "<ok>"
+    }
+}
+
+test "github integer save keeps disabled switch, token fallback, comment and CRLF" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-github-int")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = seed_file(td, "config.toml", "# keep\r\n[plugins.github]\r\nenabled=false\r\ntoken='fallback'\r\norgs=['old']\r\n")?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let c: Config = save_plugin_field(file, "github", "refresh_minutes", .Integer(30))?
+        assert c.enabled("github") == false
+        assert c.section_errors.lookup("github").is_some() == false
+        match c.github_settings() {
+            .Some(s) => {
+                assert s.refresh_minutes == 30u64
+                assert s.token == .Some("fallback")
+                assert s.orgs == ["old"]
+            }
+            .None => assert false
+        }
+        let disk: str = disk_text(path)
+        assert disk.contains("# keep")
+        assert disk.contains("fallback")
+        assert disk.contains("\r\n")
+        assert disk.contains("30")
+    }
+}
+
+test "github list save re-reads the latest document and empty list unsets" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-github-stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = seed_file(td, "config.toml", "[plugins.github]\norgs=['old']\nrefresh_minutes=10\n")?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        sigil_store.write_private(path, std.bytes.of_str("[plugins.github]\norgs=['old']\nrefresh_minutes=99\n# latest\n"))?
+        let c: Config = save_plugin_field(file, "github", "orgs", .List(["acme", "globex"]))?
+        match c.github_settings() {
+            .Some(s) => {
+                assert s.orgs == ["acme", "globex"]
+                assert s.refresh_minutes == 99u64
+            }
+            .None => assert false
+        }
+        let disk: str = disk_text(path)
+        assert disk.contains("# latest")
+        assert disk.contains("99")
+        let cleared: Config = save_plugin_field(file, "github", "orgs", .List([]))?
+        match cleared.github_settings() {
+            .Some(s) => assert s.orgs == []
+            .None => assert false
+        }
+        assert disk_text(path).contains("orgs") == false
+        assert disk_text(path).contains("99")
+    }
+}
+
+test "github field refusals write nothing and never echo values" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-github-refused")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let seeded: str = "[plugins.github]\ntoken='fallback'\norgs=['keep']\n"
+        let path: str = seed_file(td, "config.toml", seeded)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        assert refused_message(move plugin_field_try(file, "gitlab", "orgs", .List(["x"]))) == "Unsupported plugin"
+        assert refused_message(move plugin_field_try(file, "github", "enabled", .Bool(false))) == "Use the enable switch"
+        let unknown: str = refused_message(move plugin_field_try(file, "github", "missing", .String("canary-x")))
+        assert unknown == "Unknown setting"
+        assert unknown.contains("canary") == false
+        let secret: str = refused_message(move plugin_field_try(file, "github", "token", .String("canary-secret")))
+        assert secret == "Secrets are not written to config.toml"
+        assert secret.contains("canary") == false
+        let wrong_type: str = refused_message(move plugin_field_try(file, "github", "refresh_minutes", .String("canary-soon")))
+        assert wrong_type == "Expected an integer"
+        assert wrong_type.contains("canary") == false
+        assert refused_message(move plugin_field_try(file, "github", "refresh_minutes", .Integer(4))) == "Enter a value between 5 and 1440"
+        assert disk_text(path) == seeded
+    }
+}
+
+test "github valid disabled section keeps its fallback, broken disabled section is repaired" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-github-disabled")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = seed_file(td, "config.toml", "[plugins.github]\nenabled=false\ntoken='fallback'\norgs=['keep']\nrefresh_minutes=20\n")?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let valid: Config = save_plugin_field(file, "github", "orgs", .List(["new"]))?
+        assert valid.enabled("github") == false
+        assert valid.section_errors.lookup("github").is_some() == false
+        match valid.github_settings() {
+            .Some(s) => {
+                assert s.token == .Some("fallback")
+                assert s.orgs == ["new"]
+                assert s.refresh_minutes == 20u64
+            }
+            .None => assert false
+        }
+        assert disk_text(path).contains("fallback")
+        let path2: str = seed_file(td, "broken.toml", "[plugins.github]\nenabled=false\ntoken='gone'\nrefresh_minutes=4\n")?
+        let file2: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path2)?
+        defer sigil_store.ConfigFile.release(move file2)
+        let fixed: Config = save_plugin_field(file2, "github", "orgs", .List(["fixed"]))?
+        assert fixed.enabled("github") == false
+        assert fixed.section_errors.lookup("github").is_some() == false
+        match fixed.github_settings() {
+            .Some(s) => {
+                assert s.token == .None
+                assert s.orgs == ["fixed"]
+                assert s.refresh_minutes == 15u64
+            }
+            .None => assert false
+        }
+        let disk2: str = disk_text(path2)
+        assert disk2.contains("enabled")
+        assert disk2.contains("fixed")
+        assert disk2.contains("gone") == false
+        assert disk2.contains("refresh_minutes") == false
+        let path3: str = seed_file(td, "default-on.toml", "[plugins.github]\nrefresh_minutes=9999\n")?
+        let file3: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path3)?
+        defer sigil_store.ConfigFile.release(move file3)
+        let repaired: Config = save_plugin_field(file3, "github", "refresh_minutes", .Integer(30))?
+        assert repaired.enabled("github") == true
+        assert repaired.section_errors.lookup("github").is_some() == false
+        let disk3: str = disk_text(path3)
+        assert disk3.contains("refresh_minutes")
+        assert disk3.contains("enabled") == false
+    }
+}

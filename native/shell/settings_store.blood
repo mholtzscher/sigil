@@ -418,3 +418,133 @@ priv fn save_updates_check(file: sigil_store.ConfigFile, on: bool) -> Config nee
     let c: Config = save_updates_field(file, "check", bool_raw(on), on)?
     c
 }
+
+priv fn plugin_field_check(_k: str, _v: str) -> Result<(), str> {
+    .Ok(())
+}
+
+// (secret, unset) for key in schema, or None when unknown. Unset is
+// Rune's policy: an empty text-like string or list removes the key.
+priv fn field_flags(schema: sigil_core.settings.SettingsSchema, key: str, value: sigil_core.settings.SettingValue) -> Option<(bool, bool)> {
+    for field in schema.fields {
+        if field.key == key {
+            let flags: (bool, bool) = match field.kind {
+                .Secret { .. } => (true, match value {
+                    .String(s) => s.is_empty()
+                    _ => false
+                })
+                .Text | .Validated | .File => (false, match value {
+                    .String(s) => s.is_empty()
+                    _ => false
+                })
+                .List => (false, match value {
+                    .List(items) => items.is_empty()
+                    _ => false
+                })
+                _ => (false, false)
+            }
+            return .Some(flags)
+        }
+    }
+    .None
+}
+
+// Intended switch from the raw section: explicit false (or a malformed
+// switch) is disabled; true or absent takes the default (on).
+priv fn intended_disabled(text: str, plugin: str) -> bool {
+    let raw: Option<toml.Value> = match plugin_section(text, plugin) {
+        .Some(v) => {
+            let pair: (toml.Value, Option<toml.Value>) = take_enabled(move v)
+            pair.1
+        }
+        .None => .None
+    }
+    match raw {
+        .Some(.Bool(on)) => !on
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn plugin_field_edit_text(text: str, plugin: str, schema: sigil_core.settings.SettingsSchema, key: str, value: sigil_core.settings.SettingValue, unset: bool) -> Result<str, sigil_store.ConfigError> {
+    let current: Config = Config.parse(text)
+    let edited: str = if current.section_errors.lookup(plugin).is_some() {
+        // Rune rewrites a broken section on a non-enabled save,
+        // re-adding enabled=false only when it was intended off.
+        let ops: Vec<toml.EditOp> = [toml.EditOp.Del { path: path_of(["plugins", plugin.clone()]), if_exists: true }]
+        if intended_disabled(text, plugin) {
+            ops.push(toml.EditOp.Set { path: path_of(["plugins", plugin.clone(), "enabled"]), raw_value: "false", as_string: false })
+        }
+        match try sigil_store.apply_ops(text, ops) {
+            .Ok(base) => {
+                if unset {
+                    base
+                } else {
+                    match sigil_store.apply_setting(base, ["plugins", plugin.clone()], schema, key, value, plugin_field_check) {
+                        .Ok(e) => e
+                        .Err(m) => return .Err(sigil_store.ConfigError.Refused { message: m })
+                    }
+                }
+            }
+            .Err(e) => return .Err(e)
+        }
+    } else if unset {
+        match try sigil_store.apply_ops(text, [toml.EditOp.Del { path: path_of(["plugins", plugin.clone(), key.clone()]), if_exists: true }]) {
+            .Ok(e) => e
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        match sigil_store.apply_setting(text, ["plugins", plugin.clone()], schema, key, value, plugin_field_check) {
+            .Ok(e) => e
+            .Err(m) => return .Err(sigil_store.ConfigError.Refused { message: m })
+        }
+    }
+    let staged: Config = Config.parse(edited.clone())
+    match staged.section_errors.lookup(plugin) {
+        .Some(msg) => .Err(sigil_store.ConfigError.Refused { message: msg.clone() })
+        .None => .Ok(edited)
+    }
+}
+
+/// Saves one plugin field through the shared editor. Only the GitHub
+/// schema is wired; the enabled switch (save_enabled) and Secret
+/// fields (apply_setting refuses them) never reach config.toml here.
+priv fn save_plugin_field(file: sigil_store.ConfigFile, plugin: str, key: str, value: sigil_core.settings.SettingValue) -> Config needs { std.sys.Fs, std.os.Libc } fails { sigil_store.ConfigError } {
+    if plugin != "github" {
+        fail sigil_store.ConfigError.Refused { message: "Unsupported plugin" }
+    }
+    if key == "enabled" {
+        fail sigil_store.ConfigError.Refused { message: "Use the enable switch" }
+    }
+    let schema: sigil_core.settings.SettingsSchema = sigil_github.settings_schema()
+    let (secret, unset): (bool, bool) = match field_flags(schema, key, value) {
+        .Some(f) => f
+        .None => fail sigil_store.ConfigError.Refused { message: "Unknown setting" }
+    }
+    if unset {
+        // Removing skips apply_setting, so validate here; a secret
+        // must not be removed through this path either.
+        match sigil_core.settings.validate(schema, key, value, plugin_field_check) {
+            .Ok(()) => {}
+            .Err(m) => fail sigil_store.ConfigError.Refused { message: m }
+        }
+        if secret {
+            fail sigil_store.ConfigError.Refused { message: "Secrets are not written to config.toml" }
+        }
+    }
+    let path: str = sigil_store.ConfigFile.path(file)
+    let staged: Option<Config> = .None
+    file.edit { text =>
+        match plugin_field_edit_text(text, plugin, schema, key, value, unset) {
+            .Ok(edited) => {
+                staged = .Some(staged_config(path, edited))
+                .Ok(edited)
+            }
+            .Err(e) => .Err(e)
+        }
+    }?
+    match move staged {
+        .Some(c) => c
+        .None => fail sigil_store.ConfigError.Refused { message: "plugin field edit did not stage" }
+    }
+}
