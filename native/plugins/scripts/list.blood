@@ -1,0 +1,258 @@
+namespace sigil_scripts
+
+// List-mode output parsing and filtering (Rust view.rs list/Output),
+// pure text in, launcher items/screen out; nothing is executed.
+
+priv const DISPLAY_LIMIT: u64 = 200u64
+priv const INVALID: str = "Invalid list JSON"
+
+pub struct ListItem {
+    pub item: sigil_core.launcher.Item
+    priv title_lower: str
+    priv subtitle_lower: Option<str>
+}
+
+priv enum RowEffect {
+    OpenUrl(str)
+    OpenPath(str)
+    Copy(str)
+    Paste(str)
+}
+
+priv struct ParsedRow {
+    title: str
+    subtitle: Option<str>
+    icon: Option<str>
+    actions: Vec<sigil_core.launcher.Action>
+}
+
+priv fn lower_str(s: str) -> str {
+    let out: str = ""
+    for c in sigil_core.launcher.lower_chars(s) {
+        out.push_char(c)
+    }
+    out
+}
+
+priv fn run_of(effect: RowEffect) -> sigil_core.launcher.Run {
+    match effect {
+        .OpenUrl(v) => .Effect(.OpenUrl(v.clone()))
+        .OpenPath(v) => .Effect(.Open(v.clone()))
+        .Copy(v) => .Effect(.Copy(sigil_core.launcher.Clip.text(v)))
+        .Paste(v) => .Effect(.Paste(sigil_core.launcher.Clip.text(v)))
+    }
+}
+
+priv fn effect_of(key: str, node: std.json.DocNode) -> Option<RowEffect> {
+    let .Some(v) = node.as_str() else { return .None }
+    match key {
+        "open_url" => .Some(.OpenUrl(v))
+        "open_path" => .Some(.OpenPath(v))
+        "copy" => .Some(.Copy(v))
+        "paste" => .Some(.Paste(v))
+        _ => .None
+    }
+}
+
+priv fn action_of(node: std.json.DocNode) -> Option<sigil_core.launcher.Action> {
+    if node.kind() != .Object {
+        return .None
+    }
+    let title: str = ""
+    let seen_title: bool = false
+    let effect: Option<RowEffect> = .None
+    let field_it = node.fields()
+    while field_it.next(node) is .Some(field) {
+        let key: str = field.key_str()
+        if key == "title" {
+            if seen_title {
+                return .None
+            }
+            seen_title = true
+            let .Some(v) = field.value.as_str() else { return .None }
+            title = v
+        } else if key == "open_url" || key == "open_path" || key == "copy" || key == "paste" {
+            if effect.is_some() {
+                return .None
+            }
+            let .Some(e) = effect_of(key, field.value) else { return .None }
+            effect = .Some(e)
+        } else {
+            return .None
+        }
+    }
+    let .Some(effect) = effect else { return .None }
+    if seen_title {
+        .Some(sigil_core.launcher.Action.new(title, run_of(effect)))
+    } else {
+        .None
+    }
+}
+
+priv fn actions_of(node: std.json.DocNode) -> Option<Vec<sigil_core.launcher.Action>> {
+    if node.kind() != .Array {
+        return .None
+    }
+    let out: Vec<sigil_core.launcher.Action> = []
+    let elem_it = node.elems()
+    while elem_it.next(node) is .Some(elem) {
+        let .Some(action) = action_of(elem) else { return .None }
+        out.push(action)
+    }
+    .Some(out)
+}
+
+priv fn opt_str(node: std.json.DocNode) -> Option<Option<str>> {
+    if node.is_null() {
+        return .Some(.None)
+    }
+    match node.as_str() {
+        .Some(v) => .Some(.Some(v))
+        .None => .None
+    }
+}
+
+priv fn row_of(node: std.json.DocNode) -> Option<ParsedRow> {
+    if node.kind() != .Object {
+        return .None
+    }
+    let title: str = ""
+    let subtitle: Option<str> = .None
+    let icon: Option<str> = .None
+    let actions: Vec<sigil_core.launcher.Action> = []
+    let seen_title: bool = false
+    let seen_subtitle: bool = false
+    let seen_icon: bool = false
+    let seen_actions: bool = false
+    let field_it = node.fields()
+    while field_it.next(node) is .Some(field) {
+        let key: str = field.key_str()
+        if key == "title" {
+            if seen_title {
+                return .None
+            }
+            seen_title = true
+            let .Some(v) = field.value.as_str() else { return .None }
+            title = v
+        } else if key == "subtitle" {
+            if seen_subtitle {
+                return .None
+            }
+            seen_subtitle = true
+            let .Some(v) = opt_str(field.value) else { return .None }
+            subtitle = v
+        } else if key == "icon" {
+            if seen_icon {
+                return .None
+            }
+            seen_icon = true
+            let .Some(v) = opt_str(field.value) else { return .None }
+            icon = v
+        } else if key == "actions" {
+            if seen_actions {
+                return .None
+            }
+            seen_actions = true
+            let .Some(v) = actions_of(field.value) else { return .None }
+            actions = v
+        }
+    }
+    if seen_title && seen_actions {
+        .Some(ParsedRow { title: title, subtitle: subtitle, icon: icon, actions: actions })
+    } else {
+        .None
+    }
+}
+
+/// Parse list-mode stdout in one strict Doc walk. Malformed JSON,
+/// a wrong shape, a duplicate known field, an unpaired surrogate,
+/// or an action without exactly one string effect fails as
+/// INVALID (no input or diagnostic echoed); an empty action list
+/// fails after the walk as "Missing action for {title}".
+pub fn parse_list(script_path: str, text: str) -> Result<Vec<ListItem>, str> {
+    let doc: std.json.Doc = match try std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject }) {
+        .Ok(d) => d
+        .Err(_) => return .Err(INVALID)
+    }
+    let root: std.json.DocNode = doc.root()
+    if root.kind() != .Object {
+        return .Err(INVALID)
+    }
+    let out: Vec<ListItem> = []
+    let missing: Option<str> = .None
+    let seen_items: bool = false
+    let i: u64 = 0u64
+    let field_it = root.fields()
+    while field_it.next(root) is .Some(field) {
+        if field.key_str() == "items" {
+            if seen_items || field.value.kind() != .Array {
+                return .Err(INVALID)
+            }
+            seen_items = true
+            let elem_it = field.value.elems()
+            while elem_it.next(field.value) is .Some(elem) {
+                let .Some(row) = row_of(elem) else { return .Err(INVALID) }
+                if row.actions.is_empty() {
+                    if missing.is_none() {
+                        missing = .Some(row.title.clone())
+                    }
+                } else {
+                    let item = sigil_core.launcher.Item.new_with(
+                        sigil_core.launcher.ItemRef.new("scripts", "row/$i"),
+                        row.title,
+                        row.actions[0u64].clone(),
+                    )
+                    item.subtitle = row.subtitle.clone()
+                    item.icon = icon_for(script_path, row.icon)
+                    let j: u64 = 1u64
+                    while j < row.actions.len() {
+                        item.actions.add(row.actions[j].clone())
+                        j += 1u64
+                    }
+                    let subtitle_lower: Option<str> = match row.subtitle {
+                        .Some(s) => .Some(lower_str(s))
+                        .None => .None
+                    }
+                    out.push(ListItem {
+                        item: move item
+                        title_lower: lower_str(row.title)
+                        subtitle_lower: subtitle_lower
+                    })
+                }
+                i += 1u64
+            }
+        }
+    }
+    if !seen_items {
+        return .Err(INVALID)
+    }
+    match missing {
+        .Some(title) => return .Err("Missing action for $title"),
+        .None => {}
+    }
+    .Ok(out)
+}
+
+/// Filter by cached lowercase title/subtitle (raw query lowered,
+/// never trimmed; empty matches all), then cap at DISPLAY_LIMIT.
+pub fn list_screen(items: [ListItem], query: str) -> sigil_core.launcher.Screen {
+    let needle: str = lower_str(query)
+    let shown: Vec<sigil_core.launcher.Item> = []
+    let i: u64 = 0u64
+    while i < items.len() && shown.len() < DISPLAY_LIMIT {
+        let hit: bool = needle.is_empty() || items[i].title_lower.contains(needle)
+        match items[i].subtitle_lower {
+            .Some(s) => {
+                if s.contains(needle) {
+                    hit = true
+                }
+            }
+            .None => {}
+        }
+        if hit {
+            shown.push(items[i].item.clone())
+        }
+        i += 1u64
+    }
+    .List { sections: [sigil_core.launcher.Section { title: .None, items: shown }] }
+}
