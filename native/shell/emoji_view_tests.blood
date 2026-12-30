@@ -1,0 +1,310 @@
+namespace sigil
+
+// Emoji view tests: a real Registry-minted emoji host and a tiny
+// catalog from emojow_rows (Dark), driven through open_emoji /
+// refresh_emoji / emoji_root / emoji_action only. No network,
+// disk, or clipboard work: emoji_action returns its effect value
+// for the caller, and EmojiRecent snapshots land in a local
+// channel. The emojow_* helpers in emoji_worker_tests are reused.
+
+priv fn emojov_hosts() -> Option<(sigil_core.launcher.Host, sigil_core.launcher.Host)> {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let first: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, sigil_emoji.manifest(), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+    let second: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.replace(mut reg, sigil_emoji.manifest(), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+    match (move first, move second) {
+        (.Some(a), .Some(b)) => .Some((a, b))
+        _ => .None
+    }
+}
+
+priv fn emojov_session(move host: sigil_core.launcher.Host, move recent: Vec<str>) -> EmojiSession {
+    let .Some(catalog) = sigil_emoji.Catalog.from_json(std.json.encode(emojow_rows()), .Dark) else { assert false }
+    EmojiSession { host: move host, catalog: catalog, recent: move recent, viewed_frame: .None }
+}
+
+priv fn emojov_panel(move host: sigil_core.launcher.Host, move recent: Vec<str>) -> Panel {
+    let s: Panel = Panel.new()
+    let _req: Option<sigil_core.launcher.SearchRequest> = s.launcher.show()
+    s.emoji = .Some(emojov_session(move host, move recent))
+    s
+}
+
+priv fn emojov_titles(s: Panel) -> Vec<str> {
+    let out: Vec<str> = []
+    for hit in s.launcher.hits() {
+        out.push(hit.item.title.clone())
+    }
+    out
+}
+
+priv fn emojov_has_title(s: Panel, title: str) -> bool {
+    for hit in s.launcher.hits() {
+        if hit.item.title == title {
+            return true
+        }
+    }
+    false
+}
+
+priv fn emojov_recent(s: Panel) -> Vec<str> {
+    match s.emoji {
+        .Some(sess) => sess.recent.clone()
+        .None => []
+    }
+}
+
+priv fn emojov_catalog_item(query: str) -> sigil_core.launcher.Item {
+    let .Some(catalog) = sigil_emoji.Catalog.from_json(std.json.encode(emojow_rows()), .Dark) else { assert false }
+    let items: Vec<sigil_core.launcher.Item> = catalog.results(query, 8u64)
+    if items.is_empty() {
+        assert false
+    }
+    items[0u64].clone()
+}
+
+priv fn emojov_activation(item: sigil_core.launcher.Item, origin: Option<sigil_core.launcher.Host>, frame: u64, action_index: u64) -> sigil_core.launcher.Activation {
+    sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: action_index, query: "", origin: origin.clone(), frame: frame }
+}
+
+priv fn emojov_next_recent(requests: std.sync.Channel<WorkerRequest>, want_host: sigil_core.launcher.Host) -> Vec<str> {
+    match requests.try_recv() {
+        .Ok(.EmojiRecent { host, names }) => {
+            assert host == want_host
+            names
+        }
+        _ => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn emojov_no_request(requests: std.sync.Channel<WorkerRequest>) -> bool {
+    match requests.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => true
+        _ => false
+    }
+}
+
+priv fn emojov_assert_noop(mut s: Panel, act: sigil_core.launcher.Activation, sink: std.sync.Sink<WorkerRequest>, requests: std.sync.Channel<WorkerRequest>, want_recent: Vec<str>) {
+    assert emoji_action(mut s, act, sink).is_none()
+    assert emojov_recent(s) == want_recent
+    assert emojov_no_request(requests)
+}
+
+test "emoji open binds title placeholder viewed frame and browse hits" {
+    let .Some((first, _second)) = emojov_hosts() else { assert false; return }
+    let s: Panel = emojov_panel(first.clone(), ["🔥"])
+    assert open_emoji(mut s)
+    assert s.depth() == 1u64
+    assert s.frames[0].title == "Search Emoji"
+    assert s.frames[0].placeholder == "Search emoji…"
+    match s.emoji {
+        .Some(sess) => assert sess.viewed_frame == .Some(s.frames[0].id)
+        .None => assert false
+    }
+    assert emojov_has_title(s, "fire")
+    assert emojov_has_title(s, "thumbs up: dark skin tone")
+}
+
+test "emoji refresh follows the launcher query and rejects stale bindings" {
+    let .Some((first, second)) = emojov_hosts() else { assert false; return }
+    let s: Panel = emojov_panel(first.clone(), ["🔥"])
+    assert open_emoji(mut s)
+    assert emojov_has_title(s, "fire") && emojov_has_title(s, "thumbs up: dark skin tone")
+    handle(mut s, .Edit("thumbs"))
+    assert refresh_emoji(mut s)
+    assert emojov_has_title(s, "thumbs up: dark skin tone") && !emojov_has_title(s, "fire")
+    // Host mismatch: a session for another host never refreshes.
+    let saved: Option<EmojiSession> = std.mem.replace(mut s.emoji, .None)
+    s.emoji = .Some(emojov_session(second.clone(), []))
+    assert !refresh_emoji(mut s)
+    assert emojov_has_title(s, "thumbs up: dark skin tone") && !emojov_has_title(s, "fire")
+    s.emoji = saved
+    assert refresh_emoji(mut s)
+    // Frame mismatch: a child frame on top is never refreshed.
+    assert s.push_view(first, "Child", "Search", "", .List { sections: [sigil_core.launcher.Section { items: [sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("emoji", "child"), "ChildRow", sigil_core.launcher.Action.new("Open", .Effect(.Hud("hi"))))] }] }, false)
+    assert s.depth() == 2u64
+    assert !refresh_emoji(mut s)
+    assert emojov_titles(s) == ["ChildRow"]
+    let back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+    assert back.is_none()
+    assert refresh_emoji(mut s)
+    assert emojov_has_title(s, "thumbs up: dark skin tone")
+    // Reopening binds the new frame; popping back leaves it stale.
+    assert open_emoji(mut s)
+    assert s.depth() == 2u64
+    assert refresh_emoji(mut s)
+    let back2: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+    assert back2.is_none()
+    assert !refresh_emoji(mut s)
+}
+
+test "emoji open rejects hidden sessionless and foreign panels" {
+    let .Some((first, _second)) = emojov_hosts() else { assert false; return }
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let foreign_opt: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, sigil_core.launcher.Manifest.new("foreign", "Foreign"), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+    let .Some(foreign) = foreign_opt else { assert false; return }
+    let hidden: Panel = Panel.new()
+    hidden.emoji = .Some(emojov_session(first.clone(), []))
+    let bare: Panel = Panel.new()
+    let _req: Option<sigil_core.launcher.SearchRequest> = bare.launcher.show()
+    let wrong: Panel = emojov_panel(foreign, [])
+    assert !open_emoji(mut hidden)
+    assert hidden.depth() == 0u64
+    assert !open_emoji(mut bare)
+    assert bare.depth() == 0u64
+    assert !open_emoji(mut wrong)
+    assert wrong.depth() == 0u64
+    match wrong.emoji {
+        .Some(sess) => assert sess.viewed_frame.is_none()
+        .None => assert false
+    }
+}
+
+test "emoji root opens only the exact pick command row at a clean root" {
+    let .Some((first, _second)) = emojov_hosts() else { assert false; return }
+    let s: Panel = emojov_panel(first.clone(), [])
+    let m: sigil_core.launcher.Manifest = sigil_emoji.manifest()
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Manifest.command_item(m, m.commands[0u64].clone())
+    let valid: sigil_core.launcher.Activation = emojov_activation(item, .None, 0u64, 0u64)
+    assert emoji_root(mut s, valid)
+    assert s.depth() == 1u64
+    assert emojov_has_title(s, "fire")
+    match s.emoji {
+        .Some(sess) => assert sess.viewed_frame == .Some(s.frames[0].id)
+        .None => assert false
+    }
+    // Already framed: root dispatch no longer applies.
+    assert !emoji_root(mut s, valid)
+    let fresh: Panel = emojov_panel(first.clone(), [])
+    let cases: Vec<sigil_core.launcher.Activation> = [
+        emojov_activation(sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("emoji", "command/bogus"), "Row", sigil_core.launcher.Action.new("Open", .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "emoji", command: "pick" })))), .None, 0u64, 0u64)
+        emojov_activation(sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("emoji", "command/pick"), "Row", sigil_core.launcher.Action.new("Open", .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "github", command: "pick" })))), .None, 0u64, 0u64)
+        emojov_activation(sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("emoji", "command/pick"), "Row", sigil_core.launcher.Action.new("Open", .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "emoji", command: "bogus" })))), .None, 0u64, 0u64)
+        emojov_activation(sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("emoji", "command/pick"), "Row", sigil_core.launcher.Action.new("Open", .Plugin("paste:🔥"))), .None, 0u64, 0u64)
+        emojov_activation(sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("github", "command/pick"), "Row", sigil_core.launcher.Action.new("Open", .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "emoji", command: "pick" })))), .None, 0u64, 0u64)
+        emojov_activation(item, .Some(first.clone()), 0u64, 0u64)
+        emojov_activation(item, .None, 7u64, 0u64)
+    ]
+    for case in cases.view_of() {
+        assert !emoji_root(mut fresh, case)
+        assert fresh.depth() == 0u64
+    }
+    let hidden: Panel = Panel.new()
+    hidden.emoji = .Some(emojov_session(first, []))
+    assert !emoji_root(mut hidden, valid)
+    assert hidden.depth() == 0u64
+}
+
+test "emoji action picker paste and copy record recent and send one snapshot each" {
+    let .Some((first, _second)) = emojov_hosts() else { assert false; return }
+    let s: Panel = emojov_panel(first.clone(), [])
+    assert open_emoji(mut s)
+    let frame_id: u64 = s.frames[0].id
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let fire: sigil_core.launcher.Activation = emojov_activation(emojov_catalog_item("fire"), .Some(first.clone()), frame_id, 0u64)
+    let pasted: Option<sigil_core.launcher.Effect> = emoji_action(mut s, fire, sink)
+    assert pasted == .Some(.Paste(sigil_core.launcher.Clip.text("🔥")))
+    assert emojov_recent(s) == ["🔥"]
+    assert emojov_next_recent(requests, first) == ["🔥"]
+    assert emojov_no_request(requests)
+    let thumbs: sigil_core.launcher.Activation = emojov_activation(emojov_catalog_item("thumbs"), .Some(first.clone()), frame_id, 1u64)
+    let copied: Option<sigil_core.launcher.Effect> = emoji_action(mut s, thumbs, sink)
+    assert copied == .Some(.Copy(sigil_core.launcher.Clip.text("👍🏿")))
+    assert emojov_recent(s) == ["👍🏿", "🔥"]
+    assert emojov_next_recent(requests, first) == ["👍🏿", "🔥"]
+    assert emojov_no_request(requests)
+    // Copy Name is a direct Effect on the item: it bypasses this
+    // dispatch entirely, records no usage, and sends nothing.
+    let name_row: sigil_core.launcher.Activation = emojov_activation(emojov_catalog_item("thumbs"), .Some(first.clone()), frame_id, 2u64)
+    assert name_row.run() == .Effect(.Copy(sigil_core.launcher.Clip.text("thumbs up: dark skin tone")))
+    let bypassed: Option<sigil_core.launcher.Effect> = emoji_action(mut s, name_row, sink)
+    assert bypassed.is_none()
+    assert emojov_recent(s) == ["👍🏿", "🔥"]
+    assert emojov_no_request(requests)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "emoji action root suggestion records recent and sends one snapshot" {
+    let .Some((first, _second)) = emojov_hosts() else { assert false; return }
+    let s: Panel = emojov_panel(first.clone(), [])
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let act: sigil_core.launcher.Activation = emojov_activation(emojov_catalog_item("fire"), .None, 0u64, 0u64)
+    let pasted: Option<sigil_core.launcher.Effect> = emoji_action(mut s, act, sink)
+    assert pasted == .Some(.Paste(sigil_core.launcher.Clip.text("🔥")))
+    assert emojov_recent(s) == ["🔥"]
+    assert emojov_next_recent(requests, first) == ["🔥"]
+    assert emojov_no_request(requests)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "emoji action rejects stale forged and mismatched activations untouched" {
+    let .Some((first, second)) = emojov_hosts() else { assert false; return }
+    // Picker-frame mismatches: wrong frame, wrong origin, wrong
+    // session host, payload glyph not the item key, unknown glyph.
+    let s: Panel = emojov_panel(first.clone(), [])
+    assert open_emoji(mut s)
+    let frame_id: u64 = s.frames[0].id
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let fire_item: sigil_core.launcher.Item = emojov_catalog_item("fire")
+    emojov_assert_noop(mut s, emojov_activation(fire_item, .Some(first.clone()), frame_id + 7u64, 0u64), sink, requests, [])
+    emojov_assert_noop(mut s, emojov_activation(fire_item, .Some(second.clone()), frame_id, 0u64), sink, requests, [])
+    emojov_assert_noop(mut s, emojov_activation(fire_item, .None, frame_id, 0u64), sink, requests, [])
+    let forged_item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("emoji", "🔥"), "fire", sigil_core.launcher.Action.new("Paste", .Plugin("paste:👍🏿")))
+    emojov_assert_noop(mut s, emojov_activation(forged_item, .Some(first.clone()), frame_id, 0u64), sink, requests, [])
+    let bogus_item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("emoji", "nope"), "nope", sigil_core.launcher.Action.new("Paste", .Plugin("paste:nope")))
+    emojov_assert_noop(mut s, emojov_activation(bogus_item, .Some(first.clone()), frame_id, 0u64), sink, requests, [])
+    let saved: Option<EmojiSession> = std.mem.replace(mut s.emoji, .None)
+    // Even with the frame id restored on the foreign session,
+    // the host check alone must reject the activation.
+    let swapped: EmojiSession = emojov_session(second, ["🔥"])
+    swapped.viewed_frame = .Some(frame_id)
+    s.emoji = .Some(swapped)
+    emojov_assert_noop(mut s, emojov_activation(fire_item, .Some(first.clone()), frame_id, 0u64), sink, requests, ["🔥"])
+    s.emoji = saved
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    // Root mismatches: an origin or frame on a clean root, and a
+    // foreign plugin item, never act.
+    let root_panel: Panel = emojov_panel(first.clone(), ["🔥"])
+    let root_requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let root_sink: std.sync.Sink<WorkerRequest> = root_requests.sink()
+    emojov_assert_noop(mut root_panel, emojov_activation(fire_item, .Some(first.clone()), 0u64, 0u64), root_sink, root_requests, ["🔥"])
+    emojov_assert_noop(mut root_panel, emojov_activation(fire_item, .None, 3u64, 0u64), root_sink, root_requests, ["🔥"])
+    let foreign_item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("github", "🔥"), "fire", sigil_core.launcher.Action.new("Paste", .Plugin("paste:🔥")))
+    emojov_assert_noop(mut root_panel, emojov_activation(foreign_item, .None, 0u64, 0u64), root_sink, root_requests, ["🔥"])
+    std.sync.Sink.release(move root_sink)
+    std.sync.Channel.release(move root_requests)
+    // Hidden and sessionless panels never act.
+    let hidden: Panel = Panel.new()
+    hidden.emoji = .Some(emojov_session(first.clone(), []))
+    let hidden_requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let hidden_sink: std.sync.Sink<WorkerRequest> = hidden_requests.sink()
+    emojov_assert_noop(mut hidden, emojov_activation(emojov_catalog_item("fire"), .None, 0u64, 0u64), hidden_sink, hidden_requests, [])
+    std.sync.Sink.release(move hidden_sink)
+    std.sync.Channel.release(move hidden_requests)
+    let bare: Panel = Panel.new()
+    let _req: Option<sigil_core.launcher.SearchRequest> = bare.launcher.show()
+    let bare_requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let bare_sink: std.sync.Sink<WorkerRequest> = bare_requests.sink()
+    assert emoji_action(mut bare, emojov_activation(emojov_catalog_item("fire"), .None, 0u64, 0u64), bare_sink).is_none()
+    assert bare.emoji.is_none()
+    assert emojov_no_request(bare_requests)
+    std.sync.Sink.release(move bare_sink)
+    std.sync.Channel.release(move bare_requests)
+}
