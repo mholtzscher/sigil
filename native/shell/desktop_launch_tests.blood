@@ -49,6 +49,32 @@ priv fn dl_finish(move jobs: std.sync.Channel<DesktopJob>, move job_sink: std.sy
     std.sync.Channel.release(move replies)
 }
 
+// Two distinct apps hosts from one Registry: begin_start mints the
+// first and replace retires it for the second (mirrors calr_hosts).
+priv fn dl_apps_hosts() -> Option<(sigil_core.launcher.Host, sigil_core.launcher.Host)> {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let manifest: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new("apps", "Apps")
+    let first: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, manifest, true) {
+        .Ok(h) => h,
+        .Err(_) => .None
+    }
+    let second: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.replace(mut reg, manifest, true) {
+        .Ok(h) => h,
+        .Err(_) => .None
+    }
+    match (move first, move second) {
+        (.Some(a), .Some(b)) => .Some((a, b)),
+        _ => .None
+    }
+}
+
+priv fn dl_hud_message(s: Panel) -> Option<str> {
+    match s.hud {
+        .Some(h) => .Some(h.message.clone()),
+        .None => .None
+    }
+}
+
 test "desktop_job accepts a scanned root activation with its launch id" {
     let .Some(host) = dl_host("apps") else { assert false; return }
     let roots: Vec<str> = ["/r"]
@@ -187,6 +213,92 @@ test "desktop_loop shuts down cleanly at idle when the channel closes" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
         scope {
             let worker = fork { desktop_loop(jobs, reply_sink) }
+            std.sync.Sink.close(job_sink)
+            std.tasks.Task.join_ok(move worker)
+            assert dl_no_reply(replies)
+            dl_finish(move jobs, move job_sink, move replies, move reply_sink)
+        }
+    }
+}
+
+test "desktop root token binds only exact visible frameless replies and retires on identity match" {
+    let .Some((retired, current)) = dl_apps_hosts() else { assert false; return }
+    assert retired != current
+    assert sigil_core.launcher.Host.plugin(retired) == "apps"
+    assert sigil_core.launcher.Host.plugin(current) == "apps"
+    let token: Option<sigil_core.launcher.Host> = .Some(retired.clone())
+    let panel: Panel = Panel.new()
+    let .Some(shown) = panel.launcher.show() else { assert false; return }
+    let generation: u64 = shown.generation
+    assert panel.launcher.visible() && panel.frames.is_empty()
+    // A stale generation never rebinds the displayed reply.
+    desktop_bind_root(mut token, .Some(current.clone()), generation + 1u64, panel)
+    assert token == .Some(retired.clone())
+    // The exact visible frameless reply binds.
+    desktop_bind_root(mut token, .Some(current.clone()), generation, panel)
+    assert token == .Some(current.clone())
+    // Hidden at the exact current generation never rebinds.
+    let hidden_panel: Panel = Panel.new()
+    let .Some(_hidden_shown) = hidden_panel.launcher.show() else { assert false; return }
+    hidden_panel.launcher.hide()
+    assert !hidden_panel.launcher.visible()
+    desktop_bind_root(mut token, .None, hidden_panel.launcher.generation(), hidden_panel)
+    assert token == .Some(current.clone())
+    // Open frames at the exact current generation never rebind.
+    let framed_panel: Panel = Panel.new()
+    let .Some(_framed_shown) = framed_panel.launcher.show() else { assert false; return }
+    assert framed_panel.push_view(current, "Apps", "Search", "", .List { sections: [] }, false)
+    assert !framed_panel.frames.is_empty()
+    desktop_bind_root(mut token, .None, framed_panel.launcher.generation(), framed_panel)
+    assert token == .Some(current.clone())
+    // An exact visible frameless reply also binds None.
+    desktop_bind_root(mut token, .None, generation, panel)
+    assert token.is_none()
+    desktop_bind_root(mut token, .Some(current.clone()), generation, panel)
+    assert token == .Some(current.clone())
+    // Retirement clears only the exact identity, never a successor.
+    desktop_retire_root(mut token, .Some(retired.clone()))
+    assert token == .Some(current.clone())
+    desktop_retire_root(mut token, .None)
+    assert token == .Some(current.clone())
+    desktop_retire_root(mut token, .Some(current.clone()))
+    assert token.is_none()
+}
+
+test "desktop queue replies count stale receipts but only the current host shows feedback" {
+    let .Some((retired, current)) = dl_apps_hosts() else { assert false; return }
+    let panel: Panel = Panel.new()
+    panel.expected_replies = 2u64
+    let token: Option<sigil_core.launcher.Host> = .Some(current.clone())
+    let jobs: std.sync.Channel<DesktopJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<DesktopJob> = jobs.sink()
+    let replies: std.sync.Channel<DesktopDone> = std.sync.Channel.unbounded()
+    let reply_sink: std.sync.Sink<DesktopDone> = replies.sink()
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        match try std.sys.Fs.make_dir_all("/r") {
+            .Ok(()) => {}
+            .Err(_) => assert false
+        }
+        match try std.sys.write_text("/r/org.example.Editor.desktop", "[Desktop Entry]\nType=Application\nName=Editor Pro\n") {
+            .Ok(()) => {}
+            .Err(_) => assert false
+        }
+        scope {
+            let worker = fork { desktop_loop(jobs, reply_sink) }
+            let _s1: std.Result<(), std.sync.SendError<DesktopJob>> = job_sink.send(dl_job(retired, "/r/org.example.Editor.desktop", "org.example.Editor.desktop"))
+            let _s2: std.Result<(), std.sync.SendError<DesktopJob>> = job_sink.send(dl_job(current, "/r/org.example.Editor.desktop", "org.example.Editor.desktop"))
+            let .Some(done1) = dl_recv(replies) else { assert false; return }
+            assert done1.host == retired
+            assert !desktop_apply_done(mut panel, token, move done1, 1000000u64)
+            assert panel.expected_replies == 1u64
+            assert dl_hud_message(panel).is_none()
+            let .Some(done2) = dl_recv(replies) else { assert false; return }
+            assert done2.host == current
+            assert desktop_apply_done(mut panel, token, move done2, 2000000u64)
+            assert panel.expected_replies == 0u64
+            assert !panel.launcher.visible()
+            assert dl_hud_message(panel) == .Some("Could not launch Editor Pro")
+            assert dl_no_reply(replies)
             std.sync.Sink.close(job_sink)
             std.tasks.Task.join_ok(move worker)
             assert dl_no_reply(replies)

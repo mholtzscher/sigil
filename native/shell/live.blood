@@ -159,7 +159,9 @@ priv fn place_panel(mut r: ui.app.Runner<WinId, Msg>) -> bool needs { ui.WindowH
             .Some(dm) => {
                 let shown: ui.Rect = dm.visible_rect()
                 let x: f32 = if shown.w > PANEL_W { shown.x + (shown.w - PANEL_W) / 2.0 } else { shown.x }
-                let y: f32 = if shown.h > PANEL_H { shown.y + shown.h - PANEL_H } else { shown.y }
+                // Linux panel origin is top-left (stock x11 set_panel_origin
+                // moves to x,y directly); macOS aligns bottom-left.
+                let y: f32 = if !std.os.linux() && shown.h > PANEL_H { shown.y + shown.h - PANEL_H } else { shown.y }
                 placed = w.set_panel_origin(x, y)
             }
             .None => {}
@@ -567,6 +569,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
         let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
         let saw_focus: bool = false
+        let desktop_apps_host: Option<sigil_core.launcher.Host> = .None
         let worker = fork { provide { sigil_host.Capture.Live } { registry_loop(requests, reply_sink, apps_enabled) } }
         let preview_jobs: std.sync.Channel<PreviewJob> = std.sync.Channel.new(1u64)
         let preview_job_sink: std.sync.Sink<PreviewJob> = preview_jobs.sink()
@@ -634,6 +637,17 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let calendar_replies: std.sync.Channel<CalendarReply> = std.sync.Channel.unbounded()
         let calendar_reply_sink: std.sync.Sink<CalendarReply> = calendar_replies.sink()
         let calendar_worker = fork { provide { sigil_host.Calendar.Live } { calendar_loop(calendar_jobs, calendar_reply_sink) } }
+        // Linux desktop launches run on their own serial worker;
+        // off Linux the fork returns at once and no job is queued.
+        let desktop_jobs: std.sync.Channel<DesktopJob> = std.sync.Channel.unbounded()
+        let desktop_job_sink: std.sync.Sink<DesktopJob> = desktop_jobs.sink()
+        let desktop_replies: std.sync.Channel<DesktopDone> = std.sync.Channel.unbounded()
+        let desktop_reply_sink: std.sync.Sink<DesktopDone> = desktop_replies.sink()
+        let desktop_worker = fork {
+            if std.os.linux() {
+                desktop_loop(desktop_jobs, desktop_reply_sink)
+            } else {}
+        }
         let login: LoginState = login_state()
         if login.supported() {
             let _sent0: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetLogin { state: login })
@@ -783,11 +797,12 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     .Ok(reply) => {
                         changed = true
                         match move reply {
-                            .Results { generation, hits, refresh_pending } => {
+                            .Results { generation, hits, refresh_pending, apps } => {
                                 reply_received(mut panel)
                                 if refresh_pending {
                                     panel.expected_replies += 1u64
                                 }
+                                desktop_bind_root(mut desktop_apps_host, move apps, generation, panel)
                                 let focus_before: InlineFocus = panel.inline_args.focus()
                                 let focus_id_before: ui.Id = launcher_focus_id(panel)
                                 receive(mut panel, generation, move hits)
@@ -807,6 +822,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                             }
                             .SetAppsDone { retired, failed } => {
                                 reply_received(mut panel)
+                                desktop_retire_root(mut desktop_apps_host, retired)
                                 if failed {
                                     note_apps_failed(mut panel)
                                     settings_changed = true
@@ -870,6 +886,23 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     }
                     .Err(_) => {
                         draining = false
+                    }
+                }
+            }
+
+            // Drain desktop launch completions after the registry
+            // replies, in FIFO order; only a still-current bound
+            // host shows failure feedback there.
+            let desktop_draining: bool = true
+            while desktop_draining {
+                match desktop_replies.try_recv() {
+                    .Ok(done) => {
+                        if desktop_apply_done(mut panel, desktop_apps_host, move done, std.perf.now_ns()) {
+                            changed = true
+                        }
+                    }
+                    .Err(_) => {
+                        desktop_draining = false
                     }
                 }
             }
@@ -1059,6 +1092,31 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                             .None => {}
                                         }
                                     }
+                                }
+                            } else if std.os.linux() && !provider_open && a.origin.is_none() && a.hit.item.id.plugin == "apps" {
+                                // Linux root Apps launch: validate via
+                                // desktop_job against the exact Ready token
+                                // bound to the displayed reply and the XDG
+                                // roots. Invalid never hides; valid closes
+                                // immediately, then queues the job.
+                                match desktop_apps_host {
+                                    .Some(host) => {
+                                        match desktop_job(host, sigil_apps.xdg_roots().view_of(), a) {
+                                            .Some(job) => {
+                                                close_activation(mut panel, mut r)
+                                                match desktop_job_sink.send(move job) {
+                                                    .Ok(()) => {
+                                                        panel.expected_replies += 1u64
+                                                    }
+                                                    .Err(_) => {
+                                                        feedback(mut panel, "Could not launch ${desktop_display_name(payload)}", false, std.perf.now_ns())
+                                                    }
+                                                }
+                                            }
+                                            .None => feedback(mut panel, "Invalid application path", false, std.perf.now_ns()),
+                                        }
+                                    }
+                                    .None => feedback(mut panel, "Invalid application path", false, std.perf.now_ns()),
                                 }
                             } else if !provider_open && root_reserved(a, payload) {
                                 if payload == "\0sigil/quit" {
@@ -1257,9 +1315,15 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             focus_id_prev = focus_id_now
         }
 
+        // Close desktop jobs before any join below: a pending
+        // Calendar read must not keep the serial launch loop
+        // working through queued launches after quit. The desktop
+        // worker itself is joined after Calendar.
+        std.sync.Sink.close(desktop_job_sink)
         calendar_shutdown(mut panel, calendar_job_sink)
         let _calstop: std.Result<(), std.sync.SendError<CalendarJob>> = calendar_job_sink.send(.Stop)
         std.tasks.Task.join_ok(move calendar_worker)
+        std.tasks.Task.join_ok(move desktop_worker)
         media_jobs.close()
         std.tasks.Task.join_ok(move media_worker)
         std.sync.Sink.release(move media_sink)
@@ -1319,6 +1383,10 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.sync.Channel.release(move calendar_jobs)
         std.sync.Sink.release(move calendar_reply_sink)
         std.sync.Channel.release(move calendar_replies)
+        std.sync.Sink.release(move desktop_job_sink)
+        std.sync.Channel.release(move desktop_jobs)
+        std.sync.Sink.release(move desktop_reply_sink)
+        std.sync.Channel.release(move desktop_replies)
         std.sync.Sink.release(move request_sink)
         std.sync.Channel.release(move requests)
         std.sync.Sink.release(move reply_sink)
