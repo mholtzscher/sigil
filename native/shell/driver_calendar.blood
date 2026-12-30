@@ -8,12 +8,21 @@ namespace sigil
 // actions[{key,title}]} is projected, with opaque keys taken from the
 // hits' .Plugin action payloads. Event ids and meeting URLs are never
 // serialized. Prior results live only inside this one request.
+//
+// The reminders route reuses the same request/snapshot: per
+// snapshot it runs select, evaluates Reminders, applies the
+// snapshot's action to the displayed card (join stores its token
+// across steps; ok/fail finish it even after a hide; stale tries
+// token+1), re-evaluates, and projects title/key/start/phase/
+// wake/acted only.
 
 @derive(std.Json)
 priv struct CalendarSnapshotInput {
     pub now: i64 = 0i64
     pub query: str = ""
     pub events: Vec<sigil_calendar.Event> = []
+    pub lead: Option<u64> = .None
+    pub action: str = ""
 }
 
 @derive(std.Json)
@@ -98,5 +107,109 @@ priv fn handle_calendar_event(line: str) -> str {
             std.json.encode(out)
         }
         .Err(_) => calendar_error()
+    }
+}
+
+@derive(std.Json)
+priv struct ReminderStepOutput {
+    pub title: str
+    pub key: str
+    pub start: i64
+    pub phase: str
+    pub wake: Option<i64>
+    pub acted: bool
+}
+
+priv fn reminders_error() -> str {
+    "{\"error\":\"malformed reminders request\"}"
+}
+
+priv fn handle_reminders_event(line: str) -> str {
+    match try std.json.decode<CalendarRequest>(line) {
+        .Ok(req) => {
+            if req.event != "reminders" {
+                return reminders_error()
+            }
+            let .Some(snapshots) = req.snapshots.clone() else {
+                return reminders_error()
+            }
+            let previous: Vec<sigil_calendar.Meeting> = []
+            let next_key: u64 = 1u64
+            let reminders: Reminders = Reminders.new()
+            let token: Option<u64> = .None
+            let out: Vec<ReminderStepOutput> = []
+            for si in 0..snapshots.len() {
+                let snap: CalendarSnapshotInput = snapshots[si].clone()
+                let now: i64 = snap.now
+                let lead: Option<u64> = snap.lead
+                let action: str = snap.action.clone()
+                let meetings: Vec<sigil_calendar.Meeting> = sigil_calendar.select(move snap.events, now, previous.view_of(), mut next_key)
+                let _initial = reminders.evaluate(now, lead, meetings.view_of())
+                let acted: bool = false
+                if action == "dismiss" {
+                    match reminders.displayed() {
+                        .Some(card) => acted = reminders.dismiss(card.key)
+                        .None => {}
+                    }
+                } else if action == "join" {
+                    match reminders.displayed() {
+                        .Some(card) => {
+                            if !card.links.is_empty() {
+                                match reminders.begin_join(card.key, card.links[0u64].key) {
+                                    .Some(joined) => {
+                                        token = .Some(joined)
+                                        acted = true
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                } else if action == "ok" || action == "fail" {
+                    match token {
+                        .Some(joined) => {
+                            if reminders.finish_join(joined, action == "ok") {
+                                token = .None
+                                acted = true
+                            }
+                        }
+                        .None => {}
+                    }
+                } else if action == "stale" {
+                    match token {
+                        .Some(joined) => {
+                            if reminders.finish_join(joined.wrapping_add(1u64), true) {
+                                token = .None
+                                acted = true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                let (_changed, wake) = reminders.evaluate(now, lead, meetings.view_of())
+                let title: str = ""
+                let key: str = ""
+                let start: i64 = 0i64
+                let phase: str = ""
+                match reminders.displayed() {
+                    .Some(card) => {
+                        title = card.title.clone()
+                        key = card.key.clone()
+                        start = card.start
+                        phase = match card.phase {
+                            .Ready => "ready"
+                            .Busy => "busy"
+                            .Failed => "failed"
+                        }
+                    }
+                    .None => {}
+                }
+                out.push(ReminderStepOutput { title: title, key: key, start: start, phase: phase, wake: wake, acted: acted })
+                previous = meetings
+            }
+            std.json.encode(out)
+        }
+        .Err(_) => reminders_error()
     }
 }
