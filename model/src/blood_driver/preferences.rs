@@ -546,6 +546,10 @@ fn blood_credentials_driver_sequences() {
             ("idle", "", "github", 0u64, "", "");
         let (mut psg, mut psf, mut pst, mut pes) = (false, false, false, false);
         let (mut held_kind, mut held_acct) = ("", "");
+        // True only while the held ticket is the reveal issued most
+        // recently: set on capture/take, cleared by a fresh Reveal
+        // request (which no held ticket can have captured yet).
+        let mut held_reveal_current = false;
         for ((op, tag), r) in steps.iter().zip(&out.steps) {
             assert!(
                 ["idle", "editing", "reveal-pending", "revealed"].contains(&r.mode.as_str()),
@@ -645,6 +649,7 @@ fn blood_credentials_driver_sequences() {
                     let eligible =
                         pp == acct && ppk.is_empty() && pm == "idle" && stored(acct) && !pst;
                     if eligible {
+                        held_reveal_current = false;
                         assert_eq!(
                             (
                                 r.mode.as_str(),
@@ -737,7 +742,10 @@ fn blood_credentials_driver_sequences() {
                     assert_eq!(r.pending_kind.as_str(), ppk, "check leaves the queue");
                 }
                 15 => {
-                    let accept = held_kind == "reveal" && pm == "reveal-pending" && pa == held_acct;
+                    let accept = held_kind == "reveal"
+                        && held_reveal_current
+                        && pm == "reveal-pending"
+                        && pa == held_acct;
                     if accept {
                         assert_eq!(
                             r.mode.as_str(),
@@ -792,10 +800,12 @@ fn blood_credentials_driver_sequences() {
                 12 => {
                     held_kind = if ppk.is_empty() { "" } else { ppk };
                     held_acct = if ppk.is_empty() { "" } else { ppa };
+                    held_reveal_current = held_kind == "reveal";
                 }
                 13 if r.took => {
                     held_kind = ppk;
                     held_acct = ppa;
+                    held_reveal_current = held_kind == "reveal";
                 }
                 _ => {}
             }
@@ -811,6 +821,10 @@ fn blood_credentials_driver_sequences() {
             pes = r.eligible_save;
         }
     })
+    // Minimized nightly counterexample: a held reveal is delivered
+    // after conceal/reopen issued a fresh reveal on the same account;
+    // the stale epoch must be refused, not revealed.
+    .example((vec![0, 0, 16, 1, 7, 15], 0, 0, 6))
     .runs(48)
     .slow_case_ms(Some(10_000))
     .total_generation_timeout_ms(Some(120_000))
