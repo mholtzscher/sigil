@@ -1,0 +1,126 @@
+namespace sigil_quicklinks
+
+// Root and Manage row actions for a quicklink, mirroring
+// LinkSpec::item and payload in plugins/quicklinks/src/lib.rs
+// plus the Manage additions in manage.rs. Encoded LinkAction
+// payloads are internal only: they carry the revision, the link
+// id, and the operation (with the supplied text on Open, as in
+// Rune) — never a URL or clipboard value. The origin is not
+// encoded; callers know it from the frame that dispatched it.
+
+@derive(Copy, Eq)
+pub enum Origin {
+    Root
+    Manage
+}
+
+@derive(Eq, std.Json)
+pub enum Operation {
+    Open(Option<str>)
+    Edit
+    Delete
+    Duplicate
+}
+
+@derive(Eq, std.Json)
+pub struct LinkAction {
+    pub revision: u64
+    pub id: LinkId
+    pub op: Operation
+}
+
+pub fn LinkAction.encode(a: LinkAction) -> str {
+    std.json.encode(a)
+}
+
+pub fn LinkAction.decode(payload: str) -> Option<LinkAction> {
+    match try std.json.decode<LinkAction>(payload) {
+        .Ok(action) => .Some(action)
+        .Err(_) => .None
+    }
+}
+
+pub fn create_action() -> sigil_core.launcher.Action {
+    let action = sigil_core.launcher.Action.new("Create Quicklink", .Plugin("create"))
+    action.shortcut = .Some("cmd+n")
+    action
+}
+
+priv fn payload_action(title: str, move shortcut: Option<str>, revision: u64, id: LinkId, move op: Operation) -> sigil_core.launcher.Action {
+    let action = LinkAction { revision: revision, id: id, op: op }
+    let a = sigil_core.launcher.Action.new(title, .Plugin(action.encode()))
+    a.shortcut = shortcut
+    a
+}
+
+pub fn LinkSpec.item(link: LinkSpec, id: LinkId, revision: u64, config_writable: bool, supplied: Option<str>, origin: Origin) -> Option<sigil_core.launcher.Item> needs { Jiff, std.sys.Clock, std.sys.Random } {
+    let (title, url, icon, valid, primary): (str, str, sigil_core.launcher.Icon, bool, sigil_core.launcher.Action) = match Template.parse(link.url) {
+        .Err(error) => {
+            if supplied.is_some() {
+                return .None
+            }
+            ("Quicklink error: ${link.name}", error.clone(), .Symbol("warning"), false, sigil_core.launcher.Action.new("Show Error", .Effect(.Hud(error))))
+        }
+        .Ok(t) => {
+            if supplied.is_some() && t.arguments.is_empty() {
+                return .None
+            }
+            let icon: sigil_core.launcher.Icon = match link.icon {
+                .Some(s) if !s.is_empty() => .Emoji(s.clone())
+                _ => match t.favicon_origin() {
+                    .Some(o) => .Favicon(o)
+                    .None => .Symbol("link")
+                }
+            }
+            let want: u64 = if supplied.is_some() {
+                1u64
+            } else {
+                0u64
+            }
+            let (url, primary): (str, sigil_core.launcher.Action) = if !t.dynamic && t.arguments.len() == want {
+                let u: str = match supplied {
+                    .Some(v) => match t.expand([v.clone()], "") {
+                        .Some(u) => u
+                        .None => return .None
+                    }
+                    .None => link.url
+                }
+                (u.clone(), sigil_core.launcher.Action.new("Open", .Effect(.OpenUrl(u))))
+            } else {
+                (link.url.clone(), payload_action("Open", .None, revision, id, .Open(supplied.clone())))
+            }
+            (link.name.clone(), url, icon, true, primary)
+        }
+    }
+    let item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new(ID, id.key()), title, primary)
+    item.icon = icon
+    if valid {
+        let copy = sigil_core.launcher.Action.new("Copy URL", .Effect(.Copy(sigil_core.launcher.Clip.text(url))))
+        copy.shortcut = .Some("cmd+shift+c")
+        item.actions.add(copy)
+    }
+    item.subtitle = .Some(url)
+    match link.keyword {
+        .Some(k) => item.keywords.push(k.clone())
+        .None => {}
+    }
+    let editable: bool = match id {
+        .Config(_) => {
+            item.accessories.push(.Tag("Config"))
+            config_writable
+        }
+        .App(_) => true
+    }
+    if editable {
+        item.actions.add(payload_action("Edit", .Some("cmd+e"), revision, id, .Edit))
+        item.actions.add(payload_action("Delete", .Some("ctrl+x"), revision, id, .Delete))
+    }
+    match origin {
+        .Manage => {
+            item.actions.add(payload_action("Duplicate", .Some("cmd+d"), revision, id, .Duplicate))
+            item.actions.add(create_action())
+        }
+        .Root => {}
+    }
+    .Some(item)
+}
