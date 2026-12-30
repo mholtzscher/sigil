@@ -9,6 +9,15 @@ pub const MAX_BODY: u64 = 26214400u64
 /// this size and HTML pages are truncated to this prefix.
 pub const FAVICON_LIMIT: u64 = 262144u64
 
+/// Update feed cap (1 MiB) and artifact hard bound (256 MiB, the
+/// expected download size). Both are enforced before allocation.
+pub const FEED_LIMIT: u64 = 1048576u64
+pub const ARTIFACT_MAX: u64 = 268435456u64
+
+/// Largest ETag value carried across the native boundary; longer
+/// values are treated as absent (unconditional next fetch).
+pub const ETAG_MAX: u64 = 8192u64
+
 priv const FAVICON_USER_AGENT: str = "sigil/0.1.0"
 
 /// One sensitive auth header. The native transport accepts only
@@ -64,34 +73,91 @@ pub struct Raw {
 
 /// One HTTPS request per call, no retries. Providers fake this service
 /// in tests; production provides `Transport.Live`. Timeout units by
-/// method: 0-2 seconds, 3-4 (favicon) milliseconds.
+/// method: 0-2 seconds, 3-4 (favicon) milliseconds, 5-6 (update)
+/// seconds.
 pub service Transport {
     fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> Raw;
 }
 
 /// The native `sigil_https_request` binding (HTTPS only, one request).
 pub shareable extern service Native {
-    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, mut status: u32, mut body: [u8], mut len: u64, mut rate: u32) -> i32 = "sigil_https_request";
+    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, mut status: u32, mut body: [u8], mut len: u64, mut rate: u32, mut etag: [u8], mut etag_len: u64) -> i32 = "sigil_https_request";
+}
+
+// The one allocate/call/truncate path behind every live transport
+// layer: refuses `limit` over `cap` before allocating, then makes
+// exactly one native call into a fresh `limit`-byte buffer (no copy
+// on success: the buffer is truncated in place and moved out). The
+// returned ETag bytes are the trimmed out-param, empty unless the
+// native side reported a tag that fits `etag_cap`.
+priv fn native_request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_units: u64, redirects: u32, limit: u64, cap: u64, etag_cap: u64) -> (Raw, Vec<u8>) needs { Native } {
+    if limit > cap {
+        return (Raw { code: 1, status: 0, rate: 0, body: [] }, [])
+    }
+    let status: u32 = 0
+    let len: u64 = 0
+    let rate: u32 = 0
+    let etag_len: u64 = 0
+    let body = Vec.filled<u8>(limit, 0)
+    let etag_out = Vec.filled<u8>(etag_cap, 0)
+    let rc = Native.request(method, url, user_agent, auth_name, auth_value, payload, timeout_units, redirects, mut status, mut body, mut len, mut rate, mut etag_out, mut etag_len)
+    let etag: Vec<u8> = if rc == 0 && etag_len <= etag_cap {
+        let trimmed = etag_out
+        trimmed.truncate(etag_len)
+        trimmed
+    } else {
+        []
+    }
+    if rc == 0 && len <= limit {
+        body.truncate(len)
+        (Raw { code: rc, status: status, rate: rate, body: body }, etag)
+    } else if rc == 0 {
+        (Raw { code: 3, status: status, rate: rate, body: [] }, [])
+    } else {
+        (Raw { code: rc, status: status, rate: rate, body: [] }, [])
+    }
 }
 
 pub layer Transport.Live: Transport needs { Native } {
     fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> Raw {
-        if body_limit > MAX_BODY {
+        // Update methods belong to UpdateTransport.Live only; the
+        // general transport never admits them.
+        if method == 5 || method == 6 {
             return Raw { code: 1, status: 0, rate: 0, body: [] }
         }
-        let status: u32 = 0
-        let len: u64 = 0
-        let rate: u32 = 0
-        let body = Vec.filled<u8>(body_limit, 0)
-        let rc = Native.request(method, url, user_agent, auth_name, auth_value, payload, timeout_secs, redirects, mut status, mut body, mut len, mut rate)
-        if rc == 0 && len <= body_limit {
-            body.truncate(len)
-            Raw { code: rc, status: status, rate: rate, body: body }
-        } else if rc == 0 {
-            Raw { code: 3, status: status, rate: rate, body: [] }
-        } else {
-            Raw { code: rc, status: status, rate: rate, body: [] }
+        let (raw, _etag) = native_request(method, url, user_agent, auth_name, auth_value, payload, timeout_secs, redirects, body_limit, MAX_BODY, 0)
+        raw
+    }
+}
+
+/// Transport-level feed result: the ordinary `Raw` outcome plus the
+/// response ETag (empty when absent or over `ETAG_MAX`).
+@derive(Eq)
+pub struct FeedRaw {
+    pub raw: Raw
+    pub etag: Vec<u8>
+}
+
+/// Conditional update-feed and bounded artifact downloads over the
+/// same native transport. Providers fake this service in tests;
+/// production provides `UpdateTransport.Live`. The feed carries an
+/// ETag in each direction; artifact downloads carry none.
+pub service UpdateTransport {
+    fn feed(url: [u8], user_agent: [u8], etag: [u8]) -> FeedRaw;
+    fn download(url: [u8], user_agent: [u8], expected_size: u64) -> Raw;
+}
+
+pub layer UpdateTransport.Live: UpdateTransport needs { Native } {
+    fn feed(url: [u8], user_agent: [u8], etag: [u8]) -> FeedRaw {
+        if etag.len() > ETAG_MAX {
+            return FeedRaw { raw: Raw { code: 1, status: 0, rate: 0, body: [] }, etag: [] }
         }
+        let (raw, etag_out) = native_request(5, url, user_agent, [], etag, [], 30, 5, FEED_LIMIT, FEED_LIMIT, ETAG_MAX)
+        FeedRaw { raw: raw, etag: etag_out }
+    }
+    fn download(url: [u8], user_agent: [u8], expected_size: u64) -> Raw {
+        let (raw, _etag) = native_request(6, url, user_agent, [], [], [], 600, 5, expected_size, ARTIFACT_MAX, 0)
+        raw
     }
 }
 
@@ -146,6 +212,80 @@ pub fn favicon_get(url: str, prefix: bool, remaining_ms: u64) -> Result<Response
         run(4, url, FAVICON_USER_AGENT, .None, "", remaining_ms, 0, FAVICON_LIMIT)
     } else {
         run(3, url, FAVICON_USER_AGENT, .None, "", remaining_ms, 0, FAVICON_LIMIT)
+    }
+}
+
+/// Outcome of one conditional update-feed check: the feed was
+/// unchanged (304), missing (404), or returned a body with its
+/// ETag (absent when the server sent none or an unusable one).
+@derive(Eq)
+pub enum FeedResponse {
+    NotModified
+    Missing
+    Body { body: Vec<u8>, etag: Option<str> }
+}
+
+/// One unauthenticated conditional feed GET (method 5): no auth, no
+/// body, at most 5 redirects, a 30 s whole-call budget, and a hard
+/// 1 MiB body cap. A stored `etag` is sent as `If-None-Match`
+/// (sanitized natively); any other status than 200/304/404 is a
+/// transport error preserving status and rate flags. The user
+/// agent is `sigil/<version>` with the running version.
+pub fn update_feed(url: str, etag: Option<str>, version: str) -> Result<FeedResponse, Error> needs { UpdateTransport } {
+    let tag: str = match etag {
+        .Some(t) => t
+        .None => ""
+    }
+    let result = UpdateTransport.feed(std.bytes.of_str(url), std.bytes.of_str("sigil/${version}"), std.bytes.of_str(tag))
+    let raw = result.raw
+    let out_etag = result.etag
+    if raw.code == 0 {
+        if raw.status == 304 {
+            .Ok(.NotModified)
+        } else if raw.status == 404 {
+            .Ok(.Missing)
+        } else if raw.status == 200 {
+            let tag_out: Option<str> = match try std.text.from_utf8_slice(out_etag.view_of()) {
+                .Ok(t) => if t.is_empty() { .None } else { .Some(t) }
+                .Err(_) => .None,
+            }
+            .Ok(.Body { body: raw.body, etag: tag_out })
+        } else {
+            .Err(.Transport { status: raw.status, rate: raw.rate })
+        }
+    } else if raw.code == 1 {
+        .Err(.InvalidRequest)
+    } else if raw.code == 4 {
+        .Err(.Oversize { status: raw.status, rate: raw.rate })
+    } else {
+        .Err(.Transport { status: raw.status, rate: raw.rate })
+    }
+}
+
+/// One unauthenticated bounded artifact GET (method 6): no auth, no
+/// body, no ETag, at most 5 redirects, a 600 s whole-call budget,
+/// and the expected size (at most `ARTIFACT_MAX`, refused before
+/// allocation) as the hard cap, with user agent `sigil/<version>`.
+/// Any status other than 200, or a completed body whose length is
+/// not exactly `expected_size`, is a transport error preserving
+/// status and rate flags.
+pub fn download_artifact(url: str, expected_size: u64, version: str) -> Result<Vec<u8>, Error> needs { UpdateTransport } {
+    if expected_size == 0 || expected_size > ARTIFACT_MAX {
+        return .Err(.InvalidRequest)
+    }
+    let raw = UpdateTransport.download(std.bytes.of_str(url), std.bytes.of_str("sigil/${version}"), expected_size)
+    if raw.code == 0 {
+        if raw.status == 200 && raw.body.len() == expected_size {
+            .Ok(raw.body)
+        } else {
+            .Err(.Transport { status: raw.status, rate: raw.rate })
+        }
+    } else if raw.code == 1 {
+        .Err(.InvalidRequest)
+    } else if raw.code == 4 {
+        .Err(.Oversize { status: raw.status, rate: raw.rate })
+    } else {
+        .Err(.Transport { status: raw.status, rate: raw.rate })
     }
 }
 

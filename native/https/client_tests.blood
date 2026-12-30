@@ -234,3 +234,113 @@ test "favicon_get prefix mode sends method 4 and oversize maps with status" {
     }
     std.sync.Shared.release_mutex(move box)
 }
+
+@derive(Eq)
+priv struct UpdateSeen {
+    pub feed_calls: u64 = 0
+    pub download_calls: u64 = 0
+    pub etag_in: Vec<u8> = []
+    pub user_agent: Vec<u8> = []
+    pub expected_size: u64 = 0
+    pub feed_code: i32 = 0
+    pub feed_status: u32 = 200
+    pub feed_rate: u32 = 0
+    pub feed_etag: Vec<u8> = []
+    pub feed_body: Vec<u8> = []
+    pub dl_code: i32 = 0
+    pub dl_status: u32 = 200
+    pub dl_rate: u32 = 0
+    pub dl_body: Vec<u8> = []
+}
+
+priv layer FakeUpdateTransport(move box: std.sync.Shared<std.sync.Mutex<UpdateSeen>>): UpdateTransport {
+    fn feed(url: [u8], user_agent: [u8], etag: [u8]) -> FeedRaw {
+        let _seen_url = url
+        std.sync.Shared.with_mutex<UpdateSeen, FeedRaw>(box, |mut s: UpdateSeen| {
+            s.feed_calls += 1
+            s.etag_in = copy_bytes(etag)
+            s.user_agent = copy_bytes(user_agent)
+            FeedRaw { raw: Raw { code: s.feed_code, status: s.feed_status, rate: s.feed_rate, body: s.feed_body.clone() }, etag: s.feed_etag.clone() }
+        })
+    }
+    fn download(url: [u8], user_agent: [u8], expected_size: u64) -> Raw {
+        let _seen_url = url
+        std.sync.Shared.with_mutex<UpdateSeen, Raw>(box, |mut s: UpdateSeen| {
+            s.download_calls += 1
+            s.user_agent = copy_bytes(user_agent)
+            s.expected_size = expected_size
+            Raw { code: s.dl_code, status: s.dl_status, rate: s.dl_rate, body: s.dl_body.clone() }
+        })
+    }
+}
+
+priv fn update_box() -> std.sync.Shared<std.sync.Mutex<UpdateSeen>> {
+    std.sync.Shared.new_mutex<UpdateSeen>(UpdateSeen { feed_calls: 0 })
+}
+
+priv fn set_feed(box: std.sync.Shared<std.sync.Mutex<UpdateSeen>>, code: i32, status: u32, rate: u32, move etag: Vec<u8>, move body: Vec<u8>) {
+    std.sync.Shared.with_mutex<UpdateSeen, ()>(box, |mut s: UpdateSeen| {
+        s.feed_code = code
+        s.feed_status = status
+        s.feed_rate = rate
+        s.feed_etag = etag
+        s.feed_body = body
+    })
+}
+
+priv fn set_download(box: std.sync.Shared<std.sync.Mutex<UpdateSeen>>, code: i32, status: u32, rate: u32, move body: Vec<u8>) {
+    std.sync.Shared.with_mutex<UpdateSeen, ()>(box, |mut s: UpdateSeen| {
+        s.dl_code = code
+        s.dl_status = status
+        s.dl_rate = rate
+        s.dl_body = body
+    })
+}
+
+priv fn snapshot_update(box: std.sync.Shared<std.sync.Mutex<UpdateSeen>>) -> UpdateSeen {
+    std.sync.Shared.with_mutex<UpdateSeen, UpdateSeen>(box, |mut s: UpdateSeen| s.clone())
+}
+
+test "update_feed maps 304, 404 and a 200 etag roundtrip" {
+    let box = update_box()
+    let layer_box = box.share()
+    provide { FakeUpdateTransport(move layer_box) } {
+        set_feed(box, 0, 304, 0, std.bytes.of_str("\"v1\""), [])
+        assert update_feed("https://e.co/feed", .Some("\"v1\""), "9.9.9") == .Ok(.NotModified)
+        assert snapshot_update(box).etag_in == std.bytes.of_str("\"v1\"")
+        assert snapshot_update(box).user_agent == std.bytes.of_str("sigil/9.9.9")
+        set_feed(box, 0, 404, 0, [], [])
+        assert update_feed("https://e.co/feed", .None, "9.9.9") == .Ok(.Missing)
+        set_feed(box, 0, 200, 0, std.bytes.of_str("\"v2\""), std.bytes.of_str("{}"))
+        assert update_feed("https://e.co/feed", .Some("\"v1\""), "9.9.9") == .Ok(.Body { body: std.bytes.of_str("{}"), etag: .Some("\"v2\"") })
+        set_feed(box, 4, 200, 1, [], [])
+        assert update_feed("https://e.co/feed", .None, "9.9.9") == .Err(.Oversize { status: 200, rate: 1 })
+        set_feed(box, 0, 500, 2, [], [])
+        assert update_feed("https://e.co/feed", .None, "9.9.9") == .Err(.Transport { status: 500, rate: 2 })
+        assert snapshot_update(box).feed_calls == 5
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "download_artifact refuses bad sizes before any transport call" {
+    let box = update_box()
+    let layer_box = box.share()
+    provide { FakeUpdateTransport(move layer_box) } {
+        set_download(box, 0, 200, 0, std.bytes.of_str("DATA"))
+        assert download_artifact("https://e.co/a", 4, "9.9.9") == .Ok(std.bytes.of_str("DATA"))
+        assert snapshot_update(box).expected_size == 4
+        assert snapshot_update(box).user_agent == std.bytes.of_str("sigil/9.9.9")
+        assert download_artifact("https://e.co/a", 0, "9.9.9") == .Err(.InvalidRequest)
+        assert download_artifact("https://e.co/a", ARTIFACT_MAX + 1, "9.9.9") == .Err(.InvalidRequest)
+        assert snapshot_update(box).download_calls == 1
+        set_download(box, 0, 200, 0, std.bytes.of_str("short"))
+        assert download_artifact("https://e.co/a", 9, "9.9.9") == .Err(.Transport { status: 200, rate: 0 })
+        set_download(box, 0, 404, 0, std.bytes.of_str("DATA"))
+        assert download_artifact("https://e.co/a", 4, "9.9.9") == .Err(.Transport { status: 404, rate: 0 })
+        set_download(box, 0, 500, 1, std.bytes.of_str("DATA"))
+        assert download_artifact("https://e.co/a", 4, "9.9.9") == .Err(.Transport { status: 500, rate: 1 })
+        set_download(box, 4, 200, 0, [])
+        assert download_artifact("https://e.co/a", 9, "9.9.9") == .Err(.Oversize { status: 200, rate: 0 })
+    }
+    std.sync.Shared.release_mutex(move box)
+}

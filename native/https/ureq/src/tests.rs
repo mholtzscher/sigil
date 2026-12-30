@@ -234,7 +234,7 @@ fn invalid_inputs_never_reach_transport() {
         (|i| i.url = b"https://e.co:99999/", INVALID),
         (|i| i.url = b"https://e.co/#frag", INVALID),
         (|i| i.url = b"", INVALID),
-        (|i| i.method = 5, INVALID),
+        (|i| i.method = 7, INVALID),
         (
             |i| {
                 i.method = 2;
@@ -322,6 +322,7 @@ unsafe fn ffi(
     ln: *mut u64,
     rt: *mut u32,
 ) -> i32 {
+    let (mut etag_buf, mut etag_len) = ([0u8; 16], 9u64);
     // SAFETY: per this fn's contract; deliberate nulls are checked first.
     unsafe {
         sigil_https_request(
@@ -343,6 +344,9 @@ unsafe fn ffi(
             bl,
             ln,
             rt,
+            etag_buf.as_mut_ptr(),
+            etag_buf.len(),
+            &mut etag_len,
         )
     }
 }
@@ -467,4 +471,134 @@ fn favicon_refusals() {
             .code,
         OK
     );
+}
+
+fn update_inputs(method: u32) -> Inputs<'static> {
+    let mut input = inputs();
+    input.method = method;
+    input.url = b"https://e.co/feed";
+    input.timeout_units = 30;
+    input
+}
+
+#[test]
+fn feed_304_and_etag_roundtrip() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let mut input = update_inputs(5);
+    input.auth_value = b"\"v1\"";
+    let out = input.execute(recorded(&log, response(304, &[("etag", "\"v1\"")], vec![])));
+    assert_eq!(
+        (out.code, out.status, out.etag.as_slice()),
+        (OK, 304, b"\"v1\"".as_slice())
+    );
+    assert_eq!(
+        header(&log.borrow()[0], "if-none-match"),
+        Some(("\"v1\"", false))
+    );
+    let out = update_inputs(5).execute(recorded(
+        &log,
+        response(200, &[("etag", "\"v2\"")], b"{}".to_vec()),
+    ));
+    assert_eq!(
+        (out.code, out.status, out.etag.as_slice()),
+        (OK, 200, b"\"v2\"".as_slice())
+    );
+    assert_eq!(header(&log.borrow()[1], "if-none-match"), None);
+}
+
+#[test]
+fn feed_oversize_keeps_status_and_etag() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let out = update_inputs(5).execute(recorded(
+        &log,
+        response(200, &[("etag", "\"v9\"")], vec![7u8; 100]),
+    ));
+    assert_eq!(
+        (out.code, out.status, out.etag.as_slice()),
+        (OVERSIZE, 200, b"\"v9\"".as_slice())
+    );
+}
+
+#[test]
+fn artifact_hard_cap_by_expected_size() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let out = update_inputs(6).execute(recorded(&log, response(200, &[], vec![3u8; 100])));
+    assert_eq!((out.code, out.status, out.body.len()), (OVERSIZE, 200, 0));
+    let out = update_inputs(6).execute(recorded(&log, response(200, &[], vec![3u8; 64])));
+    assert_eq!((out.code, out.body.len()), (OK, 64));
+    let out = update_inputs(6).execute(recorded(&log, response(200, &[], vec![3u8; 10])));
+    assert_eq!((out.code, out.body.len()), (OK, 10));
+}
+
+#[test]
+fn update_refusals() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let check = |input: Inputs<'static>| {
+        input
+            .execute(recorded(&log, response(200, &[], vec![1])))
+            .code
+    };
+    let mut auth_name = update_inputs(5);
+    auth_name.auth_name = b"Authorization";
+    assert_eq!(check(auth_name), INVALID);
+    let mut artifact_tag = update_inputs(6);
+    artifact_tag.auth_value = b"\"v1\"";
+    assert_eq!(check(artifact_tag), INVALID);
+    let mut redirected = update_inputs(5);
+    redirected.redirects = 6;
+    assert_eq!(check(redirected), INVALID);
+    let mut oversize = update_inputs(6);
+    oversize.cap = ARTIFACT_LIMIT + 1;
+    assert_eq!(check(oversize), INVALID);
+    let mut injected = update_inputs(5);
+    injected.auth_value = b"\"x\"\r\nInjected: 1";
+    assert_eq!(check(injected), INVALID);
+    let mut non_utf8 = update_inputs(5);
+    non_utf8.auth_value = b"\xff";
+    assert_eq!(check(non_utf8), INVALID);
+    assert!(log.borrow().is_empty());
+}
+
+#[test]
+fn etag_captured_only_on_feed() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let mut plain = inputs();
+    plain.method = 0;
+    let out = plain.execute(recorded(
+        &log,
+        response(200, &[("etag", "\"v1\"")], vec![1]),
+    ));
+    assert_eq!((out.code, out.etag.len()), (OK, 0));
+    let out = update_inputs(6).execute(recorded(
+        &log,
+        response(200, &[("etag", "\"v1\"")], vec![1]),
+    ));
+    assert_eq!((out.code, out.etag.len()), (OK, 0));
+}
+
+#[test]
+fn feed_skips_body_on_304_and_404() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    for status in [304u16, 404] {
+        let out = update_inputs(5).execute(recorded(
+            &log,
+            response(status, &[("etag", "\"v1\"")], vec![7u8; 100]),
+        ));
+        assert_eq!(
+            (out.code, out.status, out.body.len()),
+            (OK, status as u32, 0)
+        );
+        assert_eq!(out.etag.as_slice(), b"\"v1\"".as_slice());
+    }
+}
+
+#[test]
+fn feed_etag_input_bound() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let tag = vec![b'"'; ETAG_MAX + 1];
+    let mut input = update_inputs(5);
+    input.auth_value = &tag;
+    let out = input.execute(recorded(&log, response(200, &[], vec![1])));
+    assert_eq!(out.code, INVALID);
+    assert!(log.borrow().is_empty());
 }

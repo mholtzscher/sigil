@@ -14,7 +14,11 @@
 //! an unauthenticated favicon GET with a hard byte cap (oversize is
 //! code 4); method `4` is the same GET truncating the body at the
 //! cap. Both refuse auth, payload and redirects, share one agent,
-//! and apply the timeout per request.
+//! and apply the timeout per request. Methods `5` (update feed)
+//! and `6` (artifact) are unauthenticated GETs in seconds with at
+//! most 5 redirects and a 30 s connect timeout; only method 5
+//! sends `If-None-Match` (bounded, sanitized) and captures `ETag`,
+//! and it skips the body entirely on 304/404.
 
 use std::io::Read as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -26,6 +30,9 @@ const MAX_BODY: usize = 25 * 1024 * 1024;
 const MAX_TIMEOUT_SECS: u64 = 600;
 const MAX_REDIRECTS: u32 = 10;
 const FAVICON_LIMIT: usize = 256 * 1024;
+const FEED_LIMIT: usize = 1024 * 1024;
+const ARTIFACT_LIMIT: usize = 256 * 1024 * 1024;
+const ETAG_MAX: usize = 8192;
 const MAX_TIMEOUT_MS: u64 = 5000;
 const OK: i32 = 0;
 const INVALID: i32 = 1;
@@ -52,6 +59,7 @@ struct Outcome {
     status: u32,
     rate: u32,
     body: Vec<u8>,
+    etag: Vec<u8>,
 }
 
 impl Outcome {
@@ -61,6 +69,7 @@ impl Outcome {
             status: 0,
             rate: 0,
             body: Vec::new(),
+            etag: Vec::new(),
         }
     }
 }
@@ -93,11 +102,16 @@ impl Inputs<'_> {
         } else {
             (1..=MAX_TIMEOUT_SECS).contains(&self.timeout_units)
         };
-        if self.cap > MAX_BODY || !timeout_ok || self.redirects > MAX_REDIRECTS {
+        let cap_ok = match self.method {
+            5 => self.cap <= FEED_LIMIT,
+            6 => self.cap <= ARTIFACT_LIMIT,
+            _ => self.cap <= MAX_BODY,
+        };
+        if !cap_ok || !timeout_ok || self.redirects > MAX_REDIRECTS {
             return Err(INVALID);
         }
         let payload_text = match self.method {
-            0 | 2 | 3 | 4 if self.payload.is_empty() => "",
+            0 | 2 | 3 | 4 | 5 | 6 if self.payload.is_empty() => "",
             1 => {
                 let text = std::str::from_utf8(self.payload).map_err(|_| INVALID)?;
                 if text.is_empty() {
@@ -131,11 +145,32 @@ impl Inputs<'_> {
             return Err(INVALID);
         }
         let user_agent = HeaderValue::from_str(ua_text).map_err(|_| INVALID)?;
-        let auth = parse_auth(self.auth_name, self.auth_value)?;
+        // Methods 5-6 are unauthenticated: `auth_value` carries the
+        // feed's If-None-Match tag (method 5 only), never credentials.
+        let auth = if matches!(self.method, 5 | 6) {
+            if !self.auth_name.is_empty() || (self.method == 6 && !self.auth_value.is_empty()) {
+                return Err(INVALID);
+            }
+            None
+        } else {
+            parse_auth(self.auth_name, self.auth_value)?
+        };
+        let etag = if self.method == 5 && !self.auth_value.is_empty() {
+            if self.auth_value.len() > ETAG_MAX {
+                return Err(INVALID);
+            }
+            let text = std::str::from_utf8(self.auth_value).map_err(|_| INVALID)?;
+            Some(HeaderValue::from_str(text).map_err(|_| INVALID)?)
+        } else {
+            None
+        };
         if auth.is_some() && self.redirects > 0 {
             return Err(INVALID);
         }
         if matches!(self.method, 2..=4) && (auth.is_some() || self.redirects != 0) {
+            return Err(INVALID);
+        }
+        if matches!(self.method, 5 | 6) && self.redirects > 5 {
             return Err(INVALID);
         }
         let mut builder = if self.method == 1 {
@@ -146,6 +181,9 @@ impl Inputs<'_> {
         .header("User-Agent", user_agent);
         if self.method == 2 {
             builder = builder.header("Accept", "text/plain");
+        }
+        if let Some(tag) = etag {
+            builder = builder.header("If-None-Match", tag);
         }
         if let Some((name, value)) = auth {
             builder = builder.header(name, value);
@@ -169,13 +207,27 @@ impl Inputs<'_> {
         };
         let status = u32::from(response.status().as_u16());
         let headers = response.headers();
+        let etag = if self.method == 5 {
+            headers
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| v.len() <= ETAG_MAX)
+                .map(|v| v.as_bytes().to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let rate = u32::from(headers.contains_key("retry-after"))
             | (u32::from(
                 headers
                     .get("x-ratelimit-remaining")
                     .is_some_and(|v| v == "0"),
             ) << 1);
-        let (code, body) = if self.method == 4 {
+        let (code, body) = if self.method == 5 && matches!(status, 304 | 404) {
+            // Conditional responses carry no usable body; never let
+            // an over-cap 404 body masquerade as an oversize error.
+            (OK, Vec::new())
+        } else if self.method == 4 {
             // Prefix fetch: the first cap bytes are the response.
             let mut bytes = Vec::new();
             match response
@@ -205,6 +257,7 @@ impl Inputs<'_> {
             status,
             rate,
             body,
+            etag,
         }
     }
 }
@@ -237,9 +290,10 @@ unsafe fn slice_mut_or_empty<'a>(ptr: *mut u8, len: usize) -> Option<&'a mut [u8
 
 /// Agent settings shared by every method; callers supply only the
 /// timeout and redirect policy.
-fn agent_with(timeout: Option<Duration>, redirects: u32) -> ureq::Agent {
+fn agent_with(timeout: Option<Duration>, redirects: u32, connect: Option<Duration>) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(timeout)
+        .timeout_connect(connect)
         .https_only(true)
         .http_status_as_error(false)
         .max_redirects(redirects)
@@ -254,17 +308,18 @@ fn agent_with(timeout: Option<Duration>, redirects: u32) -> ureq::Agent {
 /// its own millisecond budget via `configure()`).
 fn favicon_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| agent_with(None, 0))
+    AGENT.get_or_init(|| agent_with(None, 0, None))
 }
 
 /// One HTTPS request; see crate docs for codes and outputs.
 ///
 /// # Safety
 /// Each input pointer must be valid for reads of its length for the call,
-/// or null exactly when its length is 0 (lengths ≤ `isize::MAX`); `body`
-/// must be valid for writes of `body_len` bytes (or null iff 0) and
-/// `status`/`len`/`rate` for one write each. The Blood `[u8]` crossing
-/// provides this; null/malformed/oversize inputs are rejected here.
+/// or null when its length is 0 (lengths ≤ `isize::MAX`). `body` and
+/// `etag` must be writable for `body_len` and `etag_cap` bytes respectively
+/// (or null when empty); `status`, `len`, `rate` and `etag_len` must each
+/// be aligned and writable for one value. Outputs must not alias each
+/// other or any input. The Blood caller supplies exclusive output borrows.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn sigil_https_request(
@@ -286,16 +341,20 @@ pub unsafe extern "C" fn sigil_https_request(
     body_len: usize,
     len: *mut u64,
     rate: *mut u32,
+    etag: *mut u8,
+    etag_cap: usize,
+    etag_len: *mut u64,
 ) -> i32 {
     let run = || -> i32 {
         // SAFETY: Blood caller upholds this fn's contract.
         unsafe {
-            if status.is_null() || len.is_null() || rate.is_null() {
+            if status.is_null() || len.is_null() || rate.is_null() || etag_len.is_null() {
                 return INVALID;
             }
             *status = 0;
             *len = 0;
             *rate = 0;
+            *etag_len = 0;
             let (
                 Some(url),
                 Some(user_agent),
@@ -303,6 +362,7 @@ pub unsafe extern "C" fn sigil_https_request(
                 Some(auth_value),
                 Some(payload),
                 Some(body_out),
+                Some(etag_out),
             ) = (
                 slice_or_empty(url, url_len),
                 slice_or_empty(user_agent, user_agent_len),
@@ -310,6 +370,7 @@ pub unsafe extern "C" fn sigil_https_request(
                 slice_or_empty(auth_value, auth_value_len),
                 slice_or_empty(payload, payload_len),
                 slice_mut_or_empty(body, body_len),
+                slice_mut_or_empty(etag, etag_cap),
             )
             else {
                 return INVALID;
@@ -325,6 +386,8 @@ pub unsafe extern "C" fn sigil_https_request(
                 redirects,
                 cap: if matches!(method, 3 | 4) {
                     body_out.len().min(FAVICON_LIMIT)
+                } else if method == 5 {
+                    body_out.len().min(FEED_LIMIT)
                 } else {
                     body_out.len()
                 },
@@ -341,14 +404,23 @@ pub unsafe extern "C" fn sigil_https_request(
                         .run()
                 })
             } else {
+                let connect = if matches!(inputs.method, 5 | 6) {
+                    Some(Duration::from_secs(30))
+                } else {
+                    None
+                };
                 let agent = agent_with(
                     Some(Duration::from_secs(inputs.timeout_units)),
                     inputs.redirects,
+                    connect,
                 );
                 inputs.execute(|request| agent.run(request))
             };
             *status = outcome.status;
             *rate = outcome.rate;
+            let etag_copied = outcome.etag.len().min(etag_out.len());
+            etag_out[..etag_copied].copy_from_slice(&outcome.etag[..etag_copied]);
+            *etag_len = outcome.etag.len() as u64;
             if outcome.code == OK {
                 body_out[..outcome.body.len()].copy_from_slice(&outcome.body);
                 *len = outcome.body.len() as u64;
