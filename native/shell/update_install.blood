@@ -39,6 +39,37 @@ priv fn install_lock(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
     }
 }
 
+// Exclusive private temp dir beside `parent`, via shareable Fs only
+// (std.os.temp_dir reaches a nonshareable extern and is refused in
+// forked workers). The label must be one path segment; the name is
+// temp_name(parent, label, pid, attempt) and creation is
+// atomic 0700: an existing path (symlink included) fails Exists
+// and is never reused or re-permissioned, only the next name tried.
+priv fn install_temp_dir(parent: str, label: str) -> Option<str> needs { std.sys.Fs } {
+    if label.is_empty() || label == "." || label == ".." {
+        return .None
+    }
+    for i in 0..label.len() {
+        let b: u8 = label.byte(i)
+        if b == 47u8 || b == 92u8 || b < 32u8 || b == 127u8 {
+            return .None
+        }
+    }
+    let pid: i32 = (std.os.current_pid() & 2147483647u32).to_i32()
+    for attempt in 0u64..64u64 {
+        let candidate: str = std.os.temp_name(parent, label, pid, attempt)
+        match try std.sys.Fs.create_dir_mode(candidate, 448u32) {
+            .Ok(_) => return .Some(candidate),
+            .Err(e) => if e.kind is std.sys.IoKind.Exists {
+                continue
+            } else {
+                return .None
+            },
+        }
+    }
+    .None
+}
+
 priv fn install_cleanup_tree(path: str) needs { std.sys.Fs } {
     let _r: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(path)
 }
@@ -118,10 +149,7 @@ priv fn install_linux(root: str, staged: str, version: str, proc_owner_path: str
         return .Err("invalid version directory")
     }
     let exe: str = std.path.join(canon_dir.clone(), "sigil")
-    let td: str = match try std.os.temp_dir(canon_dir.clone(), "sigil-update") {
-        .Ok(v) => v,
-        .Err(_) => return .Err("install failed")
-    }
+    let .Some(td) = install_temp_dir(canon_dir, "sigil-update") else { return .Err("install failed") }
     defer install_cleanup_tree(td)
     let tmp: str = std.path.join(td.clone(), "sigil")
     let .Ok(_) = try std.sys.Fs.copy_file(staged.clone(), tmp.clone()) else { return .Err("stage copy failed") }
@@ -142,10 +170,7 @@ priv fn install_linux(root: str, staged: str, version: str, proc_owner_path: str
     let .Ok(_) = try std.sys.Fs.rename(tmp.clone(), exe.clone()) else { return .Err("install failed") }
     // Switch committed only via the relative symlink rename below;
     // failures before it leave the previous current untouched.
-    let td2: str = match try std.os.temp_dir(canon_root.clone(), "current-link") {
-        .Ok(v) => v,
-        .Err(_) => return .Err("install failed")
-    }
+    let .Some(td2) = install_temp_dir(canon_root, "current-link") else { return .Err("install failed") }
     defer install_cleanup_tree(td2)
     let link: str = std.path.join(td2.clone(), "current")
     let .Ok(_) = try std.sys.Fs.symlink(relative.clone(), link.clone()) else { return .Err("install failed") }
@@ -155,10 +180,7 @@ priv fn install_linux(root: str, staged: str, version: str, proc_owner_path: str
 }
 
 priv fn install_macos_exchange(parent: str, root: str, staged_app: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
-    let td: str = match try std.os.temp_dir(parent.clone(), "Sigil-update") {
-        .Ok(v) => v,
-        .Err(_) => return .Err("install failed")
-    }
+    let .Some(td) = install_temp_dir(parent, "Sigil-update") else { return .Err("install failed") }
     defer install_cleanup_tree(td)
     let new_app: str = std.path.join(td.clone(), "Sigil.app")
     let cmd: std.sys.Command = std.sys.command("/usr/bin/ditto")
