@@ -1,0 +1,326 @@
+namespace sigil
+
+// Synthetic history turn tests: shown Panel, literal session
+// rows through ha_start/ha_rows, recording request channel.
+
+priv fn ht_channels() -> (std.sync.Channel<WorkerRequest>, std.sync.Sink<WorkerRequest>) {
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    (move requests, move sink)
+}
+
+priv fn ht_close(move requests: std.sync.Channel<WorkerRequest>, move sink: std.sync.Sink<WorkerRequest>) {
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+priv fn ht_request(requests: std.sync.Channel<WorkerRequest>, host: sigil_core.launcher.Host, frame: u64, generation: u64) -> HistoryAction {
+    let .Some(req) = next_request(requests) else {
+        assert false
+        return .Snapshot
+    }
+    match move req {
+        .History { host: h, frame: f, generation: g, action } => {
+            assert h == host
+            assert f == frame
+            assert g == generation
+            action
+        }
+        _ => {
+            assert false
+            .Snapshot
+        }
+    }
+}
+
+priv fn ht_empty(requests: std.sync.Channel<WorkerRequest>) -> bool {
+    match requests.try_recv() {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn ht_state(s: Panel, idx: u64) -> HistorySnapshotState {
+    if s.frames[idx].history_view is .Some(view) {
+        return view.snapshot_state
+    }
+    .Idle
+}
+
+priv fn ht_setup(home: str) -> (HistorySession, sigil_core.launcher.Registry, sigil_core.launcher.Host, Panel, u64) needs { sigil_clipboard.CaptureCodec, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.os.Libc } fails { sigil_clipboard.HistoryError, std.sys.IoError } {
+    let (session, reg, host) = ha_start(home)?
+    match try hv_capture(mut session, mut reg, host, "apple pie", 1000i64) {
+        .Ok(()) => {}
+        .Err(e) => {
+            let _closed: Result<(), sigil_clipboard.HistoryError> = HistorySession.close(move session)
+            fail e
+        }
+    }
+    match try hv_capture(mut session, mut reg, host, "banana bread", 1100i64) {
+        .Ok(()) => {}
+        .Err(e) => {
+            let _closed: Result<(), sigil_clipboard.HistoryError> = HistorySession.close(move session)
+            fail e
+        }
+    }
+    let nav: Panel = hv_shown(false)
+    assert open_history(mut nav, host)
+    let fid: u64 = nav.frames[0u64].id
+    (move session, move reg, host, move nav, fid)
+}
+
+priv fn ht_apply(mut session: HistorySession, mut reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host, move nav: Panel, fid: u64) -> (Panel, sigil_clipboard.HistoryRef, sigil_clipboard.HistoryRef) needs { sigil_clipboard.CaptureCodec, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let rows = ha_rows(history_action(mut session, mut reg, host, .Snapshot, 1200i64))
+    let banana_ref = sigil_clipboard.HistoryRow.identity(rows[0u64])
+    let apple_ref = sigil_clipboard.HistoryRow.identity(rows[1u64])
+    assert apply_history_rows(mut nav, host, fid, move rows, 1300i64)
+    (move nav, banana_ref, apple_ref)
+}
+
+priv fn ht_finished_apply(mut session: HistorySession, mut reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host, move nav: Panel, fid: u64) -> (Panel, sigil_clipboard.HistoryRef, sigil_clipboard.HistoryRef) needs { sigil_clipboard.CaptureCodec, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    assert history_snapshot_finished(mut nav, host, fid)
+    ht_apply(mut session, mut reg, host, move nav, fid)
+}
+
+test "open queues one snapshot, detail claims once, finished settles idle through apply" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-turn-open")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        let (session, reg, host, nav, fid) = ht_setup(home)?
+        defer HistorySession.close(move session)
+        let (requests, sink) = ht_channels()
+        assert ht_state(nav, 0u64) == .Due
+        assert history_postturn(mut nav, sink, .Some(host.clone()), false)
+        assert ht_state(nav, 0u64) == .Waiting
+        let action = ht_request(requests, host, fid, nav.action_generation)
+        if action is .Snapshot {} else { assert(false) }
+        assert !history_postturn(mut nav, sink, .Some(host.clone()), false)
+        assert ht_empty(requests)
+        let (nav, banana_ref, _) = ht_finished_apply(mut session, mut reg, host, move nav, fid)
+        assert ht_state(nav, 0u64) == .Idle
+        assert history_postturn(mut nav, sink, .Some(host.clone()), false)
+        let action2 = ht_request(requests, host, fid, nav.action_generation)
+        match move action2 {
+            .Detail(r) => assert r.id == banana_ref.id && r.hash == banana_ref.hash
+            _ => assert(false)
+        }
+        assert !history_postturn(mut nav, sink, .Some(host.clone()), false)
+        assert ht_empty(requests)
+        assert nav.expected_replies == 2u64
+        ht_close(move requests, move sink)
+    }
+}
+
+test "captures while waiting collapse to exactly one followup after completion" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-turn-twice")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        let (session, reg, host, nav, fid) = ht_setup(home)?
+        defer HistorySession.close(move session)
+        let (requests, sink) = ht_channels()
+        assert history_postturn(mut nav, sink, .Some(host.clone()), false)
+        let _ = ht_request(requests, host, fid, nav.action_generation)
+        assert !history_postturn(mut nav, sink, .Some(host.clone()), true)
+        assert ht_state(nav, 0u64) == .WaitingDirty
+        assert !history_postturn(mut nav, sink, .Some(host.clone()), true)
+        assert ht_state(nav, 0u64) == .WaitingDirty
+        assert ht_empty(requests)
+        let (nav, banana_ref, _) = ht_finished_apply(mut session, mut reg, host, move nav, fid)
+        assert ht_state(nav, 0u64) == .Due
+        assert history_postturn(mut nav, sink, .Some(host.clone()), false)
+        let action = ht_request(requests, host, fid, nav.action_generation)
+        if action is .Snapshot {} else { assert(false) }
+        assert ht_state(nav, 0u64) == .Waiting
+        assert !history_postturn(mut nav, sink, .Some(host.clone()), false)
+        assert ht_empty(requests)
+        let (nav, _, _) = ht_finished_apply(mut session, mut reg, host, move nav, fid)
+        assert ht_state(nav, 0u64) == .Idle
+        assert history_postturn(mut nav, sink, .Some(host.clone()), false)
+        let action2 = ht_request(requests, host, fid, nav.action_generation)
+        match move action2 {
+            .Detail(r) => assert r.id == banana_ref.id
+            _ => assert(false)
+        }
+        ht_close(move requests, move sink)
+    }
+}
+
+test "buried parent rearms on buried finish and queues once after pop" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-turn-buried")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        let (session, reg, host, nav, fid) = ht_setup(home)?
+        defer HistorySession.close(move session)
+        let (requests, sink) = ht_channels()
+        assert history_postturn(mut nav, sink, .Some(host.clone()), false)
+        let _ = ht_request(requests, host, fid, nav.action_generation)
+        assert ht_state(nav, 0u64) == .Waiting
+        assert nav.open_message_history(host)
+        assert !history_postturn(mut nav, sink, .Some(host.clone()), true)
+        assert ht_empty(requests)
+        assert ht_state(nav, 0u64) == .WaitingDirty
+        assert history_snapshot_finished(mut nav, host, fid)
+        assert ht_state(nav, 0u64) == .Due
+        let _popped: Option<sigil_core.launcher.SearchRequest> = nav.pop_view()
+        assert history_postturn(mut nav, sink, .Some(host.clone()), false)
+        let action = ht_request(requests, host, fid, nav.action_generation)
+        if action is .Snapshot {} else { assert(false) }
+        assert ht_state(nav, 0u64) == .Waiting
+        let (nav, banana_ref, _) = ht_finished_apply(mut session, mut reg, host, move nav, fid)
+        assert ht_state(nav, 0u64) == .Idle
+        assert history_postturn(mut nav, sink, .Some(host.clone()), false)
+        let a2 = ht_request(requests, host, fid, nav.action_generation)
+        match move a2 {
+            .Detail(r) => assert r.id == banana_ref.id
+            _ => assert(false)
+        }
+        assert ht_empty(requests)
+        ht_close(move requests, move sink)
+    }
+}
+
+test "refilter recovers a stale detail claim and queues in order" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-turn-refilter")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        let (session, reg, host, nav, fid) = ht_setup(home)?
+        defer HistorySession.close(move session)
+        let (requests, sink) = ht_channels()
+        assert history_postturn(mut nav, sink, .Some(host.clone()), false)
+        let (nav, banana_ref, apple_ref) = ht_finished_apply(mut session, mut reg, host, move nav, fid)
+        assert history_postturn(mut nav, sink, .Some(host.clone()), false)
+        handle(mut nav, .Edit("apple"))
+        assert refresh_history(mut nav, 2000i64)
+        assert history_postturn(mut nav, sink, .Some(host.clone()), false)
+        let a1 = ht_request(requests, host, fid, nav.action_generation)
+        if a1 is .Snapshot {} else { assert(false) }
+        let a2 = ht_request(requests, host, fid, nav.action_generation)
+        match move a2 {
+            .Detail(r) => assert r.id == banana_ref.id && r.hash == banana_ref.hash
+            _ => assert(false)
+        }
+        let a3 = ht_request(requests, host, fid, nav.action_generation)
+        match move a3 {
+            .Detail(r) => assert r.id == apple_ref.id && r.hash == apple_ref.hash
+            _ => assert(false)
+        }
+        assert ht_empty(requests)
+        assert nav.expected_replies == 3u64
+        ht_close(move requests, move sink)
+    }
+}
+
+test "dispatch copy delete clear stay on frame, wrong installed host rejects" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-turn-dispatch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        let (session, reg, host, nav, fid) = ht_setup(home)?
+        defer HistorySession.close(move session)
+        let (nav, _, _) = ht_finished_apply(mut session, mut reg, host, move nav, fid)
+        nav.action_generation = 7u64
+        let (requests, sink) = ht_channels()
+        let item = nav.launcher.hits()[0u64].item.clone()
+        let reg2: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let .Some(wrong) = capw_begin(mut reg2, capw_manifest("other", true), true) else { assert false; return }
+        assert !history_dispatch(mut nav, sink, hv_act(item, "copy", host, fid), wrong)
+        assert nav.expected_replies == 0u64
+        assert ht_empty(requests)
+        assert history_dispatch(mut nav, sink, hv_act(item, "copy", host, fid), host)
+        assert nav.frames.len() == 1u64
+        let action = ht_request(requests, host, fid, 7u64)
+        match move action {
+            .Copy(_) => {}
+            _ => assert(false)
+        }
+        assert history_dispatch(mut nav, sink, hv_act(item, "delete", host, fid), host)
+        let a2 = ht_request(requests, host, fid, nav.action_generation)
+        match move a2 {
+            .Delete(_) => {}
+            _ => assert(false)
+        }
+        assert history_dispatch(mut nav, sink, hv_act(item, "delete-all", host, fid), host)
+        let a3 = ht_request(requests, host, fid, 7u64)
+        if a3 is .Clear {} else { assert(false) }
+        assert nav.frames.len() == 1u64
+        assert nav.action_generation == 7u64
+        assert nav.expected_replies == 3u64
+        ht_close(move requests, move sink)
+    }
+}
+
+test "message clears parent claim, queues to exact child, closed sink pops it" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-turn-message")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        let (session, reg, host, nav, fid) = ht_setup(home)?
+        defer HistorySession.close(move session)
+        let (requests, sink) = ht_channels()
+        assert history_postturn(mut nav, sink, .Some(host.clone()), false)
+        let _ = ht_request(requests, host, fid, nav.action_generation)
+        let (nav, banana_ref, _) = ht_finished_apply(mut session, mut reg, host, move nav, fid)
+        assert history_postturn(mut nav, sink, .Some(host.clone()), false)
+        let _ = ht_request(requests, host, fid, nav.action_generation)
+        match nav.frames[0u64].history_view {
+            .Some(view) => assert view.preview.is_some()
+            .None => assert(false)
+        }
+        let item = nav.launcher.hits()[0u64].item.clone()
+        assert history_dispatch(mut nav, sink, hv_act(item, "message", host, fid), host)
+        assert nav.frames.len() == 2u64
+        match nav.frames[0u64].history_view {
+            .Some(view) => assert view.preview.is_none()
+            .None => assert(false)
+        }
+        let child_id: u64 = nav.frames[1u64].id
+        let action = ht_request(requests, host, child_id, nav.action_generation)
+        match move action {
+            .Message(r) => assert r.id == banana_ref.id
+            _ => assert(false)
+        }
+        let _popped: Option<sigil_core.launcher.SearchRequest> = nav.pop_view()
+        assert history_postturn(mut nav, sink, .Some(host.clone()), false)
+        let a2 = ht_request(requests, host, fid, nav.action_generation)
+        match move a2 {
+            .Detail(r) => assert r.id == banana_ref.id
+            _ => assert(false)
+        }
+        std.sync.Channel.release(move requests)
+        let before: u64 = nav.expected_replies
+        assert !history_dispatch(mut nav, sink, hv_act(item, "message", host, fid), host)
+        assert nav.frames.len() == 1u64
+        assert nav.expected_replies == before
+        assert nav.hud.is_some()
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "root toggle has no origin and takes its host solely from installed" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-turn-toggle")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        let (session, _, host) = ha_start(home)?
+        defer HistorySession.close(move session)
+        let nav: Panel = hv_shown(false)
+        nav.action_generation = 9u64
+        let (requests, sink) = ht_channels()
+        let toggle_item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+            sigil_core.launcher.ItemRef.new(sigil_clipboard.ID, "incognito"),
+            "Turn Clipboard Incognito On",
+            sigil_core.launcher.Action.new("Turn Clipboard Incognito On", .Plugin("toggle-incognito")),
+        )
+        let act = sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(toggle_item), action_index: 0u64, query: "", origin: .None, frame: 0u64 }
+        assert history_dispatch(mut nav, sink, act, host)
+        let action = ht_request(requests, host, 0u64, 9u64)
+        if action is .Toggle {} else { assert(false) }
+        assert nav.action_generation == 9u64
+        assert nav.expected_replies == 1u64
+        ht_close(move requests, move sink)
+    }
+}
