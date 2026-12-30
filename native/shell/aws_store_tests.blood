@@ -1,0 +1,179 @@
+namespace sigil
+
+// Synthetic TempDir tests for the shell-private AWS catalog store:
+// gated paths, compatible round trips at mode 0600, mismatch and
+// malformed reads, failed updates leaving the old catalog intact,
+// and symlink rejection with the victim untouched. HOME always
+// points at a TempDir; no real profile is touched.
+
+priv fn aws_mode_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    (st.mode & 4095u16).to_u64()
+}
+
+priv fn aws_set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn aws_cache_dir(home: str) -> str {
+    std.path.join(std.path.join(std.path.join(home, "Library"), "Caches"), "sigil")
+}
+
+priv fn aws_home_catalog_path(home: str) -> str {
+    std.path.join(std.path.join(aws_cache_dir(home), "aws"), "catalog.json")
+}
+
+priv fn aws_portal() -> sigil_aws.PortalConfig {
+    sigil_aws.PortalConfig { start_url: "https://example.awsapps.com/start", r#region: "us-east-1", default_console_region: .None }
+}
+
+priv fn aws_sample_catalog(synced: i64) -> sigil_aws.Catalog {
+    sigil_aws.Catalog {
+        version: 1u32
+        start_url: "https://example.awsapps.com/start"
+        r#region: "us-east-1"
+        synced_at_unix: synced
+        environments: [
+            sigil_aws.Environment { account_id: "111", account_name: "Prod", email_address: "", role_name: "Admin", multi_role: false }
+        ]
+    }
+}
+
+test "aws catalog needs a marked absolute HOME and lookup creates nothing" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-aws-unmarked")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        let portal: sigil_aws.PortalConfig = aws_portal()
+        let sample: sigil_aws.Catalog = aws_sample_catalog(100i64)
+        assert load_aws_catalog(portal.clone()).is_none()
+        assert !save_aws_catalog(sample.clone(), portal.clone())
+        std.sys.Env.Test.set("HOME", home)
+        assert load_aws_catalog(portal.clone()).is_none()
+        assert !save_aws_catalog(sample.clone(), portal.clone())
+        std.sys.Env.Test.set("HOME", "relative/home")
+        assert load_aws_catalog(portal.clone()).is_none()
+        assert !save_aws_catalog(sample.clone(), portal.clone())
+        assert !std.sys.Fs.exists(std.path.join(home, "Library"))?
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        assert load_aws_catalog(portal.clone()).is_none()
+        assert !std.sys.Fs.exists(std.path.join(home, "Library"))?
+        assert save_aws_catalog(sample.clone(), portal.clone())
+        assert std.sys.Fs.exists(aws_home_catalog_path(home.clone()))?
+        assert load_aws_catalog(portal) == .Some(sample)
+    }
+}
+
+test "aws catalog round trips and rejects mismatched or malformed files" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-aws-catalog")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let portal: sigil_aws.PortalConfig = aws_portal()
+        let sample: sigil_aws.Catalog = aws_sample_catalog(1700000000i64)
+        assert save_aws_catalog(sample.clone(), portal.clone())
+        assert aws_mode_of(aws_home_catalog_path(home.clone()))? == 384u64
+        assert load_aws_catalog(portal.clone()) == .Some(sample.clone())
+        let other_url: sigil_aws.PortalConfig = sigil_aws.PortalConfig { start_url: "https://other.awsapps.com/start", r#region: "us-east-1", default_console_region: .None }
+        assert load_aws_catalog(other_url).is_none()
+        let other_region: sigil_aws.PortalConfig = sigil_aws.PortalConfig { start_url: "https://example.awsapps.com/start", r#region: "eu-west-1", default_console_region: .None }
+        assert load_aws_catalog(other_region).is_none()
+        let wrong_version: sigil_aws.Catalog = sigil_aws.Catalog { version: 2u32, ..sample.clone() }
+        std.sys.write_text(aws_home_catalog_path(home.clone()), sigil_aws.encode_catalog(wrong_version))?
+        assert load_aws_catalog(portal.clone()).is_none()
+        assert !save_aws_catalog(wrong_version, portal.clone())
+        std.sys.write_text(aws_home_catalog_path(home.clone()), "not json")?
+        assert load_aws_catalog(portal.clone()).is_none()
+        std.sys.write_text(aws_home_catalog_path(home.clone()), "{}")?
+        assert load_aws_catalog(portal.clone()).is_none()
+    }
+}
+
+test "aws catalog failed updates leave the old catalog untouched at 0600" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-aws-failed-update")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let portal: sigil_aws.PortalConfig = aws_portal()
+        let path: str = aws_home_catalog_path(home.clone())
+        let sample: sigil_aws.Catalog = aws_sample_catalog(1700000000i64)
+        assert save_aws_catalog(sample.clone(), portal.clone())
+        aws_set_mode(path.clone(), 436u32)?
+        assert aws_mode_of(path.clone())? == 436u64
+        let fresh: sigil_aws.Catalog = aws_sample_catalog(1700000060i64)
+        assert save_aws_catalog(fresh.clone(), portal.clone())
+        assert aws_mode_of(path.clone())? == 384u64
+        let before: str = std.sys.Fs.read_text(path.clone())?
+        let incompatible: sigil_aws.Catalog = sigil_aws.Catalog { start_url: "https://other.awsapps.com/start", ..fresh.clone() }
+        assert !save_aws_catalog(incompatible, portal.clone())
+        assert std.sys.Fs.read_text(path.clone())? == before
+        assert load_aws_catalog(portal.clone()) == .Some(fresh.clone())
+        std.sys.Fs.remove(path.clone())?
+        std.sys.Fs.make_dir_all(path.clone())?
+        std.sys.write_text(std.path.join(path.clone(), "child"), "x")?
+        assert !save_aws_catalog(fresh.clone(), portal.clone())
+        assert load_aws_catalog(portal).is_none()
+        assert std.sys.Fs.read_text(std.path.join(path.clone(), "child"))? == "x"
+    }
+}
+
+test "aws symlinked ancestor cache component is rejected and the victim is untouched" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-aws-link-ancestor")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let library: str = std.path.join(home, "Library")
+        std.sys.Fs.make_dir_all(library)?
+        let victim_root: str = std.path.join(home, "victim")
+        let victim_aws: str = std.path.join(std.path.join(victim_root, "sigil"), "aws")
+        std.sys.Fs.make_dir_all(victim_aws)?
+        let victim: str = std.path.join(victim_aws, "catalog.json")
+        let victim_catalog: sigil_aws.Catalog = aws_sample_catalog(42i64)
+        std.sys.write_text(victim.clone(), sigil_aws.encode_catalog(victim_catalog.clone()))?
+        std.sys.Fs.symlink(victim_root, std.path.join(library, "Caches"))?
+        let portal: sigil_aws.PortalConfig = aws_portal()
+        assert load_aws_catalog(portal.clone()).is_none()
+        assert !save_aws_catalog(aws_sample_catalog(99i64), portal.clone())
+        assert std.sys.Fs.read_text(victim.clone())? == sigil_aws.encode_catalog(victim_catalog)
+    }
+}
+
+test "symlinked aws dir and catalog file are rejected and untouched" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-aws-link-dir")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let portal: sigil_aws.PortalConfig = aws_portal()
+        let sample: sigil_aws.Catalog = aws_sample_catalog(100i64)
+        assert save_aws_catalog(sample.clone(), portal.clone())
+        let path: str = aws_home_catalog_path(home.clone())
+        let victim_dir: str = std.path.join(home, "victim2")
+        std.sys.Fs.make_dir_all(victim_dir)?
+        let victim: str = std.path.join(victim_dir, "catalog.json")
+        std.sys.write_text(victim.clone(), "victim-bytes")?
+        std.sys.Fs.remove(path.clone())?
+        std.sys.Fs.remove(std.path.join(aws_cache_dir(home.clone()), "aws"))?
+        std.sys.Fs.symlink(victim_dir, std.path.join(aws_cache_dir(home.clone()), "aws"))?
+        assert load_aws_catalog(portal.clone()).is_none()
+        assert !save_aws_catalog(sample.clone(), portal.clone())
+        assert std.sys.Fs.read_text(victim.clone())? == "victim-bytes"
+        std.sys.Fs.remove(std.path.join(aws_cache_dir(home.clone()), "aws"))?
+        std.sys.Fs.make_dir_all(std.path.join(aws_cache_dir(home.clone()), "aws"))?
+        std.sys.write_text(victim.clone(), sigil_aws.encode_catalog(sample.clone()))?
+        std.sys.Fs.symlink(victim.clone(), path.clone())?
+        assert load_aws_catalog(portal.clone()).is_none()
+        assert !save_aws_catalog(sample.clone(), portal.clone())
+        assert std.sys.Fs.read_text(victim.clone())? == sigil_aws.encode_catalog(sample)
+    }
+}
