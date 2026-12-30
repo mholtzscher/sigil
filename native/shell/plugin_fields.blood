@@ -1,0 +1,251 @@
+namespace sigil
+
+// Draft/edit state for schema plugin fields (GitHub integer + list
+// for now), built once in Preferences.new and mutated in place;
+// Preferences.active_field is the sole focus identity. Saves go
+// through EditIntent.PluginField tickets (plugin/key/revision) so
+// stale intents cannot write; save_plugin_field stays the
+// validation boundary.
+
+@derive(Eq)
+pub struct ListRow {
+    pub id: u64
+    pub text: str
+}
+
+@derive(Eq)
+pub struct ActiveField {
+    pub plugin: str
+    pub key: str
+    pub row: Option<u64>
+}
+
+pub struct PluginFieldDraft {
+    pub plugin: str
+    pub key: str
+    pub revision: u64 = 0u64
+    pub saved_revision: u64 = 0u64
+    pub text: str = ""
+    pub rows: Vec<ListRow> = []
+    pub next_row: u64 = 1u64
+    pub list: bool = false
+}
+
+priv fn rows_from(items: [str], start: u64) -> (Vec<ListRow>, u64) {
+    let rows: Vec<ListRow> = []
+    let id: u64 = start
+    for item in items {
+        rows.push(ListRow { id: id, text: item.clone() })
+        id += 1u64
+    }
+    (rows, id)
+}
+
+priv fn github_field_draft(s: sigil_github.Settings, field: sigil_core.settings.SettingField) -> PluginFieldDraft {
+    let d: PluginFieldDraft = PluginFieldDraft { plugin: "github", key: field.key.clone() }
+    match field.kind.clone() {
+        .List => {
+            d.list = true
+            let built: (Vec<ListRow>, u64) = rows_from(s.orgs.view_of(), 1u64)
+            d.rows = built.0
+            d.next_row = built.1
+        }
+        .Number { .. } => d.text = "${s.refresh_minutes}"
+        _ => {}
+    }
+    d
+}
+
+priv fn github_plugin_drafts(c: Config) -> Vec<PluginFieldDraft> {
+    let settings: sigil_github.Settings = c.github_settings().unwrap_or(sigil_github.Settings.default())
+    let out: Vec<PluginFieldDraft> = []
+    for field in sigil_github.settings_schema().fields {
+        match field.kind.clone() {
+            .Secret { .. } => {}
+            _ => out.push(github_field_draft(settings, field))
+        }
+    }
+    out
+}
+
+priv fn draft_index(p: Preferences, plugin: str, key: str) -> Option<u64> {
+    for i in 0..p.plugin_drafts.len() {
+        if p.plugin_drafts[i].plugin == plugin && p.plugin_drafts[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mark_plugin_field_saved(mut p: Preferences, plugin: str, key: str, c: Config) {
+    let fresh: sigil_github.Settings = c.github_settings().unwrap_or(sigil_github.Settings.default())
+    for d in mut p.plugin_drafts {
+        if d.plugin == plugin && d.key == key {
+            d.saved_revision = d.revision
+            if d.list == false && key == "refresh_minutes" {
+                d.text = "${fresh.refresh_minutes}"
+            }
+        }
+    }
+}
+
+priv fn draft_setting_value(d: PluginFieldDraft) -> Option<sigil_core.settings.SettingValue> {
+    if d.list {
+        let items: Vec<str> = []
+        for r in d.rows {
+            if !r.text.is_empty() {
+                items.push(r.text.clone())
+            }
+        }
+        return .Some(.List(items))
+    }
+    let parsed: Result<i64, str> = try {
+        let n: i64 = std.num.parse_i64(d.text.trim())?
+        .Ok(n)
+    } catch { e => .Err("bad") }
+    match parsed {
+        .Ok(n) => .Some(.Integer(n))
+        .Err(_) => .None
+    }
+}
+
+priv fn plugin_field_ticket(p: Preferences, plugin: str, key: str) -> Option<EditIntent> {
+    for d in p.plugin_drafts {
+        if d.plugin == plugin && d.key == key && d.revision != d.saved_revision {
+            return .Some(EditIntent.PluginField { plugin: plugin.clone(), key: key.clone(), revision: d.revision })
+        }
+    }
+    .None
+}
+
+priv fn plugin_field_text(mut p: Preferences, plugin: str, key: str, text: str) -> Option<EditIntent> {
+    let found: bool = false
+    for d in mut p.plugin_drafts {
+        if d.plugin == plugin && d.key == key && d.list == false {
+            d.text = text.clone()
+            d.revision += 1u64
+            found = true
+        }
+    }
+    if found {
+        p.active_field = .Some(ActiveField { plugin: plugin.clone(), key: key.clone(), row: .None })
+    }
+    .None
+}
+
+priv fn plugin_list_row_text(mut p: Preferences, plugin: str, key: str, row: u64, text: str) -> Option<EditIntent> {
+    let found: bool = false
+    for d in mut p.plugin_drafts {
+        if d.plugin == plugin && d.key == key && d.list {
+            for r in mut d.rows {
+                if r.id == row {
+                    r.text = text.clone()
+                    found = true
+                }
+            }
+            if found {
+                d.revision += 1u64
+            }
+        }
+    }
+    if found {
+        p.active_field = .Some(ActiveField { plugin: plugin.clone(), key: key.clone(), row: .Some(row) })
+    }
+    .None
+}
+
+priv fn plugin_field_focus(mut p: Preferences, plugin: str, key: str, row: Option<u64>) -> Option<EditIntent> {
+    let accepted: bool = false
+    for d in p.plugin_drafts {
+        if d.plugin == plugin && d.key == key {
+            match row {
+                .Some(id) => {
+                    if d.list {
+                        for j in 0..d.rows.len() {
+                            if d.rows[j].id == id {
+                                accepted = true
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    if d.list == false {
+                        accepted = true
+                    }
+                }
+            }
+        }
+    }
+    if accepted {
+        p.active_field = .Some(ActiveField { plugin: plugin.clone(), key: key.clone(), row: row })
+    }
+    .None
+}
+
+priv fn plugin_field_blur(mut p: Preferences, plugin: str, key: str, row: Option<u64>) -> Option<EditIntent> {
+    match p.active_field {
+        .Some(a) => {
+            if a.plugin == plugin && a.key == key && a.row == row {
+                p.active_field = .None
+            }
+        }
+        .None => {}
+    }
+    plugin_field_ticket(p, plugin, key)
+}
+
+priv fn plugin_list_add(mut p: Preferences, plugin: str, key: str) -> Option<EditIntent> {
+    let added: Option<u64> = .None
+    for d in mut p.plugin_drafts {
+        if d.plugin == plugin && d.key == key && d.list {
+            let id: u64 = d.next_row
+            d.rows.push(ListRow { id: id, text: "" })
+            d.next_row += 1u64
+            added = .Some(id)
+        }
+    }
+    match added {
+        .Some(id) => p.active_field = .Some(ActiveField { plugin: plugin.clone(), key: key.clone(), row: .Some(id) })
+        .None => {}
+    }
+    .None
+}
+
+priv fn plugin_list_remove(mut p: Preferences, plugin: str, key: str, row: u64) -> Option<EditIntent> {
+    let removed: bool = false
+    for d in mut p.plugin_drafts {
+        if d.plugin == plugin && d.key == key && d.list {
+            let at: Option<u64> = .None
+            for j in 0..d.rows.len() {
+                if d.rows[j].id == row {
+                    at = .Some(j)
+                }
+            }
+            match at {
+                .Some(j) => {
+                    match d.rows.try_remove(j) {
+                        .Some(_) => {
+                            removed = true
+                            d.revision += 1u64
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    if removed {
+        match p.active_field {
+            .Some(a) => {
+                if a.plugin == plugin && a.key == key && a.row == .Some(row) {
+                    p.active_field = .None
+                }
+            }
+            .None => {}
+        }
+        plugin_field_ticket(p, plugin, key)
+    } else {
+        .None
+    }
+}
