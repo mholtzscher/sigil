@@ -1,0 +1,137 @@
+namespace sigil
+
+// Artifact-verification tests: disposable Ed25519 fixtures signed
+// offline with the dalek SigningKey seed [7; 32] (the Rust
+// test_support seed) over the canonical payload for a stable and
+// a dev feed. Only the public key and signatures appear here; no
+// private key is committed. Each rejection mutates exactly one
+// input from the verified control.
+
+priv fn uv_pubkey() -> Vec<u8> {
+    match try std.enc.hex_decode_vec("ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c") {
+        .Ok(k) => k,
+        .Err(_) => Vec.new<u8>()
+    }
+}
+
+priv fn uv_stable_feed() -> str {
+    let sha: str = "c7c5c1d70c5dec4416ab6158afd0b223ef40c29b1dc1f97ed9428b94d4cadb1c"
+    let sig: str = "svkJy3Y+L7VvpmirELk6VDznRj1HXDAf/zVJHYrpOFRQOhLub96ahG3zw0K1Bphkzk+sN72+dFCvosgL2mX4DQ=="
+    uf_feed("stable", "0.3.0", "{\"linux-x64\":${uf_target("https://github.com/mholtzscher/sigil/releases/download/v0.3.0/file", "8", sha, sig)}}")
+}
+
+priv fn uv_dev_feed() -> str {
+    let sha: str = "23487e9b9df56ae04c4228e4a60de8b1db25d8a6892bb9c0083d9ee8380f0cee"
+    let sig: str = "1UakX5+FlPiLN2mBbXlGGrfpbig2ija4pbJf+y37V/56UH5eQ/gRdivOciUsPHflrk6LtNN/JwhbppbUOeoeCw=="
+    uf_feed("dev", "0.4.0-dev.3", "{\"linux-x64\":${uf_target("https://github.com/mholtzscher/sigil/releases/download/v0.4.0-dev.3/file", "18", sha, sig)}}")
+}
+
+priv fn uv_select(feed: str, channel: str) -> UpdateRelease {
+    match uf_select(feed, channel, "0.0.0", "linux-x64") {
+        .Ok(.Some(rel)) => rel,
+        _ => {
+            assert false
+            UpdateRelease { version: "", notes_url: "", published_at: "", target: UpdateTarget { url: "", size: 0u64, sha256: "", signature: Vec.new<u8>() } }
+        }
+    }
+}
+
+priv fn uv_rebuild(rel: UpdateRelease, version: str, size: u64, sha: str, sig: Vec<u8>) -> UpdateRelease {
+    UpdateRelease { version: version.clone(), notes_url: rel.notes_url.clone(), published_at: rel.published_at.clone(), target: UpdateTarget { url: rel.target.url.clone(), size: size, sha256: sha.clone(), signature: sig.clone() } }
+}
+
+priv fn uv_ok(key: [u8], bytes: [u8], target_key: str, release: UpdateRelease) needs { sigil_host.DigestNative } {
+    match try verify_update_with(key, bytes, target_key, release) {
+        .Ok(_) => {}
+        .Err(e) => {
+            dbg(update_verify_message(e))
+            assert false
+        }
+    }
+}
+
+priv fn uv_reject(key: [u8], bytes: [u8], target_key: str, release: UpdateRelease, want: UpdateVerifyError) needs { sigil_host.DigestNative } {
+    match try verify_update_with(key, bytes, target_key, release) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == want
+    }
+}
+
+test "signed stable and dev fixtures select then verify" {
+    provide { sigil_host.DigestNative } {
+        let key: Vec<u8> = uv_pubkey()
+        assert key.len() == 32u64
+        let rel: UpdateRelease = uv_select(uv_stable_feed(), "stable")
+        assert rel.version == "0.3.0"
+        assert rel.target.size == 8u64
+        assert rel.target.signature.len() == 64u64
+        let art: Vec<u8> = std.bytes.of_str("artifact")
+        uv_ok(key.view_of(), art.view_of(), "linux-x64", rel)
+        let dev_rel: UpdateRelease = uv_select(uv_dev_feed(), "dev")
+        assert dev_rel.version == "0.4.0-dev.3"
+        assert dev_rel.target.size == 18u64
+        let dev_art: Vec<u8> = std.bytes.of_str("sigil-dev-artifact")
+        uv_ok(key.view_of(), dev_art.view_of(), "linux-x64", dev_rel)
+    }
+}
+
+test "fixed release key path rejects the disposable fixture" {
+    provide { sigil_host.DigestNative } {
+        let rel: UpdateRelease = uv_select(uv_stable_feed(), "stable")
+        match try verify_update(std.bytes.of_str("artifact").view_of(), "linux-x64", rel) {
+            .Ok(_) => assert false
+            .Err(e) => match e {
+                .NoReleaseKey => {}
+                .Signature => {}
+                _ => assert false
+            }
+        }
+        let fixed_key: Vec<u8> = match try std.enc.hex_decode_vec(RELEASE_KEY_HEX) {
+            .Ok(k) => k,
+            .Err(_) => Vec.new<u8>()
+        }
+        assert fixed_key.len() == 0u64 || fixed_key.len() == 32u64
+        assert fixed_key.view_of() != uv_pubkey().view_of()
+    }
+}
+
+test "verify rejects changed bytes size digest key target version and signature" {
+    provide { sigil_host.DigestNative } {
+        let key: Vec<u8> = uv_pubkey()
+        let rel: UpdateRelease = uv_select(uv_stable_feed(), "stable")
+        let art: Vec<u8> = std.bytes.of_str("artifact")
+        uv_ok(key.view_of(), art.view_of(), "linux-x64", rel)
+        uv_reject(key.view_of(), std.bytes.of_str("artifacu").view_of(), "linux-x64", rel, .Hash)
+        uv_reject(key.view_of(), std.bytes.of_str("artifac").view_of(), "linux-x64", rel, .Size)
+        uv_reject(key.view_of(), art.view_of(), "linux-x64", uv_rebuild(rel, rel.version, 9u64, rel.target.sha256, rel.target.signature), .Size)
+        uv_reject(key.view_of(), art.view_of(), "linux-x64", uv_rebuild(rel, rel.version, rel.target.size, uf_sha("0", 64u64), rel.target.signature), .Hash)
+        let short_key: Vec<u8> = key[0..31].to_vec()
+        uv_reject(short_key.view_of(), art.view_of(), "linux-x64", rel, .InvalidKey)
+        uv_reject(Vec.new<u8>().view_of(), art.view_of(), "linux-x64", rel, .NoReleaseKey)
+        let zero_key: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+        uv_reject(zero_key.view_of(), art.view_of(), "linux-x64", rel, .NoReleaseKey)
+        let wrong_key: Vec<u8> = match try std.enc.hex_decode_vec("52b6610d910db40f813cabdb3c3d96b6c3c05ef46da5f9d0fea091ec56d4852f") {
+            .Ok(k) => k,
+            .Err(_) => Vec.new<u8>()
+        }
+        uv_reject(wrong_key.view_of(), art.view_of(), "linux-x64", rel, .Signature)
+        uv_reject(key.view_of(), art.view_of(), "macos-arm64", rel, .Signature)
+        uv_reject(key.view_of(), art.view_of(), "linux-arm64", rel, .WrongTarget)
+        uv_reject(key.view_of(), art.view_of(), "", rel, .WrongTarget)
+        uv_reject(key.view_of(), art.view_of(), "linux-x64", uv_rebuild(rel, "0.3.1", rel.target.size, rel.target.sha256, rel.target.signature), .Signature)
+        let flipped: Vec<u8> = rel.target.signature.clone()
+        flipped[0u64] = flipped[0u64] + 1u8
+        uv_reject(key.view_of(), art.view_of(), "linux-x64", uv_rebuild(rel, rel.version, rel.target.size, rel.target.sha256, flipped), .Signature)
+        let short_sig: Vec<u8> = rel.target.signature[0..63].to_vec()
+        uv_reject(key.view_of(), art.view_of(), "linux-x64", uv_rebuild(rel, rel.version, rel.target.size, rel.target.sha256, short_sig), .Signature)
+    }
+}
+
+test "verify error messages match the Rune staging strings" {
+    assert update_verify_message(.NoReleaseKey) == "This build has no release verification key"
+    assert update_verify_message(.InvalidKey) == "This build has an invalid release verification key"
+    assert update_verify_message(.WrongTarget) == "The update target is not supported"
+    assert update_verify_message(.Size) == "The download size does not match"
+    assert update_verify_message(.Hash) == "The download checksum does not match"
+    assert update_verify_message(.Signature) == "The update signature is invalid"
+}
