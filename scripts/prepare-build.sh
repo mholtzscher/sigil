@@ -58,10 +58,6 @@ prepare_native_deps() {
     python3 "$repo/scripts/verify-assets.py" || return 1
     bash "$repo/scripts/prepare-sodium.sh" || return 1
     _sigil_build_age "$repo" || return 1
-    if [ "$(uname -s)" = "Linux" ] && [ ! -f /usr/include/libsecret-1/libsecret/secret.h ] \
-        && ! pkg-config --exists libsecret-1 2>/dev/null; then
-        echo "prepare-build: missing libsecret-1 headers (Debian: libsecret-1-dev)" >&2; return 1
-    fi
 }
 
 prepare_build() {
@@ -88,7 +84,7 @@ prepare_build() {
         --exclude 'host/sodium' --exclude 'host/sodium/*' \
         --exclude 'message/libsigil_age.a' --exclude 'message/libsigil_age.h' \
         --exclude 'target' --exclude '*/target' \
-        assets core host https message packaging plugins shell scripts \
+        app assets core host https message packaging plugins shell scripts \
         package.blood package.lock workspace.blood || return 1
     tar -xf "$work/.src-copy.tar" -C "$src" || return 1
     rm -f "$work/.src-copy.tar" || return 1
@@ -103,7 +99,7 @@ prepare_build() {
     python3 "$src/scripts/verify-assets.py" || return 1
     # Via temp: release-identity.py reads the dev const it replaces.
     python3 "$src/scripts/release-identity.py" > "$work/.build_identity.blood" || return 1
-    mv "$work/.build_identity.blood" "$src/shell/build_identity.blood" || return 1
+    mv "$work/.build_identity.blood" "$src/app/build_identity.blood" || return 1
     bash "$src/scripts/prepare-sodium.sh" || return 1
     _sigil_build_age "$src" || return 1
 }

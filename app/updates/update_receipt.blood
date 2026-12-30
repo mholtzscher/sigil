@@ -1,0 +1,136 @@
+namespace runtime
+
+// Strict install-receipt reader mirroring Rune's
+// shell/src/update/receipt.rs data semantics (named fields only:
+// schema 1, method "script", absolute root with no NUL; duplicate
+// or unknown keys rejected), gated to a marked synthetic profile:
+// the receipt is read only at profile_dir()/install.json inside
+// profile_home(), a symlinked receipt is refused, and the recorded
+// root itself must lexically stay within that home with no ".."
+// traversal. Release builds (compile-time only) may record a
+// root outside HOME, e.g. /Applications/Sigil.app; update_root
+// then rechecks canonical exe, bundle, and owner before acting.
+// The root is returned unexamined beyond that -- never
+// followed, stat-ed, or canonicalized here; a future platform
+// layer must canonicalize it before allowing any install. No live
+// profile, current-executable inspection, staging, or install.
+
+priv fn receipt_has_nul(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len {
+        if b[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn receipt_has_dotdot(s: str) -> bool {
+    for comp in s.split("/") {
+        if comp == ".." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn receipt_root_of(text: str, home: str) -> Option<str> fails { std.json.Bad } {
+    // Unpaired surrogates can only arrive as \uXXXX escapes, which
+    // the Cursor would silently replace with U+FFFD; the strict Doc
+    // parse rejects them (and any malformed document) whole.
+    match try std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject }) {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    let bytes = std.bytes.of_str(text)
+    let root_doc = std.json.Cursor.new(bytes.view_of())
+    if root_doc.kind()? == std.json.Kind.Object {
+    } else {
+        return .None
+    }
+    let schema: Option<u64> = .None
+    let method: Option<str> = .None
+    let root: Option<str> = .None
+    loop {
+        let .Some(field) = root_doc.next_field()? else { break }
+        let key: str = field.key_str()?
+        if key == "schema" {
+            if schema.is_some() {
+                return .None
+            }
+            schema = .Some(field.value.as_u64()?)
+        } else if key == "method" {
+            if method.is_some() {
+                return .None
+            }
+            method = .Some(field.value.as_str()?)
+        } else if key == "root" {
+            if root.is_some() {
+                return .None
+            }
+            root = .Some(field.value.as_str()?)
+        } else {
+            return .None
+        }
+    }
+    if root_doc.at_end() {
+    } else {
+        return .None
+    }
+    let .Some(schema_v) = schema else { return .None }
+    let .Some(method_v) = method else { return .None }
+    let .Some(root_v) = root else { return .None }
+    if schema_v != 1u64 || method_v != "script" {
+        return .None
+    }
+    if !root_v.starts_with("/") || receipt_has_nul(root_v) || receipt_has_dotdot(root_v) {
+        return .None
+    }
+    let clean: str = match clean_abs(root_v) {
+        .Some(c) => c
+        .None => return .None
+    }
+    if RELEASE_BUILD {
+        .Some(root_v)
+    } else if within_dir(home, clean) {
+        .Some(root_v)
+    } else {
+        .None
+    }
+}
+
+/// The recorded install root from install.json inside the marked
+/// synthetic profile, or None for any missing, unmarked,
+/// symlinked, malformed, or out-of-profile receipt.
+pub fn update_receipt_root() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let home: str = match session_home() {
+        .Some(h) => h
+        .None => return .None
+    }
+    let dir: str = match profile_dir() {
+        .Some(d) => d
+        .None => return .None
+    }
+    let path: str = std.path.join(dir, "install.json")
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if st.kind is .File {
+            } else {
+                return .None
+            }
+        }
+        .Err(_) => return .None
+    }
+    let bytes: Vec<u8> = match try std.sys.Fs.read(path) {
+        .Ok(b) => b
+        .Err(_) => return .None
+    }
+    let text: str = match try bytes.to_str() {
+        .Ok(t) => t
+        .Err(_) => return .None
+    }
+    match try receipt_root_of(text, home) {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}

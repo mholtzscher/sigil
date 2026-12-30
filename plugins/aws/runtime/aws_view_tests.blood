@@ -1,0 +1,281 @@
+namespace runtime
+
+// Synthetic AWS view tests: a real Registry-minted AWS host bound
+// into the Panel projection, driven through open_aws / refresh_aws /
+// aws_root / aws_view_action only. No network, disk, worker, or
+// browser work: begun jobs land in Panel.aws_job for the caller.
+// Scoring is the pure core matcher, so no service is provided
+// at test roots. Sibling helpers aws_hosts,
+// aws_portal, and aws_sample_catalog are reused, not redefined.
+
+priv fn aws_view_panel(move host: sigil_core.launcher.Host, portal: Option<sigil_aws.PortalConfig>, move catalog: Option<sigil_aws.Catalog>) -> Panel {
+    let s: Panel = Panel.new()
+    let _req: Option<sigil_core.launcher.SearchRequest> = s.launcher.show()
+    let session: AwsSession = AwsSession.new(host, portal)
+    match catalog {
+        .Some(cat) => {
+            let _loaded: Option<u64> = session.catalog(host, .None, .Some(cat))
+        }
+        .None => {}
+    }
+    s.plugins.aws.portal = portal.clone()
+    s.plugins.aws.session = .Some(session)
+    s
+}
+
+priv fn aws_view_titles(s: Panel) -> Vec<str> {
+    let out: Vec<str> = []
+    for hit in s.launcher.hits() {
+        out.push(hit.item.title.clone())
+    }
+    out
+}
+
+priv fn aws_view_has_title(s: Panel, title: str) -> bool {
+    for hit in s.launcher.hits() {
+        if hit.item.title == title {
+            return true
+        }
+    }
+    false
+}
+priv fn aws_view_two_env_catalog() -> sigil_aws.Catalog {
+    sigil_aws.Catalog {
+        version: 1u32
+        start_url: "https://example.awsapps.com/start"
+        r#region: "us-east-1"
+        synced_at_unix: 10i64
+        environments: [
+            sigil_aws.Environment { account_id: "111", account_name: "Prod", email_address: "", role_name: "Admin", multi_role: false }
+            sigil_aws.Environment { account_id: "222", account_name: "Dev", email_address: "", role_name: "ReadOnly", multi_role: false }
+        ]
+    }
+}
+
+priv fn aws_view_activation(item: sigil_core.launcher.Item, query: str) -> sigil_core.launcher.Activation {
+    sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: 0, query: query.clone() }
+}
+
+priv fn aws_view_command_item(command: str) -> sigil_core.launcher.Item {
+    let m: sigil_core.launcher.Manifest = sigil_aws.manifest()
+    for c in m.commands.view_of() {
+        if c.id == command {
+            return sigil_core.launcher.Manifest.command_item(m, c)
+        }
+    }
+    sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("aws", "missing"),
+        "Missing",
+        sigil_core.launcher.Action.new("Open", .Effect(.Hud("hi"))),
+    )
+}
+
+priv fn aws_view_suggest_item(query: str) -> sigil_core.launcher.Item {
+    let items: Vec<sigil_core.launcher.Item> = sigil_aws.suggest(sigil_core.launcher.Query.new(query))
+    items[0u64].clone()
+}
+
+priv fn aws_view_accept_take(mut s: Panel) -> Option<sigil_core.launcher.Activation> {
+    handle(mut s, .Accept)
+    s.take_activation()
+}
+
+priv fn assert_aws_job_run(s: Panel, host: sigil_core.launcher.Host, id: u64) {
+    match s.plugins.aws.job {
+        .Some(.Run { host: h, id: run_id, portal }) => {
+            assert h == host
+            assert run_id == id
+            assert portal == aws_portal()
+        }
+        _ => assert false
+    }
+}
+
+test "aws open binds title placeholder and viewed frame; sync command begins after push" {
+    let .Some((first, _second)) = aws_hosts() else { assert false; return }
+    let s: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .Some(aws_sample_catalog(10i64)))
+    let sync_panel: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .None)
+            assert open_aws(mut s, "environments", "")
+        assert s.depth() == 1u64
+        assert s.frames[0].title == "AWS Environments"
+        assert s.frames[0].placeholder == "Search AWS environments"
+        assert aws_view_has_title(s, "Prod")
+        match s.plugins.aws.session {
+            .Some(sess) => assert sess.viewed_frame == .Some(s.frames[0].id)
+            .None => assert false
+        }
+        assert s.plugins.aws.job.is_none()
+        assert open_aws(mut sync_panel, "sync", "")
+        assert sync_panel.depth() == 1u64
+        assert sync_panel.frames[0].title == "AWS Environments"
+        assert sync_panel.frames[0].placeholder == "Search AWS environments"
+        assert_aws_job_run(sync_panel, first, 1u64)
+        assert aws_view_titles(sync_panel) == ["Starting AWS sign-in…"]
+        match sync_panel.plugins.aws.session {
+            .Some(sess) => {
+                assert sess.snapshot.phase == .Starting
+                assert sess.running()
+                assert sess.active_id() == .Some(1u64)
+            }
+            .None => assert false
+        }
+}
+
+test "aws open rejects hidden unknown foreign and sessionless panels" {
+    let .Some((first, _second)) = aws_hosts() else { assert false; return }
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let emoji_opt: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, sigil_core.launcher.Manifest.new("emoji", "emoji"), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+    let .Some(emoji) = emoji_opt else { assert false; return }
+    let hidden: Panel = Panel.new()
+    hidden.plugins.aws.session = .Some(AwsSession.new(first, .Some(aws_portal())))
+    let bare: Panel = Panel.new()
+    let _req: Option<sigil_core.launcher.SearchRequest> = bare.launcher.show()
+    let wrong: Panel = aws_view_panel(emoji.clone(), .Some(aws_portal()), .None)
+    let unconfigured: Panel = aws_view_panel(first.clone(), .None, .None)
+    let s: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .None)
+            assert !open_aws(mut hidden, "environments", "")
+        assert hidden.depth() == 0u64
+        assert !open_aws(mut bare, "environments", "")
+        assert bare.depth() == 0u64
+        assert !open_aws(mut wrong, "environments", "")
+        assert wrong.depth() == 0u64
+        assert !open_aws(mut s, "bogus", "")
+        assert !open_aws(mut s, "", "")
+        assert s.depth() == 0u64
+        assert s.plugins.aws.job.is_none()
+        assert open_aws(mut unconfigured, "sync", "")
+        assert aws_view_titles(unconfigured) == ["Configure AWS start page"]
+        assert unconfigured.plugins.aws.job.is_none()
+}
+
+test "aws refresh follows the launcher query and rejects stale bindings" {
+    let .Some((first, second)) = aws_hosts() else { assert false; return }
+    let s: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .Some(aws_view_two_env_catalog()))
+            assert open_aws(mut s, "environments", "")
+        assert aws_view_has_title(s, "Dev") && aws_view_has_title(s, "Prod")
+        handle(mut s, .Edit("dev"))
+        assert refresh_aws(mut s)
+        assert aws_view_has_title(s, "Dev") && !aws_view_has_title(s, "Prod")
+        let saved: Option<AwsSession> = std.mem.replace(mut s.plugins.aws.session, .None)
+        s.plugins.aws.session = .Some(AwsSession.new(second, .Some(aws_portal())))
+        assert !refresh_aws(mut s)
+        assert aws_view_has_title(s, "Dev") && !aws_view_has_title(s, "Prod")
+        s.plugins.aws.session = saved
+        assert refresh_aws(mut s)
+        assert s.push_view(first, "Child", "Search", "", .List { sections: [sigil_core.launcher.Section { items: [sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("aws", "child"), "ChildRow", sigil_core.launcher.Action.new("Open", .Effect(.Hud("hi"))))] }] }, false)
+        assert s.depth() == 2u64
+        assert !refresh_aws(mut s)
+        assert aws_view_titles(s) == ["ChildRow"]
+        let back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert back.is_none()
+        assert refresh_aws(mut s)
+        assert aws_view_has_title(s, "Dev") && !aws_view_has_title(s, "Prod")
+        assert open_aws(mut s, "environments", "")
+        assert s.depth() == 2u64
+        assert refresh_aws(mut s)
+        let back2: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert back2.is_none()
+        assert !refresh_aws(mut s)
+}
+
+test "aws_root opens command and suggest rows and rejects malformed activations" {
+    let .Some((first, _second)) = aws_hosts() else { assert false; return }
+    let s: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .Some(aws_sample_catalog(10i64)))
+    let sync_panel: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .None)
+            assert aws_root(mut s, aws_view_activation(aws_view_command_item("environments"), "aws"))
+        assert s.depth() == 1u64
+        assert aws_view_has_title(s, "Prod")
+        assert aws_root(mut sync_panel, aws_view_activation(aws_view_command_item("sync"), "aws"))
+        assert_aws_job_run(sync_panel, first, 1u64)
+        let suggest_panel: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .Some(aws_view_two_env_catalog()))
+        assert aws_root(mut suggest_panel, aws_view_activation(aws_view_suggest_item("aws prod"), "aws prod"))
+        assert suggest_panel.launcher.query() == "prod"
+        assert aws_view_titles(suggest_panel) == ["Prod"]
+        let fresh: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .None)
+        let cases: Vec<sigil_core.launcher.Activation> = [
+            aws_view_activation(sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("emoji", "command/environments"), "Row", sigil_core.launcher.Action.new("Open", .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "aws", command: "environments" })))), "aws")
+            aws_view_activation(sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("aws", "command/environments"), "Row", sigil_core.launcher.Action.new("Open", .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "aws", command: "sync" })))), "aws")
+            aws_view_activation(sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("aws", "command/bogus"), "Row", sigil_core.launcher.Action.new("Open", .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "aws", command: "bogus" })))), "aws")
+            aws_view_activation(sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("aws", "suggest/aws"), "Row", sigil_core.launcher.Action.new("Open", .Plugin("bogus:x"))), "aws x")
+            aws_view_activation(sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("aws", "suggest/aws"), "Row", sigil_core.launcher.Action.new("Open", .Plugin("open:"))), "aws")
+        ]
+        for case in cases.view_of() {
+            assert !aws_root(mut fresh, case)
+            assert fresh.depth() == 0u64
+        }
+        let valid: sigil_core.launcher.Activation = aws_view_activation(aws_view_command_item("environments"), "aws")
+        let by_origin: sigil_core.launcher.Activation = valid.clone()
+        by_origin.origin = .Some(first.clone())
+        assert !aws_root(mut fresh, by_origin)
+        let by_frame: sigil_core.launcher.Activation = valid.clone()
+        by_frame.frame = 7u64
+        assert !aws_root(mut fresh, by_frame)
+        assert !aws_root(mut s, valid)
+        assert fresh.plugins.aws.job.is_none()
+}
+
+test "aws view action sync then cancel then retry with a fresh id and the exact query" {
+    let .Some((first, second)) = aws_hosts() else { assert false; return }
+    let s: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .None)
+            assert open_aws(mut s, "environments", "")
+        assert aws_view_titles(s) == ["Sync AWS Environments"]
+        let .Some(act) = aws_view_accept_take(mut s) else { assert false; return }
+        assert act.run() == .Plugin("sync")
+        assert act.origin == .Some(first.clone())
+        assert act.frame == s.frames[0].id
+        assert aws_view_action(mut s, act)
+        assert_aws_job_run(s, first, 1u64)
+        match s.plugins.aws.session {
+            .Some(sess) => assert sess.snapshot.phase == .Starting
+            .None => assert false
+        }
+        assert refresh_aws(mut s)
+        assert aws_view_titles(s) == ["Starting AWS sign-in…"]
+        let .Some(cact) = aws_view_accept_take(mut s) else { assert false; return }
+        assert cact.run() == .Plugin("cancel")
+        assert aws_view_action(mut s, cact)
+        match s.plugins.aws.job {
+            .Some(.Cancel) => {}
+            _ => assert false
+        }
+        match s.plugins.aws.session {
+            .Some(sess) => {
+                assert sess.snapshot.phase == .Idle
+                assert !sess.running()
+                assert sess.active_id() == .None
+            }
+            .None => assert false
+        }
+        assert !aws_view_action(mut s, cact)
+        assert refresh_aws(mut s)
+        assert aws_view_titles(s) == ["Sync AWS Environments"]
+        assert s.launcher.query() == ""
+        let .Some(act2) = aws_view_accept_take(mut s) else { assert false; return }
+        assert aws_view_action(mut s, act2)
+        assert_aws_job_run(s, first, 2u64)
+        let by_frame: sigil_core.launcher.Activation = act2.clone()
+        by_frame.frame = act2.frame + 7u64
+        assert !aws_view_action(mut s, by_frame)
+        let by_origin: sigil_core.launcher.Activation = act2.clone()
+        by_origin.origin = .None
+        assert !aws_view_action(mut s, by_origin)
+        assert_aws_job_run(s, first, 2u64)
+        let saved: Option<AwsSession> = std.mem.replace(mut s.plugins.aws.session, .None)
+        s.plugins.aws.session = .Some(AwsSession.new(second, .Some(aws_portal())))
+        assert !aws_view_action(mut s, act2)
+        s.plugins.aws.session = saved
+        assert_aws_job_run(s, first, 2u64)
+}
+
+test "aws view action rejects the settings effect on an unconfigured session" {
+    let .Some((first, _second)) = aws_hosts() else { assert false; return }
+    let s: Panel = aws_view_panel(first.clone(), .None, .None)
+            assert open_aws(mut s, "environments", "")
+        let .Some(act) = aws_view_accept_take(mut s) else { assert false; return }
+        assert act.run() == .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "sigil", command: "settings" }))
+        assert !aws_view_action(mut s, act)
+        assert s.plugins.aws.job.is_none()
+}

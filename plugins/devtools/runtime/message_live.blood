@@ -1,0 +1,220 @@
+namespace runtime
+
+// Caller-side live helpers for the runner: form-submit consumption,
+// pending-ticket reporting, stale queued-work/reply draining with
+// message_expected accounting, reply draining (at most one copy
+// effect), and the one-shot clipboard read queue/delivery below.
+// No file is read on the UI path; the configured SSH path comes
+// from the parsed Config only.
+
+priv fn mv_release_expected(mut p: Panel) {
+    p.plugins.devtools.message_expected = p.plugins.devtools.message_expected.saturating_sub(1u64)
+}
+
+/// Consume the exact top message form's pending submit (once)
+/// and queue its job, using the stored Panel.message_key_path
+/// (set by configure_devtools from the latest committed config,
+/// even while Dev Tools is disabled; none when the section is
+/// broken or missing). Returns true iff a job was queued.
+pub fn Panel.message_submit_pending(mut p: Panel, sink: std.sync.Sink<MessageJob>) -> bool {
+    let .Some(idx) = panel_top(p) else { return false }
+    if p.frames[idx].plugin_view.message_flow.is_none() {
+        return false
+    }
+    let frame_id: u64 = p.frames[idx].id
+    if !p.take_form_submit(frame_id) {
+        return false
+    }
+    p.message_submit(sink, p.plugins.devtools.message_key_path.clone())
+}
+
+/// The top frame's active pending ticket, for the runner
+/// heartbeat: the exact ticket the next matching reply must
+/// carry. `None` when no message flow is visible on top or no
+/// job is in flight (a live job is never consumed by peeking).
+pub fn Panel.message_pending_ticket(p: Panel) -> Option<MessageTicket> {
+    let .Some(idx) = panel_top(p) else { return .None }
+    match p.frames[idx].plugin_view.message_flow {
+        .Some(flow) => mf_pending(flow)
+        .None => .None
+    }
+}
+
+/// Invalidate stale queued work when nothing is pending: drain
+/// and wipe every unstarted job (they can never run) and wipe
+/// every buffered reply, releasing one expectation per drained
+/// job and per received reply. A fresh live job (pending ticket
+/// present) is never touched. Running work may still finish;
+/// the runner closes both sinks before joining. A closed reply
+/// lane resets the count to zero (no reply can ever arrive).
+pub fn Panel.message_drain_stale(mut p: Panel, jobs: std.sync.Channel<MessageJob>, replies: std.sync.Channel<MessageReply>) {
+    if p.message_pending_ticket().is_some() {
+        return
+    }
+    let drained: u64 = mw_drain_jobs(jobs)
+    p.plugins.devtools.message_expected = p.plugins.devtools.message_expected.saturating_sub(drained)
+    loop {
+        match replies.try_recv() {
+            .Ok(reply) => {
+                mv_release_expected(mut p)
+                mw_wipe_reply(move reply)
+            }
+            .Err(e) => {
+                if e is .Closed {
+                    p.plugins.devtools.message_expected = 0u64
+                }
+                break ()
+            }
+        }
+    }
+}
+
+/// Drain buffered replies through the presenter until the queue
+/// empties or one matching copy effect is produced (returned
+/// for the runner to execute; at most one per call). Each
+/// received reply releases one expectation before applying (so
+/// followup jobs queued by an apply stay counted); stale
+/// replies are wiped inside apply_message_reply without a
+/// rebuild, and draining continues past them. A closed lane
+/// resets the count to zero and abandons + re-presents any
+/// stranded pending flow instead of waiting forever; an empty
+/// lane changes nothing.
+pub fn Panel.drain_message_replies(mut p: Panel, sink: std.sync.Sink<MessageJob>, replies: std.sync.Channel<MessageReply>) -> Option<sigil_core.launcher.Effect> {
+    loop {
+        match replies.try_recv() {
+            .Ok(reply) => {
+                mv_release_expected(mut p)
+                match p.apply_message_reply(sink, move reply) {
+                    .Some(effect) => return .Some(effect),
+                    .None => {}
+                }
+            }
+            .Err(e) => {
+                if e is .Empty {
+                    return .None
+                }
+                p.plugins.devtools.message_expected = 0u64
+                if p.message_pending_ticket().is_some() {
+                    match mv_take_flow(mut p) {
+                        .Some(flow) => {
+                            flow.abandon_pending()
+                            mv_put_flow(mut p, move flow)
+                            p.present_message()
+                        }
+                        .None => {}
+                    }
+                }
+                return .None
+            }
+        }
+    }
+}
+
+/// Claim the one read at open. Even a refused send or an empty
+/// pasteboard consumes the intent: never sample later contents.
+pub fn Panel.message_queue_clipboard_read(mut p: Panel, sink: std.sync.Sink<WorkerRequest>) -> bool needs { sigil_host.Capture } {
+    let .Some(idx) = panel_top(p) else { return false }
+    let .Some(flow) = p.frames[idx].plugin_view.message_flow else { return false }
+    let .Encrypt(state) = flow.stage else { return false }
+    if state.clipboard != .Armed || state.phase != .Username || flow.host != p.frames[idx].host {
+        return false
+    }
+    let .Some(active) = mv_take_flow(mut p) else { return false }
+    let revision: u64 = sigil_host.Capture.revision()
+    let next: ClipboardRead = .Off
+    if revision != 0u64 {
+        let ticket = mf_ticket(mut active)
+        let id: u64 = ticket.revision
+        if sink.try_send(.MessageRead { ticket: ticket, clipboard_revision: revision }).is_ok() {
+            p.expected_replies += 1u64
+            next = .Waiting(id)
+        }
+    }
+    let stage = std.mem.replace(mut active.stage, .Loading)
+    active.stage = match move stage {
+        .Encrypt(input) => {
+            input.clipboard = next
+            .Encrypt(input)
+        }
+        other => other
+    }
+    mv_put_flow(mut p, move active)
+    next != .Off
+}
+
+/// Deliver one clipboard read reply (DevtoolsReadDone fields) to
+/// the top message flow: only the exact Waiting revision for
+/// the visible exact host/frame is accepted; anything stale is
+/// wiped without a rebuild. Accepted text (even `.None`, or a
+/// prefill that queues no job) returns true so the caller can
+/// redraw; refused text returns false. Accepted deliveries go
+/// through the normal clipboard arrival path (which consumes
+/// the read).
+pub fn Panel.apply_message_read(mut p: Panel, sink: std.sync.Sink<MessageJob>, host: sigil_core.launcher.Host, frame_id: u64, revision: u64, move text: Option<str>, move configured_key_path: Option<str>) -> bool {
+    let .Some(idx) = panel_top(p) else {
+        qo_wipe_text(move text)
+        return false
+    }
+    if p.frames[idx].id != frame_id || p.frames[idx].host != host {
+        qo_wipe_text(move text)
+        return false
+    }
+    let accepted: bool = match p.frames[idx].plugin_view.message_flow {
+        .Some(flow) => match flow.stage {
+            .Encrypt(state) => state.clipboard == .Waiting(revision) && state.phase == .Username
+            _ => false
+        }
+        .None => false
+    }
+    if !accepted {
+        qo_wipe_text(move text)
+        return false
+    }
+    let _queued: bool = p.apply_message_clipboard(sink, move text, move configured_key_path)
+    true
+}
+
+/// Both read kinds require the installed Dev Tools generation.
+/// Each recipient then verifies its own frame and ticket.
+pub fn Panel.deliver_read_reply(mut p: Panel, sink: std.sync.Sink<MessageJob>, host: sigil_core.launcher.Host, frame_id: u64, ticket: u64, move text: Option<str>) -> bool needs { std.sys.Clock } {
+    if !p.launcher.visible() || p.plugins.devtools.pending != 0u64 || p.plugins.devtools.host != .Some(host.clone()) {
+        qo_wipe_text(move text)
+        return false
+    }
+    let .Some(idx) = panel_top(p) else {
+        qo_wipe_text(move text)
+        return false
+    }
+    if p.frames[idx].plugin_view.message_flow.is_some() {
+        return p.apply_message_read(sink, host, frame_id, ticket, move text, p.plugins.devtools.message_key_path.clone())
+    }
+    deliver_devtools_clipboard(mut p, host, frame_id, ticket, move text)
+}
+
+priv fn devtools_postturn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, request_sink: std.sync.Sink<WorkerRequest>, message_job_sink: std.sync.Sink<MessageJob>, message_jobs: std.sync.Channel<MessageJob>, message_replies: std.sync.Channel<MessageReply>) -> bool needs { ui.WindowHost, sigil_host.Capture, sigil_host.Clipboard } {
+    let changed = false
+    if devtools_queue_clipboard_read(mut panel, request_sink) {
+        changed = true
+    }
+    if panel.message_queue_clipboard_read(request_sink) {
+        changed = true
+    }
+    if panel.message_submit_pending(message_job_sink) {
+        changed = true
+    }
+    let msg_expected_before: u64 = panel.plugins.devtools.message_expected
+    match panel.drain_message_replies(message_job_sink, message_replies) {
+        .Some(effect) => {
+            if clipboard_feedback_effect(mut panel, mut r, .Some(effect)) {
+                changed = true
+            }
+        }
+        .None => {}
+    }
+    if panel.plugins.devtools.message_expected != msg_expected_before {
+        changed = true
+    }
+    panel.message_drain_stale(message_jobs, message_replies)
+
+    changed
+}

@@ -1,0 +1,548 @@
+namespace runtime
+
+priv fn prof_mode_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    (st.mode & 4095u16).to_u64()
+}
+
+priv fn mark_home(home: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+}
+
+// The platform's expected data dir for a marked home, through the
+// same resolver the public API uses.
+priv fn expected_data_dir(home: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    data_dir_for(home, std.os.linux())
+}
+
+test "profile paths need an absolute marked HOME" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        assert profile_dir().is_none()
+        assert profile_config_path().is_none()
+        assert !read_streamer()
+        assert !persist_streamer(true)
+        std.sys.Env.Test.set("HOME", "relative/home")
+        assert profile_dir().is_none()
+        assert profile_config_path().is_none()
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        assert profile_dir().is_none()
+        assert profile_config_path().is_none()
+        assert !persist_streamer(true)
+        mark_home("/synthetic")?
+        assert data_dir_for("/synthetic", false) == .Some("/synthetic/Library/Application Support/sigil")
+        assert cache_dir_for("/synthetic", false) == .Some("/synthetic/Library/Caches/sigil")
+        assert config_path_for("/synthetic", false) == .Some("/synthetic/.config/sigil/config.toml")
+        assert profile_dir() == expected_data_dir("/synthetic")
+        assert profile_cache_dir() == cache_dir_for("/synthetic", std.os.linux())
+        assert profile_config_path() == config_path_for("/synthetic", std.os.linux())
+    }
+}
+
+test "streamer persists through the private profile dir and fails closed" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-profile-streamer")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let .Some(dir) = expected_data_dir(home) else { assert false; return }
+        assert profile_dir() == .Some(dir.clone())
+        assert !read_streamer()
+        assert persist_streamer(true)
+        assert read_streamer()
+        assert prof_mode_of(dir)? == 448u64
+        assert std.sys.Fs.read_text(std.path.join(dir, "streamer"))? == "on"
+        assert persist_streamer(false)
+        assert !read_streamer()
+        assert std.sys.Fs.read_text(std.path.join(dir, "streamer"))? == "off"
+        std.sys.write_text(std.path.join(dir, "streamer"), "junk")?
+        assert read_streamer()
+    }
+}
+
+test "unreadable streamer flag fails closed on read and refuses persist" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-profile-unreadable")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        assert persist_streamer(true)
+        let .Some(dir) = expected_data_dir(home) else { assert false; return }
+        std.sys.Fs.remove(std.path.join(dir, "streamer"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "streamer"))?
+        assert read_streamer()
+        assert !persist_streamer(false)
+        assert read_streamer()
+    }
+}
+
+test "ensure refuses a symlinked or non-directory profile dir without chmod" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-profile-symlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let .Some(dir) = expected_data_dir(home) else { assert false; return }
+        let support: str = match try std.path.parent(dir) {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        std.sys.Fs.make_dir_all(support)?
+        let target: str = std.path.join(home, "elsewhere")
+        std.sys.Fs.make_dir_all(target)?
+        std.sys.Fs.symlink(target, dir)?
+        assert !ensure_profile_dir(dir)
+        assert prof_mode_of(target)? == 493u64
+        assert read_streamer()
+        assert !persist_streamer(true)
+        std.sys.Fs.remove(dir)?
+        std.sys.write_text(dir, "file")?
+        assert !ensure_profile_dir(dir)
+        assert read_streamer()
+    }
+}
+
+test "linux defaults sit under the marked home when XDG is unset empty or relative" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        mark_home("/synthetic")?
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        assert data_dir_for("/synthetic", true) == .Some("/synthetic/.local/share/sigil")
+        assert cache_dir_for("/synthetic", true) == .Some("/synthetic/.cache/sigil")
+        assert config_path_for("/synthetic", true) == .Some("/synthetic/.config/sigil/config.toml")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "relative/cache")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "relative/config")
+        assert data_dir_for("/synthetic", true) == .Some("/synthetic/.local/share/sigil")
+        assert cache_dir_for("/synthetic", true) == .Some("/synthetic/.cache/sigil")
+        assert config_path_for("/synthetic", true) == .Some("/synthetic/.config/sigil/config.toml")
+        assert !std.sys.Fs.exists("/synthetic/.local/share/sigil")?
+        assert !std.sys.Fs.exists("/synthetic/.cache/sigil")?
+    }
+}
+
+test "linux absolute XDG overrides inside the marked home are honored nested" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        mark_home("/synthetic")?
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/synthetic/xdg/deep/data/")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/synthetic/xdg//cache")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/synthetic/xdg/deep/../cfg")
+        assert data_dir_for("/synthetic", true) == .Some("/synthetic/xdg/deep/data/sigil")
+        assert cache_dir_for("/synthetic", true) == .Some("/synthetic/xdg/cache/sigil")
+        assert config_path_for("/synthetic", true) == .Some("/synthetic/xdg/cfg/sigil/config.toml")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/synthetic")
+        assert data_dir_for("/synthetic", true) == .Some("/synthetic/sigil")
+    }
+}
+
+test "linux absolute XDG overrides outside the marked home fail closed without fallback" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        mark_home("/synthetic")?
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/synthetic-evil")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/synthetic/../evil-cache")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/other/config")
+        assert data_dir_for("/synthetic", true).is_none()
+        assert cache_dir_for("/synthetic", true).is_none()
+        assert config_path_for("/synthetic", true).is_none()
+        assert streamer_for_home("/synthetic", true)
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/synthetic/inside/../../evil")
+        assert data_dir_for("/synthetic", true).is_none()
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/synthetic/inside/../data")
+        assert data_dir_for("/synthetic", true) == .Some("/synthetic/data/sigil")
+    }
+}
+
+test "linux resolvers reject symlinks anywhere along data and cache chains" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        mark_home("/synthetic")?
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        std.sys.Fs.make_dir_all("/synthetic/.local")?
+        std.sys.Fs.make_dir_all("/synthetic/victim")?
+        std.sys.Fs.symlink("/synthetic/victim", "/synthetic/.local/share")?
+        assert data_dir_for("/synthetic", true).is_none()
+        assert streamer_for_home("/synthetic", true)
+        std.sys.Fs.remove("/synthetic/.local/share")?
+        std.sys.Fs.make_dir_all("/synthetic/.local/share")?
+        std.sys.Fs.symlink("/synthetic/victim", "/synthetic/.local/share/sigil")?
+        assert data_dir_for("/synthetic", true).is_none()
+        std.sys.Fs.remove("/synthetic/.local/share/sigil")?
+        std.sys.write_text("/synthetic/.local/share/sigil", "file")?
+        assert data_dir_for("/synthetic", true).is_none()
+        std.sys.Fs.make_dir_all("/synthetic/real/deep")?
+        std.sys.Fs.symlink("/synthetic/real", "/synthetic/linkdir")?
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/synthetic/linkdir/deep")
+        assert data_dir_for("/synthetic", true).is_none()
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/synthetic/linkdir/deep")
+        assert cache_dir_for("/synthetic", true).is_none()
+        assert cache_state_for("/synthetic", "/synthetic/linkdir/deep/sigil/gifs") is .Blocked
+    }
+}
+
+test "linux cache_state distinguishes missing clear and blocked without creating" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        mark_home("/synthetic")?
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        assert cache_state_for("/synthetic", "/synthetic/.cache/sigil/gifs") is .Missing
+        assert !std.sys.Fs.exists("/synthetic/.cache")?
+        std.sys.Fs.make_dir_all("/synthetic/.cache/sigil/gifs")?
+        assert cache_state_for("/synthetic", "/synthetic/.cache/sigil/gifs") is .Clear
+        std.sys.Fs.remove("/synthetic/.cache/sigil/gifs")?
+        std.sys.Fs.symlink("/synthetic/victim", "/synthetic/.cache/sigil/gifs")?
+        assert cache_state_for("/synthetic", "/synthetic/.cache/sigil/gifs") is .Blocked
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/synthetic/xdg/deep/cache")
+        assert cache_dir_for("/synthetic", true) == .Some("/synthetic/xdg/deep/cache/sigil")
+        assert cache_state_for("/synthetic", "/synthetic/xdg/deep/cache/sigil/aws") is .Missing
+        std.sys.Fs.make_dir_all("/synthetic/xdg/deep/cache/sigil/aws")?
+        assert cache_state_for("/synthetic", "/synthetic/xdg/deep/cache/sigil/aws") is .Clear
+        assert cache_state_for("/synthetic", "/outside/sigil/gifs") is .Blocked
+    }
+}
+
+test "linux ensure creates nested chains privately and refuses symlinked components" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        mark_home("/synthetic")?
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/synthetic/xdg/deep/data")
+        let dir: str = "/synthetic/xdg/deep/data/sigil"
+        assert ensure_for("/synthetic", dir)
+        assert ensure_for("/synthetic", dir)
+        assert !streamer_for_home("/synthetic", true)
+        std.sys.write_text(std.path.join(dir, "streamer"), "on")?
+        assert streamer_for_home("/synthetic", true)
+        std.sys.write_text(std.path.join(dir, "streamer"), "off")?
+        assert !streamer_for_home("/synthetic", true)
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/synthetic/blocked/data")
+        std.sys.Fs.make_dir_all("/synthetic/blocked")?
+        std.sys.Fs.make_dir_all("/synthetic/victim")?
+        std.sys.Fs.symlink("/synthetic/victim", "/synthetic/blocked/data")?
+        assert !ensure_for("/synthetic", "/synthetic/blocked/data/sigil")
+        assert !std.sys.Fs.exists("/synthetic/victim/sigil")?
+        assert data_dir_for("/synthetic", true).is_none()
+        assert streamer_for_home("/synthetic", true)
+        assert !ensure_for("/synthetic", "/synthetic2/sigil")
+        assert !std.sys.Fs.exists("/synthetic2")?
+    }
+}
+
+test "linux ensure sets mode 0700 on the final dir only" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-profile-linux-mode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("XDG_DATA_HOME", std.path.join(home, "xdg/deep/data"))
+        let dir: str = std.path.join(std.path.join(std.path.join(std.path.join(home, "xdg"), "deep"), "data"), "sigil")
+        assert ensure_for(home, dir)
+        assert prof_mode_of(dir)? == 448u64
+        assert prof_mode_of(std.path.join(home, "xdg/deep"))? == 493u64
+        let dir2: str = std.path.join(std.path.join(home, ".local/share"), "sigil")
+        std.sys.Fs.make_dir_all(dir2)?
+        assert prof_mode_of(dir2)? != 448u64
+        assert ensure_for(home, dir2)
+        assert prof_mode_of(dir2)? == 448u64
+    }
+}
+
+test "redirected ancestor holding a marker does not truncate chain checks" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        mark_home("/synthetic")?
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        std.sys.Fs.make_dir_all("/redirected/data")?
+        std.sys.write_text("/redirected/.sigil-fixture", "")?
+        std.sys.Fs.symlink("/redirected", "/synthetic/link")?
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/synthetic/link/data")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/synthetic/link/data")
+        assert data_dir_for("/synthetic", true).is_none()
+        assert cache_dir_for("/synthetic", true).is_none()
+        assert cache_state_for("/synthetic", "/synthetic/link/data/sigil/gifs") is .Blocked
+        assert streamer_for_home("/synthetic", true)
+        assert !ensure_for("/synthetic", "/synthetic/link/data/sigil")
+        assert !std.sys.Fs.exists("/redirected/data/sigil")?
+        assert !std.sys.Fs.exists("/synthetic/link/data/sigil")?
+    }
+}
+
+test "ensure through a symlinked component chmods and writes nothing" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-profile-nochmod")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let victim: str = std.path.join(home, "victim")
+        std.sys.Fs.make_dir_all(victim)?
+        std.sys.Fs.symlink(victim, std.path.join(home, "link"))?
+        assert !ensure_for(home, std.path.join(home, "link/sigil"))
+        assert prof_mode_of(victim)? == 493u64
+        assert !std.sys.Fs.exists(std.path.join(victim, "sigil"))?
+        assert !ensure_for(home, "/outside/sigil")
+        assert !std.sys.Fs.exists("/outside")?
+    }
+}
+
+test "linux config supports canonical targets inside home and refuses escapes" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        mark_home("/synthetic")?
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        std.sys.Fs.make_dir_all("/synthetic/.config/sigil")?
+        std.sys.Fs.make_dir_all("/synthetic/real")?
+        std.sys.write_text("/synthetic/real/config.toml", "hotkey = 'alt+space'")?
+        std.sys.Fs.symlink("/synthetic/real/config.toml", "/synthetic/.config/sigil/config.toml")?
+        assert config_path_for("/synthetic", true) == .Some("/synthetic/.config/sigil/config.toml")
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.write_text("/outside/config.toml", "hotkey = 'ctrl+space'")?
+        std.sys.Fs.remove("/synthetic/.config/sigil/config.toml")?
+        std.sys.Fs.symlink("/outside/config.toml", "/synthetic/.config/sigil/config.toml")?
+        assert config_path_for("/synthetic", true).is_none()
+        std.sys.Fs.remove("/synthetic/.config/sigil/config.toml")?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/synthetic/cfg-link")
+        std.sys.Fs.make_dir_all("/outside/cfg/sigil")?
+        std.sys.write_text("/outside/cfg/sigil/config.toml", "hotkey = 'ctrl+space'")?
+        std.sys.Fs.symlink("/outside/cfg", "/synthetic/cfg-link")?
+        assert config_path_for("/synthetic", true).is_none()
+        std.sys.Fs.remove("/synthetic/cfg-link")?
+        std.sys.Fs.make_dir_all("/synthetic/realcfg/sigil")?
+        std.sys.write_text("/synthetic/realcfg/sigil/config.toml", "hotkey = 'alt+space'")?
+        std.sys.Fs.symlink("/synthetic/realcfg", "/synthetic/cfg-link")?
+        assert config_path_for("/synthetic", true) == .Some("/synthetic/cfg-link/sigil/config.toml")
+    }
+}
+
+test "linux config refuses escapes when the suffix under the target is missing" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        mark_home("/synthetic")?
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/synthetic/cfg-link")
+        std.sys.Fs.make_dir_all("/outside/cfg")?
+        std.sys.Fs.symlink("/outside/cfg", "/synthetic/cfg-link")?
+        assert config_path_for("/synthetic", true).is_none()
+        std.sys.Fs.remove("/synthetic/cfg-link")?
+        std.sys.Fs.make_dir_all("/synthetic/cfg-dir")?
+        std.sys.Fs.make_dir_all("/outside/empty")?
+        std.sys.Fs.symlink("/outside/empty", "/synthetic/cfg-dir/sigil")?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/synthetic/cfg-dir")
+        assert config_path_for("/synthetic", true).is_none()
+        std.sys.Fs.symlink("/synthetic/missing-target", "/synthetic/cfg-dir/dangling")?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/synthetic/cfg-dir/dangling")
+        assert config_path_for("/synthetic", true).is_none()
+    }
+}
+
+test "mac config keeps dangling final symlink for ConfigFile to refuse" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        mark_home("/synthetic")?
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        std.sys.Fs.make_dir_all("/synthetic/.config/sigil")?
+        std.sys.Fs.symlink("/synthetic/real/missing.toml", "/synthetic/.config/sigil/config.toml")?
+        assert config_path_for("/synthetic", false) == .Some("/synthetic/.config/sigil/config.toml")
+        std.sys.Fs.remove("/synthetic/.config/sigil/config.toml")?
+        std.sys.Fs.symlink("/outside/missing.toml", "/synthetic/.config/sigil/config.toml")?
+        assert config_path_for("/synthetic", false).is_none()
+    }
+}
+
+priv fn prof_chmod(path: str, mode: u32) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let r: Result<(), std.sys.IoError> = try std.sys.set_file_mode(fd, mode)
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+priv fn prof_chmod_quiet(path: str, mode: u32) needs { std.sys.Fs } {
+    let _r: Result<(), std.sys.IoError> = try prof_chmod(path, mode)
+}
+
+test "persist_streamer on a read-only existing profile dir never grants owner write" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-profile-streamer-readonly")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let .Some(dir) = expected_data_dir(home) else { assert false; return }
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(std.path.join(dir, "streamer"), std.bytes.of_str("off"))?
+        prof_chmod(dir, 365u32)?
+        defer prof_chmod_quiet(dir, 493u32)
+        assert prof_mode_of(dir)? == 365u64
+        assert !persist_streamer(true)
+        assert prof_mode_of(dir)? == 365u64
+        assert std.sys.Fs.read_text(std.path.join(dir, "streamer"))? == "off"
+        assert !read_streamer()
+    }
+}
+
+
+test "release identity session home follows the compile-time build kind" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/release-home")
+        if RELEASE_BUILD {
+            assert session_home() == .Some("/release-home")
+        } else {
+            assert session_home().is_none()
+            assert profile_home().is_none()
+        }
+        std.sys.Env.Test.set("HOME", "relative/home")
+        assert session_home().is_none()
+        std.sys.Env.Test.set("HOME", "/release-home")
+        mark_home("/release-home")?
+        assert session_home() == .Some("/release-home")
+    }
+}
+
+test "release XDG bases outside home anchor chains at the configured base" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        mark_home("/synthetic")?
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/outside/data")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/outside/cache")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/outside/cfg")
+        if RELEASE_BUILD {
+            assert cache_state_for("/synthetic", "/outside/cache/sigil") is .Missing
+        } else {
+            assert cache_state_for("/synthetic", "/outside/cache/sigil") is .Blocked
+        }
+        std.sys.Fs.make_dir_all("/outside/cache/sigil")?
+        if RELEASE_BUILD {
+            assert xdg_base("/synthetic", "XDG_DATA_HOME", "/synthetic/.local/share") == .Some("/outside/data")
+            assert data_dir_for("/synthetic", true) == .Some("/outside/data/sigil")
+            assert cache_dir_for("/synthetic", true) == .Some("/outside/cache/sigil")
+            assert config_path_for("/synthetic", true) == .Some("/outside/cfg/sigil/config.toml")
+            assert cache_state_for("/synthetic", "/outside/cache/sigil") is .Clear
+        } else {
+            assert xdg_base("/synthetic", "XDG_DATA_HOME", "/synthetic/.local/share").is_none()
+            assert data_dir_for("/synthetic", true).is_none()
+            assert cache_state_for("/synthetic", "/outside/cache/sigil") is .Blocked
+        }
+        std.sys.Fs.make_dir_all("/outside/real")?
+        std.sys.Fs.make_dir_all("/outside/data")?
+        std.sys.Fs.symlink("/outside/real", "/outside/data/sigil")?
+        assert data_dir_for("/synthetic", true).is_none()
+        std.sys.Fs.make_dir_all("/outside/cfg/real-sigil")?
+        std.sys.write_text("/outside/cfg/real-sigil/config.toml", "hotkey = 'alt+space'")?
+        std.sys.Fs.symlink("/outside/cfg/real-sigil", "/outside/cfg/sigil")?
+        if RELEASE_BUILD {
+            assert config_path_for("/synthetic", true) == .Some("/outside/cfg/sigil/config.toml")
+        } else {
+            assert config_path_for("/synthetic", true).is_none()
+        }
+        std.sys.Fs.remove("/outside/cfg/sigil")?
+        std.sys.Fs.make_dir_all("/outside/elsewhere/sigil")?
+        std.sys.Fs.symlink("/outside/elsewhere/sigil", "/outside/cfg/sigil")?
+        assert config_path_for("/synthetic", true).is_none()
+    }
+}
+
+test "release ensure under external base creates only dirs inside its sigil subtree" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-profile-release-home")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let td2 = std.r#test.TempDir.with_prefix("sigil-profile-release-base")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let base: str = std.r#test.TempDir.path(td2)
+        std.sys.Env.Test.set("XDG_DATA_HOME", base)
+        let dir: str = std.path.join(base, "sigil")
+        if RELEASE_BUILD {
+            let base_mode: u64 = prof_mode_of(base)?
+            assert ensure_for(home, dir)
+            assert prof_mode_of(dir)? == 448u64
+            assert prof_mode_of(base)? == base_mode
+            assert ensure_for(home, dir)
+            let gifs: str = std.path.join(dir, "gifs")
+            assert ensure_for(home, gifs)
+            assert prof_mode_of(gifs)? == 448u64
+            let evil: str = std.path.join(base, "evil")
+            assert !ensure_for(home, evil)
+            match try std.sys.Fs.exists(evil) {
+                .Ok(made) => assert !made
+                .Err(_) => {}
+            }
+            let other: str = std.path.join(base, "other")
+            assert !ensure_for(home, other)
+            match try std.sys.Fs.exists(other) {
+                .Ok(made) => assert !made
+                .Err(_) => {}
+            }
+            let linkdir: str = std.path.join(dir, "linkdir")
+            std.sys.Fs.symlink(gifs, linkdir)?
+            assert !ensure_for(home, std.path.join(linkdir, "sub"))
+            match try std.sys.Fs.exists(std.path.join(gifs, "sub")) {
+                .Ok(made) => assert !made
+                .Err(_) => {}
+            }
+            let missing_base: str = std.path.join(base, "missing-base")
+            std.sys.Env.Test.set("XDG_DATA_HOME", missing_base)
+            let mdir: str = std.path.join(missing_base, "sigil")
+            assert data_dir_for(home, true) == .Some(mdir.clone())
+            assert !ensure_for(home, mdir)
+            match try std.sys.Fs.exists(missing_base) {
+                .Ok(made) => assert !made
+                .Err(_) => {}
+            }
+        } else {
+            assert !ensure_for(home, dir)
+            match try std.sys.Fs.exists(dir) {
+                .Ok(made) => assert !made
+                .Err(_) => {}
+            }
+        }
+    }
+}
+
+test "release receipt and update roots may sit outside home under canonical rechecks" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-profile-release-rec")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let text: str = "{\"schema\":1,\"method\":\"script\",\"root\":\"/Applications/Sigil.app\"}\n"
+        match try receipt_root_of(text, home) {
+            .Ok(v) => {
+                if RELEASE_BUILD {
+                    assert v == .Some("/Applications/Sigil.app")
+                } else {
+                    assert v.is_none()
+                }
+            }
+            .Err(_) => assert false
+        }
+        let td2 = std.r#test.TempDir.with_prefix("sigil-profile-release-out")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let outside: str = std.r#test.TempDir.path(td2)
+        let (root, exe) = upd_linux_tree(outside, "install-root", "1.2.3")?
+        let owner: str = std.path.join(outside, "owner")
+        upd_write(owner, "x")?
+        let canon: str = std.sys.Fs.resolve(root)?
+        if RELEASE_BUILD {
+            assert update_linux_root(root, exe, owner) == .Some(canon.clone())
+        } else {
+            assert update_linux_root(root, exe, owner).is_none()
+        }
+        let (box, layer_box) = upd_box()
+        defer std.sync.Shared.release_mutex(move box)
+        provide { UpdFakeProcess(move layer_box) } {
+            let (mroot, mexe) = upd_mac_tree(outside, "Sigil.app")?
+            upd_set(box, "com.mholtzscher.sigil\n", 0u8, "")
+            let mcanon: str = std.sys.Fs.resolve(mroot)?
+            if RELEASE_BUILD {
+                assert update_macos_root(mroot, mexe) == .Some(mcanon.clone())
+            } else {
+                assert update_macos_root(mroot, mexe).is_none()
+            }
+            if RELEASE_BUILD {
+                assert update_plist_matches(mroot, "CFBundleIdentifier", "com.mholtzscher.sigil")
+            } else {
+                assert !update_plist_matches(mroot, "CFBundleIdentifier", "com.mholtzscher.sigil")
+            }
+        }
+    }
+}

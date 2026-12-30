@@ -1,0 +1,929 @@
+namespace runtime
+
+priv fn worker_describe(move reply: Option<WorkerReply>) -> (u64, Vec<str>, bool, bool) {
+    match move reply {
+        .Some(.Results { generation, hits, refresh_pending, .. }) => {
+            let titles: Vec<str> = []
+            for i in 0..hits.len() {
+                titles.push(hits[i].item.title.clone())
+            }
+            (generation, titles, refresh_pending, false)
+        }
+        .Some(.CatalogChanged) => (0u64, [], false, true)
+        .Some(.SetAppsDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.SetProviderDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.SetCalendarDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.SetProcessesDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.ProcessesDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.SetQuicklinksDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.QuicklinksCommitDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.QuicklinksReadDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.SetScriptsDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.SetDevtoolsDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.DevtoolsReadDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.SetHistoryDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.HistoryDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.SetEmojiDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.PanelShownDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.PluginReply { .. }) => (u64.MAX, [], false, false)
+        .Some(.AwsCatalog { .. }) => (u64.MAX, [], false, false)
+        .Some(.GifDiskDone { .. }) => (u64.MAX, [], false, false)
+        .None => (u64.MAX, [], false, false)
+    }
+}
+
+priv fn worker_results_apps(move reply: Option<WorkerReply>) -> Option<Option<sigil_core.launcher.Host>> {
+    match move reply {
+        .Some(.Results { apps, .. }) => .Some(move apps),
+        _ => .None
+    }
+}
+
+priv fn worker_recv(replies: std.sync.Channel<WorkerReply>) -> Option<WorkerReply> {
+    match try replies.recv() {
+        .Ok(reply) => .Some(move reply)
+        .Err(_) => .None
+    }
+}
+
+priv fn worker_ack(replies: std.sync.Channel<WorkerReply>) -> Option<(Option<sigil_core.launcher.Host>, bool)> {
+    match worker_recv(replies) {
+        .Some(.SetAppsDone { retired, failed }) => .Some((retired, failed)),
+        _ => .None
+    }
+}
+
+priv fn worker_calendar_ack(replies: std.sync.Channel<WorkerReply>) -> Option<(Option<sigil_core.launcher.Host>, bool)> {
+    match worker_recv(replies) {
+        .Some(.SetCalendarDone { ready, failed }) => .Some((ready, failed)),
+        _ => .None
+    }
+}
+
+priv fn worker_no_extra(replies: std.sync.Channel<WorkerReply>) -> bool {
+    match replies.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => true
+        _ => false
+    }
+}
+
+/// Empty-query all-hit titles for one seeded app (Foo) with the
+/// streamer toggle on and no login/update rows: usage ties break
+/// alphabetically (core/search.blood alpha_order), so the eight
+/// celebration titles interleave with the app and sigil rows.
+priv fn worker_titles_foo_on() -> Vec<str> {
+    ["Blood Rain", "Cast a Spell", "Confetti", "Corporate Rage", "Fireworks", "Foo", "Let It Snow", "Quit Sigil", "Settings", "This Is Fine", "Turn Streamer Mode On", "Wasted"]
+}
+
+/// The same list with a staged update pinned first and the manual
+/// Check row present (streamer still on, no login row).
+priv fn worker_titles_staged_on() -> Vec<str> {
+    ["Restart to Update Sigil (v1.2.3)", "Blood Rain", "Cast a Spell", "Check for Updates", "Confetti", "Corporate Rage", "Fireworks", "Foo", "Let It Snow", "Quit Sigil", "Settings", "This Is Fine", "Turn Streamer Mode On", "Wasted"]
+}
+
+priv fn worker_desktop_entry(name: str) -> str {
+    "[Desktop Entry]\nType=Application\nName=${name}\n"
+}
+
+priv fn worker_apps_dir() -> str {
+    if std.os.linux() {
+        "/xdg-data/applications"
+    } else {
+        "/Applications"
+    }
+}
+
+priv fn seed_worker_app_in(apps_dir: str, title: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.linux() {
+        std.sys.Fs.make_dir_all(apps_dir)?
+        std.sys.write_text("${apps_dir}/${title}.desktop", worker_desktop_entry(title))?
+    } else {
+        std.sys.Fs.make_dir_all("${apps_dir}/${title}.app")?
+    }
+}
+
+priv fn seed_worker_app(title: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    seed_worker_app_in(worker_apps_dir(), title)?
+}
+
+// Test-only capture layer: any attempted capture read traps.
+// Tests register no Clipboard subscriber, so dispatch_capture's
+// gate refuses before a read and these methods never run.
+priv layer NoCapture: sigil_host.Capture {
+    fn revision() -> u64 {
+        assert false
+        0u64
+    }
+    fn frontmost_bundle() -> str {
+        assert false
+        ""
+    }
+    fn read(_revision: u64) -> Option<sigil_core.launcher.Clip> {
+        assert false
+        .None
+    }
+}
+
+// Test-only processes layer: any attempted process access traps.
+// Existing tests never enable Processes, so the exact-Ready gate
+// refuses before a call and these methods never run.
+priv layer NoProcesses: ProcessAccess {
+    fn read_rows() -> Result<Vec<sigil_processes.Row>, str> {
+        assert false
+        .Err("Processes unavailable")
+    }
+    fn current(_pid: u32) -> sigil_processes.LiveCheck {
+        assert false
+        .Missing
+    }
+    fn own_pid() -> u32 {
+        assert false
+        0u32
+    }
+    fn send(_pid: u32, _signal: sigil_processes.Signal) -> Result<(), sigil_processes.TargetError> {
+        assert false
+        .Err(.InvalidTarget)
+    }
+}
+
+// Test-only explicit-text layer: any attempted clipboard read
+// traps. Existing tests never enable Quicklinks reads, so the
+// exact-host/revision gate refuses before a call.
+priv layer NoExplicitText: sigil_host.ExplicitText {
+    fn read(_revision: u64) -> Option<str> {
+        assert false
+        .None
+    }
+}
+
+/// The original worker_loop surface for existing tests: the real
+/// registry_loop under NoCapture, NoProcesses and
+/// NoExplicitText, with the original needs.
+priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>, apps_enabled: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+    provide { NoCapture, NoProcesses, NoExplicitText } {
+        registry_loop(rx, reply, apps_enabled, .None)
+    }
+}
+
+test "worker answers edits from the initial catalog with no catalog signal" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg-data")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "/xdg-dirs")
+        seed_worker_app("Foo")?
+        seed_worker_app("Notes")?
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 3u64, query: "foo", on_show: false })
+            let (gen, titles, refresh_pending, changed) = worker_describe(worker_recv(replies))
+            assert gen == 3u64
+            assert titles == ["Foo"]
+            assert !refresh_pending
+            assert !changed
+            assert worker_no_extra(replies)
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 4u64, query: "", on_show: true })
+            let (gen2, titles2, refresh_pending2, changed2) = worker_describe(worker_recv(replies))
+            assert gen2 == 4u64
+            assert titles2 == ["Blood Rain", "Cast a Spell", "Confetti", "Corporate Rage", "Fireworks", "Foo", "Let It Snow", "Notes", "Quit Sigil", "Settings", "This Is Fine", "Turn Streamer Mode On", "Wasted"]
+            assert !refresh_pending2
+            assert !changed2
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "worker show past 60s answers old catalog then signals catalog changed" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg-data")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "/xdg-dirs")
+        seed_worker_app("Foo")?
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "", on_show: false })
+            let first = worker_describe(worker_recv(replies))
+            assert first.0 == 1u64
+            assert first.1 == worker_titles_foo_on()
+            assert !first.2
+            assert !first.3
+            std.sys.Clock.Test.advance(std.time.seconds(61i64))
+            let made_new: bool = try { seed_worker_app("New")?; true } catch { std.sys.IoError { .. } => false }
+            assert made_new
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "", on_show: true })
+            let second = worker_describe(worker_recv(replies))
+            assert second.0 == 2u64
+            assert second.1 == worker_titles_foo_on()
+            assert second.2
+            assert !second.3
+            let third = worker_describe(worker_recv(replies))
+            assert third.3
+            let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 3u64, query: "new", on_show: false })
+            let fourth = worker_describe(worker_recv(replies))
+            assert fourth.0 == 3u64
+            assert fourth.1 == ["New"]
+            assert !fourth.2
+            assert !fourth.3
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "worker rescan is due only on show at or past 60s" {
+    assert !rescan_due(0u64, 0u64, true)
+    assert !rescan_due(0u64, 59_999_999_999u64, true)
+    assert !rescan_due(0u64, 60_000_000_000u64, true)
+    assert rescan_due(0u64, 60_000_000_001u64, true)
+    assert rescan_due(1_000_000_000u64, 61_000_000_001u64, true)
+    assert !rescan_due(1_000_000_000u64, 61_000_000_000u64, true)
+    assert !rescan_due(1_000_000_000u64, 60_999_999_999u64, true)
+    assert !rescan_due(0u64, 3_600_000_000_000u64, false)
+    assert !rescan_due(100u64, 50u64, true)
+    assert !rescan_due(100u64, 50u64, false)
+}
+
+priv fn zal_hit(path: str, title: str) -> sigil_core.launcher.Hit {
+    sigil_core.launcher.Hit.new(sigil_core.launcher.Item.new(path, title))
+}
+
+priv fn zal_titles(titles: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for title in titles {
+        if title == "Zalpha" || title == "Zalpine" {
+            out.push(title.clone())
+        }
+    }
+    out
+}
+
+priv fn mode_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    (st.mode & 4095u16).to_u64()
+}
+
+priv fn worker_search_titles(request_sink: std.sync.Sink<WorkerRequest>, replies: std.sync.Channel<WorkerReply>, generation: u64, query: str) -> Vec<str> {
+    let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: generation, query: query.clone(), on_show: false })
+    let described = worker_describe(worker_recv(replies))
+    assert described.0 == generation
+    assert !described.3
+    zal_titles(described.1.view_of())
+}
+
+test "profile dir needs an absolute marked HOME" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert profile_dir().is_none()
+        std.sys.Env.Test.set("HOME", "relative/home")
+        assert profile_dir().is_none()
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        assert profile_dir().is_none()
+        std.sys.Fs.make_dir_all("/synthetic")?
+        std.sys.write_text("/synthetic/.sigil-fixture", "")?
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/synthetic/.local/share")
+        let expected: str = if std.os.linux() { "/synthetic/.local/share/sigil" } else { "/synthetic/Library/Application Support/sigil" }
+        assert profile_dir() == .Some(expected)
+    }
+}
+
+test "record request gates sensitive streamer and affinity before dispatch" {
+    let hit: sigil_core.launcher.Hit = zal_hit("/Applications/Zalpine.app", "Zalpine")
+    let run: sigil_core.launcher.Run = hit.item.actions.primary().run.clone()
+    let sensitive: sigil_core.launcher.Hit = sigil_core.launcher.Hit.new(sigil_core.launcher.Item {
+        id: sigil_core.launcher.ItemRef.new("passwords", "main")
+        title: "Zalpha"
+        sensitive: .Some("Password")
+        actions: sigil_core.launcher.Actions.new(sigil_core.launcher.Action.new("Copy", .Effect(.Hud("copied"))))
+    })
+    let sent_skip: bool = match record_request(sensitive, .Effect(.Hud("copied")), "zal", false) {
+        .None => false
+        .Some(_) => true
+    }
+    assert !sent_skip
+    match record_request(hit, run, "zalsecret", true) {
+        .Some(.Record { id, policy }) => {
+            assert id == hit.item.id
+            assert policy == .Global
+        }
+        _ => assert false
+    }
+    match record_request(hit, run, "zal", false) {
+        .Some(.Record { id, policy }) => {
+            assert id == hit.item.id
+            assert policy == .Affinity("zal")
+        }
+        _ => assert false
+    }
+}
+
+test "worker records reranks persists and reloads a synthetic marked history" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-worker-history")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        let data_dir: str = if std.os.linux() { std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "sigil") } else { std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "sigil") }
+        let apps: str = if std.os.linux() { std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "applications") } else { std.path.join(home, "Applications") }
+        seed_worker_app_in(apps, "Zalpha")?
+        seed_worker_app_in(apps, "Zalpine")?
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("XDG_DATA_HOME", std.path.join(std.path.join(home, ".local"), "share"))
+        std.sys.Env.Test.set("XDG_DATA_DIRS", std.path.join(home, "xdg-dirs"))
+        let zalpine_key: str = if std.os.linux() { "Zalpine.desktop" } else { std.path.join(apps, "Zalpine.app") }
+        let zalpine: sigil_core.launcher.Hit = zal_hit(zalpine_key, "Zalpine")
+        let zalpine_run: sigil_core.launcher.Run = zalpine.item.actions.primary().run.clone()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            let initial: Vec<str> = worker_search_titles(request_sink, replies, 1u64, "zal")
+            assert initial == ["Zalpha", "Zalpine"]
+            let sensitive: sigil_core.launcher.Hit = sigil_core.launcher.Hit.new(sigil_core.launcher.Item {
+                id: sigil_core.launcher.ItemRef.new("passwords", "main")
+                title: "Zalpine"
+                sensitive: .Some("Password")
+                actions: sigil_core.launcher.Actions.new(sigil_core.launcher.Action.new("Copy", .Effect(.Hud("copied"))))
+            })
+            assert record_request(sensitive, .Effect(.Hud("copied")), "zal", false).is_none()
+            match record_request(zalpine, zalpine_run, "zal", true) {
+                .Some(rec) => {
+                    let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(move rec)
+                }
+                .None => assert false
+            }
+            let after_global: Vec<str> = worker_search_titles(request_sink, replies, 2u64, "zal")
+            assert after_global == ["Zalpine", "Zalpha"]
+            let mid_dir: str = data_dir.clone()
+            let mid_text: str = try { std.sys.Fs.read_text(std.path.join(mid_dir, "frecency.json"))? } catch {
+                std.sys.IoError { .. } => "\0unreadable"
+                std.Malformed { .. } => "\0unreadable"
+            }
+            assert mid_text != "\0unreadable" && !mid_text.contains("\"zal\"")
+            let n: u64 = 0u64
+            while n < 3u64 {
+                match record_request(zalpine, zalpine_run, "zal", false) {
+                    .Some(rec) => {
+                        let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(move rec)
+                    }
+                    .None => assert false
+                }
+                n += 1u64
+            }
+            let reranked: Vec<str> = worker_search_titles(request_sink, replies, 3u64, "zal")
+            assert reranked == ["Zalpine", "Zalpha"]
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+        let dir: str = data_dir.clone()
+        let path: str = std.path.join(dir, "frecency.json")
+        let text: str = std.sys.Fs.read_text(path)?
+        assert text.contains("\"zal\"")
+        assert mode_of(path)? == 384u64
+        assert mode_of(dir)? == 448u64
+        let requests2: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink2: std.sync.Sink<WorkerRequest> = requests2.sink()
+        let replies2: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink2: std.sync.Sink<WorkerReply> = replies2.sink()
+        scope {
+            let worker2 = fork { worker_loop(requests2, reply_sink2, true) }
+            let reloaded: Vec<str> = worker_search_titles(request_sink2, replies2, 1u64, "zal")
+            assert reloaded == ["Zalpine", "Zalpha"]
+            let _stop2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink2.send(.Stop)
+            std.tasks.Task.join_ok(move worker2)
+            std.sync.Sink.release(move request_sink2)
+            std.sync.Channel.release(move requests2)
+            std.sync.Sink.release(move reply_sink2)
+            std.sync.Channel.release(move replies2)
+        }
+    }
+}
+
+test "worker leaves an unmarked HOME untouched" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-worker-unmarked")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        let apps: str = if std.os.linux() { std.path.join(std.path.join(home, "xdg-data"), "applications") } else { std.path.join(home, "Applications") }
+        seed_worker_app_in(apps, "Zalpha")?
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("XDG_DATA_HOME", std.path.join(home, "xdg-data"))
+        std.sys.Env.Test.set("XDG_DATA_DIRS", std.path.join(home, "xdg-dirs"))
+        assert profile_dir().is_none()
+        let zalpha_key: str = if std.os.linux() { "Zalpha.desktop" } else { std.path.join(apps, "Zalpha.app") }
+        let hit: sigil_core.launcher.Hit = zal_hit(zalpha_key, "Zalpha")
+        let run: sigil_core.launcher.Run = hit.item.actions.primary().run.clone()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            match record_request(hit, run, "zal", false) {
+                .Some(rec) => {
+                    let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(move rec)
+                }
+                .None => assert false
+            }
+            let titles: Vec<str> = worker_search_titles(request_sink, replies, 1u64, "zal")
+            assert titles == ["Zalpha"]
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+        let untouched_dir: str = if std.os.linux() { std.path.join(std.path.join(home, "xdg-data"), "sigil") } else { std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "sigil") }
+        let made_profile: bool = std.sys.Fs.exists(untouched_dir)?
+        assert !made_profile
+        if std.os.linux() {
+            assert !std.sys.Fs.exists(std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "sigil"))?
+        }
+    }
+}
+
+test "quit recording is skipped only for the sigil owner" {
+    let items: Vec<sigil_core.launcher.Item> = sigil_items(false, .Unsupported, false, .None)
+    let quit_hit: sigil_core.launcher.Hit = sigil_core.launcher.Hit.new(items[1].clone())
+    assert record_request(quit_hit, .Plugin("\0sigil/quit"), "exit", false).is_none()
+    let other: sigil_core.launcher.Hit = zal_hit("/Applications/Zalpha.app", "Zalpha")
+    match record_request(other, .Plugin("\0sigil/quit"), "zal", false) {
+        .Some(.Record { id, policy }) => {
+            assert id == other.item.id
+            assert policy == .Affinity("zal")
+        }
+        _ => assert false
+    }
+}
+
+test "worker with apps disabled discovers nothing and never rescans" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg-data")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "/xdg-dirs")
+        seed_worker_app("Foo")?
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, false) }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "foo", on_show: false })
+            let found = worker_describe(worker_recv(replies))
+            assert found.1.is_empty()
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "quit", on_show: false })
+            let quit_found = worker_describe(worker_recv(replies))
+            assert quit_found.1 == ["Quit Sigil"]
+            std.sys.Clock.Test.advance(std.time.seconds(61i64))
+            let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 3u64, query: "", on_show: true })
+            let shown = worker_describe(worker_recv(replies))
+            assert shown.0 == 3u64
+            assert shown.1 == ["Blood Rain", "Cast a Spell", "Confetti", "Corporate Rage", "Fireworks", "Let It Snow", "Quit Sigil", "Settings", "This Is Fine", "Turn Streamer Mode On", "Wasted"]
+            assert !shown.2
+            assert !shown.3
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "worker boots streamer from profile and republishes toggle on SetStreamer" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        let dir: str = if std.os.linux() { "/synthetic/.local/share/sigil" } else { "/synthetic/Library/Application Support/sigil" }
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("/synthetic/.sigil-fixture", "")?
+        std.sys.write_text(std.path.join(dir, "streamer"), "on")?
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/synthetic/.local/share")
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "streamer", on_show: false })
+            let before = worker_describe(worker_recv(replies))
+            assert before.1 == ["Turn Streamer Mode Off"]
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetStreamer { on: false })
+            let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "streamer", on_show: false })
+            let after = worker_describe(worker_recv(replies))
+            assert after.1 == ["Turn Streamer Mode On"]
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "worker SetApps disable blocks discovery and rescan, re-enable scans once" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg-data")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "/xdg-dirs")
+        seed_worker_app("Foo")?
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "foo", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Foo"]
+            let _c1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetApps { enabled: false })
+            match worker_ack(replies) {
+                .Some((.Some(h), false)) => assert sigil_core.launcher.Host.plugin(h) == "apps"
+                _ => assert false
+            }
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "foo", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.is_empty()
+            let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 3u64, query: "settings", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Settings"]
+            let _c2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetApps { enabled: false })
+            assert worker_ack(replies) == .Some((.None, false))
+            let _s4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 4u64, query: "quit", on_show: false })
+            let noop_reply = worker_describe(worker_recv(replies))
+            assert noop_reply.0 == 4u64
+            assert !noop_reply.3
+            assert noop_reply.1 == ["Quit Sigil"]
+            let made_new: bool = try { seed_worker_app("New")?; true } catch { std.sys.IoError { .. } => false }
+            assert made_new
+            std.sys.Clock.Test.advance(std.time.seconds(61i64))
+            let _s5: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 5u64, query: "", on_show: true })
+            let shown = worker_describe(worker_recv(replies))
+            assert !shown.2
+            assert !shown.3
+            assert worker_no_extra(replies)
+            let _c3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetApps { enabled: true })
+            assert worker_ack(replies) == .Some((.None, false))
+            let _s6: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 6u64, query: "new", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["New"]
+            let _s7: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 7u64, query: "settings", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Settings"]
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "registered Apps publishes on enable, activates Copy Path and retires on disable" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg-data")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "/xdg-dirs")
+        seed_worker_app("Foo")?
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, false) }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "foo", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.is_empty()
+            let cfg = Config.parse("[plugins.apps]\nenabled = true\n")
+            assert request_sink.send(.SetApps { enabled: cfg.enabled("apps") }).is_ok()
+            assert worker_ack(replies) == .Some((.None, false))
+            let panel = Panel.new()
+            let _shown = panel.launcher.show()
+            let _query = panel.launcher.set_query("foo")
+            assert request_sink.send(.Search { generation: panel.launcher.generation(), query: panel.launcher.query(), on_show: false }).is_ok()
+            match move worker_recv(replies) {
+                .Some(.Results { generation, hits, .. }) => {
+                    assert hits.len() == 1
+                    assert hits[0].item.title == "Foo"
+                    assert hits[0].item.id.plugin == "apps"
+                    let _pending = panel.launcher.apply_reply(generation, move hits)
+                }
+                _ => assert false
+            }
+            if panel.launcher.shortcut("cmd+shift+c") is .Some(action) { activate(mut panel, move action) }
+            let path = if std.os.linux() { "/xdg-data/applications/Foo.desktop" } else { "/Applications/Foo.app" }
+            match panel.take_activation() {
+                .Some(a) => assert a.run() == .Effect(.Copy(sigil_core.launcher.Clip.text(path)))
+                .None => assert false
+            }
+            assert request_sink.send(.SetApps { enabled: false }).is_ok()
+            assert worker_ack(replies) is .Some((.Some(_), false))
+            assert request_sink.send(.Search { generation: 3, query: "foo", on_show: false }).is_ok()
+            assert worker_describe(worker_recv(replies)).1.is_empty()
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "worker SetLogin republishes the login row with streamer and Settings retained" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "login", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.is_empty()
+            let _c1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetLogin { state: .Disabled })
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "login", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Turn Launch at Login On"]
+            let _c2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetStreamer { on: true })
+            let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 3u64, query: "streamer", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Turn Streamer Mode Off"]
+            let _s4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 4u64, query: "login", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Turn Launch at Login On"]
+            let _s5: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 5u64, query: "settings", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Settings"]
+            let _c3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetLogin { state: .Disabled })
+            let _s6: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 6u64, query: "login", on_show: false })
+            let noop_reply = worker_describe(worker_recv(replies))
+            assert noop_reply.0 == 6u64
+            assert !noop_reply.3
+            assert noop_reply.1 == ["Turn Launch at Login On"]
+            let _c4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetLogin { state: .Enabled })
+            let _s7: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 7u64, query: "login", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Turn Launch at Login Off"]
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "worker clipboard changed with no subscriber is silent and leaves search intact" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg-data")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "/xdg-dirs")
+        seed_worker_app("Foo")?
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "foo", on_show: false })
+            let before = worker_describe(worker_recv(replies))
+            assert before.0 == 1u64
+            assert before.1 == ["Foo"]
+            let _c1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.ClipboardChanged { revision: 7u64, source: .Some("com.example.app") })
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "foo", on_show: false })
+            let after = worker_describe(worker_recv(replies))
+            assert after.0 == 2u64
+            assert after.1 == ["Foo"]
+            assert !after.2
+            assert !after.3
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "worker Results carries the exact ready apps host, clears on disable and mints a new host on re-enable" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg-data")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "/xdg-dirs")
+        seed_worker_app("Foo")?
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "foo", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Foo"]
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "foo", on_show: false })
+            let first_apps = worker_results_apps(worker_recv(replies))
+            let .Some(.Some(host1)) = first_apps else { assert false; return }
+            assert sigil_core.launcher.Host.plugin(host1) == "apps"
+            let _c1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetApps { enabled: false })
+            match worker_ack(replies) {
+                .Some((.Some(retired), false)) => assert retired == host1,
+                _ => assert false
+            }
+            let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 3u64, query: "foo", on_show: false })
+            assert worker_results_apps(worker_recv(replies)) == .Some(.None)
+            let _c2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetApps { enabled: true })
+            assert worker_ack(replies) == .Some((.None, false))
+            let _s4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 4u64, query: "foo", on_show: false })
+            let second_apps = worker_results_apps(worker_recv(replies))
+            let .Some(.Some(host2)) = second_apps else { assert false; return }
+            assert sigil_core.launcher.Host.plugin(host2) == "apps"
+            assert host2 != host1
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "worker calendar toggle and panel shown each ack exactly once" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetCalendar { enabled: true })
+            let ack1 = worker_calendar_ack(replies)
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.PanelShown)
+            let shown1 = worker_recv(replies)
+            if std.os.macos() {
+                let .Some((ready1, failed1)) = ack1 else { assert false; return }
+                assert !failed1
+                let .Some(host1) = ready1 else { assert false; return }
+                assert sigil_core.launcher.Host.plugin(host1) == "calendar"
+                match move shown1 {
+                    .Some(.PanelShownDone { recipients }) => {
+                        assert recipients.len() == 1u64
+                        assert recipients[0u64] == host1
+                    }
+                    _ => assert false,
+                }
+                assert worker_no_extra(replies)
+                let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetCalendar { enabled: true })
+                let ack2 = worker_calendar_ack(replies)
+                let .Some((ready2, failed2)) = ack2 else { assert false; return }
+                assert !failed2
+                assert ready2 == .Some(host1.clone())
+                let _s4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetCalendar { enabled: false })
+                let ack3 = worker_calendar_ack(replies)
+                let .Some((ready3, failed3)) = ack3 else { assert false; return }
+                assert ready3.is_none()
+                assert !failed3
+                let _s5: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.PanelShown)
+                match worker_recv(replies) {
+                    .Some(.PanelShownDone { recipients }) => assert recipients.is_empty(),
+                    _ => assert false,
+                }
+            } else {
+                let .Some((ready1, failed1)) = ack1 else { assert false; return }
+                assert ready1.is_none()
+                assert failed1
+                match move shown1 {
+                    .Some(.PanelShownDone { recipients }) => assert recipients.is_empty(),
+                    _ => assert false,
+                }
+            }
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "worker SetUpdates pins restart on empty searches through streamer and login republishes" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg-data")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "/xdg-dirs")
+        seed_worker_app("Foo")?
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "check", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.is_empty()
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == worker_titles_foo_on()
+            let _c1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetUpdates { enabled: true, offer: .Some(UpdateOffer.Staged { version: "1.2.3", staged: "/secret/stage-a" }) })
+            let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 3u64, query: "", on_show: false })
+            match worker_recv(replies) {
+                .Some(.Results { generation, hits, .. }) => {
+                    assert generation == 3u64
+                    assert hits[0u64].item.id == sigil_core.launcher.ItemRef.new("sigil", "update/restart")
+                    assert hits[0u64].item.title == "Restart to Update Sigil (v1.2.3)"
+                    assert hits[0u64].item.attention == .Some(.Important)
+                    assert hits[0u64].stratum == .Normal
+                    assert hits[0u64].score == i64.MAX
+                    let restart_count: u64 = 0u64
+                    let check_seen: bool = false
+                    let staged_titles: Vec<str> = []
+                    for h in hits.view_of() {
+                        staged_titles.push(h.item.title.clone())
+                        if h.item.id == sigil_core.launcher.ItemRef.new("sigil", "update/restart") {
+                            restart_count += 1u64
+                        }
+                        if h.item.title == "Check for Updates" {
+                            check_seen = true
+                        }
+                    }
+                    assert restart_count == 1u64
+                    assert check_seen
+                    assert staged_titles == worker_titles_staged_on()
+                }
+                _ => assert false
+            }
+            let _s4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 4u64, query: "  ", on_show: false })
+            let whitespace = worker_describe(worker_recv(replies))
+            assert whitespace.0 == 4u64
+            assert whitespace.1[0u64] == "Restart to Update Sigil (v1.2.3)"
+            assert whitespace.1 == worker_titles_staged_on()
+            let _s5: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 5u64, query: "quit", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Quit Sigil"]
+            let _c2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetStreamer { on: true })
+            let _s6: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 6u64, query: "", on_show: false })
+            let streamed = worker_describe(worker_recv(replies))
+            assert streamed.0 == 6u64
+            assert streamed.1[0u64] == "Restart to Update Sigil (v1.2.3)"
+            assert streamed.1 == ["Restart to Update Sigil (v1.2.3)", "Blood Rain", "Cast a Spell", "Check for Updates", "Confetti", "Corporate Rage", "Fireworks", "Foo", "Let It Snow", "Quit Sigil", "Settings", "This Is Fine", "Turn Streamer Mode Off", "Wasted"]
+            let _c3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetLogin { state: .Disabled })
+            let _s7: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 7u64, query: "", on_show: false })
+            let logged = worker_describe(worker_recv(replies))
+            assert logged.0 == 7u64
+            assert logged.1[0u64] == "Restart to Update Sigil (v1.2.3)"
+            let staged_logged: Vec<str> = ["Restart to Update Sigil (v1.2.3)", "Blood Rain", "Cast a Spell", "Check for Updates", "Confetti", "Corporate Rage", "Fireworks", "Foo", "Let It Snow", "Quit Sigil", "Settings", "This Is Fine", "Turn Launch at Login On", "Turn Streamer Mode Off", "Wasted"]
+            assert logged.1 == staged_logged
+            let _c4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetUpdates { enabled: true, offer: .Some(UpdateOffer.Staged { version: "1.2.3", staged: "/secret/stage-a" }) })
+            let _s8: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 8u64, query: "", on_show: false })
+            let duplicated = worker_describe(worker_recv(replies))
+            assert duplicated.0 == 8u64
+            let restart_count2: u64 = 0u64
+            for t in duplicated.1.view_of() {
+                if t == "Restart to Update Sigil (v1.2.3)" {
+                    restart_count2 += 1u64
+                }
+            }
+            assert restart_count2 == 1u64
+            assert duplicated.1 == staged_logged
+            let _c5: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetUpdates { enabled: true, offer: .Some(UpdateOffer.Available { version: "1.2.3", notes_url: "https://example.com/notes", published_at: "2026-12-19" }) })
+            let _s9: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 9u64, query: "", on_show: false })
+            let available = worker_describe(worker_recv(replies))
+            assert available.0 == 9u64
+            assert available.1 == ["Blood Rain", "Cast a Spell", "Check for Updates", "Confetti", "Corporate Rage", "Download Sigil v1.2.3", "Fireworks", "Foo", "Let It Snow", "Quit Sigil", "Settings", "This Is Fine", "Turn Launch at Login On", "Turn Streamer Mode Off", "Wasted"]
+            assert !available.1.contains("Restart to Update Sigil (v1.2.3)")
+            let _s10: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 10u64, query: "download", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Download Sigil v1.2.3"]
+            let _c6: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetUpdates { enabled: false, offer: .Some(UpdateOffer.Staged { version: "1.2.3", staged: "/secret/stage-a" }) })
+            let _s11: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 11u64, query: "check", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.is_empty()
+            let _s12: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 12u64, query: "", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Blood Rain", "Cast a Spell", "Confetti", "Corporate Rage", "Fireworks", "Foo", "Let It Snow", "Quit Sigil", "Settings", "This Is Fine", "Turn Launch at Login On", "Turn Streamer Mode Off", "Wasted"]
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}

@@ -1,0 +1,71 @@
+namespace runtime
+
+priv fn devtools_worker_set(mut reg: sigil_core.launcher.Registry, reply: std.sync.Sink<WorkerReply>, settings: Option<sigil_devtools.Settings>) -> bool {
+    // Exactly one ack per request, for no-op,
+    // restart, and failure alike: ready carries
+    // DevTools' current exact Ready host, or None
+    // when disabled. A settings change replaces
+    // (restart) and publishes the UUID items on
+    // the exact new host in this same turn.
+    let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = match settings {
+        .Some(s) => {
+            let toggled: (Option<sigil_core.launcher.Host>, bool) = manifest_toggle(mut reg, sigil_devtools.manifest(s), true, true)
+            match toggled {
+                (.Some(h), false) => {
+                    let _published: bool = sigil_core.launcher.Registry.publish(mut reg, h, sigil_devtools.items(s))
+                }
+                _ => {}
+            }
+            toggled
+        }
+        .None => manifest_toggle(mut reg, sigil_devtools.manifest(sigil_devtools.Settings.default()), false, false)
+    }
+    if reply.send(.SetDevtoolsDone { ready: ready, failed: failed }).is_err() {
+        return false
+    }
+    true
+}
+
+priv fn message_worker_read(reg: sigil_core.launcher.Registry, reply: std.sync.Sink<WorkerReply>, ticket: MessageTicket, clipboard_revision: u64) needs { std.sys.Fs, std.sys.Env, sigil_host.Capture, sigil_host.ExplicitText } {
+    // One ack always, replying on the DevtoolsReadDone
+    // fields derived from the ticket alone. Only the
+    // exact Ready DevTools host carrying the enabled
+    // message command, in a session home, may read;
+    // any mismatch is one None reply and no clipboard
+    // access at all. explicit_message_text applies
+    // the 4 MiB armored bound (never the 1 MiB reads).
+    let host: sigil_core.launcher.Host = ticket.host.clone()
+    let ready: bool = sigil_core.launcher.Host.plugin(host) == sigil_devtools.ID && sigil_core.launcher.Registry.command_routable(reg, host, sigil_devtools.Tool.id(.Message)) && session_home().is_some()
+    let text: Option<str> = if ready {
+        message_clipboard_text(clipboard_revision)
+    } else {
+        .None
+    }
+    match reply.send(.DevtoolsReadDone { host: host, frame: ticket.frame, ticket: ticket.revision, text: text }) {
+        .Ok(()) => {}
+        .Err(std.sync.SendError.Full { item }) => qo_wipe_reply(move item)
+        .Err(std.sync.SendError.Closed { item }) => qo_wipe_reply(move item)
+    }
+}
+
+priv fn devtools_worker_read(reg: sigil_core.launcher.Registry, reply: std.sync.Sink<WorkerReply>, move host: sigil_core.launcher.Host, frame: u64, ticket: u64, clipboard_revision: u64) needs { sigil_host.Capture, sigil_host.ExplicitText } {
+    // One ack always, in FIFO order. Only the exact
+    // Ready DevTools host may read; a stale host is
+    // one None reply and no clipboard access at all.
+    // explicit_text itself rechecks the sampled
+    // clipboard revision before and after reading.
+    let ready: bool = match sigil_core.launcher.Registry.ready_host(reg, sigil_devtools.ID) {
+        .Some(current) => current == host,
+        .None => false
+    }
+    let text: Option<str> = if ready {
+        quicklinks_clipboard_text(clipboard_revision)
+    } else {
+        .None
+    }
+    match reply.send(.DevtoolsReadDone { host: host, frame: frame, ticket: ticket, text: text }) {
+        .Ok(()) => {}
+        .Err(std.sync.SendError.Full { item }) => qo_wipe_reply(move item)
+        .Err(std.sync.SendError.Closed { item }) => qo_wipe_reply(move item)
+    }
+}

@@ -1,0 +1,83 @@
+namespace runtime
+
+// Artifact verification mirroring Rune shell/src/update/verify.rs
+// and .github/release/sign.sh: the signed payload is
+// "sigil.update.v1" + target key + canonical version + sha256,
+// each newline-terminated; size and sha256 are checked against
+// the staged bytes before the Ed25519 signature (strict) is
+// verified with sigil_host.DigestNative. No file or network
+// access, no crypto implemented here, and no key override: the
+// release key is the fixed RELEASE_KEY_HEX from build_identity
+// (stamped at release staging; empty in dev builds, which then
+// fail NoReleaseKey exactly like the zero key in Rune). The private
+// verify_update_with exists only so tests can use disposable
+// signed fixtures.
+
+@derive(Copy, Eq)
+pub enum UpdateVerifyError {
+    NoReleaseKey
+    InvalidKey
+    WrongTarget
+    Size
+    Hash
+    Signature
+}
+
+pub fn update_verify_message(e: UpdateVerifyError) -> str {
+    match e {
+        .NoReleaseKey => "This build has no release verification key"
+        .InvalidKey => "This build has an invalid release verification key"
+        .WrongTarget => "The update target is not supported"
+        .Size => "The download size does not match"
+        .Hash => "The download checksum does not match"
+        .Signature => "The update signature is invalid"
+    }
+}
+
+priv fn verify_all_zero(key: [u8]) -> bool {
+    for i in 0..key.len() {
+        if key[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn verify_update_with(key: [u8], bytes: [u8], target_key: str, release: UpdateRelease) -> () needs { sigil_host.DigestNative } fails { UpdateVerifyError } {
+    if key.len() == 0u64 || verify_all_zero(key) {
+        fail .NoReleaseKey
+    }
+    if key.len() != 32u64 {
+        fail .InvalidKey
+    }
+    if target_key != "macos-arm64" && target_key != "linux-x64" {
+        fail .WrongTarget
+    }
+    if bytes.len() != release.target.size {
+        fail .Size
+    }
+    let digest: Vec<u8> = match sigil_host.sha256_bytes(bytes) {
+        .Some(d) => d,
+        .None => fail .Hash,
+    }
+    if std.enc.hex_str(digest.view_of()) != release.target.sha256 {
+        fail .Hash
+    }
+    if release.target.signature.len() != 64u64 {
+        fail .Signature
+    }
+    let payload: str = "sigil.update.v1\n$target_key\n${release.version}\n${release.target.sha256}\n"
+    if !sigil_host.DigestNative.verify_ed25519(key, std.bytes.of_str(payload).view_of(), release.target.signature.view_of()) {
+        fail .Signature
+    }
+}
+
+/// Verify staged artifact bytes against a selected release under
+/// the fixed embedded release key.
+pub fn verify_update(bytes: [u8], target_key: str, release: UpdateRelease) -> () needs { sigil_host.DigestNative } fails { UpdateVerifyError } {
+    let key: Vec<u8> = match try std.enc.hex_decode_vec(RELEASE_KEY_HEX) {
+        .Ok(k) => k,
+        .Err(_) => fail .InvalidKey,
+    }
+    verify_update_with(key.view_of(), bytes, target_key, release)?
+}

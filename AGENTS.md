@@ -4,7 +4,7 @@
 
 ## Run the checks
 
-The workspace is `workspace.blood`, pinned to stock Blood 0.0.28. Require `blood --version` to report 0.0.28 (`$BLOOD_BIN` may name the binary; Clang 16+ is required). Run Blood commands from the repo root with `--frozen` so the lockfile cannot drift. CI (.github/workflows/ci.yml) is the source of truth.
+Use `mise install --locked` and `mise exec -- bash` for the pinned Blood and Go toolchains. The workspace is `workspace.blood`, pinned to stock Blood 0.0.28. Require `blood --version` to report 0.0.28 (`$BLOOD_BIN` may name the binary; Clang 16+ is required). Run Blood commands from the repo root with `--frozen` so the lockfile cannot drift. CI (.github/workflows/ci.yml) is the source of truth.
 
 Prepare the pinned native dependencies from the repo root first (verifies assets, builds the pinned libsodium and the fresh Go age archive; `prepare_build` in the same script does this in an isolated copy for `scripts/stage-macos.sh`). Source `prepare-build.sh` in Bash: the default zsh fails because the script uses `BASH_SOURCE` and version splitting.
 
@@ -25,7 +25,7 @@ blood build --frozen --release sigil.driver.main -o "$OUT/sigil-driver"
 blood test --frozen --engine native --all-reaching --timeout 60
 ```
 
-`$OUT` must be an empty absolute directory outside the worktree. CI runs these on macOS and Linux; on macOS it also runs `scripts/stage-macos.sh "$OUT/mac"` (ad-hoc signing checks only — never install, notarize, publish, or launch the staged app in checks).
+`$OUT` must be an empty absolute directory outside the worktree. CI runs these on macOS. The manual release workflow also runs `scripts/stage-macos.sh "$OUT/mac"` (ad-hoc signing checks only — never install, notarize, publish, or launch the staged app in checks).
 
 ## Test with seeded properties and models
 
@@ -70,7 +70,7 @@ Show every changed screen in the PR description. Show before and after for exist
 
 Fixture scenes are the default and are required for public PR evidence: every such capture runs with a synthetic `HOME` containing an empty `.sigil-fixture` marker, and headless scenes stay synthetic-only per `docs/design.md`. Live app/desktop captures and launching the live app are otherwise forbidden without explicit user authorization. Exception: when the user explicitly authorizes it for that session, you may run focused manual tests of the live app — including launching it for that scoped test — and take app-window-only screenshots or video (never the desktop or unrelated windows). Unit and seeded tests are unchanged: they still run offline in synthetic homes only. Keep live media local and outside the worktree, never commit it, and share or publish it only if the user separately approves that specific media after review. Frame and check live media to avoid exposing unrelated content and any credentials, clipboard history, or personal records beyond what the authorized test strictly requires. Live-test authorization does not authorize installs, destructive actions, or external writes; each needs its own authority. The numbered steps below are for fixture PR captures.
 
-1. Add missing scenes to `scene_list()`/`scene_known()` in `shell/fixtures/fixture.blood` (launcher scenes, with fixture setup in `shell/fixtures/fixture.blood`, `shell/fixtures/fixture_views.blood`, or `shell/fixtures/fixture_images.blood` as appropriate) or to `settings_scene_list()`/`settings_scene_known()` in `shell/fixtures/settings_fixture.blood` (Settings scenes).
+1. Add missing scenes to `scene_list()`/`scene_known()` in `app/fixtures/fixture.blood` (launcher scenes, with shared setup in `app/fixtures/` and plugin-specific setup in `plugins/<name>/runtime/`) or to `settings_scene_list()`/`settings_scene_known()` in `app/fixtures/settings_fixture.blood` (Settings scenes).
 2. For existing screens, check out the PR's comparison (base) branch in a scratch worktree — `gh pr view --json baseRefName -q .baseRefName` for an existing PR, otherwise the PR's target branch — e.g. `git worktree add /tmp/opencode/<name>-base <comparison-branch>`. Copy any new scene entry and its fixture setup into this scratch worktree.
 3. Build and capture in each worktree. Use `before` for the base and `after` for the PR in place of `WHEN`. Save every PNG outside both worktrees. Never commit screenshots.
 
@@ -90,7 +90,7 @@ Fixture scenes are the default and are required for public PR evidence: every su
    HOME="$home" "$OUT/sigil" --settings-fixture --scene NAME --snap /tmp/opencode/shots/settings-NAME-WHEN.png
    ```
 
-   The asset copy is required: a bare executable resolves its asset root to `$OUT/assets` (next to the binary), so `generated/*` lands directly in `$OUT/assets/` and `fixtures/` beside it, matching CI's fixture staging.
+   The asset copy is required: a bare executable resolves its asset root to `$OUT/assets` (next to the binary), so `generated/*` lands directly in `$OUT/assets/` and `fixtures/` beside it, matching the fixture layout.
 
 4. If text can wrap or overflow, capture narrow layouts too with `--size WxH`. Never capture Settings below 760pt wide — the fixture parser rejects it.
 5. If you created a scratch worktree, run `git worktree remove --force /tmp/opencode/<name>-base` from the PR worktree to discard the scratch worktree and its temporary scene edits.

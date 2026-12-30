@@ -1,0 +1,230 @@
+namespace runtime
+
+// Pointer selection read-back: capture the stock selection and
+// the semantic stamp before the turn, adopt the stock selection
+// afterwards only if it changed, belongs to the focused field,
+// and the stamp is untouched.
+
+pub struct PointerHint {
+    pub stock: Option<(ui.Id, u64, u64)> = .None
+    pub vp_w: f32 = PANEL_W
+    pub vp_h: f32 = 560.0
+    pub query_rev: u64 = 0
+    pub query_anchor: u64 = 0
+    pub query_caret: u64 = 0
+    pub frame_id: u64 = 0
+    pub mode: QueryMode = .Bar
+    pub form_index: Option<u64> = .None
+    pub form_epoch: u64 = 0
+    pub form_rev: u64 = 0
+    pub form_anchor: u64 = 0
+    pub form_caret: u64 = 0
+}
+
+priv fn pointer_stock(scene: ui.Scene<Msg>) -> Option<(ui.Id, u64, u64)> {
+    match scene.eph.selection {
+        .Some(sel) => .Some((sel.field, sel.anchor.to_u64(), sel.head.to_u64()))
+        .None => match scene.eph.caret {
+            .Some(c) => .Some((c.field, c.at.to_u64(), c.at.to_u64()))
+            .None => .None
+        }
+    }
+}
+
+priv fn pointer_capture_panel(s: Panel) -> PointerHint {
+    let hint: PointerHint = PointerHint {
+        query_rev: s.query_rev
+        query_anchor: s.query_mask_anchor
+        query_caret: s.query_mask_caret
+    }
+    let .Some(frame) = s.active() else { return hint }
+    hint.frame_id = frame.id
+    hint.mode = frame.query_mode
+    hint.form_epoch = frame.form_epoch
+    let .Some(index) = frame.form_focus else { return hint }
+    if index >= frame.form_cursors.len() { return hint }
+    let form = match frame.layout {
+        .Form(f) => f
+        _ => return hint
+    }
+    if index >= form.fields.len() { return hint }
+    if !(form.fields[index].kind is .Multiline) { return hint }
+    let cursor: FormCursor = frame.form_cursors[index]
+    hint.form_index = .Some(index)
+    hint.form_rev = cursor.rev
+    hint.form_anchor = cursor.anchor
+    hint.form_caret = cursor.caret
+    hint
+}
+
+priv fn pointer_eligible(s: Panel) -> bool {
+    if !s.launcher.visible() { return false }
+    let .Some(frame) = s.active() else { return false }
+    match frame.query_mode {
+        .Editor => true
+        .Bar => true
+        .Chip { .. } => pointer_capture_panel(s).form_index.is_some()
+    }
+}
+
+priv fn pointer_capture_stock(scene: ui.Scene<Msg>, move hint: PointerHint) -> PointerHint {
+    hint.stock = pointer_stock(scene)
+    hint.vp_w = scene.vp().w
+    hint.vp_h = scene.vp().h
+    hint
+}
+
+priv fn pointer_capture(s: Panel, scene: ui.Scene<Msg>) -> PointerHint {
+    pointer_capture_stock(scene, move pointer_capture_panel(s))
+}
+
+priv fn pointer_capture_runner(s: Panel, mut r: ui.app.Runner<WinId, Msg>) -> PointerHint needs { ui.WindowHost } {
+    let hint: PointerHint = pointer_capture_panel(s)
+    if !pointer_eligible(s) { return hint }
+    let .Some(ix) = r.find_slot(.Launcher) else { return hint }
+    let .Some(lw) = r.take_slot(ix) else { return hint }
+    defer r.restore_slot(ix, move lw)
+    pointer_capture_stock(lw.session.scene, move hint)
+}
+
+priv fn pointer_semantic_same(s: Panel, hint: PointerHint) -> bool {
+    if s.query_rev != hint.query_rev || s.query_mask_anchor != hint.query_anchor || s.query_mask_caret != hint.query_caret {
+        return false
+    }
+    let .Some(frame) = s.active() else { return false }
+    if frame.id != hint.frame_id || frame.query_mode != hint.mode || frame.form_epoch != hint.form_epoch {
+        return false
+    }
+    let .Some(index) = hint.form_index else { return true }
+    if frame.form_focus != .Some(index) || index >= frame.form_cursors.len() { return false }
+    let cursor: FormCursor = frame.form_cursors[index]
+    cursor.rev == hint.form_rev && cursor.anchor == hint.form_anchor && cursor.caret == hint.form_caret
+}
+
+// Selection value via a probe TextField: ui.doc is not a dep here.
+priv fn pointer_select_change(anchor_b: u64, caret_b: u64, basis: u64) -> ui.FieldChange {
+    let probe: ui.TextField = ui.TextField {}
+    let sel = probe.selection
+    sel.anchor = anchor_b
+    sel.caret = caret_b
+    ui.FieldChange { operation: .Select, selection: sel, basis: .Some(basis) }
+}
+
+// Width captured with the stock selection: the rows that were
+// drawn for that click. A missing/non-positive capture keeps
+// the panel default instead of pricing one-unit rows.
+priv fn pointer_width(hint: PointerHint) -> f32 {
+    if hint.vp_w > 0.0 { hint.vp_w } else { PANEL_W }
+}
+
+priv fn pointer_sync_bar(mut s: Panel, field: ui.Id, anchor_b: u64, caret_b: u64, hint: PointerHint) -> bool {
+    let .Some(frame) = s.active() else { return false }
+    if !(frame.query_mode is .Bar) || s.launcher.menu_open() { return false }
+    let protected: bool = frame.query_protected
+    let want: ui.Id = if protected { query_secure_id() } else { query_id() }
+    if field != want { return false }
+    let text: str = s.launcher.query()
+    let shown: str = if protected { mask_text(scalar_count(text)) } else { text.clone() }
+    let total: u64 = scalar_count(text)
+    let anchor: u64 = ml_local_scalar(anchor_b, protected, shown, total)
+    let caret: u64 = ml_local_scalar(caret_b, protected, shown, total)
+    if anchor == hint.query_anchor && caret == hint.query_caret { return false }
+    s.query_mask_anchor = anchor
+    s.query_mask_caret = caret
+    true
+}
+
+priv fn pointer_sync_editor(mut s: Panel, field: ui.Id, anchor_b: u64, caret_b: u64, hint: PointerHint) -> bool {
+    let .Some(frame) = s.active() else { return false }
+    if !(frame.query_mode is .Editor) || s.launcher.menu_open() { return false }
+    let fid: u64 = frame.id
+    let protected: bool = frame.query_protected
+    let text: str = s.launcher.query()
+    let rows: Vec<EditorRow> = query_rows(text, pointer_width(hint), protected)
+    let focused: u64 = editor_row_at(rows.view_of(), hint.query_caret)
+    let room: f32 = (hint.vp_h - 168.0).max(48.0)
+    let (first, end, _limit) = editor_window(rows.len(), focused, frame.editor_scroll, room)
+    let row: Option<EditorRow> = .None
+    for n in first..end {
+        let id: ui.Id = if protected { query_editor_secure_line_id(n) } else { query_editor_line_id(n) }
+        if id == field { row = .Some(rows[n]) }
+    }
+    if row.is_none() && (focused < first || focused >= end) {
+        let id: ui.Id = if protected { query_editor_secure_line_id(focused) } else { query_editor_line_id(focused) }
+        if id == field { row = .Some(rows[focused]) }
+    }
+    let .Some(row) = row else { return false }
+    let shown: str = editor_row_shown(text, row, protected)
+    let change: ui.FieldChange = pointer_select_change(anchor_b, caret_b, hint.query_rev)
+    let .Some(mc) = multiline_change(fid, row.start, shown, protected, change) else { return false }
+    if mc.anchor == hint.query_anchor && mc.caret == hint.query_caret { return false }
+    s.query_mask_anchor = mc.anchor
+    s.query_mask_caret = mc.caret
+    true
+}
+
+priv fn pointer_sync_form(mut s: Panel, field: ui.Id, anchor_b: u64, caret_b: u64, hint: PointerHint) -> bool {
+    let .Some(index) = hint.form_index else { return false }
+    let .Some(i) = panel_top(s) else { return false }
+    let fid: u64 = 0u64
+    let secure: bool = s.streamer
+    let start: u64 = 0u64
+    let shown: str = ""
+    {
+        let .Some(frame) = s.active() else { return false }
+        let form = match frame.layout {
+            .Form(f) => f
+            _ => return false
+        }
+        if index >= form.fields.len() { return false }
+        let f = form.fields[index]
+        if !(f.kind is .Multiline) { return false }
+        fid = frame.id
+        let rows: Vec<EditorRow> = form_rows(f.value, pointer_width(hint), secure)
+        let focused: u64 = editor_row_at(rows.view_of(), hint.form_caret)
+        let (first, end) = multiline_window(rows.len(), focused)
+        let found: bool = false
+        for n in first..end {
+            let id: ui.Id = if secure { multiline_secure_line_id(fid, index, n) } else { multiline_line_id(fid, index, n) }
+            if id == field {
+                found = true
+                start = rows[n].start
+                shown = editor_row_shown(f.value, rows[n], secure)
+            }
+        }
+        if !found { return false }
+    }
+    let change: ui.FieldChange = pointer_select_change(anchor_b, caret_b, hint.form_rev)
+    let .Some(mc) = multiline_change(fid, start, shown, secure, change) else { return false }
+    if mc.anchor == hint.form_anchor && mc.caret == hint.form_caret { return false }
+    s.frames[i].form_cursors[index].anchor = mc.anchor
+    s.frames[i].form_cursors[index].caret = mc.caret
+    true
+}
+
+/// Adopt the stock ephemeral selection when it changed this turn,
+/// belongs to the focused field, and the semantic stamp captured
+/// before the turn is unchanged. Passive and keyboard turns exit
+/// before any text is walked.
+pub fn pointer_sync_scene(mut s: Panel, scene: ui.Scene<Msg>, hint: PointerHint) -> bool {
+    let .Some(stock) = pointer_stock(scene) else { return false }
+    match hint.stock {
+        .Some(prev) => if stock == prev { return false }
+        .None => {}
+    }
+    let (field, anchor_b, caret_b) = stock
+    if scene.focused() != field { return false }
+    if !pointer_semantic_same(s, hint) { return false }
+    if !pointer_eligible(s) { return false }
+    if pointer_sync_bar(mut s, field, anchor_b, caret_b, hint) { return true }
+    if pointer_sync_editor(mut s, field, anchor_b, caret_b, hint) { return true }
+    pointer_sync_form(mut s, field, anchor_b, caret_b, hint)
+}
+
+priv fn pointer_sync_runner(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, hint: PointerHint) -> bool needs { ui.WindowHost } {
+    if !pointer_eligible(s) { return false }
+    let .Some(ix) = r.find_slot(.Launcher) else { return false }
+    let .Some(lw) = r.take_slot(ix) else { return false }
+    defer r.restore_slot(ix, move lw)
+    pointer_sync_scene(mut s, lw.session.scene, hint)
+}

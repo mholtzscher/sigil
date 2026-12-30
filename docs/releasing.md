@@ -9,8 +9,8 @@ publication needs a separate decision and process.
 Two manual check workflows exist, and routine candidate checks use
 only the first:
 
-- **`.github/workflows/release.yml`** — check-only. It stages ad-hoc
-  packages and, on `main` only, Ed25519-signs them into a workflow
+- **`.github/workflows/release.yml`** — check-only. It stages an ad-hoc
+  macOS package and, on `main` only, Ed25519-signs it into a workflow
   artifact. It submits nothing to Apple.
 - **`.github/workflows/blood-macos.yml`** — the one pre-existing
   exception. It is manual-only (`workflow_dispatch` on `main`
@@ -35,10 +35,10 @@ check-only:
 gh workflow run release.yml --ref <branch> -f channel=check
 ```
 
-It runs CI (`ci.yml`), then stages both packages (`build-macos`,
-`build-linux`). The `sign-check` job runs only from `main`, in the
-`release` environment: it verifies the build digests, Ed25519-signs
-the archives with `SIGIL_UPDATE_SIGNING_KEY`, generates `check.json`
+It runs CI (`ci.yml`), then stages the macOS package (`build-macos`).
+The `sign-check` job runs only from `main`, in the
+`release` environment: it verifies the build digest, Ed25519-signs
+the archive with `SIGIL_UPDATE_SIGNING_KEY`, generates `check.json`
 inside the artifact, and uploads the `signed` workflow artifact.
 `feed.sh` maps `CHANNEL=check` to channel and tag `check` — distinct
 from Stable (`stable.json`, tag `v<version>`) and Dev (`dev.json`,
@@ -56,11 +56,11 @@ mark it latest, or point a feed at it: a macOS 15 build served to an
 older client would install and then fail to run.
 
 `plan.sh` accepts only a manual `workflow_dispatch` with
-`channel=check` and refuses every other event or channel. Separately,
-CI tests the `SIGIL_BLOOD_MACOS=1` gate in `.github/release/`: with
+`channel=check` and refuses every other event or channel.
+The manual release workflow tests the `SIGIL_BLOOD_MACOS=1` gate in `.github/release/`: with
 that flag set, the signing scripts require `CHANNEL=check` and refuse
-Stable or Dev. `release.yml` does not set the flag; `blood-macos.yml`
-sets it together with `CHANNEL=check`.
+Stable or Dev. Both manual workflows set it together with `CHANNEL=check`
+for macOS artifact verification and signing.
 
 Local staging with `scripts/stage-macos.sh` is a third, purely
 local path: it produces an ad-hoc signed bundle and zip on your
@@ -68,32 +68,20 @@ machine. It does not notarize, submit, or publish anything.
 
 ## Prerequisites
 
-Use stock tools; do not build Blood, Go, or libsodium from this repo.
+Run `mise install --locked` from the checkout, then `mise exec -- bash`.
+This puts the same tools as CI on `PATH`, including when staging builds
+in a temporary directory outside the checkout.
 
 - **Blood 0.0.28.** `workspace.blood` pins `toolchain: "0.0.28"`.
   Verify `blood --version` reports 0.0.28 before you build
   (`$BLOOD_BIN` may name the binary).
 - **Go 1.27.3** with `CGO_ENABLED=1`, for the reference age library
   archive under `message/age/`.
-- **Clang 16 or newer** and the platform libraries below. No Cargo or
-  rustc step builds Sigil. Run the command blocks below in **bash**
-  from the repository root: `prepare-build.sh` locates the checkout
-  through `BASH_SOURCE`, so sourcing it from another shell fails.
-- **libsodium.** On Linux, install `libsodium-dev` and preparation
-  copies the system static library and headers into
-  `host/sodium/`. On macOS, preparation builds the pinned
-  libsodium 1.0.20 (SHA-256 checked by `scripts/prepare-sodium.sh`)
-  into the same directory.
-- **Linux only:** `libsecret-1-dev` for the Secret Service keyring,
-  plus the libraries CI installs:
-
-  ```sh
-  sudo apt-get install clang pkg-config libxkbcommon-dev libwayland-dev \
-    libvulkan1 mesa-vulkan-drivers libxcb1-dev libxcb-randr0-dev \
-    libxcb-xfixes0-dev libxcb-keysyms1-dev libx11-dev libxkbfile-dev \
-    libharfbuzz-dev libfontconfig-dev libfreetype-dev libdbus-1-dev \
-    libglib2.0-dev libsqlite3-dev libsecret-1-dev libsodium-dev
-  ```
+- **Clang 16 or newer.** Run the command blocks below in **bash**
+  from the repository root. `prepare-build.sh` uses `BASH_SOURCE`
+  to locate the checkout.
+- **libsodium.** Preparation verifies the SHA-256 of the pinned
+  libsodium 1.0.20 archive and builds it under `host/sodium/`.
 
 ## Check a build locally
 
@@ -138,48 +126,22 @@ HOME="$home" "$OUT/sigil" --scene fixture
 
 ## Stage a candidate package
 
-The stage scripts run standalone: each prepares its own dependencies
-and needs the prerequisites above, not a manual preparation step.
-Give each an empty absolute output directory outside the checkout.
-Neither script installs, launches, notarizes, submits, or publishes
-anything; `stage-macos.sh` signs ad-hoc only.
+On Apple Silicon running macOS 15 or newer, give the stage script an
+empty absolute output directory outside the checkout. It prepares
+its own dependencies, signs the bundle ad hoc, and produces a zip and
+`SHA256SUMS`. It does not install, launch, notarize, submit, or publish
+the app.
 
 ```sh
-# macOS 15 or newer, Apple Silicon: ad-hoc signed Sigil.app, zip, SHA256SUMS
 scripts/stage-macos.sh "$OUT/mac"
-
-# Debian 12 x86_64, inside a disposable container only: one-file tarball and SHA256SUMS
-WGPU_ZIP=/absolute/path/wgpu-linux-x86_64-release.zip \
-  scripts/stage-linux.sh "$OUT/linux"
-```
-
-Linux staging has one extra, staging-only requirement: Blood 0.0.28's
-external UI consumes system SDK headers, so the verified wgpu-native
-v29 SDK headers must be at `/usr/local/include/webgpu`, matching the
-`include/webgpu/` tree inside `$WGPU_ZIP` byte for byte. `stage-linux.sh`
-checks this and refuses mismatches or symlinks. CI populates that path
-in its disposable Debian container by calling
-`.github/release/prepare-wgpu-headers.sh` there before staging. Run
-that helper **only inside a disposable container** — never on a real
-host or system install. Normal check and development builds that do
-not stage Linux need none of these headers.
-
-`stage-linux.sh` verifies the `wgpu-native` v29.0.1.1 zip by SHA-256,
-keeps the extracted library in its temporary isolated work tree,
-strictly verifies the staged binary, and checks the result against
-the Debian 12 library ceiling. That graphics library is an external
-pinned dependency; no Sigil build step compiles Rust. Verify the
-output before you use it:
-
-```sh
-codesign --verify --deep --strict "$OUT/mac/Sigil.app"   # macOS
-(cd "$OUT/linux" && sha256sum -c SHA256SUMS)             # Linux
+codesign --verify --deep --strict "$OUT/mac/Sigil.app"
+(cd "$OUT/mac" && shasum -a 256 -c SHA256SUMS)
 ```
 
 ## Identity and trust
 
 The version comes from `BUILD_VERSION` in
-`shell/build_identity.blood` (development default `0.6.0`),
+`app/build_identity.blood` (development default `0.6.0`),
 overridden by `SIGIL_VERSION` through
 `scripts/release-identity.py`. The fixed Ed25519 public key is
 the 32 bytes in `packaging/release-key.bin`. Update

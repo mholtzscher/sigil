@@ -1,0 +1,492 @@
+namespace runtime
+
+// Joined GIF pipeline over one marked TempDir home: the real
+// worker_loop (disk jobs), gif_fetch_loop, and gif_download_loop
+// behind one fake transport only, driven through the production
+// pump/finish/drain paths. No network or real user data.
+
+priv fn gp_type(mut s: Panel, query: str, now_ms: u64) {
+    let rev_before: u64 = s.query_rev
+    let sel_before: Option<sigil_core.launcher.ItemRef> = s.launcher.selected_id()
+    handle(mut s, .Edit(query.clone()))
+    let _synced: bool = turn_gif_after_input(mut s, rev_before, sel_before, now_ms)
+}
+
+priv fn gp_recv(replies: std.sync.Channel<WorkerReply>) -> WorkerReply {
+    match try replies.recv() {
+        .Ok(r) => move r
+        .Err(_) => assert false
+    }
+}
+
+priv fn gp_recv_completion(out: std.sync.Channel<GifCompletion>) -> GifCompletion {
+    match try out.recv() {
+        .Ok(c) => move c
+        .Err(_) => assert false
+    }
+}
+
+priv fn gp_recv_download(rx: std.sync.Channel<GifDownloadDone>) -> GifDownloadDone {
+    match try rx.recv() {
+        .Ok(done) => move done
+        .Err(_) => assert false
+    }
+}
+
+// The grid's currently issued request, failing immediately when
+// there is none instead of inventing sentinel request data.
+priv fn gp_issued_request(s: Panel) -> sigil_gif.GridRequest {
+    match s.plugins.gif.session {
+        .Some(sess) => match sess.grid.pending_request() {
+            .Some(request) => request,
+            .None => assert false
+        }
+        .None => assert false
+    }
+}
+
+// The live.blood GifDiskDone arm, replicated for the harness:
+// count the reply, accept it (queues downloads), mark Prepare
+// resolved for the exact host, dispatch any returned effect.
+priv fn gp_disk_done(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, replies: std.sync.Channel<WorkerReply>, download: std.sync.Sink<GifDownloadJob>) -> bool needs { ui.WindowHost, sigil_host.Clipboard } {
+    let reply: WorkerReply = gp_recv(replies)
+    match move reply {
+        .GifDiskDone { host, result } => {
+            reply_received(mut s)
+            let effect: Option<sigil_core.launcher.Effect> = s.gif_disk_accept(GifDiskAck { host: host.clone(), result: move result }, download)
+            clipboard_feedback_effect(mut s, mut r, move effect)
+        }
+        _ => {
+            assert false
+            false
+        }
+    }
+}
+
+priv fn gp_wait_fetches(mut s: Panel, out: std.sync.Channel<GifCompletion>) -> bool {
+    s.gif_accept(gp_recv_completion(out))
+}
+
+priv fn gp_wait_downloads(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, rx: std.sync.Channel<GifDownloadDone>, disk: std.sync.Sink<WorkerRequest>) -> bool needs { ui.WindowHost, sigil_host.Clipboard } {
+    let done: GifDownloadDone = gp_recv_download(rx)
+    let effect: Option<sigil_core.launcher.Effect> = s.gif_download_accept(done, disk, gif_budget_bytes(s))
+    let _dispatched: bool = clipboard_feedback_effect(mut s, mut r, move effect)
+    true
+}
+
+test "gif pipeline command typing deadline page cache download and shutdown" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    let (cbox, clay) = clipx_setup()
+    defer std.sync.Shared.release_mutex(move cbox)
+    provide { FakeClipboardExec(move clay), ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Env.Test, std.os.Libc, BindingHost.Fake(state), sigil_host.Desktop, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-gif-pipeline")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let (box, layer_box, jobs, job_sink, inject_sink, out, out_sink) = gif_setup([gif_page_body("cat-one", true), gif_page_body("cat-two", false), "GIFDATA"], 0u64, 0u64, .None)
+        let downloads: std.sync.Channel<GifDownloadJob> = std.sync.Channel.unbounded()
+        let download_sink: std.sync.Sink<GifDownloadJob> = downloads.sink()
+        let ddone: std.sync.Channel<GifDownloadDone> = std.sync.Channel.unbounded()
+        let ddone_sink: std.sync.Sink<GifDownloadDone> = ddone.sink()
+        provide { FakeGifTransport(move layer_box, inject_sink) } {
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = gl_panel()
+        panel.clipboard_capture_target()
+        panel.plugins.gif.customer_candidate = .Some("11111111-1111-4111-8111-111111111111")
+        panel.set_credential_value(.Gif, .Some(std.Redacted.new("vault-key")))
+        let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+        let cfg: Config = Config.parse("[plugins.gif]\ncache_max_mb = 1\n")
+        assert gif_configure(mut panel, cfg)
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, false) }
+            let fetch = fork { gif_fetch_loop(jobs, out_sink) }
+            let download = fork { gif_download_loop(downloads, ddone_sink) }
+            request_provider(mut panel, mut r, request_sink, .Gif, true)
+            let ack_host: sigil_core.launcher.Host = match gp_recv(replies) {
+                .SetProviderDone { ready: .Some(h), failed: false, .. } => h
+                _ => {
+                    assert false
+                    gl_host()
+                }
+            }
+            let _acked: bool = apply_provider_ack(mut panel, mut r, request_sink, .Gif, .Some(ack_host.clone()), false)
+            assert panel.plugins.gif.session.is_some()
+            assert panel.expected_replies == 1u64
+            let _eff0: bool = gp_disk_done(mut panel, mut r, replies, download_sink)
+            match panel.plugins.gif.session {
+                .Some(sess) => assert sess.customer_id == .Some("11111111-1111-4111-8111-111111111111")
+                .None => assert false
+            }
+            // Command root opens the grid.
+            let manifest: sigil_core.launcher.Manifest = sigil_gif.manifest()
+            let item: sigil_core.launcher.Item = sigil_core.launcher.Manifest.command_item(manifest, manifest.commands[0u64].clone())
+            let act: sigil_core.launcher.Activation = sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: 0, query: "" }
+            assert gif_root(mut panel, act, 1000u64)
+            assert panel.frames.len() == 1u64
+            // Typing: query syncs on pump, debounce holds fetch.
+            gp_type(mut panel, "cats", 1000u64)
+            let _p0: bool = gif_pump(mut panel, job_sink, 1000u64)
+            assert !_p0
+            assert panel.gif_deadline_ms() == .Some(1300u64)
+            assert !panel.gif_fetch_in_flight()
+            let _p1: bool = gif_pump(mut panel, job_sink, 1299u64)
+            assert !panel.gif_fetch_in_flight()
+            let _p2: bool = gif_pump(mut panel, job_sink, 1300u64)
+            assert panel.gif_fetch_in_flight()
+            assert gp_wait_fetches(mut panel, out)
+            assert !panel.gif_fetch_in_flight()
+            assert gif_fetch_snapshot(box).calls == 1u64
+            assert gv_titles(panel).contains("Title cat-one")
+            // Pagination continues on the next pump after the
+            // applied page, with no selection change needed.
+            let _p3: bool = gif_pump(mut panel, job_sink, 1350u64)
+            assert panel.gif_fetch_in_flight()
+            assert gp_wait_fetches(mut panel, out)
+            assert gif_fetch_snapshot(box).calls == 2u64
+            assert gv_titles(panel).contains("Title cat-two")
+            // Cache hit: re-querying cats hits the grid cache.
+            gp_type(mut panel, "dogs", 2000u64)
+            let _p4: bool = gif_pump(mut panel, job_sink, 2000u64)
+            gp_type(mut panel, "cats", 2100u64)
+            let _p5: bool = gif_pump(mut panel, job_sink, 2100u64)
+            let _p6: bool = gif_pump(mut panel, job_sink, 2400u64)
+            assert gif_fetch_snapshot(box).calls == 2u64
+            assert gv_titles(panel).contains("Title cat-one")
+            // Paste action: lookup miss -> real download loop ->
+            // store -> rich clipboard write -> guarded paste.
+            let act2: sigil_core.launcher.Activation = gv_act(panel, "Results/cat-one", .Plugin("paste:cat-one"))
+            let geff = gif_activate(mut panel, act2, 5000u64, job_sink, request_sink)
+            assert geff.is_none()
+            let _eff1: bool = gp_disk_done(mut panel, mut r, replies, download_sink)
+            assert panel.gif_download_pending()
+            assert gp_wait_downloads(mut panel, mut r, ddone, request_sink)
+            let eff2: bool = gp_disk_done(mut panel, mut r, replies, download_sink)
+            assert eff2
+            assert !panel.launcher.visible()
+            assert panel.own_clipboard_revision == 77u64
+            let .Some(ticket) = clipx_ticket(panel) else { assert false; return }
+            assert panel.clipboard_paste_fire(ticket.due_ns)
+            assert clipx_snapshot(cbox).post_calls == 1u64
+            // Shutdown: stop and join every actor, discard queued.
+            let _s1: std.Result<(), std.sync.SendError<GifJob>> = job_sink.send(.Stop)
+            std.tasks.Task.join_ok(move fetch)
+            gif_discard_queued(jobs)
+            let _s2: std.Result<(), std.sync.SendError<GifDownloadJob>> = download_sink.send(.Stop)
+            std.tasks.Task.join_ok(move download)
+            let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move download_sink)
+            std.sync.Channel.release(move downloads)
+            std.sync.Sink.release(move ddone_sink)
+            std.sync.Channel.release(move ddone)
+        }
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Sink.release(move out_sink)
+        std.sync.Channel.release(move out)
+        std.sync.Sink.release(move request_sink)
+        std.sync.Channel.release(move requests)
+        std.sync.Sink.release(move reply_sink)
+        std.sync.Channel.release(move replies)
+        }
+        std.sync.Sink.release(move inject_sink)
+        std.sync.Shared.release_mutex(move box)
+    }
+}
+test "missing customer id after prepare surfaces retryable error without issuing" {
+    let panel: Panel = gl_panel()
+    panel.set_credential_value(.Gif, .Some(std.Redacted.new("vault-key")))
+    let cfg: Config = Config.parse("[plugins.gif]\n")
+    assert gif_configure(mut panel, cfg)
+    let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+    let host: sigil_core.launcher.Host = gl_host()
+    panel.plugins.gif.session = .Some(GifSession.new(host.clone(), std.crypto.SipKey.from_bytes([7u8; 16]), true, 0u64, ""))
+    assert open_gif(mut panel, "search", "", 0u64)
+    let taken_prep: Option<GifSession> = std.mem.replace(mut panel.plugins.gif.session, .None)
+    match move taken_prep {
+        .Some(sess) => {
+            let prepared_sess: GifSession = sess
+            prepared_sess.prepare_resolved = true
+            prepared_sess.customer_id = .None
+            panel.plugins.gif.session = .Some(prepared_sess)
+        }
+        .None => {}
+    }
+    let jobs: std.sync.Channel<GifJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<GifJob> = jobs.sink()
+    let _pumped: bool = gif_pump(mut panel, job_sink, 0u64)
+    assert !panel.gif_fetch_in_flight()
+    match jobs.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => {}
+        _ => assert false
+    }
+    match panel.plugins.gif.session {
+        .Some(sess) => match sess.grid.status() {
+            .Failed(_) => {}
+            _ => assert false
+        }
+        .None => assert false
+    }
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+}
+
+test "stale fetch completion after retirement cannot apply" {
+    let panel: Panel = gl_panel()
+    panel.set_credential_value(.Gif, .Some(std.Redacted.new("vault-key")))
+    assert gif_configure(mut panel, Config.parse("[plugins.gif]\n"))
+    let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+    let host: sigil_core.launcher.Host = gl_host()
+    panel.plugins.gif.session = .Some(GifSession.new(host.clone(), std.crypto.SipKey.from_bytes([7u8; 16]), true, 0u64, ""))
+    let taken_sess: Option<GifSession> = std.mem.replace(mut panel.plugins.gif.session, .None)
+    match move taken_sess {
+        .Some(sess) => {
+            let mut_sess: GifSession = sess
+            mut_sess.customer_id = .Some("11111111-1111-4111-8111-111111111111")
+            mut_sess.prepare_resolved = true
+            panel.plugins.gif.session = .Some(mut_sess)
+        }
+        .None => {}
+    }
+    assert open_gif(mut panel, "search", "cats", 0u64)
+    let jobs: std.sync.Channel<GifJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<GifJob> = jobs.sink()
+    let completions: std.sync.Channel<GifCompletion> = std.sync.Channel.unbounded()
+    let completion_sink: std.sync.Sink<GifCompletion> = completions.sink()
+    let _pumped: bool = gif_pump(mut panel, job_sink, 300u64)
+    assert panel.gif_fetch_in_flight()
+    let issued: sigil_gif.GridRequest = gp_issued_request(panel)
+    // Retirement: session dropped and cancel queued before any
+    // reply is consumed; the pump sends Cancel first.
+    panel.plugins.gif.session = .None
+    panel.plugins.gif.cancel_pending = true
+    let _pumped2: bool = gif_pump(mut panel, job_sink, 400u64)
+    assert !panel.gif_fetch_in_flight()
+    let saw_run: bool = false
+    let saw_cancel_after: bool = false
+    let draining_jobs: bool = true
+    while draining_jobs {
+        match jobs.try_recv() {
+            .Ok(.Run { .. }) => { saw_run = true }
+            .Ok(.Cancel) => {
+                if saw_run {
+                    saw_cancel_after = true
+                }
+            }
+            .Ok(_) => {}
+            .Err(_) => { draining_jobs = false }
+        }
+    }
+    assert saw_run && saw_cancel_after
+    let _sent: std.Result<(), std.sync.SendError<GifCompletion>> = completion_sink.send(GifCompletion { host: host, request: issued, result: .Ok(sigil_gif.Page { items: [], has_next: false }) })
+    assert gif_drain_fetches(mut panel, completions) == false
+    assert panel.plugins.gif.session.is_none()
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+    std.sync.Sink.release(move completion_sink)
+    std.sync.Channel.release(move completions)
+}
+test "duplicate pages exhaust to More, repeated pump idle, explicit More dispatches once" {
+    let (box, layer_box, jobs, job_sink, inject_sink, out, out_sink) = gif_setup([gif_page_body("cat-one", true), gif_page_body("cat-one", true), gif_page_body("cat-one", true), gif_page_body("cat-one", true), gif_page_body("cat-one", true), gif_page_body("cat-five", false)], 0u64, 0u64, .None)
+    provide { FakeGifTransport(move layer_box, inject_sink), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let panel: Panel = gl_panel()
+        panel.set_credential_value(.Gif, .Some(std.Redacted.new("vault-key")))
+        assert gif_configure(mut panel, Config.parse("[plugins.gif]\\n"))
+        let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+        let host: sigil_core.launcher.Host = gl_host()
+        panel.plugins.gif.session = .Some(GifSession.new(host.clone(), std.crypto.SipKey.from_bytes([7u8; 16]), true, 0u64, ""))
+        let taken_sess: Option<GifSession> = std.mem.replace(mut panel.plugins.gif.session, .None)
+        match move taken_sess {
+            .Some(sess) => {
+                let ready_sess: GifSession = sess
+                ready_sess.customer_id = .Some("11111111-1111-4111-8111-111111111111")
+                ready_sess.prepare_resolved = true
+                panel.plugins.gif.session = .Some(ready_sess)
+            }
+            .None => {}
+        }
+        assert open_gif(mut panel, "search", "cats", 0u64)
+        scope {
+            let fetch = fork { gif_fetch_loop(jobs, out_sink) }
+            let _p0: bool = gif_pump(mut panel, job_sink, 300u64)
+            assert panel.gif_fetch_in_flight()
+            assert gp_wait_fetches(mut panel, out)
+            loop (i: u64 = 0) {
+                if i >= 8u64 {
+                    break ()
+                }
+                let _p: bool = gif_pump(mut panel, job_sink, 400u64 + i * 100u64)
+                if panel.gif_fetch_in_flight() {
+                    assert gp_wait_fetches(mut panel, out)
+                }
+                continue(i + 1u64)
+            }
+            let exhausted: bool = match panel.plugins.gif.session {
+                .Some(sess) => sess.grid.show_more(),
+                .None => false
+            }
+            assert exhausted
+            let calls_at_more: u64 = gif_fetch_snapshot(box).calls
+            assert calls_at_more == 5u64
+            let _requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+            let request_sink: std.sync.Sink<WorkerRequest> = _requests.sink()
+            let _i1: bool = gif_pump(mut panel, job_sink, 2000u64)
+            let _i2: bool = gif_pump(mut panel, job_sink, 2100u64)
+            let _i3: bool = gif_pump(mut panel, job_sink, 2200u64)
+            assert !_i1 && !_i2 && !_i3
+            assert gif_fetch_snapshot(box).calls == calls_at_more
+            let act: sigil_core.launcher.Activation = gv_act(panel, "more", .Plugin("more"))
+            let eff: Option<sigil_core.launcher.Effect> = gif_activate(mut panel, act, 2300u64, job_sink, request_sink)
+            assert eff.is_none()
+            assert panel.gif_fetch_in_flight()
+            assert gp_wait_fetches(mut panel, out)
+            assert gif_fetch_snapshot(box).calls == calls_at_more + 1u64
+            let _i4: bool = gif_pump(mut panel, job_sink, 2400u64)
+            assert gif_fetch_snapshot(box).calls == calls_at_more + 1u64
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move _requests)
+            let _stop: std.Result<(), std.sync.SendError<GifJob>> = job_sink.send(.Stop)
+            std.tasks.Task.join_ok(move fetch)
+            gif_discard_queued(jobs)
+        }
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Sink.release(move out_sink)
+        std.sync.Channel.release(move out)
+    }
+    std.sync.Sink.release(move inject_sink)
+    std.sync.Shared.release_mutex(move box)
+}
+test "stale same-host completion does not clear current fetch polling" {
+    let panel: Panel = gl_panel()
+    panel.set_credential_value(.Gif, .Some(std.Redacted.new("vault-key")))
+    assert gif_configure(mut panel, Config.parse("[plugins.gif]\n"))
+    let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+    let host: sigil_core.launcher.Host = gl_host()
+    panel.plugins.gif.session = .Some(GifSession.new(host.clone(), std.crypto.SipKey.from_bytes([7u8; 16]), true, 0u64, ""))
+    let taken_sess: Option<GifSession> = std.mem.replace(mut panel.plugins.gif.session, .None)
+    match move taken_sess {
+        .Some(sess) => {
+            let ready_sess: GifSession = sess
+            ready_sess.customer_id = .Some("11111111-1111-4111-8111-111111111111")
+            ready_sess.prepare_resolved = true
+            panel.plugins.gif.session = .Some(ready_sess)
+        }
+        .None => {}
+    }
+    assert open_gif(mut panel, "search", "cats", 0u64)
+    let jobs: std.sync.Channel<GifJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<GifJob> = jobs.sink()
+    let completions: std.sync.Channel<GifCompletion> = std.sync.Channel.unbounded()
+    let completion_sink: std.sync.Sink<GifCompletion> = completions.sink()
+    let _p0: bool = gif_pump(mut panel, job_sink, 300u64)
+    assert panel.gif_fetch_in_flight()
+    let cats_req: sigil_gif.GridRequest = gp_issued_request(panel)
+    gp_type(mut panel, "dogs", 400u64)
+    let _p1: bool = gif_pump(mut panel, job_sink, 700u64)
+    assert panel.gif_fetch_in_flight()
+    let _sent: std.Result<(), std.sync.SendError<GifCompletion>> = completion_sink.send(GifCompletion { host: host.clone(), request: cats_req, result: .Ok(sigil_gif.Page { items: [], has_next: false }) })
+    assert gif_drain_fetches(mut panel, completions) == false
+    assert panel.gif_fetch_in_flight()
+    let dogs_req: sigil_gif.GridRequest = gp_issued_request(panel)
+    let _sent2: std.Result<(), std.sync.SendError<GifCompletion>> = completion_sink.send(GifCompletion { host: host, request: dogs_req, result: .Ok(sigil_gif.Page { items: [], has_next: false }) })
+    assert gif_drain_fetches(mut panel, completions)
+    assert !panel.gif_fetch_in_flight()
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+    std.sync.Sink.release(move completion_sink)
+    std.sync.Channel.release(move completions)
+}
+test "failed page does not auto-retry and explicit retry issues exactly once" {
+    let panel: Panel = gl_panel()
+    panel.set_credential_value(.Gif, .Some(std.Redacted.new("vault-key")))
+    assert gif_configure(mut panel, Config.parse("[plugins.gif]\n"))
+    let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+    let host: sigil_core.launcher.Host = gl_host()
+    panel.plugins.gif.session = .Some(GifSession.new(host.clone(), std.crypto.SipKey.from_bytes([7u8; 16]), true, 0u64, ""))
+    let taken_sess: Option<GifSession> = std.mem.replace(mut panel.plugins.gif.session, .None)
+    match move taken_sess {
+        .Some(sess) => {
+            let ready_sess: GifSession = sess
+            ready_sess.customer_id = .Some("11111111-1111-4111-8111-111111111111")
+            ready_sess.prepare_resolved = true
+            panel.plugins.gif.session = .Some(ready_sess)
+        }
+        .None => {}
+    }
+    assert open_gif(mut panel, "search", "cats", 0u64)
+    let jobs: std.sync.Channel<GifJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<GifJob> = jobs.sink()
+    let _p0: bool = gif_pump(mut panel, job_sink, 300u64)
+    assert panel.gif_fetch_in_flight()
+    let issued: sigil_gif.GridRequest = gp_issued_request(panel)
+    let _failed: bool = panel.gif_accept(GifCompletion { host: host.clone(), request: issued, result: .Err("GIF search failed") })
+    let _drain_runs: u64 = 0u64
+    let draining0: bool = true
+    while draining0 {
+        match jobs.try_recv() {
+            .Ok(.Run { .. }) => { _drain_runs += 1u64 }
+            .Ok(_) => {}
+            .Err(_) => { draining0 = false }
+        }
+    }
+    assert _drain_runs == 1u64
+    let _p1: bool = gif_pump(mut panel, job_sink, 400u64)
+    let _p2: bool = gif_pump(mut panel, job_sink, 500u64)
+    match jobs.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => {}
+        _ => assert false
+    }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let act: sigil_core.launcher.Activation = gv_act(panel, "message", .Plugin("retry"))
+    let retry_effect: Option<sigil_core.launcher.Effect> = gif_activate(mut panel, act, 600u64, job_sink, request_sink)
+    assert retry_effect.is_none()
+    std.sync.Sink.release(move request_sink)
+    std.sync.Channel.release(move requests)
+    let _p3: bool = gif_pump(mut panel, job_sink, 900u64)
+    assert panel.gif_fetch_in_flight()
+    let runs: u64 = 0u64
+    let draining: bool = true
+    while draining {
+        match jobs.try_recv() {
+            .Ok(.Run { .. }) => { runs += 1u64 }
+            .Ok(_) => {}
+            .Err(_) => { draining = false }
+        }
+    }
+    assert runs == 1u64
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+}
+
+test "github activation is not routed to gif while gif is installed" {
+    let panel: Panel = gl_panel()
+    let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+    let gif_host: sigil_core.launcher.Host = gl_host()
+    panel.plugins.gif.session = .Some(GifSession.new(gif_host.clone(), std.crypto.SipKey.from_bytes([7u8; 16]), true, 0u64, ""))
+    assert open_gif(mut panel, "search", "", 0u64)
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let gh_host: sigil_core.launcher.Host = match sigil_core.launcher.Registry.begin_start(mut reg, sigil_github.manifest(), true) {
+        .Ok(h) => h ?? gl_host()
+        .Err(_) => gl_host()
+    }
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("github", "search"),
+        "GitHub",
+        sigil_core.launcher.Action.new("Open", .Plugin("search"))
+    )
+    let act: sigil_core.launcher.Activation = sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: 0, query: "" }
+    act.origin = .Some(gh_host)
+    assert !gif_activation_is_gif(act)
+    let routed: sigil_gif.GridAction = panel.gif_view_action(act, 0u64)
+    assert routed is .Idle
+}

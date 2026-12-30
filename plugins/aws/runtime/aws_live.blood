@@ -1,0 +1,221 @@
+namespace runtime
+
+// Live pump helpers over AwsSession: dispatch the one stashed
+// Panel.aws_job, route worker completions through the session's
+// exact host/id gate, and apply disk-owner catalog receipts.
+// Scheduling stays with the caller (aws_running feeds the poll
+// heartbeat); no new scheduling state is kept here.
+
+pub fn aws_running(s: Panel) -> bool {
+    match s.plugins.aws.session {
+        .Some(sess) => sess.running()
+        .None => false
+    }
+}
+
+priv fn aws_restore_refresh(mut s: Panel, move sess: AwsSession) {
+    s.plugins.aws.session = .Some(sess)
+    let _refreshed: bool = refresh_aws(mut s)
+}
+
+priv fn aws_fail_run(mut s: Panel, move host: sigil_core.launcher.Host, id: u64) {
+    let taken: Option<AwsSession> = s.plugins.aws.session.take()
+    match move taken {
+        .Some(sess) => {
+            let _outcome: AwsOutcome = sess.accept(AwsCompletion { host: host, id: id, event: .Failed(.Network) })
+            s.plugins.aws.session = .Some(sess)
+        }
+        .None => {}
+    }
+}
+
+/// Dispatches the stashed Panel.aws_job, if any, then refreshes
+/// the bound AWS view. True when a job was taken and handled; a
+/// closed job channel fails the run (preserving the catalog)
+/// instead of dispatching.
+pub fn aws_pump(mut s: Panel, job_sink: std.sync.Sink<AwsJob>) -> bool  {
+    let job: Option<AwsJob> = s.plugins.aws.job.take()
+    let .Some(job) = job else { return false }
+    let fail_target: Option<(sigil_core.launcher.Host, u64)> = match job {
+        .Run { host, id, .. } => .Some((host.clone(), id))
+        _ => .None
+    }
+    match job_sink.send(job) {
+        .Ok(()) => {}
+        .Err(_) => match fail_target {
+            .Some((host, id)) => aws_fail_run(mut s, move host, id)
+            .None => {}
+        }
+    }
+    let _refreshed: bool = refresh_aws(mut s)
+    true
+}
+
+/// Routes one worker completion through AwsSession.accept (exact
+/// host and active id; stale or duplicate completions are ignored
+/// with no state change or request). Returns whether the
+/// completion was handled, plus the approval URI exactly once —
+/// on the transition into WaitingForBrowser — for the caller to
+/// open. A Done enqueues one AwsCommit (counted in
+/// expected_replies only when the send succeeds; a closed request
+/// channel fails the commit via session.catalog(None), preserving
+/// the previous catalog). Handled completions restore the session
+/// and refresh the bound view once.
+pub fn aws_finish(mut s: Panel, request_sink: std.sync.Sink<WorkerRequest>, move completion: AwsCompletion) -> (bool, Option<str>) {
+    let taken: Option<AwsSession> = s.plugins.aws.session.take()
+    let .Some(sess) = taken else { return (false, .None) }
+    let outcome: AwsOutcome = sess.accept(move completion)
+    match move outcome {
+        .Ignored => {
+            s.plugins.aws.session = .Some(sess)
+            (false, .None)
+        }
+        .OpenApproval(uri) => {
+            // Like an OpenUrl activation, dismiss the logical panel before
+            // the runner hides its window. The sync outlives this frame.
+            s.plugins.aws.session = .Some(sess)
+            hide_panel(mut s)
+            (true, .Some(uri))
+        }
+        .Redraw => {
+            aws_restore_refresh(mut s, move sess)
+            (true, .None)
+        }
+        .Failed(_) => {
+            aws_restore_refresh(mut s, move sess)
+            (true, .None)
+        }
+        .Commit { id, catalog } => {
+            let sent: bool = match sess.portal.clone() {
+                .Some(portal) => match request_sink.send(.AwsCommit { host: sess.host.clone(), portal: portal, id: id, catalog: catalog }) {
+                    .Ok(()) => {
+                        s.expected_replies += 1u64
+                        true
+                    }
+                    .Err(_) => false
+                }
+                .None => false
+            }
+            if !sent {
+                let _count: Option<u64> = sess.catalog(sess.host.clone(), .Some(id), .None)
+            }
+            aws_restore_refresh(mut s, move sess)
+            (true, .None)
+        }
+    }
+}
+
+/// Applies one disk-owner catalog receipt through the exact
+/// session gate. True only when a catalog is installed: a startup
+/// load (id None) or a committed ack (count returned) refreshes
+/// the view and enrolls a root refresh, with the sync success HUD
+/// (Hide::Never, matching Rune) only on commit. A failed commit
+/// ack redraws the failure without success feedback. Stale host
+/// or id, a miss, and an incompatible startup file change nothing
+/// and do not refresh. The caller owns reply_received on
+/// AwsCatalog; this never touches it.
+pub fn apply_aws_receipt(mut s: Panel, host: sigil_core.launcher.Host, id: Option<u64>, move catalog: Option<sigil_aws.Catalog>, now_ns: u64) -> bool  {
+    let taken: Option<AwsSession> = s.plugins.aws.session.take()
+    let .Some(sess) = taken else { return false }
+    if sess.host != host {
+        s.plugins.aws.session = .Some(sess)
+        return false
+    }
+    let before_phase: sigil_aws.SyncPhase = sess.snapshot.phase.clone()
+    let before_catalog: bool = sess.snapshot.catalog.is_some()
+    let is_startup: bool = id.is_none()
+    let count: Option<u64> = sess.catalog(host, id, move catalog)
+    let changed: bool = sess.snapshot.phase != before_phase || sess.snapshot.catalog.is_some() != before_catalog
+    if !changed {
+        s.plugins.aws.session = .Some(sess)
+        return false
+    }
+    aws_restore_refresh(mut s, move sess)
+    match count {
+        .Some(n) => {
+            enroll_refresh(mut s)
+            let noun: str = if n == 1u64 { "environment" } else { "environments" }
+            feedback(mut s, "Synced $n AWS $noun", false, now_ns)
+            true
+        }
+        .None => {
+            if is_startup {
+                enroll_refresh(mut s)
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+// The effective AWS portal: the enabled bit gates typed settings,
+// and portal() requires a valid start URL and region together.
+priv fn aws_effective_portal(cfg: Config) -> Option<sigil_aws.PortalConfig> {
+    if !cfg.enabled("aws") {
+        return .None
+    }
+    match cfg.aws_settings() {
+        .Some(settings) => settings.portal()
+        .None => .None
+    }
+}
+
+// Desired-config step for AWS: record the effective portal (which
+// survives any pending ack), then replace on any effective change
+// (including default_console_region) or take the plain request
+// path. Runs after the GitHub runtime reconcile in apply_config.
+priv fn configure_aws(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, cfg: Config) needs { ui.WindowHost } {
+    let enabled: bool = cfg.enabled("aws")
+    let portal: Option<sigil_aws.PortalConfig> = aws_effective_portal(cfg)
+    let changed: bool = s.plugins.aws.portal != portal
+    s.plugins.aws.portal = portal.clone()
+    if !enabled {
+        request_provider(mut s, mut r, sink, .Aws, false)
+    } else if changed {
+        // Any effective change (portal appearing, clearing, or a
+        // region/console-region edit) restarts registration; with
+        // no portal the restarted session is Unconfigured.
+        send_provider(mut s, mut r, sink, .Aws, true, true)
+    } else {
+        request_provider(mut s, mut r, sink, .Aws, true)
+    }
+}
+
+priv fn note_aws_failed(mut s: Panel) {
+    set_prefs_error(mut s, "aws", "Could not update the AWS plugin")
+}
+
+priv fn aws_drain(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, request_sink: std.sync.Sink<WorkerRequest>, aws_completions: std.sync.Channel<AwsCompletion>) -> bool needs { ui.WindowHost, std.sys.Process, std.sys.Stdio } {
+    let changed = false
+    // Drain AWS completions after desktop requests and before
+    // the pump: a queued Settings disable/replace retires
+    // the session first, so an expired approval or commit
+    // queued behind it is Ignored by the session gate.
+    let aws_draining: bool = true
+    while aws_draining {
+        match aws_completions.try_recv() {
+            .Ok(completion) => {
+                let (handled, approval_url) = aws_finish(mut panel, request_sink, move completion)
+                if handled {
+                    changed = true
+                }
+                match approval_url {
+                    .Some(url) => open_url_activation(mut panel, mut r, url)
+                    .None => {}
+                }
+            }
+            .Err(_) => {
+                aws_draining = false
+            }
+        }
+    }
+    changed
+}
+
+priv struct AwsInstance {
+    pub session: Option<AwsSession> = .None
+    pub portal: Option<sigil_aws.PortalConfig> = .None
+    pub pending: u64 = 0u64
+    pub job: Option<AwsJob> = .None
+}

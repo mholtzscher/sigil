@@ -1,0 +1,168 @@
+namespace runtime
+
+// Worker favicon resolver, mirroring shell/src/favicon.rs
+// resolve(): a 30-day success / 1-day negative disk cache keyed
+// by escaped authority under the gated profile cache dir, and
+// on a miss a single 5-second monotonic budget spent on
+// /favicon.ico, then the HTML head's same-origin links. Cache
+// reads never create directories; writes are atomic-private
+// (0600) and best-effort. Symlinked or escaping cache paths
+// fail closed without fetching.
+
+pub struct FaviconResolved {
+    pub image: Option<image.Image>
+    pub ttl_ms: u64
+}
+
+priv const FAVICON_LIMIT_BYTES: u64 = 262144u64
+priv const FAVICON_TOTAL_NS: u64 = 5000000000u64
+priv const FAVICON_SUCCESS_TTL_MS: u64 = 2592000000u64
+priv const FAVICON_NEGATIVE_TTL_MS: u64 = 86400000u64
+
+priv fn favicon_cache_files(origin: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    match favicon_origin(origin) {
+        .Some(canonical) => {
+            if canonical != origin {
+                return .None
+            }
+        }
+        .None => return .None
+    }
+    let .Some(cache) = profile_cache_dir() else { return .None }
+    let dir: str = std.path.join(cache, "favicons")
+    let authority: str = origin[8..origin.len()].clone()
+    let key: str = authority.replace("%", "%25").replace(":", "%3A")
+    let path: str = "${dir}/${key}.icon"
+    .Some((dir, path))
+}
+
+priv fn favicon_cache_read(dir: str, path: str) -> Option<FaviconResolved> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    match cache_state(dir) {
+        .Clear => {}
+        _ => return .None
+    }
+    if profile_file_blocked(path) {
+        return .None
+    }
+    let st: std.sys.Stat = match try std.sys.Fs.stat(path) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    if st.len > FAVICON_LIMIT_BYTES {
+        return .None
+    }
+    let ttl_total: u64 = if st.len > 0u64 { FAVICON_SUCCESS_TTL_MS } else { FAVICON_NEGATIVE_TTL_MS }
+    let wall_ns: i64 = std.sys.Clock.wall().ns
+    if st.modified.ns < 0i64 || wall_ns < st.modified.ns {
+        return .None
+    }
+    let age_ns: i64 = wall_ns - st.modified.ns
+    let age_ms: u64 = (age_ns / 1000000i64).to_u64()
+    if age_ms >= ttl_total {
+        return .None
+    }
+    let bytes: Vec<u8> = match try std.sys.Fs.read(path) {
+        .Ok(b) => b
+        .Err(_) => return .None
+    }
+    let image: Option<image.Image> = decode_favicon(bytes)
+    if image.is_some() || bytes.is_empty() {
+        return .Some(FaviconResolved { image: image, ttl_ms: ttl_total - age_ms })
+    }
+    .None
+}
+
+priv fn favicon_fetch(origin: str, suffix: str, prefix: bool, deadline_ns: u64) -> Option<Vec<u8>> needs { sigil_https.Transport, std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    if now_ns >= deadline_ns {
+        return .None
+    }
+    let remaining_ms: u64 = (deadline_ns - now_ns) / 1000000u64
+    if remaining_ms == 0u64 {
+        return .None
+    }
+    let clamped: u64 = if remaining_ms > 5000u64 { 5000u64 } else { remaining_ms }
+    let url: str = ""
+    url.push(origin)
+    url.push(suffix)
+    match sigil_https.favicon_get(url, prefix, clamped) {
+        .Ok(resp) => {
+            if resp.status >= 200u32 && resp.status < 300u32 {
+                return .Some(resp.body)
+            }
+            .None
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn favicon_icon(origin: str, suffix: str, deadline_ns: u64) -> Option<(image.Image, Vec<u8>)> needs { sigil_https.Transport, std.sys.Clock } {
+    let bytes: Vec<u8> = favicon_fetch(origin, suffix, false, deadline_ns)?
+    let image: image.Image = decode_favicon(bytes)?
+    .Some((image, bytes))
+}
+
+priv fn favicon_write_cache(dir: str, path: str, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    match cache_state(dir) {
+        .Blocked => return
+        _ => {}
+    }
+    if profile_file_blocked(path) {
+        return
+    }
+    let _written: Result<(), sigil_store.Error> = try sigil_store.write_private(path, bytes)
+}
+
+/// Resolves one canonical https origin to a decoded favicon,
+/// serving the gated disk cache when fresh and otherwise
+/// fetching under one 5-second budget. Malformed or
+/// non-canonical origins, unmarked homes, and blocked cache
+/// paths fail closed with no fetch.
+pub fn resolve_favicon(origin: str) -> FaviconResolved needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_https.Transport } {
+    let fail: FaviconResolved = FaviconResolved { image: .None, ttl_ms: 0u64 }
+    let .Some((dir, path)) = favicon_cache_files(origin) else { return fail }
+    match cache_state(dir) {
+        .Blocked => return fail
+        _ => {}
+    }
+    match favicon_cache_read(dir, path) {
+        .Some(entry) => return entry
+        .None => {}
+    }
+    let deadline_ns: u64 = std.sys.Clock.now() + FAVICON_TOTAL_NS
+    let direct: Option<(image.Image, Vec<u8>)> = favicon_icon(origin, "/favicon.ico", deadline_ns)
+    let result: Option<(image.Image, Vec<u8>)> = match direct {
+        .Some(found) => .Some(found)
+        .None => {
+            match favicon_fetch(origin, "/", true, deadline_ns) {
+                .Some(html_bytes) => {
+                    let head: str = std.text.from_utf8_lossy(html_bytes)
+                    let found: Option<(image.Image, Vec<u8>)> = .None
+                    for suffix in favicon_links(head, origin) {
+                        match favicon_icon(origin, suffix, deadline_ns) {
+                            .Some(icon) => {
+                                found = .Some(icon)
+                                break
+                            }
+                            .None => {}
+                        }
+                    }
+                    found
+                }
+                .None => .None
+            }
+        }
+    }
+    let entry: FaviconResolved = match result {
+        .Some((image, bytes)) => {
+            favicon_write_cache(dir, path, bytes)
+            FaviconResolved { image: .Some(image), ttl_ms: FAVICON_SUCCESS_TTL_MS }
+        }
+        .None => {
+            let empty: Vec<u8> = []
+            favicon_write_cache(dir, path, empty)
+            FaviconResolved { image: .None, ttl_ms: FAVICON_NEGATIVE_TTL_MS }
+        }
+    }
+    entry
+}

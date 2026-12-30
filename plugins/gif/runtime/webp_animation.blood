@@ -1,0 +1,200 @@
+namespace runtime
+// Animated WebP via stock still decode: parse RIFF/VP8X/ANIM/ANMF and
+// hand each ANMF bitstream to image.decode as a minimal still.
+priv fn wanim_le24(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64) | (data[at + 2u64].to_u64() << 16u64)
+}
+priv fn wanim_head(data: [u8], at: u64, end: u64) -> Option<(u64, u64, u64)> {
+    if end < at + 8u64 { return .None }
+    let len: u64 = std.bytes.load_u32_le(data, at + 4u64).to_u64()
+    let padded: u64 = len + (len & 1u64)
+    if padded > end - (at + 8u64) { return .None }
+    .Some((at + 8u64, len, padded))
+}
+priv fn wanim_tag(data: [u8], at: u64, tag: [u8]) -> bool {
+    std.bytes.eq(data[at..at + 4u64], tag)
+}
+priv fn wanim_put_len(mut out: Vec<u8>, len: u64) {
+    out.push(len.to_u32().to_u8())
+    out.push((len >> 8u64).to_u8())
+    out.push((len >> 16u64).to_u8())
+    out.push((len >> 24u64).to_u8())
+}
+// One ANMF payload rebuilt as a minimal still WebP.
+priv fn wanim_still(data: [u8], alpha_at: u64, alpha_len: u64, bits_at: u64, bits_len: u64, tag: [u8; 4], w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+    let vp8l_alpha: bool = alpha_len == 0u64 && std.bytes.eq(tag, b"VP8L") && bits_len >= 5u64 && data[bits_at] == 0x2fu8 && (std.bytes.load_u32_le(data, bits_at + 1u64) >> 28u32) & 1u32 != 0u32
+    if alpha_len > 0u64 || vp8l_alpha {
+        out.push_bytes(b"VP8X\x0a\x00\x00\x00\x10\x00\x00\x00")
+        for dim in [w - 1u64, h - 1u64] {
+            for shift in [0u64, 8u64, 16u64] { out.push((dim >> shift).to_u8()) }
+        }
+        if alpha_len > 0u64 {
+            out.push_bytes(b"ALPH")
+            wanim_put_len(mut out, alpha_len)
+            out.push_bytes(data[alpha_at..alpha_at + alpha_len])
+            if alpha_len % 2u64 == 1u64 { out.push(0u8) }
+        }
+    }
+    out.push_bytes(tag)
+    wanim_put_len(mut out, bits_len)
+    out.push_bytes(data[bits_at..bits_at + bits_len])
+    if bits_len % 2u64 == 1u64 { out.push(0u8) }
+    out.put_u32_le(4u64, (out.len() - 8u64).to_u32())
+    out
+}
+priv fn wanim_compose(mut canvas: Vec<u8>, cw: u64, x: u64, y: u64, w: u64, h: u64, src: [u8], blend: bool) {
+    for dy in 0..h {
+        let dst_row: u64 = ((y + dy) * cw + x) * 4u64
+        if !blend {
+            canvas.copy_from_slice(dst_row, src, dy * w * 4u64, w * 4u64)
+            continue
+        }
+        for dx in 0..w {
+            let dst: u64 = dst_row + dx * 4u64
+            let at: u64 = (dy * w + dx) * 4u64
+            let sa: u64 = src[at + 3u64].to_u64()
+            let da: u64 = canvas[dst + 3u64].to_u64()
+            let t: u64 = 255u64 - sa
+            let oa255: u64 = sa * 255u64 + da * t
+            if oa255 == 0u64 {
+                for c in 0..4u64 { canvas[dst + c] = 0u8 }
+                continue
+            }
+            for c in 0..3u64 { canvas[dst + c] = ((src[at + c].to_u64() * sa * 255u64 + canvas[dst + c].to_u64() * da * t) / oa255).to_u8() }
+            canvas[dst + 3u64] = (oa255 / 255u64).to_u8()
+        }
+    }
+}
+priv fn wanim_fill(mut canvas: Vec<u8>, cw: u64, x: u64, y: u64, w: u64, h: u64, bg: [u8; 4]) {
+    for dy in 0..h {
+        for dx in 0..w {
+            let dst: u64 = ((y + dy) * cw + (x + dx)) * 4u64
+            for c in 0..4u64 { canvas[dst + c] = bg[c] }
+        }
+    }
+}
+// Fail-closed decode mirroring decode_gif_animation: malformed
+// yields None; exhaustion after frame 1 yields it still, plays 1.
+priv fn decode_webp_animation(bytes: [u8], max_edge: u64, budget: GifAnimBudget) -> Option<GifAnimation> {
+    if max_edge == 0u64 || bytes.len() < 12u64 || bytes.len() > budget.max_encoded_bytes || budget.max_frames == 0u64 || budget.max_pixels == 0u64 { return .None }
+    if !std.bytes.eq(bytes[0u64..4u64], b"RIFF") || !std.bytes.eq(bytes[8u64..12u64], b"WEBP") { return .None }
+    let riff_size: u64 = std.bytes.load_u32_le(bytes, 4u64).to_u64()
+    if riff_size < 4u64 || riff_size + 8u64 > bytes.len() { return .None }
+    let riff_end: u64 = riff_size + 8u64
+    let caps: image.Caps = image.Caps.default()
+    caps.max_pixels = budget.max_pixels
+    let saw_vp8x: bool = false
+    let saw_anim: bool = false
+    let cw: u64 = 0u64
+    let ch: u64 = 0u64
+    let bg: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let loop_count: u64 = 0u64
+    let canvas: Vec<u8> = []
+    let frames: Vec<GifAnimFrame> = []
+    let decoded_bytes: u64 = 0u64
+    let exhausted: bool = false
+    let tw: u32 = 0u32
+    let th: u32 = 0u32
+    let scaled_bytes: u64 = 0u64
+    let at: u64 = 12u64
+    while at < riff_end && !exhausted {
+        let .Some((payload, len, padded)) = wanim_head(bytes, at, riff_end) else { return .None }
+        if wanim_tag(bytes, at, b"VP8X") {
+            if saw_vp8x || len != 10u64 { return .None }
+            saw_vp8x = true
+            let vflags: u64 = bytes[payload].to_u64()
+            if vflags & 0xc1u64 != 0u64 || vflags & 0x02u64 == 0u64 || bytes[payload + 1u64] != 0u8 || bytes[payload + 2u64] != 0u8 || bytes[payload + 3u64] != 0u8 { return .None }
+            cw = wanim_le24(bytes, payload + 4u64) + 1u64
+            ch = wanim_le24(bytes, payload + 7u64) + 1u64
+            if cw * ch > budget.max_pixels { return .None }
+            canvas = Vec.filled(cw * ch * 4u64, 0u8)
+            let target: (u32, u32) = preview_target(cw, ch, max_edge)
+            tw = target.0
+            th = target.1
+            scaled_bytes = tw.to_u64() * th.to_u64() * 4u64
+        } else if wanim_tag(bytes, at, b"ANIM") {
+            if !saw_vp8x || saw_anim || len != 6u64 { return .None }
+            saw_anim = true
+            bg = [bytes[payload + 2u64], bytes[payload + 1u64], bytes[payload], bytes[payload + 3u64]]
+            loop_count = bytes[payload + 4u64].to_u64() | (bytes[payload + 5u64].to_u64() << 8u64)
+        } else if wanim_tag(bytes, at, b"ANMF") {
+            if !saw_vp8x || !saw_anim || len <= 16u64 { return .None }
+            let flags: u64 = bytes[payload + 15u64].to_u64()
+            if flags & 0xfcu64 != 0u64 { return .None }
+            let fx: u64 = wanim_le24(bytes, payload) * 2u64
+            let fy: u64 = wanim_le24(bytes, payload + 3u64) * 2u64
+            let fw: u64 = wanim_le24(bytes, payload + 6u64) + 1u64
+            let fh: u64 = wanim_le24(bytes, payload + 9u64) + 1u64
+            let duration: u64 = wanim_le24(bytes, payload + 12u64)
+            if fw > cw || fh > ch || fx > cw - fw || fy > ch - fh { return .None }
+            if frames.len() >= budget.max_frames || scaled_bytes > budget.max_scaled_bytes || decoded_bytes > budget.max_scaled_bytes - scaled_bytes {
+                exhausted = true
+                break
+            }
+            let frame_end: u64 = payload + len
+            let inner: u64 = payload + 16u64
+            let alpha_at: u64 = 0u64
+            let alpha_len: u64 = 0u64
+            let bits_at: u64 = 0u64
+            let bits_len: u64 = 0u64
+            let bits_tag: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+            while inner < frame_end {
+                let .Some((cpayload, clen, cpadded)) = wanim_head(bytes, inner, frame_end) else { return .None }
+                if bits_len > 0u64 {
+                    let known: bool = wanim_tag(bytes, inner, b"VP8 ") || wanim_tag(bytes, inner, b"VP8L") || wanim_tag(bytes, inner, b"ALPH") || wanim_tag(bytes, inner, b"VP8X") || wanim_tag(bytes, inner, b"ANIM") || wanim_tag(bytes, inner, b"ANMF")
+                    if known { return .None }
+                } else if wanim_tag(bytes, inner, b"ALPH") {
+                    if clen == 0u64 || alpha_len > 0u64 { return .None }
+                    alpha_at = cpayload
+                    alpha_len = clen
+                } else if wanim_tag(bytes, inner, b"VP8L") || wanim_tag(bytes, inner, b"VP8 ") {
+                    if wanim_tag(bytes, inner, b"VP8L") && alpha_len > 0u64 { return .None }
+                    bits_at = cpayload
+                    bits_len = clen
+                    bits_tag = [bytes[inner], bytes[inner + 1u64], bytes[inner + 2u64], bytes[inner + 3u64]]
+                } else {
+                    return .None
+                }
+                inner = cpayload + cpadded
+            }
+            if bits_len == 0u64 { return .None }
+            let still: Vec<u8> = wanim_still(bytes, alpha_at, alpha_len, bits_at, bits_len, bits_tag, fw, fh)
+            let img: image.Image = match try image.decode(still.view_of(), caps) {
+                .Ok(i) => i
+                .Err(_) => return .None
+            }
+            if img.w.to_u64() != fw || img.h.to_u64() != fh || img.pixels.len() != fw * fh * 4u64 { return .None }
+            wanim_compose(mut canvas, cw, fx, fy, fw, fh, img.pixels.view_of(), flags & 2u64 == 0u64)
+            let pixels: Vec<u8> = if tw == cw.to_u32() && th == ch.to_u32() {
+                canvas.clone()
+            } else {
+                let held: Vec<u8> = std.mem.replace(mut canvas, [])
+                let src_img: image.Image = image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: move held }
+                let resized: Vec<u8> = match try image.resize_with_cap(src_img, tw, th, budget.max_pixels) {
+                    .Ok(r) => r.pixels
+                    .Err(_) => return .None
+                }
+                canvas = src_img.pixels
+                resized
+            }
+            decoded_bytes += scaled_bytes
+            frames.push(GifAnimFrame { delay_ms: gif_delay_ms(duration), pixels: pixels })
+            if flags & 1u64 != 0u64 { wanim_fill(mut canvas, cw, fx, fy, fw, fh, bg) }
+        } else if wanim_tag(bytes, at, b"VP8 ") || wanim_tag(bytes, at, b"VP8L") {
+            return .None
+        }
+        at = payload + padded
+    }
+    if !saw_vp8x || !saw_anim || frames.is_empty() { return .None }
+    if exhausted {
+        let first_delay: u64 = frames[0u64].delay_ms
+        let first_pixels: Vec<u8> = std.mem.replace(mut frames[0u64].pixels, [])
+        let first_bytes: u64 = first_pixels.len()
+        let first: GifAnimFrame = GifAnimFrame { delay_ms: first_delay, pixels: move first_pixels }
+        return .Some(GifAnimation { frames: [move first], plays: .Some(1u64), width: tw, height: th, decoded_bytes: first_bytes })
+    }
+    let plays: Option<u64> = if loop_count == 0u64 { .None } else { .Some(loop_count) }
+    .Some(GifAnimation { frames: move frames, plays: plays, width: tw, height: th, decoded_bytes: decoded_bytes })
+}

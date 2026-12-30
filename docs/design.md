@@ -5,19 +5,20 @@ Sigil is a keyboard-driven launcher written in Blood. This file is the contract 
 ## Product and platforms
 
 - Sigil has 11 plugins: Apps, AWS Environments, Calendar, Clipboard History, Dev Tools, Emoji, GIF Search, GitHub, Processes, Quicklinks, and Scripts. The shell also provides built-in items such as Quit Sigil, streamer mode, Settings, updates, and launch at login.
-- macOS 15 or newer on Apple Silicon is the primary platform. Linux is secondary. Debian 12 x64 is the Linux staging floor. Raising that floor needs separate approval.
+- Sigil supports macOS 15 or newer on Apple Silicon. Linux support, CI and packaging are paused. The Linux behavior documented below describes the retained code for future work.
 - Calendar is macOS only. Linux returns no meetings.
 - Linux is X11-native. Wayland shortcuts use the portal. If a Linux grab or portal fails, Sigil loses only the shortcut and manual launch still works. Linux paste is copy-only.
 - On macOS, a failed hotkey registration leaves the panel hidden and Sigil reports the failure.
 
 ## Layout and boundaries
 
-- The Blood workspace is `workspace.blood`, pinned to stock Blood 0.0.28. No Sigil source, build step, or precompiled library uses Rust. The Linux graphics build uses the pinned external `wgpu-native` v29. That library contains Rust, but no Sigil build step compiles Rust.
+- The workspace is `workspace.blood`, pinned to stock Blood 0.0.28.
 - `core` (`sigil_core`) holds the data types, registry, search, frecency, settings schema, and privacy policy. It has no user-interface dependency.
 - `core/store` (`sigil_store`) holds config, history, streamer persistence, and atomic private writes.
-- `shell` (`sigil`) is the only application package that draws windows. It wires plugins, executes effects, owns hotkeys and config, and hosts Settings.
+- `shell` (`sigil`) owns the two program entry points, window drawing and headless rendering. It depends on the runtime and shared services. It has no plugin package dependencies and cannot read private instance or frame storage.
+- The root package (`runtime`) compiles `app/`, `plugins/dispatch/` and the `plugins/<name>/runtime/` adapters together. `app/` owns the application loop, worker lifetimes, effect execution, window state, hotkeys, config and Settings. The shell supplies the draw callback. Only tests in the runtime depend on the shell, to exercise real rendering.
 - `host` (`sigil_host`) holds narrow C and Objective-C bindings for platform calls. `https` (`sigil_https`) holds the provider-facing transport contract and its live layer. `message` (`sigil_message`) holds encrypted-text operations over a pinned reference age library. It is not a plugin: it registers no commands, publishes no items, and owns no catalog slot.
-- Each plugin lives in `plugins/<name>` and returns data, never drawn elements. A plugin writes only its own catalog slot. The registry merges catalogs at search time.
+- Each plugin lives in `plugins/<name>/`. Its `model/` is a separate Blood package returning data, never drawn elements. Its `runtime/` owns the live adapter, including plugin-specific jobs, settings decoding, input handlers and synthetic fixture builders. A plugin writes only its own catalog slot. The core registry merges catalogs at search time.
 - Keep platform and library calls behind host services. Add a thin native binding only for a capability that stock Blood lacks. Record the reason in `host/NOTICE`. Unsupported capabilities fail closed with the existing HUD or error text.
 - The shell consumes prebuilt asset data under `assets`. The app does not regenerate artwork on every build.
 
@@ -112,6 +113,16 @@ The core ranking types are `Query`, `Hit { item, stratum, score }`, and `Stratum
 - At a fixed window size, short and long entries keep the same preview bounds and metadata position, masked or not. Overflow scrolls inside the preview, images scale to fit, and the layout reserves room for four metadata rows.
 
 ## Plugins
+
+### Adding a plugin
+
+Built-in plugins use compile-time metadata and explicit typed dispatch. Registration reserves a catalog slot and describes Settings. The adapter controls when the slot becomes active and what it publishes.
+
+1. Put the model, manifest, optional settings schema and tests in `plugins/<name>/model/`. Add its package to `workspace.blood` and the root `package.blood`, granting only the capabilities it uses.
+2. In `plugins/dispatch/registration.blood`, add a `registration(id)` case and include the same ID in `registrations()` in worker slot order. Use the manifest ID. Set `settings_order` for a sidebar page, `switch_only` for a section that accepts only `enabled`, and `default_enabled: false` for opt-in plugins. Settings omits the switch when it matches the registered default. Keep manifest and schema factories free of I/O.
+3. For a catalog whose actions use built-in effects such as Copy, add a typed request in `worker_protocol.blood`. Send it from `configure_sessions` in `config.blood` at startup and on reconfiguration. In `worker.blood`, route it to an adapter in `plugins/<name>/runtime/` under `namespace runtime`. Call `manifest_toggle` to enable or retire the slot and `worker_publish` with the ready host on success. The shared launcher already handles effect activation. See the Apps enable → search → Copy Path → disable test in `app/worker_tests.blood`.
+4. Add state, hotkey routing, custom activation and reply handlers in `plugins/dispatch/` only as needed. Keep host and generation checks in the adapter. Register new native service groups in `services.blood`. A dedicated concurrent worker needs lifetime wiring in `app/live.blood`. Plugins using existing views and effects require no changes in `shell/`.
+5. Test the adapter beside its implementation. For new screens, register synthetic scenes in `app/fixtures/` and keep plugin-specific setup in the adapter. Run `python3 scripts/check-plugin-boundary.py`, the registration tests and the workspace checks.
 
 ### Apps
 
@@ -251,7 +262,7 @@ The core ranking types are `Query`, `Hit { item, stratum, score }`, and `Stratum
 
 ## Updates and releases
 
-- The version source is `shell/build_identity.blood`. `sigil --version` prints the version before the app starts.
+- The version source is `app/build_identity.blood`. `sigil --version` prints the version before the app starts.
 - Checks start 10 seconds after launch, then repeat hourly on stable and every ten minutes on dev. A feed 404 means no release exists yet. Failures retry after one minute, doubling to an hour. `check = false` in `[updates]` stops automatic checks and leaves manual checks available. Debug builds, fixtures, headless scenes, and `SIGIL_DISABLE_UPDATES=1` skip all checks.
 - A failed check or download preserves the last offer. Starting a restart takes the staged offer, so a failed restart does not restore it, and a fresh fetch is rescheduled instead.
 - On macOS, script installs prefer a writable, free `/Applications/Sigil.app`, otherwise `~/Applications/Sigil.app`. The installer never prompts for administrator rights and never knowingly overwrites an unrelated app. Updates are per-account: Sigil updates itself only when its path matches the account's install receipt, and self-updates stay at that path. Rerunning the installer may migrate a validated, receipt-backed `~/Applications/Sigil.app` to `/Applications/Sigil.app` with no duplicate and no overwrite; settings are preserved, the receipt updates, Launch at Login is restored if it was on, and a failure rolls back. Older downloads install in place. Other copies point at the release page.

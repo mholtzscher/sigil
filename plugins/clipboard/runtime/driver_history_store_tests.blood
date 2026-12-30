@@ -1,0 +1,176 @@
+namespace runtime
+
+// Synthetic driver history-store tests: literal JSON lines through
+// handle_history_store_event over a TempDir marked home, driving
+// the real sigil_clipboard.HistoryStore with ClipboardCodec.Live.
+// The database is the stable $HOME/clipboard/history.sqlite3 under
+// that TempDir only; no app, clipboard, or service is touched.
+
+priv fn drvhs_decode(text: str) -> HistoryStoreOutput {
+    match try std.json.decode<HistoryStoreOutput>(text) {
+        .Ok(out) => out
+        .Err(_) => HistoryStoreOutput {
+            error: .Some("undecodable")
+            steps: []
+        }
+    }
+}
+
+priv fn drvhs_use_home(home: str) -> () needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+    std.sys.Env.Test.set("HOME", home)
+    std.sys.Env.Test.set("SIGIL_BLOOD_DRIVER", "/tmp/sigil-driver-bin/driver")
+}
+
+priv fn drvhs_repeated(piece: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push(piece)
+    }
+    out
+}
+
+test "driver history-store captures persist across lines" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, sigil_clipboard.SqliteSys, ClipboardCodec.Live, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-driver-histstore-basic")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        drvhs_use_home(home)?
+        let line1: str = "{\"event\":\"history-store\",\"now\":1000,\"actions\":[{\"op\":\"capture\",\"text\":\"alpha\",\"now\":1000},{\"op\":\"capture\",\"text\":\"beta\",\"now\":1001}]}"
+        let out1: HistoryStoreOutput = drvhs_decode(handle_history_store_event(line1))
+        assert out1.error.is_none()
+        assert out1.steps.len() == 3u64
+        assert out1.steps[0u64].private == false
+        assert out1.steps[0u64].saved.len() == 0u64
+        assert out1.steps[0u64].temporary.len() == 0u64
+        assert out1.steps[1u64].saved.len() == 1u64
+        assert out1.steps[1u64].saved[0u64].text == .Some("alpha")
+        assert out1.steps[1u64].saved[0u64].used == 1000i64
+        assert out1.steps[2u64].saved.len() == 2u64
+        assert out1.steps[2u64].saved[0u64].text == .Some("beta")
+        assert out1.steps[2u64].saved[0u64].used == 1001i64
+        assert out1.steps[2u64].saved[1u64].text == .Some("alpha")
+        assert out1.steps[2u64].saved[0u64].id != out1.steps[2u64].saved[1u64].id
+        assert std.sys.Fs.exists(std.path.join(home, "clipboard/history.sqlite3"))?
+        let out2: HistoryStoreOutput = drvhs_decode(handle_history_store_event("{\"event\":\"history-store\",\"actions\":[]}"))
+        assert out2.error.is_none()
+        assert out2.steps.len() == 1u64
+        assert out2.steps[0u64].saved.len() == 2u64
+        assert out2.steps[0u64].saved[0u64].text == .Some("beta")
+        assert out2.steps[0u64].saved[1u64].text == .Some("alpha")
+        assert out2.steps[0u64].saved[1u64].used == 1000i64
+    }
+}
+
+test "driver history-store toggle is absolute and concealed captures drop" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, sigil_clipboard.SqliteSys, ClipboardCodec.Live, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-driver-histstore-toggle")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        drvhs_use_home(home)?
+        let line: str = "{\"event\":\"history-store\",\"now\":1000,\"actions\":[{\"op\":\"capture\",\"text\":\"pub\",\"now\":1000},{\"op\":\"toggle\",\"value\":true,\"now\":1001},{\"op\":\"capture\",\"text\":\"secret\",\"html\":\"<b>secret</b>\",\"source\":\"com.example\",\"now\":1002},{\"op\":\"capture\",\"text\":\"hidden\",\"concealed\":true,\"now\":1003},{\"op\":\"toggle\",\"value\":false,\"now\":1004}]}"
+        let out: HistoryStoreOutput = drvhs_decode(handle_history_store_event(line))
+        assert out.error.is_none()
+        assert out.steps.len() == 6u64
+        assert out.steps[1u64].saved.len() == 1u64
+        assert out.steps[1u64].saved[0u64].text == .Some("pub")
+        assert out.steps[2u64].private
+        assert out.steps[2u64].saved.len() == 1u64
+        assert out.steps[2u64].temporary.len() == 0u64
+        assert out.steps[3u64].temporary.len() == 1u64
+        assert out.steps[3u64].temporary[0u64].text == .Some("secret")
+        assert out.steps[3u64].temporary[0u64].used == 1002i64
+        assert out.steps[3u64].temporary[0u64].id.len() > 0u64
+        assert out.steps[3u64].saved[0u64].used == 1000i64
+        assert out.steps[4u64].temporary.len() == 1u64
+        assert out.steps[5u64].private == false
+        assert out.steps[5u64].temporary.len() == 0u64
+        assert out.steps[5u64].saved.len() == 1u64
+        assert out.steps[5u64].saved[0u64].text == .Some("pub")
+        let rich: HistoryStoreOutput = drvhs_decode(handle_history_store_event("{\"event\":\"history-store\",\"actions\":[{\"op\":\"capture\",\"text\":\"rich\",\"html\":\"<b>rich</b>\",\"source\":\"com.example\",\"now\":2000}]}"))
+        assert rich.error.is_none()
+        assert rich.steps[1u64].saved.len() == 2u64
+        assert rich.steps[1u64].saved[0u64].text == .Some("rich")
+        assert rich.steps[1u64].saved[0u64].used == 2000i64
+    }
+}
+
+test "driver history-store bump delete prune and clear by exact id" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, sigil_clipboard.SqliteSys, ClipboardCodec.Live, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-driver-histstore-ops")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        drvhs_use_home(home)?
+        let seeded: HistoryStoreOutput = drvhs_decode(handle_history_store_event("{\"event\":\"history-store\",\"actions\":[{\"op\":\"capture\",\"text\":\"aa\",\"now\":1000},{\"op\":\"capture\",\"text\":\"bb\",\"now\":2000}]}"))
+        assert seeded.error.is_none()
+        assert seeded.steps[2u64].saved.len() == 2u64
+        let bb_id: str = seeded.steps[2u64].saved[0u64].id.clone()
+        let aa_id: str = seeded.steps[2u64].saved[1u64].id.clone()
+        let bump_line: str = "{\"event\":\"history-store\",\"actions\":[{\"op\":\"bump\",\"id\":\"$aa_id\",\"now\":3000},{\"op\":\"bump\",\"id\":\"999\",\"now\":3001}]}"
+        let bumped: HistoryStoreOutput = drvhs_decode(handle_history_store_event(bump_line))
+        assert bumped.error.is_none()
+        assert bumped.steps[1u64].saved.len() == 2u64
+        assert bumped.steps[1u64].saved[0u64].id == aa_id
+        assert bumped.steps[1u64].saved[0u64].used == 3000i64
+        assert bumped.steps[1u64].saved[1u64].id == bb_id
+        assert bumped.steps[2u64].saved[0u64].used == 3000i64
+        let delete_line: str = "{\"event\":\"history-store\",\"actions\":[{\"op\":\"delete\",\"id\":\"$bb_id\"}]}"
+        let deleted: HistoryStoreOutput = drvhs_decode(handle_history_store_event(delete_line))
+        assert deleted.error.is_none()
+        assert deleted.steps[1u64].saved.len() == 1u64
+        assert deleted.steps[1u64].saved[0u64].id == aa_id
+        let pruned: HistoryStoreOutput = drvhs_decode(handle_history_store_event("{\"event\":\"history-store\",\"now\":3000,\"max_age_days\":1,\"actions\":[{\"op\":\"prune\",\"now\":90000}]}"))
+        assert pruned.error.is_none()
+        assert pruned.steps.len() == 2u64
+        assert pruned.steps[0u64].saved.len() == 1u64
+        assert pruned.steps[1u64].saved.len() == 0u64
+        let cleared: HistoryStoreOutput = drvhs_decode(handle_history_store_event("{\"event\":\"history-store\",\"actions\":[{\"op\":\"capture\",\"text\":\"cc\",\"now\":100000},{\"op\":\"capture\",\"text\":\"dd\",\"now\":100001},{\"op\":\"clear\",\"now\":100002}]}"))
+        assert cleared.error.is_none()
+        assert cleared.steps[2u64].saved.len() == 2u64
+        assert cleared.steps[3u64].saved.len() == 0u64
+        assert cleared.steps[3u64].temporary.len() == 0u64
+    }
+}
+
+test "driver history-store gate malformed and symlink failures are generic" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, sigil_clipboard.SqliteSys, ClipboardCodec.Live, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-driver-histstore-gate")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        drvhs_use_home(home)?
+        let generic: str = "{\"error\":\"malformed history-store request\",\"steps\":[]}"
+        let valid: str = "{\"event\":\"history-store\",\"actions\":[]}"
+        let bad: str = handle_history_store_event("not json CANARYSECRET")
+        assert bad == generic
+        assert !bad.contains("CANARYSECRET")
+        assert handle_history_store_event("{\"event\":\"other\",\"actions\":[]}") == generic
+        assert handle_history_store_event("{\"event\":\"history-store\",\"actions\":[{\"op\":\"bogus\"}]}") == generic
+        assert handle_history_store_event("{\"event\":\"history-store\",\"actions\":[{\"op\":\"bump\",\"now\":1}]}") == generic
+        let long_text: str = drvhs_repeated("a", 1025u64)
+        let long_line: str = "{\"event\":\"history-store\",\"actions\":[{\"op\":\"capture\",\"text\":\"$long_text\",\"now\":1}]}"
+        assert handle_history_store_event(long_line) == generic
+        let many: str = "{\"event\":\"history-store\",\"actions\":["
+        for _ in 0..33u64 {
+            many.push("{\"op\":\"capture\",\"text\":\"x\",\"now\":1},")
+        }
+        many.push("]}")
+        assert handle_history_store_event(many) == generic
+        assert !std.sys.Fs.exists(std.path.join(home, "clipboard/history.sqlite3"))?
+        std.sys.Env.Test.set("SIGIL_BLOOD_DRIVER", "relative/driver")
+        assert handle_history_store_event(valid) == generic
+        std.sys.Env.Test.set("SIGIL_BLOOD_DRIVER", "/tmp/sigil-driver-bin/driver")
+        std.sys.Fs.remove(std.path.join(home, ".sigil-fixture"))?
+        assert handle_history_store_event(valid) == generic
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let victim: str = std.path.join(home, "victim")
+        std.sys.Fs.make_dir_all(victim)?
+        std.sys.Fs.symlink(victim, std.path.join(home, "clipboard"))?
+        assert handle_history_store_event(valid) == generic
+        assert !std.sys.Fs.exists(std.path.join(victim, "history.sqlite3"))?
+        std.sys.Fs.remove(std.path.join(home, "clipboard"))?
+        let ok: HistoryStoreOutput = drvhs_decode(handle_history_store_event(valid))
+        assert ok.error.is_none()
+        assert ok.steps.len() == 1u64
+        assert std.sys.Fs.exists(std.path.join(home, "clipboard/history.sqlite3"))?
+    }
+}

@@ -1,0 +1,164 @@
+namespace runtime
+
+// Capture the destination when the panel opens, not when an async
+// download finishes. Reopening cancels older paste requests before
+// they can overwrite the clipboard or dismiss the new panel.
+
+priv const CLIPBOARD_PASTE_DELAY_NS: u64 = 60000000u64
+
+@derive(Copy, Eq)
+pub enum ClipboardWriteOutcome {
+    Copied { revision: u64 }
+    Empty
+    Failed
+}
+
+@derive(Copy, Eq)
+pub enum ClipboardPasteResult {
+    Posted { revision: u64 }
+    CopiedOnly { revision: u64 }
+    NoTarget { revision: u64 }
+    Empty
+    Failed
+}
+
+priv fn clipboard_is_empty(clip: sigil_core.launcher.Clip) -> bool {
+    clip.text.is_none() && clip.html.is_none() && clip.image_png.is_none() && clip.files.is_empty() && clip.url.is_none() && clip.custom.is_empty()
+}
+
+/// Capture the exact external destination at panel show and
+/// invalidate any paste ticket from an earlier showing.
+pub fn Panel.clipboard_capture_target(mut p: Panel) needs { sigil_host.Clipboard } {
+    p.paste_ticket = .None
+    p.clipboard_target_seq += 1u64
+    p.clipboard_target_pid = sigil_host.frontmost_pid()
+}
+
+priv fn clipboard_write_inner(mut p: Panel, clip: sigil_core.launcher.Clip) -> ClipboardWriteOutcome needs { sigil_host.Clipboard } {
+    if clipboard_is_empty(clip) {
+        return .Empty
+    }
+    match sigil_host.write_clip(clip) {
+        .Some(revision) => {
+            p.own_clipboard_revision = revision
+            .Copied { revision: revision }
+        }
+        .None => .Failed
+    }
+}
+
+/// Copy executor: a newer copy supersedes any pending paste.
+pub fn Panel.clipboard_copy(mut p: Panel, clip: sigil_core.launcher.Clip) -> ClipboardWriteOutcome needs { sigil_host.Clipboard } {
+    p.paste_ticket = .None
+    clipboard_write_inner(mut p, clip)
+}
+
+/// Paste executor: write the clip, then (target present and
+/// trusted right now, prompting at most once per run on this
+/// explicit Paste) ticket the guarded keystroke for 60 ms out on
+/// the caller's (runner) clock. No captured target is a plain
+/// Copied outcome, never an Accessibility prompt.
+pub fn Panel.clipboard_paste(mut p: Panel, clip: sigil_core.launcher.Clip, now_ns: u64) -> ClipboardPasteResult needs { sigil_host.Clipboard } {
+    p.paste_ticket = .None
+    match clipboard_write_inner(mut p, clip) {
+        .Copied { revision } => {
+            let target: i32 = p.clipboard_target_pid
+            if target <= 0i32 {
+                return .NoTarget { revision: revision }
+            }
+            if !sigil_host.ax_trusted(false) {
+                if !p.clipboard_prompted {
+                    p.clipboard_prompted = true
+                    sigil_host.ax_trusted(true)
+                }
+                return .CopiedOnly { revision: revision }
+            }
+            p.paste_ticket = .Some(ClipboardPasteTicket {
+                seq: p.clipboard_target_seq
+                pid: target
+                revision: revision
+                due_ns: now_ns + CLIPBOARD_PASTE_DELAY_NS
+            })
+            .Posted { revision: revision }
+        }
+        .Empty => .Empty
+        .Failed => .Failed
+    }
+}
+
+/// The pending paste deadline for one-shot scheduling, if any.
+pub fn clipboard_paste_deadline(s: Panel) -> Option<u64> {
+    match s.paste_ticket {
+        .Some(ticket) => .Some(ticket.due_ns),
+        .None => .None
+    }
+}
+
+/// Fire a due paste ticket once. The ticket is consumed either
+/// way; it posts only when the capture generation, destination,
+/// and clipboard revision all still match and trust still holds
+/// (post_paste rechecks natively as well).
+pub fn Panel.clipboard_paste_fire(mut p: Panel, now_ns: u64) -> bool needs { sigil_host.Clipboard } {
+    let .Some(ticket) = p.paste_ticket else { return false }
+    if now_ns < ticket.due_ns {
+        return false
+    }
+    p.paste_ticket = .None
+    if ticket.seq != p.clipboard_target_seq {
+        return false
+    }
+    if sigil_host.frontmost_pid() != ticket.pid {
+        return false
+    }
+    if sigil_host.change_count() != ticket.revision {
+        return false
+    }
+    if !sigil_host.ax_trusted(false) {
+        return false
+    }
+    sigil_host.post_paste(ticket.pid, ticket.revision)
+}
+
+priv fn clipboard_copy_effect(mut r: ui.app.Runner<WinId, Msg>, mut p: Panel, move clip: sigil_core.launcher.Clip) needs { sigil_host.Clipboard, ui.WindowHost } {
+    let now_ns: u64 = std.perf.now_ns()
+    match p.clipboard_copy(clip) {
+        .Copied { revision: _r } => copy_feedback(mut p, .Copied, now_ns),
+        .Empty => copy_feedback(mut p, .NoText, now_ns),
+        .Failed => copy_feedback(mut p, .Failed, now_ns),
+    }
+    wipe_clip(move clip)
+}
+
+priv fn clipboard_feedback_effect(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move effect: Option<sigil_core.launcher.Effect>) -> bool needs { ui.WindowHost, sigil_host.Clipboard } {
+    match move effect {
+        .Some(.Copy(clip)) => {
+            clipboard_copy_effect(mut r, mut s, move clip)
+            true
+        }
+        .Some(.Hud(title)) => {
+            feedback(mut s, title, false, std.perf.now_ns())
+            true
+        }
+        .Some(.Paste(clip)) => {
+            clipboard_paste_effect(mut r, mut s, move clip)
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn clipboard_paste_effect(mut r: ui.app.Runner<WinId, Msg>, mut p: Panel, move clip: sigil_core.launcher.Clip) needs { sigil_host.Clipboard, ui.WindowHost } {
+    // The runner schedules keystrokes; expire_hud uses the perf clock.
+    let now_ns: u64 = std.perf.now_ns()
+    match p.clipboard_paste(clip, r.now_ns()) {
+        .Posted { revision: _r } => {
+            hide_panel(mut p)
+            hide_host(mut r)
+        }
+        .CopiedOnly { revision: _r } => feedback(mut p, "Copied — grant Accessibility to paste", false, now_ns),
+        .NoTarget { revision: _r } => copy_feedback(mut p, .Copied, now_ns),
+        .Empty => copy_feedback(mut p, .NoText, now_ns),
+        .Failed => copy_feedback(mut p, .Failed, now_ns),
+    }
+    wipe_clip(move clip)
+}

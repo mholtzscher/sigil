@@ -1,0 +1,1049 @@
+namespace runtime
+
+// Plugin field drafts through the real Preferences transitions and
+// the save_preference bridge over synthetic TempDir configs (the
+// shared BindingHost fake is provided but these saves never bind).
+// Store-level shapes stay in settings_store_tests; these cover
+// draft persistence, stable list row identity, stale tickets, and
+// Enter/blur/navigation interaction.
+
+priv fn draft_of(p: Preferences, key: str) -> PluginFieldDraft {
+    for d in p.plugin_drafts {
+        if d.key == key {
+            return d.clone()
+        }
+    }
+    PluginFieldDraft { plugin: "", key: "", revision: 0u64, saved_revision: 0u64, text: "", rows: [], next_row: 1u64, kind: .Text }
+}
+
+priv fn row_texts(d: PluginFieldDraft) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in d.rows {
+        out.push(r.text.clone())
+    }
+    out
+}
+
+// The seeded config file half of the bridge setup below; the
+// Preferences bridge, provider fake, and Bindings stay explicit
+// at each call site.
+priv fn seeded_bridge(seed: str) -> SeededConfig needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { sigil_store.Error, sigil_store.ConfigError, std.sys.IoError } {
+    seeded_config("sigil-plugin-fields", "config.toml", seed)?
+}
+
+test "github integer blur commits, resets the draft, and keeps siblings" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let bridge = seeded_bridge("# keep\n[plugins.github]\ntoken='fallback'\norgs=['old']\nrefresh_minutes=15\n")?
+        defer seeded_close(move bridge)
+        let path: str = bridge.path.clone()
+        let p: Preferences = open_bridge(bridge.path, "# keep\n[plugins.github]\ntoken='fallback'\norgs=['old']\nrefresh_minutes=15\n", bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        let _ = Preferences.handle(mut p, .Page(.Plugin("github")))
+        assert Preferences.handle(mut p, .PluginFieldText { plugin: "github", key: "refresh_minutes", text: "45" }) == .None
+        let d0: PluginFieldDraft = draft_of(p, "refresh_minutes")
+        assert d0.text == "45"
+        assert d0.revision == 1u64
+        assert d0.saved_revision == 0u64
+        assert p.active_field == .Some(ActiveField { plugin: "github", key: "refresh_minutes", row: .None })
+        let intent: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "refresh_minutes", row: .None })
+        assert intent == .Some(EditIntent.PluginField { plugin: "github", key: "refresh_minutes", revision: 1u64 })
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        match p.config.github_settings() {
+            .Some(s) => {
+                assert s.refresh_minutes == 45u64
+                assert s.token == .Some("fallback")
+                assert s.orgs == ["old"]
+            }
+            .None => assert false
+        }
+        let disk: str = disk_text(path)
+        assert disk.contains("# keep")
+        assert disk.contains("fallback")
+        assert disk.contains("45")
+        let d1: PluginFieldDraft = draft_of(p, "refresh_minutes")
+        assert d1.text == "45"
+        assert d1.revision == 1u64
+        assert d1.saved_revision == 1u64
+        assert Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "refresh_minutes", row: .None }) == .None
+    }
+}
+
+test "github integer invalid and out of range keep the draft, write nothing" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let bridge = seeded_bridge("[plugins.github]\nrefresh_minutes=20\n")?
+        defer seeded_close(move bridge)
+        let path: str = bridge.path.clone()
+        let p: Preferences = open_bridge(bridge.path, "[plugins.github]\nrefresh_minutes=20\n", bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "github", key: "refresh_minutes", text: "abc" })
+        let intent: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldSubmit { plugin: "github", key: "refresh_minutes" })
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i) == false
+            .None => assert false
+        }
+        assert p.error == .Some(FieldError { key: "github.refresh_minutes", message: "Enter a whole number." })
+        assert draft_of(p, "refresh_minutes").text == "abc"
+        assert disk_text(path) == "[plugins.github]\nrefresh_minutes=20\n"
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "github", key: "refresh_minutes", text: "4" })
+        let intent2: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "refresh_minutes", row: .None })
+        match move intent2 {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i) == false
+            .None => assert false
+        }
+        assert p.error == .Some(FieldError { key: "github.refresh_minutes", message: "Enter a value between 5 and 1440" })
+        assert disk_text(path) == "[plugins.github]\nrefresh_minutes=20\n"
+        match p.config.github_settings() {
+            .Some(s) => assert s.refresh_minutes == 20u64
+            .None => assert false
+        }
+    }
+}
+
+test "github list rows keep stable identity across add, edit and remove-commit" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let bridge = seeded_bridge("[plugins.github]\norgs=['a', 'b']\nrefresh_minutes=20\n")?
+        defer seeded_close(move bridge)
+        let p: Preferences = open_bridge(bridge.path, "[plugins.github]\norgs=['a', 'b']\nrefresh_minutes=20\n", bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        assert Preferences.handle(mut p, .PluginFieldFocus { plugin: "github", key: "orgs", row: .Some(1u64) }) == .None
+        let d0: PluginFieldDraft = draft_of(p, "orgs")
+        assert p.active_field == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(1u64) })
+        assert row_texts(d0) == ["a", "b"]
+        assert Preferences.handle(mut p, .PluginListAdd { plugin: "github", key: "orgs" }) == .None
+        let d1: PluginFieldDraft = draft_of(p, "orgs")
+        assert p.active_field == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(3u64) })
+        assert d1.rows.len() == 3u64
+        assert d1.rows[2u64].text == ""
+        let _ = Preferences.handle(mut p, .PluginListRowText { plugin: "github", key: "orgs", row: 3u64, text: "c" })
+        let _ = Preferences.handle(mut p, .PluginListRowText { plugin: "github", key: "orgs", row: 1u64, text: "a2" })
+        let removed: Option<EditIntent> = Preferences.handle(mut p, .PluginListRemove { plugin: "github", key: "orgs", row: 2u64 })
+        match move removed {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        match p.config.github_settings() {
+            .Some(s) => {
+                assert s.orgs == ["a2", "c"]
+                assert s.refresh_minutes == 20u64
+            }
+            .None => assert false
+        }
+        let d2: PluginFieldDraft = draft_of(p, "orgs")
+        assert row_texts(d2) == ["a2", "c"]
+        assert d2.rows[0u64].id == 1u64
+        assert d2.rows[1u64].id == 3u64
+        let saved_revision: u64 = d2.revision
+        assert d2.saved_revision == saved_revision
+        let _ = Preferences.handle(mut p, .PluginListAdd { plugin: "github", key: "orgs" })
+        let d3: PluginFieldDraft = draft_of(p, "orgs")
+        assert d3.rows.len() == 3u64
+        assert d3.rows[2u64].text == ""
+        assert p.active_field == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(d3.rows[2u64].id) })
+        let new_id: u64 = d3.rows[2u64].id
+        assert Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "orgs", row: .Some(new_id) }) == .None
+        let _ = Preferences.handle(mut p, .PluginListRowText { plugin: "github", key: "orgs", row: new_id, text: "d" })
+        let blur: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "orgs", row: .Some(new_id) })
+        match move blur {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        match p.config.github_settings() {
+            .Some(s) => assert s.orgs == ["a2", "c", "d"]
+            .None => assert false
+        }
+    }
+}
+
+test "github stale tickets, Enter plus blur, and navigation never double-save or clobber" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let bridge = seeded_bridge("[plugins.github]\norgs=['keep']\nrefresh_minutes=15\n")?
+        defer seeded_close(move bridge)
+        let path: str = bridge.path.clone()
+        let p: Preferences = open_bridge(bridge.path, "[plugins.github]\norgs=['keep']\nrefresh_minutes=15\n", bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "github", key: "refresh_minutes", text: "30" })
+        let enter: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldSubmit { plugin: "github", key: "refresh_minutes" })
+        let blur: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "refresh_minutes", row: .None })
+        assert enter == blur
+        let _ = Preferences.handle(mut p, .Page(.General))
+        match move enter {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.page == .General
+        let after_enter: str = disk_text(path)
+        match move blur {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i) == false
+            .None => assert false
+        }
+        assert disk_text(path) == after_enter
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "github", key: "refresh_minutes", text: "60" })
+        let stale: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "refresh_minutes", row: .None })
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "github", key: "refresh_minutes", text: "90" })
+        let _ = Preferences.handle(mut p, .PluginListAdd { plugin: "github", key: "orgs" })
+        let orgs_draft: PluginFieldDraft = draft_of(p, "orgs")
+        let _ = Preferences.handle(mut p, .PluginListRowText { plugin: "github", key: "orgs", row: orgs_draft.rows[1u64].id, text: "zzz" })
+        match move stale {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i) == false
+            .None => assert false
+        }
+        assert disk_text(path) == after_enter
+        assert draft_of(p, "refresh_minutes").text == "90"
+        let fresh: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "refresh_minutes", row: .None })
+        match move fresh {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert disk_text(path).contains("90")
+        assert disk_text(path).contains("zzz") == false
+        assert row_texts(draft_of(p, "orgs")) == ["keep", "zzz"]
+        match p.config.github_settings() {
+            .Some(s) => {
+                assert s.refresh_minutes == 90u64
+                assert s.orgs == ["keep"]
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "click across list rows: old blur ticket drains without stranding the target row" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let bridge = seeded_bridge("[plugins.github]\norgs=['a', 'b']\nrefresh_minutes=20\n")?
+        defer seeded_close(move bridge)
+        let p: Preferences = open_bridge(bridge.path, "[plugins.github]\norgs=['a', 'b']\nrefresh_minutes=20\n", bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        let _ = Preferences.handle(mut p, .PluginFieldFocus { plugin: "github", key: "orgs", row: .Some(1u64) })
+        assert p.active_field == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(1u64) })
+        let _ = Preferences.handle(mut p, .PluginListRowText { plugin: "github", key: "orgs", row: 1u64, text: "a2" })
+        let blur: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "orgs", row: .Some(1u64) })
+        assert p.active_field == .None
+        let _ = Preferences.handle(mut p, .PluginFieldFocus { plugin: "github", key: "orgs", row: .Some(2u64) })
+        assert p.active_field == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(2u64) })
+        match move blur {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        let d: PluginFieldDraft = draft_of(p, "orgs")
+        assert d.rows.len() == 2u64
+        assert d.rows[0u64].id == 1u64
+        assert d.rows[1u64].id == 2u64
+        assert row_texts(d) == ["a2", "b"]
+        assert p.active_field == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(2u64) })
+        assert p.active_field == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(2u64) })
+        let _ = Preferences.handle(mut p, .PluginListRowText { plugin: "github", key: "orgs", row: 2u64, text: "b2" })
+        let blur2: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "orgs", row: .Some(2u64) })
+        match move blur2 {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        match p.config.github_settings() {
+            .Some(s) => assert s.orgs == ["a2", "b2"]
+            .None => assert false
+        }
+    }
+}
+
+test "blur then Add in the same batch: drain preserves the new empty focused row" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let bridge = seeded_bridge("[plugins.github]\norgs=['x']\n")?
+        defer seeded_close(move bridge)
+        let p: Preferences = open_bridge(bridge.path, "[plugins.github]\norgs=['x']\n", bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        let _ = Preferences.handle(mut p, .PluginListRowText { plugin: "github", key: "orgs", row: 1u64, text: "x2" })
+        let blur: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "orgs", row: .Some(1u64) })
+        let _ = Preferences.handle(mut p, .PluginListAdd { plugin: "github", key: "orgs" })
+        match move blur {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        let d: PluginFieldDraft = draft_of(p, "orgs")
+        assert d.rows.len() == 2u64
+        assert d.rows[0u64].id == 1u64
+        assert d.rows[1u64].id == 2u64
+        assert row_texts(d) == ["x2", ""]
+        assert p.active_field == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(2u64) })
+        assert p.active_field == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(2u64) })
+        match p.config.github_settings() {
+            .Some(s) => assert s.orgs == ["x2"]
+            .None => assert false
+        }
+        let _ = Preferences.handle(mut p, .PluginListRowText { plugin: "github", key: "orgs", row: 2u64, text: "y" })
+        let blur2: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "orgs", row: .Some(2u64) })
+        match move blur2 {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        match p.config.github_settings() {
+            .Some(s) => assert s.orgs == ["x2", "y"]
+            .None => assert false
+        }
+    }
+}
+
+test "active integer identity, page changes, and missing rows never disturb drafts" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let bridge = seeded_bridge("[plugins.github]\norgs=['a']\nrefresh_minutes=15\n")?
+        defer seeded_close(move bridge)
+        let path: str = bridge.path.clone()
+        let p: Preferences = open_bridge(bridge.path, "[plugins.github]\norgs=['a']\nrefresh_minutes=15\n", bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        assert draft_of(p, "refresh_minutes").text == "15"
+        let _ = Preferences.handle(mut p, .PluginFieldFocus { plugin: "github", key: "refresh_minutes", row: .None })
+        assert p.active_field == .Some(ActiveField { plugin: "github", key: "refresh_minutes", row: .None })
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "github", key: "refresh_minutes", text: "33" })
+        let blur: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "refresh_minutes", row: .None })
+        assert p.active_field == .None
+        let _ = Preferences.handle(mut p, .Page(.Plugin("github")))
+        let _ = Preferences.handle(mut p, .Page(.General))
+        match move blur {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert disk_text(path).contains("33")
+        let d: PluginFieldDraft = draft_of(p, "refresh_minutes")
+        assert d.revision == 1u64
+        assert d.saved_revision == 1u64
+        let _ = Preferences.handle(mut p, .PluginFieldFocus { plugin: "github", key: "orgs", row: .Some(1u64) })
+        let _ = Preferences.handle(mut p, .PluginListRowText { plugin: "github", key: "orgs", row: 999u64, text: "nope" })
+        let _ = Preferences.handle(mut p, .PluginFieldFocus { plugin: "github", key: "orgs", row: .Some(999u64) })
+        assert Preferences.handle(mut p, .PluginListRemove { plugin: "github", key: "orgs", row: 999u64 }) == .None
+        assert Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "orgs", row: .Some(999u64) }) == .None
+        let orgs: PluginFieldDraft = draft_of(p, "orgs")
+        assert orgs.revision == 0u64
+        assert row_texts(orgs) == ["a"]
+        assert p.active_field == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(1u64) })
+        assert p.active_field == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(1u64) })
+        assert disk_text(path).contains("nope") == false
+    }
+}
+
+test "kind mismatched field messages are rejected and Page clears only focus" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-plugin-fields-kinds")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[plugins.github]\norgs=['a']\nrefresh_minutes=15\n", dir)?
+        let b: Bindings = Bindings.new(0u64)
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "github", key: "orgs", text: "nope" })
+        assert draft_of(p, "orgs").revision == 0u64
+        assert p.active_field == .None
+        let _ = Preferences.handle(mut p, .PluginListRowText { plugin: "github", key: "refresh_minutes", row: 1u64, text: "99" })
+        assert draft_of(p, "refresh_minutes").revision == 0u64
+        assert draft_of(p, "refresh_minutes").text == "15"
+        assert p.active_field == .None
+        let _ = Preferences.handle(mut p, .PluginFieldFocus { plugin: "github", key: "refresh_minutes", row: .Some(1u64) })
+        assert p.active_field == .None
+        let _ = Preferences.handle(mut p, .PluginFieldFocus { plugin: "github", key: "orgs", row: .None })
+        assert p.active_field == .None
+        let _ = Preferences.handle(mut p, .PluginFieldFocus { plugin: "github", key: "orgs", row: .Some(1u64) })
+        assert p.active_field == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(1u64) })
+        let _ = Preferences.handle(mut p, .PluginListRowText { plugin: "github", key: "orgs", row: 1u64, text: "a2" })
+        let blur: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "orgs", row: .Some(1u64) })
+        let _ = Preferences.handle(mut p, .PluginFieldFocus { plugin: "github", key: "orgs", row: .Some(1u64) })
+        assert p.active_field == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(1u64) })
+        let _ = Preferences.handle(mut p, .Page(.General))
+        assert p.active_field == .None
+        assert draft_of(p, "orgs").revision == 1u64
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        match move blur {
+            .Some(i) => assert save_preference(mut p, mut b, file, i)
+            .None => assert false
+        }
+        match p.config.github_settings() {
+            .Some(s) => assert s.orgs == ["a2"]
+            .None => assert false
+        }
+    }
+}
+
+test "aws validated edits save, invalid refuses inline, empty removes the key" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let bridge = seeded_bridge("[plugins.aws]\nstart_url='https://acme.awsapps.com/start'\nregion='us-east-1'\ndefault_console_region='eu-west-1'\n")?
+        defer seeded_close(move bridge)
+        let path: str = bridge.path.clone()
+        let p: Preferences = open_bridge(bridge.path, "[plugins.aws]\nstart_url='https://acme.awsapps.com/start'\nregion='us-east-1'\ndefault_console_region='eu-west-1'\n", bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        assert draft_of(p, "start_url").text == "https://acme.awsapps.com/start"
+        assert draft_of(p, "region").text == "us-east-1"
+        assert draft_of(p, "default_console_region").text == "eu-west-1"
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "aws", key: "region", text: "ap-south-1" })
+        let blur: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "aws", key: "region", row: .None })
+        match move blur {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        match p.config.aws_settings() {
+            .Some(s) => assert s.r#region == .Some("ap-south-1")
+            .None => assert false
+        }
+        let before: str = disk_text(path)
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "aws", key: "region", text: "US-EAST-1" })
+        let bad: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "aws", key: "region", row: .None })
+        match move bad {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i) == false
+            .None => assert false
+        }
+        assert p.error == .Some(FieldError { key: "aws.region", message: "Enter an AWS region such as us-east-1." })
+        assert draft_of(p, "region").text == "US-EAST-1"
+        assert disk_text(path) == before
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "aws", key: "region", text: "" })
+        let cleared: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "aws", key: "region", row: .None })
+        match move cleared {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        match p.config.aws_settings() {
+            .Some(s) => {
+                assert s.r#region == .None
+                assert s.start_url == .Some("https://acme.awsapps.com/start")
+                assert s.default_console_region == .Some("eu-west-1")
+            }
+            .None => assert false
+        }
+        assert disk_text(path).contains("ap-south-1") == false
+    }
+}
+
+test "gif choice saves immediately, secret sibling survives, locale and cache validate" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let bridge = seeded_bridge("[plugins.gif]\napi_key='synthetic-key'\ncontent_filter='medium'\nlocale='US'\ncache_max_mb=200\n")?
+        defer seeded_close(move bridge)
+        let path: str = bridge.path.clone()
+        let p: Preferences = open_bridge(bridge.path, "[plugins.gif]\napi_key='synthetic-key'\ncontent_filter='medium'\nlocale='US'\ncache_max_mb=200\n", bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        assert draft_of(p, "api_key").plugin == ""
+        let choice_draft: PluginFieldDraft = draft_of(p, "content_filter")
+        assert choice_draft.text == "medium"
+        match choice_draft.kind.clone() {
+            .Choice(_) => {}
+            _ => assert false
+        }
+        let picked: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldText { plugin: "gif", key: "content_filter", text: "high" })
+        assert picked == .Some(EditIntent.PluginField { plugin: "gif", key: "content_filter", revision: 1u64 })
+        match move picked {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        match p.config.gif_settings() {
+            .Some(s) => {
+                assert s.content_filter == .High
+                assert s.api_key == .Some("synthetic-key")
+            }
+            .None => assert false
+        }
+        assert disk_text(path).contains("synthetic-key")
+        let before: str = disk_text(path)
+        let bad_pick: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldText { plugin: "gif", key: "content_filter", text: "extreme" })
+        match move bad_pick {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i) == false
+            .None => assert false
+        }
+        assert p.error == .Some(FieldError { key: "gif.content_filter", message: "Choose an available option" })
+        assert disk_text(path) == before
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "gif", key: "locale", text: "fra" })
+        let bad_locale: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "gif", key: "locale", row: .None })
+        match move bad_locale {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i) == false
+            .None => assert false
+        }
+        assert p.error == .Some(FieldError { key: "gif.locale", message: "Enter two ASCII letters for the locale or leave it empty." })
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "gif", key: "locale", text: "fr" })
+        let locale: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "gif", key: "locale", row: .None })
+        match move locale {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "gif", key: "cache_max_mb", text: "-1" })
+        let bad_cache: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "gif", key: "cache_max_mb", row: .None })
+        match move bad_cache {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i) == false
+            .None => assert false
+        }
+        match p.error.clone() {
+            .Some(e) => {
+                assert e.key == "gif.cache_max_mb"
+                assert e.message.starts_with("Enter a value between 0 and")
+            }
+            .None => assert false
+        }
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "gif", key: "cache_max_mb", text: "50" })
+        let cache: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "gif", key: "cache_max_mb", row: .None })
+        match move cache {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        match p.config.gif_settings() {
+            .Some(s) => {
+                assert s.locale == .Some("fr")
+                assert s.cache_max_mb == 50u64
+                assert s.api_key == .Some("synthetic-key")
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "aws disabled broken section repairs through a valid save and stays disabled" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let bridge = seeded_bridge("[plugins.aws]\nenabled=false\nstart_url='http://bad.example/start'\nregion='us-east-1'\n")?
+        defer seeded_close(move bridge)
+        let path: str = bridge.path.clone()
+        let p: Preferences = open_bridge(bridge.path, "[plugins.aws]\nenabled=false\nstart_url='http://bad.example/start'\nregion='us-east-1'\n", bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        assert p.config.switch_on("aws") == false
+        assert p.config.enabled("aws") == false
+        assert p.config.section_errors.lookup("aws").is_some()
+        assert draft_of(p, "start_url").text == ""
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "aws", key: "start_url", text: "https://acme.awsapps.com/start" })
+        let blur: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "aws", key: "start_url", row: .None })
+        match move blur {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        assert p.config.section_errors.lookup("aws").is_some() == false
+        assert p.config.switch_on("aws") == false
+        assert p.config.enabled("aws") == false
+        match p.config.aws_settings() {
+            .Some(s) => {
+                assert s.start_url == .Some("https://acme.awsapps.com/start")
+                assert s.r#region == .None
+            }
+            .None => assert false
+        }
+        assert disk_text(path).contains("enabled")
+    }
+}
+
+test "raw trailing-slash start_url shows in the draft while the portal normalizes" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-plugin-fields-raw")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[plugins.aws]\nstart_url='https://acme.awsapps.com/start/'\nregion='us-east-1'\n[plugins.github]\ntoken='synthetic-token'\norgs=['keep']\n[plugins.gif]\napi_key='synthetic-key'\n", dir)?
+        let b: Bindings = Bindings.new(0u64)
+        assert draft_of(p, "start_url").text == "https://acme.awsapps.com/start/"
+        match p.config.aws_settings() {
+            .Some(s) => {
+                assert s.start_url == .Some("https://acme.awsapps.com/start")
+                match sigil_aws.Settings.portal(s) {
+                    .Some(portal) => assert portal.start_url == "https://acme.awsapps.com/start"
+                    .None => assert false
+                }
+            }
+            .None => assert false
+        }
+        assert p.plugin_drafts.len() == 23u64
+        assert draft_of(p, "token").plugin == ""
+        assert draft_of(p, "api_key").plugin == ""
+        for d in p.plugin_drafts {
+            assert d.text.contains("synthetic") == false
+            for r in d.rows {
+                assert r.text.contains("synthetic") == false
+            }
+        }
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "aws", key: "region", text: "" })
+        let blur: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "aws", key: "region", row: .None })
+        match move blur {
+            .Some(i) => assert save_preference(mut p, mut b, file, i)
+            .None => assert false
+        }
+        assert draft_of(p, "region").text == ""
+        match p.config.aws_settings() {
+            .Some(s) => {
+                assert s.r#region == .None
+                assert s.start_url == .Some("https://acme.awsapps.com/start")
+            }
+            .None => assert false
+        }
+        assert draft_of(p, "start_url").text == "https://acme.awsapps.com/start/"
+    }
+}
+
+test "calendar reminder draft defaults, reflects a saved choice, and tickets a new option" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-plugin-fields-calendar")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[plugins.calendar]\nenabled=true\nreminder_seconds='120'\n", dir)?
+        let d0: PluginFieldDraft = draft_of(p, "reminder_seconds")
+        assert d0.plugin == "calendar"
+        assert d0.text == "120"
+        assert d0.revision == 0u64
+        assert d0.saved_revision == 0u64
+        match d0.kind.clone() {
+            .Choice(_) => {}
+            _ => assert false
+        }
+        assert p.config.calendar_reminder_seconds == .Some(120u64)
+        assert Preferences.handle(mut p, .PluginFieldSubmit { plugin: "calendar", key: "reminder_seconds" }) == .None
+        assert Preferences.handle(mut p, .PluginFieldBlur { plugin: "calendar", key: "reminder_seconds", row: .None }) == .None
+        let picked: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldText { plugin: "calendar", key: "reminder_seconds", text: "300" })
+        assert picked == .Some(EditIntent.PluginField { plugin: "calendar", key: "reminder_seconds", revision: 1u64 })
+        let d1: PluginFieldDraft = draft_of(p, "reminder_seconds")
+        assert d1.text == "300"
+        assert d1.revision == 1u64
+        assert d1.saved_revision == 0u64
+        assert p.active_field == .Some(ActiveField { plugin: "calendar", key: "reminder_seconds", row: .None })
+        let p2: Preferences = open_bridge(std.path.join(dir, "default.toml"), "", dir)?
+        let dd: PluginFieldDraft = draft_of(p2, "reminder_seconds")
+        assert dd.plugin == "calendar"
+        assert dd.text == "60"
+        assert dd.revision == dd.saved_revision
+        assert p2.config.calendar_reminder_seconds == .Some(60u64)
+        assert plugin_schema("calendar").fields.len() == 1u64
+        assert plugin_schema("unknown-plugin").fields.len() == 0u64
+        assert plugin_schema("gif").fields.len() > 0u64
+        assert Preferences.handle(mut p2, .PluginFieldText { plugin: "unknown-plugin", key: "reminder_seconds", text: "300" }) == .None
+        assert draft_of(p2, "reminder_seconds").text == "60"
+    }
+}
+
+test "calendar reminder draft falls back to the default for a broken section" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-plugin-fields-calendar-broken")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[plugins.calendar]\nreminder_seconds='45'\n", dir)?
+        assert p.config.section_errors.lookup("calendar").is_some()
+        assert p.config.calendar_reminder_seconds == .Some(60u64)
+        let d: PluginFieldDraft = draft_of(p, "reminder_seconds")
+        assert d.plugin == "calendar"
+        assert d.text == "60"
+        assert d.revision == 0u64
+        assert d.saved_revision == 0u64
+        match d.kind.clone() {
+            .Choice(_) => {}
+            _ => assert false
+        }
+    }
+}
+
+test "emoji skin tone draft picks save explicitly including the default and refuse bad values" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let bridge = seeded_bridge("# keep\n[plugins.emoji]\nskin_tone='medium-dark'\n")?
+        defer seeded_close(move bridge)
+        let path: str = bridge.path.clone()
+        let p: Preferences = open_bridge(bridge.path, "# keep\n[plugins.emoji]\nskin_tone='medium-dark'\n", bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        let d0: PluginFieldDraft = draft_of(p, "skin_tone")
+        assert d0.plugin == "emoji"
+        assert d0.text == "medium-dark"
+        match d0.kind.clone() {
+            .Choice(_) => {}
+            _ => assert false
+        }
+        assert p.config.emoji_tone == sigil_emoji.SkinTone.MediumDark
+        let picked: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldText { plugin: "emoji", key: "skin_tone", text: "dark" })
+        assert picked == .Some(EditIntent.PluginField { plugin: "emoji", key: "skin_tone", revision: 1u64 })
+        match move picked {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.config.emoji_tone == sigil_emoji.SkinTone.Dark
+        assert disk_text(path).contains("\"dark\"")
+        let before: str = disk_text(path)
+        let bad_pick: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldText { plugin: "emoji", key: "skin_tone", text: "canary-tone" })
+        match move bad_pick {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i) == false
+            .None => assert false
+        }
+        assert p.error == .Some(FieldError { key: "emoji.skin_tone", message: "Choose an available option" })
+        assert disk_text(path) == before
+        let default_pick: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldText { plugin: "emoji", key: "skin_tone", text: "default" })
+        match move default_pick {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        assert p.config.emoji_tone == sigil_emoji.SkinTone.Default
+        assert draft_of(p, "skin_tone").text == "default"
+        assert disk_text(path).contains("\"default\"")
+        assert Config.parse(disk_text(path)).emoji_tone == sigil_emoji.SkinTone.Default
+    }
+}
+
+test "scripts extra_dirs draft edits, saves, reloads, and resets to the default" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let bridge = seeded_bridge("# keep\n[plugins.scripts]\nextra_dirs=['~/tools', ' spaced ']\n")?
+        defer seeded_close(move bridge)
+        let dir: str = bridge.dir.clone()
+        let path: str = bridge.path.clone()
+        let p: Preferences = open_bridge(bridge.path, "# keep\n[plugins.scripts]\nextra_dirs=['~/tools', ' spaced ']\n", bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        let d0: PluginFieldDraft = draft_of(p, "extra_dirs")
+        assert d0.plugin == "scripts"
+        assert d0.key == "extra_dirs"
+        match d0.kind.clone() {
+            .List => {}
+            _ => assert false
+        }
+        assert row_texts(d0) == ["~/tools", " spaced "]
+        match p.config.scripts() {
+            .Some(s) => assert s.extra_dirs == ["~/tools", " spaced "]
+            .None => assert false
+        }
+        assert Preferences.handle(mut p, .PluginListAdd { plugin: "scripts", key: "extra_dirs" }) == .None
+        let d1: PluginFieldDraft = draft_of(p, "extra_dirs")
+        assert d1.rows.len() == 3u64
+        assert d1.rows[2u64].text == ""
+        let new_row: u64 = d1.rows[2u64].id
+        let _ = Preferences.handle(mut p, .PluginListRowText { plugin: "scripts", key: "extra_dirs", row: new_row, text: "~/more" })
+        let intent: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "scripts", key: "extra_dirs", row: .Some(new_row) })
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        match p.config.scripts() {
+            .Some(s) => assert s.extra_dirs == ["~/tools", " spaced ", "~/more"]
+            .None => assert false
+        }
+        let disk: str = disk_text(path)
+        assert disk.contains("# keep")
+        assert disk.contains("~/more")
+        assert disk.contains(" spaced ")
+        match Config.parse(disk_text(path)).scripts() {
+            .Some(s) => assert s.extra_dirs == ["~/tools", " spaced ", "~/more"]
+            .None => assert false
+        }
+        let d2: PluginFieldDraft = draft_of(p, "extra_dirs")
+        assert row_texts(d2) == ["~/tools", " spaced ", "~/more"]
+        assert d2.saved_revision == d2.revision
+        for r in d2.rows {
+            let _ = Preferences.handle(mut p, .PluginListRowText { plugin: "scripts", key: "extra_dirs", row: r.id, text: "" })
+        }
+        let reset: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "scripts", key: "extra_dirs", row: .Some(1u64) })
+        match move reset {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        assert disk_text(path).contains("extra_dirs") == false
+        match p.config.scripts() {
+            .Some(s) => assert s == sigil_scripts.Settings.default()
+            .None => assert false
+        }
+        match Config.parse(disk_text(path)).scripts() {
+            .Some(s) => assert s == sigil_scripts.Settings.default()
+            .None => assert false
+        }
+        let p2: Preferences = Preferences.new(Config.parse(disk_text(path)), settings_manifests(), dir, SystemToggles {})
+        assert row_texts(draft_of(p2, "extra_dirs")) == []
+    }
+}
+test "clipboard drafts edit numbers and list rows, save, reload and reset" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let bridge = seeded_bridge("# keep\n[plugins.clipboard]\nmax_age_days=5\nignore_apps=['a']\n")?
+        defer seeded_close(move bridge)
+        let path: str = bridge.path.clone()
+        let p: Preferences = open_bridge(bridge.path, "# keep\n[plugins.clipboard]\nmax_age_days=5\nignore_apps=['a']\n", bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        let d0: PluginFieldDraft = draft_of(p, "max_age_days")
+        assert d0.plugin == "clipboard"
+        match d0.kind.clone() {
+            .Number { integer, .. } => assert integer == true
+            _ => assert false
+        }
+        assert d0.text == "5"
+        assert row_texts(draft_of(p, "ignore_apps")) == ["a"]
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "clipboard", key: "max_age_days", text: "7" })
+        let intent: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "clipboard", key: "max_age_days", row: .None })
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        match p.config.clipboard() {
+            .Some(s) => assert s.max_age_days == 7u64
+            .None => assert false
+        }
+        assert draft_of(p, "max_age_days").text == "7"
+        assert Preferences.handle(mut p, .PluginListAdd { plugin: "clipboard", key: "ignore_apps" }) == .None
+        let new_row: u64 = draft_of(p, "ignore_apps").rows[1u64].id
+        let _ = Preferences.handle(mut p, .PluginListRowText { plugin: "clipboard", key: "ignore_apps", row: new_row, text: "b" })
+        let intent2: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "clipboard", key: "ignore_apps", row: .Some(new_row) })
+        match move intent2 {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        match Config.parse(disk_text(path)).clipboard() {
+            .Some(s) => {
+                assert s.max_age_days == 7u64
+                assert s.ignore_apps == ["a", "b"]
+            }
+            .None => assert false
+        }
+        assert disk_text(path).contains("# keep")
+        for r in draft_of(p, "ignore_apps").rows {
+            let _ = Preferences.handle(mut p, .PluginListRowText { plugin: "clipboard", key: "ignore_apps", row: r.id, text: "" })
+        }
+        let reset: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "clipboard", key: "ignore_apps", row: .Some(1u64) })
+        match move reset {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        assert disk_text(path).contains("ignore_apps") == false
+        match Config.parse(disk_text(path)).clipboard() {
+            .Some(s) => assert s.ignore_apps == []
+            .None => assert false
+        }
+    }
+}
+
+test "devtools drafts expose toggles and the file path, save and reset the path" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let bridge = seeded_bridge("# keep\n[plugins.devtools]\njwt=false\nssh_key_path='/keys/a'\n")?
+        defer seeded_close(move bridge)
+        let path: str = bridge.path.clone()
+        let p: Preferences = open_bridge(bridge.path, "# keep\n[plugins.devtools]\njwt=false\nssh_key_path='/keys/a'\n", bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        assert plugin_schema("devtools").fields.len() == 9u64
+        assert plugin_schema("clipboard").fields.len() == 3u64
+        match plugin_schema("devtools").fields[8u64].kind.clone() {
+            .File => assert true
+            _ => assert false
+        }
+        assert draft_of(p, "ssh_passphrase").plugin == ""
+        let dj: PluginFieldDraft = draft_of(p, "jwt")
+        assert dj.plugin == "devtools"
+        match dj.kind.clone() {
+            .Toggle => assert true
+            _ => assert false
+        }
+        assert dj.text == "false"
+        let dk: PluginFieldDraft = draft_of(p, "ssh_key_path")
+        match dk.kind.clone() {
+            .File => assert true
+            _ => assert false
+        }
+        assert dk.text == "/keys/a"
+        let intent: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldText { plugin: "devtools", key: "jwt", text: "true" })
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        match p.config.devtools() {
+            .Some(s) => {
+                assert s.jwt == true
+                assert s.ssh_key_path == "/keys/a"
+            }
+            .None => assert false
+        }
+        assert draft_of(p, "jwt").text == "true"
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "devtools", key: "ssh_key_path", text: "/keys/b" })
+        let intent2: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "devtools", key: "ssh_key_path", row: .None })
+        match move intent2 {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        match Config.parse(disk_text(path)).devtools() {
+            .Some(s) => assert s.ssh_key_path == "/keys/b"
+            .None => assert false
+        }
+        assert disk_text(path).contains("# keep")
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "devtools", key: "ssh_key_path", text: "" })
+        let reset: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldBlur { plugin: "devtools", key: "ssh_key_path", row: .None })
+        match move reset {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        assert disk_text(path).contains("ssh_key_path") == false
+        match Config.parse(disk_text(path)).devtools() {
+            .Some(s) => assert s.ssh_key_path == "~/.ssh/id_ed25519"
+            .None => assert false
+        }
+        assert draft_of(p, "ssh_key_path").text == "~/.ssh/id_ed25519"
+    }
+}
+test "plugin browse: begin fences re-entry, taken chosen saves at once, replay is stale" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let bridge = seeded_bridge("# keep\n[plugins.devtools]\nssh_key_path='/keys/a'\n")?
+        defer seeded_close(move bridge)
+        let path: str = bridge.path.clone()
+        let p: Preferences = open_bridge(bridge.path, "# keep\n[plugins.devtools]\nssh_key_path='/keys/a'\n", bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        let _ = Preferences.handle(mut p, .Page(.Plugin("devtools")))
+        assert Preferences.handle(mut p, .PluginBrowse { plugin: "devtools", key: "ssh_key_path" }) == .None
+        assert Preferences.handle(mut p, .PluginBrowse { plugin: "devtools", key: "ssh_key_path" }) == .None
+        let req: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        assert req.plugin == "devtools"
+        assert req.key == "ssh_key_path"
+        assert req.start_directory == "/keys"
+        assert req.revision == draft_of(p, "ssh_key_path").revision
+        assert p.take_plugin_browse().is_none()
+        let intent: Option<EditIntent> = p.complete_plugin_browse(req, .Chosen("/keys/b"))
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, bridge.file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        match p.config.devtools() {
+            .Some(s) => assert s.ssh_key_path == "/keys/b"
+            .None => assert false
+        }
+        assert disk_text(path).contains("/keys/b")
+        assert disk_text(path).contains("# keep")
+        assert p.complete_plugin_browse(req, .Chosen("/keys/c")).is_none()
+        assert draft_of(p, "ssh_key_path").text == "/keys/b"
+    }
+}
+
+priv fn browse_begin(mut p: Preferences) {
+    let _ = Preferences.handle(mut p, .PluginBrowse { plugin: "devtools", key: "ssh_key_path" })
+}
+
+test "plugin browse fences: stale edit, left page, superseded, cancel, unavailable, empty" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-plugin-browse-fences")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[plugins.devtools]\nssh_key_path='/keys/a'\n", dir)?
+        let _ = Preferences.handle(mut p, .Page(.Plugin("devtools")))
+        browse_begin(mut p)
+        let stale: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "devtools", key: "ssh_key_path", text: "/keys/edited" })
+        assert p.complete_plugin_browse(stale, .Chosen("/keys/b")).is_none()
+        assert draft_of(p, "ssh_key_path").text == "/keys/edited"
+        browse_begin(mut p)
+        let left: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        let _ = Preferences.handle(mut p, .Page(.General))
+        assert p.complete_plugin_browse(left, .Chosen("/keys/nope")).is_none()
+        assert draft_of(p, "ssh_key_path").text == "/keys/edited"
+        let _ = Preferences.handle(mut p, .Page(.Plugin("devtools")))
+        assert p.complete_plugin_browse(left, .Cancelled).is_none()
+        assert draft_of(p, "ssh_key_path").text == "/keys/edited"
+        assert p.error == .None
+        browse_begin(mut p)
+        let first: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        browse_begin(mut p)
+        let second: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        assert p.complete_plugin_browse(first, .Chosen("/keys/a2")).is_none()
+        assert p.complete_plugin_browse(second, .Cancelled).is_none()
+        assert p.complete_plugin_browse(second, .Chosen("/keys/b2")).is_none()
+        assert draft_of(p, "ssh_key_path").text == "/keys/edited"
+        browse_begin(mut p)
+        let unavail: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        assert p.complete_plugin_browse(unavail, .Unavailable).is_none()
+        assert p.error == .Some(FieldError { key: "devtools.ssh_key_path", message: "The file picker is unavailable. Type the path instead." })
+        assert draft_of(p, "ssh_key_path").text == "/keys/edited"
+        browse_begin(mut p)
+        let empty: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        assert p.complete_plugin_browse(empty, .Chosen("")).is_none()
+        assert p.error == .Some(FieldError { key: "devtools.ssh_key_path", message: "Chosen path is not valid text. Type the path instead." })
+        assert draft_of(p, "ssh_key_path").text == "/keys/edited"
+        let p2: Preferences = open_bridge(std.path.join(dir, "second.toml"), "[plugins.devtools]\n", dir)?
+        let _ = Preferences.handle(mut p2, .Page(.Plugin("devtools")))
+        let _ = Preferences.handle(mut p2, .PluginBrowse { plugin: "devtools", key: "ssh_key_path" })
+        match p2.take_plugin_browse() {
+            .Some(r) => assert r.start_directory == "~/.ssh"
+            .None => assert false
+        }
+    }
+}
+test "browse taken, then page left and returned: the old answer is stale" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-plugin-browse-left")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[plugins.devtools]\nssh_key_path='/keys/a'\n", dir)?
+        let _ = Preferences.handle(mut p, .Page(.Plugin("devtools")))
+        browse_begin(mut p)
+        let req: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        let _ = Preferences.handle(mut p, .Page(.General))
+        let _ = Preferences.handle(mut p, .Page(.Plugin("devtools")))
+        assert p.complete_plugin_browse(req, .Chosen("/keys/b")).is_none()
+        assert draft_of(p, "ssh_key_path").text == "/keys/a"
+        assert p.error == .None
+    }
+}

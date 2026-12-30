@@ -1,0 +1,124 @@
+namespace runtime
+
+// Synthetic-clock scheduler tests over hand-built ScriptFiles: no
+// timers, workers, processes or files are touched. Guarantees: scan
+// gating follows the Rust 30 s boundary (exactly 30 s still
+// blocked) with no overlap; newly armed inline entries are due
+// immediately; one running job per revision; unchanged rescans
+// preserve deadlines and running jobs; replacing a file during its
+// job retires the stale timer so the old revision cannot finish.
+
+priv fn sched_host() -> sigil_core.launcher.Host {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    match sigil_core.launcher.Registry.begin_start(mut reg, sigil_scripts.manifest(), true) {
+        .Ok(.Some(host)) => host
+        .Ok(.None) => {
+            assert false
+            sched_host()
+        }
+        .Err(_) => {
+            assert false
+            sched_host()
+        }
+    }
+}
+
+priv fn sched_script(path: str, text: str, fingerprint_byte: u8, inode: u64) -> ScriptFile {
+    let .Ok(header) = sigil_scripts.Header.parse(text) else { assert false }
+    ScriptFile { path: path.clone(), header: header, stamp: Stamp { dev: 7u64, inode: inode, inode_hi: 0u64, mtime: std.time.Timestamp { ns: 1000i64 }, len: 42u64 }, fingerprint: Vec.filled<u8>(32u64, fingerprint_byte) }
+}
+
+priv fn sched_inline_text(refresh_secs: str) -> str {
+    "# @sigil.title T\n# @sigil.mode inline\n# @sigil.refreshTime $refresh_secs\nbody\n"
+}
+
+test "scan gate allows startup, blocks overlap, and honors the 30s boundary" {
+    let session = ScriptSession.new(sched_host())
+    assert session.finish_scan([], 999u64) == false
+    assert session.start_scan(1000u64)
+    assert session.start_scan(2000u64) == false
+    let _started: bool = session.finish_scan([], 5000u64)
+    assert session.start_scan(5000u64 + 30000000000u64) == false
+    assert session.start_scan(5000u64 + 30000000001u64)
+    let _again: bool = session.finish_scan([], 40000000000u64)
+    assert session.start_scan(40000000000u64 + 29999999999u64) == false
+    assert session.start_scan(40000000000u64 + 30000000001u64)
+}
+
+test "finish_scan arms inline due immediately and finish reschedules from completion" {
+    let session = ScriptSession.new(sched_host())
+    let text: str = sched_inline_text("10s")
+    assert session.start_scan(1000u64)
+    assert session.finish_scan([sched_script("/scripts/i", text, 1u8, 10u64)], 1000u64)
+    assert session.due() == .Some(1000u64)
+    assert session.claim_due(999u64).is_none()
+    let .Some((file, revision)) = session.claim_due(1000u64) else { assert false }
+    assert file.path == "/scripts/i"
+    assert session.due() == .None
+    assert session.claim_due(2000u64).is_none()
+    assert session.finish_inline("/scripts/i", revision + 9u64, "nope", 5000u64) == false
+    assert session.finish_inline("/scripts/i", revision, "hello", 5000u64)
+    assert session.due() == .Some(5000u64 + 10000000000u64)
+    let items: Vec<sigil_core.launcher.Item> = session.catalog.items()
+    assert items[0].subtitle == .Some("hello")
+    assert session.finish_inline("/scripts/i", revision, "twice", 6000u64) == false
+}
+
+test "unchanged rescan preserves deadlines and the running job" {
+    let session = ScriptSession.new(sched_host())
+    let text: str = sched_inline_text("10s")
+    assert session.start_scan(1000u64)
+    let _s1: bool = session.finish_scan([sched_script("/scripts/i", text, 1u8, 10u64)], 1000u64)
+    let .Some((_file, revision)) = session.claim_due(1000u64) else { assert false }
+    assert session.finish_inline("/scripts/i", revision, "line", 5000u64)
+    let deadline: u64 = 5000u64 + 10000000000u64
+    assert session.start_scan(30000001001u64)
+    assert session.finish_scan([sched_script("/scripts/i", text, 1u8, 10u64)], 30000001001u64) == false
+    assert session.catalog.items()[0].subtitle == .Some("line")
+    assert session.due() == .Some(deadline)
+    let .Some((_claimed, again)) = session.claim_due(deadline) else { assert false }
+    assert again == revision
+    assert session.start_scan(60000001002u64)
+    let _s2: bool = session.finish_scan([sched_script("/scripts/i", text, 1u8, 10u64)], 60000001002u64)
+    assert session.due() == .None
+    assert session.claim_due(deadline + 100u64).is_none()
+}
+
+test "replacing a file during its job retires the stale timer" {
+    let session = ScriptSession.new(sched_host())
+    let text: str = sched_inline_text("10s")
+    assert session.start_scan(1000u64)
+    let _s1: bool = session.finish_scan([sched_script("/scripts/i", text, 1u8, 10u64)], 1000u64)
+    let .Some((_file, revision)) = session.claim_due(1000u64) else { assert false }
+    assert session.replace_file("/scripts/i", revision + 9u64, .Some(sched_script("/scripts/i", text, 2u8, 10u64))) == false
+    assert session.replace_file("/scripts/i", revision, .Some(sched_script("/scripts/other", text, 2u8, 10u64))) == false
+    assert session.replace_file("/scripts/i", revision, .Some(sched_script("/scripts/i", text, 2u8, 10u64)))
+    assert session.finish_inline("/scripts/i", revision, "stale", 2000u64) == false
+    assert session.due() == .None
+    assert session.start_scan(30000001001u64)
+    assert session.finish_scan([sched_script("/scripts/i", text, 2u8, 10u64)], 30000001001u64) == false
+    assert session.due() == .Some(30000001001u64)
+    let .Some((_next, fresh_revision)) = session.claim_due(30000001001u64) else { assert false }
+    assert fresh_revision > revision
+    assert session.replace_file("/scripts/i", fresh_revision, .None)
+    assert session.finish_inline("/scripts/i", fresh_revision, "gone", 4000u64) == false
+    assert session.catalog.items().is_empty()
+}
+
+test "due returns the minimum deadline and claim_due takes it first" {
+    let session = ScriptSession.new(sched_host())
+    let text_a: str = sched_inline_text("30s")
+    let text_b: str = sched_inline_text("10s")
+    assert session.start_scan(0u64)
+    let _s1: bool = session.finish_scan([sched_script("/scripts/a", text_a, 1u8, 10u64), sched_script("/scripts/b", text_b, 2u8, 20u64)], 0u64)
+    let .Some((first, _rev_a)) = session.claim_due(0u64) else { assert false }
+    assert first.path == "/scripts/a"
+    assert session.finish_inline("/scripts/a", _rev_a, "a-line", 100u64)
+    let .Some((second, rev_b)) = session.claim_due(0u64) else { assert false }
+    assert second.path == "/scripts/b"
+    assert session.finish_inline("/scripts/b", rev_b, "b-line", 200u64)
+    assert session.due() == .Some(200u64 + 10000000000u64)
+    let .Some((third, _rev_b2)) = session.claim_due(200u64 + 10000000000u64) else { assert false }
+    assert third.path == "/scripts/b"
+    assert session.due() == .Some(100u64 + 30000000000u64)
+}

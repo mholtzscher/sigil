@@ -1,0 +1,228 @@
+namespace runtime
+
+// Menu/reopen/login policy over sigil_host.Desktop directly. Reserved
+// ids at or above RESERVED_ID_LOW (bindings.blood) route menu and
+// reopen posts through the Hotkey inbox path; menu_action maps a
+// delivered id back. For run_live's integrator: watch_launch before
+// runner init, install_desktop once the host handle exists,
+// teardown_desktop before releasing it.
+
+pub const MENU_SHOW_ID: u32 = 0x70000001u32
+pub const MENU_SETTINGS_ID: u32 = 0x70000002u32
+pub const MENU_REVEAL_ID: u32 = 0x70000003u32
+pub const MENU_QUIT_ID: u32 = 0x70000004u32
+pub const MENU_REOPEN_ID: u32 = 0x70000005u32
+
+@derive(Copy, Eq, Show)
+pub enum MenuAction {
+    Show
+    OpenSettings
+    Reveal
+    Quit
+    Reopen
+}
+
+pub fn menu_action(id: u32) -> Option<MenuAction> {
+    match id {
+        MENU_SHOW_ID => .Some(.Show)
+        MENU_SETTINGS_ID => .Some(.OpenSettings)
+        MENU_REVEAL_ID => .Some(.Reveal)
+        MENU_QUIT_ID => .Some(.Quit)
+        MENU_REOPEN_ID => .Some(.Reopen)
+        _ => .None
+    }
+}
+
+// Show title with glyphs for the live main spec, as Rune's tray did;
+// plain when no main binding is live.
+pub fn show_title_for(spec: Option<str>) -> str {
+    match spec {
+        .Some(s) => "Show Sigil — ${shortcut_glyphs(s)}"
+        .None => "Show Sigil"
+    }
+}
+
+pub fn show_title(b: Bindings) -> str {
+    show_title_for(b.main_spec())
+}
+
+// Staged tray icon: shell/assets/icon/sigil.png placed as sigil.png
+// in the asset root. None when the running path cannot be resolved.
+pub fn tray_icon_path() -> Option<str> needs { sigil_host.Desktop } {
+    let .Some(exe) = running_path() else { return .None }
+    let .Some(root) = asset_root_for_executable(exe) else { return .None }
+    .Some(std.path.join(root, "sigil.png"))
+}
+
+priv fn bundled() -> bool needs { sigil_host.Desktop } {
+    match running_path() {
+        .Some(p) => match asset_root_for_executable(p) {
+            .Some(root) => root.ends_with("Contents/Resources/assets")
+            .None => false
+        }
+        .None => false
+    }
+}
+
+// Login state as Rune's LoginItemStatus. Host code 4 (unavailable)
+// splits on bundled-ness: unbundled is Rune's NotFound, bundled-but-
+// refused is Unsupported. A bare dev executable is never offered:
+// login_state/set_login return Unsupported without any login call.
+@derive(Copy, Eq, Show)
+pub enum LoginState {
+    Enabled
+    Disabled
+    RequiresApproval
+    NotFound
+    Unsupported
+}
+
+pub fn LoginState.from_code(code: u32, bundled: bool) -> LoginState {
+    match code {
+        0u32 => .NotFound
+        1u32 => .Disabled
+        2u32 => .RequiresApproval
+        3u32 => .Enabled
+        _ => if bundled { .Unsupported } else { .NotFound }
+    }
+}
+
+pub fn LoginState.enabled(s: LoginState) -> bool {
+    s == .Enabled
+}
+
+pub fn LoginState.supported(s: LoginState) -> bool {
+    s != .Unsupported
+}
+
+pub fn login_state() -> LoginState needs { sigil_host.Desktop } {
+    if !bundled() {
+        return .Unsupported
+    }
+    LoginState.from_code(sigil_host.Desktop.login_status(), true)
+}
+
+pub fn set_login(enabled: bool) -> LoginState needs { sigil_host.Desktop } {
+    if !bundled() {
+        return .Unsupported
+    }
+    LoginState.from_code(sigil_host.Desktop.login_set(enabled), true)
+}
+
+// install.sh's helper: only the exact [--installer-login, verb] shape
+// acts; any other shape carrying the flag is a usage error in run_*.
+@derive(Copy, Eq)
+pub enum InstallerLoginRequest {
+    NotRequested
+    Malformed
+    Status
+    Enable
+    Disable
+}
+
+pub fn installer_login_request(args: [str]) -> InstallerLoginRequest {
+    let found: bool = false
+    for arg in args {
+        if arg == "--installer-login" {
+            found = true
+        }
+    }
+    if !found {
+        return .NotRequested
+    }
+    if args.len() != 2u64 || args[0] != "--installer-login" {
+        return .Malformed
+    }
+    match args[1] {
+        "status" => .Status
+        "enable" => .Enable
+        "disable" => .Disable
+        _ => .Malformed
+    }
+}
+
+// The one state mapping: install.sh tokens, or unavailable.
+priv fn installer_login_token(state: LoginState) -> Result<str, str> {
+    match state {
+        .Enabled => .Ok("enabled")
+        .Disabled => .Ok("disabled")
+        .RequiresApproval => .Ok("requires-approval")
+        _ => .Err("sigil: launch at login unavailable")
+    }
+}
+
+priv fn installer_set_login(enabled: bool) -> Result<str, str> needs { sigil_host.Desktop } {
+    let wanted: LoginState = if enabled { .Enabled } else { .Disabled }
+    let current: LoginState = login_state()
+    if current == .Unsupported {
+        return .Err("sigil: launch at login unavailable")
+    }
+    let verified: LoginState = if current == wanted { current } else { set_login(enabled) }
+    if verified == wanted || (enabled && verified == .RequiresApproval) {
+        installer_login_token(verified)
+    } else {
+        .Err("sigil: launch at login unavailable")
+    }
+}
+
+pub fn run_installer_login(req: InstallerLoginRequest) -> Result<str, str> needs { sigil_host.Desktop } {
+    match req {
+        .Status => installer_login_token(login_state())
+        .Enable => installer_set_login(true)
+        .Disable => installer_set_login(false)
+        _ => .Err("usage: sigil --installer-login status|enable|disable")
+    }
+}
+
+// The login row title, mirroring Rune's Login.item: no row when
+// unsupported; a pending-approval state still reads as off.
+pub fn login_row_title(state: LoginState) -> Option<str> {
+    if !state.supported() {
+        return .None
+    }
+    if state.enabled() {
+        .Some("Turn Launch at Login Off")
+    } else {
+        .Some("Turn Launch at Login On")
+    }
+}
+
+pub fn login_requires_approval(state: LoginState) -> bool {
+    state == .RequiresApproval
+}
+
+priv const LOGIN_PAYLOAD: str = "\0sigil/login"
+
+// Rune's login root item under the sigil owner, for publish_sigil.
+pub fn login_item(state: LoginState) -> Option<sigil_core.launcher.Item> {
+    let .Some(title) = login_row_title(state) else { return .None }
+    .Some(sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("sigil", "login"),
+        title,
+        sigil_core.launcher.Action.new(title, .Plugin(LOGIN_PAYLOAD.clone())),
+    ))
+}
+
+// Reopen first, then the tray when its icon resolves; independent:
+// either may succeed alone. Returns (reopen_ok, tray_ok).
+pub fn install_desktop(host: u64, event_kind: u32, b: Bindings) -> (bool, bool) needs { sigil_host.Desktop } {
+    let reopen_ok: bool = sigil_host.Desktop.reopen_install(host, event_kind, MENU_REOPEN_ID)
+    let tray_ok: bool = match tray_icon_path() {
+        .Some(icon) => sigil_host.Desktop.install(host, event_kind, icon, show_title(b), MENU_SHOW_ID, MENU_SETTINGS_ID, MENU_REVEAL_ID, MENU_QUIT_ID)
+        .None => false
+    }
+    (reopen_ok, tray_ok)
+}
+
+// Refresh the Show item after a shortcut change keeps it accurate.
+pub fn refresh_show_title(b: Bindings) -> bool needs { sigil_host.Desktop } {
+    sigil_host.Desktop.set_show_title(show_title(b))
+}
+
+// Both attempted independently, reopen first.
+// Returns (reopen_ok, tray_ok).
+pub fn teardown_desktop() -> (bool, bool) needs { sigil_host.Desktop } {
+    let reopen_ok: bool = sigil_host.Desktop.reopen_remove()
+    let tray_ok: bool = sigil_host.Desktop.teardown()
+    (reopen_ok, tray_ok)
+}

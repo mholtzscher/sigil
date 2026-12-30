@@ -1,0 +1,305 @@
+namespace runtime
+
+// Quicklinks input-path tests: installed prepared UI, bound-root
+// activation gate, provider-global deferral, and synchronous
+// live_input refresh. Synthetic panels only; no OS or live dispatch.
+
+priv fn qi_host() -> Option<sigil_core.launcher.Host> {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    match sigil_core.launcher.Registry.begin_start(mut reg, sigil_quicklinks.manifest(), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn qi_host_plugin(plugin: str) -> Option<sigil_core.launcher.Host> {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let manifest: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new(plugin, plugin)
+    match sigil_core.launcher.Registry.begin_start(mut reg, manifest, true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn qi_spec(name: str, url: str, keyword: str) -> sigil_quicklinks.LinkSpec {
+    sigil_quicklinks.LinkSpec { name: name.clone(), url: url.clone(), keyword: .Some(keyword.clone()), icon: .None }
+}
+
+priv fn qi_catalog(move config: Vec<sigil_quicklinks.LinkSpec>, saved: Vec<sigil_quicklinks.LinkSpec>) -> sigil_quicklinks.Catalog {
+    let s = sigil_quicklinks.Saved.new()
+    for sp in saved.view_of() {
+        let _put: Result<u64, str> = s.put(.None, sp.clone())
+    }
+    sigil_quicklinks.Catalog { config: config, saved: s, revision: 5u64, config_writable: true, read_error: false }
+}
+
+priv fn qi_install(mut s: Panel, move host: sigil_core.launcher.Host, move catalog: sigil_quicklinks.Catalog) needs { std.sys.Clock } {
+    s.plugins.quicklinks.ui = .Some(prepare_quicklinks(QuicklinksSession { host: host, catalog: catalog }))
+}
+
+priv fn qi_shown(move hits: Vec<sigil_core.launcher.Hit>) -> Panel {
+    let s: Panel = Panel.new()
+    let _req: Option<sigil_core.launcher.SearchRequest> = s.launcher.show()
+    let gen: u64 = s.launcher.generation()
+    let _act: Option<sigil_core.launcher.Activation> = s.launcher.apply_reply(gen, move hits)
+    s
+}
+
+priv fn qi_root_hit(key: str, title: str, run: sigil_core.launcher.Run) -> sigil_core.launcher.Hit {
+    sigil_core.launcher.Hit.new(sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new(sigil_quicklinks.ID, key), title, sigil_core.launcher.Action.new("Open", run)))
+}
+
+priv fn qi_titles(s: Panel) -> Vec<str> {
+    let out: Vec<str> = []
+    for hit in s.launcher.hits() {
+        out.push(hit.item.title.clone())
+    }
+    out
+}
+
+priv fn qi_has(s: Panel, title: str) -> bool {
+    for hit in s.launcher.hits() {
+        if hit.item.title == title {
+            return true
+        }
+    }
+    false
+}
+
+priv fn qi_select(mut s: Panel, title: str) -> bool {
+    let hits: [sigil_core.launcher.Hit] = s.launcher.hits_view()
+    for i in 0..hits.len() {
+        if hits[i].item.title == title {
+            return s.launcher.select(i)
+        }
+    }
+    false
+}
+
+priv fn qi_shortcut(spec: str) -> Shortcut {
+    match Shortcut.parse(spec) {
+        .Some(s) => s
+        .None => Shortcut { key: KeyCode.Escape }
+    }
+}
+
+priv fn qi_bind(mut s: Panel, id: u32, plugin: str, command: str) {
+    s.bindings.active.push(ActiveBinding { owner: .Some(sigil_core.launcher.CommandRef { plugin: plugin.clone(), command: command.clone() }), shortcut: qi_shortcut("ctrl+shift+q"), id: id })
+    s.bindings.next_id = id + 1u32
+}
+
+priv fn qi_next(mut r: ui.app.Runner<WinId, Msg>, mut panel: Panel) needs { ui.WindowHost } {
+    r.wake_now()
+    let _c: bool = r.next(mut panel, live_shell, sigil.live_draw, { mut s, move msg, mut cmds =>
+        live_input(mut s, move msg, mut cmds)
+    })
+}
+
+priv fn qi_send(mut r: ui.app.Runner<WinId, Msg>, mut panel: Panel, move msg: Msg) -> bool needs { ui.WindowHost } {
+    r.send(mut panel, .Launcher, move msg, { mut s, move msg, mut cmds =>
+        live_input(mut s, move msg, mut cmds)
+    })
+}
+
+test "quicklinks root activation requires the exact bound root before bump or hide" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let hits: Vec<sigil_core.launcher.Hit> = [qi_root_hit("config:0", "Static", .Effect(.OpenUrl("https://static.test")))]
+        let s: Panel = qi_shown(hits)
+        qi_install(mut s, host.clone(), qi_catalog([qi_spec("Static", "https://static.test", "static")], []))
+        let sentinel_item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("notes", "x"), "Sentinel", sigil_core.launcher.Action.new("Copy", .Effect(.Hud("sentinel"))))
+        s.pending_activation = .Some(sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(sentinel_item), action_index: 0u64, query: "" })
+        assert s.action_generation == 0u64
+        handle(mut s, .Accept)
+        assert s.action_generation == 0u64
+        assert s.launcher.visible()
+        match s.pending_activation.clone() {
+            .Some(act) => assert act.run() == .Effect(.Hud("sentinel")),
+            .None => assert false
+        }
+        bind_quicklinks_root(mut s, .Some((host.clone(), 999u64)), s.launcher.generation())
+        assert s.plugins.quicklinks.root.is_none()
+        handle(mut s, .Accept)
+        assert s.action_generation == 0u64
+        assert s.launcher.visible()
+        bind_quicklinks_root(mut s, .Some((host.clone(), 5u64)), s.launcher.generation() + 99u64)
+        assert s.plugins.quicklinks.root.is_none()
+        bind_quicklinks_root(mut s, .Some((host.clone(), 5u64)), s.launcher.generation())
+        assert s.plugins.quicklinks.root == .Some((host.clone(), 5u64))
+        handle(mut s, .Accept)
+        assert s.action_generation == 1u64
+        assert s.launcher.visible() == false
+        match s.pending_activation.clone() {
+            .Some(act) => assert act.run() == .Effect(.OpenUrl("https://static.test")),
+            .None => assert false
+        }
+    }
+}
+
+test "quicklinks manage activation requires exact host and selected id" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let .Some(foreign) = qi_host_plugin("emoji") else { assert false; return }
+        let s: Panel = qi_shown([qi_root_hit("config:0", "Docs", .Effect(.Hud("root")))])
+        qi_install(mut s, host.clone(), qi_catalog([qi_spec("Docs", "https://docs.test/{query}", "docs"), qi_spec("Static", "https://static.test", "static")], []))
+        assert open_quicklinks(mut s, "manage")
+        let top: u64 = s.depth() - 1u64
+        let frame_id: u64 = s.frames[top].id
+        assert qi_select(mut s, "Docs")
+        let gen0: u64 = s.action_generation
+        let docs_act = sigil_core.launcher.Activation { hit: qi_root_hit("config:0", "Docs", .Effect(.OpenUrl("https://docs.test"))), action_index: 0u64, query: "" }
+        let forged = sigil_core.launcher.Activation { hit: docs_act.hit.clone(), action_index: 0u64, query: "", origin: .Some(foreign.clone()), frame: frame_id }
+        submit_activation(mut s, move forged)
+        assert s.pending_activation.is_none()
+        assert s.action_generation == gen0
+        assert s.depth() == 1u64
+        let stale_sel = sigil_core.launcher.Activation { hit: qi_root_hit("config:1", "Static", .Effect(.OpenUrl("https://static.test"))), action_index: 0u64, query: "" }
+        submit_activation(mut s, move stale_sel)
+        assert s.pending_activation.is_none()
+        assert s.action_generation == gen0
+        assert s.launcher.visible()
+        assert qi_select(mut s, "Static")
+        s.plugins.quicklinks.pending = 1u64
+        let pending_act = sigil_core.launcher.Activation { hit: qi_root_hit("config:1", "Static", .Effect(.OpenUrl("https://static.test"))), action_index: 0u64, query: "" }
+        submit_activation(mut s, move pending_act)
+        assert s.pending_activation.is_none()
+        assert s.action_generation == gen0
+        assert s.launcher.visible()
+        s.plugins.quicklinks.pending = 0u64
+        let static_act = sigil_core.launcher.Activation { hit: qi_root_hit("config:1", "Static", .Effect(.OpenUrl("https://static.test"))), action_index: 0u64, query: "" }
+        submit_activation(mut s, move static_act)
+        assert s.action_generation == gen0 + 1
+        match s.pending_activation.clone() {
+            .Some(act) => assert act.run() == .Effect(.OpenUrl("https://static.test")),
+            .None => assert false
+        }
+    }
+}
+
+test "quicklinks global press opens manage once only after the last pending ack" {
+    let panel: Panel = Panel.new()
+    panel.plugins.quicklinks.pending = 1u64
+    qi_bind(mut panel, 51u32, "quicklinks", "manage")
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+            assert route_provider_global(mut panel, 51u32, mut cmds)
+        assert panel.action_generation == 0u64
+        assert panel.plugins.quicklinks.ui.is_none()
+        assert panel.depth() == 0u64
+        match panel.plugins.provider_global_pending {
+            .Some(ticket) => assert ticket.provider == .Quicklinks && ticket.id == 51u32,
+            .None => assert false
+        }
+
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        qi_install(mut panel, host, qi_catalog([qi_spec("Docs", "https://docs.test/{query}", "docs")], []))
+    }
+            assert route_provider_global(mut panel, 51u32, mut cmds)
+        assert panel.action_generation == 0u64
+        assert panel.depth() == 0u64
+
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        assert replay_provider_global(mut panel, mut r, .Quicklinks) == false
+        assert panel.plugins.provider_global_pending.is_some()
+        assert panel.action_generation == 0u64
+        panel.plugins.quicklinks.pending = 0u64
+        assert replay_provider_global(mut panel, mut r, .Quicklinks)
+        assert panel.action_generation == 1u64
+        assert panel.plugins.provider_global_pending.is_none()
+        assert panel.depth() == 1u64
+        match panel.frames[0].plugin_view.quicklink {
+            .Some(.Manage) => {}
+            _ => assert false
+        }
+        assert replay_provider_global(mut panel, mut r, .Quicklinks) == false
+        assert panel.action_generation == 1u64
+    }
+}
+
+test "live_input refreshes quicklinks manage synchronously for the batched accept" {
+    let s: Panel = qi_shown([qi_root_hit("config:0", "Docs", .Effect(.Hud("root")))])
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        qi_install(mut s, host, qi_catalog([qi_spec("Docs", "https://docs.test/{query}", "docs")], [qi_spec("Home", "https://home.test/{query}", "home")]))
+    }
+    assert open_quicklinks(mut s, "manage")
+    assert qi_has(s, "Docs") && qi_has(s, "Home")
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        qi_next(mut r, mut s)
+        let gen0: u64 = s.action_generation
+        assert qi_send(mut r, mut s, .Edit("docs"))
+        assert s.action_generation == gen0
+        assert qi_has(s, "Docs") && !qi_has(s, "Home")
+        assert qi_send(mut r, mut s, .Accept)
+        assert s.action_generation == gen0 + 1
+        match s.pending_activation.clone() {
+            .Some(act) => {
+                assert act.hit.item.id.plugin == "quicklinks"
+                assert s.launcher.selected_id() == .Some(act.hit.item.id.clone())
+                match act.run() {
+                    .Plugin(_) => {}
+                    .Effect(_) => assert false
+                }
+            }
+            .None => assert false
+        }
+    }
+}
+test "accepted reply with missing or conflicting stamp clears the bound quicklinks root" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let hits: Vec<sigil_core.launcher.Hit> = [qi_root_hit("config:0", "Static", .Effect(.OpenUrl("https://static.test")))]
+        let s: Panel = qi_shown(hits)
+        qi_install(mut s, host.clone(), qi_catalog([qi_spec("Static", "https://static.test", "static")], []))
+        let sentinel_item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("notes", "x"), "Sentinel", sigil_core.launcher.Action.new("Copy", .Effect(.Hud("sentinel"))))
+        s.pending_activation = .Some(sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(sentinel_item), action_index: 0u64, query: "" })
+        bind_quicklinks_root(mut s, .Some((host.clone(), 5u64)), s.launcher.generation())
+        assert s.plugins.quicklinks.root == .Some((host.clone(), 5u64))
+        bind_quicklinks_root(mut s, .Some((host.clone(), 5u64)), s.launcher.generation() + 99u64)
+        assert s.plugins.quicklinks.root == .Some((host.clone(), 5u64))
+        bind_quicklinks_root(mut s, .None, s.launcher.generation())
+        assert s.plugins.quicklinks.root.is_none()
+        bind_quicklinks_root(mut s, .Some((host.clone(), 5u64)), s.launcher.generation())
+        assert s.plugins.quicklinks.root == .Some((host.clone(), 5u64))
+        bind_quicklinks_root(mut s, .Some((host.clone(), 999u64)), s.launcher.generation())
+        assert s.plugins.quicklinks.root.is_none()
+        let gen0: u64 = s.action_generation
+        handle(mut s, .Accept)
+        assert s.action_generation == gen0
+        assert s.launcher.visible()
+        match s.pending_activation.clone() {
+            .Some(act) => assert act.run() == .Effect(.Hud("sentinel")),
+            .None => assert false
+        }
+        bind_quicklinks_root(mut s, .Some((host.clone(), 5u64)), s.launcher.generation())
+        assert s.plugins.quicklinks.root == .Some((host.clone(), 5u64))
+        s.plugins.quicklinks.pending = 1u64
+        bind_quicklinks_root(mut s, .Some((host.clone(), 5u64)), s.launcher.generation())
+        assert s.plugins.quicklinks.root.is_none()
+        s.plugins.quicklinks.pending = 0u64
+        bind_quicklinks_root(mut s, .Some((host.clone(), 5u64)), s.launcher.generation())
+        assert s.plugins.quicklinks.root == .Some((host.clone(), 5u64))
+        s.plugins.quicklinks.pending = 1u64
+        handle(mut s, .Accept)
+        assert s.action_generation == gen0
+        assert s.launcher.visible()
+        match s.pending_activation.clone() {
+            .Some(act) => assert act.run() == .Effect(.Hud("sentinel")),
+            .None => assert false
+        }
+        s.plugins.quicklinks.pending = 0u64
+        handle(mut s, .Accept)
+        assert s.action_generation == gen0 + 1
+        assert s.launcher.visible() == false
+        match s.pending_activation.clone() {
+            .Some(act) => assert act.run() == .Effect(.OpenUrl("https://static.test")),
+            .None => assert false
+        }
+    }
+}

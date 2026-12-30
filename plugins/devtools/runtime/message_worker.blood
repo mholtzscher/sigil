@@ -1,0 +1,155 @@
+namespace runtime
+
+// Sequential message worker (not shell integration yet): one FIFO
+// channel loop owns lookup, encrypt and decrypt jobs in order. Jobs
+// carry no message text to the network path: Lookup holds only a
+// login, Encrypt holds only already-reviewed recipients plus the
+// plaintext, and Decrypt never leaves the host. Every reply echoes
+// the caller's opaque ticket exactly, including typed errors, and
+// carries no secret in its error payloads. Shutdown is the owner's:
+// close the job sink before joining; buffered jobs are then drained
+// and wiped unprocessed (a closed queue never runs stale work) and
+// send failures drain the same way. Limits: zeroize covers owned
+// strings held here; channel buffers and caller copies are outside it.
+
+priv const MESSAGE_USER_AGENT: str = "sigil/0.1.0"
+
+/// Opaque correlation for one message job, round-tripped on every
+/// reply (including typed errors) so history and devtools callers
+/// can match outcomes without inspecting payloads.
+@derive(Eq)
+pub struct MessageTicket {
+    pub host: sigil_core.launcher.Host
+    pub frame: u64
+    pub revision: u64
+}
+
+pub enum MessageJob {
+    Lookup(MessageTicket, str)
+    Encrypt { ticket: MessageTicket, reviewed: Recipients, plaintext: std.Redacted<str> }
+    Decrypt { ticket: MessageTicket, armor: str, key_path: str, typed: Option<std.Redacted<str>> }
+}
+
+pub enum MessageReply {
+    Lookup { ticket: MessageTicket, result: Result<Recipients, str> }
+    Encrypt { ticket: MessageTicket, result: Result<str, sigil_message.Error> }
+    Decrypt { ticket: MessageTicket, result: Result<std.Redacted<str>, sigil_message.Error> }
+}
+
+priv fn mw_wipe_reply(move reply: MessageReply) {
+    match move reply {
+        .Decrypt { result: r, .. } => match move r {
+            .Ok(value) => wipe_credential(.Some(value))
+            .Err(_) => {}
+        }
+        _ => {}
+    }
+}
+
+// Only secret payloads are wiped: plaintext and typed passphrases.
+// Reviewed recipients are public information and simply drop.
+priv fn mw_wipe_job(move job: MessageJob) {
+    match move job {
+        .Encrypt { plaintext: plain, .. } => wipe_credential(.Some(move plain))
+        .Decrypt { typed: typed, .. } => wipe_credential(move typed)
+        _ => {}
+    }
+}
+
+// Wipe every job still buffered, running none of them.
+priv fn mw_drain_jobs(rx: std.sync.Channel<MessageJob>) -> u64 {
+    let drained: u64 = 0u64
+    loop {
+        match rx.try_recv() {
+            .Ok(job) => {
+                mw_wipe_job(move job)
+                drained += 1u64
+            }
+            .Err(_) => break drained,
+        }
+    }
+}
+
+// One reply attempt; on failure the reply payload is wiped and
+// false tells the loop to drain queued jobs and exit.
+priv fn message_send_reply(out: std.sync.Sink<MessageReply>, move reply: MessageReply) -> bool {
+    match out.send(move reply) {
+        .Ok(()) => true
+        .Err(std.sync.SendError.Full { item }) => {
+            mw_wipe_reply(move item)
+            false
+        }
+        .Err(std.sync.SendError.Closed { item }) => {
+            mw_wipe_reply(move item)
+            false
+        }
+    }
+}
+
+/// Queue one job without blocking (try_send): on a full or closed
+/// sink the job payload is wiped and false is returned.
+pub fn message_send_job(sink: std.sync.Sink<MessageJob>, move job: MessageJob) -> bool {
+    match sink.try_send(move job) {
+        .Ok(()) => true
+        .Err(std.sync.SendError.Full { item }) => {
+            mw_wipe_job(move item)
+            false
+        }
+        .Err(std.sync.SendError.Closed { item }) => {
+            mw_wipe_job(move item)
+            false
+        }
+    }
+}
+
+pub fn message_loop(rx: std.sync.Channel<MessageJob>, out: std.sync.Sink<MessageReply>) needs { sigil_https.Transport, sigil_message.Age, sigil_host.DigestNative, std.sys.Fs, std.sys.Env, std.os.Libc, StoredPassphrase } {
+    loop {
+        match try rx.recv() {
+            .Err(_) => break (),
+            .Ok(job) => {
+                if rx.is_closed() {
+                    mw_wipe_job(move job)
+                    let _drained: u64 = mw_drain_jobs(rx)
+                    break ()
+                }
+                match move job {
+                    .Lookup(ticket, login) => {
+                        let result: Result<Recipients, str> = lookup_recipients(login, MESSAGE_USER_AGENT)
+                        if !message_send_reply(out, MessageReply.Lookup { ticket: ticket, result: result }) {
+                            let _drained: u64 = mw_drain_jobs(rx)
+                            break ()
+                        }
+                    }
+                    .Encrypt { ticket: ticket, reviewed: reviewed, plaintext: plaintext } => {
+                        let lines: Vec<str> = reviewed.canonical_lines()
+                        // into_inner moves the owned string out (no copy);
+                        // zeroize after the call is wipe_credential's body.
+                        // expose()'s view is rejected here: encrypt's
+                        // result is typed as borrowing its plaintext arg.
+                        let plain_owned: str = std.Redacted.into_inner(move plaintext)
+                        let result: Result<str, sigil_message.Error> = sigil_message.encrypt(lines, plain_owned)
+                        std.text.zeroize(mut plain_owned)
+                        if !message_send_reply(out, MessageReply.Encrypt { ticket: ticket, result: result }) {
+                            let _drained: u64 = mw_drain_jobs(rx)
+                            break ()
+                        }
+                    }
+                    .Decrypt { ticket: ticket, armor: armor, key_path: key_path, typed: typed } => {
+                        // decrypt_message borrows `typed`; it does not
+                        // wipe the caller's owner (also on errors).
+                        let decrypted: Result<str, sigil_message.Error> = decrypt_message(armor, key_path, typed)
+                        wipe_credential(move typed)
+                        let result: Result<std.Redacted<str>, sigil_message.Error> = match move decrypted {
+                            .Ok(text) => .Ok(std.Redacted.new(text))
+                            .Err(e) => .Err(e)
+                        }
+                        if !message_send_reply(out, MessageReply.Decrypt { ticket: ticket, result: result }) {
+                            let _drained: u64 = mw_drain_jobs(rx)
+                            break ()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

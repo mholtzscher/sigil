@@ -1,0 +1,640 @@
+namespace runtime
+
+// Pure inline-argument pills for the selected root item: values, focus
+// and dropdown state only. No ui, no launcher query/selection state.
+
+@derive(Copy, Eq)
+pub enum InlineFocus {
+    Query
+    Arg(u64)
+}
+
+priv struct InlineField {
+    priv spec: sigil_core.launcher.Argument
+    priv value: str
+    priv selected: Option<u64>
+    priv error: bool
+    priv mask_rev: u64
+    priv mask_token: u64
+    priv mask_anchor: u64
+    priv mask_caret: u64
+}
+
+pub struct InlineArgs {
+    priv item: Option<sigil_core.launcher.ItemRef>
+    priv fields: Vec<InlineField>
+    priv focus: InlineFocus
+    priv popup_arg: Option<u64>
+    priv highlight: u64
+    priv dropdown_scroll: Option<f32>
+    priv mask_gen: u64
+    priv mask_clock: u64
+}
+
+pub fn InlineArgs.new() -> InlineArgs {
+    InlineArgs {
+        item: .None
+        fields: []
+        focus: .Query
+        popup_arg: .None
+        highlight: 0
+        dropdown_scroll: .None
+        mask_gen: 0
+        mask_clock: 0
+    }
+}
+
+priv fn new_field(spec: sigil_core.launcher.Argument) -> InlineField {
+    let selected: Option<u64> = .None
+    match spec.kind {
+        .Dropdown(options) => {
+            if !spec.optional && !options.is_empty() {
+                selected = .Some(0)
+            }
+        }
+        _ => {}
+    }
+    InlineField { spec: spec.clone(), value: "", selected: selected, error: false, mask_rev: 0, mask_token: 0, mask_anchor: 0, mask_caret: 0 }
+}
+
+priv fn field_options(spec: sigil_core.launcher.Argument) -> Vec<(str, str)> {
+    match spec.kind {
+        .Dropdown(options) => options.clone()
+        _ => []
+    }
+}
+
+priv fn field_value(f: InlineField) -> str {
+    match f.spec.kind {
+        .Dropdown(options) => match f.selected {
+            .Some(i) => {
+                if i < options.len() { options[i].0.clone() } else { "" }
+            }
+            .None => ""
+        }
+        _ => f.value.clone()
+    }
+}
+
+priv fn popup_len(f: InlineField) -> u64 {
+    match f.spec.kind {
+        .Dropdown(options) => options.len() + if f.spec.optional { 1 } else { 0 }
+        _ => 0
+    }
+}
+
+priv fn selected_row(f: InlineField) -> Option<u64> {
+    if popup_len(f) == 0 {
+        return .None
+    }
+    match f.selected {
+        .Some(i) => .Some(i + if f.spec.optional { 1 } else { 0 })
+        .None => .Some(0)
+    }
+}
+
+/// Popup geometry: rows are 34pt and the 240pt popup fits six of
+/// them in its 228pt inner height.
+priv const DROPDOWN_ROW_H: f32 = 34.0
+priv const DROPDOWN_VISIBLE: u64 = 6u64
+
+/// The keyboard row window [first, end) for a popup of count rows
+/// with hl highlighted: whole rows only, scrolled only enough to
+/// keep the highlight visible. Stateless: derived from hl each
+/// draw, like rendered_range for the main list.
+priv fn popup_range(count: u64, hl: u64) -> (u64, u64) {
+    let max_first: u64 = if count > DROPDOWN_VISIBLE { count - DROPDOWN_VISIBLE } else { 0u64 }
+    let want_first: u64 = if hl >= DROPDOWN_VISIBLE { hl - DROPDOWN_VISIBLE + 1u64 } else { 0u64 }
+    let first: u64 = if want_first > max_first { max_first } else { want_first }
+    let end: u64 = if first + DROPDOWN_VISIBLE > count { count } else { first + DROPDOWN_VISIBLE }
+    (first, end)
+}
+
+/// Greatest wheel offset in points: the last full window.
+priv fn dropdown_scroll_limit(count: u64) -> f32 {
+    if count > DROPDOWN_VISIBLE { (count - DROPDOWN_VISIBLE).to_f32() * DROPDOWN_ROW_H } else { 0.0 }
+}
+
+priv fn InlineArgs.bump_mask_gen(mut a: InlineArgs) {
+    a.mask_gen += 1u64
+    for i in 0..a.fields.len() {
+        a.mask_clock += 1u64
+        a.fields[i].mask_rev = a.mask_clock
+        a.fields[i].mask_token = a.mask_gen
+        a.fields[i].mask_anchor = 0u64
+        a.fields[i].mask_caret = 0u64
+    }
+}
+
+priv fn InlineArgs.reset_fields(mut a: InlineArgs) {
+    let specs: Vec<sigil_core.launcher.Argument> = []
+    for f in a.fields.view_of() {
+        specs.push(f.spec.clone())
+    }
+    let fresh: Vec<InlineField> = []
+    for s in specs {
+        fresh.push(new_field(s))
+    }
+    a.fields = fresh
+    a.popup_arg = .None
+    a.dropdown_scroll = .None
+    a.highlight = 0
+    a.bump_mask_gen()
+}
+
+priv fn InlineArgs.pick_at(mut a: InlineArgs, index: u64, row: u64) {
+    let offset: u64 = if a.fields[index].spec.optional { 1 } else { 0 }
+    a.fields[index].selected = if row >= offset { .Some(row - offset) } else { .None }
+    a.fields[index].error = false
+    a.popup_arg = .None
+    a.dropdown_scroll = .None
+}
+
+/// Sync to the selected item by identity plus descriptors: same
+/// ItemRef and equal arguments preserve values, focus and popup;
+/// anything else resets. An item without arguments clears.
+pub fn InlineArgs.sync(mut a: InlineArgs, item: sigil_core.launcher.Item) -> bool {
+    if item.arguments.is_empty() {
+        if a.item.is_none() && a.fields.is_empty() {
+            return false
+        }
+        a.clear()
+        return true
+    }
+    let same_item: bool = match a.item_id() {
+        .Some(id) => id == item.id
+        .None => false
+    }
+    if same_item {
+        let same_specs: bool = a.fields.len() == item.arguments.len()
+        for i in 0..a.fields.len() {
+            if same_specs && !(a.fields[i].spec == item.arguments[i]) {
+                same_specs = false
+            }
+        }
+        if same_specs {
+            return false
+        }
+    }
+    let fresh: Vec<InlineField> = []
+    for s in item.arguments.view_of() {
+        fresh.push(new_field(s))
+    }
+    a.item = .Some(item.id.clone())
+    a.fields = fresh
+    a.bump_mask_gen()
+    a.focus = .Query
+    a.popup_arg = .None
+    a.dropdown_scroll = .None
+    a.highlight = 0
+    true
+}
+
+pub fn InlineArgs.clear(mut a: InlineArgs) {
+    a.item = .None
+    a.fields = []
+    a.focus = .Query
+    a.popup_arg = .None
+    a.dropdown_scroll = .None
+    a.highlight = 0
+}
+
+pub fn InlineArgs.item_id(a: InlineArgs) -> Option<view sigil_core.launcher.ItemRef> from { a } {
+    match a.item {
+        .Some(id) => .Some(id)
+        .None => .None
+    }
+}
+
+pub fn InlineArgs.field_count(a: InlineArgs) -> u64 {
+    a.fields.len()
+}
+
+pub fn InlineArgs.descriptor(a: InlineArgs, index: u64) -> Option<sigil_core.launcher.Argument> {
+    if index >= a.fields.len() {
+        return .None
+    }
+    .Some(a.fields[index].spec.clone())
+}
+
+pub fn InlineArgs.value(a: InlineArgs, index: u64) -> Option<str> {
+    if index >= a.fields.len() {
+        return .None
+    }
+    .Some(field_value(a.fields[index]))
+}
+
+/// Renderer-safe text: passwords never display, dropdowns show the
+/// selected label. Programmatic value() stays available to the shell.
+pub fn InlineArgs.is_empty(a: InlineArgs, index: u64) -> bool {
+    if index >= a.fields.len() {
+        return true
+    }
+    match a.fields[index].spec.kind {
+        .Dropdown(options) => match a.fields[index].selected {
+            .Some(i) => i >= options.len() || options[i].0.is_empty(),
+            .None => true
+        }
+        _ => a.fields[index].value.is_empty()
+    }
+}
+
+pub fn InlineArgs.display_value(a: InlineArgs, index: u64) -> Option<str> {
+    if index >= a.fields.len() || a.is_secure(index) {
+        return .None
+    }
+    let f = a.fields[index]
+    match f.spec.kind {
+        .Dropdown(options) => match f.selected {
+            .Some(i) => {
+                if i < options.len() { .Some(options[i].1.clone()) } else { .Some("") }
+            }
+            .None => .Some("")
+        }
+        _ => .Some(field_value(f))
+    }
+}
+
+pub fn InlineArgs.is_secure(a: InlineArgs, index: u64) -> bool {
+    if index >= a.fields.len() {
+        return false
+    }
+    match a.fields[index].spec.kind {
+        .Password => true
+        _ => false
+    }
+}
+
+pub fn InlineArgs.error(a: InlineArgs, index: u64) -> bool {
+    if index >= a.fields.len() {
+        return false
+    }
+    a.fields[index].error
+}
+
+pub fn InlineArgs.focus(a: InlineArgs) -> InlineFocus {
+    a.focus
+}
+
+pub fn InlineArgs.focus_query(mut a: InlineArgs) {
+    a.focus = .Query
+    a.popup_arg = .None
+    a.dropdown_scroll = .None
+}
+
+pub fn InlineArgs.focus_field(mut a: InlineArgs, index: u64) -> bool {
+    if index >= a.fields.len() {
+        return false
+    }
+    a.focus = .Arg(index)
+    match selected_row(a.fields[index]) {
+        .Some(row) => {
+            a.popup_arg = .Some(index)
+            a.dropdown_scroll = .None
+            a.highlight = row
+        }
+        .None => {
+            a.popup_arg = .None
+            a.dropdown_scroll = .None
+        }
+    }
+    true
+}
+
+pub fn InlineArgs.set_input(mut a: InlineArgs, text: str) -> bool {
+    let .Arg(i) = a.focus else { return false }
+    if i >= a.fields.len() {
+        return false
+    }
+    match a.fields[i].spec.kind {
+        .Dropdown(_) => false
+        _ => {
+            a.fields[i].value = text.clone()
+            true
+        }
+    }
+}
+
+/// Live mask (anchor, caret, rev, token) for one field, in
+/// scalar offsets. The token identifies this field generation:
+/// sync/reset mints a fresh one, edits never change it.
+pub fn InlineArgs.mask_state(a: InlineArgs, index: u64) -> Option<(u64, u64, u64, u64)> {
+    if index >= a.fields.len() {
+        return .None
+    }
+    .Some((a.fields[index].mask_anchor, a.fields[index].mask_caret, a.fields[index].mask_rev, a.fields[index].mask_token))
+}
+
+pub fn InlineArgs.scalar_count(a: InlineArgs, index: u64) -> u64 {
+    if index >= a.fields.len() {
+        return 0u64
+    }
+    if a.is_secure(index) {
+        return scalar_count(a.fields[index].value)
+    }
+    match a.fields[index].spec.kind {
+        .Dropdown(options) => match a.fields[index].selected {
+            .Some(i) => if i < options.len() { scalar_count(options[i].0) } else { 0u64 }
+            .None => 0u64
+        }
+        _ => scalar_count(a.fields[index].value)
+    }
+}
+
+/// Apply one masked stock-field change to a password field: the
+/// accumulation lives here in the model, never in view handlers.
+/// The change's token (frame_id) must name this field generation
+/// even when unstamped; stamped changes must also match the live
+/// revision, unstamped ones the live selection.
+pub fn InlineArgs.apply_mask(mut a: InlineArgs, index: u64, change: MaskChange) -> Option<(u64, u64, bool)> {
+    if index >= a.fields.len() {
+        return .None
+    }
+    if change.frame_id != a.fields[index].mask_token {
+        return .None
+    }
+    if !a.is_secure(index) {
+        return .None
+    }
+    match change.basis {
+        .Some(rev) => {
+            if rev != a.fields[index].mask_rev {
+                return .None
+            }
+        }
+        .None => {
+            if change.anchor != a.fields[index].mask_anchor || change.caret != a.fields[index].mask_caret {
+                return .None
+            }
+        }
+    }
+    let applied: MaskApply = apply_mask_change(a.fields[index].value, change)
+    let anchor2: u64 = applied.anchor
+    let caret2: u64 = applied.caret
+    let changed: bool = applied.changed
+    if changed {
+        a.fields[index].value = applied.text
+        a.mask_clock += 1u64
+        a.fields[index].mask_rev = a.mask_clock
+    }
+    a.fields[index].mask_anchor = anchor2
+    a.fields[index].mask_caret = caret2
+    .Some((anchor2, caret2, changed))
+}
+
+pub fn InlineArgs.tab(mut a: InlineArgs) -> bool {
+    a.tab_step(true)
+}
+
+pub fn InlineArgs.shift_tab(mut a: InlineArgs) -> bool {
+    a.tab_step(false)
+}
+
+priv fn InlineArgs.tab_step(mut a: InlineArgs, forward: bool) -> bool {
+    match a.focus {
+        .Query => {
+            if a.fields.is_empty() {
+                return false
+            }
+            let at: u64 = if forward { 0 } else { a.fields.len() - 1 }
+            a.focus_field(at)
+        }
+        .Arg(i) => {
+            if a.popup_arg is .Some(i) {
+                a.pick_at(i, a.highlight)
+            }
+            if forward {
+                if i + 1 < a.fields.len() {
+                    a.focus_field(i + 1)
+                } else {
+                    a.focus_query()
+                    true
+                }
+            } else if i > 0 {
+                a.focus_field(i - 1)
+            } else {
+                a.focus_query()
+                true
+            }
+        }
+    }
+}
+
+/// Consumed only when it cancels/selects-None on a dropdown or steps
+/// focus back from an empty field; a non-empty text field returns
+/// false so the shell text edit deletes a character instead.
+pub fn InlineArgs.backspace(mut a: InlineArgs) -> bool {
+    let .Arg(i) = a.focus else { return false }
+    if i >= a.fields.len() {
+        return false
+    }
+    if a.popup_arg is .Some(i) {
+        a.popup_arg = .None
+        a.dropdown_scroll = .None
+    }
+    let f = a.fields[i].clone()
+    let is_dropdown: bool = match f.spec.kind {
+        .Dropdown(_) => true
+        _ => false
+    }
+    if is_dropdown && f.spec.optional && f.selected.is_some() {
+        a.pick_at(i, 0)
+        return true
+    }
+    if !is_dropdown && !f.value.is_empty() {
+        return false
+    }
+    if i == 0 {
+        a.focus_query()
+    } else {
+        let _ = a.focus_field(i - 1)
+    }
+    true
+}
+
+/// Popup open: cancel it, selection unchanged. Field focused: clear
+/// all values back to fresh fields and focus the query.
+pub fn InlineArgs.escape(mut a: InlineArgs) -> bool {
+    if a.popup_arg.is_some() {
+        a.popup_arg = .None
+        a.dropdown_scroll = .None
+        return true
+    }
+    let .Arg(_) = a.focus else { return false }
+    a.reset_fields()
+    a.focus_query()
+    true
+}
+
+pub fn InlineArgs.dropdown_open(a: InlineArgs) -> bool {
+    a.popup_arg.is_some()
+}
+
+pub fn InlineArgs.dropdown_highlight(a: InlineArgs) -> Option<u64> {
+    if a.popup_arg.is_some() { .Some(a.highlight) } else { .None }
+}
+
+/// The realized popup window (first, end, top): the wheel offset
+/// when one is stored (top carries the partial row), otherwise the
+/// keyboard window around the highlight. None when closed.
+pub fn InlineArgs.dropdown_window(a: InlineArgs) -> Option<(u64, u64, f32)> {
+    let .Some(i) = a.popup_arg else { return .None }
+    if i >= a.fields.len() {
+        return .None
+    }
+    let count: u64 = popup_len(a.fields[i])
+    if count == 0u64 {
+        return .None
+    }
+    match a.dropdown_scroll {
+        .Some(o) => {
+            let off: f32 = std.num.clamp(o, 0.0, dropdown_scroll_limit(count))
+            let first: u64 = (off / DROPDOWN_ROW_H).to_u64()
+            let end: u64 = if first + DROPDOWN_VISIBLE + 1u64 > count { count } else { first + DROPDOWN_VISIBLE + 1u64 }
+            .Some((first, end, 0.0 - off + first.to_f32() * DROPDOWN_ROW_H))
+        }
+        .None => {
+            let (first, end): (u64, u64) = popup_range(count, a.highlight)
+            .Some((first, end, 0.0))
+        }
+    }
+}
+
+/// Wheel over the open popup: moves only the viewport offset,
+/// clamped to the last full window; the highlight (selection) is
+/// untouched. The first wheel after keyboard movement starts from
+/// the keyboard window offset, never a stale zero.
+pub fn InlineArgs.scroll_dropdown(mut a: InlineArgs, dy: f32) {
+    if !dy.is_finite() {
+        return
+    }
+    let .Some(i) = a.popup_arg else { return }
+    if i >= a.fields.len() {
+        return
+    }
+    let count: u64 = popup_len(a.fields[i])
+    if count == 0u64 {
+        return
+    }
+    let limit: f32 = dropdown_scroll_limit(count)
+    let base: f32 = match a.dropdown_scroll {
+        .Some(o) => std.num.clamp(o, 0.0, limit)
+        .None => popup_range(count, a.highlight).0.to_f32() * DROPDOWN_ROW_H
+    }
+    a.dropdown_scroll = .Some(std.num.clamp(base + dy, 0.0, limit))
+}
+
+pub fn InlineArgs.dropdown_options(a: InlineArgs) -> Vec<(str, str)> {
+    let .Some(i) = a.popup_arg else { return [] }
+    if i >= a.fields.len() {
+        return []
+    }
+    field_options(a.fields[i].spec.clone())
+}
+
+pub fn InlineArgs.open_dropdown(mut a: InlineArgs) -> bool {
+    let .Arg(i) = a.focus else { return false }
+    if i >= a.fields.len() || popup_len(a.fields[i]) == 0 {
+        return false
+    }
+    if a.popup_arg is .Some(i) {
+        return true
+    }
+    match selected_row(a.fields[i]) {
+        .Some(row) => {
+            a.popup_arg = .Some(i)
+            a.dropdown_scroll = .None
+            a.highlight = row
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn InlineArgs.dropdown_down(mut a: InlineArgs) {
+    let .Some(i) = a.popup_arg else { return }
+    let n: u64 = popup_len(a.fields[i])
+    if n > 0 {
+        a.highlight = (a.highlight + 1) % n
+        a.dropdown_scroll = .None
+    }
+}
+
+pub fn InlineArgs.dropdown_up(mut a: InlineArgs) {
+    let .Some(i) = a.popup_arg else { return }
+    let n: u64 = popup_len(a.fields[i])
+    if n > 0 {
+        a.highlight = (a.highlight + n - 1) % n
+        a.dropdown_scroll = .None
+    }
+}
+
+/// Left/Right cycling on a closed dropdown, wrapping through the
+/// optional None row when present.
+pub fn InlineArgs.cycle(mut a: InlineArgs, forward: bool) -> bool {
+    if a.popup_arg.is_some() {
+        return false
+    }
+    let .Arg(i) = a.focus else { return false }
+    if i >= a.fields.len() {
+        return false
+    }
+    let .Some(row) = selected_row(a.fields[i]) else { return false }
+    let n: u64 = popup_len(a.fields[i])
+    let next: u64 = if forward { (row + 1) % n } else { (row + n - 1) % n }
+    a.pick_at(i, next)
+    true
+}
+
+/// Click a popup row: picks it and closes when the row exists.
+pub fn InlineArgs.choose_row(mut a: InlineArgs, row: u64) -> bool {
+    let .Some(i) = a.popup_arg else { return false }
+    if row >= popup_len(a.fields[i]) {
+        return false
+    }
+    a.pick_at(i, row)
+    true
+}
+
+pub fn InlineArgs.dropdown_select(mut a: InlineArgs) -> bool {
+    let .Some(i) = a.popup_arg else { return false }
+    a.pick_at(i, a.highlight)
+    true
+}
+
+pub fn InlineArgs.dropdown_cancel(mut a: InlineArgs) -> bool {
+    if a.popup_arg.is_none() {
+        return false
+    }
+    a.popup_arg = .None
+    a.dropdown_scroll = .None
+    true
+}
+
+/// Primary-action validation and collection: marks missing required
+/// fields, focuses the first, and takes values in descriptor order
+/// only when all required are present, then clears back to fresh
+/// fields. With no fields it succeeds with no values (secondaries
+/// bypass by not calling this, or by receiving the empty result).
+pub fn InlineArgs.take(mut a: InlineArgs) -> Option<Vec<str>> {
+    if a.fields.is_empty() {
+        return .Some([])
+    }
+    for i in 0..a.fields.len() {
+        let missing: bool = !a.fields[i].spec.optional && a.is_empty(i)
+        a.fields[i].error = missing
+    }
+    for i in 0..a.fields.len() {
+        if a.fields[i].error {
+            let _ = a.focus_field(i)
+            return .None
+        }
+    }
+    let values: Vec<str> = []
+    for i in 0..a.fields.len() {
+        values.push(field_value(a.fields[i]))
+    }
+    a.reset_fields()
+    a.focus_query()
+    .Some(values)
+}

@@ -1,0 +1,159 @@
+namespace runtime
+
+// One sequential AWS sync at a time, around sigil_aws.Sync (begin /
+// step): Run executes one sync, Cancel at rest blocks, Stop exits.
+// Progress completions carry only Waiting / Fetching; terminal
+// completions are Done / Failed. A queued job seen before a step,
+// right after a step, or during the inter-step delay becomes the
+// next state, and canceled or replaced runs publish no terminal
+// completion. No disk, UI, or browser work happens here: opening
+// the verification URI stays with the caller presenting Waiting.
+
+priv const AWS_USER_AGENT: str = "sigil/0.1.0"
+
+priv enum AwsJob {
+    Run { host: sigil_core.launcher.Host, id: u64, portal: sigil_aws.PortalConfig }
+    Cancel
+    Stop
+}
+
+@derive(Eq)
+pub enum AwsProgress {
+    Waiting(sigil_aws.AuthProgress)
+    Fetching
+}
+
+@derive(Eq)
+pub enum AwsEvent {
+    Progress(AwsProgress)
+    Done(sigil_aws.Catalog)
+    Failed(sigil_aws.Error)
+}
+
+@derive(Eq)
+pub struct AwsCompletion {
+    pub host: sigil_core.launcher.Host
+    pub id: u64
+    pub event: AwsEvent
+}
+
+// The next queued job, .Stop if the channel has closed, or None
+// when the queue is empty.
+priv fn aws_interrupt(rx: std.sync.Channel<AwsJob>) -> Option<AwsJob> {
+    match rx.try_recv() {
+        .Ok(.Run { host, id, portal }) => .Some(.Run { host: host, id: id, portal: portal })
+        .Ok(.Cancel) => .Some(.Cancel)
+        .Ok(.Stop) => .Some(.Stop)
+        .Err(std.sync.TryRecvError.Closed) => .Some(.Stop)
+        .Err(std.sync.TryRecvError.Empty) => .None
+    }
+}
+
+priv fn aws_send(out: std.sync.Sink<AwsCompletion>, move completion: AwsCompletion) -> AwsJob {
+    match out.send(move completion) {
+        .Ok(()) => .Cancel
+        .Err(_) => .Stop
+    }
+}
+
+priv fn aws_progress(phase: sigil_aws.SyncPhase) -> Option<AwsProgress> {
+    match phase {
+        .WaitingForBrowser(progress) => .Some(.Waiting(progress.clone()))
+        .Fetching => .Some(.Fetching)
+        _ => .None
+    }
+}
+
+// One sequential sync, returning the next loop state. A fresh
+// SipKey is drawn per run; entropy failure fails closed as a
+// Network failure before any request is made.
+priv fn aws_run_once(rx: std.sync.Channel<AwsJob>, out: std.sync.Sink<AwsCompletion>, move job: AwsJob) -> AwsJob needs { sigil_https.Transport, std.sys.Clock, std.sys.Random } {
+    match move job {
+        .Cancel => .Cancel
+        .Stop => .Stop
+        .Run { host, id, portal } => {
+            if aws_interrupt(rx) is .Some(next) {
+                return next
+            }
+            let seed: std.crypto.SipKey = match try std.crypto.SipKey.random() {
+                .Ok(key) => key
+                .Err(_) => {
+                    return aws_send(out, AwsCompletion {
+                        host: host
+                        id: id
+                        event: .Failed(.Network)
+                    })
+                }
+            }
+            let start: sigil_aws.Sync = sigil_aws.Sync.begin(id, portal, AWS_USER_AGENT, seed)
+            loop (sync: sigil_aws.Sync = start) {
+                if aws_interrupt(rx) is .Some(next) {
+                    return next
+                }
+                let (next_sync, step) = sync.step()
+                if aws_interrupt(rx) is .Some(next) {
+                    return next
+                }
+                match move step {
+                    .Done(catalog) => {
+                        return aws_send(out, AwsCompletion {
+                            host: host
+                            id: id
+                            event: .Done(catalog)
+                        })
+                    }
+                    .Failed(error) => {
+                        return aws_send(out, AwsCompletion {
+                            host: host
+                            id: id
+                            event: .Failed(error)
+                        })
+                    }
+                    .Continue { phase, delay_secs } => {
+                        match phase {
+                            .Some(p) => {
+                                match aws_progress(p) {
+                                    .Some(progress) => {
+                                        if aws_send(out, AwsCompletion {
+                                            host: host.clone()
+                                            id: id
+                                            event: .Progress(progress)
+                                        }) is .Stop {
+                                            return .Stop
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                        if delay_secs > 0u64 {
+                            let wait_ns: u64 = std.u64.saturating_mul(delay_secs, 1000000000u64)
+                            match move rx.recv_timeout(wait_ns) {
+                                .Ok(.Run { host: next_host, id: next_id, portal: next_portal }) => return .Run { host: next_host, id: next_id, portal: next_portal }
+                                .Ok(.Cancel) => return .Cancel
+                                .Ok(.Stop) => return .Stop
+                                .Err(std.sync.RecvTimeoutError.Closed) => return .Stop
+                                .Err(std.sync.RecvTimeoutError.Timeout) => {}
+                            }
+                        }
+                        continue(next_sync)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn aws_fetch_loop(rx: std.sync.Channel<AwsJob>, out: std.sync.Sink<AwsCompletion>) needs { sigil_https.Transport, std.sys.Clock, std.sys.Random } {
+    loop (job: AwsJob = .Cancel) {
+        match move job {
+            .Stop => break ()
+            .Cancel => {
+                let received: AwsJob = try { rx.recv()? } catch { std.sync.ChannelClosed {} => AwsJob.Stop }
+                continue(received)
+            }
+            .Run { host, id, portal } => continue(aws_run_once(rx, out, .Run { host: host, id: id, portal: portal }))
+        }
+    }
+}

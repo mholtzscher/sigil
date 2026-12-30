@@ -1,0 +1,364 @@
+namespace runtime
+
+// GIF view binding: the Panel projection of the one kept Grid. The
+// session holds the exact host, the viewed frame id, the single
+// Grid (cache and debounce live there), the latest Recent list, and
+// an optional customer id for the caller — never an API key. All
+// fetching stays caller-side: tick/activate/selected return
+// GridActions the caller consumes, completions come back through
+// gif_accept gated on the issued grid request.
+
+pub struct GifSession {
+    pub host: sigil_core.launcher.Host
+    pub grid: sigil_gif.Grid
+    pub frame_id: u64 = 0u64
+    pub recent: Vec<sigil_gif.GifItem> = []
+    pub customer_id: Option<str> = .None
+    pub next_action_id: u64 = 1u64
+    pub pending_actions: Vec<GifPendingAction> = []
+    pub prepare_resolved: bool = false
+}
+
+pub fn GifSession.new(move host: sigil_core.launcher.Host, key: std.crypto.SipKey, has_key: bool, now_ms: u64, query: str) -> GifSession {
+    GifSession {
+        host: host
+        grid: sigil_gif.Grid.new(query, has_key, now_ms, key)
+        frame_id: 0u64
+        recent: []
+        customer_id: .None
+        next_action_id: 1u64
+        pending_actions: []
+        prepare_resolved: false
+    }
+}
+
+priv fn gif_title(command: str) -> Option<str> {
+    let manifest: sigil_core.launcher.Manifest = sigil_gif.manifest()
+    for i in 0..manifest.commands.len() {
+        if manifest.commands[i].id == command {
+            return .Some(manifest.commands[i].title.clone())
+        }
+    }
+    .None
+}
+
+priv fn gif_session_matches(s: Panel) -> bool {
+    match s.plugins.gif.session {
+        .Some(sess) => {
+            if sigil_core.launcher.Host.plugin(sess.host) != "gif" {
+                return false
+            }
+            match panel_top(s) {
+                .Some(idx) => s.frames[idx].id == sess.frame_id && s.frames[idx].host == sess.host
+                .None => false
+            }
+        }
+        .None => false
+    }
+}
+
+/// Opens the GIF view for a manifest command. Every opening goes
+/// through the one session Grid: same (trimmed) query reopens via
+/// Grid.reopen (new generation, debounce reset — so a reply issued
+/// for the previous frame goes stale), a changed query goes through
+/// Grid.set_query. False when hidden, unknown command, no session,
+/// or a non-GIF session host.
+priv fn open_gif(mut s: Panel, command: str, query: str, now_ms: u64) -> bool {
+    if !s.launcher.visible() {
+        return false
+    }
+    if gif_title(command).is_none() {
+        return false
+    }
+    let already_top: bool = gif_session_matches(s)
+    let taken: Option<GifSession> = std.mem.replace(mut s.plugins.gif.session, .None)
+    match move taken {
+        .Some(owned) => {
+            let trimmed: str = sigil_core.launcher.Query.new(query).as_str()
+            if trimmed == owned.grid.query() {
+                if owned.frame_id != 0u64 {
+                    owned.grid.reopen(now_ms)
+                }
+            } else {
+                owned.grid.set_query(trimmed, now_ms)
+            }
+            if already_top {
+                let screen: sigil_core.launcher.Screen = owned.grid.screen()
+                s.plugins.gif.session = .Some(owned)
+                return s.update_view(query, move screen, false)
+            }
+            let screen: sigil_core.launcher.Screen = owned.grid.screen()
+            let host: sigil_core.launcher.Host = owned.host.clone()
+            s.plugins.gif.session = .Some(owned)
+            if !s.push_view(host, "Search GIFs · Powered by KLIPY", "Search KLIPY", query, move screen, false) {
+                return false
+            }
+            let .Some(idx) = panel_top(s) else { return false }
+            let frame_id: u64 = s.frames[idx].id
+            let taken2: Option<GifSession> = std.mem.replace(mut s.plugins.gif.session, .None)
+            match move taken2 {
+                .Some(owned2) => {
+                    owned2.frame_id = frame_id
+                    s.plugins.gif.session = .Some(owned2)
+                }
+                .None => {}
+            }
+            true
+        }
+        .None => false
+    }
+}
+
+/// Root dispatch for a GIF activation (command row or the
+/// "gif <terms>" suggestion), mirroring github_root.
+priv fn gif_root(mut s: Panel, a: sigil_core.launcher.Activation, now_ms: u64) -> bool {
+    if !s.launcher.visible() || !s.frames.is_empty() || a.origin.is_some() || a.frame != 0u64 || a.hit.item.id.plugin != "gif" {
+        return false
+    }
+    match a.run() {
+        .Effect(.OpenCommand(cmd)) if cmd.plugin == "gif" && a.hit.item.id.key.starts_with("command/") && a.hit.item.id.key.ends_with(cmd.command) && a.hit.item.id.key.len() == 8u64 + cmd.command.len() => open_gif(mut s, cmd.command, "", now_ms)
+        .Plugin(payload) if a.hit.item.id.key == "suggest" => {
+            match sigil_gif.perform(payload) {
+                .Push(route) if route.plugin == "gif" => {
+                    let .Some(query) = route.query else { return false }
+                    if query.is_empty() {
+                        return false
+                    }
+                    open_gif(mut s, route.command, query, now_ms)
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Refreshes the active GIF frame in place: the launcher's query
+/// text is pushed into Grid.set_query first (its own no-op when
+/// unchanged), then the screen repaints.
+priv fn refresh_gif(mut s: Panel, now_ms: u64) -> bool {
+    if !s.launcher.visible() || !gif_session_matches(s) {
+        return false
+    }
+    let launcher_query: str = s.launcher.query()
+    let taken: Option<GifSession> = std.mem.replace(mut s.plugins.gif.session, .None)
+    match move taken {
+        .Some(owned) => {
+            owned.grid.set_query(launcher_query, now_ms)
+            let screen: sigil_core.launcher.Screen = owned.grid.screen()
+            s.plugins.gif.session = .Some(owned)
+            let updated: bool = s.update_view(launcher_query, move screen, false)
+            if updated {
+                let _synced: bool = s.sync_gif_detail()
+            }
+            updated
+        }
+        .None => false
+    }
+}
+
+/// The pending unissued debounce deadline for the bound GIF
+/// frame, in the runner's monotonic ms timebase; None when
+/// hidden, unbound, or nothing is pending.
+pub fn Panel.gif_deadline_ms(p: Panel) -> Option<u64> {
+    if !p.launcher.visible() || !gif_session_matches(p) {
+        return .None
+    }
+    match p.plugins.gif.session {
+        .Some(sess) => sess.grid.deadline_ms()
+        .None => .None
+    }
+}
+
+/// Whether a page fetch is issued and awaiting its completion:
+/// the grid pending exists and is issued (no debounce deadline).
+pub fn Panel.gif_fetch_in_flight(p: Panel) -> bool {
+    match p.plugins.gif.session {
+        .Some(sess) => sess.grid.is_loading() && sess.grid.deadline_ms().is_none()
+        .None => false
+    }
+}
+
+/// Whether a full download is queued or running (pending action
+/// at the Download stage), driving the poll heartbeat through
+/// the download loop, whose completions are not counted replies.
+pub fn Panel.gif_download_pending(p: Panel) -> bool {
+    match p.plugins.gif.session {
+        .Some(sess) => {
+            for i in 0..sess.pending_actions.len() {
+                if sess.pending_actions[i].stage == .Download {
+                    return true
+                }
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+priv fn gif_detail_equal(a: sigil_core.launcher.Detail, b: sigil_core.launcher.Detail) -> bool {
+    a.markdown == b.markdown && a.image == b.image && a.metadata == b.metadata
+}
+
+// Sync the installed preview to the actual selected GIF row:
+// installs via Panel.set_preview when identity or content
+// changed, clears on empty/more/unknown selection. Returns true
+// only when a new preview was installed. Call after selection
+// moves and after updates; unchanged previews are not rebuilt.
+pub fn Panel.sync_gif_detail(mut p: Panel) -> bool {
+    if !gif_session_matches(p) {
+        return false
+    }
+    let .Some(idx) = panel_top(p) else { return false }
+    let frame_id: u64 = p.frames[idx].id
+    let clear: bool = false
+    match p.launcher.selected_id() {
+        .Some(sel) => {
+            if sel.plugin != "gif" {
+                clear = true
+            } else {
+                let detail: Option<sigil_core.launcher.Detail> = match p.plugins.gif.session {
+                    .Some(sess) => sess.grid.detail(sel.key)
+                    .None => .None
+                }
+                match move detail {
+                    .Some(d) => {
+                        let unchanged: bool = p.frames[idx].preview_item == .Some(sel.clone()) && match p.frames[idx].preview_detail {
+                            .Some(cur) => gif_detail_equal(cur, d)
+                            .None => false
+                        }
+                        if unchanged {
+                            return false
+                        }
+                        return p.set_preview(frame_id, move sel, move d)
+                    }
+                    .None => {
+                        clear = true
+                    }
+                }
+            }
+        }
+        .None => {
+            clear = true
+        }
+    }
+    if clear {
+        p.frames[idx].preview_detail = .None
+        p.frames[idx].preview_item = .None
+    }
+    false
+}
+/// Advances the grid clock once. The returned GridAction is the
+/// caller's to consume (Fetch goes to the provider); a cache hit
+/// repaints the top GIF frame.
+pub fn Panel.gif_tick(mut p: Panel, now_ms: u64) -> sigil_gif.GridAction {
+    if !gif_session_matches(p) {
+        return .Idle
+    }
+    let taken: Option<GifSession> = std.mem.replace(mut p.plugins.gif.session, .None)
+    match move taken {
+        .Some(owned) => {
+            let action: sigil_gif.GridAction = owned.grid.tick(now_ms, owned.recent)
+            let cache_hit: bool = match action {
+                .CacheHit => true
+                _ => false
+            }
+            p.plugins.gif.session = .Some(owned)
+            if cache_hit {
+                let _refreshed: bool = refresh_gif(mut p, now_ms)
+            }
+            action
+        }
+        .None => .Idle
+    }
+}
+
+/// Applies one caller-fetched completion. Gated on the exact
+/// session host and the grid's issued pending request (generation,
+/// query, and page — reopening or changing query stales it in the
+/// Grid itself). Success replaces the session's latest Recent.
+pub fn Panel.gif_accept(mut p: Panel, move completion: GifCompletion) -> bool {
+    let was_top: bool = gif_session_matches(p)
+    let taken: Option<GifSession> = std.mem.replace(mut p.plugins.gif.session, .None)
+    match move taken {
+        .Some(owned) => {
+            if completion.host != owned.host {
+                p.plugins.gif.session = .Some(owned)
+                return false
+            }
+            let applied: bool = match move completion.result {
+                .Ok(page) => owned.grid.apply_page(completion.request, page, owned.recent)
+                .Err(message) => owned.grid.apply_error(completion.request, message)
+            }
+            p.plugins.gif.session = .Some(owned)
+            if applied && was_top {
+                let launcher_query: str = p.launcher.query()
+                let screen: Option<sigil_core.launcher.Screen> = match p.plugins.gif.session {
+                    .Some(sess) => .Some(sess.grid.screen())
+                    .None => .None
+                }
+                match move screen {
+                    .Some(scr) => {
+                        let _updated: bool = p.update_view(launcher_query, move scr, false)
+                        let _synced: bool = p.sync_gif_detail()
+                    }
+                    .None => {}
+                }
+            }
+            applied
+        }
+        .None => false
+    }
+}
+
+/// Live dispatch for a GIF row activation: exact frame+host only,
+/// payload through Grid.activate. Non-Plugin runs (including the
+/// no-key Copy Configuration effect) stay on the normal effect
+/// path and return Idle here.
+pub fn Panel.gif_view_action(mut p: Panel, a: sigil_core.launcher.Activation, now_ms: u64) -> sigil_gif.GridAction {
+    if !p.launcher.visible() || !gif_session_matches(p) {
+        return .Idle
+    }
+    let .Some(idx) = panel_top(p) else { return .Idle }
+    let origin_ok: bool = match a.origin {
+        .Some(o) => o == p.frames[idx].host
+        .None => false
+    }
+    if !origin_ok || a.frame != p.frames[idx].id {
+        return .Idle
+    }
+    let payload: str = match a.run() {
+        .Plugin(payload) => payload
+        _ => return .Idle
+    }
+    let taken: Option<GifSession> = std.mem.replace(mut p.plugins.gif.session, .None)
+    match move taken {
+        .Some(owned) => {
+            let action: sigil_gif.GridAction = owned.grid.activate(payload, now_ms)
+            p.plugins.gif.session = .Some(owned)
+            action
+        }
+        .None => .Idle
+    }
+}
+
+/// The real launcher selection into the grid: paging is issued by
+/// Grid.selected itself when the last row is selected.
+pub fn Panel.gif_selected(mut p: Panel, now_ms: u64) -> sigil_gif.GridAction {
+    if !p.launcher.visible() || !gif_session_matches(p) {
+        return .Idle
+    }
+    let .Some(sel) = p.launcher.selected_id() else { return .Idle }
+    if sel.plugin != "gif" {
+        return .Idle
+    }
+    let taken: Option<GifSession> = std.mem.replace(mut p.plugins.gif.session, .None)
+    match move taken {
+        .Some(owned) => {
+            let action: sigil_gif.GridAction = owned.grid.selected(sel.key, now_ms)
+            p.plugins.gif.session = .Some(owned)
+            action
+        }
+        .None => .Idle
+    }
+}

@@ -25,8 +25,8 @@ def main():
     version = os.environ.get("SIGIL_VERSION", "")
     if not version:
         # Default version source (D7): the checked-in development const in
-        # shell/build_identity.blood. SIGIL_VERSION still overrides.
-        identity = root / "shell" / "build_identity.blood"
+        # app/build_identity.blood. SIGIL_VERSION still overrides.
+        identity = root / "app" / "build_identity.blood"
         try:
             text = identity.read_text()
         except OSError as exc:
@@ -47,7 +47,7 @@ def main():
         fail(f"release key must be exactly 32 bytes, got {len(key)}")
     if key == bytes(32):
         fail("release key is all zeroes")
-    print("namespace sigil")
+    print("namespace runtime")
     print("priv const RELEASE_BUILD: bool = true")
     print(f'priv const BUILD_VERSION: str = "{version}"')
     print(f'priv const RELEASE_KEY_HEX: str = "{key.hex()}"')

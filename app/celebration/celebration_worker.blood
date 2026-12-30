@@ -1,0 +1,81 @@
+namespace runtime
+
+// Single-owner celebration worker: one loop owns the live
+// FrameRenderer. Start opens one renderer and renders its first
+// frame; Frame renders later frames; both get exactly one reply
+// (.None on any failure or effect mismatch). Stop closes the
+// renderer and resets to idle -- the worker stays reusable.
+// Only a closed job channel (or a refused reply) exits it.
+
+priv enum CelebrationJob {
+    Start { effect: Celebration, width: u64, height: u64, root: str, elapsed_ms: u64 }
+    Frame { effect: Celebration, elapsed_ms: u64 }
+    Stop
+}
+
+priv struct CelebrationReply {
+    pub effect: Celebration
+    pub pixels: Option<Vec<u8>>
+}
+
+priv fn celebration_close(move renderer: Option<sigil_host.FrameRenderer>) needs { sigil_host.CelebrationNative } {
+    match move renderer {
+        .Some(r) => sigil_host.FrameRenderer.close(move r)
+        .None => {}
+    }
+}
+
+priv fn celebration_render(move renderer: Option<sigil_host.FrameRenderer>, elapsed_ms: u64) -> (Option<sigil_host.FrameRenderer>, Option<Vec<u8>>) needs { sigil_host.CelebrationNative } {
+    match move renderer {
+        .Some(r) => {
+            let pixels: Option<Vec<u8>> = r.render(elapsed_ms)
+            (.Some(move r), pixels)
+        }
+        .None => (.None, .None)
+    }
+}
+
+pub fn celebration_source(root: str, effect: Celebration) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let ext: str = if std.os.macos() { "metal" } else { "wgsl" }
+    asset_bytes_for_root(root, "celebration/${effect.kind.id()}.$ext")
+}
+
+priv fn celebration_loop(jobs: std.sync.Channel<CelebrationJob>, replies: std.sync.Sink<CelebrationReply>) needs { sigil_host.CelebrationNative, std.sys.Fs } {
+    loop (current: Option<Celebration> = .None, renderer: Option<sigil_host.FrameRenderer> = .None) {
+        let job: CelebrationJob = match try jobs.recv() {
+            .Ok(job) => job
+            .Err(_) => {
+                celebration_close(move renderer)
+                break ()
+            }
+        }
+        let (effect, elapsed_ms, candidate, next, render_it): (Celebration, u64, Option<sigil_host.FrameRenderer>, Option<Celebration>, bool) = match move job {
+            .Stop => {
+                celebration_close(move renderer)
+                continue(.None, .None)
+            }
+            .Start { effect, width, height, root, elapsed_ms } => {
+                celebration_close(move renderer)
+                let opened: Option<sigil_host.FrameRenderer> = match celebration_source(root, effect) {
+                    .Some(source) => sigil_host.FrameRenderer.open(source, width, height)
+                    .None => .None
+                }
+                (effect, elapsed_ms, opened, .Some(effect), true)
+            }
+            .Frame { effect, elapsed_ms } => {
+                let matches: bool = current == .Some(effect)
+                (effect, elapsed_ms, move renderer, current, matches)
+            }
+        }
+        let (owned, pixels): (Option<sigil_host.FrameRenderer>, Option<Vec<u8>>) = if render_it {
+            celebration_render(move candidate, elapsed_ms)
+        } else {
+            (move candidate, .None)
+        }
+        if !replies.try_send(CelebrationReply { effect: effect, pixels: move pixels }).is_ok() {
+            celebration_close(move owned)
+            break ()
+        }
+        continue(next, owned)
+    }
+}

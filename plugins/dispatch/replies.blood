@@ -1,0 +1,169 @@
+namespace runtime
+
+// One FIFO receipt always invalidates the launcher. Return whether
+// Settings must also be redrawn. Each arm accounts for its own ack.
+priv fn dispatch_reply(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, move receipt: WorkerReply,
+    mut desktop_apps_host: Option<sigil_core.launcher.Host>, mut on_show: bool,
+    request_sink: std.sync.Sink<WorkerRequest>,
+    script_gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>,
+    script_scan_sink: std.sync.Sink<ScriptLaneRequest>, message_job_sink: std.sync.Sink<MessageJob>,
+    calendar_job_sink: std.sync.Sink<CalendarJob>, gif_download_sink: std.sync.Sink<GifDownloadJob>
+) -> bool needs { ui.WindowHost, sigil_host.Calendar, sigil_host.Clipboard, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let settings_changed = false
+    match move receipt {
+        .Results { generation, hits, refresh_pending, apps, quicklinks, scripts, devtools, history, .. } => {
+            reply_received(mut panel)
+            if refresh_pending {
+                panel.expected_replies += 1u64
+            }
+            desktop_bind_root(mut desktop_apps_host, move apps, generation, panel)
+            bind_quicklinks_root(mut panel, move quicklinks, generation)
+            script_bind_root(mut panel, move scripts, generation)
+            devtools_bind_root(mut panel, move devtools, generation)
+            history_bind_root(mut panel, move history, generation)
+            let focus_before: InlineFocus = panel.inline_args.focus()
+            let focus_id_before: ui.Id = launcher_focus_id(panel)
+            receive(mut panel, generation, move hits)
+            let _refocused: bool = refocus_after_receive(mut panel, mut r, focus_before, focus_id_before)
+        }
+        .CatalogChanged => {
+            reply_received(mut panel)
+            if panel.launcher.visible() && panel.frames.is_empty() {
+                match panel.launcher.refresh() {
+                    .Some(req) => {
+                        panel.pending = .Some(move req)
+                        on_show = false
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .SetAppsDone { retired, failed } => {
+            reply_received(mut panel)
+            desktop_retire_root(mut desktop_apps_host, retired)
+            if failed {
+                note_apps_failed(mut panel)
+                settings_changed = true
+            } else if retired is .Some(h) {
+                let (popped, refresh) = retire_on_panel(mut panel, h)
+                if popped {
+                    if panel.pending.is_none() { panel.pending = move refresh }
+                    let _foc: bool = r.send(mut panel, .Launcher, .Poll, focus_only)
+                }
+            }
+        }
+        .SetProviderDone { provider, ready, failed } => {
+            if apply_provider_ack(mut panel, mut r, request_sink, provider, move ready, failed) {
+                settings_changed = true
+            }
+        }
+        .SetCalendarDone { ready, failed } => {
+            calendar_note_ack(mut panel, move ready, failed)
+        }
+        .SetProcessesDone { ready, failed } => {
+            let (processes_installed, processes_settings) = apply_processes_ack(mut panel, mut r, move ready, failed)
+            if processes_settings {
+                settings_changed = true
+            }
+            if processes_installed {
+                let _processes_replayed: bool = replay_provider_global(mut panel, mut r, .Processes)
+            }
+        }
+        .ProcessesDone { host, result } => {
+            let _ = process_apply_done(mut panel, mut r, host, move result)
+        }
+        .SetQuicklinksDone { session, failed } => {
+            let (quicklinks_installed, quicklinks_settings) = apply_quicklinks_ack(mut panel, mut r, move session, failed)
+            if quicklinks_settings {
+                settings_changed = true
+            }
+            if quicklinks_installed {
+                let _quicklinks_replayed: bool = replay_provider_global(mut panel, mut r, .Quicklinks)
+            }
+        }
+        .SetScriptsDone { ready, failed } => {
+            let (_scripts_installed, scripts_settings) = apply_scripts_ack(mut panel, mut r, script_gate, script_scan_sink, move ready, failed)
+            if scripts_settings {
+                settings_changed = true
+            }
+        }
+        .SetDevtoolsDone { ready, failed } => {
+            let (devtools_installed, devtools_settings) = apply_devtools_ack(mut panel, mut r, move ready, failed)
+            if devtools_installed {
+                let _replayed: bool = replay_provider_global(mut panel, mut r, .Devtools)
+            }
+            if devtools_settings {
+                settings_changed = true
+            }
+        }
+        .SetHistoryDone { ready, failed } => {
+            let (history_installed, history_settings) = apply_history_ack(mut panel, mut r, move ready, failed)
+            if history_installed {
+                let _replayed: bool = replay_provider_global(mut panel, mut r, .History)
+            }
+            if history_settings {
+                settings_changed = true
+            }
+        }
+        .HistoryDone { host, frame, generation, action, result } => {
+            reply_received(mut panel)
+            let effect: Option<sigil_core.launcher.Effect> = history_finish(mut panel, message_job_sink, panel.plugins.devtools.message_key_path.clone(), host, frame, generation, move action, move result, wall_secs().to_i64())
+            let _fb: bool = clipboard_feedback_effect(mut panel, mut r, move effect)
+        }
+        .DevtoolsReadDone { host, frame, ticket, text } => {
+            reply_received(mut panel)
+            let _delivered: bool = panel.deliver_read_reply(message_job_sink, host, frame, ticket, move text)
+        }
+        .QuicklinksCommitDone { host, frame, result } => {
+            reply_received(mut panel)
+            let (_ql_changed, ql_settings) = apply_quicklinks_commit(mut panel, mut r, host, frame, move result)
+            if ql_settings {
+                settings_changed = true
+            }
+        }
+        .QuicklinksReadDone { host, generation, text } => {
+            reply_received(mut panel)
+            let (ql_url, _ql_failed) = quicklink_panel_finish(mut panel, host, generation, move text)
+            match ql_url {
+                .Some(url) => quicklink_open_url(mut panel, mut r, url)
+                .None => {}
+            }
+        }
+        .SetEmojiDone { session, failed } => {
+            let (emoji_installed, emoji_settings) = apply_emoji_ack(mut panel, mut r, move session, failed)
+            if emoji_settings {
+                settings_changed = true
+            }
+            if emoji_installed {
+                let _emoji_replayed: bool = replay_provider_global(mut panel, mut r, .Emoji)
+            }
+        }
+        .PanelShownDone { recipients } => {
+            let _scr_shown: bool = script_turn_shown(mut panel, mut r, script_scan_sink, recipients.view_of())
+            let (_cal_changed, cal_settings) = calendar_apply_shown(mut panel, move recipients, calendar_job_sink)
+            if cal_settings {
+                settings_changed = true
+            }
+        }
+        .PluginReply { host, reply } => {
+            match reply {
+                .GithubLoaded { snapshot, recent } => {
+                    reply_received(mut panel)
+                    if github_loaded(mut panel, host) {
+                        let _refreshed: bool = apply_github_loaded(mut panel, move host, move snapshot, move recent)
+                    }
+                }
+            }
+        }
+        .AwsCatalog { host, id, catalog } => {
+            reply_received(mut panel)
+            let _ = apply_aws_receipt(mut panel, host, id, move catalog, std.perf.now_ns())
+        }
+        .GifDiskDone { host, result } => {
+            reply_received(mut panel)
+            let gif_effect: Option<sigil_core.launcher.Effect> = panel.gif_disk_accept(GifDiskAck { host: host.clone(), result: move result }, gif_download_sink)
+            let _ = clipboard_feedback_effect(mut panel, mut r, move gif_effect)
+        }
+    }
+    settings_changed
+}

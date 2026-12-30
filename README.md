@@ -1,6 +1,6 @@
 # Sigil
 
-Sigil is a keyboard-driven app launcher. This tree contains one app, written in Blood on stock Blood 0.0.28 — no Rune app and no Cargo build. Search for apps and commands on Apple Silicon macOS 15 or newer (primary) and Linux x86_64 (Debian 12 baseline, secondary).
+Sigil is a keyboard-driven app launcher for Apple Silicon Macs running macOS 15 or newer. Linux support is paused.
 
 ## What differs in this Blood build
 
@@ -21,10 +21,9 @@ The script below installs the last published release. It does not install a Bloo
 curl -fsSL https://raw.githubusercontent.com/mholtzscher/sigil/main/install.sh | sh
 ```
 
-The script verifies the download's size and SHA-256 checksum and installs Sigil. It starts Sigil on macOS, and on Linux when your graphical session is managed by systemd.
+The script verifies the download's size and SHA-256 checksum and installs Sigil. It starts Sigil on macOS.
 
 - **Apple Silicon, macOS 15+ (Blood build):** `/Applications/Sigil.app` when it is writable and free, otherwise `~/Applications/Sigil.app`. Search for **Launch at Login** to start it automatically.
-- **Linux x86_64:** `~/.local/share/sigil/versions/<version>/sigil`. The `current` link selects the active version. The script links `~/.local/bin/sigil` and enables `~/.config/systemd/user/sigil.service`. If systemd lacks a display, run `systemctl --user import-environment WAYLAND_DISPLAY DISPLAY` from your graphical session, then `systemctl --user restart sigil.service`. Without systemd, add `~/.local/bin/sigil` to your compositor’s autostart.
 
 **Moving Sigil on macOS:** Rerun the install command to move Sigil from `~/Applications` to `/Applications`. This works when this account installed Sigil with the script, `/Applications` is writable, and no Sigil is there yet. Your settings stay, and Launch at Login is restored if it was on (macOS may ask you to approve it again). Older releases and normal updates stay where they are.
 
@@ -40,7 +39,7 @@ Script installs check the selected channel (Stable by default) and verify update
 
 Open **Settings → Updates** to see the installed version, choose **Stable** (default) or **Dev**, and turn automatic checks on or off. Changes apply immediately. Sigil only installs newer versions.
 
-You can also edit `~/.config/sigil/config.toml`. Hand edits take effect when you next open Settings or restart Sigil. On Linux, use `$XDG_CONFIG_HOME/sigil/config.toml` if `XDG_CONFIG_HOME` is set. These are the defaults:
+You can also edit `~/.config/sigil/config.toml`. Hand edits take effect when you next open Settings or restart Sigil. These are the defaults:
 
 ```toml
 [updates]
@@ -120,23 +119,14 @@ refresh_minutes = 30
 
 ## Building from source
 
-You need stock Blood 0.0.28 and Go 1.27.3 (for the age binding, with `CGO_ENABLED=1`) on `PATH`. `workspace.blood` pins Blood 0.0.28. A Rust toolchain is not needed to build Sigil.
+Install [mise](https://mise.jdx.dev/) and Clang 16 or newer. Run `mise install --locked` in the checkout to install the same Blood 0.0.28 and Go 1.27.3 toolchains as CI. The build uses CGO for the age binding and builds libsodium 1.0.20 into `host/sodium/`.
 
-On Debian or Ubuntu, install the system libraries first:
-
-```sh
-sudo apt-get install clang pkg-config libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers \
-  libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev libxcb-keysyms1-dev \
-  libx11-dev libxkbfile-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev \
-  libdbus-1-dev libglib2.0-dev libsqlite3-dev libsecret-1-dev libsodium-dev
-```
-
-`libsecret-1-dev` provides the Linux Secret Service keyring. `libsodium-dev` provides the system libsodium on Linux; on macOS, `prepare_native_deps` builds the pinned libsodium 1.0.20 into `host/sodium/`.
-
-In **bash** from the repository root (Clang 16+ required; `$BLOOD_BIN` may name the Blood binary), prepare the native dependencies, then build with Blood. Set `$OUT` to an empty absolute directory outside the checkout (`mkdir -p "$OUT"`):
+From the repository root, start a Bash shell with the project tools on `PATH` and build into an empty temporary directory:
 
 ```sh
-blood --version   # must report blood 0.0.28
+mise exec -- bash
+OUT=$(mktemp -d)
+blood --version
 . scripts/prepare-build.sh
 prepare_native_deps
 blood pkg fetch
@@ -147,7 +137,7 @@ blood test --frozen --engine native --all-reaching --timeout 60
 blood build --frozen --release sigil.main -o "$OUT/sigil"
 ```
 
-To stage a local candidate package instead, run a stage script directly; each prepares what it needs itself. Linux staging is container-only and needs the prepared wgpu SDK headers described there. See [Releasing](docs/releasing.md).
+To stage a local candidate, run `scripts/stage-macos.sh "$OUT/mac"`. See [Releasing](docs/releasing.md).
 
 ### Updating assets
 

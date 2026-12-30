@@ -1,0 +1,84 @@
+namespace runtime
+
+// HUD/toast feedback lifetimes, arming, copy feedback and expiry.
+
+/// Arm feedback for 1.3s while the panel is visible; while it is
+/// hidden the same single Panel.hud is the toast surface and lives
+/// 1.5s (see toast.blood). hide=true dismisses the panel when it
+/// expires; hide=false only clears the message. Explicit Open, hide
+/// and edit cancel armed feedback (see handle/hide_panel); a catalog
+/// refresh does not. Caller supplies the real clock.
+priv const HUD_LIFETIME_NS: u64 = 1300000000u64
+priv const TOAST_LIFETIME_NS: u64 = 1500000000u64
+
+priv fn hud_deadline(s: Panel, now_ns: u64) -> u64 {
+    if s.launcher.visible() {
+        std.u64.saturating_add(now_ns, HUD_LIFETIME_NS)
+    } else {
+        std.u64.saturating_add(now_ns, TOAST_LIFETIME_NS)
+    }
+}
+
+// Replacing a visible HUD keeps the strongest pending dismissal
+// (design.md:668). A cleared HUD (hide/show/edit) carries nothing,
+// since those paths leave s.hud as .None.
+priv fn pending_hide(s: Panel) -> bool {
+    if !s.launcher.visible() {
+        return false
+    }
+    match s.hud.clone() {
+        .Some(hud) => hud.hide
+        .None => false
+    }
+}
+
+priv fn feedback(mut s: Panel, message: str, hide: bool, now_ns: u64) {
+    let eff_hide: bool = hide || pending_hide(s)
+    s.hud = .Some(Hud { message: message.clone(), until_ns: hud_deadline(s, now_ns), hide: eff_hide })
+}
+
+// Sensitive feedback: both variants retained, draw masks while
+// streamer mode is on (see draw_hud), so a later flip cannot leak
+// the plain text onto the screen.
+priv fn hud_sensitive(mut s: Panel, text: str, masked: str, now_ns: u64) {
+    let hide: bool = pending_hide(s)
+    s.hud = .Some(Hud { message: text.clone(), until_ns: hud_deadline(s, now_ns), hide: hide, masked_text: .Some(masked.clone()) })
+}
+
+@derive(Copy)
+priv enum CopyOutcome {
+    NoText
+    Failed
+    Copied
+}
+
+/// The one copy HUD policy, shared by the live executor (real
+/// clipboard_write result) and the driver (simulated result): success
+/// arms dismiss-on-expiry feedback and clears any error; failure and
+/// no-text stay open. Callers pass .NoText only for absent text --
+/// like Rune, Some("") still attempts the write.
+priv fn copy_feedback(mut s: Panel, outcome: CopyOutcome, now_ns: u64) {
+    match outcome {
+        .NoText => feedback(mut s, "Nothing to copy", false, now_ns)
+        .Failed => feedback(mut s, "Clipboard write failed", false, now_ns)
+        .Copied => {
+            feedback(mut s, "Copied", true, now_ns)
+            s.error = .None
+        }
+    }
+}
+
+/// Clear feedback once due; returns true when anything expired (so
+/// the caller redraws), hiding the panel only when it was armed to.
+priv fn expire_hud(mut s: Panel, now_ns: u64) -> bool {
+    let .Some(hud) = s.hud.clone() else { return false }
+    if now_ns < hud.until_ns {
+        return false
+    }
+    s.hud = .None
+    s.toast_placed = false
+    if hud.hide {
+        hide_panel(mut s)
+    }
+    true
+}

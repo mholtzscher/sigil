@@ -1,0 +1,86 @@
+namespace runtime
+
+// Synthetic processes-driver tests: literal JSON lines with
+// hand-built rows through the guarded handle_processes_event
+// over MemFs. No process scan, signal, or OS data is touched;
+// the canary in a row command line must never appear in the
+// response, even when the query matches only that command line.
+
+priv fn drvproc_decode(text: str) -> ProcessesOutput {
+    match try std.json.decode<ProcessesOutput>(text) {
+        .Ok(out) => out
+        .Err(_) => ProcessesOutput { error: .Some("undecodable") }
+    }
+}
+
+priv fn drvproc_gate_open() needs { std.sys.Fs, std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home/fix")
+    std.sys.Env.Test.set("SIGIL_BLOOD_DRIVER", "/tmp/sigil-driver-bin/driver")
+    let _made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all("/home/fix")
+    let _written: Result<(), std.sys.IoError> = try std.sys.Fs.write("/home/fix/.sigil-fixture", std.bytes.of_str(""))
+}
+
+priv const DRVPROC_ROWS: str = "[{\"pid\":4242,\"start\":99,\"name\":\"Widget\",\"executable\":\"/usr/bin/widget\",\"command\":\"/usr/bin/widget --token hunter2canary\",\"ports\":[8080,443],\"memory\":2048},{\"pid\":7,\"start\":5,\"name\":\"Alpha\",\"executable\":\"/usr/bin/alpha\",\"command\":\"alpha --secret othercanary\",\"ports\":[],\"memory\":1500000}]"
+
+test "driver processes keeps supplied order with exact item projection" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        drvproc_gate_open()
+        let line: str = "{\"event\":\"processes\",\"rows\":${DRVPROC_ROWS},\"query\":\"\"}"
+        let text: str = handle_processes_event(line)
+        let out: ProcessesOutput = drvproc_decode(text)
+        assert out.error.is_none()
+        assert out.items.len() == 2u64
+        assert out.items[0u64].key == "4242:99"
+        assert out.items[0u64].title == "Widget"
+        assert out.items[0u64].subtitle == ":8080, :443"
+        assert out.items[0u64].accessories == ["PID 4242", "2 KB"]
+        assert out.items[0u64].actions == ["term:4242:99", "kill:4242:99", "4242"]
+        assert out.items[1u64].key == "7:5"
+        assert out.items[1u64].title == "Alpha"
+        assert out.items[1u64].subtitle == "/usr/bin/alpha"
+        assert out.items[1u64].accessories == ["PID 7", "1 MB"]
+        assert out.items[1u64].actions == ["term:7:5", "kill:7:5", "7"]
+        assert !text.contains("hunter2canary")
+        assert !text.contains("othercanary")
+        assert !text.contains("--token")
+    }
+}
+
+test "driver processes matches command-only query without leaking it" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        drvproc_gate_open()
+        let line: str = "{\"event\":\"processes\",\"rows\":${DRVPROC_ROWS},\"query\":\"hunter2canary\"}"
+        let text: str = handle_processes_event(line)
+        let out: ProcessesOutput = drvproc_decode(text)
+        assert out.error.is_none()
+        assert out.items.len() == 1u64
+        assert out.items[0u64].key == "4242:99"
+        assert out.items[0u64].actions == ["term:4242:99", "kill:4242:99", "4242"]
+        assert !text.contains("hunter2canary")
+        assert !text.contains("--token")
+    }
+}
+
+test "driver processes empty rows succeed with no items" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        drvproc_gate_open()
+        let out: ProcessesOutput = drvproc_decode(handle_processes_event("{\"event\":\"processes\",\"rows\":[],\"query\":\"wid\"}"))
+        assert out.error.is_none()
+        assert out.items.is_empty()
+    }
+}
+
+test "driver processes decode and gate failures are generic with no items" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        drvproc_gate_open()
+        let generic: str = "{\"error\":\"malformed processes request\",\"items\":[]}"
+        assert handle_processes_event("not json") == generic
+        assert handle_processes_event("{\"event\":\"other\",\"rows\":[],\"query\":\"\"}") == generic
+        assert handle_processes_event("{\"event\":\"processes\",\"rows\":\"nope\"}") == generic
+        std.sys.Env.Test.set("SIGIL_BLOOD_DRIVER", "relative/driver")
+        assert handle_processes_event("{\"event\":\"processes\",\"rows\":${DRVPROC_ROWS},\"query\":\"\"}") == generic
+        std.sys.Env.Test.set("SIGIL_BLOOD_DRIVER", "/tmp/sigil-driver-bin/driver")
+        std.sys.Env.Test.set("HOME", "/home/unmarked")
+        assert handle_processes_event("{\"event\":\"processes\",\"rows\":${DRVPROC_ROWS},\"query\":\"\"}") == generic
+    }
+}

@@ -1,0 +1,251 @@
+namespace runtime
+
+// Update-root tests over a marked TempDir home and SystemFs: no
+// real profile is read, no process actually runs (fake Process
+// layer), and nothing installs. Trees are synthetic on both
+// platforms; the Linux gate takes its proc-owner path as a
+// parameter so it is exercisable on macOS hosts too.
+
+priv struct UpdSeen {
+    pub program: str = ""
+    pub args: Vec<str> = []
+    pub stdout: str = ""
+    pub code: u8 = 0u8
+    pub self_path: str = ""
+}
+
+priv layer UpdFakeProcess(move box: std.sync.Shared<std.sync.Mutex<UpdSeen>>): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let script: (str, u8) = std.sync.Shared.with_mutex<UpdSeen, (str, u8)>(box, |mut s: UpdSeen| {
+            s.program = cmd.program.clone()
+            s.args = cmd.args.clone()
+            (s.stdout.clone(), s.code)
+        })
+        std.sys.Output { status: std.sys.Exit.Code { code: script.1 }, stdout: script.0, stderr: "" }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        let p: str = std.sync.Shared.with_mutex<UpdSeen, str>(box, |mut s: UpdSeen| s.self_path.clone())
+        if p.is_empty() {
+            fail std.sys.io(std.sys.IoKind.NotFound, "")
+        }
+        p
+    }
+
+    fn pid() -> u32 {
+        1
+    }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() {
+        ()
+    }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+priv fn upd_box() -> (std.sync.Shared<std.sync.Mutex<UpdSeen>>, std.sync.Shared<std.sync.Mutex<UpdSeen>>) {
+    let box: std.sync.Shared<std.sync.Mutex<UpdSeen>> = std.sync.Shared.new_mutex<UpdSeen>(UpdSeen {})
+    let layer_box: std.sync.Shared<std.sync.Mutex<UpdSeen>> = box.share()
+    (move box, move layer_box)
+}
+
+priv fn upd_set(box: std.sync.Shared<std.sync.Mutex<UpdSeen>>, stdout: str, code: u8, self_path: str) {
+    std.sync.Shared.with_mutex<UpdSeen, ()>(box, |mut s: UpdSeen| {
+        s.stdout = stdout.clone()
+        s.code = code
+        s.self_path = self_path.clone()
+        s.program = ""
+        s.args = []
+    })
+}
+
+priv fn upd_seen(box: std.sync.Shared<std.sync.Mutex<UpdSeen>>) -> (str, Vec<str>) {
+    std.sync.Shared.with_mutex<UpdSeen, (str, Vec<str>)>(box, |mut s: UpdSeen| (s.program.clone(), s.args.clone()))
+}
+
+priv fn upd_write(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.path.parent(path) {
+        .Ok(parent) => std.sys.Fs.make_dir_all(parent)?,
+        .Err(_) => {}
+    }
+    std.sys.write_text(path, text)?
+}
+
+priv fn upd_linux_tree(home: str, root_name: str, version: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root: str = std.path.join(home, root_name)
+    let dir: str = std.path.join(std.path.join(root, "versions"), version)
+    let exe: str = std.path.join(dir, "sigil")
+    upd_write(exe, "exe")?
+    std.sys.Fs.symlink(dir, std.path.join(root, "current"))?
+    (root, exe)
+}
+
+priv fn upd_mac_tree(home: str, root_name: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root: str = std.path.join(home, root_name)
+    let exe: str = std.path.join(std.path.join(std.path.join(root, "Contents"), "MacOS"), "sigil")
+    upd_write(exe, "exe")?
+    upd_write(std.path.join(std.path.join(root, "Contents"), "Info.plist"), "<plist/>")?
+    (root, exe)
+}
+
+priv fn upd_receipt(root: str) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(dir) = profile_dir() else { return }
+    let text: str = "{\"schema\":1,\"method\":\"script\",\"root\":\"$root\"}\n"
+    upd_write(std.path.join(dir, "install.json"), text)?
+}
+
+test "linux gate accepts exact current semver exe owned by process uid" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-update-root-linux")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let (root, exe) = upd_linux_tree(home, "install-root", "1.2.3")?
+        let owner: str = std.path.join(home, "owner")
+        upd_write(owner, "x")?
+        let canon: str = std.sys.Fs.resolve(root)?
+        assert update_linux_root(root, exe, owner) == .Some(canon)
+        let (_root2, exe2) = upd_linux_tree(home, "install-root2", "9.9.9")?
+        assert update_linux_root(root, exe2, owner).is_none()
+        let (root3, exe3) = upd_linux_tree(home, "install-root3", "latest")?
+        assert update_linux_root(root3, exe3, owner).is_none()
+        let root4: str = std.path.join(home, "install-root4")
+        let exe4: str = std.path.join(std.path.join(std.path.join(root4, "versions"), "4.5.6"), "sigil")
+        upd_write(exe4, "exe")?
+        assert update_linux_root(root4, exe4, owner).is_none()
+        assert update_linux_root(root, exe, std.path.join(home, "no-owner")).is_none()
+        let (aroot, aexe) = upd_linux_tree(home, "install-root-a", "1.2.3")?
+        let broot: str = std.path.join(home, "install-root-b")
+        let bexe: str = std.path.join(std.path.join(std.path.join(broot, "versions"), "1.2.3"), "sigil")
+        upd_write(bexe, "exe")?
+        std.sys.Fs.symlink(std.path.join(std.path.join(aroot, "versions"), "1.2.3"), std.path.join(broot, "current"))?
+        assert update_linux_root(broot, aexe, owner).is_none()
+        let td2 = std.r#test.TempDir.with_prefix("sigil-update-root-outside")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let home2: str = std.r#test.TempDir.path(td2)
+        let (oroot, oexe) = upd_linux_tree(home2, "install-root", "1.2.3")?
+        assert update_linux_root(oroot, oexe, owner).is_none()
+    }
+}
+
+test "macos gate accepts exact bundle exe with production id and writable parent" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-update-root-mac")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let (box, layer_box) = upd_box()
+        defer std.sync.Shared.release_mutex(move box)
+        provide { UpdFakeProcess(move layer_box) } {
+            let (root, exe) = upd_mac_tree(home, "Sigil.app")?
+            let canon: str = std.sys.Fs.resolve(root)?
+            upd_set(box, "com.mholtzscher.sigil\n", 0u8, "")
+            assert update_macos_root(root, exe) == .Some(canon)
+            let elsewhere: str = std.path.join(home, "elsewhere-sigil")
+            upd_write(elsewhere, "x")?
+            assert update_macos_root(root, elsewhere).is_none()
+            upd_set(box, "com.example.other\n", 0u8, "")
+            assert update_macos_root(root, exe).is_none()
+            upd_set(box, "com.mholtzscher.sigil\n", 0u8, "")
+            let (troot, texe) = upd_mac_tree(home, "AppTranslocation/Sigil.app")?
+            assert update_macos_root(troot, texe).is_none()
+        }
+    }
+}
+
+test "plist matches runs plutil with separate argv and fails closed" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-update-root-plist")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let (box, layer_box) = upd_box()
+        defer std.sync.Shared.release_mutex(move box)
+        provide { UpdFakeProcess(move layer_box) } {
+            let (app, _exe) = upd_mac_tree(home, "Sigil.app")?
+            upd_set(box, "com.mholtzscher.sigil\n", 0u8, "")
+            assert update_plist_matches(app, "CFBundleIdentifier", "com.mholtzscher.sigil")
+            let (program, args) = upd_seen(box)
+            assert program == "/usr/bin/plutil"
+            let plist: str = std.path.join(std.path.join(app, "Contents"), "Info.plist")
+            assert args == ["-extract", "CFBundleIdentifier", "raw", "-o", "-", plist]
+            upd_set(box, "com.mholtzscher.sigil", 0u8, "")
+            assert update_plist_matches(app, "CFBundleIdentifier", "com.mholtzscher.sigil")
+            upd_set(box, "other\n", 0u8, "")
+            assert !update_plist_matches(app, "CFBundleIdentifier", "com.mholtzscher.sigil")
+            upd_set(box, "com.mholtzscher.sigil\n", 1u8, "")
+            assert !update_plist_matches(app, "CFBundleIdentifier", "com.mholtzscher.sigil")
+            upd_set(box, "com.mholtzscher.sigil\n", 0u8, "")
+            assert !update_plist_matches("/outside/Sigil.app", "CFBundleIdentifier", "com.mholtzscher.sigil")
+            let (program2, _args2) = upd_seen(box)
+            assert program2 == ""
+        }
+    }
+}
+
+test "self update root follows receipt and running exe on this platform" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-update-root-self")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let (box, layer_box) = upd_box()
+        defer std.sync.Shared.release_mutex(move box)
+        provide { UpdFakeProcess(move layer_box) } {
+            let (root, exe): (str, str) = if std.os.macos() {
+                let mac: (str, str) = upd_mac_tree(home, "Sigil.app")?
+                mac
+            } else {
+                let linux: (str, str) = upd_linux_tree(home, "install-root", "1.2.3")?
+                linux
+            }
+            upd_receipt(root)?
+            upd_set(box, "com.mholtzscher.sigil\n", 0u8, exe)
+            let canon: str = std.sys.Fs.resolve(root)?
+            assert self_update_root() == .Some(canon)
+            let td2 = std.r#test.TempDir.with_prefix("sigil-update-root-noreceipt")?
+            defer std.r#test.TempDir.close_quiet(move td2)
+            let home2: str = std.r#test.TempDir.path(td2)
+            std.sys.Env.Test.set("HOME", home2)
+            std.sys.write_text(std.path.join(home2, ".sigil-fixture"), "")?
+            assert self_update_root().is_none()
+        }
+    }
+}
+
+test "plist matches accepts canonical app when HOME aliases the real home" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-update-root-alias")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home_td: str = std.r#test.TempDir.path(td)
+        let real: str = std.path.join(home_td, "real")
+        std.sys.Fs.make_dir_all(real)?
+        std.sys.write_text(std.path.join(real, ".sigil-fixture"), "")?
+        let alias: str = std.path.join(home_td, "alias")
+        std.sys.Fs.symlink(real, alias)?
+        std.sys.Env.Test.set("HOME", alias)
+        let (box, layer_box) = upd_box()
+        defer std.sync.Shared.release_mutex(move box)
+        provide { UpdFakeProcess(move layer_box) } {
+            let (root, _exe) = upd_mac_tree(real, "Sigil.app")?
+            let canon_app: str = std.sys.Fs.resolve(root)?
+            upd_set(box, "com.mholtzscher.sigil\n", 0u8, "")
+            assert update_plist_matches(canon_app, "CFBundleIdentifier", "com.mholtzscher.sigil")
+            let (program, _args) = upd_seen(box)
+            assert program == "/usr/bin/plutil"
+        }
+    }
+}

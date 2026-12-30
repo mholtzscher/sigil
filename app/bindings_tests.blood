@@ -1,0 +1,229 @@
+namespace runtime
+
+// The fake BindingHost (FakeState, layer, and helpers) lives in
+// driver_bindings.blood, shared with the fixture driver.
+
+priv fn cmd(plugin: str, command: str) -> Option<sigil_core.launcher.CommandRef> {
+    .Some(sigil_core.launcher.CommandRef { plugin: plugin.clone(), command: command.clone() })
+}
+
+priv fn want(owner: Option<sigil_core.launcher.CommandRef>, spec: str) -> DesiredBinding {
+    DesiredBinding { owner: owner.clone(), shortcut: spec_shortcut(spec) }
+}
+
+priv fn spec_shortcut(spec: str) -> Shortcut {
+    match Shortcut.parse(spec) {
+        .Some(s) => s
+        .None => Shortcut { key: KeyCode.Escape }
+    }
+}
+
+// Expected fake-host call for binding spec under id, at this
+// platform's key code (Carbon on macOS, XKB keysym on Linux).
+priv fn bind_call(id: u32, spec: str) -> str {
+    let code: u32 = match spec {
+        "alt+space" | "ctrl+space" => if std.os.linux() { 32u32 } else { 49u32 }
+        "ctrl+a" => if std.os.linux() { 97u32 } else { 0u32 }
+        "ctrl+b" => if std.os.linux() { 98u32 } else { 11u32 }
+        "ctrl+c" => if std.os.linux() { 99u32 } else { 8u32 }
+        _ => return "unexpected key"
+    }
+    "bind $id $code"
+}
+
+test "switch binds fresh ids in order, binds new before releasing old" {
+    let state = fake()
+    provide { BindingHost.Fake(state) } {
+        let b: Bindings = Bindings.new(0u64)
+        assert Bindings.switch(mut b, .None, .Some(spec_shortcut("alt+space"))) == .Ok(())
+        assert Bindings.switch(mut b, cmd("p", "one"), .Some(spec_shortcut("ctrl+b"))) == .Ok(())
+        assert b.active.len() == 2u64
+        assert Bindings.binding_for_id(b, 1u32) == .Some(ActiveBinding { owner: .None, shortcut: spec_shortcut("alt+space"), id: 1u32 })
+        assert Bindings.binding_for_id(b, 2u32) == .Some(ActiveBinding { owner: cmd("p", "one"), shortcut: spec_shortcut("ctrl+b"), id: 2u32 })
+        assert Bindings.main_spec(b) == .Some("alt+space")
+        assert Bindings.switch(mut b, .None, .Some(spec_shortcut("ctrl+space"))) == .Ok(())
+        assert calls(state) == [bind_call(1u32, "alt+space"), bind_call(2u32, "ctrl+b"), bind_call(3u32, "ctrl+space"), "unbind 1"]
+        assert Bindings.binding_for_id(b, 1u32) == .None
+        assert Bindings.binding_for_id(b, 3u32).is_some()
+        assert Bindings.main_spec(b) == .Some("ctrl+space")
+        assert live_count(state) == 2u64
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "switch to the same shortcut is a no-op with no host calls" {
+    let state = fake()
+    provide { BindingHost.Fake(state) } {
+        let b: Bindings = Bindings.new(0u64)
+        assert Bindings.switch(mut b, cmd("p", "one"), .Some(spec_shortcut("ctrl+b"))) == .Ok(())
+        assert Bindings.switch(mut b, cmd("p", "one"), .Some(spec_shortcut("CONTROL+B"))) == .Ok(())
+        assert Bindings.switch(mut b, cmd("p", "gone"), .None) == .Ok(())
+        assert calls(state) == [bind_call(1u32, "ctrl+b")]
+        assert b.active.len() == 1u64
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "collision: binding a held shortcut fails and leaves both owners intact" {
+    let state = fake()
+    provide { BindingHost.Fake(state) } {
+        let b: Bindings = Bindings.new(0u64)
+        assert Bindings.switch(mut b, cmd("p", "one"), .Some(spec_shortcut("ctrl+b"))) == .Ok(())
+        assert Bindings.switch(mut b, cmd("p", "two"), .Some(spec_shortcut("ctrl+b"))) == .Err("Could not register ctrl+b")
+        assert b.active.len() == 1u64
+        assert Bindings.binding_for_id(b, 1u32) == .Some(ActiveBinding { owner: cmd("p", "one"), shortcut: spec_shortcut("ctrl+b"), id: 1u32 })
+        assert live_count(state) == 1u64
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "failed replacement leaves the old binding, staged release failure keeps it too" {
+    let state = fake()
+    provide { BindingHost.Fake(state) } {
+        let b: Bindings = Bindings.new(0u64)
+        assert Bindings.switch(mut b, cmd("p", "one"), .Some(spec_shortcut("ctrl+b"))) == .Ok(())
+        set_refuse(state, spec_shortcut("ctrl+c").hotkey_registration())
+        assert Bindings.switch(mut b, cmd("p", "one"), .Some(spec_shortcut("ctrl+c"))) == .Err("Could not register ctrl+c")
+        set_refuse(state, .None)
+        assert Bindings.binding_for_id(b, 1u32) == .Some(ActiveBinding { owner: cmd("p", "one"), shortcut: spec_shortcut("ctrl+b"), id: 1u32 })
+        set_fail_unbind(state, 1u32)
+        assert Bindings.switch(mut b, cmd("p", "one"), .Some(spec_shortcut("ctrl+c"))) == .Err("Could not unregister shortcut")
+        assert calls(state) == [bind_call(1u32, "ctrl+b"), bind_call(2u32, "ctrl+c"), bind_call(3u32, "ctrl+c"), "unbind 1", "unbind 3"]
+        assert Bindings.binding_for_id(b, 1u32) == .Some(ActiveBinding { owner: cmd("p", "one"), shortcut: spec_shortcut("ctrl+b"), id: 1u32 })
+        assert Bindings.binding_for_id(b, 3u32) == .None
+        assert live_count(state) == 1u64
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "disable releases and unroutes; re-enable gets a fresh id" {
+    let state = fake()
+    provide { BindingHost.Fake(state) } {
+        let b: Bindings = Bindings.new(0u64)
+        assert Bindings.switch(mut b, cmd("p", "one"), .Some(spec_shortcut("ctrl+b"))) == .Ok(())
+        assert Bindings.switch(mut b, cmd("p", "one"), .None) == .Ok(())
+        assert Bindings.binding_for_id(b, 1u32) == .None
+        assert b.active.len() == 0u64
+        assert Bindings.switch(mut b, cmd("p", "one"), .Some(spec_shortcut("ctrl+b"))) == .Ok(())
+        assert Bindings.binding_for_id(b, 2u32).is_some()
+        assert calls(state) == [bind_call(1u32, "ctrl+b"), "unbind 1", bind_call(2u32, "ctrl+b")]
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "reconcile resolves a chain over passes" {
+    let state = fake()
+    provide { BindingHost.Fake(state) } {
+        let b: Bindings = Bindings.new(0u64)
+        assert Bindings.switch(mut b, cmd("p", "a"), .Some(spec_shortcut("ctrl+a"))) == .Ok(())
+        assert Bindings.switch(mut b, cmd("p", "b"), .Some(spec_shortcut("ctrl+b"))) == .Ok(())
+        let desired: Vec<DesiredBinding> = [want(cmd("p", "a"), "ctrl+b"), want(cmd("p", "b"), "ctrl+c")]
+        assert Bindings.reconcile(mut b, desired) == .Ok(())
+        assert Bindings.binding_for_id(b, 4u32) == .Some(ActiveBinding { owner: cmd("p", "a"), shortcut: spec_shortcut("ctrl+b"), id: 4u32 })
+        assert Bindings.binding_for_id(b, 3u32) == .Some(ActiveBinding { owner: cmd("p", "b"), shortcut: spec_shortcut("ctrl+c"), id: 3u32 })
+        assert live_count(state) == 2u64
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "reconcile cycle fails explicitly without dropping working bindings" {
+    let state = fake()
+    provide { BindingHost.Fake(state) } {
+        let b: Bindings = Bindings.new(0u64)
+        assert Bindings.switch(mut b, cmd("p", "a"), .Some(spec_shortcut("ctrl+a"))) == .Ok(())
+        assert Bindings.switch(mut b, cmd("p", "b"), .Some(spec_shortcut("ctrl+b"))) == .Ok(())
+        let desired: Vec<DesiredBinding> = [want(cmd("p", "a"), "ctrl+b"), want(cmd("p", "b"), "ctrl+a")]
+        let result = Bindings.reconcile(mut b, desired)
+        assert result.is_err()
+        match result {
+            .Err(e) => assert e.contains("ctrl+b is still in use by another command.")
+            .Ok(_) => assert false
+        }
+        assert calls(state) == [bind_call(1u32, "ctrl+a"), bind_call(2u32, "ctrl+b")]
+        assert Bindings.binding_for_id(b, 1u32) == .Some(ActiveBinding { owner: cmd("p", "a"), shortcut: spec_shortcut("ctrl+a"), id: 1u32 })
+        assert Bindings.binding_for_id(b, 2u32) == .Some(ActiveBinding { owner: cmd("p", "b"), shortcut: spec_shortcut("ctrl+b"), id: 2u32 })
+        assert live_count(state) == 2u64
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "reconcile disables absent owners and binds the main owner" {
+    let state = fake()
+    provide { BindingHost.Fake(state) } {
+        let b: Bindings = Bindings.new(0u64)
+        assert Bindings.switch(mut b, cmd("p", "a"), .Some(spec_shortcut("ctrl+a"))) == .Ok(())
+        let desired: Vec<DesiredBinding> = [want(.None, "alt+space")]
+        assert Bindings.reconcile(mut b, desired) == .Ok(())
+        assert Bindings.binding_for_id(b, 1u32) == .None
+        assert Bindings.main_spec(b) == .Some("alt+space")
+        assert Bindings.active(b).len() == 1u64
+        assert calls(state) == [bind_call(1u32, "ctrl+a"), "unbind 1", bind_call(2u32, "alt+space")]
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "printscreen follows platform registration; rejected keys never reuse an id" {
+    let state = fake()
+    provide { BindingHost.Fake(state) } {
+        let b: Bindings = Bindings.new(0u64)
+        if std.os.linux() {
+            assert Bindings.switch(mut b, cmd("p", "one"), .Some(spec_shortcut("printscreen"))) == .Ok(())
+            assert calls(state) == ["bind 1 65377"]
+            assert Bindings.binding_for_id(b, 1u32).is_some()
+        } else {
+            assert Bindings.switch(mut b, cmd("p", "one"), .Some(spec_shortcut("printscreen"))) == .Err("Could not register printscreen: no macOS key code")
+            assert calls(state).is_empty()
+            assert b.active.is_empty()
+        }
+        assert Bindings.switch(mut b, cmd("p", "one"), .Some(spec_shortcut("ctrl+b"))) == .Ok(())
+        assert Bindings.binding_for_id(b, 2u32).is_some()
+        assert live_count(state) == 1u64
+        let bogus: Shortcut = Shortcut { key: KeyCode.F { n: 25u8 } }
+        let bogus_error: str = if std.os.linux() { "Could not register f25: no Linux key code" } else { "Could not register f25: no macOS key code" }
+        let prior = calls(state)
+        assert Bindings.switch(mut b, cmd("p", "one"), .Some(bogus)) == .Err(bogus_error)
+        assert calls(state) == prior
+        assert Bindings.binding_for_id(b, 2u32).is_some()
+        assert Bindings.binding_for_id(b, 3u32) == .None
+        let full: Bindings = Bindings { next_id: RESERVED_ID_LOW }
+        assert Bindings.switch(mut full, .None, .Some(spec_shortcut("ctrl+b"))) == .Err("No binding ids left")
+        assert Bindings.binding_for_id(full, RESERVED_ID_LOW) == .None
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "Live layer at a root provide fails closed on host 0 before Carbon" {
+    provide { BindingHost.Live, sigil_host.Hotkey } {
+        let b: Bindings = Bindings.new(0u64)
+        assert Bindings.switch(mut b, .None, .Some(spec_shortcut("alt+space"))) == .Err("Could not register alt+space")
+        assert b.active.is_empty()
+        assert Bindings.binding_for_id(b, 1u32) == .None
+    }
+}
+
+
+test "main refusal at boot fails main only: command binds and retry recovers" {
+    let state = fake()
+    provide { BindingHost.Fake(state) } {
+        let b: Bindings = Bindings.new(0u64)
+        set_refuse(state, spec_shortcut("alt+space").hotkey_registration())
+        let desired: Vec<DesiredBinding> = [want(.None, "alt+space"), want(cmd("p", "one"), "ctrl+b")]
+        let has_main: bool = desired_has_main(desired.view_of())
+        assert has_main
+        let result = Bindings.reconcile(mut b, desired)
+        match result {
+            .Err(e) => assert e.contains("alt+space")
+            .Ok(_) => assert false
+        }
+        assert b.main_spec() == .None
+        assert has_main && b.main_spec().is_none()
+        assert Bindings.binding_for_id(b, 2u32).is_some()
+        assert live_count(state) == 1u64
+        set_refuse(state, .None)
+        let retry: Vec<DesiredBinding> = [want(.None, "alt+space"), want(cmd("p", "one"), "ctrl+b")]
+        assert Bindings.reconcile(mut b, retry) == .Ok(())
+        assert b.main_spec() == .Some("alt+space")
+        assert live_count(state) == 2u64
+    }
+    std.sync.Shared.release_mutex(move state)
+}

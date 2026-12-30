@@ -1,0 +1,575 @@
+namespace runtime
+
+// Real-Scene interaction tests for the command chip + multiline query
+// editor (query_editor_view.blood) through the real draw bindings,
+// live_on focus hook, and handle_query_editor state machine.
+
+priv fn qe_open(move s: Panel, wpt: f32, hpt: f32) -> (ui.Scene<Msg>, Panel, ui.FakeShell) {
+    let w: ui.Scene<Msg> = ui.Scene.open<Msg>(panel_spec(true).capacity, wpt, hpt)
+    w.prefer(.Instant)
+    let sh: ui.FakeShell = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, sigil.draw)
+    (move w, move s, move sh)
+}
+
+priv fn chip_pill_id() -> ui.Id {
+    ui.key("panel").child("base").child("header").child("header-row").child("multiline-chip")
+}
+
+priv fn chip_clear_id() -> ui.Id {
+    chip_pill_id().child("query-chip-clear")
+}
+
+priv fn key_char(ch: u32) -> ui.Input {
+    ui.Input.Key { key: ui.KeyIn.Char { ch: ch } }
+}
+
+test "chip opens editor, typing and Enter edit, Cmd+Enter closes, clear empties" {
+    let s: Panel = ml_panel(true)
+    let (fid, ticket): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid, ticket, .Some("a\nb\nc"), .Clipboard)
+    assert s.query_mode() == .Chip { source: .Clipboard }
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    assert w.rect_of(chip_pill_id()).is_some()
+    assert w.rect_of(query_chip_id()).is_some()
+    click_rect(mut w, mut s, mut sh, chip_pill_id())
+    assert s.query_mode() == .Editor
+    assert w.rect_of(query_editor_line_id(2u64)).is_some()
+    assert w.focused() == query_editor_line_id(2u64)
+    send(mut w, mut s, mut sh, key_char('x'))
+    assert s.launcher.query() == "a\nb\ncx"
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+    assert s.launcher.query() == "a\nb\ncx\n"
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods { cmd: true } })
+    assert s.query_mode() == .Chip { source: .Edited }
+    assert w.rect_of(query_chip_id()).is_some()
+    click_rect(mut w, mut s, mut sh, chip_clear_id())
+    assert s.launcher.query() == ""
+    assert s.query_mode() == .Bar
+}
+
+test "bar Shift+Enter and Cmd+E open the editor, Escape returns without popping" {
+    let s: Panel = ml_panel(true)
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_id()
+    send(mut w, mut s, mut sh, key_char('a'))
+    send(mut w, mut s, mut sh, key_char('b'))
+    assert s.query_mode() == .Bar
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods { shift: true } })
+    assert s.query_mode() == .Editor
+    assert s.launcher.query() == "ab\n"
+    assert w.focused() == query_editor_line_id(1u64)
+    send(mut w, mut s, mut sh, key_char('c'))
+    assert s.launcher.query() == "ab\nc"
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'e' }, mods: ui.Mods { cmd: true } })
+    assert s.query_mode() == .Chip { source: .Edited }
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'e' }, mods: ui.Mods { cmd: true } })
+    assert s.query_mode() == .Editor
+    assert s.launcher.query() == "ab\nc"
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert s.query_mode() == .Chip { source: .Edited }
+    assert s.depth() == 1u64
+    assert s.launcher.visible()
+}
+
+test "typing in the chip replace field replaces the chip, Backspace clears it" {
+    let s: Panel = ml_panel(true)
+    let (fid, ticket): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid, ticket, .Some("a\nb"), .Clipboard)
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_chip_id()
+    send(mut w, mut s, mut sh, key_char('x'))
+    assert s.launcher.query() == "x"
+    assert s.query_mode() == .Bar
+    assert w.focused() == query_id()
+    let (fid2, ticket2): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid2, ticket2, .Some("a\nb"), .Clipboard)
+    assert s.query_mode() == .Chip { source: .Clipboard }
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_chip_id()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Backspace })
+    assert s.launcher.query() == ""
+    assert s.query_mode() == .Bar
+}
+
+test "masked chip and editor never paint plaintext and commits still land" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let s: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    assert s.push_view(clip, "History", "Search history", "", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), true)
+    assert s.frames[0].query_protected
+    let (fid, ticket): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid, ticket, .Some("secret\nline2"), .Clipboard)
+    assert s.query_mode() == .Chip { source: .Clipboard }
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    assert w.rect_of(query_chip_secure_id()).is_some()
+    assert !ime_shown(w).contains("secret")
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_chip_secure_id()
+    // Guarded chip copy/cut: masked buffers never leave via the drain.
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+    assert s.pending_activation.is_none()
+    click_rect(mut w, mut s, mut sh, chip_pill_id())
+    assert s.query_mode() == .Editor
+    assert w.focused() == query_editor_secure_line_id(1u64)
+    assert !ime_shown(w).contains("secret")
+    send_preedit(mut w, mut s, mut sh, "nihon", 5u32)
+    assert ime_preedit(w) == ""
+    assert !ime_shown(w).contains("nihon")
+    assert !ime_shown(w).contains("secret")
+    send_commit(mut w, mut s, mut sh, "JP")
+    assert s.launcher.query().contains("JP")
+    // Stock copy on a masked line copies bullets only, never plaintext.
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+    assert !w.clipboard.contains("secret")
+    assert !w.clipboard.contains("JP")
+}
+
+test "editor Unicode selection replace and stock clipboard copy cut" {
+    let s: Panel = ml_panel(true)
+    handle(mut s, .Edit("x\u{1f980}\u{6587}y"))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_editor_line_id(0u64)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+    send(mut w, mut s, mut sh, key_char('\u{e9}'))
+    assert s.launcher.query() == "\u{e9}"
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+    assert w.clipboard == "\u{e9}"
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'x' }, mods: ui.Mods { cmd: true } })
+    assert s.launcher.query() == ""
+}
+
+priv fn qe_size_check(wpt: f32, hpt: f32) {
+    let s: Panel = ml_panel(true)
+    let (fid, ticket): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid, ticket, .Some("one\ntwo\nthree"), .Pasted)
+    let (w, s, sh) = qe_open(s, wpt, hpt)
+    assert w.rect_of(chip_pill_id()).is_some()
+    assert w.rect_of(query_chip_id()).is_some()
+    click_rect(mut w, mut s, mut sh, chip_pill_id())
+    assert s.query_mode() == .Editor
+    let .Some(rect) = w.rect_of(query_editor_focus_id(s)) else { assert false; return }
+    assert rect.w > 80.0
+    assert rect.y + rect.h < hpt
+}
+
+test "chip and editor render at wide and narrow sizes" {
+    qe_size_check(720.0, 560.0)
+    qe_size_check(460.0, 600.0)
+}
+
+test "plain composition still paints in bar and editor" {
+    let s: Panel = ml_panel(true)
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_id()
+    send_preedit(mut w, mut s, mut sh, "ni", 2u32)
+    assert ime_shown(w).contains("ni")
+    send_commit(mut w, mut s, mut sh, "NK")
+    assert s.launcher.query() == "NK"
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods { shift: true } })
+    assert s.query_mode() == .Editor
+    send_preedit(mut w, mut s, mut sh, "ho", 2u32)
+    assert ime_shown(w).contains("ho")
+    send_commit(mut w, mut s, mut sh, "HO")
+    assert s.launcher.query().contains("HO")
+}
+
+test "editor wheels through all lines and keyboard follows the caret" {
+    let s: Panel = ml_panel(true)
+    let text: str = ""
+    for i in 0..25u64 {
+        if i > 0u64 { text.push("\n") }
+        text.push("line-${i}")
+    }
+    handle(mut s, .Edit(text.clone()))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    assert s.query_mode() == .Editor
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    let pane = must_rect(w, ui.key("panel").child("base").child("query-editor-split").child("query-editor-pane").child("query-editor").child("query-editor-scroll"))
+    let last = must_rect(w, query_editor_line_id(24))
+    assert last.y >= pane.y && last.y + last.h <= pane.y + pane.h
+    send(mut w, mut s, mut sh, ui.Input.Wheel { x: 560.0, y: 300.0, dy: -999.0 })
+    let first = must_rect(w, query_editor_line_id(0))
+    assert near(first.y, pane.y)
+    send(mut w, mut s, mut sh, ui.Input.Wheel { x: 560.0, y: 300.0, dy: 50.0 })
+    assert near(must_rect(w, query_editor_line_id(3)).y, pane.y + 22.0)
+    send(mut w, mut s, mut sh, ui.Input.Wheel { x: 560.0, y: 300.0, dy: 999.0 })
+    assert near(must_rect(w, query_editor_line_id(24)).y, last.y)
+    click_rect(mut w, mut s, mut sh, query_editor_line_id(24))
+    for _i in 0..21 {
+        send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Up })
+    }
+    assert w.focused() == query_editor_line_id(3)
+    let focused = must_rect(w, w.focused())
+    assert focused.y >= pane.y && focused.y + focused.h <= pane.y + pane.h
+    assert s.launcher.query() == text
+}
+
+test "editor wheel away from caret keeps typing and brings caret back" {
+    let s: Panel = ml_panel(true)
+    let text: str = ""
+    for i in 0..25u64 {
+        if i > 0u64 { text.push("\n") }
+        text.push("line-${i}")
+    }
+    handle(mut s, .Edit(text.clone()))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    let pane = must_rect(w, ui.key("panel").child("base").child("query-editor-split").child("query-editor-pane").child("query-editor").child("query-editor-scroll"))
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_editor_line_id(24u64)
+    send_live(mut w, mut s, mut sh, ui.Input.Wheel { x: 560.0, y: 300.0, dy: -999.0 })
+    assert w.focused() == query_editor_line_id(24u64)
+    let clipped = must_rect(w, query_editor_line_id(24u64))
+    assert clipped.y >= pane.y + pane.h
+    send_live(mut w, mut s, mut sh, key_char('x'))
+    assert s.launcher.query() == "${text}x"
+    assert w.focused() == query_editor_line_id(24u64)
+    let back = must_rect(w, query_editor_line_id(24u64))
+    assert back.y >= pane.y && back.y + back.h <= pane.y + pane.h
+    for _i in 0..24 {
+        send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Up })
+    }
+    assert w.focused() == query_editor_line_id(0u64)
+    send_live(mut w, mut s, mut sh, ui.Input.Wheel { x: 560.0, y: 300.0, dy: 999.0 })
+    assert w.focused() == query_editor_line_id(0u64)
+    let above = must_rect(w, query_editor_line_id(0u64))
+    assert above.y + above.h <= pane.y
+    send_live(mut w, mut s, mut sh, key_char('y'))
+    assert s.launcher.query().starts_with("line-0y\n")
+    assert w.focused() == query_editor_line_id(0u64)
+    let back0 = must_rect(w, query_editor_line_id(0u64))
+    assert back0.y >= pane.y && back0.y + back0.h <= pane.y + pane.h
+}
+
+test "bar shift enter replaces the visible backwards selection rather than appending" {
+    let s = ml_panel(true)
+    handle(mut s, .Edit("x🦀"))
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Left, mods: ui.Mods { shift: true } })
+    assert (s.query_mask_anchor, s.query_mask_caret) == (2u64, 1u64)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods { shift: true } })
+    assert s.launcher.query() == "x\n"
+    assert w.focused() == query_editor_line_id(1)
+}
+
+test "single-line clipboard input is selected for replacement and multiline paste retains its source" {
+    let s = ml_panel(true)
+    let (fid, ticket) = s.query_editor_ticket()
+    s.poll_query_editor(fid, ticket, .Some("from clipboard"), .Clipboard)
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    send(mut w, mut s, mut sh, key_char('z'))
+    assert s.launcher.query() == "z"
+    w.clipboard = "abc\ndef"
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'v' }, mods: ui.Mods { cmd: true } })
+    // Supply the same last-mile clipboard read as the live window,
+    // using only this synthetic Scene's clipboard, never the OS.
+    let .Some(.Paste(target, edit)) = s.desktop_requests.get_cloned(0) else { assert false; return }
+    assert paste_text(mut s, target, move edit, w.clipboard)
+    // Rune handle_bar_paste replaces the whole query (replace_query),
+    // so the multiline paste replaces "z" rather than appending to it.
+    assert s.launcher.query() == "abc\ndef"
+    assert s.query_mode() == .Chip { source: .Pasted }
+}
+
+test "the chip and its editor retain multiline paste, but ignore a changed clipboard or frame" {
+    let s = ml_panel(true)
+    handle(mut s, .Edit("replace\nthis"))
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    w.clipboard = "hello\r\nworld"
+    let paste = ui.Input.Key { key: ui.KeyIn.Char { ch: 'v' }, mods: ui.Mods { cmd: true } }
+    send(mut w, mut s, mut sh, paste)
+    let .Some(.Paste(target, edit)) = s.desktop_requests.get_cloned(0) else { assert false; return }
+    s.desktop_requests.clear()
+    assert !paste_text(mut s, target, edit.clone(), "other")
+    assert s.launcher.query() == "replace\nthis"
+    assert paste_text(mut s, target, move edit, w.clipboard)
+    assert s.launcher.query() == "hello\nworld"
+    assert s.query_mode() == .Chip { source: .Pasted }
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods { shift: true } })
+    assert w.focused() == query_editor_line_id(1)
+    w.clipboard = "\nagain"
+    send(mut w, mut s, mut sh, paste)
+    let .Some(.Paste(to, change)) = s.desktop_requests.get_cloned(0) else { assert false; return }
+    assert paste_text(mut s, to, change.clone(), w.clipboard)
+    assert s.launcher.query() == "hello\nworld\nagain"
+    assert s.query_mode() == .Editor
+    let _ = s.pop_view()
+    assert !paste_text(mut s, to, move change, w.clipboard)
+    assert s.launcher.query().is_empty()
+}
+
+priv fn on_msg_live(mut s: Panel, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    live_on(mut s, move msg, mut cmds)
+    cmds
+}
+
+// Like send(), but through live_on alone: no unconditional
+// focus_launcher after every message, so focus asserted below is the
+// Scene's real retained focus, not a helper-forced refocus.
+priv fn send_live(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, input: ui.Input) {
+    w.input_with(mut s, input, sigil.draw, on_msg_live)
+    if s.place_pending {
+        s.place_pending = false
+    }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, sigil.draw)
+}
+
+priv fn cmd_k() -> ui.Input {
+    ui.Input.Key { key: ui.KeyIn.Char { ch: 'k' }, mods: ui.Mods { cmd: true } }
+}
+
+test "editor Cmd+K menu navigates and Edit Input keeps the editor open" {
+    let s = ml_panel(true)
+    handle(mut s, .Edit("a\nb"))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_editor_line_id(1u64)
+    // Real visible selection in the focused line: Shift+Left extends
+    // it and typing replaces it, with no refocus in between.
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Left, mods: ui.Mods { shift: true } })
+    assert (s.query_mask_anchor, s.query_mask_caret) == (3u64, 2u64)
+    assert w.focused() == query_editor_line_id(1u64)
+    send_live(mut w, mut s, mut sh, key_char('x'))
+    assert s.launcher.query() == "a\nx"
+    send_live(mut w, mut s, mut sh, cmd_k())
+    assert s.launcher.menu_open()
+    assert s.launcher.selected_action_index() == .Some(0u64)
+    assert s.query_mode() == .Editor
+    assert w.focused() == query_editor_line_id(1u64)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert s.launcher.selected_action_index() == .Some(1u64)
+    assert s.query_mode() == .Editor
+    assert s.launcher.query() == "a\nx"
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Up })
+    assert s.launcher.selected_action_index() == .Some(0u64)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert !s.launcher.menu_open()
+    assert s.query_mode() == .Editor
+    assert s.depth() == 1u64
+    assert s.launcher.visible()
+    send_live(mut w, mut s, mut sh, cmd_k())
+    assert s.launcher.menu_open()
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert s.launcher.selected_action_index() == .Some(1u64)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+    assert !s.launcher.menu_open()
+    assert s.query_mode() == .Editor
+    assert s.depth() == 1u64
+    assert s.launcher.query() == "a\nx"
+    assert w.focused() == query_editor_line_id(1u64)
+}
+
+test "chip Cmd+K menu Escape closes menu only and Edit Input opens the editor" {
+    let s = ml_panel(true)
+    let (fid, ticket) = s.query_editor_ticket()
+    s.poll_query_editor(fid, ticket, .Some("a\nb"), .Clipboard)
+    assert s.query_mode() == .Chip { source: .Clipboard }
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_chip_id()
+    send_live(mut w, mut s, mut sh, cmd_k())
+    assert s.launcher.menu_open()
+    assert s.launcher.selected_action_index() == .Some(0u64)
+    assert s.query_mode() == .Chip { source: .Clipboard }
+    assert w.focused() == query_chip_id()
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert s.launcher.selected_action_index() == .Some(1u64)
+    assert s.query_mode() == .Chip { source: .Clipboard }
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Up })
+    assert s.launcher.selected_action_index() == .Some(0u64)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert !s.launcher.menu_open()
+    assert s.query_mode() == .Chip { source: .Clipboard }
+    assert s.depth() == 1u64
+    send_live(mut w, mut s, mut sh, cmd_k())
+    assert s.launcher.menu_open()
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert s.launcher.selected_action_index() == .Some(1u64)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+    assert !s.launcher.menu_open()
+    assert s.query_mode() == .Editor
+    assert s.depth() == 1u64
+    assert s.launcher.query() == "a\nb"
+    assert w.focused() == query_editor_line_id(1u64)
+}
+
+test "chip replace field shows Rune placeholder text at 13pt" {
+    let s: Panel = ml_panel(true)
+    let (fid, ticket): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid, ticket, .Some("a\nb"), .Clipboard)
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    let all: str = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert all.contains("Type or paste to replace…")
+    assert !all.contains("type or paste to replace")
+    let .Some(node) = w.slab.v.decl.find(query_chip_id()) else { assert false; return }
+    let font: ui.Font = w.slab.v.decl.font[node.to_u64()]
+    assert font == ui.Font.sized(13.0, ui.FACE_REGULAR)
+}
+
+priv fn qe_test_row(rows: [EditorRow], i: u64) -> EditorRow {
+    if i < rows.len() { rows[i] } else { EditorRow { start: 999u64, end: 999u64, byte_start: 999u64, byte_end: 999u64, line: 999u64 } }
+}
+
+priv fn qe_long_text() -> str {
+    let text: str = ""
+    for _i in 0..20u64 {
+        text.push("ab\u{e9}\u{1f980}\u{6587}")
+    }
+    text
+}
+
+test "wrapped editor inserts at a soft-break boundary owned by the next row" {
+    let s: Panel = ml_panel(true)
+    let text: str = qe_long_text()
+    handle(mut s, .Edit(text.clone()))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    let rows: Vec<EditorRow> = query_rows(text, 720.0, false)
+    let boundary: u64 = qe_test_row(rows.view_of(), 1u64).start
+    assert boundary > 2u64 && boundary < scalar_count(text) - 2u64
+    assert qe_test_row(rows.view_of(), 1u64).line == qe_test_row(rows.view_of(), 0u64).line
+    s.query_mask_anchor = boundary
+    s.query_mask_caret = boundary
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_editor_line_id(1u64)
+    assert query_editor_focus_id(s) == query_editor_line_id(1u64)
+    assert query_editor_focus_id_at(s, 720.0) == query_editor_line_id(1u64)
+    send_live(mut w, mut s, mut sh, key_char('x'))
+    let at: u64 = byte_offset(text, boundary)
+    let want: str = text[0..at].clone()
+    want.push("x")
+    want.push(text[at..])
+    assert s.launcher.query() == want
+    assert (s.query_mask_anchor, s.query_mask_caret) == (boundary + 1u64, boundary + 1u64)
+}
+
+test "wrapped editor Cmd+A selects soft and hard rows, copy queues whole, typing replaces all" {
+    let s: Panel = ml_panel(true)
+    let text: str = qe_long_text()
+    text.push("\nbb")
+    handle(mut s, .Edit(text.clone()))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    let total: u64 = scalar_count(text)
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    let cmd = ui.Mods { cmd: true }
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: cmd })
+    assert (s.query_mask_anchor, s.query_mask_caret) == (0u64, total)
+    assert !s.launcher.menu_open()
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'c' }, mods: cmd })
+    let .Some(.EditorCopy { target, edit, cut }) = s.desktop_requests.get_cloned(0) else { assert false; return }
+    assert target == .Query && !cut && edit.anchor == 0u64 && edit.caret == total
+    send_live(mut w, mut s, mut sh, key_char('Z'))
+    assert s.launcher.query() == "Z"
+    assert (s.query_mask_anchor, s.query_mask_caret) == (1u64, 1u64)
+}
+
+test "wrapped editor Up and Down move by visual row, header counts logical lines" {
+    let s: Panel = ml_panel(true)
+    let text: str = qe_long_text()
+    text.push("\nbb")
+    handle(mut s, .Edit(text.clone()))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    let rows: Vec<EditorRow> = query_rows(text, 720.0, false)
+    let last: u64 = rows.len() - 1u64
+    assert last >= 3u64
+    assert qe_test_row(rows.view_of(), last).line == 1u64
+    let (w, s, sh) = qe_open(s, 720.0, 560.0)
+    let all: str = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert all.contains("Input \u{b7} 2 lines")
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_editor_line_id(last)
+    let col: u64 = 2u64
+    let prev_len: u64 = qe_test_row(rows.view_of(), last - 1u64).end - qe_test_row(rows.view_of(), last - 1u64).start
+    let want_up: u64 = qe_test_row(rows.view_of(), last - 1u64).start + std.num.min(col, prev_len)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Up })
+    assert s.query_mask_caret == want_up
+    assert w.focused() == query_editor_line_id(last - 1u64)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert s.query_mask_caret == qe_test_row(rows.view_of(), last).start + std.num.min(want_up - qe_test_row(rows.view_of(), last - 1u64).start, 2u64)
+    assert w.focused() == query_editor_line_id(last)
+    assert s.launcher.query() == text
+}
+
+priv fn qe_scroll_check(wpt: f32, wheel_x: f32) {
+    let s: Panel = ml_panel(true)
+    let text: str = ""
+    for _i in 0..1000u64 {
+        text.push("a")
+    }
+    handle(mut s, .Edit(text.clone()))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    let rows: Vec<EditorRow> = query_rows(text, wpt, false)
+    let last: u64 = rows.len() - 1u64
+    assert query_editor_focus_id_at(s, wpt) == query_editor_line_id(last)
+    let (w, s, sh) = qe_open(s, wpt, 560.0)
+    let pane = must_rect(w, ui.key("panel").child("base").child("query-editor-split").child("query-editor-pane").child("query-editor").child("query-editor-scroll"))
+    let last_rect = must_rect(w, query_editor_line_id(last))
+    assert last_rect.y >= pane.y && last_rect.y + last_rect.h <= pane.y + pane.h
+    send_live(mut w, mut s, mut sh, ui.Input.Wheel { x: wheel_x, y: 300.0, dy: -9999.0 })
+    let first_rect = must_rect(w, query_editor_line_id(0u64))
+    assert near(first_rect.y, pane.y)
+    let clipped = must_rect(w, query_editor_line_id(last))
+    assert clipped.y >= pane.y + pane.h
+    send_live(mut w, mut s, mut sh, ui.Input.Wheel { x: wheel_x, y: 300.0, dy: 9999.0 })
+    let back = must_rect(w, query_editor_line_id(last))
+    assert back.y >= pane.y && back.y + back.h <= pane.y + pane.h
+    assert s.launcher.query() == text
+}
+
+test "wrapped editor scrolls visual rows at 720 and 420 widths" {
+    qe_scroll_check(720.0, 560.0)
+    qe_scroll_check(420.0, 320.0)
+    let s: Panel = ml_panel(true)
+    let text: str = ""
+    for _i in 0..1000u64 {
+        text.push("a")
+    }
+    handle(mut s, .Edit(text.clone()))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    assert query_editor_focus_id_at(s, 720.0) != query_editor_focus_id_at(s, 420.0)
+    assert query_editor_focus_id(s) == query_editor_focus_id_at(s, 720.0)
+}
+
+test "wrapped secure editor wraps bullets at 420 and never paints plaintext" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let s: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    assert s.push_view(clip, "History", "Search history", "", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), true)
+    assert s.frames[0].query_protected
+    let secret: str = ""
+    for _i in 0..20u64 {
+        secret.push("\u{79d8}")
+    }
+    secret.push("\ny")
+    let (fid, ticket): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid, ticket, .Some(secret.clone()), .Clipboard)
+    assert s.query_mode() == .Chip { source: .Clipboard }
+    let (w, s, sh) = qe_open(s, 420.0, 600.0)
+    click_rect(mut w, mut s, mut sh, chip_pill_id())
+    assert s.query_mode() == .Editor
+    assert query_editor_focus_id_at(s, 420.0) == query_editor_secure_line_id(2u64)
+    assert query_editor_focus_id_at(s, 720.0) == query_editor_secure_line_id(1u64)
+    assert w.rect_of(query_editor_secure_line_id(2u64)).is_some()
+    assert !ime_shown(w).contains("\u{79d8}")
+    assert s.launcher.query() == secret
+    let cmd = ui.Mods { cmd: true }
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: cmd })
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'c' }, mods: cmd })
+    assert s.desktop_requests.is_empty()
+    assert !w.clipboard.contains("\u{79d8}")
+    assert s.launcher.query() == secret
+    assert !ime_shown(w).contains("\u{79d8}")
+}

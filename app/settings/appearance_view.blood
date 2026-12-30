@@ -1,0 +1,207 @@
+namespace runtime
+
+// Settings Appearance page content, drawn below the page heading
+// (the surrounding renderer owns the 204pt sidebar, 28pt padding and
+// the scroll). Mirrors Rune's settings/appearance.rs gallery: a
+// summary line, themed miniature panels in a two-column grid,
+// the icon-set choices and the reset row. Page chrome (card,
+// tiles, choices, badges) always uses the saved appearance, like
+// Rune; focus previews only change the miniatures' candidate, and
+// the "Current:" summary and Applied badges describe the saved
+// config.
+//
+// Interaction (stock ui only, no IO or uploads during draw; glyphs
+// come from the separately loaded `p.symbols` cache):
+// - Click a tile/choice/reset commits immediately
+//   (ChooseAppearance / MatchAppearance / ResetAppearance), exactly
+//   as Rune's on_press. While that commit is outstanding
+//   (`appearance_saving`), the pending tile/choice shows a
+//   "Saving…" badge in place of "Applied" (Reset targets the
+//   default tile, Match targets the Match-theme choice); it is
+//   driven by the pending edit itself (no timer) and leaves
+//   previews and errors untouched.
+// - Tiles and choices are `on_click` containers, hence keyboard
+//   focusable and clickable: a pointer click always commits the
+//   clicked tile/choice (ChooseAppearance/MatchAppearance), even
+//   while a different choice is previewed.
+// - Arrow keys are focus-owned `on_key` bindings and only preview
+//   (PreviewTheme/PreviewIcons, intent None): Left/Right move one,
+//   Up/Down move a grid row (2 columns, wrapping modulo the choice
+//   count like Rune), Home/End jump to the ends. Arrows advance from
+//   the current preview when one exists, so repeated keys keep
+//   walking the gallery instead of re-previewing a neighbour of the
+//   focused tile. Escape reverts the preview to the saved choice,
+//   clearing the gallery preview.
+// - Enter/Space are also focus-owned `on_key` bindings (they run
+//   before the toolkit's button-activation default): they commit
+//   the focused tile/choice itself, never a stale preview. Gaining
+//   keyboard focus (Tab, click, or the focus_preview hook below)
+//   previews that tile/choice via a focus_change input handler, so
+//   arrows after a Tab advance from the newly focused tile. Escape
+//   reverts the preview to the saved choice. No window-wide
+//   `View.key` bindings are registered here, so nothing competes
+//   with the launcher's or the surrounding window's shortcuts.
+// - `focus_preview` is the integrator hook: call it in live_on
+//   after handling a Settings message with the card's root Id and
+//   it Cmds.focuses the previewed tile/choice (stable Ids), keeping
+//   stock focus in sync with the preview. Stock desktop Scene has
+//   no scroll-into-view on focus (the iOS surface reveal is priv
+//   and field-only; Scene.shift_list covers Kind.List only), so a
+//   previewed tile below the fold cannot even take focus: stock
+//   drops pending focus to a scroll-occluded control (focused
+//   becomes none, scroll_of stays 0) and arrows stop advancing.
+
+pub const APPEARANCE_COLUMNS: u64 = 2u64
+pub const APPEARANCE_SIDEBAR_W: f32 = 204.0
+pub const APPEARANCE_PAGE_PAD: f32 = 28.0
+pub const APPEARANCE_CARD_PAD: f32 = 20.0
+pub const APPEARANCE_GALLERY_GAP: f32 = 12.0
+pub const APPEARANCE_TILE_PAD: f32 = 10.0
+pub const APPEARANCE_PANEL_PAD: f32 = 5.0
+pub const MINI_H: f32 = 187.0
+priv const TILE_NAME_H: f32 = 16.0
+pub const TILE_GAP: f32 = 8.0
+priv const SUMMARY_H: f32 = 17.0
+priv const SECTION_H: f32 = 20.0
+priv const NOTE_H: f32 = 16.0
+pub const CARD_GAP: f32 = 18.0
+pub const GALLERY_VGAP: f32 = 10.0
+pub const ICONS_ROW_GAP: f32 = 8.0
+priv const ICONS_ROW_H: f32 = 40.0
+priv const RESET_H: f32 = 36.0
+pub const SETTINGS_BODY_PAD: f32 = 28.0
+pub const SETTINGS_HEADING_H: f32 = 28.0
+pub const SETTINGS_BODY_GAP: f32 = 16.0
+
+pub fn number2(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn theme_index(id: ThemeId) -> u64 {
+    let i: u64 = 0u64
+    for t in ThemeId.all() {
+        if t == id {
+            return i
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn shifted_theme(id: ThemeId, delta: i64) -> ThemeId {
+    let all: Vec<ThemeId> = ThemeId.all()
+    let n: i64 = all.len().to_i64()
+    let idx: i64 = theme_index(id).to_i64()
+    let next: i64 = ((idx + delta) % n + n) % n
+    all[next.to_u64()]
+}
+
+pub fn icon_choices() -> Vec<Option<ThemeId>> {
+    let out: Vec<Option<ThemeId>> = [.None]
+    for id in ThemeId.all() {
+        out.push(.Some(id))
+    }
+    out
+}
+
+pub fn shifted_choice(choice: Option<ThemeId>, delta: i64) -> Option<ThemeId> {
+    let choices: Vec<Option<ThemeId>> = icon_choices()
+    let n: i64 = choices.len().to_i64()
+    let i: u64 = 0u64
+    let idx: i64 = 0i64
+    for c in choices.clone() {
+        if c == choice {
+            idx = i.to_i64()
+        }
+        i += 1u64
+    }
+    let next: i64 = ((idx + delta) % n + n) % n
+    choices[next.to_u64()]
+}
+
+pub fn preview_theme_id(p: Preferences) -> Option<ThemeId> {
+    match p.preview {
+        .Some(.Theme(id)) => .Some(id)
+        _ => .None
+    }
+}
+
+pub fn preview_icon_choice(p: Preferences) -> Option<Option<ThemeId>> {
+    match p.preview {
+        .Some(.Icons(choice)) => .Some(choice)
+        _ => .None
+    }
+}
+
+priv fn icon_choice_index(choice: Option<ThemeId>) -> u64 {
+    let i: u64 = 0u64
+    for c in icon_choices() {
+        if c == choice {
+            return i
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+// Managed-scroll geometry for the settings body list: tile/choice
+// tops and total content height derived from the same constants
+// draw_appearance lays out with (text line heights are the only
+// estimates, tied to the 13/15pt fonts used for those lines).
+pub fn appearance_tile_height() -> f32 {
+    APPEARANCE_TILE_PAD * 2.0 + TILE_NAME_H + TILE_GAP + MINI_H
+}
+
+priv fn appearance_gallery_top() -> f32 {
+    SETTINGS_BODY_PAD + SETTINGS_HEADING_H + SETTINGS_BODY_GAP + APPEARANCE_CARD_PAD + SUMMARY_H + GALLERY_VGAP + SECTION_H + GALLERY_VGAP
+}
+
+pub fn appearance_tile_top(id: ThemeId) -> f32 {
+    let row: f32 = (theme_index(id) / APPEARANCE_COLUMNS).to_f32()
+    appearance_gallery_top() + row * (appearance_tile_height() + GALLERY_VGAP)
+}
+
+pub fn appearance_choice_top(choice: Option<ThemeId>) -> f32 {
+    let rows: f32 = ((ThemeId.all().len() + APPEARANCE_COLUMNS - 1u64) / APPEARANCE_COLUMNS).to_f32()
+    let row: f32 = (icon_choice_index(choice) / APPEARANCE_COLUMNS).to_f32()
+    appearance_gallery_top() + rows * appearance_tile_height() + (rows - 1.0) * GALLERY_VGAP + CARD_GAP + 1.0 + CARD_GAP + SECTION_H + GALLERY_VGAP + NOTE_H + GALLERY_VGAP + row * (ICONS_ROW_H + ICONS_ROW_GAP)
+}
+
+pub fn appearance_limit(height: f32) -> f32 {
+    let choices = icon_choices()
+    let last = appearance_choice_top(choices[choices.len() - 1])
+    let bottom = last + ICONS_ROW_H + CARD_GAP + RESET_H + APPEARANCE_CARD_PAD + SETTINGS_BODY_PAD
+    if bottom > height { bottom - height } else { 0.0 }
+}
+
+/// Integrator hook: after Preferences.handle runs for a Settings
+/// message, call this with the appearance card's root Id. It focuses
+/// the currently previewed tile/choice (stable Ids under root) so
+/// stock focus tracks the preview; no-op without a gallery preview.
+/// Usage in live_on:
+///   .Settings(sm) => {
+///       s.intent = Preferences.handle(mut s.p, sm)
+///       return focus_preview(appearance_card_id(), s.p, move cmds)
+///   }
+pub fn focus_preview<M>(root: ui.Id, p: Preferences, move cmds: ui.Cmds<M>) -> ui.Cmds<M> {
+    match p.preview {
+        .Some(.Theme(id)) => {
+            let key: str = "tile-"
+            key.push(id.slug())
+            cmds.focus(root.child("gallery").index(theme_index(id) / APPEARANCE_COLUMNS).child(key))
+        }
+        .Some(.Icons(choice)) => {
+            let key: str = match choice {
+                .Some(s) => {
+                    let k: str = "icons-"
+                    k.push(s.slug())
+                    k
+                }
+                .None => "icons-match"
+            }
+            cmds.focus(root.child("icons").index(icon_choice_index(choice) / APPEARANCE_COLUMNS).child(key))
+        }
+        _ => {}
+    }
+    cmds
+}

@@ -1,0 +1,378 @@
+namespace runtime
+
+// quicklinks_view tests: synthetic Panel/Launcher frames with a
+// Registry-minted host and in-memory catalogs. No disk or services.
+
+priv fn qlv_host() -> Option<sigil_core.launcher.Host> {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    match sigil_core.launcher.Registry.begin_start(mut reg, sigil_quicklinks.manifest(), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn qlv_spec(name: str, url: str) -> sigil_quicklinks.LinkSpec {
+    sigil_quicklinks.LinkSpec { name: name.clone(), url: url.clone() }
+}
+
+priv fn qlv_spec_kw(name: str, url: str, keyword: str) -> sigil_quicklinks.LinkSpec {
+    sigil_quicklinks.LinkSpec { name: name.clone(), url: url.clone(), keyword: .Some(keyword.clone()), icon: .None }
+}
+
+priv fn qlv_catalog(move config: Vec<sigil_quicklinks.LinkSpec>, saved: Vec<sigil_quicklinks.LinkSpec>, writable: bool) -> sigil_quicklinks.Catalog {
+    let s = sigil_quicklinks.Saved.new()
+    for sp in saved.view_of() {
+        let _put: Result<u64, str> = s.put(.None, sp.clone())
+    }
+    sigil_quicklinks.Catalog { config: config, saved: s, revision: 5u64, config_writable: writable, read_error: false }
+}
+
+priv fn qlv_session(move host: sigil_core.launcher.Host, move catalog: sigil_quicklinks.Catalog) -> Option<QuicklinksSession> {
+    .Some(QuicklinksSession { host: host, catalog: catalog })
+}
+
+priv fn qlv_install(mut s: Panel, session: Option<QuicklinksSession>) needs { std.sys.Clock } {
+    let .Some(sess) = session else { return }
+    let cloned: QuicklinksSession = QuicklinksSession { host: sess.host.clone(), catalog: sess.catalog.clone() }
+    s.plugins.quicklinks.ui = .Some(prepare_quicklinks(move cloned))
+}
+
+priv fn qlv_panel() -> Panel {
+    let s: Panel = Panel.new()
+    let _shown: Option<sigil_core.launcher.SearchRequest> = s.launcher.show()
+    s
+}
+
+priv fn qlv_has_title(s: Panel, title: str) -> bool {
+    for hit in s.launcher.hits() {
+        if hit.item.title == title {
+            return true
+        }
+    }
+    false
+}
+
+priv fn qlv_top(s: Panel) -> u64 {
+    s.depth() - 1u64
+}
+
+priv fn qlv_hud_msg(s: Panel) -> str {
+    match s.hud {
+        .Some(h) => h.message.clone()
+        .None => ""
+    }
+}
+
+priv fn qlv_field_value(s: Panel, id: str) -> str {
+    match s.frames[qlv_top(s)].layout {
+        .Form(f) => {
+            for field in f.fields.view_of() {
+                if field.id == id {
+                    return field.value.clone()
+                }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+priv fn qlv_form(s: Panel) -> Option<sigil_core.launcher.Form> {
+    match s.frames[qlv_top(s)].layout {
+        .Form(f) => .Some(f.clone())
+        _ => .None
+    }
+}
+
+priv fn qlv_select(mut s: Panel, title: str) -> bool {
+    let hits: [sigil_core.launcher.Hit] = s.launcher.hits_view()
+    for i in 0..hits.len() {
+        if hits[i].item.title == title {
+            return s.launcher.select(i)
+        }
+    }
+    false
+}
+
+priv fn qlv_kind(payload: str) -> str {
+    if payload == "create" {
+        return "create"
+    }
+    match sigil_quicklinks.LinkAction.decode(payload) {
+        .Some(a) => match a.op {
+            .Open(_) => "open"
+            .Edit => "edit"
+            .Delete => "delete"
+            .Duplicate => "duplicate"
+        }
+        .None => ""
+    }
+}
+
+priv fn qlv_act(item: sigil_core.launcher.Item, action_index: u64, move origin: Option<sigil_core.launcher.Host>, frame: u64) -> sigil_core.launcher.Activation {
+    sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: action_index, query: "", origin: origin, frame: frame }
+}
+
+priv fn qlv_action_index(item: sigil_core.launcher.Item, kind: str) -> Option<u64> {
+    for i in 0..item.actions.len() {
+        match item.actions.at(i) {
+            .Some(act) => match act.run {
+                .Plugin(p) => {
+                    if qlv_kind(p) == kind {
+                        return .Some(i)
+                    }
+                }
+                _ => {}
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn qlv_find(items: Vec<sigil_core.launcher.Item>, title: str, kind: str) -> Option<sigil_core.launcher.Activation> {
+    for item in items.view_of() {
+        if item.title != title {
+            continue
+        }
+        match qlv_action_index(item, kind) {
+            .Some(i) => return .Some(qlv_act(item, i, .None, 0u64))
+            .None => {}
+        }
+    }
+    .None
+}
+
+// Activation for the currently selected launcher hit in a Manage
+// frame: selection is driven for real, never faked.
+priv fn qlv_act_selected(s: Panel, kind: str, host: sigil_core.launcher.Host, frame: u64) -> Option<sigil_core.launcher.Activation> {
+    let .Some(item) = s.launcher.selected_item() else { return .None }
+    match qlv_action_index(item, kind) {
+        .Some(i) => .Some(qlv_act(item, i, .Some(host.clone()), frame))
+        .None => .None
+    }
+}
+
+priv fn qlv_forged(id: sigil_quicklinks.LinkId, move op: sigil_quicklinks.Operation, item_key: str) -> sigil_core.launcher.Activation {
+    let action = sigil_quicklinks.LinkAction { revision: 5u64, id: id, op: op }
+    let item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new(sigil_quicklinks.ID, item_key), "Forged", sigil_core.launcher.Action.new("Open", .Plugin(action.encode())))
+    qlv_act(item, 0u64, .None, 0u64)
+}
+
+test "quicklinks_view open manage and create from clean root, refresh filters by raw query" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qlv_host() else { assert false }
+        let catalog = qlv_catalog([qlv_spec_kw("Docs", "https://docs.test/{query}", "docs")], [qlv_spec_kw("Home", "https://home.test/{query}", "home")], true)
+        let session: Option<QuicklinksSession> = qlv_session(host.clone(), move catalog)
+        let s: Panel = qlv_panel()
+        qlv_install(mut s, session)
+        assert !open_quicklinks(mut s, "bogus")
+        assert s.depth() == 0u64
+        assert open_quicklinks(mut s, "manage")
+        assert s.depth() == 1u64
+        let idx: u64 = qlv_top(s)
+        assert s.frames[idx].title == "Manage Quicklinks"
+        assert s.frames[idx].placeholder == "Search"
+        match s.frames[idx].plugin_view.quicklink {
+            .Some(.Manage) => {}
+            _ => assert false
+        }
+        assert qlv_has_title(s, "Docs") && qlv_has_title(s, "Home") && qlv_has_title(s, "Create Quicklink")
+        assert !open_quicklinks(mut s, "manage")
+        let frame_id: u64 = s.frames[idx].id
+        handle(mut s, .Edit("docs"))
+        assert refresh_quicklinks(mut s)
+        assert s.frames[qlv_top(s)].id == frame_id
+        assert qlv_has_title(s, "Docs") && !qlv_has_title(s, "Home")
+        handle(mut s, .Edit(""))
+        assert refresh_quicklinks(mut s)
+        assert qlv_has_title(s, "Home")
+        let _back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert s.depth() == 0u64
+        assert open_quicklinks(mut s, "create")
+        let eidx: u64 = qlv_top(s)
+        assert s.frames[eidx].title == "Create Quicklink"
+        match s.frames[eidx].plugin_view.quicklink {
+            .Some(.Editor { revision, id, origin }) => {
+                assert revision == 5u64 && id.is_none() && origin == sigil_quicklinks.Origin.Root
+            }
+            _ => assert false
+        }
+        let .Some(form) = qlv_form(s) else { assert false }
+        assert form.fields.len() == 5u64
+        assert qlv_field_value(s, "target") == "sigil"
+        assert !refresh_quicklinks(mut s)
+        let hidden: Panel = Panel.new()
+        qlv_install(mut hidden, session)
+        assert !open_quicklinks(mut hidden, "manage")
+        assert hidden.depth() == 0u64
+    }
+}
+
+test "quicklinks_view root actions push editor delete arguments and direct opens return QuicklinkOpen" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qlv_host() else { assert false }
+        let catalog = qlv_catalog([qlv_spec_kw("Docs", "https://docs.test/{query}", "docs"), qlv_spec("Static", "https://static.test"), qlv_spec("Multi", "https://multi.test/{argument name=\"a\"}/{argument name=\"b\"}")], [], true)
+        let items: Vec<sigil_core.launcher.Item> = catalog.items()
+        let session: Option<QuicklinksSession> = qlv_session(host.clone(), move catalog)
+        let s: Panel = qlv_panel()
+        qlv_install(mut s, session)
+        let .Some(edit_act) = qlv_find(items, "Docs", "edit") else { assert false }
+        assert quicklink_action(mut s, session, edit_act).is_none()
+        match s.frames[qlv_top(s)].plugin_view.quicklink {
+            .Some(.Editor { revision, id, origin }) => {
+                assert revision == 5u64 && id == .Some(sigil_quicklinks.LinkId.Config(0u64)) && origin == sigil_quicklinks.Origin.Root
+            }
+            _ => assert false
+        }
+        assert s.frames[qlv_top(s)].title == "Edit Quicklink"
+        assert qlv_field_value(s, "name") == "Docs"
+        assert qlv_field_value(s, "url") == "https://docs.test/{query}"
+        assert qlv_field_value(s, "keyword") == "docs"
+        let .Some(eform) = qlv_form(s) else { assert false }
+        assert eform.fields.len() == 4u64
+        let _back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        let .Some(del_act) = qlv_find(items, "Docs", "delete") else { assert false }
+        assert quicklink_action(mut s, session, del_act).is_none()
+        match s.frames[qlv_top(s)].plugin_view.quicklink {
+            .Some(.Delete { revision, id }) => {
+                assert revision == 5u64 && id == sigil_quicklinks.LinkId.Config(0u64)
+            }
+            _ => assert false
+        }
+        let .Some(dform) = qlv_form(s) else { assert false }
+        assert dform.submit_title == "Delete “Docs”"
+        let _back2: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        let .Some(open_act) = qlv_find(items, "Docs", "open") else { assert false }
+        assert quicklink_action(mut s, session, open_act).is_none()
+        match s.frames[qlv_top(s)].plugin_view.quicklink {
+            .Some(.Arguments { revision, template }) => {
+                assert revision == 5u64 && template.arguments.len() == 1u64
+            }
+            _ => assert false
+        }
+        let .Some(aform) = qlv_form(s) else { assert false }
+        assert aform.fields.len() == 1u64 && qlv_field_value(s, "query") == ""
+        let _back3: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        match quicklink_action(mut s, session, qlv_forged(sigil_quicklinks.LinkId.Config(0u64), .Open(.Some("hello")), "config:0")) {
+            .Some(open) => assert open.args == ["hello"] && open.template.arguments.len() == 1u64
+            .None => assert false
+        }
+        assert s.depth() == 0u64
+        match quicklink_action(mut s, session, qlv_forged(sigil_quicklinks.LinkId.Config(1u64), .Open(.None), "config:1")) {
+            .Some(open) => assert open.args.is_empty()
+            .None => assert false
+        }
+        assert s.depth() == 0u64
+        let .Some(multi_act) = qlv_find(items, "Multi", "open") else { assert false }
+        assert quicklink_action(mut s, session, multi_act).is_none()
+        let .Some(mform) = qlv_form(s) else { assert false }
+        assert mform.fields.len() == 2u64 && qlv_field_value(s, "argument0") == ""
+        let _back4: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert quicklink_action(mut s, session, qlv_forged(sigil_quicklinks.LinkId.Config(2u64), .Open(.Some("x")), "config:2")).is_none()
+        assert s.depth() == 1u64 && qlv_field_value(s, "argument0") == "x"
+        let _back5: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert quicklink_action(mut s, session, qlv_act(items[1u64].clone(), 0u64, .None, 0u64)).is_none()
+        assert s.depth() == 0u64 && qlv_hud_msg(s) == ""
+        let garbage = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new(sigil_quicklinks.ID, "config:0"), "Docs", sigil_core.launcher.Action.new("Open", .Plugin("garbage")))
+        assert quicklink_action(mut s, session, qlv_act(garbage, 0u64, .None, 0u64)).is_none()
+        assert qlv_hud_msg(s) == "Quicklink unavailable" && s.depth() == 0u64
+        assert quicklink_action(mut s, session, qlv_forged(sigil_quicklinks.LinkId.App(99u64), .Edit, "app:99")).is_none()
+        assert qlv_hud_msg(s) == "Quicklink unavailable" && s.depth() == 0u64
+        assert quicklink_action(mut s, session, qlv_forged(sigil_quicklinks.LinkId.Config(1u64), .Edit, "config:0")).is_none()
+        assert s.depth() == 0u64
+    }
+}
+
+test "quicklinks_view manage duplicate create edit origins selection gates stale and readonly" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qlv_host() else { assert false }
+        let catalog = qlv_catalog([qlv_spec_kw("Docs", "https://docs.test/{query}", "docs")], [qlv_spec_kw("Home", "https://home.test/{query}", "home")], true)
+        let session: Option<QuicklinksSession> = qlv_session(host.clone(), move catalog)
+        let s: Panel = qlv_panel()
+        qlv_install(mut s, session)
+        assert open_quicklinks(mut s, "manage")
+        let frame_id: u64 = s.frames[qlv_top(s)].id
+        assert qlv_select(mut s, "Home")
+        let .Some(dup_act) = qlv_act_selected(s, "duplicate", host, frame_id) else { assert false }
+        assert quicklink_action(mut s, session, dup_act).is_none()
+        assert s.depth() == 2u64
+        match s.frames[qlv_top(s)].plugin_view.quicklink {
+            .Some(.Editor { revision, id, origin }) => {
+                assert revision == 5u64 && id.is_none() && origin == sigil_quicklinks.Origin.Manage
+            }
+            _ => assert false
+        }
+        assert qlv_field_value(s, "name") == "Home copy"
+        assert qlv_field_value(s, "keyword") == ""
+        assert qlv_field_value(s, "url") == "https://home.test/{query}"
+        let _back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert qlv_select(mut s, "Create Quicklink")
+        let .Some(create_act) = qlv_act_selected(s, "create", host, frame_id) else { assert false }
+        assert quicklink_action(mut s, session, create_act).is_none()
+        match s.frames[qlv_top(s)].plugin_view.quicklink {
+            .Some(.Editor { id, origin, revision: _ }) => {
+                assert id.is_none() && origin == sigil_quicklinks.Origin.Manage
+            }
+            _ => assert false
+        }
+        let _back2: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        handle(mut s, .Edit("home"))
+        assert refresh_quicklinks(mut s)
+        assert !qlv_has_title(s, "Create Quicklink")
+        assert qlv_select(mut s, "Home")
+        let .Some(filtered_create) = qlv_act_selected(s, "create", host, frame_id) else { assert false }
+        assert quicklink_action(mut s, session, filtered_create).is_none()
+        assert s.depth() == 2u64
+        match s.frames[qlv_top(s)].plugin_view.quicklink {
+            .Some(.Editor { id, origin, revision: _ }) => {
+                assert id.is_none() && origin == sigil_quicklinks.Origin.Manage
+            }
+            _ => assert false
+        }
+        let _back2b: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        handle(mut s, .Edit(""))
+        assert refresh_quicklinks(mut s)
+        assert qlv_select(mut s, "Home")
+        let .Some(edit_act) = qlv_act_selected(s, "edit", host, frame_id) else { assert false }
+        assert quicklink_action(mut s, session, edit_act).is_none()
+        match s.frames[qlv_top(s)].plugin_view.quicklink {
+            .Some(.Editor { id, origin, revision: _ }) => {
+                assert id == .Some(sigil_quicklinks.LinkId.App(1u64)) && origin == sigil_quicklinks.Origin.Manage
+            }
+            _ => assert false
+        }
+        let _back3: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert qlv_select(mut s, "Home")
+        let .Some(saved_act) = qlv_act_selected(s, "edit", host, frame_id) else { assert false }
+        assert qlv_select(mut s, "Docs")
+        assert quicklink_action(mut s, session, saved_act).is_none()
+        assert s.depth() == 1u64 && qlv_hud_msg(s) == ""
+        match s.frames[qlv_top(s)].plugin_view.quicklink {
+            .Some(.Manage) => {}
+            _ => assert false
+        }
+        assert qlv_select(mut s, "Home")
+        let .Some(sel_ref) = s.launcher.selected_id() else { assert false }
+        let fake_create = sigil_core.launcher.Item.new_with(sel_ref, "Home", sigil_core.launcher.Action.new("Create Quicklink", .Plugin("create")))
+        assert quicklink_action(mut s, session, qlv_act(fake_create, 0u64, .Some(host.clone()), frame_id)).is_none()
+        assert s.depth() == 1u64 && qlv_hud_msg(s) == ""
+        let stale = sigil_core.launcher.Item.new_with(sel_ref, "Home", sigil_core.launcher.Action.new("Edit", .Plugin(sigil_quicklinks.LinkAction { revision: 999u64, id: .App(1u64), op: .Edit }.encode())))
+        assert quicklink_action(mut s, session, qlv_act(stale, 0u64, .Some(host.clone()), frame_id)).is_none()
+        assert qlv_hud_msg(s) == "Quicklink changed" && s.depth() == 1u64
+        let child = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new(sigil_quicklinks.ID, "child"), "ChildRow", sigil_core.launcher.Action.new("Open", .Effect(.Hud("hi"))))
+        let child_host: sigil_core.launcher.Host = host.clone()
+        assert s.push_view(child_host, "Child", "Search", "", .List { sections: [sigil_core.launcher.Section { items: [child] }] }, false)
+        let child_id: u64 = s.frames[qlv_top(s)].id
+        let edit_child = qlv_forged(sigil_quicklinks.LinkId.App(1u64), .Edit, "app:1")
+        assert quicklink_action(mut s, session, qlv_act(edit_child.hit.item, 0u64, .Some(host.clone()), child_id)).is_none()
+        assert s.depth() == 2u64
+        let _back4: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        let _back5: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert s.depth() == 0u64
+        let ro_catalog = qlv_catalog([qlv_spec_kw("Docs", "https://docs.test/{query}", "docs")], [], false)
+        let ro_session: Option<QuicklinksSession> = qlv_session(host.clone(), move ro_catalog)
+        assert quicklink_action(mut s, ro_session, qlv_forged(sigil_quicklinks.LinkId.Config(0u64), .Edit, "config:0")).is_none()
+        assert qlv_hud_msg(s) == "Read-only quicklink" && s.depth() == 0u64
+    }
+}

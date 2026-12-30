@@ -1,0 +1,445 @@
+namespace runtime
+
+// Draft/edit state for schema plugin fields, built once in
+// Preferences.new from each provider section's raw entries (as
+// Rune displays them, before typed normalization) and mutated in
+// place; Preferences.active_field is the sole focus identity.
+// Saves go through EditIntent.PluginField tickets so stale intents
+// cannot write; save_plugin_field stays the validation boundary.
+
+@derive(Eq)
+pub struct ListRow {
+    pub id: u64
+    pub text: str
+}
+
+@derive(Eq)
+pub struct ActiveField {
+    pub plugin: str
+    pub key: str
+    pub row: Option<u64>
+}
+
+pub struct PluginFieldDraft {
+    pub plugin: str
+    pub key: str
+    pub revision: u64 = 0u64
+    pub saved_revision: u64 = 0u64
+    pub text: str = ""
+    pub rows: Vec<ListRow> = []
+    pub next_row: u64 = 1u64
+    pub kind: sigil_core.settings.FieldKind
+}
+
+priv fn rows_from(items: [str], start: u64) -> (Vec<ListRow>, u64) {
+    let rows: Vec<ListRow> = []
+    let id: u64 = start
+    for item in items {
+        rows.push(ListRow { id: id, text: item.clone() })
+        id += 1u64
+    }
+    (rows, id)
+}
+
+priv fn entry_setting(entries: [toml.Entry], key: str, fallback: sigil_core.settings.SettingValue) -> sigil_core.settings.SettingValue {
+    for en in entries {
+        if en.key == key {
+            match sigil_store.from_toml_value(en.value.clone()) {
+                .Some(v) => return v
+                .None => return fallback.clone()
+            }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn schema_default(plugin: str, key: str) -> sigil_core.settings.SettingValue {
+    for field in plugin_schema(plugin).fields {
+        if field.key == key {
+            return field.default.clone()
+        }
+    }
+    .String("")
+}
+
+priv fn draft_supported(kind: sigil_core.settings.FieldKind) -> bool {
+    match kind {
+        .List | .Text | .Validated | .File | .Toggle => true
+        .Choice(_) => true
+        .Number { integer, .. } => integer
+        _ => false
+    }
+}
+
+priv fn draft_is_list(d: PluginFieldDraft) -> bool {
+    match d.kind.clone() {
+        .List => true
+        _ => false
+    }
+}
+
+priv fn plugin_field_draft(entries: [toml.Entry], plugin: str, field: sigil_core.settings.SettingField) -> PluginFieldDraft {
+    let d: PluginFieldDraft = PluginFieldDraft { plugin: plugin.clone(), key: field.key.clone(), kind: field.kind.clone() }
+    let value: sigil_core.settings.SettingValue = entry_setting(entries, field.key, field.default)
+    match field.kind.clone() {
+        .List => match value {
+            .List(items) => {
+                let built: (Vec<ListRow>, u64) = rows_from(items.view_of(), 1u64)
+                d.rows = built.0
+                d.next_row = built.1
+            }
+            _ => {}
+        }
+        .Number { .. } => match value {
+            .Integer(n) => d.text = "$n"
+            _ => {}
+        }
+        .Toggle => match value {
+            .Bool(b) => d.text = if b { "true" } else { "false" }
+            _ => {}
+        }
+        _ => match value {
+            .String(s) => d.text = s
+            _ => {}
+        }
+    }
+    d
+}
+
+priv fn provider_plugin_drafts(c: Config) -> Vec<PluginFieldDraft> {
+    let out: Vec<PluginFieldDraft> = []
+    for entry in registrations() {
+        let .Some(build) = entry.schema else { continue }
+        let plugin = entry.id
+        let entries = c.section_entries(plugin).unwrap_or([])
+        for field in build().fields {
+            if draft_supported(field.kind) {
+                out.push(plugin_field_draft(entries.view_of(), plugin, field))
+            }
+        }
+    }
+    out
+}
+
+priv fn draft_index(p: Preferences, plugin: str, key: str) -> Option<u64> {
+    for i in 0..p.plugin_drafts.len() {
+        if p.plugin_drafts[i].plugin == plugin && p.plugin_drafts[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mark_plugin_field_saved(mut p: Preferences, plugin: str, key: str, c: Config) {
+    match draft_index(p, plugin, key) {
+        .Some(i) => {
+            p.plugin_drafts[i].saved_revision = p.plugin_drafts[i].revision
+            match p.plugin_drafts[i].kind.clone() {
+                .List => {}
+                _ => match entry_setting(c.section_entries(plugin).unwrap_or([]).view_of(), key, schema_default(plugin, key)) {
+                    .String(s) => p.plugin_drafts[i].text = s
+                    .Integer(n) => p.plugin_drafts[i].text = "$n"
+                    .Bool(b) => p.plugin_drafts[i].text = if b { "true" } else { "false" }
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn draft_setting_value(d: PluginFieldDraft) -> Option<sigil_core.settings.SettingValue> {
+    match d.kind.clone() {
+        .List => {
+            let items: Vec<str> = []
+            for r in d.rows {
+                if !r.text.is_empty() {
+                    items.push(r.text.clone())
+                }
+            }
+            .Some(.List(items))
+        }
+        .Number { .. } => {
+            let parsed: Result<i64, str> = try {
+                let n: i64 = std.num.parse_i64(d.text.trim())?
+                .Ok(n)
+            } catch { e => .Err("bad") }
+            match parsed {
+                .Ok(n) => .Some(.Integer(n))
+                .Err(_) => .None
+            }
+        }
+        .Toggle => if d.text == "true" {
+            .Some(.Bool(true))
+        } else if d.text == "false" {
+            .Some(.Bool(false))
+        } else {
+            .None
+        }
+        _ => .Some(.String(d.text.clone()))
+    }
+}
+
+@derive(Eq)
+pub struct PluginBrowseRequest {
+    pub plugin: str
+    pub key: str
+    pub revision: u64
+    pub session: u64
+    pub start_directory: str
+}
+
+pub enum PluginBrowseResult {
+    Chosen(str)
+    Cancelled
+    Unavailable
+    Rejected
+}
+
+priv fn path_parent_or_empty(s: str) -> str {
+    let t: str = s.trim()
+    if (t.starts_with("~/") && t.len() > 2u64) || (t.starts_with("/") && t.len() > 1u64) {
+        return match try std.path.parent(t) {
+            .Ok(par) => par.clone()
+            .Err(_) => ""
+        }
+    }
+    ""
+}
+
+// Parent of the draft path, else of the schema default (~/ kept as written).
+priv fn browse_start_directory(current: str, fallback: str) -> str {
+    let from_current: str = path_parent_or_empty(current)
+    if !from_current.is_empty() {
+        from_current
+    } else {
+        path_parent_or_empty(fallback)
+    }
+}
+
+// A still-pending (untaken) browse blocks a second; begin bumps the revision token.
+priv fn plugin_browse(mut p: Preferences, plugin: str, key: str) -> Option<EditIntent> {
+    if p.plugin_browse.is_some() {
+        return .None
+    }
+    for i in 0..p.plugin_drafts.len() {
+        if p.plugin_drafts[i].plugin == plugin && p.plugin_drafts[i].key == key {
+            let is_file: bool = match p.plugin_drafts[i].kind.clone() {
+                .File => true
+                _ => false
+            }
+            if is_file {
+                p.plugin_drafts[i].revision += 1u64
+                p.browse_session += 1u64
+                let fallback: str = match schema_default(plugin, key) {
+                    .String(s) => s
+                    _ => ""
+                }
+                p.plugin_browse = .Some(PluginBrowseRequest {
+                    plugin: plugin.clone()
+                    key: key.clone()
+                    revision: p.plugin_drafts[i].revision
+                    session: p.browse_session
+                    start_directory: browse_start_directory(p.plugin_drafts[i].text.clone(), fallback)
+                })
+            }
+        }
+    }
+    .None
+}
+
+// Pending picker request for the caller; taking clears the transient.
+pub fn Preferences.take_plugin_browse(mut p: Preferences) -> Option<PluginBrowseRequest> {
+    std.mem.replace(mut p.plugin_browse, .None)
+}
+
+// Stale/off-page/replayed answers change nothing; a valid answer consumes
+// the session, and Chosen saves at once via plugin_field_text + ticket.
+pub fn Preferences.complete_plugin_browse(mut p: Preferences, request: PluginBrowseRequest, move result: PluginBrowseResult) -> Option<EditIntent> {
+    let on_page: bool = match p.page {
+        .Plugin(id) => id == request.plugin
+        _ => false
+    }
+    if !on_page || request.session != p.browse_session {
+        return .None
+    }
+    let .Some(i) = draft_index(p, request.plugin, request.key) else { return .None }
+    let is_file: bool = match p.plugin_drafts[i].kind.clone() {
+        .File => true
+        _ => false
+    }
+    if !is_file || p.plugin_drafts[i].revision != request.revision {
+        return .None
+    }
+    p.browse_session += 1u64
+    p.plugin_browse = .None
+    match move result {
+        .Cancelled => .None
+        .Rejected => {
+            p.error = .Some(FieldError { key: "${request.plugin}.${request.key}", message: "Chosen file is outside your home folder. Type the path instead." })
+            .None
+        }
+        .Unavailable => {
+            p.error = .Some(FieldError { key: "${request.plugin}.${request.key}", message: "The file picker is unavailable. Type the path instead." })
+            .None
+        }
+        .Chosen(path) => {
+            if path.is_empty() {
+                p.error = .Some(FieldError { key: "${request.plugin}.${request.key}", message: "Chosen path is not valid text. Type the path instead." })
+                return .None
+            }
+            let _ = plugin_field_text(mut p, request.plugin, request.key, path)
+            plugin_field_ticket(p, request.plugin, request.key)
+        }
+    }
+}
+
+priv fn plugin_field_ticket(p: Preferences, plugin: str, key: str) -> Option<EditIntent> {
+    for d in p.plugin_drafts {
+        if d.plugin == plugin && d.key == key && d.revision != d.saved_revision {
+            return .Some(EditIntent.PluginField { plugin: plugin.clone(), key: key.clone(), revision: d.revision })
+        }
+    }
+    .None
+}
+
+priv fn plugin_field_text(mut p: Preferences, plugin: str, key: str, text: str) -> Option<EditIntent> {
+    let found: bool = false
+    let immediate: bool = false
+    for d in mut p.plugin_drafts {
+        if d.plugin == plugin && d.key == key && draft_is_list(d) == false {
+            d.text = text.clone()
+            d.revision += 1u64
+            found = true
+            match d.kind.clone() {
+                .Choice(_) | .Toggle => immediate = true
+                _ => {}
+            }
+        }
+    }
+    if found {
+        p.active_field = .Some(ActiveField { plugin: plugin.clone(), key: key.clone(), row: .None })
+    }
+    if found && immediate {
+        plugin_field_ticket(p, plugin, key)
+    } else {
+        .None
+    }
+}
+
+priv fn plugin_list_row_text(mut p: Preferences, plugin: str, key: str, row: u64, text: str) -> Option<EditIntent> {
+    let found: bool = false
+    for d in mut p.plugin_drafts {
+        if d.plugin == plugin && d.key == key && draft_is_list(d) {
+            for r in mut d.rows {
+                if r.id == row {
+                    r.text = text.clone()
+                    found = true
+                }
+            }
+            if found {
+                d.revision += 1u64
+            }
+        }
+    }
+    if found {
+        p.active_field = .Some(ActiveField { plugin: plugin.clone(), key: key.clone(), row: .Some(row) })
+    }
+    .None
+}
+
+priv fn plugin_field_focus(mut p: Preferences, plugin: str, key: str, row: Option<u64>) -> Option<EditIntent> {
+    let accepted: bool = false
+    for d in p.plugin_drafts {
+        if d.plugin == plugin && d.key == key {
+            match row {
+                .Some(id) => {
+                    if draft_is_list(d) {
+                        for j in 0..d.rows.len() {
+                            if d.rows[j].id == id {
+                                accepted = true
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    if draft_is_list(d) == false {
+                        accepted = true
+                    }
+                }
+            }
+        }
+    }
+    if accepted {
+        p.active_field = .Some(ActiveField { plugin: plugin.clone(), key: key.clone(), row: row })
+    }
+    .None
+}
+
+priv fn plugin_field_blur(mut p: Preferences, plugin: str, key: str, row: Option<u64>) -> Option<EditIntent> {
+    match p.active_field {
+        .Some(a) => {
+            if a.plugin == plugin && a.key == key && a.row == row {
+                p.active_field = .None
+            }
+        }
+        .None => {}
+    }
+    plugin_field_ticket(p, plugin, key)
+}
+
+priv fn plugin_list_add(mut p: Preferences, plugin: str, key: str) -> Option<EditIntent> {
+    let added: Option<u64> = .None
+    for d in mut p.plugin_drafts {
+        if d.plugin == plugin && d.key == key && draft_is_list(d) {
+            let id: u64 = d.next_row
+            d.rows.push(ListRow { id: id, text: "" })
+            d.next_row += 1u64
+            added = .Some(id)
+        }
+    }
+    match added {
+        .Some(id) => p.active_field = .Some(ActiveField { plugin: plugin.clone(), key: key.clone(), row: .Some(id) })
+        .None => {}
+    }
+    .None
+}
+
+priv fn plugin_list_remove(mut p: Preferences, plugin: str, key: str, row: u64) -> Option<EditIntent> {
+    let removed: bool = false
+    for d in mut p.plugin_drafts {
+        if d.plugin == plugin && d.key == key && draft_is_list(d) {
+            let at: Option<u64> = .None
+            for j in 0..d.rows.len() {
+                if d.rows[j].id == row {
+                    at = .Some(j)
+                }
+            }
+            match at {
+                .Some(j) => {
+                    match d.rows.try_remove(j) {
+                        .Some(_) => {
+                            removed = true
+                            d.revision += 1u64
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    if removed {
+        match p.active_field {
+            .Some(a) => {
+                if a.plugin == plugin && a.key == key && a.row == .Some(row) {
+                    p.active_field = .None
+                }
+            }
+            .None => {}
+        }
+        plugin_field_ticket(p, plugin, key)
+    } else {
+        .None
+    }
+}

@@ -1,0 +1,322 @@
+namespace runtime
+
+// GIF customer id, recent list, and on-disk cache under the gated
+// profile only, mirroring plugins/gif/src/storage.rs. The caller
+// (worker) serializes reads and commits around its later network
+// download; this module takes no lock of its own, calls no network,
+// and uses only the selected profile: every path derives from
+// profile_dir()/profile_cache_dir() in profile.blood. Cache path
+// components under HOME are checked at call time and pre-existing
+// symlinks are rejected; a concurrent swap by a same-user writer
+// after the check is outside the trust boundary (the gated home is
+// the user's own), so lookups never follow a redirected cache dir
+// that was already redirected when called, without claiming more.
+
+priv const GIF_RECENT_LIMIT: u64 = 50u64
+priv const CACHE_DIR_MODE: u32 = 448u32
+
+pub struct GifFiles {
+    priv cache_anchor: str
+    priv customer_id: str
+    priv recent: str
+    priv cache: str
+}
+
+priv fn gif_files() -> Option<GifFiles> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(home) = session_home() else { return .None }
+    let .Some(data) = data_dir_for(home, std.os.linux()) else { return .None }
+    let .Some(cache) = cache_dir_for(home, std.os.linux()) else { return .None }
+    let .Some(base) = parent_of(cache) else { return .None }
+    .Some(GifFiles {
+        cache_anchor: profile_anchor(home, base)
+        customer_id: std.path.join(std.path.join(data, "gif"), "customer_id")
+        recent: std.path.join(std.path.join(data, "gif"), "recent.json")
+        cache: std.path.join(cache, "gifs")
+    })
+}
+
+priv fn valid_v4(text: str) -> bool {
+    match try std.Uuid.parse(text) {
+        .Ok(u) => std.Uuid.version(u) == 4u8
+        .Err(_) => false
+    }
+}
+
+/// The stored customer id when it parses as a v4 UUID, returned
+/// verbatim exactly as Rust returned the file content.
+pub fn GifFiles.load_customer_id(f: GifFiles) -> Option<str> needs { std.sys.Fs } {
+    match try sigil_store.read_optional(f.customer_id) {
+        .Ok(.Some(text)) => {
+            if valid_v4(text.clone()) {
+                .Some(text)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// The preserved or newly stored customer id: a valid stored id wins;
+/// otherwise `candidate` (injected by tests, std.Uuid.v4() in
+/// production) is kept when it is a valid v4 and written privately,
+/// even if that write fails, exactly as Rust ignored its result.
+pub fn GifFiles.ensure_customer_id(f: GifFiles, candidate: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    match f.load_customer_id() {
+        .Some(id) => return .Some(id)
+        .None => {}
+    }
+    if !valid_v4(candidate) {
+        return .None
+    }
+    match try sigil_store.write_private(f.customer_id, std.bytes.of_str(candidate)) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+    .Some(candidate.clone())
+}
+
+/// Recently used GIFs in MRU order; missing or malformed reads empty.
+pub fn GifFiles.load_recent(f: GifFiles) -> Vec<sigil_gif.GifItem> needs { std.sys.Fs } {
+    match try sigil_store.read_optional(f.recent) {
+        .Ok(.Some(text)) => {
+            match try std.json.decode<Vec<sigil_gif.GifItem>>(text) {
+                .Ok(items) => items
+                .Err(_) => []
+            }
+        }
+        _ => []
+    }
+}
+
+/// Records one use at the front, dropping any older entry with the
+/// same slug and truncating to fifty, written privately.
+pub fn GifFiles.record_recent(f: GifFiles, item: sigil_gif.GifItem) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let recent: Vec<sigil_gif.GifItem> = [item.clone()]
+    for old in f.load_recent() {
+        if recent.len() >= GIF_RECENT_LIMIT {
+            break
+        }
+        if old.slug != item.slug {
+            recent.push(old.clone())
+        }
+    }
+    match try sigil_store.write_private(f.recent, std.bytes.of_str(std.json.encode(recent))) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}
+
+// Rust format!("{:016x}.gif", hash(&slug)) with DefaultHasher
+// (SipHash-1-3, keys 0) over the str hash: slug bytes plus the 0xff
+// str terminator. A cache identifier only, never security material.
+pub fn gif_cache_file_name(slug: str) -> str {
+    let data: Vec<u8> = std.bytes.of_str(slug)
+    data.push(255u8)
+    let digest: u64 = std.crypto.siphash13(0u64, 0u64, data.view_of())
+    let reversed: Vec<u64> = []
+    let remaining: u64 = digest
+    for _ in 0..16u64 {
+        reversed.push(remaining % 16u64)
+        remaining = remaining / 16u64
+    }
+    let hexchars: str = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..16u64 {
+        let nibble: u64 = reversed[15u64 - i]
+        out.push(hexchars[nibble..nibble + 1u64].clone())
+    }
+    out.push(".gif")
+    out
+}
+
+priv fn cache_path(f: GifFiles, slug: str) -> str {
+    std.path.join(f.cache, gif_cache_file_name(slug))
+}
+
+/// Cache lookup: never creates directories, refuses symlinks and
+/// non-regular or over-LIMIT entries, reads bounded, and refreshes
+/// the modification time on a hit. Any failure is a miss.
+pub fn GifFiles.cached_gif(f: GifFiles, slug: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match chain_state(f.cache_anchor, f.cache) {
+        .Clear => {}
+        _ => return .None
+    }
+    let path: str = cache_path(f, slug)
+    let st: std.sys.Stat = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    if st.kind is .File {
+        if st.len > sigil_gif.LIMIT {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    let raw: std.bytes.Bytes = match try std.sys.Fs.read_regular_bounded_nofollow(path, sigil_gif.LIMIT + 1u64) {
+        .Ok(b) => b
+        .Err(_) => return .None
+    }
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move raw)
+    if bytes.is_empty() || bytes.len() > sigil_gif.LIMIT {
+        return .None
+    }
+    match try std.sys.Fs.set_times_nofollow(path, .Omit, .Now) {
+        .Ok(()) => {}
+        .Err(_) => return .None
+    }
+    .Some(bytes)
+}
+
+priv fn tighten_cache_dir(cache: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    match try std.sys.Fs.lstat(cache) {
+        .Ok(st) => {
+            if st.kind is .Dir {
+                if st.mode != 0u16 && (st.mode & 4095u16).to_u64() == CACHE_DIR_MODE.to_u64() {
+                    return true
+                }
+                let fd: std.os.Fd = match try std.sys.Fs.open(cache, std.sys.OpenHow.Read) {
+                    .Ok(f) => f
+                    .Err(_) => return false
+                }
+                let set_ok: bool = match try std.sys.set_file_mode(fd, CACHE_DIR_MODE) {
+                    .Ok(()) => true
+                    .Err(_) => false
+                }
+                std.sys.Fs.close_quiet(move fd)
+                set_ok
+            } else {
+                false
+            }
+        }
+        .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => {
+            match try std.sys.Fs.create_dir_mode(cache, CACHE_DIR_MODE) {
+                .Ok(()) => true
+                .Err(_) => false
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn ensure_cache_dir(anchor: str, cache: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let sigil_cache: str = match try std.path.parent(cache) {
+        .Ok(p) => p
+        .Err(_) => return false
+    }
+    if !ensure_for_anchor(anchor, sigil_cache) {
+        return false
+    }
+    tighten_cache_dir(cache)
+}
+
+@derive(Eq)
+priv struct CacheEntry {
+    pub modified_ns: i64
+    pub path: str
+    pub len: u64
+}
+
+/// Evicts oldest regular *.gif files (by modification time, then
+/// path) until the counted total fits the budget, never removing
+/// `keep` and never following symlinks. A missing cache dir is a
+/// successful no-op, so startup with no current file works.
+pub fn GifFiles.cleanup_cache(f: GifFiles, budget: u64, keep: Option<str>, total_in: u64) -> bool needs { std.sys.Fs } {
+    match chain_state(f.cache_anchor, f.cache) {
+        .Clear => {}
+        .Missing => return true
+        .Blocked => return false
+    }
+    let total: u64 = total_in
+    let entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(f.cache) {
+        .Ok(es) => es
+        .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => return true
+        .Err(_) => return false
+    }
+    let others: Vec<CacheEntry> = []
+    let cache_dir: str = f.cache.clone()
+    for entry in entries {
+        if entry.name.len() <= 4u64 || !entry.name.ends_with(".gif") {
+            continue
+        }
+        let path: str = std.path.join(cache_dir, entry.name)
+        let is_keep: bool = match keep {
+            .Some(k) => k == path
+            .None => false
+        }
+        if is_keep {
+            continue
+        }
+        let st: std.sys.Stat = match try std.sys.Fs.lstat(path) {
+            .Ok(s) => s
+            .Err(_) => continue
+        }
+        if st.kind is .File {
+            total = std.u64.saturating_add(total, st.len)
+            others.push(CacheEntry { modified_ns: st.modified.ns, path: path, len: st.len })
+        }
+    }
+    others.sort_by({ (a: CacheEntry, b: CacheEntry) -> std.Ordering =>
+        if a.modified_ns != b.modified_ns { if a.modified_ns < b.modified_ns { std.Ordering.Less } else { std.Ordering.Greater } }
+        else if a.path != b.path { if a.path < b.path { std.Ordering.Less } else { std.Ordering.Greater } }
+        else if a.len != b.len { if a.len < b.len { std.Ordering.Less } else { std.Ordering.Greater } }
+        else { std.Ordering.Equal }
+    })
+    for entry in others {
+        if total <= budget {
+            break
+        }
+        match try std.sys.Fs.remove(entry.path) {
+            .Ok(()) => total = total - entry.len
+            .Err(_) => {}
+        }
+    }
+    true
+}
+
+/// Startup budget enforcement with no current file to protect.
+pub fn GifFiles.enforce_budget(f: GifFiles, budget: u64) -> bool needs { std.sys.Fs } {
+    f.cleanup_cache(budget, .None, 0u64)
+}
+
+/// Stores already-downloaded bytes (the worker owns the network
+/// fetch and serialization) under the slug's cache name, then evicts
+/// to the budget keeping this file. The Clip carries the path, both
+/// custom GIF types, and the item URL, and no other fields.
+pub fn GifFiles.store_gif(f: GifFiles, item: sigil_gif.GifItem, move bytes: Vec<u8>, budget: u64) -> Option<sigil_core.launcher.Clip> needs { std.sys.Fs, std.os.Libc } {
+    let len: u64 = bytes.len()
+    if len == 0u64 || len > sigil_gif.LIMIT || len > budget {
+        return .None
+    }
+    if !ensure_cache_dir(f.cache_anchor, f.cache) {
+        return .None
+    }
+    let path: str = cache_path(f, item.slug)
+    match try sigil_store.write_private(path, bytes.view_of()) {
+        .Ok(()) => {}
+        .Err(_) => return .None
+    }
+    let url: str = item.gif.clone()
+    // A cleanup failure does not invalidate the file just stored.
+    f.cleanup_cache(budget, .Some(path.clone()), len)
+    .Some(clip_for(path, move bytes, url))
+}
+
+priv fn clip_for(move path: str, move bytes: Vec<u8>, url: str) -> sigil_core.launcher.Clip {
+    sigil_core.launcher.Clip {
+        files: [path]
+        custom: [("com.compuserve.gif", bytes.clone()), ("image/gif", bytes)]
+        url: .Some(url.clone())
+    }
+}
+
+/// The cached item as a Clip with no rewrite: a hit only reads the
+/// existing file (refreshing its mtime, as lookup does) and reuses
+/// the same construction as a fresh store.
+pub fn GifFiles.cached_clip(f: GifFiles, item: sigil_gif.GifItem) -> Option<sigil_core.launcher.Clip> needs { std.sys.Fs } {
+    match f.cached_gif(item.slug) {
+        .Some(bytes) => .Some(clip_for(cache_path(f, item.slug), move bytes, item.gif))
+        .None => .None
+    }
+}

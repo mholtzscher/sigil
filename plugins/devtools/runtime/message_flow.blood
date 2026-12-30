@@ -1,0 +1,759 @@
+namespace runtime
+
+// One frame-owned message flow shared by Dev Tools and Clipboard
+// History, mirroring Rune's message view (message/src/view.rs):
+// typed stages carry only non-form data (phase, errors, pending
+// ticket, reviewed recipients, resolved key path, decrypted
+// result); editable values (username, message, key path, typed
+// passphrase) live in Frame.layout.Form and are passed in at
+// submit time. Methods return typed transitions for a later
+// presenter to execute (queue a job, prefill a field, copy
+// ciphertext); this file draws nothing and schedules nothing.
+// Secrets are wiped on retirement (panel_pop_frame via
+// wipe_frame_message_flow) and on stale/abandoned replies.
+
+@derive(Copy, Eq)
+pub enum MessageInputMode {
+    History
+    Combined
+    DecryptOnly
+}
+
+@derive(Eq)
+pub enum EncryptPhase {
+    Username
+    LookingUp
+    Keys(Recipients)
+    Encrypting { recipients: Recipients }
+    Ready
+    LookupError(str)
+    EncryptError { message: str, recipients: Recipients }
+}
+
+@derive(Copy, Eq)
+pub enum ClipboardRead {
+    Off
+    Armed
+    Waiting(u64)
+}
+
+pub struct EncryptState {
+    pub mode: MessageInputMode
+    pub phase: EncryptPhase
+    pub username_error: Option<str> = .None
+    pub message_error: Option<str> = .None
+    pub pending: Option<MessageTicket> = .None
+    pub plaintext: Option<std.Redacted<str>> = .None
+    pub login: Option<str> = .None
+    pub clipboard: ClipboardRead = .Off
+}
+
+pub enum DecryptPhase {
+    Path
+    Decrypting
+    Result(std.Redacted<str>)
+}
+
+pub struct DecryptState {
+    pub armor: str
+    pub phase: DecryptPhase
+    pub path_error: Option<str> = .None
+    pub passphrase_error: Option<str> = .None
+    pub passphrase_needed: bool = false
+    pub pending: Option<MessageTicket> = .None
+    pub resolved_path: Option<str> = .None
+}
+
+pub enum MessageStage {
+    Loading
+    LoadFailed(str)
+    Encrypt(EncryptState)
+    Decrypt(DecryptState)
+}
+
+/// The one flow slot a frame carries. The decrypt stage's
+/// `resolved_path` binds the newest explicit path at the first
+/// explicit request (never at editor open).
+pub struct MessageFlow {
+    pub host: sigil_core.launcher.Host
+    pub frame: u64
+    pub next_revision: u64
+    pub stage: MessageStage
+}
+
+pub enum MessageTransition {
+    Idle
+    Job(MessageJob)
+    CopyEncrypted(str)
+    PrefillMessage(str)
+    RestoreDraft(std.Redacted<str>)
+}
+
+priv fn mf_too_large(text: str) -> Option<str> {
+    if sigil_clipboard.is_armored(text) {
+        if text.len() > sigil_message.MAX_ARMOR_BYTES {
+            .Some("Encrypted text exceeds the 4 MiB limit")
+        } else {
+            .None
+        }
+    } else if text.len() > sigil_message.MAX_PLAINTEXT_BYTES {
+        .Some("Shorten the message to 1 MiB or less")
+    } else {
+        .None
+    }
+}
+
+priv fn mf_ticket(mut f: MessageFlow) -> MessageTicket {
+    let ticket: MessageTicket = MessageTicket { host: f.host.clone(), frame: f.frame, revision: f.next_revision }
+    f.next_revision += 1u64
+    ticket
+}
+
+priv fn mf_encrypt_state(mode: MessageInputMode, armed: bool) -> EncryptState {
+    EncryptState { mode: mode, phase: .Username, username_error: .None, message_error: .None, clipboard: if armed { .Armed } else { .Off }, pending: .None, plaintext: .None, login: .None }
+}
+
+// Caller has already put the stage back; this installs the
+// decrypt stage (retaining the armor for lossless retries) and
+// mints its ticket. `resolved_path` is the path bound at this
+// first explicit request (an explicit field value, or the
+// presenter's current configured path supplied by the caller).
+priv fn mf_start_decrypt(mut f: MessageFlow, move armor: str, move resolved_path: Option<str>) -> MessageTransition {
+    let ticket: MessageTicket = mf_ticket(mut f)
+    let path_text: str = match resolved_path.clone() {
+        .Some(path) => path
+        .None => ""
+    }
+    f.stage = .Decrypt(DecryptState { armor: armor.clone(), phase: .Decrypting, path_error: .None, passphrase_error: .None, passphrase_needed: false, pending: .Some(ticket.clone()), resolved_path: resolved_path })
+    .Job(.Decrypt { ticket: ticket, armor: armor, key_path: path_text, typed: .None })
+}
+
+/// Root activation composer: trimmed case-insensitive `decrypt`
+/// opens DecryptOnly, `encrypt` opens Combined blank with no
+/// clipboard read, anything else opens Combined and offers armor
+/// from the clipboard (pending until it arrives or the draft is
+/// edited). Passive clipboard text never decrypts by itself: the
+/// presenter applies arrivals via apply_clipboard_text.
+pub fn message_flow_compose(move host: sigil_core.launcher.Host, frame: u64, revision: u64, query: str) -> MessageFlow {
+    let word: view str = query.trim()
+    let decrypt_word: bool = word.eq_ignore_ascii_case("decrypt")
+    let encrypt_word: bool = word.eq_ignore_ascii_case("encrypt")
+    let mode: MessageInputMode = if decrypt_word { .DecryptOnly } else { .Combined }
+    MessageFlow {
+        host: host,
+        frame: frame,
+        next_revision: revision,
+        stage: .Encrypt(mf_encrypt_state(mode, !encrypt_word))
+    }
+}
+
+/// Clipboard History entry point: the presenter loads the entry's
+/// full text and applies it via apply_history_text. Selecting or
+/// copying an entry never reaches this flow.
+pub fn message_flow_history(move host: sigil_core.launcher.Host, frame: u64, revision: u64) -> MessageFlow {
+    MessageFlow {
+        host: host,
+        frame: frame,
+        next_revision: revision,
+        stage: .Loading
+    }
+}
+
+/// A clipboard arrival: consumed exactly once, and only in the
+/// encrypt Username phase with a still-pending read. Armor in
+/// DecryptOnly starts an explicit decrypt; armor in Combined
+/// prefills the message field for review (no decrypt, no lookup);
+/// anything else is discarded. Draft edits clear the pending read
+/// first (see edit_field), so a late arrival never lands.
+pub fn MessageFlow.apply_clipboard(mut f: MessageFlow, move text: Option<str>, move configured_key_path: Option<str>) -> MessageTransition {
+    let stage: MessageStage = std.mem.replace(mut f.stage, .Loading)
+    match move stage {
+        .Encrypt(state) => {
+            let active: bool = match state.clipboard {
+                .Off => false
+                _ => true
+            }
+            if !active || state.phase != .Username {
+                qo_wipe_text(move text)
+                f.stage = .Encrypt(state)
+                return .Idle
+            }
+            state.clipboard = .Off
+            let arrived: str = match move text {
+                .Some(arrived) => arrived
+                .None => {
+                    f.stage = .Encrypt(state)
+                    return .Idle
+                }
+            }
+            if !sigil_clipboard.is_armored(arrived) {
+                std.text.zeroize(mut arrived)
+                f.stage = .Encrypt(state)
+                return .Idle
+            }
+            match mf_too_large(arrived) {
+                .Some(message) => {
+                    std.text.zeroize(mut arrived)
+                    state.message_error = .Some(message)
+                    f.stage = .Encrypt(state)
+                    .Idle
+                }
+                .None => {
+                    if state.mode == .DecryptOnly {
+                        f.stage = .Encrypt(state)
+                        mf_start_decrypt(mut f, move arrived, configured_key_path)
+                    } else {
+                        f.stage = .Encrypt(state)
+                        .PrefillMessage(arrived)
+                    }
+                }
+            }
+        }
+        other => {
+            qo_wipe_text(move text)
+            f.stage = other
+            .Idle
+        }
+    }
+}
+
+/// A loaded history entry (explicit Encrypt/Decrypt action only):
+/// armor starts an explicit decrypt, plaintext becomes the hidden
+/// message of a username-only encrypt draft (never an editable
+/// field), oversized or missing text fails the
+/// load. Never bumps history recency: the presenter's entry
+/// handling stays untouched by this flow.
+pub fn MessageFlow.apply_history_text(mut f: MessageFlow, move text: Option<str>, move configured_key_path: Option<str>) -> MessageTransition {
+    let is_loading: bool = match f.stage {
+        .Loading => true
+        _ => false
+    }
+    if !is_loading {
+        qo_wipe_text(move text)
+        return .Idle
+    }
+    let arrived: str = match move text {
+        .Some(arrived) => arrived
+        .None => {
+            f.stage = .LoadFailed("Go back and try again.")
+            return .Idle
+        }
+    }
+    match mf_too_large(arrived) {
+        .Some(message) => {
+            std.text.zeroize(mut arrived)
+            f.stage = .LoadFailed(message)
+            .Idle
+        }
+        .None => {
+            if sigil_clipboard.is_armored(arrived) {
+                mf_start_decrypt(mut f, move arrived, configured_key_path)
+            } else {
+                let state = mf_encrypt_state(.History, false)
+                state.plaintext = .Some(std.Redacted.new(move arrived))
+                f.stage = .Encrypt(state)
+                .Idle
+            }
+        }
+    }
+}
+
+/// Form edit hook: username/message edits clear their error and
+/// invalidate any pending clipboard read; a key-path edit clears
+/// path/passphrase errors and the passphrase-needed flag (a
+/// different key may not need it). Typed values stay form-owned.
+pub fn MessageFlow.edit_field(mut f: MessageFlow, field_id: str) {
+    let stage: MessageStage = std.mem.replace(mut f.stage, .Loading)
+    match move stage {
+        .Encrypt(state) => {
+            if field_id == "username" {
+                state.username_error = .None
+                state.clipboard = .Off
+            }
+            if field_id == "message" && state.mode != .History {
+                state.message_error = .None
+                state.clipboard = .Off
+            }
+            f.stage = .Encrypt(state)
+        }
+        .Decrypt(state) => {
+            if field_id == "key_path" {
+                state.path_error = .None
+                state.passphrase_needed = false
+                state.passphrase_error = .None
+            }
+            if field_id == "passphrase" {
+                state.passphrase_error = .None
+            }
+            f.stage = .Decrypt(state)
+        }
+        other => {
+            f.stage = other
+        }
+    }
+}
+
+/// Username-phase submit with the form's current values. Armor
+/// bypasses the GitHub lookup entirely; plaintext validates the
+/// login and emits a Lookup job carrying only the login.
+pub fn MessageFlow.submit_encrypt(mut f: MessageFlow, move username_field: str, move message_field: str, move configured_key_path: Option<str>) -> MessageTransition {
+    let stage: MessageStage = std.mem.replace(mut f.stage, .Loading)
+    match move stage {
+        .Encrypt(state) => {
+            if state.phase != .Username {
+                f.stage = .Encrypt(state)
+                return .Idle
+            }
+            state.clipboard = .Off
+            if state.mode != .History {
+                let error: Option<str> = if message_field.is_empty() {
+                    .Some(if state.mode == .DecryptOnly { "Paste an encrypted message" } else { "Enter a message" })
+                } else if state.mode == .DecryptOnly && !sigil_clipboard.is_armored(message_field) {
+                    .Some("That doesn't look like an encrypted message")
+                } else {
+                    mf_too_large(message_field)
+                }
+                match error {
+                    .Some(message) => {
+                        state.message_error = .Some(message)
+                        f.stage = .Encrypt(state)
+                        return .Idle
+                    }
+                    .None => {}
+                }
+                let decrypting: bool = match state.mode {
+                    .DecryptOnly => true
+                    .Combined => sigil_clipboard.is_armored(message_field)
+                    .History => false
+                }
+                if decrypting {
+                    f.stage = .Encrypt(state)
+                    return mf_start_decrypt(mut f, message_field.clone(), configured_key_path)
+                }
+            }
+            match valid_login(username_field) {
+                .Ok(login) => {
+                    let ticket: MessageTicket = mf_ticket(mut f)
+                    if state.mode != .History {
+                        wipe_credential(std.mem.replace(mut state.plaintext, .Some(std.Redacted.new(message_field))))
+                    }
+                    state.login = .Some(login.clone())
+                    state.phase = .LookingUp
+                    state.username_error = .None
+                    state.pending = .Some(ticket.clone())
+                    f.stage = .Encrypt(state)
+                    .Job(.Lookup(ticket, login))
+                }
+                .Err(message) => {
+                    state.username_error = .Some(message)
+                    f.stage = .Encrypt(state)
+                    .Idle
+                }
+            }
+        }
+        other => {
+            f.stage = other
+            .Idle
+        }
+    }
+}
+
+/// Confirm step: only from the full reviewed key list (or its
+/// encrypt-error retry). Uses the plaintext retained at submit
+/// time (never a resupplied value); the stage keeps its copy for
+/// the error path and wipes it on success or retirement.
+pub fn MessageFlow.confirm_encrypt(mut f: MessageFlow) -> MessageTransition {
+    let stage: MessageStage = std.mem.replace(mut f.stage, .Loading)
+    match move stage {
+        .Encrypt(state) => {
+            let phase: EncryptPhase = std.mem.replace(mut state.phase, .Username)
+            let recipients: Recipients = match phase {
+                .Keys(recipients) => recipients
+                .EncryptError { recipients: recipients, .. } => recipients
+                other => {
+                    state.phase = other
+                    f.stage = .Encrypt(state)
+                    return .Idle
+                }
+            }
+            let job_plain: std.Redacted<str> = match state.plaintext {
+                .Some(retained) => std.Redacted.new(std.Redacted.expose(retained).to_owned())
+                .None => {
+                    state.phase = .Keys(recipients)
+                    f.stage = .Encrypt(state)
+                    return .Idle
+                }
+            }
+            let ticket: MessageTicket = mf_ticket(mut f)
+            state.phase = .Encrypting { recipients: recipients.clone() }
+            state.message_error = .None
+            state.pending = .Some(ticket.clone())
+            f.stage = .Encrypt(state)
+            .Job(.Encrypt { ticket: ticket, reviewed: recipients, plaintext: job_plain })
+        }
+        other => {
+            f.stage = other
+            .Idle
+        }
+    }
+}
+
+/// Retry a failed lookup with the form's current username field.
+pub fn MessageFlow.retry_lookup(mut f: MessageFlow) -> MessageTransition {
+    let stage: MessageStage = std.mem.replace(mut f.stage, .Loading)
+    match move stage {
+        .Encrypt(state) => {
+            let retryable: bool = match state.phase {
+                .LookupError(_) => true
+                _ => false
+            }
+            if !retryable {
+                f.stage = .Encrypt(state)
+                return .Idle
+            }
+            let login: str = match state.login {
+                .Some(login) => login.clone()
+                .None => {
+                    f.stage = .Encrypt(state)
+                    return .Idle
+                }
+            }
+            let ticket: MessageTicket = mf_ticket(mut f)
+            state.phase = .LookingUp
+            state.username_error = .None
+            state.pending = .Some(ticket.clone())
+            f.stage = .Encrypt(state)
+            .Job(.Lookup(ticket, login))
+        }
+        other => {
+            f.stage = other
+            .Idle
+        }
+    }
+}
+
+/// Back to the username step: any pending job is abandoned (its
+/// late reply mismatches the cleared pending ticket in
+/// apply_reply and is wiped there) and the retained plaintext is
+/// restored to the draft (moved, not copied) for re-editing.
+pub fn MessageFlow.back_to_username(mut f: MessageFlow) -> MessageTransition {
+    let stage: MessageStage = std.mem.replace(mut f.stage, .Loading)
+    match move stage {
+        .Encrypt(state) => {
+            state.phase = .Username
+            state.username_error = .None
+            state.pending = .None
+            state.clipboard = .Off
+            let restored: Option<std.Redacted<str>> = if state.mode == .History {
+                .None
+            } else {
+                std.mem.replace(mut state.plaintext, .None)
+            }
+            f.stage = .Encrypt(state)
+            match restored {
+                .Some(plain) => .RestoreDraft(plain)
+                .None => .Idle
+            }
+        }
+        other => {
+            f.stage = other
+            .Idle
+        }
+    }
+}
+
+/// Abandon any pending job (queue refused it, or a cancel before
+/// it ran): pending clears so its late reply is wiped as stale;
+/// encrypt returns to Username (draft retained in the stage),
+/// decrypt returns to Path.
+pub fn MessageFlow.abandon_pending(mut f: MessageFlow) {
+    let stage: MessageStage = std.mem.replace(mut f.stage, .Loading)
+    match move stage {
+        .Encrypt(state) => {
+            let state: EncryptState = state
+            state.pending = .None
+            state.phase = match state.phase {
+                .LookingUp => .Username
+                .Encrypting { recipients: recipients } => .Keys(recipients)
+                other => other
+            }
+            f.stage = .Encrypt(state)
+        }
+        .Decrypt(state) => {
+            let state: DecryptState = state
+            state.pending = .None
+            state.phase = match state.phase {
+                .Decrypting => .Path
+                other => other
+            }
+            f.stage = .Decrypt(state)
+        }
+        other => {
+            f.stage = other
+        }
+    }
+}
+
+/// Decrypt-stage submit with the form's current values. A typed
+/// passphrase is used only while the prompt is showing (and wiped
+/// by the worker loop after use, including on error); otherwise
+/// it is wiped here via wipe_credential and the job goes out
+/// untyped. The newest explicit path binds for retries.
+pub fn MessageFlow.submit_decrypt(mut f: MessageFlow, key_path_field: Option<str>, move configured_key_path: Option<str>, move typed: Option<std.Redacted<str>>) -> MessageTransition {
+    let stage: MessageStage = std.mem.replace(mut f.stage, .Loading)
+    match move stage {
+        .Decrypt(state) => {
+            let is_path: bool = match state.phase {
+                .Path => true
+                _ => false
+            }
+            if !is_path {
+                wipe_credential(move typed)
+                f.stage = .Decrypt(state)
+                return .Idle
+            }
+            let field_path: Option<str> = match key_path_field {
+                .Some(path) => {
+                    let trimmed: view str = path.trim()
+                    if trimmed.is_empty() && state.resolved_path.is_some() {
+                        state.path_error = .Some("Enter the path to your SSH private key")
+                        wipe_credential(move typed)
+                        f.stage = .Decrypt(state)
+                        return .Idle
+                    }
+                    if trimmed.is_empty() {
+                        .None
+                    } else {
+                        .Some(trimmed.to_owned())
+                    }
+                }
+                .None => .None
+            }
+            let effective_typed: Option<std.Redacted<str>> = if state.passphrase_needed {
+                match move typed {
+                    .Some(pass) => {
+                        let view: view str = std.Redacted.expose(pass)
+                        if view.is_empty() {
+                            wipe_credential(.Some(move pass))
+                            state.passphrase_error = .Some("Enter the passphrase for this key")
+                            f.stage = .Decrypt(state)
+                            return .Idle
+                        }
+                        .Some(pass)
+                    }
+                    .None => .None
+                }
+            } else {
+                wipe_credential(move typed)
+                .None
+            }
+            let resolved: Option<str> = match field_path {
+                .Some(path) => .Some(path)
+                .None => match state.resolved_path.clone() {
+                    .Some(path) => .Some(path)
+                    .None => configured_key_path
+                }
+            }
+            state.resolved_path = resolved.clone()
+            state.path_error = .None
+            state.passphrase_error = .None
+            let ticket: MessageTicket = mf_ticket(mut f)
+            state.phase = .Decrypting
+            state.pending = .Some(ticket.clone())
+            let path_text: str = match resolved {
+                .Some(path) => path
+                .None => ""
+            }
+            let armor_text: str = state.armor.clone()
+            f.stage = .Decrypt(state)
+            .Job(.Decrypt { ticket: ticket, armor: armor_text, key_path: path_text, typed: effective_typed })
+        }
+        other => {
+            wipe_credential(move typed)
+            f.stage = other
+            .Idle
+        }
+    }
+}
+
+priv fn mf_pending(f: MessageFlow) -> Option<MessageTicket> {
+    match f.stage {
+        .Encrypt(state) => state.pending.clone()
+        .Decrypt(state) => state.pending.clone()
+        _ => .None
+    }
+}
+
+priv fn mf_reply_ticket(reply: MessageReply) -> MessageTicket {
+    match reply {
+        .Lookup { ticket: ticket, .. } => ticket.clone()
+        .Encrypt { ticket: ticket, .. } => ticket.clone()
+        .Decrypt { ticket: ticket, .. } => ticket.clone()
+    }
+}
+
+/// Apply one worker reply. Only the exact pending ticket (host,
+/// frame and revision) is accepted; anything else is stale or
+/// abandoned and its secret payloads are wiped via mw_wipe_reply.
+pub fn MessageFlow.apply_reply(mut f: MessageFlow, move reply: MessageReply) -> MessageTransition {
+    let expected = match f.stage {
+        .Encrypt(state) => match state.phase {
+            .LookingUp => reply is .Lookup { .. }
+            .Encrypting { .. } => reply is .Encrypt { .. }
+            _ => false
+        }
+        .Decrypt(state) => state.phase is .Decrypting && (reply is .Decrypt { .. })
+        _ => false
+    }
+    let actual = mf_reply_ticket(reply)
+    if !expected || mf_pending(f) != .Some(actual.clone()) {
+        mw_wipe_reply(move reply)
+        return .Idle
+    }
+    let stage: MessageStage = std.mem.replace(mut f.stage, .Loading)
+    match move stage {
+        .Encrypt(state) => {
+            state.pending = .None
+            match move reply {
+                .Lookup { result: result, .. } => {
+                    match move result {
+                        .Ok(recipients) => {
+                            state.phase = .Keys(recipients)
+                        }
+                        .Err(message) => {
+                            state.phase = .LookupError(message)
+                        }
+                    }
+                    f.stage = .Encrypt(state)
+                    .Idle
+                }
+                .Encrypt { result: result, .. } => {
+                    let recipients: Recipients = match state.phase {
+                        .Encrypting { recipients: recipients } => recipients
+                        _ => Recipients { login: "", keys: [] }
+                    }
+                    match move result {
+                        .Ok(armor) => {
+                            let retained: Option<std.Redacted<str>> = std.mem.replace(mut state.plaintext, .None)
+                            wipe_credential(move retained)
+                            state.phase = .Ready
+                            f.stage = .Encrypt(state)
+                            .CopyEncrypted(armor)
+                        }
+                        .Err(e) => {
+                            let message: str = match e {
+                                .PassphraseRequired => "Passphrase required",
+                                .WrongPassphrase => "Wrong passphrase",
+                                .Failed(message) => message
+                            }
+                            state.phase = .EncryptError { message: message, recipients: recipients }
+                            f.stage = .Encrypt(state)
+                            .Idle
+                        }
+                    }
+                }
+                .Decrypt { result: result, .. } => {
+                    mw_wipe_reply(.Decrypt { ticket: actual, result: result })
+                    f.stage = .Encrypt(state)
+                    .Idle
+                }
+            }
+        }
+        .Decrypt(state) => {
+            state.pending = .None
+            match move reply {
+                .Decrypt { result: result, .. } => {
+                    match move result {
+                        .Ok(text) => {
+                            state.armor = ""
+                            state.phase = .Result(text)
+                            state.passphrase_needed = false
+                        }
+                        .Err(.PassphraseRequired) => {
+                            state.phase = .Path
+                            state.passphrase_needed = true
+                            state.passphrase_error = .None
+                            state.path_error = .None
+                        }
+                        .Err(.WrongPassphrase) => {
+                            state.phase = .Path
+                            state.passphrase_needed = true
+                            state.passphrase_error = .Some("Wrong passphrase for that SSH key")
+                            state.path_error = .None
+                        }
+                        .Err(.Failed(message)) => {
+                            state.phase = .Path
+                            state.path_error = .Some(message)
+                            state.passphrase_needed = false
+                            state.passphrase_error = .None
+                        }
+                    }
+                    f.stage = .Decrypt(state)
+                    .Idle
+                }
+                other => {
+                    mw_wipe_reply(move other)
+                    f.stage = .Decrypt(state)
+                    .Idle
+                }
+            }
+        }
+        other => {
+            mw_wipe_reply(move reply)
+            f.stage = other
+            .Idle
+        }
+    }
+}
+
+/// Take the decrypted result on request (the copy action): the
+/// stage returns to Path and the owned Redacted moves to the
+/// caller, who displays it (masked per streamer policy) and
+/// wipes it when done. A view cannot be returned here: match
+/// bindings copy the Redacted header, so expose() views borrow
+/// the local copy past its scope (compiler view-escape check).
+pub fn MessageFlow.take_decrypted(mut f: MessageFlow) -> Option<std.Redacted<str>> {
+    let stage: MessageStage = std.mem.replace(mut f.stage, .Loading)
+    match move stage {
+        .Decrypt(state) => {
+            let phase: DecryptPhase = std.mem.replace(mut state.phase, .Path)
+            match move phase {
+                .Result(text) => {
+                    f.stage = .Decrypt(state)
+                    .Some(text)
+                }
+                other_phase => {
+                    state.phase = other_phase
+                    f.stage = .Decrypt(state)
+                    .None
+                }
+            }
+        }
+        other => {
+            f.stage = other
+            .None
+        }
+    }
+}
+
+/// Wipe a retired flow's secrets (decrypted result). Public
+/// recipient data simply drops. Called from panel_pop_frame via
+/// wipe_frame_message_flow on every frame discard path there.
+pub fn wipe_message_flow(move flow: MessageFlow) {
+    match move flow.stage {
+        .Encrypt(state) => wipe_credential(move state.plaintext)
+        .Decrypt(state) => match move state.phase {
+            .Result(text) => wipe_credential(.Some(text))
+            _ => {}
+        }
+        _ => {}
+    }
+}
+
+pub fn wipe_frame_message_flow(mut frame: Frame) {
+    let taken: Option<MessageFlow> = std.mem.replace(mut frame.plugin_view.message_flow, .None)
+    match move taken {
+        .Some(flow) => wipe_message_flow(move flow)
+        .None => {}
+    }
+}

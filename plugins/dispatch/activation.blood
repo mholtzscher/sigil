@@ -1,0 +1,101 @@
+namespace runtime
+
+priv fn plugin_dispatch_ok(panel: Panel, a: sigil_core.launcher.Activation) -> bool {
+    quicklink_dispatch_stamp_ok(panel, a) && devtools_dispatch_ok(panel, a) && history_dispatch_ok(panel, a)
+}
+
+priv fn open_plugin_root(mut panel: Panel, a: sigil_core.launcher.Activation, chosen: sigil_core.launcher.Run, now_ms: u64) -> bool {
+    let owner = a.hit.item.id.plugin
+    match chosen {
+        .Effect(.OpenCommand(cmd)) if cmd.plugin == sigil_clipboard.ID => {
+            return owner == cmd.plugin && history_open_command(mut panel, cmd.command)
+        }
+        .Effect(.OpenCommand(cmd)) if cmd.plugin == sigil_devtools.ID => {
+            return owner == cmd.plugin && devtools_open_command_with_query(mut panel, cmd.command, a.query)
+        }
+        .Plugin(_) | .Effect(.OpenCommand(_)) => {}
+        _ => return false
+    }
+    match owner {
+        "github" => github_root(mut panel, a)
+        "aws" => aws_root(mut panel, a)
+        "gif" => gif_root(mut panel, a, now_ms)
+        "emoji" => emoji_root(mut panel, a)
+        "processes" => process_root(mut panel, a)
+        "quicklinks" => quicklink_root(mut panel, a)
+        _ => false
+    }
+}
+
+// The caller has already marked this turn changed and recorded the
+// activation. Adapters validate their host/frame before doing any work.
+priv fn dispatch_plugin(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, move a: sigil_core.launcher.Activation,
+    payload: str, now_ms: u64, provider_open: bool,
+    request_sink: std.sync.Sink<WorkerRequest>, message_job_sink: std.sync.Sink<MessageJob>,
+    script_job_sink: std.sync.Sink<ScriptJob>, script_scan_sink: std.sync.Sink<ScriptLaneRequest>,
+    gif_job_sink: std.sync.Sink<GifJob>, desktop_apps_host: Option<sigil_core.launcher.Host>,
+    desktop_job_sink: std.sync.Sink<DesktopJob>
+) needs { ui.WindowHost, sigil_host.Capture, sigil_host.Clipboard, sigil_host.Calendar, sigil_host.MeetingOpener, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let has_message_flow: bool = match panel_top(panel) {
+        .Some(i) => panel.frames[i].plugin_view.message_flow.is_some()
+        .None => false
+    }
+    if has_message_flow && a.origin.is_some() && (a.hit.item.id.plugin == sigil_devtools.ID || a.hit.item.id.plugin == sigil_clipboard.ID) {
+        let effect: Option<sigil_core.launcher.Effect> = panel.message_perform(message_job_sink, payload)
+        let _fb: bool = clipboard_feedback_effect(mut panel, mut r, move effect)
+    } else if a.hit.item.id.plugin == sigil_clipboard.ID {
+        match panel.plugins.clipboard.host {
+            .Some(installed) => {
+                let _ = history_dispatch(mut panel, request_sink, a, installed)
+            }
+            .None => {}
+        }
+    } else if a.hit.item.id.plugin == sigil_scripts.ID {
+        let _ = script_turn_activation(mut panel, mut r, request_sink, script_job_sink, script_scan_sink, a)
+    } else if a.hit.item.id.plugin == sigil_emoji.ID {
+        let emoji_effect: Option<sigil_core.launcher.Effect> = emoji_action(mut panel, a, request_sink)
+        let _ = clipboard_feedback_effect(mut panel, mut r, move emoji_effect)
+    } else if a.hit.item.id.plugin == sigil_quicklinks.ID {
+        match quicklink_panel_action(mut panel, a, request_sink) {
+            .Some(url) => quicklink_open_url(mut panel, mut r, url)
+            .None => {}
+        }
+    } else if a.origin.is_none() && a.hit.item.id.plugin == sigil_devtools.ID {
+        // Root UUID payloads were strictly
+        // validated by devtools_dispatch_ok
+        // before recording; generate exactly
+        // once here (never in the guard).
+        let uuid_eff: sigil_core.launcher.Effect = sigil_devtools.uuid_effect(payload)
+        let _ = clipboard_feedback_effect(mut panel, mut r, .Some(uuid_eff))
+    } else if a.origin.is_none() && a.hit.item.id.plugin == sigil_calendar.ID {
+        // Root calendar row, handled once here:
+        // revalidates eligibility/access now,
+        // opens by opaque keys only, hides the
+        // panel itself on success (host hidden
+        // here). Failure is its HUD only: no
+        // generic fallthrough, log or history.
+        if calendar_open_root(mut panel, a, wall_secs().to_i64()) {
+            hide_host(mut r)
+        }
+    } else if a.origin.is_some() && a.hit.item.id.plugin == sigil_processes.ID {
+        let _handled: bool = process_action(mut panel, a)
+    } else if a.origin.is_some() {
+        if !aws_view_action(mut panel, a) {
+            if gif_activation_is_gif(a) {
+                let gif_effect = gif_activate(mut panel, a, now_ms, gif_job_sink, request_sink)
+                let _ = clipboard_feedback_effect(mut panel, mut r, move gif_effect)
+            } else {
+                match github_view_action(mut panel, a, request_sink) {
+                    .Some(url) => open_url_activation(mut panel, mut r, url)
+                    .None => {}
+                }
+            }
+        }
+    } else if std.os.linux() && !provider_open && a.origin.is_none() && a.hit.item.id.plugin == "apps" {
+        launch_desktop(mut panel, mut r, a, payload, desktop_apps_host, desktop_job_sink)
+    }
+}
+
+priv fn plugin_activation_ok(s: Panel, act: sigil_core.launcher.Activation) -> bool {
+    quicklinks_activation_ok(s, act) && scripts_activation_ok(s, act)
+}

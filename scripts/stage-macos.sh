@@ -48,13 +48,13 @@ trap 'rm -rf "$work"' EXIT
 prepare_build "$work"
 
 export MACOSX_DEPLOYMENT_TARGET=15.0
-(cd "$work/src" && "$blood_bin" --frozen build --release shell/main.blood -o "$work/sigil-bin")
+(cd "$work/src" && "$blood_bin" --frozen build --release sigil.main -o "$work/sigil-bin")
 
 home="$work/home"
 mkdir -p "$home"
 : > "$home/.sigil-fixture"
 version_out=$(HOME="$home" "$work/sigil-bin" --version)
-version=$(sed -n 's/^priv const BUILD_VERSION: str = "\(.*\)"$/\1/p' "$work/src/shell/build_identity.blood")
+version=$(sed -n 's/^priv const BUILD_VERSION: str = "\(.*\)"$/\1/p' "$work/src/app/build_identity.blood")
 if [ -z "$version" ] || [ "$version_out" != "sigil $version" ]; then
     echo "stage-macos: --version output '$version_out' does not match generated BUILD_VERSION '$version'" >&2
     exit 1

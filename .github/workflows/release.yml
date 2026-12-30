@@ -53,32 +53,55 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Go 1.27.3 (verified, runner temp only, CGO)
-        run: |
-          curl -fsSL "https://go.dev/dl/go1.27.3.darwin-arm64.tar.gz" -o "$RUNNER_TEMP/go-archive.tar.gz"
-          echo "dd3908cf20959d798c1e06ebe5b72213f0505ce01373b40ce3110975a6cd99c2  $RUNNER_TEMP/go-archive.tar.gz" | shasum -a 256 -c -
-          mkdir -p "$RUNNER_TEMP/go-extract"
-          tar -xzf "$RUNNER_TEMP/go-archive.tar.gz" -C "$RUNNER_TEMP/go-extract"
-          echo "$RUNNER_TEMP/go-extract/go/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/go-extract/go/bin/go" version | grep -F 'go1.27.3 '
-      - name: Install Blood 0.0.28 (verified, runner temp only)
-        run: |
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz" -o "$RUNNER_TEMP/blood-archive.tar.gz"
-          echo "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  $RUNNER_TEMP/blood-archive.tar.gz" | shasum -a 256 -c -
-          mkdir -p "$RUNNER_TEMP/blood-extract"
-          tar -xzf "$RUNNER_TEMP/blood-archive.tar.gz" -C "$RUNNER_TEMP/blood-extract"
-          found=$(find "$RUNNER_TEMP/blood-extract" -type f -name blood)
-          test -x "$found"
-          dirname "$found" >> "$GITHUB_PATH"
-          "$found" --version | grep -F 'blood 0.0.28 '
-      - name: Fetch Blood deps (lockfile unchanged)
+      - name: Set up build tools
+        uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
+        with:
+          version: "2026.12.20"
+          install_args: --locked
+      - name: Fetch dependencies
         run: |
           blood pkg fetch
           git -C "$GITHUB_WORKSPACE" diff --exit-code -- package.lock
-      - id: build
+      - name: Build and verify app package
+        id: build
         run: |
-          scripts/stage-macos.sh "$GITHUB_WORKSPACE/dist"
+          mise exec -- scripts/stage-macos.sh "$GITHUB_WORKSPACE/dist"
+          (cd dist && shasum -a 256 -c SHA256SUMS)
+          codesign --verify --deep --strict dist/Sigil.app
           echo "digest=$(shasum -a 256 dist/SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Check signing safeguards
+        run: |
+          signer="$PWD/.github/release/sign-macos.sh"
+          archive="sigil-$SIGIL_VERSION-macos-arm64.zip"
+          work=$(mktemp -d)
+          cp -R dist "$work/macos"
+          cd "$work"
+          home=$(mktemp -d)
+          reject() {
+            local digest
+            digest=$(shasum -a 256 macos/SHA256SUMS | cut -d' ' -f1)
+            if env -i PATH="$PATH" HOME="$home" TMPDIR="$home/" GITHUB_OUTPUT=/dev/null \
+              VERSION="$SIGIL_VERSION" EXPECTED_DIGEST="$digest" \
+              APPLE_TEAM_ID=TESTTEAM00 SIGIL_BLOOD_MACOS=1 CHANNEL="$1" "$signer" >error.log 2>&1; then
+              echo 'Signing unexpectedly succeeded' >&2; exit 1
+            fi
+            grep -Fx "$2" error.log || { cat error.log >&2; exit 1; }
+          }
+          reject check 'Missing APPLE_CERTIFICATE_P12'
+          for channel in stable dev; do
+            reject "$channel" 'SIGIL_BLOOD_MACOS=1 requires CHANNEL=check'
+          done
+          repack() {
+            (cd macos && ditto -c -k --keepParent Sigil.app "$archive" && shasum -a 256 "$archive" > SHA256SUMS)
+          }
+          resources=macos/Sigil.app/Contents/Resources
+          touch "$resources/extra-fixture.txt"
+          repack
+          reject check 'Bundle layout mismatch'
+          rm "$resources/extra-fixture.txt"
+          ditto -c -k error.log "$resources/NOTICE"
+          repack
+          reject check 'Bundle contains a Mach-O or archive file other than Contents/MacOS/sigil: Contents/Resources/NOTICE'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos
@@ -87,78 +110,15 @@ jobs:
             dist/*.zip
             dist/SHA256SUMS
 
-  build-linux:
-    needs: plan
-    runs-on: ubuntu-24.04
-    container: debian:12
-    env:
-      SIGIL_VERSION: ${{ needs.plan.outputs.version }}
-      CGO_ENABLED: "1"
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
-    steps:
-      - run: |
-          apt-get update
-          apt-get install -y git curl ca-certificates pkg-config build-essential python3 binutils file clang-19 \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan1 mesa-vulkan-drivers \
-            libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev libxcb-keysyms1-dev \
-            libx11-dev libxkbfile-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev \
-            libdbus-1-dev libglib2.0-dev libsqlite3-dev libsecret-1-dev libsodium-dev
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Install Go 1.27.3 (verified, runner temp only, CGO)
-        run: |
-          curl -fsSL "https://go.dev/dl/go1.27.3.linux-amd64.tar.gz" -o "$RUNNER_TEMP/go-archive.tar.gz"
-          echo "65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40  $RUNNER_TEMP/go-archive.tar.gz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/go-extract"
-          tar -xzf "$RUNNER_TEMP/go-archive.tar.gz" -C "$RUNNER_TEMP/go-extract"
-          echo "$RUNNER_TEMP/go-extract/go/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/go-extract/go/bin/go" version | grep -F 'go1.27.3 '
-      - name: Install Blood 0.0.28 (verified, runner temp only)
-        run: |
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/blood-archive.tar.gz"
-          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood-archive.tar.gz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/blood-extract"
-          tar -xzf "$RUNNER_TEMP/blood-archive.tar.gz" -C "$RUNNER_TEMP/blood-extract"
-          found=$(find "$RUNNER_TEMP/blood-extract" -type f -name blood)
-          test -x "$found"
-          dirname "$found" >> "$GITHUB_PATH"
-          "$found" --version | grep -F 'blood 0.0.28 '
-      - name: Fetch wgpu-native zip (verified, runner temp only)
-        run: |
-          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip" -o "$RUNNER_TEMP/wgpu-linux-x86_64-release.zip"
-          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  $RUNNER_TEMP/wgpu-linux-x86_64-release.zip" | sha256sum -c -
-      - name: Install wgpu headers into system SDK (container only, verified)
-        env:
-          WGPU_ZIP: ${{ runner.temp }}/wgpu-linux-x86_64-release.zip
-        run: .github/release/prepare-wgpu-headers.sh
-      - name: Fetch Blood deps (lockfile unchanged)
-        run: |
-          blood pkg fetch
-          git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" diff --exit-code -- package.lock
-      - id: build
-        env:
-          WGPU_CC: clang-19
-          BLOOD_CC: clang-19
-          WGPU_ZIP: ${{ runner.temp }}/wgpu-linux-x86_64-release.zip
-        run: |
-          scripts/stage-linux.sh "$GITHUB_WORKSPACE/dist"
-          echo "digest=$(sha256sum dist/SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: linux
-          overwrite: true
-          path: dist/
-
   sign-check:
-    needs: [ci, plan, build-macos, build-linux]
+    needs: [ci, plan, build-macos]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: release
     permissions:
       contents: read
     env:
+      SIGIL_BLOOD_MACOS: "1"
       CHANNEL: ${{ needs.plan.outputs.channel }}
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
@@ -173,14 +133,9 @@ jobs:
         with:
           name: macos
           path: macos
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: linux
-          path: linux
       - run: .github/release/verify-artifacts.sh
         env:
           MACOS_DIGEST: ${{ needs.build-macos.outputs.digest }}
-          LINUX_DIGEST: ${{ needs.build-linux.outputs.digest }}
       - run: .github/release/sign.sh
         env:
           SIGIL_UPDATE_SIGNING_KEY: ${{ secrets.SIGIL_UPDATE_SIGNING_KEY }}

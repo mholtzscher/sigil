@@ -1,0 +1,208 @@
+namespace runtime
+
+// GIF provider lifecycle (shell side): effective fetch settings are
+// resolved here from the authoritative vault record, TOML, and the
+// boot-injected KLIPY_API_KEY (marked synthetic profiles only), and
+// tracked as a keyless GifRuntime so locale/filter/budget/keyed
+// changes restart registration. The redacted effective key never
+// enters GifSession; it is exposed only in gif_dispatch_settings at
+// dispatch time. Boot inputs (SipKey, injected key, customer
+// candidate) are generated once in run_live and stored on the
+// Panel, so ack/configure paths need no Random or Env access. No
+// network pump, media, or download wiring lives here.
+
+pub struct GifRuntime {
+    pub locale: Option<str>
+    pub filter: sigil_gif.ContentFilter
+    pub budget_mb: u64
+    // The effective key, tightly owned by the Panel runtime (never
+    // in GifSession): needed to detect A->B key changes at
+    // reconciliation, which no old/new input pair covers on every
+    // path (late acks with Settings closed have no old config).
+    // Wiped on every replacement/clear.
+    pub key: Option<std.Redacted<str>>
+}
+
+pub fn Panel.gif_vault_token(p: Panel) -> Option<str> {
+    match p.plugins.gif.credential {
+        .Stored(r) => .Some(std.Redacted.expose(r).to_owned())
+        _ => .None
+    }
+}
+
+// Per-account precedence gate, mirroring GitHub: settled when a
+// vault value is stored, or when no GIF read is outstanding or
+// marked. Registration waits for this; deferred hotkey presses
+// wait with it (provider_startup_pending).
+pub fn Panel.gif_token_ready(p: Panel) -> bool {
+    !p.plugins.gif.read_outstanding && !p.credential_reads_pending.contains(.Gif)
+}
+
+priv fn gif_keyed(s: Panel) -> bool {
+    match s.plugins.gif.runtime {
+        .Some(rt) => rt.key.is_some()
+        .None => false
+    }
+}
+
+priv fn gif_key_same(a: Option<std.Redacted<str>>, b: Option<std.Redacted<str>>) -> bool {
+    match a {
+        .Some(ra) => match b {
+            .Some(rb) => std.Redacted.eq_str(ra, std.Redacted.expose(rb)),
+            .None => false
+        }
+        .None => b.is_none()
+    }
+}
+
+priv fn gif_runtime_same(a: Option<GifRuntime>, b: Option<GifRuntime>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x.locale == y.locale && x.filter == y.filter && x.budget_mb == y.budget_mb && gif_key_same(x.key, y.key),
+            .None => false
+        }
+        .None => b.is_none()
+    }
+}
+
+priv fn gif_clear_runtime(mut s: Panel) {
+    let old: Option<GifRuntime> = std.mem.replace(mut s.plugins.gif.runtime, .None)
+    match move old {
+        .Some(rt) => match rt.key {
+            .Some(k) => wipe_credential(.Some(k)),
+            .None => {}
+        }
+        .None => {}
+    }
+}
+
+priv fn gif_effective_key(s: Panel, cfg: Config) -> Option<str> {
+    let .Some(settings) = cfg.gif_settings() else { return .None }
+    let injected: Option<str> = match s.plugins.gif.injected_key {
+        .Some(r) => .Some(std.Redacted.expose(r).to_owned())
+        .None => .None
+    }
+    settings.api_key_value(s.gif_vault_token(), injected)
+}
+
+priv fn gif_effective(s: Panel, cfg: Config) -> Option<GifRuntime> {
+    if !cfg.enabled("gif") {
+        return .None
+    }
+    let .Some(settings) = cfg.gif_settings() else { return .None }
+    .Some(GifRuntime { locale: settings.locale.clone(), filter: settings.content_filter, budget_mb: settings.cache_max_mb, key: match gif_effective_key(s, cfg) {
+        .Some(k) => .Some(std.Redacted.new(k))
+        .None => .None
+    } })
+}
+
+// True iff the effective GIF runtime changed (locale, filter,
+// budget, or keyed bit). Disabled or broken sections yield None.
+priv fn gif_configure(mut s: Panel, cfg: Config) -> bool {
+    let next: Option<GifRuntime> = gif_effective(s, cfg)
+    s.plugins.gif.credential_dirty = false
+    if gif_runtime_same(s.plugins.gif.runtime, next) {
+        return false
+    }
+    gif_clear_runtime(mut s)
+    s.plugins.gif.runtime = next
+    true
+}
+
+// Fetch settings for one dispatch only, built solely from the
+// stored authoritative runtime: refuses when unresolved (token
+// gate closed or no runtime configured for an enabled provider).
+// The redacted key is materialized here and never stored in the
+// session or re-read from config/env at dispatch time.
+pub fn Panel.gif_dispatch_settings(s: Panel) -> Option<sigil_gif.Settings> {
+    if !s.gif_token_ready() || s.plugins.gif.credential_dirty {
+        return .None
+    }
+    match s.plugins.gif.runtime {
+        .Some(rt) => {
+            .Some(sigil_gif.Settings {
+            api_key: match rt.key {
+                .Some(k) => .Some(std.Redacted.expose(k).to_owned())
+                .None => .None
+            },
+            content_filter: rt.filter,
+            locale: rt.locale.clone(),
+            cache_max_mb: rt.budget_mb
+            })
+        }
+        .None => .None
+    }
+}
+
+// The one GIF registration gate, used at boot and by apply_config:
+// disabled/broken retires immediately, a SipKey is required, and
+// while the GIF read is outstanding/marked nothing is sent (the
+// previous session stays until the ack reconfigures it).
+priv fn gif_reconcile(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, cfg: Config) needs { ui.WindowHost } {
+    if s.plugins.gif.sip_key.is_none() {
+        return
+    }
+    let gif_enabled: bool = cfg.enabled("gif")
+    let gif_gated: bool = gif_enabled && !s.gif_token_ready()
+    let gif_changed: bool = if gif_gated { false } else { gif_configure(mut s, cfg) }
+    if gif_changed && gif_enabled {
+        send_provider(mut s, mut r, sink, .Gif, true, true)
+    } else if !gif_gated {
+        request_provider(mut s, mut r, sink, .Gif, gif_enabled)
+    }
+}
+
+priv fn note_gif_failed(mut s: Panel) {
+    set_prefs_error(mut s, "gif", "Could not update the GIF plugin")
+}
+
+// Boot inputs, generated once by run_live. SipKey entropy failure
+// fails closed (None: GIF never registers).
+priv fn gif_boot_sip_key() -> Option<std.crypto.SipKey> needs { std.sys.Random } {
+    match try std.crypto.SipKey.random() {
+        .Ok(k) => .Some(k)
+        .Err(_) => .None
+    }
+}
+
+// KLIPY_API_KEY is read only inside a marked synthetic profile
+// (profile_config_path is Some only there); real user environment
+// keys are never loaded.
+priv fn gif_boot_injected_key() -> Option<std.Redacted<str>> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(_path) = profile_config_path() else { return .None }
+    match std.sys.Env.var("KLIPY_API_KEY") {
+        .Some(k) => .Some(std.Redacted.new(k))
+        .None => .None
+    }
+}
+
+priv fn gif_boot_customer_candidate() -> Option<str> needs { std.sys.Random } {
+    match try std.Uuid.v4() {
+        .Ok(u) => .Some(u.text())
+        .Err(_) => .None
+    }
+}
+
+priv fn gif_boot(mut panel: Panel) needs { std.sys.Random, std.sys.Fs, std.sys.Env } {
+    // GIF boot inputs, generated/stored once here so no ack or
+    // configure path needs Random or Env again.
+    panel.plugins.gif.sip_key = gif_boot_sip_key()
+    panel.plugins.gif.injected_key = gif_boot_injected_key()
+    panel.plugins.gif.customer_candidate = gif_boot_customer_candidate()
+}
+
+priv struct GifInstance {
+    pub read_outstanding: bool = false
+    pub session: Option<GifSession> = .None
+    pub media: GifMediaQueue = GifMediaQueue.new()
+    pub media_deadline_ms: Option<u64> = .None
+    pub pending: u64 = 0u64
+    pub cancel_pending: bool = false
+    pub runtime: Option<GifRuntime> = .None
+    pub sip_key: Option<std.crypto.SipKey> = .None
+    pub injected_key: Option<std.Redacted<str>> = .None
+    pub customer_candidate: Option<str> = .None
+    pub last_selected: Option<sigil_core.launcher.ItemRef> = .None
+    pub credential_dirty: bool = false
+    pub credential: CredentialVault = .Missing
+}

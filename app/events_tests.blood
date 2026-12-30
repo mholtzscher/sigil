@@ -1,0 +1,750 @@
+namespace runtime
+
+priv fn fake_shortcut(spec: str) -> Shortcut {
+    match Shortcut.parse(spec) {
+        .Some(s) => s
+        .None => Shortcut { key: KeyCode.Escape }
+    }
+}
+
+priv fn cmd_ref(plugin: str, command: str) -> Option<sigil_core.launcher.CommandRef> {
+    .Some(sigil_core.launcher.CommandRef { plugin: plugin.clone(), command: command.clone() })
+}
+
+priv fn hit(path: str, title: str) -> sigil_core.launcher.Hit {
+    sigil_core.launcher.Hit.new(sigil_core.launcher.Item.new(path, title))
+}
+
+priv fn two_hits() -> Vec<sigil_core.launcher.Hit> {
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    hits.push(hit("/a.app", "A"))
+    hits.push(hit("/b.app", "B"))
+    hits
+}
+
+priv fn rich_hit(path: str, title: str) -> sigil_core.launcher.Hit {
+    let item = sigil_core.launcher.Item.new(path, title)
+    let reveal = sigil_core.launcher.Action.new("Reveal", .Effect(.Reveal(path.clone())))
+    reveal.shortcut = .Some("cmd+enter")
+    item.actions.add(reveal)
+    sigil_core.launcher.Hit.new(item)
+}
+
+priv fn copy_hits() -> Vec<sigil_core.launcher.Hit> {
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    hits.push(sigil_core.launcher.Hit.new(sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("notes", "hello"),
+        "Hello",
+        sigil_core.launcher.Action.new("Copy", .Effect(.Copy(sigil_core.launcher.Clip.text("hello")))),
+    )))
+    hits
+}
+
+priv fn rich_hits() -> Vec<sigil_core.launcher.Hit> {
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    hits.push(rich_hit("/a.app", "A"))
+    hits.push(hit("/b.app", "B"))
+    hits
+}
+
+priv fn arg_item(path: str, title: str, placeholder: str, optional: bool) -> sigil_core.launcher.Item {
+    let item = sigil_core.launcher.Item.new(path, title)
+    item.arguments.push(sigil_core.launcher.Argument { placeholder: placeholder.clone(), optional: optional, kind: .Text })
+    item
+}
+
+priv fn arg_hits() -> Vec<sigil_core.launcher.Hit> {
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    hits.push(sigil_core.launcher.Hit.new(arg_item("/a.app", "A", "Name", false)))
+    hits.push(sigil_core.launcher.Hit.new(arg_item("/b.app", "B", "Nick", true)))
+    hits
+}
+
+priv fn rich_arg_hits() -> Vec<sigil_core.launcher.Hit> {
+    let item = arg_item("/a.app", "A", "Name", false)
+    item.actions.add(sigil_core.launcher.Action.new("Reveal", .Effect(.Reveal("/a.app"))))
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    hits.push(sigil_core.launcher.Hit.new(item))
+    hits
+}
+
+test "stale pick after edit does not launch, latest pick does" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    assert s.launcher.visible()
+    assert s.place_pending
+    assert s.pending.is_some()
+    s.place_pending = false
+    let first_gen = s.launcher.generation()
+    receive(mut s, first_gen, two_hits())
+    assert s.launcher.selected_path() == .Some("/a.app")
+    handle(mut s, .Edit("b"))
+    assert s.pending.is_some()
+    let latest_gen = s.launcher.generation()
+    handle(mut s, .Pick(1))
+    assert s.pending_activation.is_none()
+    assert s.launcher.visible()
+    receive(mut s, first_gen, two_hits())
+    assert s.pending_activation.is_none()
+    assert s.launcher.visible()
+    receive(mut s, latest_gen, two_hits())
+    handle(mut s, .Pick(1))
+    match s.pending_activation {
+        .Some(act) => assert act.run() == .Effect(.Open("/b.app"))
+        .None => assert false
+    }
+    assert s.pending_activation.is_some()
+    assert s.launcher.visible() == false
+    assert s.pending.is_none()
+    assert s.place_pending == false
+}
+
+test "pending enter uses latest reply and hidden reply never resurrects" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Escape)
+    assert s.launcher.visible() == false
+    handle(mut s, .Toggle)
+    let first_gen = s.launcher.generation()
+    handle(mut s, .Edit("a"))
+    let latest_gen = s.launcher.generation()
+    handle(mut s, .Accept)
+    assert s.pending_activation.is_none()
+    assert s.launcher.visible()
+    receive(mut s, first_gen, two_hits())
+    assert s.pending_activation.is_none()
+    assert s.launcher.visible()
+    receive(mut s, latest_gen, two_hits())
+    match s.pending_activation {
+        .Some(act) => assert act.run() == .Effect(.Open("/a.app"))
+        .None => assert false
+    }
+    assert s.launcher.visible() == false
+    handle(mut s, .Poll)
+    match s.pending_activation {
+        .Some(act) => assert act.run() == .Effect(.Open("/a.app"))
+        .None => assert false
+    }
+    handle(mut s, .Blur)
+    match s.pending_activation {
+        .Some(act) => assert act.run() == .Effect(.Open("/a.app"))
+        .None => assert false
+    }
+    s.pending_activation = .None
+    receive(mut s, latest_gen, two_hits())
+    assert s.pending_activation.is_none()
+    assert s.launcher.visible() == false
+}
+test "open while visible only refocuses preserving state" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), two_hits())
+    handle(mut s, .Edit("b"))
+    receive(mut s, s.launcher.generation(), two_hits())
+    handle(mut s, .Down)
+    handle(mut s, .ToggleActions)
+    assert s.launcher.menu_open()
+    s.place_pending = false
+    s.refocus_pending = false
+    let gen = s.launcher.generation()
+    handle(mut s, .Open)
+    assert s.refocus_pending
+    assert s.place_pending == false
+    assert s.launcher.generation() == gen
+    assert s.launcher.query() == "b"
+    assert s.launcher.selected_path() == .Some("/b.app")
+    assert s.launcher.menu_open()
+    assert s.launcher.hits().len() == 2u64
+}
+
+test "open while hidden shows fresh" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Open)
+    assert s.launcher.visible()
+    assert s.place_pending
+    assert s.pending.is_some()
+    assert s.launcher.query() == ""
+}
+
+test "toggle actions and pick action activate only with open menu" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), rich_hits())
+    handle(mut s, .ToggleActions)
+    assert s.launcher.menu_open()
+    assert s.launcher.selected_action_index() == .Some(0u64)
+    handle(mut s, .PickAction(1u64))
+    match s.pending_activation {
+        .Some(act) => {
+            assert act.action_index == 1u64
+            assert act.run() == .Effect(.Reveal("/a.app"))
+        }
+        .None => assert false
+    }
+    assert s.launcher.visible() == false
+    assert s.launcher.menu_open() == false
+    handle(mut s, .Toggle)
+    handle(mut s, .Edit("x"))
+    assert s.pending_activation.is_none()
+    receive(mut s, s.launcher.generation(), rich_hits())
+    handle(mut s, .PickAction(1u64))
+    assert s.pending_activation.is_none()
+}
+
+test "shortcut message defers to latest reply" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), rich_hits())
+    handle(mut s, .Shortcut("cmd+enter"))
+    match s.pending_activation {
+        .Some(act) => assert act.action_index == 1u64
+        .None => assert false
+    }
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), rich_hits())
+    handle(mut s, .Edit("a"))
+    assert s.pending_activation.is_none()
+    handle(mut s, .Shortcut("cmd+enter"))
+    assert s.pending_activation.is_none()
+    receive(mut s, s.launcher.generation(), rich_hits())
+    match s.pending_activation {
+        .Some(act) => assert act.action_index == 1u64
+        .None => assert false
+    }
+}
+
+test "escape closes actions menu before hiding" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), two_hits())
+    handle(mut s, .ToggleActions)
+    assert s.launcher.menu_open()
+    handle(mut s, .Escape)
+    assert s.launcher.visible()
+    assert s.launcher.menu_open() == false
+    handle(mut s, .Escape)
+    assert s.launcher.visible() == false
+}
+test "copy activation stays open hud expiry hides at deadline only" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), copy_hits())
+    handle(mut s, .Accept)
+    match s.pending_activation {
+        .Some(act) => assert act.run() == .Effect(.Copy(sigil_core.launcher.Clip.text("hello")))
+        .None => assert false
+    }
+    assert s.launcher.visible()
+    assert s.hud == .None
+    feedback(mut s, "Copied", true, 0)
+    assert expire_hud(mut s, 1299999999) == false
+    assert s.launcher.visible()
+    assert expire_hud(mut s, 1300000000)
+    assert s.launcher.visible() == false
+    assert s.hud == .None
+}
+
+test "failure hud expires without hiding refresh does not strand it" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), copy_hits())
+    handle(mut s, .Accept)
+    feedback(mut s, "Clipboard write failed", false, 0)
+    let _ = s.launcher.refresh()
+    assert expire_hud(mut s, 1299999999) == false
+    assert expire_hud(mut s, 1300000000)
+    assert s.hud == .None
+    assert s.launcher.visible()
+    feedback(mut s, "Copied", true, 0)
+    let _ = s.launcher.refresh()
+    assert expire_hud(mut s, 1300000000)
+    assert s.launcher.visible() == false
+}
+
+test "reopen hide and edit cancel armed hud" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), copy_hits())
+    handle(mut s, .Accept)
+    feedback(mut s, "Copied", true, 0)
+    handle(mut s, .Toggle)
+    handle(mut s, .Toggle)
+    assert s.launcher.visible()
+    assert expire_hud(mut s, 5000000000) == false
+    assert s.launcher.visible()
+    feedback(mut s, "Copied", true, 0)
+    handle(mut s, .Open)
+    assert s.hud == .None
+    assert s.refocus_pending
+    assert expire_hud(mut s, 5000000000) == false
+    assert s.launcher.visible()
+    feedback(mut s, "Copied", true, 0)
+    handle(mut s, .Edit("x"))
+    assert s.hud == .None
+    assert expire_hud(mut s, 5000000000) == false
+    assert s.launcher.visible()
+}
+
+test "take activation is destructive and single" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), two_hits())
+    handle(mut s, .Accept)
+    let first = s.take_activation()
+    match first {
+        .Some(act) => assert act.run() == .Effect(.Open("/a.app"))
+        .None => assert false
+    }
+    assert s.take_activation().is_none()
+}
+
+priv fn sens_hit(title: str) -> sigil_core.launcher.Hit {
+    sigil_core.launcher.Hit.new(sigil_core.launcher.Item {
+        id: sigil_core.launcher.ItemRef.new("passwords", title)
+        title: title.clone()
+        sensitive: .Some("Password")
+        icon: .File("secret.png")
+        actions: sigil_core.launcher.Actions.new(sigil_core.launcher.Action.new("Copy", .Effect(.Hud("copied"))))
+    })
+}
+
+test "streamer flag leaves stored hits and chosen action untouched" {
+    let s: Panel = Panel.new()
+    s.streamer = true
+    handle(mut s, .Toggle)
+    let gen: u64 = s.launcher.generation()
+    receive(mut s, gen, [sens_hit("Bank Login")])
+    assert s.launcher.hits()[0].item.title == "Bank Login"
+    assert s.launcher.hits()[0].item.icon == .File("secret.png")
+    handle(mut s, .Accept)
+    match s.take_activation() {
+        .Some(act) => {
+            assert act.hit.item.title == "Bank Login"
+            assert act.hit.item.id == sigil_core.launcher.ItemRef.new("passwords", "Bank Login")
+            assert act.run() == .Effect(.Hud("copied"))
+            assert record_request(act.hit, act.run(), act.query, s.streamer).is_none()
+        }
+        .None => assert false
+    }
+}
+
+test "stale reply does not replace current rows" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    let gen: u64 = s.launcher.generation()
+    receive(mut s, gen, [hit("/a.app", "A")])
+    receive(mut s, gen + 99u64, [hit("/b.app", "B")])
+    assert s.launcher.hits().len() == 1u64
+    assert s.launcher.hits()[0].item.title == "A"
+    let req = s.launcher.set_query("b")
+    assert req.is_some()
+    receive(mut s, s.launcher.generation(), [hit("/b.app", "B")])
+    assert s.launcher.hits()[0].item.title == "B"
+}
+
+test "no query affinity is recorded while streamer is on" {
+    let ordinary: sigil_core.launcher.Hit = hit("/Applications/Foo.app", "Foo")
+    match record_request(ordinary, ordinary.item.actions.primary().run.clone(), "foosecret", true) {
+        .Some(.Record { id, policy }) => {
+            assert id == ordinary.item.id
+            assert policy == .Global
+        }
+        _ => assert false
+    }
+    match record_request(ordinary, ordinary.item.actions.primary().run.clone(), "foo", false) {
+        .Some(.Record { id, policy }) => {
+            assert id == ordinary.item.id
+            assert policy == .Affinity("foo")
+        }
+        _ => assert false
+    }
+}
+
+priv fn settings_prefs() -> Preferences {
+    let m: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new("p", "Test")
+    sigil_core.launcher.Manifest.add_command(mut m, sigil_core.launcher.Command { id: "one", title: "One", default_hotkey: .Some("ctrl+b") })
+    sigil_core.launcher.Manifest.add_command(mut m, sigil_core.launcher.Command.view("two", "Two"))
+    let manifests: Vec<sigil_core.launcher.Manifest> = [m]
+    Preferences.new(Config.parse("hotkey = 'ctrl+g'\n"), manifests, "", SystemToggles {})
+}
+
+priv fn take_prefs(mut s: Panel) -> Option<Preferences> {
+    std.mem.replace(mut s.preferences, .None)
+}
+
+test "Panel starts with empty bindings and no desktop requests" {
+    let s: Panel = Panel.new()
+    assert s.bindings.active.is_empty()
+    assert s.bindings.next_id == 1u32
+    assert s.desktop_requests.is_empty()
+    assert s.preferences.is_none()
+}
+
+test "OpenSettings and CloseSettings queue, stale Global drops, menu quit queues" {
+    let s: Panel = Panel.new()
+    handle(mut s, .OpenSettings)
+    handle(mut s, .CloseSettings)
+    handle(mut s, .Global(7u32))
+    assert s.desktop_requests == [DesktopRequest.OpenSettings, DesktopRequest.CloseSettings]
+    handle(mut s, .Global(MENU_QUIT_ID))
+    handle(mut s, .Global(MENU_REVEAL_ID))
+    assert s.desktop_requests == [DesktopRequest.OpenSettings, DesktopRequest.CloseSettings, DesktopRequest.Global(MENU_QUIT_ID), DesktopRequest.Global(MENU_REVEAL_ID)]
+    assert !s.launcher.visible()
+}
+
+test "Global routes main settings commands menu show and stale ids" {
+    let s: Panel = Panel.new()
+    s.bindings.active = [
+        ActiveBinding { owner: .None, shortcut: fake_shortcut("alt+space"), id: 1u32 }
+        ActiveBinding { owner: cmd_ref("sigil", "settings"), shortcut: fake_shortcut("ctrl+b"), id: 2u32 }
+        ActiveBinding { owner: cmd_ref("other", "plugin"), shortcut: fake_shortcut("ctrl+c"), id: 3u32 }
+    ]
+    s.bindings.next_id = 4u32
+    handle(mut s, .Global(2u32))
+    assert s.desktop_requests == [DesktopRequest.OpenSettings]
+    handle(mut s, .Global(3u32))
+    assert s.desktop_requests == [DesktopRequest.OpenSettings]
+    handle(mut s, .Global(99u32))
+    assert s.desktop_requests == [DesktopRequest.OpenSettings]
+    assert !s.launcher.visible()
+    handle(mut s, .Global(MENU_SHOW_ID))
+    assert s.launcher.visible()
+    assert s.place_pending
+    handle(mut s, .Global(MENU_SHOW_ID))
+    assert s.launcher.visible()
+    assert s.refocus_pending
+    handle(mut s, .Global(1u32))
+    assert !s.launcher.visible()
+    handle(mut s, .Global(1u32))
+    assert s.launcher.visible()
+    handle(mut s, .Global(MENU_SETTINGS_ID))
+    assert s.desktop_requests == [DesktopRequest.OpenSettings, DesktopRequest.OpenSettings]
+}
+
+test "Settings messages route into preferences and queue only edits" {
+    let s: Panel = Panel.new()
+    s.preferences = .Some(settings_prefs())
+    handle(mut s, .Settings(.Page(.Hotkeys)))
+    assert s.desktop_requests.is_empty()
+    handle(mut s, .Settings(.ToggleStreamer))
+    assert s.desktop_requests == [DesktopRequest.Edit(EditIntent.Streamer { enabled: true })]
+    let prefs = take_prefs(mut s)
+    match prefs.clone() {
+        .Some(p) => {
+            assert p.streamer
+            assert p.page == .Hotkeys
+        }
+        .None => assert false
+    }
+    s.preferences = prefs
+    handle(mut s, .Settings(.ToggleStreamer))
+    assert s.desktop_requests.len() == 2u64
+}
+
+test "Settings recorder conflict queues nothing and surfaces the field error" {
+    let s: Panel = Panel.new()
+    s.preferences = .Some(settings_prefs())
+    handle(mut s, .Settings(.BeginRecord { key: "p.one" }))
+    handle(mut s, .Settings(.Key { key: ui.KeyIn.Char { ch: 'g' }, mods: ui.Mods { ctrl: true } }))
+    assert s.desktop_requests.is_empty()
+    match take_prefs(mut s) {
+        .Some(p) => {
+            match p.error.clone() {
+                .Some(e) => assert e.message == "Already used by Show Sigil. Choose another shortcut."
+                .None => assert false
+            }
+            assert p.recording == .None
+        }
+        .None => assert false
+    }
+}
+
+test "Settings recorder happy path delivers once; later keys are inert" {
+    let s: Panel = Panel.new()
+    s.preferences = .Some(settings_prefs())
+    handle(mut s, .Settings(.BeginRecord { key: "hotkey" }))
+    handle(mut s, .Settings(.Key { key: ui.KeyIn.Char { ch: 'k' }, mods: ui.Mods { cmd: true } }))
+    assert s.desktop_requests == [DesktopRequest.Edit(EditIntent.Shortcut { key: "hotkey", spec: "super+k" })]
+    handle(mut s, .Settings(.Key { key: ui.KeyIn.Char { ch: 'x' }, mods: ui.Mods { cmd: true } }))
+    assert s.desktop_requests.len() == 1u64
+}
+
+test "Settings messages without preferences are dropped silently" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Settings(.ToggleStreamer))
+    handle(mut s, .Settings(.BeginRecord { key: "hotkey" }))
+    assert s.desktop_requests.is_empty()
+    assert s.preferences.is_none()
+}
+
+test "query mask applies incrementally and stale changes are ignored" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let s: Panel = nav_shown(true, [hit("/a.app", "A")])
+    assert s.push_view(clip, "History", "Search history", "", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), false)
+    assert s.frames[0].query_protected
+    let fid: u64 = s.frames[0].id
+    let rev0: u64 = s.query_rev
+    let first: MaskChange = MaskChange { frame_id: fid, basis: .Some(rev0), op: .Type, anchor: 0, caret: 0, text: "sec" }
+    handle(mut s, .QueryMask(first.clone()))
+    assert s.launcher.query() == "sec"
+    assert s.query_rev == rev0 + 1u64
+    handle(mut s, .QueryMask(first))
+    assert s.launcher.query() == "sec"
+    let del: MaskChange = MaskChange { frame_id: fid, basis: .Some(rev0 + 1u64), op: .Backspace, anchor: 3, caret: 3 }
+    handle(mut s, .QueryMask(del))
+    assert s.launcher.query() == "se"
+    assert s.query_rev == rev0 + 2u64
+    let bogus: MaskChange = MaskChange { frame_id: fid, basis: .None, op: .Type, anchor: 0, caret: 0, text: "x" }
+    handle(mut s, .QueryMask(bogus))
+    assert s.launcher.query() == "se"
+    let back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+    assert back.is_some()
+    let stale: MaskChange = MaskChange { frame_id: fid, basis: .Some(2u64), op: .Type, anchor: 2, caret: 2, text: "x" }
+    handle(mut s, .QueryMask(stale))
+    assert s.launcher.query() == ""
+}
+
+test "reentered empty protected query accepts unstamped edits and flip invalidates stamped" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let s: Panel = nav_shown(true, [hit("/a.app", "A")])
+    assert s.push_view(clip, "History", "Search history", "sec", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), false)
+    assert s.query_mask_caret == 3u64
+    let back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+    assert back.is_some()
+    assert s.push_view(clip, "History", "Search history", "", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), false)
+    assert s.query_mask_anchor == 0u64
+    assert s.query_mask_caret == 0u64
+    let fid: u64 = s.frames[0].id
+    let unstamped: MaskChange = MaskChange { frame_id: fid, basis: .None, op: .Type, anchor: 0, caret: 0, text: "x" }
+    handle(mut s, .QueryMask(unstamped))
+    assert s.launcher.query() == "x"
+    let rev_now: u64 = s.query_rev
+    s.set_streamer(false)
+    let stamped: MaskChange = MaskChange { frame_id: fid, basis: .Some(rev_now), op: .Type, anchor: 1, caret: 1, text: "y" }
+    handle(mut s, .QueryMask(stamped))
+    assert s.launcher.query() == "x"
+    s.set_streamer(true)
+    let unstamped2: MaskChange = MaskChange { frame_id: fid, basis: .None, op: .Type, anchor: 1, caret: 1, text: "y" }
+    handle(mut s, .QueryMask(unstamped2))
+    assert s.launcher.query() == "xy"
+}
+
+test "mask edits apply to the right field and stale or invalid are ignored" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    let item = sigil_apps.app_item("/a.app", "A")
+    item.arguments.push(sigil_core.launcher.Argument { placeholder: "Token", optional: true, kind: .Password })
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    hits.push(sigil_core.launcher.Hit.new(item))
+    receive(mut s, s.launcher.generation(), hits)
+    handle(mut s, .Inline(.FocusField(0u64)))
+    let .Some((anch0, car0, rev0, tok0)) = s.inline_args.mask_state(0u64) else { assert false; return }
+    let first: MaskChange = MaskChange { frame_id: tok0, basis: .Some(rev0), op: .Type, anchor: anch0, caret: car0, text: "dum" }
+    handle(mut s, .Inline(.Mask(0u64, first.clone())))
+    assert s.inline_args.value(0u64) == .Some("dum")
+    handle(mut s, .Inline(.Mask(0u64, first)))
+    assert s.inline_args.value(0u64) == .Some("dum")
+    let bogus: MaskChange = MaskChange { frame_id: tok0, basis: .None, op: .Type, anchor: 9, caret: 9, text: "x" }
+    handle(mut s, .Inline(.Mask(9u64, bogus)))
+    assert s.inline_args.value(0u64) == .Some("dum")
+    assert s.inline_args.focus() == .Arg(0u64)
+    let .Some((anch1, car1, rev1, tok1)) = s.inline_args.mask_state(0u64) else { assert false; return }
+    assert car1 == 3u64
+    assert tok1 == tok0
+    let del: MaskChange = MaskChange { frame_id: tok0, basis: .Some(rev1), op: .Backspace, anchor: 3, caret: 3 }
+    handle(mut s, .Inline(.Mask(0u64, del)))
+    assert s.inline_args.value(0u64) == .Some("du")
+}
+
+test "late unstamped mask edit after replacement cannot touch new field" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    let item_a = sigil_apps.app_item("/a.app", "A")
+    item_a.arguments.push(sigil_core.launcher.Argument { placeholder: "Token", optional: true, kind: .Password })
+    let hits_a: Vec<sigil_core.launcher.Hit> = []
+    hits_a.push(sigil_core.launcher.Hit.new(item_a))
+    receive(mut s, s.launcher.generation(), hits_a)
+    handle(mut s, .Inline(.FocusField(0u64)))
+    let .Some((anch0, car0, rev0, tok0)) = s.inline_args.mask_state(0u64) else { assert false; return }
+    let first: MaskChange = MaskChange { frame_id: tok0, basis: .Some(rev0), op: .Type, anchor: anch0, caret: car0, text: "ab" }
+    handle(mut s, .Inline(.Mask(0u64, first)))
+    assert s.inline_args.value(0u64) == .Some("ab")
+    handle(mut s, .Edit("x"))
+    let item_b = sigil_apps.app_item("/b.app", "B")
+    item_b.arguments.push(sigil_core.launcher.Argument { placeholder: "Token", optional: true, kind: .Password })
+    let hits_b: Vec<sigil_core.launcher.Hit> = []
+    hits_b.push(sigil_core.launcher.Hit.new(item_b))
+    receive(mut s, s.launcher.generation(), hits_b)
+    assert s.inline_args.value(0u64) == .Some("")
+    assert s.inline_args.focus() == .Query
+    let late: MaskChange = MaskChange { frame_id: tok0, basis: .None, op: .Type, anchor: 0, caret: 0, text: "x" }
+    handle(mut s, .Inline(.Mask(0u64, late)))
+    assert s.inline_args.value(0u64) == .Some("")
+    assert s.inline_args.focus() == .Query
+    let .Some((anch1, car1, rev1, tok1)) = s.inline_args.mask_state(0u64) else { assert false; return }
+    assert tok1 != tok0
+    let fresh: MaskChange = MaskChange { frame_id: tok1, basis: .None, op: .Type, anchor: anch1, caret: car1, text: "y" }
+    handle(mut s, .Inline(.Mask(0u64, fresh)))
+    assert s.inline_args.value(0u64) == .Some("y")
+}
+
+test "primary inline validation blocks handoff and focuses error" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), arg_hits())
+    assert s.inline_args.item_id() == .Some(sigil_core.launcher.ItemRef.new("apps", "/a.app"))
+    handle(mut s, .Accept)
+    assert s.pending_activation.is_none()
+    assert s.launcher.visible()
+    assert s.inline_args.focus() == .Arg(0u64)
+    assert s.inline_args.error(0u64)
+    handle(mut s, .Inline(.Edit(0u64, "Ada")))
+    handle(mut s, .Accept)
+    match s.pending_activation {
+        .Some(act) => {
+            assert act.args == ["Ada"]
+            assert act.run() == .Effect(.Open("/a.app"))
+        }
+        .None => assert false
+    }
+    assert s.launcher.visible() == false
+}
+
+test "secondary action bypasses inline validation and collection" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), rich_arg_hits())
+    handle(mut s, .ToggleActions)
+    handle(mut s, .PickAction(1u64))
+    match s.pending_activation {
+        .Some(act) => {
+            assert act.action_index == 1u64
+            assert act.args == []
+        }
+        .None => assert false
+    }
+    assert s.inline_args.field_count() == 0u64
+}
+
+test "pointer pick selects that row before collecting its args" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), arg_hits())
+    handle(mut s, .Inline(.Edit(0u64, "Ada")))
+    handle(mut s, .Pick(1u64))
+    match s.pending_activation {
+        .Some(act) => {
+            assert act.hit.item.id == sigil_core.launcher.ItemRef.new("apps", "/b.app")
+            assert act.args == [""]
+        }
+        .None => assert false
+    }
+    let s2: Panel = Panel.new()
+    handle(mut s2, .Toggle)
+    let swapped: Vec<sigil_core.launcher.Hit> = []
+    swapped.push(sigil_core.launcher.Hit.new(arg_item("/a.app", "A", "Nick", true)))
+    swapped.push(sigil_core.launcher.Hit.new(arg_item("/b.app", "B", "Name", false)))
+    receive(mut s2, s2.launcher.generation(), swapped)
+    handle(mut s2, .Pick(1u64))
+    assert s2.pending_activation.is_none()
+    assert s2.launcher.visible()
+    assert s2.inline_args.item_id() == .Some(sigil_core.launcher.ItemRef.new("apps", "/b.app"))
+    assert s2.inline_args.focus() == .Arg(0u64)
+    assert s2.inline_args.error(0u64)
+}
+
+test "deferred tab focuses fresh selection only on current reply" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    let first_gen = s.launcher.generation()
+    receive(mut s, first_gen, arg_hits())
+    handle(mut s, .Edit("x"))
+    let latest_gen = s.launcher.generation()
+    handle(mut s, .Inline(.Tab))
+    assert s.launcher.focus_args_pending()
+    assert s.inline_args.focus() == .Query
+    receive(mut s, first_gen, arg_hits())
+    assert s.launcher.focus_args_pending()
+    assert s.inline_args.focus() == .Query
+    receive(mut s, latest_gen, arg_hits())
+    assert s.inline_args.focus() == .Arg(0u64)
+}
+
+test "changed descriptors on reply reset inline values" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    let first: Vec<sigil_core.launcher.Hit> = []
+    first.push(sigil_core.launcher.Hit.new(arg_item("/a.app", "A", "Name", false)))
+    receive(mut s, s.launcher.generation(), first)
+    handle(mut s, .Inline(.Edit(0u64, "Ada")))
+    assert s.inline_args.value(0u64) == .Some("Ada")
+    handle(mut s, .Edit("x"))
+    let latest_gen = s.launcher.generation()
+    let second: Vec<sigil_core.launcher.Hit> = []
+    second.push(sigil_core.launcher.Hit.new(arg_item("/a.app", "A", "Full name", false)))
+    receive(mut s, latest_gen, second)
+    assert s.inline_args.value(0u64) == .Some("")
+    assert s.inline_args.item_id() == .Some(sigil_core.launcher.ItemRef.new("apps", "/a.app"))
+}
+
+test "escape cascades menu field then hide clearing inline args" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), rich_arg_hits())
+    handle(mut s, .ToggleActions)
+    assert s.launcher.menu_open()
+    handle(mut s, .Escape)
+    assert s.launcher.visible()
+    assert s.launcher.menu_open() == false
+    handle(mut s, .Inline(.Edit(0u64, "Ada")))
+    handle(mut s, .Escape)
+    assert s.launcher.visible()
+    assert s.inline_args.focus() == .Query
+    assert s.inline_args.value(0u64) == .Some("")
+    handle(mut s, .Escape)
+    assert s.launcher.visible() == false
+    assert s.inline_args.item_id() == .None
+    assert s.inline_args.field_count() == 0u64
+}
+
+test "pop activation carries its originating frame and pops only it" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = nav_host(mut reg, "emoji") else { assert false; return }
+    let s: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    let pop_item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("emoji", "p1"),
+        "Pop",
+        sigil_core.launcher.Action.new("Pop", .Effect(.Pop)),
+    )
+    assert s.push_view(host, "Emoji", "Search", "", nav_list_screen([pop_item]), false)
+    let frame_id: u64 = s.frames[0].id
+    handle(mut s, .Accept)
+    let .Some(act) = s.take_activation() else { assert false; return }
+    assert act.frame == frame_id
+    let (popped, _refresh) = pop_originating(mut s, act.frame)
+    assert popped
+    assert s.depth() == 0u64
+    let (popped2, _refresh2) = pop_originating(mut s, frame_id)
+    assert !popped2
+    let (popped3, _refresh3) = pop_originating(mut s, 0u64)
+    assert !popped3
+    assert s.depth() == 0u64
+}
+
+test "pop from a buried frame drifts and pops nothing" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(emoji) = nav_host(mut reg, "emoji") else { assert false; return }
+    let .Some(apps) = nav_host(mut reg, "apps") else { assert false; return }
+    let s: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    assert s.push_view(emoji, "Emoji", "Search", "", nav_list_screen([nav_item("emoji", "e1", "E1")]), false)
+    let buried: u64 = s.frames[0].id
+    assert s.push_view(apps, "Apps", "Search", "", nav_list_screen([nav_item("apps", "a1", "A1")]), false)
+    let (popped, _refresh) = pop_originating(mut s, buried)
+    assert !popped
+    assert s.depth() == 2u64
+    let top: u64 = s.frames[1].id
+    let (popped_top, _refresh_top) = pop_originating(mut s, top)
+    assert popped_top
+    assert s.depth() == 1u64
+}

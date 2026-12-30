@@ -1,0 +1,197 @@
+namespace runtime
+
+// Relaunch tests over a recording fake std.sys.Process layer (the
+// lab pattern from update_root_tests): run_status records the
+// actual Command (program, args, stdout stream, timeout) and
+// answers from scripted state, so a wrong stream (Null instead of
+// Capture on the PID query) or a missing timeout fails here.
+// spawn_io is refused by the layer's missing native token before
+// any child exists; waiter-spawn paths assert that refusal plus
+// the exact preceding systemctl requests. Nothing real runs.
+
+@derive(Eq)
+priv struct RelaunchSeen {
+    pub requests: Vec<str> = []
+    pub programs: Vec<str> = []
+    pub args_list: Vec<str> = []
+    pub streams: Vec<str> = []
+    pub timeouts: Vec<u64> = []
+    pub show_stdout: str = ""
+    pub show_code: u8 = 0u8
+    pub restart_code: u8 = 0u8
+    pub run_fails: bool = false
+}
+
+priv fn relaunch_stream_name(stream: std.sys.Stream) -> str {
+    match stream {
+        .Capture => "capture",
+        .Null => "null",
+        .Inherit => "inherit",
+        .MergeStdout => "merge",
+        .File { .. } => "file",
+    }
+}
+
+priv layer FakeRelaunchProcess(move box: std.sync.Shared<std.sync.Mutex<RelaunchSeen>>): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let scripted: (str, u8, bool, bool) = std.sync.Shared.with_mutex<RelaunchSeen, (str, u8, bool, bool)>(box, |mut s: RelaunchSeen| {
+            s.requests.push(cmd.program.clone())
+            s.programs.push(cmd.program.clone())
+            s.streams.push(relaunch_stream_name(cmd.stdout.clone()))
+            s.timeouts.push(cmd.timeout_ns)
+            let joined: str = ""
+            for a in cmd.args.clone() {
+                if !joined.is_empty() {
+                    joined.push(" ")
+                }
+                joined.push(a)
+            }
+            let is_restart: bool = joined.contains("restart")
+            s.args_list.push(joined)
+            (s.show_stdout.clone(), if is_restart { s.restart_code } else { s.show_code }, s.run_fails, is_restart)
+        })
+        let (out_text, code, run_fails, is_restart) = scripted
+        if run_fails {
+            fail std.sys.io(std.sys.IoKind.Other { code: 5i32 }, cmd.program)
+        }
+        if is_restart {
+            std.sys.Output { status: std.sys.Exit.Code { code: code }, stdout: "", stderr: "" }
+        } else {
+            std.sys.Output { status: std.sys.Exit.Code { code: code }, stdout: out_text, stderr: "" }
+        }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 {
+        1
+    }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() {
+        ()
+    }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+priv fn ru_box() -> (std.sync.Shared<std.sync.Mutex<RelaunchSeen>>, std.sync.Shared<std.sync.Mutex<RelaunchSeen>>) {
+    let box: std.sync.Shared<std.sync.Mutex<RelaunchSeen>> = std.sync.Shared.new_mutex<RelaunchSeen>(RelaunchSeen {})
+    let layer_box = box.share()
+    (move box, move layer_box)
+}
+
+priv fn ru_set(box: std.sync.Shared<std.sync.Mutex<RelaunchSeen>>, show_stdout: str, show_code: u8, restart_code: u8, run_fails: bool) {
+    std.sync.Shared.with_mutex<RelaunchSeen, ()>(box, |mut s: RelaunchSeen| {
+        s.show_stdout = show_stdout.clone()
+        s.show_code = show_code
+        s.restart_code = restart_code
+        s.run_fails = run_fails
+        s.requests = []
+        s.programs = []
+        s.args_list = []
+        s.streams = []
+        s.timeouts = []
+    })
+}
+
+priv fn ru_seen(box: std.sync.Shared<std.sync.Mutex<RelaunchSeen>>) -> RelaunchSeen {
+    std.sync.Shared.with_mutex<RelaunchSeen, RelaunchSeen>(box, |mut s: RelaunchSeen| s.clone())
+}
+
+priv fn ru_finish(move box: std.sync.Shared<std.sync.Mutex<RelaunchSeen>>) {
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "managed exact pid: PID query is captured+bounded, restart runs, no waiter" {
+    let (box, layer_box) = ru_box()
+    defer std.sync.Shared.release_mutex(move box)
+    provide { FakeRelaunchProcess(move layer_box), std.os.Libc } {
+        let pid: u32 = std.os.current_pid()
+        ru_set(box, "${pid}\n", 0u8, 0u8, false)
+        assert relaunch_linux(pid, "/r/current/sigil") == .Ok(())
+        let seen: RelaunchSeen = ru_seen(box)
+        assert seen.programs == ["systemctl", "systemctl"]
+        assert seen.args_list == ["--user show -p MainPID --value sigil.service", "--user --no-block restart sigil.service"]
+        assert seen.streams[0u64] == "capture"
+        assert seen.timeouts[0u64] == RELAUNCH_QUERY_TIMEOUT_NS
+        assert seen.timeouts[0u64] > 0u64
+    }
+}
+
+test "managed restart failure is final: error, no manual waiter attempted" {
+    let (box, layer_box) = ru_box()
+    defer std.sync.Shared.release_mutex(move box)
+    provide { FakeRelaunchProcess(move layer_box), std.os.Libc } {
+        let pid: u32 = std.os.current_pid()
+        ru_set(box, "${pid}\n", 0u8, 1u8, false)
+        assert relaunch_linux(pid, "/r/current/sigil") == .Err("sigil.service restart failed")
+        let seen: RelaunchSeen = ru_seen(box)
+        assert seen.args_list == ["--user show -p MainPID --value sigil.service", "--user --no-block restart sigil.service"]
+    }
+}
+
+test "unmanaged pid: no restart, waiter spawn refused by fake layer" {
+    let (box, layer_box) = ru_box()
+    defer std.sync.Shared.release_mutex(move box)
+    provide { FakeRelaunchProcess(move layer_box), std.os.Libc } {
+        let pid: u32 = std.os.current_pid()
+        ru_set(box, "9999\n", 0u8, 0u8, false)
+        assert relaunch_linux(pid, "/r/current/sigil") == .Err("relaunch spawn failed")
+        let seen: RelaunchSeen = ru_seen(box)
+        assert seen.args_list == ["--user show -p MainPID --value sigil.service"]
+        assert seen.streams[0u64] == "capture"
+    }
+}
+
+test "PID query failure falls through to the refused waiter spawn" {
+    let (box, layer_box) = ru_box()
+    defer std.sync.Shared.release_mutex(move box)
+    provide { FakeRelaunchProcess(move layer_box), std.os.Libc } {
+        let pid: u32 = std.os.current_pid()
+        ru_set(box, "", 1u8, 0u8, false)
+        assert relaunch_linux(pid, "/r/current/sigil") == .Err("relaunch spawn failed")
+        let seen: RelaunchSeen = ru_seen(box)
+        assert seen.args_list == ["--user show -p MainPID --value sigil.service"]
+        assert seen.streams[0u64] == "capture"
+        assert seen.timeouts[0u64] == RELAUNCH_QUERY_TIMEOUT_NS
+    }
+}
+
+test "macos waiter spawn is refused by the fake layer without any systemctl call" {
+    let (box, layer_box) = ru_box()
+    defer std.sync.Shared.release_mutex(move box)
+    provide { FakeRelaunchProcess(move layer_box), std.os.Libc } {
+        let pid: u32 = std.os.current_pid()
+        ru_set(box, "", 0u8, 0u8, false)
+        assert relaunch_macos(pid, "/Applications/Sigil.app") == .Err("relaunch spawn failed")
+        let seen: RelaunchSeen = ru_seen(box)
+        assert seen.programs.is_empty()
+    }
+}
+
+test "relaunch_update dispatches by platform and never runs a real command" {
+    let (box, layer_box) = ru_box()
+    defer std.sync.Shared.release_mutex(move box)
+    provide { FakeRelaunchProcess(move layer_box), std.os.Libc } {
+        ru_set(box, "9999\n", 0u8, 0u8, false)
+        assert relaunch_update("/r") == .Err("relaunch spawn failed")
+        let seen: RelaunchSeen = ru_seen(box)
+        if std.os.macos() {
+            assert seen.programs.is_empty()
+        } else if std.os.linux() {
+            assert seen.args_list == ["--user show -p MainPID --value sigil.service"]
+            assert seen.streams[0u64] == "capture"
+        }
+    }
+}

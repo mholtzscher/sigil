@@ -1,0 +1,185 @@
+namespace runtime
+
+// Pure session-projection tests: permit gating, stale/duplicate
+// rejection, one approval opening, commit handoff + ack, startup
+// load protection, and failure preservation. No transport, clock,
+// disk, or randomness: completions are hand-built, and the sibling
+// helpers aws_hosts / aws_portal / aws_sample_catalog are reused.
+
+priv fn aws_session_progress() -> sigil_aws.AuthProgress {
+    sigil_aws.AuthProgress {
+        user_code: "CODE1"
+        verification_uri_complete: "https://example.org/v?c=CODE1"
+        expires_at_unix: 600i64
+    }
+}
+
+priv fn aws_session_completion(host: sigil_core.launcher.Host, id: u64, move event: AwsEvent) -> AwsCompletion {
+    AwsCompletion { host: host.clone(), id: id, event: event }
+}
+
+test "begin runs only when configured and inactive with monotonic ids" {
+    let .Some((first, _second)) = aws_hosts() else { assert false; return }
+    let unconfigured: AwsSession = AwsSession.new(first, .None)
+    assert unconfigured.snapshot.phase == .Unconfigured
+    assert unconfigured.begin().is_none()
+    assert !unconfigured.cancel()
+    let session: AwsSession = AwsSession.new(first, .Some(aws_portal()))
+    assert session.snapshot.phase == .Idle
+    assert session.snapshot.catalog == .None
+    match session.begin() {
+        .Some(.Run { host: h, id: run_id, portal }) => {
+            assert h == first
+            assert run_id == 1u64
+            assert portal == aws_portal()
+        }
+        _ => assert false
+    }
+    assert session.snapshot.phase == .Starting
+    assert session.begin().is_none()
+    assert session.cancel()
+    assert session.snapshot.phase == .Idle
+    assert !session.cancel()
+    match session.begin() {
+        .Some(.Run { id: run_id, .. }) => assert run_id == 2u64
+        _ => assert false
+    }
+    assert session.cancel()
+}
+
+test "accept opens the approval uri once then redraws for progress" {
+    let .Some((first, _second)) = aws_hosts() else { assert false; return }
+    let session: AwsSession = AwsSession.new(first, .Some(aws_portal()))
+    assert session.begin().is_some()
+    let waiting1: AwsCompletion = aws_session_completion(first, 1u64, .Progress(.Waiting(aws_session_progress())))
+    assert session.accept(move waiting1) == .OpenApproval("https://example.org/v?c=CODE1")
+    assert session.snapshot.phase == .WaitingForBrowser(aws_session_progress())
+    let waiting2: AwsCompletion = aws_session_completion(first, 1u64, .Progress(.Waiting(aws_session_progress())))
+    assert session.accept(move waiting2) == .Ignored
+    assert session.snapshot.phase == .WaitingForBrowser(aws_session_progress())
+    let fetching: AwsCompletion = aws_session_completion(first, 1u64, .Progress(.Fetching))
+    assert session.accept(move fetching) == .Redraw
+    assert session.snapshot.phase == .Fetching
+    let stale_waiting: AwsCompletion = aws_session_completion(first, 1u64, .Progress(.Waiting(aws_session_progress())))
+    assert session.accept(move stale_waiting) == .Ignored
+    assert session.snapshot.phase == .Fetching
+    let fetching2: AwsCompletion = aws_session_completion(first, 1u64, .Progress(.Fetching))
+    assert session.accept(move fetching2) == .Ignored
+    assert session.snapshot.phase == .Fetching
+}
+
+test "accept rejects stale host and stale id without touching state" {
+    let .Some((first, second)) = aws_hosts() else { assert false; return }
+    let session: AwsSession = AwsSession.new(first, .Some(aws_portal()))
+    assert session.begin().is_some()
+    let early_fetching: AwsCompletion = aws_session_completion(first, 1u64, .Progress(.Fetching))
+    assert session.accept(move early_fetching) == .Ignored
+    assert session.snapshot.phase == .Starting
+    let wrong_host: AwsCompletion = aws_session_completion(second, 1u64, .Progress(.Fetching))
+    assert session.accept(move wrong_host) == .Ignored
+    assert session.snapshot.phase == .Starting
+    let wrong_id: AwsCompletion = aws_session_completion(first, 99u64, .Progress(.Fetching))
+    assert session.accept(move wrong_id) == .Ignored
+    assert session.snapshot.phase == .Starting
+    let wrong_done: AwsCompletion = aws_session_completion(second, 1u64, .Done(aws_sample_catalog(10i64)))
+    assert session.accept(move wrong_done) == .Ignored
+    assert session.snapshot.catalog == .None
+}
+
+test "cancel invalidates the run so its later completions are ignored" {
+    let .Some((first, _second)) = aws_hosts() else { assert false; return }
+    let session: AwsSession = AwsSession.new(first, .Some(aws_portal()))
+    assert session.begin().is_some()
+    assert session.cancel()
+    let late_done: AwsCompletion = aws_session_completion(first, 1u64, .Done(aws_sample_catalog(10i64)))
+    assert session.accept(move late_done) == .Ignored
+    assert session.snapshot.catalog == .None
+    assert session.snapshot.phase == .Idle
+}
+
+test "done hands off one commit and the ack installs with its count" {
+    let .Some((first, _second)) = aws_hosts() else { assert false; return }
+    let session: AwsSession = AwsSession.new(first, .Some(aws_portal()))
+    assert session.begin().is_some()
+    let catalog: sigil_aws.Catalog = aws_sample_catalog(20i64)
+    let done: AwsCompletion = aws_session_completion(first, 1u64, .Done(catalog.clone()))
+    assert session.accept(move done) == .Commit { id: 1u64, catalog: catalog.clone() }
+    assert session.snapshot.catalog == .None
+    assert session.begin().is_none()
+    assert !session.cancel()
+    let dup: AwsCompletion = aws_session_completion(first, 1u64, .Done(catalog.clone()))
+    assert session.accept(move dup) == .Ignored
+    assert session.catalog(first, .Some(99u64), .Some(catalog.clone())) == .None
+    assert session.snapshot.catalog == .None
+    assert session.catalog(first, .Some(1u64), .Some(catalog.clone())) == .Some(1u64)
+    assert session.snapshot.catalog == .Some(catalog.clone())
+    assert session.snapshot.phase == .Idle
+    assert session.catalog(first, .Some(1u64), .Some(catalog.clone())) == .None
+    assert session.snapshot.catalog == .Some(catalog)
+}
+
+test "failed preserves the previous catalog and frees the permit" {
+    let .Some((first, _second)) = aws_hosts() else { assert false; return }
+    let session: AwsSession = AwsSession.new(first, .Some(aws_portal()))
+    let existing: sigil_aws.Catalog = aws_sample_catalog(10i64)
+    assert session.catalog(first, .None, .Some(existing.clone())) == .None
+    assert session.begin().is_some()
+    let failed: AwsCompletion = aws_session_completion(first, 1u64, .Failed(.Network))
+    assert session.accept(move failed) == .Failed(.Network)
+    assert session.snapshot.phase == .Failed(.Network)
+    assert session.snapshot.catalog == .Some(existing)
+    match session.begin() {
+        .Some(.Run { id: run_id, .. }) => assert run_id == 2u64
+        _ => assert false
+    }
+}
+
+test "startup load installs a compatible catalog once and never replaces newer data" {
+    let .Some((first, second)) = aws_hosts() else { assert false; return }
+    let session: AwsSession = AwsSession.new(first, .Some(aws_portal()))
+    let first_catalog: sigil_aws.Catalog = aws_sample_catalog(10i64)
+    assert session.catalog(second, .None, .Some(first_catalog.clone())) == .None
+    assert session.snapshot.catalog == .None
+    assert session.catalog(first, .None, .Some(first_catalog.clone())) == .None
+    assert session.snapshot.catalog == .Some(first_catalog.clone())
+    assert session.snapshot.phase == .Idle
+    let newer: sigil_aws.Catalog = aws_sample_catalog(20i64)
+    assert session.catalog(first, .None, .Some(newer.clone())) == .None
+    assert session.snapshot.catalog == .Some(first_catalog.clone())
+    let fresh: AwsSession = AwsSession.new(first, .Some(aws_portal()))
+    let incompatible: sigil_aws.Catalog = aws_sample_catalog(10i64)
+    incompatible.r#region = "eu-west-1"
+    assert fresh.catalog(first, .None, .Some(incompatible)) == .None
+    assert fresh.snapshot.catalog == .None
+    let unconfigured: AwsSession = AwsSession.new(first, .None)
+    assert unconfigured.catalog(first, .None, .Some(first_catalog)) == .None
+    assert unconfigured.snapshot.catalog == .None
+}
+
+test "failed commit ack preserves the old catalog and reports cache write failure" {
+    let .Some((first, _second)) = aws_hosts() else { assert false; return }
+    let session: AwsSession = AwsSession.new(first, .Some(aws_portal()))
+    let existing: sigil_aws.Catalog = aws_sample_catalog(10i64)
+    assert session.catalog(first, .None, .Some(existing.clone())) == .None
+    assert session.begin().is_some()
+    let done: AwsCompletion = aws_session_completion(first, 1u64, .Done(aws_sample_catalog(20i64)))
+    match session.accept(move done) {
+        .Commit { id: commit_id, .. } => assert commit_id == 1u64
+        _ => assert false
+    }
+    assert session.catalog(first, .Some(1u64), .None) == .None
+    assert session.snapshot.catalog == .Some(existing)
+    assert session.snapshot.phase == .Failed(.CacheWrite)
+    match session.begin() {
+        .Some(.Run { id: run_id, .. }) => assert run_id == 2u64
+        _ => assert false
+    }
+}
+test "begin refuses at id exhaustion instead of reusing the maximum" {
+    let .Some((first, _second)) = aws_hosts() else { assert false; return }
+    let session: AwsSession = AwsSession.new(first, .Some(aws_portal()))
+    session.next_id = std.u64.MAX
+    assert session.begin().is_none()
+    assert session.snapshot.phase == .Idle
+    assert !session.cancel()
+}

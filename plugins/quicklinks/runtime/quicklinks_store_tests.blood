@@ -1,0 +1,193 @@
+namespace runtime
+
+// Synthetic TempDir quicklinks tests: guarded HOME under a
+// TempDir, paths from the actual profile_dir(); nothing real touched.
+
+priv fn ql_mode_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    (st.mode & 4095u16).to_u64()
+}
+
+priv fn ql_set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn ql_spec(name: str, url: str) -> sigil_quicklinks.LinkSpec {
+    sigil_quicklinks.LinkSpec { name: name.clone(), url: url.clone() }
+}
+
+priv fn ql_sample() -> sigil_quicklinks.Saved {
+    let s = sigil_quicklinks.Saved.new()
+    let _a: Result<u64, str> = s.put(.None, ql_spec("One", "https://one.test"))
+    let _b: Result<u64, str> = s.put(.None, ql_spec("Two", "https://two.test"))
+    s
+}
+
+priv fn ql_entries(move r: Result<sigil_quicklinks.Saved, str>) -> Vec<sigil_quicklinks.SavedLink> {
+    match r {
+        .Ok(s) => s.entries()
+        .Err(_) => []
+    }
+}
+
+test "quicklinks load and save refuse outside the gate and create nothing" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-quicklinks-gate")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        assert load_quicklinks().err() == .Some(QUICKLINKS_REFUSED)
+        assert save_quicklinks(ql_sample()) == .Err(QUICKLINKS_REFUSED)
+        assert std.sys.Fs.list(home)?.len() == 0u64
+    }
+}
+
+test "quicklinks missing file loads empty without creating, save round trips pretty at 0600" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-quicklinks-roundtrip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let .Some(dir) = profile_dir() else { assert false }
+        let loaded = load_quicklinks()
+        assert loaded.is_ok()
+        assert ql_entries(loaded).is_empty()
+        assert !std.sys.Fs.exists(dir)?
+        assert ensure_profile_dir(dir)
+        assert load_quicklinks().is_ok()
+        assert !std.sys.Fs.exists(std.path.join(dir, "quicklinks"))?
+        assert !std.sys.Fs.exists(std.path.join(std.path.join(dir, "quicklinks"), "links.json"))?
+        let sample = ql_sample()
+        assert save_quicklinks(sample) == .Ok(())
+        let path: str = std.path.join(std.path.join(dir, "quicklinks"), "links.json")
+        assert ql_mode_of(path)? == 384u64
+        assert ql_mode_of(std.path.join(dir, "quicklinks"))? == 448u64
+        assert std.sys.Fs.read_text(path)? == sample.encode()
+        assert ql_entries(load_quicklinks()) == sample.entries()
+        ql_set_mode(path, 436u32)?
+        assert ql_mode_of(path)? == 436u64
+        let grown = ql_sample()
+        let _c: Result<u64, str> = grown.put(.None, ql_spec("Three", "https://three.test"))
+        assert save_quicklinks(grown) == .Ok(())
+        assert ql_mode_of(path)? == 384u64
+        assert ql_entries(load_quicklinks()) == grown.entries()
+        assert std.sys.Fs.read_text(path)? == grown.encode()
+    }
+}
+
+test "quicklinks corrupt unreadable symlink and nonregular files refuse and keep bytes" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-quicklinks-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let .Some(dir) = profile_dir() else { assert false }
+        let sample = ql_sample()
+        assert save_quicklinks(sample) == .Ok(())
+        let path: str = std.path.join(std.path.join(dir, "quicklinks"), "links.json")
+        std.sys.write_text(path, "not json")?
+        assert load_quicklinks().err() == .Some(QUICKLINKS_REFUSED)
+        assert save_quicklinks(sample) == .Err(QUICKLINKS_REFUSED)
+        assert std.sys.Fs.read_text(path)? == "not json"
+        std.sys.Fs.write(path, [255u8])?
+        assert load_quicklinks().err() == .Some(QUICKLINKS_REFUSED)
+        assert save_quicklinks(sample) == .Err(QUICKLINKS_REFUSED)
+        assert std.sys.Fs.read(path)? == [255u8]
+        std.sys.write_text(path, sample.encode())?
+        assert load_quicklinks().is_ok()
+        std.sys.write_text(path, "corrupt after load")?
+        assert save_quicklinks(sample) == .Err(QUICKLINKS_REFUSED)
+        assert std.sys.Fs.read_text(path)? == "corrupt after load"
+        let victim: str = std.path.join(home, "victim.json")
+        std.sys.write_text(victim, "victim")?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink(victim, path)?
+        assert load_quicklinks().err() == .Some(QUICKLINKS_REFUSED)
+        assert save_quicklinks(sample) == .Err(QUICKLINKS_REFUSED)
+        assert std.sys.Fs.read_text(victim)? == "victim"
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.make_dir_all(path)?
+        assert load_quicklinks().err() == .Some(QUICKLINKS_REFUSED)
+        assert save_quicklinks(sample) == .Err(QUICKLINKS_REFUSED)
+        assert std.sys.Fs.list(path)?.len() == 0u64
+    }
+}
+
+test "quicklinks save and load refuse a symlinked profile dir and touch nothing" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-quicklinks-dirlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let .Some(dir) = profile_dir() else { assert false }
+        let sample = ql_sample()
+        assert save_quicklinks(sample) == .Ok(())
+        let path: str = std.path.join(std.path.join(dir, "quicklinks"), "links.json")
+        let target: str = std.path.join(home, "target")
+        std.sys.Fs.make_dir_all(target)?
+        std.sys.write_text(std.path.join(target, "links.json"), "victim")?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.remove(std.path.join(dir, "quicklinks"))?
+        std.sys.Fs.remove(dir)?
+        std.sys.Fs.symlink(target, dir)?
+        assert load_quicklinks().err() == .Some(QUICKLINKS_REFUSED)
+        assert save_quicklinks(sample) == .Err(QUICKLINKS_REFUSED)
+        assert std.sys.Fs.read_text(std.path.join(target, "links.json"))? == "victim"
+    }
+}
+
+test "quicklinks reads the Rune plugin location and ignores a root sentinel" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-quicklinks-rune-path")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let .Some(dir) = profile_dir() else { assert false }
+        let plugin_dir: str = std.path.join(dir, "quicklinks")
+        std.sys.Fs.make_dir_all(plugin_dir)?
+        let sample = ql_sample()
+        let plugin_path: str = std.path.join(plugin_dir, "links.json")
+        std.sys.write_text(plugin_path, sample.encode())?
+        let sentinel = sigil_quicklinks.Saved.new()
+        let _r: Result<u64, str> = sentinel.put(.None, ql_spec("RootSentinel", "https://root.test"))
+        let root_path: str = std.path.join(dir, "links.json")
+        std.sys.write_text(root_path, sentinel.encode())?
+        assert ql_entries(load_quicklinks()) == sample.entries()
+        let grown = ql_sample()
+        let _c: Result<u64, str> = grown.put(.None, ql_spec("Three", "https://three.test"))
+        assert save_quicklinks(grown) == .Ok(())
+        assert std.sys.Fs.read_text(plugin_path)? == grown.encode()
+        assert std.sys.Fs.read_text(root_path)? == sentinel.encode()
+        assert ql_mode_of(plugin_path)? == 384u64
+    }
+}
+
+test "quicklinks save and load refuse a symlinked plugin dir and touch nothing" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-quicklinks-plugindirlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let .Some(dir) = profile_dir() else { assert false }
+        let sample = ql_sample()
+        assert save_quicklinks(sample) == .Ok(())
+        let plugin_dir: str = std.path.join(dir, "quicklinks")
+        let path: str = std.path.join(plugin_dir, "links.json")
+        let target: str = std.path.join(home, "target")
+        std.sys.Fs.make_dir_all(target)?
+        std.sys.write_text(std.path.join(target, "links.json"), "victim")?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.remove(plugin_dir)?
+        std.sys.Fs.symlink(target, plugin_dir)?
+        assert load_quicklinks().err() == .Some(QUICKLINKS_REFUSED)
+        assert save_quicklinks(sample) == .Err(QUICKLINKS_REFUSED)
+        assert std.sys.Fs.read_text(std.path.join(target, "links.json"))? == "victim"
+    }
+}

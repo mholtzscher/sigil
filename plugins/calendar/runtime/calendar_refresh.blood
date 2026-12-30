@@ -1,0 +1,385 @@
+namespace runtime
+
+// UI-owned calendar snapshot + serial read worker ("Calendar
+// quick join"): exact installed host, accepted meetings, one
+// outstanding read ticket, first-read fact, 60s monotonic
+// deadline, one prompt attempt. Prompting only via the explicit
+// request/poll pair; everything else rechecks access without
+// prompting. Denial/failure/stop/replacement/lost access clears
+// the snapshot and invalidates the ticket. Integrator owns the
+// channels, forks calendar_loop, drives it from its heartbeat.
+
+priv const CALENDAR_REFRESH_NS: u64 = 60000000000u64
+
+pub enum CalendarJob {
+    Read { host: sigil_core.launcher.Host, ticket: u64, previous: Vec<sigil_calendar.Meeting> }
+    Cancel
+    Stop
+}
+
+pub struct CalendarReply {
+    pub host: sigil_core.launcher.Host
+    pub ticket: u64
+    pub result: Result<Vec<sigil_calendar.Meeting>, sigil_calendar.Failure>
+}
+
+@derive(Copy, Eq)
+pub enum CalendarPrompt {
+    NotRequested
+    Pending(u64)
+    Finished
+}
+
+pub struct CalendarState {
+    priv host: Option<sigil_core.launcher.Host>
+    priv meetings: Vec<sigil_calendar.Meeting>
+    priv access: sigil_calendar.Access
+    priv outstanding: Option<u64>
+    priv next_ticket: u64
+    priv first_read_done: bool
+    priv due_ns: Option<u64>
+    priv prompt: CalendarPrompt
+}
+
+pub fn CalendarState.new() -> CalendarState {
+    CalendarState {
+        host: .None
+        meetings: []
+        access: .Unknown
+        outstanding: .None
+        next_ticket: 1u64
+        first_read_done: false
+        due_ns: .None
+        prompt: .NotRequested
+    }
+}
+
+pub fn CalendarState.host(s: CalendarState) -> Option<sigil_core.launcher.Host> {
+    s.host.clone()
+}
+
+pub fn CalendarState.access(s: CalendarState) -> sigil_calendar.Access {
+    s.access
+}
+
+pub fn CalendarState.meetings_view(s: CalendarState) -> [sigil_calendar.Meeting] {
+    s.meetings.view_of()
+}
+
+pub fn CalendarState.first_read_done(s: CalendarState) -> bool {
+    s.first_read_done
+}
+
+pub fn CalendarState.pending(s: CalendarState) -> bool {
+    s.outstanding.is_some()
+}
+
+pub fn CalendarState.due_ns(s: CalendarState) -> Option<u64> {
+    s.due_ns
+}
+
+pub fn CalendarState.prompt(s: CalendarState) -> CalendarPrompt {
+    s.prompt
+}
+
+priv fn calendar_host_is(s: CalendarState, host: sigil_core.launcher.Host) -> bool {
+    match s.host {
+        .Some(current) => current == host,
+        .None => false,
+    }
+}
+
+// Drops the snapshot and invalidates the outstanding ticket. The
+// ticket counter only moves forward, so an invalidated ticket can
+// never match a later read.
+priv fn CalendarState.clear(mut s: CalendarState, access: sigil_calendar.Access) {
+    s.meetings = []
+    s.access = access
+    s.outstanding = .None
+}
+
+// Cancels a pending prompt (if any) and resets the attempt for the
+// next installed host. Used on stop and on host replacement; never
+// waits on the OS prompt.
+priv fn CalendarState.cancel_pending(mut s: CalendarState) needs { sigil_host.Calendar } {
+    if s.prompt is .Pending(token) {
+        let _cancelled: bool = sigil_host.cancel_request(token)
+    }
+    s.prompt = .NotRequested
+}
+
+// One prompt attempt settles here: the snapshot and any pending
+// read ticket clear, the attempt is Finished for this host, and a
+// fresh read queues only on Readable.
+priv fn CalendarState.complete_prompt(mut s: CalendarState, access: sigil_calendar.Access, sink: std.sync.Sink<CalendarJob>) -> CalendarPrompt {
+    s.clear(access)
+    s.prompt = .Finished
+    if access == .Readable {
+        let _queued: bool = s.refresh(sink)
+    }
+    .Finished
+}
+
+// Shared request/poll outcome: Pending parks the token, Done and
+// sanitized failures settle through complete_prompt.
+priv fn CalendarState.prompt_outcome(mut s: CalendarState, outcome: Result<sigil_host.CalendarRequest, sigil_calendar.Failure>, sink: std.sync.Sink<CalendarJob>) -> CalendarPrompt {
+    match outcome {
+        .Ok(.Pending(token)) => {
+            s.prompt = .Pending(token)
+            .Pending(token)
+        }
+        .Ok(.Done(access)) => s.complete_prompt(access, sink),
+        .Err(failure) => s.complete_prompt(calendar_failure_access(failure), sink),
+    }
+}
+
+priv fn calendar_failure_access(failure: sigil_calendar.Failure) -> sigil_calendar.Access {
+    match failure {
+        .Access(access) => access,
+        .Unavailable => .Unknown,
+    }
+}
+
+priv fn calendar_send_job(sink: std.sync.Sink<CalendarJob>, move job: CalendarJob) -> bool {
+    match sink.send(move job) {
+        .Ok(()) => true
+        .Err(std.sync.SendError.Full { item: _item }) => false
+        .Err(std.sync.SendError.Closed { item: _item }) => false
+    }
+}
+
+// Queues one read for the installed host unless one is already
+// outstanding (concurrent triggers coalesce into the in-flight
+// read). The previous snapshot is cloned exactly once, here, so
+// the worker can inherit opaque keys; idle states never clone.
+// A failed send clears the snapshot to Unknown (never leave a
+// usable snapshot installed behind a dead queue). Returns true
+// when a job was queued.
+pub fn CalendarState.refresh(mut s: CalendarState, sink: std.sync.Sink<CalendarJob>) -> bool {
+    if s.outstanding.is_some() {
+        return false
+    }
+    let .Some(host) = s.host.clone() else { return false }
+    let ticket: u64 = s.next_ticket
+    s.next_ticket = s.next_ticket.saturating_add(1u64)
+    s.outstanding = .Some(ticket)
+    let previous: Vec<sigil_calendar.Meeting> = s.meetings.clone()
+    if !calendar_send_job(sink, .Read { host: host, ticket: ticket, previous: previous }) {
+        s.clear(.Unknown)
+    }
+    s.outstanding.is_some()
+}
+
+// Installs an exact host and starts its first read. A different
+// host (or a fresh install) replaces the snapshot: meetings,
+// access, the outstanding ticket, the first-read fact, and any
+// pending prompt attempt cancel and reset,
+// and the 60-second cadence restarts from now_ns. Reinstalling the
+// same host only coalesces into the read already in flight.
+pub fn CalendarState.install(mut s: CalendarState, host: sigil_core.launcher.Host, sink: std.sync.Sink<CalendarJob>, now_ns: u64) -> bool needs { sigil_host.Calendar } {
+    if !calendar_host_is(s, host) {
+        s.cancel_pending()
+        s.host = .Some(host.clone())
+        s.clear(.Unknown)
+        s.first_read_done = false
+        s.due_ns = .Some(now_ns.saturating_add(CALENDAR_REFRESH_NS))
+    }
+    s.refresh(sink)
+}
+
+// Stops only the exact installed host (disable or replacement):
+// a pending prompt cancels, the snapshot clears, and the cadence
+// ends. Any other host leaves the state untouched.
+pub fn CalendarState.stop(mut s: CalendarState, host: sigil_core.launcher.Host) -> bool needs { sigil_host.Calendar } {
+    if !calendar_host_is(s, host) {
+        return false
+    }
+    s.cancel_pending()
+    s.host = .None
+    s.due_ns = .None
+    s.first_read_done = false
+    s.clear(.Unknown)
+    true
+}
+
+// Rechecks current access without prompting; uninstalled states
+// return false without polling the provider at all. Lost access clears
+// the snapshot and invalidates the outstanding ticket, so a read
+// already queued can no longer install its reply.
+pub fn CalendarState.recheck_access(mut s: CalendarState) -> bool needs { sigil_host.Calendar } {
+    if s.host.is_none() {
+        return false
+    }
+    let current: sigil_calendar.Access = sigil_host.Calendar.access()
+    if current != .Readable {
+        s.clear(current)
+        return false
+    }
+    s.access = .Readable
+    true
+}
+
+// Panel-shown trigger: recheck access first (a revoked snapshot is
+// never presented while its read is queued), then refresh.
+pub fn CalendarState.show(mut s: CalendarState, sink: std.sync.Sink<CalendarJob>) -> bool needs { sigil_host.Calendar } {
+    if !s.recheck_access() {
+        return false
+    }
+    s.refresh(sink)
+}
+
+// Explicit prompt path, caller-driven only after its opt-in fact
+// and a Ready acknowledgment. One attempt per installed host:
+// Pending/Finished and non-matching hosts return unchanged with
+// no provider calls. sigil_host.request_access checks access
+// itself; Done(Readable) means no prompt ran, so the snapshot and
+// in-flight read stay untouched (prompt stays NotRequested).
+pub fn CalendarState.request_access(mut s: CalendarState, host: sigil_core.launcher.Host, sink: std.sync.Sink<CalendarJob>) -> CalendarPrompt needs { sigil_host.Calendar } {
+    if !calendar_host_is(s, host) || !(s.prompt is .NotRequested) {
+        return s.prompt
+    }
+    let outcome: Result<sigil_host.CalendarRequest, sigil_calendar.Failure> = sigil_host.request_access()
+    match outcome {
+        .Ok(.Done(.Readable)) => s.prompt,
+        _ => s.prompt_outcome(outcome, sink),
+    }
+}
+
+// Non-blocking check on a pending attempt; a completed grant
+// still clears the old ticket/snapshot via prompt_outcome.
+pub fn CalendarState.poll_access(mut s: CalendarState, host: sigil_core.launcher.Host, sink: std.sync.Sink<CalendarJob>) -> CalendarPrompt needs { sigil_host.Calendar } {
+    if s.prompt is .Pending(token) {
+        if calendar_host_is(s, host) {
+            return s.prompt_outcome(sigil_host.poll_request(token), sink)
+        }
+    }
+    s.prompt
+}
+
+// The 60-second cadence, driven by the caller's monotonic clock
+// even while the panel is hidden. A due tick advances the deadline
+// by one interval from now and coalesces into any read already in
+// flight. Returns true when a job was queued.
+pub fn CalendarState.tick(mut s: CalendarState, sink: std.sync.Sink<CalendarJob>, now_ns: u64) -> bool {
+    let .Some(due) = s.due_ns else { return false }
+    if now_ns < due {
+        return false
+    }
+    if s.host.is_none() {
+        s.due_ns = .None
+        return false
+    }
+    s.due_ns = .Some(now_ns.saturating_add(CALENDAR_REFRESH_NS))
+    s.refresh(sink)
+}
+
+// Accepts a worker reply only for the installed exact host and the
+// one outstanding ticket; the earliest matching reply wins and
+// consumes the ticket, so duplicates and stale replies change
+// nothing. Access is rechecked here before anything installs: a
+// revoked or since-denied snapshot clears instead. A matching
+// failure clears the snapshot with the failure's access (or the
+// rechecked access for an unavailable read). Returns true when
+// the reply matched and was consumed.
+pub fn CalendarState.accept(mut s: CalendarState, move reply: CalendarReply) -> bool needs { sigil_host.Calendar } {
+    if !calendar_host_is(s, reply.host) || s.outstanding != .Some(reply.ticket) {
+        return false
+    }
+    s.outstanding = .None
+    let current: sigil_calendar.Access = sigil_host.Calendar.access()
+    if current != .Readable {
+        s.clear(current)
+        return true
+    }
+    let failure: Option<sigil_calendar.Failure> = match reply.result {
+        .Ok(_) => .None,
+        .Err(f) => .Some(f),
+    }
+    let meetings: Option<Vec<sigil_calendar.Meeting>> = reply.result.ok()
+    match move meetings {
+        .Some(meetings) => {
+            s.meetings = meetings
+            s.access = .Readable
+            s.first_read_done = true
+        }
+        .None => {
+            s.meetings = []
+            match failure {
+                .Some(.Access(blocked)) => s.access = blocked,
+                .Some(.Unavailable) => s.access = .Readable,
+                .None => s.access = .Readable,
+            }
+        }
+    }
+    true
+}
+
+// One worker read of [now, now + 1801) through
+// sigil_host.read_events, which rechecks access and fails
+// closed without prompting, then the real select. next_key is the
+// worker loop's own monotonic counter: it only moves forward, so
+// cleared or replaced snapshots never reuse an opaque key. The
+// failure is the host's already-sanitized Failure, passed through
+// unchanged; no event data rides in it.
+priv fn calendar_read_once(move previous: Vec<sigil_calendar.Meeting>, mut next_key: u64) -> Result<Vec<sigil_calendar.Meeting>, sigil_calendar.Failure> needs { sigil_host.Calendar, std.sys.Clock } {
+    let from: i64 = wall_secs().to_i64()
+    let until: i64 = from.saturating_add(1801i64)
+    match sigil_host.read_events(from, until) {
+        .Err(failure) => .Err(failure),
+        .Ok(events) => {
+            let now: i64 = wall_secs().to_i64()
+            .Ok(sigil_calendar.select(move events, now, previous.view_of(), mut next_key))
+        }
+    }
+}
+
+priv fn calendar_next(rx: std.sync.Channel<CalendarJob>) -> CalendarJob {
+    try { rx.recv()? } catch { std.sync.ChannelClosed {} => CalendarJob.Stop }
+}
+
+// The job already queued behind the current one, without blocking:
+// .Stop when the channel has closed, None when the queue is empty.
+priv fn calendar_ahead(rx: std.sync.Channel<CalendarJob>) -> Option<CalendarJob> {
+    match rx.try_recv() {
+        .Ok(.Read { host, ticket, previous }) => .Some(.Read { host: host, ticket: ticket, previous: previous }),
+        .Ok(.Cancel) => .Some(.Cancel),
+        .Ok(.Stop) => .Some(.Stop),
+        .Err(std.sync.TryRecvError.Empty) => .None,
+        .Err(std.sync.TryRecvError.Closed) => .Some(.Stop),
+    }
+}
+
+// Serial worker loop: jobs run one at a time in channel order, so
+// reads and key minting never overlap. A read already superseded
+// when it starts -- a Stop, Cancel, or newer Read is queued behind
+// it, which can only happen after the UI invalidated its ticket
+// (disable, stop, replacement, or lost access) -- is skipped with
+// no provider call and no reply; the UI has already discarded
+// that ticket. Cancel at rest waits for the next job and keeps
+// next_key untouched; the caller sends Cancel on disable (the
+// process-lifetime worker otherwise only stops at shutdown). Stop (or
+// a closed job channel) exits; a closed reply sink also exits,
+// dropping the reply. The caller forks this and keeps the job sink.
+priv fn calendar_loop(rx: std.sync.Channel<CalendarJob>, out: std.sync.Sink<CalendarReply>) needs { sigil_host.Calendar, std.sys.Clock } {
+    let next_key: u64 = 1u64
+    loop (job: CalendarJob = calendar_next(rx)) {
+        match move job {
+            .Stop => break (),
+            .Cancel => continue(calendar_next(rx)),
+            .Read { host, ticket, previous } => {
+                match calendar_ahead(rx) {
+                    .Some(next) => continue(next),
+                    .None => {
+                        let result: Result<Vec<sigil_calendar.Meeting>, sigil_calendar.Failure> = calendar_read_once(move previous, mut next_key)
+                        match out.send(CalendarReply { host: host, ticket: ticket, result: result }) {
+                            .Ok(()) => {}
+                            .Err(std.sync.SendError.Full { item: _item }) => break (),
+                            .Err(std.sync.SendError.Closed { item: _item }) => break (),
+                        }
+                        continue(calendar_next(rx))
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,361 @@
+namespace runtime
+
+// Live Clipboard History registration tests: fake worker
+// channel and headless runner only. No capture reads happen;
+// the watch state assertions observe Off/Priming only.
+
+priv fn hx_hosts() -> Option<(sigil_core.launcher.Host, sigil_core.launcher.Host)> {
+    test_host_pair(sigil_clipboard.manifest())
+}
+
+priv fn hx_next_request(requests: std.sync.Channel<WorkerRequest>) -> Option<WorkerRequest> {
+    match try requests.recv() {
+        .Ok(req) => .Some(move req)
+        .Err(_) => .None
+    }
+}
+
+priv fn hx_no_request(requests: std.sync.Channel<WorkerRequest>) -> bool {
+    match requests.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => true
+        _ => false
+    }
+}
+
+priv fn hx_openable_panel(host: sigil_core.launcher.Host) -> Panel {
+    let s: Panel = Panel.new()
+    let _shown: Option<sigil_core.launcher.SearchRequest> = s.launcher.show()
+    s.plugins.clipboard.desired = .Some(sigil_clipboard.Settings.default())
+    s.plugins.clipboard.host = .Some(host.clone())
+    s.plugins.clipboard.root = .Some(host.clone())
+    s
+}
+
+priv fn hx_priming(s: Panel) -> bool {
+    match s.capture_watch {
+        .Priming => true,
+        _ => false
+    }
+}
+
+test "history boot configure ack installs exact host and primes capture only on ack" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        let .Some((host, _second)) = hx_hosts() else { assert false; return }
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let cfg_on: Config = Config.parse("[plugins.clipboard]\n")
+        configure_history(mut panel, mut r, sink, cfg_on)
+        assert panel.plugins.clipboard.desired == .Some(sigil_clipboard.Settings.default())
+        assert panel.plugins.clipboard.pending == 1u64
+        assert panel.expected_replies == 1u64
+        assert !hx_priming(panel)
+        match hx_next_request(requests) {
+            .Some(.SetHistory { settings }) => assert settings == .Some(sigil_clipboard.Settings.default()),
+            _ => assert false
+        }
+        let (installed, settings_changed) = apply_history_ack(mut panel, mut r, .Some(host.clone()), false)
+        assert installed
+        assert !settings_changed
+        assert panel.plugins.clipboard.pending == 0u64
+        assert panel.plugins.clipboard.host == .Some(host.clone())
+        assert hx_priming(panel)
+        configure_history(mut panel, mut r, sink, cfg_on)
+        assert hx_no_request(requests)
+        assert panel.plugins.clipboard.pending == 0u64
+        assert panel.plugins.clipboard.host == .Some(host)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+
+test "history settings change restarts retires and disarms at send then reprimes on ack" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        let .Some((host1, host2)) = hx_hosts() else { assert false; return }
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        configure_history(mut panel, mut r, sink, Config.parse("[plugins.clipboard]\n"))
+        match hx_next_request(requests) {
+            .Some(.SetHistory { settings: .Some(_) }) => {}
+            _ => assert false
+        }
+        let _ack0: (bool, bool) = apply_history_ack(mut panel, mut r, .Some(host1.clone()), false)
+        assert hx_priming(panel)
+        panel.capture_watch = .Watching(7u64)
+        configure_history(mut panel, mut r, sink, Config.parse("[plugins.clipboard]\nmax_entries=5\n"))
+        match hx_next_request(requests) {
+            .Some(.SetHistory { settings: .Some(s) }) => assert s.max_entries == .Some(5u64),
+            _ => assert false
+        }
+        assert panel.plugins.clipboard.host.is_none()
+        assert panel.plugins.clipboard.root.is_none()
+        match panel.capture_watch {
+            .Off => {}
+            _ => assert false
+        }
+        let (installed, settings_changed) = apply_history_ack(mut panel, mut r, .Some(host2.clone()), false)
+        assert installed
+        assert !settings_changed
+        assert panel.plugins.clipboard.host == .Some(host2)
+        assert hx_priming(panel)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+
+test "history acks are FIFO same-settings resends skip and failures retry on reload" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        let .Some((host1, host2)) = hx_hosts() else { assert false; return }
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let stray: (bool, bool) = apply_history_ack(mut panel, mut r, .Some(host1.clone()), false)
+        assert !stray.0
+        assert !stray.1
+        let cfg_a: Config = Config.parse("[plugins.clipboard]\n")
+        let cfg_b: Config = Config.parse("[plugins.clipboard]\nmax_entries=5\n")
+        configure_history(mut panel, mut r, sink, cfg_a)
+        configure_history(mut panel, mut r, sink, cfg_a)
+        assert panel.plugins.clipboard.pending == 1u64
+        assert panel.expected_replies == 1u64
+        configure_history(mut panel, mut r, sink, cfg_b)
+        configure_history(mut panel, mut r, sink, cfg_b)
+        assert panel.plugins.clipboard.pending == 2u64
+        configure_history(mut panel, mut r, sink, cfg_a)
+        assert panel.plugins.clipboard.pending == 3u64
+        assert panel.expected_replies == 3u64
+        let first: (bool, bool) = apply_history_ack(mut panel, mut r, .Some(host1.clone()), false)
+        assert !first.0
+        assert panel.plugins.clipboard.pending == 2u64
+        assert panel.plugins.clipboard.host.is_none()
+        let second: (bool, bool) = apply_history_ack(mut panel, mut r, .Some(host2.clone()), false)
+        assert !second.0
+        assert panel.plugins.clipboard.pending == 1u64
+        let third: (bool, bool) = apply_history_ack(mut panel, mut r, .Some(host1.clone()), false)
+        assert third.0
+        assert panel.plugins.clipboard.pending == 0u64
+        assert panel.plugins.clipboard.host == .Some(host1.clone())
+        configure_history(mut panel, mut r, sink, Config.parse("[plugins.clipboard]\nmax_age_days=9\n"))
+        let failed_ack: (bool, bool) = apply_history_ack(mut panel, mut r, .Some(host1.clone()), true)
+        assert !failed_ack.0
+        assert failed_ack.1
+        assert panel.plugins.clipboard.desired.is_none()
+        assert panel.plugins.clipboard.host.is_none()
+        match panel.capture_watch {
+            .Off => {}
+            _ => assert false
+        }
+        configure_history(mut panel, mut r, sink, cfg_a)
+        assert panel.plugins.clipboard.pending == 1u64
+        assert panel.plugins.clipboard.desired == .Some(sigil_clipboard.Settings.default())
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+
+test "history disable and broken configs disarm immediately and stay uninstalled" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        let .Some((host, _second)) = hx_hosts() else { assert false; return }
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        configure_history(mut panel, mut r, sink, Config.parse("[plugins.clipboard]\n"))
+        let _ack: (bool, bool) = apply_history_ack(mut panel, mut r, .Some(host.clone()), false)
+        assert hx_priming(panel)
+        configure_history(mut panel, mut r, sink, Config.parse("[plugins.clipboard]\nenabled=false\n"))
+        match panel.capture_watch {
+            .Off => {}
+            _ => assert false
+        }
+        match hx_next_request(requests) {
+            .Some(.SetHistory { settings: .Some(_) }) => {}
+            _ => assert false
+        }
+        match hx_next_request(requests) {
+            .Some(.SetHistory { settings: .None }) => {}
+            _ => assert false
+        }
+        assert panel.plugins.clipboard.host.is_none()
+        let (installed, settings_changed) = apply_history_ack(mut panel, mut r, .None, false)
+        assert !installed
+        assert !settings_changed
+        assert panel.plugins.clipboard.desired.is_none()
+        let broken: Panel = hx_openable_panel(host)
+        broken.capture_watch = .Watching(3u64)
+        configure_history(mut broken, mut r, sink, Config.parse("[plugins.clipboard]\nmax_age_days='x'\n"))
+        match broken.capture_watch {
+            .Off => {}
+            _ => assert false
+        }
+        assert broken.plugins.clipboard.desired.is_none()
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+
+test "history root stamp binds only accepted visible settled replies" {
+    let .Some((host, other)) = hx_hosts() else { assert false; return }
+    let panel: Panel = hx_openable_panel(host)
+    let gen: u64 = panel.launcher.generation()
+    history_bind_root(mut panel, .Some(host.clone()), gen)
+    assert panel.plugins.clipboard.root == .Some(host.clone())
+    history_bind_root(mut panel, .None, gen + 1u64)
+    assert panel.plugins.clipboard.root == .Some(host.clone())
+    history_bind_root(mut panel, .Some(other.clone()), gen)
+    assert panel.plugins.clipboard.root.is_none()
+    history_bind_root(mut panel, .Some(host.clone()), gen)
+    assert panel.plugins.clipboard.root == .Some(host.clone())
+    panel.plugins.clipboard.pending = 1u64
+    history_bind_root(mut panel, .Some(host.clone()), gen)
+    assert panel.plugins.clipboard.root.is_none()
+    panel.plugins.clipboard.pending = 0u64
+    history_bind_root(mut panel, .Some(host.clone()), gen)
+    assert panel.plugins.clipboard.root == .Some(host)
+    history_bind_root(mut panel, .None, gen)
+    assert panel.plugins.clipboard.root.is_none()
+}
+
+test "history root dispatch requires bound settled exact history or incognito payload" {
+    let .Some((host, _other)) = hx_hosts() else { assert false; return }
+    let hist_cmd: sigil_core.launcher.Run = .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: sigil_clipboard.ID, command: "history" }))
+    assert history_dispatch_ok(hx_openable_panel(host), hx_activation("command/history", hist_cmd, .None, 0u64))
+    assert history_dispatch_ok(hx_openable_panel(host), hx_activation("incognito", .Plugin("toggle-incognito"), .None, 0u64))
+    assert history_dispatch_ok(hx_openable_panel(host), hx_activation("incognito", .Plugin("bogus"), .None, 0u64)) == false
+    assert history_dispatch_ok(hx_openable_panel(host), hx_activation("command/history", .Plugin("toggle-incognito"), .None, 0u64)) == false
+    let pending: Panel = hx_openable_panel(host)
+    pending.plugins.clipboard.pending = 1u64
+    assert history_dispatch_ok(pending, hx_activation("command/history", hist_cmd, .None, 0u64)) == false
+    let unbound: Panel = hx_openable_panel(host)
+    unbound.plugins.clipboard.root = .None
+    assert history_dispatch_ok(unbound, hx_activation("command/history", hist_cmd, .None, 0u64)) == false
+    let undesired: Panel = hx_openable_panel(host)
+    undesired.plugins.clipboard.desired = .None
+    assert history_dispatch_ok(undesired, hx_activation("command/history", hist_cmd, .None, 0u64)) == false
+}
+
+priv fn hx_activation(key: str, run: sigil_core.launcher.Run, origin: Option<sigil_core.launcher.Host>, frame_id: u64) -> sigil_core.launcher.Activation {
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new(sigil_clipboard.ID, key), "T", sigil_core.launcher.Action.new("A", run))
+    sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: 0u64, query: "dev", origin: origin.clone(), frame: frame_id }
+}
+
+test "history view dispatch delegates plugin runs and rejects stale selections" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        let .Some((host, _other)) = hx_hosts() else { assert false; return }
+        let panel: Panel = hx_openable_panel(host)
+        assert history_open_command(mut panel, "history")
+        assert panel.frames.len() == 1u64
+        let frame_id: u64 = panel.frames[0u64].id
+        let delete_act: sigil_core.launcher.Activation = hx_activation("bogus-ref", .Plugin("delete"), .Some(host.clone()), frame_id)
+        assert history_dispatch_ok(panel, delete_act) == false
+        let edit_act: sigil_core.launcher.Activation = hx_activation("bogus-ref", .Effect(.EditInput), .Some(host.clone()), frame_id)
+        assert history_dispatch_ok(panel, edit_act)
+        let wrong_frame_edit: sigil_core.launcher.Activation = hx_activation("bogus-ref", .Effect(.EditInput), .Some(host.clone()), frame_id + 1u64)
+        assert history_dispatch_ok(panel, wrong_frame_edit) == false
+        assert panel.open_message_history(host)
+        assert panel.frames.len() == 2u64
+        let msg_frame: u64 = panel.frames[1u64].id
+        let confirm_item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new(sigil_clipboard.ID, "confirm"), "Encrypt & Copy", sigil_core.launcher.Action.new("Encrypt & Copy", .Plugin("confirm")))
+        let gen: u64 = panel.launcher.generation()
+        let _applied: Option<sigil_core.launcher.Activation> = panel.launcher.apply_reply(gen, [sigil_core.launcher.Hit.new(confirm_item)])
+        let good: sigil_core.launcher.Activation = sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(confirm_item), action_index: 0u64, query: "", origin: .Some(host.clone()), frame: msg_frame }
+        assert history_dispatch_ok(panel, good)
+        let substituted: sigil_core.launcher.Activation = hx_activation("confirm", .Plugin("cancel"), .Some(host.clone()), msg_frame)
+        assert history_dispatch_ok(panel, substituted) == false
+    }
+}
+
+test "history global route defers while pending and replays on final ack" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        let .Some((host, _other)) = hx_hosts() else { assert false; return }
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        panel.plugins.clipboard.desired = .Some(sigil_clipboard.Settings.default())
+        panel.plugins.clipboard.pending = 1u64
+        ag_bind(mut panel, 43u32, "clipboard", "history")
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+        assert route_provider_global(mut panel, 43u32, mut cmds)
+        match panel.plugins.provider_global_pending {
+            .Some(ticket) => {
+                assert ticket.provider == .History
+                assert ticket.id == 43u32
+            }
+            .None => assert false
+        }
+        assert replay_provider_global(mut panel, mut r, .History) == false
+        assert panel.plugins.provider_global_pending.is_some()
+        panel.plugins.clipboard.pending = 0u64
+        panel.plugins.clipboard.host = .Some(host.clone())
+        assert replay_provider_global(mut panel, mut r, .History)
+        assert panel.plugins.provider_global_pending.is_none()
+        assert panel.frames.len() == 1u64
+        assert panel.frames[0u64].plugin_view.history_view.is_some()
+        assert replay_provider_global(mut panel, mut r, .History) == false
+    }
+}
+
+test "history disarm runtime invalidates pending ack resurrection and retries identical settings" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        let .Some((host1, host2)) = hx_hosts() else { assert false; return }
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let cfg_b: Config = Config.parse("[plugins.clipboard]\nmax_entries=5\n")
+        configure_history(mut panel, mut r, sink, cfg_b)
+        assert panel.plugins.clipboard.pending == 1u64
+        assert panel.plugins.clipboard.desired.is_some()
+        panel.plugins.provider_global_pending = .Some(ProviderGlobalPending { provider: .History, id: 43u32, generation: panel.launcher.generation(), revision: panel.query_rev })
+        history_disarm_runtime(mut panel, mut r, sink)
+        assert panel.plugins.clipboard.desired.is_none()
+        assert panel.plugins.clipboard.host.is_none()
+        assert panel.plugins.clipboard.pending == 2u64
+        assert panel.expected_replies == 2u64
+        assert panel.plugins.provider_global_pending.is_none()
+        match panel.capture_watch {
+            .Off => {}
+            _ => assert false
+        }
+        let first: (bool, bool) = apply_history_ack(mut panel, mut r, .Some(host1.clone()), false)
+        assert !first.0
+        assert !first.1
+        assert panel.plugins.clipboard.pending == 1u64
+        assert panel.plugins.clipboard.host.is_none()
+        match panel.capture_watch {
+            .Off => {}
+            _ => assert false
+        }
+        let second: (bool, bool) = apply_history_ack(mut panel, mut r, .None, false)
+        assert !second.0
+        assert panel.plugins.clipboard.pending == 0u64
+        match panel.capture_watch {
+            .Off => {}
+            _ => assert false
+        }
+        configure_history(mut panel, mut r, sink, cfg_b)
+        assert panel.plugins.clipboard.pending == 1u64
+        assert panel.plugins.clipboard.desired.is_some()
+        let retry_ack: (bool, bool) = apply_history_ack(mut panel, mut r, .Some(host2.clone()), false)
+        assert retry_ack.0
+        assert panel.plugins.clipboard.host == .Some(host2)
+        assert hx_priming(panel)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+}

@@ -1,0 +1,74 @@
+namespace runtime
+
+priv fn emoji_suggestions(reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host, cat: Option<sigil_emoji.Catalog>, query: sigil_core.launcher.Query) -> Vec<sigil_core.launcher.Item> {
+    match cat {
+        .Some(c) => sigil_core.launcher.Registry.accept_suggestions(reg, host, c.suggest(query)),
+        .None => []
+    }
+}
+
+priv fn emoji_worker_set(mut reg: sigil_core.launcher.Registry, reply: std.sync.Sink<WorkerReply>, mut emoji_cat: Option<sigil_emoji.Catalog>, mut emoji_pending_recent: Option<Vec<str>>, tone: Option<sigil_emoji.SkinTone>, assets: str) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    // Retry the pending recent snapshot once, before replacing.
+    let pending: Option<Vec<str>> = std.mem.replace(mut emoji_pending_recent, .None)
+    match move pending {
+        .Some(names) => {
+            if !save_emoji_recent(names) {
+                emoji_pending_recent = .Some(move names)
+            }
+        }
+        .None => {}
+    }
+    let desired: bool = tone.is_some()
+    let loaded: Option<sigil_emoji.Catalog> = match tone {
+        .Some(t) => emoji_catalog(assets, t),
+        .None => .None
+    }
+    let enabled: bool = loaded.is_some()
+    let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = manifest_toggle(mut reg, sigil_emoji.manifest(), enabled, enabled)
+    let session: Option<EmojiSession> = match move loaded {
+        .Some(cat) => {
+            match move ready {
+                .Some(h) => {
+                    if failed {
+                        emoji_cat = .None
+                        .None
+                    } else {
+                        let recent: Vec<str> = emoji_recent(cat)
+                        let ui_copy: sigil_emoji.Catalog = cat.clone()
+                        emoji_cat = .Some(move cat)
+                        .Some(EmojiSession { host: h, catalog: ui_copy, recent: recent })
+                    }
+                }
+                .None => {
+                    emoji_cat = .None
+                    .None
+                }
+            }
+        }
+        .None => {
+            emoji_cat = .None
+            .None
+        }
+    }
+    let failed: bool = failed || (desired && session.is_none())
+    if reply.send(.SetEmojiDone { session: session, failed: failed }).is_err() {
+        return false
+    }
+    true
+}
+
+priv fn emoji_worker_recent(reg: sigil_core.launcher.Registry, mut emoji_pending_recent: Option<Vec<str>>, host: sigil_core.launcher.Host, move names: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    // Silent; only the exact Ready host saves. A failed save
+    // keeps the latest snapshot for the retry at replacement or stop.
+    let current: bool = match sigil_core.launcher.Registry.ready_host(reg, sigil_emoji.ID) {
+        .Some(h) => h == host,
+        .None => false
+    }
+    if current {
+        if save_emoji_recent(names) {
+            emoji_pending_recent = .None
+        } else {
+            emoji_pending_recent = .Some(move names)
+        }
+    }
+}

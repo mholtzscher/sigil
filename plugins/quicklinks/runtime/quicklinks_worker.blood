@@ -1,0 +1,247 @@
+namespace runtime
+
+// Registry-owned quicklinks session for the worker: the Registry
+// holds the inert manifest slot; these helpers own the live host +
+// catalog pair and drive register/publish/ready transitions on it.
+
+pub struct QuicklinksSession {
+    pub host: sigil_core.launcher.Host
+    pub catalog: sigil_quicklinks.Catalog
+}
+
+priv fn qlw_writable(file: Option<sigil_store.ConfigFile>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    credential_session_ok(file)
+}
+
+// Latest config quicklinks from the current session file: Ok(None)
+// when there is no usable current file (caller falls back to its
+// supplied snapshot), Ok(Some(list)) for the disk list (missing
+// file defaults to []), Err(()) when the current file is unreadable,
+// malformed TOML, or Quicklinks itself disabled/broken. Other
+// plugins' section errors do not gate this read.
+priv fn qlw_latest(file: Option<sigil_store.ConfigFile>) -> Result<Option<Vec<sigil_quicklinks.LinkSpec>>, ()> needs { std.sys.Fs, std.sys.Env } {
+    if !credential_session_ok(file) {
+        return .Ok(.None)
+    }
+    let .Some(f) = file else { return .Ok(.None) }
+    match try sigil_store.read_optional(sigil_store.ConfigFile.path(f)) {
+        .Err(_) => .Err(())
+        .Ok(.None) => .Ok(.Some([]))
+        .Ok(.Some(text)) => {
+            let valid: bool = match try toml.check(text) {
+                .Ok(()) => true
+                .Err(_) => false
+            }
+            if !valid {
+                return .Err(())
+            }
+            let cfg: Config = Config.parse(text)
+            if !cfg.enabled(sigil_quicklinks.ID) {
+                return .Err(())
+            }
+            match cfg.quicklinks() {
+                .Some(ls) => .Ok(.Some(ls))
+                .None => .Err(())
+            }
+        }
+    }
+}
+
+priv fn qlw_gate_message(change: LinkMutation) -> str {
+    match change {
+        .CreateSaved(_) => "Quicklink changed"
+        .AppendConfig(_) => QUICKLINKS_STALE
+        .Existing { id, next: _ } => match id {
+            .Config(_) => QUICKLINKS_STALE
+            .App(_) => "Quicklink changed"
+        }
+    }
+}
+
+priv fn qlw_disable(mut reg: sigil_core.launcher.Registry, mut session: Option<QuicklinksSession>) -> bool {
+    match session {
+        .None => {
+            if sigil_core.launcher.Registry.ready_host(reg, sigil_quicklinks.ID).is_none() {
+                return true
+            }
+        }
+        .Some(_) => {}
+    }
+    match sigil_core.launcher.Registry.replace(mut reg, sigil_quicklinks.manifest(), false) {
+        .Ok(_) => {
+            session = .None
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+// Installs, replaces, preserves or disables the quicklinks session
+// against the inert registry slot. None disables. Some with the
+// exact config already on the current Ready host preserves the
+// generation and saved state (only a writable flip republishes).
+// Any other Some replaces the registration, reloads saved links
+// (a load failure keeps the config rows with an empty, read-error
+// saved store), publishes while Starting, then readies the new
+// exact host. A refused replacement leaves the prior session
+// untouched and returns false.
+priv fn set_quicklinks(mut reg: sigil_core.launcher.Registry, mut session: Option<QuicklinksSession>, file: Option<sigil_store.ConfigFile>, move links: Option<Vec<sigil_quicklinks.LinkSpec>>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    match links {
+        .None => qlw_disable(mut reg, mut session)
+        .Some(want) => {
+            let effective: Vec<sigil_quicklinks.LinkSpec> = match qlw_latest(file) {
+                .Ok(.Some(ls)) => ls
+                .Ok(.None) => want
+                .Err(_) => return qlw_disable(mut reg, mut session)
+            }
+            let keep: bool = match session {
+                .Some(s) => s.catalog.config == effective && sigil_core.launcher.Registry.is_ready(reg, s.host)
+                .None => false
+            }
+            if keep {
+                let writable: bool = qlw_writable(file)
+                match session {
+                    .Some(s) => {
+                        if writable != s.catalog.config_writable {
+                            let flipped: sigil_quicklinks.Catalog = s.catalog.clone()
+                            flipped.config_writable = writable
+                            let host: sigil_core.launcher.Host = s.host.clone()
+                            let _published: bool = reg.publish(host, flipped.items())
+                            session = .Some(QuicklinksSession { host: host, catalog: flipped })
+                        }
+                    }
+                    .None => {}
+                }
+                return true
+            }
+            let host: sigil_core.launcher.Host = match sigil_core.launcher.Registry.replace(mut reg, sigil_quicklinks.manifest(), true) {
+                .Ok(.Some(h)) => h
+                _ => return false
+            }
+            let (saved, read_error): (sigil_quicklinks.Saved, bool) = match load_quicklinks() {
+                .Ok(s) => (s, false)
+                .Err(_) => (sigil_quicklinks.Saved.new(), true)
+            }
+            let catalog = sigil_quicklinks.Catalog {
+                config: effective
+                saved: saved
+                revision: 0u64
+                config_writable: qlw_writable(file)
+                read_error: read_error
+            }
+            let _published: bool = reg.publish(host, catalog.items())
+            let ready: bool = sigil_core.launcher.Registry.ready(mut reg, host)
+            session = .Some(QuicklinksSession { host: host, catalog: catalog })
+            ready
+        }
+    }
+}
+
+priv fn quicklinks_suggestions(reg: sigil_core.launcher.Registry, session: Option<QuicklinksSession>, query: sigil_core.launcher.Query) -> Vec<sigil_core.launcher.Item> needs { std.sys.Clock } {
+    match session {
+        .Some(s) => {
+            if sigil_core.launcher.Registry.is_ready(reg, s.host) {
+                sigil_core.launcher.Registry.accept_suggestions(reg, s.host, s.catalog.suggest(query))
+            } else {
+                []
+            }
+        }
+        .None => []
+    }
+}
+
+// Exact-host gate, then the shared commit, then republish on
+// success. The caller sends any UI snapshot separately on ack.
+priv fn commit_quicklink(mut reg: sigil_core.launcher.Registry, mut session: Option<QuicklinksSession>, file: Option<sigil_store.ConfigFile>, host: sigil_core.launcher.Host, revision: u64, move change: LinkMutation) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock } {
+    let gate_msg: str = qlw_gate_message(change)
+    match move session {
+        .Some(s) => {
+            if (s.host == host) && sigil_core.launcher.Registry.is_ready(reg, host) {
+                let local: QuicklinksSession = s
+                match commit_link(mut local.catalog, file, revision, move change) {
+                    .Err(e) => {
+                        session = .Some(local)
+                        .Err(e)
+                    }
+                    .Ok(()) => {
+                        let _published: bool = reg.publish(host, local.catalog.items())
+                        session = .Some(local)
+                        .Ok(())
+                    }
+                }
+            } else {
+                session = .Some(s)
+                .Err(gate_msg)
+            }
+        }
+        .None => {
+            session = .None
+            .Err(gate_msg)
+        }
+    }
+}
+
+priv fn quicklinks_worker_read(reg: sigil_core.launcher.Registry, reply: std.sync.Sink<WorkerReply>, quicklinks_session: Option<QuicklinksSession>, move host: sigil_core.launcher.Host, revision: u64, generation: u64, clipboard_revision: u64) needs { sigil_host.Capture, sigil_host.ExplicitText } {
+    // One ack always, in FIFO order. Only the exact
+    // Ready host carrying the current session at this
+    // revision may read; a stale host or revision is
+    // one None reply and no clipboard access at all.
+    // explicit_text itself rechecks the sampled
+    // clipboard revision before and after reading.
+    let ready: bool = match sigil_core.launcher.Registry.ready_host(reg, sigil_quicklinks.ID) {
+        .Some(current) => current == host,
+        .None => false
+    }
+    let current: bool = match quicklinks_session {
+        .Some(s) => ready && s.host == host && s.catalog.revision == revision,
+        .None => false
+    }
+    let text: Option<str> = if current {
+        quicklinks_clipboard_text(clipboard_revision)
+    } else {
+        .None
+    }
+    match reply.send(.QuicklinksReadDone { host: host, generation: generation, text: text }) {
+        .Ok(()) => {}
+        .Err(std.sync.SendError.Full { item }) => qo_wipe_reply(move item)
+        .Err(std.sync.SendError.Closed { item }) => qo_wipe_reply(move item)
+    }
+}
+
+priv fn quicklinks_worker_set(mut reg: sigil_core.launcher.Registry, reply: std.sync.Sink<WorkerReply>, mut quicklinks_session: Option<QuicklinksSession>, quicklinks_file: Option<sigil_store.ConfigFile>, move links: Option<Vec<sigil_quicklinks.LinkSpec>>) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock } {
+    // Exactly one ack per request: set_quicklinks owns
+    // install/preserve/disable (true on success,
+    // including disable); the session copy rides only
+    // on success, a refused replacement keeps the
+    // worker session and acks failed with None.
+    let ok: bool = set_quicklinks(mut reg, mut quicklinks_session, quicklinks_file, move links)
+    let session: Option<QuicklinksSession> = if ok {
+        match quicklinks_session {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    if reply.send(.SetQuicklinksDone { session: session, failed: !ok }).is_err() {
+        return false
+    }
+    true
+}
+
+priv fn quicklinks_worker_commit(mut reg: sigil_core.launcher.Registry, reply: std.sync.Sink<WorkerReply>, mut quicklinks_session: Option<QuicklinksSession>, quicklinks_file: Option<sigil_store.ConfigFile>, move host: sigil_core.launcher.Host, revision: u64, frame: u64, move change: LinkMutation) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock } {
+    // Always one ack: commit_quicklink gates on the
+    // exact session host + revision before any write;
+    // the catalog copy rides only on success.
+    let result: Result<sigil_quicklinks.Catalog, str> = match commit_quicklink(mut reg, mut quicklinks_session, quicklinks_file, host, revision, change) {
+        .Ok(()) => match quicklinks_session {
+            .Some(s) => .Ok(s.catalog.clone())
+            .None => .Err(QUICKLINKS_STALE)
+        }
+        .Err(e) => .Err(e)
+    }
+    if reply.send(.QuicklinksCommitDone { host: host, frame: frame, result: result }).is_err() {
+        return false
+    }
+    true
+}

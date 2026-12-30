@@ -1,0 +1,188 @@
+namespace runtime
+priv fn qtype(mut s: Panel, text: str) {
+    let fid: u64 = s.frames[0].id
+    let at: u64 = s.query_mask_caret
+    handle(mut s, .QueryEdit(.Change(MaskChange { frame_id: fid, basis: .Some(s.query_rev), op: .Type, anchor: at, caret: at, text: text.clone() })))
+}
+priv fn ftype(mut s: Panel, index: u64, text: str) {
+    let fid: u64 = s.frames[0].id
+    let c = s.frames[0].form_cursors[index]
+    handle(mut s, .Form(fid, s.frames[0].form_epoch, .Change(index, MaskChange { frame_id: fid, basis: .Some(c.rev), op: .Type, anchor: c.caret, caret: c.caret, text: text.clone() })))
+}
+test "editor undo walks type and enter edits, redo discards on new edit" {
+    let s: Panel = ml_panel(true)
+    handle(mut s, .Edit("ab"))
+    handle(mut s, .QueryEdit(.ShiftEnter))
+    assert s.query_mode() == .Editor
+    qtype(mut s, "x")
+    handle(mut s, .QueryEdit(.Enter))
+    assert s.launcher.query() == "ab\nx\n"
+    handle(mut s, .QueryEdit(.Undo))
+    assert s.launcher.query() == "ab\nx"
+    assert s.query_mask_caret == 4u64
+    handle(mut s, .QueryEdit(.Undo))
+    assert s.launcher.query() == "ab\n"
+    handle(mut s, .QueryEdit(.Undo))
+    assert s.launcher.query() == "ab\n"
+    handle(mut s, .QueryEdit(.Redo))
+    assert s.launcher.query() == "ab\nx"
+    qtype(mut s, "z")
+    handle(mut s, .QueryEdit(.Redo))
+    assert s.launcher.query() == "ab\nxz"
+}
+test "editor undo restores selection and covers paste and cut" {
+    let s: Panel = ml_panel(true)
+    handle(mut s, .Edit("abcd"))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    let fid: u64 = s.frames[0].id
+    handle(mut s, .QueryEdit(.Change(MaskChange { frame_id: fid, basis: .Some(s.query_rev), op: .Select, anchor: 4, caret: 2 })))
+    handle(mut s, .QueryEdit(.Change(MaskChange { frame_id: fid, basis: .Some(s.query_rev), op: .Type, anchor: 4, caret: 2, text: "XY" })))
+    handle(mut s, .QueryEdit(.Undo))
+    assert s.launcher.query() == "abcd"
+    assert s.query_mask_anchor == 4u64
+    assert s.query_mask_caret == 2u64
+    handle(mut s, .QueryEdit(.Undo))
+    assert s.launcher.query() == "abcd"
+    qtype(mut s, "X\nY")
+    assert s.launcher.query() == "abX\nYcd"
+    handle(mut s, .QueryEdit(.Undo))
+    assert s.launcher.query() == "abcd"
+    handle(mut s, .QueryEdit(.Change(MaskChange { frame_id: fid, basis: .Some(s.query_rev), op: .Select, anchor: 0, caret: 4 })))
+    handle(mut s, .QueryEdit(.Change(MaskChange { frame_id: fid, basis: .Some(s.query_rev), op: .Cut, anchor: 0, caret: 4 })))
+    assert s.launcher.query() == ""
+    handle(mut s, .QueryEdit(.Undo))
+    assert s.launcher.query() == "abcd"
+    assert s.query_mask_anchor == 0u64
+    assert s.query_mask_caret == 4u64
+}
+test "leaving the editor or streamer on clears history, bar undo no-op" {
+    let s: Panel = ml_panel(true)
+    handle(mut s, .Edit("ab"))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    qtype(mut s, "x")
+    handle(mut s, .QueryEdit(.CmdEnter))
+    assert !(s.query_mode() is .Editor)
+    handle(mut s, .QueryEdit(.Undo))
+    assert s.launcher.query() == "abx"
+    handle(mut s, .Edit("abx!"))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    handle(mut s, .QueryEdit(.Undo))
+    assert s.launcher.query() == "abx!"
+    qtype(mut s, "y")
+    handle(mut s, .QueryEdit(.Undo))
+    assert s.launcher.query() == "abx!"
+    qtype(mut s, "y")
+    s.set_streamer(true)
+    handle(mut s, .QueryEdit(.Undo))
+    assert s.launcher.query() == "abx!y"
+    qtype(mut s, "z")
+    handle(mut s, .QueryEdit(.Undo))
+    assert s.launcher.query() == "abx!yz"
+}
+test "form multiline undo walks enter type and cut, redo discards" {
+    let s: Panel = form_panel([sigil_core.launcher.Field.multiline("m", "Memo"), sigil_core.launcher.Field.password("pw", "Token")])
+    let fid: u64 = s.frames[0].id
+    handle(mut s, .Form(fid, s.frames[0].form_epoch, .FocusField(0u64)))
+    ftype(mut s, 0u64, "ab")
+    handle(mut s, .Form(fid, s.frames[0].form_epoch, .Enter))
+    ftype(mut s, 0u64, "cd")
+    assert form_value(s, 0u64) == "ab\ncd"
+    let epoch: u64 = s.frames[0].form_epoch
+    handle(mut s, .Form(fid, epoch, .Undo(0u64)))
+    assert form_value(s, 0u64) == "ab\n"
+    assert s.frames[0].form_cursors[0].caret == 3u64
+    handle(mut s, .Form(fid, epoch, .Undo(0u64)))
+    assert form_value(s, 0u64) == "ab"
+    handle(mut s, .Form(fid, epoch, .Redo(0u64)))
+    assert form_value(s, 0u64) == "ab\n"
+    ftype(mut s, 0u64, "z")
+    handle(mut s, .Form(fid, epoch, .Redo(0u64)))
+    assert form_value(s, 0u64) == "ab\nz"
+    let c = s.frames[0].form_cursors[0]
+    handle(mut s, .Form(fid, epoch, .Change(0u64, MaskChange { frame_id: fid, basis: .Some(c.rev), op: .Cut, anchor: 0, caret: 4 })))
+    assert form_value(s, 0u64) == ""
+    handle(mut s, .Form(fid, epoch, .Undo(0u64)))
+    assert form_value(s, 0u64) == "ab\nz"
+    assert s.frames[0].form_cursors[0].anchor == 4u64
+    assert s.frames[0].form_cursors[0].caret == 4u64
+}
+test "password never undoes and stale epoch drops undo" {
+    let s: Panel = form_panel([sigil_core.launcher.Field.multiline("m", "Memo"), sigil_core.launcher.Field.password("pw", "Token")])
+    let fid: u64 = s.frames[0].id
+    handle(mut s, .Form(fid, s.frames[0].form_epoch, .FocusField(1u64)))
+    ftype(mut s, 1u64, "pw")
+    let epoch: u64 = s.frames[0].form_epoch
+    handle(mut s, .Form(fid, epoch, .Undo(1u64)))
+    assert form_value(s, 1u64) == "pw"
+    handle(mut s, .Form(fid, epoch + 99u64, .Undo(0u64)))
+    assert form_value(s, 0u64) == ""
+}
+test "new form epoch clears field history even for unchanged value" {
+    let s: Panel = form_panel([sigil_core.launcher.Field.multiline("m", "Memo")])
+    let fid: u64 = s.frames[0].id
+    handle(mut s, .Form(fid, s.frames[0].form_epoch, .FocusField(0u64)))
+    ftype(mut s, 0u64, "ab")
+    let same = sigil_core.launcher.Field.multiline("m", "Memo")
+    same.value = "ab"
+    assert s.update_view("", form_screen([same]), false)
+    handle(mut s, .Form(fid, s.frames[0].form_epoch, .Undo(0u64)))
+    assert form_value(s, 0u64) == "ab"
+    handle(mut s, .Form(fid, s.frames[0].form_epoch, .Edit(0u64, "zz")))
+    handle(mut s, .Form(fid, s.frames[0].form_epoch, .Undo(0u64)))
+    assert form_value(s, 0u64) == "zz"
+}
+test "streamer on clears form history and secure edits do not record" {
+    let s: Panel = form_panel([sigil_core.launcher.Field.multiline("m", "Memo")])
+    let fid: u64 = s.frames[0].id
+    handle(mut s, .Form(fid, s.frames[0].form_epoch, .FocusField(0u64)))
+    ftype(mut s, 0u64, "ab")
+    s.set_streamer(true)
+    handle(mut s, .Form(fid, s.frames[0].form_epoch, .Undo(0u64)))
+    assert form_value(s, 0u64) == "ab"
+    ftype(mut s, 0u64, "x")
+    handle(mut s, .Form(fid, s.frames[0].form_epoch, .Undo(0u64)))
+    assert form_value(s, 0u64) == "abx"
+}
+test "undo stacks enforce entry byte and oversize caps" {
+    let h: EditorUndo = EditorUndo {}
+    for i in 0..20u64 {
+        h.record(EditSnapshot { text: "x", anchor: i, caret: i })
+    }
+    assert h.undo.len() == 16u64
+    assert h.redo.is_empty()
+    let block = ""
+    for _i in 0..100000u64 {
+        block.push("x")
+    }
+    let agg: EditorUndo = EditorUndo {}
+    for i in 0..3u64 {
+        agg.record(EditSnapshot { text: block.clone(), anchor: i, caret: i })
+    }
+    assert agg.undo.len() == 2u64
+    let .Some(s0) = agg.undo(EditSnapshot { text: "x", anchor: 90, caret: 90 }) else { assert false; return }
+    assert s0.anchor == 2u64
+    let .Some(s1) = agg.undo(EditSnapshot { text: "x", anchor: 91, caret: 91 }) else { assert false; return }
+    assert s1.anchor == 1u64
+    assert agg.undo(EditSnapshot { text: "x", anchor: 92, caret: 92 }).is_none()
+    let .Some(r0) = agg.redo(EditSnapshot { text: "x", anchor: 93, caret: 93 }) else { assert false; return }
+    assert r0.anchor == 91u64
+    let .Some(r1) = agg.redo(EditSnapshot { text: "x", anchor: 94, caret: 94 }) else { assert false; return }
+    assert r1.anchor == 90u64
+    assert agg.redo(EditSnapshot { text: "x", anchor: 95, caret: 95 }).is_none()
+    let huge = ""
+    huge.push(block)
+    huge.push(block)
+    huge.push(block)
+    agg.record(EditSnapshot { text: huge.clone(), anchor: 7, caret: 7 })
+    assert agg.undo.is_empty()
+    assert agg.undo(EditSnapshot { text: "x", anchor: 96, caret: 96 }).is_none()
+    let side: EditorUndo = EditorUndo {}
+    side.record(EditSnapshot { text: "a", anchor: 0, caret: 0 })
+    side.record(EditSnapshot { text: "b", anchor: 1, caret: 1 })
+    let .Some(popped) = side.undo(EditSnapshot { text: "c", anchor: 2, caret: 2 }) else { assert false; return }
+    assert popped.anchor == 1u64
+    let .Some(forward) = side.redo(EditSnapshot { text: move huge, anchor: 3, caret: 3 }) else { assert false; return }
+    assert forward.anchor == 2u64
+    assert side.undo.is_empty()
+    assert side.undo(EditSnapshot { text: "d", anchor: 4, caret: 4 }).is_none()
+}
