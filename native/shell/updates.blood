@@ -1,0 +1,320 @@
+namespace sigil
+
+// Pure update coordinator mirroring shell/src/update/app.rs: no
+// IO, timers, transport or UI. The caller owns the clock and the
+// worker a Check action describes, and feeds UpdateEvents back.
+
+@derive(Eq)
+pub enum UpdateOffer {
+    Staged { version: str, staged: str }
+    Available { version: str, notes_url: str, published_at: str }
+}
+
+@derive(Eq)
+pub enum UpdateOutcome {
+    Current(Option<str>)
+    Unchanged
+    New(UpdateOffer)
+}
+
+@derive(Eq)
+pub struct UpdateCheck {
+    pub id: u64
+    pub channel: str
+    pub etag: Option<str>
+    pub pending: Option<str>
+}
+
+pub enum UpdateEvent {
+    Downloading { id: u64, version: str }
+    Done { id: u64, result: Result<UpdateOutcome, str> }
+    Restarted(Result<(), str>)
+}
+
+pub enum UpdateAction {
+    Check(UpdateCheck)
+    Message(str)
+    CatalogChanged
+    Restart { version: str, staged: str }
+    Quit
+}
+
+priv enum UpdatePhase {
+    Idle
+    Checking
+    Downloading { version: str }
+    Restarting
+}
+
+priv const FIRST_CHECK_MS: u64 = 10000u64
+priv const RETRY_MIN_SECS: u64 = 60u64
+priv const RETRY_MAX_SECS: u64 = 3600u64
+priv const STABLE_INTERVAL_SECS: u64 = 3600u64
+priv const DEV_INTERVAL_SECS: u64 = 600u64
+
+pub struct Updates {
+    enabled: bool
+    settings: UpdateSettings
+    phase: UpdatePhase
+    offer: Option<UpdateOffer>
+    flight: Option<u64>
+    current: u64
+    manual: bool
+    deferred: Option<bool>
+    etag: Option<str>
+    retry_secs: u64
+    deadline: Option<u64>
+}
+
+pub fn Updates.new(enabled: bool, move settings: UpdateSettings, now_ms: u64) -> Updates {
+    let deadline: Option<u64> = if enabled && settings.check {
+        .Some(std.u64.saturating_add(now_ms, FIRST_CHECK_MS))
+    } else {
+        .None
+    }
+    Updates { enabled: enabled, settings: settings, phase: .Idle, offer: .None, flight: .None, current: 0u64, manual: false, deferred: .None, etag: .None, retry_secs: RETRY_MIN_SECS, deadline: deadline }
+}
+
+pub fn Updates.enabled(u: Updates) -> bool {
+    u.enabled
+}
+
+pub fn Updates.offer(u: Updates) -> Option<UpdateOffer> {
+    u.offer.clone()
+}
+
+pub fn Updates.deadline(u: Updates) -> Option<u64> {
+    u.deadline
+}
+
+pub fn Updates.busy(u: Updates) -> bool {
+    if u.flight.is_some() {
+        return true
+    }
+    match u.phase {
+        .Checking => true
+        .Downloading { .. } => true
+        .Restarting => true
+        _ => false
+    }
+}
+
+priv fn schedule_in(mut u: Updates, now_ms: u64, delay_secs: u64) {
+    if u.deadline.is_none() && u.enabled && u.settings.check {
+        u.deadline = .Some(std.u64.saturating_add(now_ms, std.u64.saturating_mul(delay_secs, 1000u64)))
+    }
+}
+
+priv fn begin_check(mut u: Updates, manual: bool) -> Vec<UpdateAction> {
+    u.current += 1u64
+    let id: u64 = u.current
+    u.flight = .Some(id)
+    u.manual = manual
+    u.deadline = .None
+    u.phase = .Checking
+    let pending: Option<str> = match u.offer {
+        .Some(.Staged { version, .. }) => .Some(version.clone())
+        _ => .None
+    }
+    [UpdateAction.Check(UpdateCheck { id: id, channel: u.settings.channel.clone(), etag: u.etag.clone(), pending: pending })]
+}
+
+priv fn request_check(mut u: Updates, manual: bool) -> Vec<UpdateAction> {
+    if !u.enabled || (!manual && !u.settings.check) {
+        return []
+    }
+    match u.phase {
+        .Restarting => []
+        .Checking => {
+            if manual {
+                u.manual = true
+            }
+            []
+        }
+        .Downloading { version } => {
+            if manual {
+                u.manual = true
+                [UpdateAction.Message("Downloading Sigil v$version…")]
+            } else {
+                []
+            }
+        }
+        _ => match u.flight {
+            .Some(_) => {
+                u.deferred = .Some(match u.deferred {
+                    .Some(d) => d || manual
+                    .None => manual
+                })
+                []
+            }
+            .None => begin_check(mut u, manual)
+        }
+    }
+}
+
+pub fn Updates.request_manual(mut u: Updates) -> Vec<UpdateAction> {
+    request_check(mut u, true)
+}
+
+pub fn Updates.request_due(mut u: Updates, now_ms: u64) -> Vec<UpdateAction> {
+    match u.deadline {
+        .Some(due) => {
+            if now_ms < due {
+                return []
+            }
+        }
+        .None => return []
+    }
+    u.deadline = .None
+    request_check(mut u, false)
+}
+
+pub fn Updates.apply_settings(mut u: Updates, move settings: UpdateSettings, now_ms: u64) -> Vec<UpdateAction> {
+    let old: UpdateSettings = std.mem.replace(mut u.settings, settings)
+    if old.channel == u.settings.channel && old.check == u.settings.check {
+        return []
+    }
+    if !u.enabled || u.phase is .Restarting {
+        return []
+    }
+    let actions: Vec<UpdateAction> = []
+    if old.channel != u.settings.channel {
+        u.current += 1u64
+        u.phase = .Idle
+        u.offer = .None
+        u.etag = .None
+        u.retry_secs = RETRY_MIN_SECS
+        u.deferred = .None
+        actions.push(.CatalogChanged)
+    } else if !u.settings.check {
+        match u.deferred {
+            .Some(false) => u.deferred = .None
+            _ => {}
+        }
+    }
+    u.deadline = .None
+    if u.enabled && u.settings.check {
+        u.deadline = .Some(std.u64.saturating_add(now_ms, FIRST_CHECK_MS))
+    }
+    actions
+}
+
+priv fn finish(mut u: Updates, move result: Result<UpdateOutcome, str>, now_ms: u64) -> Vec<UpdateAction> {
+    match move result {
+        .Err(e) => {
+            u.phase = .Idle
+            let delay: u64 = u.retry_secs
+            let doubled: u64 = std.u64.saturating_mul(delay, 2u64)
+            u.retry_secs = if doubled > RETRY_MAX_SECS { RETRY_MAX_SECS } else { doubled }
+            schedule_in(mut u, now_ms, delay)
+            let actions: Vec<UpdateAction> = [.CatalogChanged]
+            if u.manual {
+                actions.push(.Message("Update failed: $e"))
+            }
+            actions
+        }
+        .Ok(outcome) => {
+            u.retry_secs = RETRY_MIN_SECS
+            u.phase = .Idle
+            let fresh: bool = match outcome {
+                .New(.Staged { .. }) => true
+                _ => false
+            }
+            match move outcome {
+                .Current(tag) => {
+                    u.offer = .None
+                    u.etag = move tag
+                }
+                .New(offer) => {
+                    u.offer = .Some(move offer)
+                    u.etag = .None
+                }
+                .Unchanged => {}
+            }
+            let message: Option<str> = match u.offer {
+                .None => if u.manual { .Some("Sigil v${BUILD_VERSION} is up to date") } else { .None }
+                .Some(.Available { version, .. }) => if u.manual { .Some("Download Sigil v$version") } else { .None }
+                .Some(.Staged { version, .. }) => if u.manual || fresh { .Some("Sigil v$version is ready — restart to update") } else { .None }
+            }
+            let interval: u64 = if u.settings.channel == "dev" { DEV_INTERVAL_SECS } else { STABLE_INTERVAL_SECS }
+            schedule_in(mut u, now_ms, interval)
+            let actions: Vec<UpdateAction> = [.CatalogChanged]
+            match message {
+                .Some(text) => actions.push(.Message(text))
+                .None => {}
+            }
+            actions
+        }
+    }
+}
+
+pub fn Updates.on_event(mut u: Updates, move event: UpdateEvent, now_ms: u64) -> Vec<UpdateAction> {
+    match move event {
+        .Downloading { id, version } => {
+            if id != u.current || u.flight != .Some(id) {
+                return []
+            }
+            u.phase = .Downloading { version: version.clone() }
+            if u.manual {
+                [UpdateAction.Message("Downloading Sigil v$version…")]
+            } else {
+                []
+            }
+        }
+        .Done { id, result } => {
+            if u.flight != .Some(id) {
+                return []
+            }
+            u.flight = .None
+            if id != u.current {
+                let deferred: Option<bool> = std.mem.replace(mut u.deferred, .None)
+                return match deferred {
+                    .Some(manual) => request_check(mut u, manual)
+                    .None => []
+                }
+            }
+            finish(mut u, move result, now_ms)
+        }
+        .Restarted(result) => {
+            if !(u.phase is .Restarting) {
+                return []
+            }
+            match result {
+                .Ok(()) => [UpdateAction.Quit]
+                .Err(e) => {
+                    u.phase = .Idle
+                    if u.enabled && u.settings.check {
+                        u.deadline = .Some(std.u64.saturating_add(now_ms, FIRST_CHECK_MS))
+                    }
+                    [UpdateAction.Message("Update failed: $e")]
+                }
+            }
+        }
+    }
+}
+
+pub fn Updates.restart(mut u: Updates) -> Vec<UpdateAction> {
+    let staged: bool = match u.offer {
+        .Some(.Staged { .. }) => true
+        _ => false
+    }
+    if !staged {
+        return []
+    }
+    let taken: Option<UpdateOffer> = std.mem.replace(mut u.offer, .None)
+    u.current += 1u64
+    u.deadline = .None
+    u.phase = .Restarting
+    match move taken {
+        .Some(.Staged { version, staged }) => [UpdateAction.CatalogChanged, UpdateAction.Restart { version: version, staged: staged }]
+        _ => []
+    }
+}
+
+pub fn Updates.take_for_quit(mut u: Updates) -> Option<UpdateOffer> {
+    let taken: Option<UpdateOffer> = std.mem.replace(mut u.offer, .None)
+    match move taken {
+        .Some(.Staged { version, staged }) => .Some(UpdateOffer.Staged { version: version, staged: staged })
+        _ => .None
+    }
+}
