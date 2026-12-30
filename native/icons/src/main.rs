@@ -1,6 +1,7 @@
 // Build-time rasterizer: renders every bundled symbol SVG to a tightly
 // packed straight-alpha sRGB RGBA8 file. Study sets are 56x56; Classic
 // glyphs are 36x36 with no tile background (the shell paints tile colours).
+// Meeting provider logos are 46x46 (2x the 23pt display size).
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -55,10 +56,21 @@ const CLASSIC: [(&str, &str); 24] = [
     ("appearance", "themes/classic/appearance"),
 ];
 
+/// Meeting provider logos in shell/assets/meeting/, rendered at 46x46
+/// (2x the 23pt display size) into <output-root>/meeting/. Sources are
+/// Iconify Logos 1.2.4 (CC0 1.0); the licence text lives at
+/// shell/assets/meeting/LICENSE and must be carried by the later
+/// packaging stage — this rasterizer only emits the .rgba files.
+const MEETING: [&str; 4] = ["meet", "slack", "teams", "zoom"];
+const MEETING_SIZE: u32 = 46;
+
 fn main() -> ExitCode {
     match run() {
-        Ok(count) => {
-            println!("wrote {count} RGBA files");
+        Ok((theme, meeting)) => {
+            println!(
+                "wrote {} RGBA files ({theme} theme, {meeting} meeting)",
+                theme + meeting
+            );
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -68,7 +80,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<usize, String> {
+fn run() -> Result<(usize, usize), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let [root] = args.as_slice() else {
         return Err("usage: sigil-icons <output-root>".to_string());
@@ -86,6 +98,13 @@ fn run() -> Result<usize, String> {
     let classic_names: BTreeSet<&str> = CLASSIC.iter().map(|(name, _)| *name).collect();
     if classic_names.len() != 24 || !classic_names.iter().all(|n| names.contains(*n)) {
         return Err("Classic mapping does not cover the canonical symbols".to_string());
+    }
+    let meeting_stems = svg_stems(&assets.join("meeting"))?;
+    let expected_meeting: BTreeSet<String> = MEETING.iter().map(|n| n.to_string()).collect();
+    if meeting_stems != expected_meeting {
+        return Err(format!(
+            "meeting set has {meeting_stems:?}, expected [meet, slack, teams, zoom]"
+        ));
     }
 
     let mut written = 0usize;
@@ -118,7 +137,18 @@ fn run() -> Result<usize, String> {
             written += 1;
         }
     }
-    Ok(written)
+
+    let mut meeting_written = 0usize;
+    for name in MEETING {
+        let src = assets.join("meeting").join(format!("{name}.svg"));
+        let rgba = render(&src, MEETING_SIZE)?;
+        let out = root.join("meeting").join(format!("{name}.rgba"));
+        fs::create_dir_all(out.parent().unwrap_or(&root))
+            .map_err(|e| format!("{}: {e}", out.display()))?;
+        fs::write(&out, rgba).map_err(|e| format!("{}: {e}", out.display()))?;
+        meeting_written += 1;
+    }
+    Ok((written, meeting_written))
 }
 
 fn svg_stems(dir: &Path) -> Result<BTreeSet<String>, String> {
