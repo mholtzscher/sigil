@@ -1,0 +1,266 @@
+namespace sigil
+
+// Worker-side script discovery plus the pure catalog state, mirroring
+// plugins/scripts refresh/republish: scan trusted directories (from
+// Settings.directories) without recursing or creating anything,
+// publish entries in lexical path order, retain an entry's action
+// revision, inline claim and inline subtitle only while its
+// ScriptFile is unchanged, and allocate a fresh nonzero revision
+// for every replacement. No timers are started and nothing is
+// executed here: apply only reports which inline scripts newly
+// claimed a timer slot.
+
+pub struct ScriptCatalogEntry {
+    pub script: ScriptFile
+    pub revision: u64
+    pub inline_claimed: bool
+    pub subtitle: Option<str>
+}
+
+pub struct ScriptCatalog {
+    entries: Vec<ScriptCatalogEntry>
+    next_revision: u64
+}
+
+pub fn ScriptCatalog.new() -> ScriptCatalog {
+    ScriptCatalog { entries: [], next_revision: 1u64 }
+}
+
+pub fn ScriptCatalog.len(c: ScriptCatalog) -> u64 {
+    c.entries.len()
+}
+
+pub fn ScriptCatalog.is_empty(c: ScriptCatalog) -> bool {
+    c.entries.is_empty()
+}
+
+// Monotonic and nonzero, following AwsSession: when the next id
+// would be u64::MAX the allocator fails closed with .None instead
+// of issuing MAX and wrapping onto a live revision.
+priv fn catalog_alloc_revision(mut c: ScriptCatalog) -> Option<u64> {
+    if c.next_revision == std.u64.MAX {
+        return .None
+    }
+    let revision: u64 = c.next_revision
+    c.next_revision = revision + 1u64
+    .Some(revision)
+}
+
+priv fn inline_eligible(script: ScriptFile) -> bool {
+    script.header.mode == .Inline && script.header.args.is_empty() && !script.header.confirm
+}
+
+priv fn fresh_entry(mut c: ScriptCatalog, move script: ScriptFile) -> Option<ScriptCatalogEntry> {
+    let .Some(revision) = catalog_alloc_revision(mut c) else { return .None }
+    .Some(ScriptCatalogEntry { script: script, revision: revision, inline_claimed: false, subtitle: .None })
+}
+
+// Lexical path order, exact-path dedup (duplicates can only come
+// from overlapping scan directories; first after sorting wins).
+// This runs once, in discover_scripts; apply consumes its output.
+priv fn sort_unique_paths(move scripts: Vec<ScriptFile>) -> Vec<ScriptFile> {
+    scripts.sort_by({ (a: ScriptFile, b: ScriptFile) -> std.Ordering =>
+        if a.path < b.path { std.Ordering.Less } else if a.path > b.path { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let out: Vec<ScriptFile> = []
+    let last_path: str = ""
+    let have_last: bool = false
+    for script in move scripts {
+        if have_last && script.path == last_path {
+            continue
+        }
+        last_path = script.path.clone()
+        have_last = true
+        out.push(script)
+    }
+    out
+}
+
+priv fn entry_index(c: ScriptCatalog, path: str) -> Option<u64> {
+    let index: u64 = 0u64
+    for entry in c.entries.view_of() {
+        if entry.script.path == path {
+            return .Some(index)
+        }
+        index += 1u64
+    }
+    .None
+}
+
+// Apply one full scan. Both the current entries and the discoveries
+// (from discover_scripts) are sorted by path, so one forward pass
+// suffices: advance the old index while its path sorts first, then
+// either carry an unchanged file over with its old revision, claim
+// and subtitle, or allocate a fresh entry. One shared claim pass
+// per entry starts timers for eligible unclaimed entries. The next
+// catalog replaces this one only on total success; revision
+// exhaustion aborts with the catalog untouched and no starts.
+pub fn ScriptCatalog.apply(mut c: ScriptCatalog, move discoveries: Vec<ScriptFile>) -> Vec<str> {
+    let next = ScriptCatalog { entries: [], next_revision: c.next_revision }
+    let started: Vec<str> = []
+    let old_at: u64 = 0u64
+    for script in move discoveries {
+        while old_at < c.entries.len() && c.entries[old_at].script.path < script.path {
+            old_at += 1u64
+        }
+        let same: bool = old_at < c.entries.len() && c.entries[old_at].script.path == script.path && c.entries[old_at].script == script
+        let entry: ScriptCatalogEntry = match same {
+            true => ScriptCatalogEntry { script: script, revision: c.entries[old_at].revision, inline_claimed: c.entries[old_at].inline_claimed, subtitle: c.entries[old_at].subtitle.clone() }
+            false => {
+                let .Some(fresh) = fresh_entry(mut next, script) else { return [] }
+                fresh
+            }
+        }
+        if !entry.inline_claimed && inline_eligible(entry.script) {
+            entry.inline_claimed = true
+            started.push(entry.script.path.clone())
+        }
+        next.entries.push(entry)
+    }
+    c = next
+    started
+}
+
+priv fn insert_sorted(mut c: ScriptCatalog, move entry: ScriptCatalogEntry) {
+    let pos: u64 = 0u64
+    while pos < c.entries.len() && c.entries[pos].script.path < entry.script.path {
+        pos += 1u64
+    }
+    let _inserted: Result<(), std.NotFound> = try c.entries.insert(pos, entry)
+}
+
+// Manual one-file refresh (the republish path): replace or remove
+// the entry for `path` from a fresh read, invalidating any inline
+// claim and subtitle the old entry held. A replacement never claims
+// a timer slot here — that waits until the next full scan. An
+// identical fresh read changes nothing and reports false; revision
+// exhaustion also reports false with the catalog untouched. `fresh`
+// must have been read from `path`; a mismatched path is refused.
+pub fn ScriptCatalog.refresh_one(mut c: ScriptCatalog, path: str, move fresh: Option<ScriptFile>) -> bool {
+    let found: Option<u64> = entry_index(c, path)
+    match fresh {
+        .None => match found {
+            .Some(index) => {
+                let _removed: Result<ScriptCatalogEntry, std.NotFound> = try c.entries.remove(index)
+                true
+            }
+            .None => false
+        }
+        .Some(script) => {
+            if script.path != path {
+                return false
+            }
+            match found {
+                .Some(index) if c.entries[index].script == script => false
+                .Some(index) => {
+                    let .Some(entry) = fresh_entry(mut c, script) else { return false }
+                    let _removed: Result<ScriptCatalogEntry, std.NotFound> = try c.entries.remove(index)
+                    let _inserted: Result<(), std.NotFound> = try c.entries.insert(index, entry)
+                    true
+                }
+                .None => {
+                    let .Some(entry) = fresh_entry(mut c, script) else { return false }
+                    insert_sorted(mut c, entry)
+                    true
+                }
+            }
+        }
+    }
+}
+
+// Record the first inline output line as the published subtitle,
+// but only for the currently claimed entry at the exact revision:
+// a stale timer from a replaced or refreshed entry cannot write.
+pub fn ScriptCatalog.apply_inline(mut c: ScriptCatalog, path: str, revision: u64, subtitle: str) -> bool {
+    let .Some(index) = entry_index(c, path) else { return false }
+    if c.entries[index].revision != revision || !c.entries[index].inline_claimed {
+        return false
+    }
+    c.entries[index].subtitle = .Some(subtitle.clone())
+    true
+}
+
+// Published items in lexical path order, each carrying its current
+// action revision in the Run payload. An inline entry's recorded
+// subtitle replaces the header-derived one.
+pub fn ScriptCatalog.items(c: ScriptCatalog) -> Vec<sigil_core.launcher.Item> {
+    let out: Vec<sigil_core.launcher.Item> = []
+    for entry in c.entries.view_of() {
+        let item: sigil_core.launcher.Item = sigil_scripts.Header.item(entry.script.header, entry.script.path, entry.revision)
+        match entry.subtitle {
+            .Some(subtitle) => item.subtitle = .Some(subtitle.clone())
+            .None => {}
+        }
+        out.push(item)
+    }
+    out
+}
+
+// Borrowed lookup for a future exact path/revision check: the
+// caller keeps the catalog alive while using the view.
+pub fn ScriptCatalog.find(c: ScriptCatalog, path: str) -> Option<view ScriptCatalogEntry> {
+    for entry in c.entries.view_of() {
+        if entry.script.path == path {
+            return .Some(entry)
+        }
+    }
+    .None
+}
+
+pub fn ScriptCatalog.revision_at(c: ScriptCatalog, path: str) -> Option<u64> {
+    match ScriptCatalog.find(c, path) {
+        .Some(entry) => .Some(entry.revision)
+        .None => .None
+    }
+}
+
+pub fn ScriptCatalog.matches(c: ScriptCatalog, path: str, revision: u64) -> bool {
+    ScriptCatalog.revision_at(c, path) == .Some(revision)
+}
+
+// Lexical absolutize like Rust std::path::absolute: an absolute
+// path is returned with `.` and empty components dropped, while
+// `..` components are preserved verbatim — folding them lexically
+// would cross symlinks and scan the wrong directory. An empty
+// path is refused so it can never become a cwd scan.
+priv fn absolute_dir(path: str) -> Option<str> needs { std.sys.FsSys } {
+    if path.is_empty() {
+        return .None
+    }
+    let joined: str = if path.starts_with("/") {
+        path.clone()
+    } else {
+        let .Ok(cwd) = try std.sys.cwd() else { return .None }
+        std.path.join(cwd, path)
+    }
+    let parts: Vec<str> = []
+    for part in joined.split("/") {
+        if !part.is_empty() && part != "." {
+            parts.push(part.clone())
+        }
+    }
+    let joined_parts: str = std.text.join(parts, "/")
+    .Some("/$joined_parts")
+}
+
+// Scan each directory once, in order: no recursion, nothing
+// created, missing or unreadable directories skipped. Entry names
+// come from Fs.list, documented to exclude names that aren't
+// UTF-8, so no lossy path is ever joined. The cancelled callback
+// is checked between files; a cancel aborts the whole scan.
+priv fn discover_scripts(dirs: [str], cancelled: () -> bool) -> Option<Vec<ScriptFile>> needs { std.sys.Fs, std.sys.FsSys, std.os.Libc, sigil_host.DigestNative } {
+    let out: Vec<ScriptFile> = []
+    for dir in dirs {
+        let .Some(abs) = absolute_dir(dir) else { continue }
+        let .Ok(listed) = try std.sys.Fs.list(abs) else { continue }
+        for entry in listed {
+            if cancelled() {
+                return .None
+            }
+            let path: str = std.path.join(abs, entry.name)
+            let .Some(script) = read_script(path) else { continue }
+            out.push(script)
+        }
+    }
+    .Some(sort_unique_paths(move out))
+}
