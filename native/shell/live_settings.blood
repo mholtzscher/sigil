@@ -13,16 +13,38 @@ namespace sigil
 // already present reloads in place too: page and glyph cache are
 // retained and the existing window is raised. Returns the valid
 // reload config (Some only when error-free) for reconciliation.
-priv fn open_settings(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, login: LoginState) -> Option<Config> needs { std.sys.Fs, std.sys.Env, sigil_host.Desktop, ui.WindowHost } {
+priv fn open_settings(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, login: LoginState, file: Option<sigil_store.ConfigFile>) -> Option<Config> needs { std.sys.Fs, std.sys.Env, sigil_host.Desktop, ui.WindowHost } {
     hide_panel(mut s)
     let present: bool = s.preferences is .Some(_)
-    let cfg: Config = load_boot_config()
-    let valid: Option<Config> = if cfg.errors.is_empty() { .Some(cfg.clone()) } else { .None }
+    // With a session file, reload reads its canonical target only
+    // while still current: a stale session (marker removed, profile
+    // retargeted or dangling) reads nothing, not even for display,
+    // and falls back to defaults. With no session file, fall back
+    // to the boot-config read.
+    let stale: bool = false
+    let cfg: Config = match file {
+        .Some(f) => {
+            if session_config_current(f) {
+                Config.load_from(sigil_store.ConfigFile.path(f))
+            } else {
+                stale = true
+                Config.default()
+            }
+        }
+        .None => load_boot_config()
+    }
+    if file is .Some(_) && !stale {
+        cfg.validate_plugins()
+    }
+    let valid: Option<Config> = if cfg.errors.is_empty() && !stale { .Some(cfg.clone()) } else { .None }
     let root: str = match asset_root() {
         .Some(found) => found
         .None => ""
     }
     let prefs: Preferences = Preferences.new(cfg, shell_manifests(), root, SystemToggles { streamer: s.streamer, login: login.enabled() })
+    if stale {
+        prefs.error = .Some(FieldError { key: "settings", message: "Settings save unavailable" })
+    }
     if present {
         let taken: Option<Preferences> = std.mem.replace(mut s.preferences, .None)
         match move taken {
@@ -262,7 +284,7 @@ priv fn apply_config(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.s
 // through save_preference (register-first for shortcuts) and, on
 // success only, apply_config. Returns (launcher_changed,
 // settings_changed, login).
-priv fn apply_edit(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, login: LoginState, intent: EditIntent) -> (bool, bool, LoginState) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Stdio, BindingHost, ui.WindowHost, sigil_host.Desktop } {
+priv fn apply_edit(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, login: LoginState, file: Option<sigil_store.ConfigFile>, intent: EditIntent) -> (bool, bool, LoginState) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Stdio, BindingHost, ui.WindowHost, sigil_host.Desktop } {
     match intent {
         .Streamer { enabled } => {
             if !persist_streamer(enabled) {
@@ -279,30 +301,33 @@ priv fn apply_edit(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.syn
             (next.supported(), true, next)
         }
         _ => {
-            let .Some(path) = profile_config_path() else {
-                set_prefs_error(mut s, "settings", "Settings save unavailable")
-                return (false, true, login)
-            }
             let taken: Option<Preferences> = std.mem.replace(mut s.preferences, .None)
             let .Some(p) = taken else { return (false, false, login) }
-            let file: sigil_store.ConfigFile = match try sigil_store.ConfigFile.open(path) {
-                .Ok(f) => f
-                .Err(_) => {
-                    p.error = .Some(FieldError { key: "settings", message: "Could not open settings file" })
-                    s.preferences = .Some(p)
-                    return (false, true, login)
-                }
+            // Config edits go through the borrowed session file only:
+            // never re-opened per edit, never cloned per turn. An
+            // absent or stale (retargeted/dangling) session refuses.
+            let current: bool = match file {
+                .Some(f) => session_config_current(f)
+                .None => false
             }
-            defer sigil_store.ConfigFile.release(move file)
-            let ok: bool = save_preference(mut p, mut s.bindings, file, intent)
-            if ok {
-                let cfg_now: Config = p.config.clone()
-                s.preferences = .Some(p)
-                apply_config(mut s, mut r, sink, cfg_now)
-                (true, true, login)
-            } else {
-                s.preferences = .Some(p)
-                (false, true, login)
+            match file {
+                .Some(f) if current => {
+                    let ok: bool = save_preference(mut p, mut s.bindings, f, intent)
+                    if ok {
+                        let cfg_now: Config = p.config.clone()
+                        s.preferences = .Some(p)
+                        apply_config(mut s, mut r, sink, cfg_now)
+                        (true, true, login)
+                    } else {
+                        s.preferences = .Some(p)
+                        (false, true, login)
+                    }
+                }
+                _ => {
+                    p.error = .Some(FieldError { key: "settings", message: "Settings save unavailable" })
+                    s.preferences = .Some(p)
+                    (false, true, login)
+                }
             }
         }
     }
@@ -337,7 +362,7 @@ priv fn finish_chip_write(mut s: Panel, cut: bool, success: bool, now: u64) {
 
 // Consume every queued DesktopRequest in FIFO order. Returns
 // (launcher_changed, settings_changed, quit_now, login).
-priv fn drain_desktop_requests(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, login: LoginState) -> (bool, bool, bool, LoginState) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Stdio, BindingHost, ui.WindowHost, sigil_host.Desktop } {
+priv fn drain_desktop_requests_with_config(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, login: LoginState, file: Option<sigil_store.ConfigFile>) -> (bool, bool, bool, LoginState) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Stdio, BindingHost, ui.WindowHost, sigil_host.Desktop } {
     let queued: Vec<DesktopRequest> = std.mem.replace(mut s.desktop_requests, [])
     let launcher_changed: bool = false
     let settings_changed: bool = false
@@ -372,7 +397,7 @@ priv fn drain_desktop_requests(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, s
                 }
             }
             .OpenSettings => {
-                let valid = open_settings(mut s, mut r, current_login)
+                let valid = open_settings(mut s, mut r, current_login, file)
                 settings_changed = true
                 match valid {
                     .Some(cfg) => {
@@ -388,7 +413,7 @@ priv fn drain_desktop_requests(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, s
                 }
             }
             .Edit(intent) => {
-                let (lc, sc, next_login) = apply_edit(mut s, mut r, sink, current_login, intent)
+                let (lc, sc, next_login) = apply_edit(mut s, mut r, sink, current_login, file, intent)
                 current_login = next_login
                 if lc {
                     launcher_changed = true

@@ -23,6 +23,16 @@ priv fn next_request(requests: std.sync.Channel<WorkerRequest>) -> Option<Worker
     }
 }
 
+// Test-only convenience: the pre-session drain shape, with no
+// session ConfigFile. Open/Close/Paste/CopyQuery behave as before;
+// config edits refuse rather than re-opening per edit.
+priv fn drain_desktop_requests(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, login: LoginState) -> (bool, bool, bool, LoginState) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Stdio, BindingHost, ui.WindowHost, sigil_host.Desktop } {
+    let no_file: Option<sigil_store.ConfigFile> = .None
+    let out: (bool, bool, bool, LoginState) = drain_desktop_requests_with_config(mut s, mut r, sink, login, no_file)
+    release_session_config(move no_file)
+    out
+}
+
 priv fn requests_empty(requests: std.sync.Channel<WorkerRequest>) -> bool {
     match requests.try_recv() {
         .Err(std.sync.TryRecvError.Empty) => true
@@ -1320,6 +1330,176 @@ test "github disable tokenless re-enable and send or ack failures fail closed" {
         assert panel.github_cancel_pending
         assert panel.github.is_none()
         std.sync.Sink.release(move dead_sink)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+test "session ConfigFile edits borrow the once-opened file and re-read latest disk" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        let td = std.r#test.TempDir.with_prefix("sigil-session-config")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        let real: str = std.path.join(home, "real.toml")
+        let link: str = std.path.join(home, ".config/sigil/config.toml")
+        write_text_file(std.path.join(home, ".sigil-fixture"), "")
+        write_text_file(real, "hotkey = 'alt+space'\n[plugins.github]\nenabled = true\n")
+        write_text_file(std.path.join(home, ".config/sigil/placeholder"), "")
+        let _linked: Result<(), std.sys.IoError> = try std.sys.Fs.symlink(real, link)
+        let session: Option<sigil_store.ConfigFile> = session_config_file()
+        defer release_session_config(move session)
+        assert session.is_some()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        login = login_next0
+        assert panel.bindings.main_spec() == .Some("alt+space")
+
+        panel.desktop_requests.push(.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false }))
+        let (lc1, _sc1, _q1, login_next1) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        login = login_next1
+        assert lc1
+        let edit_failed: bool = if panel.preferences is .Some(p) { p.error is .Some(_) } else { true }
+        assert !edit_failed
+        assert Config.load_from(real).enabled("github") == false
+
+        // An external edit between turns is re-read by the same file.
+        write_text_file(real, "# ext\nhotkey = 'alt+space'\n[plugins.github]\nenabled = true\ntoken = 'y'\n")
+        panel.desktop_requests.push(.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false }))
+        let (_lc2, _sc2, _q2, _login_next2) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        let disk: str = ""
+        try { disk = std.sys.Fs.read_text(real)? } catch {
+            std.sys.IoError { .. } => disk = "unreadable"
+            std.Malformed { .. } => disk = "unreadable"
+        }
+        assert disk.contains("# ext")
+        assert disk.contains("token = 'y'")
+        assert Config.load_from(real).enabled("github") == false
+
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+
+test "retargeted or dangling profile symlink refuses stale session writes and reloads" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        write_text_file("/synthetic-home/.sigil-fixture", "")
+        write_text_file("/synthetic-home/a.toml", "hotkey = 'alt+space'\n[plugins.github]\nenabled = true\n")
+        write_text_file("/synthetic-home/b.toml", "hotkey = 'ctrl+space'\n[plugins.github]\nenabled = true\ntoken = 'b'\n")
+        write_text_file("/synthetic-home/.config/sigil/placeholder", "")
+        let _linked: Result<(), std.sys.IoError> = try std.sys.Fs.symlink("/synthetic-home/a.toml", "/synthetic-home/.config/sigil/config.toml")
+        let session: Option<sigil_store.ConfigFile> = session_config_file()
+        defer release_session_config(move session)
+        assert session.is_some()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        login = login_next0
+        assert panel.bindings.main_spec() == .Some("alt+space")
+        panel.desktop_requests.push(.CloseSettings)
+        let (_lc1, _sc1, _q1, login_next1) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        login = login_next1
+
+        // Retarget the profile symlink: reload must not apply B.
+        let _unlinked: Result<(), std.sys.IoError> = try std.sys.Fs.remove("/synthetic-home/.config/sigil/config.toml")
+        let _linked_b: Result<(), std.sys.IoError> = try std.sys.Fs.symlink("/synthetic-home/b.toml", "/synthetic-home/.config/sigil/config.toml")
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc2, _sc2, _q2, login_next2) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        login = login_next2
+        assert panel.bindings.main_spec() == .Some("alt+space")
+        let reload_refused: bool = if panel.preferences is .Some(p) { p.error is .Some(_) } else { false }
+        assert reload_refused
+
+        // Stale writes refuse: neither target changes.
+        panel.desktop_requests.push(.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false }))
+        let (_lc3, _sc3, _q3, login_next3) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        login = login_next3
+        assert Config.load_from("/synthetic-home/a.toml").enabled("github")
+        assert Config.load_from("/synthetic-home/b.toml").enabled("github")
+
+        // Dangling is likewise nonfatal and refuses.
+        let _unlinked2: Result<(), std.sys.IoError> = try std.sys.Fs.remove("/synthetic-home/.config/sigil/config.toml")
+        let _linked_gone: Result<(), std.sys.IoError> = try std.sys.Fs.symlink("/synthetic-home/gone.toml", "/synthetic-home/.config/sigil/config.toml")
+        panel.desktop_requests.push(.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false }))
+        let (_lc4, _sc4, _q4, _login_next4) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        assert Config.load_from("/synthetic-home/a.toml").enabled("github")
+        assert Config.load_from("/synthetic-home/b.toml").enabled("github")
+
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "marker removed after session open reads defaults and never applies" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        write_text_file("/synthetic-home/.sigil-fixture", "")
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'alt+space'\n[appearance]\ntheme = 'swiss'\n")
+        let session: Option<sigil_store.ConfigFile> = session_config_file()
+        defer release_session_config(move session)
+        assert session.is_some()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        login = login_next0
+        assert panel.bindings.main_spec() == .Some("alt+space")
+        assert panel.theme == .Swiss
+        panel.desktop_requests.push(.CloseSettings)
+        let (_lc1, _sc1, _q1, login_next1) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        login = login_next1
+
+        let _gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove("/synthetic-home/.sigil-fixture")
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'ctrl+space'\n[appearance]\ntheme = 'swiss'\n")
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc2, _sc2, _q2, login_next2) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        login = login_next2
+        let stale_error: bool = if panel.preferences is .Some(p) { p.error is .Some(_) } else { false }
+        assert stale_error
+        let shown_theme: Appearance = if panel.preferences is .Some(p) { p.config.appearance } else { Appearance.default() }
+        assert shown_theme.theme == .Arcane
+        let shown_hotkey: str = if panel.preferences is .Some(p) { p.config.hotkey.clone() } else { "" }
+        assert shown_hotkey == "alt+space"
+        assert panel.bindings.main_spec() == .Some("alt+space")
+        assert panel.theme == .Swiss
+
+        panel.desktop_requests.push(.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false }))
+        let (_lc3, _sc3, _q3, _login_next3) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        assert Config.load_from("/synthetic-home/.config/sigil/config.toml").hotkey == "ctrl+space"
+
         std.sync.Sink.release(move sink)
         std.sync.Channel.release(move requests)
     }

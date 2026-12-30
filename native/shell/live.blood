@@ -150,6 +150,37 @@ priv fn load_boot_config() -> Config needs { std.sys.Fs, std.sys.Env } {
     config
 }
 
+/// The one session ConfigFile: opened from the gated profile path
+/// before any worker forks. Absent/unmarked/dangling is nonfatal
+/// (None: the shell runs on defaults and config edits refuse).
+priv fn session_config_file() -> Option<sigil_store.ConfigFile> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = profile_config_path() else { return .None }
+    match try sigil_store.ConfigFile.open(path) {
+        .Ok(f) => .Some(f)
+        .Err(_) => .None
+    }
+}
+
+priv fn release_session_config(move f: Option<sigil_store.ConfigFile>) {
+    match move f {
+        .Some(file) => sigil_store.ConfigFile.release(move file)
+        .None => {}
+    }
+}
+
+/// A session file is current only while the profile path still
+/// resolves through config_path to the same canonical target it was
+/// opened on: a retargeted or dangling symlink (or an unmarked
+/// profile) refuses stale writes and reloads instead of silently
+/// following the new target.
+priv fn session_config_current(f: sigil_store.ConfigFile) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = profile_config_path() else { return false }
+    match try sigil_store.config_path(path) {
+        .Ok(now) => now == sigil_store.ConfigFile.path(f)
+        .Err(_) => false
+    }
+}
+
 /// Turns a taken activation into the worker Record request. The verdict
 /// is computed here, before dispatch, so a Skip sends nothing and a
 /// Global carries no query; only Affinity forwards the root query, to
@@ -450,6 +481,13 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         }
         .None => {}
     }
+    // One session ConfigFile for the whole run, opened before the
+    // worker forks below: UI saves borrow it per turn (never
+    // re-opened or cloned); a later credential worker will share
+    // it with f.share() inside its own fork. Released on every
+    // exit after this point.
+    let session_file: Option<sigil_store.ConfigFile> = session_config_file()
+    defer release_session_config(move session_file)
     scope {
         let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
         let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
@@ -831,7 +869,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                 .None => {}
             }
 
-            let (desk_launcher, desk_settings, desk_quit, login_next) = drain_desktop_requests(mut panel, mut r, request_sink, login)
+            let (desk_launcher, desk_settings, desk_quit, login_next) = drain_desktop_requests_with_config(mut panel, mut r, request_sink, login, session_file)
             login = login_next
             if desk_launcher {
                 changed = true
