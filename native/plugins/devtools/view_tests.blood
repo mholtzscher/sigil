@@ -1,0 +1,172 @@
+namespace sigil_devtools
+
+// View dispatch tests against plugins/devtools/src/view.rs
+// show() and poll(): synthetic inputs under a fixed epoch
+// clock, exact titles and acceptance outcomes per tool.
+
+priv fn view_repeated(piece: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push(piece)
+    }
+    out
+}
+
+priv fn view_sections(p: Projection) -> Vec<sigil_core.launcher.Section> {
+    match p.screen.clone() {
+        .List { sections } => sections
+        _ => []
+    }
+}
+
+priv fn view_items(p: Projection) -> Vec<sigil_core.launcher.Item> {
+    let out: Vec<sigil_core.launcher.Item> = []
+    let sections: Vec<sigil_core.launcher.Section> = view_sections(p)
+    for si in 0..sections.len() {
+        for ii in 0..sections[si].items.len() {
+            out.push(sections[si].items[ii].clone())
+        }
+    }
+    out
+}
+
+priv fn view_titles(p: Projection) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in view_items(p) {
+        out.push(item.title.clone())
+    }
+    out
+}
+
+priv fn view_b64url(text: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+priv fn view_jwt_token() -> str {
+    let out: str = view_b64url("{\"alg\":\"none\"}")
+    out.push(".")
+    out.push(view_b64url("{\"sub\":\"123\"}"))
+    out.push(".")
+    out
+}
+
+priv fn view_auto_query(tool: Tool, move text: str) -> str needs { Chrono, std.sys.Clock } {
+    match automatic_clipboard(tool, move text, 0u64) {
+        .Some(insert) => insert.query.clone()
+        .None => "rejected"
+    }
+}
+
+test "edited empty query projects no rows for every tool" {
+    provide { Chrono, std.sys.Clock.Fixed } {
+        for tool in [Tool.Jwt, Tool.Timestamp, Tool.Url, Tool.Json, Tool.Base64, Tool.Case, Tool.Message] {
+            let p: Projection = project_query(tool, "", 0u64)
+            assert view_sections(p).is_empty()
+            assert automatic_clipboard(tool, "", 0u64).is_none()
+        }
+    }
+}
+
+test "edited whitespace runs the tool and oversize edits hit the limit error" {
+    provide { Chrono, std.sys.Clock.Fixed } {
+        let blank: Projection = project_query(Tool.Json, " ", 0u64)
+        let blank_items: Vec<sigil_core.launcher.Item> = view_items(blank)
+        assert blank_items.len() == 1u64
+        assert blank_items[0u64].sensitive == .Some("Input error")
+        assert blank_items[0u64].actions.primary().run == .Effect(.EditInput)
+        let case_blank: Vec<sigil_core.launcher.Item> = view_items(project_query(Tool.Case, " ", 0u64))
+        assert !case_blank.is_empty()
+        assert case_blank[0u64].title == " "
+        assert case_blank[0u64].sensitive == .Some("lowercase")
+        let over: Projection = project_query(Tool.Case, view_repeated("a", 65537u64), 0u64)
+        let over_items: Vec<sigil_core.launcher.Item> = view_items(over)
+        assert over_items.len() == 1u64
+        assert over_items[0u64].title == "Shorten the input to 64 KiB or less."
+        assert over_items[0u64].sensitive == .Some("Input error")
+        let at_limit: Vec<sigil_core.launcher.Item> = view_items(project_query(Tool.Case, view_repeated("a", 65536u64), 0u64))
+        assert !at_limit.is_empty()
+        assert at_limit[0u64].title != "Shorten the input to 64 KiB or less."
+    }
+}
+
+test "edited queries dispatch to each live tool" {
+    provide { Chrono, std.sys.Clock.Fixed } {
+        let json_titles: Vec<str> = view_titles(project_query(Tool.Json, "{\"b\":1,\"a\":2}", 0u64))
+        assert json_titles[0u64] == "Formatted JSON · 2 spaces"
+        assert json_titles.len() == 6u64
+        let b64_items: Vec<sigil_core.launcher.Item> = view_items(project_query(Tool.Base64, "aGVsbG8=", 0u64))
+        assert b64_items[0u64].sensitive == .Some("Decoded text")
+        assert b64_items[0u64].title == "hello"
+        assert b64_items[0u64].subtitle == .Some("Decoded text")
+        let case_items: Vec<sigil_core.launcher.Item> = view_items(project_query(Tool.Case, "hello world", 0u64))
+        assert case_items[0u64].title == "helloWorld"
+        let url_items: Vec<sigil_core.launcher.Item> = view_items(project_query(Tool.Url, "https://example.org/p?q=1", 0u64))
+        assert url_items[0u64].sensitive == .Some("Scheme")
+        assert url_items[0u64].title == "https"
+        assert url_items[1u64].sensitive == .Some("Host")
+        assert url_items[1u64].title == "example.org"
+        let jwt_proj: Projection = project_query(Tool.Jwt, view_jwt_token(), 0u64)
+        let jwt_sections: Vec<sigil_core.launcher.Section> = view_sections(jwt_proj)
+        assert jwt_sections.len() == 2u64
+        assert jwt_sections[0u64].title == .Some("Header")
+        assert jwt_sections[0u64].items[0u64].title == "Decoded header"
+        assert jwt_sections[1u64].title == .Some("Claims · signature not verified")
+        let ts_items: Vec<sigil_core.launcher.Item> = view_items(project_query(Tool.Timestamp, "100000000", 0u64))
+        assert ts_items[0u64].title == "1973-03-03T09:46:40Z"
+        assert ts_items[0u64].subtitle == .Some("UTC")
+        assert view_sections(project_query(Tool.Message, "anything", 0u64)).is_empty()
+    }
+}
+
+test "automatic clipboard acceptance follows the per-tool matrix" {
+    provide { Chrono, std.sys.Clock.Fixed } {
+        assert view_auto_query(Tool.Json, "  {\"a\":1}  ") == "  {\"a\":1}  "
+        assert view_auto_query(Tool.Json, "\"hi\"") == "\"hi\""
+        assert view_auto_query(Tool.Json, "123") == "rejected"
+        assert view_auto_query(Tool.Json, "{invalid") == "rejected"
+        assert view_auto_query(Tool.Jwt, view_jwt_token()) == view_jwt_token()
+        let spaced_token: str = "  "
+        spaced_token.push(view_jwt_token())
+        spaced_token.push("  ")
+        assert view_auto_query(Tool.Jwt, spaced_token.clone()) == spaced_token
+        assert view_auto_query(Tool.Jwt, "a.b") == "rejected"
+        assert view_auto_query(Tool.Timestamp, "100000000") == "100000000"
+        assert view_auto_query(Tool.Timestamp, "100000000000") == "100000000000"
+        assert view_auto_query(Tool.Timestamp, "42ms") == "42ms"
+        assert view_auto_query(Tool.Timestamp, "2016-12-31T23:59:60Z") == "2016-12-31T23:59:60Z"
+        assert view_auto_query(Tool.Timestamp, "12345678") == "rejected"
+        assert view_auto_query(Tool.Timestamp, "123456789012345") == "rejected"
+        assert view_auto_query(Tool.Timestamp, "123456789s") == "rejected"
+        assert view_auto_query(Tool.Timestamp, "-123456789") == "rejected"
+        assert view_auto_query(Tool.Url, "https://example.org") == "https://example.org"
+        assert view_auto_query(Tool.Url, "mailto:a@b.com") == "rejected"
+        assert view_auto_query(Tool.Url, "file:///etc/hosts") == "rejected"
+        assert view_auto_query(Tool.Url, "not a url") == "rejected"
+        assert view_auto_query(Tool.Base64, "aGVsbG8=") == "aGVsbG8="
+        assert view_auto_query(Tool.Base64, "aGk=") == "aGk="
+        assert view_auto_query(Tool.Base64, "aGk") == "rejected"
+        assert view_auto_query(Tool.Base64, "!!!!") == "rejected"
+        assert view_auto_query(Tool.Case, "hello") == "hello"
+        assert view_auto_query(Tool.Case, "hello\nworld") == "rejected"
+        assert view_auto_query(Tool.Case, "12345") == "rejected"
+        assert view_auto_query(Tool.Case, view_repeated("a", 100u64)) == view_repeated("a", 100u64)
+        assert view_auto_query(Tool.Case, view_repeated("a", 101u64)) == "rejected"
+        assert view_auto_query(Tool.Case, view_repeated("a", 65537u64)) == "rejected"
+        assert view_auto_query(Tool.Message, "hello") == "rejected"
+    }
+}
+
+test "automatic insert carries the projection of the unmodified query" {
+    provide { Chrono, std.sys.Clock.Fixed } {
+        let text: str = "  {\"b\":1,\"a\":2}  "
+        match automatic_clipboard(Tool.Json, text.clone(), 5u64) {
+            .Some(insert) => {
+                assert insert.query == text
+                let edited: Projection = project_query(Tool.Json, text, 5u64)
+                assert view_titles(insert.projection) == view_titles(edited)
+            }
+            .None => assert false
+        }
+    }
+}

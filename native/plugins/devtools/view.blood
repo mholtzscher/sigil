@@ -1,0 +1,85 @@
+namespace sigil_devtools
+
+// Pure live-view dispatch, mirroring Tool::show and the
+// clipboard poll in plugins/devtools/src/view.rs over the
+// production row functions. No state is stored here: the
+// caller owns the query, revisions, chip state, and any live
+// clipboard request. Message has no live rows (its form is a
+// separate flow), so it projects empty like an unused tool.
+
+priv const INPUT_LIMIT: u64 = 64u64 * 1024u64
+priv const LIMIT_ERROR: str = "Shorten the input to 64 KiB or less."
+
+priv fn run_tool(tool: Tool, query: str) -> Result<Vec<Row>, str> needs { Chrono, std.sys.Clock } {
+    match tool {
+        .Jwt => jwt_rows(query)
+        .Timestamp => timestamp_rows(query)
+        .Url => .Ok(url_rows(query))
+        .Json => json_rows(query)
+        .Base64 => .Ok(base64_rows(query))
+        .Case => .Ok(case_rows(query))
+        .Message => .Ok([])
+    }
+}
+
+/// Projection for one edited query, with view.rs show()
+/// policy: empty input projects no rows, input over 64 KiB
+/// projects the single Edit Input error row, anything else
+/// runs the tool and projects its rows (or its error).
+pub fn project_query(tool: Tool, query: str, revision: u64) -> Projection needs { Chrono, std.sys.Clock } {
+    if query.is_empty() {
+        return project_result(.Ok([]), revision)
+    }
+    if query.len() > INPUT_LIMIT {
+        return project_result(.Err(LIMIT_ERROR), revision)
+    }
+    project_result(run_tool(tool, query), revision)
+}
+
+// Clipboard eligibility first, reusing each tool's own
+// acceptance helper before any rows are built for inputs
+// that will be refused. The bounded duplicate parse in the
+// cheap helpers is accepted over duplicating their policy.
+// JWT has no cheaper gate: its single run below is the
+// acceptance test. JSON checks only its leading character
+// here; its single run is the validity half.
+priv fn view_eligible(tool: Tool, text: str) -> bool needs { Chrono } {
+    match tool {
+        .Jwt => true
+        .Timestamp => accepts_timestamp(text)
+        .Url => accepts_url(text)
+        .Json => {
+            let t: str = trimmed(text)
+            t.starts_with("{") || t.starts_with("[") || t.starts_with("\"")
+        }
+        .Base64 => accepts_base64(text)
+        .Case => accepts_case(text)
+        .Message => false
+    }
+}
+
+/// The result of accepting automatic clipboard text: the
+/// query to insert verbatim plus the projection already
+/// computed from it, so the caller never parses twice.
+pub struct AutomaticInsert {
+    pub query: str
+    pub projection: Projection
+}
+
+/// Initial automatic clipboard insert, mirroring the view
+/// poll filter: nonempty, at most 64 KiB, and eligible.
+/// Ownership of the acquired text moves into the accepted
+/// result. Wipe the owned input on rejection.
+pub fn automatic_clipboard(tool: Tool, move text: str, revision: u64) -> Option<AutomaticInsert> needs { Chrono, std.sys.Clock } {
+    if text.is_empty() || text.len() > INPUT_LIMIT || !view_eligible(tool, text) {
+        std.text.zeroize(mut text)
+        return .None
+    }
+    match run_tool(tool, text) {
+        .Err(_) => {
+            std.text.zeroize(mut text)
+            .None
+        }
+        .Ok(rows) => .Some(AutomaticInsert { query: move text, projection: project_result(.Ok(rows), revision) })
+    }
+}
