@@ -1,0 +1,348 @@
+namespace sigil_aws
+
+// AWS SSO request and decoding, mirroring plugins/aws/src/provider.rs
+// (AwsSso): OIDC client registration, device authorization, and token
+// polling, plus Portal account/role listing. One request per call
+// through sigil_https.Transport (HTTPS only, no redirects, 10 s,
+// 8 MiB); no sync loop, retries, disk, or logging. Client secrets,
+// device codes, user codes, verification URLs with codes, and access
+// tokens stay in std.Redacted and are never put on disk or in a URL.
+
+pub struct ClientRegistration {
+    pub client_id: str
+    pub client_secret: std.Redacted<str>
+}
+
+pub struct DeviceAuth {
+    pub device_code: std.Redacted<str>
+    pub user_code: std.Redacted<str>
+    pub verification_uri: str
+    pub verification_uri_complete: std.Redacted<str>
+    pub expires_in_secs: u64
+    pub interval_secs: u64
+}
+
+pub enum TokenPoll {
+    Ready(std.Redacted<str>)
+    Pending
+    SlowDown
+}
+
+@derive(Eq)
+pub struct AccountPage {
+    pub accounts: Vec<Account>
+    pub next_token: Option<str>
+}
+
+@derive(Eq)
+pub struct RolePage {
+    pub role_names: Vec<str>
+    pub next_token: Option<str>
+}
+
+priv const TIMEOUT_SECS: u64 = 10u64
+
+/// 8 MiB, the Rust provider's response body limit.
+priv const BODY_LIMIT: u64 = 8388608u64
+
+priv const REGISTER_BODY: str = "{\"clientName\":\"Sigil\",\"clientType\":\"public\",\"scopes\":[\"sso:account:access\"]}"
+
+priv const TOKEN_GRANT: str = "urn:ietf:params:oauth:grant-type:device_code"
+
+// The verdict the status alone decides, as Rust decides before
+// reading the body. None means the body decides: a 200, a 400 whose
+// error code is read from the body, or status 0 (no response).
+priv fn status_verdict(status: u32) -> Option<Error> {
+    if status == 401u32 {
+        return .Some(.Unauthorized)
+    }
+    if status == 403u32 {
+        return .Some(.AccessDenied)
+    }
+    if status == 429u32 {
+        return .Some(.RateLimited)
+    }
+    if status == 200u32 || status == 400u32 || status == 0u32 {
+        return .None
+    }
+    .Some(.Http(status.to_u64()))
+}
+
+// A transport failure after headers arrived keeps the status
+// verdict; otherwise a body-read failure decides (Network) and an
+// over-limit body is Decode, as ureq's errors map in Rust. Invalid
+// auth is Unauthorized (the Rust portal header check), an invalid
+// request is Network.
+priv fn transport_failure(error: sigil_https.Error) -> Error {
+    match error {
+        .InvalidAuth => .Unauthorized
+        .InvalidRequest => .Network
+        .Transport { status, rate: _ } => match status_verdict(status) {
+            .Some(verdict) => verdict
+            .None => .Network
+        }
+        .Oversize { status, rate: _ } => match status_verdict(status) {
+            .Some(verdict) => verdict
+            .None => .Decode
+        }
+    }
+}
+
+priv fn parse_body(body: [u8]) -> Option<std.json.Value> {
+    match try std.text.from_utf8_slice(body) {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    match try std.json.Value.parse_bytes(body) {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None
+    }
+}
+
+priv fn text_at(root: std.json.Value, key: str) -> Option<str> {
+    let text: Option<str> = root.get_view(key).and_then({ move n => n.as_str() })
+    match text {
+        .Some(value) => if value.is_empty() { .None } else { .Some(value) }
+        .None => .None
+    }
+}
+
+// The Rust error_code: top-level "error", else "__type", with any
+// namespace prefix up to the last '#' or '.' stripped.
+priv fn error_code(root: std.json.Value) -> str {
+    let code: str = ""
+    match text_at(root, "error") {
+        .Some(value) => code = value
+        .None => match text_at(root, "__type") {
+            .Some(value) => code = value
+            .None => {}
+        }
+    }
+    let cut: u64 = 0u64
+    for i in 0..code.len() {
+        let byte: u8 = code.byte(i)
+        if byte == 35u8 || byte == 46u8 {
+            cut = i + 1u64
+        }
+    }
+    if cut == 0u64 { code } else { code[cut..code.len()].clone() }
+}
+
+priv fn bad_request(move doc: std.json.Value, poll: bool) -> Result<std.json.Value, Error> {
+    let code: str = error_code(doc)
+    if poll && (code == "authorization_pending" || code == "AuthorizationPendingException" || code == "slow_down" || code == "SlowDownException") {
+        return .Ok(doc)
+    }
+    if code == "access_denied" || code == "AccessDeniedException" {
+        return .Err(.AccessDenied)
+    }
+    if code == "expired_token" || code == "ExpiredTokenException" {
+        return .Err(.ExpiredToken)
+    }
+    if code == "invalid_client" || code == "unauthorized_client" || code == "UnauthorizedException" || code == "InvalidClientException" {
+        return .Err(.Unauthorized)
+    }
+    .Err(.Http(400u64))
+}
+
+// One completed response, in Rust order: status verdict, body read
+// (already size-limited by the transport), one JSON parse, then the
+// 400 error-code mapping.
+priv fn handle_response(status: u32, poll: bool, body: [u8]) -> Result<std.json.Value, Error> {
+    match status_verdict(status) {
+        .Some(verdict) => return .Err(verdict)
+        .None => {}
+    }
+    let .Some(doc) = parse_body(body) else { return .Err(.Decode) }
+    if status == 400u32 {
+        return bad_request(move doc, poll)
+    }
+    .Ok(doc)
+}
+
+priv fn send_result(result: Result<sigil_https.Response, sigil_https.Error>, poll: bool) -> Result<std.json.Value, Error> {
+    match result {
+        .Ok(response) => handle_response(response.status, poll, response.body.view_of())
+        .Err(error) => .Err(transport_failure(error))
+    }
+}
+
+// Both bases, or Decode when the region is not exactly its validated
+// form (the Rust bases gate). cn-* uses amazonaws.com.cn; every other
+// region, including us-gov-*, uses amazonaws.com.
+priv fn bases(reg: str) -> Result<(str, str), Error> {
+    let valid: bool = match validate_region(reg) {
+        .Ok(.Some(value)) => value == reg
+        _ => false
+    }
+    if !valid {
+        return .Err(.Decode)
+    }
+    let domain: str = if reg.starts_with("cn-") { "amazonaws.com.cn" } else { "amazonaws.com" }
+    .Ok(("https://oidc.$reg.$domain", "https://portal.sso.$reg.$domain"))
+}
+
+priv fn query_encode(value: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, value)
+    out
+}
+
+priv fn oidc_post(reg: str, path: str, payload: str, poll: bool, user_agent: str) -> Result<std.json.Value, Error> needs { sigil_https.Transport } {
+    let (oidc, _) = match bases(reg) {
+        .Ok(pair) => pair
+        .Err(error) => return .Err(error)
+    }
+    let result = sigil_https.post_json("$oidc/$path", user_agent, .None, payload, TIMEOUT_SECS, 0, BODY_LIMIT)
+    send_result(result, poll)
+}
+
+priv fn portal_get(reg: str, path: str, next_token: Option<str>, access_token: std.Redacted<str>, user_agent: str) -> Result<std.json.Value, Error> needs { sigil_https.Transport } {
+    let (_, portal) = match bases(reg) {
+        .Ok(pair) => pair
+        .Err(error) => return .Err(error)
+    }
+    let url: str = "$portal/assignment/${path}max_result=100"
+    match next_token {
+        .Some(token) => {
+            url.push("&next_token=")
+            url.push(query_encode(token))
+        }
+        .None => {}
+    }
+    let auth = sigil_https.Auth { name: "x-amz-sso_bearer_token", value: access_token.clone() }
+    let result = sigil_https.get(url, user_agent, .Some(auth), TIMEOUT_SECS, 0, BODY_LIMIT)
+    send_result(result, false)
+}
+
+priv fn required_text(root: std.json.Value, key: str) -> Result<str, Error> {
+    match text_at(root, key) {
+        .Some(value) => .Ok(value)
+        .None => .Err(.Decode)
+    }
+}
+
+priv fn next_token_of(root: std.json.Value) -> Result<Option<str>, Error> {
+    match root.get_view("nextToken") {
+        .None => .Ok(.None)
+        .Some(node) => {
+            if node.is_null() {
+                return .Ok(.None)
+            }
+            match node.as_str() {
+                .Some(value) => if value.is_empty() { .Ok(.None) } else { .Ok(.Some(value)) }
+                .None => .Err(.Decode)
+            }
+        }
+    }
+}
+
+// HTTPS with a host, checked on the parsed href: the Rust provider
+// accepts only an https verificationUriComplete with a host.
+priv fn https_with_host(text: str) -> bool {
+    let .Ok(url) = try std.url.parse(text) else { return false }
+    let href: str = url.href()
+    if !href.starts_with("https://") {
+        return false
+    }
+    let rest: str = href[8..href.len()].clone()
+    !rest.is_empty() && !rest.starts_with("/") && !rest.starts_with("?") && !rest.starts_with("#")
+}
+
+pub fn register_client(reg: str, user_agent: str) -> Result<ClientRegistration, Error> needs { sigil_https.Transport } {
+    let doc = oidc_post(reg, "client/register", REGISTER_BODY, false, user_agent)?
+    let root = doc
+    let client_id: str = required_text(root, "clientId")?
+    let client_secret: str = required_text(root, "clientSecret")?
+    .Ok(ClientRegistration { client_id: client_id, client_secret: std.Redacted.new(client_secret) })
+}
+
+pub fn start_device_authorization(reg: str, client: ClientRegistration, start_url: str, user_agent: str) -> Result<DeviceAuth, Error> needs { sigil_https.Transport } {
+    let payload: str = "{\"clientId\":${std.json.encode(client.client_id)},\"clientSecret\":${std.json.encode(std.Redacted.expose(client.client_secret))},\"startUrl\":${std.json.encode(start_url)}}"
+    let doc = oidc_post(reg, "device_authorization", payload, false, user_agent)?
+    let root = doc
+    let verification_uri_complete: str = required_text(root, "verificationUriComplete")?
+    if !https_with_host(verification_uri_complete) {
+        return .Err(.Decode)
+    }
+    let device_code: str = required_text(root, "deviceCode")?
+    let user_code: str = required_text(root, "userCode")?
+    let verification_uri: str = required_text(root, "verificationUri")?
+    let expires_in_secs: u64 = match root.get_view("expiresIn").and_then({ move n => n.as_u64() }) {
+        .Some(value) => value
+        .None => return .Err(.Decode)
+    }
+    let interval_secs: u64 = match root.get_view("interval") {
+        .None => 5u64
+        .Some(node) => {
+            if node.is_null() {
+                5u64
+            } else {
+                match node.as_u64() {
+                    .Some(value) => value
+                    .None => return .Err(.Decode)
+                }
+            }
+        }
+    }
+    .Ok(DeviceAuth {
+        device_code: std.Redacted.new(device_code),
+        user_code: std.Redacted.new(user_code),
+        verification_uri: verification_uri,
+        verification_uri_complete: std.Redacted.new(verification_uri_complete),
+        expires_in_secs: expires_in_secs,
+        interval_secs: interval_secs,
+    })
+}
+
+pub fn poll_token(reg: str, client: ClientRegistration, device_code: std.Redacted<str>, user_agent: str) -> Result<TokenPoll, Error> needs { sigil_https.Transport } {
+    let payload: str = "{\"clientId\":${std.json.encode(client.client_id)},\"clientSecret\":${std.json.encode(std.Redacted.expose(client.client_secret))},\"deviceCode\":${std.json.encode(std.Redacted.expose(device_code))},\"grantType\":${std.json.encode(TOKEN_GRANT)}}"
+    let doc = oidc_post(reg, "token", payload, true, user_agent)?
+    let root = doc
+    let code: str = error_code(root)
+    if code == "authorization_pending" || code == "AuthorizationPendingException" {
+        return .Ok(.Pending)
+    }
+    if code == "slow_down" || code == "SlowDownException" {
+        return .Ok(.SlowDown)
+    }
+    let access_token: str = required_text(root, "accessToken")?
+    .Ok(.Ready(std.Redacted.new(access_token)))
+}
+
+pub fn list_accounts(reg: str, access_token: std.Redacted<str>, next_token: Option<str>, user_agent: str) -> Result<AccountPage, Error> needs { sigil_https.Transport } {
+    let doc = portal_get(reg, "accounts?", next_token, access_token, user_agent)?
+    let root = doc
+    let .Some(list) = root.get_view("accountList") else { return .Err(.Decode) }
+    if !list.is_array() {
+        return .Err(.Decode)
+    }
+    let accounts: Vec<Account> = []
+    for i in 0..list.len() {
+        let .Some(node) = list.at_view(i) else { return .Err(.Decode) }
+        let account_id: str = required_text(node, "accountId")?
+        let account_name: str = required_text(node, "accountName")?
+        let email_address: str = match node.get_view("emailAddress").and_then({ move n => n.as_str() }) {
+            .Some(value) => value
+            .None => ""
+        }
+        accounts.push(Account { account_id: account_id, account_name: account_name, email_address: email_address })
+    }
+    .Ok(AccountPage { accounts: accounts, next_token: next_token_of(root)? })
+}
+
+pub fn list_account_roles(reg: str, access_token: std.Redacted<str>, account_id: str, next_token: Option<str>, user_agent: str) -> Result<RolePage, Error> needs { sigil_https.Transport } {
+    let path: str = "roles?account_id=${query_encode(account_id)}&"
+    let doc = portal_get(reg, path, next_token, access_token, user_agent)?
+    let root = doc
+    let .Some(list) = root.get_view("roleList") else { return .Err(.Decode) }
+    if !list.is_array() {
+        return .Err(.Decode)
+    }
+    let role_names: Vec<str> = []
+    for i in 0..list.len() {
+        let .Some(node) = list.at_view(i) else { return .Err(.Decode) }
+        role_names.push(required_text(node, "roleName")?)
+    }
+    .Ok(RolePage { role_names: role_names, next_token: next_token_of(root)? })
+}

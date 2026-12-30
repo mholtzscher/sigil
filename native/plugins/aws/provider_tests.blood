@@ -1,0 +1,339 @@
+namespace sigil_aws
+
+// Fake-transport tests only: a preset sigil_https.Transport records
+// each request and replies synthetically, mirroring the Rust
+// provider tests. No real network, credentials, profile, or display.
+
+@derive(Eq)
+priv struct AwsSeen {
+    pub calls: u64 = 0
+    pub method: u32 = 0
+    pub url: Vec<u8> = []
+    pub user_agent: Vec<u8> = []
+    pub auth_name: Vec<u8> = []
+    pub auth_value: Vec<u8> = []
+    pub payload: Vec<u8> = []
+    pub timeout_secs: u64 = 0
+    pub redirects: u32 = 0
+    pub body_limit: u64 = 0
+    pub code: i32 = 0
+    pub status: u32 = 200
+    pub rate: u32 = 0
+    pub reply_body: Vec<u8> = []
+}
+
+priv fn aws_copy_bytes(xs: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv layer FakeAwsTransport(move box: std.sync.Shared<std.sync.Mutex<AwsSeen>>): sigil_https.Transport {
+    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> sigil_https.Raw {
+        std.sync.Shared.with_mutex<AwsSeen, sigil_https.Raw>(box, |mut s: AwsSeen| {
+            s.calls += 1
+            s.method = method
+            s.url = aws_copy_bytes(url)
+            s.user_agent = aws_copy_bytes(user_agent)
+            s.auth_name = aws_copy_bytes(auth_name)
+            s.auth_value = aws_copy_bytes(auth_value)
+            s.payload = aws_copy_bytes(payload)
+            s.timeout_secs = timeout_secs
+            s.redirects = redirects
+            s.body_limit = body_limit
+            sigil_https.Raw { code: s.code, status: s.status, rate: s.rate, body: s.reply_body.clone() }
+        })
+    }
+}
+
+priv fn aws_fake_box() -> std.sync.Shared<std.sync.Mutex<AwsSeen>> {
+    std.sync.Shared.new_mutex<AwsSeen>(AwsSeen { calls: 0 })
+}
+
+priv fn aws_set_reply(box: std.sync.Shared<std.sync.Mutex<AwsSeen>>, code: i32, status: u32, body: str) {
+    std.sync.Shared.with_mutex<AwsSeen, ()>(box, |mut s: AwsSeen| {
+        s.code = code
+        s.status = status
+        s.rate = 0
+        s.reply_body = std.bytes.of_str(body)
+    })
+}
+
+priv fn aws_snapshot(box: std.sync.Shared<std.sync.Mutex<AwsSeen>>) -> AwsSeen {
+    std.sync.Shared.with_mutex<AwsSeen, AwsSeen>(box, |mut s: AwsSeen| s.clone())
+}
+
+priv fn aws_wire_text(xs: Vec<u8>) -> str {
+    match try std.text.from_utf8_slice(xs.view_of()) {
+        .Ok(text) => text
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn aws_client() -> ClientRegistration {
+    ClientRegistration { client_id: "cid-1", client_secret: std.Redacted.new("csecret-1") }
+}
+
+priv fn aws_token() -> std.Redacted<str> {
+    std.Redacted.new("atoken-1")
+}
+
+priv const UA: str = "sigil-test/0"
+
+
+priv fn reg_err(r: Result<ClientRegistration, Error>, want: Error) -> bool {
+    match r {
+        .Err(e) => e == want
+        .Ok(_) => false
+    }
+}
+
+priv fn auth_err(r: Result<DeviceAuth, Error>, want: Error) -> bool {
+    match r {
+        .Err(e) => e == want
+        .Ok(_) => false
+    }
+}
+
+priv fn poll_is(r: Result<TokenPoll, Error>, want: str) -> bool {
+    match r {
+        .Ok(.Pending) => want == "pending"
+        .Ok(.SlowDown) => want == "slow"
+        .Ok(.Ready(_)) => false
+        .Err(_) => false
+    }
+}
+
+priv fn poll_err(r: Result<TokenPoll, Error>, want: Error) -> bool {
+    match r {
+        .Err(e) => e == want
+        .Ok(_) => false
+    }
+}
+
+test "register_client posts the exact body and redacts the secret" {
+    let box = aws_fake_box()
+    let layer_box = box.share()
+    provide { FakeAwsTransport(move layer_box) } {
+        aws_set_reply(box, 0, 200, "{\"clientId\":\"cid-1\",\"clientSecret\":\"csecret-1\"}")
+        let r = register_client("us-east-1", UA)
+        match r {
+            .Ok(reg) => {
+                assert reg.client_id == "cid-1"
+                assert std.Redacted.eq_str(reg.client_secret, "csecret-1")
+            }
+            .Err(_) => assert false
+        }
+        let s = aws_snapshot(box)
+        assert s.calls == 1
+        assert s.method == 1
+        assert s.url == std.bytes.of_str("https://oidc.us-east-1.amazonaws.com/client/register")
+        assert s.payload == std.bytes.of_str("{\"clientName\":\"Sigil\",\"clientType\":\"public\",\"scopes\":[\"sso:account:access\"]}")
+        assert s.timeout_secs == 10
+        assert s.redirects == 0
+        assert s.body_limit == 8388608
+        assert s.auth_name.is_empty()
+        aws_set_reply(box, 0, 200, "{\"clientId\":\"cid-1\"}")
+        assert reg_err(register_client("us-east-1", UA), .Decode)
+        aws_set_reply(box, 0, 200, "{\"clientId\":\"\",\"clientSecret\":\"x\"}")
+        assert reg_err(register_client("us-east-1", UA), .Decode)
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "device authorization decodes intervals and rejects bad verification urls" {
+    let box = aws_fake_box()
+    let layer_box = box.share()
+    provide { FakeAwsTransport(move layer_box) } {
+        aws_set_reply(box, 0, 200, "{\"deviceCode\":\"dcode-1\",\"userCode\":\"CODE1\",\"verificationUri\":\"https://example.org/verify\",\"verificationUriComplete\":\"https://example.org/verify?code=CODE1\",\"expiresIn\":30}")
+        let r = start_device_authorization("us-east-1", aws_client(), "https://example.awsapps.com/start", UA)
+        match r {
+            .Ok(auth) => {
+                assert std.Redacted.eq_str(auth.device_code, "dcode-1")
+                assert std.Redacted.eq_str(auth.user_code, "CODE1")
+                assert auth.verification_uri == "https://example.org/verify"
+                assert std.Redacted.eq_str(auth.verification_uri_complete, "https://example.org/verify?code=CODE1")
+                assert auth.expires_in_secs == 30u64
+                assert auth.interval_secs == 5u64
+            }
+            .Err(_) => assert false
+        }
+        let s = aws_snapshot(box)
+        assert s.url == std.bytes.of_str("https://oidc.us-east-1.amazonaws.com/device_authorization")
+        assert s.payload == std.bytes.of_str("{\"clientId\":\"cid-1\",\"clientSecret\":\"csecret-1\",\"startUrl\":\"https://example.awsapps.com/start\"}")
+        aws_set_reply(box, 0, 200, "{\"deviceCode\":\"d\",\"userCode\":\"U\",\"verificationUri\":\"https://example.org/v\",\"verificationUriComplete\":\"https://example.org/v?c=U\",\"expiresIn\":30,\"interval\":2}")
+        match start_device_authorization("us-east-1", aws_client(), "https://example.awsapps.com/start", UA) {
+            .Ok(auth) => assert auth.interval_secs == 2u64
+            .Err(_) => assert false
+        }
+        aws_set_reply(box, 0, 200, "{\"deviceCode\":\"d\",\"userCode\":\"U\",\"verificationUri\":\"https://example.org/v\",\"verificationUriComplete\":\"https://example.org/v?c=U\",\"expiresIn\":30,\"interval\":null}")
+        match start_device_authorization("us-east-1", aws_client(), "https://example.awsapps.com/start", UA) {
+            .Ok(auth) => assert auth.interval_secs == 5u64
+            .Err(_) => assert false
+        }
+        aws_set_reply(box, 0, 200, "{\"deviceCode\":\"d\",\"userCode\":\"U\",\"verificationUri\":\"https://example.org/v\",\"verificationUriComplete\":\"http://example.org/v?c=U\",\"expiresIn\":30}")
+        assert auth_err(start_device_authorization("us-east-1", aws_client(), "https://example.awsapps.com/start", UA), .Decode)
+        aws_set_reply(box, 0, 200, "{\"deviceCode\":\"d\",\"userCode\":\"U\",\"verificationUri\":\"https://example.org/v\",\"verificationUriComplete\":\"https://example.org/v?c=U\"}")
+        assert auth_err(start_device_authorization("us-east-1", aws_client(), "https://example.awsapps.com/start", UA), .Decode)
+        aws_set_reply(box, 0, 200, "{\"deviceCode\":\"d\",\"userCode\":\"U\",\"verificationUri\":\"https://example.org/v\",\"verificationUriComplete\":\"https://example.org/v?c=U\",\"expiresIn\":30,\"interval\":\"2\"}")
+        assert auth_err(start_device_authorization("us-east-1", aws_client(), "https://example.awsapps.com/start", UA), .Decode)
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "poll_token maps pending slow-down ready and 400 codes" {
+    let box = aws_fake_box()
+    let layer_box = box.share()
+    provide { FakeAwsTransport(move layer_box) } {
+        aws_set_reply(box, 0, 400, "{\"error\":\"authorization_pending\"}")
+        assert poll_is(poll_token("us-east-1", aws_client(), std.Redacted.new("dcode-1"), UA), "pending")
+        let s = aws_snapshot(box)
+        assert s.url == std.bytes.of_str("https://oidc.us-east-1.amazonaws.com/token")
+        assert s.payload == std.bytes.of_str("{\"clientId\":\"cid-1\",\"clientSecret\":\"csecret-1\",\"deviceCode\":\"dcode-1\",\"grantType\":\"urn:ietf:params:oauth:grant-type:device_code\"}")
+        aws_set_reply(box, 0, 400, "{\"__type\":\"SlowDownException\"}")
+        assert poll_is(poll_token("us-east-1", aws_client(), std.Redacted.new("dcode-1"), UA), "slow")
+        aws_set_reply(box, 0, 200, "{\"accessToken\":\"atoken-1\"}")
+        match poll_token("us-east-1", aws_client(), std.Redacted.new("dcode-1"), UA) {
+            .Ok(.Ready(tok)) => assert std.Redacted.eq_str(tok, "atoken-1")
+            _ => assert false
+        }
+        aws_set_reply(box, 0, 200, "{}")
+        assert poll_err(poll_token("us-east-1", aws_client(), std.Redacted.new("dcode-1"), UA), .Decode)
+        aws_set_reply(box, 0, 400, "{\"error\":\"access_denied\"}")
+        assert poll_err(poll_token("us-east-1", aws_client(), std.Redacted.new("dcode-1"), UA), .AccessDenied)
+        aws_set_reply(box, 0, 400, "{\"error\":\"expired_token\"}")
+        assert poll_err(poll_token("us-east-1", aws_client(), std.Redacted.new("dcode-1"), UA), .ExpiredToken)
+        aws_set_reply(box, 0, 400, "{\"__type\":\"com.amazonaws.sso#InvalidClientException\"}")
+        assert poll_err(poll_token("us-east-1", aws_client(), std.Redacted.new("dcode-1"), UA), .Unauthorized)
+        aws_set_reply(box, 0, 400, "{\"error\":\"something_else\"}")
+        assert poll_err(poll_token("us-east-1", aws_client(), std.Redacted.new("dcode-1"), UA), .Http(400u64))
+        aws_set_reply(box, 0, 400, "not json")
+        assert poll_err(poll_token("us-east-1", aws_client(), std.Redacted.new("dcode-1"), UA), .Decode)
+        aws_set_reply(box, 0, 400, "{\"error\":\"authorization_pending\"}")
+        assert reg_err(register_client("us-east-1", UA), .Http(400u64))
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "accounts and roles use the portal host auth header and encoded queries" {
+    let box = aws_fake_box()
+    let layer_box = box.share()
+    provide { FakeAwsTransport(move layer_box) } {
+        aws_set_reply(box, 0, 200, "{\"accountList\":[{\"accountId\":\"111\",\"accountName\":\"Prod\",\"emailAddress\":\"a@example.org\"},{\"accountId\":\"222\",\"accountName\":\"Dev\",\"emailAddress\":null}],\"nextToken\":\"tok+1 x\"}")
+        let r = list_accounts("us-east-1", aws_token(), .None, UA)
+        assert r == .Ok(AccountPage {
+            accounts: [
+                Account { account_id: "111", account_name: "Prod", email_address: "a@example.org" }
+                Account { account_id: "222", account_name: "Dev", email_address: "" }
+            ],
+            next_token: .Some("tok+1 x"),
+        })
+        let s = aws_snapshot(box)
+        assert s.method == 0
+        assert s.url == std.bytes.of_str("https://portal.sso.us-east-1.amazonaws.com/assignment/accounts?max_result=100")
+        assert s.auth_name == std.bytes.of_str("x-amz-sso_bearer_token")
+        assert s.auth_value == std.bytes.of_str("atoken-1")
+        assert s.payload.is_empty()
+        assert !aws_wire_text(s.url).contains("atoken-1")
+        aws_set_reply(box, 0, 200, "{\"accountList\":[],\"nextToken\":\"\"}")
+        let page = list_accounts("us-east-1", aws_token(), .Some("a+b c&d"), UA)
+        assert page == .Ok(AccountPage { accounts: [], next_token: .None })
+        assert aws_wire_text(aws_snapshot(box).url.clone()) == "https://portal.sso.us-east-1.amazonaws.com/assignment/accounts?max_result=100&next_token=a%2Bb%20c%26d"
+        aws_set_reply(box, 0, 200, "{\"roleList\":[{\"roleName\":\"Admin\"},{\"roleName\":\"ReadOnly\"}],\"nextToken\":null}")
+        let roles = list_account_roles("us-gov-west-1", aws_token(), "1+2&3", .None, UA)
+        assert roles == .Ok(RolePage { role_names: ["Admin", "ReadOnly"], next_token: .None })
+        assert aws_wire_text(aws_snapshot(box).url.clone()) == "https://portal.sso.us-gov-west-1.amazonaws.com/assignment/roles?account_id=1%2B2%263&max_result=100"
+        aws_set_reply(box, 0, 200, "{\"accountList\":[{\"accountId\":\"1\"}]}")
+        assert list_accounts("us-east-1", aws_token(), .None, UA) == .Err(.Decode)
+        aws_set_reply(box, 0, 200, "{\"accountList\":[],\"nextToken\":7}")
+        assert list_accounts("us-east-1", aws_token(), .None, UA) == .Err(.Decode)
+        aws_set_reply(box, 0, 200, "{\"roleList\":[{}]}")
+        assert list_account_roles("us-east-1", aws_token(), "1", .None, UA) == .Err(.Decode)
+        aws_set_reply(box, 0, 200, "{\"accountList\":{}}")
+        assert list_accounts("us-east-1", aws_token(), .None, UA) == .Err(.Decode)
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "status decides before decoding and only 200 or 400 reach the body" {
+    let box = aws_fake_box()
+    let layer_box = box.share()
+    provide { FakeAwsTransport(move layer_box) } {
+        let valid: str = "{\"clientId\":\"cid\",\"clientSecret\":\"sec\"}"
+        aws_set_reply(box, 0, 401, valid)
+        assert reg_err(register_client("us-east-1", UA), .Unauthorized)
+        aws_set_reply(box, 0, 403, valid)
+        assert reg_err(register_client("us-east-1", UA), .AccessDenied)
+        aws_set_reply(box, 0, 429, valid)
+        assert reg_err(register_client("us-east-1", UA), .RateLimited)
+        aws_set_reply(box, 0, 500, "not json")
+        assert reg_err(register_client("us-east-1", UA), .Http(500u64))
+        aws_set_reply(box, 0, 302, valid)
+        assert reg_err(register_client("us-east-1", UA), .Http(302u64))
+        aws_set_reply(box, 0, 201, valid)
+        assert reg_err(register_client("us-east-1", UA), .Http(201u64))
+        aws_set_reply(box, 0, 200, "not json")
+        assert reg_err(register_client("us-east-1", UA), .Decode)
+        assert aws_snapshot(box).calls == 7
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "transport failures keep status verdicts including oversize" {
+    let box = aws_fake_box()
+    let layer_box = box.share()
+    provide { FakeAwsTransport(move layer_box) } {
+        aws_set_reply(box, 3, 401, "")
+        assert reg_err(register_client("us-east-1", UA), .Unauthorized)
+        aws_set_reply(box, 3, 403, "")
+        assert reg_err(register_client("us-east-1", UA), .AccessDenied)
+        aws_set_reply(box, 3, 200, "")
+        assert reg_err(register_client("us-east-1", UA), .Network)
+        aws_set_reply(box, 3, 0, "")
+        assert reg_err(register_client("us-east-1", UA), .Network)
+        aws_set_reply(box, 3, 400, "")
+        assert reg_err(register_client("us-east-1", UA), .Network)
+        aws_set_reply(box, 4, 500, "")
+        assert reg_err(register_client("us-east-1", UA), .Http(500u64))
+        aws_set_reply(box, 4, 429, "")
+        assert reg_err(register_client("us-east-1", UA), .RateLimited)
+        aws_set_reply(box, 4, 200, "")
+        assert reg_err(register_client("us-east-1", UA), .Decode)
+        aws_set_reply(box, 4, 0, "")
+        assert reg_err(register_client("us-east-1", UA), .Decode)
+        aws_set_reply(box, 4, 400, "")
+        assert reg_err(register_client("us-east-1", UA), .Decode)
+        aws_set_reply(box, 2, 0, "")
+        assert reg_err(register_client("us-east-1", UA), .Unauthorized)
+        aws_set_reply(box, 1, 0, "")
+        assert reg_err(register_client("us-east-1", UA), .Network)
+        assert aws_snapshot(box).calls == 12
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "region gate and china domains happen before any request" {
+    let box = aws_fake_box()
+    let layer_box = box.share()
+    provide { FakeAwsTransport(move layer_box) } {
+        aws_set_reply(box, 0, 200, "{\"clientId\":\"cid\",\"clientSecret\":\"sec\"}")
+        assert reg_err(register_client("BAD", UA), .Decode)
+        assert reg_err(register_client("us-east-1 ", UA), .Decode)
+        assert reg_err(register_client("", UA), .Decode)
+        assert aws_snapshot(box).calls == 0
+        match register_client("cn-north-1", UA) {
+            .Ok(_) => {}
+            .Err(_) => assert false
+        }
+        assert aws_wire_text(aws_snapshot(box).url.clone()) == "https://oidc.cn-north-1.amazonaws.com.cn/client/register"
+        aws_set_reply(box, 0, 400, "{\"error\":\"access_denied\"}")
+        assert poll_err(poll_token("cn-north-1", aws_client(), std.Redacted.new("d"), UA), .AccessDenied)
+        assert aws_wire_text(aws_snapshot(box).url.clone()) == "https://oidc.cn-north-1.amazonaws.com.cn/token"
+    }
+    std.sync.Shared.release_mutex(move box)
+}
