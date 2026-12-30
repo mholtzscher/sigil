@@ -2,12 +2,6 @@
 set -euo pipefail
 umask 077
 
-script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-[[ -f $script_dir/blood-mode.sh ]] || { echo 'Missing blood-mode.sh helper' >&2; exit 1; }
-blood_macos=0
-# shellcheck source=/dev/null
-. "$script_dir/blood-mode.sh"
-
 fail() {
   printf '%s\n' "$*" >&2
   exit 1
@@ -52,9 +46,10 @@ check_bundle_layout() {
   [[ -z $(find "$candidate" -type f ! -path "$candidate/Contents/MacOS/sigil" -perm +111 -print) ]] || fail 'Bundle contains an executable file other than Contents/MacOS/sigil'
   while IFS= read -r -d '' file; do
     [[ $file == "$candidate/Contents/MacOS/sigil" ]] && continue
-    magic=$(head -c 4 "$file" | od -An -tx1 -v | tr -d '[:space:]')
-    case $magic in
-      cffaedfe|feedfacf|cefaedfe|feedface|cafebabe|cafebabf|213c6172|7f454c46|2321*)
+    # Hex of the first 262 bytes: leading signature at chars 0-7, tar "ustar" (bytes 257-261) at chars 514-523.
+    magic=$(head -c 262 "$file" | od -An -tx1 -v | tr -d '[:space:]')
+    case ${magic:0:8}:${magic:514:10} in
+      cffaedfe:*|feedfacf:*|cefaedfe:*|feedface:*|cafebabe:*|cafebabf:*|213c6172:*|7f454c46:*|2321*:*|504b0304:*|504b0506:*|504b0708:*|1f8b08??:*|fd377a58:*|28b52ffd:*|*:7573746172)
         fail "Bundle contains a Mach-O or archive file other than Contents/MacOS/sigil: ${file#"$candidate"/}" ;;
     esac
   done < <(find "$candidate" -type f -print0)
@@ -109,6 +104,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+[[ -f $script_dir/blood-mode.sh ]] || { echo 'Missing blood-mode.sh helper' >&2; exit 1; }
+blood_macos=0
+# shellcheck source=/dev/null
+. "$script_dir/blood-mode.sh"
 entitlements_file="$script_dir/Sigil.entitlements.plist"
 inventory_file="$script_dir/macos-resources.txt"
 
