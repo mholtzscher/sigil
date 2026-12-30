@@ -1,0 +1,80 @@
+namespace sigil
+
+// Bounded preview decode for clipboard images: encoded bytes and decoded
+// rasters are capped before allocation, only PNG/JPEG are accepted, and
+// the result fits the presentation edge (96 thumbnail, 1024 display)
+// without upscaling. Url sources are never fetched here.
+
+priv const PREVIEW_MAX_BYTES: u64 = 25 * 1024 * 1024
+priv const PREVIEW_MAX_PIXELS: u64 = 16_777_216
+priv const PREVIEW_MAX_DIM: u64 = 16_384
+priv const PREVIEW_MAX_EDGE: u64 = 1024
+
+priv fn preview_caps() -> image.Caps {
+    let caps: image.Caps = image.Caps.default()
+    caps.max_pixels = PREVIEW_MAX_PIXELS
+    caps
+}
+
+priv fn preview_target(w: u64, h: u64, max_edge: u64) -> (u32, u32) {
+    let eff: u64 = std.num.min<u64>(max_edge, PREVIEW_MAX_EDGE)
+    if w <= eff && h <= eff {
+        return (w.to_u32(), h.to_u32())
+    }
+    if w >= h {
+        let th: u64 = std.num.max<u64>(1u64, h * eff / w)
+        return (eff.to_u32(), th.to_u32())
+    }
+    let tw: u64 = std.num.max<u64>(1u64, w * eff / h)
+    (tw.to_u32(), eff.to_u32())
+}
+
+priv fn decode_preview_bytes(bytes: [u8], max_edge: u64) -> Option<image.Image> {
+    if max_edge == 0 || bytes.len() == 0 || bytes.len() > PREVIEW_MAX_BYTES {
+        return .None
+    }
+    let caps: image.Caps = preview_caps()
+    let header: image.Header = match try image.inspect(bytes, caps) {
+        .Ok(h) => h
+        .Err(_) => return .None
+    }
+    match header.format {
+        .Png => {}
+        .Jpeg => {}
+        _ => return .None
+    }
+    let w: u64 = header.w.to_u64()
+    let h: u64 = header.h.to_u64()
+    if w == 0 || h == 0 || w > PREVIEW_MAX_DIM || h > PREVIEW_MAX_DIM {
+        return .None
+    }
+    let img: image.Image = match try image.decode(bytes, caps) {
+        .Ok(i) => i
+        .Err(_) => return .None
+    }
+    let (tw, th) = preview_target(w, h, max_edge)
+    if tw == header.w && th == header.h {
+        return .Some(img)
+    }
+    match try image.resize_with_cap(img, tw, th, PREVIEW_MAX_EDGE * PREVIEW_MAX_EDGE) {
+        .Ok(r) => .Some(r)
+        .Err(_) => .None
+    }
+}
+
+priv fn decode_preview_image(src: sigil_core.launcher.ImageSrc, max_edge: u64) -> Option<image.Image> needs { std.sys.Fs } {
+    match src {
+        .Url(_) => .None
+        .File(path) => {
+            if !path.starts_with("/") {
+                return .None
+            }
+            let bytes: std.bytes.Bytes = match try std.sys.Fs.read_regular_bounded(path, PREVIEW_MAX_BYTES) {
+                .Ok(b) => b
+                .Err(_) => return .None
+            }
+            decode_preview_bytes(bytes.view_of(), max_edge)
+        }
+        .Bytes { data, .. } => decode_preview_bytes(data.view_of(), max_edge)
+    }
+}
