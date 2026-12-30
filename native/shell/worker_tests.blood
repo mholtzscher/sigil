@@ -12,6 +12,8 @@ priv fn worker_describe(move reply: Option<WorkerReply>) -> (u64, Vec<str>, bool
         .Some(.CatalogChanged) => (0u64, [], false, true)
         .Some(.SetAppsDone { .. }) => (u64.MAX, [], false, false)
         .Some(.SetProviderDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.SetCalendarDone { .. }) => (u64.MAX, [], false, false)
+        .Some(.PanelShownDone { .. }) => (u64.MAX, [], false, false)
         .Some(.GithubLoaded { .. }) => (u64.MAX, [], false, false)
         .Some(.AwsCatalog { .. }) => (u64.MAX, [], false, false)
         .Some(.GifDiskDone { .. }) => (u64.MAX, [], false, false)
@@ -29,6 +31,13 @@ priv fn worker_recv(replies: std.sync.Channel<WorkerReply>) -> Option<WorkerRepl
 priv fn worker_ack(replies: std.sync.Channel<WorkerReply>) -> Option<(Option<sigil_core.launcher.Host>, bool)> {
     match worker_recv(replies) {
         .Some(.SetAppsDone { retired, failed }) => .Some((retired, failed)),
+        _ => .None
+    }
+}
+
+priv fn worker_calendar_ack(replies: std.sync.Channel<WorkerReply>) -> Option<(Option<sigil_core.launcher.Host>, bool)> {
+    match worker_recv(replies) {
+        .Some(.SetCalendarDone { ready, failed }) => .Some((ready, failed)),
         _ => .None
     }
 }
@@ -560,6 +569,66 @@ test "worker clipboard changed with no subscriber is silent and leaves search in
             assert after.1 == ["Foo"]
             assert !after.2
             assert !after.3
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "worker calendar toggle and panel shown each ack exactly once" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo } {
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetCalendar { enabled: true })
+            let ack1 = worker_calendar_ack(replies)
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.PanelShown)
+            let shown1 = worker_recv(replies)
+            if std.os.macos() {
+                let .Some((ready1, failed1)) = ack1 else { assert false; return }
+                assert !failed1
+                let .Some(host1) = ready1 else { assert false; return }
+                assert sigil_core.launcher.Host.plugin(host1) == "calendar"
+                match move shown1 {
+                    .Some(.PanelShownDone { recipients }) => {
+                        assert recipients.len() == 1u64
+                        assert recipients[0u64] == host1
+                    }
+                    _ => assert false,
+                }
+                assert worker_no_extra(replies)
+                let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetCalendar { enabled: true })
+                let ack2 = worker_calendar_ack(replies)
+                let .Some((ready2, failed2)) = ack2 else { assert false; return }
+                assert !failed2
+                assert ready2 == .Some(host1.clone())
+                let _s4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetCalendar { enabled: false })
+                let ack3 = worker_calendar_ack(replies)
+                let .Some((ready3, failed3)) = ack3 else { assert false; return }
+                assert ready3.is_none()
+                assert !failed3
+                let _s5: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.PanelShown)
+                match worker_recv(replies) {
+                    .Some(.PanelShownDone { recipients }) => assert recipients.is_empty(),
+                    _ => assert false,
+                }
+            } else {
+                let .Some((ready1, failed1)) = ack1 else { assert false; return }
+                assert ready1.is_none()
+                assert failed1
+                match move shown1 {
+                    .Some(.PanelShownDone { recipients }) => assert recipients.is_empty(),
+                    _ => assert false,
+                }
+            }
             assert worker_no_extra(replies)
             let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
             std.tasks.Task.join_ok(move worker)

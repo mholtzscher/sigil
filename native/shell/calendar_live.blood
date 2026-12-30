@@ -1,0 +1,265 @@
+namespace sigil
+
+// Live Calendar runner: reconciles the Panel's plain calendar
+// intent (desired/known bits, reminder lead, one explicit opt-in
+// fact) against the installed CalendarState on the live turn.
+// Registration changes travel only as WorkerRequest.SetCalendar
+// through the single registry_loop; reads run in the serial
+// calendar_loop fork. This file is the only live-turn place that
+// needs sigil_host.Calendar, so Settings/boot callers stay pure
+// Panel-data setters and never propagate that need. No path here
+// prompts except the one explicit opt-in fact, consumed exactly
+// once after its Ready ack installs the exact host.
+
+priv fn calendar_desire(mut s: Panel, enabled: bool, lead: Option<u64>) {
+    s.calendar_lead = lead
+    s.calendar_desired = enabled && std.os.macos()
+    if !s.calendar_desired {
+        s.calendar_opt_in = false
+    }
+}
+
+// Fail-closed intent reset for a refused reload (stale session,
+// malformed or invalid calendar config): desired off, opt-in
+// cancelled. The turn below stops the exact host, cancels queued
+// reads and clears the root in the same iteration.
+priv fn calendar_disarm_data(mut s: Panel) {
+    s.calendar_desired = false
+    s.calendar_opt_in = false
+}
+
+priv fn calendar_sync_prefs(mut s: Panel) -> bool {
+    let access: sigil_calendar.Access = s.calendar.access()
+    let taken: Option<Preferences> = std.mem.replace(mut s.preferences, .None)
+    let changed: bool = false
+    match move taken {
+        .Some(p) => {
+            if p.calendar_access != access {
+                p.calendar_access = access
+                changed = true
+            }
+            s.preferences = .Some(p)
+        }
+        .None => {}
+    }
+    changed
+}
+
+// Consume one SetCalendarDone in FIFO order: both counts drop per
+// receipt, and only the last outstanding ack stages its outcome.
+// Superseded receipts stage nothing, so a stale enable can never
+// resurrect a superseded disable (or vice versa).
+priv fn calendar_note_ack(mut s: Panel, move ready: Option<sigil_core.launcher.Host>, failed: bool) {
+    reply_received(mut s)
+    if s.calendar_pending > 0u64 {
+        s.calendar_pending -= 1u64
+    }
+    if s.calendar_pending == 0u64 {
+        s.calendar_ack = .Some(CalendarAck { ready: ready, failed: failed })
+    }
+}
+
+// Stop only the exact installed host: a pending prompt cancels,
+// queued reads cancel through the serial worker, the snapshot
+// clears and the root prefix drops immediately, before any ack.
+priv fn calendar_disarm_host(mut s: Panel, sink: std.sync.Sink<CalendarJob>) -> bool needs { sigil_host.Calendar } {
+    let .Some(host) = s.calendar.host() else { return false }
+    let stopped: bool = s.calendar.stop(host)
+    if stopped {
+        let _sent: std.Result<(), std.sync.SendError<CalendarJob>> = sink.send(.Cancel)
+        project_calendar(mut s)
+    }
+    stopped
+}
+
+// One real PanelShown dispatch outcome: act only for the exact
+// installed recipient (CalendarState.show rechecks access before
+// anything cached is presented); every other recipient is ignored
+// with no provider call at all.
+priv fn calendar_apply_shown(mut s: Panel, move recipients: Vec<sigil_core.launcher.Host>, sink: std.sync.Sink<CalendarJob>) -> (bool, bool) needs { sigil_host.Calendar } {
+    reply_received(mut s)
+    let changed: bool = false
+    let settings_changed: bool = false
+    let acted: bool = false
+    for i in 0..recipients.len() {
+        let recipient: sigil_core.launcher.Host = recipients[i].clone()
+        let installed: bool = match s.calendar.host() {
+            .Some(h) => h == recipient,
+            .None => false,
+        }
+        if installed && s.calendar_desired {
+            let before_access: sigil_calendar.Access = s.calendar.access()
+            let before_len: u64 = s.calendar.meetings_view().len()
+            let _shown: bool = s.calendar.show(sink)
+            if s.calendar.access() != before_access || s.calendar.meetings_view().len() != before_len {
+                project_calendar(mut s)
+                changed = true
+            }
+            acted = true
+        }
+    }
+    if acted && calendar_sync_prefs(mut s) {
+        settings_changed = true
+    }
+    (changed, settings_changed)
+}
+
+// Drain serial-worker replies: only the exact host + outstanding
+// ticket installs (CalendarState.accept rechecks access first).
+// Every accepted reply projects and reports changed, even a
+// same-count rename or reorder whose access/length look unchanged
+// from outside; stale replies change nothing. Preferences sync is
+// the caller's single end-of-turn step, not per reply.
+priv fn calendar_drain(mut s: Panel, replies: std.sync.Channel<CalendarReply>) -> bool needs { sigil_host.Calendar } {
+    let changed: bool = false
+    let draining: bool = true
+    while draining {
+        match replies.try_recv() {
+            .Ok(reply) => {
+                if s.calendar.accept(move reply) {
+                    project_calendar(mut s)
+                    changed = true
+                }
+            }
+            .Err(_) => {
+                draining = false
+            }
+        }
+    }
+    changed
+}
+
+priv fn calendar_projected(s: Panel) -> (sigil_calendar.Access, u64) {
+    (s.calendar.access(), s.calendar.meetings_view().len())
+}
+
+priv fn calendar_project_if_changed(mut s: Panel, before: (sigil_calendar.Access, u64)) -> bool {
+    if calendar_projected(s) != before {
+        project_calendar(mut s)
+        return true
+    }
+    false
+}
+// Shutdown disarm: stop the exact host (cancelling any pending
+// prompt without waiting on it) and cancel queued reads. The
+// caller then sends .Stop, joins the serial fork and frees the
+// channels.
+priv fn calendar_shutdown(mut s: Panel, sink: std.sync.Sink<CalendarJob>) needs { sigil_host.Calendar } {
+    let _stopped: bool = calendar_disarm_host(mut s, sink)
+}
+
+// One live-turn reconcile, in safe order: when undesired, reject
+// any staged ack and disarm the exact host BEFORE draining (so a
+// queued stale reply can neither install nor reach the provider),
+// then drain read replies, consume a still-desired staged ack,
+// send only a necessary SetCalendar toggle, and run the one
+// opt-in prompt (or poll it) plus the 60-second tick. Projection
+// and Preferences sync happen once at the end, from a single
+// before/after snapshot comparison covering install, prompt
+// completion and a tick whose job send failed (closed sink).
+// Returns (launcher_changed, settings_changed); idle is false.
+priv fn calendar_turn(mut s: Panel, worker_sink: std.sync.Sink<WorkerRequest>, sink: std.sync.Sink<CalendarJob>, replies: std.sync.Channel<CalendarReply>, now_ns: u64) -> (bool, bool) needs { sigil_host.Calendar } {
+    let changed: bool = false
+    let settings_changed: bool = false
+    if !s.calendar_desired {
+        s.calendar_opt_in = false
+        let _discarded: Option<CalendarAck> = std.mem.replace(mut s.calendar_ack, .None)
+        if calendar_disarm_host(mut s, sink) {
+            changed = true
+        }
+    }
+    if calendar_drain(mut s, replies) {
+        changed = true
+    }
+    let before: (sigil_calendar.Access, u64) = calendar_projected(s)
+    if s.calendar_desired {
+        let staged: Option<CalendarAck> = std.mem.replace(mut s.calendar_ack, .None)
+        match move staged {
+            .Some(ack) => {
+                if ack.failed {
+                    s.calendar_desired = false
+                    s.calendar_known = false
+                    s.calendar_opt_in = false
+                    if calendar_disarm_host(mut s, sink) {
+                        changed = true
+                    }
+                    set_prefs_error(mut s, "calendar", "Could not update the Calendar plugin")
+                    settings_changed = true
+                } else {
+                    match move ack.ready {
+                        .Some(host) => {
+                            let _installed: bool = s.calendar.install(host, sink, now_ns)
+                        }
+                        .None => {
+                            if calendar_disarm_host(mut s, sink) {
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    if s.calendar_desired != s.calendar_known {
+        match worker_sink.send(.SetCalendar { enabled: s.calendar_desired }) {
+            .Ok(()) => {
+                s.calendar_known = s.calendar_desired
+                s.calendar_pending += 1u64
+                s.expected_replies += 1u64
+                changed = true
+            }
+            .Err(_) => {
+                s.calendar_desired = false
+                s.calendar_known = false
+                s.calendar_opt_in = false
+                if calendar_disarm_host(mut s, sink) {
+                    changed = true
+                }
+                set_prefs_error(mut s, "calendar", "Could not update the Calendar plugin")
+                settings_changed = true
+            }
+        }
+    }
+    if s.calendar_desired {
+        let installed: Option<sigil_core.launcher.Host> = s.calendar.host()
+        match move installed {
+            .Some(host) => {
+                if s.calendar.prompt() is .Pending(_) {
+                    let _polled: CalendarPrompt = s.calendar.poll_access(host, sink)
+                } else if s.calendar_opt_in {
+                    // The one explicit opt-in fact, consumed here
+                    // and only here: request_access itself decides
+                    // whether a prompt actually runs (never when
+                    // already decided), and a pending attempt
+                    // polls above on later turns.
+                    s.calendar_opt_in = false
+                    if s.calendar.prompt() is .NotRequested {
+                        let _requested: CalendarPrompt = s.calendar.request_access(host, sink)
+                    }
+                }
+                match s.calendar.due_ns() {
+                    .Some(due) => {
+                        if now_ns >= due {
+                            // tick advances the deadline and
+                            // coalesces into any in-flight read; a
+                            // failed job send (closed sink) clears
+                            // the snapshot, caught by the single
+                            // comparison below.
+                            let _queued: bool = s.calendar.tick(sink, now_ns)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if calendar_project_if_changed(mut s, before) {
+        changed = true
+    }
+    if calendar_sync_prefs(mut s) {
+        settings_changed = true
+    }
+    (changed, settings_changed)
+}

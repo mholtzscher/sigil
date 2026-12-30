@@ -45,6 +45,13 @@ priv fn open_settings(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, login: Log
         s.capture_disarm()
     }
     let valid: Option<Config> = if cfg.errors.is_empty() && !stale { .Some(cfg.clone()) } else { .None }
+    // A refused reload (stale session, malformed config, or an
+    // invalid calendar section) disarms Calendar intent here even
+    // though no valid config reaches reconciliation: the live
+    // turn stops the exact host and clears its rows this turn.
+    if valid.is_none() {
+        calendar_disarm_data(mut s)
+    }
     // Successful reload: mark enabled-account reads before the
     // caller applies this config (fail closed on a stale session).
     match valid {
@@ -56,6 +63,7 @@ priv fn open_settings(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, login: Log
         .None => ""
     }
     let prefs: Preferences = Preferences.new(cfg, shell_manifests(), root, SystemToggles { streamer: s.streamer, login: login.enabled() })
+    prefs.calendar_access = s.calendar.access()
     if stale {
         prefs.error = .Some(FieldError { key: "settings", message: "Settings save unavailable" })
     }
@@ -481,6 +489,11 @@ priv fn apply_config(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.s
     }
     gif_reconcile(mut s, mut r, sink, cfg)
     configure_aws(mut s, mut r, sink, cfg)
+    // Calendar intent is Panel data only: desired + reminder lead
+    // move here (a disable clears any pending opt-in; unrelated
+    // edits preserve it), and the live turn sends only a necessary
+    // SetCalendar toggle. No access is ever requested here.
+    calendar_desire(mut s, cfg.enabled("calendar") && cfg.section_errors.lookup("calendar").is_none(), cfg.calendar_reminder_seconds)
     s.capture_reconcile(cfg, shell_manifests().view_of(), r.now_ns())
     enroll_refresh(mut s)
 }
@@ -518,11 +531,20 @@ priv fn apply_edit(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.syn
             match file {
                 .Some(f) if current => {
                     let prior_cfg: Config = p.config.clone()
-                    let ok: bool = save_preference(mut p, mut s.bindings, f, intent)
+                    let calendar_opt_in: bool = false
+                    let ok: bool = save_preference_with_opt_in(mut p, mut s.bindings, f, intent, mut calendar_opt_in)
                     if ok {
                         let cfg_now: Config = p.config.clone()
                         s.mark_newly_enabled_credential_reads(prior_cfg, cfg_now, file)
                         s.preferences = .Some(p)
+                        // The one explicit opt-in fact, only from
+                        // this successful locked transition. It is
+                        // preserved across later unrelated edits and
+                        // cancelled by any disable; the live turn
+                        // consumes it after the Ready ack.
+                        if calendar_opt_in {
+                            s.calendar_opt_in = true
+                        }
                         apply_config(mut s, mut r, sink, cfg_now)
                         (true, true, login)
                     } else {
@@ -533,6 +555,7 @@ priv fn apply_edit(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.syn
                 _ => {
                     p.error = .Some(FieldError { key: "settings", message: "Settings save unavailable" })
                     s.preferences = .Some(p)
+                    calendar_disarm_data(mut s)
                     (false, true, login)
                 }
             }

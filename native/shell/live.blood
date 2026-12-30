@@ -40,7 +40,7 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     sh.on_quit(Msg.Quit)
     // GitHub running work shares the one 25ms poll heartbeat;
     // a parked Idle runtime keeps only its one-shot deadline.
-    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.gif_fetch_in_flight() || s.gif_download_pending() || s.hud.is_some() || s.preview_pending.is_some() || !s.gif_media.inflight.is_empty() || github_running(s) || aws_running(s) {
+    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.gif_fetch_in_flight() || s.gif_download_pending() || s.hud.is_some() || s.preview_pending.is_some() || !s.gif_media.inflight.is_empty() || github_running(s) || aws_running(s) || s.calendar.pending() || s.calendar.prompt() is .Pending(_) {
         sh.every("poll", std.time.millis(25i64), Msg.Poll)
     }
     match github_deadline(s) {
@@ -49,6 +49,13 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     }
     match clipboard_paste_deadline(s) {
         .Some(deadline) => sh.at("clipboard-paste", deadline, Msg.Poll)
+        .None => {}
+    }
+    // The 60-second calendar cadence is its own keyed one-shot at
+    // the snapshot deadline (driven even while hidden); the 25ms
+    // poll above runs only while a read, prompt or ack is live.
+    match s.calendar.due_ns() {
+        .Some(due) => sh.at("calendar", due, Msg.Poll)
         .None => {}
     }
     // Dedicated capture cadence: its own keyed one-shot at the
@@ -239,7 +246,11 @@ priv fn hide_host(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
 }
 
 priv fn shell_manifests() -> Vec<sigil_core.launcher.Manifest> {
-    [shell_manifest(), apps_manifest(), sigil_github.manifest(), sigil_aws.manifest(), sigil_gif.manifest()]
+    let out: Vec<sigil_core.launcher.Manifest> = [shell_manifest(), apps_manifest(), sigil_github.manifest(), sigil_aws.manifest(), sigil_gif.manifest()]
+    if std.os.macos() {
+        out.push(sigil_calendar.manifest())
+    }
+    out
 }
 
 priv fn desired_has_main(desired: [DesiredBinding]) -> bool {
@@ -449,7 +460,7 @@ priv fn pop_originating(mut s: Panel, frame_id: u64) -> (bool, Option<sigil_core
     (true, refresh)
 }
 
-priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
+priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
     let preview_installed: bool = sigil_host.Desktop.preview_install()
     let _watched: bool = sigil_host.Desktop.watch_launch()
     let r = ui.app.Runner.open<WinId, Msg>()
@@ -503,6 +514,11 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
     panel.icon_set = config.appearance.icon_set
     panel.set_streamer(read_streamer())
     let apps_enabled: bool = Config.enabled(config, "apps")
+    // Boot intent only: a valid enabled calendar queues its
+    // toggle on the first turn; a malformed boot config or an
+    // invalid calendar section stays disarmed, and no opt-in
+    // fact exists at boot, so nothing ever prompts here.
+    calendar_desire(mut panel, config.errors.is_empty() && config.enabled("calendar") && config.section_errors.lookup("calendar").is_none(), config.calendar_reminder_seconds)
     match asset_root() {
         .Some(root) => {
             let _old: SymbolCache = std.mem.replace(mut panel.symbols, SymbolCache.new(root))
@@ -590,6 +606,14 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                 .None => {}
             }
         } }
+        // Serial Calendar worker: Calendar.Live in this fork
+        // only (CalendarNative is supplied by the main provide);
+        // reads never run on the UI thread and never prompt.
+        let calendar_jobs: std.sync.Channel<CalendarJob> = std.sync.Channel.unbounded()
+        let calendar_job_sink: std.sync.Sink<CalendarJob> = calendar_jobs.sink()
+        let calendar_replies: std.sync.Channel<CalendarReply> = std.sync.Channel.unbounded()
+        let calendar_reply_sink: std.sync.Sink<CalendarReply> = calendar_replies.sink()
+        let calendar_worker = fork { provide { sigil_host.Calendar.Live } { calendar_loop(calendar_jobs, calendar_reply_sink) } }
         let login: LoginState = login_state()
         if login.supported() {
             let _sent0: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetLogin { state: login })
@@ -627,6 +651,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             }
             let frame_before: u64 = panel.next_frame_id
             let (turn_cont, ps_changed) = launcher_turn(mut r, mut panel)
+            panel.calendar_now = wall_secs().to_i64()
             cont = turn_cont
             let changed: bool = false
             if ps_changed {
@@ -675,6 +700,17 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     std.sys.Stdio.eprintln("sigil: could not place panel")
                 }
                 saw_focus = false
+                // One real PanelShown through the worker FIFO per
+                // fresh show (never on refocus): the dispatch ack
+                // rechecks access for the exact recipient before
+                // any cached snapshot is presented by the search
+                // reply behind it in the same FIFO.
+                match request_sink.send(.PanelShown) {
+                    .Ok(()) => {
+                        panel.expected_replies += 1u64
+                    }
+                    .Err(_) => {}
+                }
                 changed = true
             }
 
@@ -765,6 +801,18 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                         }
                                     }
                                     _ => reply_received(mut panel)
+                                }
+                            }
+                            .SetCalendarDone { ready, failed } => {
+                                calendar_note_ack(mut panel, move ready, failed)
+                            }
+                            .PanelShownDone { recipients } => {
+                                let (cal_changed, cal_settings) = calendar_apply_shown(mut panel, move recipients, calendar_job_sink)
+                                if cal_changed {
+                                    changed = true
+                                }
+                                if cal_settings {
+                                    settings_changed = true
                                 }
                             }
                             .GithubLoaded { host, snapshot, recent } => {
@@ -1023,7 +1071,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                         }
                         apply_config(mut panel, mut r, request_sink, fresh)
                     }
-                    .None => {}
+                    .None => calendar_disarm_data(mut panel)
                 }
             }
 
@@ -1060,6 +1108,18 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     }
                 }
             }
+            // Calendar reconcile on the live turn: staged acks,
+            // immediate disarm, necessary toggles, the one opt-in
+            // prompt, read replies and the 60s tick. Runs after
+            // every Panel-data setter above, never inside them.
+            let (cal_changed, cal_settings) = calendar_turn(mut panel, request_sink, calendar_job_sink, calendar_replies, r.now_ns())
+            if cal_changed {
+                changed = true
+            }
+            if cal_settings {
+                settings_changed = true
+            }
+
             // Flush reads marked at successful Settings open/reload
             // or newly-enabling saves (before any pump this turn).
             let cred_flushed: u64 = panel.flush_credential_read_marks(credential_job_sink)
@@ -1147,6 +1207,9 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             focus_id_prev = focus_id_now
         }
 
+        calendar_shutdown(mut panel, calendar_job_sink)
+        let _calstop: std.Result<(), std.sync.SendError<CalendarJob>> = calendar_job_sink.send(.Stop)
+        std.tasks.Task.join_ok(move calendar_worker)
         media_jobs.close()
         std.tasks.Task.join_ok(move media_worker)
         std.sync.Sink.release(move media_sink)
@@ -1202,6 +1265,10 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.sync.Channel.release(move gif_downloads)
         std.sync.Sink.release(move gif_download_completion_sink)
         std.sync.Channel.release(move gif_download_completions)
+        std.sync.Sink.release(move calendar_job_sink)
+        std.sync.Channel.release(move calendar_jobs)
+        std.sync.Sink.release(move calendar_reply_sink)
+        std.sync.Channel.release(move calendar_replies)
         std.sync.Sink.release(move request_sink)
         std.sync.Channel.release(move requests)
         std.sync.Sink.release(move reply_sink)
