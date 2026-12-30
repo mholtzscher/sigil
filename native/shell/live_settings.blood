@@ -138,7 +138,7 @@ priv fn provider_pending_count(s: Panel, provider: ProviderId) -> u64 {
     match provider {
         .Github => s.github_pending
         .Aws => s.aws_pending
-        .Gif => 0u64
+        .Gif => s.gif_pending
     }
 }
 
@@ -152,7 +152,10 @@ priv fn provider_session_host(s: Panel, provider: ProviderId) -> Option<sigil_co
             .Some(sess) => .Some(sess.host.clone())
             .None => .None
         }
-        .Gif => .None
+        .Gif => match s.gif {
+            .Some(sess) => .Some(sess.host.clone())
+            .None => .None
+        }
     }
 }
 
@@ -160,7 +163,7 @@ priv fn note_provider_failed(mut s: Panel, provider: ProviderId) {
     match provider {
         .Github => note_github_failed(mut s)
         .Aws => note_aws_failed(mut s)
-        .Gif => {}
+        .Gif => note_gif_failed(mut s)
     }
 }
 
@@ -190,7 +193,15 @@ priv fn apply_provider_ready(mut s: Panel, provider: ProviderId, move ready: Opt
                 .None => .None
             }
         }
-        .Gif => {}
+        .Gif => {
+            s.gif = match move ready {
+                .Some(h) => match s.gif_sip_key {
+                    .Some(key) => .Some(GifSession.new(h, key, gif_keyed(s), 0u64, ""))
+                    .None => .None
+                }
+                .None => .None
+            }
+        }
     }
     (popped, refresh)
 }
@@ -208,6 +219,9 @@ priv fn provider_pop_focus(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, poppe
 // moved focus.
 priv fn retire_provider_session(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, provider: ProviderId) needs { ui.WindowHost } {
     let _dropped: bool = drop_provider_global(mut s, provider)
+    if provider == .Gif {
+        s.gif_cancel_pending = true
+    }
     if provider == .Aws {
         let taken: Option<AwsSession> = std.mem.replace(mut s.aws, .None)
         match move taken {
@@ -233,7 +247,11 @@ priv fn fail_provider_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, pro
             s.github_cancel_pending = true
             s.github_sync = .None
         }
-        _ => {}
+        .Gif => {
+            s.gif_cancel_pending = true
+            gif_clear_runtime(mut s)
+        }
+        .Aws => {}
     }
     retire_provider_session(mut s, mut r, provider)
     note_provider_failed(mut s, provider)
@@ -253,7 +271,7 @@ priv fn send_provider(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.
             match provider {
                 .Github => s.github_pending += 1u64
                 .Aws => s.aws_pending += 1u64
-                .Gif => {}
+                .Gif => s.gif_pending += 1u64
             }
             if !enabled || restart {
                 retire_provider_session(mut s, mut r, provider)
@@ -292,7 +310,11 @@ priv fn apply_provider_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink:
                 s.aws_pending -= 1u64
             }
         }
-        .Gif => {}
+        .Gif => {
+            if s.gif_pending > 0u64 {
+                s.gif_pending -= 1u64
+            }
+        }
     }
     if provider_pending_count(s, provider) > 0u64 {
         return false
@@ -318,6 +340,26 @@ priv fn apply_provider_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink:
                         }
                     }
                     .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if provider == .Gif {
+        match provider_session_host(s, .Gif) {
+            .Some(h) => {
+                if gif_keyed(s) {
+                    let budget: u64 = match s.gif_runtime {
+                        .Some(rt) => std.u64.saturating_mul(rt.budget_mb, 1048576u64)
+                        .None => 200u64 * 1048576u64
+                    }
+                    match sink.send(.GifDisk { host: h, job: .Prepare { budget: budget, candidate: s.gif_customer_candidate.clone() } }) {
+                        .Ok(()) => s.expected_replies += 1u64,
+                        .Err(_) => {
+                            fail_provider_closed(mut s, mut r, .Gif)
+                            return true
+                        }
+                    }
                 }
             }
             .None => {}
@@ -430,6 +472,7 @@ priv fn apply_config(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.s
     } else {
         request_provider(mut s, mut r, sink, .Github, github_enabled)
     }
+    gif_reconcile(mut s, mut r, sink, cfg)
     configure_aws(mut s, mut r, sink, cfg)
     enroll_refresh(mut s)
 }
