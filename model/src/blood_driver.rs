@@ -373,6 +373,41 @@ mod props {
         .total_generation_timeout_ms(Some(120_000))
         .check();
     }
+
+    #[tear_pbt::test]
+    fn launcher_origin_placement() {
+        let rect = gens::tuple((
+            gens::constant_from([-512.5, -100.25, 0.0, 80.5, 720.25]),
+            gens::constant_from([-20.75, 0.0, 80.5, 300.25]),
+            gens::constant_from([1728.0, 719.75, 720.0, 720.25, 1440.0]),
+            gens::constant_from([1084.0, 559.75, 560.0, 560.25, 900.0]),
+        ));
+        property(rect, |_cx, (x, y, w, h)| {
+            const EPS: f32 = 0.01;
+            let mut d = Driver::open().expect("open driver");
+            for macos in [true, false] {
+                let req = serde_json::json!({"event": "launcher-origin", "x": x, "y": y, "w": w, "h": h, "macos": macos});
+                let [ox, oy]: [f32; 2] = d.request(req).expect("launcher-origin");
+                if w > 720.0 {
+                    let (left, right) = (ox - x, x + w - ox - 720.0);
+                    assert!(left >= -EPS && right >= -EPS, "side gaps nonnegative: {left} {right}");
+                    assert!((left - right).abs() <= EPS, "centered x: {left} vs {right}");
+                } else {
+                    assert_eq!(ox, x, "undersize x fallback");
+                }
+                if !macos || h <= 560.0 {
+                    assert_eq!(oy, y, "non-macOS/undersize y fallback");
+                } else {
+                    let (above, below) = (y + h - oy - 560.0, oy - y);
+                    assert!(above >= -EPS && below >= -EPS, "vertical gaps nonnegative: {above} {below}");
+                    assert!((below - 2.0 * above).abs() <= EPS, "below twice above: {below} vs {above}");
+                }
+            }
+        })
+        .slow_case_ms(Some(10_000))
+        .total_generation_timeout_ms(Some(120_000))
+        .check();
+    }
 }
 
 #[cfg(test)]

@@ -1228,7 +1228,11 @@ rules for the Blood app under `native/`.
   generation; stale or hidden replies drop. Edits defer actions, catalog refresh does
   not: pending Enter/shortcut intent is consumed once on the next current reply (no hit,
   no launch), selection is kept by `ItemRef`, and the displayed query is never rewritten.
-  Showing focuses the query top-centre on the pointer's display without activating Sigil;
+  On macOS, each time the launcher opens, centre it horizontally in the usable area
+  of the display under the pointer. Leave one third of the space left over after
+  subtracting the launcher's height above the panel and two thirds below. If it does
+  not fit on an axis, use the visible origin on that axis. Typing does not move the
+  panel. Showing focuses the query without activating Sigil;
   Escape/blur hide without activation, and opening an app never forces focus back.
 - **Recording, privacy, and paste.** Earlier frecency gates hold: sensitive hits record
   nothing; streamer/suggested record global usage only. Clipboard incognito entries stay
