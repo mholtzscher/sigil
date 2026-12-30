@@ -1,0 +1,58 @@
+namespace sigil_processes
+
+// Read-only sysinfo probe: rows returns a JSON Row array's byte
+// count or -1; start returns start seconds, -1 error, -2
+// foreign-owned, or -3 missing. No state between calls.
+pub shareable extern service Probe {
+    fn rows(mut out: [u8]) -> i64 = "sigil_process_rows";
+    fn start(pid: u32) -> i64 = "sigil_process_start";
+}
+
+pub const MAX_ROWS_BYTES: u64 = 16777216u64
+
+priv const UNAVAILABLE: str = "Processes unavailable"
+
+// Validates and decodes only bytes[0..n]; any invalid count or
+// payload is the generic error above, disclosing nothing.
+priv fn rows_result(bytes: [u8], n: i64) -> Result<Vec<Row>, str> {
+    if n < 0i64 {
+        return .Err(UNAVAILABLE)
+    }
+    let len: u64 = n.to_u64()
+    if len == 0u64 || len > MAX_ROWS_BYTES || len > bytes.len() {
+        return .Err(UNAVAILABLE)
+    }
+    let body = bytes[0..len]
+    match try std.bytes.validate_utf8(body) {
+        .Ok(_) => {}
+        .Err(_) => return .Err(UNAVAILABLE),
+    }
+    match try std.json.decode_bytes<Vec<Row>>(body) {
+        .Ok(rows) => .Ok(rows),
+        .Err(_) => .Err(UNAVAILABLE),
+    }
+}
+
+pub fn scan() -> Result<Vec<Row>, str> needs { Probe } {
+    let out = Vec.filled<u8>(MAX_ROWS_BYTES, 0u8)
+    defer out.zeroize()
+    let n: i64 = Probe.rows(mut out)
+    rows_result(out.view_of(), n)
+}
+
+priv fn live_from_code(code: i64) -> LiveCheck {
+    if code >= 0i64 {
+        return .Present(code.to_u64())
+    }
+    if code == -2i64 {
+        return .Denied
+    }
+    if code == -3i64 {
+        return .Missing
+    }
+    .Failed(UNAVAILABLE)
+}
+
+pub fn live_check(pid: u32) -> LiveCheck needs { Probe } {
+    live_from_code(Probe.start(pid))
+}
