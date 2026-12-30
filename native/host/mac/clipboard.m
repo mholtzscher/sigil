@@ -127,6 +127,15 @@ uint64_t sigil_clipboard_commit(void) {
         }
     }
     if (!has_representations) return 0;
+    // Own-write marker (private UTI; the Rune MIME spelling is not
+    // a valid UTI on AppKit), added before clearing so captures
+    // can recognize and skip our own writes. Aborts untouched.
+    NSPasteboardItem *sigil_marker_item = items.firstObject;
+    if (!sigil_marker_item
+        || ![sigil_marker_item setData:[@"1" dataUsingEncoding:NSUTF8StringEncoding]
+                              forType:@"com.mholtzscher.sigil.clipboard-write"]) {
+        return 0;
+    }
     NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
     [pasteboard clearContents];
     if (![pasteboard writeObjects:items]) return 0;
