@@ -45,14 +45,18 @@ priv fn key_failed(move message: str) -> sigil_message.Error {
     .Failed(message)
 }
 
-// Every key path must resolve inside the marked profile home
-// (profile_home()): tilde forms expand through that home, absolute
-// paths must already be under it, and relative paths never resolve
-// at all. The resolved target is lexically inside the home
-// (clean_abs/within_dir) and every existing component below home is
-// lstat-checked: symlinks and non-directory parents are refused
-// before anything is opened. Ancestors at/above home are trusted
-// exactly as profile_home() trusts them; nothing here widens that.
+// Key paths resolve against the session home (session_home(): the
+// marked fixture home in dev builds, the real HOME in release).
+// Dev keeps the original synthetic boundary exactly: `~//` refuses,
+// the cleaned target must be inside the home (within_dir), and
+// every existing component below home is lstat-checked (symlinks
+// and non-directory parents refused). Release instead mirrors
+// Rune's expand_tilde + read_key_bytes: a `~//` rest is absolute
+// (as Rust's Path::join does), absolute paths are accepted
+// anywhere, and symlinks are followed at load time with the
+// descriptor checks in load_key as the execution-time fence.
+// Relative paths never resolve in either build, and without a
+// session home every path refuses.
 priv fn resolve_key_path(path: str) -> Result<str, sigil_message.Error> needs { std.sys.Fs, std.sys.Env } {
     if path.is_empty() {
         return .Err(key_failed("Choose an SSH key file"))
@@ -60,11 +64,11 @@ priv fn resolve_key_path(path: str) -> Result<str, sigil_message.Error> needs { 
     if path.starts_with("~") && path != "~" && !path.starts_with("~/") {
         return .Err(key_failed("Paths like ~user aren't supported; use ~/... or a full path"))
     }
-    if path.starts_with("~//") {
+    if !RELEASE_BUILD && path.starts_with("~//") {
         return .Err(key_failed("That SSH key path isn't a file"))
     }
     let tilde: bool = path == "~" || path.starts_with("~/")
-    let home: str = match profile_home() {
+    let home: str = match session_home() {
         .Some(home) => home
         .None => return .Err(key_failed(if tilde { "Couldn't find your home directory to expand that path" } else { "That SSH key path isn't a file" }))
     }
@@ -73,7 +77,7 @@ priv fn resolve_key_path(path: str) -> Result<str, sigil_message.Error> needs { 
     } else if path.starts_with("~/") {
         let rel: view str = path[2..]
         let rel_owned: str = rel.to_owned()
-        std.path.join(home, rel_owned)
+        if rel_owned.starts_with("/") { rel_owned } else { std.path.join(home, rel_owned) }
     } else if path.starts_with("/") {
         path.clone()
     } else {
@@ -82,6 +86,9 @@ priv fn resolve_key_path(path: str) -> Result<str, sigil_message.Error> needs { 
     let clean: str = match clean_abs(joined) {
         .Some(clean) => clean
         .None => return .Err(key_failed("That SSH key path isn't a file"))
+    }
+    if RELEASE_BUILD {
+        return .Ok(clean)
     }
     if !within_dir(home, clean) {
         return .Err(key_failed("That SSH key path isn't a file"))
@@ -115,20 +122,23 @@ priv fn read_failed(kind: std.sys.IoKind) -> sigil_message.Error {
     }
 }
 
-// Load the key file through one descriptor: non-blocking no-follow
-// open (a FIFO can never hang the open, a final symlink is refused
-// by the kernel), regular-file and size checks from the descriptor,
-// a bounded read mirroring the oracle's take(cap + 1), then the
-// SHA-256 over the exact bytes read. Owned key bytes are wiped on
-// every failure path here; callers wipe them after use as well.
+// Resolve release symlinks before opening. Refuse special files even
+// as link targets, then check the opened descriptor again in case of
+// replacement. Callers wipe the returned bytes after use.
 priv fn load_key(path: str) -> Result<LoadedKey, sigil_message.Error> needs { std.sys.Fs, std.sys.Env, std.os.Libc, sigil_host.DigestNative } {
     let resolved = match resolve_key_path(path) {
         .Ok(value) => value
         .Err(e) => return .Err(e)
     }
+    if RELEASE_BUILD {
+        match try std.sys.Fs.resolve(resolved) {
+            .Ok(target) => resolved = target
+            .Err(e) => return .Err(read_failed(e.kind))
+        }
+    }
     match try std.sys.Fs.lstat(resolved) {
         .Ok(st) => {
-            if st.kind == std.sys.FileKind.Symlink {
+            if st.kind != std.sys.FileKind.File {
                 return .Err(key_failed("That SSH key path isn't a file"))
             }
         }
