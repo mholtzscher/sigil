@@ -40,7 +40,7 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     sh.on_quit(Msg.Quit)
     // GitHub running work shares the one 25ms poll heartbeat;
     // a parked Idle runtime keeps only its one-shot deadline.
-    if s.expected_replies > 0u64 || s.hud.is_some() || s.preview_pending.is_some() || github_running(s) {
+    if s.expected_replies > 0u64 || s.hud.is_some() || s.preview_pending.is_some() || github_running(s) || aws_running(s) {
         sh.every("poll", std.time.millis(25i64), Msg.Poll)
     }
     match github_deadline(s) {
@@ -418,7 +418,7 @@ priv fn pop_originating(mut s: Panel, frame_id: u64) -> (bool, Option<sigil_core
     (true, refresh)
 }
 
-priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, sigil_host.Desktop, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
+priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, sigil_host.Desktop, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
     let preview_installed: bool = sigil_host.Desktop.preview_install()
     let _watched: bool = sigil_host.Desktop.watch_launch()
     let r = ui.app.Runner.open<WinId, Msg>()
@@ -505,6 +505,11 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let github_completions: std.sync.Channel<GitHubCompletion> = std.sync.Channel.unbounded()
         let github_completion_sink: std.sync.Sink<GitHubCompletion> = github_completions.sink()
         let github_worker = fork { provide { sigil_https.Transport.Live } { github_fetch_loop(github_jobs, github_completion_sink) } }
+        let aws_jobs: std.sync.Channel<AwsJob> = std.sync.Channel.unbounded()
+        let aws_job_sink: std.sync.Sink<AwsJob> = aws_jobs.sink()
+        let aws_completions: std.sync.Channel<AwsCompletion> = std.sync.Channel.unbounded()
+        let aws_completion_sink: std.sync.Sink<AwsCompletion> = aws_completions.sink()
+        let aws_worker = fork { provide { sigil_https.Transport.Live } { aws_fetch_loop(aws_jobs, aws_completion_sink) } }
         let login: LoginState = login_state()
         if login.supported() {
             let _sent0: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetLogin { state: login })
@@ -673,8 +678,11 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                     let _refreshed: bool = apply_github_loaded(mut panel, move host, move snapshot, move recent)
                                 }
                             }
-                            .AwsCatalog { .. } => {
+                            .AwsCatalog { host, id, catalog } => {
                                 reply_received(mut panel)
+                                if apply_aws_receipt(mut panel, host, id, move catalog, std.perf.now_ns()) {
+                                    changed = true
+                                }
                             }
                         }
                     }
@@ -774,13 +782,14 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     // nothing executes twice. View-origin Plugin
                     // payloads route to github_action in their arm.
                     let chosen: sigil_core.launcher.Run = a.run()
-                    let github_open: bool = false
+                    let provider_open: bool = false
                     match chosen {
-                        .Plugin(_) => { github_open = github_root(mut panel, a) }
-                        .Effect(.OpenCommand(_)) => { github_open = github_root(mut panel, a) }
+                        .Plugin(_) | .Effect(.OpenCommand(_)) => {
+                            provider_open = github_root(mut panel, a) || aws_root(mut panel, a)
+                        }
                         _ => {}
                     }
-                    if github_open {
+                    if provider_open {
                         let _foc: bool = r.send(mut panel, .Launcher, .Poll, focus_only)
                     }
                     match move chosen {
@@ -840,11 +849,13 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                         }
                         .Plugin(payload) => {
                             if a.origin.is_some() {
-                                match github_view_action(mut panel, a, request_sink) {
-                                    .Some(url) => open_url_activation(mut panel, mut r, url)
-                                    .None => {}
+                                if !aws_view_action(mut panel, a) {
+                                    match github_view_action(mut panel, a, request_sink) {
+                                        .Some(url) => open_url_activation(mut panel, mut r, url)
+                                        .None => {}
+                                    }
                                 }
-                            } else if !github_open && root_reserved(a, payload) {
+                            } else if !provider_open && root_reserved(a, payload) {
                                 if payload == "\0sigil/quit" {
                                     quit_now = true
                                 } else {
@@ -857,7 +868,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                             }
                         }
                         .Effect(.OpenCommand(cmdref)) => {
-                            if !github_open {
+                            if !provider_open {
                                 let _queued: bool = queue_settings_open(mut panel, .Effect(.OpenCommand(cmdref)))
                             }
                         }
@@ -880,6 +891,32 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             }
             if desk_quit {
                 cont = false
+            }
+            // Drain AWS completions after desktop requests and before
+            // the pump: a queued Settings disable/replace retires
+            // the session first, so an expired approval or commit
+            // queued behind it is Ignored by the session gate.
+            let aws_draining: bool = true
+            while aws_draining {
+                match aws_completions.try_recv() {
+                    .Ok(completion) => {
+                        let (handled, approval_url) = aws_finish(mut panel, request_sink, move completion)
+                        if handled {
+                            changed = true
+                        }
+                        match approval_url {
+                            .Some(url) => open_url_activation(mut panel, mut r, url)
+                            .None => {}
+                        }
+                    }
+                    .Err(_) => {
+                        aws_draining = false
+                    }
+                }
+            }
+
+            if aws_pump(mut panel, aws_job_sink) {
+                changed = true
             }
 
             // A GitHub frame pushed this turn (root hit, hotkey
@@ -939,6 +976,8 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.tasks.Task.join_ok(move preview_worker)
         let _gstop: std.Result<(), std.sync.SendError<GitHubJob>> = github_job_sink.send(.Stop)
         std.tasks.Task.join_ok(move github_worker)
+        let _astop: std.Result<(), std.sync.SendError<AwsJob>> = aws_job_sink.send(.Stop)
+        std.tasks.Task.join_ok(move aws_worker)
         std.sync.Sink.release(move preview_job_sink)
         std.sync.Channel.release(move preview_jobs)
         std.sync.Sink.release(move preview_result_sink)
@@ -947,6 +986,10 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.sync.Channel.release(move github_jobs)
         std.sync.Sink.release(move github_completion_sink)
         std.sync.Channel.release(move github_completions)
+        std.sync.Sink.release(move aws_job_sink)
+        std.sync.Channel.release(move aws_jobs)
+        std.sync.Sink.release(move aws_completion_sink)
+        std.sync.Channel.release(move aws_completions)
         std.sync.Sink.release(move request_sink)
         std.sync.Channel.release(move requests)
         std.sync.Sink.release(move reply_sink)
