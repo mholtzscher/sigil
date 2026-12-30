@@ -23,6 +23,7 @@ struct StepOut {
     caret: u64,
     anchor: u64,
     protected: bool,
+    mode: String,
     form_value: String,
     form_focus: Option<u64>,
     form_caret: u64,
@@ -101,6 +102,22 @@ fn blood_driver_navigation_sequences() {
         let i_mhide = push(&mut sent, serde_json::json!({"edit": "hide"}));
         let i_mseed = push(&mut sent, serde_json::json!({"edit": "seed"}));
         let i_mpush = push(&mut sent, serde_json::json!({"edit": "push", "index": 0}));
+        let i_qpush = push(&mut sent, serde_json::json!({"edit": "push_ml"}));
+        let i_qedit = push(&mut sent, serde_json::json!({"edit": "qedit", "text": format!("{p_tok}{s_tok}{x_tok}")}));
+        let i_qsel = push(&mut sent, serde_json::json!({"edit": "qselect", "anchor": plen, "caret": plen + slen}));
+        let i_qshift = push(&mut sent, serde_json::json!({"edit": "qshift_enter"}));
+        let i_qtype = push(&mut sent, serde_json::json!({"edit": "qtype", "text": r_tok, "anchor": plen + 1, "caret": plen + 1}));
+        let i_qcmd = push(&mut sent, serde_json::json!({"edit": "qcmd_enter"}));
+        push(&mut sent, serde_json::json!({"edit": "qticket"}));
+        let i_qedit2 = push(&mut sent, serde_json::json!({"edit": "qedit", "text": format!("{p_tok}\n{x_tok}")}));
+        let i_qstale = push(&mut sent, serde_json::json!({"edit": "qpoll", "text": "stale"}));
+        push(&mut sent, serde_json::json!({"edit": "qticket"}));
+        let i_qpoll = push(&mut sent, serde_json::json!({"edit": "qpoll", "text": format!("{p_tok}\n{s_tok}\n{x_tok}")}));
+        push(&mut sent, serde_json::json!({"edit": "qticket"}));
+        let i_qchild = push(&mut sent, serde_json::json!({"edit": "push", "index": 1}));
+        let i_qpop = push(&mut sent, serde_json::json!({"edit": "pop"}));
+        let i_qlate = push(&mut sent, serde_json::json!({"edit": "qpoll", "text": "late"}));
+        let i_qpop2 = push(&mut sent, serde_json::json!({"edit": "pop"}));
         let i_wrong = push(&mut sent, serde_json::json!({"edit": "set_preview_wrong"}));
         let i_set = push(&mut sent, serde_json::json!({"edit": "set_preview"}));
         let i_repeat = if repeat_first { Some(push(&mut sent, serde_json::json!({"edit": "hold", "index": 1}))) } else { None };
@@ -183,6 +200,18 @@ fn blood_driver_navigation_sequences() {
         assert_eq!((s(i_mhide).visible, s(i_mhide).query.as_str()), (false, ""));
         assert_eq!((s(i_mseed).visible, s(i_mseed).depth, s(i_mseed).selected.as_deref()), (true, 0, Some("apps/a")));
         assert_eq!((s(i_mpush).depth, s(i_mpush).protected, s(i_mpush).query.as_str(), s(i_mpush).caret), (1, true, "", 0));
+        assert_eq!((s(i_qpush).accepted, s(i_qpush).depth, s(i_qpush).protected, s(i_qpush).selected.as_deref()), (true, 2, true, Some("emoji/s")));
+        assert_eq!((s(i_qedit).query.as_str(), s(i_qedit).mode.as_str(), s(i_qedit).caret), (format!("{p_tok}{s_tok}{x_tok}").as_str(), "bar", total));
+        assert_eq!((s(i_qsel).anchor, s(i_qsel).caret, s(i_qsel).query.as_str()), (plen, plen + slen, format!("{p_tok}{s_tok}{x_tok}").as_str()));
+        assert_eq!((s(i_qshift).query.as_str(), s(i_qshift).mode.as_str(), s(i_qshift).caret), (format!("{p_tok}\n{x_tok}").as_str(), "editor", plen + 1));
+        assert_eq!((s(i_qtype).query.as_str(), s(i_qtype).caret), (format!("{p_tok}\n{r_tok}{x_tok}").as_str(), plen + 1 + replen));
+        assert_eq!(s(i_qcmd).mode.as_str(), "chip_edited");
+        assert_eq!((s(i_qstale).accepted, s(i_qstale).query.as_str(), s(i_qstale).rev), (false, format!("{p_tok}\n{x_tok}").as_str(), s(i_qedit2).rev));
+        assert_eq!((s(i_qpoll).accepted, s(i_qpoll).query.as_str(), s(i_qpoll).mode.as_str()), (true, format!("{p_tok}\n{s_tok}\n{x_tok}").as_str(), "chip_clipboard"));
+        assert_eq!((s(i_qchild).depth, s(i_qchild).selected.as_deref(), s(i_qchild).query.as_str()), (3, Some("emoji/c"), ""));
+        assert_eq!((s(i_qpop).depth, s(i_qpop).selected.as_deref(), s(i_qpop).query.as_str(), s(i_qpop).mode.as_str(), s(i_qpop).caret), (2, Some("emoji/s"), format!("{p_tok}\n{s_tok}\n{x_tok}").as_str(), "chip_clipboard", plen + 1 + slen + 1 + postlen));
+        assert_eq!((s(i_qlate).accepted, s(i_qlate).query.as_str(), s(i_qlate).rev), (false, format!("{p_tok}\n{s_tok}\n{x_tok}").as_str(), s(i_qpop).rev));
+        assert_eq!((s(i_qpop2).depth, s(i_qpop2).selected.as_deref(), s(i_qpop2).query.as_str()), (1, Some("emoji/s"), ""));
         assert_eq!((s(i_wrong).accepted, s(i_wrong).preview_installed), (false, false));
         assert_eq!((s(i_set).accepted, s(i_set).preview_installed, s(i_set).preview_visible), (true, true, false));
         if let Some(i) = i_repeat {
