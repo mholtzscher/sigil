@@ -1,0 +1,361 @@
+namespace sigil_clipboard
+
+// Presentation-only history projection (Rune view.rs item/rebuild).
+// The caller owns separate temporary and saved entries; snapshot
+// compacts each once into a row, screen filters rows and stops at
+// VIEW_LIMIT items. Actions are short verb-only payloads; the
+// caller resolves the selected item key to a HistoryRef for worker
+// retrieval, so items never carry clip payloads.
+
+pub const VIEW_LIMIT: u64 = 200u64
+
+pub struct HistoryRef {
+    pub id: str
+    pub hash: str
+}
+
+// Bounded title and search text only: never the full clip, its
+// HTML, or the original PNG. Incognito images keep just their
+// in-memory thumbnail, and only without a saved path.
+pub struct HistoryRow {
+    priv id: str
+    priv hash: str
+    priv kind: EntryKind
+    priv incognito: bool
+    priv title: str
+    priv search: str
+    priv source_app: Option<str>
+    priv has_message_source: bool
+    priv armored: bool
+    priv path: Option<str>
+    priv thumbnail_path: Option<str>
+    priv thumbnail: Option<Vec<u8>>
+    priv used: i64
+}
+
+priv fn bounded(s: str, limit: u64) -> str {
+    s[0..s.floor_char_boundary(limit)].clone()
+}
+
+priv fn append_bounded(move out: str, piece: str) -> str {
+    if out.len() >= PREVIEW_LIMIT {
+        return out
+    }
+    let remaining: u64 = PREVIEW_LIMIT - out.len()
+    let take: u64 = piece.floor_char_boundary(remaining)
+    out.push(piece[0..take])
+    out
+}
+
+// Rune title: trim_start, first line, 80 chars, trim_end.
+priv fn text_title(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() {
+        let d = std.text.decode_char(text, start)
+        if !std.text.is_whitespace(d.c) {
+            break
+        }
+        start += d.len
+    }
+    let out = ""
+    let count: u64 = 0
+    let keep: u64 = 0
+    let i: u64 = start
+    while i < text.len() && count < 80u64 {
+        if text.byte(i) == 10u8 {
+            break
+        }
+        let d = std.text.decode_char(text, i)
+        out.push_char(d.c)
+        count += 1u64
+        i += d.len
+        if !std.text.is_whitespace(d.c) {
+            keep = out.len()
+        }
+    }
+    out[0..keep].clone()
+}
+
+priv fn files_title(files: [str]) -> str {
+    let out = ""
+    for i in 0..files.len() {
+        if !out.is_empty() {
+            out = append_bounded(move out, ", ")
+        }
+        let f: str = files[i]
+        match std.path.file_name_view(f) {
+            .Some(n) => {
+                out = append_bounded(move out, n)
+            }
+            .None => {
+                out = append_bounded(move out, f)
+            }
+        }
+        if out.len() >= PREVIEW_LIMIT {
+            break
+        }
+    }
+    out
+}
+
+// Borrowed projection: if-is binds views, so no incognito text,
+// HTML, or PNG is cloned out of the entry.
+priv fn row_from(e: Entry, incognito: bool) -> HistoryRow {
+    let title: str = ""
+    let has_dimensions: bool = false
+    if e.width is .Some(w) {
+        if e.height is .Some(h) {
+            title = "Image (${w}x${h})"
+            has_dimensions = true
+        }
+    }
+    if !has_dimensions {
+        if e.kind == .Files {
+            title = files_title(e.clip.files.view_of())
+        } else if e.kind == .Url {
+            if e.clip.url is .Some(u) {
+                title = bounded(u, PREVIEW_LIMIT)
+            }
+        } else {
+            if e.clip.text is .Some(t) {
+                title = text_title(t)
+            }
+        }
+    }
+    let has_source: bool = false
+    if e.clip.text is .Some(t) {
+        if !t.is_empty() {
+            has_source = true
+        }
+    }
+    if !has_source {
+        if e.clip.url is .Some(u) {
+            if !u.is_empty() {
+                has_source = true
+            }
+        }
+    }
+    let source_app: Option<str> = .None
+    if e.clip.source_app is .Some(s) {
+        source_app = .Some(bounded(s, PREVIEW_LIMIT))
+    }
+    let path: Option<str> = .None
+    if e.path is .Some(p) {
+        path = .Some(p.clone())
+    }
+    let thumbnail_path: Option<str> = .None
+    if e.thumbnail_path is .Some(p) {
+        thumbnail_path = .Some(p.clone())
+    }
+    let thumbnail: Option<Vec<u8>> = .None
+    if incognito && path.is_none() {
+        if e.thumbnail is .Some(b) {
+            thumbnail = .Some(b.clone())
+        }
+    }
+    HistoryRow {
+        id: e.id.clone()
+        hash: e.hash.clone()
+        kind: e.kind
+        incognito: incognito
+        title: title
+        search: bounded(e.search, SEARCH_LIMIT)
+        source_app: source_app
+        has_message_source: has_source
+        armored: e.armored
+        path: path
+        thumbnail_path: thumbnail_path
+        thumbnail: thumbnail
+        used: e.used
+    }
+}
+
+// Compact every entry once: temporary rows first, then saved, as
+// the caller supplied them (newest first within each array).
+pub fn snapshot(temporary: [Entry], saved: [Entry]) -> Vec<HistoryRow> {
+    let out: Vec<HistoryRow> = []
+    for i in 0..temporary.len() {
+        out.push(row_from(temporary[i], true))
+    }
+    for i in 0..saved.len() {
+        out.push(row_from(saved[i], false))
+    }
+    out
+}
+
+pub fn HistoryRow.identity(row: HistoryRow) -> HistoryRef {
+    HistoryRef { id: row.id.clone(), hash: row.hash.clone() }
+}
+
+// Exact row-key lookup (the selected item's key) in snapshot order.
+pub fn HistoryRef.resolve(rows: [HistoryRow], key: str) -> Option<HistoryRef> {
+    for i in 0..rows.len() {
+        if rows[i].id == key {
+            return .Some(rows[i].identity())
+        }
+    }
+    .None
+}
+
+priv fn matches(row: HistoryRow, query_lower: str) -> bool {
+    if query_lower.is_empty() {
+        return true
+    }
+    if row.kind == .Image && "image".contains(query_lower) {
+        return true
+    }
+    row.search.contains(query_lower)
+}
+
+// Full core lowercase (no truncation of long queries).
+priv fn lower_query(query: str) -> str {
+    let lowered: Vec<std.text.Char> = sigil_core.launcher.lower_chars(query)
+    let out = ""
+    for c in lowered.view_of() {
+        out.push_char(c)
+    }
+    out
+}
+
+priv fn age_label(seconds: i64) -> str {
+    if seconds <= 59i64 {
+        return "Just now"
+    }
+    if seconds <= 3599i64 {
+        let m: i64 = seconds / 60i64
+        return "${m}m ago"
+    }
+    if seconds <= 86399i64 {
+        let h: i64 = seconds / 3600i64
+        return "${h}h ago"
+    }
+    let d: i64 = seconds / 86400i64
+    "${d}d ago"
+}
+
+priv fn hash_id(hash: str) -> Option<u64> {
+    if hash.len() < 16u64 {
+        return .None
+    }
+    let id: u64 = 0
+    for i in 0..16u64 {
+        let b: u64 = hash.byte(i).to_u64()
+        let v: u64 = 0
+        if b >= 48u64 && b <= 57u64 {
+            v = b - 48u64
+        } else if b >= 97u64 && b <= 102u64 {
+            v = b - 87u64
+        } else if b >= 65u64 && b <= 70u64 {
+            v = b - 55u64
+        } else {
+            return .None
+        }
+        id = id * 16u64 + v
+    }
+    .Some(id)
+}
+
+priv fn row_icon(row: HistoryRow) -> sigil_core.launcher.Icon {
+    if row.path is .Some(p) {
+        if row.thumbnail_path is .Some(t) {
+            return .Image(.File(t.clone()))
+        }
+        return .Image(.File(p.clone()))
+    }
+    if row.thumbnail is .Some(b) {
+        if hash_id(row.hash) is .Some(id) {
+            return .Image(.Bytes { id: id ^ std.u64.MAX, data: b.clone() })
+        }
+    }
+    if row.kind == .Url {
+        return .Symbol("link")
+    }
+    .Symbol("clipboard")
+}
+
+priv fn message_title(row: HistoryRow) -> Option<str> {
+    if row.kind != .Text && row.kind != .Url {
+        return .None
+    }
+    if !row.has_message_source {
+        return .None
+    }
+    if row.armored {
+        return .Some("Decrypt Message")
+    }
+    .Some("Encrypt for GitHub User\u{2026}")
+}
+
+// Rune item: Paste, Copy (cmd+enter), message (cmd+e), Delete
+// (ctrl+x), Delete All History (ctrl+shift+x); payloads are the
+// bare verbs. now is the injected clock for the age subtitle.
+pub fn HistoryRow.item(row: HistoryRow, now: i64) -> sigil_core.launcher.Item {
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("clipboard", row.id),
+        row.title,
+        sigil_core.launcher.Action.new("Paste", .Plugin("paste")),
+    )
+    let copy_action: sigil_core.launcher.Action = sigil_core.launcher.Action.new("Copy", .Plugin("copy"))
+    copy_action.shortcut = .Some("cmd+enter")
+    item.actions.add(copy_action)
+    match message_title(row) {
+        .Some(t) => {
+            let message_action: sigil_core.launcher.Action = sigil_core.launcher.Action.new(t, .Plugin("message"))
+            message_action.shortcut = .Some("cmd+e")
+            item.actions.add(message_action)
+        }
+        .None => {}
+    }
+    let delete_action: sigil_core.launcher.Action = sigil_core.launcher.Action.new("Delete", .Plugin("delete"))
+    delete_action.shortcut = .Some("ctrl+x")
+    item.actions.add(delete_action)
+    let clear_action: sigil_core.launcher.Action = sigil_core.launcher.Action.new("Delete All History", .Plugin("delete-all"))
+    clear_action.shortcut = .Some("ctrl+shift+x")
+    item.actions.add(clear_action)
+    let label: str = match row.kind {
+        .Image => "Image"
+        .Files => "Files"
+        .Url => "Link"
+        .Text => "Text"
+    }
+    item.sensitive = .Some(label)
+    item.subtitle = .Some(age_label(now.saturating_sub(row.used)))
+    item.icon = row_icon(row)
+    if row.incognito {
+        item.accessories.push(.Tag("Incognito"))
+    }
+    if row.source_app is .Some(s) {
+        item.accessories.push(.Text(s.clone()))
+    }
+    item
+}
+
+// Filter borrowed rows, creating items only for matches and
+// stopping at VIEW_LIMIT total. Incognito section first when any
+// match, then History (always present, as in Rune).
+pub fn screen(rows: [HistoryRow], query: str, now: i64) -> sigil_core.launcher.Screen {
+    let q: str = lower_query(query)
+    let private_items: Vec<sigil_core.launcher.Item> = []
+    let saved_items: Vec<sigil_core.launcher.Item> = []
+    let made: u64 = 0
+    for i in 0..rows.len() {
+        let row: HistoryRow = rows[i]
+        if matches(row, q) {
+            if row.incognito {
+                private_items.push(HistoryRow.item(row, now))
+            } else {
+                saved_items.push(HistoryRow.item(row, now))
+            }
+            made += 1u64
+            if made >= VIEW_LIMIT {
+                break
+            }
+        }
+    }
+    let sections: Vec<sigil_core.launcher.Section> = []
+    if !private_items.is_empty() {
+        sections.push(sigil_core.launcher.Section { title: .Some("Incognito"), items: private_items })
+    }
+    sections.push(sigil_core.launcher.Section { title: .Some("History"), items: saved_items })
+    .List { sections: sections }
+}
