@@ -392,6 +392,8 @@ mod github;
 #[cfg(test)]
 mod history;
 #[cfg(test)]
+mod history_store;
+#[cfg(test)]
 mod inline;
 #[cfg(test)]
 mod navigation;
