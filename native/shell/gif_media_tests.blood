@@ -1,0 +1,219 @@
+namespace sigil
+
+// Synthetic GIF media tests: bounded pump over real channels, the
+// sequential loop against a fake Transport (GIF + animated/still
+// WebP bodies), host-replacement pair tracking, stale/closed drain
+// discards, and negative caching. No network, disk, or live media.
+
+priv struct GifMediaSeen {
+    pub calls: u64 = 0u64
+    pub urls: Vec<str> = []
+    pub bodies: Vec<Vec<u8>> = []
+    pub fail_call: u64 = 0u64
+}
+
+priv layer FakeGifMediaTransport(move box: std.sync.Shared<std.sync.Mutex<GifMediaSeen>>): sigil_https.Transport {
+    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> sigil_https.Raw {
+        let text_url: str = match try std.text.from_utf8_slice(url) {
+            .Ok(s) => s
+            .Err(_) => ""
+        }
+        std.sync.Shared.with_mutex<GifMediaSeen, sigil_https.Raw>(box, |mut s: GifMediaSeen| {
+            s.calls += 1u64
+            s.urls.push(text_url.clone())
+            if s.fail_call == s.calls {
+                sigil_https.Raw { code: 3, status: 0, rate: 0, body: [] }
+            } else {
+                let idx: u64 = s.calls - 1u64
+                let body: Vec<u8> = if idx < s.bodies.len() { s.bodies[idx].clone() } else if s.bodies.is_empty() { [] } else { s.bodies[s.bodies.len() - 1u64].clone() }
+                sigil_https.Raw { code: 0, status: 200, rate: 0, body: body }
+            }
+        })
+    }
+}
+
+priv fn gm_seen(move bodies: Vec<Vec<u8>>, fail_call: u64) -> std.sync.Shared<std.sync.Mutex<GifMediaSeen>> {
+    std.sync.Shared.new_mutex<GifMediaSeen>(GifMediaSeen { calls: 0u64, urls: [], bodies: bodies, fail_call: fail_call })
+}
+
+priv fn gm_host(mut reg: sigil_core.launcher.Registry) -> Option<sigil_core.launcher.Host> {
+    match sigil_core.launcher.Registry.begin_start(mut reg, sigil_gif.manifest(), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn gm_replaced(mut reg: sigil_core.launcher.Registry) -> Option<sigil_core.launcher.Host> {
+    match sigil_core.launcher.Registry.replace(mut reg, sigil_gif.manifest(), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn gm_key(i: u64) -> PreviewKey {
+    match preview_gif_remote_key("https://media.example/u$i.gif", 96u64) {
+        .Some(k) => k
+        .None => .Bytes { id: 0u64, edge: 96u64 }
+    }
+}
+
+priv fn gm_keys(n: u64) -> Vec<PreviewKey> {
+    let out: Vec<PreviewKey> = []
+    for i in 0..n {
+        out.push(gm_key(i))
+    }
+    out
+}
+
+priv fn gm_anim_webp() -> Vec<u8> {
+    let red: Vec<u8> = wat_payload(wat_img(2u64, [255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8]))
+    let green: Vec<u8> = wat_payload(wat_img(2u64, [0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8]))
+    let frames: Vec<u8> = []
+    frames.push_bytes(wat_anmf(0u64, 0u64, 2u64, 1u64, 50u64, 0u8, red).view_of())
+    frames.push_bytes(wat_anmf(0u64, 0u64, 2u64, 1u64, 0u64, 0u8, green).view_of())
+    wat_file(2u64, 1u64, [0u8, 0u8, 0u8, 0u8], 2u64, frames)
+}
+
+priv fn gm_still_webp() -> Vec<u8> {
+    match try image.webp_encode(wat_img(2u64, [0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8])) {
+        .Ok(b) => b
+        .Err(_) => []
+    }
+}
+
+test "pump caps at six in demand order, dedups, skips cached non-remote and hostless" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gm_host(mut reg) else { assert false; return }
+    let jobs: std.sync.Channel<GifMediaJob> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<GifMediaJob> = jobs.sink()
+    let cache: PreviewCache = PreviewCache.new()
+    let q: GifMediaQueue = GifMediaQueue.new()
+    let demand: Vec<PreviewKey> = gm_keys(9u64)
+    assert q.pump(sink, demand.view_of(), cache, .Some(host.clone())) == 6u64
+    match jobs.try_recv() {
+        .Ok(.Run { key, .. }) => assert key == gm_key(0u64)
+        _ => assert false
+    }
+    let rest: u64 = 0u64
+    loop {
+        match jobs.try_recv() {
+            .Ok(.Run { .. }) => {
+                rest += 1u64
+            }
+            .Ok(_) => {}
+            .Err(std.sync.TryRecvError.Empty) => break
+            .Err(std.sync.TryRecvError.Closed) => break
+        }
+    }
+    assert rest == 5u64
+    assert q.pump(sink, demand.view_of(), cache, .Some(host.clone())) == 0u64
+    assert q.pump(sink, demand.view_of(), cache, .None) == 0u64
+    let bad: GifMediaQueue = GifMediaQueue.new()
+    let mixed: Vec<PreviewKey> = [.Bytes { id: 9u64, edge: 96u64 }, gm_key(8u64)]
+    assert bad.pump(sink, mixed.view_of(), cache, .Some(host.clone())) == 1u64
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move jobs)
+}
+
+test "global cap spans host replacement and retired pair frees without installing" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host1) = gm_host(mut reg) else { assert false; return }
+    let .Some(host2) = gm_replaced(mut reg) else { assert false; return }
+    provide { ui.WindowHost, std.sys.MemFs } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(64.0, 64.0, "gif-media-replace", .Dark, .Headless {})
+        defer sh.close()
+        let jobs: std.sync.Channel<GifMediaJob> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<GifMediaJob> = jobs.sink()
+        let replies: std.sync.Channel<GifMediaCompletion> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<GifMediaCompletion> = replies.sink()
+        let cache: PreviewCache = PreviewCache.new()
+        let q: GifMediaQueue = GifMediaQueue.new()
+        let demand: Vec<PreviewKey> = gm_keys(6u64)
+        let first3: Vec<PreviewKey> = gm_keys(3u64)
+        assert q.pump(sink, first3.view_of(), cache, .Some(host1.clone())) == 3u64
+        assert q.pump(sink, demand.view_of(), cache, .Some(host2.clone())) == 3u64
+        assert q.inflight.len() == 6u64
+        let anim: GifAnimation = GifAnimation { frames: [GifAnimFrame { delay_ms: 100u64, pixels: Vec.filled<u8>(16u64, 7u8) }], plays: .Some(1u64), width: 2u32, height: 2u32, decoded_bytes: 16u64 }
+        let _sent: std.Result<(), std.sync.SendError<GifMediaCompletion>> = reply_sink.send(GifMediaCompletion { host: host1.clone(), key: gm_key(0u64), anim: .Some(anim) })
+        assert q.apply_completions(mut cache, mut sh, replies, demand.view_of(), .Some(host2.clone()), 1000u64) == 0u64
+        assert q.inflight.len() == 5u64
+        assert cache.has(gm_key(0u64)) == false
+        assert q.pump(sink, demand.view_of(), cache, .Some(host2.clone())) == 1u64
+        assert q.inflight.len() == 6u64
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Sink.release(move reply_sink)
+        std.sync.Channel.release(move replies)
+    }
+}
+
+test "loop fetches gif and webp, caches successes and failures" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gm_host(mut reg) else { assert false; return }
+    let seen: std.sync.Shared<std.sync.Mutex<GifMediaSeen>> = gm_seen([gat_two(.Some(1u32), 5u32, 10u32), gm_anim_webp(), gm_still_webp()], 4u64)
+    defer std.sync.Shared.release_mutex(move seen)
+    let layer_box = seen.share()
+    provide { ui.WindowHost, std.sys.MemFs, FakeGifMediaTransport(move layer_box), std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(64.0, 64.0, "gif-media-loop", .Dark, .Headless {})
+        defer sh.close()
+        let jobs: std.sync.Channel<GifMediaJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<GifMediaJob> = jobs.sink()
+        let replies: std.sync.Channel<GifMediaCompletion> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<GifMediaCompletion> = replies.sink()
+        let cache: PreviewCache = PreviewCache.new()
+        let q: GifMediaQueue = GifMediaQueue.new()
+        let demand: Vec<PreviewKey> = [gm_key(1u64), gm_key(2u64), gm_key(3u64), gm_key(4u64)]
+        scope {
+            let worker = fork { gif_media_loop(jobs, reply_sink) }
+            assert q.pump(job_sink, demand.view_of(), cache, .Some(host.clone())) == 4u64
+            loop (attempts: u64 = 0u64) {
+                let _applied: u64 = q.apply_completions(mut cache, mut sh, replies, demand.view_of(), .Some(host.clone()), 1000u64)
+                if cache.has(gm_key(1u64)) && cache.has(gm_key(2u64)) && cache.has(gm_key(3u64)) && cache.has(gm_key(4u64)) {
+                    break
+                }
+                if attempts > 10000u64 {
+                    break
+                }
+                continue(attempts + 1u64)
+            }
+            assert cache.cached(gm_key(1u64)).is_some()
+            assert cache.cached(gm_key(2u64)).is_some()
+            assert cache.cached(gm_key(3u64)).is_some()
+            assert cache.has(gm_key(4u64))
+            assert cache.cached(gm_key(4u64)).is_none()
+            assert q.inflight.is_empty()
+            assert q.pump(job_sink, demand.view_of(), cache, .Some(host.clone())) == 0u64
+            let _stop: std.Result<(), std.sync.SendError<GifMediaJob>> = job_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Sink.release(move reply_sink)
+        std.sync.Channel.release(move replies)
+    }
+}
+
+test "apply on closed replies clears inflight and installs nothing" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gm_host(mut reg) else { assert false; return }
+    provide { ui.WindowHost, std.sys.MemFs } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(64.0, 64.0, "gif-media-closed", .Dark, .Headless {})
+        defer sh.close()
+        let jobs: std.sync.Channel<GifMediaJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<GifMediaJob> = jobs.sink()
+        let replies: std.sync.Channel<GifMediaCompletion> = std.sync.Channel.unbounded()
+        let reply_sink2: std.sync.Sink<GifMediaCompletion> = replies.sink()
+        std.sync.Sink.release(move reply_sink2)
+        let cache: PreviewCache = PreviewCache.new()
+        let q: GifMediaQueue = GifMediaQueue.new()
+        assert q.pump(job_sink, gm_keys(2u64).view_of(), cache, .Some(host.clone())) == 2u64
+        assert q.apply_completions(mut cache, mut sh, replies, gm_keys(2u64).view_of(), .Some(host.clone()), 1000u64) == 0u64
+        assert q.inflight.is_empty()
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move replies)
+    }
+}
