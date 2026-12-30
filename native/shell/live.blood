@@ -38,7 +38,7 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
         sh.on_close(Msg.CloseSettings)
     }
     sh.on_quit(Msg.Quit)
-    if s.awaiting || s.hud.is_some() {
+    if s.expected_replies > 0u64 || s.hud.is_some() {
         sh.every("poll", std.time.millis(25i64), Msg.Poll)
     }
     if animate_attention(s) {
@@ -292,6 +292,31 @@ priv fn finish_preview_turn(mut s: Panel, before: Option<(u64, Option<sigil_core
     false
 }
 
+priv fn reply_received(mut s: Panel) {
+    if s.expected_replies > 0u64 {
+        s.expected_replies -= 1u64
+    }
+}
+
+// Pop the exact host's frame and descendants, cancel a pending
+// activation from the retired host or a descendant (even when the
+// stack is already empty), and hand back the root refresh.
+priv fn retire_on_panel(mut s: Panel, host: sigil_core.launcher.Host) -> (bool, Option<sigil_core.launcher.SearchRequest>) {
+    let origin: Option<sigil_core.launcher.Host> = match s.pending_activation {
+        .Some(act) => act.origin.clone()
+        .None => .None
+    }
+    let found = false
+    let cancel = origin is .Some(h) && h == host
+    for frame in s.frames.view_of() {
+        if frame.host == host { found = true }
+        if found && origin is .Some(h) && h == frame.host { cancel = true }
+    }
+    if cancel { s.pending_activation = .None }
+    if !found { return (false, .None) }
+    (true, s.retire(host))
+}
+
 priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, sigil_host.Desktop, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
     let preview_installed: bool = sigil_host.Desktop.preview_install()
     let _watched: bool = sigil_host.Desktop.watch_launch()
@@ -361,7 +386,6 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
         let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
         let saw_focus: bool = false
-        let expected: u64 = 0u64
         let worker = fork { worker_loop(requests, reply_sink, apps_enabled) }
         let login: LoginState = login_state()
         if login.supported() {
@@ -470,20 +494,16 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                         changed = true
                         match move reply {
                             .Results { generation, hits, refresh_pending } => {
-                                if expected > 0u64 {
-                                    expected -= 1u64
-                                }
+                                reply_received(mut panel)
                                 if refresh_pending {
-                                    expected += 1u64
+                                    panel.expected_replies += 1u64
                                 }
                                 let focus_before: InlineFocus = panel.inline_args.focus()
                                 receive(mut panel, generation, move hits)
                                 let _refocused: bool = refocus_after_receive(mut panel, mut r, focus_before)
                             }
                             .CatalogChanged => {
-                                if expected > 0u64 {
-                                    expected -= 1u64
-                                }
+                                reply_received(mut panel)
                                 if panel.launcher.visible() && panel.frames.is_empty() {
                                     match panel.launcher.refresh() {
                                         .Some(req) => {
@@ -491,6 +511,19 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                             on_show = false
                                         }
                                         .None => {}
+                                    }
+                                }
+                            }
+                            .SetAppsDone { retired, failed } => {
+                                reply_received(mut panel)
+                                if failed {
+                                    note_apps_failed(mut panel)
+                                    settings_changed = true
+                                } else if retired is .Some(h) {
+                                    let (popped, refresh) = retire_on_panel(mut panel, h)
+                                    if popped {
+                                        if panel.pending.is_none() { panel.pending = move refresh }
+                                        let _foc: bool = r.send(mut panel, .Launcher, .Poll, focus_only)
                                     }
                                 }
                             }
@@ -596,7 +629,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                 .Some(req) => {
                     match request_sink.send(.Search { generation: req.generation, query: req.query.clone(), on_show: on_show }) {
                         .Ok(()) => {
-                            expected += 1u64
+                            panel.expected_replies += 1u64
                         }
                         .Err(_) => {
                             panel.error = .Some("Search worker stopped")
@@ -607,7 +640,6 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                 .None => {}
             }
 
-            panel.awaiting = expected > 0u64
             if changed {
                 r.invalidate(.Launcher)
             }

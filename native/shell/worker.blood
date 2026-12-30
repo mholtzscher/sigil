@@ -12,6 +12,7 @@ priv enum WorkerRequest {
 priv enum WorkerReply {
     Results { generation: u64, hits: Vec<sigil_core.launcher.Hit>, refresh_pending: bool }
     CatalogChanged
+    SetAppsDone { retired: Option<sigil_core.launcher.Host>, failed: bool }
 }
 
 priv const RESCAN_NS: u64 = 60_000_000_000u64
@@ -156,12 +157,15 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                 worker_publish(mut reg, sigil_host, sigil_items(on, login_state))
             }
             .SetApps { enabled } => {
-                // No-op when the state is already current. A real
-                // change replaces the registration in place (silently,
-                // like every explicit request): disabled
-                // keeps it inert with no host; re-enable mints a fresh
-                // host, scans once, and only then marks it ready.
-                if enabled != apps_host.is_some() {
+                // Exactly one ack per request: retired carries the
+                // old exact Host only when a live registration was
+                // actually replaced; failed distinguishes a refused
+                // replacement from a no-change. SetLogin/SetStreamer
+                // stay silent.
+                let (retired, failed): (Option<sigil_core.launcher.Host>, bool) = if enabled == apps_host.is_some() {
+                    (.None, false)
+                } else {
+                    let old_host: Option<sigil_core.launcher.Host> = move apps_host
                     match sigil_core.launcher.Registry.replace(mut reg, apps_manifest(), enabled) {
                         .Ok(new_host) => {
                             apps_host = new_host
@@ -175,8 +179,18 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                                 }
                                 scanned_at = std.sys.Clock.now()
                             }
+                            (old_host, false)
                         }
-                        .Err(_) => {}
+                        .Err(_) => {
+                            apps_host = old_host
+                            (.None, true)
+                        }
+                    }
+                }
+                match reply.send(.SetAppsDone { retired: retired, failed: failed }) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        done = true
                     }
                 }
             }
