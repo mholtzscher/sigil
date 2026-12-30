@@ -1,0 +1,146 @@
+namespace sigil
+
+// Live reminder popup: evaluate only on refresh/action/timer,
+// drain one queued action between evaluations, recheck access
+// before a new/returning popup is placed, then place+load it
+// hidden. Declared only while due (launcher hidden, enabled
+// exact host, cached Readable, not streamer); never key focus.
+// Icons release via with_window before omission and at shutdown.
+
+priv fn reminder_due_now(s: Panel) -> bool {
+    if s.streamer || s.launcher.visible() || !s.calendar_desired {
+        return false
+    }
+    if s.reminders.card_view().is_none() {
+        return false
+    }
+    calendar_installed(s) && s.calendar.access() == .Readable
+}
+
+priv fn reminder_evaluate(mut s: Panel, now: i64) -> bool needs { std.sys.Clock } {
+    let (changed, wake) = s.reminders.evaluate(now, s.calendar_lead, s.calendar.meetings_view())
+    s.reminder_wake = wake
+    match s.reminders.card_view() {
+        .Some(card) => {
+            let stale: bool = match s.reminder_clock {
+                .Some((start, _text, _ampm)) => start != card.start,
+                .None => true,
+            }
+            if stale {
+                let (clock, ampm) = reminder_clock(card.start)
+                s.reminder_clock = .Some((card.start, clock, ampm))
+            }
+        }
+        .None => {
+            s.reminder_clock = .None
+        }
+    }
+    changed
+}
+
+// Monotonic deadline for the wake from real wall nanos. A past
+// wake (suppressed popup) parks no timer: no idle wake loop.
+priv fn reminder_schedule(mut s: Panel, now_ns: u64) needs { std.sys.Clock } {
+    match s.reminder_wake {
+        .Some(wake) => {
+            if wake > wall_secs().to_i64() {
+                let wall_ns: i64 = std.sys.Clock.wall().ns
+                s.reminder_deadline_ns = .Some(reminder_deadline(wake, wall_ns, now_ns))
+            } else {
+                s.reminder_deadline_ns = .None
+            }
+        }
+        .None => {
+            s.reminder_deadline_ns = .None
+        }
+    }
+}
+
+priv fn reminder_release_window(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) -> bool needs { ui.WindowHost } {
+    if !r.is_open(.Reminder) {
+        s.reminder_placed = false
+        return false
+    }
+    let _gone: bool = r.with_window(.Reminder, { mut w => s.reminder_icons.release(mut w) })
+    s.reminder_placed = false
+    true
+}
+
+// First-show placement while hidden, then icon load. Success is
+// the injected placement (production: place_reminder) only, plus
+// the hostless-window case handle==0 where there is nothing to
+// place. A real host that fails placement stays unplaced/hidden.
+priv fn reminder_place_window(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, place: |mut ui.Window| -> bool) -> bool needs { ui.WindowHost, std.sys.Fs, sigil_host.Desktop } {
+    let placed: bool = false
+    let probed: bool = r.with_window(.Reminder, { mut w =>
+        let ok: bool = place(mut w)
+        if ok || w.host_handle() == 0u64 {
+            match asset_root() {
+                .Some(root) => {
+                    let _loaded: u64 = s.reminder_icons.load(mut w, root)
+                }
+                .None => {}
+            }
+            placed = true
+        }
+    })
+    probed && placed
+}
+
+// One live-turn step. Evaluation (which reallocates the card)
+// runs only on refresh (snapshot/lead/visibility/streamer/
+// desired/theme changed this turn), a due timer wake, or a
+// queued action; the action drain always invalidates, since a
+// failed join returns false yet marks the card Failed. Access
+// is rechecked before placing a new/returning popup.
+priv fn reminder_turn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, now_ns: u64, refresh: bool, place: |mut ui.Window| -> bool) -> bool needs { sigil_host.Calendar, sigil_host.MeetingOpener, std.sys.Clock, std.sys.Fs, sigil_host.Desktop, ui.WindowHost } {
+    let now: i64 = wall_secs().to_i64()
+    let changed: bool = false
+    let has_action: bool = s.reminder_action.is_some()
+    let timer_due: bool = match s.reminder_wake {
+        .Some(wake) => now >= wake,
+        .None => false,
+    }
+    let evaluate_now: bool = refresh || timer_due || has_action
+    if evaluate_now && reminder_evaluate(mut s, now) {
+        changed = true
+    }
+    let action: Option<ReminderAction> = std.mem.replace(mut s.reminder_action, .None)
+    match move action {
+        .Some(act) => {
+            let _acted: bool = calendar_reminder_action(mut s, move act, now)
+            changed = true
+            if reminder_evaluate(mut s, now) {
+                changed = true
+            }
+        }
+        .None => {}
+    }
+    if evaluate_now {
+        reminder_schedule(mut s, now_ns)
+    }
+    if reminder_due_now(s) && !s.reminder_placed {
+        if !s.calendar.recheck_access() {
+            project_calendar(mut s)
+            changed = true
+            if reminder_evaluate(mut s, now) {
+                changed = true
+            }
+            reminder_schedule(mut s, now_ns)
+        }
+    }
+    if reminder_due_now(s) {
+        if r.is_open(.Reminder) && !s.reminder_placed {
+            if reminder_place_window(mut s, mut r, place) {
+                s.reminder_placed = true
+                changed = true
+            }
+        }
+    } else {
+        if reminder_release_window(mut s, mut r) {
+            changed = true
+        }
+        s.reminder_placed = false
+    }
+    changed
+}

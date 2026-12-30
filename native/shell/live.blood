@@ -7,6 +7,7 @@ priv const PANEL_H: f32 = 560.0
 pub enum WinId {
     Launcher
     Settings
+    Reminder
 }
 
 priv fn panel_spec(visible: bool) -> ui.app.WindowSpec {
@@ -37,6 +38,14 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
         sh.window_with(.Settings, "Sigil Settings", settings_spec())
         sh.on_close(Msg.CloseSettings)
     }
+    // Reminder popup: declared only while due under the pure
+    // Panel gate, and visible only once placed (first-show
+    // placement + icon load happen hidden in reminder_turn).
+    // FloatingPanel with NoKey focus in the spec: it never
+    // becomes key and launcher focus handling is untouched.
+    if reminder_due_now(s) {
+        sh.window_with(.Reminder, "Reminder", reminder_window_spec(s.reminder_placed))
+    }
     sh.on_quit(Msg.Quit)
     // GitHub running work shares the one 25ms poll heartbeat;
     // a parked Idle runtime keeps only its one-shot deadline.
@@ -56,6 +65,10 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     // poll above runs only while a read, prompt or ack is live.
     match s.calendar.due_ns() {
         .Some(due) => sh.at("calendar", due, Msg.Poll)
+        .None => {}
+    }
+    match s.reminder_deadline_ns {
+        .Some(deadline) => sh.at("reminder", deadline, Msg.Poll)
         .None => {}
     }
     // Dedicated capture cadence: its own keyed one-shot at the
@@ -82,6 +95,13 @@ priv fn live_draw(id: WinId, s: Panel, mut v: ui.View<Msg>) {
     match id {
         .Launcher => draw(s, mut v)
         .Settings => draw_settings_live(s, mut v)
+        .Reminder => {
+            let (clock, ampm) = match s.reminder_clock {
+                .Some((_start, text, ampm)) => (text.clone(), ampm.clone()),
+                .None => ("", ""),
+            }
+            draw_reminder(s, clock, ampm, mut v)
+        }
     }
 }
 
@@ -460,7 +480,7 @@ priv fn pop_originating(mut s: Panel, frame_id: u64) -> (bool, Option<sigil_core
     (true, refresh)
 }
 
-priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
+priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
     let preview_installed: bool = sigil_host.Desktop.preview_install()
     let _watched: bool = sigil_host.Desktop.watch_launch()
     let r = ui.app.Runner.open<WinId, Msg>()
@@ -650,6 +670,11 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                 .None
             }
             let frame_before: u64 = panel.next_frame_id
+            let theme_before: ThemeId = panel.theme
+            let lead_before: Option<u64> = panel.calendar_lead
+            let visible_before: bool = panel.launcher.visible()
+            let streamer_before: bool = panel.streamer
+            let desired_before: bool = panel.calendar_desired
             let (turn_cont, ps_changed) = launcher_turn(mut r, mut panel)
             panel.calendar_now = wall_secs().to_i64()
             cont = turn_cont
@@ -936,7 +961,9 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     let provider_open: bool = false
                     match chosen {
                         .Plugin(_) | .Effect(.OpenCommand(_)) => {
-                            provider_open = github_root(mut panel, a) || aws_root(mut panel, a) || gif_root(mut panel, a, gif_now_ms)
+                            if !(chosen is .Plugin(_) && a.hit.item.id.plugin == sigil_calendar.ID) {
+                                provider_open = github_root(mut panel, a) || aws_root(mut panel, a) || gif_root(mut panel, a, gif_now_ms)
+                            }
                         }
                         _ => {}
                     }
@@ -1002,7 +1029,17 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                             }
                         }
                         .Plugin(payload) => {
-                            if a.origin.is_some() {
+                            if a.origin.is_none() && a.hit.item.id.plugin == sigil_calendar.ID {
+                                // Root calendar row, handled once here:
+                                // revalidates eligibility/access now,
+                                // opens by opaque keys only, hides the
+                                // panel itself on success (host hidden
+                                // here). Failure is its HUD only: no
+                                // generic fallthrough, log or history.
+                                if calendar_open_root(mut panel, a, wall_secs().to_i64()) {
+                                    hide_host(mut r)
+                                }
+                            } else if a.origin.is_some() {
                                 if !aws_view_action(mut panel, a) {
                                     if gif_activation_is_gif(a) {
                                         let gif_effect = gif_activate(mut panel, a, gif_now_ms, gif_job_sink, request_sink)
@@ -1119,6 +1156,12 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             if cal_settings {
                 settings_changed = true
             }
+            let theme_changed: bool = panel.theme != theme_before
+            let rem_refresh: bool = cal_changed || theme_changed || panel.calendar_lead != lead_before || panel.launcher.visible() != visible_before || panel.streamer != streamer_before || panel.calendar_desired != desired_before
+            let rem_changed: bool = reminder_turn(mut panel, mut r, r.now_ns(), rem_refresh, place_reminder) || theme_changed
+            if rem_changed {
+                r.invalidate(.Reminder)
+            }
 
             // Flush reads marked at successful Settings open/reload
             // or newly-enabling saves (before any pump this turn).
@@ -1194,7 +1237,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             if settings_changed {
                 r.invalidate(.Settings)
             }
-            if changed || settings_changed {
+            if changed || settings_changed || rem_changed {
                 r.wake_now()
             }
             // A secure/plain identity flip outside a launcher message
@@ -1274,6 +1317,9 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.sync.Sink.release(move reply_sink)
         std.sync.Channel.release(move replies)
     }
+    let _rem_gone: bool = r.with_window(.Reminder, { mut w =>
+        panel.reminder_icons.release(mut w)
+    })
     let _gone: bool = r.with_window(.Launcher, { mut w =>
         panel.symbols.release_all(mut w)
         panel.previews.release_all(mut w)
