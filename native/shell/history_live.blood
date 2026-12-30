@@ -1,0 +1,236 @@
+namespace sigil
+
+// Live Clipboard History registration: configure_history is
+// the one SetHistory send path (boot caller and
+// apply_config); apply_history_ack consumes SetHistoryDone
+// in FIFO order and installs only the final desired exact
+// host. The worker owns the registry slot and the capture
+// baseline restarts (Priming) only on that exact ready ack,
+// never on registration alone. Opening the history view is
+// history_open_command below; actual row actions and the
+// history postturn stay with their owners.
+
+// Retire before returning from a configuration turn: clear
+// the root stamp and pop the exact host's frames.
+priv fn history_retire_session(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    s.history_root = .None
+    let old = std.mem.replace(mut s.history_host, .None)
+    if old is .Some(host) {
+        let (popped, refresh) = retire_on_panel(mut s, host)
+        provider_pop_focus(mut s, mut r, popped, move refresh)
+    }
+}
+
+priv fn history_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    history_retire_session(mut s, mut r)
+    s.history_desired = .None
+    s.capture_disarm()
+    let _dropped: bool = drop_provider_global(mut s, .History)
+    set_prefs_error(mut s, "clipboard", "Could not update the Clipboard History plugin")
+}
+
+// The one SetHistory send path. Desired equality is the
+// whole skip rule, installed or merely outstanding: the
+// worker always restarts on enable, so a same-settings
+// resend would only replace the host for nothing. A changed
+// desired (including A->B->A while earlier sends are still
+// outstanding) always enqueues behind them in FIFO order.
+// Disabled, capture-off, and broken configs always disarm
+// capture immediately; a disable or a replace also retires
+// the exact host's frames and stamp at send time.
+priv fn configure_history(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, cfg: Config) needs { ui.WindowHost } {
+    let want: Option<sigil_clipboard.Settings> = if cfg.capture_enabled(shell_manifests_for(cfg).view_of()) { cfg.clipboard() } else { .None }
+    if want.is_none() {
+        s.capture_disarm()
+    }
+    if want == s.history_desired {
+        return
+    }
+    let restart: bool = want.is_some() && s.history_desired.is_some()
+    let replacing: bool = s.history_host.is_some() && (want.is_none() || restart)
+    let payload: Option<sigil_clipboard.Settings> = want.clone()
+    s.history_desired = want
+    match sink.send(.SetHistory { settings: payload }) {
+        .Ok(()) => {
+            s.expected_replies += 1u64
+            s.history_pending += 1u64
+            if replacing {
+                history_retire_session(mut s, mut r)
+                s.capture_disarm()
+            }
+        }
+        .Err(_) => {
+            history_fail_closed(mut s, mut r)
+        }
+    }
+}
+
+// Invalidate the history runtime for an unsafe reload
+// (stale session or capture gate closed): disarm capture
+// now, retire the exact host, clear desired, drop any
+// deferred global press, and queue a counted
+// SetHistory(None) behind any already-outstanding send so
+// a prior enable ack can never rearm capture afterwards
+// (FIFO: it lands as an intermediate ack, installs
+// nothing). The next valid reload retries from None even
+// for settings identical to the invalidated ones.
+priv fn history_disarm_runtime(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>) needs { ui.WindowHost } {
+    let was_active: bool = s.history_desired.is_some() || s.history_pending > 0u64 || s.history_host.is_some()
+    s.history_desired = .None
+    history_retire_session(mut s, mut r)
+    s.capture_disarm()
+    let _dropped: bool = drop_provider_global(mut s, .History)
+    if was_active {
+        match sink.send(.SetHistory { settings: .None }) {
+            .Ok(()) => {
+                s.expected_replies += 1u64
+                s.history_pending += 1u64
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+// Consume one SetHistoryDone. An ack with nothing
+// outstanding is unsolicited and ignored before any count
+// moves. Only the final ack applies: an unchanged exact
+// host preserves the installation and its capture baseline
+// untouched; a replacement retires the old host's frames
+// first and restarts capture with a fresh baseline only
+// now, on the exact ready ack. Returns (installed,
+// settings_changed) for the caller's changed flags. A
+// failure clears desired, so the next successful reload
+// retries the send.
+priv fn apply_history_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move ready: Option<sigil_core.launcher.Host>, failed: bool) -> (bool, bool) needs { ui.WindowHost } {
+    if s.history_pending == 0u64 {
+        return (false, false)
+    }
+    reply_received(mut s)
+    s.history_pending -= 1u64
+    if s.history_pending > 0u64 {
+        return (false, false)
+    }
+    if !failed && s.history_desired.is_none() {
+        history_retire_session(mut s, mut r)
+        s.capture_disarm()
+        let _dropped: bool = drop_provider_global(mut s, .History)
+        enroll_refresh(mut s)
+        return (false, false)
+    }
+    if !failed && s.history_desired.is_some() {
+        if ready is .Some(host) {
+            if sigil_core.launcher.Host.plugin(host) == sigil_clipboard.ID {
+                if s.history_host == .Some(host.clone()) {
+                    enroll_refresh(mut s)
+                    return (true, false)
+                }
+                history_retire_session(mut s, mut r)
+                s.history_host = .Some(host)
+                s.capture_watch = .Priming
+                s.capture_next_ns = r.now_ns()
+                enroll_refresh(mut s)
+                return (true, false)
+            }
+        }
+    }
+    history_fail_closed(mut s, mut r)
+    enroll_refresh(mut s)
+    (false, true)
+}
+
+// Bind the accepted root reply's exact history host stamp
+// before receive/apply_reply: only an accepted reply (exact
+// generation, visible, no frames) with the installed exact
+// host and no registration pending binds; an accepted reply
+// with a missing or conflicting stamp clears the prior
+// binding, and a rejected reply leaves it untouched.
+priv fn history_bind_root(mut s: Panel, move stamp: Option<sigil_core.launcher.Host>, generation: u64) {
+    if generation != s.launcher.generation() || !s.launcher.visible() || !s.frames.is_empty() {
+        return
+    }
+    let bound: bool = s.history_pending == 0u64 && stamp == s.history_host && stamp.is_some()
+    s.history_root = if bound { stamp } else { .None }
+}
+
+// The guarded history command open shared by the global
+// hotkey route (fresh) and root dispatch: the exact
+// "history" command, desired settings present, settled
+// registration, and the exact host installed. No bound
+// root stamp is required here; root dispatch checks it in
+// history_dispatch_ok before recording.
+priv fn history_open_command(mut s: Panel, command: str) -> bool {
+    if command != "history" {
+        return false
+    }
+    if s.history_desired.is_none() {
+        return false
+    }
+    if s.history_pending != 0u64 {
+        return false
+    }
+    let .Some(host) = s.history_host.clone() else { return false }
+    open_history(mut s, host)
+}
+
+// Authorization for one Clipboard activation, checked once
+// before recording, alongside devtools_dispatch_ok:
+// unrelated plugins pass untouched. Root activations must
+// be the visible bound root with settled registration and
+// an exact command/history OpenCommand or the strict
+// toggle-incognito Plugin payload on its incognito item.
+// View activations must come from the exact installed
+// host's top frame: Plugin runs delegate to the message
+// guard on a message-flow frame, otherwise to the history
+// view's own action mapping. Generic EditInput passes.
+priv fn history_dispatch_ok(s: Panel, a: sigil_core.launcher.Activation) -> bool {
+    if a.hit.item.id.plugin != sigil_clipboard.ID {
+        return true
+    }
+    match a.origin {
+        .None => history_root_ok(s, a),
+        .Some(origin) => history_view_ok(s, a, origin)
+    }
+}
+
+priv fn history_root_ok(s: Panel, a: sigil_core.launcher.Activation) -> bool {
+    if !s.launcher.visible() || !s.frames.is_empty() || a.frame != 0u64 {
+        return false
+    }
+    if s.history_pending != 0u64 {
+        return false
+    }
+    if s.history_host.is_none() || s.history_host != s.history_root {
+        return false
+    }
+    if s.history_desired.is_none() {
+        return false
+    }
+    match a.run_view() {
+        .Effect(.OpenCommand(cmd)) => cmd.plugin == sigil_clipboard.ID && cmd.command == "history" && a.hit.item.id.key == "command/history",
+        .Plugin(payload) => a.hit.item.id.key == "incognito" && payload == "toggle-incognito",
+        _ => false
+    }
+}
+
+priv fn history_view_ok(s: Panel, a: sigil_core.launcher.Activation, origin: sigil_core.launcher.Host) -> bool {
+    if s.history_pending != 0u64 {
+        return false
+    }
+    let .Some(installed) = s.history_host else { return false }
+    if installed != origin {
+        return false
+    }
+    let .Some(idx) = panel_top(s) else { return false }
+    if s.frames[idx].host != origin || s.frames[idx].id != a.frame {
+        return false
+    }
+    match a.run_view() {
+        .Effect(.EditInput) => return true
+        .Plugin(_) => {}
+        _ => return false
+    }
+    if s.frames[idx].message_flow.is_some() {
+        return message_dispatch_ok(s, a)
+    }
+    history_plugin_action(s, a).is_some()
+}

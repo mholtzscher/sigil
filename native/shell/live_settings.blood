@@ -12,8 +12,9 @@ namespace sigil
 // cleared, toggles refreshed). A second request while Settings is
 // already present reloads in place too: page and glyph cache are
 // retained and the existing window is raised. Returns the valid
-// reload config (Some only when error-free) for reconciliation.
-priv fn open_settings(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, login: LoginState, file: Option<sigil_store.ConfigFile>) -> Option<Config> needs { std.sys.Fs, std.sys.Env, sigil_host.Desktop, ui.WindowHost } {
+// reload config (Some only when error-free) for reconciliation
+// plus whether capture is unsafe in the reloaded config.
+priv fn open_settings(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, login: LoginState, file: Option<sigil_store.ConfigFile>) -> (Option<Config>, bool) needs { std.sys.Fs, std.sys.Env, sigil_host.Desktop, ui.WindowHost } {
     s.credential_close()
     hide_panel(mut s)
     let present: bool = s.preferences is .Some(_)
@@ -37,13 +38,12 @@ priv fn open_settings(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, login: Log
     if file is .Some(_) && !stale {
         cfg.validate_plugins()
     }
-    // Privacy: a stale or capture-unsafe reload disarms capture
-    // here, even when no valid config reaches reconciliation.
-    // Unrelated section errors keep an enabled watch (per-section
-    // capture_enabled); unsuccessful reloads never enable.
-    if stale || !cfg.capture_enabled(shell_manifests_for(cfg).view_of()) {
-        s.capture_disarm()
-    }
+    // Privacy: capture safety is reported to the caller
+    // (the settings drain owns the sink): a stale or
+    // capture-unsafe reload invalidates the history runtime
+    // there. An unrelated section error computes safe here
+    // and preserves a healthy watch untouched.
+    let capture_unsafe: bool = stale || !cfg.capture_enabled(shell_manifests_for(cfg).view_of())
     let valid: Option<Config> = if cfg.errors.is_empty() && !stale { .Some(cfg.clone()) } else { .None }
     // A refused reload (stale session, malformed config, or an
     // invalid calendar section) disarms Calendar intent here even
@@ -79,7 +79,7 @@ priv fn open_settings(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, login: Log
         let _raised: bool = r.with_window(.Settings, { mut w => w.set_visible(true) })
     }
     s.preferences = .Some(prefs)
-    valid
+    (valid, capture_unsafe)
 }
 
 priv fn close_settings(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) -> bool needs { ui.WindowHost } {
@@ -504,12 +504,12 @@ priv fn apply_config(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.s
     configure_quicklinks(mut s, mut r, sink, cfg)
     configure_scripts(mut s, mut r, sink, cfg)
     configure_devtools(mut s, mut r, sink, cfg)
+    configure_history(mut s, mut r, sink, cfg)
     // Calendar intent is Panel data only: desired + reminder lead
     // move here (a disable clears any pending opt-in; unrelated
     // edits preserve it), and the live turn sends only a necessary
     // SetCalendar toggle. No access is ever requested here.
     calendar_desire(mut s, cfg.enabled("calendar") && cfg.section_errors.lookup("calendar").is_none(), cfg.calendar_reminder_seconds)
-    s.capture_reconcile(cfg, shell_manifests_for(cfg).view_of(), r.now_ns())
     enroll_refresh(mut s)
 }
 
@@ -705,14 +705,18 @@ priv fn drain_desktop_requests_with_config(mut s: Panel, mut r: ui.app.Runner<Wi
                 }
             }
             .OpenSettings => {
-                let valid = open_settings(mut s, mut r, current_login, file)
+                let (valid, capture_unsafe) = open_settings(mut s, mut r, current_login, file)
                 settings_changed = true
                 match valid {
                     .Some(cfg) => {
                         apply_config(mut s, mut r, sink, cfg)
                         launcher_changed = true
                     }
-                    .None => {}
+                    .None => {
+                        if capture_unsafe {
+                            history_disarm_runtime(mut s, mut r, sink)
+                        }
+                    }
                 }
             }
             .CloseSettings => {
