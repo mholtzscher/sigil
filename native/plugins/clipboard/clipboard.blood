@@ -1,0 +1,117 @@
+namespace sigil_clipboard
+
+// Clipboard History plugin identity, typed settings, and launcher
+// manifest, mirroring plugins/clipboard/src/lib.rs (Settings,
+// settings_schema, Clipboard::manifest). Pure data and pure
+// validation only: no storage, capture, runtime registration, TOML
+// parsing, clipboard or keychain access here. Callers supply config
+// values as SettingValue; the shell keeps rejecting an invalid
+// [plugins.clipboard] section (capture disabled) exactly as before.
+
+pub const ID: str = "clipboard"
+
+/// Clipboard history settings. Age and count limits both apply,
+/// separately to saved and incognito entries. `max_entries` of
+/// `.None` (the 0/unset schema value) means unlimited.
+@derive(Eq)
+pub struct Settings {
+    pub max_age_days: u64
+    pub max_entries: Option<u64>
+    pub ignore_apps: Vec<str>
+}
+
+pub fn Settings.default() -> Settings {
+    Settings { max_age_days: 30u64, max_entries: .None, ignore_apps: [] }
+}
+
+/// Editable fields in `[plugins.clipboard]`, in settings page order,
+/// exactly as in the Rust settings_schema.
+pub fn settings_schema() -> sigil_core.settings.SettingsSchema {
+    let number: sigil_core.settings.FieldKind = .Number { min: 0.0, max: 4294967295.0, integer: true }
+    let fields: Vec<sigil_core.settings.SettingField> = []
+    fields.push(sigil_core.settings.SettingField {
+        key: "max_age_days"
+        label: "Maximum age (days)"
+        help: "Remove entries after this many days since their last use."
+        kind: number.clone()
+        default: .Integer(30i64)
+    })
+    fields.push(sigil_core.settings.SettingField {
+        key: "max_entries"
+        label: "Maximum entries"
+        help: "Keep the newest entries in each history. Set to 0 for no count limit."
+        kind: number
+        default: .Integer(0i64)
+    })
+    fields.push(sigil_core.settings.SettingField {
+        key: "ignore_apps"
+        label: "Ignored apps"
+        help: "Skip copies from apps whose bundle IDs exactly match this list."
+        kind: .List
+        default: .List([])
+    })
+    sigil_core.settings.SettingsSchema { fields: fields }
+}
+
+priv fn ok_check(_k: str, _v: str) -> Result<(), str> {
+    .Ok(())
+}
+
+/// Build Settings from typed setting values keyed by schema field.
+///
+/// Every supplied entry is first checked with
+/// sigil_core.settings.validate against settings_schema() (unknown
+/// keys and wrong types fail there, without echoing the value),
+/// then read as the Rust deserializer did: max_age_days is the
+/// validated u32-range integer, max_entries of 0 becomes `.None`
+/// (unlimited) and any other value `.Some`, and ignore_apps is kept
+/// verbatim -- exact bundle IDs, no trimming or deduplication.
+/// Missing entries fall back to the defaults.
+pub fn Settings.from_values(values: Map<str, sigil_core.settings.SettingValue>) -> Result<Settings, str> {
+    let schema: sigil_core.settings.SettingsSchema = settings_schema()
+    let out: Settings = Settings.default()
+    for key in values.keys_view() {
+        let .Some(value) = values.get_view(key) else { continue }
+        match sigil_core.settings.validate(schema, key, value, ok_check) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+        // Validation has already rejected unknown keys and wrong types,
+        // so the fallback arm (and its generic, value-free message) is
+        // unreachable.
+        match (key, value) {
+            ("max_age_days", .Integer(n)) => out.max_age_days = n.to_u64()
+            ("max_entries", .Integer(n)) => out.max_entries = if n == 0i64 { .None } else { .Some(n.to_u64()) }
+            ("ignore_apps", .List(items)) => out.ignore_apps = items.clone()
+            _ => return .Err("Wrong value type for this setting")
+        }
+    }
+    .Ok(out)
+}
+
+/// Whether a capture from `source_app` is skipped by ignore_apps:
+/// an exact, case-sensitive bundle-ID match only, as in Rust
+/// (`ignore_apps.contains(app)`); no source app is never ignored.
+pub fn Settings.ignores_app(s: Settings, source_app: Option<str>) -> bool {
+    let .Some(app) = source_app else { return false }
+    for ignored in s.ignore_apps.view_of() {
+        if ignored == app {
+            return true
+        }
+    }
+    false
+}
+
+/// The Rust Clipboard::manifest, in registration order: Clipboard
+/// then PanelShown subscriptions, then the single history view
+/// command. It carries no keywords and no OS gate, on every OS.
+pub fn manifest() -> sigil_core.launcher.Manifest {
+    let m = sigil_core.launcher.Manifest.new(ID, "Clipboard")
+    m.add_subscription(.Clipboard)
+    m.add_subscription(.PanelShown)
+    let history = sigil_core.launcher.Command.view("history", "Clipboard History")
+    history.icon = .Symbol("clipboard")
+    history.default_hotkey = .Some("cmd+alt+v")
+    m.add_command(history)
+    m
+}
