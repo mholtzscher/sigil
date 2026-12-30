@@ -54,9 +54,9 @@ check = true       # false disables automatic checks
 
 Open **Settings → Appearance** and click a preview to apply it. To use the keyboard, press Tab to reach the gallery, browse with the arrow keys, then press Enter or Space. Sigil saves the choice with your other settings. You don't need to edit a file or restart.
 
-**Arcane Minimalism** is the default, including after an upgrade. To restore the previous look, choose **Classic** and **Match theme**.
+**Blood** is the default theme and appears first in the gallery. It pairs red selections and monospaced result details with 24 matching relief-print icons. Upgrades preserve any theme or icon set you explicitly saved.
 
-You can also choose a different icon set. Sigil keeps that choice when you switch themes until you select **Match theme**. **Reset appearance** restores Arcane Minimalism and its matching icons.
+In the icon list, **Blood** comes right after **Match theme**. Choose a named icon set to keep it when you switch themes, or select **Match theme** to follow the theme. **Reset appearance** restores Blood and its matching icons.
 
 ## Turning off plugins
 

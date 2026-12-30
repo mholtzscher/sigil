@@ -651,9 +651,11 @@ The SVG logos in native/assets/meeting/ (meet, slack, teams and zoom) come from 
 
 ## Generated assets provenance (resvg and rune-wgsl)
 
-The files under native/assets/generated/ (333 files) are hash-pinned in native/assets/manifest.json. At baseline 4a7e154c7b06830684140dcfd6369220a9809c31 they were produced by the retired Rust generator sigil-icons 0.1.0 (manifest pinned_from: emojis 0.9.1, resvg 0.51.0, serde_json 1.0.157, rune-wgsl at e3d4646f; historical only). Neither tool below is used or linked now; the outputs are maintained manually with native/scripts/verify-assets.py.
+The 357 files under native/assets/generated/ are hash-pinned in native/assets/manifest.json. The 24 Blood icons in native/assets/generated/blood/ were prepared offline as 56 × 56 RGBA images from original relief-print SVGs in native/assets/themes/blood/. The visual direction draws on https://blood-lang.org/ without copying its assets.
 
-The resvg crate version 0.51.0 (default-features = false, as pinned in the retired native/icons/Cargo.toml) rasterized the SVG sources (the Lucide icons, the project theme SVGs under native/assets/themes/ and the meeting logos) into the retained RGBA files. No resvg code is shipped or linked; the outputs are rasterizations of inputs licensed in the entries above. The crate is licensed Apache-2.0 OR MIT (crates.io metadata for resvg 0.51.0); the MIT text follows.
+The 333 files at baseline 4a7e154c7b06830684140dcfd6369220a9809c31 were produced by the retired Rust generator sigil-icons 0.1.0 (manifest pinned_from: emojis 0.9.1, resvg 0.51.0, serde_json 1.0.157, rune-wgsl at e3d4646f; historical only). The app links neither tool below. Standard builds verify the checked-in outputs with native/scripts/verify-assets.py.
+
+The resvg crate version 0.51.0 (default-features = false, as pinned in the retired native/icons/Cargo.toml) rasterized the baseline SVG sources (the Lucide icons, the project theme SVGs under native/assets/themes/ and the meeting logos) into the retained RGBA files. No resvg code is shipped or linked; the outputs are rasterizations of inputs licensed in the entries above. The crate is licensed Apache-2.0 OR MIT (crates.io metadata for resvg 0.51.0); the MIT text follows.
 
 MIT License
 

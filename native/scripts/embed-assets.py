@@ -10,10 +10,10 @@ generator emits only the enabled marker, the logical asset root, and
 the match arms.
 
 Verified input shape (anything else is an error, nothing is embedded):
-exactly 13 theme dirs with 24 direct *.rgba each, meeting/ with
+exactly 14 theme dirs with 24 direct *.rgba each, meeting/ with
 exactly 4 *.rgba, emoji.json at the root, and celebration/ with
 exactly the 8 WGSL shaders (confetti, fireworks, snow, spell, fire,
-blood, wasted, rage; 1..65536 bytes each; 325 assets total). Sibling
+blood, wasted, rage; 1..65536 bytes each; 349 assets total). Sibling
 celebration/*.metal files are tolerated but never embedded; any
 other celebration/ file is rejected. Symlink entries anywhere and
 any fixture/fixtures path component are rejected; every path
@@ -113,8 +113,8 @@ def main():
             themes.setdefault(parts[0], []).append(rel)
         else:
             fail(f"unexpected asset file: {rel}")
-    if len(themes) != 13:
-        fail(f"expected 13 theme dirs, found {len(themes)}: {sorted(themes)}")
+    if len(themes) != 14:
+        fail(f"expected 14 theme dirs, found {len(themes)}: {sorted(themes)}")
     for name in sorted(themes):
         if len(themes[name]) != 24:
             fail(f"theme {name}: expected 24 .rgba, found {len(themes[name])}")
@@ -132,8 +132,8 @@ def main():
     keys = sorted(
         [rel for group in themes.values() for rel in group] + meeting + celebrations + ["emoji.json"]
     )
-    if len(keys) != 325:
-        fail(f"expected 325 assets, found {len(keys)}")
+    if len(keys) != 349:
+        fail(f"expected 349 assets, found {len(keys)}")
 
     out = sys.stdout
     out.write(HEADER)
