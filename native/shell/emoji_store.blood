@@ -1,0 +1,102 @@
+namespace sigil
+
+// Worker-side emoji catalog and recent-picks persistence behind
+// the gated profile only, mirroring plugins/emoji/src/lib.rs:
+// the catalog is read from <assets>/emoji.json and recent picks
+// live at <data>/emoji/recent.json as a JSON array of strings.
+// The caller serializes calls, owns the disabled gate, and
+// retries or flushes on shutdown after a false save; this module
+// keeps no state, makes no catalog clone, and writes nothing
+// outside the marked profile (absolute roots only, symlinked
+// profile or plugin entries are refused, never followed).
+
+priv const EMOJI_DIR_MODE: u32 = 448u32
+
+priv fn emoji_file_blocked(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => !(st.kind is .File)
+        .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => false
+        .Err(_) => true
+    }
+}
+
+priv fn ensure_emoji_dir(dir: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(dir) {
+        .Ok(st) => st.kind is .Dir
+        .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => {
+            match try std.sys.Fs.create_dir_mode(dir, EMOJI_DIR_MODE) {
+                .Ok(()) => true
+                .Err(_) => false
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+/// Builds the catalog for tone from <assets>/emoji.json. Assets
+/// must be an absolute directory holding a regular emoji.json
+/// file; a missing, symlinked, non-regular, unreadable, or
+/// malformed asset yields None.
+priv fn emoji_catalog(assets: str, tone: sigil_emoji.SkinTone) -> Option<sigil_emoji.Catalog> needs { std.sys.Fs } {
+    if assets.is_empty() || !assets.starts_with("/") {
+        return .None
+    }
+    let path: str = std.path.join(assets, "emoji.json")
+    if emoji_file_blocked(path.clone()) {
+        return .None
+    }
+    let loaded: Option<str> = try std.sys.Fs.read_text(path)
+    match loaded {
+        .Some(text) => sigil_emoji.Catalog.from_json(text, tone)
+        .None => .None
+    }
+}
+
+/// The stored recent picks re-toned to the catalog preference,
+/// de-duplicated in stored order; missing, malformed, symlinked,
+/// or unmarked storage reads empty and creates nothing.
+priv fn emoji_recent(c: sigil_emoji.Catalog) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(data) = profile_dir() else { return Vec<str>.new() }
+    let dir: str = std.path.join(data, "emoji")
+    match try std.sys.Fs.lstat(dir.clone()) {
+        .Ok(st) => {
+            if st.kind is .Dir {
+            } else {
+                return Vec<str>.new()
+            }
+        }
+        .Err(_) => return Vec<str>.new()
+    }
+    let path: str = std.path.join(dir, "recent.json")
+    if emoji_file_blocked(path.clone()) {
+        return Vec<str>.new()
+    }
+    match try sigil_store.read_optional(path) {
+        .Ok(.Some(text)) => c.restore_recent(text)
+        _ => Vec<str>.new()
+    }
+}
+
+/// Writes recent picks verbatim as a JSON array at mode 0600
+/// under the marked profile, creating the private emoji dir
+/// when missing. False outside the gate, on a symlinked or
+/// non-directory profile entry, or on any write failure; the
+/// caller retries or flushes on shutdown.
+priv fn save_emoji_recent(recent: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let .Some(data) = profile_dir() else { return false }
+    if !ensure_profile_dir(data.clone()) {
+        return false
+    }
+    let dir: str = std.path.join(data, "emoji")
+    if !ensure_emoji_dir(dir.clone()) {
+        return false
+    }
+    let path: str = std.path.join(dir, "recent.json")
+    if emoji_file_blocked(path.clone()) {
+        return false
+    }
+    match try sigil_store.write_private(path, std.bytes.of_str(std.json.encode(recent))) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}
