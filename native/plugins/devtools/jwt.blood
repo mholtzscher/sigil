@@ -1,0 +1,165 @@
+namespace sigil_devtools
+
+// JWT inspection rows, mirroring jwt() in
+// plugins/devtools/src/inspect.rs. Inspect only: the signature
+// segment is base64url-validated and otherwise ignored (never
+// verified), nothing is signed, fetched, or logged. Segment
+// decoding is stock strict URL_SAFE_NO_PAD (trailing bits
+// enforced); header/claims objects are scanned with stock
+// std.json.Pull so field copies keep their raw lexemes.
+
+priv const JWT_PARTS_ERROR: str = "Enter a JWT with header.claims.signature"
+priv const JWT_SIGNATURE_ERROR: str = "Expected a base64url signature"
+priv const JWT_BASE64_ERROR: str = "Expected base64url JWT header and claims"
+priv const JWT_OBJECTS_ERROR: str = "JWT header and claims must be JSON objects"
+priv const JWT_LIMIT_ERROR: str = "Use at most 64 fields per JWT object"
+priv const JWT_FIELD_LIMIT: u64 = 64u64
+
+priv struct JwtField {
+    key: str
+    raw: str
+    value: str
+    container: bool
+}
+
+priv fn jwt_segment_text(part: str) -> Option<str> {
+    let bytes: Vec<u8> = std.bytes.of_str(part)
+    match try std.enc.base64_decode_vec(bytes.view_of(), std.enc.Base64.UrlNoPad) {
+        .Ok(raw) => match try std.text.from_utf8(raw) {
+            .Ok(text) => .Some(text)
+            .Err(_) => .None
+        }
+        .Err(_) => .None
+    }
+}
+
+// One decoded JSON object as fields sorted by decoded key with
+// duplicate decoded keys collapsed to their last value (the
+// BTreeMap<String, RawValue> reading in Rune), capped at 64
+// unique fields. Sorting before dedup keeps this hash-free.
+priv fn jwt_object_fields(text: str) -> Result<Vec<JwtField>, str> {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let src: [u8] = bytes.view_of()
+    let p: std.json.Pull = std.json.Pull.new(src)
+    match try p.next_doc() {
+        .Ok(.Some(.Object)) => {}
+        _ => { return .Err(JWT_OBJECTS_ERROR) }
+    }
+    match try p.enter_object() {
+        .Ok(()) => {}
+        .Err(_) => { return .Err(JWT_OBJECTS_ERROR) }
+    }
+    let fields: Vec<JwtField> = []
+    let done: bool = false
+    while !done {
+        match try p.next_field_key() {
+            .Ok(.None) => done = true
+            .Ok(.Some(raw)) => {
+                if has_unpaired_surrogate(raw) {
+                    return .Err(JWT_OBJECTS_ERROR)
+                }
+                let key: str = match try std.json.key_str(raw) {
+                    .Ok(s) => s
+                    .Err(_) => { return .Err(JWT_OBJECTS_ERROR) }
+                }
+                let start: u64 = p.offset()
+                match try p.read_raw() {
+                    .Ok(_) => {}
+                    .Err(_) => { return .Err(JWT_OBJECTS_ERROR) }
+                }
+                let end: u64 = p.offset()
+                let raw_value: str = text[start..end].clone()
+                let container: bool = !raw_value.is_empty() && (raw_value.byte(0u64) == 91u8 || raw_value.byte(0u64) == 123u8)
+                let value: str = if raw_value.starts_with("\"") {
+                    match decoded_string(raw_value) {
+                        .Some(s) => s
+                        .None => raw_value.clone()
+                    }
+                } else {
+                    raw_value.clone()
+                }
+                fields.push(JwtField { key: key, raw: raw_value, value: value, container: container })
+            }
+            .Err(_) => { return .Err(JWT_OBJECTS_ERROR) }
+        }
+    }
+    if !p.at_end() {
+        return .Err(JWT_OBJECTS_ERROR)
+    }
+    fields.sort_by_key({ (f: JwtField) -> str => f.key.clone() })
+    let deduped: Vec<JwtField> = []
+    for i in 0..fields.len() {
+        if i + 1u64 < fields.len() && fields[i + 1u64].key == fields[i].key {
+            continue
+        }
+        deduped.push(fields[i].clone())
+    }
+    if deduped.len() > JWT_FIELD_LIMIT {
+        return .Err(JWT_LIMIT_ERROR)
+    }
+    .Ok(deduped)
+}
+
+/// Inspect one JWT: exactly three segments, an optional
+/// base64url signature (validated, never verified), and strict
+/// JSON objects for header and claims. Sections start with the
+/// decoded JSON text row, then one keyed row per field in
+/// decoded-key order; string values are decoded for copying,
+/// every other value keeps its raw lexeme. Claim exp/iat/nbf
+/// previews come from claim_date against one Clock.wall read.
+pub fn jwt_rows(input: str) -> Result<Vec<Row>, str> needs { Chrono, std.sys.Clock } {
+    let parts: Vec<str> = trimmed(input).split(".")
+    if parts.len() != 3u64 {
+        return .Err(JWT_PARTS_ERROR)
+    }
+    if !parts[2u64].is_empty() {
+        let signature: Vec<u8> = std.bytes.of_str(parts[2u64])
+        match try std.enc.base64_decode_vec(signature.view_of(), std.enc.Base64.UrlNoPad) {
+            .Ok(_) => {}
+            .Err(_) => { return .Err(JWT_SIGNATURE_ERROR) }
+        }
+    }
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let rows: Vec<Row> = []
+    let sections: Vec<(str, str, str)> = [
+        ("Header", "Decoded header", parts[0u64].clone()),
+        ("Claims · signature not verified", "Decoded claims", parts[1u64].clone()),
+    ]
+    for (section, label, part) in sections {
+        let text: str = match jwt_segment_text(part) {
+            .Some(t) => t
+            .None => { return .Err(JWT_BASE64_ERROR) }
+        }
+        let fields: Vec<JwtField> = match jwt_object_fields(text) {
+            .Ok(f) => f
+            .Err(e) => { return .Err(e) }
+        }
+        let head: Row = Row.json(label, move text)
+        head.section = .Some(section.clone())
+        rows.push(head)
+        for i in 0..fields.len() {
+            let f: JwtField = fields[i].clone()
+            let field_label: str = if section == "Header" { "Header field" } else { "Claim" }
+            let preview: Option<str> = if section != "Header" { claim_date(f.key, f.raw, now) } else { .None }
+            let row: Row = Row.keyed(field_label, f.key.clone(), f.value)
+            row.section = .Some(section.clone())
+            if f.container {
+                row.json = true
+            }
+            match preview {
+                .Some(p) => row.preview = .Some(p)
+                .None => {}
+            }
+            rows.push(row)
+        }
+    }
+    .Ok(rows)
+}
+
+/// Clipboard acceptance: the token inspects successfully.
+pub fn accepts_jwt(input: str) -> bool needs { Chrono, std.sys.Clock } {
+    match jwt_rows(input) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
