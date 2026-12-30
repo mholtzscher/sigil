@@ -1,0 +1,267 @@
+namespace sigil
+
+// Clipboard history view binding: the frame-owned projection of a
+// worker snapshot. HistoryView carries only the compact rows and
+// the one outstanding exact preview selection (id+hash); the
+// launcher screen is rebuilt from those rows with the current
+// query. Detail responses install only while host, frame, the
+// outstanding ref, and the current selection all still match
+// exactly, so a stale response is dropped without consuming a
+// newer outstanding preview. Plugin verbs on the exact top-frame
+// selection map to HistoryAction for later dispatch; delete and
+// clear return fresh rows through apply_history_rows, so the view
+// stays open.
+
+pub struct HistoryView {
+    pub rows: Vec<sigil_clipboard.HistoryRow>
+    pub preview: Option<sigil_clipboard.HistoryRef> = .None
+}
+
+// Top frame index when visible and carrying a history view on
+// the clipboard host. A clipboard child frame pushed above the
+// history frame (message flow) is not the history view.
+priv fn history_top(s: Panel) -> Option<u64> {
+    if !s.launcher.visible() {
+        return .None
+    }
+    let .Some(idx) = panel_top(s) else { return .None }
+    if sigil_core.launcher.Host.plugin(s.frames[idx].host) != sigil_clipboard.ID {
+        return .None
+    }
+    if s.frames[idx].history_view.is_some() {
+        return .Some(idx)
+    }
+    .None
+}
+
+priv fn history_ref_eq(a: sigil_clipboard.HistoryRef, b: sigil_clipboard.HistoryRef) -> bool {
+    a.id == b.id && a.hash == b.hash
+}
+
+// The exact ref (id+hash) the current selection resolves to in
+// the frame's rows, or none. Resolves in snapshot order.
+priv fn history_selected_ref(s: Panel, idx: u64) -> Option<sigil_clipboard.HistoryRef> {
+    let .Some(sel) = s.launcher.selected_id() else { return .None }
+    if sel.plugin != sigil_clipboard.ID {
+        return .None
+    }
+    if s.frames[idx].history_view is .Some(view) {
+        return sigil_clipboard.HistoryRef.resolve(view.rows.view_of(), sel.key)
+    }
+    .None
+}
+
+priv fn history_preview_ref(s: Panel, idx: u64) -> Option<sigil_clipboard.HistoryRef> {
+    if s.frames[idx].history_view is .Some(view) {
+        return view.preview.clone()
+    }
+    .None
+}
+
+priv fn history_set_preview_ref(mut s: Panel, idx: u64, ref: Option<sigil_clipboard.HistoryRef>) -> bool {
+    let taken: Option<HistoryView> = std.mem.replace(mut s.frames[idx].history_view, .None)
+    let .Some(view) = taken else { return false }
+    view.preview = ref.clone()
+    s.frames[idx].history_view = .Some(move view)
+    true
+}
+
+/// Opens the empty history view at a visible clean root on the
+/// exact clipboard host. Rows arrive later through
+/// apply_history_rows; the first clipboard frame is the history
+/// frame, so its query is protected from the open (streamer
+/// mode: secure even while empty).
+priv fn open_history(mut s: Panel, host: sigil_core.launcher.Host) -> bool {
+    if !s.launcher.visible() || !s.frames.is_empty() {
+        return false
+    }
+    if sigil_core.launcher.Host.plugin(host) != sigil_clipboard.ID {
+        return false
+    }
+    let empty: Vec<sigil_clipboard.HistoryRow> = []
+    let screen: sigil_core.launcher.Screen = sigil_clipboard.screen(empty.view_of(), "", 0i64)
+    if !s.push_view(host, "Clipboard History", "Search clipboard…", "", move screen, false) {
+        return false
+    }
+    let .Some(idx) = panel_top(s) else { return false }
+    s.frames[idx].history_view = .Some(HistoryView { rows: empty })
+    true
+}
+
+/// Applies one snapshot's rows to the exact top history frame:
+/// stores the rows (moved, never cloned), rebuilds the screen
+/// with the current query at the given now, and reconciles the
+/// outstanding preview (kept only while that exact ref still
+/// resolves in the new rows). Selection identity is preserved
+/// by update_view. If the selected exact ref changed (same
+/// id, new hash included), the previously installed preview
+/// is cleared here: panel_sync_preview compares ItemRef
+/// alone and would keep showing it.
+priv fn apply_history_rows(mut s: Panel, host: sigil_core.launcher.Host, frame_id: u64, move rows: Vec<sigil_clipboard.HistoryRow>, now: i64) -> bool {
+    let .Some(idx) = history_top(s) else { return false }
+    if s.frames[idx].id != frame_id || s.frames[idx].host != host {
+        return false
+    }
+    let prior: Option<sigil_clipboard.HistoryRef> = history_preview_ref(s, idx)
+    let before: Option<sigil_clipboard.HistoryRef> = history_selected_ref(s, idx)
+    let query: str = s.launcher.query()
+    let screen: sigil_core.launcher.Screen = sigil_clipboard.screen(rows.view_of(), query, now)
+    s.frames[idx].history_view = .Some(HistoryView {
+        rows: move rows
+        preview: prior.clone()
+    })
+    if !s.update_view(query, move screen, false) {
+        return false
+    }
+    let after: Option<sigil_clipboard.HistoryRef> = history_selected_ref(s, idx)
+    let same_ref: bool = match before {
+        .Some(b) => match after {
+            .Some(a) => history_ref_eq(a, b)
+            .None => false
+        }
+        .None => after.is_none()
+    }
+    if !same_ref {
+        s.frames[idx].preview_detail = .None
+        s.frames[idx].preview_item = .None
+        s.frames[idx].preview_format = .Plain
+        s.frames[idx].hold = .None
+    }
+    match prior {
+        .Some(p) => {
+            let kept: bool = match history_selected_ref(s, idx) {
+                .Some(current) => history_ref_eq(current, p)
+                .None => {
+                    if s.frames[idx].history_view is .Some(view) {
+                        match sigil_clipboard.HistoryRef.resolve(view.rows.view_of(), p.id) {
+                            .Some(r) => history_ref_eq(r, p)
+                            .None => false
+                        }
+                    } else {
+                        false
+                    }
+                }
+            }
+            if !kept {
+                let _cleared: bool = history_set_preview_ref(mut s, idx, .None)
+            }
+            true
+        }
+        .None => true
+    }
+}
+
+/// Rebuilds the top history frame's screen synchronously from
+/// its stored rows with the current launcher query at the given
+/// now. The outstanding preview is untouched: a later detail for
+/// a still-selected exact ref stays valid, a moved selection
+/// makes it stale by exact mismatch.
+priv fn refresh_history(mut s: Panel, now: i64) -> bool {
+    let .Some(idx) = history_top(s) else { return false }
+    let query: str = s.launcher.query()
+    if s.frames[idx].history_view is .Some(view) {
+        let screen: sigil_core.launcher.Screen = sigil_clipboard.screen(view.rows.view_of(), query, now)
+        return s.update_view(query, move screen, false)
+    }
+    false
+}
+
+/// Claims the one outstanding detail request for the current
+/// selection when needed: not already outstanding for that
+/// exact ref and no preview installed for the selection.
+/// Returns the exact host, frame id, and ref.
+priv fn history_detail_request(mut s: Panel) -> Option<(sigil_core.launcher.Host, u64, sigil_clipboard.HistoryRef)> {
+    let .Some(idx) = history_top(s) else { return .None }
+    let .Some(ref) = history_selected_ref(s, idx) else { return .None }
+    let .Some(sel) = s.launcher.selected_id() else { return .None }
+    if s.frames[idx].preview_item == .Some(sel) && s.frames[idx].preview_detail.is_some() {
+        return .None
+    }
+    match history_preview_ref(s, idx) {
+        .Some(p) => {
+            if history_ref_eq(p, ref) {
+                return .None
+            }
+        }
+        .None => {}
+    }
+    if !history_set_preview_ref(mut s, idx, .Some(ref.clone())) {
+        return .None
+    }
+    .Some((s.frames[idx].host.clone(), s.frames[idx].id, ref))
+}
+
+/// Installs a detail response only while the host, frame, the
+/// one outstanding ref, and the current selection's resolved
+/// ref all match exactly. A response for a superseded ref
+/// (outstanding is newer) is dropped untouched. A response
+/// for the outstanding ref itself completes that request even
+/// when the selection has moved away: it is dropped and the
+/// outstanding slot cleared, so reselecting the row can claim
+/// fresh work instead of staying stuck on a finished request.
+priv fn apply_history_detail(mut s: Panel, host: sigil_core.launcher.Host, frame_id: u64, ref: sigil_clipboard.HistoryRef, move detail: sigil_core.launcher.Detail) -> bool {
+    let .Some(idx) = history_top(s) else { return false }
+    if s.frames[idx].id != frame_id || s.frames[idx].host != host {
+        return false
+    }
+    let .Some(outstanding) = history_preview_ref(s, idx) else { return false }
+    if !history_ref_eq(outstanding, ref) {
+        return false
+    }
+    match history_selected_ref(s, idx) {
+        .Some(current) => {
+            if !history_ref_eq(current, ref) {
+                let _cleared: bool = history_set_preview_ref(mut s, idx, .None)
+                return false
+            }
+        }
+        .None => {
+            let _cleared: bool = history_set_preview_ref(mut s, idx, .None)
+            return false
+        }
+    }
+    let .Some(sel) = s.launcher.selected_id() else { return false }
+    let frame: u64 = s.frames[idx].id
+    let installed: bool = s.set_preview(frame, sel, move detail)
+    if installed {
+        let _cleared: bool = history_set_preview_ref(mut s, idx, .None)
+    }
+    installed
+}
+
+/// Maps a Plugin activation on the exact top history frame and
+/// its current selection to the worker HistoryAction. Pure
+/// mapping: nothing is dispatched, popped, or bumped here, so
+/// delete/clear stay open and message never bumps by itself.
+priv fn history_plugin_action(s: Panel, a: sigil_core.launcher.Activation) -> Option<HistoryAction> {
+    if a.hit.item.id.plugin != sigil_clipboard.ID {
+        return .None
+    }
+    let .Plugin(payload) = a.run() else { return .None }
+    let .Some(idx) = history_top(s) else { return .None }
+    let .Some(origin) = a.origin else { return .None }
+    if origin != s.frames[idx].host || a.frame != s.frames[idx].id {
+        return .None
+    }
+    let .Some(sel) = s.launcher.selected_id() else { return .None }
+    if sel != a.hit.item.id {
+        return .None
+    }
+    if payload == "delete-all" {
+        return .Some(.Clear)
+    }
+    let .Some(ref) = history_selected_ref(s, idx) else { return .None }
+    if payload == "paste" {
+        return .Some(.Paste(ref))
+    }
+    if payload == "copy" {
+        return .Some(.Copy(ref))
+    }
+    if payload == "message" {
+        return .Some(.Message(ref))
+    }
+    if payload == "delete" {
+        return .Some(.Delete(ref))
+    }
+    .None
+}
