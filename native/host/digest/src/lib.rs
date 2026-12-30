@@ -4,7 +4,9 @@
 //! `pread`, so the file cursor, an already-buffered header, and the open
 //! descriptor itself are untouched, and the path is never reopened.
 //! Returns 32 and writes the digest on success, -1 otherwise (output
-//! untouched). No signing or verification lives here.
+//! untouched). Ed25519 verification is strict (`verify_strict`, as
+//! in the shell updater); no signing lives here and no keys are
+//! embedded: the caller supplies the public key bytes per call.
 //!
 //! `sigil_sha256_bytes` is the same digest over borrowed in-memory
 //! bytes instead of a descriptor: the input is read through a
@@ -12,6 +14,7 @@
 //! empty input (including a null pointer with length 0) hashes as
 //! the empty string, and exactly 32 bytes are written on success.
 
+use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -141,6 +144,59 @@ pub unsafe extern "C" fn sigil_sha256_bytes(
         DIGEST_LEN as i64
     }))
     .unwrap_or(-1)
+}
+
+/// Strict Ed25519 verification of `message` under the 32-byte
+/// public key `key` and 64-byte `signature`; every malformed input
+/// (wrong lengths, null pointers with a nonzero claim, oversize
+/// claims) is a plain `false`, never a panic. An empty message
+/// (including a null pointer with length 0) is valid input.
+///
+/// # Safety
+/// Each pointer must be valid for reads of its stated length for
+/// the call, or null exactly when its length is 0; lengths must
+/// fit `isize`. The Blood `[u8]` crossing provides this.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sigil_verify_ed25519(
+    key: *const u8,
+    key_len: u64,
+    message: *const u8,
+    message_len: u64,
+    signature: *const u8,
+    signature_len: u64,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if key_len != 32 || signature_len != 64 || message_len > isize::MAX as u64 {
+            return false;
+        }
+        if key.is_null() || signature.is_null() || (message_len > 0 && message.is_null()) {
+            return false;
+        }
+        // SAFETY: lengths and pointers checked above (32/64 exact,
+        // message fits `isize`), per the caller contract.
+        let (key, signature, message) = unsafe {
+            (
+                slice::from_raw_parts(key, 32),
+                slice::from_raw_parts(signature, 64),
+                if message_len == 0 {
+                    &[]
+                } else {
+                    slice::from_raw_parts(message, message_len as usize)
+                },
+            )
+        };
+        let Ok(key) = <[u8; 32]>::try_from(key) else {
+            return false;
+        };
+        let Ok(key) = VerifyingKey::from_bytes(&key) else {
+            return false;
+        };
+        let Ok(signature) = Signature::from_slice(signature) else {
+            return false;
+        };
+        key.verify_strict(message, &signature).is_ok()
+    }))
+    .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -298,5 +354,65 @@ mod tests {
         let mut out = [0xA5u8; 32];
         assert_eq!(call(dir.as_raw_fd(), 0, &mut out), -1);
         assert!(out.iter().all(|&b| b == 0xA5));
+    }
+
+    // RFC 8032 test vector 1 (empty message).
+    const RFC8032_KEY: [u8; 32] = [
+        0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07,
+        0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07,
+        0x51, 0x1a,
+    ];
+    const RFC8032_SIG: [u8; 64] = [
+        0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72, 0x90, 0x86, 0xe2, 0xcc, 0x80, 0x6e, 0x82,
+        0x8a, 0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74, 0xd8, 0x73, 0xe0, 0x65, 0x22, 0x49,
+        0x01, 0x55, 0x5f, 0xb8, 0x82, 0x15, 0x90, 0xa3, 0x3b, 0xac, 0xc6, 0x1e, 0x39, 0x70, 0x1c,
+        0xf9, 0xb4, 0x6b, 0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24, 0x65, 0x51, 0x41, 0x43,
+        0x8e, 0x7a, 0x10, 0x0b,
+    ];
+
+    fn verify(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        unsafe {
+            sigil_verify_ed25519(
+                key.as_ptr(),
+                key.len() as u64,
+                message.as_ptr(),
+                message.len() as u64,
+                signature.as_ptr(),
+                signature.len() as u64,
+            )
+        }
+    }
+
+    #[test]
+    fn verify_ed25519_rfc8032_empty_and_alterations() {
+        let (k, s, null) = (RFC8032_KEY.as_ptr(), RFC8032_SIG.as_ptr(), std::ptr::null());
+        assert!(verify(&RFC8032_KEY, &[], &RFC8032_SIG));
+        assert!(unsafe { sigil_verify_ed25519(k, 32, null, 0, s, 64) });
+        assert!(!verify(&RFC8032_KEY, &[0], &RFC8032_SIG));
+        let mut bad = RFC8032_SIG;
+        bad[0] ^= 1;
+        assert!(!verify(&RFC8032_KEY, &[], &bad));
+        let mut bad = RFC8032_SIG;
+        bad[63] ^= 1;
+        assert!(!verify(&RFC8032_KEY, &[], &bad));
+    }
+
+    #[test]
+    fn verify_ed25519_refuses_malformed_inputs() {
+        let (k, s, null) = (RFC8032_KEY.as_ptr(), RFC8032_SIG.as_ptr(), std::ptr::null());
+        // (key ptr/len, message ptr/len, signature ptr/len): every
+        // row is refused before any pointer is dereferenced.
+        let cases: [(*const u8, u64, *const u8, u64, *const u8, u64); 7] = [
+            (k, 31, null, 0, s, 64),
+            (k, 32, null, 0, s, 63),
+            (k, 32, null, 0, s, 65),
+            (null, 32, null, 0, s, 64),
+            (k, 32, null, 0, null, 64),
+            (k, 32, null, 1, s, 64),
+            (k, 32, k, isize::MAX as u64 + 1, s, 64),
+        ];
+        for (kp, kl, mp, ml, sp, sl) in cases {
+            assert!(!unsafe { sigil_verify_ed25519(kp, kl, mp, ml, sp, sl) });
+        }
     }
 }
