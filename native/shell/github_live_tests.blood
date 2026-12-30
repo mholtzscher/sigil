@@ -1,0 +1,130 @@
+namespace sigil
+
+// Headless proof for the live GitHub routes wired in run_live:
+// configure -> pump load -> exact-host guard -> finish -> shell
+// timer, and view activation -> recent queue / retry fetch. Real
+// channels and helpers only; no URL launch, clipboard, or network.
+
+test "live github route loads guards stale ack finishes and arms the timer" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let .Some(other) = ghv_replace_host(mut reg) else { assert false; return }
+    let state: sigil_github.State = ghv_repos_state([ghv_repo("acme/alpha"), ghv_repo("acme/beta")])
+    let s: Panel = ghv_shown(host.clone(), move state, [])
+    let (requests, request_sink, jobs, job_sink) = gsy_channels()
+    provide { sigil_core.launcher.Nucleo } {
+        assert open_github(mut s, "repos", "")
+        assert github_configure(mut s, gsy_token_config(), .None)
+        assert gsy_phase(s) == .Some(.NeedLoad)
+        assert github_deadline(s) == .None
+        let _inv: bool = github_pump(mut s, request_sink, job_sink, 1000u64)
+        assert gsy_phase(s) == .Some(.Reading)
+        assert s.expected_replies == 1u64
+        match gsy_req(requests) {
+            .Some(.GithubLoad { host: h }) => assert h == host
+            _ => assert false
+        }
+        assert !github_loaded(mut s, other.clone())
+        assert gsy_phase(s) == .Some(.Reading)
+        // The actual GithubLoaded receipt route from run_live.
+        reply_received(mut s)
+        assert s.expected_replies == 0u64
+        if github_loaded(mut s, host.clone()) {
+            let _refreshed: bool = apply_github_loaded(mut s, host.clone(), .Some(gsy_snapshot("ada", 4000u64)), [])
+        }
+        assert gsy_phase(s) == .Some(.Due)
+        assert !github_loaded(mut s, host.clone())
+        let _inv2: bool = github_pump(mut s, request_sink, job_sink, 2000u64)
+        assert gsy_phase(s) == .Some(.Fetching)
+        match gsy_job(jobs) {
+            .Some(.Run { host: h, token: tok, orgs: og }) => {
+                assert h == host
+                assert og == ["acme"]
+                assert std.Redacted.expose(tok) == "synthetic-token"
+            }
+            _ => assert false
+        }
+        let _done: bool = github_finish(mut s, request_sink, gsy_ok_completion(host.clone(), "ada", 4000u64))
+        assert gsy_phase(s) == .Some(.Idle)
+        match gsy_req(requests) {
+            .Some(.GithubCache { host: h, action: act, .. }) => {
+                assert h == host
+                assert act == .Save
+            }
+            _ => assert false
+        }
+        assert github_deadline(s) == .Some(300_000_002_000u64)
+        // Parked Idle: the shell arms the one-shot at the deadline.
+        let sh: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+        live_shell(s, mut sh)
+        assert sh.ats.len() == 1u64
+        assert sh.ats[0].deadline_ns == 300_000_002_000u64
+        assert sh.everies.is_empty()
+        // Fetching: no deadline, the heartbeat carries the turn.
+        s.github_sync = gsy_sync("synthetic-token", .Fetching, 0u64)
+        let sh2: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+        live_shell(s, mut sh2)
+        assert sh2.ats.is_empty()
+        assert sh2.everies.len() == 1u64
+        assert sh2.everies[0].interval_ns == 25_000_000u64
+        // Expecting a reply as well: still exactly one every.
+        s.expected_replies = 1u64
+        let sh4: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+        live_shell(s, mut sh4)
+        assert sh4.everies.len() == 1u64
+        assert sh4.ats.is_empty()
+        s.expected_replies = 0u64
+        // No runtime: neither GitHub timer is declared.
+        let bare: Panel = Panel.new()
+        let sh3: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+        live_shell(bare, mut sh3)
+        assert sh3.ats.is_empty()
+        assert sh3.everies.is_empty()
+    }
+    gsy_close(requests, request_sink, jobs, job_sink)
+}
+
+test "live github view open queues recent and retry wants a fetch" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let state: sigil_github.State = ghv_repos_state([ghv_repo("acme/alpha"), ghv_repo("acme/beta")])
+    let s: Panel = ghv_shown(host.clone(), move state, ["acme/beta"])
+    let retry_s: Panel = ghv_shown(host.clone(), .Failed(sigil_github.Error.Network), [])
+    let (requests, request_sink, jobs, job_sink) = gsy_channels()
+    provide { sigil_core.launcher.Nucleo, std.sys.Clock.Fixed } {
+        assert open_github(mut s, "repos", "")
+        let .Some(act) = ghv_accept_take(mut s) else { assert false; return }
+        assert act.run() == .Plugin("open:acme/beta")
+        // Stale activation: no recent request, panel stays up.
+        let stale: sigil_core.launcher.Activation = act.clone()
+        stale.frame = 999u64
+        assert github_view_action(mut s, stale, request_sink).is_none()
+        assert s.launcher.visible()
+        assert gsy_no_req(requests)
+        assert github_view_action(mut s, act, request_sink) == .Some("https://github.com/acme/beta")
+        assert !s.launcher.visible()
+        match gsy_req(requests) {
+            .Some(.GithubRecent { host: h, names: ns }) => {
+                assert h == host
+                assert ns == ["acme/beta"]
+            }
+            _ => assert false
+        }
+        assert gsy_no_req(requests)
+        assert open_github(mut retry_s, "repos", "")
+        let .Some(ract) = ghv_accept_take(mut retry_s) else { assert false; return }
+        assert ract.run() == .Plugin("retry")
+        retry_s.github_sync = gsy_sync("synthetic-token", .Idle, 900_000_000_000u64)
+        assert github_view_action(mut retry_s, ract, request_sink).is_none()
+        assert retry_s.launcher.visible()
+        assert gsy_no_req(requests)
+        assert gsy_phase(retry_s) == .Some(.Due)
+        let _inv: bool = github_pump(mut retry_s, request_sink, job_sink, 3000u64)
+        assert gsy_phase(retry_s) == .Some(.Fetching)
+        match gsy_job(jobs) {
+            .Some(.Run { host: h, .. }) => assert h == host
+            _ => assert false
+        }
+    }
+    gsy_close(requests, request_sink, jobs, job_sink)
+}

@@ -38,8 +38,14 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
         sh.on_close(Msg.CloseSettings)
     }
     sh.on_quit(Msg.Quit)
-    if s.expected_replies > 0u64 || s.hud.is_some() || s.preview_pending.is_some() {
+    // GitHub running work shares the one 25ms poll heartbeat;
+    // a parked Idle runtime keeps only its one-shot deadline.
+    if s.expected_replies > 0u64 || s.hud.is_some() || s.preview_pending.is_some() || github_running(s) {
         sh.every("poll", std.time.millis(25i64), Msg.Poll)
+    }
+    match github_deadline(s) {
+        .Some(deadline) => sh.at("github", deadline, Msg.Poll)
+        .None => {}
     }
     if animate_attention(s) {
         sh.every("attention", std.time.millis(16i64), Msg.Poll)
@@ -334,6 +340,29 @@ priv fn open_url_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, 
     }
 }
 
+// The one GitHub view-activation route: resolve github_action,
+// queue the opened repo's recent list under the exact session
+// host, hide, and hand the URL to the caller to launch. Retry
+// asks for a forced refresh and stays visible; a stale or
+// foreign activation sends nothing. None means no launch.
+priv fn github_view_action(mut s: Panel, a: sigil_core.launcher.Activation, sink: std.sync.Sink<WorkerRequest>) -> Option<str> needs { std.sys.Clock } {
+    let out: Option<str> = .None
+    match github_action(mut s, a) {
+        .Some(.Open(url)) => {
+            if s.github is .Some(sess) {
+                let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = sink.send(.GithubRecent { host: sess.host.clone(), names: sess.recent.clone() })
+            }
+            hide_panel(mut s)
+            out = .Some(url)
+        }
+        .Some(.Retry) => {
+            let _wanted: bool = github_want(mut s, true, wall_secs())
+        }
+        .None => {}
+    }
+    out
+}
+
 priv fn close_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     hide_panel(mut panel)
     hide_host(mut r)
@@ -425,12 +454,18 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let preview_results: std.sync.Channel<PreviewResult> = std.sync.Channel.new(1u64)
         let preview_result_sink: std.sync.Sink<PreviewResult> = preview_results.sink()
         let preview_worker = fork { preview_decode_loop(preview_jobs, preview_result_sink) }
+        let github_jobs: std.sync.Channel<GitHubJob> = std.sync.Channel.unbounded()
+        let github_job_sink: std.sync.Sink<GitHubJob> = github_jobs.sink()
+        let github_completions: std.sync.Channel<GitHubCompletion> = std.sync.Channel.unbounded()
+        let github_completion_sink: std.sync.Sink<GitHubCompletion> = github_completions.sink()
+        let github_worker = fork { provide { sigil_https.Transport.Live } { github_fetch_loop(github_jobs, github_completion_sink) } }
         let login: LoginState = login_state()
         if login.supported() {
             let _sent0: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetLogin { state: login })
         }
-        // GitHub first, before any search can be sent: the ack
+        // Boot sync runtime from config first; the ack below then
         // delivers the exact Ready host into the session.
+        let _github_configured: bool = github_configure(mut panel, config, .None)
         request_github(mut panel, mut r, request_sink, Config.enabled(config, "github"))
 
         let cont: bool = true
@@ -448,6 +483,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             } else {
                 .None
             }
+            let frame_before: u64 = panel.next_frame_id
             let (turn_cont, ps_changed) = launcher_turn(mut r, mut panel)
             cont = turn_cont
             let changed: bool = false
@@ -581,12 +617,40 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                             }
                             .GithubLoaded { host, snapshot, recent } => {
                                 reply_received(mut panel)
-                                let _refreshed: bool = apply_github_loaded(mut panel, move host, move snapshot, move recent)
+                                if github_loaded(mut panel, host.clone()) {
+                                    let _refreshed: bool = apply_github_loaded(mut panel, move host, move snapshot, move recent)
+                                }
                             }
                         }
                     }
                     .Err(_) => {
                         draining = false
+                    }
+                }
+            }
+
+            // Drain GitHub completions once per turn. Pump first while
+            // still Fetching so a timer slot that elapsed mid-fetch
+            // is consumed (advanced) before finish drops to Idle,
+            // instead of firing a second fetch at once.
+            let gh_now: u64 = r.now_ns()
+            let gh_busy_expired: bool = match panel.github_sync {
+                .Some(sync) => sync.phase is .Fetching && sync.next_ns > 0u64 && gh_now >= sync.next_ns
+                .None => false
+            }
+            if gh_busy_expired {
+                let _advanced: bool = github_pump(mut panel, request_sink, github_job_sink, gh_now)
+            }
+            let gh_draining: bool = true
+            while gh_draining {
+                match github_completions.try_recv() {
+                    .Ok(completion) => {
+                        if github_finish(mut panel, request_sink, move completion) {
+                            changed = true
+                        }
+                    }
+                    .Err(_) => {
+                        gh_draining = false
                     }
                 }
             }
@@ -648,13 +712,15 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                         .None => {}
                     }
                     let quit_now: bool = false
-                    // GitHub root hits open their view here, through the
-                    // same single take_activation above: a successful
-                    // push refocuses and skips the dispatch below, so
+                    // One captured run for the whole dispatch. GitHub
+                    // root hits open their view here, through the same
+                    // single take_activation above: a successful push
+                    // refocuses and skips the dispatch below, so
                     // nothing executes twice. View-origin Plugin
-                    // payloads stay reserved for a separate owner.
+                    // payloads route to github_action in their arm.
+                    let chosen: sigil_core.launcher.Run = a.run()
                     let github_open: bool = false
-                    match a.run() {
+                    match chosen {
                         .Plugin(_) => { github_open = github_root(mut panel, a) }
                         .Effect(.OpenCommand(_)) => { github_open = github_root(mut panel, a) }
                         _ => {}
@@ -662,7 +728,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     if github_open {
                         let _foc: bool = r.send(mut panel, .Launcher, .Poll, focus_only)
                     }
-                    match move a.run() {
+                    match move chosen {
                         .Effect(.Open(path)) => {
                             hide_host(mut r)
                             if sigil_host.open_app(path) {
@@ -718,7 +784,12 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                             }
                         }
                         .Plugin(payload) => {
-                            if !github_open && root_reserved(a, payload) {
+                            if a.origin.is_some() {
+                                match github_view_action(mut panel, a, request_sink) {
+                                    .Some(url) => open_url_activation(mut panel, mut r, url)
+                                    .None => {}
+                                }
+                            } else if !github_open && root_reserved(a, payload) {
                                 if payload == "\0sigil/quit" {
                                     quit_now = true
                                 } else {
@@ -730,9 +801,9 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                 }
                             }
                         }
-                        .Effect(.OpenCommand(_)) => {
+                        .Effect(.OpenCommand(cmdref)) => {
                             if !github_open {
-                                let _queued: bool = queue_settings_open(mut panel, a.run())
+                                let _queued: bool = queue_settings_open(mut panel, .Effect(.OpenCommand(cmdref)))
                             }
                         }
                         _ => {}
@@ -754,6 +825,22 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             }
             if desk_quit {
                 cont = false
+            }
+
+            // A GitHub frame pushed this turn (root hit, hotkey
+            // replay, or settings ack) wants a refresh when due.
+            if panel.next_frame_id != frame_before {
+                let gh_new: bool = match panel.active() {
+                    .Some(frame) => frame.github_command.is_some()
+                    .None => false
+                }
+                if gh_new {
+                    let _wanted: bool = github_want(mut panel, false, wall_secs())
+                }
+            }
+            gh_now = r.now_ns()
+            if github_pump(mut panel, request_sink, github_job_sink, gh_now) {
+                changed = true
             }
 
             let pending: Option<sigil_core.launcher.SearchRequest> = std.mem.replace(mut panel.pending, .None)
@@ -795,10 +882,16 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.tasks.Task.join_ok(move worker)
         let _pstop: std.Result<(), std.sync.SendError<PreviewJob>> = preview_job_sink.send(.Stop)
         std.tasks.Task.join_ok(move preview_worker)
+        let _gstop: std.Result<(), std.sync.SendError<GitHubJob>> = github_job_sink.send(.Stop)
+        std.tasks.Task.join_ok(move github_worker)
         std.sync.Sink.release(move preview_job_sink)
         std.sync.Channel.release(move preview_jobs)
         std.sync.Sink.release(move preview_result_sink)
         std.sync.Channel.release(move preview_results)
+        std.sync.Sink.release(move github_job_sink)
+        std.sync.Channel.release(move github_jobs)
+        std.sync.Sink.release(move github_completion_sink)
+        std.sync.Channel.release(move github_completions)
         std.sync.Sink.release(move request_sink)
         std.sync.Channel.release(move requests)
         std.sync.Sink.release(move reply_sink)
