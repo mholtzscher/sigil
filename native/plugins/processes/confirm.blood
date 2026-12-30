@@ -1,0 +1,139 @@
+namespace sigil_processes
+
+// Pure typed confirmation, mirroring Confirm in
+// plugins/processes/src/view.rs and the checks in scan.rs. The
+// shell routes Confirmation.Ready(Confirm) directly, rechecks the
+// live process, sends any signal, and owns the feedback timer.
+// Confirm carries only pid/start/name/signal, never the command line.
+
+@derive(Copy, Eq)
+pub enum Signal {
+    Terminate
+    ForceKill
+}
+
+@derive(Eq)
+pub struct Confirm {
+    pub pid: u32
+    pub start: u64
+    pub name: str
+    pub signal: Signal
+}
+
+pub fn Confirm.from_row(row: Row, signal: Signal) -> Confirm {
+    Confirm { pid: row.pid, start: row.start, name: row.name.clone(), signal: signal }
+}
+
+pub fn Confirm.label(c: Confirm) -> str {
+    "${c.name} (${c.pid})"
+}
+
+pub fn Confirm.title(c: Confirm) -> str {
+    match c.signal {
+        .Terminate => "Terminate Process"
+        .ForceKill => "Force Kill"
+    }
+}
+
+pub fn Confirm.screen(c: Confirm) -> sigil_core.launcher.Screen {
+    let verb: str = match c.signal {
+        .Terminate => "Terminate"
+        .ForceKill => "Force Kill"
+    }
+    .Form(sigil_core.launcher.Form {
+        fields: []
+        submit_title: "$verb ${c.label()}"
+    })
+}
+
+@derive(Eq)
+pub enum Confirmation {
+    Invalid
+    Missing
+    Ready(Confirm)
+}
+
+priv fn lookup(rows: [Row], signal: Signal, key: str) -> Confirmation {
+    for row in rows {
+        if row.key() == key {
+            return .Ready(Confirm.from_row(row, signal))
+        }
+    }
+    .Missing
+}
+
+/// Exact Row.key match only: "term:04242:99" misses "term:4242:99".
+pub fn confirmation(rows: [Row], payload: str) -> Confirmation {
+    match try std.text.strip_prefix(payload, "term:") {
+        .Ok(key) => return lookup(rows, .Terminate, key)
+        .Err(_) => {}
+    }
+    match try std.text.strip_prefix(payload, "kill:") {
+        .Ok(key) => return lookup(rows, .ForceKill, key)
+        .Err(_) => {}
+    }
+    .Invalid
+}
+
+@derive(Eq)
+pub enum LiveCheck {
+    Present(u64)
+    Missing
+    Denied
+    Failed(str)
+}
+
+@derive(Eq)
+pub enum TargetError {
+    InvalidTarget
+    Missing
+    Reused
+    Denied
+    Failed(str)
+}
+
+pub fn TargetError.message(error: TargetError, c: Confirm) -> str {
+    match error {
+        .InvalidTarget => "Invalid target"
+        .Missing => "${c.label()} already exited"
+        .Reused => "PID ${c.pid} was reused. No signal sent."
+        .Denied => "Permission denied"
+        .Failed(msg) => msg.clone()
+    }
+}
+
+/// Invalid target (0, self, > i32::MAX) is rejected before `live`.
+pub fn check_live(c: Confirm, self_pid: u32, live: LiveCheck) -> Result<(), TargetError> {
+    if c.pid == 0u32 || c.pid == self_pid || c.pid > 2147483647u32 {
+        return .Err(.InvalidTarget)
+    }
+    match live {
+        .Present(start) => if start == c.start { .Ok(()) } else { .Err(.Reused) }
+        .Missing => .Err(.Missing)
+        .Denied => .Err(.Denied)
+        .Failed(msg) => .Err(.Failed(msg.clone()))
+    }
+}
+
+pub const FEEDBACK_DELAY_MS: u64 = 1000u64
+
+pub fn delayed_feedback(c: Confirm, live: LiveCheck) -> str {
+    let label: str = c.label()
+    let gone: str = if c.signal == .ForceKill { "Killed $label" } else { "Terminated $label" }
+    match live {
+        .Present(start) => {
+            if start == c.start {
+                if c.signal == .ForceKill {
+                    "$label is still running"
+                } else {
+                    "$label is still running. Try Force Kill."
+                }
+            } else {
+                gone.clone()
+            }
+        }
+        .Missing => gone.clone()
+        .Denied => "Permission denied"
+        .Failed(msg) => msg.clone()
+    }
+}

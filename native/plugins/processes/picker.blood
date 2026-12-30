@@ -1,0 +1,94 @@
+namespace sigil_processes
+
+// Pure picker projection over process rows, mirroring scan.rs
+// ordering and view.rs items/screen. Callers own the rows.
+
+@derive(Copy)
+priv struct Scored {
+    priv idx: u64
+    priv score: i64
+}
+
+// Rust str::to_lowercase (full Unicode) via lower_chars, as a sort key.
+priv fn lower_key(s: str) -> str {
+    let out: str = ""
+    for c in sigil_core.launcher.lower_chars(s) {
+        out.push_char(c)
+    }
+    out
+}
+
+/// Listening first, then Unicode-lowercase name, then PID; ports
+/// are sorted and deduped in place first.
+pub fn order_rows(mut rows: Vec<Row>) {
+    for i in 0..rows.len() {
+        rows[i].ports.sort()
+        rows[i].ports.dedup()
+    }
+    rows.sort_by_key({ (r: Row) -> (bool, str, u32) => (r.ports.is_empty(), lower_key(r.name), r.pid) })
+}
+
+// Optional leading ':' plus decimal digits parsing as u32 (the
+// shared decimal check from ports.blood); anything else is None.
+priv fn exact_number(query: str) -> Option<u32> {
+    let parsed: Option<u64> = if query.starts_with(":") {
+        decimal(query[1..query.len()].clone())
+    } else {
+        decimal(query)
+    }
+    let .Some(n) = parsed else { return .None }
+    if n <= std.u32.MAX_U64 { .Some(n.to_u32()) } else { .None }
+}
+
+priv fn is_exact_hit(row: Row, number: Option<u32>) -> bool {
+    let .Some(n) = number else { return false }
+    if row.pid == n {
+        return true
+    }
+    for p in row.ports.view_of() {
+        if p.to_u32() == n {
+            return true
+        }
+    }
+    false
+}
+
+/// Blank query keeps the given order; an exact PID/listener number
+/// outranks fuzzy hits, which rank by the best raw Nucleo score of
+/// name and command. Only indices are sorted, and Row.item never
+/// exposes the command line.
+pub fn items(rows: [Row], query: str) -> Vec<sigil_core.launcher.Item> needs { sigil_core.launcher.Nucleo } {
+    let q: str = sigil_core.launcher.Query.new(query).as_str()
+    let out: Vec<sigil_core.launcher.Item> = []
+    if q.is_empty() {
+        for i in 0..rows.len() {
+            out.push(rows[i].item())
+        }
+        return out
+    }
+    let number: Option<u32> = exact_number(q)
+    let hits: Vec<Scored> = []
+    for i in 0..rows.len() {
+        let best: i64 = if is_exact_hit(rows[i], number) {
+            std.i64.MAX
+        } else {
+            std.num.max(
+                sigil_core.launcher.Nucleo.score(q, rows[i].name),
+                sigil_core.launcher.Nucleo.score(q, rows[i].command),
+            )
+        }
+        if best >= 0i64 {
+            hits.push(Scored { idx: i, score: best })
+        }
+    }
+    hits.sort_by_key({ (h: Scored) -> (i64, u64) => (0i64 - h.score, h.idx) })
+    for hit in hits {
+        out.push(rows[hit.idx].item())
+    }
+    out
+}
+
+/// One list section carrying `title` over items(rows, query).
+pub fn screen(rows: [Row], query: str, title: Option<str>) -> sigil_core.launcher.Screen needs { sigil_core.launcher.Nucleo } {
+    .List { sections: [sigil_core.launcher.Section { title: title.clone(), items: items(rows, query) }] }
+}
