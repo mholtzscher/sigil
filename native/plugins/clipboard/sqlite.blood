@@ -1,0 +1,376 @@
+namespace sigil_clipboard
+
+// Package-private SQLite facade for the clipboard store's known operations
+// (schema DDL, history/settings reads and writes, bump, transactional
+// deletes). Direct sqlite3 symbols are used where the plain C ABI matches
+// Blood FFI; sqlite.c bridges only open flags, prepare tail,
+// SQLITE_TRANSIENT, and column-byte copying. Handles are exact u64
+// (uintptr_t) values inside linear structs; no handle is shareable.
+// Errors carry no sqlite diagnostics, SQL, paths, or values.
+
+extern service SqliteSys {
+    fn sqlite3_close_v2(db: u64) -> i32 = "sqlite3_close_v2"
+    fn sqlite3_finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+    fn sqlite3_step(stmt: u64) -> i32 = "sqlite3_step"
+    fn sqlite3_bind_null(stmt: u64, idx: i32) -> i32 = "sqlite3_bind_null"
+    fn sqlite3_bind_int64(stmt: u64, idx: i32, v: i64) -> i32 = "sqlite3_bind_int64"
+    fn sqlite3_column_type(stmt: u64, col: i32) -> i32 = "sqlite3_column_type"
+    fn sqlite3_column_int64(stmt: u64, col: i32) -> i64 = "sqlite3_column_int64"
+    fn sqlite3_last_insert_rowid(db: u64) -> i64 = "sqlite3_last_insert_rowid"
+    fn sigil_open(path: [u8], mut err: i32) -> u64 = "sigil_sqlite_open"
+    fn sigil_prepare(db: u64, sql: [u8], mut stmt: u64) -> i32 = "sigil_sqlite_prepare"
+    fn sigil_bind_text(stmt: u64, idx: i32, text: [u8]) -> i32 = "sigil_sqlite_bind_text"
+    fn sigil_col_copy(stmt: u64, col: i32, mut buf: [u8]) -> i32 = "sigil_sqlite_col_copy"
+}
+
+@derive(Copy, Eq, Show)
+priv enum Error {
+    Refused
+    Usage
+    Open
+    Prepare
+    Bind
+    Step
+    Read
+    Constraint
+    Busy
+}
+
+@derive(Copy, Eq, Show)
+priv enum Step {
+    Row
+    Done
+}
+
+@derive(Copy, Eq, Show)
+priv enum ColType {
+    Null
+    Int
+    Real
+    Text
+    Blob
+}
+
+priv linear struct Conn {
+    priv raw: u64
+}
+
+priv linear struct Stmt {
+    priv raw: u64
+}
+
+priv fn map_rc(rc: i32, other: Error) -> Result<(), Error> {
+    if rc == 0 {
+        return .Ok(())
+    }
+    if rc == 9001 || rc == 9002 || rc == 9100 || rc == -9100 {
+        return .Err(.Usage)
+    }
+    if rc == -9101 || rc == -9102 {
+        return .Err(.Read)
+    }
+    let primary = rc & 255i32
+    if primary == 19i32 {
+        return .Err(.Constraint)
+    }
+    if primary == 5i32 || primary == 6i32 {
+        return .Err(.Busy)
+    }
+    .Err(other)
+}
+
+priv fn check_idx(idx: u64) -> Result<i32, Error> {
+    if idx < 1u64 || idx > 32766u64 {
+        return .Err(.Usage)
+    }
+    .Ok(idx.to_i64().to_i32())
+}
+
+priv fn check_col(col: u64) -> Result<i32, Error> {
+    if col > 1999u64 {
+        return .Err(.Usage)
+    }
+    .Ok(col.to_i64().to_i32())
+}
+
+priv fn has_nul(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+// Canonical-path guard, before any resolve: the path must already be
+// absolute and lexically canonical (normalize equality only -- never
+// realpath here), and lstat (which never follows a component) must
+// answer a regular file at the final component and a non-symlink at
+// every component. That mirrors SQLITE_OPEN_NOFOLLOW in the C bridge
+// (which refuses any symlink component at open time, closing the
+// lstat->open race): system aliases such as /var -> /private/var on
+// macOS are therefore refused in /var spelling, and production
+// callers must pass the canonical spelling (e.g. /private/var/...),
+// which the store reaches by canonicalizing its managed data dir
+// before joining the final history filename.
+priv fn guard_path(path: str) -> Result<(), Error> needs { std.sys.Fs } {
+    if path.is_empty() || !path.starts_with("/") {
+        return .Err(.Refused)
+    }
+    if has_nul(std.bytes.of_str(path)) {
+        return .Err(.Usage)
+    }
+    if std.path.normalize(path) != path {
+        return .Err(.Refused)
+    }
+    // Every component is lstat-checked: SQLITE_OPEN_NOFOLLOW refuses a
+    // filename containing any symbolic link, so an intermediate alias
+    // (e.g. spelled /var/... instead of canonical /private/var/...)
+    // is refused here with the same policy, in one place.
+    let cur = ""
+    let final_kind = std.sys.FileKind.File
+    for part in path.split("/") {
+        if part.is_empty() {
+            continue
+        }
+        cur.push("/")
+        cur.push(part)
+        let lst: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.lstat(cur)?) } catch { e => .Err(e) }
+        match move lst {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    return .Err(.Refused)
+                }
+                final_kind = st.kind
+            }
+            .Err(e) => {
+                let _ = e
+                return .Err(.Refused)
+            }
+        }
+    }
+    if final_kind != std.sys.FileKind.File {
+        return .Err(.Refused)
+    }
+    .Ok(())
+}
+
+pub fn Conn.close_raw(move db: Conn) -> Result<(), Error> needs { SqliteSys } {
+    let Conn { raw } = move db
+    map_rc(SqliteSys.sqlite3_close_v2(raw), .Open)
+}
+
+pub fn Conn.close(move db: Conn) -> Result<(), Error> needs { SqliteSys } {
+    Conn.close_raw(move db)
+}
+
+priv fn exec_pragma(db: Conn, sql: str) -> Result<(), Error> needs { SqliteSys } {
+    let prep: Result<Stmt, Error> = try { .Ok(Conn.prepare(db, sql)?) } catch { e => .Err(e) }
+    let st = match move prep {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let first: Result<Step, Error> = try { .Ok(Stmt.step(st)?) } catch { e => .Err(e) }
+    let last: Result<Step, Error> = match move first {
+        .Ok(.Row) => try { .Ok(Stmt.step(st)?) } catch { e => .Err(e) }
+        other => other
+    }
+    let fin = Stmt.finalize(move st)
+    match move last {
+        .Err(e) => return .Err(e)
+        .Ok(.Row) => return .Err(.Step)
+        .Ok(.Done) => {}
+    }
+    fin
+}
+
+priv fn verify_secure_delete(db: Conn) -> Result<(), Error> needs { SqliteSys } {
+    match exec_pragma(db, "PRAGMA secure_delete=ON") {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    let prep: Result<Stmt, Error> = try { .Ok(Conn.prepare(db, "PRAGMA secure_delete")?) } catch { e => .Err(e) }
+    let st = match move prep {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let stepped: Result<Step, Error> = try { .Ok(Stmt.step(st)?) } catch { e => .Err(e) }
+    let vres: Result<i64, Error> = match move stepped {
+        .Ok(.Row) => try { .Ok(Stmt.column_int(st, 0)?) } catch { e => .Err(e) }
+        .Ok(.Done) => .Err(.Open)
+        .Err(e) => .Err(e)
+    }
+    let fin = Stmt.finalize(move st)
+    match move vres {
+        .Err(e) => return .Err(e)
+        .Ok(v) => {
+            if v != 1i64 {
+                return .Err(.Open)
+            }
+        }
+    }
+    fin
+}
+
+// Open an existing database file read-write (never creates, no URI).
+// The caller owns the private directory, file provisioning and modes,
+// and sidecars; this only refuses missing/non-canonical/non-regular/
+// symlink-final paths. secure_delete=ON is set and verified == 1 on
+// every open, before any data work; failure closes and refuses.
+pub fn Conn.open(path: str) -> Conn needs { SqliteSys, std.sys.Fs } fails { Error } {
+    let _ = guard_path(path)?
+    let pb = std.bytes.of_str(path)
+    pb.push(0u8)
+    if pb.len() > 2147483647u64 {
+        fail Error.Usage
+    }
+    let err = 0i32
+    let raw = SqliteSys.sigil_open(pb, mut err)
+    if raw == 0u64 {
+        match move map_rc(err, .Open) {
+            .Ok(()) => fail Error.Open
+            .Err(e) => fail e
+        }
+    }
+    let db = Conn { raw: raw }
+    match verify_secure_delete(db) {
+        .Ok(()) => db
+        .Err(e) => {
+            let _ = Conn.close_raw(move db)
+            fail e
+        }
+    }
+}
+
+pub fn Conn.prepare(db: Conn, sql: str) -> Stmt needs { SqliteSys } fails { Error } {
+    let bytes = std.bytes.of_str(sql)
+    if bytes.is_empty() || has_nul(bytes) || bytes.len() > 2147483647u64 {
+        fail Error.Usage
+    }
+    let raw = 0u64
+    let rc = SqliteSys.sigil_prepare(db.raw, bytes, mut raw)
+    match move map_rc(rc, .Prepare) {
+        .Ok(()) => {}
+        .Err(e) => fail e
+    }
+    if raw == 0u64 {
+        fail Error.Prepare
+    }
+    Stmt { raw: raw }
+}
+
+pub fn Conn.last_insert_rowid(db: Conn) -> i64 needs { SqliteSys } {
+    SqliteSys.sqlite3_last_insert_rowid(db.raw)
+}
+
+pub fn Stmt.bind_null(st: Stmt, idx: u64) -> () needs { SqliteSys } fails { Error } {
+    let i = match move check_idx(idx) {
+        .Ok(iv) => iv
+        .Err(e) => fail e
+    }
+    match move map_rc(SqliteSys.sqlite3_bind_null(st.raw, i), .Bind) {
+        .Ok(()) => {}
+        .Err(e) => fail e
+    }
+}
+
+pub fn Stmt.bind_int(st: Stmt, idx: u64, v: i64) -> () needs { SqliteSys } fails { Error } {
+    let i = match move check_idx(idx) {
+        .Ok(iv) => iv
+        .Err(e) => fail e
+    }
+    match move map_rc(SqliteSys.sqlite3_bind_int64(st.raw, i, v), .Bind) {
+        .Ok(()) => {}
+        .Err(e) => fail e
+    }
+}
+
+// Binds exact bytes as TEXT with an explicit length: embedded NULs and
+// Unicode are preserved, and empty input binds empty TEXT (not NULL;
+// use bind_null for NULL).
+pub fn Stmt.bind_text(st: Stmt, idx: u64, v: [u8]) -> () needs { SqliteSys } fails { Error } {
+    let i = match move check_idx(idx) {
+        .Ok(iv) => iv
+        .Err(e) => fail e
+    }
+    if v.len() > 2147483647u64 {
+        fail Error.Usage
+    }
+    match move map_rc(SqliteSys.sigil_bind_text(st.raw, i, v), .Bind) {
+        .Ok(()) => {}
+        .Err(e) => fail e
+    }
+}
+
+pub fn Stmt.step(st: Stmt) -> Step needs { SqliteSys } fails { Error } {
+    let rc = SqliteSys.sqlite3_step(st.raw)
+    if rc == 100i32 {
+        return .Row
+    }
+    if rc == 101i32 {
+        return .Done
+    }
+    match move map_rc(rc, .Step) {
+        .Ok(()) => .Done
+        .Err(e) => fail e
+    }
+}
+
+pub fn Stmt.column_type(st: Stmt, col: u64) -> ColType needs { SqliteSys } fails { Error } {
+    let c = match move check_col(col) {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    match SqliteSys.sqlite3_column_type(st.raw, c) {
+        5i32 => .Null
+        1i32 => .Int
+        2i32 => .Real
+        3i32 => .Text
+        4i32 => .Blob
+        _ => fail Error.Read
+    }
+}
+
+pub fn Stmt.column_int(st: Stmt, col: u64) -> i64 needs { SqliteSys } fails { Error } {
+    let c = match move check_col(col) {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    SqliteSys.sqlite3_column_int64(st.raw, c)
+}
+
+// Exact column bytes for TEXT/BLOB columns. Check column_type first:
+// NULL and other types fail .Read here, so empty TEXT (len 0, type
+// Text) stays distinct from NULL (type Null).
+pub fn Stmt.column_bytes(st: Stmt, col: u64) -> Vec<u8> needs { SqliteSys } fails { Error } {
+    let c = match move check_col(col) {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    let t = st.column_type(col)?
+    if t != .Text && t != .Blob {
+        fail Error.Read
+    }
+    let empty: Vec<u8> = []
+    let need = SqliteSys.sigil_col_copy(st.raw, c, mut empty)
+    if need < 0i32 {
+        match move map_rc(need, .Read) {
+            .Ok(()) => fail Error.Read
+            .Err(e) => fail e
+        }
+    }
+    if need == 0i32 {
+        return []
+    }
+    let buf: Vec<u8> = Vec.filled(need.to_u64(), 0u8)
+    let n2 = SqliteSys.sigil_col_copy(st.raw, c, mut buf)
+    if n2 != need {
+        fail Error.Read
+    }
+    buf
+}
+
+pub fn Stmt.finalize(move st: Stmt) -> Result<(), Error> needs { SqliteSys } {
+    let Stmt { raw } = move st
+    map_rc(SqliteSys.sqlite3_finalize(raw), .Step)
+}
