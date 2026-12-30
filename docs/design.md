@@ -987,15 +987,31 @@ stable. A push queued before the release merge stays on dev. The merge
 publishes only stable, so dev installs get the next build on the following
 push to `main`.
 
-The workflow runs CI before signing. For stable, publication fails unless
-exactly one GitHub release matches the tag. The workflow uploads the signed
-archives, `SHA256SUMS`, and `stable.json`, adds the macOS Accessibility
-reminder to the changelog entry once, and publishes by release ID. It marks
-the release latest only if the version exceeds the current latest stable.
-Older releases remain available without changing the stable feed.
+CI runs before signing. `build-macos` stays ad-hoc signed and secret-free.
+The main-only `sign-macos` job in the `apple-signing` environment verifies
+the `macos` artifact, re-signs the one app with a Developer ID Application
+certificate for `APPLE_TEAM_ID`, notarizes and staples the app, validates the
+final bytes, and uploads `macos-signed` with a fresh `SHA256SUMS`.
+`sign-publish` consumes `macos-signed` and its digest, then Ed25519-signs
+the final archive hash. Any Apple failure fails the run and publishes
+nothing on either platform; there is no ad-hoc fallback. A rerun after
+signing succeeds reuses `macos-signed`; a signing failure reruns signing.
 
-Manual runs offer `check` and `dev`. A check builds and signs the archives
-and saves the `signed` artifact without publishing. Dev versions use the next
+For stable, publication fails unless exactly one GitHub release matches the
+tag. The workflow uploads the signed archives, `SHA256SUMS`, and
+`stable.json`, adds the macOS permissions reminder to the changelog entry
+once, and publishes by release ID. It marks the release latest only if the
+version exceeds the current latest stable. Older releases remain available
+without changing the stable feed. Signing does not promise that macOS
+preserves Accessibility, Calendar, or Keychain access, or Launch at Login
+approval. Users grant Accessibility the first time they paste from Sigil,
+and the ad-hoc to signed transition may prompt again for Accessibility,
+Calendar, or Keychain access.
+
+Manual runs offer `check` and `dev`. A check builds the archives, runs
+`sign-macos`, Ed25519-signs the final archives, and saves the `signed`
+artifact without publishing. A check never runs `publish.sh`, so it does not
+prove the stable publication guard. Dev versions use the next
 patch after the Cargo version (`<major>.<minor>.<patch+1>-dev.<run number>`)
 to sort above stable. To retry a failed stable publish, select
 **Re-run failed jobs** on the original run.

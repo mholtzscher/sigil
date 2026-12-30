@@ -39,7 +39,7 @@ case $CHANNEL in
       echo "$TAG already published with matching assets."
       exit 0
     fi
-    footer='**macOS:** To paste from Sigil, allow Sigil in System Settings → Privacy & Security → Accessibility. Grant access again after each update. Launch at Login may also need approval again after an update (System Settings → General → Login Items).'
+    footer='**macOS:** Allow Sigil in System Settings → Privacy & Security → Accessibility to paste from Sigil the first time. If you update from an older release, macOS may ask again for Accessibility, Calendar, or Keychain access. Launch at Login may also need approval again after an update (System Settings → General → Login Items).'
     jq -r --arg footer "$footer" \
       '(.body // "") | if contains($footer) then . else . + "\n\n" + $footer end' \
       <<< "$release" > "$tmp/notes.md"
