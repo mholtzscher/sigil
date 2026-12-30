@@ -425,3 +425,64 @@ test "scripts same-host ack preserves the runtime without resurrecting a cleared
     std.sync.Channel.release(move requests)
     std.sync.Shared.release_mutex(move gate)
 }
+// One boot admission against the current HOME/XDG scope:
+// configure, ack the exact host, and report the queued scan
+// dirs (None when no scan was queued).
+priv fn scrx_xdg_scan(host: sigil_core.launcher.Host) -> (bool, Option<Vec<str>>) needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let scans: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+    let scan_sink: std.sync.Sink<ScriptLaneRequest> = scans.sink()
+    let gate = script_host_gate(.None)
+    let r = ui.app.Runner.open_headless<WinId, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    let panel: Panel = Panel.new()
+    configure_scripts(mut panel, mut r, sink, scrx_cfg("/extra"))
+    let _req: Option<WorkerRequest> = scrx_next_request(requests)
+    let (installed, _changed) = apply_scripts_ack(mut panel, mut r, gate, scan_sink, .Some(host.clone()), false)
+    let dirs: Option<Vec<str>> = match scans.try_recv() {
+        .Ok(.Scan { dirs, .. }) => .Some(dirs)
+        _ => .None
+    }
+    std.sync.Sink.release(move scan_sink)
+    std.sync.Channel.release(move scans)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move gate)
+    (installed, move dirs)
+}
+
+test "startup scan queues the validated config scripts dir and refuses outside scope" {
+    let .Some((host, _second)) = scrx_hosts() else { assert false; return }
+    let linux: bool = std.os.linux()
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-script-xdg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = std.path.join(root, "home")
+        let _made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(home)
+        let _wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write(std.path.join(home, ".sigil-fixture"), std.bytes.of_str(""))
+        let xdg: str = std.path.join(home, "xdg")
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg)
+        let base: str = if linux { xdg } else { std.path.join(home, ".config") }
+        let (installed, dirs) = scrx_xdg_scan(host)
+        assert installed
+        assert dirs == .Some([std.path.join(std.path.join(base, "sigil"), "scripts"), "/extra"])
+        match try std.sys.Fs.exists(std.path.join(xdg, "sigil")) {
+            .Ok(exists) => assert exists == false
+            .Err(_) => assert false
+        }
+        match try std.sys.Fs.exists(std.path.join(std.path.join(home, ".config"), "sigil")) {
+            .Ok(exists) => assert exists == false
+            .Err(_) => assert false
+        }
+        let outside: str = std.path.join(root, "outside")
+        let _made2: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(outside)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", outside)
+        let (installed2, dirs2) = scrx_xdg_scan(host)
+        assert installed2 == !linux
+        assert dirs2.is_none() == linux
+    }
+}
