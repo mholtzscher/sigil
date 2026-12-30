@@ -1,0 +1,218 @@
+namespace sigil
+
+// Real scene input through a minimal wrapper that provides only the
+// surrounding contract (204pt sidebar, 28pt padding, scroll) and
+// calls draw_appearance directly. No snapshots: assertions ride on
+// rect_of/focused and the EditIntent the wrapper captures.
+
+priv struct Wrap {
+    p: Preferences
+    intent: Option<EditIntent> = .None
+}
+
+priv fn wrap_draw(w: Wrap, mut v: ui.View<Msg>) {
+    v.row("chrome", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.spacer("sidebar", .Fixed(204.0), .Fill)
+        v.scroll("page", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(28.0) }) { mut v =>
+            draw_appearance(w.p, mut v)
+        }
+    }
+}
+
+priv fn wrap_on(mut w: Wrap, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Settings(sm) => {
+            w.intent = Preferences.handle(mut w.p, sm)
+            // The integrator hook: keep stock focus on the previewed tile.
+            focus_preview(card_id(), w.p, move cmds)
+        }
+        _ => cmds
+    }
+}
+
+priv fn wrap_send(mut w: ui.Scene<Msg>, mut s: Wrap, mut sh: ui.FakeShell, input: ui.Input) {
+    w.input_with(mut s, input, wrap_draw, wrap_on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, wrap_draw)
+}
+
+priv fn wrap_open(width: f32, height: f32, move p: Preferences) -> (ui.Scene<Msg>, Wrap, ui.FakeShell) {
+    let s: Wrap = Wrap { p: p }
+    let w = ui.Scene.open<Msg>(1024u64, width, height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, wrap_draw)
+    (move w, move s, move sh)
+}
+
+priv fn wrap_click(mut w: ui.Scene<Msg>, mut s: Wrap, mut sh: ui.FakeShell, id: ui.Id) {
+    let .Some(rect) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let x: f32 = rect.x + rect.w / 2.0
+    let y: f32 = rect.y + rect.h / 2.0
+    wrap_send(mut w, mut s, mut sh, ui.Input.Down { x: x, y: y })
+    wrap_send(mut w, mut s, mut sh, ui.Input.Up { x: x, y: y })
+}
+
+priv fn wrap_focus(mut w: ui.Scene<Msg>, mut s: Wrap, mut sh: ui.FakeShell, id: ui.Id) {
+    let _ = w.eph.focus_to(id)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, wrap_draw)
+}
+
+priv fn card_id() -> ui.Id {
+    ui.key("chrome").child("page").child("appearance-card")
+}
+
+priv fn tile_id(r: u64, slug: str) -> ui.Id {
+    card_id().child("gallery").index(r).child("tile-${slug}")
+}
+
+priv fn choice_id(r: u64, key: str) -> ui.Id {
+    card_id().child("icons").index(r).child(key)
+}
+
+priv fn reset_id() -> ui.Id {
+    card_id().child("reset-row").child("reset-button")
+}
+
+priv fn plain_prefs() -> Preferences {
+    Preferences.new(Config.default(), [], "", SystemToggles {})
+}
+
+priv fn pinned_prefs() -> Preferences {
+    let config: Config = Config.default()
+    config.appearance = Appearance { theme: .Swiss, icon_set: .Some(.Graphite) }
+    Preferences.new(config, [], "", SystemToggles {})
+}
+
+priv fn key_input(k: ui.KeyIn) -> ui.Input {
+    ui.Input.Key { key: k }
+}
+
+test "navigation helpers wrap like Rune's gallery" {
+    assert shifted_theme(.Classic, 1) == .CutGlass
+    assert shifted_theme(.CutGlass, 0 - 1) == .Classic
+    assert shifted_theme(.Sigils, 2) == .Graphite
+    assert shifted_theme(.Miniatures, 0 - 2) == .CutGlass
+    assert shifted_choice(.None, 0 - 1) == .Some(.Classic)
+    assert shifted_choice(.Some(.Classic), 1) == .None
+    assert shifted_choice(.None, 2) == .Some(.Sigils)
+}
+
+test "clicking a theme tile commits Appearance intent at 760 and 980" {
+    let sizes: [(f32, f32)] = [(760.0, 600.0), (980.0, 720.0)]
+    for (width, height) in sizes {
+        let (w, s, sh) = wrap_open(width, height, move plain_prefs())
+        assert w.rect_of(tile_id(0u64, "sigils")).is_some()
+        assert w.rect_of(tile_id(0u64, "cut-glass")).is_some()
+        wrap_click(mut w, mut s, mut sh, tile_id(0u64, "sigils"))
+        assert s.intent == .Some(.Appearance(.Theme(.Sigils)))
+        // Saving is the integrator's job: the snapshot is untouched.
+        assert s.p.config.appearance.theme == .Arcane
+        assert s.p.preview == .None
+        let _ = sh
+    }
+}
+
+test "repeated arrows advance from the preview and Enter commits the previewed theme" {
+    let (w, s, sh) = wrap_open(980.0, 720.0, move plain_prefs())
+    wrap_send(mut w, mut s, mut sh, key_input(.Tab))
+    assert w.focused() == tile_id(0u64, "cut-glass")
+    wrap_send(mut w, mut s, mut sh, key_input(.Right))
+    assert s.intent == .None
+    assert s.p.preview == .Some(.Theme(.Sigils))
+    assert w.focused() == tile_id(0u64, "sigils")
+    assert s.p.config.appearance.theme == .Arcane
+    wrap_send(mut w, mut s, mut sh, key_input(.Right))
+    assert s.intent == .None
+    assert s.p.preview == .Some(.Theme(.Miniatures))
+    assert w.focused() == tile_id(1u64, "miniatures")
+    wrap_send(mut w, mut s, mut sh, key_input(.Down))
+    assert s.p.preview == .Some(.Theme(.Occult))
+    assert w.focused() == tile_id(2u64, "occult")
+    assert s.p.config.appearance.theme == .Arcane
+    wrap_send(mut w, mut s, mut sh, key_input(.Enter))
+    assert s.intent == .Some(.Appearance(.Theme(.Occult)))
+    assert s.p.preview == .None
+    assert s.p.config.appearance.theme == .Arcane
+    wrap_send(mut w, mut s, mut sh, key_input(.Right))
+    assert s.p.preview == .Some(.Theme(.Industrial))
+    assert w.focused() == tile_id(2u64, "industrial")
+    wrap_send(mut w, mut s, mut sh, key_input(.Space))
+    assert s.intent == .Some(.Appearance(.Theme(.Industrial)))
+    assert s.p.preview == .None
+    wrap_send(mut w, mut s, mut sh, key_input(.Right))
+    assert s.p.preview == .Some(.Theme(.Risograph))
+    wrap_click(mut w, mut s, mut sh, tile_id(0u64, "sigils"))
+    assert s.intent == .Some(.Appearance(.Theme(.Sigils)))
+    assert s.p.preview == .None
+    wrap_send(mut w, mut s, mut sh, key_input(.Right))
+    assert s.p.preview == .Some(.Theme(.Miniatures))
+    wrap_send(mut w, mut s, mut sh, key_input(.Escape))
+    assert s.intent == .None
+    assert s.p.preview == .Some(.Theme(.Arcane))
+    assert s.p.config.appearance.theme == .Arcane
+}
+
+test "repeated arrows advance the icon preview, Space commits it, click overrides, Reset commits" {
+    let (w, s, sh) = wrap_open(980.0, 2400.0, move pinned_prefs())
+    assert s.p.preview_appearance().theme == .Swiss
+    assert s.p.preview_appearance().icon_set == .Some(.Graphite)
+    let match_id: ui.Id = choice_id(0u64, "icons-match")
+    wrap_focus(mut w, mut s, mut sh, match_id)
+    assert w.focused() == match_id
+    wrap_send(mut w, mut s, mut sh, key_input(.Right))
+    assert s.intent == .None
+    assert s.p.preview == .Some(.Icons(.Some(.CutGlass)))
+    assert w.focused() == choice_id(0u64, "icons-cut-glass")
+    assert s.p.preview_appearance().icon_set == .Some(.CutGlass)
+    assert s.p.preview_appearance().theme == .Swiss
+    assert s.p.config.appearance.icon_set == .Some(.Graphite)
+    wrap_send(mut w, mut s, mut sh, key_input(.Right))
+    assert s.p.preview == .Some(.Icons(.Some(.Sigils)))
+    assert w.focused() == choice_id(1u64, "icons-sigils")
+    wrap_send(mut w, mut s, mut sh, key_input(.Space))
+    assert s.intent == .Some(.Appearance(.Icons(.Some(.Sigils))))
+    assert s.p.preview == .None
+    assert s.p.config.appearance.icon_set == .Some(.Graphite)
+    wrap_send(mut w, mut s, mut sh, key_input(.Right))
+    assert s.p.preview == .Some(.Icons(.Some(.Miniatures)))
+    wrap_click(mut w, mut s, mut sh, choice_id(6u64, "icons-classic"))
+    assert s.intent == .Some(.Appearance(.Icons(.Some(.Classic))))
+    assert s.p.preview == .None
+    let rid: ui.Id = reset_id()
+    wrap_focus(mut w, mut s, mut sh, rid)
+    assert w.focused() == rid
+    wrap_send(mut w, mut s, mut sh, key_input(.Enter))
+    assert s.intent == .Some(.Appearance(.Reset))
+    assert s.p.config.appearance.theme == .Swiss
+}
+
+test "page draws at 760x600 pinned without committing anything" {
+    let (w, s, sh) = wrap_open(760.0, 600.0, move pinned_prefs())
+    assert w.rect_of(tile_id(0u64, "cut-glass")).is_some()
+    assert w.rect_of(choice_id(0u64, "icons-match")).is_some()
+    assert s.intent == .None
+    assert s.p.preview == .None
+}
+
+test "Tab previews the newly focused tile and Enter commits it, not the old preview" {
+    let (w, s, sh) = wrap_open(980.0, 720.0, move plain_prefs())
+    wrap_send(mut w, mut s, mut sh, key_input(.Tab))
+    assert w.focused() == tile_id(0u64, "cut-glass")
+    assert s.p.preview == .Some(.Theme(.CutGlass))
+    wrap_send(mut w, mut s, mut sh, key_input(.Right))
+    assert s.p.preview == .Some(.Theme(.Sigils))
+    assert w.focused() == tile_id(0u64, "sigils")
+    wrap_send(mut w, mut s, mut sh, key_input(.Tab))
+    assert w.focused() == tile_id(1u64, "miniatures")
+    assert s.p.preview == .Some(.Theme(.Miniatures))
+    wrap_send(mut w, mut s, mut sh, key_input(.Enter))
+    assert s.intent == .Some(.Appearance(.Theme(.Miniatures)))
+    assert s.p.preview == .None
+    wrap_send(mut w, mut s, mut sh, key_input(.Tab))
+    assert s.p.preview == .Some(.Theme(.Graphite))
+    wrap_send(mut w, mut s, mut sh, key_input(.Space))
+    assert s.intent == .Some(.Appearance(.Theme(.Graphite)))
+}

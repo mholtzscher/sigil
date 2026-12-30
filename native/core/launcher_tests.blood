@@ -63,6 +63,7 @@ test "pending enter launches only on the latest reply and hides" {
             assert act.hit.item.id == ItemRef.new("apps", "/a.app")
             assert act.action_index == 0u64
             assert act.query == "b"
+            assert act.args == []
             assert act.run() == .Effect(.Open("/a.app"))
         }
         .None => assert false
@@ -283,4 +284,239 @@ test "pick action needs an open menu on current results" {
     l.apply_reply(edited.generation, latest)
     assert l.menu_open() == false
     assert l.pick_action(1u64).is_none()
+}
+test "tab defers to fresh selection and stale reply cannot steal it" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    let edited = must_request(l.set_query("a"))
+    l.focus_args()
+    assert l.focus_args_pending()
+    assert l.apply_reply(shown.generation, two_hits()).is_none()
+    assert l.focus_args_pending()
+    let pending = l.focus_args_pending()
+    assert l.apply_reply(edited.generation, two_hits()).is_none()
+    assert pending
+    assert l.focus_args_pending() == false
+    assert l.selected_id() == .Some(ItemRef.new("apps", "/a.app"))
+}
+
+test "focus args survives refresh and last input wins with enter" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    let _ = must_request(l.set_query("a"))
+    l.focus_args()
+    let refreshed = must_request(l.refresh())
+    let pending_before = l.focus_args_pending()
+    assert l.apply_reply(refreshed.generation, two_hits()).is_none()
+    assert pending_before
+    assert l.focus_args_pending() == false
+    let _ = must_request(l.set_query("b"))
+    assert l.accept().is_none()
+    l.focus_args()
+    assert l.focus_args_pending()
+    assert l.apply_reply(l.generation(), two_hits()).is_none()
+    let _ = must_request(l.set_query("ab"))
+    l.focus_args()
+    assert l.focus_args_pending()
+    assert l.accept().is_none()
+    assert l.focus_args_pending() == false
+    match l.apply_reply(l.generation(), two_hits()) {
+        .Some(act) => assert act.action_index == 0u64
+        .None => assert false
+    }
+}
+
+test "edit and hide cancel deferred focus args" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    let _ = must_request(l.set_query("a"))
+    l.focus_args()
+    assert l.focus_args_pending()
+    let _ = must_request(l.set_query("ab"))
+    assert l.focus_args_pending() == false
+    l.focus_args()
+    assert l.focus_args_pending()
+    l.hide()
+    assert l.focus_args_pending() == false
+    l.focus_args()
+    assert l.focus_args_pending() == false
+    let shown_again = must_request(l.show())
+    l.focus_args()
+    assert l.focus_args_pending()
+    assert l.apply_reply(shown_again.generation, two_hits()).is_none()
+    assert l.focus_args_pending() == false
+}
+
+test "nested views restore query hits and selection without the menu" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    let _ = must_request(l.set_query("root"))
+    l.apply_reply(l.generation(), two_hits())
+    l.move_down()
+    assert l.selected_path() == .Some("/b.app")
+    assert l.toggle_actions()
+    let gen_root: u64 = l.generation()
+    let child_hits: Vec<Hit> = []
+    child_hits.push(app_hit("/c.app", "C"))
+    let parent: ParentList = match l.enter_view("child", child_hits) {
+        .Some(p) => p
+        .None => {
+            assert false
+            ParentList { query: "", hits: [], selected: .None, was_current: false }
+        }
+    }
+    assert l.generation() > gen_root
+    assert l.query() == "child"
+    assert l.selected_path() == .Some("/c.app")
+    assert l.menu_open() == false
+    let gen_child: u64 = l.generation()
+    let grand_hits: Vec<Hit> = []
+    grand_hits.push(app_hit("/d.app", "D"))
+    grand_hits.push(app_hit("/e.app", "E"))
+    let parent2: ParentList = match l.enter_view("grandchild", grand_hits) {
+        .Some(p) => p
+        .None => {
+            assert false
+            ParentList { query: "", hits: [], selected: .None, was_current: false }
+        }
+    }
+    assert l.generation() > gen_child
+    assert l.selected_path() == .Some("/d.app")
+    l.leave_view(parent2)
+    assert l.generation() > gen_child
+    assert l.query() == "child"
+    assert l.selected_path() == .Some("/c.app")
+    assert l.is_current()
+    l.leave_view(parent)
+    assert l.query() == "root"
+    assert l.hits().len() == 2
+    assert l.selected_index() == .Some(1u64)
+    assert l.selected_path() == .Some("/b.app")
+    assert l.is_current()
+    assert l.menu_open() == false
+}
+
+test "enter view requires a shown launcher" {
+    let l = Launcher.new()
+    assert l.enter_view("child", two_hits()).is_none()
+    assert l.visible() == false
+}
+
+test "stale replies cannot route into a child or a restored parent" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    let child_hits: Vec<Hit> = []
+    child_hits.push(app_hit("/c.app", "C"))
+    let parent: ParentList = match l.enter_view("child", child_hits) {
+        .Some(p) => p
+        .None => {
+            assert false
+            ParentList { query: "", hits: [], selected: .None, was_current: false }
+        }
+    }
+    let child_gen: u64 = l.generation()
+    let refreshed: Vec<Hit> = []
+    refreshed.push(app_hit("/x.app", "X"))
+    assert l.apply_reply(shown.generation, refreshed.clone()).is_none()
+    assert l.selected_path() == .Some("/c.app")
+    let child_req = must_request(l.refresh())
+    l.leave_view(parent)
+    assert l.apply_reply(child_req.generation, refreshed.clone()).is_none()
+    assert l.apply_reply(child_gen, refreshed).is_none()
+    assert l.hits().len() == 2
+    assert l.selected_path() == .Some("/a.app")
+    assert l.is_current()
+}
+
+test "pending enter is discarded by push and by restoring a pending parent" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    l.move_down()
+    let _ = must_request(l.set_query("b"))
+    assert l.accept().is_none()
+    let child_hits: Vec<Hit> = []
+    child_hits.push(app_hit("/c.app", "C"))
+    let parent: ParentList = match l.enter_view("child", child_hits) {
+        .Some(p) => p
+        .None => {
+            assert false
+            ParentList { query: "", hits: [], selected: .None, was_current: false }
+        }
+    }
+    let child_next: Vec<Hit> = []
+    child_next.push(app_hit("/c2.app", "C2"))
+    assert l.apply_reply(l.generation(), child_next).is_none()
+    assert l.selected_path() == .Some("/c2.app")
+    l.leave_view(parent)
+    assert l.is_current() == false
+    let refreshed = must_request(l.refresh())
+    assert l.apply_reply(refreshed.generation, two_hits()).is_none()
+    assert l.selected_path() == .Some("/a.app")
+    assert l.is_current()
+}
+
+test "select gates on shown current and range and pick shares it" {
+    let l = Launcher.new()
+    assert l.select(0u64) == false
+    let shown = must_request(l.show())
+    assert l.select(0u64) == false
+    l.apply_reply(shown.generation, two_hits())
+    assert l.select(1u64)
+    assert l.selected_path() == .Some("/b.app")
+    assert l.select(2u64) == false
+    assert l.selected_path() == .Some("/b.app")
+    assert l.select(0u64)
+    match l.pick(1u64) {
+        .Some(act) => assert act.run() == .Effect(.Open("/b.app"))
+        .None => assert false
+    }
+    assert l.selected_path() == .Some("/b.app")
+    let _ = must_request(l.set_query("x"))
+    assert l.select(0u64) == false
+    assert l.pick(0u64).is_none()
+}
+
+test "update view preserves identity without a request or activation" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    let child_hits: Vec<Hit> = []
+    child_hits.push(app_hit("/c.app", "C"))
+    child_hits.push(app_hit("/d.app", "D"))
+    let parent: ParentList = match l.enter_view("child", child_hits) {
+        .Some(p) => p
+        .None => {
+            assert false
+            ParentList { query: "", hits: [], selected: .None, was_current: false }
+        }
+    }
+    assert l.select(1u64)
+    let gen_before: u64 = l.generation()
+    let reordered: Vec<Hit> = []
+    reordered.push(app_hit("/d.app", "D"))
+    reordered.push(app_hit("/c.app", "C"))
+    l.update_view("child2", reordered)
+    assert l.generation() == gen_before
+    assert l.query() == "child2"
+    assert l.selected_index() == .Some(0u64)
+    assert l.selected_path() == .Some("/d.app")
+    assert l.is_current()
+    let _ = must_request(l.set_query("q"))
+    assert l.accept().is_none()
+    let next: Vec<Hit> = []
+    next.push(app_hit("/e.app", "E"))
+    l.update_view("child3", next)
+    assert l.is_current()
+    assert l.selected_path() == .Some("/e.app")
+    l.leave_view(parent)
+    l.hide()
+    l.update_view("ignored", two_hits())
+    assert l.query() == ""
+    assert l.hits().is_empty()
 }

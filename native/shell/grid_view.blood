@@ -1,0 +1,149 @@
+namespace sigil
+
+// Grid body for Screen::Grid views, mirroring Rune's `grid_row`
+// (shell/src/view.rs): square cells capped at 104pt with the big
+// glyph centred, section headers restarting rows, a selected cell
+// highlighted over the selection paint, and clicks picking through
+// the shared Msg.Pick path. The caller owns the header (60pt) and
+// footer (42pt); this fills the body between them, padding included.
+// Hits and selection come from the panel's launcher (the active
+// frame's flattened list); masking is the display projection's job.
+
+priv fn grid_header_at(headers: [SectionHeader], start: u64) -> Option<str> {
+    for h in headers {
+        if h.start == start {
+            return .Some(h.title.clone())
+        }
+    }
+    .None
+}
+
+priv fn grid_row_height(headers: [SectionHeader], row: GridRow, side: f32) -> f32 {
+    if grid_header_at(headers, row.start).is_some() {
+        side + 30.0
+    } else {
+        side
+    }
+}
+
+/// First/end grid-row window keeping `sel_row` visible in `body_h`
+/// points of whole rows, derived from the selection each frame
+/// (like the list window): grow upward from the selected row, then
+/// downward, until the next row would pass the body.
+priv fn grid_window(rows: [GridRow], headers: [SectionHeader], sel_row: u64, body_h: f32, side: f32) -> (u64, u64) {
+    if rows.is_empty() {
+        return (0u64, 0u64)
+    }
+    let first: u64 = sel_row
+    let used: f32 = grid_row_height(headers, rows[sel_row], side)
+    while first > 0u64 && used + grid_row_height(headers, rows[first - 1u64], side) <= body_h {
+        first -= 1u64
+        used += grid_row_height(headers, rows[first], side)
+    }
+    let end: u64 = sel_row + 1u64
+    while end < rows.len() && used + grid_row_height(headers, rows[end], side) <= body_h {
+        used += grid_row_height(headers, rows[end], side)
+        end += 1u64
+    }
+    (first, end)
+}
+
+priv fn grid_cell_radius(theme: Theme, side: f32) -> f32 {
+    if theme.id == .Swiss {
+        return 0.0
+    }
+    let r: f32 = side * 0.14
+    if r < 6.0 {
+        6.0
+    } else if r > 12.0 {
+        12.0
+    } else {
+        r
+    }
+}
+
+priv fn draw_grid_cell(s: Panel, theme: Theme, hit: sigil_core.launcher.Hit, index: u64, is_sel: bool, side: f32, letter_st: ui.StyleId, mut v: ui.View<Msg>) {
+    let radius: f32 = grid_cell_radius(theme, side)
+    v.stack_ix(index, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+        if is_sel {
+            if is_linear(theme.surfaces.selection) {
+                canvas_paint(mut v, "sel-paint", theme, theme.surfaces.selection, radius, ui.Size { w: side, h: side })
+            } else {
+                let sel_st = v.style(ui.Style { bg: .Some(theme_rgb(theme.colors.selection)), radius: radius })
+                v.rect("sel-fill", ui.Box { style: sel_st, w: .Fixed(side), h: .Fixed(side) })
+            }
+        }
+        v.col("cell", ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center }) { mut v =>
+            v.on_click(Msg.Pick(index))
+            match sigil_core.launcher.display_icon(hit.item, s.streamer) {
+                .Emoji(glyph) => {
+                    let size: f32 = (side * 0.56).min(46.0)
+                    let emoji_st = v.style(ui.Style.plain().with_color(theme_rgb(0xffffff)).with_font(ui.Font.sized(size, ui.FACE_REGULAR)))
+                    v.text("emoji", glyph, emoji_st)
+                }
+                _ => draw_row_icon(s, theme, hit, is_sel, letter_st, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_grid(s: Panel, theme: Theme, columns: u64, headers: [SectionHeader], rows: [GridRow], mut v: ui.View<Msg>) {
+    let cols: u64 = if columns == 0u64 { 1u64 } else { columns }
+    let hits = s.launcher.hits_view()
+    let side: f32 = (((v.vp().w - 36.0).max(0.0)) / cols.to_f32()).min(104.0)
+    let letter_st = v.style(ui.Style.plain().with_color(theme_rgb(0xffffff)).with_font(ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)))
+    let muted_st = v.style(ui.Style.plain().with_color(theme_rgb(theme.colors.text_muted)).with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)))
+    let strong_st = v.style(ui.Style.plain().with_color(theme_rgb(theme.colors.text_strong)).with_font(ui.Font.sized(15.0, ui.FACE_MEDIUM)))
+
+    // Rune's single-symbol message: one centred glyph with its title
+    // (and section header) instead of a one-cell grid.
+    if rows.len() == 1u64 && rows[0u64].len == 1u64 && rows[0u64].start < hits.len() {
+        let only: sigil_core.launcher.Hit = hits[rows[0u64].start]
+        if sigil_core.launcher.display_icon(only.item, s.streamer) is .Symbol(_) {
+            let index: u64 = rows[0u64].start
+            v.col("grid-single", ui.Box { w: .Fill, h: .Fixed(260.0), align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+                v.on_click(Msg.Pick(index))
+                match grid_header_at(headers, index) {
+                    .Some(title) => v.text("grid-header-text", title, muted_st)
+                    .None => {}
+                }
+                draw_row_icon(s, theme, only, s.launcher.selected_index() == .Some(index), letter_st, mut v)
+                v.text("title", sigil_core.launcher.display_title(only.item, s.streamer), strong_st)
+            }
+            return
+        }
+    }
+
+    v.col("grid", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+        if !rows.is_empty() && !hits.is_empty() {
+            let sel: u64 = match s.launcher.selected_index() {
+                .Some(i) => if i < hits.len() { i } else { hits.len() - 1u64 }
+                .None => 0u64
+            }
+            let sel_row: u64 = 0u64
+            for ri in 0..rows.len() {
+                if sel >= rows[ri].start && sel < rows[ri].start + rows[ri].len {
+                    sel_row = ri
+                }
+            }
+            let body_h: f32 = v.vp().h - 120.0
+            let (first, end): (u64, u64) = grid_window(rows, headers, sel_row, body_h, side)
+            for ri in first..end {
+                let row: GridRow = rows[ri]
+                match grid_header_at(headers, row.start) {
+                    .Some(title) => v.row("grid-header-${row.start}", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        v.text("grid-header-text", title, muted_st)
+                    }
+                    .None => {}
+                }
+                v.row_ix(ri, ui.Box { w: .Fill, h: .Fixed(side), pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    for j in row.start..row.start + row.len {
+                        if j < hits.len() {
+                            draw_grid_cell(s, theme, hits[j], j, s.launcher.selected_index() == .Some(j), side, letter_st, mut v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

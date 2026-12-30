@@ -1,0 +1,332 @@
+namespace sigil
+
+// Bridge-level saves: intents come from the real Preferences.handle
+// transitions over a synthetic ConfigFile and the shared BindingHost
+// fake. Store-level shapes (repairs, exact disk forms) stay covered in
+// settings_store_tests; these cover intent routing, error rows and
+// state preservation.
+
+priv fn open_bridge(path: str, seed: str, root: str) -> Preferences needs { std.sys.Fs, std.os.Libc } fails { sigil_store.Error } {
+    sigil_store.write_private(path, std.bytes.of_str(seed))?
+    Preferences.new(Config.parse(seed), settings_manifests(), root, SystemToggles {})
+}
+
+test "recorded shortcut saves through the bridge and clears the error" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-pref-save-shortcut")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[hotkeys]\n'clipboard.history'='cmd+alt+v'\n", dir)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let b: Bindings = Bindings.new(0u64)
+        assert Bindings.switch(mut b, .Some(sigil_core.launcher.CommandRef { plugin: "clipboard", command: "history" }), Shortcut.parse("cmd+alt+v")).is_ok()
+        let _ = Preferences.handle(mut p, .Page(.Hotkeys))
+        let _ = Preferences.handle(mut p, .BeginRecord { key: "clipboard.history" })
+        let intent: Option<EditIntent> = Preferences.handle(mut p, key_msg('v', ui.Mods { ctrl: true, shift: true }))
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, file, i)
+            .None => assert false
+        }
+        assert p.page == .Hotkeys
+        assert p.recording == .None
+        assert p.error == .None
+        assert p.config.hotkeys.lookup("clipboard.history") == .Some("ctrl+shift+v")
+        assert disk_text(path).contains("ctrl+shift+v")
+        assert live_spec(b, "clipboard", "history") == "ctrl+shift+v"
+    }
+}
+
+test "failed bind keeps prior settings and lands the error on the row" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-pref-save-failed-bind")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let seeded: str = "[hotkeys]\n'clipboard.history'='cmd+alt+v'\n"
+        let p: Preferences = open_bridge(path, seeded, dir)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let b: Bindings = Bindings.new(0u64)
+        assert Bindings.switch(mut b, .Some(sigil_core.launcher.CommandRef { plugin: "clipboard", command: "history" }), Shortcut.parse("cmd+alt+v")).is_ok()
+        let reg: Option<MacRegistration> = match Shortcut.parse("ctrl+shift+v") {
+            .Some(s) => s.mac_registration()
+            .None => .None
+        }
+        set_refuse(state, reg)
+        let _ = Preferences.handle(mut p, .BeginRecord { key: "clipboard.history" })
+        let intent: Option<EditIntent> = Preferences.handle(mut p, key_msg('v', ui.Mods { ctrl: true, shift: true }))
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, file, i) == false
+            .None => assert false
+        }
+        set_refuse(state, .None)
+        assert p.error == .Some(FieldError { key: "clipboard.history", message: "Could not register ctrl+shift+v" })
+        assert p.config.hotkeys.lookup("clipboard.history") == .Some("cmd+alt+v")
+        assert disk_text(path) == seeded
+        assert live_spec(b, "clipboard", "history") == "alt+super+v"
+    }
+}
+
+test "external conflict after the snapshot is revalidated under the lock" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-pref-save-conflict")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[hotkeys]\n'clipboard.other'='cmd+o'\n", dir)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let external: str = "[hotkeys]\n'clipboard.other'='ctrl+shift+v'\n"
+        sigil_store.write_private(path, std.bytes.of_str(external))?
+        let b: Bindings = Bindings.new(0u64)
+        let _ = Preferences.handle(mut p, .BeginRecord { key: "clipboard.history" })
+        let intent: Option<EditIntent> = Preferences.handle(mut p, key_msg('v', ui.Mods { ctrl: true, shift: true }))
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, file, i) == false
+            .None => assert false
+        }
+        assert p.error == .Some(FieldError { key: "clipboard.history", message: "Already used by Other. Choose another shortcut." })
+        assert p.config.hotkeys.lookup("clipboard.other") == .Some("cmd+o")
+        assert p.config.hotkeys.lookup("clipboard.history") == .None
+        assert disk_text(path) == external
+        assert live_count(state) == 0u64
+    }
+}
+
+test "enabled toggle re-reads external edits and matches a fresh disk load" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-pref-save-enabled")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[plugins.github]\ntoken='x'\n", dir)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        sigil_store.write_private(path, std.bytes.of_str("# ext\n[plugins.github]\ntoken='x'\nfuture=2\n"))?
+        let b: Bindings = Bindings.new(0u64)
+        let intent: Option<EditIntent> = Preferences.handle(mut p, .TogglePlugin { plugin: "github" })
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, file, i)
+            .None => assert false
+        }
+        assert p.config.enabled("github") == false
+        assert p.error == .None
+        let disk: str = disk_text(path)
+        assert disk.contains("# ext")
+        assert disk.contains("future")
+        let fresh: Config = Config.load_from(path)
+        assert fresh.enabled("github") == false
+    }
+}
+
+test "calendar toggles both ways and sigil never toggles" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-pref-save-calendar")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "", dir)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let b: Bindings = Bindings.new(0u64)
+        assert Preferences.handle(mut p, .TogglePlugin { plugin: "sigil" }) == .None
+        let on_intent: Option<EditIntent> = Preferences.handle(mut p, .TogglePlugin { plugin: "calendar" })
+        match move on_intent {
+            .Some(i) => assert save_preference(mut p, mut b, file, i)
+            .None => assert false
+        }
+        assert p.config.enabled("calendar") == true
+        let off_intent: Option<EditIntent> = Preferences.handle(mut p, .TogglePlugin { plugin: "calendar" })
+        match move off_intent {
+            .Some(i) => assert save_preference(mut p, mut b, file, i)
+            .None => assert false
+        }
+        assert p.config.enabled("calendar") == false
+        assert disk_text(path).contains("enabled") == false
+    }
+}
+
+test "appearance reset through the bridge restores defaults" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-pref-save-reset")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[appearance]\ntheme='swiss'\nicon_set='mon'\n", dir)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let b: Bindings = Bindings.new(0u64)
+        let _ = Preferences.handle(mut p, .PreviewTheme(.Mon))
+        let intent: Option<EditIntent> = Preferences.handle(mut p, .ResetAppearance)
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, file, i)
+            .None => assert false
+        }
+        assert p.config.appearance == Appearance.default()
+        assert p.preview == .None
+        assert disk_text(path).contains("theme") == false
+        assert disk_text(path).contains("icon_set") == false
+    }
+}
+
+test "appearance failure on invalid disk TOML preserves the snapshot" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-pref-save-appearance-fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[appearance]\ntheme='swiss'\n", dir)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let corrupted: str = "[appearance\ntheme='mon'\n"
+        sigil_store.write_private(path, std.bytes.of_str(corrupted))?
+        let b: Bindings = Bindings.new(0u64)
+        let intent: Option<EditIntent> = Preferences.handle(mut p, .ChooseAppearance(.Theme(.Mon)))
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, file, i) == false
+            .None => assert false
+        }
+        assert p.error == .Some(FieldError { key: "appearance", message: "Invalid TOML or cannot apply setting" })
+        assert p.config.appearance.theme == .Swiss
+        assert disk_text(path) == corrupted
+    }
+}
+
+test "updates channel saves; streamer and login intents are left to the runner" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-pref-save-updates")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[updates]\nchannel='stable'\ncheck=false\n", dir)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let b: Bindings = Bindings.new(0u64)
+        let intent: Option<EditIntent> = Preferences.handle(mut p, .SetChannel { channel: "dev" })
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, file, i)
+            .None => assert false
+        }
+        assert p.config.updates.channel == "dev"
+        assert p.config.updates.check == false
+        assert disk_text(path).contains("dev")
+        let streamer_intent: Option<EditIntent> = Preferences.handle(mut p, .ToggleStreamer)
+        match move streamer_intent {
+            .Some(i) => assert save_preference(mut p, mut b, file, i) == false
+            .None => assert false
+        }
+        assert p.streamer == true
+        assert p.error == .None
+        assert p.config.updates.channel == "dev"
+        let login_intent: Option<EditIntent> = Preferences.handle(mut p, .ToggleLogin)
+        match move login_intent {
+            .Some(i) => assert save_preference(mut p, mut b, file, i) == false
+            .None => assert false
+        }
+        assert p.login == true
+        assert p.error == .None
+    }
+}
+
+test "channel save does not clobber a check changed on disk after load" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-pref-save-channel-stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[updates]\nchannel='stable'\ncheck=false\n", dir)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        sigil_store.write_private(path, std.bytes.of_str("[updates]\nchannel='stable'\ncheck=true\n"))?
+        let b: Bindings = Bindings.new(0u64)
+        let intent: Option<EditIntent> = Preferences.handle(mut p, .SetChannel { channel: "dev" })
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, file, i)
+            .None => assert false
+        }
+        assert p.config.updates.channel == "dev"
+        assert p.config.updates.check == true
+        assert disk_text(path).contains("dev")
+    }
+}
+
+test "check toggle does not clobber a channel changed on disk after load" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-pref-save-check-stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[updates]\nchannel='dev'\ncheck=true\n", dir)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        sigil_store.write_private(path, std.bytes.of_str("[updates]\nchannel='stable'\ncheck=true\n"))?
+        let b: Bindings = Bindings.new(0u64)
+        let intent: Option<EditIntent> = Preferences.handle(mut p, .CheckUpdates)
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, file, i)
+            .None => assert false
+        }
+        assert p.config.updates.check == false
+        assert p.config.updates.channel == "stable"
+        assert disk_text(path).contains("check")
+    }
+}
+
+test "broken updates section rewrites with defaults on per-field saves" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-pref-save-updates-broken")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let broken_seed: str = "[updates]\nchannel='beta'\ncheck=false\n"
+        let p: Preferences = open_bridge(path, broken_seed, dir)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let b: Bindings = Bindings.new(0u64)
+        let intent: Option<EditIntent> = Preferences.handle(mut p, .SetChannel { channel: "dev" })
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, file, i)
+            .None => assert false
+        }
+        assert p.config.updates.channel == "dev"
+        assert p.config.updates.check == true
+        assert p.config.section_errors.lookup("updates").is_some() == false
+        assert disk_text(path).contains("beta") == false
+        let path2: str = std.path.join(dir, "second.toml")
+        let p2: Preferences = open_bridge(path2, broken_seed, dir)?
+        let file2: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path2)?
+        defer sigil_store.ConfigFile.release(move file2)
+        let b2: Bindings = Bindings.new(0u64)
+        let intent2: Option<EditIntent> = Preferences.handle(mut p2, .CheckUpdates)
+        match move intent2 {
+            .Some(i) => assert save_preference(mut p2, mut b2, file2, i)
+            .None => assert false
+        }
+        assert p2.config.updates.channel == "stable"
+        assert p2.config.updates.check == false
+    }
+}

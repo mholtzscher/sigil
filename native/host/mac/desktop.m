@@ -286,3 +286,10 @@ uint32_t sigil_desktop_login_set(bool enabled) {
         return sigil_login_code([service status]);
     }
 }
+
+bool sigil_desktop_reduce_motion(void) {
+    if (![NSThread isMainThread]) return true;
+    @autoreleasepool {
+        return [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion];
+    }
+}

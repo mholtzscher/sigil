@@ -4,6 +4,8 @@ priv enum WorkerRequest {
     Search { generation: u64, query: str, on_show: bool }
     Record { id: sigil_core.launcher.ItemRef, policy: sigil_core.launcher.Recording }
     SetStreamer { on: bool }
+    SetApps { enabled: bool }
+    SetLogin { state: LoginState }
     Stop
 }
 
@@ -47,26 +49,14 @@ priv fn worker_record(move hist: Option<sigil_store.History>, id: sigil_core.lau
     }
 }
 
-/// Publishes one plugin catalog into the registry, returning both
-/// for the next request. A missing host (disabled or failed start)
-/// publishes nothing.
-priv fn worker_publish(move reg: sigil_core.launcher.Registry, move host: Option<sigil_core.launcher.Host>, move items: Vec<sigil_core.launcher.Item>) -> (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) {
-    match move host {
+/// Publishes one plugin catalog into the borrowed registry. A
+/// missing host (disabled or failed start) publishes nothing.
+priv fn worker_publish(mut reg: sigil_core.launcher.Registry, host: Option<sigil_core.launcher.Host>, move items: Vec<sigil_core.launcher.Item>) {
+    match host {
         .Some(h) => {
             let _ok: bool = sigil_core.launcher.Registry.publish(mut reg, h, move items)
-            (reg, .Some(move h))
         }
-        .None => (reg, .None)
-    }
-}
-
-priv fn worker_ready(move reg: sigil_core.launcher.Registry, move host: Option<sigil_core.launcher.Host>) -> (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) {
-    match move host {
-        .Some(h) => {
-            let _ready: bool = sigil_core.launcher.Registry.ready(mut reg, h)
-            (reg, .Some(move h))
-        }
-        .None => (reg, .None)
+        .None => {}
     }
 }
 
@@ -99,11 +89,11 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
     let scanned_at: u64 = std.sys.Clock.now()
     // The single Registry owner lives here: apps (only when enabled,
     // so a disabled plugin is never scanned) and the sigil slot with
-    // the toggle and quit items. The sigil manifest registers with
-    // no commands, so no Settings command item is published until
-    // the settings window step makes it actionable.
+    // the Settings command plus toggle, login and quit items. The
+    // login row starts Unsupported; the integrator delivers the real
+    // state with SetLogin (the worker never calls the desktop).
     let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
-    let sigil_host: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, sigil_core.launcher.Manifest.new("sigil", "Sigil"), true) {
+    let sigil_host: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, shell_manifest(), true) {
         .Ok(h) => h
         .Err(_) => .None
     }
@@ -111,19 +101,22 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
         .Ok(h) => h
         .Err(_) => .None
     }
-    let stepped: (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) = worker_publish(move reg, sigil_host, builtin_items(streamer))
-    reg = stepped.0
-    sigil_host = stepped.1
-    let ready_stepped: (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) = worker_ready(move reg, sigil_host)
-    reg = ready_stepped.0
-    sigil_host = ready_stepped.1
-    if apps_enabled {
-        let stepped2: (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) = worker_publish(move reg, apps_host, sigil_apps.scan())
-        reg = stepped2.0
-        apps_host = stepped2.1
-        let ready_stepped2: (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) = worker_ready(move reg, apps_host)
-        reg = ready_stepped2.0
-        apps_host = ready_stepped2.1
+    let login_state: LoginState = .Unsupported
+    worker_publish(mut reg, sigil_host, sigil_items(streamer, login_state))
+    match sigil_host {
+        .Some(h) => {
+            let _ready: bool = sigil_core.launcher.Registry.ready(mut reg, h)
+        }
+        .None => {}
+    }
+    if apps_host.is_some() {
+        worker_publish(mut reg, apps_host, sigil_apps.scan())
+        match apps_host {
+            .Some(h) => {
+                let _ready: bool = sigil_core.launcher.Registry.ready(mut reg, h)
+            }
+            .None => {}
+        }
     }
     let catalog: Vec<sigil_core.launcher.Item> = []
     let cached_version: u64 = u64.MAX
@@ -132,7 +125,7 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
     // Skip/Global, snapshots, or saves. None disables history.
     let hist: Option<sigil_store.History> = match profile_dir() {
         .Some(dir) => {
-            if ensure_profile_dir(dir.clone()) {
+            if ensure_profile_dir(dir) {
                 .Some(sigil_store.History.load(std.path.join(dir, "frecency.json")))
             } else {
                 .None
@@ -156,18 +149,43 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                 save_failed = rec_stepped.1
             }
             .SetStreamer { on } => {
-                // Republish the sigil slot with the flipped toggle,
-                // then signal the catalog change so the UI refreshes
-                // its displayed query against the new toggle item.
+                // Republish the sigil slot with the flipped toggle.
+                // No reply: the UI refreshes through the same FIFO,
+                // so an explicit change never steals a search count.
                 streamer = on
-                let pub_stepped: (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) = worker_publish(move reg, sigil_host, builtin_items(on))
-                reg = pub_stepped.0
-                sigil_host = pub_stepped.1
-                match reply.send(.CatalogChanged) {
-                    .Ok(()) => {}
-                    .Err(_) => {
-                        done = true
+                worker_publish(mut reg, sigil_host, sigil_items(on, login_state))
+            }
+            .SetApps { enabled } => {
+                // No-op when the state is already current. A real
+                // change replaces the registration in place (silently,
+                // like every explicit request): disabled
+                // keeps it inert with no host; re-enable mints a fresh
+                // host, scans once, and only then marks it ready.
+                if enabled != apps_host.is_some() {
+                    match sigil_core.launcher.Registry.replace(mut reg, apps_manifest(), enabled) {
+                        .Ok(new_host) => {
+                            apps_host = new_host
+                            if enabled {
+                                worker_publish(mut reg, apps_host, sigil_apps.scan())
+                                match apps_host {
+                                    .Some(h) => {
+                                        let _ready: bool = sigil_core.launcher.Registry.ready(mut reg, h)
+                                    }
+                                    .None => {}
+                                }
+                                scanned_at = std.sys.Clock.now()
+                            }
+                        }
+                        .Err(_) => {}
                     }
+                }
+            }
+            .SetLogin { state } => {
+                // Same single republish path as a streamer flip, so
+                // the toggle and login rows always move together.
+                if state != login_state {
+                    login_state = state
+                    worker_publish(mut reg, sigil_host, sigil_items(streamer, state))
                 }
             }
             .Search { generation, query, on_show } => {
@@ -175,7 +193,7 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                 // scan is more than 60s old then rescans and signals
                 // CatalogChanged, so the UI can refresh its displayed query.
                 // A disabled apps plugin is never scanned or rescanned.
-                let due: bool = apps_enabled && rescan_due(scanned_at, std.sys.Clock.now(), on_show)
+                let due: bool = apps_host.is_some() && rescan_due(scanned_at, std.sys.Clock.now(), on_show)
                 let version: u64 = sigil_core.launcher.Registry.version(reg)
                 if version != cached_version {
                     catalog = sigil_core.launcher.Registry.snapshot(reg)
@@ -191,9 +209,7 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                     }
                 }
                 if due && !done {
-                    let stepped4: (sigil_core.launcher.Registry, Option<sigil_core.launcher.Host>) = worker_publish(move reg, apps_host, sigil_apps.scan())
-                    reg = stepped4.0
-                    apps_host = stepped4.1
+                    worker_publish(mut reg, apps_host, sigil_apps.scan())
                     scanned_at = std.sys.Clock.now()
                     match reply.send(.CatalogChanged) {
                         .Ok(()) => {}

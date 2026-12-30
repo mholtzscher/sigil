@@ -1,0 +1,507 @@
+namespace sigil
+
+// Headless live-runner Settings lifecycle over MemFs + Env.Test (no
+// real profile), a fake BindingHost, and a buffered worker channel.
+// The only real Desktop calls reachable are pure reads and no-item
+// refusals. Gated-reload phases write only inside the synthetic
+// MemFs home carrying the .sigil-fixture marker.
+
+priv fn write_text_file(path: str, text: str) needs { std.sys.Fs } {
+    match try std.path.parent(path) {
+        .Ok(parent) => {
+            let _made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent)
+        }
+        .Err(_) => {}
+    }
+    let _written: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, std.bytes.of_str(text))
+}
+
+priv fn registration_of(spec: str) -> MacRegistration {
+    match Shortcut.parse(spec) {
+        .Some(s) => match s.mac_registration() {
+            .Some(reg) => reg
+            .None => MacRegistration { key_code: 0u32, cmd: false, ctrl: false, opt: false, shift: false }
+        }
+        .None => MacRegistration { key_code: 0u32, cmd: false, ctrl: false, opt: false, shift: false }
+    }
+}
+
+priv fn preset_live(state: std.sync.Shared<std.sync.Mutex<FakeState>>, id: u32, reg: MacRegistration) {
+    std.sync.Shared.with_mutex<FakeState, ()>(state, |mut f: FakeState| {
+        f.live.insert(id, reg)
+    })
+}
+
+test "headless settings open, Cmd+W close, and reopen" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        assert r.is_open(.Launcher)
+        assert !r.is_open(.Settings)
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next0
+        assert panel.preferences is .Some(_)
+        assert !panel.launcher.visible()
+        r.wake_now()
+        let _c1: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        assert r.is_open(.Settings)
+        assert r.is_open(.Launcher)
+
+        assert r.send(mut panel, .Settings, .CloseSettings, live_on)
+        let (_lc1, _sc1, _q1, login_next1) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next1
+        assert panel.preferences is .None
+        r.wake_now()
+        let _c2: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        assert !r.is_open(.Settings)
+        assert r.is_open(.Launcher)
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc2, _sc2, _q2, login_next2) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next2
+        assert panel.preferences is .Some(_)
+        r.wake_now()
+        let _c3: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        assert r.is_open(.Settings)
+        assert !panel.launcher.visible()
+
+        assert r.send(mut panel, .Settings, .Settings(.ToggleStreamer), live_on)
+        assert panel.desktop_requests.len() == 1u64
+        let streamer_on: bool = if panel.preferences is .Some(p) { p.streamer } else { false }
+        assert streamer_on
+
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "gated external reload on reopen and reconcile failure reaches Settings" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        write_text_file("/synthetic-home/.sigil-fixture", "")
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'alt+space'\n")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        panel.bindings.active.push(ActiveBinding { owner: .None, shortcut: Shortcut { key: KeyCode.Space, opt: true }, id: 1u32 })
+        panel.bindings.next_id = 2u32
+        preset_live(state, 1u32, registration_of("alt+space"))
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+
+        // Reload with the already-live main shortcut still invalidates.
+        panel.desktop_requests.push(.OpenSettings)
+        let (lc0, _sc0, _q0, login_next0) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next0
+        assert lc0
+        assert panel.bindings.main_spec() == .Some("alt+space")
+
+        // External edit, close, reopen: reload picks it up.
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'ctrl+space'\n[appearance]\ntheme = 'swiss'\n")
+        panel.desktop_requests.push(.CloseSettings)
+        let (_lc1, _sc1, _q1, login_next1) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next1
+        panel.desktop_requests.push(.OpenSettings)
+        let (lc2, _sc2, _q2, login_next2) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next2
+        assert lc2
+        assert panel.bindings.main_spec() == .Some("ctrl+space")
+        assert panel.theme == .Swiss
+        let reloaded_hotkey: str = if panel.preferences is .Some(p) { p.config.hotkey.clone() } else { "" }
+        assert reloaded_hotkey == "ctrl+space"
+
+        // Refused replacement: old binding intact, error in Settings.
+        set_refuse(state, .Some(registration_of("alt+space")))
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'alt+space'\n")
+        panel.desktop_requests.push(.CloseSettings)
+        let (_lc3, _sc3, _q3, login_next3) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next3
+        panel.desktop_requests.push(.OpenSettings)
+        let (lc4, _sc4, _q4, _login_next4) = drain_desktop_requests(mut panel, mut r, sink, login)
+        assert lc4
+        assert panel.bindings.main_spec() == .Some("ctrl+space")
+        let has_error: bool = if panel.preferences is .Some(p) { p.error is .Some(_) } else { false }
+        assert has_error
+
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "sigil/settings OpenCommand activation queues OpenSettings" {
+    let panel: Panel = Panel.new()
+    let settings_run: sigil_core.launcher.Run = .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "sigil", command: "settings" }))
+    assert queue_settings_open(mut panel, settings_run)
+    assert panel.desktop_requests.len() == 1u64
+    assert panel.desktop_requests[0] == .OpenSettings
+
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("sigil", "settings"),
+        "Settings",
+        sigil_core.launcher.Action.new("Settings", .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "sigil", command: "settings" }))),
+    )
+    let act: sigil_core.launcher.Activation = sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: 0u64, query: "" }
+    let panel2: Panel = Panel.new()
+    assert queue_settings_open(mut panel2, act.run())
+    assert panel2.desktop_requests.len() == 1u64
+    assert panel2.desktop_requests[0] == .OpenSettings
+
+    let panel3: Panel = Panel.new()
+    assert !queue_settings_open(mut panel3, .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "apps", command: "settings" })))
+    assert !queue_settings_open(mut panel3, .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "sigil", command: "quit" })))
+    assert !queue_settings_open(mut panel3, .Effect(.Open("/tmp/x")))
+    assert panel3.desktop_requests.len() == 0u64
+}
+test "second open reloads in place retaining page and last-good bindings" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        write_text_file("/synthetic-home/.sigil-fixture", "")
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'alt+space'\n")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next0
+        r.wake_now()
+        let _c1: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        assert r.is_open(.Settings)
+        assert panel.bindings.main_spec() == .Some("alt+space")
+
+        let taken: Option<Preferences> = std.mem.replace(mut panel.preferences, .None)
+        match move taken {
+            .Some(p) => {
+                p.page = .Hotkeys
+                p.recording = .Some("hotkey")
+                p.preview = .Some(.Theme(.Swiss))
+                p.error = .Some(FieldError { key: "hotkey", message: "stale" })
+                panel.preferences = .Some(p)
+            }
+            .None => {}
+        }
+
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'ctrl+space'\n[appearance]\ntheme = 'swiss'\n")
+        panel.desktop_requests.push(.OpenSettings)
+        let (lc1, _sc1, _q1, login_next1) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next1
+        assert lc1
+        assert !panel.launcher.visible()
+        let on_hotkeys: bool = if panel.preferences is .Some(p) { p.page is .Hotkeys } else { false }
+        assert on_hotkeys
+        let cleared: bool = if panel.preferences is .Some(p) { p.recording is .None && p.preview is .None && p.error is .None } else { false }
+        assert cleared
+        let reloaded_hotkey: str = if panel.preferences is .Some(p) { p.config.hotkey.clone() } else { "" }
+        assert reloaded_hotkey == "ctrl+space"
+        assert panel.bindings.main_spec() == .Some("ctrl+space")
+        assert panel.theme == .Swiss
+        r.wake_now()
+        let _c2: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        assert r.is_open(.Settings)
+
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'ctrl+space'\n[appearance]\ntheme = 'bogus'\n")
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc2, _sc2, _q2, _login_next2) = drain_desktop_requests(mut panel, mut r, sink, login)
+        assert panel.bindings.main_spec() == .Some("ctrl+space")
+        let still_hotkeys: bool = if panel.preferences is .Some(p) { p.page is .Hotkeys } else { false }
+        assert still_hotkeys
+
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+test "live_on focuses on tab but not ordinary edits or escape-hide" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), arg_hits())
+    let tab_cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    live_on(mut s, .Inline(.Tab), mut tab_cmds)
+    assert s.inline_args.focus() == .Arg(0u64)
+    assert tab_cmds.len() >= 1u64
+    let edit_cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    live_on(mut s, .Inline(.Edit(0u64, "z")), mut edit_cmds)
+    assert edit_cmds.len() == 0u64
+    let esc_cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    live_on(mut s, .Escape, mut esc_cmds)
+    assert s.launcher.visible()
+    assert esc_cmds.len() >= 1u64
+    let esc2_cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    live_on(mut s, .Escape, mut esc2_cmds)
+    assert !s.launcher.visible()
+    assert esc2_cmds.len() == 0u64
+}
+
+test "ordinary poll does not steal pending reopen" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    s.refocus_pending = true
+    let tick_cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    live_on(mut s, .Poll, mut tick_cmds)
+    assert tick_cmds.len() == 0u64
+    assert s.refocus_pending
+}
+
+test "failed accept focuses error pill and backspace steps back" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    hits.push(sigil_core.launcher.Hit.new(arg_item("/a.app", "A", "Name", false)))
+    receive(mut s, s.launcher.generation(), hits)
+    assert s.inline_args.focus() == .Query
+    let accept_cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    live_on(mut s, .Accept, mut accept_cmds)
+    assert s.inline_args.focus() == .Arg(0u64)
+    assert s.inline_args.error(0u64)
+    assert s.pending_activation.is_none()
+    assert accept_cmds.len() >= 1u64
+    let back_cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    live_on(mut s, .Inline(.Backspace), mut back_cmds)
+    assert s.inline_args.focus() == .Query
+    assert back_cmds.len() >= 1u64
+}
+
+test "deferred tab refocuses through receive and send" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let s: Panel = Panel.new()
+        handle(mut s, .Toggle)
+        r.wake_now()
+        let _c: bool = r.next(mut s, live_shell, live_draw, live_on)
+        receive(mut s, s.launcher.generation(), arg_hits())
+        handle(mut s, .Edit("x"))
+        let latest: u64 = s.launcher.generation()
+        handle(mut s, .Inline(.Tab))
+        assert s.launcher.focus_args_pending()
+        assert s.inline_args.focus() == .Query
+        let before: InlineFocus = s.inline_args.focus()
+        receive(mut s, latest, arg_hits())
+        assert s.inline_args.focus() == .Arg(0u64)
+        assert refocus_after_receive(mut s, mut r, before)
+        assert !s.refocus_pending
+    }
+}
+test "root activation records but view activation never does" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = nav_host(mut reg, "emoji") else { assert false; return }
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), [nav_root_hit("a", "A")])
+    handle(mut s, .Edit("x"))
+    receive(mut s, s.launcher.generation(), [nav_root_hit("a", "A")])
+    handle(mut s, .Accept)
+    let .Some(act) = s.take_activation() else { assert false; return }
+    assert act.origin.is_none()
+    assert record_activation(act, false).is_some()
+
+    let s2: Panel = Panel.new()
+    handle(mut s2, .Toggle)
+    receive(mut s2, s2.launcher.generation(), [nav_root_hit("a", "A")])
+    let open_item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("emoji", "v1"),
+        "V",
+        sigil_core.launcher.Action.new("Open", .Effect(.Open("/synthetic.app"))),
+    )
+    assert s2.push_view(host, "Emoji", "Search", "vq", nav_list_screen([open_item]), false)
+    handle(mut s2, .Accept)
+    let .Some(vact) = s2.take_activation() else { assert false; return }
+    assert vact.origin.is_some()
+    assert record_activation(vact, false).is_none()
+    assert vact.run() == .Effect(.Open("/synthetic.app"))
+}
+
+test "reserved root payloads never route from a view origin" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = nav_host(mut reg, "emoji") else { assert false; return }
+    let quit_item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("sigil", "quit"),
+        "Quit Sigil",
+        sigil_core.launcher.Action.new("Quit", .Plugin("\0sigil/quit")),
+    )
+    let root_act: sigil_core.launcher.Activation = sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(quit_item), action_index: 0u64, query: "" }
+    let view_act: sigil_core.launcher.Activation = sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(quit_item), action_index: 0u64, query: "", origin: .Some(host) }
+    assert root_reserved(root_act, "\0sigil/quit")
+    assert root_reserved(root_act, "\0sigil/login")
+    assert !root_reserved(view_act, "\0sigil/quit")
+    assert !root_reserved(view_act, "\0sigil/login")
+    let apps_item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("apps", "quit"),
+        "Quit Sigil",
+        sigil_core.launcher.Action.new("Quit", .Plugin("\0sigil/quit")),
+    )
+    let apps_act: sigil_core.launcher.Activation = sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(apps_item), action_index: 0u64, query: "" }
+    assert !root_reserved(apps_act, "\0sigil/quit")
+}
+
+test "refresh enrolls at root only and streamer flips view protection" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = nav_host(mut reg, "emoji") else { assert false; return }
+    let root_panel: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    enroll_refresh(mut root_panel)
+    assert root_panel.pending.is_some()
+
+    let s: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    assert s.push_view(host, "Emoji", "Search", "secret", nav_list_screen([nav_sensitive_item("emoji", "s", "S")]), false)
+    assert !s.frames[0].query_protected
+    enroll_refresh(mut s)
+    assert s.pending.is_none()
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    apply_streamer(mut s, sink, true)
+    assert s.streamer
+    assert s.frames[0].query_protected
+    assert s.pending.is_none()
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+test "live_shell attention declares no immediate wakeup" {
+    provide { sigil_core.launcher.Nucleo } {
+        let shown: Panel = shown_panel(3u64, .Some(1u64), false)
+        assert animate_attention(shown)
+        let sh: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+        live_shell(shown, mut sh)
+        assert !(sh.wakeup() is .Now)
+        let hidden: Panel = shown_panel(3u64, .Some(1u64), false)
+        handle(mut hidden, .Escape)
+        assert !animate_attention(hidden)
+        let sh2: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+        live_shell(hidden, mut sh2)
+        assert !(sh2.wakeup() is .Now)
+    }
+}
+test "live_shell declares paced attention timer only while animating" {
+    provide { sigil_core.launcher.Nucleo } {
+        let shown: Panel = shown_panel(3u64, .Some(1u64), false)
+        assert animate_attention(shown)
+        let sh: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+        live_shell(shown, mut sh)
+        assert !(sh.wakeup() is .Now)
+        assert sh.everies.len() == 1u64
+        assert sh.everies[0].interval_ns == 16_000_000u64
+
+        let reduced: Panel = shown_panel(3u64, .Some(1u64), true)
+        assert !animate_attention(reduced)
+        let sh2: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+        live_shell(reduced, mut sh2)
+        assert sh2.everies.is_empty()
+        assert !(sh2.wakeup() is .Now)
+
+        let hidden: Panel = shown_panel(3u64, .Some(1u64), false)
+        handle(mut hidden, .Escape)
+        assert !animate_attention(hidden)
+        let sh3: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+        live_shell(hidden, mut sh3)
+        assert sh3.everies.is_empty()
+        assert !(sh3.wakeup() is .Now)
+    }
+}
+test "preview eligibility follows fixture scenes and menu state" {
+    provide { sigil_core.launcher.Nucleo } {
+        let clip: Panel = fixture_panel("clipboard-text-streamer")
+        assert preview_eligible_now(clip)
+        handle(mut clip, .ToggleActions)
+        assert !preview_eligible_now(clip)
+        let msg: Panel = fixture_panel("message-result")
+        assert !preview_eligible_now(msg)
+        msg.set_streamer(true)
+        assert preview_eligible_now(msg)
+        handle(mut msg, .Escape)
+        assert !preview_eligible_now(msg)
+    }
+}
+
+test "finish turn arms, preserves, releases, and re-arms from frame hold" {
+    provide { sigil_core.launcher.Nucleo } {
+        let s: Panel = fixture_panel("clipboard-text-streamer")
+        assert preview_eligible_now(s)
+        let before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(s))
+        assert finish_preview_turn(mut s, before, 1u32)
+        assert s.frames[0].hold.is_some()
+        let before2: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(s))
+        assert !finish_preview_turn(mut s, before2, 0u32)
+        assert s.frames[0].hold.is_some()
+        handle(mut s, .Edit("z"))
+        assert s.frames[0].hold.is_none()
+        let before3: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(s))
+        assert finish_preview_turn(mut s, before3, 1u32)
+        assert s.frames[0].hold.is_some()
+        let before4: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(s))
+        assert finish_preview_turn(mut s, before4, 2u32)
+        assert s.frames[0].hold.is_none()
+        let before5: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(s))
+        assert !finish_preview_turn(mut s, before5, 0u32)
+        assert s.frames[0].hold.is_none()
+    }
+}
+
+test "stale press and missing begin never reveal or keep a hold" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = nav_host(mut reg, "emoji") else { assert false; return }
+    let s: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    s.set_streamer(true)
+    assert s.push_view(host, "Emoji", "Search", "", nav_list_screen([nav_sensitive_item("emoji", "e1", "E1"), nav_sensitive_item("emoji", "e2", "E2")]), false)
+    let detail: sigil_core.launcher.Detail = sigil_core.launcher.Detail { markdown: "secret", metadata: [], image: .None }
+    let .Some(first) = s.launcher.selected_id() else { assert false; return }
+    let first_id: sigil_core.launcher.ItemRef = first.clone()
+    assert s.set_preview(s.next_frame_id, first, detail.clone())
+    assert preview_eligible_now(s)
+    let before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(s))
+    assert finish_preview_turn(mut s, before, 1u32)
+    assert s.frames[0].hold.is_some()
+    assert s.launcher.select(1u64)
+    let stale_before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some((s.frames[0].id, .Some(first_id)))
+    assert finish_preview_turn(mut s, stale_before, 1u32)
+    assert s.frames[0].hold.is_none()
+    assert finish_preview_turn(mut s, stale_before, 1u32) == false
+    assert s.frames[0].hold.is_none()
+
+    let menu_panel: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    menu_panel.set_streamer(true)
+    assert menu_panel.push_view(host, "Emoji", "Search", "", nav_list_screen([nav_sensitive_item("emoji", "e1", "E1")]), false)
+    let .Some(mfirst) = menu_panel.launcher.selected_id() else { assert false; return }
+    assert menu_panel.set_preview(menu_panel.next_frame_id, mfirst, detail.clone())
+    handle(mut menu_panel, .ToggleActions)
+    assert !preview_eligible_now(menu_panel)
+    let menu_before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(menu_panel))
+    assert !finish_preview_turn(mut menu_panel, menu_before, 1u32)
+    assert menu_panel.frames[0].hold.is_none()
+
+    let begun: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    begun.set_streamer(true)
+    assert begun.push_view(host, "Emoji", "Search", "", nav_list_screen([nav_sensitive_item("emoji", "e1", "E1")]), false)
+    let .Some(bfirst) = begun.launcher.selected_id() else { assert false; return }
+    assert begun.set_preview(begun.next_frame_id, bfirst, detail)
+    let bbefore: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(begun))
+    assert finish_preview_turn(mut begun, bbefore, 1u32)
+    assert begun.frames[0].hold.is_some()
+    assert finish_preview_turn(mut begun, .None, 0u32)
+    assert begun.frames[0].hold.is_none()
+}

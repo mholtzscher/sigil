@@ -33,6 +33,8 @@ pub struct Activation {
     pub hit: Hit
     pub action_index: u64
     pub query: str
+    pub args: Vec<str> = []
+    pub origin: Option<Host> = .None
 }
 
 pub fn Activation.action(a: Activation) -> Action {
@@ -52,6 +54,7 @@ priv enum SearchState {
     Edited
     Submit
     Shortcut(str)
+    FocusArgs
 }
 
 pub struct Launcher {
@@ -63,6 +66,16 @@ pub struct Launcher {
     priv state: SearchState
     priv menu_open: bool
     priv action_index: u64
+}
+
+/// Saved parent list state for one pushed view: the query, hits and
+/// selection to restore on leave, plus whether they were current.
+/// Opaque and move-only; shell code carries it uninspected.
+pub struct ParentList {
+    priv query: str
+    priv hits: Vec<Hit>
+    priv selected: Option<u64>
+    priv was_current: bool
 }
 
 pub fn Launcher.new() -> Launcher {
@@ -151,6 +164,21 @@ pub fn Launcher.selected_path(l: Launcher) -> Option<str> {
     open_app_path(l.hits[i].item)
 }
 
+pub fn Launcher.hit_at(l: Launcher, index: u64) -> Option<Hit> {
+    if index >= l.hits.len() {
+        return .None
+    }
+    .Some(l.hits[index].clone())
+}
+
+pub fn Launcher.selected_item(l: Launcher) -> Option<Item> {
+    let .Some(i) = l.selected else { return .None }
+    match l.hit_at(i) {
+        .Some(hit) => .Some(hit.item)
+        .None => .None
+    }
+}
+
 pub fn Launcher.selected_id(l: Launcher) -> Option<ItemRef> {
     let .Some(i) = l.selected else { return .None }
     if i >= l.hits.len() {
@@ -203,6 +231,19 @@ pub fn Launcher.set_query(mut l: Launcher, query: str) -> Option<SearchRequest> 
     l.menu_open = false
     l.action_index = 0
     .Some(l.next_request())
+}
+
+/// Immediate view-local query change: no root job, no deferred
+/// intent, hits untouched, selection model stays Current so menu
+/// and arrow navigation keep working until the view refreshes.
+pub fn Launcher.set_view_query(mut l: Launcher, query: str) {
+    if !l.visible {
+        return
+    }
+    l.query = query.clone()
+    l.state = .Current
+    l.menu_open = false
+    l.action_index = 0
 }
 
 pub fn Launcher.refresh(mut l: Launcher) -> Option<SearchRequest> {
@@ -302,11 +343,16 @@ pub fn Launcher.accept(mut l: Launcher) -> Option<Activation> {
     .None
 }
 
-pub fn Launcher.pick(l: Launcher, index: u64) -> Option<Activation> {
-    if !l.visible || !(l.state is .Current) {
-        return .None
+pub fn Launcher.select(mut l: Launcher, index: u64) -> bool {
+    if !l.visible || !(l.state is .Current) || index >= l.hits.len() {
+        return false
     }
-    if index >= l.hits.len() {
+    l.selected = .Some(index)
+    true
+}
+
+pub fn Launcher.pick(mut l: Launcher, index: u64) -> Option<Activation> {
+    if !l.select(index) {
         return .None
     }
     .Some(make_activation(l, index, 0))
@@ -360,6 +406,24 @@ pub fn Launcher.shortcut(mut l: Launcher, shortcut: str) -> Option<Activation> {
     .None
 }
 
+/// Defer a Tab to the first argument of the fresh selection: arms
+/// FocusArgs only while shown and non-current (when current the
+/// shell focuses immediately). Last input wins over Enter/shortcut;
+/// edit, hide and Enter supersede it. No extra flag beyond the state.
+pub fn Launcher.focus_args(mut l: Launcher) {
+    if !l.visible || l.state is .Current {
+        return
+    }
+    l.state = .FocusArgs
+}
+
+/// Read immediately before consuming a current-generation reply:
+/// true means focus the first argument of the fresh selection after
+/// apply_reply. The shell checks visibility and generation itself.
+pub fn Launcher.focus_args_pending(l: Launcher) -> bool {
+    l.state is .FocusArgs
+}
+
 pub fn Launcher.apply_reply(mut l: Launcher, generation: u64, move hits: Vec<Hit>) -> Option<Activation> {
     if !l.visible || generation != l.generation {
         return .None
@@ -371,6 +435,7 @@ pub fn Launcher.apply_reply(mut l: Launcher, generation: u64, move hits: Vec<Hit
         .Edited => .None
         .Submit => .None
         .Shortcut(s) => .Some(s.clone())
+        .FocusArgs => .None
     }
     let was_menu: bool = l.menu_open
     let old_action: u64 = l.action_index
@@ -416,4 +481,66 @@ pub fn Launcher.apply_reply(mut l: Launcher, generation: u64, move hits: Vec<Hit
         .Some(s) => l.shortcut(s)
         .None => .None
     }
+}
+
+/// Pushes a child view list: moves the current query, hits and
+/// selection into the returned ParentList, cancels any pending
+/// intent and menu, invalidates the generation so stale parent
+/// replies cannot route into the child, and installs the child's
+/// query and hits as the current selection model (first hit
+/// selected). Shown only; hidden returns None and installs nothing.
+pub fn Launcher.enter_view(mut l: Launcher, query: str, move hits: Vec<Hit>) -> Option<ParentList> {
+    if !l.visible {
+        return .None
+    }
+    let parent: ParentList = ParentList {
+        query: std.mem.take(mut l.query)
+        hits: std.mem.take(mut l.hits)
+        selected: std.mem.take(mut l.selected)
+        was_current: l.state is .Current
+    }
+    l.query = query.clone()
+    l.hits = hits
+    l.selected = if l.hits.is_empty() { .None } else { .Some(0) }
+    l.state = .Current
+    l.menu_open = false
+    l.action_index = 0
+    l.generation += 1
+    .Some(parent)
+}
+
+/// Restores a saved ParentList while shown: no menu or intents come
+/// back with it, and the generation increments monotonically so
+/// stale child (or pre-push parent) replies cannot route into the
+/// restored list. A parent that was not current restores Edited;
+/// the shell then requests a refresh for it.
+pub fn Launcher.leave_view(mut l: Launcher, move parent: ParentList) {
+    if !l.visible {
+        return
+    }
+    match move parent {
+        ParentList { query, hits, selected, was_current } => {
+            l.query = query
+            l.hits = hits
+            l.selected = selected
+            l.state = if was_current { .Current } else { .Edited }
+        }
+    }
+    l.menu_open = false
+    l.action_index = 0
+    l.generation += 1
+}
+
+/// Immediate synchronous replace of a child list from its screen:
+/// same identity-preserving selection as apply_reply on the current
+/// generation, but no worker request and no activation effect.
+pub fn Launcher.update_view(mut l: Launcher, query: str, move hits: Vec<Hit>) {
+    if !l.visible {
+        return
+    }
+    l.query = query.clone()
+    if !(l.state is .Current) {
+        l.state = .Current
+    }
+    let _ignored: Option<Activation> = l.apply_reply(l.generation, hits)
 }

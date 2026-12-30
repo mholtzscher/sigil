@@ -17,9 +17,6 @@
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
 #define SIGIL_HOTKEY_SIGNATURE 'SGHK'
-// Legacy D1 shortcut: id 1, Ctrl+Option+Shift+Space (kVK_Space = 49).
-#define SIGIL_HOTKEY_LEGACY_ID 1u
-#define SIGIL_HOTKEY_LEGACY_KEY_CODE 49u
 
 typedef struct SigilHotkeyEntry {
     uint32_t id;
@@ -148,13 +145,4 @@ bool sigil_hotkey_unbind(uint32_t id) {
         // no ids, and the next bind reuses it instead of stacking another.
     }
     return true;
-}
-
-bool sigil_hotkey_register(uint64_t host, uint32_t event_kind) {
-    return sigil_hotkey_bind(host, event_kind, SIGIL_HOTKEY_LEGACY_ID, SIGIL_HOTKEY_LEGACY_KEY_CODE,
-                             false, true, true, true);
-}
-
-bool sigil_hotkey_unregister(void) {
-    return sigil_hotkey_unbind(SIGIL_HOTKEY_LEGACY_ID);
 }

@@ -3,6 +3,12 @@ namespace sigil
 priv const PANEL_W: f32 = 720.0
 priv const PANEL_H: f32 = 560.0
 
+@derive(Copy, Eq)
+pub enum WinId {
+    Launcher
+    Settings
+}
+
 priv fn panel_spec(visible: bool) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
         kind: .FloatingPanel {
@@ -14,38 +20,76 @@ priv fn panel_spec(visible: bool) -> ui.app.WindowSpec {
     }
 }
 
-priv fn live_shell(s: Panel, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    sh.window_with(ui.app.MAIN, "Sigil", panel_spec(s.launcher.visible() && !s.place_pending))
+priv fn settings_spec() -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size.new(850.0, 680.0)
+            min: .Some(ui.Size.new(760.0, 510.0))
+        }
+    }
+}
+
+priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
+    sh.window_with(.Launcher, "Sigil", panel_spec(s.launcher.visible() && !s.place_pending))
     sh.on_close(Msg.Blur)
     sh.on_change { _w => Msg.Poll }
+    if s.preferences is .Some(_) {
+        sh.window_with(.Settings, "Sigil Settings", settings_spec())
+        sh.on_close(Msg.CloseSettings)
+    }
     sh.on_quit(Msg.Quit)
     if s.awaiting || s.hud.is_some() {
         sh.every("poll", std.time.millis(25i64), Msg.Poll)
     }
+    if animate_attention(s) {
+        sh.every("attention", std.time.millis(16i64), Msg.Poll)
+    }
 }
 
-priv fn live_draw(_id: ui.app.Main, s: Panel, mut v: ui.View<Msg>) {
-    draw(s, mut v)
+priv fn live_draw(id: WinId, s: Panel, mut v: ui.View<Msg>) {
+    match id {
+        .Launcher => draw(s, mut v)
+        .Settings => {
+            if s.preferences is .Some(p) {
+                draw_settings(p, mut v)
+            }
+        }
+    }
+}
+
+priv fn focus_only(mut s: Panel, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    focus_launcher(s, mut cmds)
 }
 
 priv fn live_on(mut s: Panel, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .Settings(_) {
+        let spare: ui.Cmds<Msg> = std.mem.replace(mut cmds, ui.Cmds.new<Msg>())
+        let returned: ui.Cmds<Msg> = settings_on(mut s, move msg, move spare)
+        let _old: ui.Cmds<Msg> = std.mem.replace(mut cmds, move returned)
+        return
+    }
+    let before: InlineFocus = s.inline_args.focus()
     let quitting: bool = msg is .Quit
     let toggling: bool = msg is .Toggle
     let opening: bool = msg is .Open
     let acting: bool = msg is .ToggleActions
     let escaping: bool = msg is .Escape
+    let globaling: bool = msg is .Global(_)
+    let selecting: bool = msg is .Up || msg is .Down || msg is .Pick(_) || msg is .PickAction(_)
+    let accepting: bool = msg is .Accept || msg is .Shortcut(_)
+    let inline_focus: bool = msg is .Inline(.Tab) || msg is .Inline(.ShiftTab) || msg is .Inline(.FocusQuery) || msg is .Inline(.FocusField(_))
     handle(mut s, move msg)
+    let moved: bool = s.inline_args.focus() != before
     if quitting {
         cmds.quit()
-    } else if (toggling || opening || acting || escaping) && s.launcher.visible() {
-        cmds.focus(query_id())
+    } else if toggling || opening || acting || escaping || globaling || selecting || accepting || inline_focus || moved {
+        focus_launcher(s, mut cmds)
     }
 }
 
-// Cocoa origins are bottom-left: top-centre means y = vis.y + vis.h - PANEL_H.
-priv fn place_panel(mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost } {
+priv fn place_panel(mut r: ui.app.Runner<WinId, Msg>) -> bool needs { ui.WindowHost } {
     let placed: bool = false
-    let found: bool = r.with_window(ui.app.MAIN, { mut w =>
+    let found: bool = r.with_window(.Launcher, { mut w =>
         match w.display_at_pointer() {
             .Some(dm) => {
                 let shown: ui.Rect = dm.visible_rect()
@@ -59,11 +103,11 @@ priv fn place_panel(mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.W
     found && placed
 }
 
-priv fn copy_activation(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Panel, move clip: sigil_core.launcher.Clip) needs { ui.WindowHost } {
+priv fn copy_activation(mut r: ui.app.Runner<WinId, Msg>, mut s: Panel, move clip: sigil_core.launcher.Clip) needs { ui.WindowHost } {
     match move clip.text {
         .Some(text) => {
             let ok: bool = false
-            let probed: bool = r.with_window(ui.app.MAIN, { mut w =>
+            let probed: bool = r.with_window(.Launcher, { mut w =>
                 ok = w.clipboard_write(text)
             })
             let outcome: CopyOutcome = .Failed
@@ -97,26 +141,173 @@ priv fn record_request(hit: sigil_core.launcher.Hit, chosen: sigil_core.launcher
     }
 }
 
-priv fn hide_host(mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
-    let _ = r.with_window(ui.app.MAIN, { mut w =>
+priv fn record_activation(a: sigil_core.launcher.Activation, streamer: bool) -> Option<WorkerRequest> {
+    if a.origin.is_some() {
+        return .None
+    }
+    record_request(a.hit, a.run(), a.query, streamer)
+}
+
+priv fn root_reserved(a: sigil_core.launcher.Activation, payload: str) -> bool {
+    a.origin.is_none() && a.hit.item.id.plugin == "sigil" && (payload == "\0sigil/quit" || payload == "\0sigil/login")
+}
+
+priv fn hide_host(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    let _ = r.with_window(.Launcher, { mut w =>
         let _ = w.set_visible(false)
     })
 }
 
-priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, sigil_host.Desktop, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
-    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+priv fn shell_manifests() -> Vec<sigil_core.launcher.Manifest> {
+    [shell_manifest(), apps_manifest()]
+}
+
+priv fn desired_has_main(desired: [DesiredBinding]) -> bool {
+    for want in desired {
+        if want.owner is .None {
+            return true
+        }
+    }
+    false
+}
+
+priv fn free_bindings(mut b: Bindings) -> bool needs { BindingHost } {
+    let ok: bool = true
+    for active in b.active.view_of() {
+        if !BindingHost.unbind(active.id) {
+            ok = false
+        }
+    }
+    b.active.clear()
+    ok
+}
+
+priv fn enroll_refresh(mut s: Panel) {
+    if !s.frames.is_empty() {
+        return
+    }
+    match s.launcher.refresh() {
+        .Some(req) => s.pending = .Some(move req)
+        .None => {}
+    }
+}
+
+priv fn apply_streamer(mut s: Panel, sink: std.sync.Sink<WorkerRequest>, on: bool) {
+    s.set_streamer(on)
+    let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = sink.send(.SetStreamer { on: on })
+    enroll_refresh(mut s)
+}
+
+priv fn publish_login(mut s: Panel, sink: std.sync.Sink<WorkerRequest>, state: LoginState, refresh: bool) {
+    let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = sink.send(.SetLogin { state: state })
+    if refresh {
+        enroll_refresh(mut s)
+    }
+}
+
+// Explicit login toggle: the only path that calls set_login. Sends
+// the resulting state and refreshes; approval/unsupported feedback
+// stays visible. Callable by the Settings slice as well.
+priv fn apply_login_toggle(mut s: Panel, sink: std.sync.Sink<WorkerRequest>, state: LoginState) -> LoginState needs { sigil_host.Desktop } {
+    apply_login_set(mut s, sink, !state.enabled())
+}
+
+priv fn apply_login_set(mut s: Panel, sink: std.sync.Sink<WorkerRequest>, enabled: bool) -> LoginState needs { sigil_host.Desktop } {
+    let next: LoginState = set_login(enabled)
+    if next.supported() {
+        publish_login(mut s, sink, next, true)
+    }
+    if login_requires_approval(next) {
+        feedback(mut s, "Approve Sigil in System Settings → Login Items", false, std.perf.now_ns())
+    } else if !next.supported() {
+        feedback(mut s, "Launch at Login unavailable", false, std.perf.now_ns())
+    }
+    next
+}
+
+priv fn queue_settings_open(mut s: Panel, run: sigil_core.launcher.Run) -> bool {
+    match run {
+        .Effect(.OpenCommand(cmd)) => {
+            if cmd.plugin == "sigil" && cmd.command == "settings" {
+                s.desktop_requests.push(.OpenSettings)
+                return true
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+// A reply that moved inline focus (deferred Tab, validation
+// submit) applies it through a dispatched Poll, synchronously,
+// without consuming the next queued event.
+priv fn refocus_after_receive(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, before: InlineFocus) -> bool needs { ui.WindowHost } {
+    if !s.launcher.visible() || s.inline_args.focus() == before {
+        return false
+    }
+    r.send(mut s, .Launcher, .Poll, focus_only)
+}
+
+priv fn preview_identity(s: Panel) -> (u64, Option<sigil_core.launcher.ItemRef>) {
+    match panel_top(s) {
+        .Some(idx) => (s.frames[idx].id, s.launcher.selected_id())
+        .None => (0u64, .None)
+    }
+}
+
+priv fn preview_eligible_now(s: Panel) -> bool {
+    if !s.launcher.visible() || s.launcher.menu_open() {
+        return false
+    }
+    let .Some(idx) = panel_top(s) else { return false }
+    match s.frames[idx].layout {
+        .List { .. } => preview_eligible(panel_context(s, idx)),
+        _ => false
+    }
+}
+
+// Finish one preview batch against the live frame hold (the single
+// source of truth; handle() clears it on non-Poll input): arm only
+// on a fresh press with unchanged eligible context, preserve on a
+// quiet held batch, otherwise cancel exactly once. Returns whether
+// the reveal changed.
+priv fn finish_preview_turn(mut s: Panel, before: Option<(u64, Option<sigil_core.launcher.ItemRef>)>, status: u32) -> bool {
+    let active: bool = match panel_top(s) {
+        .Some(idx) => s.frames[idx].hold.is_some(),
+        .None => false
+    }
+    let unchanged: bool = match before {
+        .Some(b) => b == preview_identity(s),
+        .None => false
+    }
+    let want: bool = unchanged && preview_eligible_now(s) && (status == 1u32 || (status == 0u32 && active))
+    if want && !active {
+        return s.preview_input(.OptionDown { alone: true, repeat: false })
+    }
+    if !want && active {
+        let input: PreviewInput = if status == 2u32 { .OptionUp } else { .FocusLost }
+        let _shown: bool = s.preview_input(input)
+        return true
+    }
+    false
+}
+
+priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, sigil_host.Desktop, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
+    let preview_installed: bool = sigil_host.Desktop.preview_install()
+    let _watched: bool = sigil_host.Desktop.watch_launch()
+    let r = ui.app.Runner.open<WinId, Msg>()
     defer r.close()
     r.set_quit_policy(.Explicit)
 
-    r.sh.window_with(ui.app.MAIN, "Sigil", panel_spec(false))
+    r.sh.window_with(.Launcher, "Sigil", panel_spec(false))
     r.reconcile_windows()
-    if !r.is_open(ui.app.MAIN) {
+    if !r.is_open(.Launcher) {
         std.sys.Stdio.eprintln("sigil: could not open launcher panel")
         return 1u8
     }
     let host_handle: u64 = 0u64
     let dock_ok: bool = false
-    let booted: bool = r.with_window(ui.app.MAIN, { mut w =>
+    let booted: bool = r.with_window(.Launcher, { mut w =>
         dock_ok = w.set_dock_icon_visible(false)
         host_handle = w.host_handle()
     })
@@ -124,28 +315,41 @@ priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, sigil_host.De
         std.sys.Stdio.eprintln("sigil: could not open launcher panel")
         return 1u8
     }
-    if !sigil_host.Hotkey.register(host_handle, ui.engine.EV_HOTKEY) {
-        std.sys.Stdio.eprintln("sigil: could not register global hotkey Ctrl+Option+Shift+Space")
-        return 1u8
-    }
-    defer {
-        let _gone: bool = sigil_host.Hotkey.unregister()
-    }
     if !dock_ok {
         std.sys.Stdio.eprintln("sigil: could not hide Dock icon")
     }
 
     let panel: Panel = Panel.new()
+    panel.bindings = Bindings.new(host_handle)
+    defer {
+        let _free: bool = free_bindings(mut panel.bindings)
+        let _desk: (bool, bool) = teardown_desktop()
+    }
     let config: Config = load_boot_config()
+    let desired: Vec<DesiredBinding> = config.desired(shell_manifests().view_of())
+    let has_main: bool = desired_has_main(desired.view_of())
+    match Bindings.reconcile(mut panel.bindings, move desired) {
+        .Err(e) => {
+            std.sys.Stdio.eprintln("sigil: $e")
+            if has_main && panel.bindings.main_spec() is .None {
+                return 1u8
+            }
+        }
+        .Ok(()) => {}
+    }
+    let desk_ok: (bool, bool) = install_desktop(host_handle, ui.engine.EV_HOTKEY, panel.bindings)
+    if !desk_ok.0 || !desk_ok.1 {
+        std.sys.Stdio.eprintln("sigil: could not install desktop menu/reopen")
+    }
     panel.theme = config.appearance.theme
     panel.icon_set = config.appearance.icon_set
-    panel.streamer = read_streamer()
+    panel.set_streamer(read_streamer())
     let apps_enabled: bool = Config.enabled(config, "apps")
     match asset_root() {
         .Some(root) => {
             let _old: SymbolCache = std.mem.replace(mut panel.symbols, SymbolCache.new(root))
             let set: ThemeId = panel.appearance().icons()
-            let _prob: bool = r.with_window(ui.app.MAIN, { mut w =>
+            let _prob: bool = r.with_window(.Launcher, { mut w =>
                 let _n: u64 = panel.symbols.load_set(mut w, set)
             })
         }
@@ -159,11 +363,59 @@ priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, sigil_host.De
         let saw_focus: bool = false
         let expected: u64 = 0u64
         let worker = fork { worker_loop(requests, reply_sink, apps_enabled) }
+        let login: LoginState = login_state()
+        if login.supported() {
+            let _sent0: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetLogin { state: login })
+        }
 
         let cont: bool = true
+        let preview_area: ui.Rect = preview_rect(PANEL_W, PANEL_H)
+        let cold_open: bool = true
+        let settings_symbols_loaded: bool = false
+        r.wake_now()
         while cont {
+            // A missing key panel must cancel an existing reveal, not
+            // look like a quiet batch of events with Option still held.
+            let preview_before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = if preview_installed && preview_eligible_now(panel) &&
+                sigil_host.Desktop.preview_begin(true, preview_area.x.to_f64(), preview_area.y.to_f64(), preview_area.w.to_f64(), preview_area.h.to_f64()) {
+                .Some(preview_identity(panel))
+            } else {
+                .None
+            }
             cont = r.next(mut panel, live_shell, live_draw, live_on)
             let changed: bool = false
+            if panel.launcher.visible() {
+                let rm: bool = sigil_host.Desktop.reduce_motion()
+                if rm != panel.reduced_motion {
+                    panel.reduced_motion = rm
+                    changed = true
+                }
+            }
+            let settings_changed: bool = false
+            let preview_status: u32 = if preview_before.is_some() { sigil_host.Desktop.preview_end() } else { 2u32 }
+            if finish_preview_turn(mut panel, preview_before, preview_status) {
+                changed = true
+            }
+
+            // Manual cold launch opens once, after the first host
+            // turn (DidFinishLaunching has fired by then); the
+            // update-relaunch arg stays quiet.
+            if cold_open {
+                cold_open = false
+                if !update_relaunch && sigil_host.Desktop.manual_launch() {
+                    changed = r.send(mut panel, .Launcher, .Open, live_on)
+                }
+            }
+
+            if !settings_symbols_loaded && panel.preferences is .Some(_) && r.is_open(.Settings) {
+                if load_settings_symbols(mut panel, mut r) {
+                    settings_symbols_loaded = true
+                    settings_changed = true
+                }
+            }
+            if panel.preferences is .None {
+                settings_symbols_loaded = false
+            }
 
             // Capture the show before clearing place_pending: the pending
             // search consumed below is this show's PanelShown search.
@@ -184,6 +436,7 @@ priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, sigil_host.De
                 if !place_panel(mut r) {
                     std.sys.Stdio.eprintln("sigil: could not place panel")
                 }
+                let _shown: bool = r.with_window(.Launcher, { mut w => w.set_visible(true) })
                 changed = true
             }
 
@@ -192,7 +445,7 @@ priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, sigil_host.De
             // placement turn; afterwards, losing focus hides.
             if !on_show && panel.launcher.visible() {
                 let focused: bool = false
-                let probed: bool = r.with_window(ui.app.MAIN, { mut w =>
+                let probed: bool = r.with_window(.Launcher, { mut w =>
                     focused = w.panel_has_key_focus()
                 })
                 if probed {
@@ -223,13 +476,15 @@ priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, sigil_host.De
                                 if refresh_pending {
                                     expected += 1u64
                                 }
+                                let focus_before: InlineFocus = panel.inline_args.focus()
                                 receive(mut panel, generation, move hits)
+                                let _refocused: bool = refocus_after_receive(mut panel, mut r, focus_before)
                             }
                             .CatalogChanged => {
                                 if expected > 0u64 {
                                     expected -= 1u64
                                 }
-                                if panel.launcher.visible() {
+                                if panel.launcher.visible() && panel.frames.is_empty() {
                                     match panel.launcher.refresh() {
                                         .Some(req) => {
                                             panel.pending = .Some(move req)
@@ -258,7 +513,7 @@ priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, sigil_host.De
             match move act {
                 .Some(a) => {
                     changed = true
-                    match record_request(a.hit, a.run(), a.query, panel.streamer) {
+                    match record_activation(a, panel.streamer) {
                         .Some(rec) => {
                             let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(move rec)
                         }
@@ -289,17 +544,31 @@ priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, sigil_host.De
                         }
                         .Effect(.ToggleStreamerMode) => {
                             let next: bool = !panel.streamer
-                            panel.streamer = next
                             if !persist_streamer(next) {
                                 let msg: str = if next { "Streamer mode on (not saved)" } else { "Streamer mode off (not saved)" }
                                 feedback(mut panel, msg, false, std.perf.now_ns())
                             }
-                            let _sent2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetStreamer { on: next })
+                            apply_streamer(mut panel, request_sink, next)
+                            sync_open_prefs(mut panel, login)
+                            if panel.preferences is .Some(_) {
+                                settings_changed = true
+                            }
                         }
                         .Plugin(payload) => {
-                            if payload == "\0sigil/quit" && a.hit.item.id.plugin == "sigil" {
-                                quit_now = true
+                            if root_reserved(a, payload) {
+                                if payload == "\0sigil/quit" {
+                                    quit_now = true
+                                } else {
+                                    login = apply_login_toggle(mut panel, request_sink, login)
+                                    sync_open_prefs(mut panel, login)
+                                    if panel.preferences is .Some(_) {
+                                        settings_changed = true
+                                    }
+                                }
                             }
+                        }
+                        .Effect(.OpenCommand(_)) => {
+                            let _queued: bool = queue_settings_open(mut panel, a.run())
                         }
                         _ => {}
                     }
@@ -308,6 +577,18 @@ priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, sigil_host.De
                     }
                 }
                 .None => {}
+            }
+
+            let (desk_launcher, desk_settings, desk_quit, login_next) = drain_desktop_requests(mut panel, mut r, request_sink, login)
+            login = login_next
+            if desk_launcher {
+                changed = true
+            }
+            if desk_settings {
+                settings_changed = true
+            }
+            if desk_quit {
+                cont = false
             }
 
             let pending: Option<sigil_core.launcher.SearchRequest> = std.mem.replace(mut panel.pending, .None)
@@ -328,7 +609,12 @@ priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, sigil_host.De
 
             panel.awaiting = expected > 0u64
             if changed {
-                r.invalidate(ui.app.MAIN)
+                r.invalidate(.Launcher)
+            }
+            if settings_changed {
+                r.invalidate(.Settings)
+            }
+            if changed || settings_changed {
                 r.wake_now()
             }
         }
@@ -340,6 +626,6 @@ priv fn run_live() -> u8 needs { ui.WindowHost, sigil_host.Hotkey, sigil_host.De
         std.sync.Sink.release(move reply_sink)
         std.sync.Channel.release(move replies)
     }
-    let _gone: bool = r.with_window(ui.app.MAIN, { mut w => panel.symbols.release_all(mut w) })
+    let _gone: bool = r.with_window(.Launcher, { mut w => panel.symbols.release_all(mut w) })
     0u8
 }

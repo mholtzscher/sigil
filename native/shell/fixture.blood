@@ -1,15 +1,18 @@
 namespace sigil
 
-priv const USAGE: str = "usage: --scene NAME --snap PATH [--size WxH] | --list-scenes"
+priv const USAGE: str = "usage: --scene NAME --snap PATH [--size WxH] | --list-scenes | --settings-fixture (--scene NAME --snap PATH [--size WxH] | --list-scenes)"
 priv const MAX_DIM: u64 = 8192u64
 
 priv enum Parsed {
     List
     Snap(str, str, u64, u64)
+    SettingsList
+    SettingsSnap(str, str, u64, u64)
     Bad(str)
 }
 
 priv struct ArgSlots {
+    settings: bool = false
     list: bool = false
     scene: Option<str> = .None
     snap: Option<str> = .None
@@ -43,14 +46,14 @@ priv fn theme_scene_id(scene: str) -> Option<ThemeId> {
 }
 
 priv fn scene_known(scene: str) -> bool {
-    if scene == "fixture" || scene == "wrapped" || scene == "filtered" || scene == "actions" || scene == "theme-mixed" {
+    if scene == "fixture" || scene == "wrapped" || scene == "filtered" || scene == "actions" || scene == "attention" || scene == "theme-mixed" || script_scene(scene) || view_fixture_scene(scene) {
         return true
     }
     theme_scene_id(scene).is_some()
 }
 
 priv fn scene_list() -> Vec<str> {
-    let names: Vec<str> = ["fixture", "wrapped", "filtered", "actions"]
+    let names: Vec<str> = ["fixture", "wrapped", "filtered", "actions", "attention", "scripts-args", "scripts-args-error", "scripts-args-dropdown", "scripts-args-password", "emoji", "clipboard-text", "clipboard-text-streamer", "clipboard-long-streamer", "message-result"]
     for id in ThemeId.all() {
         names.push("theme-${id.slug()}")
     }
@@ -63,7 +66,13 @@ priv fn parse_args(args: [str]) -> Parsed {
     let i: u64 = 0u64
     while i < args.len() {
         let arg: str = args[i]
-        if arg == "--list-scenes" {
+        if arg == "--settings-fixture" {
+            if slots.settings {
+                return .Bad("duplicate --settings-fixture")
+            }
+            slots.settings = true
+            i += 1u64
+        } else if arg == "--list-scenes" {
             if slots.list {
                 return .Bad("duplicate --list-scenes")
             }
@@ -89,6 +98,40 @@ priv fn parse_args(args: [str]) -> Parsed {
         } else {
             return .Bad("unknown argument: ${arg}")
         }
+    }
+    if slots.settings {
+        if slots.list {
+            if slots.scene.is_some() || slots.snap.is_some() || slots.size.is_some() {
+                return .Bad("--settings-fixture --list-scenes takes no other arguments")
+            }
+            return .SettingsList
+        }
+        let .Some(scene) = slots.scene else { return .Bad("--settings-fixture requires --scene NAME --snap PATH or --list-scenes") }
+        if !settings_scene_known(scene) {
+            return .Bad("unknown settings scene: ${scene}")
+        }
+        let .Some(path) = slots.snap else { return .Bad("--snap is required") }
+        if path.is_empty() {
+            return .Bad("--snap path is empty")
+        }
+        let w: u64 = 850u64
+        let h: u64 = 680u64
+        match slots.size {
+            .Some(text) => {
+                match parse_size(text) {
+                    .Some((sw, sh)) => {
+                        w = sw
+                        h = sh
+                    }
+                    .None => return .Bad("invalid --size: ${text} (expected WxH points, 1..8192)")
+                }
+            }
+            .None => {}
+        }
+        if w < 760u64 {
+            return .Bad("Settings scenes require at least 760pt wide (got ${w})")
+        }
+        return .SettingsSnap(scene, path, w, h)
     }
     if slots.list {
         if slots.scene.is_some() || slots.snap.is_some() || slots.size.is_some() {
@@ -183,15 +226,44 @@ priv fn theme_rows() -> Vec<sigil_core.launcher.Hit> {
 priv fn fixture_panel(scene: str) -> Panel needs { sigil_core.launcher.Nucleo } {
     let panel: Panel = Panel.new()
     handle(mut panel, .Toggle)
+    if script_scene(scene) {
+        handle(mut panel, .Edit("deploy"))
+    }
     match panel.pending {
         .Some(req) => {
-            let hits: Vec<sigil_core.launcher.Hit> = if theme_scene_id(scene).is_some() || scene == "theme-mixed" { theme_rows() } else { fixture_hits() }
+            let hits: Vec<sigil_core.launcher.Hit> = if theme_scene_id(scene).is_some() || scene == "theme-mixed" {
+                theme_rows()
+            } else if scene == "attention" {
+                attention_hits()
+            } else if script_scene(scene) {
+                script_hits()
+            } else {
+                fixture_hits()
+            }
             receive(mut panel, req.generation, hits)
         }
         .None => {}
     }
-    if scene == "wrapped" {
+    if view_fixture_scene(scene) {
+        apply_view_fixture(mut panel, scene)
+    } else if scene == "wrapped" {
         handle(mut panel, .Up)
+    } else if scene == "attention" {
+        handle(mut panel, .Down)
+    } else if script_scene(scene) {
+        if scene == "scripts-args-error" {
+            handle(mut panel, .Accept)
+        } else if scene == "scripts-args-dropdown" || scene == "scripts-args-password" {
+            handle(mut panel, .Inline(.Edit(0u64, "billing")))
+            handle(mut panel, .Inline(.Edit(1u64, "api-key-demo")))
+            handle(mut panel, .Inline(.FocusField(2u64)))
+            handle(mut panel, .Down)
+            handle(mut panel, .Down)
+            if scene == "scripts-args-password" {
+                handle(mut panel, .Accept)
+                handle(mut panel, .Inline(.FocusField(1u64)))
+            }
+        }
     } else if scene == "actions" {
         handle(mut panel, .ToggleActions)
         handle(mut panel, .Down)
@@ -265,12 +337,13 @@ priv fn capture(args: [str]) -> u8 needs { ui.WindowHost, sigil_host.Desktop, st
             let scene: ui.Scene<Msg> = ui.Scene.open<Msg>(256u64, w, h)
             scene.prefer(.Instant)
             let _ = scene.step_host_with(state, mut sh, draw)
-            let _ = scene.eph.focus_to(query_id())
-            let _ = scene.eph.caret_to(query_id(), state.launcher.query().len().to_u32())
+            let _ = scene.eph.focus_to(launcher_focus_id(state))
+            if state.inline_args.focus() is .Query {
+                let _ = scene.eph.caret_to(query_id(), state.launcher.query().len().to_u32())
+            }
             scene.invalidate()
             let kind: ui.engine.FrameKind = scene.step_host_with(state, mut sh, draw)
-            let _ = sh.present_offscreen(mut scene, kind, false)
-            let shot: bool = sh.screenshot(path)
+            let shot: bool = present_snap(mut sh, mut scene, kind, path)
             state.symbols.release_all(mut sh)
             if shot {
                 0u8
@@ -279,5 +352,104 @@ priv fn capture(args: [str]) -> u8 needs { ui.WindowHost, sigil_host.Desktop, st
                 1u8
             }
         }
+        .SettingsList => {
+            let text: str = ""
+            for name in settings_scene_list() {
+                text.push(name)
+                text.push("\n")
+            }
+            match try std.sys.Stdio.write_out(text) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            0u8
+        }
+        .SettingsSnap(scene_name, path, w_pt, h_pt) => {
+            let root: str = match asset_root() {
+                .Some(r) => r
+                .None => ""
+            }
+            let prefs: Preferences = settings_fixture_prefs(scene_name, root)
+            let w: f32 = w_pt.to_f32()
+            let h: f32 = h_pt.to_f32()
+            let sh: ui.Window = ui.Window.open(w, h, "Sigil Settings fixture", .Dark, .Headless {})
+            if !sh.is_open() {
+                std.sys.Stdio.eprintln("sigil fixture: cannot open headless window")
+                return 1u8
+            }
+            defer sh.close()
+            let _n: u64 = Preferences.load_symbols(mut prefs, mut sh)
+            let scene: ui.Scene<Msg> = ui.Scene.open<Msg>(256u64, w, h)
+            scene.prefer(.Instant)
+            let _ = scene.step_host_with(prefs, mut sh, draw_settings)
+            scene.invalidate()
+            let kind: ui.engine.FrameKind = scene.step_host_with(prefs, mut sh, draw_settings)
+            let shot: bool = present_snap(mut sh, mut scene, kind, path)
+            prefs.symbols.release_all(mut sh)
+            if shot {
+                0u8
+            } else {
+                std.sys.Stdio.eprintln("sigil fixture: screenshot failed for ${path}")
+                1u8
+            }
+        }
     }
+}
+
+// Shared present/save tail for launcher and Settings snaps; callers
+// own opening the headless window, loading glyphs, and releasing them.
+priv fn present_snap(mut sh: ui.Window, mut scene: ui.Scene<Msg>, kind: ui.engine.FrameKind, path: str) -> bool needs { ui.WindowHost } {
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    sh.screenshot(path)
+}priv fn script_scene(scene: str) -> bool {
+    match scene {
+        "scripts-args" | "scripts-args-error" | "scripts-args-dropdown" | "scripts-args-password" => true
+        _ => false
+    }
+}
+
+priv fn attention_hits() -> Vec<sigil_core.launcher.Hit> {
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    let a = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef { plugin: "fixture", key: "/fixtures/Calendar.app" }, "Restart to Update Sigil", sigil_core.launcher.Action.new("Restart to Update Sigil", .Effect(.Hud("Restarting to update Sigil"))))
+    a.icon = .Symbol("update")
+    a.attention = .Some(.Important)
+    hits.push(sigil_core.launcher.Hit.new(a))
+    let b = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef { plugin: "fixture", key: "/fixtures/Calculator.app" }, "Project kickoff", sigil_core.launcher.Action.new("Join meeting", .Effect(.Hud("Opening Project kickoff"))))
+    b.icon = .Symbol("link")
+    b.subtitle = .Some("In 4 min · 2 join options")
+    b.attention = .Some(.TimeSensitive)
+    hits.push(sigil_core.launcher.Hit.new(b))
+    let c = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef { plugin: "fixture", key: "/fixtures/Camera.app" }, "Renew sign-in", sigil_core.launcher.Action.new("Renew sign-in", .Effect(.Hud("Renewing sign-in"))))
+    c.icon = .Symbol("key")
+    c.subtitle = .Some("Session expires soon")
+    c.attention = .Some(.Critical)
+    hits.push(sigil_core.launcher.Hit.new(c))
+    let d = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef { plugin: "fixture", key: "/fixtures/Maps.app" }, "Notes", sigil_core.launcher.Action.new("Open", .Effect(.Hud("Opening Notes"))))
+    d.icon = .Symbol("app")
+    d.subtitle = .Some("Personal workspace")
+    d.accessories.push(.Text("Application"))
+    hits.push(sigil_core.launcher.Hit.new(d))
+    hits
+}
+
+priv fn script_item(title: str, subtitle: str) -> sigil_core.launcher.Item {
+    let item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef { plugin: "scripts", key: title.clone() }, title, sigil_core.launcher.Action.new("Run", .Effect(.Hud("Demo"))))
+    item.icon = .Symbol("terminal")
+    item.subtitle = .Some(subtitle.clone())
+    item.accessories.push(.Text("Script"))
+    item
+}
+
+priv fn script_hits() -> Vec<sigil_core.launcher.Hit> {
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    let deploy = script_item("Deploy Service", "Release a service")
+    deploy.arguments.push(sigil_core.launcher.Argument { placeholder: "Service", optional: false, kind: .Text })
+    deploy.arguments.push(sigil_core.launcher.Argument { placeholder: "Token", optional: false, kind: .Password })
+    deploy.arguments.push(sigil_core.launcher.Argument { placeholder: "Region", optional: true, kind: .Dropdown([("east", "US East"), ("west", "EU West"), ("south", "AP South")]) })
+    hits.push(sigil_core.launcher.Hit.new(deploy))
+    let status = script_item("Deployment Status", "Check rollout progress")
+    status.arguments.push(sigil_core.launcher.Argument { placeholder: "Service", optional: false, kind: .Text })
+    hits.push(sigil_core.launcher.Hit.new(status))
+    hits.push(sigil_core.launcher.Hit.new(script_item("Deployment History", "List recent releases")))
+    hits
 }

@@ -1,0 +1,184 @@
+//! D3 navigation property: stable seed, variable middle band, then
+//! targeted phases — protected-query mask edits with exact synthetic
+//! content, preview install/hold, child pop restore, exact-Host retire.
+
+use super::*;
+use serde::Deserialize;
+use tear_pbt::prelude::*;
+
+#[derive(Clone, Debug, Deserialize)]
+struct StepOut {
+    visible: bool,
+    depth: u64,
+    frame_id: Option<u64>,
+    frame_host: Option<String>,
+    selected: Option<String>,
+    preview_installed: bool,
+    preview_visible: bool,
+    accepted: bool,
+    activation: Option<String>,
+    query: String,
+    rev: u64,
+    caret: u64,
+    anchor: u64,
+    protected: bool,
+}
+#[derive(Deserialize)]
+struct Out {
+    steps: Vec<StepOut>,
+}
+
+fn push(sent: &mut Vec<serde_json::Value>, v: serde_json::Value) -> usize {
+    let i = sent.len();
+    sent.push(v);
+    i
+}
+
+#[tear_pbt::test]
+fn blood_driver_navigation_sequences() {
+    const TOKENS: [&str; 7] = ["x", "\u{e9}", "e\u{301}", "\u{1f600}", "\u{2022}", "ab", ""];
+    let mid_gen = gens::vec(
+        gens::tuple((gens::usize_range(0..=5usize), gens::usize_range(0..=1usize))),
+        1..=3usize,
+    );
+    let sequence = gens::tuple((
+        mid_gen,
+        gens::bool(),
+        gens::usize_range(0..=6usize),
+        gens::usize_range(0..=6usize),
+        gens::usize_range(0..=6usize),
+        gens::usize_range(0..=6usize),
+    ));
+    property(sequence, |_cx, (mid, repeat_first, tpi, tsi, poi, ri)| {
+        let (p_tok, s_tok, x_tok, r_tok) = (TOKENS[tpi], TOKENS[tsi], TOKENS[poi], TOKENS[ri]);
+        let (plen, slen, postlen, replen) = (
+            p_tok.chars().count() as u64,
+            s_tok.chars().count() as u64,
+            x_tok.chars().count() as u64,
+            r_tok.chars().count() as u64,
+        );
+        let total = plen + slen + postlen;
+        let after_repl = plen + replen + postlen;
+        let mask = |sent: &mut Vec<serde_json::Value>, edit: &str, text: &str, a: u64, c: u64, f: u64| {
+            push(sent, serde_json::json!({"edit": edit, "text": text, "anchor": a, "caret": c, "frame": f}))
+        };
+        let mut sent: Vec<serde_json::Value> = vec![
+            serde_json::json!({"edit": "seed"}),
+            serde_json::json!({"edit": "streamer", "index": 1}),
+            serde_json::json!({"edit": "push", "index": 0}),
+        ];
+        let mid_names = ["down", "up", "poll", "hold", "hold", "release"];
+        let mid_start = sent.len();
+        for &(op, v) in &mid {
+            let index = if op == 3 { 0 } else if op == 4 { 1 } else { v as u64 };
+            push(&mut sent, serde_json::json!({"edit": mid_names[op], "index": index}));
+        }
+        let mid_end = sent.len();
+        push(&mut sent, serde_json::json!({"edit": "pop"}));
+        let i_push = push(&mut sent, serde_json::json!({"edit": "push", "index": 0}));
+        let i_t1 = mask(&mut sent, "mask_type", p_tok, 0, 0, 0);
+        let i_t2 = mask(&mut sent, "mask_type", s_tok, plen, plen, 0);
+        let i_t3 = mask(&mut sent, "mask_type", x_tok, plen + slen, plen + slen, 0);
+        let i_sel = mask(&mut sent, "mask_select", "", plen, plen + slen, 0);
+        let i_repl = mask(&mut sent, "mask_type", r_tok, plen, plen + slen, 0);
+        let i_stalerev = mask(&mut sent, "mask_type", "x", plen + replen, plen + replen, 2);
+        let i_mchild = push(&mut sent, serde_json::json!({"edit": "push", "index": 1}));
+        let i_mpop = push(&mut sent, serde_json::json!({"edit": "pop"}));
+        let i_staleframe = mask(&mut sent, "mask_type", "x", 0, 0, 3);
+        let i_mdown = push(&mut sent, serde_json::json!({"edit": "down"}));
+        let i_mtype = mask(&mut sent, "mask_type", "x", plen + replen, plen + replen, 0);
+        let i_mup = push(&mut sent, serde_json::json!({"edit": "up"}));
+        let i_mhide = push(&mut sent, serde_json::json!({"edit": "hide"}));
+        let i_mseed = push(&mut sent, serde_json::json!({"edit": "seed"}));
+        let i_mpush = push(&mut sent, serde_json::json!({"edit": "push", "index": 0}));
+        let i_wrong = push(&mut sent, serde_json::json!({"edit": "set_preview_wrong"}));
+        let i_set = push(&mut sent, serde_json::json!({"edit": "set_preview"}));
+        let i_repeat = if repeat_first { Some(push(&mut sent, serde_json::json!({"edit": "hold", "index": 1}))) } else { None };
+        let i_hold = push(&mut sent, serde_json::json!({"edit": "hold", "index": 0}));
+        let i_poll = push(&mut sent, serde_json::json!({"edit": "poll"}));
+        let i_release = push(&mut sent, serde_json::json!({"edit": "release"}));
+        let i_hold2 = push(&mut sent, serde_json::json!({"edit": "hold", "index": 0}));
+        let i_down = push(&mut sent, serde_json::json!({"edit": "down"}));
+        let i_hold_plain = push(&mut sent, serde_json::json!({"edit": "hold", "index": 0}));
+        let i_up = push(&mut sent, serde_json::json!({"edit": "up"}));
+        let i_set2 = push(&mut sent, serde_json::json!({"edit": "set_preview"}));
+        let i_hold3 = push(&mut sent, serde_json::json!({"edit": "hold", "index": 0}));
+        let i_child = push(&mut sent, serde_json::json!({"edit": "push", "index": 1}));
+        let i_pop = push(&mut sent, serde_json::json!({"edit": "pop"}));
+        let i_replace = push(&mut sent, serde_json::json!({"edit": "replace"}));
+        let i_retire = push(&mut sent, serde_json::json!({"edit": "retire_old"}));
+        let i_retire2 = push(&mut sent, serde_json::json!({"edit": "retire_old"}));
+        let i_push_new = push(&mut sent, serde_json::json!({"edit": "push", "index": 2}));
+        let i_retire_old2 = push(&mut sent, serde_json::json!({"edit": "retire_old"}));
+        let i_accept_new = push(&mut sent, serde_json::json!({"edit": "accept"}));
+        let i_escape = push(&mut sent, serde_json::json!({"edit": "escape"}));
+        let i_retire_new = push(&mut sent, serde_json::json!({"edit": "retire_new"}));
+        let i_accept_root = push(&mut sent, serde_json::json!({"edit": "accept"}));
+        let i_hide = push(&mut sent, serde_json::json!({"edit": "hide"}));
+        let expected = sent.len();
+        let mut d = Driver::open().expect("open driver");
+        let out: Out = d.request(serde_json::json!({"event": "navigation", "navigation_steps": sent})).expect("navigation request");
+        assert_eq!(out.steps.len(), expected);
+        for r in &out.steps {
+            assert!(r.activation.as_deref().is_none_or(|a| matches!(a, "old" | "new" | "root")));
+            assert_eq!(r.frame_id.is_some(), r.depth > 0);
+            if r.preview_visible || r.preview_installed {
+                assert_eq!(r.selected.as_deref(), Some("emoji/s"));
+            }
+            if !r.visible {
+                assert_eq!((r.depth, r.selected.as_deref(), r.query.as_str()), (0, None, ""));
+            }
+        }
+        let s = |i: usize| &out.steps[i];
+        assert_eq!((s(0).visible, s(0).depth, s(0).selected.as_deref(), s(0).query.as_str()), (true, 0, Some("apps/a"), ""));
+        assert_eq!((s(2).accepted, s(2).depth, s(2).frame_host.as_deref(), s(2).selected.as_deref()), (true, 1, Some("old"), Some("emoji/s")));
+        for r in &out.steps[mid_start..mid_end] {
+            assert_eq!((r.visible, r.depth, r.preview_installed, r.preview_visible, r.activation.as_deref()), (true, 1, false, false, None));
+        }
+        assert_eq!((s(i_push).accepted, s(i_push).depth, s(i_push).selected.as_deref(), s(i_push).query.as_str()), (true, 1, Some("emoji/s"), ""));
+        assert_eq!((s(i_t1).accepted, s(i_t1).query.as_str(), s(i_t1).caret, s(i_t1).anchor, s(i_t1).protected), (true, p_tok, plen, plen, true));
+        assert_eq!((s(i_t2).query.as_str(), s(i_t2).caret), (format!("{p_tok}{s_tok}").as_str(), plen + slen));
+        assert_eq!((s(i_t3).query.as_str(), s(i_t3).caret), (format!("{p_tok}{s_tok}{x_tok}").as_str(), total));
+        assert_eq!((s(i_sel).anchor, s(i_sel).caret, s(i_sel).query.as_str()), (plen, plen + slen, format!("{p_tok}{s_tok}{x_tok}").as_str()));
+        assert_eq!((s(i_repl).accepted, s(i_repl).query.as_str(), s(i_repl).caret), (true, format!("{p_tok}{r_tok}{x_tok}").as_str(), plen + replen));
+        assert_eq!((s(i_stalerev).query.as_str(), s(i_stalerev).rev, s(i_stalerev).caret), (format!("{p_tok}{r_tok}{x_tok}").as_str(), s(i_repl).rev, plen + replen));
+        assert_eq!((s(i_mchild).depth, s(i_mchild).selected.as_deref(), s(i_mchild).query.as_str()), (2, Some("emoji/c"), ""));
+        assert_eq!((s(i_mpop).depth, s(i_mpop).selected.as_deref(), s(i_mpop).query.as_str(), s(i_mpop).caret), (1, Some("emoji/s"), format!("{p_tok}{r_tok}{x_tok}").as_str(), after_repl));
+        assert_eq!((s(i_staleframe).query.as_str(), s(i_staleframe).rev), (format!("{p_tok}{r_tok}{x_tok}").as_str(), s(i_mpop).rev));
+        assert_eq!(s(i_mdown).selected.as_deref(), Some("emoji/p"));
+        assert_eq!((s(i_mtype).accepted, s(i_mtype).query.as_str(), s(i_mtype).caret), (true, format!("{p_tok}{r_tok}x{x_tok}").as_str(), plen + replen + 1));
+        assert_eq!(s(i_mup).selected.as_deref(), Some("emoji/s"));
+        assert_eq!((s(i_mhide).visible, s(i_mhide).query.as_str()), (false, ""));
+        assert_eq!((s(i_mseed).visible, s(i_mseed).depth, s(i_mseed).selected.as_deref()), (true, 0, Some("apps/a")));
+        assert_eq!((s(i_mpush).depth, s(i_mpush).protected, s(i_mpush).query.as_str(), s(i_mpush).caret), (1, true, "", 0));
+        assert_eq!((s(i_wrong).accepted, s(i_wrong).preview_installed), (false, false));
+        assert_eq!((s(i_set).accepted, s(i_set).preview_installed, s(i_set).preview_visible), (true, true, false));
+        if let Some(i) = i_repeat {
+            assert_eq!((s(i).accepted, s(i).preview_visible, s(i).preview_installed), (false, false, true));
+        }
+        assert_eq!((s(i_hold).accepted, s(i_hold).preview_visible), (true, true));
+        assert!(s(i_poll).preview_visible);
+        assert_eq!((s(i_release).preview_visible, s(i_release).preview_installed), (false, true));
+        assert!(s(i_hold2).preview_visible);
+        assert_eq!((s(i_down).accepted, s(i_down).selected.as_deref(), s(i_down).preview_installed), (true, Some("emoji/p"), false));
+        assert_eq!((s(i_hold_plain).accepted, s(i_hold_plain).preview_visible), (false, false));
+        assert_eq!((s(i_up).selected.as_deref(), s(i_up).preview_installed), (Some("emoji/s"), false));
+        assert!(s(i_set2).preview_installed && s(i_hold3).preview_visible);
+        assert_eq!((s(i_child).depth, s(i_child).selected.as_deref(), s(i_child).preview_visible), (2, Some("emoji/c"), false));
+        assert_eq!((s(i_pop).depth, s(i_pop).selected.as_deref(), s(i_pop).preview_installed, s(i_pop).preview_visible), (1, Some("emoji/s"), true, false));
+        assert_eq!(s(i_pop).frame_id, s(i_set2).frame_id);
+        assert_eq!((s(i_replace).accepted, s(i_replace).depth), (true, 1));
+        assert_eq!((s(i_retire).depth, s(i_retire).frame_id, s(i_retire).selected.as_deref()), (0, None, Some("apps/a")));
+        assert_eq!((s(i_retire2).accepted, s(i_retire2).depth), (false, 0));
+        assert_eq!((s(i_push_new).depth, s(i_push_new).frame_host.as_deref(), s(i_push_new).selected.as_deref()), (1, Some("new"), Some("emoji/n")));
+        assert_eq!((s(i_retire_old2).accepted, s(i_retire_old2).depth, s(i_retire_old2).frame_host.as_deref()), (false, 1, Some("new")));
+        assert_eq!(s(i_accept_new).activation.as_deref(), Some("new"));
+        assert_eq!((s(i_escape).depth, s(i_escape).visible, s(i_escape).selected.as_deref()), (0, true, Some("apps/a")));
+        assert_eq!((s(i_retire_new).accepted, s(i_retire_new).depth), (false, 0));
+        assert_eq!(s(i_accept_root).activation.as_deref(), Some("root"));
+        assert_eq!((s(i_hide).visible, s(i_hide).depth, s(i_hide).selected.as_deref()), (false, 0, None));
+    })
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}

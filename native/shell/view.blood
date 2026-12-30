@@ -135,8 +135,8 @@ priv struct MarkerGeom {
 // y=69 (60 header + divider + 8 results pad), matching Rune's pinned
 // rails and diamonds. Drawn as a non-layout overlay so the icon stays
 // at x=20 and the title at x=60 for every row.
-priv fn marker_geom(theme: Theme, sel_rel: u64) -> Option<MarkerGeom> {
-    let row_y: f32 = 69.0 + sel_rel.to_f32() * 44.0
+priv fn marker_geom(theme: Theme, sel_rel: u64, extra_h: f32) -> Option<MarkerGeom> {
+    let row_y: f32 = 69.0 + sel_rel.to_f32() * 44.0 + extra_h
     if theme.id == .Arcane {
         return .Some(MarkerGeom { x: 5.0, y: row_y + 18.0, w: 7.0, h: 7.0, radius: 1.0, rotation: 45.0, alpha: 1.0, right: false })
     }
@@ -230,15 +230,32 @@ priv fn draw_row_icon(s: Panel, theme: Theme, hit: sigil_core.launcher.Hit, is_s
     }
 }
 
-priv fn draw_row_content(s: Panel, theme: Theme, hit: sigil_core.launcher.Hit, is_sel: bool, styles: RowStyles, mut v: ui.View<Msg>) {
-    draw_row_icon(s, theme, hit, is_sel, styles.letter, mut v)
-    v.text("title", sigil_core.launcher.display_title(hit.item, s.streamer), if is_sel { styles.title_sel } else { styles.title })
+priv fn draw_row_content(s: Panel, theme: Theme, hit: sigil_core.launcher.Hit, is_sel: bool, styles: RowStyles, stacked: bool, mut v: ui.View<Msg>) {
     let note_st = if is_sel { styles.sub_sel } else { styles.sub }
-    match hit.item.subtitle {
-        .Some(sub) => v.text("subtitle", sub, note_st)
-        .None => {}
+    draw_row_icon(s, theme, hit, is_sel, styles.letter, mut v)
+    if stacked {
+        // Centre the icon beside both lines, not inside the title line.
+        let t_st = v.style(ui.Style.plain().with_color(theme_rgb(if is_sel { theme.colors.on_selection } else { theme.colors.text_strong })).with_font(ui.Font.sized(14.0, ui.FACE_REGULAR)))
+        let s_st = v.style(ui.Style.plain().with_color(theme_rgb(if is_sel { theme.colors.selected_muted } else { theme.colors.text_muted })).with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)))
+        v.col("row-text", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
+            v.text("title", sigil_core.launcher.display_title(hit.item, s.streamer), t_st)
+            match hit.item.subtitle {
+                .Some(sub) => v.text("subtitle", sub, s_st)
+                .None => {}
+            }
+        }
+    } else {
+        v.text("title", sigil_core.launcher.display_title(hit.item, s.streamer), if is_sel { styles.title_sel } else { styles.title })
+        match hit.item.subtitle {
+            .Some(sub) => v.text("subtitle", sub, note_st)
+            .None => {}
+        }
     }
     v.space()
+    match hit.item.attention {
+        .Some(level) => attention_badge(theme, level, is_sel, mut v)
+        .None => {}
+    }
     for j in 0..hit.item.accessories.len() {
         match hit.item.accessories[j] {
             .Text(t) => v.text("acc${j}", t, note_st)
@@ -351,13 +368,131 @@ priv fn draw_motif(theme: Theme, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn draw_list_row(s: Panel, theme: Theme, hit: sigil_core.launcher.Hit, index: u64, is_sel: bool, row_st: ui.StyleId, row_sel_st: ui.StyleId, styles: RowStyles, animate: bool, stacked: bool, row_w: f32, mut v: ui.View<Msg>) {
+    let this_st = if is_sel { row_sel_st } else { row_st }
+    if is_sel && is_linear(theme.surfaces.selection) {
+        v.stack_ix(index, ui.Box { w: .Fill, h: .Fixed(44.0) }) { mut v =>
+            canvas_paint(mut v, "sel-paint", theme, theme.surfaces.selection, theme.row_radius, ui.Size { w: row_w, h: 44.0 })
+            match hit.item.attention {
+                .Some(level) => attention_overlay(theme, level, animate, row_w, 44.0, mut v)
+                .None => {}
+            }
+            v.row("sel-row", ui.Box { style: this_st, w: .Fill, h: .Fixed(44.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.on_click(Msg.Pick(index))
+                draw_row_content(s, theme, hit, is_sel, styles, stacked, mut v)
+            }
+        }
+    } else if hit.item.attention is .Some(level) {
+        v.stack_ix(index, ui.Box { w: .Fill, h: .Fixed(44.0) }) { mut v =>
+            attention_overlay(theme, level, animate, row_w, 44.0, mut v)
+            v.row_ix(index, ui.Box { style: this_st, w: .Fill, h: .Fixed(44.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.on_click(Msg.Pick(index))
+                draw_row_content(s, theme, hit, is_sel, styles, stacked, mut v)
+            }
+        }
+    } else {
+        v.row_ix(index, ui.Box { style: this_st, w: .Fill, h: .Fixed(44.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.on_click(Msg.Pick(index))
+            draw_row_content(s, theme, hit, is_sel, styles, stacked, mut v)
+        }
+    }
+}
+
+priv fn draw_list_rows(s: Panel, theme: Theme, headers: [SectionHeader], row_st: ui.StyleId, row_sel_st: ui.StyleId, styles: RowStyles, animate: bool, stacked: bool, row_w: f32, mut v: ui.View<Msg>) {
+    let hits = s.launcher.hits_view()
+    let count: u64 = hits.len()
+    let selected = s.launcher.selected_index()
+    let sel: u64 = match selected {
+        .Some(i) => if i < count { i } else { count - 1u64 }
+        .None => 0u64
+    }
+    let (first, end): (u64, u64) = list_range(headers, count, sel, v.vp().h)
+    if headers.is_empty() {
+        let at = ui.ListAt { first: first, end: end, anchor: first, top: 0.0, sticky: .None, count: count }
+        v.list("rows", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+            for i in first..end {
+                draw_list_row(s, theme, hits[i], i, selected == .Some(i), row_st, row_sel_st, styles, animate, stacked, row_w, mut v)
+            }
+        }
+    } else {
+        v.col("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for i in first..end {
+                match grid_header_at(headers, i) {
+                    .Some(title) => v.row("list-header-${i}", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        v.text("list-header-text", title, styles.sub)
+                    }
+                    .None => {}
+                }
+                draw_list_row(s, theme, hits[i], i, selected == .Some(i), row_st, row_sel_st, styles, animate, stacked, row_w, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_list_body(s: Panel, theme: Theme, headers: [SectionHeader], row_st: ui.StyleId, row_sel_st: ui.StyleId, styles: RowStyles, empty_text_st: ui.StyleId, protected: bool, mut v: ui.View<Msg>) {
+    v.col("results", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+        let hits = s.launcher.hits_view()
+        if hits.is_empty() {
+            let note: str = if protected || s.launcher.query().is_empty() { "No results" } else { "No results for ${s.launcher.query()}" }
+            v.row_ix(0u64, ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.text("empty", note, empty_text_st)
+            }
+        } else {
+            match s.preview_view() {
+                .Some(dv) => {
+                    let list_w: f32 = split_list_width(v.vp().w)
+                    let animate: bool = animate_attention(s)
+                    let history: bool = match s.active() {
+                        .Some(f) => f.history
+                        .None => false
+                    }
+                    let can_reveal: bool = preview_can_reveal(s)
+                    let divider_st = v.style(ui.Style { bg: .Some(theme_rgb(theme.colors.divider)) })
+                    let clip_st = v.style(ui.Style { clip_children: true })
+                    v.row("split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        v.col("split-list", ui.Box { style: clip_st, w: .Fixed(list_w), h: .Fill }) { mut v =>
+                            draw_list_rows(s, theme, headers, row_st, row_sel_st, styles, animate, true, list_w, mut v)
+                        }
+                        v.rect("split-divider", ui.Box { style: divider_st, w: .Fixed(1.0), h: .Fill })
+                        v.col("preview", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                            draw_detail(theme, dv, history, can_reveal, mut v)
+                        }
+                    }
+                }
+                .None => draw_list_rows(s, theme, headers, row_st, row_sel_st, styles, animate_attention(s), false, v.vp().w - 16.0, mut v)
+            }
+        }
+    }
+}
+
 priv fn draw(s: Panel, mut v: ui.View<Msg>) {
     let theme = s.theme.theme()
     let c = theme.colors
     let plain = ui.Mods {}
-    v.key(ui.KeyIn.Hotkey { id: 1u32 }, plain, Msg.Toggle)
+    let (query_placeholder, query_protected, query_frame_id, in_view, grid_active, is_detail, is_form, frame_title): (str, bool, u64, bool, bool, bool, bool, Option<str>) = match s.active() {
+        .Some(frame) => match frame.layout {
+            .Grid { .. } => (frame.placeholder.clone(), frame.query_protected, frame.id, true, true, false, false, .Some(frame.title.clone()))
+            .Detail(_) => (frame.placeholder.clone(), frame.query_protected, frame.id, true, false, true, false, .Some(frame.title.clone()))
+            .Form(_) => (frame.placeholder.clone(), frame.query_protected, frame.id, true, false, false, true, .Some(frame.title.clone()))
+            .List { .. } => (frame.placeholder.clone(), frame.query_protected, frame.id, true, false, false, false, .Some(frame.title.clone()))
+        }
+        .None => ("Search apps and commands\u{2026}", false, 0u64, false, false, false, false, .None)
+    }
+    // Every live binding plus the reserved menu ids, delivered as
+    // Msg.Global and resolved at handling time (events.blood): a
+    // replaced binding's new id registers here on the next frame,
+    // and its stale id can no longer route.
+    let live_bindings = s.bindings.active()
+    for i in 0..live_bindings.len() {
+        let b = live_bindings[i]
+        v.key(ui.KeyIn.Hotkey { id: b.id }, plain, Msg.Global(b.id))
+    }
+    for id in [MENU_SHOW_ID, MENU_SETTINGS_ID, MENU_REVEAL_ID, MENU_QUIT_ID, MENU_REOPEN_ID] {
+        v.key(ui.KeyIn.Hotkey { id: id }, plain, Msg.Global(id))
+    }
     v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods { cmd: true }, Msg.Quit)
     v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, Msg.ToggleActions)
+    v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, Msg.OpenSettings)
     // Panel-level fallbacks for the header keys: a pointer click focuses
     // the clicked control in stock ui, so navigation must not depend on
     // the query field holding focus. The header on_key bindings win
@@ -366,6 +501,10 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Down, plain, Msg.Down)
     v.key(ui.KeyIn.Enter, plain, Msg.Accept)
     v.key(ui.KeyIn.Escape, plain, Msg.Escape)
+    if grid_active {
+        v.key(ui.KeyIn.Left, plain, Msg.Inline(.Left))
+        v.key(ui.KeyIn.Right, plain, Msg.Inline(.Right))
+    }
     bind_action_shortcuts(s, mut v)
 
     let divider_c = theme_rgb(c.divider)
@@ -456,42 +595,29 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
     let letter_st = v.style(ui.Style.plain().with_color(theme_rgb(0xffffff)).with_font(ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)))
     let row_styles = RowStyles { title: title_st, title_sel: title_sel_st, sub: sub_st, sub_sel: sub_sel_st, tag: tag_st, letter: letter_st }
 
-    // Results viewport: panel height minus chrome (60 header + 1 divider
-    // + 42 footer + 1 divider), minus the results column's 8pt pad.
-    // Whole 44pt rows only, so no partial row ever reaches the footer.
-    let rows_h: f32 = v.vp().h - 104.0 - 16.0
-    let visible: u64 = if rows_h < 44.0 { 1u64 } else { (rows_h / 44.0).to_u64() }
-
     let foot_hits = s.launcher.hits_view()
     let foot_sel = s.launcher.selected_index()
-    let footer_label: str = match foot_sel {
-        .Some(i) => if i < foot_hits.len() { if s.launcher.query().is_empty() { "Suggestions" } else { "Results" } } else { "" }
-        .None => ""
+    let footer_label: str = if grid_active {
+        match foot_sel {
+            .Some(i) => if i < foot_hits.len() { sigil_core.launcher.display_title(foot_hits[i].item, s.streamer) } else { "" }
+            .None => ""
+        }
+    } else if in_view {
+        match frame_title.clone() {
+            .Some(title) => title
+            .None => ""
+        }
+    } else {
+        match foot_sel {
+            .Some(i) => if i < foot_hits.len() { if query_protected { "Results" } else if s.launcher.query().is_empty() { "Suggestions" } else { "Results" } } else { "" }
+            .None => ""
+        }
     }
     let primary_title: Option<str> = match foot_sel {
         .Some(i) => if i < foot_hits.len() { .Some(foot_hits[i].item.actions.primary().title) } else { .None }
         .None => .None
     }
     let classic: bool = theme.id == .Classic
-    let marker: Option<MarkerGeom> = if s.error.is_some() {
-        .None
-    } else {
-        match foot_sel {
-            .Some(i) => {
-                let cnt = foot_hits.len()
-                if i >= cnt {
-                    .None
-                } else {
-                    let max_first_m: u64 = if cnt > visible { cnt - visible } else { 0u64 }
-                    let want_m: u64 = if i >= visible { i - visible + 1u64 } else { 0u64 }
-                    let first_m: u64 = if want_m > max_first_m { max_first_m } else { want_m }
-                    marker_geom(theme, i - first_m)
-                }
-            }
-            .None => .None
-        }
-    }
-
     v.stack("panel", ui.Box { style: panel_st, w: .Fill, h: .Fill }) { mut v =>
         if is_linear(theme.surfaces.window) {
             canvas_paint(mut v, "window-paint", theme, theme.surfaces.window, theme.window_radius, v.vp())
@@ -502,73 +628,82 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
                 canvas_paint(mut v, "header-paint", theme, theme.surfaces.header, 0.0, ui.Size { w: v.vp().w, h: 60.0 })
             }
             v.row("header-row", ui.Box { w: .Fill, h: .Fixed(60.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                let pill_count: u64 = s.inline_args.field_count()
                 let spec = ui.FieldSpec { w: .Fill, h: .Fixed(if well { 38.0 } else { 40.0 }), font: .Some(ui.Font.sized(17.0, ui.FACE_REGULAR)), style: if well { well_field_st } else { field_st } }
-                v.field("query", "Search apps and commands\u{2026}", s.launcher.query(), spec) { move value =>
-                    Msg.Edit(move value)
+                match frame_title.clone() {
+                    .Some(title) => {
+                        let crumb_st = v.style(ui.Style.plain().with_color(muted_c).with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)))
+                        v.row("frame-title", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                            v.on_click(Msg.Escape)
+                            v.text("query-title", "‹  ${title}", crumb_st)
+                        }
+                    }
+                    .None => {}
+                }
+                if query_protected {
+                    let actual_count: u64 = scalar_count(s.launcher.query())
+                    let mask: str = mask_text(actual_count)
+                    let anchor_s: u64 = if s.query_mask_anchor > actual_count { actual_count } else { s.query_mask_anchor }
+                    let caret_s: u64 = if s.query_mask_caret > actual_count { actual_count } else { s.query_mask_caret }
+                    let tf: ui.TextField = ui.TextField { value: mask.clone(), rev: s.query_rev }
+                    tf.selection.anchor = anchor_s * 3
+                    tf.selection.caret = caret_s * 3
+                    v.text_field("query", query_placeholder, tf, spec) { move change =>
+                        match mask_change_from(change, mask.clone(), query_frame_id) {
+                            .Some(mc) => Msg.QueryMask(mc)
+                            .None => Msg.Poll
+                        }
+                    }
+                } else {
+                    v.field("query", query_placeholder, s.launcher.query(), spec) { move value =>
+                        Msg.Edit(move value)
+                    }
                 }
                 v.on_key(ui.KeyIn.Up, plain, Msg.Up)
                 v.on_key(ui.KeyIn.Down, plain, Msg.Down)
                 v.on_key(ui.KeyIn.Enter, plain, Msg.Accept)
                 v.on_key(ui.KeyIn.Escape, plain, Msg.Escape)
-                if v.vp().w >= 560.0 && s.launcher.query().trim().is_empty() {
+                v.on_key(ui.KeyIn.Tab, plain, Msg.Inline(.Tab))
+                v.on_key(ui.KeyIn.Tab, ui.Mods { shift: true }, Msg.Inline(.ShiftTab))
+                if grid_active {
+                    v.on_key(ui.KeyIn.Left, plain, Msg.Inline(.Left))
+                    v.on_key(ui.KeyIn.Right, plain, Msg.Inline(.Right))
+                }
+                draw_inline_args(s, theme, mut v)
+                if v.vp().w >= 560.0 && pill_count == 0u64 && !in_view && s.launcher.query().trim().is_empty() {
                     draw_motif(theme, mut v)
                 }
                 draw_esc_keycap(theme, mut v)
             }
         }
         v.rect("header-divider", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
-        v.col("results", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+        if s.error.is_some() {
+            v.col("results", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
                 match s.error {
                     .Some(msg) => {
                         v.row_ix(0u64, ui.Box { style: error_st, w: .Fill, h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                             v.text("error", msg, error_text_st)
                         }
                     }
-                    .None => {
-                        let hits = s.launcher.hits_view()
-                        if hits.is_empty() {
-                            let q = s.launcher.query()
-                            let note = if q.is_empty() { "No results" } else { "No results for ${q}" }
-                            v.row_ix(0u64, ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-                                v.text("empty", note, empty_text_st)
-                            }
-                        } else {
-                            let count = hits.len()
-                            let selected = s.launcher.selected_index()
-                            let sel: u64 = match selected {
-                                .Some(i) => if i < count { i } else { count - 1u64 }
-                                .None => 0u64
-                            }
-                            let max_first: u64 = if count > visible { count - visible } else { 0u64 }
-                            let want_first: u64 = if sel >= visible { sel - visible + 1u64 } else { 0u64 }
-                            let first: u64 = if want_first > max_first { max_first } else { want_first }
-                            let end: u64 = if first + visible > count { count } else { first + visible }
-                            let at = ui.ListAt { first: first, end: end, anchor: first, top: 0.0, sticky: .None, count: count }
-                            v.list("rows", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
-                            for i in first..end {
-                                let hit = hits[i]
-                                let is_sel = selected == .Some(i)
-                                let this_st = if is_sel { row_sel_st } else { row_st }
-                                if is_sel && is_linear(theme.surfaces.selection) {
-                                    v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed(44.0) }) { mut v =>
-                                        canvas_paint(mut v, "sel-paint", theme, theme.surfaces.selection, theme.row_radius, ui.Size { w: v.vp().w - 16.0, h: 44.0 })
-                                        v.row("sel-row", ui.Box { style: this_st, w: .Fill, h: .Fixed(44.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-                                            v.on_click(Msg.Pick(i))
-                                            draw_row_content(s, theme, hit, is_sel, row_styles, mut v)
-                                        }
-                                    }
-                                } else {
-                                    v.row_ix(i, ui.Box { style: this_st, w: .Fill, h: .Fixed(44.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-                                        v.on_click(Msg.Pick(i))
-                                        draw_row_content(s, theme, hit, is_sel, row_styles, mut v)
-                                    }
-                                }
-                            }
-                            }
-                        }
-                    }
+                    .None => {}
                 }
             }
+        } else {
+            match s.active() {
+                .Some(f) => match f.layout {
+                    .Grid { columns, headers, rows } => draw_grid(s, theme, columns, headers.view_of(), rows.view_of(), mut v)
+                    .Detail(_) => match s.preview_view() {
+                        .Some(dv) => draw_detail(theme, dv, f.history, false, mut v)
+                        .None => {}
+                    }
+                    .Form(_) => {
+                        v.col("results", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { _v => {} }
+                    }
+                    .List { headers } => draw_list_body(s, theme, headers.view_of(), row_st, row_sel_st, row_styles, empty_text_st, query_protected, mut v)
+                }
+                .None => draw_list_body(s, theme, [], row_st, row_sel_st, row_styles, empty_text_st, query_protected, mut v)
+            }
+        }
         v.rect("footer-divider", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
         v.stack("footer", ui.Box { style: footer_st, w: .Fill, h: .Fixed(42.0) }) { mut v =>
             if is_linear(theme.surfaces.footer) {
@@ -606,6 +741,33 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
             }
         }
         }
+        let marker: Option<MarkerGeom> = if s.error.is_some() || grid_active || is_detail || is_form {
+            .None
+        } else {
+            match s.launcher.selected_index() {
+                .Some(i) => {
+                    let cnt: u64 = s.launcher.hits_view().len()
+                    if i >= cnt {
+                        .None
+                    } else {
+                        match s.active() {
+                            .Some(f) => match f.layout {
+                                .List { headers } => {
+                                    let (first_m, _) = list_range(headers.view_of(), cnt, i, v.vp().h)
+                                    marker_geom(theme, i - first_m, list_header_height(headers.view_of(), first_m, i))
+                                }
+                                _ => .None
+                            }
+                            .None => {
+                                let (first_m, _) = rendered_range(cnt, i, v.vp().h)
+                                marker_geom(theme, i - first_m, 0.0)
+                            }
+                        }
+                    }
+                }
+                .None => .None
+            }
+        }
         match marker {
             .Some(g) => {
                 let mst = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.accent, g.alpha)), radius: g.radius, rotation: g.rotation })
@@ -631,6 +793,7 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
         if s.launcher.menu_open() {
             draw_actions(s, mut v)
         }
+        draw_inline_popup(s, theme, mut v)
         draw_hud(s, mut v)
     }
 }

@@ -1,0 +1,73 @@
+namespace sigil
+
+// Bridge from Preferences EditIntent to the settings_store saves: applies
+// only config-backed intents through the shared ConfigFile editor and the
+// register-first shortcut save. Streamer and login are the runner's
+// direct effects and are left untouched here; CheckUpdates is the
+// Updates page automatic-check toggle and persists per-field like the
+// channel, so neither clobbers a sibling edited on disk meanwhile. On success the
+// Preferences config is replaced by the staged save result and the field
+// error clears, page preserved; on failure the prior settings stay and
+// the error lands on the edited row. Live side effects beyond the
+// shortcut registration itself (command reconciliation after enable,
+// appearance application) stay with the caller.
+
+priv fn Preferences.succeed(mut p: Preferences, move c: Config) -> bool {
+    p.config = c
+    p.error = .None
+    true
+}
+
+priv fn Preferences.fail_with(mut p: Preferences, key: str, move message: str) -> bool {
+    p.error = .Some(FieldError { key: key.clone(), message: message })
+    false
+}
+
+priv fn Preferences.fail_config(mut p: Preferences, file: sigil_store.ConfigFile, key: str, move e: sigil_store.ConfigError) -> bool needs { std.sys.Fs } {
+    let changed: bool = match e {
+        sigil_store.ConfigError.Changed => true
+        _ => false
+    }
+    let message: str = config_error_text(move e)
+    if changed {
+        p.config = Config.load_from(sigil_store.ConfigFile.path(file))
+    }
+    p.fail_with(key, move message)
+}
+
+priv fn save_preference(mut p: Preferences, mut bindings: Bindings, file: sigil_store.ConfigFile, edit: EditIntent) -> bool needs { std.sys.Fs, std.os.Libc, BindingHost } {
+    match edit {
+        .Appearance(appearance_edit) => match try save_appearance(file, appearance_edit) {
+            .Ok(c) => {
+                p.preview = .None
+                p.succeed(move c)
+            }
+            .Err(e) => p.fail_config(file, "appearance", move e)
+        }
+        .Shortcut { key, spec } => match save_shortcut(file, mut bindings, p.manifests.view_of(), key, spec) {
+            .Ok(c) => {
+                p.recording = .None
+                p.succeed(move c)
+            }
+            .Err(message) => {
+                if message == config_error_text(sigil_store.ConfigError.Changed) {
+                    p.config = Config.load_from(sigil_store.ConfigFile.path(file))
+                }
+                p.fail_with(key, move message)
+            }
+        }
+        .PluginEnable { plugin, enabled } => match try save_enabled(file, plugin, enabled) {
+            .Ok(c) => p.succeed(move c)
+            .Err(e) => p.fail_config(file, plugin, move e)
+        }
+        .UpdatesChannel { channel } => match try save_updates_channel(file, channel) {
+            .Ok(c) => p.succeed(move c)
+            .Err(e) => p.fail_config(file, "updates", move e)
+        }
+        .CheckUpdates => match try save_updates_check(file, !p.config.updates.check) {
+            .Ok(c) => p.succeed(move c)
+            .Err(e) => p.fail_config(file, "updates", move e)
+        }
+        .Streamer { .. } | .Login { .. } => false
+    }
+}

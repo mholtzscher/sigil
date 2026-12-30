@@ -382,6 +382,12 @@ mod bindings;
 #[cfg(test)]
 mod history;
 #[cfg(test)]
+mod inline;
+#[cfg(test)]
+mod navigation;
+#[cfg(test)]
+mod preferences;
+#[cfg(test)]
 mod rank;
 #[cfg(test)]
 mod registry;

@@ -1,11 +1,13 @@
 namespace sigil
 
 priv fn hide_panel(mut s: Panel) {
+    s.frames.clear()
     s.launcher.hide()
     s.pending = .None
     s.place_pending = false
     s.refocus_pending = false
     s.hud = .None
+    s.inline_args.clear()
 }
 
 priv fn show_panel(mut s: Panel) {
@@ -28,11 +30,149 @@ priv fn activate(mut s: Panel, move act: sigil_core.launcher.Activation) {
         .Effect(.Reveal(_)) => true
         _ => false
     }
+    act.origin = match panel_top(s) {
+        .Some(i) => .Some(s.frames[i].host.clone())
+        .None => .None
+    }
     s.pending_activation = .Some(act)
     if dismiss {
         hide_panel(mut s)
     } else {
         let _ = s.launcher.close_actions()
+    }
+}
+
+priv fn sync_args(mut s: Panel) {
+    match s.launcher.selected_item() {
+        .Some(item) => {
+            let _ = s.inline_args.sync(item)
+        }
+        .None => s.inline_args.clear()
+    }
+}
+
+/// Primary activations collect validated inline values into
+/// Activation.args (never logged or recorded); a validation failure
+/// blocks the handoff and leaves the error pill focused. Secondary
+/// activations bypass collection entirely.
+priv fn submit_activation(mut s: Panel, move act: sigil_core.launcher.Activation) {
+    if !s.frames.is_empty() {
+        activate(mut s, move act)
+    } else if act.action_index == 0 {
+        match s.inline_args.take() {
+            .Some(values) => {
+                act.args = values
+                activate(mut s, move act)
+            }
+            .None => {
+                let _ = s.launcher.close_actions()
+            }
+        }
+    } else {
+        activate(mut s, move act)
+    }
+}
+
+priv fn handle_inline(mut s: Panel, move command: InlineMsg) {
+    match move command {
+        .Tab => {
+            if s.launcher.menu_open() {
+                return
+            }
+            match s.inline_args.focus() {
+                .Arg(_) => {
+                    let _ = s.inline_args.tab()
+                }
+                .Query => {
+                    if s.launcher.is_current() {
+                        if s.inline_args.field_count() > 0 {
+                            let _ = s.inline_args.focus_field(0u64)
+                        }
+                    } else {
+                        s.launcher.focus_args()
+                    }
+                }
+            }
+        }
+        .ShiftTab => {
+            if !s.launcher.menu_open() {
+                let _ = s.inline_args.shift_tab()
+            }
+        }
+        .FocusQuery => {
+            s.inline_args.focus_query()
+        }
+        .FocusField(index) => {
+            let _ = s.launcher.close_actions()
+            let _ = s.inline_args.focus_field(index)
+        }
+        .Edit(index, text) => {
+            if s.launcher.menu_open() {
+                return
+            }
+            match s.inline_args.focus() {
+                .Arg(i) if i == index => {}
+                _ => {
+                    if !s.inline_args.focus_field(index) {
+                        return
+                    }
+                }
+            }
+            let _ = s.inline_args.set_input(text)
+        }
+        .Mask(index, change) => {
+            if s.launcher.menu_open() {
+                return
+            }
+            match s.inline_args.mask_state(index) {
+                .Some((anch, car, rev, token)) => {
+                    if token != change.frame_id {
+                        return
+                    }
+                }
+                .None => return
+            }
+            match s.inline_args.focus() {
+                .Arg(i) if i == index => {}
+                _ => {
+                    if !s.inline_args.focus_field(index) {
+                        return
+                    }
+                }
+            }
+            match s.inline_args.apply_mask(index, change) {
+                .Some((anch2, car2, changed)) => {
+                    if !changed && change.op is .Backspace {
+                        let _ = s.inline_args.backspace()
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Backspace => {
+            if !s.launcher.menu_open() {
+                let _ = s.inline_args.backspace()
+            }
+        }
+        .Left => {
+            if !s.frames.is_empty() {
+                let _ = s.move_active(.Left)
+            } else if !s.launcher.menu_open() {
+                let _ = s.inline_args.cycle(false)
+            }
+        }
+        .Right => {
+            if !s.frames.is_empty() {
+                let _ = s.move_active(.Right)
+            } else if !s.launcher.menu_open() {
+                let _ = s.inline_args.cycle(true)
+            }
+        }
+        .ChooseRow(row) => {
+            if !s.launcher.menu_open() {
+                let _ = s.inline_args.choose_row(row)
+            }
+        }
     }
 }
 
@@ -81,54 +221,160 @@ priv fn expire_hud(mut s: Panel, now_ns: u64) -> bool {
     true
 }
 
+priv fn toggle_panel(mut s: Panel) {
+    if s.launcher.visible() {
+        hide_panel(mut s)
+    } else {
+        show_panel(mut s)
+    }
+}
+
+priv fn open_panel(mut s: Panel) {
+    if s.launcher.visible() {
+        s.hud = .None
+        s.refocus_pending = true
+    } else {
+        show_panel(mut s)
+    }
+}
+
+// Route a delivered global hotkey id at handling time: resolve the
+// live binding now (stale or replaced ids never route), menu Show and
+// Reopen open like .Open and never toggle, the sigil/settings command
+// and menu Settings queue OpenSettings, and menu Quit/Reveal queue
+// the raw id for the live runner. Unrecognized commands do not route
+// yet. The main binding toggles synchronously, in this call stack.
+priv fn route_global(mut s: Panel, id: u32) {
+    match menu_action(id) {
+        .Some(.Show) => open_panel(mut s)
+        .Some(.Reopen) => open_panel(mut s)
+        .Some(.OpenSettings) => s.desktop_requests.push(DesktopRequest.OpenSettings)
+        .Some(.Quit) => s.desktop_requests.push(DesktopRequest.Global(id))
+        .Some(.Reveal) => s.desktop_requests.push(DesktopRequest.Global(id))
+        .None => {
+            let .Some(active) = s.bindings.binding_for_id(id) else { return }
+            match active.owner {
+                .None => toggle_panel(mut s)
+                .Some(cmd) => {
+                    if cmd.plugin == "sigil" && cmd.command == "settings" {
+                        s.desktop_requests.push(DesktopRequest.OpenSettings)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_query(mut s: Panel, text: str) {
+    if s.frames.is_empty() {
+        let req = s.launcher.set_query(text)
+        if req is .Some(r) {
+            s.pending = .Some(r)
+            s.pending_activation = .None
+            s.hud = .None
+        }
+    } else {
+        s.launcher.set_view_query(text)
+        s.pending_activation = .None
+    }
+}
+
 priv fn handle(mut s: Panel, move msg: Msg) {
+    if !(msg is .Poll) {
+        match panel_top(s) {
+            .Some(i) => s.frames[i].hold = .None
+            .None => {}
+        }
+    }
     match move msg {
         .Toggle => {
-            if s.launcher.visible() {
-                hide_panel(mut s)
-            } else {
-                show_panel(mut s)
-            }
+            toggle_panel(mut s)
         }
         .Open => {
-            if s.launcher.visible() {
-                s.hud = .None
-                s.refocus_pending = true
-            } else {
-                show_panel(mut s)
-            }
+            open_panel(mut s)
         }
         .Edit(text) => {
-            let req = s.launcher.set_query(text)
-            if req is .Some(r) {
-                s.pending = .Some(r)
-                s.pending_activation = .None
-                s.hud = .None
+            apply_query(mut s, text)
+        }
+        .QueryMask(change) => {
+            let .Some(frame) = s.active() else { return }
+            if !frame.query_protected || frame.id != change.frame_id {
+                return
             }
+            match change.basis {
+                .Some(rev) => {
+                    if rev != s.query_rev {
+                        return
+                    }
+                }
+                .None => {
+                    if change.anchor != s.query_mask_anchor || change.caret != s.query_mask_caret {
+                        return
+                    }
+                }
+            }
+            let applied: MaskApply = apply_mask_change(s.launcher.query(), change)
+            if applied.changed {
+                apply_query(mut s, applied.text)
+                s.query_rev += 1
+            }
+            s.query_mask_anchor = applied.anchor
+            s.query_mask_caret = applied.caret
         }
         .Up => {
-            s.launcher.move_up()
+            if !s.frames.is_empty() {
+                let _ = s.move_active(.Up)
+            } else if s.launcher.menu_open() {
+                s.launcher.move_up()
+            } else if s.inline_args.dropdown_open() {
+                s.inline_args.dropdown_up()
+            } else {
+                s.launcher.move_up()
+                sync_args(mut s)
+            }
         }
         .Down => {
-            s.launcher.move_down()
+            if !s.frames.is_empty() {
+                let _ = s.move_active(.Down)
+            } else if s.launcher.menu_open() {
+                s.launcher.move_down()
+            } else if s.inline_args.dropdown_open() {
+                s.inline_args.dropdown_down()
+            } else {
+                s.launcher.move_down()
+                sync_args(mut s)
+            }
         }
         .Accept => {
-            let act = s.launcher.accept()
-            if act is .Some(a) {
-                activate(mut s, move a)
+            if !s.launcher.menu_open() && s.inline_args.dropdown_open() {
+                let _ = s.inline_args.dropdown_select()
+            } else {
+                let act = s.launcher.accept()
+                if act is .Some(a) {
+                    submit_activation(mut s, move a)
+                }
             }
         }
         .ToggleActions => {
-            let _ = s.launcher.toggle_actions()
+            if s.launcher.toggle_actions() {
+                let _ = s.inline_args.dropdown_cancel()
+            }
         }
         .Shortcut(text) => {
             let act = s.launcher.shortcut(text)
             if act is .Some(a) {
-                activate(mut s, move a)
+                submit_activation(mut s, move a)
             }
         }
         .Escape => {
-            if !s.launcher.close_actions() {
+            if s.launcher.close_actions() {
+            } else if s.inline_args.escape() {
+            } else if !s.frames.is_empty() {
+                match s.pop_view() {
+                    .Some(req) => s.pending = .Some(req)
+                    .None => {}
+                }
+            } else {
                 hide_panel(mut s)
             }
         }
@@ -142,14 +388,20 @@ priv fn handle(mut s: Panel, move msg: Msg) {
         .Pick(index) => {
             let act = s.launcher.pick(index)
             if act is .Some(a) {
-                activate(mut s, move a)
+                if s.frames.is_empty() {
+                    sync_args(mut s)
+                }
+                submit_activation(mut s, move a)
             }
         }
         .PickAction(index) => {
             let act = s.launcher.pick_action(index)
             if act is .Some(a) {
-                activate(mut s, move a)
+                submit_activation(mut s, move a)
             }
+        }
+        .Inline(command) => {
+            handle_inline(mut s, move command)
         }
         .OpenSettings => {
             s.desktop_requests.push(DesktopRequest.OpenSettings)
@@ -158,7 +410,7 @@ priv fn handle(mut s: Panel, move msg: Msg) {
             s.desktop_requests.push(DesktopRequest.CloseSettings)
         }
         .Global(id) => {
-            s.desktop_requests.push(DesktopRequest.Global(id))
+            route_global(mut s, id)
         }
         .Settings(sm) => {
             let taken = std.mem.replace(mut s.preferences, .None)
@@ -177,11 +429,31 @@ priv fn handle(mut s: Panel, move msg: Msg) {
 }
 
 priv fn receive(mut s: Panel, generation: u64, move hits: Vec<sigil_core.launcher.Hit>) {
+    if !s.frames.is_empty() {
+        return
+    }
+    let current_gen: u64 = s.launcher.generation()
+    let tab_pending: bool = s.launcher.focus_args_pending()
     let act = s.launcher.apply_reply(generation, move hits)
-    if act is .Some(a) {
-        activate(mut s, move a)
-    } else if !s.launcher.visible() {
-        s.pending = .None
-        s.place_pending = false
+    if generation != current_gen {
+        if !s.launcher.visible() {
+            s.pending = .None
+            s.place_pending = false
+        }
+        return
+    }
+    sync_args(mut s)
+    match move act {
+        .Some(a) => submit_activation(mut s, move a)
+        .None => {
+            if tab_pending && s.launcher.visible() {
+                if s.inline_args.field_count() > 0 {
+                    let _ = s.inline_args.focus_field(0u64)
+                }
+            } else if !s.launcher.visible() {
+                s.pending = .None
+                s.place_pending = false
+            }
+        }
     }
 }

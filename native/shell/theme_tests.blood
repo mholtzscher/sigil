@@ -43,6 +43,45 @@ priv fn check_blended(fg: u32, bg: u64, min: f64) {
     assert contrast(fg.to_u64(), bg) >= min
 }
 
+/// AA check on one actually painted pair. On failure the theme, surface
+/// role, layer and foreground role are printed before the assert, so a
+/// regression names the exact pair that dropped below 4.5:1.
+priv fn check_named(theme: str, role: str, layer: str, fg_role: str, fg: u32, bg: u64) {
+    let ratio: f64 = contrast(fg.to_u64(), bg)
+    if ratio < 4.5 {
+        dbg(theme.clone())
+        dbg(role.clone())
+        dbg(layer.clone())
+        dbg(fg_role.clone())
+        dbg(fg)
+        dbg(bg)
+        dbg(ratio)
+        assert false
+    }
+}
+
+/// Stops Rune actually paints for one surface paint: gradient stops in
+/// order, one flat colour, or empty for Preserve/Transparent (the
+/// backing shows through, as in Rune's `painted`).
+priv fn painted_stops(c: Palette, paint: Paint) -> Vec<u32> {
+    match paint {
+        .Window => [c.window]
+        .Header => [c.header]
+        .Selection => [c.selection]
+        .Surface => [c.surface]
+        .Solid(rgb) => [rgb]
+        .Linear2(_, stops) => [stops[0u64], stops[1u64]]
+        .Linear3(_, stops) => [stops[0u64], stops[1u64], stops[2u64]]
+        .Preserve => []
+        .Transparent => []
+    }
+}
+
+priv fn resolve_stops(c: Palette, paint: Paint, backing: Vec<u32>) -> Vec<u32> {
+    let stops: Vec<u32> = painted_stops(c, paint)
+    if stops.is_empty() { backing.clone() } else { stops }
+}
+
 test "slugs encode and decode exactly, unknown slugs stay unknown" {
     assert ThemeId.decode("cut-glass") == .Some(.CutGlass)
     assert ThemeId.decode("sigils") == .Some(.Sigils)
@@ -232,6 +271,50 @@ test "every theme text meets AA contrast on its paint" {
             check_blended(c.text_muted, blend(attention, c.window, 0.10), 4.5)
             check_blended(c.on_selection, blend(attention, c.selection, 0.10), 4.5)
             check_blended(c.selected_muted, blend(attention, c.selection, 0.10), 4.5)
+        }
+    }
+}
+/// Actual-paint AA, mirroring Rune's contact-sheet checker
+/// (`appearance_contact_sheet_surfaces_readable_on_actual_paint`):
+/// every foreground role on every painted stop of window, header,
+/// footer, selected row and keycap, plus the 8% hover wash and 10%
+/// attention sweeps on the interactive surfaces (window, selected).
+/// The flat palette checks above stay: gradient and Preserve paints
+/// make none of them a strict subset of these pairs.
+test "every theme meets AA on its actual painted surfaces" {
+    for id in ThemeId.all() {
+        let t: Theme = id.theme()
+        let c: Palette = t.colors
+        let window_stops: Vec<u32> = resolve_stops(c, t.surfaces.window, [c.window])
+        let normal: Vec<(str, u32)> = [("strong", c.text_strong), ("muted", c.text_muted)]
+        let header_fgs: Vec<(str, u32)> = [("strong", c.text_strong), ("muted", c.text_muted), ("placeholder", c.placeholder)]
+        let selected_fgs: Vec<(str, u32)> = [("on_selection", c.on_selection), ("selected_muted", c.selected_muted)]
+        let surfaces: Vec<(str, Paint, Vec<(str, u32)>, bool)> = [
+            ("window", t.surfaces.window, normal.clone(), true)
+            ("header", t.surfaces.header, header_fgs, false)
+            ("footer", t.surfaces.footer, normal.clone(), false)
+            ("selected", t.surfaces.selection, selected_fgs, true)
+            ("keycap", t.surfaces.keycap, [("strong", c.text_strong)], false)
+        ]
+        for (role, paint, fgs, interactive) in surfaces {
+            // Rune backs a selected row with the selection shade before
+            // painting over it, so Preserve there shows that shade; every
+            // other surface shows the window paint underneath.
+            let backing: Vec<u32> = if role == "selected" { [c.selection] } else { window_stops }
+            let stops: Vec<u32> = resolve_stops(c, paint, backing)
+            for si in 0..stops.len() {
+                let bg: u32 = stops[si]
+                for fi in 0..fgs.len() {
+                    let (fg_role, fg): (str, u32) = fgs[fi]
+                    check_named(t.slug, role, "base", fg_role, fg, bg.to_u64())
+                    if interactive {
+                        check_named(t.slug, role, "8% wash", fg_role, fg, blend(0xffffff, bg, 0.08))
+                        for (aname, tint) in [("attention_important", c.attention_important), ("attention_time_sensitive", c.attention_time_sensitive), ("attention_critical", c.attention_critical)] {
+                            check_named(t.slug, role, "10% sweep ${aname}", fg_role, fg, blend(tint, bg, 0.10))
+                        }
+                    }
+                }
+            }
         }
     }
 }
