@@ -1,0 +1,98 @@
+namespace sigil_github
+
+// Pure sync-machine tests: effective construction, access
+// comparison, and step transitions/effects. The shell pump
+// adapter (sinks, Panel gates, effect execution) is covered by
+// shell/github/github_sync_tests.blood.
+
+priv fn sync_test_settings(token: Option<str>) -> Settings {
+    Settings { token: token.clone(), orgs: ["acme"], refresh_minutes: 15u64 }
+}
+
+priv fn sync_test_sync() -> Sync {
+    Sync { token: std.Redacted.new("token-one"), orgs: ["acme"], interval_ns: 100u64 }
+}
+
+test "sync effective gates on enabled settings and token" {
+    let none: Option<Sync> = Sync.effective(false, .Some(sync_test_settings(.Some("tok"))), .None)
+    assert none.is_none()
+    let unconfigured: Option<Sync> = Sync.effective(true, .None, .None)
+    assert unconfigured.is_none()
+    let tokenless: Option<Sync> = Sync.effective(true, .Some(sync_test_settings(.None)), .None)
+    assert tokenless.is_none()
+    let .Some(sync) = Sync.effective(true, .Some(sync_test_settings(.Some("tok"))), .None) else { assert false; return }
+    assert sync.interval_ns == 900000000000u64 && sync.phase is .NeedLoad
+    let .Some(vaulted) = Sync.effective(true, .Some(sync_test_settings(.None)), .Some("vault-tok")) else { assert false; return }
+    assert std.Redacted.eq_str(vaulted.token, "vault-tok")
+}
+
+test "sync same_access compares token orgs and interval" {
+    let a: Sync = sync_test_sync()
+    let same: Sync = sync_test_sync()
+    assert a.same_access(same)
+    let other_orgs: Sync = Sync { token: std.Redacted.new("token-one"), orgs: ["other"], interval_ns: 100u64 }
+    assert !a.same_access(other_orgs)
+    let other_token: Sync = Sync { token: std.Redacted.new("token-two"), orgs: ["acme"], interval_ns: 100u64 }
+    assert !a.same_access(other_token)
+}
+
+test "sync step needload emits load then show loading" {
+    let .Some(host) = sess_host() else { assert false; return }
+    let sync: Sync = sync_test_sync()
+    let effects: Vec<SyncEffect> = sync.step(host, false, 1000u64)
+    assert sync.phase is .Reading
+    assert effects.len() == 2u64
+    match effects[0] {
+        .LoadCatalog { .. } => {}
+        _ => assert false
+    }
+    match effects[1] {
+        .ShowLoading { only_failed: false } => {}
+        _ => assert false
+    }
+}
+
+test "sync step tokenless due returns to needload with no effects" {
+    let .Some(host) = sess_host() else { assert false; return }
+    let sync: Sync = Sync { token: std.Redacted.new("t"), orgs: [], interval_ns: 100u64, next_ns: 5000u64, phase: .Due }
+    let effects: Vec<SyncEffect> = sync.step(host, true, 1000u64)
+    assert effects.is_empty() && sync.phase is .NeedLoad && sync.next_ns == 0u64
+}
+
+test "sync step idle unexpired and fetching are quiet" {
+    let .Some(host) = sess_host() else { assert false; return }
+    let idle: Sync = Sync { token: std.Redacted.new("t"), orgs: [], interval_ns: 100u64, next_ns: 5000u64, phase: .Idle }
+    assert idle.step(host, false, 1000u64).is_empty() && idle.phase is .Idle
+    let fetching: Sync = Sync { token: std.Redacted.new("t"), orgs: [], interval_ns: 100u64, phase: .Fetching }
+    assert fetching.step(host, false, 1000u64).is_empty() && fetching.phase is .Fetching
+}
+
+test "sync step expiry advances cadence and starts fetch" {
+    let .Some(host) = sess_host() else { assert false; return }
+    let sync: Sync = Sync { token: std.Redacted.new("t"), orgs: ["acme"], interval_ns: 100u64, next_ns: 50u64, phase: .Idle }
+    let effects: Vec<SyncEffect> = sync.step(host, false, 1000u64)
+    assert sync.phase is .Fetching && sync.next_ns == 1050u64
+    assert effects.len() == 2u64
+    match effects[0] {
+        .StartFetch { orgs, .. } => assert orgs.len() == 1u64 && orgs[0] == "acme"
+        _ => assert false
+    }
+    match effects[1] {
+        .ShowLoading { only_failed: true } => {}
+        _ => assert false
+    }
+}
+
+test "sync transition want and mark_loaded gate on phase" {
+    let sync: Sync = sync_test_sync()
+    assert !sync.transition(.Due, .Idle) && sync.phase is .NeedLoad
+    assert sync.transition(.NeedLoad, .Idle) && sync.phase is .Idle
+    assert !sync.want(.Quiet)
+    assert sync.want(.Due) && sync.phase is .Due
+    let forced: Sync = Sync { token: std.Redacted.new("t"), orgs: [], interval_ns: 100u64, phase: .Idle }
+    assert forced.want(.Forced) && forced.phase is .Due
+    let reading: Sync = Sync { token: std.Redacted.new("t"), orgs: [], interval_ns: 100u64, phase: .Reading }
+    assert !reading.mark_loaded(false) && reading.phase is .Reading
+    assert reading.mark_loaded(true) && reading.phase is .Due
+    assert reading.is_running() && reading.deadline().is_none()
+}
