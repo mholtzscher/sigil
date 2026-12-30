@@ -4,7 +4,7 @@
 
 ## Run the checks
 
-The workspace is `workspace.blood`, pinned to stock Blood 0.0.28. Require `blood --version` to report 0.0.28 (`$BLOOD_BIN` may name the binary; Clang 16+ is required). Run Blood commands from the repo root with `--frozen` so the lockfile cannot drift. CI (.github/workflows/ci.yml) is the source of truth.
+Use `mise install --locked` and `mise exec -- bash` for the pinned Blood and Go toolchains. The workspace is `workspace.blood`, pinned to stock Blood 0.0.28. Require `blood --version` to report 0.0.28 (`$BLOOD_BIN` may name the binary; Clang 16+ is required). Run Blood commands from the repo root with `--frozen` so the lockfile cannot drift. CI (.github/workflows/ci.yml) is the source of truth.
 
 Prepare the pinned native dependencies from the repo root first (verifies assets, builds the pinned libsodium and the fresh Go age archive; `prepare_build` in the same script does this in an isolated copy for `scripts/stage-macos.sh`). Source `prepare-build.sh` in Bash: the default zsh fails because the script uses `BASH_SOURCE` and version splitting.
 
@@ -25,7 +25,7 @@ blood build --frozen --release sigil.driver.main -o "$OUT/sigil-driver"
 blood test --frozen --engine native --all-reaching --timeout 60
 ```
 
-`$OUT` must be an empty absolute directory outside the worktree. CI runs these on macOS and Linux; on macOS it also runs `scripts/stage-macos.sh "$OUT/mac"` (ad-hoc signing checks only — never install, notarize, publish, or launch the staged app in checks).
+`$OUT` must be an empty absolute directory outside the worktree. CI runs these on macOS. The manual release workflow also runs `scripts/stage-macos.sh "$OUT/mac"` (ad-hoc signing checks only — never install, notarize, publish, or launch the staged app in checks).
 
 ## Test with seeded properties and models
 
@@ -90,7 +90,7 @@ Fixture scenes are the default and are required for public PR evidence: every su
    HOME="$home" "$OUT/sigil" --settings-fixture --scene NAME --snap /tmp/opencode/shots/settings-NAME-WHEN.png
    ```
 
-   The asset copy is required: a bare executable resolves its asset root to `$OUT/assets` (next to the binary), so `generated/*` lands directly in `$OUT/assets/` and `fixtures/` beside it, matching CI's fixture staging.
+   The asset copy is required: a bare executable resolves its asset root to `$OUT/assets` (next to the binary), so `generated/*` lands directly in `$OUT/assets/` and `fixtures/` beside it, matching the fixture layout.
 
 4. If text can wrap or overflow, capture narrow layouts too with `--size WxH`. Never capture Settings below 760pt wide — the fixture parser rejects it.
 5. If you created a scratch worktree, run `git worktree remove --force /tmp/opencode/<name>-base` from the PR worktree to discard the scratch worktree and its temporary scene edits.

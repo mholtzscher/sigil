@@ -5,14 +5,14 @@ Sigil is a keyboard-driven launcher written in Blood. This file is the contract 
 ## Product and platforms
 
 - Sigil has 11 plugins: Apps, AWS Environments, Calendar, Clipboard History, Dev Tools, Emoji, GIF Search, GitHub, Processes, Quicklinks, and Scripts. The shell also provides built-in items such as Quit Sigil, streamer mode, Settings, updates, and launch at login.
-- macOS 15 or newer on Apple Silicon is the primary platform. Linux is secondary. Debian 12 x64 is the Linux staging floor. Raising that floor needs separate approval.
+- Sigil supports macOS 15 or newer on Apple Silicon. Linux support, CI and packaging are paused. The Linux behavior documented below describes the retained code for future work.
 - Calendar is macOS only. Linux returns no meetings.
 - Linux is X11-native. Wayland shortcuts use the portal. If a Linux grab or portal fails, Sigil loses only the shortcut and manual launch still works. Linux paste is copy-only.
 - On macOS, a failed hotkey registration leaves the panel hidden and Sigil reports the failure.
 
 ## Layout and boundaries
 
-- The Blood workspace is `workspace.blood`, pinned to stock Blood 0.0.28. No Sigil source, build step, or precompiled library uses Rust. The Linux graphics build uses the pinned external `wgpu-native` v29. That library contains Rust, but no Sigil build step compiles Rust.
+- The workspace is `workspace.blood`, pinned to stock Blood 0.0.28.
 - `core` (`sigil_core`) holds the data types, registry, search, frecency, settings schema, and privacy policy. It has no user-interface dependency.
 - `core/store` (`sigil_store`) holds config, history, streamer persistence, and atomic private writes.
 - `shell` (`sigil`) owns the two program entry points, window drawing and headless rendering. It depends on the runtime and shared services. It has no plugin package dependencies and cannot read private instance or frame storage.

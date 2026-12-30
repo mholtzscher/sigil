@@ -58,10 +58,6 @@ prepare_native_deps() {
     python3 "$repo/scripts/verify-assets.py" || return 1
     bash "$repo/scripts/prepare-sodium.sh" || return 1
     _sigil_build_age "$repo" || return 1
-    if [ "$(uname -s)" = "Linux" ] && [ ! -f /usr/include/libsecret-1/libsecret/secret.h ] \
-        && ! pkg-config --exists libsecret-1 2>/dev/null; then
-        echo "prepare-build: missing libsecret-1 headers (Debian: libsecret-1-dev)" >&2; return 1
-    fi
 }
 
 prepare_build() {

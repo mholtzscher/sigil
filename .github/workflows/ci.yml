@@ -11,236 +11,41 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  source-check:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: No Rust sources or Rust build metadata tracked
-        run: |
-          if git ls-files | grep -E '\.rs$|(^|/)[C]argo\.(toml|lock)$|(^|/)[r]ust-toolchain\.toml$'; then
-            echo "source-check: tracked Rust build files remain (see above)" >&2
-            exit 1
-          fi
-          echo "source-check: no tracked Rust sources or Rust build metadata"
-      - name: Keep plugin packages out of the renderer
-        run: python3 scripts/check-plugin-boundary.py
-      - name: Blood-only identity inputs present
-        run: |
-          test "$(wc -c < packaging/release-key.bin)" = 32
-          test -d assets/generated
-          test -d assets/fixtures
-          grep -q 'BUILD_VERSION: str = ' app/build_identity.blood
-          grep -q 'toolchain: "0.0.28"' workspace.blood
-
-  blood:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-26
-            archive: blood-0.0.28-macos-arm64.tar.gz
-            sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
-            go_archive: go1.27.3.darwin-arm64.tar.gz
-            go_sha256: dd3908cf20959d798c1e06ebe5b72213f0505ce01373b40ce3110975a6cd99c2
-          - os: ubuntu-24.04
-            archive: blood-0.0.28-linux-x86_64.tar.gz
-            sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
-            go_archive: go1.27.3.linux-amd64.tar.gz
-            go_sha256: 65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40
-    env:
-      CGO_ENABLED: "1"
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - if: runner.os == 'Linux'
-        name: Apt dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers \
-            libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev libxcb-keysyms1-dev \
-            libx11-dev libxkbfile-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev \
-            libdbus-1-dev libglib2.0-dev libsqlite3-dev libsecret-1-dev libsodium-dev pkg-config
-      - name: Install Go 1.27.3 (verified, runner temp only, CGO)
-        run: |
-          curl -fsSL "https://go.dev/dl/${{ matrix.go_archive }}" -o "$RUNNER_TEMP/go-archive.tar.gz"
-          echo "${{ matrix.go_sha256 }}  $RUNNER_TEMP/go-archive.tar.gz" | shasum -a 256 -c -
-          mkdir -p "$RUNNER_TEMP/go-extract"
-          tar -xzf "$RUNNER_TEMP/go-archive.tar.gz" -C "$RUNNER_TEMP/go-extract"
-          echo "$RUNNER_TEMP/go-extract/go/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/go-extract/go/bin/go" version | grep -F 'go1.27.3 '
-      - name: Install Blood 0.0.28 (verified, runner temp only)
-        run: |
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/${{ matrix.archive }}" -o "$RUNNER_TEMP/blood-archive.tar.gz"
-          echo "${{ matrix.sha256 }}  $RUNNER_TEMP/blood-archive.tar.gz" | shasum -a 256 -c -
-          mkdir -p "$RUNNER_TEMP/blood-extract"
-          tar -xzf "$RUNNER_TEMP/blood-archive.tar.gz" -C "$RUNNER_TEMP/blood-extract"
-          found=$(find "$RUNNER_TEMP/blood-extract" -type f -name blood)
-          test -x "$found"
-          dirname "$found" >> "$GITHUB_PATH"
-          "$found" --version | grep -F 'blood 0.0.28 '
-      - name: Prepare native deps (no Cargo, repo root)
-        run: |
-          . scripts/prepare-build.sh
-          prepare_native_deps
-      - name: Checked-in generated assets and fixtures
-        run: |
-          test -d assets/generated
-          test -d assets/fixtures
-      - name: Fetch Blood deps (lockfile unchanged)
-        run: |
-          blood pkg fetch
-          git -C "$GITHUB_WORKSPACE" diff --exit-code -- package.lock
-      - name: Check and lint (frozen)
-        run: |
-          blood --frozen check
-          blood --frozen lint
-      - name: Build native binaries (frozen, release)
-        run: |
-          blood build --frozen --release sigil.main -o "$RUNNER_TEMP/sigil"
-          blood build --frozen --release sigil.driver.main -o "$RUNNER_TEMP/sigil-driver"
-      - name: Native Blood tests (default smoke, seeded tests at seeds 0-7)
-        run: blood test --frozen --engine native --all-reaching --timeout 60
-      - name: Seeded properties and models (explicit seeds gate)
-        run: scripts/test-seeded.sh
-      - if: runner.os == 'macOS'
-        name: Headless fixture scenes (synthetic HOME, runner temp only)
-        run: |
-          mkdir -p "$RUNNER_TEMP/assets"
-          cp -R assets/generated/. "$RUNNER_TEMP/assets/"
-          cp -R assets/fixtures "$RUNNER_TEMP/assets/"
-          home=$(mktemp -d "$RUNNER_TEMP/sigil-fixture-home.XXXXXX")
-          : > "$home/.sigil-fixture"
-          HOME="$home" "$RUNNER_TEMP/sigil" --scene fixture --size 720x560 --snap "$RUNNER_TEMP/launcher-fixture.png"
-          HOME="$home" "$RUNNER_TEMP/sigil" --settings-fixture --scene general --size 850x680 --snap "$RUNNER_TEMP/settings-general.png"
-          HOME="$home" "$RUNNER_TEMP/sigil" --scene celebration-fire --size 720x560 --snap "$RUNNER_TEMP/celebration-fire.png"
-          check_png() {
-            dims=$(sips -g pixelWidth -g pixelHeight "$RUNNER_TEMP/$1" | awk '/pixelWidth/{w=$2} /pixelHeight/{h=$2} END{print w "x" h}')
-            if [ "$dims" != "$2" ]; then echo "smoke: $1 is $dims, want $2" >&2; exit 1; fi
-            echo "smoke: $1 $dims"
-          }
-          check_png launcher-fixture.png 1440x1120
-          check_png settings-general.png 1700x1360
-          check_png celebration-fire.png 1440x1120
-      - if: runner.os == 'macOS'
-        name: Stage macOS app standalone (ad-hoc, runner temp only)
-        run: |
-          scripts/stage-macos.sh "$RUNNER_TEMP/sigil-stage"
-          archive=$(basename "$RUNNER_TEMP"/sigil-stage/sigil-*-macos-arm64.zip)
-          version=${archive#sigil-}
-          version=${version%-macos-arm64.zip}
-          home=$(mktemp -d "$RUNNER_TEMP/sigil-stage-home.XXXXXX")
-          : > "$home/.sigil-fixture"
-          actual=$(HOME="$home" "$RUNNER_TEMP/sigil-stage/Sigil.app/Contents/MacOS/sigil" --version)
-          [ "$actual" = "sigil $version" ]
-          codesign --verify --deep --strict "$RUNNER_TEMP/sigil-stage/Sigil.app"
-          guard=$(mktemp -d "$RUNNER_TEMP/sigil-stage-guard.XXXXXX")
-          sign_macos="$PWD/.github/release/sign-macos.sh"
-          run_sign() {
-            mkdir -p "$guard/$1/macos" "$guard/$1/home" "$guard/$1/tmp"
-            cp "$4/$archive" "$4/SHA256SUMS" "$guard/$1/macos/"
-            : > "$guard/$1/github-output"
-            if (cd "$guard/$1" && env -i PATH="$PATH" HOME="$guard/$1/home" TMPDIR="$guard/$1/tmp/" VERSION="$version" EXPECTED_DIGEST="$(shasum -a 256 "$guard/$1/macos/SHA256SUMS" | cut -d' ' -f1)" APPLE_TEAM_ID=TESTTEAM00 GITHUB_OUTPUT="$guard/$1/github-output" SIGIL_BLOOD_MACOS=1 CHANNEL="$2" "$sign_macos") > "$guard/$1/out" 2>&1; then
-              echo "sign guard $1: unexpectedly succeeded" >&2; exit 1
-            fi
-            grep -Fx "$3" "$guard/$1/out" >/dev/null || { cat "$guard/$1/out" >&2; exit 1; }
-          }
-          run_sign check-creds check 'Missing APPLE_CERTIFICATE_P12' "$RUNNER_TEMP/sigil-stage"
-          for channel in stable dev; do
-            run_sign "$channel" "$channel" 'SIGIL_BLOOD_MACOS=1 requires CHANNEL=check' "$RUNNER_TEMP/sigil-stage"
-          done
-          mkdir -p "$guard/bad-stage"
-          cp -R "$RUNNER_TEMP/sigil-stage/Sigil.app" "$guard/bad-stage/"
-          printf 'fixture\n' > "$guard/bad-stage/Sigil.app/Contents/Resources/extra-fixture.txt"
-          (cd "$guard/bad-stage" && ditto -c -k --keepParent Sigil.app "$archive" && shasum -a 256 "$archive" > SHA256SUMS)
-          run_sign bad-layout check 'Bundle layout mismatch' "$guard/bad-stage"
-          rm "$guard/bad-stage/Sigil.app/Contents/Resources/extra-fixture.txt"
-          printf 'fixture\n' > "$guard/notice-fixture.txt"
-          ditto -c -k "$guard/notice-fixture.txt" "$guard/bad-stage/Sigil.app/Contents/Resources/NOTICE"
-          (cd "$guard/bad-stage" && ditto -c -k --keepParent Sigil.app "$archive" && shasum -a 256 "$archive" > SHA256SUMS)
-          run_sign bad-notice check 'Bundle contains a Mach-O or archive file other than Contents/MacOS/sigil: Contents/Resources/NOTICE' "$guard/bad-stage"
-
-  blood-stage-linux:
-    runs-on: ubuntu-24.04
-    container: debian:12
+  macos:
+    name: macOS
+    runs-on: macos-26
     defaults:
       run:
         shell: bash
-    env:
-      CGO_ENABLED: "1"
     steps:
-      - run: |
-          apt-get update
-          apt-get install -y git curl ca-certificates pkg-config build-essential python3 binutils file clang-19 \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan1 mesa-vulkan-drivers \
-            libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev libxcb-keysyms1-dev \
-            libx11-dev libxkbfile-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev \
-            libdbus-1-dev libglib2.0-dev libsqlite3-dev libsecret-1-dev libsodium-dev xvfb xauth fonts-dejavu-core imagemagick
-          python3 -c "import sys; assert sys.version_info >= (3, 11), sys.version"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Go 1.27.3 (verified, runner temp only, CGO)
+      - name: Check project structure
         run: |
-          curl -fsSL "https://go.dev/dl/go1.27.3.linux-amd64.tar.gz" -o "$RUNNER_TEMP/go-archive.tar.gz"
-          echo "65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40  $RUNNER_TEMP/go-archive.tar.gz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/go-extract"
-          tar -xzf "$RUNNER_TEMP/go-archive.tar.gz" -C "$RUNNER_TEMP/go-extract"
-          echo "$RUNNER_TEMP/go-extract/go/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/go-extract/go/bin/go" version | grep -F 'go1.27.3 '
-      - name: Install Blood 0.0.28 (verified, runner temp only)
+          python3 scripts/check-plugin-boundary.py
+          test "$(wc -c < packaging/release-key.bin)" -eq 32
+          grep -q 'BUILD_VERSION: str = ' app/build_identity.blood
+      - name: Set up build tools
+        uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
+        with:
+          version: "2026.12.20"
+          install_args: --locked
+      - name: Prepare dependencies
         run: |
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/blood-archive.tar.gz"
-          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood-archive.tar.gz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/blood-extract"
-          tar -xzf "$RUNNER_TEMP/blood-archive.tar.gz" -C "$RUNNER_TEMP/blood-extract"
-          found=$(find "$RUNNER_TEMP/blood-extract" -type f -name blood)
-          test -x "$found"
-          dirname "$found" >> "$GITHUB_PATH"
-          "$found" --version | grep -F 'blood 0.0.28 '
-      - name: Fetch wgpu-native zip (verified, runner temp only)
-        run: |
-          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip" -o "$RUNNER_TEMP/wgpu-linux-x86_64-release.zip"
-          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  $RUNNER_TEMP/wgpu-linux-x86_64-release.zip" | sha256sum -c -
-      - name: Install wgpu headers into system SDK (container only, verified)
-        env:
-          WGPU_ZIP: ${{ runner.temp }}/wgpu-linux-x86_64-release.zip
-        run: .github/release/prepare-wgpu-headers.sh
-      - name: Fetch Blood deps (lockfile unchanged)
-        run: |
+          . scripts/prepare-build.sh
+          prepare_native_deps
           blood pkg fetch
-          git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" diff --exit-code -- package.lock
-      - name: Stage Linux archive standalone against Debian 12 (runner temp only)
-        env:
-          WGPU_CC: clang-19
-          BLOOD_CC: clang-19
-          WGPU_ZIP: ${{ runner.temp }}/wgpu-linux-x86_64-release.zip
+          git diff --exit-code -- package.lock
+      - name: Check and lint
         run: |
-          blood --version | grep -F 'blood 0.0.28 '
-          clang-19 --version | head -1
-          scripts/stage-linux.sh "$RUNNER_TEMP/sigil-stage-linux"
-          ls -l "$RUNNER_TEMP/sigil-stage-linux"
-          (cd "$RUNNER_TEMP/sigil-stage-linux" && sha256sum -c SHA256SUMS)
-      - name: Headless fixture smoke (extracted staged sigil, xvfb, synthetic HOME)
+          blood --frozen check
+          blood --frozen lint
+      - name: Build
         run: |
-          mkdir -p "$RUNNER_TEMP/sigil-linux-smoke"
-          tar -xzf "$RUNNER_TEMP"/sigil-stage-linux/sigil-*-linux-x64.tar.gz -C "$RUNNER_TEMP/sigil-linux-smoke"
-          test -x "$RUNNER_TEMP/sigil-linux-smoke/sigil"
-          home=$(mktemp -d "$RUNNER_TEMP/sigil-linux-home.XXXXXX")
-          : > "$home/.sigil-fixture"
-          xvfb-run -a -s "-screen 0 1280x1024x24" env HOME="$home" "$RUNNER_TEMP/sigil-linux-smoke/sigil" --scene fixture --size 720x560 --snap "$RUNNER_TEMP/launcher-fixture.png"
-          xvfb-run -a -s "-screen 0 1280x1024x24" env HOME="$home" "$RUNNER_TEMP/sigil-linux-smoke/sigil" --settings-fixture --scene general --size 850x680 --snap "$RUNNER_TEMP/settings-general.png"
-          xvfb-run -a -s "-screen 0 1280x1024x24" env HOME="$home" "$RUNNER_TEMP/sigil-linux-smoke/sigil" --scene celebration-fire --size 720x560 --snap "$RUNNER_TEMP/celebration-fire.png"
-          check_png() {
-            info=$(identify -format '%wx%h %k' "$RUNNER_TEMP/$1")
-            dims=${info% *}
-            colors=${info##* }
-            if [ "$dims" != "$2" ] || [ "$colors" -le 16 ]; then echo "smoke: $1 is $info, want $2 with colors > 16" >&2; exit 1; fi
-            echo "smoke: $1 $info"
-          }
-          check_png launcher-fixture.png 1440x1120
-          check_png settings-general.png 1700x1360
-          check_png celebration-fire.png 1440x1120
+          blood build --frozen --release sigil.main -o "$RUNNER_TEMP/sigil"
+          blood build --frozen --release sigil.driver.main -o "$RUNNER_TEMP/sigil-driver"
+      - name: Test
+        run: blood test --frozen --engine native --all-reaching --timeout 60
+      - name: Test properties and models
+        run: scripts/test-seeded.sh

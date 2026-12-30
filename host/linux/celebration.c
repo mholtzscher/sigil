@@ -4,9 +4,8 @@
 // renders the caller's WGSL (vs_main/fs_main, @group(0) @binding(0) uniform)
 // as RGBA8Unorm straight-alpha bytes. No global mutable state, no surface,
 // no application logic; the Blood worker for a handle is serial, distinct
-// handles are independent. Without the staged webgpu headers (the staged
-// Linux build adds them via the wgpu-clang wrapper) every entry point fails
-// closed, exactly like the stock UI renderer-less build.
+// handles are independent. Without the WebGPU headers every entry
+// point fails closed, exactly like the stock UI renderer-less build.
 //
 // The error-scope, checked-encoder and async-wait patterns below are
 // adapted from the pinned UI Linux renderer (pkg/ui/linux/wgpu_linux.c
