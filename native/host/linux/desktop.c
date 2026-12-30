@@ -93,7 +93,7 @@ bool sigil_desktop_set_show_title(const uint8_t *show_title, uint64_t show_len) 
     return false;
 }
 
-static bool sigil_use_wayland(void) {
+bool sigil_use_wayland(void) {
     const char *display = getenv("WAYLAND_DISPLAY");
     if (display && *display != '\0') return true;
     const char *socket = getenv("WAYLAND_SOCKET");
