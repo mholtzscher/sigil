@@ -501,11 +501,70 @@ priv fn apply_config(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.s
     enroll_refresh(mut s)
 }
 
-// One Settings edit. Streamer/login are direct effects; the rest go
-// through save_preference (register-first for shortcuts) and, on
-// success only, apply_config. Returns (launcher_changed,
-// settings_changed, login).
-priv fn apply_edit(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, login: LoginState, file: Option<sigil_store.ConfigFile>, intent: EditIntent) -> (bool, bool, LoginState) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Stdio, BindingHost, ui.WindowHost, sigil_host.Desktop } {
+// Prefs-side eligibility for "Manage in Sigil": the healthy
+// quicklinks page guard plus the panel's desired bit, inspected
+// by borrow. Installed session, exact host, and pending-zero
+// are open_provider_fresh's readiness gate. A saved-store read
+// error (malformed links.json) does not block Manage — config
+// links still list; only saving to the saved store refuses.
+priv fn quicklinks_manage_ready(p: Preferences, desired: bool) -> bool {
+    quicklinks_manage_enabled(p) && desired
+}
+
+// "Manage in Sigil": delegate to the one fresh-open path (its
+// readiness gate covers installed session, exact host, and
+// pending-zero, and it advances the action generation only
+// after that gate passes). Settings closes only on acceptance;
+// any refusal leaves Settings and its editors untouched apart
+// from the error note, with no generation change.
+priv fn quicklinks_open_manage(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, login: LoginState) -> (bool, bool, LoginState) needs { ui.WindowHost, sigil_core.launcher.Nucleo } {
+    let desired: bool = s.quicklinks_desired
+    let present: bool = s.preferences.is_some()
+    let eligible: bool = if s.preferences is .Some(p) { quicklinks_manage_ready(p, desired) } else { false }
+    if !eligible {
+        if present {
+            set_prefs_error(mut s, "quicklinks", "Quicklinks is not available")
+        }
+        return (false, present, login)
+    }
+    if open_provider_fresh(mut s, .Quicklinks, "manage") {
+        let _closed: bool = close_settings(mut s, mut r)
+        return (true, true, login)
+    }
+    set_prefs_error(mut s, "quicklinks", "Quicklinks is not available")
+    (false, true, login)
+}
+
+// "Reveal config.toml": only while the quicklinks section is
+// broken, and only through the one session ConfigFile while it
+// is still current — never an env-recomputed path. Settings
+// stays open; failures surface as a prefs error. No writes.
+priv fn quicklinks_reveal_config(mut s: Panel, login: LoginState, file: Option<sigil_store.ConfigFile>) -> (bool, bool, LoginState) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let broken: bool = if s.preferences is .Some(p) { quicklinks_broken(p) } else { false }
+    if !broken {
+        return (false, false, login)
+    }
+    let revealed: bool = false
+    match file {
+        .Some(f) => if session_config_current(f) {
+            revealed = sigil_host.reveal_path(sigil_store.ConfigFile.path(f))
+        }
+        .None => {}
+    }
+    if revealed {
+        return (false, false, login)
+    }
+    set_prefs_error(mut s, "quicklinks", "Could not reveal config.toml")
+    (false, true, login)
+}
+
+// One Settings edit. Streamer/login are direct effects;
+// ManageQuicklinks/RevealConfig dispatch ahead of the saver
+// (never persisted); the rest go through save_preference
+// (register-first for shortcuts) and, on success only,
+// apply_config. Returns (launcher_changed, settings_changed,
+// login).
+priv fn apply_edit(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, login: LoginState, file: Option<sigil_store.ConfigFile>, intent: EditIntent) -> (bool, bool, LoginState) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Stdio, BindingHost, ui.WindowHost, sigil_host.Desktop, sigil_core.launcher.Nucleo } {
     match intent {
         .Streamer { enabled } => {
             if !persist_streamer(enabled) {
@@ -521,6 +580,8 @@ priv fn apply_edit(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.syn
             sync_open_prefs(mut s, next)
             (next.supported(), true, next)
         }
+        .ManageQuicklinks => quicklinks_open_manage(mut s, mut r, login)
+        .RevealConfig => quicklinks_reveal_config(mut s, login, file)
         _ => {
             let taken: Option<Preferences> = std.mem.replace(mut s.preferences, .None)
             let .Some(p) = taken else { return (false, false, login) }
@@ -597,7 +658,7 @@ priv fn finish_chip_write(mut s: Panel, cut: bool, success: bool, now: u64) {
 
 // Consume every queued DesktopRequest in FIFO order. Returns
 // (launcher_changed, settings_changed, quit_now, login).
-priv fn drain_desktop_requests_with_config(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, login: LoginState, file: Option<sigil_store.ConfigFile>) -> (bool, bool, bool, LoginState) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Stdio, BindingHost, ui.WindowHost, sigil_host.Desktop, sigil_host.Clipboard } {
+priv fn drain_desktop_requests_with_config(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, login: LoginState, file: Option<sigil_store.ConfigFile>) -> (bool, bool, bool, LoginState) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Stdio, BindingHost, ui.WindowHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_core.launcher.Nucleo } {
     let queued: Vec<DesktopRequest> = std.mem.replace(mut s.desktop_requests, [])
     let launcher_changed: bool = false
     let settings_changed: bool = false
