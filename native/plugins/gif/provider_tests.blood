@@ -1,0 +1,344 @@
+namespace sigil_gif
+
+// Provider tests against a fake sigil_https.Transport only: the layer
+// records the one request it was given and replies with a preset raw
+// result, so no real HTTPS, environment, or keychain is involved.
+// Keys, URLs, and bodies are synthetic. Cases mirror the Rust tests
+// in plugins/gif/src/provider.rs: exact encoded URLs, variant
+// selection and limits, and display-safe errors that never carry the key.
+
+priv fn synthetic_settings() -> Settings {
+    Settings {
+        api_key: .Some("synthetickey123")
+        content_filter: .Medium
+        locale: .None
+        cache_max_mb: 200u64
+    }
+}
+
+priv fn url_settings() -> Settings {
+    Settings {
+        api_key: .Some("a/b?#%")
+        content_filter: .High
+        locale: .Some("fr")
+        cache_max_mb: 200u64
+    }
+}
+
+priv fn ok_url(move r: Result<str, str>) -> str {
+    match move r {
+        .Ok(u) => u
+        .Err(_) => ""
+    }
+}
+
+priv fn err_text(r: Result<Page, str>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn parse_text(text: str) -> Result<Page, str> {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    parse_page(bytes.view_of())
+}
+
+priv fn ok_page(move r: Result<Page, str>) -> Page {
+    match move r {
+        .Ok(p) => p
+        .Err(_) => Page { items: [], has_next: false }
+    }
+}
+
+test "search and trending urls are encoded exactly as Rust encoded them" {
+    let settings: Settings = url_settings()
+    assert ok_url(request_url(settings, .Some("café &+?/#"), 3u64, "id&1")) == "https://api.klipy.com/api/v1/a%2Fb%3F%23%25/gifs/search?page=3&per_page=24&customer_id=id%261&locale=fr&q=caf%C3%A9%20%26%2B%3F%2F%23&content_filter=high"
+    assert ok_url(request_url(settings, .None, 2u64, "id&2")) == "https://api.klipy.com/api/v1/a%2Fb%3F%23%25/gifs/trending?page=2&per_page=24&customer_id=id%262&locale=fr"
+}
+
+test "encoder is NON_ALPHANUMERIC strict for dash dot underscore tilde" {
+    let settings: Settings = url_settings()
+    assert ok_url(request_url(settings, .Some("a-b._~"), 1u64, "x-._~")) == "https://api.klipy.com/api/v1/a%2Fb%3F%23%25/gifs/search?page=1&per_page=24&customer_id=x%2D%2E%5F%7E&locale=fr&q=a%2Db%2E%5F%7E&content_filter=high"
+    let bare: Settings = synthetic_settings()
+    assert ok_url(request_url(bare, .None, 1u64, "AZaz09")) == "https://api.klipy.com/api/v1/synthetickey123/gifs/trending?page=1&per_page=24&customer_id=AZaz09"
+}
+
+test "component encoding escapes literal percent and punctuation with uppercase hex" {
+    let settings: Settings = synthetic_settings()
+    assert ok_url(request_url(settings, .Some("100% café/-._~"), 1u64, "%")) == "https://api.klipy.com/api/v1/synthetickey123/gifs/search?page=1&per_page=24&customer_id=%25&q=100%25%20caf%C3%A9%2F%2D%2E%5F%7E&content_filter=medium"
+}
+
+test "missing api key is the plain error and builds no url" {
+    assert request_url(Settings.default(), .None, 1u64, "id") == .Err("Klipy request failed")
+    assert request_url(Settings.default(), .Some("cats"), 1u64, "id") == .Err(ERROR)
+    let blank: Settings = Settings { api_key: .Some(" \t\u{2003}"), content_filter: .Medium, locale: .None, cache_max_mb: 200u64 }
+    assert request_url(blank, .None, 1u64, "id") == .Err(ERROR)
+}
+
+test "sparse response picks the sm gif and the smallest webp preview" {
+    let data: str = "{\"data\":{\"has_next\":true,\"data\":[{\"slug\":\"a\",\"file\":{\"sm\":{\"gif\":{\"url\":\"https://full\",\"size\":44}},\"xs\":{\"webp\":{\"url\":\"https://tiny\",\"size\":10}}}}]}}"
+    let page: Page = ok_page(parse_text(data))
+    assert page.has_next == true
+    assert page.items.len() == 1u64
+    assert page.items[0u64].slug == "a"
+    assert page.items[0u64].title == "a"
+    assert page.items[0u64].preview == "https://tiny"
+    assert page.items[0u64].gif == "https://full"
+}
+
+test "clipboard gif prefers bounded hd then md sm xs with the Rust size quirks" {
+    let at_limit: str = "{\"data\":{\"data\":[{\"slug\":\"x\",\"title\":\"T\",\"file\":{\"hd\":{\"gif\":{\"url\":\"https://hd\",\"size\":26214400}},\"md\":{\"gif\":{\"url\":\"https://md\",\"size\":1}},\"sm\":{\"gif\":{\"url\":\"https://sm\",\"size\":1}},\"xs\":{\"gif\":{\"url\":\"https://xs\",\"size\":1}}}}]}}"
+    assert ok_page(parse_text(at_limit)).items[0u64].gif == "https://hd"
+    let hd_over: str = "{\"data\":{\"data\":[{\"slug\":\"x\",\"file\":{\"hd\":{\"gif\":{\"url\":\"https://hd\",\"size\":26214401}},\"md\":{\"gif\":{\"url\":\"https://md\"}},\"sm\":{\"gif\":{\"url\":\"https://sm\"}},\"xs\":{\"gif\":{\"url\":\"https://xs\"}}}}]}}"
+    assert ok_page(parse_text(hd_over)).items[0u64].gif == "https://md"
+    let hd_undeclared: str = "{\"data\":{\"data\":[{\"slug\":\"x\",\"file\":{\"hd\":{\"gif\":{\"url\":\"https://hd\"}},\"md\":{\"gif\":{\"url\":\"https://md\"}},\"sm\":{\"gif\":{\"url\":\"https://sm\"}},\"xs\":{\"gif\":{\"url\":\"https://xs\"}}}}]}}"
+    assert ok_page(parse_text(hd_undeclared)).items[0u64].gif == "https://md"
+    let md_gone: str = "{\"data\":{\"data\":[{\"slug\":\"x\",\"file\":{\"hd\":{\"gif\":{\"url\":\"https://hd\"}},\"sm\":{\"gif\":{\"url\":\"https://sm\"}},\"xs\":{\"gif\":{\"url\":\"https://xs\"}}}}]}}"
+    assert ok_page(parse_text(md_gone)).items[0u64].gif == "https://sm"
+    let xs_only: str = "{\"data\":{\"data\":[{\"slug\":\"x\",\"file\":{\"xs\":{\"gif\":{\"url\":\"https://xs\"}}}}]}}"
+    assert ok_page(parse_text(xs_only)).items[0u64].gif == "https://xs"
+}
+
+test "preview is the smallest xs or sm variant, first winning ties, else the gif" {
+    let smallest_sm: str = "{\"data\":{\"data\":[{\"slug\":\"x\",\"file\":{\"xs\":{\"gif\":{\"url\":\"https://xs-gif\",\"size\":20},\"webp\":{\"url\":\"https://xs-webp\",\"size\":10}},\"sm\":{\"gif\":{\"url\":\"https://sm-gif\",\"size\":5},\"webp\":{\"url\":\"https://sm-webp\",\"size\":7}}}}]}}"
+    assert ok_page(parse_text(smallest_sm)).items[0u64].preview == "https://sm-gif"
+    let tie: str = "{\"data\":{\"data\":[{\"slug\":\"x\",\"file\":{\"xs\":{\"gif\":{\"url\":\"https://xs-gif\",\"size\":10},\"webp\":{\"url\":\"https://xs-webp\",\"size\":10}},\"sm\":{\"gif\":{\"url\":\"https://sm-gif\",\"size\":10}}}}]}}"
+    assert ok_page(parse_text(tie)).items[0u64].preview == "https://xs-gif"
+    let gif_only: str = "{\"data\":{\"data\":[{\"slug\":\"x\",\"file\":{\"md\":{\"gif\":{\"url\":\"https://md\",\"size\":3}}}}]}}"
+    assert ok_page(parse_text(gif_only)).items[0u64].preview == "https://md"
+}
+
+test "items without a slug or an https gif variant are skipped and titles fall back" {
+    let body: str = "{\"data\":{\"data\":[{\"file\":{\"xs\":{\"gif\":{\"url\":\"https://noslug\",\"size\":1}}}},{\"slug\":\"\",\"file\":{\"xs\":{\"gif\":{\"url\":\"https://empty\",\"size\":1}}}},{\"slug\":\"http\",\"file\":{\"xs\":{\"gif\":{\"url\":\"http://plain\",\"size\":1}}}},{\"slug\":\"kept\",\"title\":\"\",\"file\":{\"xs\":{\"gif\":{\"url\":\"https://kept\",\"size\":1},\"webp\":{\"url\":\"https://kept-webp\",\"size\":9}}}},{\"slug\":\"titled\",\"title\":\"Real title\",\"file\":{\"xs\":{\"gif\":{\"url\":\"https://titled\",\"size\":1}}}}]}}"
+    let page: Page = ok_page(parse_text(body))
+    assert page.items.len() == 2u64
+    assert page.has_next == false
+    assert page.items[0u64].slug == "kept"
+    assert page.items[0u64].title == "kept"
+    assert page.items[0u64].preview == "https://kept"
+    assert page.items[0u64].gif == "https://kept"
+    assert page.items[1u64].title == "Real title"
+}
+
+test "malformed page bodies are the plain error" {
+    for bad in ["", "not json", "{}", "{\"data\":{}}", "{\"data\":{\"data\":{}}}", "{\"data\":{\"data\":42}}", "[]", "{\"data\":null}"] {
+        assert err_text(parse_text(bad)) == "Klipy request failed"
+    }
+    let invalid_utf8: Vec<u8> = [255u8]
+    assert err_text(parse_page(invalid_utf8.view_of())) == "Klipy request failed"
+}
+
+test "has_next is read only when it is a boolean" {
+    assert ok_page(parse_text("{\"data\":{\"has_next\":true,\"data\":[]}}")).has_next == true
+    assert ok_page(parse_text("{\"data\":{\"has_next\":\"yes\",\"data\":[]}}")).has_next == false
+    assert ok_page(parse_text("{\"data\":{\"data\":[]}}")).has_next == false
+}
+
+@derive(Eq)
+priv struct GifSeen {
+    pub calls: u64 = 0
+    pub method: u32 = 0
+    pub url: Vec<u8> = []
+    pub user_agent: Vec<u8> = []
+    pub auth_name: Vec<u8> = []
+    pub auth_value: Vec<u8> = []
+    pub payload: Vec<u8> = []
+    pub timeout_secs: u64 = 0
+    pub redirects: u32 = 0
+    pub body_limit: u64 = 0
+    pub code: i32 = 0
+    pub status: u32 = 200
+    pub rate: u32 = 0
+    pub reply_body: Vec<u8> = []
+}
+
+priv fn copy_bytes(xs: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv layer FakeGifTransport(move box: std.sync.Shared<std.sync.Mutex<GifSeen>>): sigil_https.Transport {
+    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> sigil_https.Raw {
+        std.sync.Shared.with_mutex<GifSeen, sigil_https.Raw>(box, |mut s: GifSeen| {
+            s.calls += 1
+            s.method = method
+            s.url = copy_bytes(url)
+            s.user_agent = copy_bytes(user_agent)
+            s.auth_name = copy_bytes(auth_name)
+            s.auth_value = copy_bytes(auth_value)
+            s.payload = copy_bytes(payload)
+            s.timeout_secs = timeout_secs
+            s.redirects = redirects
+            s.body_limit = body_limit
+            sigil_https.Raw { code: s.code, status: s.status, rate: s.rate, body: s.reply_body.clone() }
+        })
+    }
+}
+
+priv fn fake_box() -> std.sync.Shared<std.sync.Mutex<GifSeen>> {
+    std.sync.Shared.new_mutex<GifSeen>(GifSeen { calls: 0 })
+}
+
+priv fn set_reply(box: std.sync.Shared<std.sync.Mutex<GifSeen>>, code: i32, status: u32, rate: u32, body: str) {
+    set_reply_bytes(box, code, status, rate, std.bytes.of_str(body))
+}
+
+priv fn set_reply_bytes(box: std.sync.Shared<std.sync.Mutex<GifSeen>>, code: i32, status: u32, rate: u32, move body: Vec<u8>) {
+    std.sync.Shared.with_mutex<GifSeen, ()>(box, |mut s: GifSeen| {
+        s.code = code
+        s.status = status
+        s.rate = rate
+        s.reply_body = body
+    })
+}
+
+priv fn snapshot(box: std.sync.Shared<std.sync.Mutex<GifSeen>>) -> GifSeen {
+    std.sync.Shared.with_mutex<GifSeen, GifSeen>(box, |mut s: GifSeen| s.clone())
+}
+
+priv fn wire_text(xs: Vec<u8>) -> str {
+    match try std.text.from_utf8_slice(xs.view_of()) {
+        .Ok(text) => text
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn page_body() -> str {
+    "{\"data\":{\"has_next\":true,\"data\":[{\"slug\":\"a\",\"title\":\"A\",\"file\":{\"xs\":{\"gif\":{\"url\":\"https://tiny\",\"size\":10}}}}]}}"
+}
+
+test "search gets one page through the transport with the exact wire fields" {
+    let box = fake_box()
+    let layer_box = box.share()
+    provide { FakeGifTransport(move layer_box) } {
+        set_reply(box, 0, 200, 0, page_body())
+        let settings: Settings = synthetic_settings()
+        let r = search(settings, "cats & dogs", 2u64, "customer-1", "sigil/9.9.9-test")
+        let page: Page = ok_page(r)
+        assert page.has_next == true
+        assert page.items.len() == 1u64
+        assert page.items[0u64].gif == "https://tiny"
+        let s = snapshot(box)
+        assert s.calls == 1
+        assert s.method == 0
+        assert s.url == std.bytes.of_str("https://api.klipy.com/api/v1/synthetickey123/gifs/search?page=2&per_page=24&customer_id=customer%2D1&q=cats%20%26%20dogs&content_filter=medium")
+        assert s.user_agent == std.bytes.of_str("sigil/9.9.9-test")
+        assert s.auth_name == []
+        assert s.auth_value == []
+        assert s.payload == []
+        assert s.timeout_secs == 10
+        assert s.redirects == 10
+        assert s.body_limit == 4194304
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "trending gets the trending url without query or filter" {
+    let box = fake_box()
+    let layer_box = box.share()
+    provide { FakeGifTransport(move layer_box) } {
+        set_reply(box, 0, 200, 0, page_body())
+        let settings: Settings = synthetic_settings()
+        assert search(settings, "x", 1u64, "c", "sigil/9.9.9-test").is_ok()
+        set_reply(box, 0, 200, 0, page_body())
+        assert trending(settings, 3u64, "c", "sigil/9.9.9-test").is_ok()
+        let s = snapshot(box)
+        assert s.calls == 2
+        assert s.url == std.bytes.of_str("https://api.klipy.com/api/v1/synthetickey123/gifs/trending?page=3&per_page=24&customer_id=c")
+        assert s.body_limit == 4194304
+        assert s.redirects == 10
+        assert s.auth_name == []
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "http statuses and transport failures map to display-safe errors without the key" {
+    let box = fake_box()
+    let layer_box = box.share()
+    provide { FakeGifTransport(move layer_box) } {
+        let settings: Settings = synthetic_settings()
+        set_reply(box, 0, 429, 0, page_body())
+        let e1: str = err_text(search(settings, "cats", 1u64, "c", "sigil/9.9.9-test"))
+        assert e1 == "Klipy request failed (429)"
+        assert !e1.contains("synthetickey123")
+        set_reply(box, 0, 500, 0, "not json")
+        assert err_text(search(settings, "cats", 1u64, "c", "sigil/9.9.9-test")) == "Klipy request failed (500)"
+        set_reply(box, 3, 0, 0, "")
+        assert err_text(search(settings, "cats", 1u64, "c", "sigil/9.9.9-test")) == "Klipy request failed"
+        set_reply(box, 3, 503, 0, "")
+        assert err_text(search(settings, "cats", 1u64, "c", "sigil/9.9.9-test")) == "Klipy request failed (503)"
+        set_reply(box, 4, 200, 0, "")
+        assert err_text(search(settings, "cats", 1u64, "c", "sigil/9.9.9-test")) == "Klipy request failed"
+        set_reply(box, 4, 500, 0, "")
+        assert err_text(search(settings, "cats", 1u64, "c", "sigil/9.9.9-test")) == "Klipy request failed (500)"
+        set_reply(box, 1, 0, 0, "")
+        assert err_text(search(settings, "cats", 1u64, "c", "sigil/9.9.9-test")) == "Klipy request failed"
+        set_reply(box, 0, 200, 0, "not json")
+        assert err_text(search(settings, "cats", 1u64, "c", "sigil/9.9.9-test")) == "Klipy request failed"
+        assert snapshot(box).calls == 8
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "search without a key fails before any transport call" {
+    let box = fake_box()
+    let layer_box = box.share()
+    provide { FakeGifTransport(move layer_box) } {
+        set_reply(box, 0, 200, 0, page_body())
+        assert err_text(search(Settings.default(), "cats", 1u64, "c", "sigil/9.9.9-test")) == "Klipy request failed"
+        assert err_text(trending(Settings.default(), 1u64, "c", "sigil/9.9.9-test")) == "Klipy request failed"
+        let blank: Settings = Settings { api_key: .Some("\u{2003} "), content_filter: .Medium, locale: .None, cache_max_mb: 200u64 }
+        assert err_text(search(blank, "cats", 1u64, "c", "sigil/9.9.9-test")) == "Klipy request failed"
+        assert snapshot(box).calls == 0
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "fetch returns the media bytes and maps failures like search" {
+    let box = fake_box()
+    let layer_box = box.share()
+    provide { FakeGifTransport(move layer_box) } {
+        set_reply_bytes(box, 0, 200, 0, [71u8, 73u8, 70u8])
+        match fetch("https://media.example/x.gif", 1048576u64, "sigil/9.9.9-test") {
+            .Ok(bytes) => assert bytes == [71u8, 73u8, 70u8]
+            .Err(_) => assert false
+        }
+        let s = snapshot(box)
+        assert s.calls == 1
+        assert s.method == 0
+        assert s.url == std.bytes.of_str("https://media.example/x.gif")
+        assert s.body_limit == 1048576
+        assert s.timeout_secs == 10
+        assert s.redirects == 10
+        assert s.auth_name == []
+        assert s.auth_value == []
+        set_reply(box, 0, 404, 0, "")
+        match fetch("https://media.example/x.gif", 1048576u64, "sigil/9.9.9-test") {
+            .Ok(_) => assert false
+            .Err(e) => assert e == "Klipy request failed (404)"
+        }
+        set_reply(box, 3, 0, 0, "")
+        match fetch("https://media.example/x.gif", 1048576u64, "sigil/9.9.9-test") {
+            .Ok(_) => assert false
+            .Err(e) => assert e == "Klipy request failed"
+        }
+        set_reply_bytes(box, 0, 200, 0, [71u8, 73u8, 70u8])
+        match fetch("https://media.example/x.gif", 26214401u64, "sigil/9.9.9-test") {
+            .Ok(bytes) => assert bytes == [71u8, 73u8, 70u8]
+            .Err(_) => assert false
+        }
+        let capped = snapshot(box)
+        assert capped.body_limit == 26214400
+        assert capped.redirects == 10
+        assert snapshot(box).calls == 4
+        assert wire_text(snapshot(box).url) == "https://media.example/x.gif"
+    }
+    std.sync.Shared.release_mutex(move box)
+}

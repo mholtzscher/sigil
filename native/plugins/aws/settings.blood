@@ -1,0 +1,211 @@
+namespace sigil_aws
+
+// AWS settings, mirroring plugins/aws/src/settings.rs: the typed
+// sigil_core.settings schema (start_url / region /
+// default_console_region, all .Validated strings), validated
+// construction from typed SettingValue entries, and the PortalConfig
+// pair sync requires. No TOML parsing, environment, or keychain here:
+// callers supply the config values as SettingValue.
+
+priv const START_URL_ERROR: str = "Enter an HTTPS portal URL without credentials, query or fragment."
+priv const REGION_ERROR: str = "Enter an AWS region such as us-east-1."
+
+@derive(Eq)
+pub struct Settings {
+    pub start_url: Option<str>
+    pub r#region: Option<str>
+    pub default_console_region: Option<str>
+}
+
+@derive(Eq)
+pub struct PortalConfig {
+    pub start_url: str
+    pub r#region: str
+    pub default_console_region: Option<str>
+}
+
+pub fn Settings.default() -> Settings {
+    Settings { start_url: .None, r#region: .None, default_console_region: .None }
+}
+
+// Rust str::trim (Unicode White_Space at both ends), via the shared
+// Query trim rather than Blood's ASCII-only str.trim().
+priv fn trimmed(s: str) -> str {
+    sigil_core.launcher.Query.new(s).as_str()
+}
+
+priv fn letters(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_lower(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn region_shape(parts: [str]) -> bool {
+    if parts.len() < 3u64 {
+        return false
+    }
+    if parts[0u64].len() != 2u64 || !letters(parts[0u64]) {
+        return false
+    }
+    let number: str = parts[parts.len() - 1u64]
+    if number.is_empty() {
+        return false
+    }
+    for i in 0..number.len() {
+        if !std.text.is_ascii_digit(number.byte(i)) {
+            return false
+        }
+    }
+    for i in 1u64..parts.len() - 1u64 {
+        if !letters(parts[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// Blank means unset; otherwise a two-letter prefix, lowercase
+// middle parts, and a numeric tail, within 32 bytes (as in Rust).
+pub fn validate_region(raw: str) -> Result<Option<str>, str> {
+    let text: str = trimmed(raw)
+    if text.is_empty() {
+        return .Ok(.None)
+    }
+    if text.len() > 32u64 || !region_shape(text.split("-").view_of()) {
+        return .Err(REGION_ERROR)
+    }
+    .Ok(.Some(text))
+}
+
+// Blank means unset; otherwise an https URL with a host and no
+// credentials, query, or fragment, stored href-trimmed of trailing
+// slashes as in Rust. Scheme/query/fragment are read off the href,
+// where '?'/'#' can only be the delimiters. Verified against the
+// Rust url crate: empty userinfo (https://:@host) normalizes away
+// in both, as do default ports and IDN hosts.
+pub fn validate_start_url(raw: str) -> Result<Option<str>, str> {
+    let text: str = trimmed(raw)
+    if text.is_empty() {
+        return .Ok(.None)
+    }
+    let parsed: Result<std.url.Url, std.Malformed> = try std.url.parse(text)
+    let url: std.url.Url = match move parsed {
+        .Ok(u) => u
+        .Err(_) => return .Err(START_URL_ERROR)
+    }
+    let href: str = url.href()
+    if !href.starts_with("https://") || !url.username().is_empty() || !url.password().is_empty() || href.contains("?") || href.contains("#") {
+        return .Err(START_URL_ERROR)
+    }
+    let out: str = href
+    while out.ends_with("/") {
+        out = out[0u64..out.len() - 1u64].clone()
+    }
+    .Ok(.Some(out))
+}
+
+priv fn check_value(key: str, value: str) -> Result<(), str> {
+    if key == "start_url" {
+        match validate_start_url(value) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(e)
+        }
+    } else {
+        match validate_region(value) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(e)
+        }
+    }
+}
+
+pub fn settings_schema() -> sigil_core.settings.SettingsSchema {
+    let fields: Vec<sigil_core.settings.SettingField> = []
+    fields.push(sigil_core.settings.SettingField {
+        key: "start_url"
+        label: "Start URL"
+        help: "AWS access portal URL, such as https://example.awsapps.com/start."
+        kind: .Validated
+        default: .String("")
+    })
+    fields.push(sigil_core.settings.SettingField {
+        key: "region"
+        label: "Region"
+        help: "Region hosting IAM Identity Center, such as us-east-1."
+        kind: .Validated
+        default: .String("")
+    })
+    fields.push(sigil_core.settings.SettingField {
+        key: "default_console_region"
+        label: "Default console region"
+        help: "Leave blank to use the AWS console default."
+        kind: .Validated
+        default: .String("")
+    })
+    sigil_core.settings.SettingsSchema { fields: fields }
+}
+
+/// Each entry is validated against settings_schema() first (no
+/// value echoed on failure); blanks decode as unset and values are
+/// stored trimmed/normalized, as in Rust.
+pub fn Settings.from_values(values: Map<str, sigil_core.settings.SettingValue>) -> Result<Settings, str> {
+    let schema: sigil_core.settings.SettingsSchema = settings_schema()
+    let out: Settings = Settings.default()
+    for key in values.keys_view() {
+        let .Some(value) = values.get_view(key) else { continue }
+        match sigil_core.settings.validate(schema, key, value, check_value) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+        // Validation has already rejected unknown keys and wrong
+        // types, so the fallback arm (and its generic, value-free
+        // message) is unreachable.
+        match (key, value) {
+            ("start_url", .String(s)) => out.start_url = expand(validate_start_url(s))
+            ("region", .String(s)) => out.r#region = expand(validate_region(s))
+            ("default_console_region", .String(s)) => out.default_console_region = expand(validate_region(s))
+            _ => return .Err("Wrong value type for this setting")
+        }
+    }
+    .Ok(out)
+}
+
+priv fn expand(r: Result<Option<str>, str>) -> Option<str> {
+    match r {
+        .Ok(v) => v.clone()
+        .Err(_) => .None
+    }
+}
+
+/// Rechecked on every call: any missing/blank/invalid required
+/// value, or an invalid default_console_region, yields no portal.
+pub fn Settings.portal(s: Settings) -> Option<PortalConfig> {
+    let start_url: str = match s.start_url {
+        .Some(raw) => match validate_start_url(raw) {
+            .Ok(.Some(v)) => v
+            _ => return .None
+        }
+        .None => return .None
+    }
+    let reg: str = match s.r#region {
+        .Some(raw) => match validate_region(raw) {
+            .Ok(.Some(v)) => v
+            _ => return .None
+        }
+        .None => return .None
+    }
+    let console_raw: str = match s.default_console_region {
+        .Some(r) => r.clone()
+        .None => ""
+    }
+    let console: Option<str> = match validate_region(console_raw) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    .Some(PortalConfig { start_url: start_url, r#region: reg, default_console_region: console })
+}
