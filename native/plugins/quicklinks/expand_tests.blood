@@ -1,0 +1,89 @@
+namespace sigil_quicklinks
+
+// Template.expand_at / Template.expand against
+// plugins/quicklinks/src/template.rs expand_with: component
+// percent-encoding unless raw, one generated date instant and
+// UUID shared across duplicate slots, .None instead of a trap on
+// a missing argument. All cases are deterministic: a fixed
+// timestamp and UUID for expand_at, fixed layers for expand.
+
+priv layer BrokenRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+priv fn expand_parse(text: str) -> Template needs { Jiff } {
+    match Template.parse(text) {
+        .Ok(t) => t
+        .Err(_) => Template { parts: [], arguments: [], dynamic: false, clipboard: false }
+    }
+}
+
+priv fn fixed_uuid() -> std.Uuid {
+    match try std.Uuid.parse("123e4567-e89b-42d3-a456-426614174000") {
+        .Ok(u) => u
+        .Err(_) => std.Uuid.nil()
+    }
+}
+
+// 2023-11-14 22:13:20 UTC, as in dates_tests.blood.
+priv const FIXED_WALL_NS: i64 = 1700000000000000000i64
+
+test "arguments and clipboard encode as one component unless raw" {
+    provide { Jiff } {
+        let t: Template = expand_parse("https://x.test/{query}/{clipboard|raw}/{argument name=\"q\"}/{query}")
+        assert Template.expand_at(t, ["a b&c/d?é☕", "café-._~Z09"], "raw /?&= text", FIXED_WALL_NS, fixed_uuid()) == .Some("https://x.test/a%20b%26c%2Fd%3F%C3%A9%E2%98%95/raw /?&= text/caf%C3%A9-._~Z09/a%20b%26c%2Fd%3F%C3%A9%E2%98%95")
+        let specials: Template = expand_parse("{query}")
+        assert Template.expand_at(specials, ["*!'()%"], "", FIXED_WALL_NS, fixed_uuid()) == .Some("%2A%21%27%28%29%25")
+        let raw: Template = expand_parse("{query|raw}")
+        assert Template.expand_at(raw, ["a b&é"], "", FIXED_WALL_NS, fixed_uuid()) == .Some("a b&é")
+    }
+}
+
+test "plain text and empty templates pass through unchanged" {
+    provide { Jiff } {
+        let plain: Template = expand_parse("https://x.test/café ☕")
+        assert Template.expand_at(plain, [], "", FIXED_WALL_NS, fixed_uuid()) == .Some("https://x.test/café ☕")
+        let empty: Template = expand_parse("")
+        assert Template.expand_at(empty, [], "", FIXED_WALL_NS, fixed_uuid()) == .Some("")
+        let clip: Template = expand_parse("{clipboard}")
+        assert Template.expand_at(clip, [], "", FIXED_WALL_NS, fixed_uuid()) == .Some("")
+    }
+}
+
+test "missing argument fails closed instead of trapping" {
+    provide { Jiff } {
+        let t: Template = expand_parse("{query}/{argument name=\"second\"}")
+        assert Template.expand_at(t, ["only"], "", FIXED_WALL_NS, fixed_uuid()) == .None
+        let query: Template = expand_parse("{query}")
+        assert Template.expand_at(query, [], "", FIXED_WALL_NS, fixed_uuid()) == .None
+        let bad_date: Template = Template { parts: [.Slot { source: .Date("%"), raw: false }], arguments: [], dynamic: true, clipboard: false }
+        assert Template.expand_at(bad_date, [], "", FIXED_WALL_NS, fixed_uuid()) == .None
+    }
+}
+
+test "date and uuid slots repeat one generated value in UTC" {
+    provide { Jiff } {
+        let t: Template = expand_parse("{date}/{date}/{time}/{datetime}/{uuid}/{uuid}/{datetime format=\"%Y\"|raw}")
+        assert Template.expand_at(t, [], "", FIXED_WALL_NS, fixed_uuid()) == .Some("2023-11-14/2023-11-14/22%3A13/2023-11-14%2022%3A13/123e4567-e89b-42d3-a456-426614174000/123e4567-e89b-42d3-a456-426614174000/2023")
+        let unicode_fmt: Template = expand_parse("{date format=\"café %Y\"}/{date format=\"café %Y\" | raw}")
+        assert Template.expand_at(unicode_fmt, [], "", FIXED_WALL_NS, fixed_uuid()) == .Some("caf%C3%A9%202023/café 2023")
+    }
+}
+
+test "live expand asks for randomness only when a uuid slot is present" {
+    provide { Jiff, std.sys.Clock.Fixed, BrokenRandom } {
+        let plain: Template = expand_parse("https://x.test/{query}/{clipboard}")
+        assert Template.expand(plain, ["a b"], "clip") == .Some("https://x.test/a%20b/clip")
+        let dated: Template = expand_parse("{date}")
+        // Live dates use the local zone, whose text this test must
+        // not assume; exact local values depend on the runner's
+        // zone (verified separately under pinned TZ values).
+        assert Template.expand(dated, [], "").is_some()
+        let identified: Template = expand_parse("{uuid}")
+        assert Template.expand(identified, [], "") == .None
+        let both: Template = expand_parse("{date}/{uuid}")
+        assert Template.expand(both, [], "") == .None
+    }
+}

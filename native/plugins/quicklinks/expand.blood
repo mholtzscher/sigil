@@ -1,0 +1,96 @@
+namespace sigil_quicklinks
+
+// Expansion for quicklink templates, mirroring
+// plugins/quicklinks/src/template.rs Template::expand_with:
+// text passes through as-is, argument and clipboard values are
+// percent-encoded per URL component unless the slot is raw, and
+// date/uuid slots share one generated value across duplicate
+// slots within a single expansion. Unlike the Rust version this
+// fails closed with .None (never traps) on a missing argument or
+// a failed date format, and live generation is lazy: expand asks
+// for a timestamp and a UUID only when a date/uuid slot is
+// present, at most once each. Live dates format in the local
+// time zone (docs/design.md); only expand_at pins UTC.
+
+// Live expansion: reads the wall clock and generates a v4 UUID
+// only if the template actually needs them, formatting dates
+// in the local time zone.
+pub fn Template.expand(t: Template, args: [str], clipboard: str) -> Option<str> needs { Jiff, std.sys.Clock, std.sys.Random } {
+    let need_date: bool = false
+    let need_uuid: bool = false
+    for part in t.parts.view_of() {
+        match part {
+            .Slot { source, raw: _ } => {
+                match source {
+                    .Date(_) => need_date = true
+                    .Uuid => need_uuid = true
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let wall_ns: Option<i64> = if need_date {
+        .Some(std.sys.Clock.wall().ns)
+    } else {
+        .None
+    }
+    let uuid_text: Option<str> = if need_uuid {
+        match try std.Uuid.v4() {
+            .Ok(u) => .Some(u.text())
+            .Err(_) => return .None
+        }
+    } else {
+        .None
+    }
+    expand_inner(t, args, clipboard, wall_ns, uuid_text, true)
+}
+
+// Deterministic expansion for tests and drivers: the supplied
+// instant (nanoseconds since the Unix epoch, formatted in UTC)
+// and UUID feed every date/uuid slot, however often repeated.
+pub fn Template.expand_at(t: Template, args: [str], clipboard: str, wall_ns: i64, uuid: std.Uuid) -> Option<str> needs { Jiff } {
+    expand_inner(t, args, clipboard, .Some(wall_ns), .Some(uuid.text()), false)
+}
+
+priv fn expand_inner(t: Template, args: [str], clipboard: str, wall_ns: Option<i64>, uuid_text: Option<str>, local: bool) -> Option<str> needs { Jiff } {
+    let out: str = ""
+    for part in t.parts.view_of() {
+        match part {
+            .Text(s) => out.push(s)
+            .Slot { source, raw } => {
+                match source {
+                    .Argument(index) => {
+                        if index >= args.len() {
+                            return .None
+                        }
+                        append_value(mut out, args[index], raw)
+                    }
+                    .Clipboard => append_value(mut out, clipboard, raw)
+                    .Date(fmt) => {
+                        let .Some(wall) = wall_ns else { return .None }
+                        match format_time(fmt, wall, local) {
+                            .Some(v) => append_value(mut out, v, raw)
+                            .None => return .None
+                        }
+                    }
+                    .Uuid => {
+                        match uuid_text {
+                            .Some(v) => append_value(mut out, v, raw)
+                            .None => return .None
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn append_value(mut out: str, value: str, raw: bool) {
+    if raw {
+        out.push(value)
+    } else {
+        std.url.encode_component(mut out, value)
+    }
+}
