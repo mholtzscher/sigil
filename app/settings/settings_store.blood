@@ -352,7 +352,7 @@ pub fn commit_shortcut(file: sigil_store.ConfigFile, edit: ShortcutEdit) -> Resu
 }
 
 priv fn switch_only_plugin(id: str) -> bool {
-    sigil_plugins.lookup(id) is .Some(entry) && entry.switch_only
+    registration(id) is .Some(entry) && entry.switch_only
 }
 
 priv fn section_msg(c: Config, id: str) -> Option<str> {
@@ -393,11 +393,8 @@ priv fn enabled_edit_text(text: str, plugin: str, on: bool) -> Result<(str, bool
     let ops: Vec<toml.EditOp> = []
     if before.is_some() && (switch_only_plugin(plugin) || plugin == "calendar" || !section_table) {
         ops.push(toml.EditOp.Del { path: path_of(["plugins", plugin.clone()]), if_exists: true })
-        if !current.enabled(plugin) {
-            ops.push(toml.EditOp.Set { path: path_of(["plugins", plugin.clone(), "enabled"]), raw_value: "false", as_string: false })
-        }
     }
-    if on == (plugin != "calendar") {
+    if on == default_enabled(plugin) {
         ops.push(toml.EditOp.Del { path: path_of(["plugins", plugin.clone(), "enabled"]), if_exists: true })
     } else {
         ops.push(toml.EditOp.Set { path: path_of(["plugins", plugin.clone(), "enabled"]), raw_value: bool_raw(on), as_string: false })
@@ -430,7 +427,7 @@ priv fn enabled_edit_text(text: str, plugin: str, on: bool) -> Result<(str, bool
 
 /// Saves one plugin enable switch, mirroring Rune Store.save for the
 /// enabled field: writing only "enabled" (removed when it equals the
-/// default, Calendar defaulting off), preserving siblings and comments.
+/// registered default), preserving siblings and comments.
 /// The bool is the calendar opt-in signal: true only for a successful
 /// Calendar disabled-to-enabled transition against the latest config.
 /// A broken Apps/Processes or Calendar section, or a non-table section,
@@ -521,16 +518,9 @@ priv fn save_updates_check(file: sigil_store.ConfigFile, on: bool) -> Config nee
     c
 }
 
-// Actual per-field validators for .Validated fields, delegated
-// directly to each plugin's check; errors never echo the value.
-priv fn plugin_check(plugin: str, k: str, v: str) -> Result<(), str> {
-    sigil_plugins.validate(plugin, k, v)
-}
-
-// (secret, unset) for key in schema, or None when unknown. Unset is
-// Rune's policy: an empty text-like string or list removes the key,
-// and the calendar reminder removes when it equals the schema
-// default (the only Choice whose default is omitted).
+// (secret, unset) for key in schema, or None when unknown. An empty
+// text-like string or list removes the key. Calendar's reminder is the
+// only Choice whose default is omitted.
 priv fn field_flags(schema: sigil_core.settings.SettingsSchema, key: str, value: sigil_core.settings.SettingValue) -> Option<(bool, bool)> {
     for field in schema.fields {
         if field.key == key {
@@ -565,11 +555,12 @@ priv fn field_flags(schema: sigil_core.settings.SettingsSchema, key: str, value:
 priv fn plugin_field_edit_text(text: str, plugin: str, schema: sigil_core.settings.SettingsSchema, key: str, value: sigil_core.settings.SettingValue, unset: bool) -> Result<str, sigil_store.ConfigError> {
     let current: Config = Config.parse(text)
     let edited: str = if current.section_errors.lookup(plugin).is_some() {
-        // Rune rewrites a broken section on a non-enabled save,
-        // re-adding enabled=false only when it was intended off.
+        // Preserve an explicit off after repair, including Calendar's
+        // fail-closed state. An opt-in also needs an explicit true.
         let ops: Vec<toml.EditOp> = [toml.EditOp.Del { path: path_of(["plugins", plugin.clone()]), if_exists: true }]
-        if !current.switch_on(plugin) {
-            ops.push(toml.EditOp.Set { path: path_of(["plugins", plugin.clone(), "enabled"]), raw_value: "false", as_string: false })
+        let on = current.switch_on(plugin)
+        if !on || !default_enabled(plugin) {
+            ops.push(toml.EditOp.Set { path: path_of(["plugins", plugin.clone(), "enabled"]), raw_value: bool_raw(on), as_string: false })
         }
         match try sigil_store.apply_ops(text, ops) {
             .Ok(base) => {
@@ -724,7 +715,7 @@ pub fn save_credential(file: sigil_store.ConfigFile, plugin: str, key: str, move
         }
     }
     let schema: Option<sigil_core.settings.SettingsSchema> = match plugin {
-        "github" | "gif" => .Some(sigil_plugins.schema(plugin))
+        "github" | "gif" => .Some(plugin_schema(plugin))
         _ => .None
     }
     let schema: sigil_core.settings.SettingsSchema = match move schema {
