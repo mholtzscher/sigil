@@ -39,14 +39,14 @@ test "script job changed fingerprint under same header never runs and returns re
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
         let path: str = write_script(dir, "demo", "# @sigil.title Demo\necho one\n", 493u32)?
-        let .Some(script) = read_script(path.clone()) else { assert false }
+        let .Some(script) = read_script(path) else { assert false }
         let _rewritten: str = write_script(dir, "demo", "# @sigil.title Demo\necho two\n", 493u32)?
-        let .Some(fresh) = read_script(path.clone()) else { assert false }
+        let .Some(fresh) = read_script(path) else { assert false }
         assert fresh.header == script.header
         assert fresh.fingerprint != script.fingerprint
         let .Some(host) = sj_host() else { assert false }
         let calls: u64 = 0
-        let done = execute_script_job(sj_job(host, script, ["secret-one"], .Hud), || false, { _text => sj_count(mut calls) })
+        let done = execute_script_job(sj_job(host, script, ["secret-one"], .Hud), .None, || false, { _text => sj_count(mut calls) })
         assert calls == 0u64
         assert done.id == 7u64
         assert done.revision == 3u64
@@ -70,10 +70,10 @@ test "script job missing file reports Missing distinct from unchanged" {
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
         let path: str = write_script(dir, "demo", "# @sigil.title Demo\necho hi\n", 493u32)?
-        let .Some(script) = read_script(path.clone()) else { assert false }
-        std.sys.Fs.remove(path.clone())?
+        let .Some(script) = read_script(path) else { assert false }
+        std.sys.Fs.remove(path)?
         let .Some(host) = sj_host() else { assert false }
-        let done = execute_script_job(sj_job(host, script, [], .Hud), || false, { _text => true })
+        let done = execute_script_job(sj_job(host, script, [], .Hud), .None, || false, { _text => true })
         match done.change {
             .Missing => {}
             _ => assert false,
@@ -88,10 +88,10 @@ test "script job cancellation before revalidation spawns nothing and forwards no
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
         let path: str = write_script(dir, "demo", "# @sigil.title Demo\necho hi\n", 493u32)?
-        let .Some(script) = read_script(path.clone()) else { assert false }
+        let .Some(script) = read_script(path) else { assert false }
         let .Some(host) = sj_host() else { assert false }
         let calls: u64 = 0
-        let done = execute_script_job(sj_job(host, script, ["x"], .Hud), || true, { _text => sj_count(mut calls) })
+        let done = execute_script_job(sj_job(host, script, ["x"], .Hud), .None, || true, { _text => sj_count(mut calls) })
         assert calls == 0u64
         match done.change {
             .Unchanged => {}
@@ -108,11 +108,11 @@ test "script job stale automatic inline reports changed subtitle and replacement
         let dir: str = std.r#test.TempDir.path(td)
         let text: str = "# @sigil.title Auto\n# @sigil.mode inline\necho one\n"
         let path: str = write_script(dir, "auto", text, 493u32)?
-        let .Some(script) = read_script(path.clone()) else { assert false }
+        let .Some(script) = read_script(path) else { assert false }
         assert script.header.mode == .Inline
         let _rewritten: str = write_script(dir, "auto", "# @sigil.title Auto\n# @sigil.mode inline\necho two\n", 493u32)?
         let .Some(host) = sj_host() else { assert false }
-        let done = execute_script_job(sj_job(host, script, [], .Inline), || false, { _text => true })
+        let done = execute_script_job(sj_job(host, script, [], .Inline), .None, || false, { _text => true })
         match done.change {
             .Replacement(f) => assert f.header.mode == .Inline,
             _ => assert false,
@@ -130,13 +130,98 @@ test "script job ineligible automatic target never spawns" {
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
         let path: str = write_script(dir, "demo", "# @sigil.title Demo\necho hi\n", 493u32)?
-        let .Some(script) = read_script(path.clone()) else { assert false }
+        let .Some(script) = read_script(path) else { assert false }
         let .Some(host) = sj_host() else { assert false }
-        let done = execute_script_job(sj_job(host, script, [], .Inline), || false, { _text => true })
+        let done = execute_script_job(sj_job(host, script, [], .Inline), .None, || false, { _text => true })
         match done.change {
             .Unchanged => {}
             _ => assert false,
         }
         assert sj_hud_text(done.result) == "Script failed: cancelled"
+    }
+}
+
+priv fn sj_marked_home(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home: str = std.path.join(root, name)
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.Fs.write(std.path.join(home, ".sigil-fixture"), std.bytes.of_str(""))?
+    home
+}
+
+test "script job sibling decoy outside marked home is missing and changed without spawn" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("sigil-script-job-decoy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        let evil_dir: str = std.path.join(std.path.join(root, "home-evil"), "scripts")
+        std.sys.Fs.make_dir_all(evil_dir)?
+        let evil: str = write_script(evil_dir, "evil", "# @sigil.title Evil
+echo e
+", 493u32)?
+        let .Some(script) = read_script(evil) else { assert false }
+        let .Some(host) = sj_host() else { assert false }
+        let calls: u64 = 0
+        let done = execute_script_job(sj_job(host, script, [], .Hud), .Some(home), || false, { _text => sj_count(mut calls) })
+        assert calls == 0u64
+        match done.change {
+            .Missing => {}
+            _ => assert false,
+        }
+        assert done.path == evil
+        assert sj_hud_text(done.result) == sigil_scripts.CHANGED
+    }
+}
+
+test "script job cwd outside marked home refuses without spawn or progress" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("sigil-script-job-cwdout")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        let inside_dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(inside_dir)?
+        let outside: str = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        let text: str = "# @sigil.title Demo
+# @sigil.currentDirectoryPath $outside
+echo hi
+"
+        let path: str = write_script(inside_dir, "demo", text, 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let .Some(host) = sj_host() else { assert false }
+        let calls: u64 = 0
+        let done = execute_script_job(sj_job(host, script, [], .Hud), .Some(home), || false, { _text => sj_count(mut calls) })
+        assert calls == 0u64
+        match done.change {
+            .Unchanged => {}
+            _ => assert false,
+        }
+        assert sj_hud_text(done.result) == sigil_scripts.CHANGED
+    }
+}
+
+test "script job removed marker closes scope as missing without spawn" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("sigil-script-job-marker")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        let inside_dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(inside_dir)?
+        let path: str = write_script(inside_dir, "demo", "# @sigil.title Demo
+echo hi
+", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        std.sys.Fs.remove(std.path.join(home, ".sigil-fixture"))?
+        let .Some(host) = sj_host() else { assert false }
+        let calls: u64 = 0
+        let done = execute_script_job(sj_job(host, script, [], .Hud), .Some(home), || false, { _text => sj_count(mut calls) })
+        assert calls == 0u64
+        match done.change {
+            .Missing => {}
+            _ => assert false,
+        }
+        assert sj_hud_text(done.result) == sigil_scripts.CHANGED
     }
 }

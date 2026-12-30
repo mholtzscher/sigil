@@ -16,6 +16,14 @@ namespace sigil
 // never re-appended) and supplied as the final text only when
 // the finish snapshot comes back clean. Owned arguments are
 // zeroized on every path.
+//
+// The home scope is checked before the re-read and again (path
+// and computed cwd) immediately before spawning. .None is
+// explicitly trusted (tests and isolated TempDirs); live DEV
+// callers must pass .Some(marked_home), whose .sigil-fixture
+// marker gates the scope and which also supplies HOME for cwd
+// expansion. An escaping path reports Missing + CHANGED; an
+// escaping cwd refuses with CHANGED and no extra path disclosed.
 
 @derive(Copy, Eq)
 pub enum ScriptTarget {
@@ -52,7 +60,7 @@ pub struct ScriptJobCompletion {
 
 priv const SCR_JOB_TIMEOUT_NS: u64 = 60000000000u64
 
-priv fn execute_script_job(move job: ScriptJob, cancelled: () -> bool, on_progress: |str| -> bool) -> ScriptJobCompletion needs { std.sys.Fs, std.os.Libc, sigil_host.DigestNative, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env } {
+priv fn execute_script_job(move job: ScriptJob, home: Option<str>, cancelled: () -> bool, on_progress: |str| -> bool) -> ScriptJobCompletion needs { std.sys.Fs, std.os.Libc, sigil_host.DigestNative, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env } {
     let start_ns: u64 = std.sys.Clock.now()
     let path: str = job.script.path.clone()
     let automatic: bool = job.target is .Inline
@@ -63,6 +71,10 @@ priv fn execute_script_job(move job: ScriptJob, cancelled: () -> bool, on_progre
     let undelivered: Option<str> = .None
     if cancelled() {
         failure = "cancelled"
+    }
+    if failure.is_empty() && !script_path_allowed(home, path) {
+        change = .Missing
+        failure = sigil_scripts.CHANGED
     }
     if failure.is_empty() {
         match read_script(path) {
@@ -84,9 +96,21 @@ priv fn execute_script_job(move job: ScriptJob, cancelled: () -> bool, on_progre
     if failure.is_empty() && cancelled() {
         failure = "cancelled"
     }
+    let cwd: str = ""
     if failure.is_empty() {
-        let home: Option<str> = std.sys.Env.var("HOME")
-        let cwd: str = sigil_scripts.working_dir(path, job.script.header.cwd, home)
+        let expand_home: Option<str> = match home {
+            .Some(h) => .Some(h.clone()),
+            .None => std.sys.Env.var("HOME"),
+        }
+        cwd = sigil_scripts.working_dir(path, job.script.header.cwd, expand_home)
+        if !script_path_allowed(home, path) {
+            change = .Missing
+            failure = sigil_scripts.CHANGED
+        } else if !script_path_allowed(home, cwd) {
+            failure = sigil_scripts.CHANGED
+        }
+    }
+    if failure.is_empty() {
         status = run_script_child(path, job.args.view_of(), cwd, SCR_JOB_TIMEOUT_NS, cancelled, { is_err, chunk =>
             let now_ns: u64 = std.sys.Clock.now()
             if sigil_scripts.RunOutput.append(mut out, is_err, chunk, now_ns) {
@@ -104,13 +128,15 @@ priv fn execute_script_job(move job: ScriptJob, cancelled: () -> bool, on_progre
     }
     job.args.clear()
     let duration_ns: u64 = std.sys.Clock.now().saturating_sub(start_ns)
-    let finished: sigil_scripts.ScriptResult = sigil_scripts.RunOutput.finish(move out, path, status, duration_ns)
-    let result: sigil_scripts.ScriptResult = match move finished {
-        .Detail { text: .None, metadata: md, hud: hd } => match undelivered {
-            .Some(t) => sigil_scripts.ScriptResult.Detail { text: .Some(t), metadata: md, hud: hd },
-            .None => sigil_scripts.ScriptResult.Detail { text: .None, metadata: md, hud: hd },
-        },
-        other => other,
+    let result: sigil_scripts.ScriptResult = sigil_scripts.RunOutput.finish(move out, path, status, duration_ns)
+    match move result {
+        .Detail { text: .None, metadata: md, hud: hd } => {
+            result = match undelivered {
+                .Some(t) => sigil_scripts.ScriptResult.Detail { text: .Some(t), metadata: md, hud: hd },
+                .None => sigil_scripts.ScriptResult.Detail { text: .None, metadata: md, hud: hd },
+            }
+        }
+        other => result = other,
     }
     ScriptJobCompletion { host: job.host.clone(), id: job.id, revision: job.revision, path: path, target: job.target, result: result, change: change }
 }
