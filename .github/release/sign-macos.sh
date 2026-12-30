@@ -75,11 +75,20 @@ codesign --verify --strict "$app" || fail 'Existing app signature does not pass 
 [[ -n ${APPLE_API_KEY_ID:-} ]] || fail 'Missing APPLE_API_KEY_ID'
 [[ -n ${APPLE_API_ISSUER_ID:-} ]] || fail 'Missing APPLE_API_ISSUER_ID'
 
-kc="$work/signing.keychain"
+# codesign needs the keychain in the user search list even with --keychain.
+existing_search_list=$(security list-keychains -d user) || fail 'Failed to list the user keychain search list'
+kc="$work/signing.keychain-db"
+search_list=("$kc")
+while read -r entry; do
+  [[ -n $entry ]] || continue
+  [[ $entry == \"*\" ]] || fail 'Unexpected user keychain search list output'
+  search_list+=("${entry:1:${#entry}-2}")
+done <<< "$existing_search_list"
 kc_pw=$(uuidgen)
 security create-keychain -p "$kc_pw" "$kc"
 security set-keychain-settings -lut 3600 "$kc"
 security unlock-keychain -p "$kc_pw" "$kc"
+security list-keychains -d user -s "${search_list[@]}" || fail 'Failed to add the temporary keychain to the user keychain search list'
 printf '%s\n' "$APPLE_API_KEY" > "$work/api-key.p8"
 printf '%s' "$APPLE_CERTIFICATE_P12" | tr -d '[:space:]' | openssl base64 -d -A > "$work/cert.p12" || fail 'Could not decode APPLE_CERTIFICATE_P12'
 security import "$work/cert.p12" -k "$kc" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
@@ -91,6 +100,10 @@ matches=$(security find-identity -v -p codesigning "$kc" | grep -E "$identity_pa
 identity_count=$(printf '%s\n' "$matches" | awk 'NF{n++} END{print n+0}')
 [[ $identity_count == 1 ]] || fail 'Expected exactly one Developer ID Application identity for APPLE_TEAM_ID'
 identity=$(printf '%s\n' "$matches" | awk '{print $2}')
+
+visible_identities=$(security find-identity -v -p codesigning) || fail 'Failed to list signing identities in the user keychain search list'
+grep -E "^[[:space:]]*[0-9]+\)[[:space:]]+${identity}[[:space:]]" <<<"$visible_identities" >/dev/null || \
+  fail 'Selected Developer ID identity not found in the user keychain search list'
 
 codesign --force --options runtime --timestamp --entitlements "$entitlements_file" --keychain "$kc" --sign "$identity" "$app" || fail 'Failed to sign app with codesign'
 
