@@ -452,7 +452,7 @@ test "worker leaves an unmarked HOME untouched" {
 }
 
 test "quit recording is skipped only for the sigil owner" {
-    let items: Vec<sigil_core.launcher.Item> = sigil_items(false, .Unsupported)
+    let items: Vec<sigil_core.launcher.Item> = sigil_items(false, .Unsupported, false, .None)
     let quit_hit: sigil_core.launcher.Hit = sigil_core.launcher.Hit.new(items[1].clone())
     assert record_request(quit_hit, .Plugin("\0sigil/quit"), "exit", false).is_none()
     let other: sigil_core.launcher.Hit = zal_hit("/Applications/Zalpha.app", "Zalpha")
@@ -781,6 +781,102 @@ test "worker calendar toggle and panel shown each ack exactly once" {
                     _ => assert false,
                 }
             }
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "worker SetUpdates pins restart on empty searches through streamer and login republishes" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg-data")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "/xdg-dirs")
+        seed_worker_app("Foo")?
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "check", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.is_empty()
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Foo", "Quit Sigil", "Settings", "Turn Streamer Mode On"]
+            let _c1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetUpdates { enabled: true, offer: .Some(UpdateOffer.Staged { version: "1.2.3", staged: "/secret/stage-a" }) })
+            let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 3u64, query: "", on_show: false })
+            match worker_recv(replies) {
+                .Some(.Results { generation, hits, .. }) => {
+                    assert generation == 3u64
+                    assert hits[0u64].item.id == sigil_core.launcher.ItemRef.new("sigil", "update/restart")
+                    assert hits[0u64].item.title == "Restart to Update Sigil (v1.2.3)"
+                    assert hits[0u64].item.attention == .Some(.Important)
+                    assert hits[0u64].stratum == .Normal
+                    assert hits[0u64].score == i64.MAX
+                    let restart_count: u64 = 0u64
+                    let check_seen: bool = false
+                    for h in hits.view_of() {
+                        if h.item.id == sigil_core.launcher.ItemRef.new("sigil", "update/restart") {
+                            restart_count += 1u64
+                        }
+                        if h.item.title == "Check for Updates" {
+                            check_seen = true
+                        }
+                    }
+                    assert restart_count == 1u64
+                    assert check_seen
+                }
+                _ => assert false
+            }
+            let _s4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 4u64, query: "  ", on_show: false })
+            let whitespace = worker_describe(worker_recv(replies))
+            assert whitespace.0 == 4u64
+            assert whitespace.1[0u64] == "Restart to Update Sigil (v1.2.3)"
+            let _s5: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 5u64, query: "quit", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Quit Sigil"]
+            let _c2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetStreamer { on: true })
+            let _s6: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 6u64, query: "", on_show: false })
+            let streamed = worker_describe(worker_recv(replies))
+            assert streamed.0 == 6u64
+            assert streamed.1[0u64] == "Restart to Update Sigil (v1.2.3)"
+            assert streamed.1.contains("Turn Streamer Mode Off")
+            assert streamed.1.contains("Check for Updates")
+            let _c3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetLogin { state: .Disabled })
+            let _s7: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 7u64, query: "", on_show: false })
+            let logged = worker_describe(worker_recv(replies))
+            assert logged.0 == 7u64
+            assert logged.1[0u64] == "Restart to Update Sigil (v1.2.3)"
+            assert logged.1.contains("Turn Launch at Login On")
+            let _c4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetUpdates { enabled: true, offer: .Some(UpdateOffer.Staged { version: "1.2.3", staged: "/secret/stage-a" }) })
+            let _s8: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 8u64, query: "", on_show: false })
+            let duplicated = worker_describe(worker_recv(replies))
+            assert duplicated.0 == 8u64
+            let restart_count2: u64 = 0u64
+            for t in duplicated.1.view_of() {
+                if t == "Restart to Update Sigil (v1.2.3)" {
+                    restart_count2 += 1u64
+                }
+            }
+            assert restart_count2 == 1u64
+            let _c5: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetUpdates { enabled: true, offer: .Some(UpdateOffer.Available { version: "1.2.3", notes_url: "https://example.com/notes", published_at: "2026-12-19" }) })
+            let _s9: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 9u64, query: "", on_show: false })
+            let available = worker_describe(worker_recv(replies))
+            assert available.0 == 9u64
+            assert available.1[0u64] == "Check for Updates"
+            assert available.1.contains("Download Sigil v1.2.3")
+            assert !available.1.contains("Restart to Update Sigil (v1.2.3)")
+            let _s10: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 10u64, query: "download", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Download Sigil v1.2.3"]
+            let _c6: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetUpdates { enabled: false, offer: .Some(UpdateOffer.Staged { version: "1.2.3", staged: "/secret/stage-a" }) })
+            let _s11: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 11u64, query: "check", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.is_empty()
+            let _s12: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 12u64, query: "", on_show: false })
+            assert worker_describe(worker_recv(replies)).1 == ["Foo", "Quit Sigil", "Settings", "Turn Launch at Login On", "Turn Streamer Mode Off"]
             assert worker_no_extra(replies)
             let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
             std.tasks.Task.join_ok(move worker)

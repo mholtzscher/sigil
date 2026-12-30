@@ -7,6 +7,7 @@ priv enum WorkerRequest {
     Search { generation: u64, query: str, on_show: bool }
     Record { id: sigil_core.launcher.ItemRef, policy: sigil_core.launcher.Recording }
     SetStreamer { on: bool }
+    SetUpdates { enabled: bool, offer: Option<UpdateOffer> }
     SetApps { enabled: bool }
     SetProvider { provider: ProviderId, enabled: bool, restart: bool }
     SetCalendar { enabled: bool }
@@ -345,7 +346,9 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
     // which replaces it after a successful store open.
     let _history_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_clipboard.manifest(), false)
     let login_state: LoginState = .Unsupported
-    worker_publish(mut reg, sigil_host, sigil_items(streamer, login_state))
+    let updates_enabled: bool = false
+    let updates_offer: Option<SigilUpdateOffer> = .None
+    worker_publish(mut reg, sigil_host, sigil_items(streamer, login_state, updates_enabled, updates_offer))
     match sigil_host {
         .Some(h) => {
             let _ready: bool = sigil_core.launcher.Registry.ready(mut reg, h)
@@ -410,7 +413,18 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                 // No reply: the UI refreshes through the same FIFO,
                 // so an explicit change never steals a search count.
                 streamer = on
-                worker_publish(mut reg, sigil_host, sigil_items(on, login_state))
+                worker_publish(mut reg, sigil_host, sigil_items(on, login_state, updates_enabled, updates_offer))
+            }
+            .SetUpdates { enabled, offer } => {
+                // Silent in FIFO order like SetStreamer, never acked:
+                // retain only display data (the staged path stays in
+                // the coordinator) and republish the sigil slot.
+                updates_enabled = enabled
+                updates_offer = match move offer {
+                    .Some(o) => .Some(SigilUpdateOffer.from_offer(move o))
+                    .None => .None
+                }
+                worker_publish(mut reg, sigil_host, sigil_items(streamer, login_state, updates_enabled, updates_offer))
             }
             .SetApps { enabled } => {
                 // Exactly one ack per request: retired carries the
@@ -659,12 +673,12 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                 // One ack always, replying on the DevtoolsReadDone
                 // fields derived from the ticket alone. Only the
                 // exact Ready DevTools host carrying the enabled
-                // message command, in a marked profile, may read;
+                // message command, in a session home, may read;
                 // any mismatch is one None reply and no clipboard
                 // access at all. explicit_message_text applies
                 // the 4 MiB armored bound (never the 1 MiB reads).
                 let host: sigil_core.launcher.Host = ticket.host.clone()
-                let ready: bool = sigil_core.launcher.Host.plugin(host) == sigil_devtools.ID && sigil_core.launcher.Registry.command_routable(reg, host, sigil_devtools.Tool.id(.Message)) && profile_home().is_some()
+                let ready: bool = sigil_core.launcher.Host.plugin(host) == sigil_devtools.ID && sigil_core.launcher.Registry.command_routable(reg, host, sigil_devtools.Tool.id(.Message)) && session_home().is_some()
                 let text: Option<str> = if ready {
                     message_clipboard_text(clipboard_revision)
                 } else {
@@ -869,7 +883,7 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                 // the toggle and login rows always move together.
                 if state != login_state {
                     login_state = state
-                    worker_publish(mut reg, sigil_host, sigil_items(streamer, state))
+                    worker_publish(mut reg, sigil_host, sigil_items(streamer, state, updates_enabled, updates_offer))
                 }
             }
             .Search { generation, query, on_show } => {
@@ -910,6 +924,16 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                 let stepped3: (Option<sigil_store.History>, Vec<sigil_core.launcher.Hit>) = rank_with_hist(move hist, catalog.view_of(), provider_suggestions.view_of(), query, wall_secs())
                 hist = stepped3.0
                 let hits: Vec<sigil_core.launcher.Hit> = stepped3.1
+                // Pin a staged restart exactly once at the front for
+                // empty (incl. whitespace-only) queries; typed
+                // queries rank it normally. The calendar prefix is
+                // applied above these hits by the launcher.
+                if parsed_query.is_empty() && updates_enabled {
+                    match updates_offer {
+                        .Some(.Staged { version }) => hits = pin_restart_update(move hits, version),
+                        _ => {}
+                    }
+                }
                 let quicklinks_id: Option<(sigil_core.launcher.Host, u64)> = match quicklinks_session {
                     .Some(s) => if sigil_core.launcher.Registry.is_ready(reg, s.host) {
                         .Some((s.host.clone(), s.catalog.revision))

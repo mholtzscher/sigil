@@ -1,17 +1,79 @@
 namespace sigil
 
 // The sigil plugin's own root items and manifest, ported from
-// shell/src/streamer.rs (publish_sigil/toggle_item/Manifest) minus
-// the update and login rows, which are not fabricated here.
+// shell/src/streamer.rs (publish_sigil/toggle_item/Manifest) and
+// shell/src/update/app.rs (append_items/ready_item).
 
 /// Reserved payload intercepted by the shell before plugin dispatch
 /// (Quit Sigil). Kept in step with sigil_core.launcher.recording.
 priv const QUIT_PAYLOAD: str = "\0sigil/quit"
+priv const UPDATE_CHECK_PAYLOAD: str = "\0sigil/update/check"
+priv const UPDATE_RESTART_PAYLOAD: str = "\0sigil/update/restart"
+
+/// Public display data for one update offer. The staged install
+/// path never crosses into the catalog: only the version (and, for
+/// an available release, its notes URL and publish date) is kept.
+@derive(Eq)
+pub enum SigilUpdateOffer {
+    Staged { version: str }
+    Available { version: str, notes_url: str, published_at: str }
+}
+
+pub fn SigilUpdateOffer.from_offer(move offer: UpdateOffer) -> SigilUpdateOffer {
+    match move offer {
+        .Staged { version, .. } => SigilUpdateOffer.Staged { version: version }
+        .Available { version, notes_url, published_at } => SigilUpdateOffer.Available { version: version, notes_url: notes_url, published_at: published_at }
+    }
+}
+
+/// The pinned restart row for a staged update (Rune's ready_item).
+/// Shared by the sigil catalog and the update-ready fixture.
+pub fn restart_update_item(version: str) -> sigil_core.launcher.Item {
+    let title: str = "Restart to Update Sigil (v$version)"
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("sigil", "update/restart"),
+        title,
+        sigil_core.launcher.Action.new(title, .Plugin(UPDATE_RESTART_PAYLOAD.clone())),
+    )
+    item.attention = .Some(.Important)
+    item
+}
+
+/// Pin the staged restart exactly once at the front of ranked
+/// hits (Normal stratum, maximum score), retaining in place and
+/// consuming the hits by move: no hit is cloned.
+pub fn pin_restart_update(move hits: Vec<sigil_core.launcher.Hit>, version: str) -> Vec<sigil_core.launcher.Hit> {
+    hits.retain({ h => !(h.item.id.plugin == "sigil" && h.item.id.key == "update/restart") })
+    let pinned: Vec<sigil_core.launcher.Hit> = [sigil_core.launcher.Hit { item: restart_update_item(version), stratum: .Normal, score: i64.MAX }]
+    pinned.append_move(move hits)
+    pinned
+}
+
+priv fn check_update_item() -> sigil_core.launcher.Item {
+    sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("sigil", "update/check"),
+        "Check for Updates",
+        sigil_core.launcher.Action.new("Check for Updates", .Plugin(UPDATE_CHECK_PAYLOAD.clone())),
+    )
+}
+
+priv fn download_update_item(version: str, notes_url: str, published_at: str) -> sigil_core.launcher.Item {
+    let title: str = "Download Sigil v$version"
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("sigil", "update/download"),
+        title,
+        sigil_core.launcher.Action.new(title, .Effect(.OpenUrl(notes_url.clone()))),
+    )
+    item.subtitle = .Some(published_at.clone())
+    item
+}
 
 /// The full sigil slot in Rune publish order: streamer toggle,
-/// launch-at-login row (when supported), then Quit. This is the
-/// single construction path for every sigil catalog republish.
-pub fn sigil_items(streamer: bool, login: LoginState) -> Vec<sigil_core.launcher.Item> {
+/// update rows (when updates are enabled: the manual check plus
+/// the staged restart or available download), launch-at-login row
+/// (when supported), then Quit. This is the single construction
+/// path for every sigil catalog republish.
+pub fn sigil_items(streamer: bool, login: LoginState, updates_enabled: bool, offer: Option<SigilUpdateOffer>) -> Vec<sigil_core.launcher.Item> {
     let title: str = if streamer { "Turn Streamer Mode Off" } else { "Turn Streamer Mode On" }
     let toggle: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
         sigil_core.launcher.ItemRef.new("sigil", "streamer"),
@@ -27,6 +89,14 @@ pub fn sigil_items(streamer: bool, login: LoginState) -> Vec<sigil_core.launcher
     )
     quit.keywords = ["exit"]
     let items: Vec<sigil_core.launcher.Item> = [toggle]
+    if updates_enabled {
+        items.push(check_update_item())
+        match offer {
+            .Some(.Staged { version }) => items.push(restart_update_item(version))
+            .Some(.Available { version, notes_url, published_at }) => items.push(download_update_item(version, notes_url, published_at))
+            .None => {}
+        }
+    }
     match login_item(login) {
         .Some(row) => items.push(row)
         .None => {}
