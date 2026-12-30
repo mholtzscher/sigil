@@ -224,3 +224,162 @@ fn blood_driver_actions_scenarios() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ClipboardStepOut {
+    #[serde(default)]
+    outcome: String,
+    #[serde(default)]
+    posts: u64,
+    #[serde(default)]
+    prompts: u64,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    ticket: bool,
+    #[serde(default)]
+    due_ns: u64,
+    #[serde(default)]
+    pid: i32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ClipboardOut {
+    #[serde(default)]
+    steps: Vec<ClipboardStepOut>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+// Stateful clipboard scenarios over the real Panel executor:
+// capture/frontmost/change/trust/paste/copy/fire steps against the
+// fake layer, asserting only on actual posts, prompts, revision,
+// and ticket state reported per step (no mirrored executor logic).
+// Stateful clipboard scenarios over the real Panel executor. Every
+// run starts capture+paste, applies generated intervening changes
+// (focus, external revision, trust, copy, recapture, early fires),
+// then fires at/after the due time. Assertions are on actual
+// posts/prompts/revision/ticket only: a clean ticket at/after due
+// MUST post exactly once (an always-false post fails), and any
+// blocker since the posted paste must prevent it.
+#[tear_pbt::test]
+fn blood_driver_clipboard_scenarios() {
+    property(
+        gens::vec(gens::usize_range(0..=11usize), 0..=8usize),
+        |_cx, middle: Vec<usize>| {
+            let mut codes: Vec<usize> = vec![0, 7];
+            codes.extend(middle.iter().copied());
+            codes.push(10);
+            let steps: Vec<Value> = codes
+                .iter()
+                .map(|c| match c {
+                    0 => serde_json::json!({ "op": "capture" }),
+                    1 => serde_json::json!({ "op": "frontmost", "pid": 4242 }),
+                    2 => serde_json::json!({ "op": "frontmost", "pid": 9999 }),
+                    3 => serde_json::json!({ "op": "change", "value": 77 }),
+                    4 => serde_json::json!({ "op": "change", "value": 78 }),
+                    5 => serde_json::json!({ "op": "trust", "value": 1 }),
+                    6 => serde_json::json!({ "op": "trust", "value": 0 }),
+                    7 => serde_json::json!({ "op": "paste" }),
+                    8 => serde_json::json!({ "op": "copy" }),
+                    9 => serde_json::json!({ "op": "fire", "value": 30_000_000u64 }),
+                    10 => serde_json::json!({ "op": "fire", "value": 70_000_000u64 }),
+                    _ => serde_json::json!({ "op": "capture" }),
+                })
+                .collect();
+            let mut d = Driver::open().expect("open driver");
+            let out: ClipboardOut = d
+                .request(serde_json::json!({
+                    "event": "clipboard",
+                    "now_ns": BASE_NS,
+                    "clipboard_steps": steps,
+                }))
+                .expect("clipboard request");
+            assert_eq!(out.error, None);
+            assert_eq!(out.steps.len(), codes.len());
+            assert_eq!(out.steps[1].outcome, "posted", "prefix paste must ticket");
+            let mut clock: u64 = BASE_NS;
+            let mut posts_so_far: u64 = 0;
+            let mut paste_count: u64 = 0;
+            let mut scripted_pid: i32 = 4242;
+            let mut scripted_change: u64 = 77;
+            let mut scripted_trust = true;
+            let mut ticket_pid: i32 = 0;
+            for (i, step) in out.steps.iter().enumerate() {
+                let op = codes[i];
+                assert!(step.prompts <= 1, "prompt-once violated at step {i}");
+                assert!(
+                    step.revision == 0 || step.revision == 77,
+                    "unexpected revision at step {i}"
+                );
+                assert!(step.posts >= posts_so_far, "posts regressed at step {i}");
+                match op {
+                    2 => scripted_pid = 9999,
+                    1 => scripted_pid = 4242,
+                    4 => scripted_change = 78,
+                    3 => scripted_change = 77,
+                    6 => scripted_trust = false,
+                    5 => scripted_trust = true,
+                    _ => {}
+                }
+                if op == 7 {
+                    paste_count += 1;
+                    if step.outcome == "posted" {
+                        assert!(step.ticket, "posted paste must leave a ticket at step {i}");
+                        ticket_pid = step.pid;
+                        scripted_change = 77;
+                    } else {
+                        assert!(
+                            !step.ticket,
+                            "refused paste must clear the prior ticket at step {i}"
+                        );
+                    }
+                }
+                if (9..=10).contains(&op) {
+                    clock += if op == 9 { 30_000_000 } else { 70_000_000 };
+                    let prev = &out.steps[i - 1];
+                    let due_reached = prev.ticket && clock >= prev.due_ns;
+                    let blocked =
+                        scripted_pid != ticket_pid || scripted_change != 77 || !scripted_trust;
+                    if due_reached && !blocked {
+                        assert_eq!(
+                            step.posts,
+                            posts_so_far + 1,
+                            "clean ticket at due must post exactly once at step {i}"
+                        );
+                    } else {
+                        assert_eq!(
+                            step.posts, posts_so_far,
+                            "posts unchanged when not due, no ticket, or blocked at step {i}"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        step.posts, posts_so_far,
+                        "post only on fire steps at step {i}"
+                    );
+                }
+                assert!(
+                    step.posts <= paste_count,
+                    "posts cannot exceed pastes at step {i}"
+                );
+                if op == 0 || op == 8 || op == 11 {
+                    assert!(
+                        !step.ticket,
+                        "capture/copy must leave no ticket at step {i}"
+                    );
+                }
+                if step.ticket {
+                    assert!(
+                        step.due_ns >= BASE_NS,
+                        "ticket due before base clock at step {i}"
+                    );
+                }
+                posts_so_far = step.posts;
+            }
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
