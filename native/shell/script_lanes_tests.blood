@@ -209,3 +209,48 @@ test "script lanes exec markerless profile replies failed without running" {
         sl_finish(move gate, move reqs, move req_sink, move jobs, move job_sink, move events, move ev_sink)
     }
 }
+
+test "release scan lane uses session home for configured outside dir" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.FsSys, sigil_host.DigestNative, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("sigil-script-lanes-release")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = std.path.join(root, "home")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Env.Test.set("HOME", home)
+        let outside: str = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        let _demo: str = write_script(outside, "demo", "# @sigil.title Demo\necho hi\n", 493u32)?
+        let .Some(host) = sj_host() else { assert false }
+        let gate = script_host_gate(.Some(host.clone()))
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let events: std.sync.Channel<ScriptEvent> = std.sync.Channel.new(16u64)
+        let ev_sink: std.sync.Sink<ScriptEvent> = events.sink()
+        scope {
+            let worker = fork { script_scan_loop(reqs, ev_sink, gate) }
+            let _s1: Result<(), std.sync.SendError<ScriptLaneRequest>> = req_sink.send(.Scan { host: host.clone(), dirs: [outside.clone()] })
+            match sl_recv(events) {
+                .Some(.Scan { scripts, .. }) => {
+                    if RELEASE_BUILD {
+                        assert scripts.len() == 1u64
+                        assert scripts[0].header.title == "Demo"
+                    } else {
+                        assert false
+                    }
+                }
+                .Some(.ProfileUnavailable(h)) => {
+                    assert h == host
+                    assert !RELEASE_BUILD
+                }
+                _ => assert false,
+            }
+            std.sync.Sink.close(req_sink)
+            std.tasks.Task.join_ok(move worker)
+            assert sl_no_event_now(events)
+        }
+        sl_finish(move gate, move reqs, move req_sink, move jobs, move job_sink, move events, move ev_sink)
+    }
+}
