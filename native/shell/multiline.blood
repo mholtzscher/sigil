@@ -1,0 +1,181 @@
+namespace sigil
+
+// Controlled multiline editing over stock single-line text_fields:
+// the Form in the frame layout is the only text state. Each
+// logical line renders as one stock field inside a windowed
+// column (at most three lines around the focused line, so
+// unbounded text never renders unbounded rows); the semantic
+// cursor stays in whole-text scalar offsets (FormCursor) and
+// every stock FieldChange is converted back to a MaskChange in
+// that space. No mirror text state.
+
+/// Visible lines rendered by draw_form_multiline.
+priv const MULTILINE_WINDOW: u64 = 4u64
+
+/// Stable id of one logical line's field, under the form field
+/// container for (frame, index).
+pub fn multiline_line_id(frame_id: u64, index: u64, line: u64) -> ui.Id {
+    let _fid: u64 = frame_id
+    ui.key("panel").child("base").child("form").child("form-scroll").child("form-fields").child("field-${index}").child("field").child("line-${line}")
+}
+
+/// Secure (streamer-masked) lines use distinct identities from plain
+/// lines (see query_secure_id in view.blood).
+pub fn multiline_secure_line_id(frame_id: u64, index: u64, line: u64) -> ui.Id {
+    let _fid: u64 = frame_id
+    ui.key("panel").child("base").child("form").child("form-scroll").child("form-fields").child("field-${index}").child("field").child("line-secure-${line}")
+}
+
+priv fn ml_clamp(v: u64, max: u64) -> u64 {
+    if v > max { max } else { v }
+}
+
+priv fn ml_scalar_at_byte(line: str, byte: u64) -> u64 {
+    let at: u64 = 0u64
+    let seen: u64 = 0u64
+    while at < byte && at < line.len() {
+        let n: u64 = std.text.decode_char(line, at).len
+        if n == 0u64 || at + n > byte {
+            break
+        }
+        at += n
+        seen += 1u64
+    }
+    seen
+}
+
+priv fn ml_line_starts(lines: [str]) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    let at: u64 = 0u64
+    for line in lines {
+        starts.push(at)
+        at += scalar_count(line) + 1u64
+    }
+    starts
+}
+
+priv fn ml_focused_line(starts: [u64], caret: u64) -> u64 {
+    let line: u64 = 0u64
+    for i in 0..starts.len() {
+        if starts[i] <= caret {
+            line = i
+        }
+    }
+    line
+}
+
+priv fn ml_local_scalar(byte: u64, secure: bool, line_shown: str, line_scalars: u64) -> u64 {
+    if secure {
+        ml_clamp(byte / 3u64, line_scalars)
+    } else {
+        ml_clamp(ml_scalar_at_byte(line_shown, byte), line_scalars)
+    }
+}
+
+/// Converts one stock line-field change into a whole-text scalar
+/// MaskChange. Positions in the change are byte offsets in the
+/// shown line (bullets when secure); the result is offset by the
+/// line's scalar start in the whole text. Paste text is carried
+/// unmodified, newlines included. Undo/Redo degrade to a Select
+/// of the mapped selection (never a text restore of bullets).
+pub fn multiline_change(frame_id: u64, line_start: u64, line_shown: str, secure: bool, change: ui.FieldChange) -> Option<MaskChange> {
+    let line_scalars: u64 = scalar_count(line_shown)
+    let anchor: u64 = line_start + ml_local_scalar(change.selection.anchor, secure, line_shown, line_scalars)
+    let caret: u64 = line_start + ml_local_scalar(change.selection.caret, secure, line_shown, line_scalars)
+    let op: MaskOp = match change.operation {
+        .Select => .Select
+        .Type => .Type
+        .Commit => .Type
+        .Paste => .Type
+        .Backspace => .Backspace
+        .ForwardDelete => .ForwardDelete
+        .Cut => .Cut
+        .Undo => .Select
+        .Redo => .Select
+    }
+    let text: str = match op {
+        .Type => change.text.clone()
+        _ => ""
+    }
+    .Some(MaskChange { frame_id: frame_id, basis: change.basis, op: op, anchor: anchor, caret: caret, text: text })
+}
+
+/// Draws one Multiline field as bounded window of stock
+/// single-line fields, one per visible logical line. Only the
+/// focused line carries the semantic selection (mapped whole-text
+/// scalar offsets to line-local bytes); Enter inserts a newline
+/// through the normal form Enter path exactly once, Cmd+Enter
+/// submits, and Up/Down move to the adjacent line preserving the
+/// scalar column via a Select change. Secure mode renders bullet
+/// fields; plaintext never enters a shown line.
+pub fn draw_form_multiline(frame: Frame, index: u64, field: sigil_core.launcher.Field, secure: bool, focused: bool, theme: Theme, mut v: ui.View<Msg>) {
+    let fid: u64 = frame.id
+    let epoch: u64 = frame.form_epoch
+    let cursor: FormCursor = form_cursor(frame, index, field.value)
+    let lines: Vec<str> = field.value.split("\n")
+    let starts: Vec<u64> = ml_line_starts(lines.view_of())
+    let focused_line: u64 = ml_focused_line(starts.view_of(), cursor.caret)
+    let first: u64 = if focused_line > 0u64 { focused_line - 1u64 } else { 0u64 }
+    let end: u64 = first + MULTILINE_WINDOW
+    if end > lines.len() {
+        end = lines.len()
+    }
+    if focused_line >= end {
+        end = focused_line + 1u64
+    }
+    let plain: ui.Mods = ui.Mods {}
+    let inner_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 0.0, border: .None, radius: 0.0, color: .Some(theme_rgb(theme.colors.text_strong)), caret_ink: .Some(theme_rgb(theme.colors.accent)), font: ui.Font.sized(15.0, ui.FACE_REGULAR), pad: ui.Insets.xy(13.0, 0.0) })
+    let outer_st = form_control_style(theme, field, focused, mut v)
+    v.col("field", ui.Box { style: outer_st, w: .Fill, h: .Fixed(116.0), gap: 2.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+        for n in first..end {
+            let line_text: str = lines[n].clone()
+            let shown: str = if secure { mask_text(scalar_count(line_text)) } else { line_text.clone() }
+            let line_scalars: u64 = scalar_count(line_text)
+            let tf: ui.TextField = ui.TextField { value: shown.clone(), rev: cursor.rev }
+            let is_focused_line: bool = focused && n == focused_line
+            if is_focused_line {
+                let la: u64 = if cursor.anchor >= starts[n] { ml_clamp(cursor.anchor - starts[n], line_scalars) } else { 0u64 }
+                let lc: u64 = if cursor.caret >= starts[n] { ml_clamp(cursor.caret - starts[n], line_scalars) } else { 0u64 }
+                tf.selection.anchor = byte_offset(shown, la)
+                tf.selection.caret = byte_offset(shown, lc)
+            } else {
+                tf.selection.anchor = 0u64
+                tf.selection.caret = 0u64
+            }
+            let start: u64 = starts[n]
+            let shown_c: str = shown.clone()
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed(24.0), font: .Some(ui.Font.sized(15.0, ui.FACE_REGULAR)), style: inner_st }
+            let line_key: str = if secure { "line-secure-${n}" } else { "line-${n}" }
+            v.text_field(line_key, if n == 0u64 { field.label.clone() } else { "" }, tf, spec) { move change =>
+                match multiline_change(fid, start, shown_c.clone(), secure, change) {
+                    .Some(mc) => Msg.Form(fid, epoch, .Change(index, mc)),
+                    .None => Msg.Poll
+                }
+            }
+            guard_secure_composing(mut v, secure)
+            v.on_key(ui.KeyIn.Tab, plain, Msg.Form(fid, epoch, .Tab))
+            v.on_key(ui.KeyIn.Tab, ui.Mods { shift: true }, Msg.Form(fid, epoch, .ShiftTab))
+            v.on_key(ui.KeyIn.Enter, plain, Msg.Form(fid, epoch, .Enter))
+            v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, Msg.Form(fid, epoch, .Submit))
+            if is_focused_line {
+                let col: u64 = cursor.caret - starts[n]
+                let up_target: u64 = if n == 0u64 {
+                    starts[n] + col
+                } else {
+                    starts[n - 1u64] + ml_clamp(col, scalar_count(lines[n - 1u64].clone()))
+                }
+                let down_target: u64 = if n + 1u64 < lines.len() {
+                    starts[n + 1u64] + ml_clamp(col, scalar_count(lines[n + 1u64].clone()))
+                } else {
+                    starts[n] + col
+                }
+                v.on_key(ui.KeyIn.Up, plain, Msg.Form(fid, epoch, .Change(index, MaskChange {
+                    frame_id: fid, basis: .Some(cursor.rev), op: .Select, anchor: up_target, caret: up_target,
+                })))
+                v.on_key(ui.KeyIn.Down, plain, Msg.Form(fid, epoch, .Change(index, MaskChange {
+                    frame_id: fid, basis: .Some(cursor.rev), op: .Select, anchor: down_target, caret: down_target,
+                })))
+            }
+        }
+    }
+}

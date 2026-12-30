@@ -1,0 +1,164 @@
+namespace sigil
+
+// Only the form returned by the view owns field values and errors.
+// Each field has a scalar selection, even when its paint is a bullet mask.
+pub enum FormMsg {
+    FocusField(u64)
+    Tab
+    ShiftTab
+    Edit(u64, str)
+    Change(u64, MaskChange)
+    Left
+    Right
+    Enter
+    Submit
+}
+
+@derive(Copy)
+pub struct FormCursor {
+    pub anchor: u64
+    pub caret: u64
+    pub rev: u64 = 0
+}
+
+priv fn as_form(layout: ViewLayout) -> Option<view sigil_core.launcher.Form> from { layout } {
+    match layout {
+        .Form(f) => .Some(f)
+        _ => .None
+    }
+}
+
+// Match editor state by field identity, never by the previous row number.
+// The layout epoch invalidates queued events even when a new field has
+// the same selection and revision as the one it replaced.
+priv fn sync_form(mut frame: Frame, prior: ViewLayout) {
+    frame.form_epoch += 1
+    frame.form_submit = false
+    let empty: Vec<sigil_core.launcher.Field> = []
+    let old = match as_form(prior) { .Some(f) => f.fields.view_of(), .None => empty.view_of() }
+    let fields = match as_form(frame.layout) { .Some(f) => f.fields.view_of(), .None => empty.view_of() }
+    let cursors: Vec<FormCursor> = []
+    let focus: Option<u64> = if fields.len == 0 { .None } else { .Some(0u64) }
+    let error: Option<u64> = .None
+    for i in 0..fields.len {
+        let field = fields[i]
+        if error.is_none() && field.error.is_some() { error = .Some(i) }
+        let end = scalar_count(field.value)
+        let cursor = FormCursor { anchor: end, caret: end }
+        for j in 0..old.len {
+            if old[j].id != field.id { continue }
+            if frame.form_focus == .Some(j) { focus = .Some(i) }
+            if old[j].value == field.value && j < frame.form_cursors.len() {
+                cursor = frame.form_cursors[j]
+            }
+            break
+        }
+        cursors.push(cursor)
+    }
+    frame.form_focus = if error.is_some() { error } else { focus }
+    frame.form_cursors = move cursors
+}
+
+pub fn Panel.take_form_submit(mut p: Panel, frame_id: u64) -> bool {
+    let .Some(i) = panel_top(p) else { return false }
+    if p.frames[i].id != frame_id { return false }
+    std.mem.replace(mut p.frames[i].form_submit, false)
+}
+
+priv fn form_cycle(mut field: sigil_core.launcher.Field, right: bool) {
+    let .Dropdown(options) = field.kind else { return }
+    let n = options.len()
+    if n == 0 { return }
+    let next = if right { 0u64 } else { n - 1 }
+    for j in 0..n {
+        if options[j].0 == field.value {
+            next = if right { (j + 1) % n } else { (j + n - 1) % n }
+            break
+        }
+    }
+    field.value = options[next].0.clone()
+    field.error = .None
+}
+
+priv fn form_change(mut frame: Frame, mut form: sigil_core.launcher.Form, i: u64, change: MaskChange) {
+    if i >= form.fields.len() || change.frame_id != frame.id { return }
+    match form.fields[i].kind {
+        .Password | .Multiline => {}
+        _ => return
+    }
+    let cursor = frame.form_cursors[i]
+    match change.basis {
+        .Some(rev) => if rev != cursor.rev { return }
+        .None => if cursor.anchor != change.anchor || cursor.caret != change.caret { return }
+    }
+    let edit = apply_mask_change(form.fields[i].value, change)
+    frame.form_focus = .Some(i)
+    frame.form_cursors[i].anchor = edit.anchor
+    frame.form_cursors[i].caret = edit.caret
+    if edit.changed {
+        frame.form_cursors[i].rev += 1
+        form.fields[i].value = edit.text
+        form.fields[i].error = .None
+    }
+}
+
+priv fn form_event(mut frame: Frame, mut form: sigil_core.launcher.Form, move command: FormMsg, streamer: bool) {
+    let n = form.fields.len()
+    let forward = command is .Tab || command is .Right
+    match move command {
+        .FocusField(i) => if i < n { frame.form_focus = .Some(i) }
+        .Tab | .ShiftTab => {
+            let .Some(i) = frame.form_focus else { return }
+            frame.form_focus = .Some(if forward { (i + 1) % n } else { (i + n - 1) % n })
+        }
+        .Edit(i, text) => {
+            if i >= n { return }
+            match form.fields[i].kind {
+                .Text => {}
+                .Multiline => if streamer { return }
+                _ => return
+            }
+            let end = scalar_count(text)
+            frame.form_cursors[i] = FormCursor { anchor: end, caret: end, rev: frame.form_cursors[i].rev + 1 }
+            form.fields[i].value = move text
+            form.fields[i].error = .None
+            frame.form_focus = .Some(i)
+        }
+        .Change(i, change) => form_change(mut frame, mut form, i, change)
+        .Left | .Right => {
+            let .Some(i) = frame.form_focus else { return }
+            form_cycle(mut form.fields[i], forward)
+        }
+        .Enter => {
+            if frame.form_focus is .Some(i) {
+                if form.fields[i].kind is .Multiline {
+                    let c = frame.form_cursors[i]
+                    form_change(mut frame, mut form, i, MaskChange {
+                        frame_id: frame.id, basis: .Some(c.rev), op: .Type,
+                        anchor: c.anchor, caret: c.caret, text: "\n"
+                    })
+                    return
+                }
+                if i + 1 < n {
+                    frame.form_focus = .Some(i + 1)
+                    return
+                }
+            }
+            frame.form_submit = true
+        }
+        .Submit => frame.form_submit = true
+    }
+}
+
+priv fn handle_form(mut p: Panel, id: u64, epoch: u64, move command: FormMsg) {
+    let .Some(i) = panel_top(p) else { return }
+    if p.frames[i].id != id || p.frames[i].form_epoch != epoch { return }
+    let layout = std.mem.replace(mut p.frames[i].layout, .List { headers: [] })
+    p.frames[i].layout = match move layout {
+        .Form(form) => {
+            form_event(mut p.frames[i], mut form, move command, p.streamer)
+            .Form(move form)
+        }
+        other => move other
+    }
+}

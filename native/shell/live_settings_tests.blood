@@ -304,9 +304,10 @@ test "deferred tab refocuses through receive and send" {
         assert s.launcher.focus_args_pending()
         assert s.inline_args.focus() == .Query
         let before: InlineFocus = s.inline_args.focus()
+        let before_id: ui.Id = launcher_focus_id(s)
         receive(mut s, latest, arg_hits())
         assert s.inline_args.focus() == .Arg(0u64)
-        assert refocus_after_receive(mut s, mut r, before)
+        assert refocus_after_receive(mut s, mut r, before, before_id)
         assert !s.refocus_pending
     }
 }
@@ -610,4 +611,186 @@ test "apps failure lands in Settings error" {
         ""
     }
     assert key == "apps"
+}
+priv struct FakeProcessState {
+    pub program: str = ""
+    pub args: Vec<str> = []
+}
+
+priv layer FakeProcess(state: std.sync.Shared<std.sync.Mutex<FakeProcessState>>): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let bad: bool = false
+        for a in cmd.args.view_of() {
+            if a.contains("bad") {
+                bad = true
+            }
+        }
+        std.sync.Shared.with_mutex<FakeProcessState, ()>(state, |mut r: FakeProcessState| {
+            r.program = cmd.program.clone()
+            r.args = cmd.args.clone()
+        })
+        let code: u8 = if bad { 1 } else { 0 }
+        std.sys.Output { status: std.sys.Exit.Code { code }, stdout: "", stderr: "" }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 {
+        1
+    }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() {}
+
+    fn exit(code: u8) {
+        let _ = code
+    }
+}
+
+priv fn fake_process() -> std.sync.Shared<std.sync.Mutex<FakeProcessState>> {
+    std.sync.Shared.new_mutex<FakeProcessState>(FakeProcessState {})
+}
+
+priv fn fake_process_seen(state: std.sync.Shared<std.sync.Mutex<FakeProcessState>>) -> (str, Vec<str>) {
+    std.sync.Shared.with_mutex<FakeProcessState, (str, Vec<str>)>(state, |mut r: FakeProcessState| (r.program.clone(), r.args.clone()))
+}
+
+test "sensitive hud masks on draw across streamer flips" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    hud_sensitive(mut s, "secret", "••••••", 1000u64)
+    let plain: str = if s.hud is .Some(h) { hud_display(s, h) } else { "" }
+    assert plain == "secret"
+    s.set_streamer(true)
+    let masked: str = if s.hud is .Some(h) { hud_display(s, h) } else { "" }
+    assert masked == "••••••"
+    s.set_streamer(false)
+    let plain2: str = if s.hud is .Some(h) { hud_display(s, h) } else { "" }
+    assert plain2 == "secret"
+    hud_sensitive(mut s, "secret2", "", 2000u64)
+    s.set_streamer(true)
+    let empty_masked: str = if s.hud is .Some(h) { hud_display(s, h) } else { "missing" }
+    assert empty_masked == ""
+    s.set_streamer(false)
+    let plain3: str = if s.hud is .Some(h) { hud_display(s, h) } else { "" }
+    assert plain3 == "secret2"
+}
+
+test "open url effect hides and runs open through fake process" {
+    let state = fake_process()
+    provide { ui.WindowHost, FakeProcess(state), std.sys.SystemStdio } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let s: Panel = Panel.new()
+        handle(mut s, .Toggle)
+        r.wake_now()
+        let _c: bool = r.next(mut s, live_shell, live_draw, live_on)
+        open_url_activation(mut s, mut r, "https://example.com/x")
+        let (program, args) = fake_process_seen(state)
+        assert program == "/usr/bin/open"
+        assert args == ["--", "https://example.com/x"]
+        assert s.error is .None
+        open_url_activation(mut s, mut r, "https://bad.example/")
+        assert s.error.is_some()
+        close_activation(mut s, mut r)
+        assert !s.launcher.visible()
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn count_error(c: Config, message: str) -> u64 {
+    let n: u64 = 0u64
+    for e in c.errors {
+        if e == message {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "boot config validation rejects unknown and sigil once, siblings kept" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.os.Libc } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        write_text_file("/synthetic-home/.sigil-fixture", "")
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey=123\n[plugins.future]\nfoo=true\n[plugins.sigil]\nenabled=false\n[plugins.github]\ntoken='fallback'\n[plugins.calendar]\nenabled=true\n")
+        let c: Config = load_boot_config()
+        assert count_error(c, "Unknown plugin: [plugins.future]") == 1u64
+        assert count_error(c, "Unknown plugin: [plugins.sigil]") == 1u64
+        assert count_error(c, "Unknown plugin: [plugins.github]") == 0u64
+        assert count_error(c, "Invalid main hotkey") == 1u64
+        assert c.plugin_ids.len() == 0u64
+        match c.sections.lookup("github") {
+            .Some(v) => assert v.get_str("token") == .Some("fallback")
+            .None => assert false
+        }
+        if std.os.macos() {
+            assert count_error(c, "Unknown plugin: [plugins.calendar]") == 0u64
+            assert c.enabled("calendar")
+        }
+        c.validate_plugins()
+        assert count_error(c, "Unknown plugin: [plugins.future]") == 1u64
+        assert count_error(c, "Unknown plugin: [plugins.sigil]") == 1u64
+    }
+}
+
+test "reopen validation lands once per load and blocks apply" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        write_text_file("/synthetic-home/.sigil-fixture", "")
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey='alt+space'\n[plugins.future]\nfoo=true\n[plugins.sigil]\nenabled=false\n[plugins.github]\ntoken='fallback'\n")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        panel.bindings.active.push(ActiveBinding { owner: .None, shortcut: Shortcut { key: KeyCode.Space, opt: true }, id: 1u32 })
+        panel.bindings.next_id = 2u32
+        preset_live(state, 1u32, registration_of("alt+space"))
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next0
+        assert panel.preferences is .Some(_)
+        let prefs0: Preferences = match panel.preferences.clone() {
+            .Some(p) => p
+            .None => {
+                assert false
+                Preferences.new(Config.default(), shell_manifests(), "", SystemToggles {})
+            }
+        }
+        assert count_error(prefs0.config, "Unknown plugin: [plugins.future]") == 1u64
+        assert count_error(prefs0.config, "Unknown plugin: [plugins.sigil]") == 1u64
+        assert count_error(prefs0.config, "Unknown plugin: [plugins.github]") == 0u64
+        assert panel.bindings.main_spec() == .Some("alt+space")
+        assert calls(state).is_empty()
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc1, _sc1, _q1, _login_next1) = drain_desktop_requests(mut panel, mut r, sink, login)
+        let prefs1: Preferences = match panel.preferences.clone() {
+            .Some(p) => p
+            .None => {
+                assert false
+                Preferences.new(Config.default(), shell_manifests(), "", SystemToggles {})
+            }
+        }
+        assert count_error(prefs1.config, "Unknown plugin: [plugins.future]") == 1u64
+        assert count_error(prefs1.config, "Unknown plugin: [plugins.sigil]") == 1u64
+
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
 }

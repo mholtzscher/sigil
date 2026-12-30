@@ -16,6 +16,9 @@ pub struct Frame {
     pub layout: ViewLayout
     pub history: bool = false
     pub query_protected: bool = false
+    pub form_epoch: u64 = 0
+    pub form_cursors: Vec<FormCursor> = []
+    pub form_submit: bool = false
     pub form_focus: Option<u64> = .None
     pub preview_detail: Option<sigil_core.launcher.Detail> = .None
     pub preview_item: Option<sigil_core.launcher.ItemRef> = .None
@@ -97,19 +100,6 @@ priv fn panel_sync_preview(mut p: Panel) {
     }
 }
 
-priv fn panel_form_focus(layout: ViewLayout) -> Option<u64> {
-    match layout {
-        .Form(f) => {
-            if f.fields.is_empty() {
-                .None
-            } else {
-                .Some(0u64)
-            }
-        }
-        _ => .None
-    }
-}
-
 priv fn panel_is_history(p: Panel, plugin: str) -> bool {
     if plugin != "clipboard" {
         return false
@@ -157,19 +147,22 @@ pub fn Panel.push_view(mut p: Panel, host: sigil_core.launcher.Host, title: str,
         laid.1.view_of(),
         query,
     )
-    let form_focus: Option<u64> = panel_form_focus(laid.0)
     p.inline_args.clear()
     p.hud = .None
     p.pending = .None
     p.pending_activation = .None
     match panel_top(p) {
-        .Some(i) => p.frames[i].hold = .None
+        .Some(i) => {
+            p.frames[i].hold = .None
+            p.frames[i].form_epoch += 1
+            p.frames[i].form_submit = false
+        }
         .None => {}
     }
     match p.launcher.enter_view(query, laid.1) {
         .Some(parent) => {
             p.next_frame_id += 1u64
-            p.frames.push(Frame {
+            let frame = Frame {
                 id: p.next_frame_id
                 host: host.clone()
                 parent: parent
@@ -178,11 +171,12 @@ pub fn Panel.push_view(mut p: Panel, host: sigil_core.launcher.Host, title: str,
                 layout: laid.0
                 history: history
                 query_protected: protected
-                form_focus: form_focus
                 preview_detail: .None
                 preview_item: .None
                 hold: .None
-            })
+            }
+            sync_form(mut frame, .List { headers: [] })
+            p.frames.push(move frame)
             panel_sync_preview(mut p)
             panel_mask_context(mut p, false)
             true
@@ -199,7 +193,8 @@ pub fn Panel.update_view(mut p: Panel, query: str, move screen: sigil_core.launc
     let laid: (ViewLayout, Vec<sigil_core.launcher.Hit>) = layout_screen(p.frames[idx].host, move screen, multiline)
     let old_query: str = p.launcher.query()
     p.launcher.update_view(query, laid.1)
-    p.frames[idx].layout = laid.0
+    let prior = std.mem.replace(mut p.frames[idx].layout, laid.0)
+    sync_form(mut p.frames[idx], prior)
     p.frames[idx].query_protected = panel_protected(p, idx)
     panel_sync_preview(mut p)
     panel_mask_context(mut p, old_query == query)
@@ -278,9 +273,14 @@ pub fn Panel.retire(mut p: Panel, host: sigil_core.launcher.Host) -> Option<sigi
 /// Authoritative streamer flag for masking and query protection;
 /// recomputes the active frame's protection and preview.
 pub fn Panel.set_streamer(mut p: Panel, on: bool) {
+    let changed = p.streamer != on
     p.streamer = on
     match panel_top(p) {
         .Some(idx) => {
+            if changed {
+                p.frames[idx].form_epoch += 1
+                p.frames[idx].form_submit = false
+            }
             p.frames[idx].hold = .None
             p.frames[idx].query_protected = panel_protected(p, idx)
             panel_sync_preview(mut p)
@@ -293,6 +293,16 @@ pub fn Panel.set_streamer(mut p: Panel, on: bool) {
 /// Feeds one typed preview input to the active frame's hold.
 pub fn Panel.preview_input(mut p: Panel, input: PreviewInput) -> bool {
     let .Some(idx) = panel_top(p) else { return false }
+    let is_list: bool = match p.frames[idx].layout {
+        .List { .. } => true
+        _ => false
+    }
+    let pressing: bool = input is .OptionDown { .. }
+    if !p.launcher.visible() || p.launcher.menu_open() || (pressing && !is_list) {
+        p.frames[idx].hold = .None
+        panel_sync_preview(mut p)
+        return false
+    }
     let ctx: PreviewContext = panel_context(p, idx)
     let held: Option<PreviewHold> = p.frames[idx].hold.clone()
     p.frames[idx].hold = preview_step(held, input, ctx)
@@ -324,11 +334,14 @@ pub fn Panel.preview_view(p: Panel) -> Option<DetailView> {
     let .Some(idx) = panel_top(p) else { return .None }
     let ctx: PreviewContext = panel_context(p, idx)
     let revealed: bool = preview_active(p.frames[idx].hold, ctx)
-    let mask: DetailMask = DetailMask { streamer: p.streamer, revealed: revealed }
     match p.frames[idx].layout {
-        .Detail(d) => .Some(detail_view(d, mask)),
+        .Detail(d) => .Some(detail_view(d, DetailMask { streamer: false, revealed: true })),
         _ => match p.frames[idx].preview_detail {
-            .Some(d) => .Some(detail_view(d, mask)),
+            .Some(d) => {
+                let stale: bool = p.frames[idx].preview_item != ctx.selected
+                let mask_streamer: bool = stale || (p.streamer && ctx.sensitive)
+                .Some(detail_view(d, DetailMask { streamer: mask_streamer, revealed: revealed && !stale }))
+            }
             .None => .None
         }
     }

@@ -78,3 +78,476 @@ priv fn decode_preview_image(src: sigil_core.launcher.ImageSrc, max_edge: u64) -
         .Bytes { data, .. } => decode_preview_bytes(data.view_of(), max_edge)
     }
 }
+
+// Window-scoped preview cache living on Panel: decoded rasters are
+// content-keyed (Bytes id or immutable absolute File path, plus edge),
+// uploaded once per Window, and evicted LRU within a byte/entry budget.
+// Demand is recomputed from the live Panel (visible list rows and the
+// eligible selected detail); draw only borrows cached ImageIds.
+
+priv const PREVIEW_ROW_EDGE: u64 = 96
+priv const PREVIEW_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024
+priv const PREVIEW_CACHE_MAX_ENTRIES: u64 = 64
+
+@derive(Eq, Hash)
+pub enum PreviewKey {
+    Bytes { id: u64, edge: u64 }
+    File { path: str, edge: u64 }
+}
+
+pub fn PreviewKey.edge(k: PreviewKey) -> u64 {
+    match k {
+        .Bytes { edge, .. } => edge
+        .File { edge, .. } => edge
+    }
+}
+
+priv fn preview_key_clone(k: PreviewKey) -> PreviewKey {
+    match k {
+        .Bytes { id, edge } => .Bytes { id: id, edge: edge }
+        .File { path, edge } => .File { path: path.clone(), edge: edge }
+    }
+}
+
+priv fn preview_key_listed(keys: [PreviewKey], key: PreviewKey) -> bool {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn preview_key_of(src: sigil_core.launcher.ImageSrc, edge: u64) -> Option<PreviewKey> {
+    match src {
+        .Url(_) => .None
+        .File(path) => {
+            if path.starts_with("/") {
+                .Some(.File { path: path.clone(), edge: edge })
+            } else {
+                .None
+            }
+        }
+        .Bytes { id, .. } => .Some(.Bytes { id: id, edge: edge })
+    }
+}
+
+@derive(Copy, Eq)
+pub struct PreviewImage {
+    pub id: ui.ImageId
+    pub w: u32
+    pub h: u32
+}
+
+pub enum PreviewEntry {
+    Ready(PreviewImage)
+    Failed
+}
+
+pub struct PreviewCacheEntry {
+    pub key: PreviewKey
+    pub entry: PreviewEntry
+}
+
+pub struct PreviewCache {
+    pub entries: Vec<PreviewCacheEntry>
+    pub bytes: u64
+    pub max_bytes: u64
+    pub max_entries: u64
+    pub releases: Vec<ui.ImageId>
+}
+
+pub fn PreviewCache.new() -> PreviewCache {
+    PreviewCache { entries: [], bytes: 0u64, max_bytes: PREVIEW_CACHE_MAX_BYTES, max_entries: PREVIEW_CACHE_MAX_ENTRIES, releases: [] }
+}
+
+priv fn preview_account(pi: PreviewImage) -> u64 {
+    pi.w.to_u64() * pi.h.to_u64() * 4u64
+}
+
+priv fn preview_cache_index(c: PreviewCache, key: PreviewKey) -> Option<u64> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn PreviewCache.has(c: PreviewCache, key: PreviewKey) -> bool {
+    preview_cache_index(c, key).is_some()
+}
+
+pub fn PreviewCache.cached(c: PreviewCache, key: PreviewKey) -> Option<PreviewImage> {
+    match preview_cache_index(c, key) {
+        .Some(i) => match c.entries[i].entry {
+            .Ready(pi) => .Some(pi)
+            .Failed => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn preview_entry_clone(e: PreviewCacheEntry) -> PreviewCacheEntry {
+    match e.entry {
+        .Ready(pi) => PreviewCacheEntry { key: preview_key_clone(e.key), entry: .Ready(pi) }
+        .Failed => PreviewCacheEntry { key: preview_key_clone(e.key), entry: .Failed }
+    }
+}
+
+priv fn PreviewCache.touch(mut c: PreviewCache, key: PreviewKey) {
+    let .Some(at) = preview_cache_index(c, key) else { return }
+    let ent: PreviewCacheEntry = preview_entry_clone(c.entries[at])
+    let kept: Vec<PreviewCacheEntry> = []
+    for i in 0..c.entries.len() {
+        if i != at {
+            kept.push(preview_entry_clone(c.entries[i]))
+        }
+    }
+    kept.push(ent)
+    c.entries = move kept
+}
+
+priv fn PreviewCache.evict(mut c: PreviewCache, keep: [PreviewKey]) {
+    while c.bytes > c.max_bytes || c.entries.len() > c.max_entries {
+        let victim: Option<u64> = .None
+        for i in 0..c.entries.len() {
+            if !preview_key_listed(keep, c.entries[i].key) {
+                victim = .Some(i)
+                break
+            }
+        }
+        let .Some(at) = victim else { return }
+        let ent: PreviewCacheEntry = preview_entry_clone(c.entries[at])
+        let kept: Vec<PreviewCacheEntry> = []
+        for i in 0..c.entries.len() {
+            if i != at {
+                kept.push(preview_entry_clone(c.entries[i]))
+            }
+        }
+        c.entries = move kept
+        match ent.entry {
+            .Ready(pi) => {
+                c.bytes -= preview_account(pi)
+                c.releases.push(pi.id)
+            }
+            .Failed => {}
+        }
+    }
+}
+
+pub fn PreviewCache.drain_releases(mut c: PreviewCache, mut sh: ui.Window) needs { ui.WindowHost } {
+    let ids: Vec<ui.ImageId> = std.mem.replace(mut c.releases, [])
+    for id in ids.view_of() {
+        sh.release_image(id)
+    }
+}
+
+pub fn PreviewCache.put_ready(mut c: PreviewCache, key: PreviewKey, pi: PreviewImage, keep: [PreviewKey]) {
+    if c.has(key.clone()) {
+        c.touch(key)
+        return
+    }
+    c.bytes += preview_account(pi)
+    c.entries.push(PreviewCacheEntry { key: preview_key_clone(key), entry: .Ready(pi) })
+    c.evict(keep)
+}
+
+pub fn PreviewCache.put_failed(mut c: PreviewCache, key: PreviewKey, keep: [PreviewKey]) {
+    if c.has(key.clone()) {
+        c.touch(key)
+        return
+    }
+    c.entries.push(PreviewCacheEntry { key: preview_key_clone(key), entry: .Failed })
+    c.evict(keep)
+}
+
+pub fn PreviewCache.release_all(mut c: PreviewCache, mut sh: ui.Window) needs { ui.WindowHost } {
+    c.drain_releases(mut sh)
+    for e in c.entries.view_of() {
+        match e.entry {
+            .Ready(pi) => sh.release_image(pi.id)
+            .Failed => {}
+        }
+    }
+    c.entries.clear()
+    c.bytes = 0u64
+}
+
+pub fn preview_fit(iw: u32, ih: u32, avail_w: f32, avail_h: f32) -> (f32, f32) {
+    if iw == 0 || ih == 0 || avail_w <= 0.0 {
+        return (0.0, 0.0)
+    }
+    let scale_w: f32 = avail_w / iw.to_f32()
+    let scale_h: f32 = avail_h / ih.to_f32()
+    let scale: f32 = if avail_h > 0.0 && scale_h < scale_w { scale_h } else { scale_w }
+    (iw.to_f32() * scale, ih.to_f32() * scale)
+}
+
+priv fn panel_detail_src(p: Panel) -> Option<view sigil_core.launcher.ImageSrc> from { p } {
+    let .Some(idx) = panel_top(p) else { return .None }
+    match p.frames[idx].layout {
+        .Detail(d) => match d.image {
+            .Some(src) => .Some(src)
+            .None => .None
+        }
+        _ => {
+            let ctx: PreviewContext = panel_context(p, idx)
+            let revealed: bool = preview_active(p.frames[idx].hold, ctx)
+            if p.streamer && ctx.sensitive && !revealed {
+                return .None
+            }
+            if p.frames[idx].preview_item != ctx.selected {
+                return .None
+            }
+            match p.frames[idx].preview_detail {
+                .Some(d) => match d.image {
+                    .Some(src) => .Some(src)
+                    .None => .None
+                }
+                .None => .None
+            }
+        }
+    }
+}
+
+priv fn panel_detail_key(p: Panel) -> Option<PreviewKey> {
+    match panel_detail_src(p) {
+        .Some(src) => preview_key_of(src, PREVIEW_MAX_EDGE)
+        .None => .None
+    }
+}
+
+
+priv fn panel_is_list(p: Panel) -> bool {
+    match p.active() {
+        .Some(f) => f.layout is .List { .. }
+        .None => true
+    }
+}
+
+priv fn panel_visible_range(p: Panel, vp_h: f32) -> (u64, u64) {
+    let hits: [sigil_core.launcher.Hit] = p.launcher.hits_view()
+    let count: u64 = hits.len()
+    if count == 0u64 {
+        return (0u64, 0u64)
+    }
+    let selected: Option<u64> = p.launcher.selected_index()
+    let sel: u64 = match selected {
+        .Some(i) => if i < count { i } else { count - 1u64 }
+        .None => 0u64
+    }
+    match p.active() {
+        .Some(f) => match f.layout {
+            .List { headers } => list_range(headers.view_of(), count, sel, vp_h)
+            _ => list_range([], count, sel, vp_h)
+        }
+        .None => list_range([], count, sel, vp_h)
+    }
+}
+
+priv fn panel_row_keys(p: Panel, vp_h: f32) -> Vec<PreviewKey> {
+    let out: Vec<PreviewKey> = []
+    if !panel_is_list(p) {
+        return out
+    }
+    let hits: [sigil_core.launcher.Hit] = p.launcher.hits_view()
+    let (first, end) = panel_visible_range(p, vp_h)
+    for i in first..end {
+        let item = hits[i].item
+        if p.streamer && item.sensitive.is_some() {
+            continue
+        }
+        match item.icon {
+            .Image(src) => {
+                match preview_key_of(src, PREVIEW_ROW_EDGE) {
+                    .Some(k) => {
+                        if !preview_key_listed(out.view_of(), k) {
+                            out.push(k)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn Panel.preview_demand(p: Panel, vp_h: f32) -> Vec<PreviewKey> {
+    let out: Vec<PreviewKey> = []
+    match panel_detail_key(p) {
+        .Some(k) => out.push(k)
+        .None => {}
+    }
+    for k in panel_row_keys(p, vp_h).view_of() {
+        let key: PreviewKey = preview_key_clone(k)
+        if !preview_key_listed(out.view_of(), key) {
+            out.push(key)
+        }
+    }
+    out
+}
+
+priv fn preview_src_owned(src: sigil_core.launcher.ImageSrc) -> sigil_core.launcher.ImageSrc {
+    match src {
+        .Url(u) => .Url(u.clone())
+        .File(path) => .File(path.clone())
+        .Bytes { id, data } => .Bytes { id: id, data: data.clone() }
+    }
+}
+
+priv fn panel_preview_src(p: Panel, vp_h: f32, key: PreviewKey) -> Option<sigil_core.launcher.ImageSrc> {
+    match panel_detail_src(p) {
+        .Some(src) => {
+            match preview_key_of(src, PREVIEW_MAX_EDGE) {
+                .Some(k) => {
+                    if k == key {
+                        return .Some(preview_src_owned(src))
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if !panel_is_list(p) {
+        return .None
+    }
+    let hits: [sigil_core.launcher.Hit] = p.launcher.hits_view()
+    let (first, end) = panel_visible_range(p, vp_h)
+    for i in first..end {
+        let item = hits[i].item
+        if p.streamer && item.sensitive.is_some() {
+            continue
+        }
+        match item.icon {
+            .Image(src) => {
+                match preview_key_of(src, PREVIEW_ROW_EDGE) {
+                    .Some(k) => {
+                        if k == key {
+                            return .Some(preview_src_owned(src))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+pub fn Panel.next_preview_job(p: Panel, vp_h: f32, demand: [PreviewKey]) -> Option<(PreviewKey, sigil_core.launcher.ImageSrc)> {
+    if p.preview_pending.is_some() {
+        return .None
+    }
+    for i in 0..demand.len() {
+        let k: PreviewKey = preview_key_clone(demand[i])
+        if !p.previews.has(preview_key_clone(k)) {
+            match panel_preview_src(p, vp_h, preview_key_clone(k)) {
+                .Some(src) => return .Some((k, src))
+                .None => {}
+            }
+        }
+    }
+    .None
+}
+
+pub fn Panel.ingest_preview(mut p: Panel, mut sh: ui.Window, move res: PreviewResult, vp_h: f32) -> bool needs { ui.WindowHost } {
+    match move res {
+        PreviewResult { key, decoded } => {
+            if p.preview_pending != .Some(preview_key_clone(key)) {
+                return false
+            }
+            p.preview_pending = .None
+            let demand: Vec<PreviewKey> = p.preview_demand(vp_h)
+            if !preview_key_listed(demand.view_of(), key) {
+                return false
+            }
+            match move decoded {
+                .Some(img) => {
+                    let uploaded: ui.ImageId = sh.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+                    if uploaded.is_none() {
+                        p.previews.put_failed(preview_key_clone(key), demand.view_of())
+                        return false
+                    }
+                    p.previews.put_ready(preview_key_clone(key), PreviewImage { id: uploaded, w: img.w, h: img.h }, demand.view_of())
+                    true
+                }
+                .None => {
+                    p.previews.put_failed(preview_key_clone(key), demand.view_of())
+                    false
+                }
+            }
+        }
+    }
+}
+
+pub fn Panel.prepare_previews_sync(mut p: Panel, mut sh: ui.Window, vp_h: f32) -> u64 needs { ui.WindowHost, std.sys.Fs } {
+    p.previews.drain_releases(mut sh)
+    let demand: Vec<PreviewKey> = p.preview_demand(vp_h)
+    let n: u64 = 0u64
+    for i in 0..demand.len() {
+        let k: PreviewKey = preview_key_clone(demand[i])
+        if !p.previews.has(preview_key_clone(k)) {
+            match panel_preview_src(p, vp_h, preview_key_clone(k)) {
+                .Some(src) => {
+                    match decode_preview_image(src, k.edge()) {
+                        .Some(img) => {
+                            let uploaded: ui.ImageId = sh.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+                            if uploaded.is_none() {
+                                p.previews.put_failed(preview_key_clone(k), demand.view_of())
+                            } else {
+                                p.previews.put_ready(preview_key_clone(k), PreviewImage { id: uploaded, w: img.w, h: img.h }, demand.view_of())
+                                n += 1u64
+                            }
+                        }
+                        .None => {
+                            p.previews.put_failed(preview_key_clone(k), demand.view_of())
+                        }
+                    }
+                }
+                .None => {
+                    p.previews.put_failed(preview_key_clone(k), demand.view_of())
+                }
+            }
+        }
+    }
+    n
+}
+
+pub fn Panel.preview_image(p: Panel) -> Option<PreviewImage> {
+    match panel_detail_key(p) {
+        .Some(k) => p.previews.cached(k),
+        .None => .None
+    }
+}
+
+pub enum PreviewJob {
+    Decode { key: PreviewKey, src: sigil_core.launcher.ImageSrc }
+    Stop
+}
+
+pub struct PreviewResult {
+    pub key: PreviewKey
+    pub decoded: Option<image.Image>
+}
+
+priv fn preview_decode_loop(rx: std.sync.Channel<PreviewJob>, sink: std.sync.Sink<PreviewResult>) needs { std.sys.Fs } {
+    let done: bool = false
+    while !done {
+        let job: PreviewJob = try { rx.recv()? } catch { std.sync.ChannelClosed {} => PreviewJob.Stop }
+        match move job {
+            .Stop => {
+                done = true
+            }
+            .Decode { key, src } => {
+                let edge: u64 = key.edge()
+                let decoded: Option<image.Image> = decode_preview_image(src, edge)
+                let _sent: std.Result<(), std.sync.SendError<PreviewResult>> = sink.send(PreviewResult { key: key, decoded: decoded })
+            }
+        }
+    }
+}

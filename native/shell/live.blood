@@ -38,7 +38,7 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
         sh.on_close(Msg.CloseSettings)
     }
     sh.on_quit(Msg.Quit)
-    if s.expected_replies > 0u64 || s.hud.is_some() {
+    if s.expected_replies > 0u64 || s.hud.is_some() || s.preview_pending.is_some() {
         sh.every("poll", std.time.millis(25i64), Msg.Poll)
     }
     if animate_attention(s) {
@@ -69,6 +69,7 @@ priv fn live_on(mut s: Panel, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         return
     }
     let before: InlineFocus = s.inline_args.focus()
+    let before_id: ui.Id = launcher_focus_id(s)
     let quitting: bool = msg is .Quit
     let toggling: bool = msg is .Toggle
     let opening: bool = msg is .Open
@@ -78,11 +79,15 @@ priv fn live_on(mut s: Panel, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let selecting: bool = msg is .Up || msg is .Down || msg is .Pick(_) || msg is .PickAction(_)
     let accepting: bool = msg is .Accept || msg is .Shortcut(_)
     let inline_focus: bool = msg is .Inline(.Tab) || msg is .Inline(.ShiftTab) || msg is .Inline(.FocusQuery) || msg is .Inline(.FocusField(_))
+    let forming: bool = msg is .Form(_, _, _)
     handle(mut s, move msg)
     let moved: bool = s.inline_args.focus() != before
+    // A secure/plain identity flip (streamer toggle, protection change)
+    // moves the actual focus target even when the logical focus does not.
+    let id_moved: bool = launcher_focus_id(s) != before_id
     if quitting {
         cmds.quit()
-    } else if toggling || opening || acting || escaping || globaling || selecting || accepting || inline_focus || moved {
+    } else if toggling || opening || acting || escaping || globaling || selecting || accepting || inline_focus || forming || moved || id_moved {
         focus_launcher(s, mut cmds)
     }
 }
@@ -123,10 +128,12 @@ priv fn copy_activation(mut r: ui.app.Runner<WinId, Msg>, mut s: Panel, move cli
 /// Boot config, read once from the gated profile config path;
 /// defaults when unmarked (profile_config_path is None).
 priv fn load_boot_config() -> Config needs { std.sys.Fs, std.sys.Env } {
-    match profile_config_path() {
+    let config: Config = match profile_config_path() {
         .Some(path) => Config.load_from(path)
         .None => Config.default()
     }
+    config.validate_plugins()
+    config
 }
 
 /// Turns a taken activation into the worker Record request. The verdict
@@ -241,8 +248,8 @@ priv fn queue_settings_open(mut s: Panel, run: sigil_core.launcher.Run) -> bool 
 // A reply that moved inline focus (deferred Tab, validation
 // submit) applies it through a dispatched Poll, synchronously,
 // without consuming the next queued event.
-priv fn refocus_after_receive(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, before: InlineFocus) -> bool needs { ui.WindowHost } {
-    if !s.launcher.visible() || s.inline_args.focus() == before {
+priv fn refocus_after_receive(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, before: InlineFocus, before_id: ui.Id) -> bool needs { ui.WindowHost } {
+    if !s.launcher.visible() || (s.inline_args.focus() == before && launcher_focus_id(s) == before_id) {
         return false
     }
     r.send(mut s, .Launcher, .Poll, focus_only)
@@ -317,6 +324,32 @@ priv fn retire_on_panel(mut s: Panel, host: sigil_core.launcher.Host) -> (bool, 
     (true, s.retire(host))
 }
 
+priv fn open_url_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, url: str) needs { ui.WindowHost, std.sys.Process, std.sys.Stdio } {
+    hide_host(mut r)
+    if sigil_host.open_url(url) {
+        panel.error = .None
+    } else {
+        panel.error = .Some("Could not open the link")
+        std.sys.Stdio.eprintln("sigil: could not open the link")
+    }
+}
+
+priv fn close_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    hide_panel(mut panel)
+    hide_host(mut r)
+}
+
+// Pop only the exact originating frame, and only while it is still
+// on top; a drifted/stale serial pops nothing.
+priv fn pop_originating(mut s: Panel, frame_id: u64) -> (bool, Option<sigil_core.launcher.SearchRequest>) {
+    let .Some(frame) = s.active() else { return (false, .None) }
+    if frame.id != frame_id {
+        return (false, .None)
+    }
+    let refresh: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+    (true, refresh)
+}
+
 priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, sigil_host.Desktop, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
     let preview_installed: bool = sigil_host.Desktop.preview_install()
     let _watched: bool = sigil_host.Desktop.watch_launch()
@@ -387,6 +420,11 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
         let saw_focus: bool = false
         let worker = fork { worker_loop(requests, reply_sink, apps_enabled) }
+        let preview_jobs: std.sync.Channel<PreviewJob> = std.sync.Channel.new(1u64)
+        let preview_job_sink: std.sync.Sink<PreviewJob> = preview_jobs.sink()
+        let preview_results: std.sync.Channel<PreviewResult> = std.sync.Channel.new(1u64)
+        let preview_result_sink: std.sync.Sink<PreviewResult> = preview_results.sink()
+        let preview_worker = fork { preview_decode_loop(preview_jobs, preview_result_sink) }
         let login: LoginState = login_state()
         if login.supported() {
             let _sent0: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetLogin { state: login })
@@ -396,6 +434,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let preview_area: ui.Rect = preview_rect(PANEL_W, PANEL_H)
         let cold_open: bool = true
         let settings_symbols_loaded: bool = false
+        let focus_id_prev: ui.Id = ui.Id.none()
         r.wake_now()
         while cont {
             // A missing key panel must cancel an existing reveal, not
@@ -499,8 +538,9 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                     panel.expected_replies += 1u64
                                 }
                                 let focus_before: InlineFocus = panel.inline_args.focus()
+                                let focus_id_before: ui.Id = launcher_focus_id(panel)
                                 receive(mut panel, generation, move hits)
-                                let _refocused: bool = refocus_after_receive(mut panel, mut r, focus_before)
+                                let _refocused: bool = refocus_after_receive(mut panel, mut r, focus_before, focus_id_before)
                             }
                             .CatalogChanged => {
                                 reply_received(mut panel)
@@ -532,6 +572,45 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     .Err(_) => {
                         draining = false
                     }
+                }
+            }
+
+            // At most one preview decode in flight, off this thread.
+            // Ingest uploads only a completion that still matches the
+            // pending key and current demand at the actual launcher
+            // height; anything else is discarded without waking.
+            let vp_h: f32 = match r.window(.Launcher) {
+                .Some(info) => info.h
+                .None => PANEL_H
+            }
+            let pdemand: Vec<PreviewKey> = panel.preview_demand(vp_h)
+            let preview_changed: bool = false
+            let _pw: bool = r.with_window(.Launcher, { mut w =>
+                panel.previews.drain_releases(mut w)
+                match preview_results.try_recv() {
+                    .Ok(res) => {
+                        if panel.ingest_preview(mut w, move res, vp_h) {
+                            preview_changed = true
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            })
+            if preview_changed {
+                changed = true
+            }
+            if panel.launcher.visible() {
+                match panel.next_preview_job(vp_h, pdemand.view_of()) {
+                    .Some((pkey, psrc)) => {
+                        match preview_job_sink.try_send(.Decode { key: preview_key_clone(pkey), src: psrc }) {
+                            .Ok(()) => {
+                                panel.preview_pending = .Some(pkey)
+                                changed = true
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                    .None => {}
                 }
             }
 
@@ -571,6 +650,27 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                 panel.error = .Some("Could not reveal the selected item")
                                 std.sys.Stdio.eprintln("sigil: could not reveal the selected item")
                             }
+                        }
+                        .Effect(.OpenUrl(url)) => {
+                            open_url_activation(mut panel, mut r, url)
+                        }
+                        .Effect(.Hud(title)) => {
+                            feedback(mut panel, title, false, std.perf.now_ns())
+                        }
+                        .Effect(.SensitiveHud { text, masked }) => {
+                            hud_sensitive(mut panel, text, masked, std.perf.now_ns())
+                        }
+                        .Effect(.Pop) => {
+                            let (popped, refresh) = pop_originating(mut panel, a.frame)
+                            if popped {
+                                if panel.pending.is_none() {
+                                    panel.pending = refresh
+                                }
+                                let _foc: bool = r.send(mut panel, .Launcher, .Poll, focus_only)
+                            }
+                        }
+                        .Effect(.Close) => {
+                            close_activation(mut panel, mut r)
                         }
                         .Effect(.Copy(clip)) => {
                             copy_activation(mut r, mut panel, move clip)
@@ -649,15 +749,32 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             if changed || settings_changed {
                 r.wake_now()
             }
+            // A secure/plain identity flip outside a launcher message
+            // (streamer-toggle drain, settings mirror) strands keyboard
+            // focus on the unmounted twin; re-request the current target.
+            let focus_id_now: ui.Id = launcher_focus_id(panel)
+            if panel.launcher.visible() && !focus_id_prev.is_none() && focus_id_now != focus_id_prev {
+                let _foc: bool = r.send(mut panel, .Launcher, .Poll, focus_only)
+            }
+            focus_id_prev = focus_id_now
         }
 
         let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
         std.tasks.Task.join_ok(move worker)
+        let _pstop: std.Result<(), std.sync.SendError<PreviewJob>> = preview_job_sink.send(.Stop)
+        std.tasks.Task.join_ok(move preview_worker)
+        std.sync.Sink.release(move preview_job_sink)
+        std.sync.Channel.release(move preview_jobs)
+        std.sync.Sink.release(move preview_result_sink)
+        std.sync.Channel.release(move preview_results)
         std.sync.Sink.release(move request_sink)
         std.sync.Channel.release(move requests)
         std.sync.Sink.release(move reply_sink)
         std.sync.Channel.release(move replies)
     }
-    let _gone: bool = r.with_window(.Launcher, { mut w => panel.symbols.release_all(mut w) })
+    let _gone: bool = r.with_window(.Launcher, { mut w =>
+        panel.symbols.release_all(mut w)
+        panel.previews.release_all(mut w)
+    })
     0u8
 }

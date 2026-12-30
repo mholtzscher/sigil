@@ -16,7 +16,7 @@ pub struct NavigationStepInput {
     pub frame: u64 = 0u64
 }
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 pub struct NavigationStepOutput {
     pub visible: bool = false
     pub depth: u64 = 0u64
@@ -32,6 +32,12 @@ pub struct NavigationStepOutput {
     pub caret: u64 = 0u64
     pub anchor: u64 = 0u64
     pub protected: bool = false
+    pub form_value: str = ""
+    pub form_focus: Option<u64> = .None
+    pub form_caret: u64 = 0u64
+    pub form_anchor: u64 = 0u64
+    pub form_epoch: u64 = 0u64
+    pub submit_pending: bool = false
 }
 
 @derive(std.Json)
@@ -89,12 +95,33 @@ priv fn drv_nav_snapshot(panel: Panel, old: sigil_core.launcher.Host, new_host: 
     let frame_host: Option<str> = .None
     let installed: bool = false
     let protected: bool = false
+    let form_value: str = ""
+    let form_focus: Option<u64> = .None
+    let form_caret: u64 = 0u64
+    let form_anchor: u64 = 0u64
+    let form_epoch: u64 = 0u64
+    let submit_pending: bool = false
     match Panel.active(panel) {
         .Some(f) => {
             frame_id = .Some(f.id)
             frame_host = .Some(drv_nav_host_name(f.host, old, new_host))
             installed = f.preview_item.is_some()
             protected = f.query_protected
+            match f.layout {
+                .Form(form) => {
+                    form_epoch = f.form_epoch
+                    form_focus = f.form_focus
+                    submit_pending = f.form_submit
+                    if !form.fields.is_empty() {
+                        form_value = form.fields[0].value.clone()
+                    }
+                    if !f.form_cursors.is_empty() {
+                        form_anchor = f.form_cursors[0].anchor
+                        form_caret = f.form_cursors[0].caret
+                    }
+                }
+                _ => {}
+            }
         }
         .None => {}
     }
@@ -121,6 +148,12 @@ priv fn drv_nav_snapshot(panel: Panel, old: sigil_core.launcher.Host, new_host: 
         caret: panel.query_mask_caret
         anchor: panel.query_mask_anchor
         protected: protected
+        form_value: form_value
+        form_focus: form_focus
+        form_caret: form_caret
+        form_anchor: form_anchor
+        form_epoch: form_epoch
+        submit_pending: submit_pending
     }
 }
 
@@ -138,6 +171,28 @@ priv fn drv_mask_target(panel: Panel, mode: u64, last_popped: Option<u64>) -> Op
         _ => active_id
     }
     .Some(target)
+}
+
+priv fn drv_form_screen(panel: Panel, renamed: bool) -> sigil_core.launcher.Screen {
+    let v0: str = ""
+    let v1: str = ""
+    match Panel.active(panel) {
+        .Some(f) => match f.layout {
+            .Form(form) => {
+                if form.fields.len() > 1u64 {
+                    v0 = form.fields[0].value.clone()
+                    v1 = form.fields[1].value.clone()
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    let first = sigil_core.launcher.Field.multiline(if renamed { "m2" } else { "m" }, "Memo")
+    first.value = v0
+    let second = sigil_core.launcher.Field.text("t", "Tail")
+    second.value = v1
+    .Form(sigil_core.launcher.Form { fields: [first, second], submit_title: "Save" })
 }
 
 /// Runs one navigation sequence: seed shows the root, push/pop/retire
@@ -161,6 +216,7 @@ pub fn handle_navigation_event(input: DriverInput) -> NavigationOutput {
     let new_host: Option<sigil_core.launcher.Host> = .None
     let panel: Panel = Panel.new()
     let last_popped: Option<u64> = .None
+    let prev_form_epoch: Option<u64> = .None
     for step in input.navigation_steps.view_of() {
         let accepted: bool = false
         let activation: Option<str> = .None
@@ -183,7 +239,10 @@ pub fn handle_navigation_event(input: DriverInput) -> NavigationOutput {
             "push" => {
                 let host: Option<sigil_core.launcher.Host> = if step.index == 2u64 { new_host.clone() } else { .Some(old_host.clone()) }
                 match host {
-                    .Some(h) => accepted = panel.push_view(h, "Emoji", "Search", "", drv_nav_screen(step.index), false)
+                    .Some(h) => {
+                        let screen: sigil_core.launcher.Screen = if step.index == 3u64 { drv_form_screen(panel, false) } else { drv_nav_screen(step.index) }
+                        accepted = panel.push_view(h, "Emoji", "Search", "", screen, false)
+                    }
                     .None => {}
                 }
             }
@@ -297,6 +356,63 @@ pub fn handle_navigation_event(input: DriverInput) -> NavigationOutput {
                     }
                     .None => {}
                 }
+            }
+            "form_edit" | "form_tab" | "form_enter" | "form_submit" | "form_change" | "form_select" | "form_stale" => {
+                let sampled: Option<(u64, u64, u64)> = match Panel.active(panel) {
+                    .Some(f) => {
+                        let rev: u64 = if f.form_cursors.is_empty() { 0u64 } else { f.form_cursors[0].rev }
+                        let ep: u64 = if step.edit == "form_stale" {
+                            match prev_form_epoch {
+                                .Some(prev) => prev
+                                .None => f.form_epoch
+                            }
+                        } else {
+                            f.form_epoch
+                        }
+                        .Some((f.id, ep, rev))
+                    }
+                    .None => .None
+                }
+                match sampled {
+                    .Some((fid, ep, rev)) => {
+                        let before = drv_nav_snapshot(panel, old_host, new_host, false, .None)
+                        let change: MaskChange = MaskChange {
+                            frame_id: fid
+                            basis: .Some(rev)
+                            op: if step.edit == "form_select" { .Select } else { .Type }
+                            anchor: step.anchor
+                            caret: step.caret
+                            text: step.text.clone()
+                        }
+                        let command: FormMsg = match step.edit.clone() {
+                            "form_edit" => .Edit(0u64, step.text.clone())
+                            "form_tab" => .Tab
+                            "form_enter" => .Enter
+                            "form_submit" => .Submit
+                            _ => .Change(0u64, change)
+                        }
+                        handle(mut panel, .Form(fid, ep, command))
+                        accepted = drv_nav_snapshot(panel, old_host, new_host, false, .None) != before
+                    }
+                    .None => {}
+                }
+            }
+            "form_refresh" => {
+                match Panel.active(panel) {
+                    .Some(f) => prev_form_epoch = .Some(f.form_epoch)
+                    .None => {}
+                }
+                accepted = panel.update_view("", drv_form_screen(panel, step.index != 0u64), false)
+            }
+            "form_take" => {
+                let fid: u64 = match Panel.active(panel) {
+                    .Some(f) => f.id
+                    .None => match last_popped {
+                        .Some(id) => id
+                        .None => 0u64
+                    }
+                }
+                accepted = panel.take_form_submit(fid)
             }
             "escape" => {
                 let before: u64 = panel.depth()

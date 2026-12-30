@@ -1,6 +1,7 @@
 //! D3 navigation property: stable seed, variable middle band, then
 //! targeted phases — protected-query mask edits with exact synthetic
-//! content, preview install/hold, child pop restore, exact-Host retire.
+//! content, preview install/hold, child pop restore, exact-Host retire,
+//! and form multiline/epoch/submit behavior through Panel.handle.
 
 use super::*;
 use serde::Deserialize;
@@ -22,6 +23,12 @@ struct StepOut {
     caret: u64,
     anchor: u64,
     protected: bool,
+    form_value: String,
+    form_focus: Option<u64>,
+    form_caret: u64,
+    form_anchor: u64,
+    form_epoch: u64,
+    submit_pending: bool,
 }
 #[derive(Deserialize)]
 struct Out {
@@ -61,6 +68,9 @@ fn blood_driver_navigation_sequences() {
         let after_repl = plen + replen + postlen;
         let mask = |sent: &mut Vec<serde_json::Value>, edit: &str, text: &str, a: u64, c: u64, f: u64| {
             push(sent, serde_json::json!({"edit": edit, "text": text, "anchor": a, "caret": c, "frame": f}))
+        };
+        let form = |sent: &mut Vec<serde_json::Value>, edit: &str, text: &str, a: u64, c: u64, index: u64| {
+            push(sent, serde_json::json!({"edit": edit, "text": text, "anchor": a, "caret": c, "index": index}))
         };
         let mut sent: Vec<serde_json::Value> = vec![
             serde_json::json!({"edit": "seed"}),
@@ -114,6 +124,28 @@ fn blood_driver_navigation_sequences() {
         let i_escape = push(&mut sent, serde_json::json!({"edit": "escape"}));
         let i_retire_new = push(&mut sent, serde_json::json!({"edit": "retire_new"}));
         let i_accept_root = push(&mut sent, serde_json::json!({"edit": "accept"}));
+        let whole = format!("{p_tok}{s_tok}{x_tok}");
+        let with_nl = format!("{p_tok}\n{x_tok}");
+        push(&mut sent, serde_json::json!({"edit": "streamer", "index": 0}));
+        let i_fpush = push(&mut sent, serde_json::json!({"edit": "push", "index": 3}));
+        let i_fedit1 = form(&mut sent, "form_edit", &whole, 0, 0, 0);
+        let i_fsel1 = form(&mut sent, "form_select", "", plen, plen + slen, 0);
+        let i_fenter1 = push(&mut sent, serde_json::json!({"edit": "form_enter"}));
+        push(&mut sent, serde_json::json!({"edit": "streamer", "index": 1}));
+        let i_feditrej = form(&mut sent, "form_edit", "Q", 0, 0, 0);
+        let i_freset = form(&mut sent, "form_change", &whole, 0, plen + 1 + postlen, 0);
+        let i_fsel2 = form(&mut sent, "form_select", "", plen, plen + slen, 0);
+        let i_fenter2 = push(&mut sent, serde_json::json!({"edit": "form_enter"}));
+        let i_frefresh = form(&mut sent, "form_refresh", "", 0, 0, 0);
+        let i_ftab = push(&mut sent, serde_json::json!({"edit": "form_tab"}));
+        let i_frenamed = form(&mut sent, "form_refresh", "", 0, 0, 1);
+        let i_fstale = form(&mut sent, "form_stale", "Q", 0, 0, 0);
+        let i_fenter3 = push(&mut sent, serde_json::json!({"edit": "form_enter"}));
+        let i_ftake = push(&mut sent, serde_json::json!({"edit": "form_take"}));
+        let i_ftake2 = push(&mut sent, serde_json::json!({"edit": "form_take"}));
+        let i_fsubmit = push(&mut sent, serde_json::json!({"edit": "form_submit"}));
+        let i_fretire = push(&mut sent, serde_json::json!({"edit": "retire_old"}));
+        let i_ftake3 = push(&mut sent, serde_json::json!({"edit": "form_take"}));
         let i_hide = push(&mut sent, serde_json::json!({"edit": "hide"}));
         let expected = sent.len();
         let mut d = Driver::open().expect("open driver");
@@ -176,6 +208,24 @@ fn blood_driver_navigation_sequences() {
         assert_eq!((s(i_escape).depth, s(i_escape).visible, s(i_escape).selected.as_deref()), (0, true, Some("apps/a")));
         assert_eq!((s(i_retire_new).accepted, s(i_retire_new).depth), (false, 0));
         assert_eq!(s(i_accept_root).activation.as_deref(), Some("root"));
+        assert_eq!((s(i_fpush).accepted, s(i_fpush).depth, s(i_fpush).form_focus, s(i_fpush).form_value.as_str()), (true, 1, Some(0), ""));
+        assert_eq!((s(i_fedit1).form_value.as_str(), s(i_fedit1).form_caret, s(i_fedit1).form_anchor), (whole.as_str(), total, total));
+        assert_eq!((s(i_fsel1).form_anchor, s(i_fsel1).form_caret, s(i_fsel1).form_value.as_str()), (plen, plen + slen, whole.as_str()));
+        assert_eq!((s(i_fenter1).form_value.as_str(), s(i_fenter1).form_caret, s(i_fenter1).form_focus, s(i_fenter1).submit_pending), (with_nl.as_str(), plen + 1, Some(0), false));
+        assert_eq!(s(i_feditrej).form_value.as_str(), with_nl.as_str());
+        assert_eq!((s(i_freset).form_value.as_str(), s(i_freset).form_caret), (whole.as_str(), total));
+        assert_eq!((s(i_fsel2).form_anchor, s(i_fsel2).form_caret), (plen, plen + slen));
+        assert_eq!((s(i_fenter2).form_value.as_str(), s(i_fenter2).form_caret), (with_nl.as_str(), plen + 1));
+        assert_eq!((s(i_frefresh).form_epoch, s(i_frefresh).form_value.as_str(), s(i_frefresh).form_caret), (s(i_fenter2).form_epoch + 1, with_nl.as_str(), plen + 1));
+        assert_eq!(s(i_ftab).form_focus, Some(1));
+        assert_eq!((s(i_frenamed).form_epoch, s(i_frenamed).form_value.as_str(), s(i_frenamed).form_focus, s(i_frenamed).form_caret), (s(i_ftab).form_epoch + 1, with_nl.as_str(), Some(1), plen + 1 + postlen));
+        assert_eq!((s(i_fstale).form_value.as_str(), s(i_fstale).form_focus, s(i_fstale).form_epoch, s(i_fstale).form_caret), (with_nl.as_str(), Some(1), s(i_frenamed).form_epoch, plen + 1 + postlen));
+        assert!(s(i_fenter3).submit_pending);
+        assert_eq!((s(i_ftake).accepted, s(i_ftake).submit_pending), (true, false));
+        assert!(!s(i_ftake2).accepted);
+        assert!(s(i_fsubmit).submit_pending);
+        assert_eq!((s(i_fretire).depth, s(i_fretire).selected.as_deref()), (0, Some("apps/a")));
+        assert!(!s(i_ftake3).accepted);
         assert_eq!((s(i_hide).visible, s(i_hide).depth, s(i_hide).selected.as_deref()), (false, 0, None));
     })
     .slow_case_ms(Some(10_000))

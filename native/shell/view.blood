@@ -75,6 +75,14 @@ priv fn query_id() -> ui.Id {
     ui.key("panel").child("base").child("header").child("header-row").child("query")
 }
 
+/// Distinct identity for the bullet-masked query field. A secure field
+/// must never share an Id with its plain counterpart: stock paints an
+/// active IME preedit into whichever field owns the focused Id, so a
+/// same-frame streamer flip would splice plaintext over the bullets.
+priv fn query_secure_id() -> ui.Id {
+    ui.key("panel").child("base").child("header").child("header-row").child("query-secure")
+}
+
 // Bind one action shortcut from its raw spec string (never canonical())
 // so launcher matching sees the same text the action carries.
 priv fn bind_shortcut(mut v: ui.View<Msg>, spec: str) {
@@ -207,25 +215,41 @@ priv fn draw_row_icon(s: Panel, theme: Theme, hit: sigil_core.launcher.Hit, is_s
         // Streamer projection at the draw boundary: retained pending
         // rows mask here too, from the borrowed item, never raw fields.
         let shown_title: str = sigil_core.launcher.display_title(hit.item, s.streamer)
-        match sigil_core.launcher.display_icon(hit.item, s.streamer) {
-            .Symbol(name) => {
-                if !s.symbols.draw(mut v, s.appearance().icons(), name) {
-                    draw_letter_tile(shown_title, letter_st, mut v)
+        if s.streamer && hit.item.sensitive.is_some() {
+            if !s.symbols.draw(mut v, s.appearance().icons(), "private") {
+                draw_letter_tile(shown_title, letter_st, mut v)
+            }
+        } else {
+            match hit.item.icon {
+                .Image(src) => {
+                    match preview_key_of(src, PREVIEW_ROW_EDGE) {
+                        .Some(k) => match s.previews.cached(k) {
+                            .Some(pimg) => {
+                                let (fw, fh) = preview_fit(pimg.w, pimg.h, 28.0, 28.0)
+                                v.col("preview-icon", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+                                    v.image("preview", ui.Size { w: fw, h: fh }, pimg.id)
+                                }
+                            }
+                            .None => draw_letter_tile(shown_title, letter_st, mut v)
+                        }
+                        .None => draw_letter_tile(shown_title, letter_st, mut v)
+                    }
                 }
-            }
-            .Emoji(glyph) => {
-                let st = v.style(ui.Style.plain().with_color(theme_rgb(0xffffff)).with_font(ui.Font.sized(23.0, ui.FACE_REGULAR)))
-                v.text("emoji", glyph, st)
-            }
-            .App(path) => draw_file_glyph(path, shown_title, letter_st, mut v)
-            .File(path) => draw_file_glyph(path, shown_title, letter_st, mut v)
-            .Image(src) => {
-                match src {
+                _ => match sigil_core.launcher.display_icon(hit.item, s.streamer) {
+                    .Symbol(name) => {
+                        if !s.symbols.draw(mut v, s.appearance().icons(), name) {
+                            draw_letter_tile(shown_title, letter_st, mut v)
+                        }
+                    }
+                    .Emoji(glyph) => {
+                        let st = v.style(ui.Style.plain().with_color(theme_rgb(0xffffff)).with_font(ui.Font.sized(23.0, ui.FACE_REGULAR)))
+                        v.text("emoji", glyph, st)
+                    }
+                    .App(path) => draw_file_glyph(path, shown_title, letter_st, mut v)
                     .File(path) => draw_file_glyph(path, shown_title, letter_st, mut v)
                     _ => draw_letter_tile(shown_title, letter_st, mut v)
                 }
             }
-            _ => draw_letter_tile(shown_title, letter_st, mut v)
         }
     }
 }
@@ -455,7 +479,7 @@ priv fn draw_list_body(s: Panel, theme: Theme, headers: [SectionHeader], row_st:
                         }
                         v.rect("split-divider", ui.Box { style: divider_st, w: .Fixed(1.0), h: .Fill })
                         v.col("preview", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                            draw_detail(theme, dv, history, can_reveal, mut v)
+                            draw_detail(theme, dv, history, can_reveal, s.preview_image(), v.vp().w - list_w - 17.0, v.vp().h - 120.0, mut v)
                         }
                     }
                 }
@@ -469,14 +493,14 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
     let theme = s.theme.theme()
     let c = theme.colors
     let plain = ui.Mods {}
-    let (query_placeholder, query_protected, query_frame_id, in_view, grid_active, is_detail, is_form, frame_title): (str, bool, u64, bool, bool, bool, bool, Option<str>) = match s.active() {
+    let (query_placeholder, query_protected, query_frame_id, in_view, grid_active, is_detail, is_form, frame_title, form_epoch, form_submit_title): (str, bool, u64, bool, bool, bool, bool, Option<str>, u64, Option<str>) = match s.active() {
         .Some(frame) => match frame.layout {
-            .Grid { .. } => (frame.placeholder.clone(), frame.query_protected, frame.id, true, true, false, false, .Some(frame.title.clone()))
-            .Detail(_) => (frame.placeholder.clone(), frame.query_protected, frame.id, true, false, true, false, .Some(frame.title.clone()))
-            .Form(_) => (frame.placeholder.clone(), frame.query_protected, frame.id, true, false, false, true, .Some(frame.title.clone()))
-            .List { .. } => (frame.placeholder.clone(), frame.query_protected, frame.id, true, false, false, false, .Some(frame.title.clone()))
+            .Grid { .. } => (frame.placeholder.clone(), frame.query_protected, frame.id, true, true, false, false, .Some(frame.title.clone()), frame.form_epoch, .None)
+            .Detail(_) => (frame.placeholder.clone(), frame.query_protected, frame.id, true, false, true, false, .Some(frame.title.clone()), frame.form_epoch, .None)
+            .Form(form) => (frame.placeholder.clone(), frame.query_protected, frame.id, true, false, false, true, .Some(frame.title.clone()), frame.form_epoch, .Some(form.submit_title.clone()))
+            .List { .. } => (frame.placeholder.clone(), frame.query_protected, frame.id, true, false, false, false, .Some(frame.title.clone()), frame.form_epoch, .None)
         }
-        .None => ("Search apps and commands\u{2026}", false, 0u64, false, false, false, false, .None)
+        .None => ("Search apps and commands\u{2026}", false, 0u64, false, false, false, false, .None, 0u64, .None)
     }
     // Every live binding plus the reserved menu ids, delivered as
     // Msg.Global and resolved at handling time (events.blood): a
@@ -574,6 +598,7 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
     })
     let footer_st = v.style(surface_style(theme, theme.surfaces.footer, 0.0))
     let footer_st_text = v.style(ui.Style.plain().with_color(muted_c).with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)))
+    let form_hint_st = v.style(ui.Style.plain().with_color(text_c).with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)))
     let enter_st = v.style(ui.Style {
         bg: .Some(accent_c)
         border_w: 1.0
@@ -602,6 +627,8 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
             .Some(i) => if i < foot_hits.len() { sigil_core.launcher.display_title(foot_hits[i].item, s.streamer) } else { "" }
             .None => ""
         }
+    } else if is_form {
+        ""
     } else if in_view {
         match frame_title.clone() {
             .Some(title) => title
@@ -640,6 +667,7 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
                     }
                     .None => {}
                 }
+                if !is_form {
                 if query_protected {
                     let actual_count: u64 = scalar_count(s.launcher.query())
                     let mask: str = mask_text(actual_count)
@@ -648,12 +676,13 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
                     let tf: ui.TextField = ui.TextField { value: mask.clone(), rev: s.query_rev }
                     tf.selection.anchor = anchor_s * 3
                     tf.selection.caret = caret_s * 3
-                    v.text_field("query", query_placeholder, tf, spec) { move change =>
+                    v.text_field("query-secure", query_placeholder, tf, spec) { move change =>
                         match mask_change_from(change, mask.clone(), query_frame_id) {
                             .Some(mc) => Msg.QueryMask(mc)
                             .None => Msg.Poll
                         }
                     }
+                    guard_secure_composing(mut v, true)
                 } else {
                     v.field("query", query_placeholder, s.launcher.query(), spec) { move value =>
                         Msg.Edit(move value)
@@ -672,6 +701,10 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
                 draw_inline_args(s, theme, mut v)
                 if v.vp().w >= 560.0 && pill_count == 0u64 && !in_view && s.launcher.query().trim().is_empty() {
                     draw_motif(theme, mut v)
+                }
+                }
+                if is_form {
+                    v.space()
                 }
                 draw_esc_keycap(theme, mut v)
             }
@@ -693,12 +726,10 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
                 .Some(f) => match f.layout {
                     .Grid { columns, headers, rows } => draw_grid(s, theme, columns, headers.view_of(), rows.view_of(), mut v)
                     .Detail(_) => match s.preview_view() {
-                        .Some(dv) => draw_detail(theme, dv, f.history, false, mut v)
+                        .Some(dv) => draw_detail(theme, dv, f.history, false, s.preview_image(), v.vp().w, v.vp().h - 120.0, mut v)
                         .None => {}
                     }
-                    .Form(_) => {
-                        v.col("results", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { _v => {} }
-                    }
+                    .Form(_) => draw_form(s, theme, mut v)
                     .List { headers } => draw_list_body(s, theme, headers.view_of(), row_st, row_sel_st, row_styles, empty_text_st, query_protected, mut v)
                 }
                 .None => draw_list_body(s, theme, [], row_st, row_sel_st, row_styles, empty_text_st, query_protected, mut v)
@@ -718,7 +749,22 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
                 }
             }
             v.text("title", footer_label, footer_st_text)
+            if is_form {
+                v.row("form-hint", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("tab-key", "Tab", form_hint_st)
+                    v.text("tab-hint", "Next field", footer_st_text)
+                }
+            }
             v.space()
+            if is_form {
+                match form_submit_title.clone() {
+                    .Some(submit_title) => v.col("submit", ui.Box { style: enter_st, w: .Hug, h: .Fixed(26.0), align: .Center, justify: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        v.on_click(Msg.Form(query_frame_id, form_epoch, .Submit))
+                        v.label_styled("${submit_title}   ⌘⏎", enter_st)
+                    }
+                    .None => {}
+                }
+            } else {
             match primary_title {
                 .Some(primary) => {
                     if classic {
@@ -737,6 +783,7 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
                     }
                 }
                 .None => {}
+            }
             }
             }
         }
