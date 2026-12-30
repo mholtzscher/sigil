@@ -1,0 +1,271 @@
+namespace sigil_core.launcher
+
+// Seeded model over the real Registry: generated replace/stop/
+// publish/dispatch/drain/ready sequences, stale Host tokens retained
+// and reused, PanelShown queued while Starting. Obsolete from the
+// Rust model: parallel rounds and search_job/Latest/HUD effects
+// (Blood Registry is a pure single-owner value; search freshness is
+// the launcher generation), open-generation retry (view routing is
+// shell state), and any public generation counter (Host.generation
+// is private; identity is asserted via ready_host/routable).
+
+priv fn model_manifest() -> Manifest {
+    let m = Manifest.new("source", "Source")
+    m.add_command(Command.view("show", "Show"))
+    m.add_subscription(.PanelShown)
+    m
+}
+
+priv fn model_item(title: str) -> Item {
+    Item.new_with(ItemRef.new("source", title), title, Action.new("Open", .Plugin(title.clone())))
+}
+
+priv fn model_must(res: Result<Option<Host>, RegistryError>) -> Host {
+    match res {
+        .Ok(.Some(h)) => h.clone()
+        .Ok(.None) => {
+            assert false
+            Host { plugin: "", generation: 0 }
+        }
+        .Err(_) => {
+            assert false
+            Host { plugin: "", generation: 0 }
+        }
+    }
+}
+
+priv fn model_titles(r: Registry, command_items: bool) -> Vec<str> {
+    let titles: Vec<str> = []
+    for it in r.snapshot() {
+        if it.id.plugin == "source" && it.id.key.starts_with("command/") == command_items {
+            titles.push(it.title.clone())
+        }
+    }
+    titles
+}
+
+priv fn model_contains(hosts: Vec<Host>, h: Host) -> bool {
+    for x in hosts {
+        if x == h {
+            return true
+        }
+    }
+    false
+}
+
+priv fn model_check(r: Registry, cur: Option<Host>, prev: Option<Host>, accepted: Vec<str>) {
+    match cur.clone() {
+        .Some(h) => {
+            if r.is_ready(h) {
+                assert r.ready_host("source") == .Some(h)
+                assert model_titles(r, false) == accepted
+                assert model_titles(r, true) == ["Show"]
+            } else {
+                assert r.ready_host("source") == .None
+                assert model_titles(r, false).is_empty()
+                assert model_titles(r, true).is_empty()
+            }
+        }
+        .None => {
+            assert r.ready_host("source") == .None
+            assert model_titles(r, false).is_empty()
+            assert model_titles(r, true).is_empty()
+        }
+    }
+    match prev.clone() {
+        .Some(old) => {
+            match r.ready_host("source") {
+                .Some(now) => assert now != old,
+                .None => {}
+            }
+            match cur.clone() {
+                .Some(now) => assert now != old,
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+// 14 generated actions per seed. Run: --seeds 0:200
+test "registry lifecycle model over replace stop stale publish and queued events" (seed: u64, mut t: std.Tape) {
+    let r = Registry.new()
+    let other_m = Manifest.new("other", "Other")
+    other_m.add_command(Command.view("go", "Go"))
+    other_m.add_subscription(.PanelShown)
+    other_m.add_subscription(.Clipboard)
+    let other = model_must(r.begin_start(other_m, true))
+    assert r.ready(other)
+    let cur: Option<Host> = .Some(model_must(r.begin_start(model_manifest(), true)))
+    let prev: Option<Host> = .None
+    let started: bool = true
+    let queued: u64 = 0u64
+    let accepted: Vec<str> = []
+    let counter: u64 = 0u64
+    let last_version: u64 = r.version()
+    for _step in 0u64..14u64 {
+        match t.pick(10u64) {
+            0u64 => {
+                if started {
+                    let new_host = model_must(r.replace(model_manifest(), true))
+                    match cur.clone() {
+                        .Some(old) => prev = .Some(old),
+                        .None => {}
+                    }
+                    cur = .Some(new_host)
+                    queued = 0u64
+                    accepted.clear()
+                } else {
+                    assert r.replace(model_manifest(), true) == .Err(.UnknownPlugin)
+                }
+            }
+            1u64 => {
+                if started {
+                    assert r.replace(model_manifest(), false) == .Ok(.None)
+                    match cur.clone() {
+                        .Some(old) => prev = .Some(old),
+                        .None => {}
+                    }
+                    cur = .None
+                    queued = 0u64
+                    accepted.clear()
+                } else {
+                    assert r.replace(model_manifest(), false) == .Err(.UnknownPlugin)
+                }
+            }
+            2u64 => {
+                if started {
+                    assert r.begin_start(model_manifest(), true) == .Err(.DuplicatePlugin)
+                } else {
+                    cur = .Some(model_must(r.begin_start(model_manifest(), true)))
+                    started = true
+                    queued = 0u64
+                    accepted.clear()
+                }
+            }
+            3u64 => {
+                match cur.clone() {
+                    .Some(h) => {
+                        assert r.stop(h)
+                        assert r.stop(h) == false
+                        prev = .Some(h)
+                        cur = .None
+                        started = false
+                        queued = 0u64
+                        accepted.clear()
+                    }
+                    .None => {}
+                }
+            }
+            4u64 => {
+                match cur.clone() {
+                    .Some(h) => {
+                        let title = "row${counter}"
+                        counter += 1u64
+                        let before = r.version()
+                        assert r.publish(h, [model_item(title)])
+                        assert r.version() == before + 1u64
+                        accepted.clear()
+                        accepted.push(title)
+                    }
+                    .None => {}
+                }
+            }
+            5u64 => {
+                match prev.clone() {
+                    .Some(h) => {
+                        let before = r.version()
+                        assert r.publish(h, [model_item("stale")]) == false
+                        assert r.version() == before
+                        assert r.is_active(h) == false
+                        assert r.is_ready(h) == false
+                        assert r.command_routable(h, "show") == false
+                        assert r.action_routable(h, ItemRef.new("source", "row0")) == false
+                        match r.ready_host("source") {
+                            .Some(now) => assert now != h,
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            6u64 => {
+                match cur.clone() {
+                    .Some(h) => {
+                        if queued > 0u64 {
+                            assert r.ready(h) == false
+                        } else {
+                            let was_ready = r.is_ready(h)
+                            let before = r.version()
+                            assert r.ready(h)
+                            match was_ready {
+                                true => assert r.version() == before,
+                                false => assert r.version() == before + 1u64,
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            7u64 => {
+                match cur.clone() {
+                    .Some(h) => {
+                        if r.is_ready(h) {
+                            assert r.drain(h).is_empty()
+                        } else {
+                            let drained = r.drain(h)
+                            assert drained.len() == queued
+                            for ev in drained.view_of() {
+                                match ev {
+                                    .PanelShown => {}
+                                    .ClipboardChanged(_) => assert false,
+                                }
+                            }
+                            assert r.drain(h).is_empty()
+                            queued = 0u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            8u64 => {
+                let recipients = r.dispatch(.PanelShown)
+                for h in recipients.clone() {
+                    assert r.is_ready(h)
+                }
+                assert model_contains(recipients, other)
+                match cur.clone() {
+                    .Some(h) => {
+                        if r.is_ready(h) {
+                            assert model_contains(recipients, h)
+                        } else {
+                            assert model_contains(recipients, h) == false
+                            queued += 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            _ => {
+                let recipients = r.dispatch(.ClipboardChanged(Clip.text("x")))
+                for h in recipients.clone() {
+                    assert h.plugin() == "other"
+                }
+                assert model_contains(recipients, other)
+            }
+        }
+        let version = r.version()
+        assert version >= last_version
+        last_version = version
+        model_check(r, cur, prev, accepted)
+    }
+    match cur.clone() {
+        .Some(h) => {
+            let _drained = r.drain(h)
+            assert r.ready(h)
+            assert r.ready_host("source") == .Some(h)
+            assert model_titles(r, false) == accepted
+        }
+        .None => {}
+    }
+}

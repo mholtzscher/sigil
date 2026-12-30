@@ -1,13 +1,479 @@
 namespace sigil_core.launcher
 
-/// Nucleo fuzzy score of `query` in `text`, via the native
-/// `sigil_nucleo_score` scorer (nucleo-matcher with Ignore case, Smart
-/// normalization and Fuzzy atoms under `Config::DEFAULT`, the Rune core
-/// search configuration). Returns the nucleo score (`>= 0`), `-1` when the
-/// query does not match, and `-2` for invalid UTF-8 bytes (only reachable
-/// when a caller passes raw bytes rather than a `str`). A blank query
-/// scores `0`. Shareable: worker threads may call it; all native state is
-/// thread-local scratch, and the query needle is never retained.
-pub shareable extern service Nucleo {
-    fn score(query: [u8], text: [u8]) -> i64 = "sigil_nucleo_score";
+// Text scoring adapted from Switchblade's matcher
+// (github.com/anomalyco/switchblade @ 63addd12b6861b5e75c6711b297fe5cae9e29952,
+// src/search/matcher.blood), MIT License, Copyright (c) 2026 Anomaly:
+// validated word starts, length-scaled contiguous scoring, acronym
+// matching, and anchored affine-gap tight fuzzy DP, in that order.
+// Only that matching logic is adapted (highlight masks and loose
+// fuzzy dropped, is_file=false); no catalog, ranking system or UI.
+// Upstream lexical_cb is scaled once by 10 into Sigil boost units;
+// callers add history boosts on top of the scaled score.
+
+@derive(Eq, Copy)
+priv enum MatchClass {
+    Exact,
+    PrefixWord,
+    Prefix,
+    Acronym,
+    WholeWord,
+    WordPrefix,
+    Substring,
+    TightFuzzy,
+    None,
+}
+
+@derive(Copy)
+priv struct Mr {
+    priv class: MatchClass = MatchClass.None
+    priv cb: i64 = 0
+}
+
+priv fn is_word_sep(b: u8) -> bool {
+    !(std.text.is_ascii_digit(b) || std.text.is_ascii_upper(b) || std.text.is_ascii_lower(b))
+}
+
+priv fn find_sub_from(low: str, term: str, from: u64) -> Option<u64> {
+    match try low.find_from(term, from) {
+        .Ok(i) => .Some(i)
+        .Err(_) => .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compute_word_starts(raw: str) -> u64 {
+    let n = std.num.min(raw.len(), 64)
+    let mask: u64 = 0
+    let i = 0
+    while i < n {
+        while i < n && is_word_sep(raw.byte(i)) { i = i + 1 }
+        if i >= n { break () }
+        let start = i
+        mask = mask | (1 << start)
+        let has_digit = false
+        let caps: u64 = 0
+        let j = i
+        while j < n && !is_word_sep(raw.byte(j)) {
+            let b = raw.byte(j)
+            if std.text.is_ascii_digit(b) { has_digit = true }
+            else if std.text.is_ascii_upper(b) { caps = caps + 1 }
+            j = j + 1
+        }
+        let tok_len = j - start
+        if !has_digit && caps <= 4 && tok_len <= 24 {
+            let k = start + 1
+            while k < j {
+                if std.text.is_ascii_upper(raw.byte(k)) && std.text.is_ascii_lower(raw.byte(k - 1)) {
+                    mask = mask | (1 << k)
+                }
+                k = k + 1
+            }
+        }
+        i = j
+    }
+    mask
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn m_bit_set(mask: u64, pos: u64) -> bool {
+    pos < 64 && ((mask >> pos) & 1) != 0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn m_is_word_end(raw: str, end_pos: u64, ws_mask: u64) -> bool {
+    if end_pos >= raw.len() {
+        true
+    } else if is_word_sep(raw.byte(end_pos)) {
+        true
+    } else {
+        m_bit_set(ws_mask, end_pos)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn match_contiguous(low: str, ws_mask: u64, term: str) -> Mr {
+    let tl = term.len()
+    let nl = low.len()
+    if tl == 0 || tl > nl { return Mr {} }
+    if low == term {
+        let tli = tl.to_i64()
+        return Mr { class: MatchClass.Exact, cb: 220 + tli * 270 + 260 + 180 + 60 * tli - 90 }
+    }
+    let first_pos = find_sub_from(low, term, 0) ?? return Mr {}
+    let tli = tl.to_i64()
+    let base = tli * 180 + (if tli > 1 { (tli - 1) * 90 } else { 0 })
+    let best_cb: i64 = -1
+    let best_cls = MatchClass.Substring
+    let cur = first_pos
+    let done = false
+    while !done {
+        let ws = m_bit_set(ws_mask, cur)
+        let we = m_is_word_end(low, cur + tl, ws_mask)
+        let (cls, b): (MatchClass, i64) = if cur == 0 {
+            (if we { MatchClass.PrefixWord } else { MatchClass.Prefix }, 260 + (if we { 180 } else { 0 }))
+        } else if ws {
+            let p_pen = std.num.min(cur * 8, 120).to_i64()
+            (if we { MatchClass.WholeWord } else { MatchClass.WordPrefix }, 220 + (if we { 180 } else { 0 }) - p_pen)
+        } else {
+            let p_pen = std.num.min(cur * 10, 160).to_i64()
+            (MatchClass.Substring, 0 - p_pen)
+        }
+        let cb = base + b
+        if cb > best_cb {
+            best_cb = cb
+            best_cls = cls
+        }
+        if cur == 0 && we {
+            done = true
+        } else if find_sub_from(low, term, cur + 1) is .Some(np) {
+            cur = np
+        } else {
+            done = true
+        }
+    }
+    Mr { class: best_cls, cb: best_cb }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn match_acronym(low: str, ws_mask: u64, term: str) -> Mr {
+    let tl = term.len()
+    let m = std.num.min(low.len(), 64)
+    if tl < 2 || tl > m || ws_mask == 0 { return Mr {} }
+    let ti = 0
+    let gaps = 0
+    let prev_idx: i64 = -1
+    let bits = ws_mask
+    while bits != 0 && ti < tl {
+        let si = bits.trailing_zeros()
+        if si >= m { break () }
+        if low.byte(si) == term.byte(ti) {
+            if prev_idx >= 0 { gaps = gaps + (si - prev_idx.to_u64() - 1) }
+            prev_idx = si.to_i64()
+            ti = ti + 1
+        }
+        bits = bits & (bits - 1)
+    }
+    if ti < tl { return Mr {} }
+    let tli = tl.to_i64()
+    let g_pen = std.num.min(gaps * 5, 160).to_i64()
+    Mr { class: MatchClass.Acronym, cb: tli * 400 + 180 - g_pen }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn m_first_ws_anchor_subseq(low: str, m: u64, ws_mask: u64, term: str) -> u64 {
+    let tl = term.len()
+    let c0 = term.byte(0)
+    let max_j0 = m - tl
+    let bits = ws_mask | 1
+    let first_j0 = m
+    while bits != 0 {
+        let j = bits.trailing_zeros()
+        if j > max_j0 { break () }
+        if low.byte(j) == c0 {
+            first_j0 = j
+            break ()
+        }
+        bits = bits & (bits - 1)
+    }
+    if first_j0 >= m { return m }
+    let ti: u64 = 1
+    let si = first_j0 + 1
+    while si < m && ti < tl {
+        if low.byte(si) == term.byte(ti) { ti = ti + 1 }
+        si = si + 1
+    }
+    if ti == tl { first_j0 } else { m }
+}
+
+// Anchored affine-gap Smith-Waterman DP over capped <= 64 bytes,
+// word-boundary start and bounded gaps (upstream tight fuzzy).
+@budget(max_heap_allocs: 0)
+priv fn match_tight_fuzzy_dp(low: str, ws_mask: u64, term: str) -> Mr {
+    let tl = term.len()
+    let m = std.num.min(low.len(), 64)
+    if tl < 2 || tl > 32 || tl > m { return Mr {} }
+    let first_j0 = m_first_ws_anchor_subseq(low, m, ws_mask, term)
+    if first_j0 >= m { return Mr {} }
+    let neg: i32 = -30000
+    let live: i32 = -15000
+    let prev_m: [i32; 64] = [neg; 64]
+    let cur_m: [i32; 64] = [neg; 64]
+    let bt: [u8; 2048] = [255; 2048]
+    let tc0 = term.byte(0)
+    let max_j0 = m - tl
+    let row_min: u64 = m
+    let row_max: u64 = 0
+    let anchor_bits = (ws_mask | 1) & (u64.MAX << first_j0)
+    while anchor_bits != 0 {
+        let j = anchor_bits.trailing_zeros()
+        if j > max_j0 { break () }
+        if low.byte(j) == tc0 {
+            let b_ws: i32 = if j == 0 { 260 } else { 220 }
+            let p_pen: i32 = if j == 0 { 0 } else { std.num.min(j * 6, 120).to_i32() }
+            prev_m[j] = 180 + b_ws - p_pen
+            bt[j] = 0
+            if j < row_min { row_min = j }
+            row_max = j
+        }
+        anchor_bits = anchor_bits & (anchor_bits - 1)
+    }
+    if row_min > row_max { return Mr {} }
+    for i: u64 in 1..tl {
+        let tc = term.byte(i)
+        let row_off = i * 64
+        let j_lo = std.num.max(i, row_min + 1)
+        let j_hi = std.num.min(m - (tl - 1 - i), row_max + 14)
+        let next_min: u64 = m
+        let next_max: u64 = 0
+        for j: u64 in j_lo..j_hi {
+            cur_m[j] = neg
+            if low.byte(j) == tc {
+                let b_ws: i32 = if ((ws_mask >> j) & 1) != 0 { 220 } else { 0 }
+                let best_v: i32 = neg
+                let best_src: u8 = 255
+                if prev_m[j - 1] > live {
+                    let v = prev_m[j - 1] + 270 + (b_ws / 2)
+                    if v > best_v {
+                        best_v = v
+                        best_src = (j - 1).to_u8()
+                    }
+                }
+                if j >= 2 {
+                    let win_start = if j > 13 { j - 13 } else { 0 }
+                    let p = std.num.max(std.num.max(i - 1, row_min), win_start)
+                    let p_hi = std.num.min(j - 1, row_max + 1)
+                    while p < p_hi {
+                        let pm = prev_m[p]
+                        if pm > live {
+                            let gap = j - p - 1
+                            let gcap = std.num.min(gap, 12).to_i32()
+                            let v = pm + 180 + b_ws - (75 + 20 * gcap)
+                            if v > best_v {
+                                best_v = v
+                                best_src = p.to_u8()
+                            }
+                        }
+                        p = p + 1
+                    }
+                }
+                if best_v > live {
+                    cur_m[j] = best_v
+                    bt[row_off + j] = best_src
+                    if j < next_min { next_min = j }
+                    next_max = j
+                }
+            }
+        }
+        if next_min > next_max { return Mr {} }
+        for j: u64 in row_min..(row_max + 1) { prev_m[j] = neg }
+        for j: u64 in next_min..(next_max + 1) { prev_m[j] = cur_m[j] }
+        row_min = next_min
+        row_max = next_max
+    }
+    let best_end: u64 = 0
+    let best_sc: i32 = 0
+    for j: u64 in row_min..(row_max + 1) {
+        if prev_m[j] > best_sc {
+            best_sc = prev_m[j]
+            best_end = j
+        }
+    }
+    if best_sc <= 0 { return Mr {} }
+    let cur_j: u64 = best_end
+    let last_j: u64 = best_end
+    let total_gaps: u64 = 0
+    let valid = true
+    let k = tl
+    while k > 0 {
+        let i = k - 1
+        if cur_j >= 64 {
+            valid = false
+            break ()
+        }
+        if i + 1 < tl {
+            let g = last_j - cur_j - 1
+            if g > 0 {
+                total_gaps = total_gaps + g
+            }
+        }
+        last_j = cur_j
+        if i > 0 {
+            let nxt = bt[i * 64 + cur_j]
+            if nxt == 255 {
+                valid = false
+                break ()
+            }
+            cur_j = nxt.to_u64()
+        }
+        k = i
+    }
+    let half_tl = tl / 2
+    let max_gaps: u64 = if half_tl > 2 { half_tl } else { 2 }
+    if !valid || !m_bit_set(ws_mask, last_j) {
+        Mr {}
+    } else if total_gaps <= max_gaps {
+        Mr { class: MatchClass.TightFuzzy, cb: best_sc.to_i64() }
+    } else {
+        Mr {}
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn match_term(low: str, ws_mask: u64, term: str) -> i64 {
+    let c = match_contiguous(low, ws_mask, term)
+    if c.cb > 0 {
+        c.cb
+    } else if term.len() <= 1 || term.len() > low.len() {
+        0i64
+    } else {
+        let a = match_acronym(low, ws_mask, term)
+        if a.cb > 0 { a.cb } else { match_tight_fuzzy_dp(low, ws_mask, term).cb }
+    }
+}
+
+priv struct Folded {
+    priv text: str
+    priv ws: u64
+}
+
+priv fn utf8_len(cp: u32) -> u64 {
+    if cp < 128u32 { 1u64 } else if cp < 2048u32 { 2u64 } else if cp < 65536u32 { 3u64 } else { 4u64 }
+}
+
+priv fn fold_accent(cp: u32) -> u32 {
+    if (cp >= 0xC0u32 && cp <= 0xC5u32) || (cp >= 0xE0u32 && cp <= 0xE5u32) || cp == 0xC6u32 || cp == 0xE6u32 { return 97u32 }
+    if cp == 0xC7u32 || cp == 0xE7u32 { return 99u32 }
+    if (cp >= 0xC8u32 && cp <= 0xCBu32) || (cp >= 0xE8u32 && cp <= 0xEBu32) { return 101u32 }
+    if (cp >= 0xCCu32 && cp <= 0xCFu32) || (cp >= 0xECu32 && cp <= 0xEFu32) { return 105u32 }
+    if cp == 0xD0u32 || cp == 0xF0u32 { return 100u32 }
+    if cp == 0xD1u32 || cp == 0xF1u32 { return 110u32 }
+    if (cp >= 0xD2u32 && cp <= 0xD6u32) || cp == 0xD8u32 || (cp >= 0xF2u32 && cp <= 0xF6u32) || cp == 0xF8u32 { return 111u32 }
+    if (cp >= 0xD9u32 && cp <= 0xDCu32) || (cp >= 0xF9u32 && cp <= 0xFCu32) { return 117u32 }
+    if cp == 0xDDu32 || cp == 0xFDu32 { return 121u32 }
+    if cp == 0xDEu32 || cp == 0xFEu32 { return 116u32 }
+    if cp >= 0x100u32 && cp <= 0x17Fu32 {
+        if cp <= 0x107u32 { return 97u32 }
+        if cp <= 0x10Du32 { return 99u32 }
+        if cp <= 0x111u32 { return 100u32 }
+        if cp <= 0x11Bu32 { return 101u32 }
+        if cp <= 0x123u32 { return 103u32 }
+        if cp <= 0x127u32 { return 104u32 }
+        if cp <= 0x131u32 { return 105u32 }
+        if cp <= 0x137u32 { return 106u32 }
+        if cp <= 0x142u32 { return 108u32 }
+        if cp <= 0x14Bu32 { return 110u32 }
+        if cp <= 0x153u32 { return 111u32 }
+        if cp <= 0x15Bu32 { return 114u32 }
+        if cp <= 0x161u32 { return 115u32 }
+        if cp <= 0x167u32 { return 116u32 }
+        if cp <= 0x177u32 { return 117u32 }
+        if cp <= 0x17Au32 { return 121u32 }
+        if cp <= 0x17Eu32 { return 122u32 }
+        return 115u32
+    }
+    if cp == 0x3ACu32 || cp == 0x386u32 { return 945u32 }
+    if cp == 0x3ADu32 { return 949u32 }
+    if cp == 0x3AEu32 { return 951u32 }
+    if cp == 0x3AFu32 || cp == 0x390u32 { return 953u32 }
+    if cp == 0x3CCu32 { return 959u32 }
+    if cp == 0x3CDu32 || cp == 0x3B0u32 { return 965u32 }
+    if cp == 0x3CEu32 { return 969u32 }
+    cp
+}
+
+priv fn folded_is_combining(cp: u32) -> bool {
+    cp >= 768u32 && cp <= 879u32
+}
+
+priv fn is_ascii_str(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128u8 { return false }
+    }
+    true
+}
+
+// ASCII fast path: stock lowercasing plus upstream byte word-start
+// mask, no scalar vectors. Non-ASCII: fold accents (composed and
+// decomposed forms meet, combining marks dropped, sharp-s expands)
+// while tracking word starts on the folded byte offsets.
+priv fn folded_text(s: str) -> Folded {
+    if is_ascii_str(s) {
+        return Folded { text: std.text.ascii_lower_str(s), ws: compute_word_starts(s) }
+    }
+    let out: str = ""
+    let mask: u64 = 0u64
+    let prev_word: bool = false
+    let prev_upper: bool = false
+    for c in s.chars() {
+        let raw: u32 = c
+        let lowered: u32 = std.text.lower_char(c)
+        let base_cp: u32 = if raw == 304u32 { 105u32 } else { lowered }
+        if folded_is_combining(base_cp) {
+            continue
+        }
+        let folded: u32 = fold_accent(base_cp)
+        let is_upper: bool = lowered != raw && raw != 304u32
+        let word: bool = std.text.is_alphanumeric(std.text.Char(folded))
+        let start: bool = word && (!prev_word || (is_upper && !prev_upper))
+        let byte_off: u64 = out.len()
+        if start && byte_off < 64u64 {
+            mask = mask | (1u64 << byte_off)
+        }
+        if folded == 223u32 {
+            out.push_char(std.text.Char(115u32))
+            out.push_char(std.text.Char(115u32))
+        } else {
+            out.push_char(std.text.Char(folded))
+        }
+        prev_word = word
+        prev_upper = is_upper
+    }
+    Folded { text: out, ws: mask }
+}
+
+priv fn folded_terms(s: str) -> (Folded, Vec<str>) {
+    let f = folded_text(s)
+    let terms: Vec<str> = []
+    let start: Option<u64> = .None
+    let pos: u64 = 0u64
+    for c in f.text.chars() {
+        if std.text.is_whitespace(c) {
+            match start {
+                .Some(st) => { terms.push(f.text[st..pos].clone()) }
+                .None => {}
+            }
+            start = .None
+        } else if start.is_none() {
+            start = .Some(pos)
+        }
+        pos += utf8_len(c)
+    }
+    match start {
+        .Some(st) => { terms.push(f.text[st..pos].clone()) }
+        .None => {}
+    }
+    (f, terms)
+}
+
+// Score query against text: .None on a miss, .Some(0) for a blank
+// query, otherwise a positive score (upstream lexical_cb sum over
+// terms, scaled once by 10). Every whitespace-separated term must
+// match contiguous, acronym, or tight fuzzy in that order; term
+// order does not matter. Contiguous matches any length/position;
+// acronym and fuzzy only see the first 64 bytes and fuzzy terms
+// over 32 bytes miss, per the upstream caps.
+pub fn match_score(query: str, text: str) -> Option<i64> {
+    let (qf, terms) = folded_terms(query)
+    if terms.is_empty() { return .Some(0i64) }
+    let tf = folded_text(text)
+    let total_cb: i64 = 0i64
+    for i in 0..terms.len() {
+        let cb: i64 = match_term(tf.text, tf.ws, terms[i])
+        if cb <= 0i64 { return .None }
+        total_cb += cb
+    }
+    let scaled: i64 = total_cb / 10i64
+    if scaled < 1i64 { .Some(1i64) } else { .Some(scaled) }
 }

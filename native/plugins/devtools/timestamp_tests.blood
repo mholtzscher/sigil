@@ -4,7 +4,8 @@ namespace sigil_devtools
 // accepts_clipboard arm in lib.rs, under fake clocks only: Fixed
 // (epoch, UTC), a fixed +05:30 zone, a DST-shaped zone, an odd
 // seconds-carrying offset, and one whose zone cannot answer.
-// Every test provides Chrono, the chrono FFI service.
+// Instants outside the std.time range (roughly 1677..=2262)
+// are unavailable, and leap seconds name the next second.
 
 priv fn ts_ok(move output: Result<Vec<Row>, str>) -> Vec<Row> {
     match move output {
@@ -95,6 +96,19 @@ priv layer TsLeapAfterClock: std.sys.Clock {
     fn sleep(_d: std.time.Duration) {}
 }
 
+priv layer TsMinClock: std.sys.Clock {
+    fn now() -> u64 {
+        0u64
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 0i64 - 9223372036854775807i64 - 1i64 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0i64
+    }
+    fn sleep(_d: std.time.Duration) {}
+}
+
 priv layer TsBadClock: std.sys.Clock {
     fn now() -> u64 {
         0u64
@@ -109,7 +123,7 @@ priv layer TsBadClock: std.sys.Clock {
 }
 
 test "seconds, explicit s, and the 1e11 millisecond promotion name one instant" {
-    provide { Chrono, std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed } {
         let by_seconds: Vec<Row> = ts_ok(timestamp_rows("100000000"))
         assert by_seconds.len() == 5u64
         assert ts_value(by_seconds, 0u64) == "1973-03-03T09:46:40Z"
@@ -127,23 +141,47 @@ test "seconds, explicit s, and the 1e11 millisecond promotion name one instant" 
     }
 }
 
-test "11 digit Unix seconds remain valid after 2262" {
-    provide { Chrono, std.sys.Clock.Fixed } {
-        let rows: Vec<Row> = ts_ok(timestamp_rows("10000000000"))
-        assert rows.len() == 5u64
-        assert ts_value(rows, 0u64) == "2286-11-20T17:46:40Z"
-        assert ts_value(rows, 2u64) == "10000000000"
-        assert ts_value(rows, 3u64) == "10000000000000"
-        let explicit: Vec<Row> = ts_ok(timestamp_rows("100000000000s"))
-        assert ts_value(explicit, 0u64) == "5138-11-16T09:46:40Z"
-        assert ts_value(explicit, 2u64) == "100000000000"
+test "instants at the std.time range edges convert and beyond them fail" {
+    provide { std.sys.Clock.Fixed } {
+        let hi: Vec<Row> = ts_ok(timestamp_rows("9223372036s"))
+        assert hi.len() == 5u64
+        assert ts_value(hi, 2u64) == "9223372036"
+        assert ts_value(hi, 3u64) == "9223372036000"
+        let lo: Vec<Row> = ts_ok(timestamp_rows("-9223372036s"))
+        assert ts_value(lo, 2u64) == "-9223372036"
+        assert ts_value(lo, 3u64) == "-9223372036000"
+        let hi_ms: Vec<Row> = ts_ok(timestamp_rows("9223372036854ms"))
+        assert ts_value(hi_ms, 2u64) == "9223372036"
+        assert ts_value(hi_ms, 3u64) == "9223372036854"
+        let lo_ms: Vec<Row> = ts_ok(timestamp_rows("-9223372036854ms"))
+        assert ts_value(lo_ms, 2u64) == "-9223372037"
+        assert ts_value(lo_ms, 3u64) == "-9223372036854"
+        for bad in ["9223372037s", "-9223372037s", "9223372036855ms", "-9223372036855ms", "10000000000", "100000000000s", "9223372036854775807ms", "-9223372036854775808ms"] {
+            match timestamp_rows(bad) {
+                .Ok(_) => assert false
+                .Err(message) => assert message == "Enter Unix seconds, milliseconds (ms), or an RFC 3339 date with offset"
+            }
+        }
+    }
+}
+
+test "relative spans at opposite range extremes do not trap" {
+    provide { TsMinClock } {
+        let rows: Vec<Row> = ts_ok(timestamp_rows("9223372036s"))
+        assert ts_value(rows, 4u64) == "in 213503 days"
+        let lo_ms: Vec<Row> = ts_ok(timestamp_rows("-9223372036854ms"))
+        assert ts_value(lo_ms, 4u64) == "in 0 seconds"
+    }
+    provide { std.sys.Clock.Fixed } {
+        let rows: Vec<Row> = ts_ok(timestamp_rows("-9223372036854ms"))
+        assert ts_value(rows, 4u64) == "106751 days ago"
     }
 }
 
 test "negative instants floor the unix rows and keep millisecond fractions" {
-    provide { Chrono, std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed } {
         let rows: Vec<Row> = ts_ok(timestamp_rows("-1500ms"))
-        assert ts_value(rows, 0u64) == "1969-12-31T23:59:58.500Z"
+        assert ts_value(rows, 0u64) == "1969-12-31T23:59:58.5Z"
         assert ts_value(rows, 2u64) == "-2"
         assert ts_value(rows, 3u64) == "-1500"
         let one: Vec<Row> = ts_ok(timestamp_rows("-1"))
@@ -153,10 +191,10 @@ test "negative instants floor the unix rows and keep millisecond fractions" {
     }
 }
 
-test "utc rows use AutoSi 3, 6, and 9 digit groupings" {
-    provide { Chrono, std.sys.Clock.Fixed } {
-        assert ts_value(ts_ok(timestamp_rows("1970-01-01T00:00:00.120Z")), 0u64) == "1970-01-01T00:00:00.120Z"
-        assert ts_value(ts_ok(timestamp_rows("1970-01-01T00:00:00.1234Z")), 0u64) == "1970-01-01T00:00:00.123400Z"
+test "utc rows use the shortest exact fraction" {
+    provide { std.sys.Clock.Fixed } {
+        assert ts_value(ts_ok(timestamp_rows("1970-01-01T00:00:00.120Z")), 0u64) == "1970-01-01T00:00:00.12Z"
+        assert ts_value(ts_ok(timestamp_rows("1970-01-01T00:00:00.1234Z")), 0u64) == "1970-01-01T00:00:00.1234Z"
         assert ts_value(ts_ok(timestamp_rows("1970-01-01T00:00:00.123456789Z")), 0u64) == "1970-01-01T00:00:00.123456789Z"
         assert ts_value(ts_ok(timestamp_rows("1970-01-01T00:00:00Z")), 0u64) == "1970-01-01T00:00:00Z"
         let shifted: Vec<Row> = ts_ok(timestamp_rows("1970-01-01T05:30:00.123456+05:30"))
@@ -165,32 +203,32 @@ test "utc rows use AutoSi 3, 6, and 9 digit groupings" {
     }
 }
 
-test "leap seconds retain the original timestamp" {
-    provide { Chrono, std.sys.Clock.Fixed } {
+test "leap seconds name the next second" {
+    provide { std.sys.Clock.Fixed } {
         let rows: Vec<Row> = ts_ok(timestamp_rows("2016-12-31T23:59:60Z"))
-        assert ts_value(rows, 0u64) == "2016-12-31T23:59:60Z"
-        assert ts_value(rows, 2u64) == "1483228799"
+        assert ts_value(rows, 0u64) == "2017-01-01T00:00:00Z"
+        assert ts_value(rows, 2u64) == "1483228800"
         assert ts_value(rows, 3u64) == "1483228800000"
         let frac: Vec<Row> = ts_ok(timestamp_rows("2016-12-31T23:59:60.5Z"))
-        assert ts_value(frac, 0u64) == "2016-12-31T23:59:60.500Z"
+        assert ts_value(frac, 0u64) == "2017-01-01T00:00:00.5Z"
         assert ts_value(frac, 3u64) == "1483228800500"
     }
 }
 
-test "leap second relative spans truncate like chrono" {
-    provide { Chrono, TsLeapMidnightClock } {
-        assert ts_value(ts_ok(timestamp_rows("2016-12-31T23:59:60.5Z")), 4u64) == "0 seconds ago"
+test "leap second relative spans follow the normalised instant" {
+    provide { TsLeapMidnightClock } {
+        assert ts_value(ts_ok(timestamp_rows("2016-12-31T23:59:60.5Z")), 4u64) == "in 0 seconds"
     }
-    provide { Chrono, TsLeapBeforeClock } {
+    provide { TsLeapBeforeClock } {
         assert ts_value(ts_ok(timestamp_rows("2016-12-31T23:59:60.5Z")), 4u64) == "in 1 minute"
     }
-    provide { Chrono, TsLeapAfterClock } {
+    provide { TsLeapAfterClock } {
         assert ts_value(ts_ok(timestamp_rows("2016-12-31T23:59:60.5Z")), 4u64) == "59 seconds ago"
     }
 }
 
 test "space separator RFC 3339 converts and qualifies" {
-    provide { Chrono, std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed } {
         let rows: Vec<Row> = ts_ok(timestamp_rows("1970-01-01 00:00:00Z"))
         assert ts_value(rows, 0u64) == "1970-01-01T00:00:00Z"
         assert accepts_timestamp("1970-01-01 00:00:00Z")
@@ -198,7 +236,7 @@ test "space separator RFC 3339 converts and qualifies" {
 }
 
 test "relative rows truncate toward zero and pluralise against the fake wall" {
-    provide { Chrono, std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed } {
         assert ts_value(ts_ok(timestamp_rows("0")), 4u64) == "0 seconds ago"
         assert ts_value(ts_ok(timestamp_rows("1")), 4u64) == "in 1 second"
         assert ts_value(ts_ok(timestamp_rows("-1500ms")), 4u64) == "1 second ago"
@@ -210,24 +248,24 @@ test "relative rows truncate toward zero and pluralise against the fake wall" {
 }
 
 test "local rows carry the zone offset at the instant" {
-    provide { Chrono, TsEastClock } {
+    provide { TsEastClock } {
         let rows: Vec<Row> = ts_ok(timestamp_rows("0s"))
         assert ts_value(rows, 0u64) == "1970-01-01T00:00:00Z"
         assert ts_value(rows, 1u64) == "1970-01-01T05:30:00+05:30"
     }
-    provide { Chrono, TsDstClock } {
+    provide { TsDstClock } {
         assert ts_value(ts_ok(timestamp_rows("2024-01-15T12:00:00Z")), 1u64) == "2024-01-15T13:00:00+01:00"
         assert ts_value(ts_ok(timestamp_rows("2024-07-15T12:00:00Z")), 1u64) == "2024-07-15T14:00:00+02:00"
     }
-    provide { Chrono, TsOddClock } {
-        // chrono fixed-offset RFC 3339 drops offset seconds: the
-        // -3723s offset still shifts the clock by 1:02:03.
+    provide { TsOddClock } {
+        // The offset digits drop offset seconds: the -3723s
+        // offset still shifts the clock by 1:02:03.
         assert ts_value(ts_ok(timestamp_rows("0")), 1u64) == "1969-12-31T22:57:57-01:02"
     }
 }
 
 test "a clock that cannot answer the zone fails instead of fabricating UTC" {
-    provide { Chrono, TsBadClock } {
+    provide { TsBadClock } {
         match timestamp_rows("0") {
             .Ok(_) => assert false
             .Err(message) => assert message == "Local time zone unavailable"
@@ -236,8 +274,8 @@ test "a clock that cannot answer the zone fails instead of fabricating UTC" {
 }
 
 test "unparseable inputs are one input error, never a trap" {
-    provide { Chrono, std.sys.Clock.Fixed } {
-        for bad in ["", "abc", "12xms", "ms", "s", "1700000000.5", "2024-13-01T00:00:00Z", "999999999999999999999", "9223372036854775807"] {
+    provide { std.sys.Clock.Fixed } {
+        for bad in ["", "abc", "12xms", "ms", "s", "1700000000.5", "2024-13-01T00:00:00Z", "1000-01-01T00:00:00Z", "9999-12-31T23:59:59Z", "999999999999999999999", "9223372036854775807"] {
             match timestamp_rows(bad) {
                 .Ok(_) => assert false
                 .Err(message) => assert message == "Enter Unix seconds, milliseconds (ms), or an RFC 3339 date with offset"
@@ -247,15 +285,17 @@ test "unparseable inputs are one input error, never a trap" {
 }
 
 test "accepts_timestamp mirrors the clipboard criteria including Rust whitespace" {
-    provide { Chrono } {
+    provide { std.sys.Clock.Fixed } {
         assert accepts_timestamp("1700000000")
         assert accepts_timestamp("  1700000000\n")
         assert accepts_timestamp("\u{a0}1700000000\u{3000}")
         assert accepts_timestamp("1700000000ms")
         assert accepts_timestamp("2024-01-15T12:00:00Z")
         assert accepts_timestamp("2024-01-15T12:00:00+05:30")
-        assert accepts_timestamp("99999999999999")
-        assert accepts_timestamp("1000-01-01T00:00:00Z")
+        assert !accepts_timestamp("99999999999999")
+        assert !accepts_timestamp("1000-01-01T00:00:00Z")
+        assert accepts_timestamp("2100-01-01T00:00:00Z")
+        assert accepts_timestamp("1700-01-01T00:00:00Z")
         assert !accepts_timestamp("17000000")
         assert !accepts_timestamp("-1700000000")
         assert !accepts_timestamp("+1700000000")
@@ -265,15 +305,17 @@ test "accepts_timestamp mirrors the clipboard criteria including Rust whitespace
     }
 }
 
-test "future RFC 3339 text qualifies for the clipboard" {
-    provide { Chrono } {
-        assert accepts_timestamp("2286-11-20T17:46:40Z")
-        assert accepts_timestamp("9999-12-31T23:59:59Z")
+test "RFC 3339 text outside the std.time range does not qualify for the clipboard" {
+    provide { std.sys.Clock.Fixed } {
+        assert !accepts_timestamp("2286-11-20T17:46:40Z")
+        assert !accepts_timestamp("9999-12-31T23:59:59Z")
+        assert !accepts_timestamp("1677-01-01T00:00:00Z")
+        assert accepts_timestamp("2262-01-01T00:00:00Z")
     }
 }
 
 test "claim_date previews numeric seconds floored to milliseconds, exp adds status" {
-    provide { Chrono } {
+    provide { std.sys.Clock.Fixed } {
         let epoch: std.time.Timestamp = std.time.Timestamp { ns: 0i64 }
         assert claim_date("exp", "0", epoch) == .Some("1970-01-01T00:00:00Z · Expired 0 seconds ago")
         assert claim_date("exp", "86400", epoch) == .Some("1970-01-02T00:00:00Z · Expires in 1 day")
@@ -284,14 +326,14 @@ test "claim_date previews numeric seconds floored to milliseconds, exp adds stat
 }
 
 test "relative display with fractional positive difference truncates seconds" {
-    provide { Chrono } {
+    provide { std.sys.Clock.Fixed } {
         let almost_one: std.time.Timestamp = std.time.Timestamp { ns: 999000000i64 }
         assert claim_date("exp", "60.001", almost_one) == .Some("1970-01-01T00:01:00.001Z · Expires in 59 seconds")
     }
 }
 
 test "claim_date refuses non-date keys and non-finite or out-of-range numbers" {
-    provide { Chrono } {
+    provide { std.sys.Clock.Fixed } {
         let epoch: std.time.Timestamp = std.time.Timestamp { ns: 0i64 }
         assert claim_date("sub", "0", epoch).is_none()
         assert claim_date("exp", "abc", epoch).is_none()

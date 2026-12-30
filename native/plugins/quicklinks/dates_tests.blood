@@ -1,44 +1,82 @@
 namespace sigil_quicklinks
 
-// format_time against the native jiff adapter: UTC results are
-// pinned exactly; the system-zone call is only checked to succeed,
-// since its text depends on the host zone.
+// format_time on std.time: UTC results pinned exactly, local
+// results through the injected clock's zone_offset (a fixed
+// +05:30 east clock, and a clock whose zone lookup fails). The
+// UTC path never consults the zone.
 
-test "format_time pins a fixed nonzero UTC instant" {
-    provide { Jiff } {
+priv layer EastClock: std.sys.Clock {
+    fn now() -> u64 {
+        0u64
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 0i64 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        19800i64
+    }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer BrokenZoneClock: std.sys.Clock {
+    fn now() -> u64 {
+        0u64
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 0i64 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Other { code: 5 }, path: "" }
+    }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "format_time pins fixed UTC instants and offsets" {
+    provide { std.sys.Clock.Fixed } {
         assert format_time("%Y-%m-%d %H:%M:%S%:z", 1700000000000000000i64, false) == .Some("2023-11-14 22:13:20+00:00")
+        assert format_time("%z", 1700000000000000000i64, false) == .Some("+0000")
         assert format_time("%Y-%m-%d", 0i64, false) == .Some("1970-01-01")
         assert format_time("", 0i64, false) == .Some("")
+        assert format_time("%%", 0i64, false) == .Some("%")
     }
 }
 
-test "format_time rejects invalid directives" {
-    provide { Jiff } {
+test "format_time covers the approved directive set" {
+    provide { std.sys.Clock.Fixed } {
+        assert format_time("%F %T", 1700000000000000000i64, false) == .Some("2023-11-14 22:13:20")
+        assert format_time("%y %e %a %A %b %B", 0i64, false) == .Some("70  1 Thu Thursday Jan January")
+        assert format_time("%S.%N", 1700000000123456789i64, false) == .Some("20.123456789")
+        assert format_time("%d/%e", 1700000000000000000i64, false) == .Some("14/14")
+    }
+}
+
+test "format_time expands offsets only after a consumed escape" {
+    provide { std.sys.Clock.Fixed } {
+        assert format_time("%%z", 0i64, false) == .Some("%z")
+        assert format_time("%%:z", 0i64, false) == .Some("%:z")
+        assert format_time("%%%z", 0i64, false) == .Some("%+0000")
+        assert format_time("%%%:z", 0i64, false) == .Some("%+00:00")
+        assert format_time("%%%%z", 0i64, false) == .Some("%%z")
+        assert format_time("x%%zy%%:zw", 0i64, false) == .Some("x%zy%:zw")
+    }
+}
+
+test "format_time rejects unsupported directives before formatting" {
+    provide { std.sys.Clock.Fixed } {
         assert format_time("abc%", 0i64, false) == .None
         assert format_time("%Y %J", 0i64, false) == .None
+        assert format_time("%Z", 0i64, false) == .None
+        assert format_time("%V", 0i64, false) == .None
         assert format_time("%.Y", 0i64, false) == .None
         assert format_time("%::::z", 0i64, false) == .None
+        assert format_time("%::z", 0i64, false) == .None
         assert format_time("%:", 0i64, false) == .None
+        assert format_time("%é", 0i64, false) == .None
     }
 }
 
-test "format_time retries at the exact size for long output" {
-    provide { Jiff } {
-        let fmt: str = ""
-        for _ in 0..40u64 {
-            fmt.push("abcdefghij")
-        }
-        let expected: str = ""
-        for _ in 0..40u64 {
-            expected.push("abcdefghij")
-        }
-        assert format_time(fmt, 0i64, false) == .Some(expected.clone())
-    }
-}
-
-test "format_time keeps unicode literal and directive bytes" {
-    provide { Jiff } {
-        assert format_time("café ☕ %Y", 0i64, false) == .Some("café ☕ 1970")
+test "format_time handles long unicode output and caps at 1 MiB" {
+    provide { std.sys.Clock.Fixed } {
         let fmt: str = ""
         let expected: str = ""
         for _ in 0..50u64 {
@@ -48,11 +86,26 @@ test "format_time keeps unicode literal and directive bytes" {
         fmt.push(" %H")
         expected.push(" 00")
         assert format_time(fmt, 0i64, false) == .Some(expected.clone())
+        let big: str = ""
+        for _ in 0..104858u64 {
+            big.push("0123456789")
+        }
+        assert format_time(big, 0i64, false) == .None
     }
 }
 
-test "format_time succeeds in the system time zone" {
-    provide { Jiff } {
-        assert format_time("%Y-%m-%d", 1700000000000000000i64, true).is_some()
+test "format_time uses the clock zone offset for local dates" {
+    provide { EastClock } {
+        assert format_time("%Y-%m-%d %H:%M:%S%:z", 1700000000000000000i64, true) == .Some("2023-11-15 03:43:20+05:30")
+        assert format_time("%z", 1700000000000000000i64, true) == .Some("+0530")
+        assert format_time("%%z", 1700000000000000000i64, true) == .Some("%z")
+        assert format_time("%%%z", 1700000000000000000i64, true) == .Some("%+0530")
+    }
+}
+
+test "format_time fails closed when the zone cannot answer" {
+    provide { BrokenZoneClock } {
+        assert format_time("%Y-%m-%d", 1700000000000000000i64, true) == .None
+        assert format_time("%Y-%m-%d", 1700000000000000000i64, false) == .Some("2023-11-14")
     }
 }

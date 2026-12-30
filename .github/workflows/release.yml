@@ -1,56 +1,32 @@
-name: Release
+name: Release check
+# Manual check-only candidate build (workflow_dispatch). There is no
+# automatic publication: no push trigger, no release automation, no tag or
+# release creation, no publication step, and no Apple submission. The
+# Ed25519 sign step produces a `signed` workflow artifact only.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       channel:
-        description: Release channel
+        description: Release channel (check only; publishes nothing)
         type: choice
-        options: [check, dev]
+        options: [check]
         default: check
         required: true
 
 permissions:
   contents: read
 
-# Any pending main push could be a release merge. Queue all of them,
-# including dispatches that share the reusable CI concurrency group.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-check-${{ github.ref }}
   queue: max
   cancel-in-progress: false
 
 jobs:
-  release-please:
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      - if: github.event_name == 'push'
-        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
-        with:
-          skip-github-pull-request: true
-
-  release-pr:
-    needs: release-please
-    if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
-        with:
-          skip-github-release: true
-
   ci:
     uses: ./.github/workflows/ci.yml
 
   plan:
-    needs: [ci, release-please]
+    needs: ci
     env:
       INPUT_CHANNEL: ${{ inputs.channel }}
     runs-on: ubuntu-24.04
@@ -70,17 +46,39 @@ jobs:
     runs-on: macos-26
     env:
       SIGIL_VERSION: ${{ needs.plan.outputs.version }}
+      CGO_ENABLED: "1"
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - run: rustup toolchain install
+      - name: Install Go 1.27.3 (verified, runner temp only, CGO)
+        run: |
+          curl -fsSL "https://go.dev/dl/go1.27.3.darwin-arm64.tar.gz" -o "$RUNNER_TEMP/go-archive.tar.gz"
+          echo "dd3908cf20959d798c1e06ebe5b72213f0505ce01373b40ce3110975a6cd99c2  $RUNNER_TEMP/go-archive.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/go-extract"
+          tar -xzf "$RUNNER_TEMP/go-archive.tar.gz" -C "$RUNNER_TEMP/go-extract"
+          echo "$RUNNER_TEMP/go-extract/go/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/go-extract/go/bin/go" version | grep -F 'go1.27.3 '
+      - name: Install Blood 0.0.28 (verified, runner temp only)
+        run: |
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz" -o "$RUNNER_TEMP/blood-archive.tar.gz"
+          echo "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  $RUNNER_TEMP/blood-archive.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood-extract"
+          tar -xzf "$RUNNER_TEMP/blood-archive.tar.gz" -C "$RUNNER_TEMP/blood-extract"
+          found=$(find "$RUNNER_TEMP/blood-extract" -type f -name blood)
+          test -x "$found"
+          dirname "$found" >> "$GITHUB_PATH"
+          "$found" --version | grep -F 'blood 0.0.28 '
+      - name: Fetch Blood deps (lockfile unchanged)
+        working-directory: native
+        run: |
+          blood pkg fetch
+          git -C "$GITHUB_WORKSPACE" diff --exit-code -- native/package.lock
       - id: build
         run: |
-          scripts/build-macos-app.sh
-          test "$(dist/Sigil.app/Contents/MacOS/sigil --version)" = "sigil $SIGIL_VERSION"
+          native/scripts/stage-macos.sh "$GITHUB_WORKSPACE/dist"
           echo "digest=$(shasum -a 256 dist/SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -96,25 +94,58 @@ jobs:
     container: debian:12
     env:
       SIGIL_VERSION: ${{ needs.plan.outputs.version }}
+      CGO_ENABLED: "1"
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
       - run: |
           apt-get update
-          apt-get install -y git curl ca-certificates pkg-config build-essential \
-            libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
+          apt-get install -y git curl ca-certificates pkg-config build-essential python3 binutils file clang-19 \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan1 mesa-vulkan-drivers \
+            libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev libxcb-keysyms1-dev \
+            libx11-dev libxkbfile-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev \
+            libdbus-1-dev libglib2.0-dev libsqlite3-dev libsecret-1-dev libsodium-dev
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - run: |
-          curl -fsSL https://sh.rustup.rs -o /tmp/rustup.sh
-          sh /tmp/rustup.sh -y --default-toolchain none
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - run: rustup toolchain install
-      - id: build
+      - name: Install Go 1.27.3 (verified, runner temp only, CGO)
         run: |
-          scripts/build-linux.sh
-          test "$(target/release/sigil --version)" = "sigil $SIGIL_VERSION"
+          curl -fsSL "https://go.dev/dl/go1.27.3.linux-amd64.tar.gz" -o "$RUNNER_TEMP/go-archive.tar.gz"
+          echo "65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40  $RUNNER_TEMP/go-archive.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/go-extract"
+          tar -xzf "$RUNNER_TEMP/go-archive.tar.gz" -C "$RUNNER_TEMP/go-extract"
+          echo "$RUNNER_TEMP/go-extract/go/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/go-extract/go/bin/go" version | grep -F 'go1.27.3 '
+      - name: Install Blood 0.0.28 (verified, runner temp only)
+        run: |
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/blood-archive.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood-archive.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood-extract"
+          tar -xzf "$RUNNER_TEMP/blood-archive.tar.gz" -C "$RUNNER_TEMP/blood-extract"
+          found=$(find "$RUNNER_TEMP/blood-extract" -type f -name blood)
+          test -x "$found"
+          dirname "$found" >> "$GITHUB_PATH"
+          "$found" --version | grep -F 'blood 0.0.28 '
+      - name: Fetch wgpu-native zip (verified, runner temp only)
+        run: |
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip" -o "$RUNNER_TEMP/wgpu-linux-x86_64-release.zip"
+          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  $RUNNER_TEMP/wgpu-linux-x86_64-release.zip" | sha256sum -c -
+      - name: Install wgpu headers into system SDK (container only, verified)
+        env:
+          WGPU_ZIP: ${{ runner.temp }}/wgpu-linux-x86_64-release.zip
+        run: .github/release/prepare-wgpu-headers.sh
+      - name: Fetch Blood deps (lockfile unchanged)
+        working-directory: native
+        run: |
+          blood pkg fetch
+          git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" diff --exit-code -- native/package.lock
+      - id: build
+        env:
+          WGPU_CC: clang-19
+          BLOOD_CC: clang-19
+          WGPU_ZIP: ${{ runner.temp }}/wgpu-linux-x86_64-release.zip
+        run: |
+          native/scripts/stage-linux.sh "$GITHUB_WORKSPACE/dist"
           echo "digest=$(sha256sum dist/SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -122,52 +153,13 @@ jobs:
           overwrite: true
           path: dist/
 
-  sign-macos:
-    needs: [plan, build-macos]
+  sign-check:
+    needs: [ci, plan, build-macos, build-linux]
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-26
-    timeout-minutes: 60
-    environment: apple-signing
-    permissions:
-      contents: read
-    env:
-      VERSION: ${{ needs.plan.outputs.version }}
-      APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-    outputs:
-      digest: ${{ steps.sign.outputs.digest }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            /.github/release/
-          sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: macos
-          path: macos
-      - id: sign
-        env:
-          EXPECTED_DIGEST: ${{ needs.build-macos.outputs.digest }}
-          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-        run: .github/release/sign-macos.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: macos-signed
-          overwrite: true
-          path: macos-signed/
-          if-no-files-found: error
-
-  sign-publish:
-    needs: [ci, plan, build-linux, sign-macos]
     runs-on: ubuntu-24.04
     environment: release
     permissions:
-      contents: write
+      contents: read
     env:
       CHANNEL: ${{ needs.plan.outputs.channel }}
       VERSION: ${{ needs.plan.outputs.version }}
@@ -177,11 +169,11 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             /.github/release/
-            /shell/src/update/release-key.bin
+            /native/packaging/release-key.bin
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: macos-signed
+          name: macos
           path: macos
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -189,7 +181,7 @@ jobs:
           path: linux
       - run: .github/release/verify-artifacts.sh
         env:
-          MACOS_DIGEST: ${{ needs.sign-macos.outputs.digest }}
+          MACOS_DIGEST: ${{ needs.build-macos.outputs.digest }}
           LINUX_DIGEST: ${{ needs.build-linux.outputs.digest }}
       - run: .github/release/sign.sh
         env:
@@ -200,7 +192,3 @@ jobs:
           name: signed
           overwrite: true
           path: dist/
-      - if: env.CHANNEL != 'check'
-        run: .github/release/publish.sh
-        env:
-          GH_TOKEN: ${{ github.token }}

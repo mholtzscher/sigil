@@ -1,0 +1,127 @@
+namespace sigil_devtools
+
+// Seeded properties for the std.time timestamp migration:
+// round trips through the UTC and Local rows, the range edges,
+// leap-second normalisation, and shortest-fraction rendering.
+// Run with --seeds 0:1000 for 1,000 cases per property.
+
+priv fn prop_ok(move output: Result<Vec<Row>, str>) -> Vec<Row> {
+    match move output {
+        .Ok(rows) => rows
+        .Err(_) => []
+    }
+}
+
+priv fn prop_value(rows: Vec<Row>, at: u64) -> str {
+    rows[at].value.clone()
+}
+
+priv fn prop_parse(s: str) -> Option<std.time.Timestamp> {
+    match try std.time.parse_rfc3339(s) {
+        .Ok(t) => .Some(t)
+        .Err(_) => .None
+    }
+}
+
+priv layer PropEastClock: std.sys.Clock {
+    fn now() -> u64 {
+        0u64
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 0i64 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        19800i64
+    }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer PropOddClock: std.sys.Clock {
+    fn now() -> u64 {
+        0u64
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 0i64 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        -3723i64
+    }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "property: unix seconds round trip through utc and local rows" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Clock.Fixed } {
+        let secs: i64 = t.int_span(-8000000000i64, 8000000000i64)
+        let rows: Vec<Row> = prop_ok(timestamp_rows("$secs"))
+        assert rows.len() == 5u64
+        assert prop_value(rows, 2u64) == "$secs"
+        let ms: i64 = secs * 1000i64
+        assert prop_value(rows, 3u64) == "$ms"
+        let expected: std.time.Timestamp = std.time.Timestamp { ns: secs * 1000000000i64 }
+        assert prop_parse(prop_value(rows, 0u64)) == .Some(expected)
+        assert prop_value(rows, 1u64).ends_with("+00:00")
+        assert prop_parse(prop_value(rows, 1u64)) == .Some(expected)
+    }
+}
+
+test "property: milliseconds round trip with trimmed fractions" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Clock.Fixed } {
+        let ms: i64 = t.int_span(-8000000000000i64, 8000000000000i64)
+        let rows: Vec<Row> = prop_ok(timestamp_rows("${ms}ms"))
+        assert rows.len() == 5u64
+        assert prop_value(rows, 3u64) == "$ms"
+        let expected: std.time.Timestamp = std.time.Timestamp { ns: ms * 1000000i64 }
+        assert prop_parse(prop_value(rows, 0u64)) == .Some(expected)
+        assert !prop_value(rows, 0u64).ends_with(".000Z")
+    }
+}
+
+test "property: seconds beyond the std.time range are an input error" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Clock.Fixed } {
+        let over: i64 = t.uint_span(0u64, 1000000u64).to_i64()
+        let hi: i64 = 9223372037i64 + over
+        let lo: i64 = 0i64 - 9223372037i64 - over
+        for bad in ["${hi}s", "$hi", "${lo}s", "$lo"] {
+            match timestamp_rows(bad) {
+                .Ok(_) => assert false
+                .Err(message) => assert message == "Enter Unix seconds, milliseconds (ms), or an RFC 3339 date with offset"
+            }
+        }
+        assert !accepts_timestamp("$hi")
+    }
+}
+
+test "property: leap seconds name the next second at any millisecond fraction" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Clock.Fixed } {
+        let frac: i64 = t.pick(1000u64).to_i64()
+        let input: str = "2016-12-31T23:59:60Z"
+        if frac != 0i64 {
+            let digits: str = if frac < 10i64 { "00$frac" } else if frac < 100i64 { "0$frac" } else { "$frac" }
+            input = "2016-12-31T23:59:60.${digits}Z"
+        }
+        let rows: Vec<Row> = prop_ok(timestamp_rows(input))
+        assert prop_value(rows, 2u64) == "1483228800"
+        let expected: std.time.Timestamp = std.time.Timestamp { ns: 1483228800000000000i64 + frac * 1000000i64 }
+        assert prop_parse(prop_value(rows, 0u64)) == .Some(expected)
+    }
+}
+
+test "property: local rows round trip at whole-minute offsets" (seed: u64, mut t: std.Tape) {
+    provide { PropEastClock } {
+        let ms: i64 = t.int_span(-8000000000000i64, 8000000000000i64)
+        let rows: Vec<Row> = prop_ok(timestamp_rows("${ms}ms"))
+        assert prop_value(rows, 1u64).ends_with("+05:30")
+        let expected: std.time.Timestamp = std.time.Timestamp { ns: ms * 1000000i64 }
+        assert prop_parse(prop_value(rows, 1u64)) == .Some(expected)
+    }
+}
+
+test "property: local rows drop offset seconds from the offset digits" (seed: u64, mut t: std.Tape) {
+    provide { PropOddClock } {
+        let secs: i64 = t.int_span(-8000000000i64, 8000000000i64)
+        let rows: Vec<Row> = prop_ok(timestamp_rows("$secs"))
+        assert prop_value(rows, 1u64).ends_with("-01:02")
+        let expected: std.time.Timestamp = std.time.Timestamp { ns: secs * 1000000000i64 - 3000000000i64 }
+        assert prop_parse(prop_value(rows, 1u64)) == .Some(expected)
+    }
+}

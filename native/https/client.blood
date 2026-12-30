@@ -79,58 +79,6 @@ pub service Transport {
     fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> Raw;
 }
 
-/// The native `sigil_https_request` binding (HTTPS only, one request).
-pub shareable extern service Native {
-    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, mut status: u32, mut body: [u8], mut len: u64, mut rate: u32, mut etag: [u8], mut etag_len: u64) -> i32 = "sigil_https_request";
-    fn sigil_https_stop_updates() -> () = "sigil_https_stop_updates";
-}
-
-// The one allocate/call/truncate path behind every live transport
-// layer: refuses `limit` over `cap` before allocating, then makes
-// exactly one native call into a fresh `limit`-byte buffer (no copy
-// on success: the buffer is truncated in place and moved out). The
-// returned ETag bytes are the trimmed out-param, empty unless the
-// native side reported a tag that fits `etag_cap`.
-priv fn native_request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_units: u64, redirects: u32, limit: u64, cap: u64, etag_cap: u64) -> (Raw, Vec<u8>) needs { Native } {
-    if limit > cap {
-        return (Raw { code: 1, status: 0, rate: 0, body: [] }, [])
-    }
-    let status: u32 = 0
-    let len: u64 = 0
-    let rate: u32 = 0
-    let etag_len: u64 = 0
-    let body = Vec.filled<u8>(limit, 0)
-    let etag_out = Vec.filled<u8>(etag_cap, 0)
-    let rc = Native.request(method, url, user_agent, auth_name, auth_value, payload, timeout_units, redirects, mut status, mut body, mut len, mut rate, mut etag_out, mut etag_len)
-    let etag: Vec<u8> = if rc == 0 && etag_len <= etag_cap {
-        let trimmed = etag_out
-        trimmed.truncate(etag_len)
-        trimmed
-    } else {
-        []
-    }
-    if rc == 0 && len <= limit {
-        body.truncate(len)
-        (Raw { code: rc, status: status, rate: rate, body: body }, etag)
-    } else if rc == 0 {
-        (Raw { code: 3, status: status, rate: rate, body: [] }, [])
-    } else {
-        (Raw { code: rc, status: status, rate: rate, body: [] }, [])
-    }
-}
-
-pub layer Transport.Live: Transport needs { Native } {
-    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> Raw {
-        // Update methods belong to UpdateTransport.Live only; the
-        // general transport never admits them.
-        if method == 5 || method == 6 {
-            return Raw { code: 1, status: 0, rate: 0, body: [] }
-        }
-        let (raw, _etag) = native_request(method, url, user_agent, auth_name, auth_value, payload, timeout_secs, redirects, body_limit, MAX_BODY, 0)
-        raw
-    }
-}
-
 /// Transport-level feed result: the ordinary `Raw` outcome plus the
 /// response ETag (empty when absent or over `ETAG_MAX`).
 @derive(Eq)
@@ -146,6 +94,7 @@ pub struct FeedRaw {
 pub service UpdateTransport {
     fn feed(url: [u8], user_agent: [u8], etag: [u8]) -> FeedRaw;
     fn download(url: [u8], user_agent: [u8], expected_size: u64) -> Raw;
+    fn stop() -> ();
 }
 
 /// Development backend for update methods: every request is a
@@ -157,28 +106,7 @@ pub layer UpdateTransport.Unavailable: UpdateTransport {
     fn download(_url: [u8], _user_agent: [u8], _expected_size: u64) -> Raw {
         Raw { code: 3, status: 0, rate: 0, body: [] }
     }
-}
-
-/// Single-use shutdown signal for update methods (5/6) only:
-/// in-flight updates abandon promptly and later update calls
-/// fail as transport errors. Methods 0-4 are unaffected. There
-/// is deliberately no reset; live teardown calls this once.
-pub fn stop_updates() needs { Native } {
-    Native.sigil_https_stop_updates()
-}
-
-pub layer UpdateTransport.Live: UpdateTransport needs { Native } {
-    fn feed(url: [u8], user_agent: [u8], etag: [u8]) -> FeedRaw {
-        if etag.len() > ETAG_MAX {
-            return FeedRaw { raw: Raw { code: 1, status: 0, rate: 0, body: [] }, etag: [] }
-        }
-        let (raw, etag_out) = native_request(5, url, user_agent, [], etag, [], 30, 5, FEED_LIMIT, FEED_LIMIT, ETAG_MAX)
-        FeedRaw { raw: raw, etag: etag_out }
-    }
-    fn download(url: [u8], user_agent: [u8], expected_size: u64) -> Raw {
-        let (raw, _etag) = native_request(6, url, user_agent, [], [], [], 600, 5, expected_size, ARTIFACT_MAX, 0)
-        raw
-    }
+    fn stop() {}
 }
 
 /// Development backend: every request is a transport failure with

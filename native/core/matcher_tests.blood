@@ -1,41 +1,150 @@
 namespace sigil_core.launcher
 
-test "nucleo score pins ascii, empty and non-match" {
-    provide { Nucleo } {
-        assert Nucleo.score("fb", "FooBar") == 53i64
-        assert Nucleo.score("", "FooBar") == 0i64
-        assert Nucleo.score("xyz", "FooBar") == -1i64
+priv fn some_score(query: str, text: str) -> i64 {
+    match match_score(query, text) {
+        .Some(v) => v
+        .None => -1i64
     }
 }
 
-test "nucleo score pins smart normalization" {
-    provide { Nucleo } {
-        assert Nucleo.score("cafe", "Café") == 114i64
-        assert Nucleo.score("resume", "Résumé") == 166i64
-        assert Nucleo.score("ss", "Straße") == 47i64
+priv fn matcher_lcg(mut s: u64) -> u64 {
+    s ^= s << 13u64
+    s ^= s >> 7u64
+    s ^= s << 17u64
+    s >> 11u64
+}
+
+priv fn flip_case(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let cp: u32 = c
+        if cp >= 97u32 && cp <= 122u32 {
+            out.push_char(std.text.Char(cp - 32u32))
+        } else if cp >= 65u32 && cp <= 90u32 {
+            out.push_char(std.text.Char(cp + 32u32))
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+test "blank query scores zero and misses score none" {
+    assert match_score("", "FooBar") == .Some(0i64)
+    assert match_score("  ", "FooBar") == .Some(0i64)
+    assert match_score("xyz", "FooBar") == .None
+    assert some_score("fb", "FooBar") > 0i64
+}
+
+test "acronym beats tight fuzzy and contiguous beats both" {
+    assert some_score("fb", "FooBar") > some_score("fb", "Fxxb")
+    assert some_score("foobar", "FooBar") > some_score("fb", "FooBar")
+    assert some_score("term", "Terminal") > some_score("term", "xterm")
+}
+
+test "accents fold for composed and decomposed forms" {
+    assert some_score("cafe", "Cafe\u{0301}") > 0i64
+    assert some_score("cafe", "Café") == some_score("cafe", "Cafe\u{0301}")
+    assert some_score("resume", "Re\u{0301}sume\u{0301}") > 0i64
+    assert some_score("ss", "Straße") > 0i64
+    assert some_score("uber", "Über") > 0i64
+}
+
+test "word order is free and scores the same" {
+    assert some_score("foo bar", "Foo Bar Baz") > 0i64
+    assert some_score("bar foo", "Foo Bar") > 0i64
+    assert some_score("foo bar", "Foo Bar") == some_score("bar foo", "Foo Bar")
+}
+
+test "hash is a literal" {
+    assert some_score("#tag", "#Tagline") > 0i64
+    assert some_score("c#", "C#") > 0i64
+    assert some_score("#", "tag#line") > 0i64
+}
+
+test "long substrings match anywhere; fuzzy past byte 64 may miss" {
+    assert some_score("needle", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaneedle") > 0i64
+    assert match_score("fb", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaFooBar") == .None
+}
+
+test "substring invariant over a fixed case table" {
+    let queries: Vec<str> = ["a", "minal", "bar", "cafe", "ss", "2"]
+    let texts: Vec<str> = ["Alpha", "Terminal", "FooBarBaz", "Café", "Straße", "Item27"]
+    for i in 0..queries.len() {
+        assert match_score(queries[i], texts[i]).is_some()
+    }
+    for q in ["", " ", " \t "] {
+        assert match_score(q, "anything") == .Some(0i64)
     }
 }
 
-test "nucleo score pins word order" {
-    provide { Nucleo } {
-        assert Nucleo.score("foo bar", "Foo Bar Baz") == 176i64
-        assert Nucleo.score("bar foo", "Foo Bar") == 176i64
+test "upstream tight cases: unanchored and loose-only abbreviations miss" {
+    assert match_score("smac", "About This Mac") == .None
+    assert match_score("ff", "Firefox") == .None
+    assert some_score("safr", "Safari") > 0i64
+    assert some_score("vsc", "Visual Studio Code") > 0i64
+    assert some_score("bw", "Bitwarden") > some_score("ff", "Firefox")
+    assert some_score("main.blood", "main.blood") > some_score("run", "run") + 200i64
+}
+
+test "seeded matcher invariants hold" (seed: u64) {
+    let tokens: Vec<str> = ["a", "B", "c", "É", "e\u{0301}", "ß", "2", " ", "-", "_", "x", "Ä", "o\u{0308}", "SS"]
+    let state: u64 = seed * 2654435761u64 + 97u64
+    let iter: u64 = 0u64
+    while iter < 24u64 {
+        let pieces: Vec<str> = []
+        let text: str = ""
+        let n: u64 = 1u64 + matcher_lcg(mut state) % 14u64
+        let k: u64 = 0u64
+        while k < n {
+            let tok: str = tokens[matcher_lcg(mut state) % tokens.len()].clone()
+            pieces.push(tok.clone())
+            text.push(tok)
+            k += 1u64
+        }
+        let start: u64 = matcher_lcg(mut state) % (n + 1u64)
+        let end: u64 = start + matcher_lcg(mut state) % (n - start + 1u64)
+        let query: str = ""
+        for i in start..end {
+            query.push(pieces[i].clone())
+        }
+        let mode: u64 = matcher_lcg(mut state) % 4u64
+        if mode == 0u64 {
+            let padded: str = ""
+            for _i in 0..70u64 { padded.push("a") }
+            padded.push(text.clone())
+            text = padded
+        } else if mode == 1u64 {
+            text = ""
+            query = ""
+            for _i in 0..40u64 { text.push("ab") }
+            for _i in 0..20u64 { query.push("ab") }
+        }
+        let got = match_score(query.clone(), text.clone())
+        assert got.is_some()
+        assert match_score(query.clone(), text.clone()) == got
+        assert match_score(flip_case(query.clone()), text.clone()) == got
+        if mode == 2u64 {
+            let decomposed: str = query.replace("É", "E\u{0301}").replace("é", "e\u{0301}")
+            assert match_score(decomposed, text.clone()) == got
+        }
+        if query.trim().is_empty() {
+            assert got == .Some(0i64)
+        } else {
+            match got {
+                .Some(v) => assert v > 0i64
+                .None => assert false
+            }
+        }
+        iter += 1u64
     }
 }
 
-test "nucleo score treats hash as a literal" {
-    provide { Nucleo } {
-        assert Nucleo.score("#tag", "#Tagline") == 104i64
-        assert Nucleo.score("c#", "C#") == 62i64
-        assert Nucleo.score("#", "tag#line") == 32i64
-    }
-}
-
-test "nucleo score crosses a worker fork" {
-    provide { std.tasks.PoolTasks, Nucleo } {
+test "pure scorer works across a worker fork" {
+    provide { std.tasks.PoolTasks } {
         scope {
-            let t = fork { Nucleo.score("fb", "FooBar") }
-            assert std.tasks.Task.join_ok(move t) == 53i64
+            let t = fork { match_score("fb", "FooBar") }
+            assert std.tasks.Task.join_ok(move t) == match_score("fb", "FooBar")
         }
     }
 }

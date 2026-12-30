@@ -1,0 +1,137 @@
+namespace sigil_message
+
+// Seeded complements to age_tests.blood: generated-text round trips,
+// canonicalization, recipient validation precedence, and static
+// error mapping for malformed or over-cap inputs. Keys are the
+// synthetic runtime fixtures from age_tests.blood (gen_key) plus
+// MP_ED, a public key only. Run with --seeds 0:1000.
+priv const MP_ED: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINs3HE9+mWMhgahMp791W2MRLS0JajbmhdvhfphpK8bM"
+
+priv fn mp_next(mut s: u64) -> u64 {
+    s ^= s << 13u64
+    s ^= s >> 7u64
+    s ^= s << 17u64
+    s >> 11u64
+}
+
+test "seeded generated text round trips through padded armor" (seed: u64) {
+    provide { Age, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("sigil-age-prop-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let key = gen_key(dir, "id_prop", "")?
+        let state: u64 = seed * 2654435761u64 + 97u64
+        let pieces: Vec<str> = ["a", "B", "0", " ", "\n", "é", "-", "_", "xy"]
+        let text = ""
+        for _i in 0..(mp_next(mut state) % 21u64) {
+            text.push(pieces[mp_next(mut state) % pieces.len()].clone())
+        }
+        let armor = encrypt([canonicalize_public_key(key.public)?], text)?
+        assert armor.starts_with("-----BEGIN AGE ENCRYPTED FILE-----")
+        assert armor.trim_end().ends_with("-----END AGE ENCRYPTED FILE-----")
+        let variant: u64 = mp_next(mut state) % 3u64
+        let pasted: str = if variant == 1u64 { armor.trim_end() } else if variant == 2u64 { "\n  \t${armor}\r\n\n" } else { armor }
+        assert preflight(pasted) == .Ok(())
+        assert decrypt(pasted, key.private, .None) == .Ok(text)
+    }
+}
+
+test "seeded canonicalize drops comments and maps key errors" (seed: u64) {
+    provide { Age } {
+        let state: u64 = seed * 40503u64 + 31u64
+        let pick: u64 = mp_next(mut state) % 4u64
+        if pick == 0u64 {
+            let canon = canonicalize_public_key(" \t${MP_ED} SENTINEL${seed} note\n")?
+            assert canon == MP_ED
+            assert !canon.contains("SENTINEL")
+            assert canonicalize_public_key(canon)? == MP_ED
+        } else if pick == 1u64 {
+            let types: Vec<str> = ["ssh-ecdsa-sha2-nistp256", "ssh-ecdsa-sha2-nistp384", "ssh-dss", "sk-ssh-ed25519@openssh.com"]
+            let t: str = types[mp_next(mut state) % types.len()].clone()
+            assert canonicalize_public_key("${t} AAAA${seed} SENTINEL") == .Err(.Failed("That SSH key type isn't supported; use an RSA or Ed25519 key"))
+        } else if pick == 2u64 {
+            let which: u64 = mp_next(mut state) % 3u64
+            let bad: str = if which == 1u64 { "ssh-ed25519 AAAA" } else if which == 2u64 { "ssh-ed25519 ${MP_ED[12..72u64]}" } else { "ssh-ed25519 !!!" }
+            assert canonicalize_public_key(bad) == .Err(.Failed("That SSH key type isn't supported; use an RSA or Ed25519 key"))
+        } else if mp_next(mut state) % 2u64 == 0u64 {
+            let garbage: Vec<str> = ["", "ssh-ed25519", "  "]
+            let g: str = garbage[mp_next(mut state) % garbage.len()].clone()
+            assert canonicalize_public_key(g) == .Err(.Failed("That isn't a readable SSH public key"))
+        } else {
+            let pad: u64 = MAX_PUBLIC_KEYS_BYTES - MP_ED.len() - 1u64
+            let exact: str = "${MP_ED} ${std.text.repeat("x", pad)}"
+            assert canonicalize_public_key(exact) == .Ok(MP_ED.clone())
+            let over: str = "${MP_ED} ${std.text.repeat("x", MAX_PUBLIC_KEYS_BYTES)}"
+            assert canonicalize_public_key(over) == .Err(.Failed("SSH public key is too large"))
+        }
+    }
+}
+
+test "seeded encrypt validates recipients and duplicates in order" (seed: u64) {
+    provide { Age } {
+        let state: u64 = seed * 2246822519u64 + 7u64
+        let pick: u64 = mp_next(mut state) % 6u64
+        if pick == 0u64 {
+            assert encrypt([], "hi") == .Err(.Failed("No SSH keys to encrypt to"))
+        } else if pick == 1u64 {
+            let keys: Vec<str> = []
+            for _i in 0..(101u64 + mp_next(mut state) % 5u64) { keys.push(MP_ED.clone()) }
+            assert encrypt(keys, "hi") == .Err(.Failed("Too many SSH keys"))
+        } else if pick == 2u64 {
+            let bads: Vec<str> = ["", "  ", "\t", "ssh-ed25519 AAAA\nssh-ed25519 AAAA", "x\ry"]
+            let bad: str = bads[mp_next(mut state) % bads.len()].clone()
+            let keys: Vec<str> = []
+            for _i in 0..(1u64 + mp_next(mut state) % 4u64) { keys.push(MP_ED.clone()) }
+            let at: u64 = mp_next(mut state) % (keys.len() + 1u64)
+            if at < keys.len() { keys[at] = bad } else { keys.push(bad) }
+            assert encrypt(keys, "hi") == .Err(.Failed("That isn't a readable SSH public key"))
+        } else if pick == 3u64 {
+            let n: u64 = if mp_next(mut state) % 7u64 == 0u64 { MAX_KEYS } else { 1u64 + mp_next(mut state) % 5u64 }
+            let keys: Vec<str> = []
+            for _i in 0..n { keys.push(MP_ED.clone()) }
+            match encrypt(keys, "hi") {
+                .Ok(armor) => assert armor.starts_with("-----BEGIN AGE ENCRYPTED FILE-----") && preflight(armor) == .Ok(())
+                .Err(_) => assert false
+            }
+        } else if pick == 4u64 {
+            assert encrypt(["ssh-ed25519 AAAA"], "hi") == .Err(.Failed("Couldn't encrypt that text"))
+        } else {
+            let big: str = std.text.repeat("x", MAX_PLAINTEXT_BYTES + 1u64 + mp_next(mut state) % 4u64)
+            assert encrypt([], big) == .Err(.Failed("Plaintext is larger than 1 MiB"))
+            assert encrypt([MP_ED.clone()], big) == .Err(.Failed("Plaintext is larger than 1 MiB"))
+        }
+    }
+}
+
+test "seeded malformed armor and caps map to static errors" (seed: u64) {
+    provide { Age } {
+        let state: u64 = seed * 3266489917u64 + 13u64
+        let pick: u64 = mp_next(mut state) % 4u64
+        let look: Error = .Failed("That doesn't look like age-encrypted text")
+        if pick == 0u64 {
+            let tail: str = "SENTINEL${seed}"
+            let which: u64 = mp_next(mut state) % 4u64
+            let shape: str = if which == 1u64 { "-----BEGIN AGE ENCRYPTED FILE-----\n${tail}" } else if which == 2u64 { "\n ${tail} \n" } else if which == 3u64 { "-----BEGIN AGE ENCRYPTED FILE-----\nnot base64!!!\n-----END AGE ENCRYPTED FILE-----" } else { "not age armor: ${tail}" }
+            assert preflight(shape) == .Err(look.clone())
+            assert decrypt(shape, [0u8], .None) == .Err(look)
+        } else if pick == 1u64 {
+            let over: bool = mp_next(mut state) % 2u64 == 0u64
+            let n: u64 = if over { MAX_ARMOR_BYTES + 1u64 + mp_next(mut state) % 4u64 } else { MAX_ARMOR_BYTES }
+            let big_armor: str = std.text.repeat(" ", n)
+            if over {
+                assert preflight(big_armor) == .Err(.Failed("Encrypted text is too large"))
+                assert decrypt(big_armor, [0u8], .None) == .Err(.Failed("Encrypted text is too large"))
+            } else {
+                assert preflight(big_armor) == .Err(look)
+            }
+        } else if pick == 2u64 {
+            let kb = Vec.filled<u8>(MAX_PRIVATE_KEY_BYTES + 1u64 + mp_next(mut state) % 4u64, 0u8)
+            assert decrypt("armor", kb, .None) == .Err(.Failed("That SSH key file is too large"))
+            assert verify_passphrase(kb, std.Redacted.new("x")) == .Err(.Failed("That SSH key file is too large"))
+        } else {
+            let pass: str = std.text.repeat("x", MAX_PASSPHRASE_BYTES + 1u64 + mp_next(mut state) % 4u64)
+            assert decrypt("armor", [0u8], .Some(std.Redacted.new(pass.clone()))) == .Err(.Failed("Passphrase is too large"))
+            assert verify_passphrase([0u8], std.Redacted.new(pass)) == .Err(.Failed("Passphrase is too large"))
+        }
+    }
+}

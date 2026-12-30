@@ -1,0 +1,168 @@
+namespace sigil_core.launcher
+
+// Seeded complements to frecency_tests.blood and privacy_tests.blood:
+// generated sequences and flag combinations against the real Frecency
+// and recording policy. Run with --seeds 0:1000. No shadow model: every
+// expectation is read from snapshots the real code produced.
+
+priv fn prop_approx(a: f64, b: f64) -> bool {
+    let d: f64 = std.f64.abs(a - b)
+    let x: f64 = std.f64.abs(a)
+    let y: f64 = std.f64.abs(b)
+    let biggest: f64 = if x > y { x } else { y }
+    d <= 0.000000001 * (1.0 + biggest)
+}
+
+priv fn prop_affinity(s: FrecencySnapshot, query: str, id: ItemRef) -> f64 {
+    match s.query_affinities(query).lookup(id) {
+        .Some(v) => v
+        .None => 0.0
+    }
+}
+
+priv fn prop_repeated(n: u64) -> str {
+    let s = ""
+    for i in 0..n {
+        s.push("a")
+    }
+    s
+}
+
+priv fn prop_item(index: u64) -> ItemRef {
+    let plugins: Vec<str> = ["p", "q"]
+    let keys: Vec<str> = ["x", "y", "command/y", "é/\n"]
+    ItemRef.new(plugins[index / 4u64], keys[index % 4u64])
+}
+
+test "seeded usage sequence decays once per record and isolates other items" (seed: u64, mut t: std.Tape) {
+    let f: Frecency = Frecency.new()
+    let steps: u64 = 1u64 + t.pick(12u64)
+    let now: u64 = 20000u64
+    for _ in 0..steps {
+        let id: ItemRef = prop_item(t.pick(8u64))
+        let advance: u64 = t.pick(6u64) * 216000u64
+        now += advance
+        let before: FrecencySnapshot = f.snapshot(now)
+        let before_usage: f64 = before.usage(id)
+        f.record(id, .None, now)
+        let after: FrecencySnapshot = f.snapshot(now)
+        assert prop_approx(after.usage(id), before_usage + 1.0)
+        for probe in 0..8u64 {
+            let other: ItemRef = prop_item(probe)
+            if other != id {
+                assert after.usage(other) == before.usage(other)
+            }
+        }
+        assert f.snapshot(0u64).usage(id) == after.usage(id)
+        assert prop_approx(f.snapshot(now + 864000u64).usage(id), after.usage(id) / 2.0)
+    }
+}
+
+test "seeded affinity stays bounded and invalid queries leave it unchanged" (seed: u64, mut t: std.Tape) {
+    let f: Frecency = Frecency.new()
+    let choices: Vec<(str, bool)> = [("c", false), ("ca", true), ("cal", true), ("call", true), ("calendar", true), ("sl", true), ("s", false), (prop_repeated(33u64), false)]
+    let advances: Vec<u64> = [0u64, 3600u64, 86400u64, 2592000u64]
+    let probes: Vec<str> = ["ca", "cal", "calendar", "sl"]
+    let now: u64 = 20000u64
+    let steps: u64 = 1u64 + t.pick(16u64)
+    for _ in 0..steps {
+        let names: Vec<str> = ["a1", "a2", "a3"]
+        let chosen: ItemRef = ItemRef.new("p", names[t.pick(3u64)])
+        let choice_index: u64 = t.pick(8u64)
+        let raw: str = choices[choice_index].0.clone()
+        let valid: bool = choices[choice_index].1
+        now += advances[t.pick(4u64)]
+        let before: FrecencySnapshot = f.snapshot(now)
+        f.record(chosen, .Some(raw.clone()), now)
+        let after: FrecencySnapshot = f.snapshot(now)
+        for probe_query in probes.view_of() {
+            for cand in 0..3u64 {
+                let cid: ItemRef = ItemRef.new("p", names[cand])
+                let value: f64 = prop_affinity(after, probe_query, cid)
+                assert std.f64.is_finite(value) && value >= 0.0 && value <= 8.0 + 0.000000001
+                if !valid {
+                    assert prop_approx(value, prop_affinity(before, probe_query, cid))
+                }
+            }
+        }
+        if valid {
+            let before_chosen: f64 = prop_affinity(before, raw, chosen)
+            let after_chosen: f64 = prop_affinity(after, raw, chosen)
+            assert after_chosen + 0.000000001 >= before_chosen
+        }
+    }
+}
+
+test "seeded encode decode round trip preserves usage and affinity" (seed: u64, mut t: std.Tape) {
+    let f: Frecency = Frecency.new()
+    let queries: Vec<str> = ["ca", "cal", "CAL", "calendar", "café", "sl"]
+    let probes: Vec<str> = ["ca", "cal", "calendar", "sl", "caf"]
+    let now: u64 = 20000u64
+    let steps: u64 = 1u64 + t.pick(12u64)
+    for _ in 0..steps {
+        let id: ItemRef = prop_item(t.pick(8u64))
+        let query: str = queries[t.pick(6u64)].clone()
+        now += t.pick(6u64) * 216000u64
+        f.record(id, .Some(query), now)
+    }
+    let again: Frecency = Frecency.decode(f.encode())
+    let times: Vec<u64> = [0u64, 20000u64, now, now + 864000u64]
+    for at in times.view_of() {
+        let want: FrecencySnapshot = f.snapshot(at)
+        let got: FrecencySnapshot = again.snapshot(at)
+        for probe in 0..8u64 {
+            let id: ItemRef = prop_item(probe)
+            assert prop_approx(got.usage(id), want.usage(id))
+            for query in probes.view_of() {
+                assert prop_approx(prop_affinity(got, query, id), prop_affinity(want, query, id))
+            }
+        }
+    }
+}
+
+priv fn prop_hit(scenario: u64, sensitive: bool, suggested: bool) -> (Item, Hit) {
+    let plugins: Vec<str> = ["emoji", "emoji", "calendar", "shell", "sigil", "sigil"]
+    let keys: Vec<str> = ["smile", "smile", "meet", "config/0", "quit", "custom"]
+    let label: Option<str> = if sensitive { .Some("Password") } else { .None }
+    let item: Item = Item {
+        id: ItemRef.new(plugins[scenario], keys[scenario])
+        title: "Title"
+        sensitive: label
+        actions: Actions.new(Action.new("Open", .Effect(.Hud("ran"))))
+    }
+    let stratum: Stratum = if suggested { .Suggested } else { .Normal }
+    (item.clone(), Hit { item: item, stratum: stratum })
+}
+
+test "seeded recording policy keeps skip and global verdicts query free" (seed: u64, mut t: std.Tape) {
+    let scenario: u64 = t.pick(6u64)
+    let sensitive: bool = t.pick(2u64) == 1u64
+    let suggested: bool = t.pick(2u64) == 1u64
+    let streamer: bool = t.pick(2u64) == 1u64
+    let at_root: bool = t.pick(2u64) == 1u64
+    let raw: str = "  FiLeS "
+    let chosen: Run = if scenario == 4u64 {
+        .Plugin("\0sigil/quit")
+    } else if scenario == 5u64 {
+        .Plugin("hello")
+    } else {
+        .Effect(.Hud("ran"))
+    }
+    let (item, hit) = prop_hit(scenario, sensitive, suggested)
+    let root_query: Option<str> = if at_root { .Some(raw.clone()) } else { .None }
+    let expected: Recording = if !at_root || sensitive || scenario == 2u64 || scenario == 3u64 || scenario == 4u64 {
+        .Skip
+    } else if suggested || streamer {
+        .Global
+    } else {
+        .Affinity(raw.clone())
+    }
+    assert recording(hit, chosen, root_query, streamer) == expected
+    let shown_title: str = display_title(item, streamer)
+    if sensitive && streamer {
+        assert shown_title == "Password ••••••"
+        assert display_icon(item, streamer) is .Symbol("private")
+    } else {
+        assert shown_title == "Title"
+    }
+}

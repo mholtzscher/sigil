@@ -3,7 +3,6 @@
 
 import os
 import re
-import tomllib
 from pathlib import Path
 
 # Semver grammar (semver.org), ASCII digits only so no Unicode
@@ -25,16 +24,21 @@ def main():
     root = Path(__file__).resolve().parents[2]
     version = os.environ.get("SIGIL_VERSION", "")
     if not version:
-        cargo = root / "shell" / "Cargo.toml"
+        # Default version source (D7): the checked-in development const in
+        # native/shell/build_identity.blood. SIGIL_VERSION still overrides.
+        identity = root / "native" / "shell" / "build_identity.blood"
         try:
-            with cargo.open("rb") as f:
-                version = tomllib.load(f)["package"]["version"]
-        except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError) as exc:
-            fail(f"cannot read version from {cargo}: {exc}")
+            text = identity.read_text()
+        except OSError as exc:
+            fail(f"cannot read version from {identity}: {exc}")
+        m = re.search(r'BUILD_VERSION: str = "([^"]+)"', text)
+        if not m:
+            fail(f"BUILD_VERSION not found in {identity}")
+        version = m.group(1)
     match = SEMVER.fullmatch(version) if isinstance(version, str) else None
     if match is None or any(int(part) > U64_MAX for part in match.groups()[:3]):
         fail(f"invalid version: {version!r}")
-    key_path = root / "shell" / "src" / "update" / "release-key.bin"
+    key_path = root / "native" / "packaging" / "release-key.bin"
     try:
         key = key_path.read_bytes()
     except OSError as exc:

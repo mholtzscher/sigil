@@ -1,0 +1,140 @@
+namespace sigil_core.launcher
+// Seeded complements to search_tests.blood/examples: whole-contract
+// invariants over generated catalogs (Rust search_props gaps). No shadow
+// matcher/boost model: expectations are relations between real rank runs.
+priv fn sp_make(key: str, title: str, kw: str, sensitive: bool) -> Item {
+    let kws: Vec<str> = []
+    if kw != "" { kws.push(kw.clone()) }
+    let lab: Option<str> = if sensitive { .Some("masked") } else { .None }
+    Item { id: ItemRef.new("apps", key), title: title.clone(), sensitive: lab, keywords: kws, actions: Actions.new(Action.new("Open", .Effect(.Close))) }
+}
+priv fn sp_rec(mut f: Frecency, id: ItemRef, q: Option<str>, n: u64) { for _i in 0..n { f.record(id, q, 1000u64) } }
+priv fn sp_find(hits: [Hit], key: str) -> i64 {
+    let at: i64 = -1i64; for i in 0..hits.len() { if hits[i].item.id.key == key { at = i.to_i64() } }
+    at
+}
+priv fn sp_same(a: [Hit], b: [Hit]) -> bool {
+    if a.len() != b.len() { return false }; let ok: bool = true; for i in 0..a.len() { if a[i].item.id != b[i].item.id || a[i].item.title != b[i].item.title || a[i].stratum != b[i].stratum || a[i].score != b[i].score { ok = false } }
+    ok
+}
+priv fn sp_rank(s: Stratum) -> i64 {
+    if s == .Typo { return 0i64 }; if s == .Normal { return 1i64 }; if s == .Latched { return 2i64 }
+    3i64
+}
+priv fn sp_usage(snap: FrecencySnapshot, item: Item) -> f64 { if item.sensitive.is_some() { 0.0 } else { snap.usage(item.id) } }
+priv fn sp_take(word: str, n: u64) -> str {
+    let out: str = ""; let i: u64 = 0u64; for c in word.chars() { if i < n { out.push_char(c) }; i += 1u64 }
+    out
+}
+priv fn sp_last(word: str, last: str) -> str {
+    let out: str = sp_take(word, std.text.char_count(word) - 1u64); out.push(last); out
+}
+test "seeded search contract over generated catalogs" (seed: u64, mut t: std.Tape) {
+    let titles: Vec<str> = ["Alpha", "Alpine", "Beta", "Calculator", "Terminal", "Cal", "Alpha", "Zzz"]
+    let keys: Vec<str> = ["/a.app", "/b.app", "/c.app", "/d.app"]
+    let kws: Vec<str> = ["", "alpha", "console", "beta", "term"]
+    let queries: Vec<str> = ["", "al", "alp", "be", "cal", "term", "zz", "a", " "]
+    let catalog: Vec<Item> = []; for _i in 0..t.pick(7u64) { catalog.push(sp_make(keys[t.pick(4u64)].clone(), titles[t.pick(8u64)].clone(), kws[t.pick(5u64)].clone(), t.pick(4u64) == 0u64)) }
+    let suggestions: Vec<Item> = []; for j in 0..t.pick(3u64) { suggestions.push(sp_make(keys[j].clone(), titles[t.pick(8u64)].clone(), "", false)) }
+    let f: Frecency = Frecency.new()
+    for src in 0..2u64 { let items: [Item] = if src == 0u64 { catalog.view_of() } else { suggestions.view_of() }; for i in 0..items.len() { sp_rec(mut f, items[i].id.clone(), .Some(queries[t.pick(9u64)].clone()), t.pick(3u64)) } }
+    let snap: FrecencySnapshot = f.snapshot(1000u64)
+    let raw: str = queries[t.pick(9u64)].clone()
+    let limit: u64 = t.pick(6u64)
+    let hits = rank(catalog.view_of(), suggestions.view_of(), raw, snap, limit)
+    assert sp_same(hits.view_of(), rank(catalog.view_of(), suggestions.view_of(), raw, snap, limit).view_of())
+    let marked: Vec<Item> = []
+    for i in 0..catalog.len() { let m: Item = catalog[i].clone(); m.attention = .Some(.Critical); marked.push(m) }
+    assert sp_same(hits.view_of(), rank(marked.view_of(), suggestions.view_of(), raw, snap, limit).view_of())
+    assert hits.len() <= limit
+    let empty: bool = Query.new(raw).is_empty(); let q: str = Query.new(raw).as_str()
+    for i in 0..hits.len() {
+        for j in i + 1u64..hits.len() { assert hits[i].item.id != hits[j].item.id }
+        let hit: Item = hits[i].item.clone()
+        for s in 0..suggestions.len() {
+            if suggestions[s].id == hit.id {
+                assert hit.title == suggestions[s].title
+                if !empty { assert hits[i].stratum == .Suggested }
+            }
+        }
+        if empty {
+            assert hits[i].stratum == .Normal
+        } else {
+            let in_sugg: bool = false
+            for s in 0..suggestions.len() { if suggestions[s].id == hit.id { in_sugg = true } }
+            if !in_sugg {
+                let any_match: bool = match_score(q, hit.title).is_some()
+                for k in 0..hit.keywords.len() { if match_score(q, hit.keywords[k]).is_some() { any_match = true } }
+                assert any_match || hits[i].stratum == .Typo
+            }
+        }
+        if i > 0u64 {
+            let prev: Item = hits[i - 1u64].item.clone(); if empty {
+                let pu: f64 = sp_usage(snap, prev); let cu: f64 = sp_usage(snap, hit)
+                assert pu > cu || (pu == cu && (prev.title < hit.title || (prev.title == hit.title && (prev.id.plugin < hit.id.plugin || (prev.id.plugin == hit.id.plugin && prev.id.key < hit.id.key)))))
+            } else {
+                assert sp_rank(hits[i - 1u64].stratum) >= sp_rank(hits[i].stratum)
+            }
+        }
+    }
+    if empty {
+        let uniq: Vec<ItemRef> = []; for src in 0..2u64 { let items: [Item] = if src == 0u64 { catalog.view_of() } else { suggestions.view_of() }; for i in 0..items.len() { if !uniq.contains(items[i].id.clone()) { uniq.push(items[i].id.clone()) } } }
+        assert hits.len() == std.num.min(limit, uniq.len())
+    }
+}
+test "seeded boosts latch sensitive and suggested stay bounded" (seed: u64, mut t: std.Tape) {
+    let nu: u64 = t.pick(6u64); let na: u64 = t.pick(5u64)
+    let plain: Item = sp_make("/p.app", "Alpha", "", false); let heavy: Item = sp_make("/h.app", "Alpha", "", false)
+    let lat: Item = sp_make("/l.app", "Alpha", "", false); let sens: Item = sp_make("/s.app", "Alpha", "", true)
+    let kwonly: Item = sp_make("/k.app", "Zzz", "alpha", false); let sugg: Item = sp_make("/g.app", "Zzz", "", false)
+    let f: Frecency = Frecency.new(); sp_rec(mut f, heavy.id, .None, nu); sp_rec(mut f, sens.id, .Some("alpha"), na); sp_rec(mut f, sugg.id, .Some("alpha"), nu); sp_rec(mut f, lat.id, .Some("alpha"), na)
+    let snap: FrecencySnapshot = f.snapshot(1000u64)
+    let catalog: Vec<Item> = [plain.clone(), heavy.clone(), lat.clone(), sens.clone(), kwonly.clone()]
+    let suggestions: Vec<Item> = [sugg.clone()]
+    let hits = rank(catalog.view_of(), suggestions.view_of(), "alpha", snap, 100u64)
+    let pp: i64 = sp_find(hits.view_of(), "/p.app"); let hp: i64 = sp_find(hits.view_of(), "/h.app"); let lp: i64 = sp_find(hits.view_of(), "/l.app")
+    let sp2: i64 = sp_find(hits.view_of(), "/s.app"); let kp: i64 = sp_find(hits.view_of(), "/k.app")
+    assert hits.len() == 6u64 && pp >= 0i64 && hp >= 0i64 && lp >= 0i64 && sp2 >= 0i64 && kp >= 0i64
+    assert sp_find(hits.view_of(), "/g.app") == 0i64 && hits[0].stratum == .Suggested
+    assert hits[0].score == hits[hp.to_u64()].score - hits[pp.to_u64()].score
+    assert hits[sp2.to_u64()].score == hits[pp.to_u64()].score && hits[sp2.to_u64()].stratum == .Normal
+    assert hits[hp.to_u64()].stratum == .Normal && hits[hp.to_u64()].score >= hits[pp.to_u64()].score && hits[hp.to_u64()].score - hits[pp.to_u64()].score <= 48i64
+    assert hits[lp.to_u64()].score >= hits[pp.to_u64()].score && hits[lp.to_u64()].score - hits[pp.to_u64()].score <= 108i64
+    if na >= 2u64 { assert hits[lp.to_u64()].stratum == .Latched && lp < hp && lp < pp } else { assert hits[lp.to_u64()].stratum == .Normal }
+    assert hits[kp.to_u64()].stratum == .Normal && hits[pp.to_u64()].score >= hits[kp.to_u64()].score
+    match match_score("alpha", "alpha") {
+        .Some(m) => assert hits[kp.to_u64()].score == m / 2i64
+        .None => assert false
+    }
+    let ehits = rank(catalog.view_of(), suggestions.view_of(), "", snap, 100u64)
+    let ehp: i64 = sp_find(ehits.view_of(), "/h.app"); let elp: i64 = sp_find(ehits.view_of(), "/l.app"); let esp: i64 = sp_find(ehits.view_of(), "/s.app"); let epp: i64 = sp_find(ehits.view_of(), "/p.app")
+    assert ehp >= 0i64 && elp >= 0i64 && esp >= 0i64 && epp >= 0i64
+    assert ehits[esp.to_u64()].score == 0i64 && ehits[epp.to_u64()].score == 0i64; assert ehits[ehp.to_u64()].score == nu.to_i64() * 1000i64; assert ehits[elp.to_u64()].score == na.to_i64() * 1000i64
+    if nu > 0u64 { assert ehp < epp }
+}
+test "seeded typo rescue swaps osa gating and cap" (seed: u64, mut t: std.Tape) {
+    let pairs: Vec<(str, str)> = [("terminal", "etrminal"), ("terminal", "terminla"), ("safari", "asfari"), ("safari", "safair"), ("firefox", "ifrefox"), ("firefox", "firfeox"), ("opencode", "poencode"), ("opencode", "opencoed"), ("calendar", "aclendar"), ("calculator", "claculator")]
+    let pair: (str, str) = pairs[t.pick(10u64)]
+    let word: str = pair.0.clone(); let swapq: str = pair.1.clone()
+    let hist: FrecencySnapshot = FrecencySnapshot.new(); let target: Item = sp_make("/t.app", word, "", false)
+    let catalog: Vec<Item> = [target.clone(), sp_make("/c.app", swapq, "", false)]
+    let hits = rank(catalog.view_of(), [], swapq, hist, 10u64)
+    let tp: i64 = sp_find(hits.view_of(), "/t.app"); let cp: i64 = sp_find(hits.view_of(), "/c.app")
+    assert cp >= 0i64 && hits[cp.to_u64()].stratum == .Normal
+    if match_score(swapq, word).is_none() { assert tp >= 0i64 && hits[tp.to_u64()].stratum == .Normal && hits[tp.to_u64()].score == 12i64 * swapq.len().to_i64() && cp < tp }
+    let pool: Vec<str> = ["x", "q", "z", "j"]
+    let fi: u64 = t.pick(4u64); let foreign: str = pool[fi].clone()
+    while word.contains(foreign) { fi = if fi + 1u64 < 4u64 { fi + 1u64 } else { 0u64 }; foreign = pool[fi].clone() }
+    let osaq: str = sp_last(word, foreign)
+    let alone: Vec<Item> = [target.clone()]; let hits2 = rank(alone.view_of(), [], osaq, hist, 10u64); let tp2: i64 = sp_find(hits2.view_of(), "/t.app")
+    assert tp2 >= 0i64 && hits2[tp2.to_u64()].stratum == .Typo && hits2[tp2.to_u64()].score == 0i64 && hits2.len() <= 2u64
+    let gated: Vec<Item> = [target.clone(), sp_make("/c.app", osaq, "", false)]; let hits3 = rank(gated.view_of(), [], osaq, hist, 10u64)
+    assert sp_find(hits3.view_of(), "/t.app") == -1i64 && sp_find(hits3.view_of(), "/c.app") >= 0i64
+    let variants: Vec<Item> = []; let lasts: Vec<str> = ["a", "e", "i", "o", "u", "z"]
+    for j in 0..lasts.len() { if lasts[j] != foreign { variants.push(sp_make("/v${j}.app", sp_last(word, lasts[j]), "", false)) } }
+    let hits4 = rank(variants.view_of(), [], osaq, hist, 10u64)
+    assert hits4.len() >= 1u64 && hits4.len() <= 2u64
+    for i in 0..hits4.len() { assert hits4[i].stratum == .Typo }
+    let shortq: str = sp_take(word, 2u64); shortq.push(foreign)
+    assert sp_find(rank(alone.view_of(), [], shortq, hist, 10u64).view_of(), "/t.app") == -1i64
+}

@@ -1,0 +1,221 @@
+namespace sigil_store
+
+// Seeded complements to history_tests.blood: generated record sequences
+// flushed in generated order, and generated policy mixes whose queries
+// must reach the file only on Affinity records. Real Fs in a synthetic
+// TempDir only.
+
+priv fn prop_approx(a: f64, b: f64) -> bool {
+    let d: f64 = std.f64.abs(a - b)
+    let x: f64 = std.f64.abs(a)
+    let y: f64 = std.f64.abs(b)
+    let biggest: f64 = if x > y { x } else { y }
+    d <= 0.000000001 * (1.0 + biggest)
+}
+
+priv fn prop_item(index: u64) -> sigil_core.launcher.ItemRef {
+    let names: Vec<str> = ["a", "b", "c"]
+    sigil_core.launcher.ItemRef.new("p", names[index])
+}
+
+priv fn prop_usage(snap: std.sync.Shared<sigil_core.launcher.FrecencySnapshot>, id: sigil_core.launcher.ItemRef) -> f64 {
+    std.sync.Shared.with(snap) { s => sigil_core.launcher.FrecencySnapshot.usage(s, id.clone()) }
+}
+
+priv fn prop_affinity(snap: std.sync.Shared<sigil_core.launcher.FrecencySnapshot>, query: str, id: sigil_core.launcher.ItemRef) -> f64 {
+    std.sync.Shared.with(snap) { s =>
+        let affinities: Map<sigil_core.launcher.ItemRef, f64> = sigil_core.launcher.FrecencySnapshot.query_affinities(s, query.clone())
+        match affinities.lookup(id.clone()) {
+            .Some(v) => v
+            .None => 0.0
+        }
+    }
+}
+
+priv fn prop_mode_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    (st.mode & 4095u16).to_u64()
+}
+
+priv fn prop_probe(snap: std.sync.Shared<sigil_core.launcher.FrecencySnapshot>) -> Vec<f64> {
+    let values: Vec<f64> = [
+        prop_usage(snap, prop_item(0u64)),
+        prop_usage(snap, prop_item(1u64)),
+        prop_usage(snap, prop_item(2u64)),
+        prop_affinity(snap, "qq", prop_item(0u64)),
+        prop_affinity(snap, "qq", prop_item(1u64)),
+        prop_affinity(snap, "qq", prop_item(2u64))
+    ]
+    values
+}
+
+priv fn prop_consume(move saves: Vec<PendingSave>) {
+    match Vec.into_empty(move saves) {
+        .Ok(_) => {}
+        .Err(left) => {
+            Vec.drain_with(move left) { move s => PendingSave.release(move s) }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "seeded pending saves publish the newest completed save in any flush order" (seed: u64, mut t: std.Tape) {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-prop-order")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "frecency.json")
+        let now: u64 = 1000000u64
+        let steps: u64 = 2u64 + t.pick(4u64)
+        let forward: bool = t.pick(2u64) == 0u64
+        let h: History = History.load(path)
+        defer History.release(move h)
+        let saves: Vec<PendingSave> = []
+        let expected: Vec<Vec<f64>> = []
+        for _ in 0..steps {
+            let id: sigil_core.launcher.ItemRef = prop_item(t.pick(3u64))
+            let policy: sigil_core.launcher.Recording = if t.pick(2u64) == 0u64 {
+                sigil_core.launcher.Recording.Global
+            } else {
+                sigil_core.launcher.Recording.Affinity("qq")
+            }
+            let pending: Option<PendingSave> = History.record(mut h, id, policy, now)
+            match move pending {
+                .Some(save) => saves.push(save)
+                .None => {
+                    prop_consume(move saves)
+                    fail Error.Malformed
+                }
+            }
+            let snap: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut h, now)
+            expected.push(prop_probe(snap))
+            std.sync.Shared.release(move snap)
+        }
+        let flushed: Result<(), Error> = prop_flush(move saves, forward, steps, path, now, expected)
+        match flushed {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        assert prop_mode_of(path)? == 384u64
+    }
+}
+
+priv fn prop_flush(move saves: Vec<PendingSave>, forward: bool, steps: u64, path: str, now: u64, expected: Vec<Vec<f64>>) -> Result<(), Error> needs { std.sys.Fs, std.os.Libc } {
+    let held: Vec<PendingSave> = []
+    if forward {
+        while !saves.is_empty() {
+            match try saves.pop() {
+                .Ok(s) => held.push(s)
+                .Err(_) => {}
+            }
+        }
+    }
+    let written: u64 = 0u64
+    let highest: u64 = 0u64
+    while written < steps {
+        let this_one: u64 = if forward { written + 1u64 } else { steps - written }
+        let newest: u64 = if this_one > highest { this_one } else { highest }
+        highest = newest
+        let save: PendingSave = if forward {
+            match try held.pop() {
+                .Ok(s) => s
+                .Err(_) => {
+                    prop_consume(move saves)
+                    prop_consume(move held)
+                    return .Err(Error.Malformed)
+                }
+            }
+        } else {
+            match try saves.pop() {
+                .Ok(s) => s
+                .Err(_) => {
+                    prop_consume(move saves)
+                    prop_consume(move held)
+                    return .Err(Error.Malformed)
+                }
+            }
+        }
+        match try PendingSave.write(move save) {
+            .Ok(()) => {}
+            .Err(e) => {
+                prop_consume(move saves)
+                prop_consume(move held)
+                return .Err(e)
+            }
+        }
+        written += 1u64
+        let fresh: History = History.load(path)
+        let snap: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut fresh, now)
+        let want: Vec<f64> = expected[newest - 1u64].clone()
+        let got: Vec<f64> = prop_probe(snap)
+        std.sync.Shared.release(move snap)
+        History.release(move fresh)
+        for j in 0..6u64 {
+            assert prop_approx(got[j], want[j])
+        }
+    }
+    prop_consume(move saves)
+    prop_consume(move held)
+    .Ok(())
+}
+
+@timeout(ms: 60000)
+test "seeded policy mix writes affinity queries only for affinity records" (seed: u64, mut t: std.Tape) {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-prop-policy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "frecency.json")
+        let now: u64 = 2000000u64
+        let h: History = History.load(path)
+        defer History.release(move h)
+        let usage_want: Vec<u64> = Vec.filled(3u64, 0u64)
+        let affinity_want: Vec<u64> = Vec.filled(3u64, 0u64)
+        let steps: u64 = 2u64 + t.pick(6u64)
+        for _ in 0..steps {
+            let index: u64 = t.pick(3u64)
+            let kind: u64 = t.pick(3u64)
+            let token: str = "tok${index}z${seed}"
+            let policy: sigil_core.launcher.Recording = if kind == 0u64 {
+                sigil_core.launcher.Recording.Skip
+            } else if kind == 1u64 {
+                sigil_core.launcher.Recording.Global
+            } else {
+                sigil_core.launcher.Recording.Affinity(token.clone())
+            }
+            let pending: Option<PendingSave> = History.record(mut h, prop_item(index), policy, now)
+            if kind == 0u64 {
+                assert pending.is_none()
+            } else {
+                assert pending.is_some()
+                usage_want[index] += 1u64
+                if kind == 2u64 {
+                    affinity_want[index] += 1u64
+                }
+            }
+            match move pending {
+                .Some(save) => PendingSave.release(move save)
+                .None => {}
+            }
+        }
+        let save: PendingSave = History.pending_save(mut h)
+        PendingSave.write(move save)?
+        assert prop_mode_of(path)? == 384u64
+        let raw: str = std.sys.Fs.read_text(path)?
+        let fresh: History = History.load(path)
+        defer History.release(move fresh)
+        let snap: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut fresh, now)
+        defer std.sync.Shared.release(move snap)
+        for index in 0..3u64 {
+            let token: str = "tok${index}z${seed}"
+            let id: sigil_core.launcher.ItemRef = prop_item(index)
+            assert prop_usage(snap, id) == usage_want[index].to_f64()
+            assert prop_affinity(snap, token, id) == affinity_want[index].to_f64()
+            if affinity_want[index] > 0u64 {
+                assert raw.contains(token)
+            } else {
+                assert !raw.contains(token)
+            }
+        }
+    }
+}

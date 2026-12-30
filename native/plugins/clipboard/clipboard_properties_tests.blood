@@ -1,0 +1,435 @@
+namespace sigil_clipboard
+
+// Seeded lifecycle properties over a real HistoryStore (TempDir +
+// sqlite file, fake CaptureCodec only): incognito/concealed/ignored
+// bytes never reach disk, saved rows survive restart while
+// temporary rows do not, deleted refs fail closed, and retention
+// prunes by inclusive age plus count. Inputs draw from the seeded
+// tape; assertions read only state the store shows.
+
+priv layer CpFake: CaptureCodec {
+    fn hash(bytes: [u8]) -> Option<str> {
+        let h = 0u64
+        for b in bytes {
+            h = (h * 31u64 + b.to_u64()) % 1000000007u64
+        }
+        .Some("h${h}-${bytes.len()}")
+    }
+    fn decode_png(bytes: [u8]) -> Option<ImageInfo> {
+        let h = repeat("a", 63u64)
+        let d = bytes[0u64] % 16u8
+        h.push_char(std.text.Char(48u32 + d.to_u32() + if d >= 10u8 { 39u32 } else { 0u32 }))
+        let w = (bytes[0u64] % 8u8).to_u32() + 1u32
+        .Some(ImageInfo { hash: h, width: w, height: 2u32, thumbnail_png: std.bytes.of_str("THUMB") })
+    }
+}
+
+priv fn cp_settings() -> Settings {
+    Settings { max_age_days: 30u64, max_entries: .Some(2u64), ignore_apps: ["skip-app"] }
+}
+
+priv fn cp_open(parent: str, sub: str, settings: Settings, now: i64) -> HistoryStore needs { SqliteSys, std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    match HistoryStore.open(parent, sub, settings, now) {
+        .Ok(s) => s
+        .Err(e) => fail e
+    }
+}
+
+priv fn cp_apply(mut store: HistoryStore, move job: Job, settings: Settings) -> () needs { CaptureCodec, SqliteSys, std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    match HistoryStore.update(mut store, move job, settings) {
+        .Ok(()) => {}
+        .Err(e) => fail e
+    }
+}
+
+priv fn cp_text(s: str) -> sigil_core.launcher.Clip {
+    sigil_core.launcher.Clip.text(s)
+}
+
+priv fn cp_has_id(entries: [Entry], id: str) -> bool {
+    for i in 0..entries.len() {
+        if entries[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cp_has_search(entries: [Entry], needle: str) -> bool {
+    for i in 0..entries.len() {
+        if entries[i].search.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cp_has_text(entries: [Entry], text: str) -> bool {
+    for i in 0..entries.len() {
+        if entries[i].clip.text == .Some(text.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cp_unique_hashes(entries: [Entry]) -> bool {
+    for i in 0..entries.len() {
+        for j in i + 1u64..entries.len() {
+            if entries[i].hash == entries[j].hash {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn cp_encode(entries: [Entry]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        out.push("${e.id}|${e.hash}|${e.used}")
+    }
+    out
+}
+
+priv fn cp_bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false
+    }
+    let last = hay.len() - needle.len()
+    for start in 0..=last {
+        let ok = true
+        for k in 0..needle.len() {
+            if hay[start + k] != needle[k] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cp_disk_has(dbpath: str, needle: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(dbpath)?
+    cp_bytes_contains(bytes.view_of(), std.bytes.of_str(needle).view_of())
+}
+
+priv fn cp_ref(e: Entry) -> HistoryRef {
+    HistoryRef { id: e.id.clone(), hash: e.hash.clone() }
+}
+
+priv fn cp_pool(index: u64) -> str {
+    match index {
+        0u64 => "alpha"
+        1u64 => "beta"
+        2u64 => "gamma"
+        3u64 => repeat("a", 400u64)
+        _ => "shared"
+    }
+}
+
+priv fn cp_check_ref_fails(store: HistoryStore, ref: HistoryRef) -> () needs { SqliteSys, std.sys.Fs } {
+    match HistoryStore.full_clip(store, ref) {
+        .Ok(_) => assert(false)
+        .Err(_) => {}
+    }
+}
+
+priv fn cp_image(digit: u8) -> sigil_core.launcher.Clip {
+    let bytes: Vec<u8> = []
+    bytes.push(digit)
+    for b in std.bytes.of_str("FAKEPNG") {
+        bytes.push(b)
+    }
+    sigil_core.launcher.Clip { image_png: .Some(bytes) }
+}
+
+// After every step: count/age bounds, per-list hash uniqueness,
+// temporary ids are temporary and exist only while incognito, no
+// secret marker is visible or on disk, a deleted ref stays dead,
+// and the first snapshot row resolves and restores by exact ref
+// while a wrong-hash ref fails closed.
+priv fn cp_invariants(store: HistoryStore, now: i64, dbpath: str, secrets: [str], hidden: [str], deleted_id: str, deleted_ref: Option<HistoryRef>) -> () needs { SqliteSys, std.sys.Fs } fails { std.sys.IoError } {
+    let saved = HistoryStore.saved(store)
+    let temp = HistoryStore.temporary(store)
+    assert saved.len() <= 2u64
+    assert temp.len() <= 2u64
+    assert cp_unique_hashes(saved)
+    assert cp_unique_hashes(temp)
+    let cutoff = now - 30i64 * 86400i64
+    for i in 0..saved.len() {
+        assert saved[i].used >= cutoff
+        assert !cp_has_id(temp, saved[i].id)
+        assert !saved[i].id.starts_with("i")
+    }
+    for i in 0..temp.len() {
+        assert temp[i].used >= cutoff
+        assert temp[i].id.starts_with("i")
+        assert HistoryStore.incognito(store)
+    }
+    for secret in secrets {
+        assert !cp_disk_has(dbpath, secret)?
+        assert !cp_has_text(saved, secret)
+        for i in 0..saved.len() {
+            assert !saved[i].search.contains(secret)
+        }
+    }
+    for secret in hidden {
+        assert !cp_disk_has(dbpath, secret)?
+        assert !cp_has_text(saved, secret)
+        assert !cp_has_text(temp, secret)
+        for i in 0..saved.len() {
+            assert !saved[i].search.contains(secret)
+        }
+        for i in 0..temp.len() {
+            assert !temp[i].search.contains(secret)
+        }
+    }
+    if !deleted_id.is_empty() {
+        assert !cp_has_id(saved, deleted_id)
+        assert !cp_has_id(temp, deleted_id)
+    }
+    match deleted_ref {
+        .Some(r) => cp_check_ref_fails(store, r)
+        .None => {}
+    }
+    let rows = snapshot(temp, saved)
+    if !rows.is_empty() {
+        let first = HistoryRow.identity(rows[0u64])
+        match HistoryRef.resolve(rows.view_of(), first.id.clone()) {
+            .Some(r) => assert r.hash == first.hash
+            .None => assert(false)
+        }
+        match HistoryStore.full_clip(store, first.clone()) {
+            .Ok(_) => {}
+            .Err(_) => assert(false)
+        }
+        let wrong = HistoryRef { id: first.id.clone(), hash: "bogus-hash" }
+        cp_check_ref_fails(store, wrong)
+    }
+}
+
+test "seeded clipboard lifecycle keeps private bytes off disk and saved rows across restart" (seed: u64, mut t: std.Tape) {
+    provide { CpFake, SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-props")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let dbpath = std.path.join(sub, "history.sqlite3")
+        let settings = cp_settings()
+        let store = cp_open(parent, sub, settings, 100i64)?
+        defer HistoryStore.close(move store)
+        let now: i64 = 100i64
+        let secrets: Vec<str> = []
+        let hidden: Vec<str> = []
+        let deleted_id: str = ""
+        let deleted_ref: Option<HistoryRef> = .None
+        for step in 0..12u64 {
+            let action = t.pick(10u64)
+            match action {
+                0u64 => {
+                    now += 1i64
+                    let was_private = HistoryStore.incognito(store)
+                    let pool = cp_pool(t.pick(5u64))
+                    let value = if was_private { "cppriv${seed}-${step}-${pool}" } else { pool }
+                    if was_private {
+                        secrets.push(value.clone())
+                    }
+                    cp_apply(mut store, .Capture(cp_text(value.clone()), now), settings)?
+                    let probe = value[0..value.floor_char_boundary(16u64)].clone()
+                    assert if was_private { cp_has_search(HistoryStore.temporary(store), probe) } else { cp_has_search(HistoryStore.saved(store), probe) }
+                }
+                1u64 => {
+                    now += 1i64
+                    let marker = "cpconcealed${seed}-${step}"
+                    hidden.push(marker.clone())
+                    let clip = sigil_core.launcher.Clip { text: .Some(marker), concealed: true }
+                    cp_apply(mut store, .Capture(clip, now), settings)?
+                }
+                2u64 => {
+                    now += 1i64
+                    let marker = "cpignored${seed}-${step}"
+                    hidden.push(marker.clone())
+                    let clip = sigil_core.launcher.Clip { text: .Some(marker), source_app: .Some("skip-app") }
+                    cp_apply(mut store, .Capture(clip, now), settings)?
+                }
+                3u64 => {
+                    now += 1i64
+                    let was_private = HistoryStore.incognito(store)
+                    let digit = (48u64 + t.pick(4u64)).to_u8()
+                    cp_apply(mut store, .Capture(cp_image(digit), now), settings)?
+                    assert if was_private { !HistoryStore.temporary(store).is_empty() } else { !HistoryStore.saved(store).is_empty() }
+                }
+                4u64 => {
+                    let on = !HistoryStore.incognito(store)
+                    cp_apply(mut store, .Toggle(on), settings)?
+                    assert HistoryStore.incognito(store) == on
+                    if !on {
+                        assert HistoryStore.temporary(store).is_empty()
+                    }
+                }
+                5u64 => {
+                    let days = match t.pick(3u64) {
+                        0u64 => 0i64
+                        1u64 => 1i64
+                        _ => 40i64
+                    }
+                    now += days * 86400i64
+                    cp_apply(mut store, .Prune(now), settings)?
+                }
+                6u64 => {
+                    let take_temp = t.pick(2u64) == 0u64
+                    if take_temp && !HistoryStore.temporary(store).is_empty() {
+                        let victim = HistoryStore.temporary(store)[0u64]
+                        deleted_id = victim.id.clone()
+                        deleted_ref = .Some(cp_ref(victim))
+                        cp_apply(mut store, .Delete(victim.id.clone()), settings)?
+                    } else if !HistoryStore.saved(store).is_empty() {
+                        let victim = HistoryStore.saved(store)[0u64]
+                        deleted_id = victim.id.clone()
+                        deleted_ref = .Some(cp_ref(victim))
+                        cp_apply(mut store, .Delete(victim.id.clone()), settings)?
+                    }
+                }
+                7u64 => {
+                    if !HistoryStore.saved(store).is_empty() {
+                        deleted_ref = .Some(cp_ref(HistoryStore.saved(store)[0u64]))
+                    }
+                    cp_apply(mut store, .Clear, settings)?
+                    assert HistoryStore.saved(store).is_empty()
+                    assert HistoryStore.temporary(store).is_empty()
+                }
+                8u64 => {
+                    let before = cp_encode(HistoryStore.saved(store))
+                    let flag = HistoryStore.incognito(store)
+                    let reopened = cp_open(parent, sub, settings, now)?
+                    assert cp_encode(HistoryStore.saved(reopened)) == before
+                    assert HistoryStore.temporary(reopened).is_empty()
+                    assert HistoryStore.incognito(reopened) == flag
+                    match HistoryStore.close(move reopened) {
+                        .Ok(()) => {}
+                        .Err(e) => fail e
+                    }
+                }
+                _ => {
+                    now += 1i64
+                    cp_apply(mut store, .Capture(cp_text(cp_pool(t.pick(5u64))), now), settings)?
+                }
+            }
+            cp_invariants(store, now, dbpath, secrets.view_of(), hidden.view_of(), deleted_id.clone(), deleted_ref)?
+        }
+    }
+}
+
+test "seeded retention prunes by inclusive age and count across prune reopen and capture" (seed: u64, mut t: std.Tape) {
+    provide { CpFake, SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-retention")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let images_dir = std.path.join(sub, "images")
+        let limit_pick = t.pick(6u64)
+        let cap: u64 = match limit_pick {
+            2u64 => 1u64
+            3u64 => 2u64
+            4u64 => 3u64
+            _ => 4u64
+        }
+        let max_entries: Option<u64> = match limit_pick {
+            0u64 => .None
+            1u64 => .Some(0u64)
+            _ => .Some(cap)
+        }
+        let days: u64 = match t.pick(3u64) {
+            0u64 => 0u64
+            1u64 => 1u64
+            _ => 30u64
+        }
+        let private = t.pick(2u64) == 0u64
+        let trigger = t.pick(3u64)
+        let settings = Settings { max_age_days: days, max_entries: max_entries, ignore_apps: [] }
+        let store = cp_open(parent, sub, settings, 0i64)?
+        defer HistoryStore.close(move store)
+        if private {
+            cp_apply(mut store, .Toggle(true), settings)?
+        }
+        cp_apply(mut store, .Capture(cp_image(48u8), 0i64), settings)?
+        cp_apply(mut store, .Capture(cp_image(51u8), 1i64), settings)?
+        cp_apply(mut store, .Capture(cp_text("tie"), 1i64), settings)?
+        let now = 1i64 + days.to_i64() * 86400i64
+        let before_saved = cp_encode(HistoryStore.saved(store))
+        let image_files_want: u64 = 0u64
+        match trigger {
+            0u64 => {
+                cp_apply(mut store, .Prune(now), settings)?
+            }
+            1u64 => {
+                let reopened = cp_open(parent, sub, settings, now)?
+                assert HistoryStore.temporary(reopened).is_empty()
+                let cutoff_now = now - days.to_i64() * 86400i64
+                for i in 0..HistoryStore.saved(reopened).len() {
+                    assert HistoryStore.saved(reopened)[i].used >= cutoff_now
+                    assert HistoryStore.saved(reopened)[i].width != .Some(1u32)
+                    if HistoryStore.saved(reopened)[i].kind == .Image {
+                        image_files_want += 1u64
+                    }
+                }
+                if !private {
+                    assert cp_has_text(HistoryStore.saved(reopened), "tie")
+                }
+                let kept = cp_encode(HistoryStore.saved(reopened))
+                if private {
+                    assert kept.is_empty()
+                } else {
+                    for item in kept.view_of() {
+                        assert before_saved.contains(item.clone())
+                    }
+                }
+                match HistoryStore.close(move reopened) {
+                    .Ok(()) => {}
+                    .Err(e) => fail e
+                }
+            }
+            _ => {
+                cp_apply(mut store, .Capture(cp_text("fresh"), now), settings)?
+            }
+        }
+        let saved = HistoryStore.saved(store)
+        let temp = HistoryStore.temporary(store)
+        assert saved.len() + temp.len() <= cap
+        assert cp_unique_hashes(saved)
+        assert cp_unique_hashes(temp)
+        let cutoff = now - days.to_i64() * 86400i64
+        if trigger != 1u64 {
+            for i in 0..saved.len() {
+                assert saved[i].used >= cutoff
+                assert saved[i].width != .Some(1u32)
+                if saved[i].kind == .Image {
+                    image_files_want += 1u64
+                }
+            }
+            for i in 0..temp.len() {
+                assert temp[i].used >= cutoff
+                assert temp[i].width != .Some(1u32)
+            }
+        }
+        if trigger == 2u64 {
+            assert cp_has_text(saved, "fresh") || cp_has_text(temp, "fresh")
+        } else if trigger == 0u64 {
+            assert cp_has_text(saved, "tie") || cp_has_text(temp, "tie")
+        }
+        if trigger == 1u64 && private {
+            assert saved.is_empty()
+            assert HistoryStore.incognito(store)
+        }
+        let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { .Ok(std.sys.Fs.list(images_dir)?) } catch { e => .Err(e) }
+        match listed {
+            .Ok(entries) => assert entries.len() == image_files_want
+            .Err(_) => assert private && image_files_want == 0u64
+        }
+    }
+}

@@ -1,0 +1,101 @@
+namespace sigil
+// Seeded complements to message_view/live examples: generated stale-reply
+priv fn mpt_next(mut s: u64) -> u64 {
+    s ^= s << 13u64
+    s ^= s >> 7u64
+    s ^= s << 17u64
+    s >> 11u64
+}
+priv fn mpt_stale(sink: std.sync.Sink<MessageReply>, t: MessageTicket, mut state: u64) {
+    let delta: u64 = 1u64 + mpt_next(mut state) % 97u64
+    let stale: MessageTicket = if mpt_next(mut state) % 3u64 == 0u64 {
+        MessageTicket { host: t.host.clone(), frame: t.frame + delta, revision: t.revision }
+    } else {
+        MessageTicket { host: t.host.clone(), frame: t.frame, revision: t.revision + delta }
+    }
+    let sent: Result<(), std.sync.SendError<MessageReply>> = match mpt_next(mut state) % 3u64 {
+        0u64 => sink.send(.Lookup { ticket: stale, result: .Ok(mv_recipients()) })
+        1u64 => sink.send(.Encrypt { ticket: stale, result: .Ok("stale armor") })
+        _ => sink.send(.Decrypt { ticket: stale, result: .Ok(std.Redacted.new("stale secret")) })
+    }
+    assert sent.is_ok()
+}
+priv fn mpt_ticket(jobs: std.sync.Channel<MessageJob>) -> MessageTicket {
+    match jobs.try_recv() {
+        .Ok(.Lookup(ticket, _login)) => ticket
+        .Ok(.Encrypt { ticket: ticket, .. }) => ticket
+        .Ok(.Decrypt { ticket: ticket, .. }) => ticket
+        _ => {
+            assert false
+            MessageTicket { host: mw_host(), frame: 0u64, revision: 0u64 }
+        }
+    }
+}
+test "seeded stale replies never advance a job before its matching ticket" (seed: u64) {
+    let state: u64 = seed * 2654435761u64 + 97u64
+    let p: Panel = mv_shown_panel()
+    assert p.open_message(mw_host(), "encrypt")
+    p.message_set_draft("octocat", "hello")
+    let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+    let replies: std.sync.Channel<MessageReply> = std.sync.Channel.unbounded()
+    let reply_sink: std.sync.Sink<MessageReply> = replies.sink()
+    assert p.message_submit(job_sink, .None)
+    let t1: MessageTicket = mpt_ticket(jobs)
+    for _i in 0..(mpt_next(mut state) % 4u64) { mpt_stale(reply_sink, t1, mut state) }
+    assert p.drain_message_replies(job_sink, replies).is_none()
+    assert p.message_pending_ticket() == .Some(t1.clone())
+    let _s: Result<(), std.sync.SendError<MessageReply>> = reply_sink.send(.Lookup { ticket: t1.clone(), result: .Ok(mv_recipients()) })
+    assert p.drain_message_replies(job_sink, replies).is_none()
+    assert mv_hit_titles(p) == ["Encrypt & Copy", "Use a Different Username"]
+    assert p.message_perform(job_sink, "confirm").is_none()
+    let t2: MessageTicket = mpt_ticket(jobs)
+    for _i in 0..(mpt_next(mut state) % 4u64) { mpt_stale(reply_sink, t2, mut state) }
+    let _s2: Result<(), std.sync.SendError<MessageReply>> = reply_sink.send(.Encrypt { ticket: t2.clone(), result: .Ok(mv_armor()) })
+    match p.drain_message_replies(job_sink, replies) {
+        .Some(.Copy(clip)) => assert clip.text == .Some(mv_armor()),
+        _ => assert false
+    }
+    assert mv_hit_titles(p) == ["Encrypted message"]
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+    std.sync.Sink.release(move reply_sink)
+    std.sync.Channel.release(move replies)
+}
+test "seeded stale decrypt secrets never surface and streamer hides the result until copy retires it" (seed: u64) {
+    let state: u64 = seed * 40503u64 + 31u64
+    let p: Panel = mv_shown_panel()
+    let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+    let replies: std.sync.Channel<MessageReply> = std.sync.Channel.unbounded()
+    let reply_sink: std.sync.Sink<MessageReply> = replies.sink()
+    assert p.open_message_history(mw_host())
+    assert p.apply_message_history(job_sink, .Some(mv_armor()), .Some("~/id_enc"))
+    let t: MessageTicket = mpt_ticket(jobs)
+    for _i in 0..(mpt_next(mut state) % 4u64) { mpt_stale(reply_sink, t, mut state) }
+    assert p.drain_message_replies(job_sink, replies).is_none()
+    assert p.message_pending_ticket() == .Some(t.clone())
+    let real: str = "real-secret-${seed}"
+    let _s: Result<(), std.sync.SendError<MessageReply>> = reply_sink.send(.Decrypt { ticket: t.clone(), result: .Ok(std.Redacted.new(real.clone())) })
+    assert p.drain_message_replies(job_sink, replies).is_none()
+    let idx: u64 = panel_top(p).unwrap_or(0u64)
+    match p.frames[idx].preview_detail {
+        .Some(detail) => assert detail.markdown == real,
+        .None => assert false
+    }
+    p.set_streamer(true)
+    match p.preview_view() {
+        .Some(view) => assert view.hidden,
+        .None => assert false
+    }
+    p.set_streamer(false)
+    match p.message_perform(job_sink, "copy") {
+        .Some(.Copy(clip)) => assert clip.text == .Some(real.clone()),
+        _ => assert false
+    }
+    assert p.message_perform(job_sink, "copy").is_none()
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+    std.sync.Sink.release(move reply_sink)
+    std.sync.Channel.release(move replies)
+}

@@ -1,0 +1,467 @@
+namespace sigil_github
+
+// Seeded ports of the Rust provider properties in
+// plugins/github/src/provider_props.rs. Decoding drives the pure
+// decode_reply; classification drives fetch over a recording fake
+// Transport. The 8 MiB limit is asserted on the wire; the byte
+// boundary is the real transport's.
+
+priv fn ghp_join(parts: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(parts[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn ghp_word(mut t: std.Tape, alphabet: [str], max_len: u64) -> str {
+    let out: str = ""
+    let n: u64 = t.pick(max_len + 1u64)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(alphabet[t.pick(alphabet.len())])
+        i += 1u64
+    }
+    out
+}
+
+priv fn ghp_reply_tag(r: Result<Reply, Error>) -> str {
+    match r {
+        .Ok(.Viewer(login)) => "viewer:$login"
+        .Ok(_) => "other"
+        .Err(e) => "err:${Error.message(e)}"
+    }
+}
+
+priv fn ghp_both(conn: str, want: Result<Reply, Error>) -> () {
+    assert decode_reply(.Repositories { org: .None, after: .None }, "{\"data\":{\"viewer\":{\"repositories\":$conn}}}") == want
+    assert decode_reply(.Repositories { org: .Some("team"), after: .None }, "{\"data\":{\"organization\":{\"repositories\":$conn}}}") == want
+}
+
+priv fn ghp_repo_node(kind: u64, id: u64, priv_flag: bool, fork: bool, desc_mode: u64, pushed_mode: u64, omit: u64) -> str {
+    if kind == 2u64 {
+        return "null"
+    }
+    let day: u64 = id % 9u64 + 1u64
+    let parts: Vec<str> = []
+    if omit != 0u64 {
+        parts.push("\"nameWithOwner\":\"a/r$id\"")
+    }
+    if omit != 1u64 {
+        parts.push("\"url\":\"https://github.com/a/r$id\"")
+    }
+    match desc_mode {
+        1u64 => parts.push("\"description\":\"desc$id\"")
+        2u64 => parts.push("\"description\":null")
+        _ => {}
+    }
+    if omit != 2u64 {
+        parts.push("\"isPrivate\":$priv_flag")
+    }
+    if omit != 3u64 {
+        parts.push("\"isFork\":$fork")
+    }
+    match pushed_mode {
+        1u64 => parts.push("\"pushedAt\":\"2026-01-0${day}T00:00:00Z\"")
+        2u64 => parts.push("\"pushedAt\":null")
+        _ => {}
+    }
+    parts.push("\"isArchived\":${kind == 1u64}")
+    "{${ghp_join(parts)}}"
+}
+
+test "generated repository pages keep live rows and cursor rules" (seed: u64, mut t: std.Tape) {
+    let iter: u64 = 0u64
+    while iter < 6u64 {
+        let node_strs: Vec<str> = []
+        let want_repos: Vec<Repo> = []
+        let r: u64 = 0u64
+        let rows: u64 = t.pick(8u64)
+        while r < rows {
+            let kind: u64 = t.pick(3u64)
+            let id: u64 = t.pick(4u64)
+            let priv_flag: bool = t.pick(2u64) == 0u64
+            let fork: bool = t.pick(2u64) == 0u64
+            let desc_mode: u64 = t.pick(3u64)
+            let pushed_mode: u64 = t.pick(3u64)
+            node_strs.push(ghp_repo_node(kind, id, priv_flag, fork, desc_mode, pushed_mode, 99u64))
+            if kind == 0u64 {
+                let day: u64 = id % 9u64 + 1u64
+                want_repos.push(Repo {
+                    name_with_owner: "a/r$id"
+                    url: "https://github.com/a/r$id"
+                    description: if desc_mode == 1u64 { .Some("desc$id") } else { .None }
+                    private: priv_flag
+                    fork: fork
+                    pushed_at: if pushed_mode == 1u64 { .Some("2026-01-0${day}T00:00:00Z") } else { .None }
+                })
+            }
+            r += 1u64
+        }
+        let nodes: str = ghp_join(node_strs)
+        let more: bool = t.pick(2u64) == 0u64
+        let cn: u64 = t.pick(10u64)
+        let cursor: str = "cur$cn"
+        let want_page: Result<Reply, Error> = .Ok(.Repositories(RepoPage { repos: want_repos, next: if more { .Some("cur$cn") } else { .None } }))
+        ghp_both("{\"nodes\":[$nodes],\"pageInfo\":{\"hasNextPage\":$more,\"endCursor\":\"$cursor\"}}", want_page)
+        let mode: u64 = t.pick(5u64)
+        match mode {
+            0u64 => ghp_both("{\"nodes\":[$nodes],\"pageInfo\":{\"hasNextPage\":$more,\"endCursor\":null}}", if more { .Err(.Decode) } else { want_page })
+            1u64 => ghp_both("{\"nodes\":[$nodes],\"pageInfo\":{\"hasNextPage\":$more}}", if more { .Err(.Decode) } else { want_page })
+            2u64 => ghp_both("{\"nodes\":[$nodes],\"pageInfo\":{\"hasNextPage\":\"false\",\"endCursor\":\"$cursor\"}}", .Err(.Decode))
+            3u64 => ghp_both("{\"nodes\":null,\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":\"$cursor\"}}", .Err(.Decode))
+            _ => ghp_both("{\"nodes\":[${ghp_repo_node(0u64, 9u64, true, false, 1u64, 1u64, t.pick(4u64))}],\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":\"$cursor\"}}", .Err(.Decode))
+        }
+        iter += 1u64
+    }
+}
+
+priv fn ghp_checks_of(pick: u64) -> Checks {
+    match pick {
+        1u64 => .Passing
+        2u64 => .Failing
+        3u64 => .Failing
+        4u64 => .Pending
+        5u64 => .Pending
+        _ => .None
+    }
+}
+
+priv fn ghp_review_of(pick: u64) -> Review {
+    match pick {
+        1u64 => .Approved
+        2u64 => .ChangesRequested
+        3u64 => .Required
+        _ => .None
+    }
+}
+
+priv fn ghp_pr_node(number: u64, draft: bool, check_pick: u64, review_pick: u64, bare: bool) -> str {
+    let state: str = match check_pick {
+        1u64 => "SUCCESS"
+        2u64 => "FAILURE"
+        3u64 => "ERROR"
+        4u64 => "PENDING"
+        5u64 => "EXPECTED"
+        _ => ""
+    }
+    let parts: Vec<str> = [
+        "\"number\":$number"
+        "\"title\":\"t$number\""
+        "\"url\":\"https://github.com/a/r$number/pull/$number\""
+        "\"isDraft\":$draft"
+        "\"headRefName\":\"fix/$number\""
+        "\"updatedAt\":\"2026-01-01T00:00:00Z\""
+        "\"repository\":{\"nameWithOwner\":\"a/r$number\"}"
+    ]
+    if !bare {
+        match review_pick {
+            0u64 => parts.push("\"reviewDecision\":null")
+            1u64 => parts.push("\"reviewDecision\":\"APPROVED\"")
+            2u64 => parts.push("\"reviewDecision\":\"CHANGES_REQUESTED\"")
+            3u64 => parts.push("\"reviewDecision\":\"REVIEW_REQUIRED\"")
+            _ => {}
+        }
+        match check_pick {
+            0u64 => parts.push("\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":null}}]}")
+            6u64 => {}
+            _ => parts.push("\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"$state\"}}}]}")
+        }
+    }
+    "{${ghp_join(parts)}}"
+}
+
+priv fn ghp_prs(rr: str, mine: str, assigned: str) -> str {
+    "{\"data\":{\"reviewRequested\":{\"nodes\":[$rr]},\"mine\":{\"nodes\":[$mine]},\"assigned\":{\"nodes\":[$assigned]}}}"
+}
+
+test "generated pull request groups map states and reject unknown or missing parts" (seed: u64, mut t: std.Tape) {
+    let iter: u64 = 0u64
+    while iter < 5u64 {
+        let nodes: Vec<Vec<str>> = [[], [], []]
+        let want: Vec<Vec<Pr>> = [[], [], []]
+        let g: u64 = 0u64
+        while g < 3u64 {
+            let rows: u64 = t.pick(5u64)
+            let r: u64 = 0u64
+            while r < rows {
+                if t.pick(4u64) == 0u64 {
+                    nodes[g].push("null")
+                } else {
+                    let number: u64 = t.pick(4u64) + 1u64
+                    let draft: bool = t.pick(2u64) == 0u64
+                    let check_pick: u64 = t.pick(7u64)
+                    let review_pick: u64 = t.pick(5u64)
+                    let bare: bool = t.pick(6u64) == 0u64
+                    nodes[g].push(ghp_pr_node(number, draft, check_pick, review_pick, bare))
+                    want[g].push(Pr {
+                        repo: "a/r$number"
+                        number: number
+                        title: "t$number"
+                        url: "https://github.com/a/r$number/pull/$number"
+                        branch: "fix/$number"
+                        draft: draft
+                        checks: if bare { .None } else { ghp_checks_of(check_pick) }
+                        review: if bare { .None } else { ghp_review_of(review_pick) }
+                        updated_at: "2026-01-01T00:00:00Z"
+                    })
+                }
+                r += 1u64
+            }
+            g += 1u64
+        }
+        let body: str = ghp_prs(ghp_join(nodes[0u64].clone()), ghp_join(nodes[1u64].clone()), ghp_join(nodes[2u64].clone()))
+        assert decode_reply(.PullRequests, body) == .Ok(.PullRequests(PrGroups { review_requested: want[0u64].clone(), mine: want[1u64].clone(), assigned: want[2u64].clone() }))
+        let probe: str = ghp_pr_node(9u64, true, 1u64, 1u64, false)
+        match t.pick(4u64) {
+            0u64 => assert decode_reply(.PullRequests, ghp_prs(probe.replace("\"reviewDecision\":\"APPROVED\"", "\"reviewDecision\":\"UNKNOWN\""), "", "")) == .Err(.Decode)
+            1u64 => assert decode_reply(.PullRequests, ghp_prs(probe.replace("\"state\":\"SUCCESS\"", "\"state\":\"UNKNOWN\""), "", "")) == .Err(.Decode)
+            2u64 => {
+                let frag: str = ["\"number\":9,", "\"title\":\"t9\",", "\"url\":\"https://github.com/a/r9/pull/9\",", "\"isDraft\":true,", "\"headRefName\":\"fix/9\",", "\"updatedAt\":\"2026-01-01T00:00:00Z\",", "\"repository\":{\"nameWithOwner\":\"a/r9\"},"][t.pick(7u64)]
+                assert decode_reply(.PullRequests, ghp_prs(probe.replace(frag, ""), "", "")) == .Err(.Decode)
+            }
+            _ => assert decode_reply(.PullRequests, "{\"data\":{\"reviewRequested\":{\"nodes\":[]},\"mine\":{\"nodes\":[]}}}") == .Err(.Decode)
+        }
+        iter += 1u64
+    }
+}
+
+priv fn ghp_env(data: str, errs: Vec<str>) -> str {
+    "{\"data\":$data,\"errors\":[${ghp_join(errs)}]}"
+}
+
+test "generated graphql envelopes keep error precedence" (seed: u64, mut t: std.Tape) {
+    let iter: u64 = 0u64
+    while iter < 6u64 {
+        let login: str = "ada${t.pick(100u64)}"
+        let data: str = "{\"viewer\":{\"login\":\"$login\"}}"
+        let errs: Vec<str> = []
+        let e: u64 = 0u64
+        let count: u64 = t.pick(4u64)
+        while e < count {
+            errs.push(if t.pick(2u64) == 0u64 { "{\"type\":\"FORBIDDEN\",\"path\":[\"organization\",\"repositories\"]}" } else { "{\"type\":\"FORBIDDEN\",\"path\":[\"viewer\",\"login\"]}" })
+            e += 1u64
+        }
+        assert ghp_reply_tag(decode_reply(.Viewer, ghp_env(data, errs))) == "viewer:$login"
+        let rl_errs: Vec<str> = []
+        if t.pick(2u64) == 0u64 {
+            rl_errs.push("{\"type\":\"RATE_LIMITED\"}")
+            let i: u64 = 0u64
+            while i < errs.len() {
+                rl_errs.push(errs[i].clone())
+                i += 1u64
+            }
+        } else {
+            let i: u64 = 0u64
+            while i < errs.len() {
+                rl_errs.push(errs[i].clone())
+                i += 1u64
+            }
+            rl_errs.push("{\"type\":\"RATE_LIMITED\"}")
+        }
+        assert ghp_reply_tag(decode_reply(.Viewer, ghp_env(data, rl_errs))) == "err:GitHub rate limit reached"
+        assert ghp_reply_tag(decode_reply(.Viewer, ghp_env("null", rl_errs))) == "err:GitHub rate limit reached"
+        let bad: Vec<str> = []
+        let i: u64 = 0u64
+        while i < errs.len() {
+            bad.push(errs[i].clone())
+            i += 1u64
+        }
+        bad.push(if t.pick(2u64) == 0u64 { "{\"type\":\"NOT_FOUND\"}" } else { "{\"message\":\"boom\"}" })
+        assert ghp_reply_tag(decode_reply(.Viewer, ghp_env(data, bad))) == "err:Unexpected response from GitHub"
+        assert ghp_reply_tag(decode_reply(.Viewer, "{\"data\":$data,\"errors\":null}")) == "err:Unexpected response from GitHub"
+        assert ghp_reply_tag(decode_reply(.Viewer, ghp_env("null", errs))) == "err:Unexpected response from GitHub"
+        let org_op: Operation = .Repositories { org: .Some("team"), after: .None }
+        assert ghp_reply_tag(decode_reply(org_op, "{\"data\":{\"organization\":null}}")) == "err:Can't read organization team"
+        assert ghp_reply_tag(decode_reply(org_op, ghp_env("{\"organization\":{}}", ["{\"type\":\"FORBIDDEN\",\"path\":[\"organization\",\"repositories\"]}"]))) == "err:Can't read organization team"
+        assert ghp_reply_tag(decode_reply(org_op, ghp_env("{\"organization\":null}", ["{\"type\":\"RATE_LIMITED\"}"]))) == "err:GitHub rate limit reached"
+        iter += 1u64
+    }
+}
+
+@derive(Eq)
+priv struct GhpSeen {
+    pub calls: u64 = 0
+    pub method: u32 = 0
+    pub url: Vec<u8> = []
+    pub auth_name: Vec<u8> = []
+    pub auth_value: Vec<u8> = []
+    pub payload: Vec<u8> = []
+    pub timeout_secs: u64 = 0
+    pub redirects: u32 = 0
+    pub body_limit: u64 = 0
+    pub code: i32 = 0
+    pub status: u32 = 200
+    pub rate: u32 = 0
+    pub reply_body: Vec<u8> = []
+}
+
+priv layer GhpFakeTransport(move box: std.sync.Shared<std.sync.Mutex<GhpSeen>>): sigil_https.Transport {
+    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> sigil_https.Raw {
+        std.sync.Shared.with_mutex<GhpSeen, sigil_https.Raw>(box, |mut s: GhpSeen| {
+            s.calls += 1
+            s.method = method
+            s.url = url.to_vec()
+            s.auth_name = auth_name.to_vec()
+            s.auth_value = auth_value.to_vec()
+            s.payload = payload.to_vec()
+            s.timeout_secs = timeout_secs
+            s.redirects = redirects
+            s.body_limit = body_limit
+            sigil_https.Raw { code: s.code, status: s.status, rate: s.rate, body: s.reply_body.clone() }
+        })
+    }
+}
+
+priv fn ghp_set(box: std.sync.Shared<std.sync.Mutex<GhpSeen>>, code: i32, status: u32, rate: u32, body: str) {
+    std.sync.Shared.with_mutex<GhpSeen, ()>(box, |mut s: GhpSeen| {
+        s.code = code
+        s.status = status
+        s.rate = rate
+        s.reply_body = std.bytes.of_str(body)
+    })
+}
+
+priv fn ghp_snap(box: std.sync.Shared<std.sync.Mutex<GhpSeen>>) -> GhpSeen {
+    std.sync.Shared.with_mutex<GhpSeen, GhpSeen>(box, |mut s: GhpSeen| s.clone())
+}
+
+priv fn ghp_wire(xs: Vec<u8>) -> str {
+    match try std.text.from_utf8_slice(xs.view_of()) {
+        .Ok(text) => text
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn ghp_verdict(status: u32, rate: u32) -> Option<Error> {
+    if status == 401u32 {
+        return .Some(.Unauthorized)
+    }
+    if status == 429u32 {
+        return .Some(.RateLimited)
+    }
+    if status == 403u32 && rate != 0u32 {
+        return .Some(.RateLimited)
+    }
+    if status == 403u32 || (status >= 200u32 && status <= 299u32) {
+        return .None
+    }
+    .Some(.Http(status.to_u64()))
+}
+
+test "generated fetch statuses rates and bodies classify with the token only in auth" (seed: u64, mut t: std.Tape) {
+    let box = std.sync.Shared.new_mutex<GhpSeen>(GhpSeen { calls: 0 })
+    let layer_box = box.share()
+    provide { GhpFakeTransport(move layer_box) } {
+        let statuses: Vec<u32> = [401u32, 429u32, 403u32, 500u32, 302u32, 404u32, 200u32, 201u32, 206u32, 299u32, 418u32]
+        let iter: u64 = 0u64
+        let calls: u64 = 0u64
+        while iter < 8u64 {
+            let status: u32 = statuses[t.pick(statuses.len())]
+            let rate: u32 = t.pick(4u64).to_u32()
+            let login: str = "ada${t.pick(100u64)}"
+            let body_pick: u64 = t.pick(6u64)
+            let body: str = match body_pick {
+                0u64 => "{\"data\":{\"viewer\":{\"login\":\"$login\"}}}"
+                1u64 => "{\"message\":\"Exceeded SECONDARY Rate LIMIT!\"}"
+                2u64 => "Secondary rate limit exceeded"
+                3u64 => "{\"message\":\"denied\",\"other\":\"secondary rate limit\"}"
+                4u64 => "not json"
+                _ => "{\"data\":{\"viewer\":{\"login\":\"$login\"}}"
+            }
+            let token: str = "ghtok${t.pick(1000u64)}"
+            let want_auth: str = "bearer $token"
+            let mode: u64 = t.pick(5u64)
+            let code: i32 = match mode {
+                1u64 => 2i32
+                2u64 => 1i32
+                3u64 => 3i32
+                4u64 => 4i32
+                _ => 0i32
+            }
+            let want: str = if code == 2i32 {
+                "err:GitHub rejected the token"
+            } else if code == 1i32 {
+                "err:Can't reach GitHub"
+            } else {
+                match ghp_verdict(status, rate) {
+                    .Some(e) => "err:${Error.message(e)}"
+                    .None => {
+                        if mode == 3u64 {
+                            "err:Can't reach GitHub"
+                        } else if mode == 4u64 {
+                            "err:Unexpected response from GitHub"
+                        } else if status == 403u32 {
+                            if body_pick == 1u64 || body_pick == 2u64 { "err:GitHub rate limit reached" } else { "err:GitHub request failed (403)" }
+                        } else if body_pick == 0u64 {
+                            "viewer:$login"
+                        } else {
+                            "err:Unexpected response from GitHub"
+                        }
+                    }
+                }
+            }
+            ghp_set(box, code, status, rate, body)
+            let tag: str = ghp_reply_tag(fetch(.Viewer, std.Redacted.new(token), "sigil/9.9.9-test"))
+            assert tag == want
+            assert !tag.contains("ghtok")
+            calls += 1u64
+            let snap = ghp_snap(box)
+            assert snap.calls == calls
+            assert snap.method == 1u32
+            assert ghp_wire(snap.url) == "https://api.github.com/graphql"
+            assert ghp_wire(snap.auth_name) == "Authorization"
+            assert ghp_wire(snap.auth_value) == want_auth
+            assert ghp_wire(snap.payload) == request_body(.Viewer)
+            assert snap.timeout_secs == 10u64
+            assert snap.redirects == 0u32
+            assert snap.body_limit == 8388608u64
+            assert !ghp_wire(snap.url).contains("ghtok")
+            assert !ghp_wire(snap.payload).contains("ghtok")
+            iter += 1u64
+        }
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+@derive(std.Json)
+priv struct GhpOrgVars {
+    pub org: str
+    pub after: Option<str>
+}
+
+@derive(std.Json)
+priv struct GhpOrgBody {
+    pub query: str
+    pub variables: GhpOrgVars
+}
+
+
+test "generated org and cursor values round trip through variables only" (seed: u64, mut t: std.Tape) {
+    let alphabet: Vec<str> = ["a", "9", "\"", "\\", "\n", ":", "é", "🚀", " ", "/", "$"]
+    let iter: u64 = 0u64
+    while iter < 6u64 {
+        let org: str = "ghpmk${ghp_word(mut t, alphabet.view_of(), 6u64)}"
+        let after: str = "ghpcur${ghp_word(mut t, alphabet.view_of(), 6u64)}"
+        let body: GhpOrgBody = match try std.json.decode<GhpOrgBody>(request_body(.Repositories { org: .Some(org.clone()), after: .Some(after.clone()) })) {
+            .Ok(b) => b
+            .Err(_) => {
+                assert false
+                GhpOrgBody { query: "", variables: GhpOrgVars { org: "", after: .None } }
+            }
+        }
+        assert body.variables.org == org
+        assert body.variables.after == .Some(after.clone())
+        assert !body.query.contains("ghpmk")
+        assert !body.query.contains("ghpcur")
+        iter += 1u64
+    }
+}

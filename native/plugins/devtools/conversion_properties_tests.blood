@@ -1,0 +1,149 @@
+namespace sigil_devtools
+// Seeded D8 complements (coverage.tsv devtools json/text/uuid/url): base64
+// round trip, JSON depth/malformed/surrogate keys, URL pairs, canonical UUIDs.
+priv layer ConvRandom: std.sys.Random { fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled(n, 0xabu8) } }
+priv fn conv_rows(move r: Result<Vec<Row>, str>) -> Vec<Row> {
+    match move r {
+        .Ok(rows) => rows
+        .Err(_) => []
+    }
+}
+priv fn conv_decode(text: str, which: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let alphabet: std.enc.Base64 = if which == 0u64 { std.enc.Base64.Standard } else if which == 1u64 { std.enc.Base64.StandardNoPad } else if which == 2u64 { std.enc.Base64.Url } else { std.enc.Base64.UrlNoPad }
+    match try std.enc.base64_decode_vec(bytes.view_of(), alphabet) {
+        .Ok(raw) => raw
+        .Err(_) => Vec.filled(1u64, 255u8)
+    }
+}
+priv fn conv_cat(a: str, b: str) -> str {
+    let out: str = a.clone()
+    out.push(b)
+    out
+}
+priv fn conv_clip(effect: sigil_core.launcher.Effect) -> str {
+    match effect {
+        .Paste(clip) => match clip.text {
+            .Some(t) => t.clone()
+            .None => ""
+        }
+        .Copy(clip) => match clip.text {
+            .Some(t) => t.clone()
+            .None => ""
+        }
+        _ => ""
+    }
+}
+test "property: base64 encodings round trip and stay clean or absent" (seed: u64, mut t: std.Tape) {
+    let pieces: Vec<str> = ["a", "Z", "0", " ", "\t", "\n", "café", "🦀", "~", "/", "+"]
+    let text: str = ""
+    for _ in 0..t.pick(13u64) { text.push(pieces[t.pick(11u64)].clone()) }
+    let rows: Vec<Row> = base64_rows(text)
+    let off: u64 = rows.len() - 4u64
+    assert off <= 1u64
+    let want: Vec<u8> = std.bytes.of_str(text)
+    for i in 0..4u64 {
+        assert rows[off + i].label == ["Standard", "Standard (unpadded)", "URL-safe", "URL-safe (unpadded)"][i] && conv_decode(rows[off + i].value.clone(), i) == want
+        let wrapped: str = " "
+        wrapped.push(rows[off + i].value.clone())
+        wrapped.push("\n")
+        let again: Vec<Row> = base64_rows(wrapped)
+        if text.is_empty() {
+            assert again.len() == 4u64
+        } else {
+            assert again.len() == 5u64 && again[0u64].label == "Decoded text" && again[0u64].value == text
+        }
+    }
+    let bad: str = rows[off].value.clone()
+    bad.push("!")
+    assert base64_rows(bad).len() == 4u64
+    let dirty: Vec<u8> = [255u8]
+    dirty.push_bytes(want.view_of())
+    assert base64_rows(std.enc.base64_str(dirty.view_of(), std.enc.Base64.Standard)).len() == 4u64
+}
+test "property: case conversions split words at every separator" (seed: u64, mut t: std.Tape) {
+    let lows: Vec<str> = ["one", "two", "café", "δelta"]
+    let caps: Vec<str> = ["One", "Two", "Café", "Δelta"]
+    let ups: Vec<str> = ["ONE", "TWO", "CAFÉ", "ΔELTA"]
+    let seps: Vec<str> = [" ", "__", "-", "\n", "."]
+    let ai: u64 = t.pick(4u64)
+    let bi: u64 = t.pick(4u64)
+    let sep: str = seps[t.pick(5u64)].clone()
+    let input: str = conv_cat(conv_cat(lows[ai], sep), lows[bi])
+    let rows: Vec<Row> = case_rows(input)
+    assert rows.len() == 8u64
+    let camel: str = conv_cat(lows[ai], caps[bi])
+    let pascal: str = conv_cat(caps[ai], caps[bi])
+    let snake: str = conv_cat(conv_cat(lows[ai], "_"), lows[bi])
+    let screaming: str = conv_cat(conv_cat(ups[ai], "_"), ups[bi])
+    let kebab: str = conv_cat(conv_cat(lows[ai], "-"), lows[bi])
+    let title: str = conv_cat(conv_cat(caps[ai], " "), caps[bi])
+    let upper: str = conv_cat(conv_cat(ups[ai], sep), ups[bi])
+    let want: Vec<str> = [camel, pascal, snake, screaming, kebab, title, input, upper]
+    for i in 0..8u64 { assert rows[i].label == ["camelCase", "PascalCase", "snake_case", "SCREAMING_SNAKE_CASE", "kebab-case", "Title Case", "lowercase", "UPPERCASE"][i] && rows[i].value == want[i] }
+}
+test "property: json nesting accepts 64 levels and malformed lines locate errors" (seed: u64, mut t: std.Tape) {
+    let depth: u64 = 60u64 + t.pick(9u64)
+    let input: str = ""
+    for _ in 0..depth { input.push("[") }
+    input.push("0")
+    for _ in 0..depth { input.push("]") }
+    match json_rows(input) {
+        .Ok(rows) => assert depth <= 64u64 && !rows.is_empty()
+        .Err(message) => assert depth > 64u64 && message.contains("64 levels")
+    }
+    let lines: u64 = t.pick(6u64)
+    let bad: str = ""
+    for _ in 0..lines { bad.push("\n") }
+    bad.push("[?]")
+    let want_line: u64 = lines + 1u64
+    match json_rows(bad) {
+        .Ok(_) => assert false
+        .Err(message) => assert message.contains("$want_line:2")
+    }
+}
+test "property: json unpaired surrogate keys round trip unsorted and sorted" (seed: u64, mut t: std.Tape) {
+    let code: u64 = t.uint_span(55296u64, 57343u64)
+    let hexd: Vec<str> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+    let hex: str = ""
+    for shift in [12u64, 8u64, 4u64, 0u64] { hex.push(hexd[(code >> shift) & 15u64].clone()) }
+    let key: str = conv_cat("\"\\u", conv_cat(hex, "\""))
+    let input: str = conv_cat("{\"z\":0,", conv_cat(key, conv_cat(":1,", conv_cat(key, ":2}"))))
+    let rows: Vec<Row> = conv_rows(json_rows(input))
+    assert rows.len() == 6u64 && rows[0u64].label == "Formatted JSON · 2 spaces" && rows[1u64].value == input
+    assert conv_rows(json_rows(rows[0u64].value.clone()))[1u64].value == input
+    let sorted: str = conv_cat("{", conv_cat(key, conv_cat(":1,", conv_cat(key, ":2,\"z\":0}"))))
+    assert rows[4u64].label == "Sorted keys"
+    assert conv_rows(json_rows(rows[4u64].value.clone()))[1u64].value == sorted
+}
+test "property: url percent encoding round trips through query pairs" (seed: u64, mut t: std.Tape) {
+    let pieces: Vec<str> = ["+", "%", " ", "&", "🐈", "a", "=", "#", "~"]
+    let text: str = "a/"
+    for _ in 0..t.pick(13u64) { text.push(pieces[t.pick(9u64)].clone()) }
+    let first: Vec<Row> = url_rows(text)
+    assert first[0u64].label == "Percent encoded"
+    let encoded: str = first[0u64].value.clone()
+    assert encoded.starts_with("a%2F")
+    let joined: str = conv_cat("https://example.org:8080/p?k=", conv_cat(encoded, "&k=x+y#f"))
+    let rows: Vec<Row> = url_rows(joined)
+    assert rows[0u64].value == "https" && rows[1u64].value == "example.org" && rows[2u64].value == "8080" && rows[3u64].value == "/p"
+    assert rows[5u64].key == .Some("k") && rows[5u64].value == text && rows[6u64].value == "x y" && rows[7u64].value == "f"
+}
+test "property: uuid payloads generate canonical ids of the routed version" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Clock.Fixed, ConvRandom } {
+        let pick: u64 = t.pick(4u64)
+        let effect: sigil_core.launcher.Effect = uuid_effect(["paste:v4", "copy:v4", "paste:v7", "copy:v7"][pick])
+        match effect.clone() {
+            .Paste(_) => assert pick == 0u64 || pick == 2u64
+            .Copy(_) => assert pick == 1u64 || pick == 3u64
+            _ => assert false
+        }
+        let text: str = conv_clip(effect)
+        assert text.len() == 36u64
+        match try std.Uuid.parse(text) {
+            .Ok(u) => assert u.text() == text && std.Uuid.version(u) == if pick >= 2u64 { 7u8 } else { 4u8 } && u.lo >> 62u64 == 2u64
+            .Err(_) => assert false
+        }
+        for bad in ["copy:v5", "paste:v7:", "paste:v4:extra", ""] { assert uuid_effect(bad) == .Hud("Unknown UUID action") }
+    }
+}

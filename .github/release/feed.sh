@@ -8,7 +8,8 @@ blood_macos=0
 shopt -s inherit_errexit
 case ${CHANNEL:?} in
   dev) channel=dev tag=dev ;;
-  stable|check) channel=stable tag="v$VERSION" ;;
+  stable) channel=stable tag="v$VERSION" ;;
+  check) channel=check tag=check ;;
   *) exit 1 ;;
 esac
 base=https://github.com/mholtzscher/sigil/releases

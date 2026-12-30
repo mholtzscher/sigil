@@ -1,0 +1,80 @@
+namespace sigil_scripts
+
+// Seeded port of output_effects (Rune exec_props.rs) over mode, status,
+// text, and chunk split via the pure RunOutput seam; nothing spawns.
+// process_argv needs a real child (spawn_io has no fake seam): not faked.
+// Run: blood test exec_properties --seeds 0:1000
+
+test "property: run output effects hold for every mode status text and chunk split" (seed: u64, mut t: std.Tape) {
+    let modes: Vec<Mode> = [.Silent, .Compact, .Inline, .FullOutput, .List]
+    let mode: Mode = modes[t.pick(5u64)]
+    let list_json: str = "{\"items\":[{\"title\":\"Docs\",\"actions\":[{\"title\":\"Copy\",\"copy\":\"hi\"}]}]}"
+    let texts: Vec<str> = ["", " \n\t", "first\n  last🌍  \n  \n", list_json.clone(), "{oops", "only\n"]
+    let lasts: Vec<str> = ["", "", "last🌍", list_json.clone(), "{oops", "only"]
+    let idx: u64 = t.pick(6u64)
+    let text: str = texts[idx].clone()
+    let kind: u64 = t.pick(3u64)
+    let chunk: u64 = [1u64, 2u64, 3u64, 7u64, 1024u64][t.pick(5u64)]
+    let status: Result<i32, str> = if kind == 0u64 { .Ok(0i32) } else if kind == 1u64 { .Ok(9i32) } else { .Err("boom") }
+    let exit_text: str = if kind == 0u64 { "0" } else if kind == 1u64 { "9" } else { "boom" }
+    let failure_text: str = if kind == 1u64 { "Script failed: 9" } else { "Script failed: boom" }
+    let out: RunOutput = RunOutput.new(mode, t.bool())
+    let automatic: bool = mode == .Inline && out is .Inline
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let pos: u64 = 0u64
+    while pos < bytes.len() {
+        let end: u64 = std.num.min(bytes.len(), pos + chunk)
+        out.append(false, bytes.slice(pos, end).view_of(), pos)
+        pos = end
+    }
+    out.append(true, std.bytes.of_str("stderr"), pos)
+    let result: ScriptResult = out.finish("/tmp/scripts/run", status, 0u64)
+    match mode {
+        .Silent | .Compact => ep_hud(move result, kind, lasts[idx].clone(), failure_text)
+        .Inline => if automatic {
+            match move result {
+                .InlineSubtitle(s) => assert s == (if kind == 0u64 { if idx == 2u64 { "first" } else { lasts[idx].clone() } } else { failure_text.clone() })
+                _ => assert false
+            }
+        } else { ep_hud(move result, kind, lasts[idx].clone(), failure_text) }
+        .FullOutput => {
+            let want: str = text.clone()
+            want.push("stderr")
+            if kind == 2u64 { want.push("\nScript failed: boom") }
+            match move result {
+                .Detail { text: got, metadata, hud } => {
+                    assert got == .Some(want) && metadata[0u64].value == exit_text.clone() && metadata[1u64].value == "0 ms" && hud == .None
+                }
+                _ => assert false
+            }
+        }
+        .List => if kind == 0u64 && idx == 3u64 {
+            match move result {
+                .List(items) => assert items.len() == 1u64 && items[0u64].item.title == "Docs"
+                _ => assert false
+            }
+        } else {
+            let err_text: str = if kind == 0u64 { "Invalid list JSON" } else { failure_text.clone() }
+            match move result {
+                .Detail { text: got, metadata, hud } => assert got == .Some("$err_text\n\n$text\nstderr") && metadata[0u64].value == exit_text.clone() && hud == .None
+                _ => assert false
+            }
+        }
+    }
+}
+
+priv fn ep_hud(move result: ScriptResult, kind: u64, last: str, failure_text: str) {
+    let want: Option<sigil_core.launcher.Effect> = if kind == 1u64 {
+        .Some(.SensitiveHud { text: "Script failed: 9", masked: "Script failed (9)" })
+    } else if kind == 2u64 {
+        .Some(.Hud(failure_text.clone()))
+    } else if last.is_empty() {
+        .None
+    } else {
+        .Some(.SensitiveHud { text: last.clone(), masked: "Script finished" })
+    }
+    match move result {
+        .Hud(effect) => assert effect == want
+        _ => assert false
+    }
+}

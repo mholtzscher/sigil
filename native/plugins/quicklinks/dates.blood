@@ -1,55 +1,83 @@
 namespace sigil_quicklinks
 
-/// The native `sigil_jiff_format` binding (jiff strftime over the
-/// supplied instant). Shareable: the Rust side keeps no state between
-/// calls, so worker threads may call it concurrently.
-pub shareable extern service Jiff {
-    fn format(fmt: [u8], wall_ns: i64, local: bool, mut out: [u8]) -> i64 = "sigil_jiff_format";
-}
+// Date/time formatting for template slots on Blood's std.time,
+// replacing the former native adapter. Syntax validation is the
+// pure scan in valid_format (template.blood), so Template.parse
+// needs no clock; only formatting touches std.sys.Clock, and
+// only on the local path (zone_offset at the requested instant,
+// failing closed rather than assuming UTC). std.time.format_civil
+// has no %z directive and copies unknown directives verbatim, so
+// format_time validates first and substitutes %z / %:z with the
+// numeric offset text before delegating the rest.
 
-/// Largest formatted output accepted here, matching the native
-/// adapter's cap. The adapter already fails over-cap results, so this
-/// is only a guard on the length it reports.
 priv const MAX_OUTPUT: u64 = 1048576u64
 
-priv const INITIAL_CAP: u64 = 64u64
-
-/// Format `fmt` against `wall_ns` (nanoseconds since the Unix epoch)
-/// via the native jiff adapter: `local == false` formats in UTC
-/// (validation passes 0), `local == true` in the system time zone.
-/// Returns `.None` for any invalid format or failure; the native
-/// diagnostic text is never surfaced. Results over 1 MiB and
-/// non-UTF-8 output are likewise `.None`.
-priv fn format_time(fmt: str, wall_ns: i64, local: bool) -> Option<str> needs { Jiff } {
-    let buf = Vec.filled<u8>(INITIAL_CAP, 0u8)
-    let n: i64 = Jiff.format(fmt, wall_ns, local, mut buf)
-    if n < 0i64 {
+priv fn format_time(fmt: str, wall_ns: i64, local: bool) -> Option<str> needs { std.sys.Clock } {
+    if !valid_format(fmt) {
         return .None
     }
-    let needed: u64 = n.to_u64()
-    if needed > MAX_OUTPUT {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: wall_ns }
+    let offset: i64 = if local {
+        match try std.sys.Clock.zone_offset(ts) {
+            .Ok(o) => o
+            .Err(_) => return .None
+        }
+    } else {
+        0i64
+    }
+    let out: str = std.time.format_civil(std.time.at_offset(ts, offset), expand_offsets(fmt, offset))
+    if out.len() > MAX_OUTPUT {
         return .None
     }
-    if needed > buf.len() {
-        let exact = Vec.filled<u8>(needed, 0u8)
-        let retried: i64 = Jiff.format(fmt, wall_ns, local, mut exact)
-        if retried < 0i64 {
-            return .None
-        }
-        let written: u64 = retried.to_u64()
-        if written > MAX_OUTPUT || written > needed {
-            return .None
-        }
-        exact.truncate(written)
-        return utf8_or_none(exact)
-    }
-    buf.truncate(needed)
-    utf8_or_none(buf)
+    .Some(out)
 }
 
-priv fn utf8_or_none(buf: Vec<u8>) -> Option<str> {
-    match try std.text.from_utf8_slice(buf.view_of()) {
-        .Ok(text) => .Some(text.clone())
-        .Err(_) => .None
+// The format with every %z / %:z replaced by the numeric offset
+// (+HHMM or +HH:MM); validated input has no other %: forms, and
+// %% is consumed as a pair (passing through for format_civil to
+// collapse) so its second % cannot start an offset directive.
+priv fn expand_offsets(fmt: str, offset: i64) -> str {
+    let out: str = ""
+    let seg: u64 = 0u64
+    let i: u64 = 0u64
+    while i < fmt.len() {
+        let d: std.text.Decoded = std.text.decode_char(fmt, i)
+        if d.c == std.text.Char(37) && i + 1u64 < fmt.len() && fmt.byte(i + 1u64) == 37u8 {
+            i += 2u64
+        } else if d.c == std.text.Char(37) && i + 1u64 < fmt.len() && fmt.byte(i + 1u64) == 122u8 {
+            out.push(fmt[seg..i].clone())
+            out.push(offset_text(offset, false))
+            i += 2u64
+            seg = i
+        } else if d.c == std.text.Char(37) && i + 2u64 < fmt.len() && fmt.byte(i + 1u64) == 58u8 && fmt.byte(i + 2u64) == 122u8 {
+            out.push(fmt[seg..i].clone())
+            out.push(offset_text(offset, true))
+            i += 3u64
+            seg = i
+        } else {
+            i += d.len
+        }
+    }
+    out.push(fmt[seg..fmt.len()].clone())
+    out
+}
+
+priv fn offset_text(offset: i64, colon: bool) -> str {
+    let sign: str = if offset < 0i64 { "-" } else { "+" }
+    let magnitude: i64 = if offset < 0i64 { 0i64 - offset } else { offset }
+    let hours: str = pad2((magnitude / 3600i64).to_u64())
+    let minutes: str = pad2(((magnitude % 3600i64) / 60i64).to_u64())
+    if colon {
+        "${sign}${hours}:${minutes}"
+    } else {
+        "${sign}${hours}${minutes}"
+    }
+}
+
+priv fn pad2(v: u64) -> str {
+    if v < 10u64 {
+        "0$v"
+    } else {
+        "$v"
     }
 }

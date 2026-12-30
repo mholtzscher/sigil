@@ -1,0 +1,160 @@
+namespace sigil_processes
+
+// Linux procfs: pure parsers for /proc/<pid>/{stat,status,statm,
+// cmdline} text (synthetic-tested, no files read here) plus the
+// Linux scan assembled over Probe.raw, which returns raw file
+// contents only. Blood owns every parsing/filtering decision;
+// linux.c only opens, reads and returns bytes.
+
+@derive(Eq)
+pub struct ProcStat {
+    pub name: str
+    pub state: str
+    pub start: u64
+}
+
+priv fn last_close_paren(text: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == 41u8 {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+pub fn parse_stat(text: str) -> Option<ProcStat> {
+    let open: u64 = match try text.find("(") {
+        .Ok(i) => i
+        .Err(_) => return .None
+    }
+    let .Some(close) = last_close_paren(text) else { return .None }
+    if close <= open {
+        return .None
+    }
+    let name: str = text[open + 1u64..close].clone()
+    let rest: str = text[close + 1u64..text.len()]
+    let fields: Vec<str> = std.text.split_whitespace(rest)
+    if fields.len() < 20u64 {
+        return .None
+    }
+    let state: str = fields[0u64].clone()
+    let .Some(start) = decimal(fields[19u64]) else { return .None }
+    .Some(ProcStat { name: name, state: state, start: start })
+}
+
+pub fn parse_status_uid(text: str) -> Option<u64> {
+    for line in text.lines() {
+        if line.starts_with("Uid:") {
+            let fields: Vec<str> = std.text.split_whitespace(line)
+            if fields.len() < 2u64 {
+                return .None
+            }
+            return decimal(fields[1u64])
+        }
+    }
+    .None
+}
+
+pub fn proc_is_dead(state: str) -> bool {
+    state == "Z" || state == "X" || state == "x"
+}
+
+pub fn parse_statm_memory(text: str, page_size: u64) -> Option<u64> {
+    if page_size == 0u64 {
+        return .None
+    }
+    let fields: Vec<str> = std.text.split_whitespace(text)
+    if fields.len() < 2u64 {
+        return .None
+    }
+    let .Some(pages) = decimal(fields[1u64]) else { return .None }
+    if pages > 18446744073709551615u64 / page_size {
+        return .None
+    }
+    .Some(pages * page_size)
+}
+
+pub fn parse_cmdline(bytes: [u8]) -> str {
+    let copy: Vec<u8> = bytes.to_vec()
+    for i in 0..copy.len() {
+        if copy[i] == 0u8 {
+            copy[i] = 32u8
+        }
+    }
+    let text: str = std.text.from_utf8_lossy(copy.view_of())
+    text.trim().clone()
+}
+
+priv fn raw_field(pid: u32, kind: u64, cap: u64) -> Option<Vec<u8>> needs { Probe } {
+    let buf = Vec.filled<u8>(cap, 0u8)
+    defer buf.zeroize()
+    let n: i64 = Probe.raw(pid, kind, mut buf)
+    if n < 0i64 {
+        return .None
+    }
+    let len: u64 = n.to_u64()
+    if len > cap {
+        return .None
+    }
+    .Some(buf[0..len].to_vec())
+}
+
+pub fn linux_scan() -> Result<Vec<Row>, str> needs { Probe } {
+    let self_pid: i64 = Probe.own_pid()
+    let own_uid: i64 = Probe.own_uid()
+    if self_pid < 0i64 || own_uid < 0i64 {
+        return .Err(UNAVAILABLE)
+    }
+    let ps: i64 = Probe.page_size()
+    let page_size: u64 = if ps > 0i64 { ps.to_u64() } else { 4096u64 }
+    let .Some(pids) = pid_snapshot() else { return .Err(UNAVAILABLE) }
+    let rows: Vec<Row> = []
+    for pid in pids {
+        let pid64: i64 = pid.to_u64().to_i64()
+        if pid == 0u32 || pid64 == self_pid {
+            continue
+        }
+        let .Some(stat_raw) = raw_field(pid, 0u64, 4096u64) else { continue }
+        let stat_text: str = std.text.from_utf8_lossy(stat_raw.view_of())
+        let .Some(stat) = parse_stat(stat_text) else { continue }
+        if proc_is_dead(stat.state) {
+            continue
+        }
+        let .Some(status_raw) = raw_field(pid, 1u64, MAX_TEXT_BYTES) else { continue }
+        let status_text: str = std.text.from_utf8_lossy(status_raw.view_of())
+        let .Some(uid) = parse_status_uid(status_text) else { continue }
+        if uid != own_uid.to_u64() {
+            continue
+        }
+        let command: str = match raw_field(pid, 2u64, 32768u64) {
+            .Some(cmd_raw) => parse_cmdline(cmd_raw.view_of())
+            .None => ""
+        }
+        let exe: str = match field_text(pid, 1u64) {
+            .Some(s) => s
+            .None => ""
+        }
+        let memory: u64 = match raw_field(pid, 3u64, 256u64) {
+            .Some(statm_raw) => {
+                let statm_text: str = std.text.from_utf8_lossy(statm_raw.view_of())
+                match parse_statm_memory(statm_text, page_size) {
+                    .Some(m) => m
+                    .None => 0u64
+                }
+            }
+            .None => 0u64
+        }
+        let executable: str = resolve_executable(exe, command, stat.name)
+        rows.push(Row {
+            pid: pid
+            start: stat.start
+            name: stat.name
+            executable: executable
+            command: command
+            ports: []
+            memory: memory
+        })
+    }
+    .Ok(rows)
+}

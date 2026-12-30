@@ -1,0 +1,140 @@
+namespace sigil_scripts
+
+// Seeded ports of the Rune tear-pbt properties in
+// plugins/scripts/src/props.rs (arbitrary header lines, @sigil
+// precedence, atomic argument JSON) and the output cap in
+// exec_props.rs, generalised over generated inputs. The example
+// tests in header_tests/output_tests pin single cases; these pin
+// the rules for every generated case. Pure text and bytes only:
+// nothing is read from disk and no process is spawned.
+// Run with: blood test script_properties --seeds 0:1000
+
+priv fn sp_must(text: str) -> Header {
+    let .Ok(header) = Header.parse(text) else { assert false }
+    header
+}
+
+priv fn sp_word(mut t: std.Tape) -> str {
+    let words: Vec<str> = ["a", "B", "ok", "x9", "Tool", "é"]
+    let out: str = ""
+    let n: u64 = 1u64 + t.pick(4u64)
+    for _ in 0..n {
+        out.push(words[t.pick(6u64)].clone())
+    }
+    out
+}
+
+test "property: arbitrary header lines parse without trapping" (seed: u64, mut t: std.Tape) {
+    let prefixes: Vec<str> = ["", "#", "//", "--", "x"]
+    let payloads: Vec<str> = ["", "  ", "@sigil.title T", "@raycast.mode bogus", "@sigil.argument1 {oops", "éé", "@sigil.refreshTime 3x"]
+    let text: str = ""
+    let lines: u64 = t.pick(65u64)
+    for _ in 0..lines {
+        text.push(prefixes[t.pick(5u64)].clone())
+        text.push(payloads[t.pick(7u64)].clone())
+        text.push("\n")
+    }
+    match Header.parse(text) {
+        .Ok(_) => assert true
+        .Err(_) => assert true
+    }
+}
+
+test "property: sigil title and refresh floor win in either order, unknown keys ignored" (seed: u64, mut t: std.Tape) {
+    let comments: Vec<str> = ["#", "//", "--"]
+    let c: str = comments[t.pick(3u64)].clone()
+    let title: str = sp_word(mut t)
+    let secs: u64 = t.pick(10u64)
+    let sigil_side: str = "$c @sigil.title $title\n$c @sigil.refreshTime ${secs}s"
+    let ray_side: str = "$c @raycast.title old-title\n$c @raycast.refreshTime 1h"
+    let text: str = ""
+    if t.bool() {
+        text.push(sigil_side)
+        text.push("\n")
+        text.push(ray_side)
+    } else {
+        text.push(ray_side)
+        text.push("\n")
+        text.push(sigil_side)
+    }
+    let header: Header = sp_must(text)
+    assert header.title == title.clone()
+    assert header.refresh_secs == 10u64
+    let extra: str = text.clone()
+    extra.push("\n$c @sigil.unknown$title true\n$c @raycast.unknown$title false")
+    assert sp_must(extra) == header
+}
+
+test "property: argument JSON is atomic and normalises kind, placeholder and optional" (seed: u64, mut t: std.Tape) {
+    let kinds: Vec<str> = ["text", "password", "dropdown", "unknown"]
+    let kind: str = kinds[t.pick(4u64)].clone()
+    let labels: Vec<str> = ["", "Name", "Path", "x y"]
+    let label: str = labels[t.pick(4u64)].clone()
+    let optional: bool = t.bool()
+    let secure: bool = t.bool()
+    let local: bool = t.bool()
+    let suffixes: Vec<str> = ["", "!", ",", ""]
+    let suffix: str = suffixes[t.pick(4u64)].clone()
+    let opt_s: str = if optional { "true" } else { "false" }
+    let sec_s: str = if secure { "true" } else { "false" }
+    let json: str = "{\"type\":\"$kind\",\"placeholder\":\"$label\",\"optional\":$opt_s,\"secure\":$sec_s,\"data\":[{\"title\":\"A\",\"value\":\"a\"},{\"title\":\"B\",\"value\":\"b\"}]}"
+    let key: str = if local { "sigil" } else { "raycast" }
+    let text: str = "# @sigil.title T\n# @raycast.argument1 {\"type\":\"text\"}\n# @$key.argument2 $json$suffix"
+    if local {
+        text.push("\n# @raycast.argument2 invalid")
+    }
+    let bad: bool = !suffix.is_empty() || kind == "unknown"
+    match Header.parse(text) {
+        .Err(e) => {
+            assert bad
+            assert e == .InvalidArgument
+        }
+        .Ok(header) => {
+            assert bad == false
+            assert header.args.len() == 2u64
+            assert header.args[0u64].argument.kind == .Text
+            assert header.args[0u64].argument.placeholder == ""
+            let arg: ScriptArgument = header.args[1u64].clone()
+            assert arg.argument.placeholder == label.clone()
+            assert arg.argument.optional == optional
+            match arg.argument.kind.clone() {
+                .Dropdown(opts) => {
+                    assert kind == "dropdown"
+                    assert opts == [("a", "A"), ("b", "B")]
+                }
+                .Text => assert kind == "text" && secure == false
+                .Password => assert kind == "password" || secure
+                .Multiline => assert false
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "property: tail keeps exactly the last 256 KiB with one truncation marker" (seed: u64, mut t: std.Tape) {
+    let first_sizes: Vec<u64> = [0u64, 1u64, 257u64, 262143u64, 262144u64, 262145u64, 270336u64]
+    let second_sizes: Vec<u64> = [0u64, 1u64, 10u64, 257u64, 8192u64]
+    let n1: u64 = first_sizes[t.pick(7u64)]
+    let n2: u64 = second_sizes[t.pick(5u64)]
+    let tail: Tail = Tail.new()
+    let _ = Tail.append(mut tail, Vec.filled<u8>(n1, 97u8).view_of(), 0u64)
+    let _ = Tail.append(mut tail, Vec.filled<u8>(n2, 98u8).view_of(), 1u64)
+    let .Some(s) = Tail.snapshot(mut tail) else { assert false }
+    let total: u64 = n1 + n2
+    let body: u64 = std.num.min(total, MAX_BYTES)
+    let marker: u64 = if total > MAX_BYTES { 13u64 } else { 0u64 }
+    assert s.len() == body + marker
+    if total > MAX_BYTES {
+        assert s.starts_with("…truncated\n")
+        let drop: u64 = total - MAX_BYTES
+        let want: u8 = if drop < n1 { 97u8 } else { 98u8 }
+        assert s.byte(13u64) == want
+    } else {
+        assert s.starts_with("…truncated\n") == false
+    }
+    if total > 0u64 {
+        let last: u8 = if n2 > 0u64 { 98u8 } else { 97u8 }
+        assert s.byte(s.len() - 1u64) == last
+    }
+    assert Tail.snapshot(mut tail) == .None
+}
