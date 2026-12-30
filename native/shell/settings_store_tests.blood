@@ -879,3 +879,127 @@ test "broken aws and gif sections are repaired by a valid field save" {
         assert disk_text(path2).contains("cache_max_mb") == false
     }
 }
+
+test "calendar reminder writes off and at-start as quoted strings and keeps enable" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-calendar-off-start")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = seed_file(td, "config.toml", "# keep\n[plugins.calendar]\nenabled=true\nreminder_seconds='30'\n")?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let off: Config = save_plugin_field(file, "calendar", "reminder_seconds", .String("off"))?
+        assert off.calendar_reminder_seconds == .None
+        assert off.enabled("calendar") == true
+        assert off.section_errors.lookup("calendar").is_some() == false
+        let disk: str = disk_text(path)
+        assert disk.contains("# keep")
+        assert disk.contains("\"off\"")
+        assert disk.contains("enabled=true")
+        let at_start: Config = save_plugin_field(file, "calendar", "reminder_seconds", .String("0"))?
+        assert at_start.calendar_reminder_seconds == .Some(0u64)
+        assert at_start.enabled("calendar") == true
+        assert at_start.section_errors.lookup("calendar").is_some() == false
+        let disk2: str = disk_text(path)
+        assert disk2.contains("\"0\"")
+        assert disk2.contains("=0") == false
+    }
+}
+
+test "calendar reminder default 60 omits the key and keeps enable and comments" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-calendar-default")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = seed_file(td, "config.toml", "# keep\n[plugins.calendar]\nenabled=true\nreminder_seconds='30'\n")?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let c: Config = save_plugin_field(file, "calendar", "reminder_seconds", .String("60"))?
+        assert c.calendar_reminder_seconds == .Some(60u64)
+        assert c.enabled("calendar") == true
+        assert c.section_errors.lookup("calendar").is_some() == false
+        let disk: str = disk_text(path)
+        assert disk.contains("reminder_seconds") == false
+        assert disk.contains("# keep")
+        assert disk.contains("enabled=true")
+        let again: Config = save_plugin_field(file, "calendar", "reminder_seconds", .String("60"))?
+        assert again.calendar_reminder_seconds == .Some(60u64)
+        assert disk_text(path).contains("reminder_seconds") == false
+    }
+}
+
+test "calendar reminder invalid type and value write nothing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-calendar-refused")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let seeded: str = "[plugins.calendar]\nenabled=true\nreminder_seconds='30'\n"
+        let path: str = seed_file(td, "config.toml", seeded)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let wrong_type: str = refused_message(move plugin_field_try(file, "calendar", "reminder_seconds", .Integer(60)))
+        assert wrong_type == "Wrong value type for this setting"
+        let bad_value: str = refused_message(move plugin_field_try(file, "calendar", "reminder_seconds", .String("canary-45")))
+        assert bad_value == "Choose an available option"
+        assert bad_value.contains("canary") == false
+        assert disk_text(path) == seeded
+    }
+}
+
+test "calendar reminder save re-reads the latest document" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-calendar-stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = seed_file(td, "config.toml", "[plugins.calendar]\nenabled=true\nreminder_seconds='30'\n")?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        sigil_store.write_private(path, std.bytes.of_str("[plugins.calendar]\n# latest\nenabled=false\nreminder_seconds='120'\n"))?
+        let c: Config = save_plugin_field(file, "calendar", "reminder_seconds", .String("0"))?
+        assert c.calendar_reminder_seconds == .Some(0u64)
+        assert c.enabled("calendar") == false
+        assert c.section_errors.lookup("calendar").is_some() == false
+        let disk: str = disk_text(path)
+        assert disk.contains("# latest")
+        assert disk.contains("\"0\"")
+        assert disk.contains("120") == false
+    }
+}
+
+test "broken calendar section is repaired fail-closed by a reminder save" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-calendar-repair")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = seed_file(td, "config.toml", "[plugins.calendar]\nenabled=true\nreminder_seconds='45'\nunknown=true\n")?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let broken: Config = Config.parse(disk_text(path))
+        assert broken.enabled("calendar") == false
+        assert broken.section_errors.lookup("calendar").is_some()
+        let fixed: Config = save_plugin_field(file, "calendar", "reminder_seconds", .String("30"))?
+        assert fixed.enabled("calendar") == false
+        assert fixed.section_errors.lookup("calendar").is_some() == false
+        assert fixed.calendar_reminder_seconds == .Some(30u64)
+        let disk: str = disk_text(path)
+        assert disk.contains("enabled")
+        assert disk.contains("false")
+        assert disk.contains("\"30\"")
+        assert disk.contains("45") == false
+        assert disk.contains("unknown") == false
+        let path2: str = seed_file(td, "typed.toml", "[plugins.calendar]\nreminder_seconds=60\n")?
+        let file2: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path2)?
+        defer sigil_store.ConfigFile.release(move file2)
+        let defaulted: Config = save_plugin_field(file2, "calendar", "reminder_seconds", .String("60"))?
+        assert defaulted.calendar_reminder_seconds == .Some(60u64)
+        assert defaulted.enabled("calendar") == false
+        assert defaulted.section_errors.lookup("calendar").is_some() == false
+        let disk2: str = disk_text(path2)
+        assert disk2.contains("reminder_seconds") == false
+        assert disk2.contains("enabled")
+        assert disk2.contains("false")
+        let path3: str = seed_file(td, "bare.toml", "[plugins]\ncalendar=true\n")?
+        let file3: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path3)?
+        defer sigil_store.ConfigFile.release(move file3)
+        let bare: Config = save_plugin_field(file3, "calendar", "reminder_seconds", .String("0"))?
+        assert bare.calendar_reminder_seconds == .Some(0u64)
+        assert bare.enabled("calendar") == false
+        assert bare.section_errors.lookup("calendar").is_some() == false
+        assert disk_text(path3).contains("\"0\"")
+    }
+}
