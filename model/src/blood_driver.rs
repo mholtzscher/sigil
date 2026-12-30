@@ -390,6 +390,8 @@ mod navigation;
 #[cfg(test)]
 mod preferences;
 #[cfg(test)]
+mod providers;
+#[cfg(test)]
 mod rank;
 #[cfg(test)]
 mod registry;
