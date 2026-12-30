@@ -28,10 +28,25 @@ priv fn next_request(requests: std.sync.Channel<WorkerRequest>) -> Option<Worker
 // config edits refuse rather than re-opening per edit.
 priv fn drain_desktop_requests(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, login: LoginState) -> (bool, bool, bool, LoginState) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Stdio, BindingHost, ui.WindowHost, sigil_host.Desktop } {
     let no_file: Option<sigil_store.ConfigFile> = .None
-    let out: (bool, bool, bool, LoginState) = drain_desktop_requests_with_config(mut s, mut r, sink, login, no_file)
+    let out = drain_desktop_requests_with_file(mut s, mut r, sink, login, no_file)
     release_session_config(move no_file)
     out
 }
+
+// Drain under a fresh successful FakeClipboardExec so production
+// drain callers need no Clipboard provide of their own; chip tests
+// that need success/failure control call the _with_config form
+// directly under their own layer.
+priv fn drain_desktop_requests_with_file(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, login: LoginState, file: Option<sigil_store.ConfigFile>) -> (bool, bool, bool, LoginState) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Stdio, BindingHost, ui.WindowHost, sigil_host.Desktop } {
+    let (box, layer_box) = clipx_setup()
+    let out: (bool, bool, bool, LoginState) = (false, false, false, login)
+    provide { FakeClipboardExec(move layer_box) } {
+        out = drain_desktop_requests_with_config(mut s, mut r, sink, login, file)
+    }
+    std.sync.Shared.release_mutex(move box)
+    out
+}
+
 
 priv fn requests_empty(requests: std.sync.Channel<WorkerRequest>) -> bool {
     match requests.try_recv() {
@@ -830,7 +845,8 @@ test "reopen validation lands once per load and blocks apply" {
 
 test "chip cut tickets a CopyQuery and a failed write preserves the query" {
     let state = fake()
-    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+    let (clip_box, clip_layer) = clipx_setup()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, FakeClipboardExec(move clip_layer) } {
         std.sys.Env.Test.set("HOME", "/synthetic-home")
         let r = ui.app.Runner.open_headless<WinId, Msg>()
         defer r.close()
@@ -857,17 +873,24 @@ test "chip cut tickets a CopyQuery and a failed write preserves the query" {
             }
             _ => assert false
         }
-        // Headless clipboard_write fails: the cut must preserve the query.
-        let (_lc, _sc, _q, _login) = drain_desktop_requests(mut panel, mut r, sink, login)
+        // commit_revision 0 refuses the write: query preserved, no revision adopted.
+        let _refused: bool = std.sync.Shared.with_mutex<ClipboardExecSeen, bool>(clip_box, |mut seen: ClipboardExecSeen| { seen.commit_revision = 0u64; true })
+        let no_file: Option<sigil_store.ConfigFile> = .None
+        let (_lc, _sc, _q, _login) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, no_file)
+        release_session_config(move no_file)
         assert panel.launcher.query() == "a\nb"
         assert panel.launcher.visible()
         match panel.hud {
             .Some(h) => assert h.message == "Clipboard write failed"
             .None => assert false
         }
+        assert clipx_snapshot(clip_box).staged == ["text:a\nb"]
+        assert clipx_snapshot(clip_box).commits == 1u64
+        assert panel.own_clipboard_revision == 0u64
         std.sync.Sink.release(move sink)
         std.sync.Channel.release(move requests)
     }
+    std.sync.Shared.release_mutex(move clip_box)
     std.sync.Shared.release_mutex(move state)
 }
 
@@ -884,7 +907,8 @@ test "stale and masked chip copy tickets never copy" {
     assert s.launcher.query() == "secret\nline2"
 
     let state = fake()
-    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+    let (clip_box, clip_layer) = clipx_setup()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, FakeClipboardExec(move clip_layer) } {
         std.sys.Env.Test.set("HOME", "/synthetic-home")
         let r = ui.app.Runner.open_headless<WinId, Msg>()
         defer r.close()
@@ -898,13 +922,18 @@ test "stale and masked chip copy tickets never copy" {
         r.wake_now()
         let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
         panel.desktop_requests.push(.CopyQuery { frame: fid2, rev: ticket2 + 99u64, cut: true })
-        let (_lc, _sc, _q, _login) = drain_desktop_requests(mut panel, mut r, sink, login)
+        let no_file: Option<sigil_store.ConfigFile> = .None
+        let (_lc, _sc, _q, _login) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, no_file)
+        release_session_config(move no_file)
         assert panel.launcher.query() == "a\nb"
         assert panel.hud.is_none()
         assert panel.launcher.visible()
+        assert clipx_snapshot(clip_box).staged.is_empty()
+        assert clipx_snapshot(clip_box).commits == 0u64
         std.sync.Sink.release(move sink)
         std.sync.Channel.release(move requests)
     }
+    std.sync.Shared.release_mutex(move clip_box)
     std.sync.Shared.release_mutex(move state)
 }
 
@@ -1363,12 +1392,12 @@ test "session ConfigFile edits borrow the once-opened file and re-read latest di
         let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
 
         panel.desktop_requests.push(.OpenSettings)
-        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
         login = login_next0
         assert panel.bindings.main_spec() == .Some("alt+space")
 
         panel.desktop_requests.push(.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false }))
-        let (lc1, _sc1, _q1, login_next1) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        let (lc1, _sc1, _q1, login_next1) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
         login = login_next1
         assert lc1
         let edit_failed: bool = if panel.preferences is .Some(p) { p.error is .Some(_) } else { true }
@@ -1378,7 +1407,7 @@ test "session ConfigFile edits borrow the once-opened file and re-read latest di
         // An external edit between turns is re-read by the same file.
         write_text_file(real, "# ext\nhotkey = 'alt+space'\n[plugins.github]\nenabled = true\ntoken = 'y'\n")
         panel.desktop_requests.push(.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false }))
-        let (_lc2, _sc2, _q2, _login_next2) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        let (_lc2, _sc2, _q2, _login_next2) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
         let disk: str = ""
         try { disk = std.sys.Fs.read_text(real)? } catch {
             std.sys.IoError { .. } => disk = "unreadable"
@@ -1416,18 +1445,18 @@ test "retargeted or dangling profile symlink refuses stale session writes and re
         let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
 
         panel.desktop_requests.push(.OpenSettings)
-        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
         login = login_next0
         assert panel.bindings.main_spec() == .Some("alt+space")
         panel.desktop_requests.push(.CloseSettings)
-        let (_lc1, _sc1, _q1, login_next1) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        let (_lc1, _sc1, _q1, login_next1) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
         login = login_next1
 
         // Retarget the profile symlink: reload must not apply B.
         let _unlinked: Result<(), std.sys.IoError> = try std.sys.Fs.remove("/synthetic-home/.config/sigil/config.toml")
         let _linked_b: Result<(), std.sys.IoError> = try std.sys.Fs.symlink("/synthetic-home/b.toml", "/synthetic-home/.config/sigil/config.toml")
         panel.desktop_requests.push(.OpenSettings)
-        let (_lc2, _sc2, _q2, login_next2) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        let (_lc2, _sc2, _q2, login_next2) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
         login = login_next2
         assert panel.bindings.main_spec() == .Some("alt+space")
         let reload_refused: bool = if panel.preferences is .Some(p) { p.error is .Some(_) } else { false }
@@ -1435,7 +1464,7 @@ test "retargeted or dangling profile symlink refuses stale session writes and re
 
         // Stale writes refuse: neither target changes.
         panel.desktop_requests.push(.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false }))
-        let (_lc3, _sc3, _q3, login_next3) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        let (_lc3, _sc3, _q3, login_next3) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
         login = login_next3
         assert Config.load_from("/synthetic-home/a.toml").enabled("github")
         assert Config.load_from("/synthetic-home/b.toml").enabled("github")
@@ -1444,7 +1473,7 @@ test "retargeted or dangling profile symlink refuses stale session writes and re
         let _unlinked2: Result<(), std.sys.IoError> = try std.sys.Fs.remove("/synthetic-home/.config/sigil/config.toml")
         let _linked_gone: Result<(), std.sys.IoError> = try std.sys.Fs.symlink("/synthetic-home/gone.toml", "/synthetic-home/.config/sigil/config.toml")
         panel.desktop_requests.push(.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false }))
-        let (_lc4, _sc4, _q4, _login_next4) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        let (_lc4, _sc4, _q4, _login_next4) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
         assert Config.load_from("/synthetic-home/a.toml").enabled("github")
         assert Config.load_from("/synthetic-home/b.toml").enabled("github")
 
@@ -1474,18 +1503,18 @@ test "marker removed after session open reads defaults and never applies" {
         let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
 
         panel.desktop_requests.push(.OpenSettings)
-        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
         login = login_next0
         assert panel.bindings.main_spec() == .Some("alt+space")
         assert panel.theme == .Swiss
         panel.desktop_requests.push(.CloseSettings)
-        let (_lc1, _sc1, _q1, login_next1) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        let (_lc1, _sc1, _q1, login_next1) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
         login = login_next1
 
         let _gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove("/synthetic-home/.sigil-fixture")
         write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'ctrl+space'\n[appearance]\ntheme = 'swiss'\n")
         panel.desktop_requests.push(.OpenSettings)
-        let (_lc2, _sc2, _q2, login_next2) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        let (_lc2, _sc2, _q2, login_next2) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
         login = login_next2
         let stale_error: bool = if panel.preferences is .Some(p) { p.error is .Some(_) } else { false }
         assert stale_error
@@ -1497,11 +1526,48 @@ test "marker removed after session open reads defaults and never applies" {
         assert panel.theme == .Swiss
 
         panel.desktop_requests.push(.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false }))
-        let (_lc3, _sc3, _q3, _login_next3) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        let (_lc3, _sc3, _q3, _login_next3) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
         assert Config.load_from("/synthetic-home/.config/sigil/config.toml").hotkey == "ctrl+space"
 
         std.sync.Sink.release(move sink)
         std.sync.Channel.release(move requests)
     }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "chip copy and cut through drain write the owned revision and only cut clears" {
+    let state = fake()
+    let (clip_box, clip_layer) = clipx_setup()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, FakeClipboardExec(move clip_layer) } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = ml_panel(true)
+        let (fid, ticket): (u64, u64) = panel.query_editor_ticket()
+        panel.poll_query_editor(fid, ticket, .Some("a\nb"), .Clipboard)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        handle(mut panel, .QueryEdit(.ChipCopy))
+        let no_file: Option<sigil_store.ConfigFile> = .None
+        let (_lc, _sc, _q, _login) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, no_file)
+        assert panel.launcher.query() == "a\nb"
+        assert panel.own_clipboard_revision == 77u64
+        assert clipx_snapshot(clip_box).staged == ["text:a\nb"]
+        assert clipx_snapshot(clip_box).commits == 1u64
+        handle(mut panel, .QueryEdit(.ChipCut))
+        let (_lc2, _sc2, _q2, _login2) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, no_file)
+        release_session_config(move no_file)
+        assert panel.launcher.query() == ""
+        assert panel.query_mode() == .Bar
+        assert clipx_snapshot(clip_box).commits == 2u64
+        assert panel.own_clipboard_revision == 77u64
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move clip_box)
     std.sync.Shared.release_mutex(move state)
 }
