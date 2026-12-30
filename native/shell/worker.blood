@@ -10,10 +10,12 @@ priv enum WorkerRequest {
     SetApps { enabled: bool }
     SetProvider { provider: ProviderId, enabled: bool, restart: bool }
     SetCalendar { enabled: bool }
+    SetEmoji { tone: Option<sigil_emoji.SkinTone>, assets: str }
     PanelShown
     GithubLoad { host: sigil_core.launcher.Host }
     GithubCache { host: sigil_core.launcher.Host, action: sigil_github.CacheAction, state: sigil_github.State }
     GithubRecent { host: sigil_core.launcher.Host, names: Vec<str> }
+    EmojiRecent { host: sigil_core.launcher.Host, names: Vec<str> }
     AwsLoad { host: sigil_core.launcher.Host, portal: sigil_aws.PortalConfig }
     AwsCommit { host: sigil_core.launcher.Host, portal: sigil_aws.PortalConfig, id: u64, catalog: sigil_aws.Catalog }
     GifDisk { host: sigil_core.launcher.Host, job: GifDiskJob }
@@ -28,6 +30,7 @@ priv enum WorkerReply {
     SetAppsDone { retired: Option<sigil_core.launcher.Host>, failed: bool }
     SetProviderDone { provider: ProviderId, ready: Option<sigil_core.launcher.Host>, failed: bool }
     SetCalendarDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
+    SetEmojiDone { session: Option<EmojiSession>, failed: bool }
     PanelShownDone { recipients: Vec<sigil_core.launcher.Host> }
     GithubLoaded { host: sigil_core.launcher.Host, snapshot: Option<sigil_github.Snapshot>, recent: Vec<str> }
     AwsCatalog { host: sigil_core.launcher.Host, id: Option<u64>, catalog: Option<sigil_aws.Catalog> }
@@ -252,6 +255,13 @@ priv fn gif_disk_result(reg: sigil_core.launcher.Registry, host: sigil_core.laun
     }
 }
 
+priv fn emoji_suggestions(reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host, cat: Option<sigil_emoji.Catalog>, query: sigil_core.launcher.Query) -> Vec<sigil_core.launcher.Item> {
+    match cat {
+        .Some(c) => sigil_core.launcher.Registry.accept_suggestions(reg, host, c.suggest(query)),
+        .None => []
+    }
+}
+
 priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>, apps_enabled: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_core.launcher.Nucleo, sigil_host.Capture } {
     let streamer: bool = read_streamer()
     let scanned_at: u64 = std.sys.Clock.now()
@@ -281,6 +291,8 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
     if std.os.macos() {
         let _cal_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_calendar.manifest(), false)
     }
+    // Emoji's inert slot, readied only by a successful SetEmoji load.
+    let _emoji_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_emoji.manifest(), false)
     let login_state: LoginState = .Unsupported
     worker_publish(mut reg, sigil_host, sigil_items(streamer, login_state))
     match sigil_host {
@@ -298,6 +310,10 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
             .None => {}
         }
     }
+    // Emoji worker state: the indexed catalog (the Registry's
+    // Ready host gates it) and the latest unsaved recent snapshot.
+    let emoji_cat: Option<sigil_emoji.Catalog> = .None
+    let emoji_pending_recent: Option<Vec<str>> = .None
     let catalog: Vec<sigil_core.launcher.Item> = []
     let cached_version: u64 = u64.MAX
     // The single History owner also lives here, on the worker thread:
@@ -405,6 +421,72 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                     .Ok(()) => {}
                     .Err(_) => {
                         done = true
+                    }
+                }
+            }
+            .SetEmoji { tone, assets } => {
+                // Retry the pending recent snapshot once, before replacing.
+                let pending: Option<Vec<str>> = std.mem.replace(mut emoji_pending_recent, .None)
+                match move pending {
+                    .Some(names) => {
+                        if !save_emoji_recent(names) {
+                            emoji_pending_recent = .Some(move names)
+                        }
+                    }
+                    .None => {}
+                }
+                let desired: bool = tone.is_some()
+                let loaded: Option<sigil_emoji.Catalog> = match tone {
+                    .Some(t) => emoji_catalog(assets, t),
+                    .None => .None
+                }
+                let enabled: bool = loaded.is_some()
+                let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = manifest_toggle(mut reg, sigil_emoji.manifest(), enabled, enabled)
+                let session: Option<EmojiSession> = match move loaded {
+                    .Some(cat) => {
+                        match move ready {
+                            .Some(h) => {
+                                if failed {
+                                    emoji_cat = .None
+                                    .None
+                                } else {
+                                    let recent: Vec<str> = emoji_recent(cat)
+                                    let ui_copy: sigil_emoji.Catalog = cat.clone()
+                                    emoji_cat = .Some(move cat)
+                                    .Some(EmojiSession { host: h, catalog: ui_copy, recent: recent })
+                                }
+                            }
+                            .None => {
+                                emoji_cat = .None
+                                .None
+                            }
+                        }
+                    }
+                    .None => {
+                        emoji_cat = .None
+                        .None
+                    }
+                }
+                let failed: bool = failed || (desired && session.is_none())
+                match reply.send(.SetEmojiDone { session: session, failed: failed }) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        done = true
+                    }
+                }
+            }
+            .EmojiRecent { host, names } => {
+                // Silent; only the exact Ready host saves. A failed save
+                // keeps the latest snapshot for the retry at replacement or stop.
+                let current: bool = match sigil_core.launcher.Registry.ready_host(reg, sigil_emoji.ID) {
+                    .Some(h) => h == host,
+                    .None => false
+                }
+                if current {
+                    if save_emoji_recent(names) {
+                        emoji_pending_recent = .None
+                    } else {
+                        emoji_pending_recent = .Some(move names)
                     }
                 }
             }
@@ -542,6 +624,13 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                         .None => {}
                     }
                 }
+                match sigil_core.launcher.Registry.ready_host(reg, sigil_emoji.ID) {
+                    .Some(h) => {
+                        let accepted: Vec<sigil_core.launcher.Item> = emoji_suggestions(reg, h, emoji_cat, parsed_query)
+                        provider_suggestions.append_move(move accepted)
+                    }
+                    .None => {}
+                }
                 let stepped3: (Option<sigil_store.History>, Vec<sigil_core.launcher.Hit>) = rank_with_hist(move hist, catalog.view_of(), provider_suggestions.view_of(), query, wall_secs())
                 hist = stepped3.0
                 let hits: Vec<sigil_core.launcher.Hit> = stepped3.1
@@ -563,6 +652,12 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                 }
             }
         }
+    }
+    match move emoji_pending_recent {
+        .Some(names) => {
+            let _saved: bool = save_emoji_recent(names)
+        }
+        .None => {}
     }
     // Flush once, only when the last write failed; FIFO order means
     // every queued Record was already applied and written above.

@@ -1,0 +1,92 @@
+namespace sigil
+
+// Live Emoji registration: emoji_configure is the one SetEmoji
+// send path; apply_emoji_ack consumes SetEmojiDone in FIFO order.
+// The worker owns the registry slot and indexed catalog; the
+// Panel holds the installed session from the last ack.
+
+priv fn emoji_retire_session(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    let old_host: Option<sigil_core.launcher.Host> = match s.emoji {
+        .Some(sess) => .Some(sess.host.clone()),
+        .None => .None
+    }
+    s.emoji = .None
+    match old_host {
+        .Some(h) => {
+            let (popped, refresh) = retire_on_panel(mut s, h)
+            provider_pop_focus(mut s, mut r, popped, move refresh)
+        }
+        .None => {}
+    }
+}
+
+// Fail closed and reset the desired tone, so a later configure retries.
+priv fn emoji_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    emoji_retire_session(mut s, mut r)
+    s.emoji_tone = .None
+    set_prefs_error(mut s, "emoji", "Could not update the Emoji plugin")
+}
+
+// The one SetEmoji send path. Skips when the same tone is already
+// outstanding or already installed; counts the send only on
+// success and retires any installed session at send time.
+priv fn emoji_configure(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, tone: Option<sigil_emoji.SkinTone>, assets: str) needs { ui.WindowHost } {
+    let installed: bool = s.emoji.is_some()
+    if s.emoji_tone == tone && (s.emoji_pending > 0u64 || installed == tone.is_some()) {
+        return
+    }
+    s.emoji_tone = tone
+    match sink.send(.SetEmoji { tone: tone, assets: assets.clone() }) {
+        .Ok(()) => {
+            s.expected_replies += 1u64
+            s.emoji_pending += 1u64
+            if installed {
+                emoji_retire_session(mut s, mut r)
+            }
+        }
+        .Err(_) => emoji_fail_closed(mut s, mut r)
+    }
+}
+
+// Consume one SetEmojiDone: superseded payloads drop while another
+// request is outstanding. A session installs only while a tone is
+// still desired — a fail-closed later send clears it, and the
+// queued ack must not resurrect the session. Returns (installed,
+// settings_changed).
+priv fn apply_emoji_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move session: Option<EmojiSession>, failed: bool) -> (bool, bool) needs { ui.WindowHost } {
+    reply_received(mut s)
+    if s.emoji_pending > 0u64 {
+        s.emoji_pending -= 1u64
+    }
+    if s.emoji_pending > 0u64 {
+        return (false, false)
+    }
+    if failed {
+        emoji_fail_closed(mut s, mut r)
+        enroll_refresh(mut s)
+        return (false, true)
+    }
+    match move session {
+        .Some(sess) => {
+            if s.emoji_tone.is_none() {
+                enroll_refresh(mut s)
+                return (false, false)
+            }
+            let same_host: bool = match s.emoji {
+                .Some(old) => old.host == sess.host,
+                .None => false
+            }
+            if s.emoji.is_some() && !same_host {
+                emoji_retire_session(mut s, mut r)
+            }
+            s.emoji = .Some(move sess)
+            enroll_refresh(mut s)
+            (true, false)
+        }
+        .None => {
+            emoji_retire_session(mut s, mut r)
+            enroll_refresh(mut s)
+            (false, false)
+        }
+    }
+}
