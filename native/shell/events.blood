@@ -409,12 +409,50 @@ priv fn open_panel(mut s: Panel) {
     }
 }
 
+// The one celebration request, shared by the hotkey route and the
+// launcher-root dispatch: latest wins until the UI pump takes it.
+// Supersedes any queued activation and any deferred provider global
+// (its ticket is cleared, so a later startup ack can never replay
+// and open a provider over the effect), dismisses a visible
+// launcher before staging the request, and bypasses a hidden one.
+// Generation advances are the caller's: route_global advances once
+// for the hotkey, and activate already advanced for a launcher row.
+priv fn request_celebration(mut s: Panel, kind: CelebrationKind) {
+    s.pending_activation = .None
+    s.provider_global_pending = .None
+    if s.launcher.visible() {
+        hide_panel(mut s)
+    }
+    s.celebration_request = .Some(kind)
+}
+
+/// Root dispatch for a celebration command row only: the exact
+/// sigil/command/<cmd.command> OpenCommand on its command row at a
+/// clean root (origin unset, frame 0), for a real celebration kind.
+/// Live dispatch calls this from its .Effect(.OpenCommand(cmd)) arm
+/// after take_activation and recording, so no generation advance
+/// happens here: activate already advanced for the row.
+priv fn celebration_root(mut s: Panel, a: sigil_core.launcher.Activation, cmd: sigil_core.launcher.CommandRef) -> bool {
+    if !s.launcher.visible() || !s.frames.is_empty() || a.origin.is_some() || a.frame != 0u64 {
+        return false
+    }
+    if a.hit.item.id.plugin != "sigil" || a.hit.item.id.key != "command/${cmd.command}" {
+        return false
+    }
+    let .Some(kind) = CelebrationKind.from_command(cmd) else { return false }
+    request_celebration(mut s, kind)
+    true
+}
+
 // Route a delivered global hotkey id at handling time: resolve the
 // live binding now (stale or replaced ids never route), menu Show and
 // Reopen open like .Open and never toggle, the sigil/settings command
-// and menu Settings queue OpenSettings, and menu Quit/Reveal queue
-// the raw id for the live runner. Unrecognized commands do not route
-// yet. The main binding toggles synchronously, in this call stack.
+// and menu Settings queue OpenSettings, a sigil celebration command
+// stages a celebration request (dismissing a visible launcher), and
+// menu Quit/Reveal queue the raw id for the live runner. Other
+// commands do not route here; provider hotkeys are handled before
+// this point. The main binding toggles synchronously, in this call
+// stack.
 priv fn route_global(mut s: Panel, id: u32) {
     match menu_action(id) {
         .Some(.Show) => open_panel(mut s)
@@ -439,6 +477,14 @@ priv fn route_global(mut s: Panel, id: u32) {
                     if cmd.plugin == "sigil" && cmd.command == "settings" {
                         advance_action_generation(mut s)
                         s.desktop_requests.push(DesktopRequest.OpenSettings)
+                    } else {
+                        match CelebrationKind.from_command(cmd) {
+                            .Some(kind) => {
+                                advance_action_generation(mut s)
+                                request_celebration(mut s, kind)
+                            }
+                            .None => {}
+                        }
                     }
                 }
             }
