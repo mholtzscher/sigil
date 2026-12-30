@@ -1,0 +1,149 @@
+namespace sigil_apps
+
+priv fn check_desktop(item: sigil_core.launcher.Item, id: str, path: str, title: str, subtitle: Option<str>, keywords: Vec<str>, icon: sigil_core.launcher.Icon) {
+    assert item.id == sigil_core.launcher.ItemRef.new("apps", id)
+    assert item.title == title
+    assert item.subtitle == subtitle
+    assert item.keywords == keywords
+    assert item.icon == icon
+    assert item.actions.len() == 2u64
+    let primary = item.actions.primary()
+    assert primary.title == "Open"
+    assert primary.shortcut == .None
+    assert primary.run == .Plugin(path.clone())
+    let rest = item.actions.rest()
+    assert rest.len() == 1u64
+    assert rest[0u64].title == "Copy Path"
+    assert rest[0u64].shortcut == .Some("cmd+shift+c")
+    assert rest[0u64].run == .Effect(.Copy(sigil_core.launcher.Clip.text(path)))
+}
+
+priv fn must_desktop(id: str, path: str, text: str) -> sigil_core.launcher.Item {
+    let found = desktop_entry(id, path, text)
+    assert found.is_some()
+    match found {
+        .Some(item) => item
+        .None => sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("apps", id), "", sigil_core.launcher.Action.new("Open", .Plugin(path.clone())))
+    }
+}
+
+test "desktop_id replaces every separator with a dash" {
+    assert desktop_id("a/b/my editor.desktop") == "a-b-my editor.desktop"
+    assert desktop_id("editor.desktop") == "editor.desktop"
+    assert desktop_id("a//b/") == "a--b-"
+    assert desktop_id("/a.desktop") == "-a.desktop"
+    assert desktop_id("") == ""
+}
+
+test "rune override entry is an exact apps plugin item, not an open effect" {
+    let text = "[Desktop Entry]\nType=Application\nName=Editor\nName[de]=Deutsch\nGenericName=Text Editor\nIcon=edit\nKeywords=text;code;;\nExec=\"/opt/My Editor/bin/editor\" %U\n[Desktop Action New]\nName=New"
+    let item = must_desktop("a-b-my editor.desktop", "/user/a/b/my editor.desktop", text)
+    check_desktop(item, "a-b-my editor.desktop", "/user/a/b/my editor.desktop", "Editor", .Some("Text Editor"), ["text", "code", "editor"], .Themed("edit"))
+}
+
+test "rune property entry uses unlocalized names, spaced trimmed flags and ignores the action group" {
+    let text = "# comment\r\n[Desktop Entry]\nType=Application\nName[fr]=Autre\nName=Editor\nHidden = false \nNoDisplay=\nIcon=\nGenericName=Edit\nKeywords= abc;; xyz ;\nExec=\"/bin/my editor\" %F\n[Desktop Action More]\nHidden=true\nName=Other"
+    let item = must_desktop("a.desktop", "/a.desktop", text)
+    check_desktop(item, "a.desktop", "/a.desktop", "Editor", .Some("Edit"), ["abc", "xyz", "my editor"], .Symbol("app"))
+}
+
+test "icon is themed, an absolute path is a file, and missing or empty falls back to the app symbol" {
+    let base = "[Desktop Entry]\nType=Application\nName=Editor\n"
+    let cases: Vec<str> = ["Icon=app", "Icon=a/b", "Icon=🌷"]
+    let wants: Vec<str> = ["app", "a/b", "🌷"]
+    for i in 0..cases.len() {
+        let item = must_desktop("a.desktop", "/a.desktop", "${base}${cases[i]}")
+        assert item.icon == .Themed(wants[i].clone())
+    }
+    let file = must_desktop("a.desktop", "/a.desktop", "${base}Icon=/tmp/My Icon.png")
+    assert file.icon == .File("/tmp/My Icon.png")
+    let missing = must_desktop("a.desktop", "/a.desktop", base)
+    assert missing.icon == .Symbol("app")
+    let empty = must_desktop("a.desktop", "/a.desktop", "${base}Icon=")
+    assert empty.icon == .Symbol("app")
+}
+
+test "exec contributes only its program basename as a keyword and is never evaluated" {
+    let base = "[Desktop Entry]\nType=Application\nName=Editor\n"
+    let execs: Vec<str> = ["Exec=\"/bin/my editor\" %F", "Exec=editor %U", "Exec=/usr/bin/editor --flag", "Exec=editor\t%U", "Exec=\"/opt/My Editor/bin/editor\"%U", "Exec=/bin/", "Exec=prog/.", "Exec=/usr/bin/editor/.", "Exec=./editor", "Exec=a/./editor", "Exec=editor//", "Exec=\"prog/.\""]
+    let wants: Vec<str> = ["my editor", "editor", "editor", "editor", "editor", "bin", "prog", "editor", "editor", "editor", "editor", "prog"]
+    for i in 0..execs.len() {
+        let item = must_desktop("a.desktop", "/a.desktop", "${base}${execs[i]}")
+        assert item.keywords == [wants[i].clone()]
+        assert item.actions.primary().run == .Plugin("/a.desktop")
+    }
+    let named = must_desktop("a.desktop", "/a.desktop", "${base}Keywords=editor;\nExec=editor %U")
+    assert named.keywords == ["editor", "editor"]
+    let blank = must_desktop("a.desktop", "/a.desktop", "${base}Exec=")
+    assert blank.keywords == []
+}
+
+test "malformed or nameless exec programs reject the whole entry" {
+    let base = "[Desktop Entry]\nType=Application\nName=Editor\n"
+    let execs: Vec<str> = ["Exec=\"/bin/editor", "Exec=\"\"", "Exec=/", "Exec=\"..\"", "Exec=..", "Exec=\"/\"", "Exec=.", "Exec=./", "Exec=./.", "Exec=a/b/..", "Exec=prog/..", "Exec=/.", "Exec=//", "Exec=\"prog/..\""]
+    for i in 0..execs.len() {
+        assert desktop_entry("a.desktop", "/a.desktop", "${base}${execs[i]}").is_none()
+    }
+}
+
+test "only visible valid applications are accepted" {
+    let texts: Vec<str> = [
+        "",
+        "# only a comment\n",
+        "Name=Invalid\n",
+        "Name=X\n[Desktop Entry]\nType=Application\nName=Editor\n",
+        "[Desktop Entry] extra\nType=Application\nName=Editor\n",
+        "[Desktop Entry]\nName=Missing\n",
+        "[Desktop Entry]\nType=Link\nName=Link\n",
+        "[Desktop Entry]\nType=application\nName=Editor\n",
+        "[Desktop Entry]\nType=\nName=Editor\n",
+        "[Desktop Entry]\nType=Application\n",
+        "[Desktop Entry]\nType=Application\nName=\n",
+        "[Desktop Entry]\nType=Application\nName[de]=Deutsch\n",
+        "[Desktop Entry]\nType=Application\nName=Editor\nHidden=true\n",
+        "[Desktop Entry]\nType=Application\nName=Editor\nHidden=TRUE\n",
+        "[Desktop Entry]\nType=Application\nName=Editor\nHidden = TrUe \n",
+        "[Desktop Entry]\nType=Application\nName=Editor\nNoDisplay=true\n",
+        "[Desktop Entry]\nType=Application\nName=Editor\nNoDisplay=TrUe\n",
+    ]
+    for i in 0..texts.len() {
+        assert desktop_entry("a.desktop", "/a.desktop", texts[i]).is_none()
+    }
+    let shown = must_desktop("a.desktop", "/a.desktop", "[Desktop Entry]\nType=Application\nName=Editor\nHidden=1\nNoDisplay=yes\nGenericName[de]=Nur\n")
+    assert shown.subtitle == .None
+}
+
+test "duplicate and empty keys and broken lines in the first group reject the entry" {
+    let base = "[Desktop Entry]\nType=Application\nName=Editor\n"
+    let texts: Vec<str> = [
+        "${base}broken",
+        "${base}=value",
+        "${base} =value",
+        "${base}Name=Again\n",
+        "${base}Name=\n",
+        "${base}Type=Application\n",
+        "${base}Icon=edit\nIcon=\n",
+        "${base}Name[de]=Eins\nName[de]=Zwei\n",
+        "${base}X-Custom=1\nX-Custom=2\n",
+    ]
+    for i in 0..texts.len() {
+        assert desktop_entry("a.desktop", "/a.desktop", texts[i]).is_none()
+    }
+}
+
+test "a nul anywhere rejects the entry" {
+    let base = "[Desktop Entry]\nType=Application\nName=Editor\n"
+    assert desktop_entry("a.desktop", "/a.desktop", "${base}\0").is_none()
+    assert desktop_entry("a.desktop", "/a.desktop", "#\0\n${base}").is_none()
+    assert desktop_entry("a.desktop", "/a.desktop", "${base}[Desktop Action New]\nName=O\0ther\n").is_none()
+}
+
+test "trimmed lines, comments, crlf, equals in values and later groups follow rune" {
+    let text = "  # comment\r\n\r\n\t[Desktop Entry]  \r\n#Name=Wrong\r\n Type = Application \r\nName=Ed=itor\r\nX-Custom=anything\r\n [Desktop Action New]\nbroken\nHidden=true\nName=Other\nName=Other\n"
+    let item = must_desktop("a.desktop", "/a.desktop", text)
+    check_desktop(item, "a.desktop", "/a.desktop", "Ed=itor", .None, [], .Symbol("app"))
+    let unicode = must_desktop("a.desktop", "/a.desktop", "\u{2003}[Desktop Entry]\u{00a0}\nType=Application\nName=\u{2003}Editor\u{2003}\n")
+    assert unicode.title == "Editor"
+    let around_eq = must_desktop("a.desktop", "/a.desktop", "[Desktop Entry]\nType\u{2003}=\u{2003}Application\nName\u{00a0}=\u{00a0}Editor\n")
+    assert around_eq.title == "Editor"
+}
