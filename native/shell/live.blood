@@ -59,7 +59,7 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     sh.on_quit(Msg.Quit)
     // GitHub running work shares the one 25ms poll heartbeat;
     // a parked Idle runtime keeps only its one-shot deadline.
-    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.gif_fetch_in_flight() || s.gif_download_pending() || s.hud.is_some() || s.preview_pending.is_some() || !s.gif_media.inflight.is_empty() || github_running(s) || aws_running(s) || s.calendar.pending() || s.calendar.prompt() is .Pending(_) {
+    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.gif_fetch_in_flight() || s.gif_download_pending() || s.hud.is_some() || s.preview_pending.is_some() || !s.gif_media.inflight.is_empty() || github_running(s) || aws_running(s) || script_active(s) || s.calendar.pending() || s.calendar.prompt() is .Pending(_) {
         sh.every("poll", std.time.millis(25i64), Msg.Poll)
     }
     match github_deadline(s) {
@@ -100,6 +100,10 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     // deadline, so several quick submissions each keep their own.
     match process_recheck_due(s) {
         .Some(due) => sh.at("processes", due, Msg.Poll)
+        .None => {}
+    }
+    match script_due_at(s) {
+        .Some(due) => sh.at("scripts", due, Msg.Poll)
         .None => {}
     }
     if animate_attention(s) {
@@ -509,7 +513,7 @@ priv fn pop_originating(mut s: Panel, frame_id: u64) -> (bool, Option<sigil_core
     (true, refresh)
 }
 
-priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, sigil_processes.Probe, sigil_quicklinks.Jiff, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
+priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, sigil_processes.Probe, sigil_quicklinks.Jiff, sigil_host.DigestNative, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
     let preview_installed: bool = sigil_host.Desktop.preview_install()
     let _watched: bool = sigil_host.Desktop.watch_launch()
     let r = ui.app.Runner.open<WinId, Msg>()
@@ -608,6 +612,21 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             .Err(std.sync.SendError.Full { item }) => release_session_config(move item)
             .Err(std.sync.SendError.Closed { item }) => release_session_config(move item)
         }
+        let script_gate = script_host_gate(.None)
+        let script_scans: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.new(16u64)
+        let script_scan_sink: std.sync.Sink<ScriptLaneRequest> = script_scans.sink()
+        let script_jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.new(32u64)
+        let script_job_sink: std.sync.Sink<ScriptJob> = script_jobs.sink()
+        let script_events: std.sync.Channel<ScriptEvent> = std.sync.Channel.new(64u64)
+        let script_gate_scan = script_gate.share()
+        let script_gate_exec1 = script_gate.share()
+        let script_gate_exec2 = script_gate.share()
+        let script_ev_sink_scan: std.sync.Sink<ScriptEvent> = script_events.sink()
+        let script_ev_sink_exec1: std.sync.Sink<ScriptEvent> = script_events.sink()
+        let script_ev_sink_exec2: std.sync.Sink<ScriptEvent> = script_events.sink()
+        let script_scan_worker = fork { provide { std.sys.FsSys, sigil_host.DigestNative } { script_scan_loop(script_scans, script_ev_sink_scan, script_gate_scan) } }
+        let script_exec_worker1 = fork { provide { std.sys.FsSys, std.sys.ProcSys, sigil_host.DigestNative } { script_exec_loop(script_jobs, script_ev_sink_exec1, script_gate_exec1) } }
+        let script_exec_worker2 = fork { provide { std.sys.FsSys, std.sys.ProcSys, sigil_host.DigestNative } { script_exec_loop(script_jobs, script_ev_sink_exec2, script_gate_exec2) } }
         let worker = fork { provide { sigil_host.Capture.Live, sigil_host.ExplicitText.Live, ProcessAccess.Live } {
             let initial: Option<sigil_store.ConfigFile> = try { quicklinks_handoff.recv()? } catch { std.sync.ChannelClosed {} => .None }
             registry_loop(requests, reply_sink, apps_enabled, move initial)
@@ -711,6 +730,8 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         configure_emoji(mut panel, mut r, request_sink, config)
         configure_processes(mut panel, mut r, request_sink, config)
         configure_quicklinks(mut panel, mut r, request_sink, config)
+        configure_scripts(mut panel, mut r, request_sink, config)
+        let _scr_gate_boot: bool = script_clear_retired_gate(mut panel, script_gate)
 
         let cont: bool = true
         let preview_area: ui.Rect = preview_rect(PANEL_W, PANEL_H)
@@ -841,13 +862,14 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     .Ok(reply) => {
                         changed = true
                         match move reply {
-                            .Results { generation, hits, refresh_pending, apps, quicklinks, .. } => {
+                            .Results { generation, hits, refresh_pending, apps, quicklinks, scripts, .. } => {
                                 reply_received(mut panel)
                                 if refresh_pending {
                                     panel.expected_replies += 1u64
                                 }
                                 desktop_bind_root(mut desktop_apps_host, move apps, generation, panel)
                                 bind_quicklinks_root(mut panel, move quicklinks, generation)
+                                script_bind_root(mut panel, move scripts, generation)
                                 let focus_before: InlineFocus = panel.inline_args.focus()
                                 let focus_id_before: ui.Id = launcher_focus_id(panel)
                                 receive(mut panel, generation, move hits)
@@ -915,6 +937,15 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                     let _quicklinks_replayed: bool = replay_provider_global(mut panel, mut r, .Quicklinks)
                                 }
                             }
+                            .SetScriptsDone { ready, failed } => {
+                                let (scripts_installed, scripts_settings) = apply_scripts_ack(mut panel, mut r, script_gate, script_scan_sink, move ready, failed)
+                                if scripts_installed {
+                                    changed = true
+                                }
+                                if scripts_settings {
+                                    settings_changed = true
+                                }
+                            }
                             .QuicklinksCommitDone { host, frame, result } => {
                                 reply_received(mut panel)
                                 let (ql_changed, ql_settings) = apply_quicklinks_commit(mut panel, mut r, host, frame, move result)
@@ -936,9 +967,6 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                     changed = true
                                 }
                             }
-                            .SetScriptsDone { .. } => {
-                                reply_received(mut panel)
-                            }
                             .SetEmojiDone { session, failed } => {
                                 let (emoji_installed, emoji_settings) = apply_emoji_ack(mut panel, mut r, move session, failed)
                                 if emoji_settings {
@@ -949,6 +977,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                 }
                             }
                             .PanelShownDone { recipients } => {
+                                let _scr_shown: bool = script_turn_shown(mut panel, mut r, script_scan_sink, recipients.view_of())
                                 let (cal_changed, cal_settings) = calendar_apply_shown(mut panel, move recipients, calendar_job_sink)
                                 if cal_changed {
                                     changed = true
@@ -1169,7 +1198,11 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                             }
                         }
                         .Plugin(payload) => {
-                            if a.hit.item.id.plugin == sigil_emoji.ID {
+                            if a.hit.item.id.plugin == sigil_scripts.ID {
+                                if script_turn_activation(mut panel, mut r, request_sink, script_job_sink, script_scan_sink, a) {
+                                    changed = true
+                                }
+                            } else if a.hit.item.id.plugin == sigil_emoji.ID {
                                 let emoji_effect: Option<sigil_core.launcher.Effect> = emoji_action(mut panel, a, request_sink)
                                 if clipboard_feedback_effect(mut panel, mut r, move emoji_effect) {
                                     changed = true
@@ -1275,6 +1308,15 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             if process_postturn(mut panel, mut r, request_sink) {
                 changed = true
             }
+            if script_turn_due(mut panel, mut r, script_job_sink) {
+                changed = true
+            }
+            if script_turn_events(mut panel, mut r, script_gate, request_sink, script_events) {
+                changed = true
+            }
+            if script_turn_confirm(mut panel, mut r, request_sink, script_job_sink, script_scan_sink) {
+                changed = true
+            }
 
             // Credential editor dispatch (session-gated) plus the
             // nonblocking reply drain. A changed batch reloads the
@@ -1311,6 +1353,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
 
             let (desk_launcher, desk_settings, desk_quit, login_next) = drain_desktop_requests_with_config(mut panel, mut r, request_sink, login, session_file)
             login = login_next
+            let _scr_gate: bool = script_clear_retired_gate(mut panel, script_gate)
             if desk_launcher {
                 changed = true
             }
@@ -1451,17 +1494,42 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             focus_id_prev = focus_id_now
         }
 
+        script_shutdown_lanes(mut panel, script_gate, script_scan_sink, script_job_sink, script_events)
         // Close desktop jobs before any join below: a pending
         // Calendar read must not keep the serial launch loop
         // working through queued launches after quit. The desktop
-        // worker itself is joined after Calendar.
+        // worker itself is joined after Calendar. Script lanes
+        // are already closed above, so no join can deadlock on a
+        // lane blocked sending to the full events channel.
         std.sync.Sink.close(desktop_job_sink)
         calendar_shutdown(mut panel, calendar_job_sink)
         let _calstop: std.Result<(), std.sync.SendError<CalendarJob>> = calendar_job_sink.send(.Stop)
+        std.tasks.Task.join_ok(move script_scan_worker)
+        std.tasks.Task.join_ok(move script_exec_worker1)
+        std.tasks.Task.join_ok(move script_exec_worker2)
         std.tasks.Task.join_ok(move calendar_worker)
         std.tasks.Task.join_ok(move desktop_worker)
         media_jobs.close()
         std.tasks.Task.join_ok(move media_worker)
+        std.sync.Sink.release(move script_ev_sink_scan)
+        std.sync.Sink.release(move script_ev_sink_exec1)
+        std.sync.Sink.release(move script_ev_sink_exec2)
+        std.sync.Shared.release_mutex(move script_gate_scan)
+        std.sync.Shared.release_mutex(move script_gate_exec1)
+        std.sync.Shared.release_mutex(move script_gate_exec2)
+        let scr_draining: bool = true
+        while scr_draining {
+            match script_events.try_recv() {
+                .Ok(_event) => {}
+                .Err(_) => { scr_draining = false }
+            }
+        }
+        std.sync.Sink.release(move script_scan_sink)
+        std.sync.Channel.release(move script_scans)
+        std.sync.Sink.release(move script_job_sink)
+        std.sync.Channel.release(move script_jobs)
+        std.sync.Channel.release(move script_events)
+        std.sync.Shared.release_mutex(move script_gate)
         std.sync.Sink.release(move media_sink)
         std.sync.Channel.release(move media_jobs)
         std.sync.Sink.release(move media_out)

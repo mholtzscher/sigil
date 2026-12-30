@@ -1,0 +1,338 @@
+namespace sigil
+
+// Live-turn script wiring over synthetic TempDir scripts and
+// fake channels: nothing is executed (queued jobs are drained
+// from the fake sink and dropped). Delayed lane events publish
+// through the turn drain, a launcher activation runs the
+// confirmation-submit-terminal flow, and marker loss fails
+// closed without queueing work.
+
+priv fn st_host() -> sigil_core.launcher.Host {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    match sigil_core.launcher.Registry.begin_start(mut reg, sigil_scripts.manifest(), true) {
+        .Ok(.Some(host)) => host
+        _ => {
+            assert false
+            st_host()
+        }
+    }
+}
+
+priv fn st_marked_home(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home: str = std.path.join(root, name)
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.Fs.write(std.path.join(home, ".sigil-fixture"), std.bytes.of_str(""))?
+    home
+}
+
+priv fn st_write_script(dir: str, name: str, text: str, mode: u32) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = std.path.join(dir, name)
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+    path
+}
+
+priv fn st_runtime(host: sigil_core.launcher.Host, script: ScriptFile) -> ScriptRuntime {
+    let rt: ScriptRuntime = ScriptRuntime.new(host)
+    assert rt.session.catalog.apply([script.clone()], 1000u64)
+    rt
+}
+
+priv fn st_hud(panel: Panel) -> str {
+    match panel.hud {
+        .Some(h) => h.message.clone(),
+        .None => "",
+    }
+}
+
+priv fn st_detail_text(panel: Panel) -> str {
+    match panel.frames[0].layout {
+        .Detail(detail) => detail.markdown.clone(),
+        _ => "",
+    }
+}
+
+priv fn st_next_worker(requests: std.sync.Channel<WorkerRequest>) -> Option<WorkerRequest> {
+    match requests.try_recv() {
+        .Ok(req) => .Some(move req)
+        .Err(_) => .None
+    }
+}
+
+test "script turn drains a delayed scan event and publishes the catalog" {
+    provide { ui.WindowHost, std.os.Libc, std.sys.SystemFs, std.sys.FsSys, std.sys.Env.Test, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-turn-scan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = st_marked_home(root, "home")?
+        std.sys.Env.Test.set("HOME", home)
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = st_write_script(dir, "demo", "# @sigil.title Demo\necho hi\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let host: sigil_core.launcher.Host = st_host()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let gate = script_host_gate(.Some(host.clone()))
+        panel.scripts = .Some(st_runtime(host, script))
+        panel.scripts_desired = .Some(sigil_scripts.Settings.default())
+        let scans: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let scan_sink: std.sync.Sink<ScriptLaneRequest> = scans.sink()
+        assert script_scan_shown(mut panel, scan_sink, 2000u64)
+        match try scans.recv() {
+            .Ok(.Scan { host: scan_host, .. }) => assert scan_host == host,
+            _ => assert false,
+        }
+        let events: std.sync.Channel<ScriptEvent> = std.sync.Channel.new(16u64)
+        let ev_sink: std.sync.Sink<ScriptEvent> = events.sink()
+        let mut_grown_title: ScriptFile = script.clone()
+        mut_grown_title.header.title = "Demo2"
+        let _sent: Result<(), std.sync.SendError<ScriptEvent>> = ev_sink.send(.Scan { host: host.clone(), scripts: [mut_grown_title] })
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        assert script_turn_events(mut panel, mut r, gate, sink, events)
+        assert panel.scripts.is_some()
+        match st_next_worker(requests) {
+            .Some(.PublishScripts { host: pub_host, items }) => {
+                assert pub_host == host
+                assert items.len() == 1u64 && items[0].title == "Demo2"
+            }
+            _ => assert false,
+        }
+        assert st_next_worker(requests).is_none()
+        assert script_turn_events(mut panel, mut r, gate, sink, events) == false
+        std.sync.Sink.release(move scan_sink)
+        std.sync.Sink.release(move ev_sink)
+        std.sync.Channel.release(move scans)
+        std.sync.Channel.release(move events)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+        std.sync.Shared.release_mutex(move gate)
+    }
+}
+
+test "script turn activation confirmation and terminal completion run through fake sinks" {
+    provide { ui.WindowHost, std.os.Libc, std.sys.SystemFs, std.sys.FsSys, std.sys.Env.Test, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-turn-confirm")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = st_marked_home(root, "home")?
+        std.sys.Env.Test.set("HOME", home)
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = st_write_script(dir, "demo", "# @sigil.title Demo\n# @sigil.mode fullOutput\n# @sigil.needsConfirmation true\nbody\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let host: sigil_core.launcher.Host = st_host()
+        let rt: ScriptRuntime = st_runtime(host, script)
+        let .Some(rev) = rt.session.catalog.revision_at(path) else { assert false }
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let _req: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+        let hits: Vec<sigil_core.launcher.Hit> = []
+        let items: Vec<sigil_core.launcher.Item> = rt.session.catalog.items()
+        for item in items {
+            hits.push(sigil_core.launcher.Hit.new(item))
+        }
+        let gen: u64 = panel.launcher.generation()
+        let _act0: Option<sigil_core.launcher.Activation> = panel.launcher.apply_reply(gen, move hits)
+        panel.scripts = .Some(rt)
+        panel.scripts_desired = .Some(sigil_scripts.Settings.default())
+        let gate = script_host_gate(.Some(host.clone()))
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let scans: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let scan_sink: std.sync.Sink<ScriptLaneRequest> = scans.sink()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let events: std.sync.Channel<ScriptEvent> = std.sync.Channel.new(16u64)
+        let ev_sink: std.sync.Sink<ScriptEvent> = events.sink()
+        script_bind_root(mut panel, .Some(host.clone()), panel.launcher.generation())
+        assert panel.scripts_root == .Some(host.clone())
+        handle(mut panel, .Accept)
+        let .Some(act) = panel.take_activation() else { assert false }
+        script_bind_root(mut panel, .None, panel.launcher.generation())
+        let gen0: u64 = panel.action_generation
+        assert script_turn_activation(mut panel, mut r, sink, job_sink, scan_sink, act)
+        assert panel.action_generation == gen0
+        assert panel.depth() == 0u64 && panel.launcher.visible()
+        match jobs.try_recv() {
+            .Ok(_) => assert false,
+            .Err(_) => {}
+        }
+        script_bind_root(mut panel, .Some(host.clone()), panel.launcher.generation())
+        handle(mut panel, .Accept)
+        let .Some(act2) = panel.take_activation() else { assert false }
+        assert script_turn_activation(mut panel, mut r, sink, job_sink, scan_sink, act2)
+        assert panel.depth() == 1u64
+        let fid: u64 = panel.frames[0].id
+        match panel.frames[0].script_view {
+            .Some(.Confirm(_)) => {}
+            _ => assert false,
+        }
+        panel.frames[0].form_submit = true
+        assert script_turn_confirm(mut panel, mut r, sink, job_sink, scan_sink)
+        match panel.frames[0].script_view {
+            .Some(.Running(1u64)) => {}
+            _ => assert false,
+        }
+        let job_id: u64 = 1u64
+        match jobs.try_recv() {
+            .Ok(job) => {
+                assert job.id == job_id
+                assert job.target == .View(fid)
+            }
+            .Err(_) => assert false,
+        }
+        let completion = ScriptJobCompletion { host: host.clone(), id: job_id, revision: rev, path: path.clone(), target: .View(fid), result: .Detail { text: .Some("finished body"), metadata: [sigil_core.launcher.Metadata.new("Status", "Complete")], hud: .None }, change: .Unchanged }
+        let _sent2: Result<(), std.sync.SendError<ScriptEvent>> = ev_sink.send(.Completed(completion))
+        assert script_turn_events(mut panel, mut r, gate, sink, events)
+        assert st_detail_text(panel) == "finished body"
+        assert panel.frames[0].script_view.is_none()
+        assert st_next_worker(requests).is_none()
+        assert panel.scripts.is_some()
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move scan_sink)
+        std.sync.Sink.release(move ev_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move scans)
+        std.sync.Channel.release(move events)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+        std.sync.Shared.release_mutex(move gate)
+    }
+}
+
+test "script turn fails closed on marker loss at confirm and on profile-retired events" {
+    provide { ui.WindowHost, std.os.Libc, std.sys.SystemFs, std.sys.FsSys, std.sys.Env.Test, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-turn-loss")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = st_marked_home(root, "home")?
+        std.sys.Env.Test.set("HOME", home)
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = st_write_script(dir, "demo", "# @sigil.title Demo\n# @sigil.needsConfirmation true\nbody\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let host: sigil_core.launcher.Host = st_host()
+        let rt: ScriptRuntime = st_runtime(host, script)
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let _req: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+        let hits: Vec<sigil_core.launcher.Hit> = []
+        let items: Vec<sigil_core.launcher.Item> = rt.session.catalog.items()
+        for item in items {
+            hits.push(sigil_core.launcher.Hit.new(item))
+        }
+        let gen: u64 = panel.launcher.generation()
+        let _act0: Option<sigil_core.launcher.Activation> = panel.launcher.apply_reply(gen, move hits)
+        panel.scripts = .Some(rt)
+        panel.scripts_desired = .Some(sigil_scripts.Settings.default())
+        let gate = script_host_gate(.Some(host.clone()))
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let scans: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let scan_sink: std.sync.Sink<ScriptLaneRequest> = scans.sink()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let events: std.sync.Channel<ScriptEvent> = std.sync.Channel.new(16u64)
+        let ev_sink: std.sync.Sink<ScriptEvent> = events.sink()
+        script_bind_root(mut panel, .Some(host.clone()), panel.launcher.generation())
+        handle(mut panel, .Accept)
+        let .Some(act) = panel.take_activation() else { assert false }
+        assert script_turn_activation(mut panel, mut r, sink, job_sink, scan_sink, act)
+        assert panel.depth() == 1u64
+        panel.frames[0].form_submit = true
+        let _removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(std.path.join(home, ".sigil-fixture"))
+        assert script_turn_confirm(mut panel, mut r, sink, job_sink, scan_sink)
+        assert panel.frames[0].script_view.is_none()
+        assert st_hud(panel) == "Script failed: cancelled"
+        match jobs.try_recv() {
+            .Ok(_) => assert false,
+            .Err(_) => {}
+        }
+        let _wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write(std.path.join(home, ".sigil-fixture"), std.bytes.of_str(""))
+        let fid: u64 = panel.frames[0].id
+        let _sent3: Result<(), std.sync.SendError<ScriptEvent>> = ev_sink.send(.ProfileUnavailable(host.clone()))
+        assert script_turn_events(mut panel, mut r, gate, sink, events)
+        assert panel.scripts.is_none()
+        assert panel.scripts_desired.is_none()
+        assert panel.scripts_root.is_none()
+        assert panel.depth() == 0u64
+        assert acquires_none(gate)
+        assert panel.scripts_retired.is_none()
+        let _unused_fid: u64 = fid
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move scan_sink)
+        std.sync.Sink.release(move ev_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move scans)
+        std.sync.Channel.release(move events)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+        std.sync.Shared.release_mutex(move gate)
+    }
+}
+
+priv fn acquires_none(gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>) -> bool {
+    std.sync.Shared.with_mutex<Option<sigil_core.launcher.Host>, bool>(gate, |mut cur: Option<sigil_core.launcher.Host>| cur.is_none())
+}
+test "script shutdown closes prefilled events before joining the real exec lane" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.FsSys, sigil_host.DigestNative, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("sigil-turn-shutdown")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = st_marked_home(root, "home")?
+        std.sys.Env.Test.set("HOME", home)
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = st_write_script(dir, "demo", "# @sigil.title Demo\necho hi\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let host: sigil_core.launcher.Host = st_host()
+        let gate = script_host_gate(.Some(host.clone()))
+        let events: std.sync.Channel<ScriptEvent> = std.sync.Channel.new(1u64)
+        let ev_sink_prefill: std.sync.Sink<ScriptEvent> = events.sink()
+        let ev_sink_lane: std.sync.Sink<ScriptEvent> = events.sink()
+        let sent_prefill: Result<(), std.sync.SendError<ScriptEvent>> = ev_sink_prefill.send(.Scan { host: host.clone(), scripts: [] })
+        assert sent_prefill.is_ok()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.new(4u64)
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let job = ScriptJob { host: host.clone(), id: 1u64, revision: 1u64, script: script, args: ["secret"], target: .Hud }
+        let sent_job: Result<(), std.sync.SendError<ScriptJob>> = job_sink.send(job)
+        assert sent_job.is_ok()
+        let scans: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.new(1u64)
+        let scan_sink: std.sync.Sink<ScriptLaneRequest> = scans.sink()
+        let panel: Panel = Panel.new()
+        panel.scripts = .Some(ScriptRuntime.new(host))
+        panel.scripts_desired = .Some(sigil_scripts.Settings.default())
+        scope {
+            let worker = fork { script_exec_loop(jobs, ev_sink_lane, gate) }
+            script_shutdown_lanes(mut panel, gate, scan_sink, job_sink, events)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert acquires_none(gate)
+        match events.try_recv() {
+            .Ok(.Scan { .. }) => {}
+            _ => assert false,
+        }
+        match events.try_recv() {
+            .Ok(_) => assert false,
+            .Err(_) => {}
+        }
+        std.sync.Sink.release(move ev_sink_prefill)
+        std.sync.Sink.release(move ev_sink_lane)
+        std.sync.Sink.release(move scan_sink)
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.release(move scans)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move events)
+        std.sync.Shared.release_mutex(move gate)
+    }
+}
