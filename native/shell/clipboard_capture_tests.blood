@@ -1,0 +1,645 @@
+namespace sigil
+
+// Fake Capture service tests for CaptureWatch and dispatch_capture:
+// one shared cell presets revision, bundle, clip, and a bump-on-read
+// stale race, with per-method call counts. No real clipboard,
+// pasteboard, or desktop access occurs.
+
+priv struct CapwSeen {
+    pub revision: u64 = 0
+    pub bundle: str = ""
+    pub clip: Option<sigil_core.launcher.Clip> = .None
+    pub reads: u64 = 0
+    pub revision_calls: u64 = 0
+    pub frontmost_calls: u64 = 0
+    pub bump_on_read: bool = false
+}
+
+priv layer FakeCaptureWatch(move box: std.sync.Shared<std.sync.Mutex<CapwSeen>>): sigil_host.Capture {
+    fn revision() -> u64 {
+        std.sync.Shared.with_mutex<CapwSeen, u64>(box, |mut s: CapwSeen| {
+            s.revision_calls += 1u64
+            s.revision
+        })
+    }
+    fn frontmost_bundle() -> str {
+        std.sync.Shared.with_mutex<CapwSeen, str>(box, |mut s: CapwSeen| {
+            s.frontmost_calls += 1u64
+            s.bundle.clone()
+        })
+    }
+    fn read(_revision: u64) -> Option<sigil_core.launcher.Clip> {
+        std.sync.Shared.with_mutex<CapwSeen, Option<sigil_core.launcher.Clip>>(box, |mut s: CapwSeen| {
+            s.reads += 1u64
+            if s.bump_on_read {
+                s.revision = 8u64
+            }
+            s.clip.clone()
+        })
+    }
+}
+
+priv fn capw_setup() -> (std.sync.Shared<std.sync.Mutex<CapwSeen>>, std.sync.Shared<std.sync.Mutex<CapwSeen>>) {
+    let box: std.sync.Shared<std.sync.Mutex<CapwSeen>> = std.sync.Shared.new_mutex<CapwSeen>(CapwSeen { revision: 0, bundle: "", clip: .None, reads: 0, revision_calls: 0, frontmost_calls: 0, bump_on_read: false })
+    let layer_box: std.sync.Shared<std.sync.Mutex<CapwSeen>> = box.share()
+    (move box, move layer_box)
+}
+
+priv fn capw_seen(box: std.sync.Shared<std.sync.Mutex<CapwSeen>>) -> CapwSeen {
+    std.sync.Shared.with_mutex<CapwSeen, CapwSeen>(box, |mut s: CapwSeen| s.clone())
+}
+
+priv fn capw_set(box: std.sync.Shared<std.sync.Mutex<CapwSeen>>, revision: u64, bundle: str, move clip: Option<sigil_core.launcher.Clip>, bump: bool) {
+    std.sync.Shared.with_mutex<CapwSeen, ()>(box, |mut s: CapwSeen| {
+        s.revision = revision
+        s.bundle = bundle.clone()
+        s.clip = clip
+        s.bump_on_read = bump
+    })
+}
+
+priv fn capw_clip(text: str) -> sigil_core.launcher.Clip {
+    sigil_core.launcher.Clip { text: .Some(text.clone()) }
+}
+
+priv fn capw_manifest(id: str, subscribed: bool) -> sigil_core.launcher.Manifest {
+    let m: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new(id, id)
+    if subscribed {
+        m.add_subscription(sigil_core.launcher.Topic.Clipboard)
+    }
+    m
+}
+
+priv fn capw_enabled_config() -> Config {
+    Config.parse("")
+}
+
+priv fn capw_disabled_config() -> Config {
+    Config.parse("[plugins.clipboard]\nenabled=false")
+}
+
+priv fn capw_begin(mut reg: sigil_core.launcher.Registry, m: sigil_core.launcher.Manifest, enabled: bool) -> Option<sigil_core.launcher.Host> {
+    match sigil_core.launcher.Registry.begin_start(mut reg, m, enabled) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn capw_replace(mut reg: sigil_core.launcher.Registry, m: sigil_core.launcher.Manifest, enabled: bool) -> Option<sigil_core.launcher.Host> {
+    match sigil_core.launcher.Registry.replace(mut reg, m, enabled) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn capw_plugins(hosts: Vec<sigil_core.launcher.Host>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in hosts {
+        out.push(h.plugin())
+    }
+    out
+}
+
+test "capture watch off makes zero calls, enable primes baseline, fresh emits, empty bundle is none" {
+    let (box, layer_box) = capw_setup()
+    provide { FakeCaptureWatch(move layer_box) } {
+        capw_set(box, 5u64, "com.example.app", .Some(capw_clip("hello")), false)
+        let watch: CaptureWatch = .Off
+        assert watch.sample(0u64).is_none()
+        let seen0: CapwSeen = capw_seen(box)
+        assert seen0.revision_calls == 0u64
+        assert seen0.frontmost_calls == 0u64
+        assert seen0.reads == 0u64
+        let on: Config = capw_enabled_config()
+        let manifests: Vec<sigil_core.launcher.Manifest> = [capw_manifest("clipboard", true)]
+        watch.configure(on, manifests.view_of())
+        assert watch == .Priming
+        watch.configure(on, manifests.view_of())
+        assert watch == .Priming
+        assert watch.sample(0u64).is_none()
+        assert watch == .Watching(5u64)
+        let seen1: CapwSeen = capw_seen(box)
+        assert seen1.revision_calls == 1u64
+        assert seen1.frontmost_calls == 0u64
+        assert seen1.reads == 0u64
+        assert watch.sample(0u64).is_none()
+        assert capw_seen(box).frontmost_calls == 0u64
+        capw_set(box, 6u64, "com.example.app", .Some(capw_clip("hello")), false)
+        let .Some((rev, source)) = watch.sample(0u64) else { assert false; return }
+        assert rev == 6u64
+        assert source == .Some("com.example.app")
+        assert watch == .Watching(6u64)
+        assert capw_seen(box).frontmost_calls == 1u64
+        assert watch.sample(0u64).is_none()
+        assert capw_seen(box).frontmost_calls == 1u64
+        capw_set(box, 7u64, "", .Some(capw_clip("hello")), false)
+        let .Some((rev2, source2)) = watch.sample(0u64) else { assert false; return }
+        assert rev2 == 7u64
+        assert source2.is_none()
+        assert capw_seen(box).frontmost_calls == 2u64
+        assert capw_seen(box).reads == 0u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "capture watch configure keeps watching baseline when enabled is unchanged and drops it without subscription" {
+    let (box, layer_box) = capw_setup()
+    provide { FakeCaptureWatch(move layer_box) } {
+        capw_set(box, 5u64, "com.example.app", .Some(capw_clip("hello")), false)
+        let watch: CaptureWatch = .Off
+        let on: Config = capw_enabled_config()
+        let manifests: Vec<sigil_core.launcher.Manifest> = [capw_manifest("clipboard", true)]
+        watch.configure(on, manifests.view_of())
+        assert watch.sample(0u64).is_none()
+        assert watch == .Watching(5u64)
+        watch.configure(on, manifests.view_of())
+        assert watch == .Watching(5u64)
+        assert watch.sample(0u64).is_none()
+        assert capw_seen(box).frontmost_calls == 0u64
+        capw_set(box, 6u64, "com.example.app", .Some(capw_clip("hello")), false)
+        let .Some((rev, _src)) = watch.sample(0u64) else { assert false; return }
+        assert rev == 6u64
+        let unsubscribed: Vec<sigil_core.launcher.Manifest> = [capw_manifest("other", false)]
+        watch.configure(on, unsubscribed.view_of())
+        assert watch == .Off
+        let before: CapwSeen = capw_seen(box)
+        assert watch.sample(0u64).is_none()
+        let after: CapwSeen = capw_seen(box)
+        assert after.revision_calls == before.revision_calls
+        assert after.frontmost_calls == before.frontmost_calls
+        assert after.reads == before.reads
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "capture watch disable and re-enable never recovers the disabled clipboard" {
+    let (box, layer_box) = capw_setup()
+    provide { FakeCaptureWatch(move layer_box) } {
+        capw_set(box, 5u64, "com.example.app", .Some(capw_clip("hello")), false)
+        let watch: CaptureWatch = .Off
+        let on: Config = capw_enabled_config()
+        let manifests: Vec<sigil_core.launcher.Manifest> = [capw_manifest("clipboard", true)]
+        watch.configure(on, manifests.view_of())
+        assert watch.sample(0u64).is_none()
+        assert watch == .Watching(5u64)
+        let off: Config = capw_disabled_config()
+        watch.configure(off, manifests.view_of())
+        assert watch == .Off
+        capw_set(box, 9u64, "com.example.app", .Some(capw_clip("while off")), false)
+        let before: CapwSeen = capw_seen(box)
+        assert watch.sample(0u64).is_none()
+        let after_off: CapwSeen = capw_seen(box)
+        assert after_off.revision_calls == before.revision_calls
+        assert after_off.frontmost_calls == before.frontmost_calls
+        watch.configure(on, manifests.view_of())
+        assert watch == .Priming
+        assert watch.sample(0u64).is_none()
+        assert watch == .Watching(9u64)
+        assert capw_seen(box).frontmost_calls == before.frontmost_calls
+        capw_set(box, 10u64, "com.example.app", .Some(capw_clip("fresh")), false)
+        let .Some((rev, source)) = watch.sample(0u64) else { assert false; return }
+        assert rev == 10u64
+        assert source == .Some("com.example.app")
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "capture watch suppresses revisions at or below own revision without asking frontmost" {
+    let (box, layer_box) = capw_setup()
+    provide { FakeCaptureWatch(move layer_box) } {
+        capw_set(box, 5u64, "com.example.app", .Some(capw_clip("hello")), false)
+        let watch: CaptureWatch = .Off
+        let manifests: Vec<sigil_core.launcher.Manifest> = [capw_manifest("clipboard", true)]
+        watch.configure(capw_enabled_config(), manifests.view_of())
+        assert watch.sample(0u64).is_none()
+        capw_set(box, 6u64, "com.example.app", .Some(capw_clip("own write")), false)
+        assert watch.sample(6u64).is_none()
+        assert watch.sample(9u64).is_none()
+        assert capw_seen(box).frontmost_calls == 0u64
+        assert watch == .Watching(5u64)
+        capw_set(box, 10u64, "com.example.app", .Some(capw_clip("external")), false)
+        let .Some((rev, _src)) = watch.sample(9u64) else { assert false; return }
+        assert rev == 10u64
+        assert capw_seen(box).frontmost_calls == 1u64
+        capw_set(box, 11u64, "com.example.app", .Some(capw_clip("own again")), false)
+        assert watch.sample(11u64).is_none()
+        assert capw_seen(box).frontmost_calls == 1u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "dispatch_capture refuses before any read for absent starting disabled and unsubscribed registries" {
+    let (box, layer_box) = capw_setup()
+    provide { FakeCaptureWatch(move layer_box) } {
+        capw_set(box, 7u64, "com.example.app", .Some(capw_clip("hello")), false)
+        let absent: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        assert dispatch_capture(mut absent, 7u64, .Some("com.example.app")).is_empty()
+        let starting: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let .Some(starting_host) = capw_begin(mut starting, capw_manifest("clipboard", true), true) else { assert false; return }
+        assert dispatch_capture(mut starting, 7u64, .Some("com.example.app")).is_empty()
+        assert starting.drain(starting_host).is_empty()
+        let disabled: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let none_host: Option<sigil_core.launcher.Host> = capw_begin(mut disabled, capw_manifest("clipboard", true), false)
+        assert none_host.is_none()
+        assert dispatch_capture(mut disabled, 7u64, .Some("com.example.app")).is_empty()
+        let unsubscribed: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let .Some(other_host) = capw_begin(mut unsubscribed, capw_manifest("other", false), true) else { assert false; return }
+        assert unsubscribed.ready(other_host)
+        assert dispatch_capture(mut unsubscribed, 7u64, .Some("com.example.app")).is_empty()
+        let seen: CapwSeen = capw_seen(box)
+        assert seen.revision_calls == 0u64
+        assert seen.frontmost_calls == 0u64
+        assert seen.reads == 0u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "dispatch_capture delivers exact ready hosts in order and queues one exact event for a starting subscriber" {
+    let (box, layer_box) = capw_setup()
+    provide { FakeCaptureWatch(move layer_box) } {
+        let noisy: sigil_core.launcher.Clip = sigil_core.launcher.Clip {
+            text: .Some("hello")
+            custom: [("com.example.custom", [1u8, 2u8])]
+            source_app: .Some("com.wrong.app")
+        }
+        capw_set(box, 7u64, "ignored.bundle", .Some(noisy), false)
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let .Some(alpha) = capw_begin(mut reg, capw_manifest("alpha", true), true) else { assert false; return }
+        assert reg.ready(alpha)
+        let .Some(beta) = capw_begin(mut reg, capw_manifest("beta", true), true) else { assert false; return }
+        let .Some(gamma) = capw_begin(mut reg, capw_manifest("gamma", true), true) else { assert false; return }
+        assert reg.ready(gamma)
+        let .Some(delta) = capw_begin(mut reg, capw_manifest("delta", false), true) else { assert false; return }
+        assert reg.ready(delta)
+        let hosts: Vec<sigil_core.launcher.Host> = dispatch_capture(mut reg, 7u64, .Some("com.example.app"))
+        assert capw_plugins(hosts) == ["alpha", "gamma"]
+        assert hosts[0u64] == alpha
+        assert hosts[1u64] == gamma
+        assert capw_seen(box).reads == 1u64
+        let expected: sigil_core.launcher.Clip = sigil_core.launcher.Clip {
+            text: .Some("hello")
+            source_app: .Some("com.example.app")
+        }
+        assert reg.drain(beta) == [sigil_core.launcher.Event.ClipboardChanged(expected)]
+        assert reg.drain(beta).is_empty()
+        assert reg.drain(alpha).is_empty()
+        assert reg.drain(delta).is_empty()
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "dispatch_capture refuses a replaced subscription until the replacement is ready and after replacement disables it" {
+    let (box, layer_box) = capw_setup()
+    provide { FakeCaptureWatch(move layer_box) } {
+        capw_set(box, 7u64, "com.example.app", .Some(capw_clip("hello")), false)
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let m: sigil_core.launcher.Manifest = capw_manifest("clipboard", true)
+        let .Some(old) = capw_begin(mut reg, m, true) else { assert false; return }
+        assert reg.ready(old)
+        let .Some(newer) = capw_replace(mut reg, m, true) else { assert false; return }
+        assert dispatch_capture(mut reg, 7u64, .Some("com.example.app")).is_empty()
+        assert capw_seen(box).reads == 0u64
+        assert reg.ready(newer)
+        let hosts: Vec<sigil_core.launcher.Host> = dispatch_capture(mut reg, 7u64, .Some("com.example.app"))
+        assert capw_plugins(hosts) == ["clipboard"]
+        assert hosts[0u64] == newer
+        assert !(hosts[0u64] == old)
+        assert capw_seen(box).reads == 1u64
+        let none_host: Option<sigil_core.launcher.Host> = capw_replace(mut reg, m, false)
+        assert none_host.is_none()
+        assert dispatch_capture(mut reg, 7u64, .Some("com.example.app")).is_empty()
+        assert capw_seen(box).reads == 1u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "dispatch_capture rejects stale and zero revisions without dispatching" {
+    let (box, layer_box) = capw_setup()
+    provide { FakeCaptureWatch(move layer_box) } {
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let .Some(ready_host) = capw_begin(mut reg, capw_manifest("clipboard", true), true) else { assert false; return }
+        assert reg.ready(ready_host)
+        let .Some(starting_host) = capw_begin(mut reg, capw_manifest("waiting", true), true) else { assert false; return }
+        capw_set(box, 7u64, "com.example.app", .Some(capw_clip("hello")), true)
+        assert dispatch_capture(mut reg, 7u64, .Some("com.example.app")).is_empty()
+        assert capw_seen(box).reads == 1u64
+        assert reg.drain(starting_host).is_empty()
+        capw_set(box, 7u64, "com.example.app", .Some(capw_clip("hello")), false)
+        assert dispatch_capture(mut reg, 0u64, .Some("com.example.app")).is_empty()
+        assert capw_seen(box).reads == 1u64
+        assert reg.drain(starting_host).is_empty()
+        capw_set(box, 7u64, "com.example.app", .None, false)
+        assert dispatch_capture(mut reg, 7u64, .Some("com.example.app")).is_empty()
+        assert capw_seen(box).reads == 2u64
+        assert reg.drain(starting_host).is_empty()
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "dispatch_capture rejects empty and concealed clips without dispatching" {
+    let (box, layer_box) = capw_setup()
+    provide { FakeCaptureWatch(move layer_box) } {
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let .Some(ready_host) = capw_begin(mut reg, capw_manifest("clipboard", true), true) else { assert false; return }
+        assert reg.ready(ready_host)
+        let .Some(starting_host) = capw_begin(mut reg, capw_manifest("waiting", true), true) else { assert false; return }
+        capw_set(box, 7u64, "com.example.app", .Some(sigil_core.launcher.Clip {}), false)
+        assert dispatch_capture(mut reg, 7u64, .Some("com.example.app")).is_empty()
+        assert capw_seen(box).reads == 1u64
+        assert reg.drain(starting_host).is_empty()
+        let concealed: sigil_core.launcher.Clip = sigil_core.launcher.Clip {
+            text: .Some("secret")
+            concealed: true
+        }
+        capw_set(box, 7u64, "com.example.app", .Some(concealed), false)
+        assert dispatch_capture(mut reg, 7u64, .Some("com.example.app")).is_empty()
+        assert capw_seen(box).reads == 2u64
+        assert reg.drain(starting_host).is_empty()
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+priv fn capw_no_request(requests: std.sync.Channel<WorkerRequest>) -> bool {
+    match requests.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => true
+        _ => false
+    }
+}
+
+priv fn capw_next_request(requests: std.sync.Channel<WorkerRequest>) -> Option<WorkerRequest> {
+    match requests.try_recv() {
+        .Ok(req) => .Some(move req)
+        .Err(_) => .None
+    }
+}
+
+priv fn capw_close(move requests: std.sync.Channel<WorkerRequest>, move sink: std.sync.Sink<WorkerRequest>) {
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "panel capture reconcile stays off without a subscriber and reads nothing" {
+    let (box, layer_box) = capw_setup()
+    provide { FakeCaptureWatch(move layer_box) } {
+        capw_set(box, 5u64, "com.example.app", .Some(capw_clip("hello")), false)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let p: Panel = Panel.new()
+        // Today's production manifests subscribe to nothing.
+        p.capture_reconcile(capw_enabled_config(), shell_manifests().view_of(), 1000u64)
+        assert p.capture_watch == .Off
+        assert p.capture_next_ns == 0u64
+        assert capture_deadline(p).is_none()
+        assert !p.capture_sample_due(sink, 1000u64)
+        assert !p.capture_sample_due(sink, 999999999u64)
+        let unsubscribed: Vec<sigil_core.launcher.Manifest> = [capw_manifest("other", false)]
+        p.capture_reconcile(capw_enabled_config(), unsubscribed.view_of(), 2000u64)
+        assert p.capture_watch == .Off
+        assert capture_deadline(p).is_none()
+        assert !p.capture_sample_due(sink, 2000u64)
+        let subscribed: Vec<sigil_core.launcher.Manifest> = [capw_manifest("clipboard", true)]
+        p.capture_reconcile(capw_disabled_config(), subscribed.view_of(), 3000u64)
+        assert p.capture_watch == .Off
+        assert capture_deadline(p).is_none()
+        assert !p.capture_sample_due(sink, 3000u64)
+        let seen: CapwSeen = capw_seen(box)
+        assert seen.revision_calls == 0u64
+        assert seen.frontmost_calls == 0u64
+        assert seen.reads == 0u64
+        assert capw_no_request(requests)
+        capw_close(move requests, move sink)
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "panel capture samples only at cadence across unrelated turns and enqueues silently" {
+    let (box, layer_box) = capw_setup()
+    provide { FakeCaptureWatch(move layer_box) } {
+        capw_set(box, 5u64, "com.example.app", .Some(capw_clip("hello")), false)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let p: Panel = Panel.new()
+        p.expected_replies = 3u64
+        let manifests: Vec<sigil_core.launcher.Manifest> = [capw_manifest("clipboard", true)]
+        p.capture_reconcile(capw_enabled_config(), manifests.view_of(), 1000000u64)
+        assert p.capture_watch == .Priming
+        assert p.capture_next_ns == 1000000u64
+        assert capture_deadline(p) == .Some(1000000u64)
+        // Unrelated turns before the deadline read nothing and
+        // neither displace nor reset it, even across a successful
+        // unrelated config reconcile.
+        assert !p.capture_sample_due(sink, 999999u64)
+        assert !p.capture_sample_due(sink, 999999u64)
+        p.capture_reconcile(capw_enabled_config(), manifests.view_of(), 999999u64)
+        assert p.capture_watch == .Priming
+        assert p.capture_next_ns == 1000000u64
+        let seen0: CapwSeen = capw_seen(box)
+        assert seen0.revision_calls == 0u64
+        assert seen0.frontmost_calls == 0u64
+        assert seen0.reads == 0u64
+        // Due: priming establishes the baseline only.
+        assert !p.capture_sample_due(sink, 1000000u64)
+        assert p.capture_watch == .Watching(5u64)
+        assert p.capture_next_ns == 1000000u64 + CAPTURE_INTERVAL_NS
+        assert capw_seen(box).frontmost_calls == 0u64
+        assert capw_no_request(requests)
+        // A fresh revision before the next beat is not sampled
+        // early by unrelated turns.
+        capw_set(box, 6u64, "com.example.app", .Some(capw_clip("hello")), false)
+        assert !p.capture_sample_due(sink, 1000000u64 + CAPTURE_INTERVAL_NS - 1u64)
+        assert !p.capture_sample_due(sink, 1000000u64 + CAPTURE_INTERVAL_NS - 1u64)
+        p.capture_reconcile(capw_enabled_config(), manifests.view_of(), 1000000u64 + CAPTURE_INTERVAL_NS - 1u64)
+        assert p.capture_watch == .Watching(5u64)
+        assert p.capture_next_ns == 1000000u64 + CAPTURE_INTERVAL_NS
+        assert capw_seen(box).frontmost_calls == 0u64
+        assert capw_no_request(requests)
+        // Due: the fresh revision and sampled source enqueue
+        // silently; no reply is counted.
+        assert p.capture_sample_due(sink, 1000000u64 + CAPTURE_INTERVAL_NS)
+        assert p.expected_replies == 3u64
+        assert p.capture_watch == .Watching(6u64)
+        assert capw_seen(box).frontmost_calls == 1u64
+        let .Some(req) = capw_next_request(requests) else { assert false; return }
+        match move req {
+            .ClipboardChanged { revision, source } => {
+                assert revision == 6u64
+                assert source == .Some("com.example.app")
+            }
+            _ => {
+                assert false
+            }
+        }
+        assert capw_no_request(requests)
+        // Own writes are rejected at the next beat without asking
+        // for the frontmost bundle or enqueueing.
+        p.own_clipboard_revision = 7u64
+        capw_set(box, 7u64, "com.example.app", .Some(capw_clip("own")), false)
+        assert !p.capture_sample_due(sink, 1000000u64 + 2u64 * CAPTURE_INTERVAL_NS)
+        assert p.capture_watch == .Watching(6u64)
+        assert capw_seen(box).frontmost_calls == 1u64
+        assert capw_seen(box).reads == 0u64
+        assert capw_no_request(requests)
+        capw_close(move requests, move sink)
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "panel capture disabled gap is never recovered and re-enable re-baselines" {
+    let (box, layer_box) = capw_setup()
+    provide { FakeCaptureWatch(move layer_box) } {
+        capw_set(box, 5u64, "com.example.app", .Some(capw_clip("hello")), false)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let p: Panel = Panel.new()
+        let manifests: Vec<sigil_core.launcher.Manifest> = [capw_manifest("clipboard", true)]
+        p.capture_reconcile(capw_enabled_config(), manifests.view_of(), 1000u64)
+        assert !p.capture_sample_due(sink, 1000u64)
+        assert p.capture_watch == .Watching(5u64)
+        p.capture_reconcile(capw_disabled_config(), manifests.view_of(), 2000u64)
+        assert p.capture_watch == .Off
+        assert p.capture_next_ns == 0u64
+        assert capture_deadline(p).is_none()
+        capw_set(box, 9u64, "com.example.app", .Some(capw_clip("while off")), false)
+        let before: CapwSeen = capw_seen(box)
+        assert !p.capture_sample_due(sink, 2000u64)
+        assert !p.capture_sample_due(sink, 2000u64 + CAPTURE_INTERVAL_NS)
+        assert !p.capture_sample_due(sink, 2000u64 + 10u64 * CAPTURE_INTERVAL_NS)
+        let after_off: CapwSeen = capw_seen(box)
+        assert after_off.revision_calls == before.revision_calls
+        assert after_off.frontmost_calls == before.frontmost_calls
+        assert after_off.reads == before.reads
+        assert capw_no_request(requests)
+        // Re-enable: the disabled-gap revision becomes the new
+        // baseline only, never an enqueue.
+        p.capture_reconcile(capw_enabled_config(), manifests.view_of(), 5000u64)
+        assert p.capture_watch == .Priming
+        assert p.capture_next_ns == 5000u64
+        assert !p.capture_sample_due(sink, 4999u64)
+        assert !p.capture_sample_due(sink, 5000u64)
+        assert p.capture_watch == .Watching(9u64)
+        assert capw_seen(box).frontmost_calls == before.frontmost_calls
+        assert capw_no_request(requests)
+        capw_set(box, 10u64, "com.example.app", .Some(capw_clip("fresh")), false)
+        assert !p.capture_sample_due(sink, 5000u64 + CAPTURE_INTERVAL_NS - 1u64)
+        assert capw_no_request(requests)
+        assert p.capture_sample_due(sink, 5000u64 + CAPTURE_INTERVAL_NS)
+        let .Some(req) = capw_next_request(requests) else { assert false; return }
+        match move req {
+            .ClipboardChanged { revision, source } => {
+                assert revision == 10u64
+                assert source == .Some("com.example.app")
+            }
+            _ => {
+                assert false
+            }
+        }
+        assert capw_no_request(requests)
+        capw_close(move requests, move sink)
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "panel capture fails closed on malformed config and drops a watching baseline" {
+    let (box, layer_box) = capw_setup()
+    provide { FakeCaptureWatch(move layer_box) } {
+        capw_set(box, 5u64, "com.example.app", .Some(capw_clip("hello")), false)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let p: Panel = Panel.new()
+        let manifests: Vec<sigil_core.launcher.Manifest> = [capw_manifest("clipboard", true)]
+        p.capture_reconcile(capw_enabled_config(), manifests.view_of(), 1000u64)
+        assert !p.capture_sample_due(sink, 1000u64)
+        assert p.capture_watch == .Watching(5u64)
+        p.capture_reconcile(Config.parse("[plugins.clipboard"), manifests.view_of(), 2000u64)
+        assert p.capture_watch == .Off
+        assert p.capture_next_ns == 0u64
+        assert capture_deadline(p).is_none()
+        assert !p.capture_sample_due(sink, 2000u64)
+        p.capture_reconcile(Config.parse("[plugins.clipboard]\nmax_entries='many'"), manifests.view_of(), 3000u64)
+        assert p.capture_watch == .Off
+        assert !p.capture_sample_due(sink, 3000u64)
+        p.capture_reconcile(Config.parse("[plugins.clipboard]\nunknown=1"), manifests.view_of(), 4000u64)
+        assert p.capture_watch == .Off
+        assert !p.capture_sample_due(sink, 4000u64)
+        let seen: CapwSeen = capw_seen(box)
+        assert seen.revision_calls == 1u64
+        assert seen.frontmost_calls == 0u64
+        assert seen.reads == 0u64
+        assert capw_no_request(requests)
+        capw_close(move requests, move sink)
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "panel capture deadline treats zero as a legitimate due time" {
+    let (box, layer_box) = capw_setup()
+    provide { FakeCaptureWatch(move layer_box) } {
+        capw_set(box, 5u64, "com.example.app", .Some(capw_clip("hello")), false)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let p: Panel = Panel.new()
+        let manifests: Vec<sigil_core.launcher.Manifest> = [capw_manifest("clipboard", true)]
+        p.capture_reconcile(capw_enabled_config(), manifests.view_of(), 0u64)
+        assert p.capture_watch == .Priming
+        assert p.capture_next_ns == 0u64
+        assert capture_deadline(p) == .Some(0u64)
+        p.capture_reconcile(capw_enabled_config(), manifests.view_of(), 500u64)
+        assert p.capture_watch == .Priming
+        assert p.capture_next_ns == 0u64
+        assert capture_deadline(p) == .Some(0u64)
+        assert !p.capture_sample_due(sink, 0u64)
+        assert p.capture_watch == .Watching(5u64)
+        assert p.capture_next_ns == CAPTURE_INTERVAL_NS
+        assert capw_no_request(requests)
+        capw_set(box, 6u64, "com.example.app", .Some(capw_clip("hello")), false)
+        assert !p.capture_sample_due(sink, CAPTURE_INTERVAL_NS - 1u64)
+        assert capw_seen(box).frontmost_calls == 0u64
+        assert p.capture_sample_due(sink, CAPTURE_INTERVAL_NS)
+        let .Some(req) = capw_next_request(requests) else { assert false; return }
+        match move req {
+            .ClipboardChanged { revision, source } => {
+                assert revision == 6u64
+                assert source == .Some("com.example.app")
+            }
+            _ => {
+                assert false
+            }
+        }
+        assert capw_no_request(requests)
+        capw_close(move requests, move sink)
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "panel capture reconcile keeps watching on an unrelated section error" {
+    let (box, layer_box) = capw_setup()
+    provide { FakeCaptureWatch(move layer_box) } {
+        capw_set(box, 5u64, "com.example.app", .Some(capw_clip("hello")), false)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let p: Panel = Panel.new()
+        let manifests: Vec<sigil_core.launcher.Manifest> = [capw_manifest("clipboard", true)]
+        p.capture_reconcile(capw_enabled_config(), manifests.view_of(), 1000u64)
+        assert !p.capture_sample_due(sink, 1000u64)
+        assert p.capture_watch == .Watching(5u64)
+        assert p.capture_next_ns == 1000u64 + CAPTURE_INTERVAL_NS
+        p.capture_reconcile(Config.parse("hotkey=123\n"), manifests.view_of(), 2000u64)
+        assert p.capture_watch == .Watching(5u64)
+        assert p.capture_next_ns == 1000u64 + CAPTURE_INTERVAL_NS
+        assert capture_deadline(p) == .Some(1000u64 + CAPTURE_INTERVAL_NS)
+        capw_set(box, 6u64, "com.example.app", .Some(capw_clip("hello")), false)
+        assert p.capture_sample_due(sink, 1000u64 + CAPTURE_INTERVAL_NS)
+        let .Some(req) = capw_next_request(requests) else { assert false; return }
+        match move req {
+            .ClipboardChanged { revision, source } => {
+                assert revision == 6u64
+                assert source == .Some("com.example.app")
+            }
+            _ => {
+                assert false
+            }
+        }
+        assert capw_no_request(requests)
+        capw_close(move requests, move sink)
+    }
+    std.sync.Shared.release_mutex(move box)
+}

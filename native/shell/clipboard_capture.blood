@@ -1,0 +1,134 @@
+namespace sigil
+
+// Shared clipboard-capture watch state and dispatch: the caller
+// owns the CaptureWatch and the Registry (the single owner, in
+// registration order) and drives configure/sample from its poll,
+// then dispatch_capture once per fresh revision. Nothing is read
+// unless a Ready Clipboard subscriber is registered.
+
+@derive(Copy, Eq)
+pub enum CaptureWatch {
+    Off
+    Priming
+    Watching(u64)
+}
+
+/// Reconcile the watch with the effective capture gate. Disabled
+/// (capture off, clipboard plugin off, or no subscribed manifest)
+/// drops any baseline. Enabled keeps an existing Watching baseline
+/// untouched; Off or Priming (re-)enters Priming so the next sample
+/// only establishes a fresh baseline.
+pub fn CaptureWatch.configure(mut watch: CaptureWatch, config: Config, manifests: [sigil_core.launcher.Manifest]) {
+    if !config.capture_enabled(manifests) {
+        watch = .Off
+        return
+    }
+    match watch {
+        .Watching(_) => {}
+        _ => {
+            watch = .Priming
+        }
+    }
+}
+
+/// One poll sample. Off reads nothing. Priming records the current
+/// revision as baseline only, so a change made while capture was
+/// off is never recovered. Watching ignores repeats and revisions
+/// at or below the caller's own-write revision; only a fresh
+/// revision asks for the frontmost bundle (empty becomes None),
+/// advances the baseline, and yields (revision, source).
+pub fn CaptureWatch.sample(mut watch: CaptureWatch, own_revision: u64) -> Option<(u64, Option<str>)> needs { sigil_host.Capture } {
+    match watch {
+        .Off => .None
+        .Priming => {
+            watch = .Watching(sigil_host.Capture.revision())
+            .None
+        }
+        .Watching(last) => {
+            let revision: u64 = sigil_host.Capture.revision()
+            if revision <= last || revision <= own_revision {
+                return .None
+            }
+            watch = .Watching(revision)
+            let bundle: str = sigil_host.Capture.frontmost_bundle()
+            if bundle.is_empty() {
+                .Some((revision, .None))
+            } else {
+                .Some((revision, .Some(bundle)))
+            }
+        }
+    }
+}
+
+/// Dispatch one exact-revision snapshot to the Clipboard topic.
+/// Refuses before any capture read unless a Ready subscriber
+/// exists. The snapshot rechecks the revision (stale, concealed,
+/// oversize, and zero revisions yield nothing); an empty clip is
+/// rejected; otherwise the event is dispatched exactly once and
+/// the immediate Ready recipients are returned in order.
+priv fn dispatch_capture(mut reg: sigil_core.launcher.Registry, revision: u64, source: Option<str>) -> Vec<sigil_core.launcher.Host> needs { sigil_host.Capture } {
+    if reg.subscribers(sigil_core.launcher.Topic.Clipboard).is_empty() {
+        return []
+    }
+    let .Some(clip) = sigil_host.capture_snapshot(revision, source) else { return [] }
+    if clipboard_is_empty(clip) {
+        return []
+    }
+    reg.dispatch(sigil_core.launcher.Event.ClipboardChanged(clip))
+}
+
+priv const CAPTURE_INTERVAL_NS: u64 = 250000000u64
+
+/// Drop the watch and its baseline; no deadline remains.
+pub fn Panel.capture_disarm(mut p: Panel) {
+    p.capture_watch = .Off
+    p.capture_next_ns = 0u64
+}
+
+/// Reconcile with cfg+manifests: Off disarms, entering capture
+/// arms at now_ns, any other enabled watch keeps its deadline.
+pub fn Panel.capture_reconcile(mut p: Panel, cfg: Config, manifests: [sigil_core.launcher.Manifest], now_ns: u64) {
+    let was_off: bool = p.capture_watch is .Off
+    p.capture_watch.configure(cfg, manifests)
+    match p.capture_watch {
+        .Off => {
+            p.capture_disarm()
+        }
+        _ => {
+            if was_off {
+                p.capture_next_ns = now_ns
+            }
+        }
+    }
+}
+
+/// Keyed-timer deadline: None only while Off (0 is legitimate).
+priv fn capture_deadline(s: Panel) -> Option<u64> {
+    match s.capture_watch {
+        .Off => .None
+        _ => .Some(s.capture_next_ns)
+    }
+}
+
+/// If due, consume one beat (phase-preserved), sample, and
+/// silently enqueue a fresh revision. True iff enqueued.
+pub fn Panel.capture_sample_due(mut p: Panel, sink: std.sync.Sink<WorkerRequest>, now_ns: u64) -> bool needs { sigil_host.Capture } {
+    match p.capture_watch {
+        .Off => {
+            p.capture_disarm()
+            return false
+        }
+        _ => {}
+    }
+    let due_ns: u64 = p.capture_next_ns
+    if now_ns < due_ns {
+        return false
+    }
+    let periods: u64 = (now_ns - due_ns) / CAPTURE_INTERVAL_NS + 1u64
+    p.capture_next_ns = std.u64.saturating_add(due_ns, std.u64.saturating_mul(periods, CAPTURE_INTERVAL_NS))
+    let .Some((revision, source)) = p.capture_watch.sample(p.own_clipboard_revision) else { return false }
+    match sink.send(.ClipboardChanged { revision: revision, source: source }) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}
