@@ -380,6 +380,8 @@ mod actions;
 #[cfg(test)]
 mod bindings;
 #[cfg(test)]
+mod calendar;
+#[cfg(test)]
 mod github;
 #[cfg(test)]
 mod history;
