@@ -1,0 +1,247 @@
+namespace sigil_apps
+
+priv fn xdg_entry(name: str) -> str {
+    "[Desktop Entry]\nType=Application\nName=${name}\n"
+}
+
+priv fn xdg_sorted_keys(items: Vec<sigil_core.launcher.Item>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for i in 0..items.len() {
+        keys.push(items[i].id.key.clone())
+    }
+    keys.sort()
+    keys
+}
+
+priv fn xdg_item_at(items: Vec<sigil_core.launcher.Item>, id: str) -> Option<sigil_core.launcher.Item> {
+    for i in 0..items.len() {
+        if items[i].id.key == id {
+            return .Some(items[i].clone())
+        }
+    }
+    .None
+}
+
+test "xdg_roots defaults to the home data dir plus the standard system dirs" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "")
+        assert xdg_roots() == ["/home/u/.local/share/applications", "/usr/local/share/applications", "/usr/share/applications"]
+    }
+}
+
+test "xdg_roots uses an absolute XDG_DATA_HOME and keeps absolute XDG_DATA_DIRS in order" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg/")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "/a:rel:/b:")
+        let roots: Vec<str> = xdg_roots()
+        assert roots.len() == 3u64
+        assert roots[0] == "/xdg/applications"
+        assert roots[1] == "/a/applications"
+        assert roots[2] == "/b/applications"
+    }
+}
+
+test "xdg_roots ignores relative or empty data dirs and a missing user dir" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "relative")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "alsorelative")
+        assert xdg_roots() == ["/home/u/.local/share/applications"]
+    }
+}
+
+test "xdg_roots has no user entry without home or an absolute data home" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "relative")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "")
+        assert xdg_roots() == ["/usr/local/share/applications", "/usr/share/applications"]
+    }
+}
+
+test "scan_desktop_roots recurses, prefixes subdir ids, and earlier roots shadow later ids" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r1/sub")?
+        std.sys.Fs.make_dir_all("/r2/sub")?
+        std.sys.write_text("/r1/sub/edit.desktop", xdg_entry("Editor"))?
+        std.sys.write_text("/r1/top.desktop", xdg_entry("Top"))?
+        std.sys.write_text("/r2/sub/edit.desktop", xdg_entry("Shadowed"))?
+        std.sys.write_text("/r2/edit.desktop", xdg_entry("Other"))?
+        let items = scan_desktop_roots(["/r1", "/r2"])
+        assert xdg_sorted_keys(items) == ["edit.desktop", "sub-edit.desktop", "top.desktop"]
+        let found = xdg_item_at(items, "sub-edit.desktop")
+        assert found.is_some()
+        let .Some(item) = found else { return }
+        assert item.title == "Editor"
+        assert item.actions.primary().run == .Plugin("/r1/sub/edit.desktop")
+        let other = xdg_item_at(items, "edit.desktop")
+        assert other.is_some()
+    }
+}
+
+test "an id claimed by a hidden, malformed or non-utf8 high-priority file masks lower roots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/hi")?
+        std.sys.Fs.make_dir_all("/lo")?
+        std.sys.write_text("/hi/hidden.desktop", "[Desktop Entry]\nType=Application\nName=Hidden\nHidden=true\n")?
+        std.sys.write_text("/hi/broken.desktop", "[Desktop Entry]\nbroken-line\n")?
+        std.sys.Fs.write("/hi/badutf.desktop", [255u8])?
+        std.sys.write_text("/lo/hidden.desktop", xdg_entry("LowerHidden"))?
+        std.sys.write_text("/lo/broken.desktop", xdg_entry("LowerBroken"))?
+        std.sys.write_text("/lo/badutf.desktop", xdg_entry("LowerBad"))?
+        let masked = scan_desktop_roots(["/hi", "/lo"])
+        assert masked.len() == 0
+        let control = scan_desktop_roots(["/lo"])
+        assert xdg_sorted_keys(control) == ["badutf.desktop", "broken.desktop", "hidden.desktop"]
+    }
+}
+
+test "same-root collisions keep the shallow file and layouts collide across roots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/a")?
+        std.sys.write_text("/r/a/b.desktop", xdg_entry("Sub"))?
+        std.sys.write_text("/r/a-b.desktop", xdg_entry("Shallow"))?
+        let items = scan_desktop_roots(["/r"])
+        assert items.len() == 1u64
+        assert items[0].id.key == "a-b.desktop"
+        assert items[0].title == "Shallow"
+        assert items[0].actions.primary().run == .Plugin("/r/a-b.desktop")
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r1/sub")?
+        std.sys.Fs.make_dir_all("/r2")?
+        std.sys.write_text("/r1/sub/edit.desktop", xdg_entry("One"))?
+        std.sys.write_text("/r2/sub-edit.desktop", xdg_entry("Two"))?
+        let items = scan_desktop_roots(["/r1", "/r2"])
+        assert items.len() == 1u64
+        assert items[0].title == "One"
+        assert items[0].actions.primary().run == .Plugin("/r1/sub/edit.desktop")
+    }
+}
+
+test "linked desktop files are read through stat, linked dirs and loops are not followed or claimed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/realdir")?
+        std.sys.Fs.make_dir_all("/r")?
+        std.sys.Fs.make_dir_all("/r2")?
+        std.sys.Fs.make_dir_all("/real")?
+        std.sys.write_text("/real/editor.desktop", xdg_entry("Real"))?
+        std.sys.write_text("/realdir/inner.desktop", xdg_entry("Inner"))?
+        std.sys.write_text("/r2/broken.desktop", xdg_entry("LowerBroken"))?
+        std.sys.write_text("/r2/loop.desktop", xdg_entry("LowerLoop"))?
+        std.sys.write_text("/r2/dirdesk.desktop", xdg_entry("LowerDirDesk"))?
+        std.sys.Fs.symlink("/real/editor.desktop", "/r/link.desktop")?
+        std.sys.Fs.symlink("/realdir", "/r/dirlink")?
+        std.sys.Fs.symlink("/realdir", "/r/dirdesk.desktop")?
+        std.sys.Fs.symlink("/r/loop.desktop", "/r/loop.desktop")?
+        std.sys.Fs.symlink("/nowhere/x.desktop", "/r/broken.desktop")?
+        let items = scan_desktop_roots(["/r", "/r2"])
+        assert xdg_sorted_keys(items) == ["broken.desktop", "dirdesk.desktop", "link.desktop", "loop.desktop"]
+        let found = xdg_item_at(items, "link.desktop")
+        assert found.is_some()
+        let .Some(item) = found else { return }
+        assert item.title == "Real"
+        assert item.actions.primary().run == .Plugin("/r/link.desktop")
+    }
+}
+
+test "only real dirs are walked, a .desktop directory is recursed, and non-desktop names are ignored" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/pack.desktop")?
+        std.sys.Fs.make_dir_all("/real")?
+        std.sys.write_text("/r/pack.desktop/inner.desktop", xdg_entry("InnerPack"))?
+        std.sys.write_text("/r/ok.desktop", xdg_entry("Ok"))?
+        std.sys.write_text("/r/notes.txt", xdg_entry("Notes"))?
+        std.sys.write_text("/r/.desktop", xdg_entry("Bare"))?
+        std.sys.write_text("/r/UPPER.DESKTOP", xdg_entry("Upper"))?
+        std.sys.write_text("/real/hidden.desktop", xdg_entry("ViaLinkedRoot"))?
+        std.sys.Fs.symlink("/r", "/linkroot")?
+        std.sys.write_text("/plain-file", "")?
+        let items = scan_desktop_roots(["/missing", "/plain-file", "/linkroot", "/r"])
+        assert xdg_sorted_keys(items) == ["ok.desktop", "pack.desktop-inner.desktop"]
+    }
+}
+
+test "launch_id derives the id only for absolute desktop paths exactly contained in a root" {
+    let roots: Vec<str> = ["/r/sub", "/r"]
+    assert launch_id(roots.view_of(), "/r/sub/a.desktop") == .Some("a.desktop")
+    assert launch_id(roots.view_of(), "/r/other/a.desktop") == .Some("other-a.desktop")
+    let reversed: Vec<str> = ["/r", "/r/sub"]
+    assert launch_id(reversed.view_of(), "/r/sub/a.desktop") == .Some("sub-a.desktop")
+    let slash: Vec<str> = ["/r/"]
+    assert launch_id(slash.view_of(), "/r/a.desktop") == .Some("a.desktop")
+    let root_only: Vec<str> = ["/"]
+    assert launch_id(root_only.view_of(), "/a/b.desktop") == .Some("a-b.desktop")
+    let spoof: Vec<str> = ["/r/ab"]
+    assert launch_id(spoof.view_of(), "/r/abc/x.desktop") == .None
+    assert launch_id(roots.view_of(), "/r/../evil.desktop") == .None
+    assert launch_id(roots.view_of(), "/r/sub/../../evil.desktop") == .None
+    assert launch_id(roots.view_of(), "/r//a.desktop") == .None
+    assert launch_id(roots.view_of(), "/r/./a.desktop") == .None
+    assert launch_id(roots.view_of(), "/elsewhere/a.desktop") == .None
+    assert launch_id(roots.view_of(), "r/a.desktop") == .None
+    assert launch_id(roots.view_of(), "/r/a.txt") == .None
+    assert launch_id(roots.view_of(), "/r/a.DESKTOP") == .None
+    assert launch_id(roots.view_of(), "/r/.desktop") == .None
+    assert launch_id(roots.view_of(), "/r/a.desktop/") == .None
+    assert launch_id(roots.view_of(), "") == .None
+    assert launch_id(roots.view_of(), "/r/a\0.desktop") == .None
+    let empty_roots: Vec<str> = []
+    assert launch_id(empty_roots.view_of(), "/r/a.desktop") == .None
+    let relative_root: Vec<str> = ["r"]
+    assert launch_id(relative_root.view_of(), "/r/a.desktop") == .None
+    let redundant_root: Vec<str> = ["/r//sub/"]
+    assert launch_id(redundant_root.view_of(), "/r/sub/a.desktop") == .Some("a.desktop")
+    let dotted_root: Vec<str> = ["/r/./sub"]
+    assert launch_id(dotted_root.view_of(), "/r/sub/a.desktop") == .Some("a.desktop")
+    let traversing_root: Vec<str> = ["/r/../r"]
+    assert launch_id(traversing_root.view_of(), "/r/a.desktop") == .None
+    assert launch_id(roots.view_of(), "/r-other/a.desktop") == .None
+}
+
+test "xdg_roots rejects a relative or traversing HOME instead of scanning the cwd" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "home/u")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "")
+        assert xdg_roots() == ["/usr/local/share/applications", "/usr/share/applications"]
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/../u")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "")
+        assert xdg_roots() == ["/usr/local/share/applications", "/usr/share/applications"]
+    }
+}
+
+test "xdg_roots normalizes redundant slashes and dots and skips traversing data dirs" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home//u/")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/foo//bar/./baz/")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "/a//b:/c/./d:/e/../f:/g/")
+        assert xdg_roots() == ["/foo/bar/baz/applications", "/a/b/applications", "/c/d/applications", "/g/applications"]
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/foo/../bar")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "")
+        assert xdg_roots() == ["/home/u/.local/share/applications", "/usr/local/share/applications", "/usr/share/applications"]
+    }
+}
+
+test "scan_desktop_roots rejects relative and traversing roots and canonicalizes redundant roots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/sub")?
+        std.sys.write_text("/r/sub/a.desktop", xdg_entry("Own"))?
+        assert scan_desktop_roots(["r"]).len() == 0
+        assert scan_desktop_roots(["/r/../r"]).len() == 0
+        let items = scan_desktop_roots(["/r//sub"])
+        assert items.len() == 1u64
+        assert items[0].actions.primary().run == .Plugin("/r/sub/a.desktop")
+        let roots: Vec<str> = ["/r//sub"]
+        assert launch_id(roots.view_of(), "/r/sub/a.desktop") == .Some("a.desktop")
+    }
+}
