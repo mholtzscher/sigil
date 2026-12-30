@@ -15,6 +15,8 @@ priv enum WorkerRequest {
     SetQuicklinks { links: Option<Vec<sigil_quicklinks.LinkSpec>> }
     QuicklinksCommit { host: sigil_core.launcher.Host, revision: u64, frame: u64, change: LinkMutation }
     QuicklinksRead { host: sigil_core.launcher.Host, revision: u64, generation: u64, clipboard_revision: u64 }
+    SetScripts { enabled: bool, restart: bool }
+    PublishScripts { host: sigil_core.launcher.Host, items: Vec<sigil_core.launcher.Item> }
     SetEmoji { tone: Option<sigil_emoji.SkinTone>, assets: str }
     PanelShown
     GithubLoad { host: sigil_core.launcher.Host }
@@ -30,7 +32,7 @@ priv enum WorkerRequest {
 }
 
 priv enum WorkerReply {
-    Results { generation: u64, hits: Vec<sigil_core.launcher.Hit>, refresh_pending: bool, apps: Option<sigil_core.launcher.Host>, quicklinks: Option<(sigil_core.launcher.Host, u64)> }
+    Results { generation: u64, hits: Vec<sigil_core.launcher.Hit>, refresh_pending: bool, apps: Option<sigil_core.launcher.Host>, quicklinks: Option<(sigil_core.launcher.Host, u64)>, scripts: Option<sigil_core.launcher.Host> }
     CatalogChanged
     SetAppsDone { retired: Option<sigil_core.launcher.Host>, failed: bool }
     SetProviderDone { provider: ProviderId, ready: Option<sigil_core.launcher.Host>, failed: bool }
@@ -40,6 +42,7 @@ priv enum WorkerReply {
     SetQuicklinksDone { session: Option<QuicklinksSession>, failed: bool }
     QuicklinksCommitDone { host: sigil_core.launcher.Host, frame: u64, result: Result<sigil_quicklinks.Catalog, str> }
     QuicklinksReadDone { host: sigil_core.launcher.Host, generation: u64, text: Option<str> }
+    SetScriptsDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
     SetEmojiDone { session: Option<EmojiSession>, failed: bool }
     PanelShownDone { recipients: Vec<sigil_core.launcher.Host> }
     GithubLoaded { host: sigil_core.launcher.Host, snapshot: Option<sigil_github.Snapshot>, recent: Vec<str> }
@@ -317,6 +320,9 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
     // Quicklinks' inert slot: enabled only by a successful
     // SetQuicklinks session install.
     let _quicklinks_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_quicklinks.manifest(), false)
+    // Scripts' inert slot: enabled only by SetScripts; the
+    // caller publishes catalogs later over PublishScripts.
+    let _scripts_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_scripts.manifest(), false)
     let login_state: LoginState = .Unsupported
     worker_publish(mut reg, sigil_host, sigil_items(streamer, login_state))
     match sigil_host {
@@ -541,6 +547,35 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                     .Err(std.sync.SendError.Closed { item }) => qo_wipe_reply(move item)
                 }
             }
+            .SetScripts { enabled, restart } => {
+                // Exactly one ack per request, for no-op, restart
+                // and failure alike: ready carries Scripts'
+                // current exact Ready host, or None when disabled
+                // (a non-Ready host is never sent). The toggle
+                // itself scans nothing and publishes nothing.
+                let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = manifest_toggle(mut reg, sigil_scripts.manifest(), enabled, restart)
+                match reply.send(.SetScriptsDone { ready: ready, failed: failed }) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        done = true
+                    }
+                }
+            }
+            .PublishScripts { host, items } => {
+                // Silent in FIFO order, like Record: publish only
+                // when the exact Ready Scripts host matches, so a
+                // stale or retired host can never overwrite the
+                // current catalog. The caller enqueues its search
+                // refresh after this publish in the same FIFO.
+                match sigil_core.launcher.Registry.ready_host(reg, sigil_scripts.ID) {
+                    .Some(current) => {
+                        if current == host {
+                            let _published: bool = sigil_core.launcher.Registry.publish(mut reg, host, move items)
+                        }
+                    }
+                    .None => {}
+                }
+            }
             .SetEmoji { tone, assets } => {
                 // Retry the pending recent snapshot once, before replacing.
                 let pending: Option<Vec<str>> = std.mem.replace(mut emoji_pending_recent, .None)
@@ -761,7 +796,7 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                     }
                     .None => .None
                 }
-                match reply.send(.Results { generation: generation, hits: move hits, refresh_pending: due, apps: sigil_core.launcher.Registry.ready_host(reg, "apps"), quicklinks: quicklinks_id }) {
+                match reply.send(.Results { generation: generation, hits: move hits, refresh_pending: due, apps: sigil_core.launcher.Registry.ready_host(reg, "apps"), quicklinks: quicklinks_id, scripts: sigil_core.launcher.Registry.ready_host(reg, sigil_scripts.ID) }) {
                     .Ok(()) => {}
                     .Err(_) => {
                         done = true
