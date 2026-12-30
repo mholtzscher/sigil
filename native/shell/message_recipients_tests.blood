@@ -1,0 +1,234 @@
+namespace sigil
+
+// Fake sigil_https.Transport tests (no network): the layer records
+// the one request it was given and replies with a preset raw result.
+// Body parsing runs against the real canonicalize/sha256 adapters
+// with synthetic ssh-keygen keys generated into a TempDir at runtime.
+
+priv struct RcSeen {
+    pub calls: u64 = 0
+    pub method: u32 = 0
+    pub url: Vec<u8> = []
+    pub user_agent: Vec<u8> = []
+    pub auth_name: Vec<u8> = []
+    pub auth_value: Vec<u8> = []
+    pub payload: Vec<u8> = []
+    pub timeout_secs: u64 = 0
+    pub redirects: u32 = 0
+    pub body_limit: u64 = 0
+    pub code: i32 = 0
+    pub status: u32 = 200
+    pub reply_body: Vec<u8> = []
+}
+
+priv fn rc_copy(xs: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len())
+    for x in xs {
+        out.push(x)
+    }
+    out
+}
+
+priv layer FakeRcTransport(move box: std.sync.Shared<std.sync.Mutex<RcSeen>>): sigil_https.Transport {
+    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> sigil_https.Raw {
+        std.sync.Shared.with_mutex<RcSeen, sigil_https.Raw>(box, |mut s: RcSeen| {
+            s.calls += 1
+            s.method = method
+            s.url = rc_copy(url)
+            s.user_agent = rc_copy(user_agent)
+            s.auth_name = rc_copy(auth_name)
+            s.auth_value = rc_copy(auth_value)
+            s.payload = rc_copy(payload)
+            s.timeout_secs = timeout_secs
+            s.redirects = redirects
+            s.body_limit = body_limit
+            sigil_https.Raw { code: s.code, status: s.status, rate: 0u32, body: s.reply_body.clone() }
+        })
+    }
+}
+
+priv fn rc_box() -> std.sync.Shared<std.sync.Mutex<RcSeen>> {
+    std.sync.Shared.new_mutex<RcSeen>(RcSeen { calls: 0 })
+}
+
+priv fn rc_reply(box: std.sync.Shared<std.sync.Mutex<RcSeen>>, code: i32, status: u32, move body: Vec<u8>) {
+    std.sync.Shared.with_mutex<RcSeen, ()>(box, |mut s: RcSeen| {
+        s.code = code
+        s.status = status
+        s.reply_body = body
+    })
+}
+
+priv fn rc_seen(box: std.sync.Shared<std.sync.Mutex<RcSeen>>) -> RcSeen {
+    std.sync.Shared.with_mutex<RcSeen, RcSeen>(box, |mut s: RcSeen| s.clone())
+}
+
+// Ground truth: ssh-keygen -lf prints "256 SHA256:<...> comment".
+priv fn rc_gen_key(dir: str, name: str, kind: str, passphrase: str) -> Result<MkKey, sigil_message.Error> needs { std.sys.Process, std.sys.Fs } {
+    let path: str = std.path.join(dir, name)
+    let cmd: std.sys.Command = std.sys.command("ssh-keygen")
+    for arg in ["-q", "-t"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.arg(mut cmd, kind)
+    std.sys.arg(mut cmd, "-N")
+    std.sys.arg(mut cmd, passphrase)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, "")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, path)
+    if kind == "rsa" {
+        std.sys.arg(mut cmd, "-b")
+        std.sys.arg(mut cmd, "2048")
+    }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(output) => {
+            if output.status != (std.sys.Exit.Code { code: 0 }) {
+                return .Err(.Failed("ssh-keygen failed"))
+            }
+        }
+        .Err(_) => return .Err(.Failed("ssh-keygen unavailable"))
+    }
+    let private = match try std.sys.Fs.read(path) {
+        .Ok(bytes) => bytes
+        .Err(_) => return .Err(.Failed("generated key unreadable"))
+    }
+    let public_bytes = match try std.sys.Fs.read(std.path.join(dir, "$name.pub")) {
+        .Ok(bytes) => bytes
+        .Err(_) => return .Err(.Failed("generated key unreadable"))
+    }
+    let public = match try std.text.from_utf8(public_bytes) {
+        .Ok(text) => text
+        .Err(_) => return .Err(.Failed("generated key unreadable"))
+    }
+    .Ok(MkKey { path: path, private: private, public: public })
+}
+
+priv fn rc_fingerprint(pub_path: str) -> str needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("ssh-keygen")
+    for arg in ["-l", "-E", "sha256", "-f"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.arg(mut cmd, pub_path)
+    let output = match try std.sys.Process.run_status(cmd) {
+        .Ok(output) => output
+        .Err(_) => return ""
+    }
+    let fields: Vec<str> = output.stdout.split(" ")
+    if fields.len() > 1u64 { fields[1].clone() } else { "" }
+}
+
+test "valid_login trims, strips one @ and enforces hyphen rules" {
+    assert valid_login("octocat") == .Ok("octocat")
+    assert valid_login("@octocat") == .Ok("octocat")
+    assert valid_login("  @Octo-Cat9  ") == .Ok("Octo-Cat9")
+    assert valid_login(std.text.repeat("a", 39u64)) == .Ok(std.text.repeat("a", 39u64))
+    for bad in ["", " ", "@", "@@octocat", std.text.repeat("a", 40u64), "-abc", "abc-", "a--b", "a b", "a_b", "a.b", "é"] {
+        assert valid_login(bad) == .Err("That isn't a valid GitHub username")
+    }
+}
+
+test "lookup fetches once uncredentialed and parses canonical deduped keys" {
+    provide { sigil_message.Age, sigil_host.DigestNative, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("sigil-rc-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let ed = rc_gen_key(dir, "id_ed", "ed25519", "")?
+        let rsa = rc_gen_key(dir, "id_rsa", "rsa", "")?
+        let ecdsa = rc_gen_key(dir, "id_ec", "ecdsa", "")?
+        let ed_line: str = ed.public.trim()
+        let rsa_line: str = rsa.public.trim()
+        let body: str = "\n$ed_line comment-one\n$rsa_line user@host\r\n$ed_line other-comment\n${ecdsa.public.trim()}\ngarbage line here\n\n"
+        let box = rc_box()
+        let layer_box = box.share()
+        provide { FakeRcTransport(move layer_box) } {
+            rc_reply(box, 0, 200u32, std.bytes.of_str(body))
+            let result = lookup_recipients("@Tester", "sigil-test/1")
+            match move result {
+                .Ok(recipients) => {
+                    assert recipients.login == "Tester"
+                    assert recipients.count() == 2u64
+                    assert recipients.keys[0].key_type == "ssh-ed25519"
+                    assert recipients.keys[0].fingerprint == rc_fingerprint("${ed.path}.pub")
+                    assert recipients.keys[0].canonical == ed_line
+                    assert recipients.keys[1].key_type == "ssh-rsa"
+                    assert recipients.keys[1].fingerprint == rc_fingerprint("${rsa.path}.pub")
+                    assert recipients.keys[1].canonical == rsa_line
+                    assert recipients.canonical_lines() == [ed_line.clone(), rsa_line.clone()]
+                }
+                .Err(e) => assert false
+            }
+            let seen: RcSeen = rc_seen(box)
+            assert seen.calls == 1u64
+            assert seen.method == 2u32
+            assert seen.url == std.bytes.of_str("https://github.com/Tester.keys")
+            assert seen.user_agent == std.bytes.of_str("sigil-test/1")
+            assert seen.auth_name.is_empty()
+            assert seen.auth_value.is_empty()
+            assert seen.payload.is_empty()
+            assert seen.timeout_secs == 10u64
+            assert seen.redirects == 0u32
+            assert seen.body_limit == 131072u64
+        }
+        std.sync.Shared.release_mutex(move box)
+    }
+}
+
+test "lookup maps statuses and transport failures to safe static errors" {
+    let box = rc_box()
+    let layer_box = box.share()
+    provide { FakeRcTransport(move layer_box), sigil_message.Age, sigil_host.DigestNative } {
+        rc_reply(box, 0, 404u32, [])
+        assert lookup_recipients("octocat", "sigil-test/1") == .Err("No public SSH keys found for that GitHub user")
+        rc_reply(box, 0, 503u32, std.bytes.of_str("raw upstream body"))
+        assert lookup_recipients("octocat", "sigil-test/1") == .Err("GitHub returned an unexpected response")
+        rc_reply(box, 0, 302u32, [])
+        assert lookup_recipients("octocat", "sigil-test/1") == .Err("GitHub returned an unexpected response")
+        rc_reply(box, 3, 0u32, [])
+        assert lookup_recipients("octocat", "sigil-test/1") == .Err("Couldn't reach GitHub to fetch SSH keys")
+        rc_reply(box, 4, 200u32, [])
+        assert lookup_recipients("octocat", "sigil-test/1") == .Err("GitHub returned too many SSH keys")
+        rc_reply(box, 0, 200u32, [0xFFu8, 0xFEu8])
+        assert lookup_recipients("octocat", "sigil-test/1") == .Err("GitHub returned an unexpected response")
+        assert lookup_recipients("not a login!", "sigil-test/1") == .Err("That isn't a valid GitHub username")
+        assert rc_seen(box).calls == 6u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "parse_recipients caps lines,distinct keys and body size" {
+    provide { sigil_message.Age, sigil_host.DigestNative, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("sigil-rc-parse-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        assert parse_recipients("octocat", "") == .Err("No public SSH keys found for that GitHub user")
+        assert parse_recipients("octocat", "\n  \n") == .Err("No public SSH keys found for that GitHub user")
+        let ecdsa = rc_gen_key(dir, "id_ec", "ecdsa", "")?
+        assert parse_recipients("octocat", "${ecdsa.public.trim()}\ngarbage\n") == .Err("No supported SSH keys found. Use an RSA or Ed25519 key.")
+        assert parse_recipients("octocat", std.text.repeat("x", 131073u64)) == .Err("GitHub returned too many SSH keys")
+        let many_lines = std.bytes.Bytes.new()
+        for _i in 0..1001u64 {
+            many_lines.push_str("garbage\n")
+        }
+        let many_body: str = std.bytes.Bytes.into_str(move many_lines)?
+        assert parse_recipients("octocat", many_body) == .Err("GitHub returned too many SSH keys")
+        let ed = rc_gen_key(dir, "id_ed", "ed25519", "")?
+        let dup: str = "${ed.public.trim()} one\n${ed.public.trim()} two\n${ed.public.trim()}\r\n"
+        let parsed_result = parse_recipients("octocat", dup)
+        assert parsed_result.is_ok()
+        let parsed = match move parsed_result {
+            .Ok(parsed) => parsed
+            .Err(_) => return
+        }
+        assert parsed.count() == 1u64
+        assert parsed.keys[0].canonical == ed.public.trim()
+        let big_body = std.bytes.Bytes.new()
+        for i in 0..101u64 {
+            let generated = rc_gen_key(dir, "id_k$i", "ed25519", "")?
+            big_body.push_str(generated.public.trim())
+            big_body.push_byte(10u8)
+        }
+        let big_text: str = std.bytes.Bytes.into_str(move big_body)?
+        assert parse_recipients("octocat", big_text) == .Err("GitHub returned too many SSH keys")
+    }
+}
