@@ -107,51 +107,89 @@ pub fn Catalog.suggest(c: Catalog, query: sigil_core.launcher.Query) -> Vec<sigi
     out
 }
 
-// Manage filter (Manage::rebuild in Rune): the raw query is
-// folded, never trimmed, so " " only matches fields with a space.
-priv fn catalog_manage_matches(spec: LinkSpec, needle: str) -> bool {
-    if needle.is_empty() {
-        return true
-    }
-    if catalog_folded(spec.name).contains(needle) {
-        return true
-    }
-    if catalog_folded(spec.url).contains(needle) {
-        return true
-    }
-    match spec.keyword {
-        .Some(k) => catalog_folded(k).contains(needle)
-        .None => false
-    }
+// Prepared Manage projection: built once per installed catalog
+// revision (on the UI ack that installs it, where Jiff is already
+// required), so per-keystroke filtering in live_input is pure and
+// never re-parses templates. Rows carry the built Manage item plus
+// the folded match fields (name/url/keyword from the spec itself,
+// so a broken-template row still filters on its raw url, not the
+// error subtitle its item displays).
+priv struct ManageRow {
+    priv item: sigil_core.launcher.Item
+    priv name: str
+    priv url: str
+    priv keyword: Option<str>
 }
 
-// The Manage list screen: a Create row first only when the query
-// is blank or nothing matches, then saved links in numeric id
-// order under "Saved in Sigil", then config links in file order
-// under "config.toml"; empty sections are hidden.
-pub fn Catalog.manage(c: Catalog, query: str) -> sigil_core.launcher.Screen needs { Jiff } {
-    let needle: str = catalog_folded(query)
-    let saved_items: Vec<sigil_core.launcher.Item> = []
-    let config_items: Vec<sigil_core.launcher.Item> = []
+pub struct Manage {
+    priv saved: Vec<ManageRow>
+    priv config: Vec<ManageRow>
+}
+
+priv fn manage_row(spec: LinkSpec, move item: sigil_core.launcher.Item) -> ManageRow {
+    let keyword: Option<str> = match spec.keyword {
+        .Some(k) => .Some(catalog_folded(k))
+        .None => .None
+    }
+    ManageRow { item: item, name: catalog_folded(spec.name), url: catalog_folded(spec.url), keyword: keyword }
+}
+
+pub fn Catalog.prepare_manage(c: Catalog) -> Manage needs { Jiff } {
+    let saved: Vec<ManageRow> = []
+    let config: Vec<ManageRow> = []
     for id in c.saved.sorted_ids() {
         let .Some(spec) = c.saved.get_view(id) else { continue }
-        if !catalog_manage_matches(spec, needle) {
-            continue
-        }
         match spec.item(.App(id), c.revision, c.config_writable, .None, .Manage) {
-            .Some(item) => saved_items.push(item)
+            .Some(item) => saved.push(manage_row(spec, item))
             .None => {}
         }
     }
     for i in 0..c.config.len() {
-        if !catalog_manage_matches(c.config[i], needle) {
-            continue
-        }
         match c.config[i].item(.Config(i), c.revision, c.config_writable, .None, .Manage) {
-            .Some(item) => config_items.push(item)
+            .Some(item) => config.push(manage_row(c.config[i], item))
             .None => {}
         }
     }
+    Manage { saved: saved, config: config }
+}
+
+// Manage filter (Manage::rebuild in Rune): the raw query is
+// folded, never trimmed, so " " only matches fields with a space.
+priv fn manage_row_matches(row: ManageRow, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if row.name.contains(needle) {
+        return true
+    }
+    if row.url.contains(needle) {
+        return true
+    }
+    match row.keyword.clone() {
+        .Some(k) => k.contains(needle)
+        .None => false
+    }
+}
+
+priv fn manage_items(rows: Vec<ManageRow>, needle: str) -> Vec<sigil_core.launcher.Item> {
+    let out: Vec<sigil_core.launcher.Item> = []
+    for row in rows.view_of() {
+        if manage_row_matches(row, needle) {
+            out.push(row.item.clone())
+        }
+    }
+    out
+}
+
+// The Manage list screen from the prepared projection: a Create
+// row first only when the query is blank or nothing matches, then
+// saved links in numeric id order under "Saved in Sigil", then
+// config links in file order under "config.toml"; empty sections
+// are hidden. Pure: no template parsing on this path.
+pub fn Manage.screen(m: Manage, query: str) -> sigil_core.launcher.Screen {
+    let needle: str = catalog_folded(query)
+    let saved_items: Vec<sigil_core.launcher.Item> = manage_items(m.saved, needle)
+    let config_items: Vec<sigil_core.launcher.Item> = manage_items(m.config, needle)
     let sections: Vec<sigil_core.launcher.Section> = []
     if needle.is_empty() || (saved_items.is_empty() && config_items.is_empty()) {
         let create_item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new(ID, "create"), "Create Quicklink", create_action())
@@ -165,6 +203,10 @@ pub fn Catalog.manage(c: Catalog, query: str) -> sigil_core.launcher.Screen need
         sections.push(sigil_core.launcher.Section { title: .Some("config.toml"), items: config_items })
     }
     .List { sections: sections }
+}
+
+pub fn Catalog.manage(c: Catalog, query: str) -> sigil_core.launcher.Screen needs { Jiff } {
+    c.prepare_manage().screen(query)
 }
 
 // Editor keyword check (Rune submit): an empty word is never
