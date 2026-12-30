@@ -1,0 +1,246 @@
+namespace sigil_clipboard
+
+// Clipboard history provisioning and v1 schema open. The caller
+// supplies an existing canonical managed parent and the clipboard
+// subdir inside it; this module creates/repairs the private layout
+// (0700 dirs, 0600 database and pre-existing sidecars), opens via
+// Conn.open, and runs the stock v0 -> v1 schema transaction. No
+// ingestion, retention, or loading here. Errors carry no raw
+// filesystem/sqlite diagnostics, paths, or values.
+
+@derive(Copy, Eq, Show)
+pub enum HistoryError {
+    Refused
+    Io
+    Sql
+    Unsupported
+    InvalidSettings
+}
+
+pub linear struct HistoryDb {
+    priv conn: Conn
+    priv incognito: bool
+    priv path: str
+}
+
+const DIR_MODE: u32 = 448u32
+const FILE_MODE: u32 = 384u32
+
+// Absent means ENOENT only; any other stat failure fails closed.
+priv fn lstat_opt(path: str) -> Result<Option<std.sys.Stat>, HistoryError> needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.lstat(path)?) } catch { e => .Err(e) }
+    match move r {
+        .Ok(st) => .Ok(.Some(st))
+        .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => .Ok(.None)
+        .Err(_) => .Err(.Io)
+    }
+}
+
+priv fn chmod_and_close(move fd: std.os.Fd, mode: u32) -> () needs { std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    let raw = std.os.BorrowedFd.raw_fd(fd.borrow())
+    let chmodded: Result<(), HistoryError> = try {
+        std.os.fchmod(raw, mode)?
+        .Ok(())
+    } catch { _ => .Err(.Io) }
+    let closed: Result<(), HistoryError> = try { .Ok(std.sys.Fs.close(move fd)?) } catch { _ => .Err(.Io) }
+    match move chmodded {
+        .Err(e) => fail e
+        .Ok(()) => {}
+    }
+    match move closed {
+        .Err(e) => fail e
+        .Ok(()) => {}
+    }
+}
+
+priv fn repair_mode(path: str, mode: u32, how: std.sys.OpenHow) -> () needs { std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, how)? } catch { _ => fail HistoryError.Io }
+    chmod_and_close(fd, mode)?
+}
+
+priv fn ensure_private_dir(path: str) -> () needs { std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    match lstat_opt(path)? {
+        .Some(st) => {
+            if st.kind != std.sys.FileKind.Dir {
+                fail HistoryError.Refused
+            }
+            repair_mode(path, DIR_MODE, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        }
+        .None => {
+            let created: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(path, DIR_MODE)
+            match move created {
+                .Ok(()) => {}
+                .Err(_) => {
+                    match lstat_opt(path)? {
+                        .Some(st) => {
+                            if st.kind == std.sys.FileKind.Dir {
+                                repair_mode(path, DIR_MODE, std.sys.OpenHow.ReadNonBlockNoFollow)?
+                            } else {
+                                fail HistoryError.Refused
+                            }
+                        }
+                        .None => fail HistoryError.Io
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ensure_db_file(path: str) -> () needs { std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    match lstat_opt(path)? {
+        .Some(st) => {
+            if st.kind != std.sys.FileKind.File {
+                fail HistoryError.Refused
+            }
+            repair_mode(path, FILE_MODE, std.sys.OpenHow.ReadWriteNoFollow)?
+        }
+        .None => {
+            // Restrict access from the first instant, even with umask 000.
+            match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, FILE_MODE) {
+                .Ok(fd) => chmod_and_close(fd, FILE_MODE)?
+                .Err(_) => {
+                    match lstat_opt(path)? {
+                        .Some(st) => {
+                            if st.kind == std.sys.FileKind.File {
+                                repair_mode(path, FILE_MODE, std.sys.OpenHow.ReadWriteNoFollow)?
+                            } else {
+                                fail HistoryError.Refused
+                            }
+                        }
+                        .None => fail HistoryError.Io
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Pre-existing sidecars get the database mode; absent (ENOENT) ones
+// stay absent. Any other stat/open failure fails closed.
+priv fn repair_sidecars(dir: str) -> () needs { std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    for name in ["history.sqlite3-wal", "history.sqlite3-shm", "history.sqlite3-journal"] {
+        let p = std.path.join(dir, name)
+        match lstat_opt(p)? {
+            .Some(st) => {
+                if st.kind != std.sys.FileKind.File {
+                    fail HistoryError.Refused
+                }
+                repair_mode(p, FILE_MODE, std.sys.OpenHow.ReadWriteNoFollow)?
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn schema_steps(db: Conn) -> () needs { SqliteSys } fails { HistoryError } {
+    let steps = [
+        "CREATE TABLE history(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, text TEXT, html TEXT, url TEXT, files TEXT NOT NULL, image_file TEXT, source_app TEXT, created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL, sequence INTEGER NOT NULL,width INTEGER,height INTEGER)",
+        "CREATE TABLE settings(incognito INTEGER NOT NULL)",
+        "INSERT INTO settings VALUES(0)",
+        "PRAGMA user_version=1"
+    ]
+    for sql in steps {
+        match move Conn.exec_one(db, sql) {
+            .Ok(()) => {}
+            .Err(_) => fail HistoryError.Sql
+        }
+    }
+}
+
+priv fn init_schema(db: Conn) -> Result<bool, HistoryError> needs { SqliteSys } {
+    let ver = match move Conn.read_one_int(db, "PRAGMA user_version") {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => return .Err(.Sql)
+        .Err(_) => return .Err(.Sql)
+    }
+    if ver == 0i64 {
+        match move Conn.exec_one(db, "BEGIN") {
+            .Ok(()) => {}
+            .Err(_) => return .Err(.Sql)
+        }
+        let stepped: Result<(), HistoryError> = try { schema_steps(db)?; .Ok(()) } catch { e => .Err(e) }
+        match move stepped {
+            .Ok(()) => {
+                match move Conn.exec_one(db, "COMMIT") {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        let _ = Conn.exec_one(db, "ROLLBACK")
+                        return .Err(.Sql)
+                    }
+                }
+            }
+            .Err(e) => {
+                let _ = Conn.exec_one(db, "ROLLBACK")
+                return .Err(e)
+            }
+        }
+    } else if ver != 1i64 {
+        return .Err(.Unsupported)
+    }
+    match move Conn.read_one_int(db, "SELECT incognito FROM settings") {
+        .Ok(.Some(0)) => .Ok(false)
+        .Ok(.Some(1)) => .Ok(true)
+        _ => .Err(.InvalidSettings)
+    }
+}
+
+priv fn check_lexical(path: str) -> () fails { HistoryError } {
+    if path.is_empty() || !path.starts_with("/") || path.contains("\0") || std.path.normalize(path) != path {
+        fail HistoryError.Refused
+    }
+}
+
+priv fn open_inner(parent: str, subdir: str) -> HistoryDb needs { SqliteSys, std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    check_lexical(parent)?
+    check_lexical(subdir)?
+    let pres: Result<str, std.NotFound> = try { .Ok(std.path.parent(subdir)?) } catch { e => .Err(e) }
+    let sub_parent = match move pres {
+        .Ok(p) => p
+        .Err(_) => fail HistoryError.Refused
+    }
+    if sub_parent != parent {
+        fail HistoryError.Refused
+    }
+    let pst = match move canonical_stat(parent) {
+        .Ok(st) => st
+        .Err(_) => fail HistoryError.Refused
+    }
+    if pst.kind != std.sys.FileKind.Dir {
+        fail HistoryError.Refused
+    }
+    ensure_private_dir(subdir)?
+    ensure_private_dir(std.path.join(subdir, "images"))?
+    let dbpath = std.path.join(subdir, "history.sqlite3")
+    ensure_db_file(dbpath)?
+    repair_sidecars(subdir)?
+    let db: Conn = try { Conn.open(dbpath)? } catch { _ => fail HistoryError.Sql }
+    let incognito = match move init_schema(db) {
+        .Ok(v) => v
+        .Err(e) => {
+            let _ = Conn.close(move db)
+            fail e
+        }
+    }
+    HistoryDb { conn: db, incognito: incognito, path: dbpath }
+}
+
+// Provision (or repair) the clipboard layout under an existing
+// canonical managed parent and open its v1 history database.
+// subdir must be a direct child of parent. Failure after the
+// connection opens closes it and refuses.
+pub fn HistoryDb.open(parent: str, subdir: str) -> Result<HistoryDb, HistoryError> needs { SqliteSys, std.sys.Fs, std.os.Libc } {
+    try { .Ok(open_inner(parent, subdir)?) } catch { e => .Err(e) }
+}
+
+pub fn HistoryDb.incognito(db: HistoryDb) -> bool {
+    db.incognito
+}
+
+pub fn HistoryDb.close(move db: HistoryDb) -> Result<(), HistoryError> needs { SqliteSys } {
+    let HistoryDb { conn, incognito: _, path: _ } = move db
+    match move Conn.close(move conn) {
+        .Ok(()) => .Ok(())
+        .Err(_) => .Err(.Sql)
+    }
+}

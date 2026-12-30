@@ -93,15 +93,6 @@ priv fn check_col(col: u64) -> Result<i32, Error> {
     .Ok(col.to_i64().to_i32())
 }
 
-priv fn has_nul(bytes: [u8]) -> bool {
-    for b in bytes {
-        if b == 0u8 {
-            return true
-        }
-    }
-    false
-}
-
 // Canonical-path guard, before any resolve: the path must already be
 // absolute and lexically canonical (normalize equality only -- never
 // realpath here), and lstat (which never follows a component) must
@@ -113,22 +104,20 @@ priv fn has_nul(bytes: [u8]) -> bool {
 // callers must pass the canonical spelling (e.g. /private/var/...),
 // which the store reaches by canonicalizing its managed data dir
 // before joining the final history filename.
-priv fn guard_path(path: str) -> Result<(), Error> needs { std.sys.Fs } {
-    if path.is_empty() || !path.starts_with("/") {
+pub fn canonical_stat(path: str) -> Result<std.sys.Stat, Error> needs { std.sys.Fs } {
+    if path.is_empty() || !path.starts_with("/") || std.path.normalize(path) != path {
         return .Err(.Refused)
     }
-    if has_nul(std.bytes.of_str(path)) {
+    if path.contains("\0") {
         return .Err(.Usage)
-    }
-    if std.path.normalize(path) != path {
-        return .Err(.Refused)
     }
     // Every component is lstat-checked: SQLITE_OPEN_NOFOLLOW refuses a
     // filename containing any symbolic link, so an intermediate alias
     // (e.g. spelled /var/... instead of canonical /private/var/...)
-    // is refused here with the same policy, in one place.
+    // is refused here with the same policy, in one place. Callers
+    // check the final kind (File for databases, Dir for parents).
     let cur = ""
-    let final_kind = std.sys.FileKind.File
+    let final_stat: Option<std.sys.Stat> = .None
     for part in path.split("/") {
         if part.is_empty() {
             continue
@@ -141,30 +130,23 @@ priv fn guard_path(path: str) -> Result<(), Error> needs { std.sys.Fs } {
                 if st.kind == std.sys.FileKind.Symlink {
                     return .Err(.Refused)
                 }
-                final_kind = st.kind
+                final_stat = .Some(st)
             }
-            .Err(e) => {
-                let _ = e
-                return .Err(.Refused)
-            }
+            .Err(_) => return .Err(.Refused)
         }
     }
-    if final_kind != std.sys.FileKind.File {
-        return .Err(.Refused)
+    match move final_stat {
+        .Some(st) => .Ok(st)
+        .None => .Err(.Refused)
     }
-    .Ok(())
 }
 
-pub fn Conn.close_raw(move db: Conn) -> Result<(), Error> needs { SqliteSys } {
+pub fn Conn.close(move db: Conn) -> Result<(), Error> needs { SqliteSys } {
     let Conn { raw } = move db
     map_rc(SqliteSys.sqlite3_close_v2(raw), .Open)
 }
 
-pub fn Conn.close(move db: Conn) -> Result<(), Error> needs { SqliteSys } {
-    Conn.close_raw(move db)
-}
-
-priv fn exec_pragma(db: Conn, sql: str) -> Result<(), Error> needs { SqliteSys } {
+pub fn Conn.exec_one(db: Conn, sql: str) -> Result<(), Error> needs { SqliteSys } {
     let prep: Result<Stmt, Error> = try { .Ok(Conn.prepare(db, sql)?) } catch { e => .Err(e) }
     let st = match move prep {
         .Ok(s) => s
@@ -184,32 +166,63 @@ priv fn exec_pragma(db: Conn, sql: str) -> Result<(), Error> needs { SqliteSys }
     fin
 }
 
-priv fn verify_secure_delete(db: Conn) -> Result<(), Error> needs { SqliteSys } {
-    match exec_pragma(db, "PRAGMA secure_delete=ON") {
-        .Ok(()) => {}
-        .Err(e) => return .Err(e)
-    }
-    let prep: Result<Stmt, Error> = try { .Ok(Conn.prepare(db, "PRAGMA secure_delete")?) } catch { e => .Err(e) }
+// Exactly-one-row integer read: .None when the query returns no row,
+// .Read when it returns more than one row or a non-Int value (the
+// column type is checked, so TEXT '1' is never coerced by SQL).
+pub fn Conn.read_one_int(db: Conn, sql: str) -> Result<Option<i64>, Error> needs { SqliteSys } {
+    let prep: Result<Stmt, Error> = try { .Ok(Conn.prepare(db, sql)?) } catch { e => .Err(e) }
     let st = match move prep {
         .Ok(s) => s
         .Err(e) => return .Err(e)
     }
-    let stepped: Result<Step, Error> = try { .Ok(Stmt.step(st)?) } catch { e => .Err(e) }
-    let vres: Result<i64, Error> = match move stepped {
-        .Ok(.Row) => try { .Ok(Stmt.column_int(st, 0)?) } catch { e => .Err(e) }
-        .Ok(.Done) => .Err(.Open)
+    let first: Result<Step, Error> = try { .Ok(Stmt.step(st)?) } catch { e => .Err(e) }
+    let vres: Result<Option<i64>, Error> = match move first {
         .Err(e) => .Err(e)
-    }
-    let fin = Stmt.finalize(move st)
-    match move vres {
-        .Err(e) => return .Err(e)
-        .Ok(v) => {
-            if v != 1i64 {
-                return .Err(.Open)
+        .Ok(.Done) => .Ok(.None)
+        .Ok(.Row) => {
+            let tres: Result<ColType, Error> = try { .Ok(Stmt.column_type(st, 0)?) } catch { e => .Err(e) }
+            match move tres {
+                .Err(e) => .Err(e)
+                .Ok(.Int) => {
+                    let v: Result<i64, Error> = try { .Ok(Stmt.column_int(st, 0)?) } catch { e => .Err(e) }
+                    match move v {
+                        .Err(e) => .Err(e)
+                        .Ok(n) => {
+                            let second: Result<Step, Error> = try { .Ok(Stmt.step(st)?) } catch { e => .Err(e) }
+                            match move second {
+                                .Ok(.Done) => .Ok(.Some(n))
+                                .Ok(.Row) => .Err(.Read)
+                                .Err(e) => .Err(e)
+                            }
+                        }
+                    }
+                }
+                .Ok(_) => .Err(.Read)
             }
         }
     }
-    fin
+    let fin = Stmt.finalize(move st)
+    match move vres {
+        .Err(e) => .Err(e)
+        .Ok(v) => {
+            match move fin {
+                .Ok(()) => .Ok(v)
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+}
+
+priv fn verify_secure_delete(db: Conn) -> Result<(), Error> needs { SqliteSys } {
+    match Conn.exec_one(db, "PRAGMA secure_delete=ON") {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    match move Conn.read_one_int(db, "PRAGMA secure_delete") {
+        .Ok(.Some(1)) => .Ok(())
+        .Ok(_) => .Err(.Open)
+        .Err(e) => .Err(e)
+    }
 }
 
 // Open an existing database file read-write (never creates, no URI).
@@ -218,7 +231,10 @@ priv fn verify_secure_delete(db: Conn) -> Result<(), Error> needs { SqliteSys } 
 // symlink-final paths. secure_delete=ON is set and verified == 1 on
 // every open, before any data work; failure closes and refuses.
 pub fn Conn.open(path: str) -> Conn needs { SqliteSys, std.sys.Fs } fails { Error } {
-    let _ = guard_path(path)?
+    let st = canonical_stat(path)?
+    if st.kind != std.sys.FileKind.File {
+        fail Error.Refused
+    }
     let pb = std.bytes.of_str(path)
     pb.push(0u8)
     if pb.len() > 2147483647u64 {
@@ -236,7 +252,7 @@ pub fn Conn.open(path: str) -> Conn needs { SqliteSys, std.sys.Fs } fails { Erro
     match verify_secure_delete(db) {
         .Ok(()) => db
         .Err(e) => {
-            let _ = Conn.close_raw(move db)
+            let _ = Conn.close(move db)
             fail e
         }
     }
@@ -244,7 +260,7 @@ pub fn Conn.open(path: str) -> Conn needs { SqliteSys, std.sys.Fs } fails { Erro
 
 pub fn Conn.prepare(db: Conn, sql: str) -> Stmt needs { SqliteSys } fails { Error } {
     let bytes = std.bytes.of_str(sql)
-    if bytes.is_empty() || has_nul(bytes) || bytes.len() > 2147483647u64 {
+    if bytes.is_empty() || sql.contains("\0") || bytes.len() > 2147483647u64 {
         fail Error.Usage
     }
     let raw = 0u64
