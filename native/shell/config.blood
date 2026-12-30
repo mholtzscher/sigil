@@ -6,7 +6,8 @@ namespace sigil
 // TOML or a broken clipboard section fails closed for capture. Plugin
 // sections are preserved raw in sections for the schema consumers that own
 // their fields; only the enable switches, calendar reminder, clipboard
-// shape, switch-only plugins, updates and appearance are read here.
+// shape, switch-only plugins, updates and appearance are read here;
+// [plugins.github] is additionally decoded into typed settings below.
 
 pub struct UpdateSettings {
     pub channel: str
@@ -69,6 +70,44 @@ priv fn unreadable(reason: str) -> Config {
 
 pub fn Config.enabled(c: Config, id: str) -> bool {
     !c.disabled.contains(id)
+}
+
+/// The typed GitHub settings decoded on demand from the raw section
+/// preserved in sections (the one authority; no typed copy is stored),
+/// mirroring the Rust Option<Settings> field: .None when the section is
+/// absent or broken, .Some(decoded) when present and valid (missing
+/// fields take the schema defaults), regardless of the enable switch,
+/// which callers gate on with enabled(c, "github") as Rust does.
+pub fn Config.github_settings(c: Config) -> Option<sigil_github.Settings> {
+    if c.section_errors.lookup("github").is_some() {
+        return .None
+    }
+    match c.sections.get_cloned("github") {
+        .Some(v) => match table_entries(move v) {
+            .Some(es) => github_decode_entries(es)
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+// Decode one raw GitHub section through the plugin schema: entries
+// convert with sigil_store.from_toml_value (unconvertible values fail),
+// then Settings.from_values validates against settings_schema(). The
+// validation error is discarded here, never echoed or logged, so a bad
+// token cannot leak into a message.
+priv fn github_decode_entries(entries: [toml.Entry]) -> Option<sigil_github.Settings> {
+    let values: Map<str, sigil_core.settings.SettingValue> = Map.new<str, sigil_core.settings.SettingValue>()
+    for en in entries {
+        match sigil_store.from_toml_value(en.value.clone()) {
+            .Some(v) => values.insert(en.key.clone(), v)
+            .None => return .None
+        }
+    }
+    match sigil_github.Settings.from_values(values) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
 }
 
 pub fn Config.capture_enabled(c: Config, manifests: [sigil_core.launcher.Manifest]) -> bool {
@@ -280,6 +319,8 @@ priv fn Config.apply_plugins(mut c: Config, move v: toml.Value) {
             c.apply_switch_only(id, move settings)
         } else if id == "clipboard" {
             c.apply_clipboard(move settings)
+        } else if id == "github" {
+            c.apply_github(move settings)
         } else if is_plugin_id(id) {
             if is_table(settings) {
                 c.sections.insert(id.clone(), move settings)
@@ -350,6 +391,30 @@ priv fn Config.apply_calendar(mut c: Config, move settings: toml.Value) {
                         c.section_error("calendar", "[plugins.calendar] disabled: invalid type")
                         let _ = c.disabled.insert("calendar")
                     }
+                }
+            }
+        }
+    }
+}
+
+// GitHub decodes through its plugin schema at load: a broken section
+// disables GitHub only and records the fixed Rust marker message (no
+// values echoed), as with Apps, while the raw section stays preserved
+// in sections so intact values survive valid edits and the section
+// remains repairable. Siblings are never touched.
+priv fn Config.apply_github(mut c: Config, move settings: toml.Value) {
+    match table_entries(settings.clone()) {
+        .None => {
+            c.section_error("github", "[plugins.github] disabled: expected a table")
+            let _ = c.disabled.insert("github")
+        }
+        .Some(es) => {
+            c.sections.insert("github", move settings)
+            match github_decode_entries(es) {
+                .Some(_) => {}
+                .None => {
+                    c.section_error("github", "[plugins.github] disabled: Invalid GitHub settings. Check the token, organizations and refresh interval.")
+                    let _ = c.disabled.insert("github")
                 }
             }
         }
