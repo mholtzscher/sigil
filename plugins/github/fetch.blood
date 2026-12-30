@@ -1,4 +1,4 @@
-namespace sigil
+namespace sigil_github
 
 // One sequential GitHub refresh at a time. Loop state is a
 // GitHubJob: .Cancel at rest (blocking receive), .Run executes one
@@ -10,7 +10,7 @@ namespace sigil
 
 priv const GITHUB_USER_AGENT: str = "sigil/0.1.0"
 
-priv enum GitHubJob {
+pub enum GitHubJob {
     Run { host: sigil_core.launcher.Host, token: std.Redacted<str>, orgs: Vec<str> }
     Cancel
     Stop
@@ -19,12 +19,12 @@ priv enum GitHubJob {
 pub struct GitHubCompletion {
     pub host: sigil_core.launcher.Host
     pub viewer: Option<str>
-    pub result: Result<sigil_github.Snapshot, sigil_github.Error>
+    pub result: Result<Snapshot, Error>
 }
 
 // The next queued job, .Stop if the channel has closed, or None
 // when the queue is empty.
-priv fn github_interrupt(rx: std.sync.Channel<GitHubJob>) -> Option<GitHubJob> {
+priv fn interrupt(rx: std.sync.Channel<GitHubJob>) -> Option<GitHubJob> {
     match rx.try_recv() {
         .Ok(.Run { host, token, orgs }) => .Some(.Run { host: host, token: token, orgs: orgs })
         .Ok(.Cancel) => .Some(.Cancel)
@@ -38,23 +38,23 @@ priv fn github_interrupt(rx: std.sync.Channel<GitHubJob>) -> Option<GitHubJob> {
 // viewer is read before accept: a successful accept moves the
 // login into the snapshot, leaving viewer() None, while a later
 // failure must retain the authenticated viewer.
-priv fn github_run_once(rx: std.sync.Channel<GitHubJob>, out: std.sync.Sink<GitHubCompletion>, move job: GitHubJob) -> GitHubJob needs { sigil_https.Transport, std.sys.Clock } {
+priv fn run_once(rx: std.sync.Channel<GitHubJob>, out: std.sync.Sink<GitHubCompletion>, move job: GitHubJob) -> GitHubJob needs { sigil_https.Transport, std.sys.Clock } {
     match move job {
         .Cancel => .Cancel
         .Stop => .Stop
         .Run { host, token, orgs } => {
-            let refresh: sigil_github.Refresh = sigil_github.Refresh.start(orgs.clone())
+            let refresh: sigil_github.Refresh = Refresh.start(orgs.clone())
             loop {
-                if github_interrupt(rx) is .Some(next) {
+                if interrupt(rx) is .Some(next) {
                     return next
                 }
                 let .Some(op) = refresh.next() else { return .Cancel }
-                let reply = sigil_github.fetch(op, token, GITHUB_USER_AGENT)
-                if github_interrupt(rx) is .Some(next) {
+                let reply = fetch(op, token, GITHUB_USER_AGENT)
+                if interrupt(rx) is .Some(next) {
                     return next
                 }
                 let viewer: Option<str> = refresh.viewer()
-                let result: Result<sigil_github.Snapshot, sigil_github.Error> = match refresh.accept(move reply, wall_secs()) {
+                let result: Result<Snapshot, Error> = match refresh.accept(move reply, wall_secs()) {
                     .Ok(.None) => continue
                     .Ok(.Some(snapshot)) => .Ok(snapshot)
                     .Err(error) => .Err(error)
@@ -68,7 +68,7 @@ priv fn github_run_once(rx: std.sync.Channel<GitHubJob>, out: std.sync.Sink<GitH
     }
 }
 
-priv fn github_fetch_loop(rx: std.sync.Channel<GitHubJob>, out: std.sync.Sink<GitHubCompletion>) needs { sigil_https.Transport, std.sys.Clock } {
+pub fn fetch_loop(rx: std.sync.Channel<GitHubJob>, out: std.sync.Sink<GitHubCompletion>) needs { sigil_https.Transport, std.sys.Clock } {
     loop (job: GitHubJob = .Cancel) {
         match move job {
             .Stop => break ()
@@ -76,7 +76,12 @@ priv fn github_fetch_loop(rx: std.sync.Channel<GitHubJob>, out: std.sync.Sink<Gi
                 let received: GitHubJob = try { rx.recv()? } catch { std.sync.ChannelClosed {} => GitHubJob.Stop }
                 continue(received)
             }
-            .Run { host, token, orgs } => continue(github_run_once(rx, out, .Run { host: host, token: token, orgs: orgs }))
+            .Run { host, token, orgs } => continue(run_once(rx, out, .Run { host: host, token: token, orgs: orgs }))
         }
     }
+}
+
+priv fn wall_secs() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { 0u64 } else { (ns / 1000000000).to_u64() }
 }

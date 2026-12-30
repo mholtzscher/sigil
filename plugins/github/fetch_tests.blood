@@ -1,8 +1,15 @@
-namespace sigil
+namespace sigil_github
+
+priv fn fetch_host_pair(manifest: sigil_core.launcher.Manifest) -> Option<(sigil_core.launcher.Host, sigil_core.launcher.Host)> {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Ok(.Some(first)) = sigil_core.launcher.Registry.begin_start(mut reg, manifest, true) else { return .None }
+    let .Ok(.Some(second)) = sigil_core.launcher.Registry.replace(mut reg, manifest, true) else { return .None }
+    .Some((move first, move second))
+}
 
 // Fake sigil_https.Transport only: records requests, replies from a
 // scripted body queue, and can enqueue one typed GitHubJob during a
-// chosen call. Synchronous helper tests call github_run_once
+// chosen call. Synchronous helper tests call run_once
 // directly; fork tests run the real loop. The live test sends only
 // Stop, so no outbound request is ever made.
 
@@ -117,13 +124,13 @@ priv fn github_org_body(name: str) -> str {
 priv const GITHUB_PRS_BODY: str = "{\"data\":{\"reviewRequested\":{\"nodes\":[]},\"mine\":{\"nodes\":[]},\"assigned\":{\"nodes\":[]}}}"
 
 test "github fetch pages viewer repositories and publishes the snapshot" {
-    let .Some((first, _second)) = test_host_pair(sigil_github.manifest()) else { assert false; return }
+    let .Some((first, _second)) = fetch_host_pair(sigil_github.manifest()) else { assert false; return }
     let box = github_fake([github_viewer_body("ada"), github_repos_body(.Some("cur1"), ["ada/old"], 2u64), github_repos_body(.None, ["ada/new"], 3u64), GITHUB_PRS_BODY], 0u64, 0u64, .None)
     let layer_box = box.share()
     let (jobs, job_sink, inject_sink, out, out_sink) = github_channels()
     provide { FakeGitHubTransport(move layer_box, inject_sink), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed } {
         scope {
-            let worker = fork { github_fetch_loop(jobs, out_sink) }
+            let worker = fork { fetch_loop(jobs, out_sink) }
             let _s1: std.Result<(), std.sync.SendError<GitHubJob>> = job_sink.send(.Run { host: first.clone(), token: std.Redacted.new("token-one"), orgs: [] })
             match move github_fetch_recv(out) {
                 .Some(c) => {
@@ -158,18 +165,18 @@ test "github fetch pages viewer repositories and publishes the snapshot" {
 }
 
 test "github fetch replacement queued before the first operation makes no fetch for the first run" {
-    let .Some((first, second)) = test_host_pair(sigil_github.manifest()) else { assert false; return }
+    let .Some((first, second)) = fetch_host_pair(sigil_github.manifest()) else { assert false; return }
     let box = github_fake([github_viewer_body("bob"), github_repos_body(.None, ["bob/x"], 2u64), GITHUB_PRS_BODY], 0u64, 0u64, .None)
     let layer_box = box.share()
     let (jobs, job_sink, inject_sink, out, out_sink) = github_channels()
     let _q1: std.Result<(), std.sync.SendError<GitHubJob>> = job_sink.send(.Run { host: second.clone(), token: std.Redacted.new("token-two"), orgs: [] })
     provide { FakeGitHubTransport(move layer_box, inject_sink), std.sys.Clock.Fixed } {
-        let next: GitHubJob = github_run_once(jobs, out_sink, .Run { host: first.clone(), token: std.Redacted.new("token-one"), orgs: [] })
+        let next: GitHubJob = run_once(jobs, out_sink, .Run { host: first.clone(), token: std.Redacted.new("token-one"), orgs: [] })
         assert github_fetch_snapshot(box).calls == 0u64
         match move next {
             .Run { host: h, token: token, orgs: orgs } => {
                 assert h == second
-                let done: GitHubJob = github_run_once(jobs, out_sink, .Run { host: h, token: token, orgs: orgs })
+                let done: GitHubJob = run_once(jobs, out_sink, .Run { host: h, token: token, orgs: orgs })
                 match done {
                     .Cancel => {}
                     _ => assert false
@@ -199,21 +206,21 @@ test "github fetch replacement queued before the first operation makes no fetch 
 }
 
 test "github fetch cancel during a call abandons the run and sends no stale completion" {
-    let .Some((first, _second)) = test_host_pair(sigil_github.manifest()) else { assert false; return }
+    let .Some((first, _second)) = fetch_host_pair(sigil_github.manifest()) else { assert false; return }
     let box = github_fake([github_viewer_body("ada"), github_viewer_body("ada"), github_repos_body(.None, ["ada/x"], 2u64), GITHUB_PRS_BODY], 0u64, 1u64, .Some(.Cancel))
     let layer_box = box.share()
     let (jobs, job_sink, inject_sink, out, out_sink) = github_channels()
     provide { FakeGitHubTransport(move layer_box, inject_sink), std.sys.Clock.Fixed } {
         // The fake enqueues .Cancel during call 1; the helper drains
         // it right after the fetch, before accepting the reply.
-        let next: GitHubJob = github_run_once(jobs, out_sink, .Run { host: first.clone(), token: std.Redacted.new("token-one"), orgs: [] })
+        let next: GitHubJob = run_once(jobs, out_sink, .Run { host: first.clone(), token: std.Redacted.new("token-one"), orgs: [] })
         match next {
             .Cancel => {}
             _ => assert false
         }
         assert github_fetch_snapshot(box).calls == 1u64
         assert github_fetch_no_extra(out)
-        let done: GitHubJob = github_run_once(jobs, out_sink, .Run { host: first.clone(), token: std.Redacted.new("token-one"), orgs: [] })
+        let done: GitHubJob = run_once(jobs, out_sink, .Run { host: first.clone(), token: std.Redacted.new("token-one"), orgs: [] })
         match done {
             .Cancel => {}
             _ => assert false
@@ -238,7 +245,7 @@ test "github fetch cancel during a call abandons the run and sends no stale comp
 }
 
 test "github fetch replacement during a call discards the reply and fetches only the new run" {
-    let .Some((first, second)) = test_host_pair(sigil_github.manifest()) else { assert false; return }
+    let .Some((first, second)) = fetch_host_pair(sigil_github.manifest()) else { assert false; return }
     let injection: GitHubJob = .Run { host: second.clone(), token: std.Redacted.new("replacement-token"), orgs: ["globex"] }
     let box = github_fake([
         github_viewer_body("ada"),
@@ -252,7 +259,7 @@ test "github fetch replacement during a call discards the reply and fetches only
     let (jobs, job_sink, inject_sink, out, out_sink) = github_channels()
     provide { FakeGitHubTransport(move layer_box, inject_sink), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed } {
         scope {
-            let worker = fork { github_fetch_loop(jobs, out_sink) }
+            let worker = fork { fetch_loop(jobs, out_sink) }
             let _s1: std.Result<(), std.sync.SendError<GitHubJob>> = job_sink.send(.Run { host: first.clone(), token: std.Redacted.new("token-one"), orgs: [] })
             match move github_fetch_recv(out) {
                 .Some(c) => {
@@ -287,12 +294,12 @@ test "github fetch replacement during a call discards the reply and fetches only
 }
 
 test "github fetch stop during a call exits with no completion and no further calls" {
-    let .Some((first, _second)) = test_host_pair(sigil_github.manifest()) else { assert false; return }
+    let .Some((first, _second)) = fetch_host_pair(sigil_github.manifest()) else { assert false; return }
     let box = github_fake([github_viewer_body("ada"), github_repos_body(.None, ["ada/x"], 2u64), GITHUB_PRS_BODY], 0u64, 1u64, .Some(.Stop))
     let layer_box = box.share()
     let (jobs, job_sink, inject_sink, out, out_sink) = github_channels()
     provide { FakeGitHubTransport(move layer_box, inject_sink), std.sys.Clock.Fixed } {
-        let next: GitHubJob = github_run_once(jobs, out_sink, .Run { host: first.clone(), token: std.Redacted.new("token-one"), orgs: [] })
+        let next: GitHubJob = run_once(jobs, out_sink, .Run { host: first.clone(), token: std.Redacted.new("token-one"), orgs: [] })
         match next {
             .Stop => {}
             _ => assert false
@@ -306,12 +313,12 @@ test "github fetch stop during a call exits with no completion and no further ca
 }
 
 test "github fetch later failure retains the authenticated viewer" {
-    let .Some((first, _second)) = test_host_pair(sigil_github.manifest()) else { assert false; return }
+    let .Some((first, _second)) = fetch_host_pair(sigil_github.manifest()) else { assert false; return }
     let box = github_fake([github_viewer_body("ada")], 2u64, 0u64, .None)
     let layer_box = box.share()
     let (jobs, job_sink, inject_sink, out, out_sink) = github_channels()
     provide { FakeGitHubTransport(move layer_box, inject_sink), std.sys.Clock.Fixed } {
-        let next: GitHubJob = github_run_once(jobs, out_sink, .Run { host: first.clone(), token: std.Redacted.new("token-one"), orgs: ["acme"] })
+        let next: GitHubJob = run_once(jobs, out_sink, .Run { host: first.clone(), token: std.Redacted.new("token-one"), orgs: ["acme"] })
         match next {
             .Cancel => {}
             _ => assert false
@@ -339,7 +346,7 @@ test "github fetch loop with live transport stops without any request" {
     provide { http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed } {
         let (jobs, job_sink, inject_sink, out, out_sink) = github_channels()
         scope {
-            let worker = fork { provide { sigil_https.Transport.Live } { github_fetch_loop(jobs, out_sink) } }
+            let worker = fork { provide { sigil_https.Transport.Live } { fetch_loop(jobs, out_sink) } }
             let _stop: std.Result<(), std.sync.SendError<GitHubJob>> = job_sink.send(.Stop)
             std.tasks.Task.join_ok(move worker)
             assert github_fetch_no_extra(out)
