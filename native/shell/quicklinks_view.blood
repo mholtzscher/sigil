@@ -4,7 +4,9 @@ namespace sigil
 // confirm, and argument forms. The frame's Form layout is the only
 // owner of field values; QuicklinkView carries just the routing
 // state (revision/id/origin or parsed template) a later submit
-// needs. The session is borrowed in, never stored on Panel here.
+// needs. The installed session lives on Panel as prepared
+// QuicklinksUi (see below); quicklink_action still borrows its
+// session from the caller, who moves the UI out briefly.
 
 pub enum QuicklinkView {
     Manage
@@ -16,6 +18,57 @@ pub enum QuicklinkView {
 pub struct QuicklinkOpen {
     pub template: sigil_quicklinks.Template
     pub args: Vec<str>
+}
+
+// Installed Quicklinks UI: the live session plus its Manage
+// projection prepared once per catalog snapshot. Only
+// prepare_quicklinks builds it (the Jiff site); open/refresh
+// read the prepared screen directly and never re-parse.
+pub struct QuicklinksUi {
+    pub session: QuicklinksSession
+    pub manage: sigil_quicklinks.Manage
+}
+
+priv fn prepare_quicklinks(move session: QuicklinksSession) -> QuicklinksUi needs { sigil_quicklinks.Jiff } {
+    let manage: sigil_quicklinks.Manage = session.catalog.prepare_manage()
+    QuicklinksUi { session: session, manage: manage }
+}
+
+// Binds the exact session host/revision stamped on an accepted
+// root reply (generation matches, visible, no frames open).
+// An accepted reply with a missing or conflicting stamp, or
+// with a registration still pending, clears the prior binding
+// so stale rows from an earlier batch can never run under it;
+// only a rejected reply (generation mismatch, hidden, framed)
+// leaves the previous binding untouched.
+priv fn bind_quicklinks_root(mut s: Panel, move stamp: Option<(sigil_core.launcher.Host, u64)>, generation: u64) {
+    if generation != s.launcher.generation() || !s.launcher.visible() || !s.frames.is_empty() {
+        return
+    }
+    let bound: bool = false
+    let mut_host: Option<sigil_core.launcher.Host> = .None
+    match stamp {
+        .Some((host, revision)) => {
+            match s.quicklinks {
+                .Some(ui) => {
+                    if s.quicklinks_pending == 0u64 && ui.session.host == host && ui.session.catalog.revision == revision {
+                        bound = true
+                        mut_host = .Some(host)
+                    }
+                }
+                .None => {}
+            }
+            if bound {
+                match mut_host {
+                    .Some(h) => s.quicklinks_root = .Some((h, revision))
+                    .None => {}
+                }
+                return
+            }
+        }
+        .None => {}
+    }
+    s.quicklinks_root = .None
 }
 
 priv fn qlv_hud(mut s: Panel, message: str) {
@@ -33,36 +86,50 @@ priv fn qlv_push(mut s: Panel, host: sigil_core.launcher.Host, title: str, place
 
 /// Fresh visible clean-root entry: "create" pushes the editor,
 /// "manage" pushes the Manage list. Anything else is untouched.
-priv fn open_quicklinks(mut s: Panel, session: Option<QuicklinksSession>, command: str) -> bool needs { sigil_quicklinks.Jiff } {
-    let .Some(sess) = session else { return false }
-    if !s.launcher.visible() || !s.frames.is_empty() || sigil_core.launcher.Host.plugin(sess.host) != sigil_quicklinks.ID {
+priv fn open_quicklinks(mut s: Panel, command: str) -> bool {
+    if !s.launcher.visible() || !s.frames.is_empty() {
         return false
     }
-    match command {
-        "create" => qlv_push(mut s, sess.host, "Create Quicklink", "", .Form(sigil_quicklinks.editor_form(.None, sess.catalog.config_writable)), .Editor { revision: sess.catalog.revision, id: .None, origin: .Root })
-        "manage" => qlv_push(mut s, sess.host, "Manage Quicklinks", "Search quicklinks", sess.catalog.manage(""), .Manage)
-        _ => false
+    if s.quicklinks is .Some(ui) {
+        if sigil_core.launcher.Host.plugin(ui.session.host) != sigil_quicklinks.ID {
+            return false
+        }
+        match command {
+            "create" => return qlv_push(mut s, ui.session.host, "Create Quicklink", "", .Form(sigil_quicklinks.editor_form(.None, ui.session.catalog.config_writable)), .Editor { revision: ui.session.catalog.revision, id: .None, origin: .Root })
+            "manage" => {
+                let screen: sigil_core.launcher.Screen = ui.manage.screen("")
+                return qlv_push(mut s, ui.session.host, "Manage Quicklinks", "Search quicklinks", move screen, .Manage)
+            }
+            _ => return false
+        }
     }
+    false
 }
 
 /// Refreshes only a top Manage frame on the session host, with
 /// the raw launcher query as the Manage filter.
-priv fn refresh_quicklinks(mut s: Panel, session: Option<QuicklinksSession>) -> bool needs { sigil_quicklinks.Jiff } {
-    let .Some(sess) = session else { return false }
-    if !s.launcher.visible() || sigil_core.launcher.Host.plugin(sess.host) != sigil_quicklinks.ID {
+priv fn refresh_quicklinks(mut s: Panel) -> bool {
+    if !s.launcher.visible() {
         return false
     }
     let .Some(idx) = panel_top(s) else { return false }
-    if s.frames[idx].host != sess.host {
-        return false
-    }
     match s.frames[idx].quicklink {
         .Some(.Manage) => {}
         _ => return false
     }
-    let query: str = s.launcher.query()
-    let screen: sigil_core.launcher.Screen = sess.catalog.manage(query)
-    s.update_view(query, move screen, false)
+    if s.quicklinks is .Some(ui) {
+        if sigil_core.launcher.Host.plugin(ui.session.host) != sigil_quicklinks.ID {
+            return false
+        }
+        if s.frames[idx].host != ui.session.host {
+            return false
+        }
+        let query: str = s.launcher.query()
+        let screen: sigil_core.launcher.Screen = ui.manage.screen(query)
+        // Screen is owned; the borrowed UI view has ended.
+        return s.update_view(query, move screen, false)
+    }
+    false
 }
 
 // Direct expansion for the cases Rune expands without a form:
