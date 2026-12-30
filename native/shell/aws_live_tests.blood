@@ -1,0 +1,315 @@
+namespace sigil
+
+// Real-channel tests for the AWS live pump helpers: a stashed job
+// dispatched or failed on a closed send, completions routed
+// through the exact session gate (approval URI once, stale and
+// duplicate rejection, one actual AwsCommit request), and catalog
+// receipts arming success HUD only when committed. No OS, disk,
+// or network work: channels are std.sync in-process queues and
+// completions are hand-built. Sibling helpers aws_hosts,
+// aws_portal, aws_sample_catalog, aws_view_panel, and
+// aws_session_progress are reused.
+
+priv fn aws_live_catalog(env_count: u64) -> sigil_aws.Catalog {
+    let envs: Vec<sigil_aws.Environment> = []
+    for i in 0..env_count {
+        envs.push(sigil_aws.Environment { account_id: "10$i", account_name: "Prod$i", email_address: "", role_name: "Admin", multi_role: false })
+    }
+    sigil_aws.Catalog {
+        version: 1u32
+        start_url: "https://example.awsapps.com/start"
+        r#region: "us-east-1"
+        synced_at_unix: 1700000000i64
+        environments: envs
+    }
+}
+
+priv fn aws_live_stash_begin(mut s: Panel) {
+    let taken: Option<AwsSession> = s.aws.take()
+    match move taken {
+        .Some(sess) => {
+            s.aws_job = sess.begin()
+            s.aws = .Some(sess)
+        }
+        .None => {}
+    }
+}
+
+priv fn aws_live_snapshot(s: Panel) -> sigil_aws.SyncSnapshot {
+    match s.aws {
+        .Some(sess) => sess.snapshot.clone()
+        .None => {
+            assert false
+            sigil_aws.SyncSnapshot { phase: .Unconfigured, catalog: .None }
+        }
+    }
+}
+
+priv fn aws_live_closed_jobs() -> std.sync.Sink<AwsJob> {
+    let jobs: std.sync.Channel<AwsJob> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<AwsJob> = jobs.sink()
+    std.sync.Channel.release(move jobs)
+    sink
+}
+
+priv fn aws_live_closed_requests() -> std.sync.Sink<WorkerRequest> {
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    std.sync.Channel.release(move requests)
+    sink
+}
+
+test "aws_pump dispatches the stashed job once and reports running" {
+    provide { sigil_core.launcher.Nucleo } {
+        let .Some((first, _second)) = aws_hosts() else { assert false; return }
+        let panel: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .None)
+        assert !aws_running(panel)
+        let closed1: std.sync.Sink<AwsJob> = aws_live_closed_jobs()
+        assert !aws_pump(mut panel, closed1)
+        std.sync.Sink.release(move closed1)
+        aws_live_stash_begin(mut panel)
+        assert aws_running(panel)
+        let jobs: std.sync.Channel<AwsJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<AwsJob> = jobs.sink()
+        assert aws_pump(mut panel, job_sink)
+        assert panel.aws_job.is_none()
+        match jobs.try_recv() {
+            .Ok(.Run { host, id, portal }) => {
+                assert host == first
+                assert id == 1u64
+                assert portal == aws_portal()
+            }
+            _ => assert false
+        }
+        let closed2: std.sync.Sink<AwsJob> = aws_live_closed_jobs()
+        assert !aws_pump(mut panel, closed2)
+        std.sync.Sink.release(move closed2)
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.release(move jobs)
+    }
+}
+
+test "aws_pump on a closed channel fails the run preserving the catalog" {
+    provide { sigil_core.launcher.Nucleo } {
+        let .Some((first, _second)) = aws_hosts() else { assert false; return }
+        let sample: sigil_aws.Catalog = aws_sample_catalog(100i64)
+        let panel: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .Some(sample.clone()))
+        aws_live_stash_begin(mut panel)
+        let closed3: std.sync.Sink<AwsJob> = aws_live_closed_jobs()
+        assert aws_pump(mut panel, closed3)
+        std.sync.Sink.release(move closed3)
+        let sess: sigil_aws.SyncSnapshot = aws_live_snapshot(panel)
+        assert sess.phase == .Failed(.Network)
+        assert sess.catalog == .Some(sample)
+        assert !aws_running(panel)
+    }
+}
+
+test "aws_finish opens approval once and rejects stale and duplicate completions" {
+    provide { sigil_core.launcher.Nucleo } {
+        let .Some((first, second)) = aws_hosts() else { assert false; return }
+        let panel: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .None)
+        aws_live_stash_begin(mut panel)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let stale_host: AwsCompletion = aws_session_completion(second.clone(), 1u64, .Progress(.Waiting(aws_session_progress())))
+        let (handled0, uri0) = aws_finish(mut panel, request_sink, move stale_host)
+        assert !handled0
+        assert uri0.is_none()
+        let stale_id: AwsCompletion = aws_session_completion(first.clone(), 99u64, .Progress(.Waiting(aws_session_progress())))
+        let (handled0b, _) = aws_finish(mut panel, request_sink, move stale_id)
+        assert !handled0b
+        let waiting: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Progress(.Waiting(aws_session_progress())))
+        let (handled1, uri1) = aws_finish(mut panel, request_sink, move waiting)
+        assert handled1
+        assert uri1 == .Some("https://example.org/v?c=CODE1")
+        assert aws_live_snapshot(panel).phase == .WaitingForBrowser(aws_session_progress())
+        let waiting2: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Progress(.Waiting(aws_session_progress())))
+        let (handled2, uri2) = aws_finish(mut panel, request_sink, move waiting2)
+        assert !handled2
+        assert uri2.is_none()
+        let fetching: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Progress(.Fetching))
+        let (handled3, uri3) = aws_finish(mut panel, request_sink, move fetching)
+        assert handled3
+        assert uri3.is_none()
+        assert aws_live_snapshot(panel).phase == .Fetching
+        let fetching2: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Progress(.Fetching))
+        let (handled4, _) = aws_finish(mut panel, request_sink, move fetching2)
+        assert !handled4
+        match requests.try_recv() {
+            .Ok(_) => assert false
+            .Err(_) => {}
+        }
+        std.sync.Sink.release(move request_sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+
+test "aws_finish enqueues one actual AwsCommit and counts the expected reply" {
+    provide { sigil_core.launcher.Nucleo } {
+        let .Some((first, _second)) = aws_hosts() else { assert false; return }
+        let panel: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .None)
+        aws_live_stash_begin(mut panel)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let waiting: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Progress(.Waiting(aws_session_progress())))
+        let _w: (bool, Option<str>) = aws_finish(mut panel, request_sink, move waiting)
+        let fetching: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Progress(.Fetching))
+        let _f: (bool, Option<str>) = aws_finish(mut panel, request_sink, move fetching)
+        let catalog: sigil_aws.Catalog = aws_live_catalog(2u64)
+        let done: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Done(catalog.clone()))
+        let (handled, uri) = aws_finish(mut panel, request_sink, move done)
+        assert handled
+        assert uri.is_none()
+        assert panel.expected_replies == 1u64
+        match requests.try_recv() {
+            .Ok(.AwsCommit { host, portal, id, catalog: committed }) => {
+                assert host == first
+                assert portal == aws_portal()
+                assert id == 1u64
+                assert committed == catalog
+            }
+            _ => assert false
+        }
+        match requests.try_recv() {
+            .Ok(_) => assert false
+            .Err(_) => {}
+        }
+        let dup: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Done(catalog.clone()))
+        let (handled_dup, _) = aws_finish(mut panel, request_sink, move dup)
+        assert !handled_dup
+        assert panel.expected_replies == 1u64
+        std.sync.Sink.release(move request_sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+
+test "aws_finish on a closed request channel fails the commit preserving the catalog" {
+    provide { sigil_core.launcher.Nucleo } {
+        let .Some((first, _second)) = aws_hosts() else { assert false; return }
+        let sample: sigil_aws.Catalog = aws_sample_catalog(7i64)
+        let panel: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .Some(sample.clone()))
+        aws_live_stash_begin(mut panel)
+        let waiting: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Progress(.Waiting(aws_session_progress())))
+        let closed: std.sync.Sink<WorkerRequest> = aws_live_closed_requests()
+        let _w: (bool, Option<str>) = aws_finish(mut panel, closed, move waiting)
+        let fetching: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Progress(.Fetching))
+        let _f: (bool, Option<str>) = aws_finish(mut panel, closed, move fetching)
+        let done: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Done(aws_live_catalog(1u64)))
+        let (handled, _) = aws_finish(mut panel, closed, move done)
+        assert handled
+        assert panel.expected_replies == 0u64
+        std.sync.Sink.release(move closed)
+        let sess: sigil_aws.SyncSnapshot = aws_live_snapshot(panel)
+        assert sess.phase == .Failed(.CacheWrite)
+        assert sess.catalog == .Some(sample)
+        assert !aws_running(panel)
+    }
+}
+
+test "aws_finish failure completion preserves the catalog" {
+    provide { sigil_core.launcher.Nucleo } {
+        let .Some((first, _second)) = aws_hosts() else { assert false; return }
+        let sample: sigil_aws.Catalog = aws_sample_catalog(9i64)
+        let panel: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .Some(sample.clone()))
+        aws_live_stash_begin(mut panel)
+        let failed: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Failed(.Unauthorized))
+        let closed: std.sync.Sink<WorkerRequest> = aws_live_closed_requests()
+        let (handled, uri) = aws_finish(mut panel, closed, move failed)
+        assert handled
+        assert uri.is_none()
+        let sess: sigil_aws.SyncSnapshot = aws_live_snapshot(panel)
+        std.sync.Sink.release(move closed)
+        assert sess.phase == .Failed(.Unauthorized)
+        assert sess.catalog == .Some(sample)
+        assert !aws_running(panel)
+    }
+}
+
+test "apply_aws_receipt arms success HUD only when committed with singular and plural" {
+    provide { sigil_core.launcher.Nucleo } {
+        let .Some((first, _second)) = aws_hosts() else { assert false; return }
+        let panel: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .None)
+        aws_live_stash_begin(mut panel)
+        let waiting: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Progress(.Waiting(aws_session_progress())))
+        let closed: std.sync.Sink<WorkerRequest> = aws_live_closed_requests()
+        let _w: (bool, Option<str>) = aws_finish(mut panel, closed, move waiting)
+        let fetching: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Progress(.Fetching))
+        let _f: (bool, Option<str>) = aws_finish(mut panel, closed, move fetching)
+        std.sync.Sink.release(move closed)
+        let done1: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Done(aws_live_catalog(1u64)))
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let _d: (bool, Option<str>) = aws_finish(mut panel, request_sink, move done1)
+        assert panel.expected_replies == 1u64
+        assert panel.hud.is_none()
+        let committed: bool = apply_aws_receipt(mut panel, first.clone(), .Some(1u64), .Some(aws_live_catalog(1u64)), 5000u64)
+        assert committed
+        match panel.hud {
+            .Some(hud) => {
+                assert hud.message == "Synced 1 AWS environment"
+                assert hud.until_ns == 5000u64 + 1300000000u64
+                assert !hud.hide
+            }
+            .None => assert false
+        }
+        assert panel.pending.is_some()
+        assert panel.expected_replies == 1u64
+        assert aws_live_snapshot(panel).catalog == .Some(aws_live_catalog(1u64))
+        assert !aws_running(panel)
+        aws_live_stash_begin(mut panel)
+        let waiting2: AwsCompletion = aws_session_completion(first.clone(), 2u64, .Progress(.Waiting(aws_session_progress())))
+        let _w2: (bool, Option<str>) = aws_finish(mut panel, request_sink, move waiting2)
+        let fetching2: AwsCompletion = aws_session_completion(first.clone(), 2u64, .Progress(.Fetching))
+        let _f2: (bool, Option<str>) = aws_finish(mut panel, request_sink, move fetching2)
+        let done2: AwsCompletion = aws_session_completion(first.clone(), 2u64, .Done(aws_live_catalog(2u64)))
+        let _d2: (bool, Option<str>) = aws_finish(mut panel, request_sink, move done2)
+        panel.hud = .None
+        panel.pending = .None
+        let committed2: bool = apply_aws_receipt(mut panel, first.clone(), .Some(2u64), .Some(aws_live_catalog(2u64)), 9000u64)
+        assert committed2
+        match panel.hud {
+            .Some(hud) => assert hud.message == "Synced 2 AWS environments"
+            .None => assert false
+        }
+        assert panel.pending.is_some()
+        assert panel.expected_replies == 2u64
+        std.sync.Sink.release(move request_sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+
+test "apply_aws_receipt startup and failed-commit acks arm no success" {
+    provide { sigil_core.launcher.Nucleo } {
+        let .Some((first, second)) = aws_hosts() else { assert false; return }
+        let panel: Panel = aws_view_panel(first.clone(), .Some(aws_portal()), .None)
+        let started: bool = apply_aws_receipt(mut panel, first.clone(), .None, .Some(aws_sample_catalog(5i64)), 1000u64)
+        assert started
+        assert panel.hud.is_none()
+        assert panel.pending.is_some()
+        assert aws_live_snapshot(panel).catalog == .Some(aws_sample_catalog(5i64))
+        aws_live_stash_begin(mut panel)
+        let waiting: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Progress(.Waiting(aws_session_progress())))
+        let closed: std.sync.Sink<WorkerRequest> = aws_live_closed_requests()
+        let _w: (bool, Option<str>) = aws_finish(mut panel, closed, move waiting)
+        let fetching: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Progress(.Fetching))
+        let _f: (bool, Option<str>) = aws_finish(mut panel, closed, move fetching)
+        let done: AwsCompletion = aws_session_completion(first.clone(), 1u64, .Done(aws_live_catalog(1u64)))
+        let _d: (bool, Option<str>) = aws_finish(mut panel, closed, move done)
+        std.sync.Sink.release(move closed)
+        let failed_ack: bool = apply_aws_receipt(mut panel, first.clone(), .Some(1u64), .None, 2000u64)
+        assert !failed_ack
+        assert panel.hud.is_none()
+        let sess: sigil_aws.SyncSnapshot = aws_live_snapshot(panel)
+        assert sess.phase == .Failed(.CacheWrite)
+        assert sess.catalog == .Some(aws_sample_catalog(5i64))
+        let stale: bool = apply_aws_receipt(mut panel, second.clone(), .Some(1u64), .Some(aws_live_catalog(1u64)), 3000u64)
+        assert !stale
+        assert panel.hud.is_none()
+        let stale_id: bool = apply_aws_receipt(mut panel, first.clone(), .Some(99u64), .Some(aws_live_catalog(1u64)), 4000u64)
+        assert !stale_id
+        assert panel.hud.is_none()
+        assert aws_live_snapshot(panel).phase == .Failed(.CacheWrite)
+        assert aws_live_snapshot(panel).catalog == .Some(aws_sample_catalog(5i64))
+    }
+}
