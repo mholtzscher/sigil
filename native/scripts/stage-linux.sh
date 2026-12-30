@@ -202,7 +202,9 @@ grep -q "RELEASE_BUILD: bool = true" "$WORK/native/shell/build_identity.blood" \
   || fail "generated identity is not a release build"
 mkdir -p "$WORK/home"
 : > "$WORK/home/.sigil-fixture"
-ACTUAL_VERSION=$(env -i PATH="$PATH" HOME="$WORK/home" "$BIN" --version)
+# LD_BIND_NOW eagerly resolves unversioned GLib/GIO symbols (no version
+# nodes to ceiling-check) against the staging host: Debian 12 in CI.
+ACTUAL_VERSION=$(env -i PATH="$PATH" HOME="$WORK/home" LD_BIND_NOW=1 "$BIN" --version)
 [ "$ACTUAL_VERSION" = "sigil $EXPECTED_VERSION" ] \
   || fail "version identity mismatch: got [$ACTUAL_VERSION], want [sigil $EXPECTED_VERSION]"
 VERSION=$EXPECTED_VERSION
