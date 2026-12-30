@@ -133,3 +133,129 @@ test "browse_pending: missing start directory under a marked home falls back to 
         }
     }
 }
+
+priv fn sb_panel_with_browse() -> Panel {
+    let panel: Panel = Panel.new()
+    panel.preferences = .Some(sb_prefs())
+    panel
+}
+
+test "live_browse_pending queues a chosen intent on the Edit FIFO and drains once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-live-browse-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = sb_marked_home(std.r#test.TempDir.path(td))?
+        provide { ui.desktop.Host.Memory, std.sys.Env.Test } {
+            fixture_use_home(home)
+            let chosen: str = std.path.join(home, ".ssh/id_ed25519")
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([chosen.clone()]))
+            let s: Panel = sb_panel_with_browse()
+            assert live_browse_pending(mut s)
+            assert s.desktop_requests.len() == 1u64
+            match s.desktop_requests[0u64] {
+                .Edit(intent) => assert intent == EditIntent.PluginField { plugin: "devtools", key: "ssh_key_path", revision: 2u64 }
+                _ => assert false
+            }
+            match s.preferences {
+                .Some(p) => {
+                    assert p.plugin_browse.is_none()
+                    assert sb_draft_text(p) == chosen
+                    assert p.error.is_none()
+                }
+                .None => assert false
+            }
+            assert !live_browse_pending(mut s)
+            assert s.desktop_requests.len() == 1u64
+            assert ui.desktop.MemoryDesktopCtrl.open_calls().len() == 1u64
+        }
+    }
+}
+
+test "live_browse_pending cancel and unavailable drain with no queued edit and no save" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-live-browse-cancel-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = sb_marked_home(std.r#test.TempDir.path(td))?
+        provide { ui.desktop.Host.Memory, std.sys.Env.Test } {
+            fixture_use_home(home)
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.None)
+            let s: Panel = sb_panel_with_browse()
+            assert live_browse_pending(mut s)
+            assert s.desktop_requests.is_empty()
+            match s.preferences {
+                .Some(p) => {
+                    assert p.plugin_browse.is_none()
+                    assert sb_draft_text(p) == "~/.ssh/id_ed25519"
+                    assert p.error.is_none()
+                    match p.config.devtools() {
+                        .Some(st) => assert st.ssh_key_path == "~/.ssh/id_ed25519"
+                        .None => assert false
+                    }
+                }
+                .None => assert false
+            }
+            ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Unsupported))
+            let s2: Panel = sb_panel_with_browse()
+            assert live_browse_pending(mut s2)
+            assert s2.desktop_requests.is_empty()
+            match s2.preferences {
+                .Some(p) => assert p.error == .Some(FieldError { key: "devtools.ssh_key_path", message: "The file picker is unavailable. Type the path instead." })
+                .None => assert false
+            }
+        }
+    }
+}
+
+test "live_browse_pending idle turns never pull prefs or open the picker" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-live-idle-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = sb_marked_home(std.r#test.TempDir.path(td))?
+        provide { ui.desktop.Host.Memory, std.sys.Env.Test } {
+            fixture_use_home(home)
+            let bare: Panel = Panel.new()
+            assert !live_browse_pending(mut bare)
+            assert bare.preferences.is_none()
+            assert bare.desktop_requests.is_empty()
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.None)
+            let s: Panel = sb_panel_with_browse()
+            assert live_browse_pending(mut s)
+            assert ui.desktop.MemoryDesktopCtrl.open_calls().len() == 1u64
+            assert !live_browse_pending(mut s)
+            assert ui.desktop.MemoryDesktopCtrl.open_calls().len() == 1u64
+            assert s.desktop_requests.is_empty()
+            match s.preferences {
+                .Some(p) => {
+                    assert p.plugin_browse.is_none()
+                    assert sb_draft_text(p) == "~/.ssh/id_ed25519"
+                }
+                .None => assert false
+            }
+        }
+    }
+}
+
+test "live_browse_pending yields to a queued CloseSettings and queues nothing behind it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-live-close-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = sb_marked_home(std.r#test.TempDir.path(td))?
+        provide { ui.desktop.Host.Memory, std.sys.Env.Test } {
+            fixture_use_home(home)
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([std.path.join(home, ".ssh/id_ed25519")]))
+            let s: Panel = sb_panel_with_browse()
+            s.desktop_requests.push(.CloseSettings)
+            assert !live_browse_pending(mut s)
+            assert ui.desktop.MemoryDesktopCtrl.open_calls().is_empty()
+            assert s.desktop_requests.len() == 1u64
+            match s.desktop_requests[0u64] {
+                .CloseSettings => {}
+                _ => assert false
+            }
+            match s.preferences {
+                .Some(p) => assert p.plugin_browse.is_some()
+                .None => assert false
+            }
+        }
+    }
+}

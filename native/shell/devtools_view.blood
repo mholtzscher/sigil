@@ -3,6 +3,10 @@ namespace sigil
 pub struct DevtoolsFrame {
     pub tool: sigil_devtools.Tool
     pub previews: Map<str, sigil_devtools.Preview>
+    // One-shot automatic clipboard read intent: the query
+    // revision captured right after open. Taken by the queue
+    // helper on its first pass, whatever the outcome.
+    pub read_ticket: Option<u64> = .None
 }
 
 priv const DEVTOOLS_PLACEHOLDER: str = "Type or paste input…"
@@ -29,9 +33,9 @@ priv fn devtools_split(move proj: sigil_devtools.Projection) -> (sigil_core.laun
     (proj.screen, proj.previews)
 }
 
-priv fn devtools_store(mut s: Panel, tool: sigil_devtools.Tool, move previews: Map<str, sigil_devtools.Preview>) -> bool {
+priv fn devtools_store(mut s: Panel, tool: sigil_devtools.Tool, move previews: Map<str, sigil_devtools.Preview>, read_ticket: Option<u64>) -> bool {
     let .Some(idx) = panel_top(s) else { return false }
-    s.frames[idx].devtools = .Some(DevtoolsFrame { tool: tool, previews: move previews })
+    s.frames[idx].devtools = .Some(DevtoolsFrame { tool: tool, previews: move previews, read_ticket: read_ticket })
     true
 }
 
@@ -60,23 +64,87 @@ priv fn sync_devtools_preview(mut s: Panel) -> bool {
 /// is a separate flow). The view starts empty; the caller's
 /// one clipboard read may still arrive afterwards through
 /// deliver_devtools_clipboard with the post-open ticket.
-priv fn open_devtools(mut s: Panel, host: sigil_core.launcher.Host, tool: sigil_devtools.Tool) -> bool needs { sigil_devtools.Chrono, std.sys.Clock } {
+priv fn open_devtools(mut s: Panel, host: sigil_core.launcher.Host, tool: sigil_devtools.Tool) -> bool {
     if tool == .Message || !s.launcher.visible() || !s.frames.is_empty() {
         return false
     }
     if sigil_core.launcher.Host.plugin(host) != sigil_devtools.ID {
         return false
     }
-    let proj: sigil_devtools.Projection = sigil_devtools.project_query(tool, "", 0u64)
+    let proj: sigil_devtools.Projection = sigil_devtools.project_result(.Ok([]), 0u64)
     let (screen, previews) = devtools_split(move proj)
     if !s.push_view(host, sigil_devtools.Tool.title(tool), DEVTOOLS_PLACEHOLDER, "", move screen, true) {
         return false
     }
-    if !devtools_store(mut s, tool, move previews) {
+    if !devtools_store(mut s, tool, move previews, .Some(s.query_rev)) {
         return false
     }
     let _synced: bool = sync_devtools_preview(mut s)
     true
+}
+
+/// The one guarded DevTools command open shared by the
+/// global hotkey route and root activation: the command
+/// must name a live tool that the desired settings have
+/// enabled, registration must be settled (nothing pending),
+/// and the exact host must be installed. A global press can
+/// arrive before any root reply binds devtools_root, so the
+/// bound stamp is not required here; only root dispatch
+/// (a later slice) checks it. Message never opens here.
+priv fn devtools_open_command(mut s: Panel, command: str) -> bool {
+    let .Some(tool) = sigil_devtools.Tool.from_id(command) else { return false }
+    if tool == .Message {
+        return false
+    }
+    let .Some(settings) = s.devtools_desired else { return false }
+    if !settings.enabled(tool) {
+        return false
+    }
+    let .Some(host) = s.devtools_host.clone() else { return false }
+    if s.devtools_pending != 0u64 {
+        return false
+    }
+    open_devtools(mut s, host, tool)
+}
+
+/// Queue the frame's one automatic clipboard read, if its
+/// intent is still armed: takes the intent exactly once
+/// (even when the send then fails, so it never retries),
+/// and sends only from the visible exact installed
+/// host/frame while the query revision still equals the
+/// post-open ticket and the query is still empty (an edit
+/// back to empty has moved the revision and consumes the
+/// intent without reading). No bound root stamp is
+/// required: a global open may precede any root reply.
+/// A zero clipboard revision reads nothing. Counts the
+/// expected reply only when the try_send succeeds.
+priv fn devtools_queue_clipboard_read(mut s: Panel, sink: std.sync.Sink<WorkerRequest>) -> bool needs { sigil_host.Capture } {
+    let .Some(idx) = devtools_top(s) else { return false }
+    let .Some(host) = s.devtools_host.clone() else { return false }
+    if s.devtools_pending != 0u64 || s.frames[idx].host != host {
+        return false
+    }
+    let taken: Option<DevtoolsFrame> = std.mem.replace(mut s.frames[idx].devtools, .None)
+    let .Some(slot) = taken else { return false }
+    let ticket: Option<u64> = slot.read_ticket
+    slot.read_ticket = .None
+    let frame_id: u64 = s.frames[idx].id
+    s.frames[idx].devtools = .Some(slot)
+    let .Some(ticket) = ticket else { return false }
+    if s.query_rev != ticket || !s.launcher.query().is_empty() {
+        return false
+    }
+    let clipboard_revision: u64 = sigil_host.Capture.revision()
+    if clipboard_revision == 0u64 {
+        return false
+    }
+    match sink.try_send(.DevtoolsRead { host: host, frame: frame_id, ticket: ticket, clipboard_revision: clipboard_revision }) {
+        .Ok(()) => {
+            s.expected_replies += 1u64
+            true
+        }
+        .Err(_) => false
+    }
 }
 
 /// Projects the committed launcher query synchronously for
@@ -88,8 +156,10 @@ priv fn open_devtools(mut s: Panel, host: sigil_core.launcher.Host, tool: sigil_
 priv fn refresh_devtools(mut s: Panel) -> bool needs { sigil_devtools.Chrono, std.sys.Clock } {
     let .Some(idx) = devtools_top(s) else { return false }
     let tool: sigil_devtools.Tool = .Message
+    let ticket: Option<u64> = .None
     if s.frames[idx].devtools is .Some(slot) {
         tool = slot.tool
+        ticket = slot.read_ticket
     } else {
         return false
     }
@@ -99,7 +169,7 @@ priv fn refresh_devtools(mut s: Panel) -> bool needs { sigil_devtools.Chrono, st
     if !s.update_view(query, move screen, true) {
         return false
     }
-    if !devtools_store(mut s, tool, move previews) {
+    if !devtools_store(mut s, tool, move previews, ticket) {
         return false
     }
     let _synced: bool = sync_devtools_preview(mut s)
@@ -119,8 +189,10 @@ priv fn deliver_devtools_clipboard(mut s: Panel, host: sigil_core.launcher.Host,
         return false
     }
     let tool: sigil_devtools.Tool = .Message
+    let slot_ticket: Option<u64> = .None
     if s.frames[idx].devtools is .Some(slot) {
         tool = slot.tool
+        slot_ticket = slot.read_ticket
     } else {
         std.text.zeroize(mut raw)
         return false
@@ -139,7 +211,7 @@ priv fn deliver_devtools_clipboard(mut s: Panel, host: sigil_core.launcher.Host,
             if !s.update_view(insert.query, move screen, true) {
                 return false
             }
-            if !devtools_store(mut s, tool, move previews) {
+            if !devtools_store(mut s, tool, move previews, slot_ticket) {
                 return false
             }
             if mode is .Bar {

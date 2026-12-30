@@ -191,3 +191,240 @@ test "devtools root stamp binds only accepted exact replies" {
     devtools_bind_root(mut panel, .None, gen)
     assert panel.devtools_root.is_none()
 }
+
+priv layer DvxCapture: sigil_host.Capture {
+    fn revision() -> u64 {
+        41u64
+    }
+    fn frontmost_bundle() -> str {
+        ""
+    }
+    fn read(_revision: u64) -> Option<sigil_core.launcher.Clip> {
+        .None
+    }
+}
+
+priv fn dvx_openable_panel(host: sigil_core.launcher.Host) -> Panel {
+    let s: Panel = Panel.new()
+    let _shown: Option<sigil_core.launcher.SearchRequest> = s.launcher.show()
+    s.devtools_desired = .Some(sigil_devtools.Settings.default())
+    s.devtools_host = .Some(host.clone())
+    s.devtools_root = .Some(host.clone())
+    s
+}
+
+test "devtools global route defers while pending and replays on final ack" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, sigil_core.launcher.Nucleo, DvxCapture } {
+        let .Some((host, _other)) = dvx_hosts() else { assert false; return }
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        panel.devtools_desired = .Some(sigil_devtools.Settings.default())
+        panel.devtools_pending = 1u64
+        ag_bind(mut panel, 42u32, "devtools", "json")
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+        assert route_provider_global(mut panel, 42u32, mut cmds)
+        match panel.provider_global_pending {
+            .Some(ticket) => {
+                assert ticket.provider == .Devtools
+                assert ticket.id == 42u32
+            }
+            .None => assert false
+        }
+        assert replay_provider_global(mut panel, mut r, .Devtools) == false
+        assert panel.provider_global_pending.is_some()
+        assert panel.frames.is_empty()
+        panel.devtools_pending = 0u64
+        panel.devtools_host = .Some(host.clone())
+        assert replay_provider_global(mut panel, mut r, .Devtools)
+        assert panel.provider_global_pending.is_none()
+        assert panel.frames.len() == 1u64
+        match panel.frames[0u64].devtools {
+            .Some(slot) => assert slot.tool == .Json,
+            .None => assert false
+        }
+        assert replay_provider_global(mut panel, mut r, .Devtools) == false
+    }
+}
+
+test "devtools global replay rejects stale revision rebind and drops on disable or failure" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, sigil_core.launcher.Nucleo, DvxCapture } {
+        let .Some((host, _other)) = dvx_hosts() else { assert false; return }
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let stale: Panel = dvx_openable_panel(host)
+        ag_bind(mut stale, 42u32, "devtools", "json")
+        stale.provider_global_pending = .Some(ProviderGlobalPending { provider: .Devtools, id: 42u32, generation: stale.launcher.generation(), revision: stale.query_rev + 1u64 })
+        assert replay_provider_global(mut stale, mut r, .Devtools) == false
+        assert stale.provider_global_pending.is_none()
+        assert stale.frames.is_empty()
+        let rebound: Panel = dvx_openable_panel(host)
+        ag_bind(mut rebound, 42u32, "github", "repos")
+        rebound.provider_global_pending = .Some(ProviderGlobalPending { provider: .Devtools, id: 42u32, generation: rebound.launcher.generation(), revision: rebound.query_rev })
+        assert replay_provider_global(mut rebound, mut r, .Devtools) == false
+        assert rebound.provider_global_pending.is_none()
+        assert rebound.frames.is_empty()
+        let disabling: Panel = dvx_openable_panel(host)
+        disabling.devtools_desired = .None
+        disabling.devtools_pending = 1u64
+        disabling.provider_global_pending = .Some(ProviderGlobalPending { provider: .Devtools, id: 42u32, generation: disabling.launcher.generation(), revision: disabling.query_rev })
+        let (_di, _ds) = apply_devtools_ack(mut disabling, mut r, .None, false)
+        assert disabling.provider_global_pending.is_none()
+        let failing: Panel = dvx_openable_panel(host)
+        failing.devtools_pending = 1u64
+        failing.provider_global_pending = .Some(ProviderGlobalPending { provider: .Devtools, id: 42u32, generation: failing.launcher.generation(), revision: failing.query_rev })
+        let (_fi, fs) = apply_devtools_ack(mut failing, mut r, .Some(host.clone()), true)
+        assert fs
+        assert failing.provider_global_pending.is_none()
+        assert failing.devtools_desired.is_none()
+    }
+}
+
+test "devtools open command guards enabled installed exact bound slot" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, sigil_core.launcher.Nucleo, DvxCapture } {
+        let .Some((host, _other)) = dvx_hosts() else { assert false; return }
+        let ok_panel: Panel = dvx_openable_panel(host)
+        assert devtools_open_command(mut ok_panel, "json")
+        assert ok_panel.frames.len() == 1u64
+        let off: Panel = dvx_openable_panel(host)
+        off.devtools_desired = .None
+        assert devtools_open_command(mut off, "json") == false
+        assert off.frames.is_empty()
+        let tool_off: Panel = dvx_openable_panel(host)
+        let toggled: sigil_devtools.Settings = sigil_devtools.Settings.default()
+        toggled.jwt = false
+        tool_off.devtools_desired = .Some(toggled)
+        assert devtools_open_command(mut tool_off, "jwt") == false
+        assert devtools_open_command(mut tool_off, "json")
+        let pending: Panel = dvx_openable_panel(host)
+        pending.devtools_pending = 1u64
+        assert devtools_open_command(mut pending, "json") == false
+        let unbound: Panel = dvx_openable_panel(host)
+        unbound.devtools_root = .None
+        assert devtools_open_command(mut unbound, "json")
+        assert unbound.frames.len() == 1u64
+        let misc: Panel = dvx_openable_panel(host)
+        assert devtools_open_command(mut misc, "message") == false
+        assert devtools_open_command(mut misc, "bogus") == false
+        assert devtools_open_command(mut misc, "uuid") == false
+        assert misc.frames.is_empty()
+    }
+}
+
+test "devtools clipboard queue is one-shot exact and edit aware" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, DvxCapture } {
+        let .Some((host, _other)) = dvx_hosts() else { assert false; return }
+        let panel: Panel = dvx_openable_panel(host)
+        assert devtools_open_command(mut panel, "json")
+        let ticket0: u64 = panel.query_rev
+        match panel.frames[0u64].devtools {
+            .Some(slot) => assert slot.read_ticket == .Some(ticket0),
+            .None => assert false
+        }
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        panel.devtools_root = .None
+        let before: u64 = panel.expected_replies
+        assert devtools_queue_clipboard_read(mut panel, sink)
+        assert panel.expected_replies == before + 1u64
+        match try requests.recv() {
+            .Ok(.DevtoolsRead { host: h, frame, ticket, clipboard_revision }) => {
+                assert h == host
+                assert frame == panel.frames[0u64].id
+                assert ticket == ticket0
+                assert clipboard_revision == 41u64
+            }
+            _ => assert false
+        }
+        assert devtools_queue_clipboard_read(mut panel, sink) == false
+        assert panel.expected_replies == before + 1u64
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+        let edited: Panel = dvx_openable_panel(host)
+        assert devtools_open_command(mut edited, "case")
+        edited.query_rev += 1u64
+        let requests2: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink2: std.sync.Sink<WorkerRequest> = requests2.sink()
+        assert devtools_queue_clipboard_read(mut edited, sink2) == false
+        match requests2.try_recv() {
+            .Err(std.sync.TryRecvError.Empty) => {}
+            _ => assert false
+        }
+        assert devtools_queue_clipboard_read(mut edited, sink2) == false
+        std.sync.Sink.release(move sink2)
+        std.sync.Channel.release(move requests2)
+        let failed: Panel = dvx_openable_panel(host)
+        assert devtools_open_command(mut failed, "case")
+        let dead: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let dead_sink: std.sync.Sink<WorkerRequest> = dead.sink()
+        std.sync.Channel.release(move dead)
+        let before2: u64 = failed.expected_replies
+        assert devtools_queue_clipboard_read(mut failed, dead_sink) == false
+        assert failed.expected_replies == before2
+        let requests3: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink3: std.sync.Sink<WorkerRequest> = requests3.sink()
+        assert devtools_queue_clipboard_read(mut failed, sink3) == false
+        match requests3.try_recv() {
+            .Err(std.sync.TryRecvError.Empty) => {}
+            _ => assert false
+        }
+        std.sync.Sink.release(move sink3)
+        std.sync.Channel.release(move requests3)
+        std.sync.Sink.release(move dead_sink)
+    }
+}
+
+priv layer DvxCaptureZero: sigil_host.Capture {
+    fn revision() -> u64 {
+        0u64
+    }
+    fn frontmost_bundle() -> str {
+        ""
+    }
+    fn read(_revision: u64) -> Option<sigil_core.launcher.Clip> {
+        .None
+    }
+}
+
+test "devtools stale or unsupported global press leaves the current view alone" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, sigil_core.launcher.Nucleo, DvxCapture } {
+        let .Some((host, _other)) = dvx_hosts() else { assert false; return }
+        let panel: Panel = dvx_openable_panel(host)
+        panel.devtools_root = .None
+        assert devtools_open_command(mut panel, "json")
+        let gen_before: u64 = panel.action_generation
+        assert open_provider_fresh(mut panel, .Devtools, "message") == false
+        assert open_provider_fresh(mut panel, .Devtools, "bogus") == false
+        assert panel.frames.len() == 1u64
+        assert panel.action_generation == gen_before
+        assert panel.launcher.visible()
+        match panel.frames[0u64].devtools {
+            .Some(slot) => assert slot.tool == .Json,
+            .None => assert false
+        }
+    }
+}
+
+test "devtools clipboard queue with zero revision reads nothing and burns the intent" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, DvxCaptureZero } {
+        let .Some((host, _other)) = dvx_hosts() else { assert false; return }
+        let panel: Panel = dvx_openable_panel(host)
+        panel.devtools_root = .None
+        assert devtools_open_command(mut panel, "json")
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let before: u64 = panel.expected_replies
+        assert devtools_queue_clipboard_read(mut panel, sink) == false
+        assert panel.expected_replies == before
+        match requests.try_recv() {
+            .Err(std.sync.TryRecvError.Empty) => {}
+            _ => assert false
+        }
+        assert devtools_queue_clipboard_read(mut panel, sink) == false
+        assert panel.expected_replies == before
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+}
