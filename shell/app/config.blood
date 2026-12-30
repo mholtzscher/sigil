@@ -1,0 +1,260 @@
+namespace sigil
+
+// Shell configuration, mirroring shell/src/config.rs parse/load and the
+// shortcut conflict check of shell/src/settings/store.rs. Sections decode
+// independently: one bad section never erases its siblings, and invalid
+// TOML or a broken clipboard section fails closed for capture. Plugin
+// sections are preserved raw in sections for the schema consumers that own
+// their fields; only the enable switches, calendar reminder, clipboard
+// shape, switch-only plugins, updates and appearance are read here;
+// [plugins.github], [plugins.aws] and [plugins.gif] are additionally
+// decoded into typed settings below, and [plugins.emoji] decodes its
+// skin_tone into emoji_tone. [plugins.scripts] likewise decodes its
+// extra_dirs on demand via Config.scripts, and [plugins.devtools] /
+// [plugins.clipboard] likewise via Config.devtools / Config.clipboard.
+// [plugins.quicklinks] links decode on
+// demand via Config.quicklinks (quicklinks_config.blood), with no
+// typed copy stored.
+
+pub struct UpdateSettings {
+    pub channel: str
+    pub check: bool
+}
+
+pub fn UpdateSettings.default() -> UpdateSettings {
+    UpdateSettings { channel: "stable", check: true }
+}
+
+pub struct Config {
+    pub path: Option<str>
+    pub hotkey: str
+    pub hotkeys: Map<str, str>
+    pub updates: UpdateSettings
+    pub appearance: Appearance
+    pub disabled: Set<str>
+    pub sections: Map<str, toml.Value>
+    pub plugin_ids: Vec<str>
+    pub section_errors: Map<str, str>
+    pub errors: Vec<str>
+    pub calendar_reminder_seconds: Option<u64>
+    pub emoji_tone: sigil_emoji.SkinTone
+    capture_off: bool
+}
+
+pub fn Config.default() -> Config {
+    let disabled: Set<str> = Set.new<str>()
+    disabled.insert("calendar")
+    Config {
+        path: .None
+        hotkey: "alt+space"
+        hotkeys: Map.new<str, str>()
+        updates: UpdateSettings.default()
+        appearance: Appearance.default()
+        disabled: disabled
+        sections: Map.new<str, toml.Value>()
+        plugin_ids: []
+        section_errors: Map.new<str, str>()
+        errors: []
+        calendar_reminder_seconds: .Some(60u64)
+        emoji_tone: sigil_emoji.SkinTone.Default
+        capture_off: false
+    }
+}
+
+/// The requested switch as parsed, for settings toggles: a broken
+/// provider section changes nothing here (Rune shows Enabled ON),
+/// while an explicit enabled=false or a malformed switch is off.
+pub fn Config.switch_on(c: Config, id: str) -> bool {
+    !c.disabled.contains(id)
+}
+
+/// The effective runtime gate: the requested switch plus, for
+/// provider sections, a clean decode (a broken section never runs).
+pub fn Config.enabled(c: Config, id: str) -> bool {
+    if c.disabled.contains(id) {
+        return false
+    }
+    match id {
+        "github" | "aws" | "gif" | "emoji" | "quicklinks" | "scripts" | "clipboard" | "devtools" => c.section_errors.lookup(id).is_none()
+        _ => true
+    }
+}
+
+/// Typed provider settings decoded on demand from the raw section
+/// in sections (no typed copy stored): default when absent, decoded
+/// when valid, .None only when broken. Callers gate on the enable
+/// switch with enabled(c, id). Absent yields an empty entry list,
+/// whose from_values result is each plugin's default.
+pub fn Config.section_entries(c: Config, id: str) -> Option<Vec<toml.Entry>> {
+    if c.section_errors.lookup(id).is_some() {
+        return .None
+    }
+    match c.sections.get_cloned(id) {
+        .Some(v) => table_entries(move v)
+        .None => .Some([])
+    }
+}
+
+pub fn Config.github_settings(c: Config) -> Option<sigil_github.Settings> {
+    match c.section_entries("github") {
+        .Some(es) => github_decode_entries(es)
+        .None => .None
+    }
+}
+
+pub fn Config.aws_settings(c: Config) -> Option<sigil_aws.Settings> {
+    match c.section_entries("aws") {
+        .Some(es) => aws_decode_entries(es)
+        .None => .None
+    }
+}
+
+pub fn Config.gif_settings(c: Config) -> Option<sigil_gif.Settings> {
+    match c.section_entries("gif") {
+        .Some(es) => gif_decode_entries(es).ok()
+        .None => .None
+    }
+}
+
+pub fn Config.scripts(c: Config) -> Option<sigil_scripts.Settings> {
+    match c.section_entries("scripts") {
+        .Some(es) => scripts_decode_entries(es)
+        .None => .None
+    }
+}
+
+pub fn Config.devtools(c: Config) -> Option<sigil_devtools.Settings> {
+    match c.section_entries("devtools") {
+        .Some(es) => devtools_decode_entries(es)
+        .None => .None
+    }
+}
+
+pub fn Config.clipboard(c: Config) -> Option<sigil_clipboard.Settings> {
+    match c.section_entries("clipboard") {
+        .Some(es) => clipboard_decode_entries(es)
+        .None => .None
+    }
+}
+
+/// On-demand from the raw section (no typed copy stored):
+/// .Some([]) when absent, .None when broken.
+pub fn Config.quicklinks(c: Config) -> Option<Vec<sigil_quicklinks.LinkSpec>> {
+    match c.section_entries("quicklinks") {
+        .Some(es) => quicklinks_decode(es)
+        .None => .None
+    }
+}
+
+pub fn Config.capture_enabled(c: Config, manifests: [sigil_core.launcher.Manifest]) -> bool {
+    if c.capture_off || !c.enabled("clipboard") {
+        return false
+    }
+    for m in manifests {
+        for t in m.subscriptions {
+            match t {
+                sigil_core.launcher.Topic.Clipboard => return true
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Rejects plugin sections that are not approved ids (the schema
+/// list above), plus [plugins.sigil] always. Calendar is approved
+/// only on macOS, matching the Rune desktop plugin set. Accepted
+/// ids pass even before their plugin manifests arrive; the drain
+/// makes each rejection land exactly once per load.
+pub fn Config.validate_plugins(mut c: Config) {
+    let ids: Vec<str> = std.mem.take(mut c.plugin_ids)
+    for id in ids {
+        let known: bool = id != "sigil" && is_plugin_id(id) && (id != "calendar" || std.os.macos())
+        if !known {
+            c.errors.push("Unknown plugin: [plugins.$id]")
+        }
+    }
+}
+
+/// One effective shortcut row for display and conflict checks: the main
+/// toggle first ("hotkey"), then every manifest command with its override
+/// or default spec ("" when disabled or unset). Disabled plugin commands
+/// stay listed so conflict checks see them, as in Rust.
+pub struct ShortcutRecord {
+    pub key: str
+    pub title: str
+    pub owner: Option<sigil_core.launcher.CommandRef>
+    pub spec: str
+}
+
+pub fn Config.effective(c: Config, manifests: [sigil_core.launcher.Manifest]) -> Vec<ShortcutRecord> {
+    let out: Vec<ShortcutRecord> = []
+    out.push(ShortcutRecord { key: "hotkey", title: "Show Sigil", owner: .None, spec: c.hotkey.clone() })
+    for m in manifests {
+        for cmd in m.commands {
+            let key: str = ""
+            key.push(m.id)
+            key.push(".")
+            key.push(cmd.id)
+            let spec: str = match c.hotkeys.lookup(key) {
+                .Some(s) => s.clone()
+                .None => match cmd.default_hotkey {
+                    .Some(d) => d.clone()
+                    .None => ""
+                }
+            }
+            out.push(ShortcutRecord {
+                key: key
+                title: cmd.title.clone()
+                owner: .Some(sigil_core.launcher.CommandRef { plugin: m.id.clone(), command: cmd.id.clone() })
+                spec: spec
+            })
+        }
+    }
+    out
+}
+
+/// The active registration subset: main first, then every effective
+/// command whose spec parses, as Rust desired()/bindings() computed it.
+pub fn Config.desired(c: Config, manifests: [sigil_core.launcher.Manifest]) -> Vec<DesiredBinding> {
+    let out: Vec<DesiredBinding> = []
+    for rec in c.effective(manifests) {
+        let active: bool = match rec.owner {
+            .Some(cmdref) => c.enabled(cmdref.plugin)
+            .None => true
+        }
+        if !active {
+            continue
+        }
+        match Shortcut.parse(rec.spec) {
+            .Some(s) => out.push(DesiredBinding { owner: rec.owner.clone(), shortcut: s })
+            .None => {}
+        }
+    }
+    out
+}
+
+/// The settings save gate for one shortcut edit, mirroring store.rs
+/// check_shortcut over the effective records (main included).
+pub fn Config.check_shortcut(c: Config, manifests: [sigil_core.launcher.Manifest], key: str, value: str) -> Result<(), str> {
+    if key == "hotkey" && value.is_empty() {
+        return .Err("The Sigil shortcut is required.")
+    }
+    if value.is_empty() {
+        return .Ok(())
+    }
+    let want: Shortcut = match Shortcut.parse(value) {
+        .Some(s) => s
+        .None => return .Err("Invalid shortcut")
+    }
+    if !want.require_modifier() {
+        return .Err("Include a modifier key or choose a function key")
+    }
+    for rec in c.effective(manifests) {
+        if rec.key != key && Shortcut.conflicts(rec.spec, value) {
+            let title: str = rec.title.clone()
+            return .Err("Already used by $title. Choose another shortcut.")
+        }
+    }
+    .Ok(())
+}

@@ -1,0 +1,253 @@
+namespace sigil
+
+// Wrapped rows as scalar ranges in the whole text; '[start, end)'
+// never contains '\n', soft breaks are zero-width. Rows are
+// offsets only. Plain rows prefer the latest fitting whitespace
+// break, then grapheme splits; secure rows wrap scalar bullets.
+
+@derive(Copy, Eq)
+pub struct EditorRow {
+    pub start: u64
+    pub end: u64
+    pub byte_start: u64
+    pub byte_end: u64
+    pub line: u64
+}
+
+// Grapheme width by first scalar: 2 wide (CJK/fullwidth/emoji),
+// 0 control/combining, else 1; tab = full stop (layout uses the
+// next multiple of 8).
+priv fn editor_grapheme_units(cp: u32) -> u64 {
+    if cp == 9u32 {
+        return 8u64
+    }
+    if cp < 0x20u32 || (cp >= 0x7fu32 && cp < 0xa0u32) {
+        return 0u64
+    }
+    if (cp >= 0x300u32 && cp <= 0x36fu32) || (cp >= 0x1ab0u32 && cp <= 0x1affu32)
+        || (cp >= 0x1dc0u32 && cp <= 0x1dffu32) || (cp >= 0x20d0u32 && cp <= 0x20ffu32)
+        || (cp >= 0xfe00u32 && cp <= 0xfe0fu32) || (cp >= 0xfe20u32 && cp <= 0xfe2fu32)
+        || cp == 0x200cu32 || cp == 0x200du32 || cp == 0xfeffu32 {
+        return 0u64
+    }
+    if (cp >= 0x1100u32 && cp <= 0x115fu32) || (cp >= 0x2329u32 && cp <= 0x232au32)
+        || (cp >= 0x2e80u32 && cp <= 0x303eu32) || (cp >= 0x3040u32 && cp <= 0xa4c6u32)
+        || (cp >= 0xac00u32 && cp <= 0xd7a3u32) || (cp >= 0xf900u32 && cp <= 0xfaffu32)
+        || (cp >= 0xfe10u32 && cp <= 0xfe19u32) || (cp >= 0xfe30u32 && cp <= 0xfe6fu32)
+        || (cp >= 0xff00u32 && cp <= 0xff60u32) || (cp >= 0xffe0u32 && cp <= 0xffe6u32)
+        || (cp >= 0x2190u32 && cp <= 0x21ffu32) || (cp >= 0x2300u32 && cp <= 0x23ffu32)
+        || (cp >= 0x2600u32 && cp <= 0x26ffu32) || (cp >= 0x2700u32 && cp <= 0x27bfu32)
+        || (cp >= 0x2900u32 && cp <= 0x297fu32) || (cp >= 0x2b00u32 && cp <= 0x2bffu32)
+        || (cp >= 0x1f000u32 && cp <= 0x1faffu32) || (cp >= 0x20000u32 && cp <= 0x2fffdu32)
+        || (cp >= 0x30000u32 && cp <= 0x3fffdu32) {
+        return 2u64
+    }
+    1u64
+}
+
+priv fn editor_cluster_scalars(text: str, lo: u64, hi: u64) -> u64 {
+    let at: u64 = lo
+    let n: u64 = 0u64
+    while at < hi && at < text.len() {
+        let step: u64 = std.text.decode_char(text, at).len
+        if step == 0u64 {
+            break
+        }
+        at += step
+        n += 1u64
+    }
+    n
+}
+
+// One forward pass, budget clamped to >= 1. Plain: on overflow
+// break after the latest consumed whitespace whose row prefix
+// holds non-whitespace (tracked offsets, no rescan), else at the
+// grapheme. Secure: 1 unit per scalar bullet, content unmeasured.
+priv fn editor_layout(text: str, max_units: u64, secure: bool) -> Vec<EditorRow> {
+    let budget: u64 = if max_units == 0u64 { 1u64 } else { max_units }
+    let bytes: Vec<u8> = if secure { [] } else { std.bytes.of_str(text) }
+    let len: u64 = text.len()
+    let rows: Vec<EditorRow> = []
+    let line: u64 = 0u64
+    let row_start: u64 = 0u64
+    let row_bytes: u64 = 0u64
+    let row_units: u64 = 0u64
+    let row_nonws: bool = false
+    let cand_ok: bool = false
+    let cand_end_s: u64 = 0u64
+    let cand_end_b: u64 = 0u64
+    let cand_units: u64 = 0u64
+    let after_nonws: bool = false
+    let scalars: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < len {
+        let decoded: std.text.Decoded = std.text.decode_char(text, pos)
+        let cp: u32 = decoded.c
+        if cp == 10u32 {
+            rows.push(EditorRow { start: row_start, end: scalars, byte_start: row_bytes, byte_end: pos, line: line })
+            line += 1u64
+            pos += 1u64
+            scalars += 1u64
+            row_start = scalars
+            row_bytes = pos
+            row_units = 0u64
+            row_nonws = false
+            cand_ok = false
+            after_nonws = false
+            continue
+        }
+        if secure {
+            if scalars > row_start && row_units + 1u64 > budget {
+                rows.push(EditorRow { start: row_start, end: scalars, byte_start: row_bytes, byte_end: pos, line: line })
+                row_start = scalars
+                row_bytes = pos
+                row_units = 0u64
+            }
+            row_units += 1u64
+            scalars += 1u64
+            pos += decoded.len
+            continue
+        }
+        let after_first: u64 = pos + decoded.len
+        let cr_before_lf: bool = cp == 13u32 && pos + 1u64 < len && text.byte(pos + 1u64) == 10u8
+        let stepped: u64 = if cr_before_lf { after_first } else { ui.edit_step(bytes.view_of(), 0, len, pos, true, .Grapheme) }
+        let next: u64 = if stepped <= pos { after_first } else if stepped > len { len } else { stepped }
+        let cluster_n: u64 = editor_cluster_scalars(text, pos, next)
+        let is_ws: bool = cp == 32u32 || cp == 9u32
+        let w: u64 = if cp == 9u32 { 8u64 - row_units % 8u64 } else { editor_grapheme_units(cp) }
+        while scalars > row_start && row_units + w > budget {
+            if cand_ok && cand_end_s > row_start && cand_end_s < scalars {
+                rows.push(EditorRow { start: row_start, end: cand_end_s, byte_start: row_bytes, byte_end: cand_end_b, line: line })
+                row_units = row_units - cand_units
+                row_start = cand_end_s
+                row_bytes = cand_end_b
+                row_nonws = after_nonws
+            } else {
+                rows.push(EditorRow { start: row_start, end: scalars, byte_start: row_bytes, byte_end: pos, line: line })
+                row_start = scalars
+                row_bytes = pos
+                row_units = 0u64
+                row_nonws = false
+            }
+            cand_ok = false
+            after_nonws = false
+            if cp == 9u32 {
+                w = 8u64 - row_units % 8u64
+            }
+        }
+        row_units += w
+        if is_ws {
+            if row_nonws {
+                cand_end_s = scalars + cluster_n
+                cand_end_b = next
+                cand_units = row_units
+                cand_ok = true
+                after_nonws = false
+            }
+        } else {
+            row_nonws = true
+            if cand_ok {
+                after_nonws = true
+            }
+        }
+        scalars += cluster_n
+        pos = next
+    }
+    rows.push(EditorRow { start: row_start, end: scalars, byte_start: row_bytes, byte_end: pos, line: line })
+    rows
+}
+
+// Plain grapheme-wrapped rows at an explicit unit budget.
+priv fn editor_rows(text: str, max_units: u64) -> Vec<EditorRow> {
+    editor_layout(text, max_units, false)
+}
+
+// Query editor: preview_rect(width, 560).w minus pane 8*2, editor
+// pad 10*2, field pad 2*2, border 2, one 8pt caret cell; 8pt/mono cell.
+pub fn query_rows(text: str, width: f32, secure: bool) -> Vec<EditorRow> {
+    let avail: f32 = (preview_rect(width, 560.0).w - 50.0).max(0.0)
+    editor_layout(text, (avail / 8.0).to_u64(), secure)
+}
+
+// Form: width minus form-fields 26*2, line-field 13*2, border 2; 15pt/unit.
+pub fn form_rows(text: str, width: f32, secure: bool) -> Vec<EditorRow> {
+    let avail: f32 = (width - 80.0).max(0.0)
+    editor_layout(text, (avail / 15.0).to_u64(), secure)
+}
+
+// Row holding a scalar caret: last row with start <= caret.
+pub fn editor_row_at(rows: [EditorRow], caret: u64) -> u64 {
+    let found: u64 = 0u64
+    for i in 0..rows.len() {
+        if rows[i].start <= caret {
+            found = i
+        }
+    }
+    found
+}
+
+// Drawn row text: plain slice, or offset-counted bullets.
+pub fn editor_row_shown(text: str, row: EditorRow, secure: bool) -> str {
+    if secure {
+        if row.end > row.start { mask_text(row.end - row.start) } else { mask_text(0u64) }
+    } else {
+        if row.byte_start > row.byte_end || row.byte_end > text.len() {
+            ""
+        } else {
+            text[row.byte_start..row.byte_end].clone()
+        }
+    }
+}
+
+// Vertical caret target in the adjacent row, column clamped.
+// `focused` is the caret's actual row (a caret at a short soft
+// row's end moves one row, not two). A target clamped to a soft
+// row's end lands on its last grapheme (secure: last bullet),
+// never on the following row. Plain targets snap to graphemes.
+priv fn editor_vertical(text: str, rows: [EditorRow], focused: u64, caret: u64, down: bool, secure: bool) -> u64 {
+    if rows.is_empty() {
+        return caret
+    }
+    let f: u64 = if focused < rows.len() { focused } else { rows.len() - 1u64 }
+    let row: EditorRow = rows[f]
+    let row_len: u64 = if row.end > row.start { row.end - row.start } else { 0u64 }
+    let col: u64 = if caret > row.start { std.num.min(caret - row.start, row_len) } else { 0u64 }
+    let t: u64 = if down {
+        if f + 1u64 < rows.len() { f + 1u64 } else { f }
+    } else {
+        if f > 0u64 { f - 1u64 } else { f }
+    }
+    let target: EditorRow = rows[t]
+    let t_len: u64 = if target.end > target.start { target.end - target.start } else { 0u64 }
+    let want: u64 = target.start + std.num.min(col, t_len)
+    let soft_end: bool = want == target.end && t_len > 0u64 && t + 1u64 < rows.len() && rows[t + 1u64].start == target.end
+    if secure {
+        return if soft_end { target.end - 1u64 } else { want }
+    }
+    if want <= target.start {
+        return want
+    }
+    let bytes = std.bytes.of_str(text)
+    let base: u64 = target.byte_start
+    let span: u64 = if target.byte_end > base { target.byte_end - base } else { 0u64 }
+    let boundary: u64 = target.start
+    let last_start: u64 = target.start
+    let scalars: u64 = target.start
+    let pos: u64 = base
+    while pos < base + span {
+        let rel: u64 = ui.edit_step(bytes.view_of(), base, span, pos - base, true, .Grapheme)
+        let next: u64 = if base + rel <= pos { pos + std.text.decode_char(text, pos).len } else { base + rel }
+        if next > base + span {
+            next = base + span
+        }
+        let cstart: u64 = scalars
+        scalars += editor_cluster_scalars(text, pos, next)
+        if scalars > want {
+            return boundary
+        }
+        last_start = cstart
+        boundary = scalars
+        pos = next
+    }
+    if soft_end { last_start } else { boundary }
+}

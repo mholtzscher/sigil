@@ -1,0 +1,81 @@
+namespace sigil
+// GIF disk jobs executed on the worker thread behind the exact-host gate.
+
+pub enum GifDiskJob {
+    Prepare { budget: u64, candidate: Option<str> }
+    Record { item: sigil_gif.GifItem }
+    Lookup { item: sigil_gif.GifItem, id: u64 }
+    Store { item: sigil_gif.GifItem, id: u64, bytes: Vec<u8>, budget: u64 }
+}
+
+@derive(Eq)
+pub enum GifDiskResult {
+    Prepared { recent: Vec<sigil_gif.GifItem>, customer_id: Option<str> }
+    Recorded { recent: Vec<sigil_gif.GifItem> }
+    Clip { id: u64, clip: sigil_core.launcher.Clip, recent: Vec<sigil_gif.GifItem> }
+    Miss { id: u64 }
+    Failed { id: u64 }
+    Stale
+}
+
+// One GIF disk job on the worker thread, gated on the exact current
+// host before any disk access: a stale host is one Stale ack and no
+// disk touch. Successful clip creation records Recent and returns
+// the latest list with the clip; a failed store records nothing.
+priv fn gif_disk_result(reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host, move job: GifDiskJob) -> GifDiskResult needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if !provider_current(reg, .Gif, host) {
+        return .Stale
+    }
+    match move job {
+        .Prepare { budget, candidate } => {
+            match gif_files() {
+                .Some(files) => {
+                    let _ok: bool = files.enforce_budget(budget)
+                    let customer_id: Option<str> = match candidate {
+                        .Some(candidate) => files.ensure_customer_id(candidate),
+                        .None => files.load_customer_id(),
+                    }
+                    .Prepared { recent: files.load_recent(), customer_id: customer_id }
+                }
+                .None => .Prepared { recent: [], customer_id: .None }
+            }
+        }
+        .Record { item } => {
+            match gif_files() {
+                .Some(files) => {
+                    let _ok: bool = files.record_recent(item)
+                    .Recorded { recent: files.load_recent() }
+                }
+                .None => .Recorded { recent: [] }
+            }
+        }
+        .Lookup { item, id } => {
+            match gif_files() {
+                .Some(files) => {
+                    match files.cached_clip(item) {
+                        .Some(clip) => {
+                            let _ok: bool = files.record_recent(item)
+                            .Clip { id: id, clip: clip, recent: files.load_recent() }
+                        }
+                        .None => .Miss { id: id }
+                    }
+                }
+                .None => .Miss { id: id }
+            }
+        }
+        .Store { item, id, bytes, budget } => {
+            match gif_files() {
+                .Some(files) => {
+                    match files.store_gif(item, move bytes, budget) {
+                        .Some(clip) => {
+                            let _ok: bool = files.record_recent(item)
+                            .Clip { id: id, clip: clip, recent: files.load_recent() }
+                        }
+                        .None => .Failed { id: id }
+                    }
+                }
+                .None => .Failed { id: id }
+            }
+        }
+    }
+}

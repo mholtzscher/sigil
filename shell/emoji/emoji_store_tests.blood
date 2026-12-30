@@ -1,0 +1,142 @@
+namespace sigil
+
+// Synthetic TempDir tests for the emoji store: catalog asset
+// gates, recent round trip at 0600 with re-tone and dedup, and
+// symlinked profile writes. HOME always points at a TempDir and
+// assets are a synthetic emoji.json under it; no real profile,
+// user data, generated asset, or network is touched.
+
+priv fn emoji_mode_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    (st.mode & 4095u16).to_u64()
+}
+
+priv fn emoji_set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn emoji_sample_text() -> str {
+    let rows: Vec<sigil_emoji.Entry> = [
+        sigil_emoji.Entry { group: 0u64, shortcodes: ["fire"], variants: [sigil_emoji.Glyph { glyph: "🔥", name: "fire" }] }
+        sigil_emoji.Entry {
+            group: 1u64
+            shortcodes: ["+1", "thumbsup"]
+            variants: [
+                sigil_emoji.Glyph { glyph: "👍", name: "thumbs up" }
+                sigil_emoji.Glyph { glyph: "👍🏻", name: "thumbs up: light skin tone" }
+                sigil_emoji.Glyph { glyph: "👍🏼", name: "thumbs up: medium-light skin tone" }
+                sigil_emoji.Glyph { glyph: "👍🏽", name: "thumbs up: medium skin tone" }
+                sigil_emoji.Glyph { glyph: "👍🏾", name: "thumbs up: medium-dark skin tone" }
+                sigil_emoji.Glyph { glyph: "👍🏿", name: "thumbs up: dark skin tone" }
+            ]
+        }
+    ]
+    std.json.encode(rows)
+}
+
+priv fn emoji_keys_of(items: [sigil_core.launcher.Item]) -> Vec<str> {
+    let keys: Vec<str> = []
+    for item in items {
+        keys.push(item.id.key.clone())
+    }
+    keys
+}
+
+test "emoji catalog needs an absolute asset with a valid regular emoji.json" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-emoji-assets")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        let assets: str = std.path.join(home, "assets")
+        assert emoji_catalog(assets, .Dark).is_none()
+        std.sys.Fs.make_dir_all(assets)?
+        assert emoji_catalog(assets, .Dark).is_none()
+        std.sys.write_text(std.path.join(assets, "emoji.json"), "not json")?
+        assert emoji_catalog(assets, .Dark).is_none()
+        std.sys.write_text(std.path.join(assets, "emoji.json"), "[]")?
+        assert emoji_catalog(assets, .Dark).is_none()
+        std.sys.write_text(std.path.join(assets, "emoji.json"), emoji_sample_text())?
+        assert emoji_catalog("relative/assets", .Dark).is_none()
+        assert emoji_catalog("", .Dark).is_none()
+        let .Some(dark) = emoji_catalog(assets, .Dark) else { assert false }
+        assert emoji_keys_of(dark.results("thumbs", 8u64).view_of()) == ["👍🏿"]
+        let .Some(light) = emoji_catalog(assets, .Light) else { assert false }
+        assert emoji_keys_of(light.results("thumbs", 8u64).view_of()) == ["👍🏻"]
+        let real: str = std.path.join(home, "real.json")
+        std.sys.write_text(real, emoji_sample_text())?
+        std.sys.Fs.remove(std.path.join(assets, "emoji.json"))?
+        std.sys.Fs.symlink(real, std.path.join(assets, "emoji.json"))?
+        assert emoji_catalog(assets, .Dark).is_none()
+    }
+}
+
+test "emoji recent round trips at 0600, retones and dedups, malformed reads empty" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-emoji-recent")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        let assets: str = std.path.join(home, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+        std.sys.write_text(std.path.join(assets, "emoji.json"), emoji_sample_text())?
+        let .Some(dark) = emoji_catalog(assets, .Dark) else { assert false }
+        assert emoji_recent(dark) == Vec<str>.new()
+        assert !save_emoji_recent(["🔥"])
+        assert !std.sys.Fs.exists(fixture_data_first(home))?
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        fixture_use_home(home)
+        assert emoji_recent(dark) == Vec<str>.new()
+        assert save_emoji_recent(["👍🏻", "🔥", "👍", "nope", "🔥"])
+        let recent_path: str = std.path.join(std.path.join(fixture_data_dir(home), "emoji"), "recent.json")
+        assert emoji_mode_of(recent_path)? == 384u64
+        let expected: Vec<str> = ["👍🏻", "🔥", "👍", "nope", "🔥"]
+        assert std.sys.Fs.read_text(recent_path)? == std.json.encode(expected)
+        assert emoji_recent(dark) == ["👍🏿", "🔥"]
+        let .Some(light) = emoji_catalog(assets, .Light) else { assert false }
+        assert emoji_recent(light) == ["👍🏻", "🔥"]
+        emoji_set_mode(recent_path, 436u32)?
+        assert emoji_mode_of(recent_path)? == 436u64
+        assert save_emoji_recent(["🔥"])
+        assert emoji_mode_of(recent_path)? == 384u64
+        assert emoji_recent(dark) == ["🔥"]
+        std.sys.write_text(recent_path, "not json")?
+        assert emoji_recent(dark) == Vec<str>.new()
+        std.sys.write_text(recent_path, "[42]")?
+        assert emoji_recent(dark) == Vec<str>.new()
+    }
+}
+
+test "emoji recent save refuses symlinked profile entries and touches nothing" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-emoji-symlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        let assets: str = std.path.join(home, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+        std.sys.write_text(std.path.join(assets, "emoji.json"), emoji_sample_text())?
+        let .Some(dark) = emoji_catalog(assets, .Dark) else { assert false }
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        fixture_use_home(home)
+        assert save_emoji_recent(["🔥"])
+        let data: str = fixture_data_dir(home)
+        let dir: str = std.path.join(data, "emoji")
+        let path: str = std.path.join(dir, "recent.json")
+        let victim: str = std.path.join(home, "victim.json")
+        std.sys.write_text(victim, "victim")?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink(victim, path)?
+        assert !save_emoji_recent(["🚒"])
+        assert std.sys.Fs.read_text(victim)? == "victim"
+        assert emoji_recent(dark) == Vec<str>.new()
+        let target: str = std.path.join(home, "target")
+        std.sys.Fs.make_dir_all(target)?
+        std.sys.write_text(std.path.join(target, "recent.json"), "victim")?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.remove(dir)?
+        std.sys.Fs.symlink(target, dir)?
+        assert !save_emoji_recent(["🚒"])
+        assert std.sys.Fs.read_text(std.path.join(target, "recent.json"))? == "victim"
+        assert emoji_recent(dark) == Vec<str>.new()
+    }
+}

@@ -1,0 +1,231 @@
+namespace sigil
+
+// Launcher list rows: row icons/content and the results list with preview split.
+
+priv fn draw_letter_tile(title: str, letter_st: ui.StyleId, mut v: ui.View<Msg>) {
+    let tile_st = v.style(ui.Style { bg: .Some(badge_color(title)), radius: 8.0 })
+    v.col("tile", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: tile_st }) { mut v =>
+        v.label_styled(badge_letter(title), letter_st)
+    }
+}
+
+priv fn draw_file_glyph(path: str, title: str, letter_st: ui.StyleId, mut v: ui.View<Msg>) {
+    if path.contains("/fixtures/") {
+        draw_letter_tile(title, letter_st, mut v)
+        return
+    }
+    v.icon("app", path.clone(), ui.Size { w: 28.0, h: 28.0 }, ui.IconSpec { kind: ui.IconKind.File, tint: ui.IconTint.Native {} })
+}
+
+priv fn draw_icon_backing(theme: Theme, is_sel: bool, side: f32, mut v: ui.View<Msg>) {
+    if is_sel {
+        match theme.surfaces.icon_backing {
+            .Some(paint) => {
+                if is_linear(paint) {
+                    canvas_paint(mut v, "icon-backing", theme, paint, theme.key_radius, ui.Size { w: side, h: side })
+                } else {
+                    let st = v.style(surface_style(theme, paint, theme.key_radius))
+                    v.rect("icon-backing", ui.Box { style: st, w: .Fixed(side), h: .Fixed(side) })
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn draw_cached_image(pimg: PreviewImage, mut v: ui.View<Msg>) {
+    let (fw, fh) = preview_fit(pimg.w, pimg.h, 28.0, 28.0)
+    v.col("preview-icon", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+        v.image("preview", ui.Size { w: fw, h: fh }, pimg.id)
+    }
+}
+
+priv fn draw_row_icon(s: Panel, theme: Theme, hit: sigil_core.launcher.Hit, is_sel: bool, letter_st: ui.StyleId, mut v: ui.View<Msg>) {
+    v.stack("icon", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
+        draw_icon_backing(theme, is_sel, 28.0, mut v)
+        // Streamer projection at the draw boundary: retained pending
+        // rows mask here too, from the borrowed item, never raw fields.
+        let shown_title: str = sigil_core.launcher.display_title(hit.item, s.streamer)
+        if s.streamer && hit.item.sensitive.is_some() {
+            if !s.symbols.draw(mut v, s.appearance().icons(), "private") {
+                draw_letter_tile(shown_title, letter_st, mut v)
+            }
+        } else {
+            match hit.item.icon {
+                .Image(src) => {
+                    match preview_key_of(src, PREVIEW_ROW_EDGE) {
+                        .Some(k) => match s.previews.cached(k) {
+                            .Some(pimg) => draw_cached_image(pimg, mut v)
+                            .None => draw_letter_tile(shown_title, letter_st, mut v)
+                        }
+                        .None => draw_letter_tile(shown_title, letter_st, mut v)
+                    }
+                }
+                .Favicon(url) => {
+                    match s.favicons.cached(url) {
+                        .Some(pimg) => draw_cached_image(pimg, mut v)
+                        .None => {
+                            if !s.symbols.draw(mut v, s.appearance().icons(), "link") {
+                                draw_letter_tile(shown_title, letter_st, mut v)
+                            }
+                        }
+                    }
+                }
+                _ => match sigil_core.launcher.display_icon(hit.item, s.streamer) {
+                    .Symbol(name) => {
+                        if !s.symbols.draw(mut v, s.appearance().icons(), name) {
+                            draw_letter_tile(shown_title, letter_st, mut v)
+                        }
+                    }
+                    .Emoji(glyph) => {
+                        let st = v.style(ui.Style.plain().with_color(theme_rgb(0xffffff)).with_font(ui.Font.sized(23.0, ui.FACE_REGULAR)))
+                        v.text("emoji", glyph, st)
+                    }
+                    .App(path) => draw_file_glyph(path, shown_title, letter_st, mut v)
+                    .File(path) => draw_file_glyph(path, shown_title, letter_st, mut v)
+                    _ => draw_letter_tile(shown_title, letter_st, mut v)
+                }
+            }
+        }
+    }
+}
+
+// The row's info cluster in Rune order: attention badge, then
+// the subtitle when stacked, then accessories. Shared by the
+// inline trailing cluster (subtitle already drawn after the
+// title) and the stacked second line.
+priv fn draw_row_info(theme: Theme, hit: sigil_core.launcher.Hit, is_sel: bool, styles: RowStyles, note_st: ui.StyleId, sub: Option<str>, mut v: ui.View<Msg>) {
+    match hit.item.attention {
+        .Some(level) => attention_badge(theme, level, is_sel, mut v)
+        .None => {}
+    }
+    match sub {
+        .Some(text) => v.text("subtitle", text, note_st)
+        .None => {}
+    }
+    for j in 0..hit.item.accessories.len() {
+        match hit.item.accessories[j] {
+            .Text(t) => v.text("acc${j}", t, note_st)
+            .Tag(t) => {
+                v.row("tag${j}", ui.Box { style: styles.tag, w: .Hug, h: .Hug, align: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                    v.text("tag-text", t, if is_sel { styles.tag_sel } else { styles.tag_text })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_row_content(s: Panel, theme: Theme, hit: sigil_core.launcher.Hit, is_sel: bool, styles: RowStyles, stacked: bool, row_w: f32, mut v: ui.View<Msg>) {
+    let note_st = if is_sel { styles.sub_sel } else { styles.sub }
+    draw_row_icon(s, theme, hit, is_sel, styles.letter, mut v)
+    let has_info: bool = hit.item.subtitle.is_some() || !hit.item.accessories.is_empty()
+    if (stacked || s.active().is_some()) && has_info {
+        // Centre the icon beside both lines, not inside the title line.
+        let t_st = v.style(ui.Style.plain().with_color(theme_rgb(if is_sel { theme.colors.on_selection } else { theme.colors.text_strong })).with_font(ui.Font.sized(14.0, ui.FACE_REGULAR)))
+        let s_st = v.style(ui.Style.plain().with_color(theme_rgb(if is_sel { theme.colors.selected_muted } else { theme.colors.text_muted })).with_font(row_metadata_font(s.theme, 12.0)))
+        let (fit_title, fit_sub) = fit_stacked_texts(s, hit, row_w, mut v)
+        // Fixed to the same basis fit_stacked_texts budgeted
+        // (row minus pads, icon, gap): a Hug column can be shrunk
+        // below that by layout, wrapping the subtitle past the
+        // fixed 44pt row height.
+        let text_w: f32 = std.num.max(row_w - 64.0, 0.0)
+        v.col("row-text", ui.Box { w: .Fixed(text_w), h: .Hug, gap: 1.0 }) { mut v =>
+            v.text("title", fit_title, t_st)
+            v.row("row-info", ui.Box { w: .Fixed(text_w), h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                draw_row_info(theme, hit, is_sel, styles, s_st, fit_sub, mut v)
+            }
+        }
+    } else {
+        let (fit_title, fit_sub) = fit_row_texts(s, hit, row_w, mut v)
+        v.text("title", fit_title, if is_sel { styles.title_sel } else { styles.title })
+        match fit_sub {
+            .Some(sub) => v.text("subtitle", sub, note_st)
+            .None => {}
+        }
+        v.space()
+        draw_row_info(theme, hit, is_sel, styles, note_st, .None, mut v)
+    }
+}
+
+priv fn draw_list_row(s: Panel, theme: Theme, hit: sigil_core.launcher.Hit, index: u64, is_sel: bool, row_st: ui.StyleId, row_sel_st: ui.StyleId, styles: RowStyles, animate: bool, stacked: bool, row_w: f32, mut v: ui.View<Msg>) {
+    let this_st = if is_sel { row_sel_st } else { row_st }
+    if is_sel && is_linear(theme.surfaces.selection) {
+        v.stack_ix(index, ui.Box { w: .Fill, h: .Fixed(44.0) }) { mut v =>
+            canvas_paint(mut v, "sel-paint", theme, theme.surfaces.selection, theme.row_radius, ui.Size { w: row_w, h: 44.0 })
+            match hit.item.attention {
+                .Some(level) => attention_overlay(theme, level, animate, row_w, 44.0, mut v)
+                .None => {}
+            }
+            v.row("sel-row", ui.Box { style: this_st, w: .Fill, h: .Fixed(44.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.on_click(Msg.Pick(index))
+                draw_row_content(s, theme, hit, is_sel, styles, stacked, row_w, mut v)
+            }
+        }
+    } else if hit.item.attention is .Some(level) {
+        v.stack_ix(index, ui.Box { w: .Fill, h: .Fixed(44.0) }) { mut v =>
+            attention_overlay(theme, level, animate, row_w, 44.0, mut v)
+            v.row_ix(index, ui.Box { style: this_st, w: .Fill, h: .Fixed(44.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.on_click(Msg.Pick(index))
+                draw_row_content(s, theme, hit, is_sel, styles, stacked, row_w, mut v)
+            }
+        }
+    } else {
+        v.row_ix(index, ui.Box { style: this_st, w: .Fill, h: .Fixed(44.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.on_click(Msg.Pick(index))
+            draw_row_content(s, theme, hit, is_sel, styles, stacked, row_w, mut v)
+        }
+    }
+}
+
+priv fn draw_list_rows(s: Panel, theme: Theme, headers: [SectionHeader], row_st: ui.StyleId, row_sel_st: ui.StyleId, styles: RowStyles, animate: bool, stacked: bool, row_w: f32, mut v: ui.View<Msg>) {
+    let hits = s.launcher.hits_view()
+    let selected = s.launcher.selected_index()
+    let window = list_window(s, v.vp().h)
+    v.list("rows", ui.Box { w: .Fill, h: .Fill }, window.at) { mut v =>
+        for i in window.at.first..window.at.end {
+            if grid_header_at(headers, i) is .Some(title) {
+                v.row("list-header-${i}", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    v.text("list-header-text", title, styles.sub)
+                }
+            }
+            draw_list_row(s, theme, hits[i], i, selected == .Some(i), row_st, row_sel_st, styles, animate, stacked, row_w, mut v)
+        }
+    }
+    if !s.launcher.menu_open() { results_wheel(mut v, window.offset, window.limit) }
+}
+
+priv fn draw_list_body(s: Panel, theme: Theme, headers: [SectionHeader], row_st: ui.StyleId, row_sel_st: ui.StyleId, styles: RowStyles, empty_text_st: ui.StyleId, protected: bool, row_w: f32, mut v: ui.View<Msg>) {
+    v.col("results", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+        let hits = s.launcher.hits_view()
+        if hits.is_empty() {
+            let note: str = if protected || s.launcher.query().is_empty() { "No results" } else { "No results for ${s.launcher.query()}" }
+            v.row_ix(0u64, ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.text("empty", note, empty_text_st)
+            }
+        } else {
+            match s.preview_view() {
+                .Some(dv) if !(s.query_mode() is .Editor) => {
+                    let list_w: f32 = split_list_width(v.vp().w)
+                    let animate: bool = animate_attention(s)
+                    let history: bool = match s.active() {
+                        .Some(f) => f.history
+                        .None => false
+                    }
+                    let can_reveal: bool = preview_can_reveal(s)
+                    let divider_st = v.style(ui.Style { bg: .Some(theme_rgb(theme.colors.divider)) })
+                    let clip_st = v.style(ui.Style { clip_children: true })
+                    v.row("split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        v.col("split-list", ui.Box { style: clip_st, w: .Fixed(list_w), h: .Fill }) { mut v =>
+                            draw_list_rows(s, theme, headers, row_st, row_sel_st, styles, animate, true, list_w, mut v)
+                        }
+                        v.rect("split-divider", ui.Box { style: divider_st, w: .Fixed(1.0), h: .Fill })
+                        v.col("preview", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                            draw_detail(theme, dv, history, can_reveal, s.preview_image(), v.vp().w - list_w - 17.0, v.vp().h - 120.0, mut v)
+                        }
+                    }
+                }
+                _ => draw_list_rows(s, theme, headers, row_st, row_sel_st, styles, animate_attention(s), false, row_w, mut v)
+            }
+        }
+    }
+}

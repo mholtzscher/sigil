@@ -1,0 +1,604 @@
+namespace sigil
+
+// Launcher panel view. Pure draw: reads Panel, emits Msg values for the
+// shell's on-callback. Colours, radii and gradient surfaces come from
+// the selected theme (Panel.theme, painted via paint.blood helpers).
+// Geometry follows Rune's panel: 60pt header, 44pt rows starting at
+// y=69 with the icon at x=20, 42pt footer, Cmd+K popup and HUD toast.
+
+// The query field's stable Id: ui.key("panel").child("base")
+// .child("header").child("header-row").child("query"),
+// matching the keyed containers draw declares it under. The shell focuses this
+// Id (Cmds.focus) whenever the panel is shown.
+priv fn query_id() -> ui.Id {
+    ui.key("panel").child("base").child("header").child("header-row").child("query")
+}
+
+/// Distinct identity for the bullet-masked query field. A secure field
+/// must never share an Id with its plain counterpart: stock paints an
+/// active IME preedit into whichever field owns the focused Id, so a
+/// same-frame streamer flip would splice plaintext over the bullets.
+priv fn query_secure_id() -> ui.Id {
+    ui.key("panel").child("base").child("header").child("header-row").child("query-secure")
+}
+
+// Bind one action shortcut from its raw spec string (never canonical())
+// so launcher matching sees the same text the action carries.
+priv fn bind_shortcut(mut v: ui.View<Msg>, spec: str) {
+    let .Some(sc) = Shortcut.parse(spec) else { return }
+    let .Some(k) = sc.ui_key() else { return }
+    v.key(k, sc.to_ui_mods(), Msg.Shortcut(spec.clone()))
+}
+
+// Action shortcuts for this frame. While a search is pending the
+// launcher is not current and may have no selected hit at all (first
+// show, or an edit after a no-hit reply), so register the app
+// accelerators unconditionally and let the launcher hold the shortcut
+// for the latest reply. A current selection binds its own action
+// specs instead, never both, so no key is registered twice.
+priv fn bind_action_shortcuts(s: Panel, mut v: ui.View<Msg>) {
+    if !s.launcher.is_current() {
+        bind_shortcut(mut v, "cmd+enter")
+        bind_shortcut(mut v, "cmd+shift+c")
+        return
+    }
+    let hits = s.launcher.hits_view()
+    let .Some(sel) = s.launcher.selected_index() else { return }
+    if sel >= hits.len() {
+        return
+    }
+    let hit = hits[sel]
+    for a in 0..hit.item.actions.len() {
+        let .Some(act) = hit.item.actions.at(a) else { continue }
+        let .Some(spec) = act.shortcut else { continue }
+        bind_shortcut(mut v, spec)
+    }
+}
+
+@derive(Copy)
+priv struct RowStyles {
+    title: ui.StyleId
+    title_sel: ui.StyleId
+    sub: ui.StyleId
+    sub_sel: ui.StyleId
+    tag: ui.StyleId
+    tag_text: ui.StyleId
+    tag_sel: ui.StyleId
+    letter: ui.StyleId
+}
+
+@derive(Copy)
+priv struct MarkerGeom {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    radius: f32
+    rotation: f32
+    alpha: f32
+    right: bool
+}
+
+priv const ROW_TITLE_PT: f32 = 15.0
+
+priv const ROW_SUB_PT: f32 = 13.0
+
+priv fn draw(s: Panel, mut v: ui.View<Msg>) {
+    let theme = s.theme.theme()
+    let c = theme.colors
+    let plain = ui.Mods {}
+    // form_submit_title carries (title, has_fields) for Form frames.
+    let (query_placeholder, query_protected, query_frame_id, in_view, grid_active, is_detail, is_form, frame_title, form_epoch, form_submit_title): (str, bool, u64, bool, bool, bool, bool, Option<str>, u64, Option<(str, bool)>) = match s.active() {
+        .Some(frame) => match frame.layout {
+            .Grid { .. } => (frame.placeholder.clone(), frame.query_protected, frame.id, true, true, false, false, .Some(frame.title.clone()), frame.form_epoch, .None)
+            .Detail(_) => (frame.placeholder.clone(), frame.query_protected, frame.id, true, false, true, false, .Some(frame.title.clone()), frame.form_epoch, .None)
+            .Form(form) => (frame.placeholder.clone(), frame.query_protected, frame.id, true, false, false, true, .Some(frame.title.clone()), frame.form_epoch, .Some((form.submit_title.clone(), !form.fields.is_empty())))
+            .List { .. } => (frame.placeholder.clone(), frame.query_protected, frame.id, true, false, false, false, .Some(frame.title.clone()), frame.form_epoch, .None)
+        }
+        .None => ("Search apps and commands\u{2026}", false, 0u64, false, false, false, false, .None, 0u64, .None)
+    }
+    // Every live binding plus the reserved menu ids, delivered as
+    // Msg.Global and resolved at handling time (events.blood): a
+    // replaced binding's new id registers here on the next frame,
+    // and its stale id can no longer route.
+    let live_bindings = s.bindings.active()
+    for i in 0..live_bindings.len() {
+        let b = live_bindings[i]
+        v.key(ui.KeyIn.Hotkey { id: b.id }, plain, Msg.Global(b.id))
+    }
+    for id in [MENU_SHOW_ID, MENU_SETTINGS_ID, MENU_REVEAL_ID, MENU_QUIT_ID, MENU_REOPEN_ID] {
+        v.key(ui.KeyIn.Hotkey { id: id }, plain, Msg.Global(id))
+    }
+    v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods { cmd: true }, Msg.Quit)
+    v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, Msg.ToggleActions)
+    v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, Msg.OpenSettings)
+    // Panel-level fallbacks for the header keys: a pointer click focuses
+    // the clicked control in stock ui, so navigation must not depend on
+    // the query field holding focus. The header on_key bindings win
+    // while the field is focused; these fire when it is not.
+    v.key(ui.KeyIn.Up, plain, Msg.Up)
+    v.key(ui.KeyIn.Down, plain, Msg.Down)
+    v.key(ui.KeyIn.Enter, plain, Msg.Accept)
+    v.key(ui.KeyIn.Escape, plain, Msg.Escape)
+    if grid_active {
+        v.key(ui.KeyIn.Left, plain, Msg.Inline(.Left))
+        v.key(ui.KeyIn.Right, plain, Msg.Inline(.Right))
+    }
+    bind_action_shortcuts(s, mut v)
+
+    let divider_c = theme_rgb(c.divider)
+    let border_c = theme_rgb(c.border)
+    let surface_c = theme_rgb(c.surface)
+    let field_border_c = theme_rgb(c.field_border)
+    let accent_c = theme_rgb(c.accent)
+    let on_accent_c = theme_rgb(c.on_accent)
+    let text_c = theme_rgb(c.text_strong)
+    let on_sel_c = theme_rgb(c.on_selection)
+    let muted_c = theme_rgb(c.text_muted)
+    let selected_muted_c = theme_rgb(c.selected_muted)
+    let error_c = theme_rgb(c.error)
+    let error_surface_c = theme_rgb(c.error_surface)
+
+    let panel_base_st = surface_style(theme, theme.surfaces.window, theme.window_radius)
+    let panel_st = v.style(ui.Style { border_w: 1.0, border: .Some(border_c), ..panel_base_st })
+    let header_st = v.style(surface_style(theme, theme.surfaces.header, 0.0))
+    let divider_st = v.style(ui.Style { bg: .Some(divider_c) })
+    // Sigil palettes own the ink (stock fallbacks are Dark-only):
+    // muted for the empty placeholder, text ink once entered.
+    let caret_c = text_c
+    let query_ink = if s.launcher.query().is_empty() { muted_c } else { text_c }
+    let query_font = ui.Font.sized(17.0, ui.FACE_REGULAR)
+    let field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(query_ink)
+        caret_ink: .Some(caret_c)
+        font: query_font
+    })
+    // Well themes style the field itself as the inset well (Rune's
+    // query-well): one stable field path for every theme, so the
+    // shell's query_id() focus always lands.
+    let well_field_st = v.style(ui.Style {
+        bg: .Some(theme_rgb(c.field))
+        border_w: 1.0
+        border: .Some(field_border_c)
+        radius: theme.row_radius
+        color: .Some(query_ink)
+        caret_ink: .Some(caret_c)
+        font: query_font
+    })
+    let title_st = v.style(ui.Style.plain().with_color(text_c).with_font(ui.Font.sized(ROW_TITLE_PT, ui.FACE_REGULAR)))
+    let title_sel_st = v.style(ui.Style.plain().with_color(on_sel_c).with_font(ui.Font.sized(ROW_TITLE_PT, ui.FACE_REGULAR)))
+    let sub_font = row_metadata_font(s.theme, ROW_SUB_PT)
+    let sub_st = v.style(ui.Style.plain().with_color(muted_c).with_font(sub_font))
+    let sub_sel_st = v.style(ui.Style.plain().with_color(selected_muted_c).with_font(sub_font))
+    let tag_pair = tag_colors(theme, false)
+    let tag_text_st = v.style(ui.Style.plain().with_color(theme_rgb(tag_pair.fg)).with_font(sub_font))
+    let tag_sel_pair = tag_colors(theme, true)
+    let tag_sel_st = v.style(ui.Style.plain().with_color(theme_rgb(tag_sel_pair.fg)).with_font(sub_font))
+    let row_st = v.style(ui.Style { radius: theme.row_radius })
+    let sel_bg: ui.Color = match ink(theme, theme.surfaces.selection) {
+        .Some(col) => col
+        .None => theme_rgb(c.selection)
+    }
+    let sel_border: Option<ui.Color> = match theme.id {
+        .Occult => .Some(theme_rgb(c.accent))
+        .Risograph => .Some(ui.Color.from_rgb(c.accent, 0.65))
+        .CutGlass => .Some(ui.Color.from_rgb(c.accent, 0.55))
+        .Miniatures => .Some(ui.Color.from_rgb(c.accent, 0.6))
+        .Astral => .Some(ui.Color.from_rgb(c.accent, 0.35))
+        .Mon => .Some(ui.Color.from_rgb(c.accent, 0.45))
+        _ => .None
+    }
+    let row_sel_st = v.style(ui.Style {
+        bg: .Some(sel_bg)
+        border_w: if sel_border.is_some() { 1.0 } else { 0.0 }
+        border: sel_border
+        radius: theme.row_radius
+    })
+    let tag_radius: f32 = if theme.key_radius > 1.0 { theme.key_radius - 1.0 } else { 0.0 }
+    let tag_st = v.style(ui.Style {
+        bg: .Some(theme_rgb(tag_pair.bg))
+        radius: tag_radius
+    })
+    let footer_st = v.style(surface_style(theme, theme.surfaces.footer, 0.0))
+    let footer_st_text = v.style(ui.Style.plain().with_color(muted_c).with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)))
+    let form_hint_st = v.style(ui.Style.plain().with_color(text_c).with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)))
+    let enter_st = v.style(ui.Style {
+        bg: .Some(accent_c)
+        border_w: 1.0
+        border: .Some(accent_c)
+        radius: theme.key_radius
+        color: .Some(on_accent_c)
+        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    // Form submit pill only: Rune uses type_::LABEL (12pt medium) there,
+    // while enter_st keeps its size for the Enter/Esc keycaps.
+    let form_submit_st = v.style(ui.Style {
+        bg: .Some(accent_c)
+        border_w: 1.0
+        border: .Some(accent_c)
+        radius: theme.key_radius
+        color: .Some(on_accent_c)
+        font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, ui.TextAlign.Center)
+    })
+    let actions_st = v.style(ui.Style {
+        bg: .Some(surface_c)
+        border_w: 1.0
+        border: .Some(border_c)
+        radius: theme.key_radius
+    })
+    let well: bool = theme.id == .CutGlass || theme.id == .Sigils || theme.id == .Industrial || theme.id == .Miniatures
+    let error_st = v.style(ui.Style { bg: .Some(error_surface_c), radius: theme.row_radius })
+    let error_text_st = v.style(ui.Style.plain().with_color(error_c).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+    let empty_text_st = v.style(ui.Style.plain().with_color(muted_c).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+    let letter_st = v.style(ui.Style.plain().with_color(theme_rgb(0xffffff)).with_font(ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)))
+    let row_styles = RowStyles { title: title_st, title_sel: title_sel_st, sub: sub_st, sub_sel: sub_sel_st, tag: tag_st, tag_text: tag_text_st, tag_sel: tag_sel_st, letter: letter_st }
+
+    let foot_hits = s.launcher.hits_view()
+    let foot_sel = s.launcher.selected_index()
+    let footer_label: str = if grid_active {
+        match foot_sel {
+            .Some(i) => if i < foot_hits.len() { sigil_core.launcher.display_title(foot_hits[i].item, s.streamer) } else { "" }
+            .None => ""
+        }
+    } else if is_form {
+        ""
+    } else if in_view {
+        match frame_title.clone() {
+            .Some(title) => title
+            .None => ""
+        }
+    } else {
+        match foot_sel {
+            .Some(i) => if i < foot_hits.len() { if query_protected { "Results" } else if s.launcher.query().is_empty() { "Suggestions" } else { "Results" } } else { "" }
+            .None => ""
+        }
+    }
+    // While the actions menu is open Enter runs the highlighted
+    // action, so the footer names that action instead of the
+    // primary. Action titles are static verbs already shown raw
+    // in the menu; no item title, subtitle or query is read here.
+    let primary_title: Option<str> = match foot_sel {
+        .Some(i) => if i < foot_hits.len() {
+            let item = foot_hits[i].item
+            let primary: str = item.actions.primary().title
+            if s.launcher.menu_open() {
+                match s.launcher.selected_action_index() {
+                    .Some(ai) => match item.actions.at(ai) {
+                        .Some(act) => .Some(act.title.clone())
+                        .None => .Some(primary)
+                    }
+                    .None => .Some(primary)
+                }
+            } else {
+                .Some(primary)
+            }
+        } else {
+            .None
+        }
+        .None => .None
+    }
+    let classic: bool = theme.id == .Classic
+    // Narrow-footer fit: the context label is the only flexible
+    // text. The primary action and the Actions shortcut keep
+    // their full measured width on one line, and the label is
+    // fitted into what remains (unchanged when it already fits).
+    let footer_label: str = if is_form || s.query_mode() is .Editor {
+        footer_label
+    } else {
+        match primary_title.clone() {
+            .Some(primary) => {
+                let font: ui.Font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+                let primary_w: f32 = if classic {
+                    v.measure_text("${primary}   Enter", font)
+                } else {
+                    v.measure_text(primary, font) + 6.0 + v.measure_text("Enter", ui.Font.sized(13.0, ui.FACE_SEMIBOLD)) + 16.0
+                }
+                let actions_w: f32 = v.measure_text("Actions   Cmd+K", font) + if classic { 0.0 } else { 22.0 }
+                let badge_w: f32 = if s.streamer { v.measure_text("Streamer", font) + 16.0 } else { 0.0 }
+                let gaps_w: f32 = if s.streamer { 64.0 } else { 48.0 }
+                let budget: f32 = std.num.max(v.vp().w - 40.0 - gaps_w - badge_w - primary_w - actions_w, 0.0)
+                let fitted: str = fit_row_text(footer_label, budget, font, mut v)
+                // A fit truncated to 1-3 graphemes plus the ellipsis
+                // ("Su…") reads as noise: empty is hidden at render.
+                // A complete label that itself ends in "…" is kept.
+                if fitted != footer_label && fitted.ends_with("…") {
+                    let fbytes = std.bytes.of_str(fitted)
+                    if row_grapheme_pos(fbytes.view_of(), fitted.len(), 4u64) == fitted.len() { "" } else { fitted }
+                } else {
+                    fitted
+                }
+            }
+            .None => footer_label
+        }
+    }
+    v.stack("panel", ui.Box { style: panel_st, w: .Fill, h: .Fill }) { mut v =>
+        if is_linear(theme.surfaces.window) {
+            canvas_paint(mut v, "window-paint", theme, theme.surfaces.window, theme.window_radius, v.vp())
+        }
+        v.col("base", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.stack("header", ui.Box { style: header_st, w: .Fill, h: .Fixed(60.0) }) { mut v =>
+            if is_linear(theme.surfaces.header) {
+                canvas_paint(mut v, "header-paint", theme, theme.surfaces.header, 0.0, ui.Size { w: v.vp().w, h: 60.0 })
+            }
+            v.row("header-row", ui.Box { w: .Fill, h: .Fixed(60.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                let pill_count: u64 = s.inline_args.field_count()
+                // Nested .Bar placeholder only: Rune's query font there is
+                // type_::TITLE (13pt semibold), under our 17pt typed/root
+                // font. Chip/Editor specs and the caret keep query_font.
+                let spec = ui.FieldSpec { w: .Fill, h: .Fixed(if well { 38.0 } else { 40.0 }), font: .Some(if in_view && !is_form && s.query_mode() is .Bar && s.launcher.query().is_empty() { ui.Font.sized(13.0, ui.FACE_SEMIBOLD) } else { query_font }), style: if well { well_field_st } else { field_st } }
+                match frame_title.clone() {
+                    .Some(title) => {
+                        let crumb_st = v.style(ui.Style.plain().with_color(muted_c).with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)))
+                        v.row("frame-title", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                            v.on_click(Msg.Escape)
+                            v.text("query-title", "‹  ${title}", crumb_st)
+                        }
+                    }
+                    .None => {}
+                }
+                if !is_form {
+                let multi = editor_can_open(s)
+                match s.query_mode() {
+                    .Editor => {
+                        draw_query_editor_pill(s, theme, mut v)
+                        v.space()
+                    }
+                    .Chip { .. } => draw_query_chip(s, theme, spec, mut v)
+                    .Bar => {
+                        if multi || query_protected {
+                            let shown = if query_protected { mask_text(scalar_count(s.launcher.query())) } else { s.launcher.query() }
+                            let tf = ui.TextField { value: shown.clone(), rev: s.query_rev }
+                            tf.selection.anchor = byte_offset(shown, s.query_mask_anchor)
+                            tf.selection.caret = byte_offset(shown, s.query_mask_caret)
+                            let key = if query_protected { "query-secure" } else { "query" }
+                            v.text_field(key, query_placeholder, tf, spec) { move change =>
+                                match multiline_change(query_frame_id, 0, shown, query_protected, change) {
+                                    .Some(mc) if multi && change.operation is .Paste => Msg.RequestPaste(.Query, mc)
+                                    .Some(mc) => if multi { Msg.QueryEdit(.Change(mc)) } else { Msg.QueryMask(mc) }
+                                    .None => Msg.Poll
+                                }
+                            }
+                            guard_query_preview(mut v, query_protected)
+                            if multi { edit_motion(mut v, .Query, query_frame_id, s.query_rev, shown, 0, s.query_mask_anchor, s.query_mask_caret, false, false) }
+                        } else {
+                            v.field("query", query_placeholder, s.launcher.query(), spec) { move value =>
+                                Msg.Edit(move value)
+                            }
+                        }
+                        if multi {
+                            v.on_key(ui.KeyIn.Enter, ui.Mods { shift: true }, Msg.QueryEdit(.ShiftEnter))
+                            v.on_key(ui.KeyIn.Char { ch: 'e' }, ui.Mods { cmd: true }, Msg.QueryEdit(.OpenEditor))
+                        }
+                    }
+                }
+                v.on_key(ui.KeyIn.Up, plain, Msg.Up)
+                v.on_key(ui.KeyIn.Down, plain, Msg.Down)
+                v.on_key(ui.KeyIn.Enter, plain, Msg.Accept)
+                v.on_key(ui.KeyIn.Escape, plain, Msg.Escape)
+                v.on_key(ui.KeyIn.Tab, plain, Msg.Inline(.Tab))
+                v.on_key(ui.KeyIn.Tab, ui.Mods { shift: true }, Msg.Inline(.ShiftTab))
+                if grid_active {
+                    v.on_key(ui.KeyIn.Left, plain, Msg.Inline(.Left))
+                    v.on_key(ui.KeyIn.Right, plain, Msg.Inline(.Right))
+                }
+                draw_inline_args(s, theme, mut v)
+                if v.vp().w >= 560.0 && pill_count == 0u64 && !in_view {
+                    let query = s.launcher.query()
+                    if query.is_empty() || (theme.id != .Blood && query.trim().is_empty()) {
+                        draw_motif(theme, mut v)
+                    }
+                }
+                }
+                if is_form {
+                    v.space()
+                }
+                draw_esc_keycap(theme, mut v)
+            }
+        }
+        v.rect("header-divider", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
+        if s.error.is_some() {
+            v.col("results", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+                match s.error {
+                    .Some(msg) => {
+                        v.row_ix(0u64, ui.Box { style: error_st, w: .Fill, h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                            v.text("error", msg, error_text_st)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        } else {
+            match s.active() {
+                .Some(f) => match f.layout {
+                    .Grid { columns, headers, rows } => {
+                        if s.query_mode() is .Editor {
+                            let list_w: f32 = gif_grid_width(v.vp().w)
+                            let clip_st = v.style(ui.Style { clip_children: true })
+                            v.row("query-editor-split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                                v.col("split-list", ui.Box { style: clip_st, w: .Fixed(list_w), h: .Fill }) { mut v =>
+                                    draw_grid(s, theme, columns, headers.view_of(), rows.view_of(), mut v)
+                                }
+                                v.rect("query-editor-divider", ui.Box { style: divider_st, w: .Fixed(1.0), h: .Fill })
+                                v.col("query-editor-pane", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+                                    draw_query_editor_pane(s, theme, mut v)
+                                }
+                            }
+                        } else {
+                            match s.preview_view() {
+                                .Some(dv) => {
+                                    let list_w: f32 = gif_grid_width(v.vp().w)
+                                    let clip_st = v.style(ui.Style { clip_children: true })
+                                    let img: Option<PreviewImage> = match s.gif_detail_image() {
+                                        .Some(pi) => .Some(pi)
+                                        .None => s.preview_image()
+                                    }
+                                    v.row("grid-split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                                        v.col("split-list", ui.Box { style: clip_st, w: .Fixed(list_w), h: .Fill }) { mut v =>
+                                            draw_grid(s, theme, columns, headers.view_of(), rows.view_of(), mut v)
+                                        }
+                                        v.rect("split-divider", ui.Box { style: divider_st, w: .Fixed(1.0), h: .Fill })
+                                        v.col("preview", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                                            draw_detail(theme, dv, f.history, preview_can_reveal(s), img, v.vp().w - list_w - 17.0, v.vp().h - 120.0, mut v)
+                                        }
+                                    }
+                                }
+                                .None => draw_grid(s, theme, columns, headers.view_of(), rows.view_of(), mut v)
+                            }
+                        }
+                    }
+                    .Detail(_) => match s.preview_view() {
+                        .Some(dv) => draw_detail(theme, dv, f.history, false, s.preview_image(), v.vp().w, v.vp().h - 120.0, mut v)
+                        .None => {}
+                    }
+                    .Form(_) => draw_form(s, theme, mut v)
+                    .List { headers } => {
+                        if s.query_mode() is .Editor {
+                            let list_w: f32 = split_list_width(v.vp().w)
+                            let clip_st = v.style(ui.Style { clip_children: true })
+                            v.row("query-editor-split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                                v.col("split-list", ui.Box { style: clip_st, w: .Fixed(list_w), h: .Fill }) { mut v =>
+                                    if s.launcher.hits_view().is_empty() {
+                                        let note: str = if query_protected || s.launcher.query().is_empty() { "No results" } else { "No results for ${s.launcher.query()}" }
+                                        v.row_ix(0u64, ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                                            v.text("empty", note, empty_text_st)
+                                        }
+                                    } else {
+                                        draw_list_rows(s, theme, headers.view_of(), row_st, row_sel_st, row_styles, animate_attention(s), true, list_w - 16.0, mut v)
+                                    }
+                                }
+                                v.rect("query-editor-divider", ui.Box { style: divider_st, w: .Fixed(1.0), h: .Fill })
+                                v.col("query-editor-pane", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+                                    draw_query_editor_pane(s, theme, mut v)
+                                }
+                            }
+                        } else {
+                            draw_list_body(s, theme, headers.view_of(), row_st, row_sel_st, row_styles, empty_text_st, query_protected, v.vp().w - 16.0, mut v)
+                        }
+                    }
+                }
+                .None => draw_list_body(s, theme, [], row_st, row_sel_st, row_styles, empty_text_st, query_protected, v.vp().w - 16.0, mut v)
+            }
+        }
+        v.rect("footer-divider", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
+        v.stack("footer", ui.Box { style: footer_st, w: .Fill, h: .Fixed(42.0) }) { mut v =>
+            if is_linear(theme.surfaces.footer) {
+                canvas_paint(mut v, "footer-paint", theme, theme.surfaces.footer, 0.0, ui.Size { w: v.vp().w, h: 42.0 })
+            }
+            v.row("footer-row", ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+            if s.streamer {
+                let badge_st = v.style(ui.Style { bg: .Some(surface_c), radius: theme.key_radius })
+                let badge_text_st = v.style(ui.Style.plain().with_color(theme_rgb(c.accent_text)).with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)))
+                v.row("streamer-badge", ui.Box { style: badge_st, w: .Hug, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    v.text("label", "Streamer", badge_text_st)
+                }
+            }
+            if !footer_label.is_empty() {
+                v.text("title", footer_label, footer_st_text)
+            }
+            // Rune (view.rs) only hints Tab when the form has fields.
+            let form_has_fields: bool = match form_submit_title.clone() {
+                .Some(pair) => pair.1
+                .None => false
+            }
+            if is_form && form_has_fields {
+                v.row("form-hint", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("tab-key", "Tab", form_hint_st)
+                    v.text("tab-hint", "Next field", footer_st_text)
+                }
+            }
+            v.space()
+            if s.query_mode() is .Editor {
+                v.row("editor-hint", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("new-line", "New line", footer_st_text)
+                    v.col("enter-key", ui.Box { style: enter_st, w: .Hug, h: .Fixed(22.0), align: .Center, justify: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                        v.label_styled("Enter", enter_st)
+                    }
+                    v.row("editor-done", ui.Box { w: .Hug, h: .Hug, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                        v.on_click(Msg.QueryEdit(.CmdEnter))
+                        v.text("done", "Done", footer_st_text)
+                    }
+                    v.col("esc-key", ui.Box { style: enter_st, w: .Hug, h: .Fixed(22.0), align: .Center, justify: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                        v.label_styled("Esc", enter_st)
+                    }
+                }
+            } else if is_form {
+                match form_submit_title.clone() {
+                    .Some(pair) => v.col("submit", ui.Box { style: form_submit_st, w: .Hug, h: .Fixed(26.0), align: .Center, justify: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        v.on_click(Msg.Form(query_frame_id, form_epoch, .Submit))
+                        v.label_styled("${pair.0}   ⌘⏎", form_submit_st)
+                    }
+                    .None => {}
+                }
+            } else {
+            match primary_title {
+                .Some(primary) => {
+                    if classic {
+                        v.text("primary", "${primary}   Enter", footer_st_text)
+                    } else {
+                        v.row("primary", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.text("primary-label", primary, footer_st_text)
+                            v.col("enter", ui.Box { style: enter_st, w: .Hug, h: .Fixed(22.0), align: .Center, justify: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                                v.label_styled("Enter", enter_st)
+                            }
+                        }
+                    }
+                    v.row("actions", ui.Box { style: if classic { footer_st } else { actions_st }, w: .Hug, h: if classic { .Hug } else { .Fixed(24.0) }, align: .Center, pad: if classic { ui.Insets.xy(0.0, 0.0) } else { ui.Insets.xy(10.0, 0.0) } }) { mut v =>
+                        v.on_click(Msg.ToggleActions)
+                        v.text("actions-label", "Actions   Cmd+K", footer_st_text)
+                    }
+                }
+                .None => {}
+            }
+            }
+            }
+        }
+        }
+        let marker: Option<MarkerGeom> = if s.error.is_some() || grid_active || is_detail || is_form {
+            .None
+        } else {
+            let at = list_window(s, v.vp().h).at
+            match s.launcher.selected_index() {
+                .Some(i) if i >= at.first && i < at.end => {
+                    let extra = match s.active() {
+                        .Some(f) => match f.layout {
+                            .List { headers } => list_header_height(headers.view_of(), at.first, i)
+                            _ => 0.0
+                        }
+                        .None => 0.0
+                    }
+                    let y = (i - at.first).to_f32() * 44.0 + extra + at.top
+                    if y < 0.0 || y + 44.0 > v.vp().h - 120.0 { .None } else { marker_geom(theme, i - at.first, extra + at.top) }
+                }
+                _ => .None
+            }
+        }
+        match marker {
+            .Some(g) => {
+                let mst = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.accent, g.alpha)), radius: g.radius, rotation: g.rotation })
+                v.col("selection-marker", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: g.x, top: g.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    if g.rotation > 0.0 {
+                        draw_diamond(ui.Color.from_rgb(c.accent, g.alpha), g.w, g.h, mut v)
+                    } else {
+                        v.rect("marker", ui.Box { style: mst, w: .Fixed(g.w), h: .Fixed(g.h) })
+                    }
+                }
+                if g.right {
+                    v.col("selection-marker-right", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: v.vp().w - 11.0, top: g.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        if g.rotation > 0.0 {
+                            draw_diamond(ui.Color.from_rgb(c.accent, g.alpha), g.w, g.h, mut v)
+                        } else {
+                            v.rect("marker", ui.Box { style: mst, w: .Fixed(g.w), h: .Fixed(g.h) })
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        if s.launcher.menu_open() {
+            draw_actions(s, mut v)
+        }
+        draw_inline_popup(s, theme, mut v)
+        draw_hud(s, mut v)
+    }
+}

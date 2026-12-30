@@ -19,8 +19,8 @@ files=$(cd "$repo" && grep -rlE '^test "[^"]+" \(seed:' --include='*_tests.blood
   --exclude-dir=.git --exclude-dir=target --exclude-dir=dist . | LC_ALL=C sort)
 files=$(printf '%s\n' "$files" | sed 's|^\./||')
 [ -n "$files" ] || { echo "test-seeded: no seeded tests found" >&2; exit 1; }
-for m in core/registry_model_tests.blood shell/driver_model_tests.blood \
-         shell/registry_model_tests.blood plugins/apps/scan_model_tests.blood; do
+for m in core/registry_model_tests.blood shell/driver/driver_model_tests.blood \
+         shell/app/registry_model_tests.blood plugins/apps/scan_model_tests.blood; do
   printf '%s\n' "$files" | grep -qxF "$m" || {
     echo "test-seeded: missing model coverage: $m" >&2; exit 1; }
 done
@@ -49,7 +49,7 @@ EOF
   cmd=("$blood_bin" test --frozen "$rel" --seeds "$seeds")
   # Native only here: fixture layout at 1,000 seeds is too slow on VM (verified native).
   case $rel in
-    shell/overflow_properties_tests.blood) cmd+=(--engine native) ;;
+    shell/app/overflow_properties_tests.blood) cmd+=(--engine native) ;;
   esac
   cmd+=("${kargs[@]}")
   (cd "$repo" && "${cmd[@]}") 2>&1 | tee "$log"

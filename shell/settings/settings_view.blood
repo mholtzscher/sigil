@@ -1,0 +1,673 @@
+namespace sigil
+
+// Standalone Settings window renderer (D3): sidebar + scrolling body
+// over the pure Preferences state, mirroring Rune's settings layout
+// (204pt sidebar, 28pt body padding, grouped fields).
+// Pure draw: all input becomes Msg values for the integrator's
+// on-callback (Panel.handle); recording keys arrive through the
+// focused recorder row's on_input and become SettingsMsg.Key.
+
+priv fn plugin_icon(id: str) -> str {
+    match id {
+        "apps" => "app"
+        "aws" => "cloud"
+        "calendar" => "calendar"
+        "clipboard" => "clipboard"
+        "devtools" => "devtools"
+        "emoji" => "emoji"
+        "gif" => "gif"
+        "github" => "repo"
+        "processes" => "process"
+        "quicklinks" => "link"
+        "scripts" => "terminal"
+        _ => id.clone()
+    }
+}
+
+priv fn page_id(page: Page) -> str {
+    match page {
+        .General => "general"
+        .Hotkeys => "hotkeys"
+        .Updates => "updates"
+        .Appearance => "appearance"
+        .Plugin(id) => id.clone()
+    }
+}
+
+priv fn page_title(p: Preferences, page: Page) -> str {
+    match page {
+        .General => "General"
+        .Hotkeys => "Hotkeys"
+        .Updates => "Updates"
+        .Appearance => "Appearance"
+        .Plugin(id) => {
+            for m in p.manifests.view_of() {
+                if m.id == id {
+                    return m.name.clone()
+                }
+            }
+            id.clone()
+        }
+    }
+}
+
+priv fn recorder_reply(ev: ui.InputEvent) -> ui.Reply<Msg> {
+    match ev.kind {
+        ui.InputKind.Key { key, repeat } => {
+            if repeat {
+                ui.Reply.Take
+            } else {
+                ui.Reply.Send(Msg.Settings(SettingsMsg.Key { key: key, mods: ev.mods }))
+            }
+        }
+        ui.InputKind.Text { text } => {
+            for c in text.chars() {
+                return ui.Reply.Send(Msg.Settings(SettingsMsg.Key { key: ui.KeyIn.Char { ch: c }, mods: ev.mods }))
+            }
+            ui.Reply.Take
+        }
+        _ => ui.Reply.Pass
+    }
+}
+
+// Compact Rune-style switch: kit geometry (44x20 track, capsule thumb)
+// with the theme accent as the on-color. The invisible button keeps
+// stock keyboard activation and switch semantics; describe_label
+// carries the accessible name the hidden label would have shown.
+priv fn theme_switch(theme: Theme, mut v: ui.View<Msg>, key: str, label: str, checked: bool, move msg: Msg) {
+    let size = ui.kit.REGULAR_SWITCH
+    let knob = size.thumb(if checked { 1.0 } else { 0.0 }, 0.0)
+    let track_st = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.from_rgb(theme.colors.field, 1.0)) })
+    let accent_st = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.from_rgb(theme.colors.accent, 1.0)), opacity: if checked { 1.0 } else { 0.0 } })
+    let rail_st = v.style(ui.Style { pad: ui.Insets { left: knob.x, top: knob.y, right: size.w - knob.w - knob.x, bottom: knob.y } })
+    let thumb_st = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.from_rgb(0xffffff, 1.0)), shadow_blur: 2.0, shadow_dy: 0.5, shadow_alpha: 0.24 })
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.stack(key, ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        v.button_box("action", "", .Fill, .Fill, clear_st, msg)
+        v.describe_switch(checked)
+        v.describe_label(label)
+        v.stack("track", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: track_st }) { mut v =>
+            v.col("accent", ui.Box { w: .Fill, h: .Fill, style: accent_st }) { mut _v => {} }
+            v.col("rail", ui.Box { w: .Fill, h: .Fixed(size.h), style: rail_st }) { mut v =>
+                v.col("thumb", ui.Box { w: .Fixed(knob.w), h: .Fixed(knob.h), style: thumb_st }) { mut _v => {} }
+            }
+        }
+    }
+}
+
+priv struct RecorderRow {
+    row_key: str
+    field_key: str
+    title: str
+    help: str
+    spec: str
+}
+
+priv fn recorder_row(p: Preferences, mut v: ui.View<Msg>, row: RecorderRow, theme: Theme, styles: BodyStyles) {
+    let recording: bool = p.recording.clone() == .Some(row.field_key.clone())
+    let text = styles
+    if recording && theme.id == .Blood {
+        let c = theme.colors
+        text.title = v.style(ui.Style.plain().with_color(theme_rgb(c.on_selection)).with_font(ui.Font.sized(15.0, ui.FACE_SEMIBOLD)))
+        text.help = v.style(ui.Style.plain().with_color(theme_rgb(c.selected_muted)).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+        text.err = text.help
+    }
+    let label: str = if recording {
+        "Press keys…"
+    } else if row.spec.is_empty() {
+        "Not set"
+    } else {
+        shortcut_glyphs(row.spec)
+    }
+    v.row(row.row_key, ui.Box { w: .Fill, style: if recording { styles.entry_sel } else { styles.entry }, gap: 12.0, align: .Center }) { mut v =>
+        v.on_click(Msg.Settings(SettingsMsg.BeginRecord { key: row.field_key.clone() }))
+        v.col("texts", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("title", row.title, text.title)
+            if !row.help.is_empty() {
+                v.text("help", row.help, text.help)
+            }
+            match p.error.clone() {
+                .Some(err) => {
+                    if err.key == row.field_key {
+                        v.text("row-error", err.message.clone(), text.err)
+                    }
+                }
+                .None => {}
+            }
+        }
+        if recording {
+            let capture_spec = ui.FieldSpec { w: .Hug, h: .Fixed(30.0), style: styles.btn }
+            v.field("capture", "Press keys\u{2026}", "", capture_spec) { move _value => Msg.Poll }
+            v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.Settings(SettingsMsg.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }))
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.Settings(SettingsMsg.Key { key: ui.KeyIn.Enter, mods: ui.Mods {} }))
+            v.on_key(ui.KeyIn.Backspace, ui.Mods {}, Msg.Settings(SettingsMsg.Key { key: ui.KeyIn.Backspace, mods: ui.Mods {} }))
+            v.on_input { move ev => recorder_reply(ev) }
+        } else {
+            v.button_box("btn", label, .Hug, .Fixed(30.0), styles.btn, Msg.Settings(SettingsMsg.BeginRecord { key: row.field_key.clone() }))
+        }
+    }
+}
+
+priv fn capture_id(key: str) -> ui.Id {
+    ui.key("settings").child("body").child("body-col").child("fields").child("record-${key}").child("capture")
+}
+
+priv fn clear_preview(move p: Preferences) -> Preferences {
+    p.preview = .None
+    p
+}
+
+// Settings-window on-callback hook for the integrator's live_on:
+// handles the message exactly once, then syncs stock keyboard focus
+// with the state handle() produced -- the capture field when a
+// recording just began (one click or Enter, then keys), and the
+// previewed appearance tile while previewing. Leaving the
+// Appearance page clears any pending preview instead of committing.
+priv fn settings_on(mut s: Panel, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let was_appearance: bool = if s.preferences is .Some(p) { p.page is .Appearance } else { false }
+    let began_record: bool = (msg is .Settings(.BeginRecord { .. })) || (msg is .Settings(.Activate))
+    let added_list_row: bool = msg is .Settings(.PluginListAdd { .. })
+    handle(mut s, move msg)
+    if was_appearance {
+        let taken = std.mem.replace(mut s.preferences, .None)
+        match move taken {
+            .Some(p) => {
+                let kept: Preferences = if p.page is .Appearance { p } else { clear_preview(move p) }
+                s.preferences = .Some(kept)
+            }
+            .None => {}
+        }
+    }
+    if s.preferences is .Some(p) {
+        if began_record {
+            match p.recording.clone() {
+                .Some(key) => cmds.focus(capture_id(key)),
+                .None => {}
+            }
+        }
+        if added_list_row {
+            match p.active_field.clone() {
+                .Some(active) => cmds.focus(plugin_field_id(active)),
+                .None => {}
+            }
+        }
+        return focus_preview(appearance_card_id(), p, move cmds)
+    }
+    cmds
+}
+
+// Root Id of the appearance gallery card as drawn by
+// draw_appearance inside this renderer's scroll body, for the
+// integrator's focus_preview hook in live_on.
+priv fn appearance_card_id() -> ui.Id {
+    ui.key("settings").child("body").child("body-col").child("appearance-card")
+}
+
+@derive(Copy)
+priv struct BodyStyles {
+    divider: ui.StyleId
+    entry: ui.StyleId
+    entry_sel: ui.StyleId
+    group: ui.StyleId
+    banner: ui.StyleId
+    btn: ui.StyleId
+    btn_sel: ui.StyleId
+    heading: ui.StyleId
+    title: ui.StyleId
+    version: ui.StyleId
+    help: ui.StyleId
+    small: ui.StyleId
+    err: ui.StyleId
+}
+
+// Rune's Calendar access guidance (shell/src/settings/ui.rs), one
+// message per Access variant; Denied, Restricted, and WriteOnly
+// share the blocked wording.
+// Greedy measured wrap for the installed-version value: the host
+// wrap paints only the first lines of a long token inside a fixed
+// box, so break it here (anywhere, like Rune wrap_anywhere) into
+// single-line parts that each fit max_w.
+priv fn version_lines(text: str, max_w: f32, font: ui.Font, mut v: ui.View<Msg>) -> Vec<str> {
+    let bytes = std.bytes.of_str(text)
+    let bview = bytes.view_of()
+    let len: u64 = text.len()
+    let lines: Vec<str> = []
+    let start: u64 = 0u64
+    let total: u64 = 0u64
+    while row_grapheme_pos(bview, len, total) < len {
+        total += 1u64
+    }
+    while start < total {
+        let end: u64 = start + 1u64
+        while end <= total && v.measure_text(text[row_grapheme_pos(bview, len, start)..row_grapheme_pos(bview, len, end)].clone(), font) <= max_w {
+            end += 1u64
+        }
+        let last: u64 = if end > start + 1u64 { end - 1u64 } else { start + 1u64 }
+        lines.push(text[row_grapheme_pos(bview, len, start)..row_grapheme_pos(bview, len, last)].clone())
+        start = last
+    }
+    lines
+}
+
+priv fn calendar_status_message(access: sigil_calendar.Access) -> str {
+    match access {
+        .Unsupported => "Calendar requires macOS."
+        .Readable => "Sigil can read your calendars. It never changes events."
+        .Unknown => "Enable Calendar and allow full access so Sigil can read meetings. Sigil never changes events."
+        .Denied => "Calendar access is blocked. Allow full access in System Settings → Privacy & Security → Calendars. Sigil only reads events."
+        .Restricted => "Calendar access is blocked. Allow full access in System Settings → Privacy & Security → Calendars. Sigil only reads events."
+        .WriteOnly => "Calendar access is blocked. Allow full access in System Settings → Privacy & Security → Calendars. Sigil only reads events."
+    }
+}
+
+priv fn draw_settings(p: Preferences, mut v: ui.View<Msg>) {
+    let empty: CredentialEditor = CredentialEditor.new()
+    draw_settings_inner(p, empty, CredentialDraw { status: .Missing, error: .None, streamer: p.streamer }, mut v)
+}
+
+// Live variant: borrows the Panel's credential editor (by read
+// borrow, never copied into Preferences) plus its status/error/
+// streamer facts for the Secret field; actions return as
+// Msg.Credential through live_on.
+priv fn draw_settings_live(s: Panel, mut v: ui.View<Msg>) {
+    if s.preferences is .Some(p) {
+        let account: CredentialAccount = match p.page.clone() {
+            .Plugin(id) => if id == "gif" { .Gif } else { .Github }
+            _ => .Github
+        }
+        draw_settings_inner(p, s.credential, s.credential_draw(account), mut v)
+    }
+}
+
+priv fn draw_settings_inner(p: Preferences, editor: CredentialEditor, cred: CredentialDraw, mut v: ui.View<Msg>) {
+    // Settings chrome follows the saved appearance (Rune ui::view uses
+    // s.appearance): a gallery preview recolours only the gallery's own
+    // surfaces, never the window, sidebar, or body styles.
+    let appearance = p.config.appearance
+    let theme = ThemeId.theme(appearance.theme)
+    let c = theme.colors
+    let window_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.window, 1.0)), clip_children: true })
+    let sidebar_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.sidebar, 1.0)) })
+    let divider_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.divider, 1.0)) })
+    let entry_st = v.style(ui.Style { radius: 9.0, hover_bg: .Some(ui.Color.from_rgb(c.surface, 1.0)) })
+    let entry_sel_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.selection, 1.0)), radius: 9.0 })
+    let group_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.surface, 1.0)), border_w: 1.0, border: .Some(ui.Color.from_rgb(c.border, 1.0)), radius: 12.0 })
+    let banner_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.error_surface, 1.0)), radius: 9.0 })
+    let btn_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.field, 1.0)), border_w: 1.0, border: .Some(ui.Color.from_rgb(c.field_border, 1.0)), radius: 7.0, color: .Some(ui.Color.from_rgb(c.text_strong, 1.0)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM), text_align: .Some(ui.TextAlign.Center) })
+    let btn_sel_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.selection, 1.0)), border_w: 1.0, border: .Some(ui.Color.from_rgb(c.field_border, 1.0)), radius: 7.0, color: .Some(ui.Color.from_rgb(c.on_selection, 1.0)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    let nav_title_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.text_strong, 1.0)).with_font(ui.Font.sized(19.0, ui.FACE_SEMIBOLD)))
+    let entry_txt_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.text_strong, 1.0)).with_font(ui.Font.sized(15.0, ui.FACE_SEMIBOLD)))
+    let entry_sel_txt_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.on_selection, 1.0)).with_font(ui.Font.sized(15.0, ui.FACE_SEMIBOLD)))
+    let plugins_hdr_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.text_muted, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+    let heading_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.text_strong, 1.0)).with_font(ui.Font.sized(25.0, ui.FACE_SEMIBOLD)))
+    let title_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.text_strong, 1.0)).with_font(ui.Font.sized(15.0, ui.FACE_SEMIBOLD)))
+    let version_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.text_strong, 1.0)).with_font(ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, ui.TextAlign.Right)))
+    let help_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.text_muted, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+    let small_st = help_st
+    let err_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.error, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+    let body_styles = BodyStyles { divider: divider_st, entry: entry_st, entry_sel: entry_sel_st, group: group_st, banner: banner_st, btn: btn_st, btn_sel: btn_sel_st, heading: heading_st, title: title_st, version: version_st, help: help_st, small: small_st, err: err_st }
+    let height = v.vp().h
+    let compact: bool = height < 620.0
+    let entry_h: f32 = if compact { 30.0 } else { 36.0 }
+    let nav_py: f32 = if compact { 4.0 } else { 10.0 }
+    let nav_pad = ui.Insets.xy(12.0, nav_py)
+    if std.os.macos() {
+        // Clear the window controls. The full sidebar needs 520pt
+        // without the title and 640pt with it at normal row heights.
+        nav_pad.top = 34.0
+        if height < 520.0 {
+            entry_h = 29.0
+        } else if !compact && height < 640.0 {
+            entry_h = 34.0
+        }
+    }
+    let plain = ui.Mods {}
+    let recording: bool = p.recording.is_some()
+    let on_appearance: bool = p.page is .Appearance
+    let editing_field: bool = p.active_field.is_some() || editor.mode == .Editing || editor.mode == .SshEditing
+
+    v.row("settings", ui.Box { style: window_st, w: .Fill, h: .Fill }) { mut v =>
+        if !recording {
+            v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods { cmd: true }, Msg.CloseSettings)
+        }
+        if !on_appearance && !recording && !editing_field {
+            v.key(ui.KeyIn.Up, plain, Msg.Settings(SettingsMsg.Up))
+            v.key(ui.KeyIn.Down, plain, Msg.Settings(SettingsMsg.Down))
+            v.key(ui.KeyIn.Enter, plain, Msg.Settings(SettingsMsg.Activate))
+        }
+        v.col("nav", ui.Box { style: sidebar_st, w: .Fixed(204.0), h: .Fill, gap: 1.0, pad: nav_pad }) { mut v =>
+            if !compact {
+                v.text("nav-title", "Settings", nav_title_st)
+            }
+            nav_entry(theme, p, mut v, "general", "General", "settings", appearance.icons(), entry_h, entry_st, entry_sel_st, entry_txt_st, entry_sel_txt_st)
+            nav_entry(theme, p, mut v, "hotkeys", "Hotkeys", "hotkeys", appearance.icons(), entry_h, entry_st, entry_sel_st, entry_txt_st, entry_sel_txt_st)
+            nav_entry(theme, p, mut v, "updates", "Updates", "update", appearance.icons(), entry_h, entry_st, entry_sel_st, entry_txt_st, entry_sel_txt_st)
+            nav_entry(theme, p, mut v, "appearance", "Appearance", "appearance", appearance.icons(), entry_h, entry_st, entry_sel_st, entry_txt_st, entry_sel_txt_st)
+            let plugins_shown: bool = false
+            for m in p.manifests.view_of() {
+                if m.id != "sigil" {
+                    if !plugins_shown {
+                        plugins_shown = true
+                        v.text("plugins-hdr", "Plugins", plugins_hdr_st)
+                    }
+                    nav_entry(theme, p, mut v, page_id(.Plugin(m.id.clone())), m.name.clone(), plugin_icon(m.id.clone()), appearance.icons(), entry_h, entry_st, entry_sel_st, entry_txt_st, entry_sel_txt_st)
+                }
+            }
+        }
+        v.rect("nav-divider", ui.Box { style: divider_st, w: .Fixed(1.0), h: .Fill })
+        if p.page is .Appearance {
+            let limit = appearance_limit(v.vp().h)
+            let eff = std.num.clamp(p.scroll_y, 0.0, limit)
+            v.list("body", ui.Box { w: .Fill, h: .Fill }, ui.ListAt { first: 0u64, end: 1u64, anchor: 0u64, top: 0.0 - eff, sticky: .None, count: 1u64 }) { mut v =>
+                draw_body_col(p, editor, cred, theme, body_styles, mut v)
+            }
+            v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+                match ev.kind {
+                    ui.InputKind.Wheel { dy, .. } => ui.Reply.Send(Msg.Settings(.Wheel { dy: dy, limit: limit })),
+                    _ => ui.Reply.Pass
+                }
+            }
+        } else {
+            v.scroll("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_body_col(p, editor, cred, theme, body_styles, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_body_col(p: Preferences, editor: CredentialEditor, cred: CredentialDraw, theme: Theme, styles: BodyStyles, mut v: ui.View<Msg>) {
+    let divider_st = styles.divider
+    let group_st = styles.group
+    let banner_st = styles.banner
+    let btn_st = styles.btn
+    let btn_sel_st = styles.btn_sel
+    let heading_st = styles.heading
+    let title_st = styles.title
+    let version_st = styles.version
+    let help_st = styles.help
+    let small_st = styles.small
+    let err_st = styles.err
+    let c = theme.colors
+    let btn_dis_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.field, 1.0)), border_w: 1.0, border: .Some(ui.Color.from_rgb(c.field_border, 1.0)), radius: 7.0, color: .Some(ui.Color.from_rgb(c.text_muted, 1.0)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM), text_align: .Some(ui.TextAlign.Center) })
+            v.col("body-col", ui.Box { w: .Fill, gap: SETTINGS_BODY_GAP, pad: ui.Insets.all(SETTINGS_BODY_PAD) }) { mut v =>
+                v.row("heading", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                    v.text("title", page_title(p, p.page.clone()), heading_st)
+                    v.space()
+                    if p.streamer {
+                        v.text("streamer-note", "Streamer mode on", small_st)
+                    }
+                }
+                match p.config.section_errors.lookup(page_id(p.page.clone())) {
+                    .Some(reason) => {
+                        v.col("banner", ui.Box { style: banner_st, w: .Fill, gap: 6.0, pad: ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: 14.0 } }) { mut v =>
+                            v.text("reason", reason, title_st)
+                            if quicklinks_broken(p) {
+                                v.text("guide", "Repair [plugins.quicklinks] in config.toml, then restart Sigil to enable Quicklinks.", help_st)
+                                v.button_box("reveal-config", "Reveal config.toml", .Hug, .Fixed(30.0), btn_st, Msg.Settings(SettingsMsg.RevealConfig))
+                            } else if p.page is .Appearance {
+                                v.text("guide", "The invalid value was ignored and the valid choice is shown. It stays in config.toml until you save that setting or reset appearance.", help_st)
+                            } else {
+                                v.text("guide", "Showing defaults. Save a setting to repair this section.", help_st)
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                // Recorder conflicts render adjacent to their row (see
+                // recorder_row); every other field error -- save
+                // failures, hotkey reconciliation -- gets one generic
+                // banner on any page, and an unreadable whole config
+                // (the clipboard capture-off section error) is never
+                // dropped off the Clipboard page. Producer messages
+                // are already sanitized literals/names.
+                let adjacent_shown: bool = match p.error.clone() {
+                    .Some(err) => {
+                        let shown: bool = (p.page is .General) && err.key == "hotkey"
+                        let plugin_shown: bool = match p.page.clone() {
+                            .Plugin(id) => {
+                                let found: bool = false
+                                for d in p.plugin_drafts {
+                                    if d.plugin == id && err.key == "${id}.${d.key}" {
+                                        found = true
+                                    }
+                                }
+                                found
+                            }
+                            _ => false
+                        }
+                        if plugin_shown {
+                            true
+                        } else if !shown && (p.page is .Hotkeys) {
+                            let found: bool = shown
+                            for r in Preferences.command_rows(p) {
+                                if r.key == err.key {
+                                    found = true
+                                }
+                            }
+                            found
+                        } else {
+                            shown
+                        }
+                    }
+                    .None => false
+                }
+                let generic_error: Option<str> = if adjacent_shown {
+                    .None
+                } else {
+                    match p.error.clone() {
+                        .Some(err) => .Some(err.message.clone()),
+                        .None => {
+                            if p.page is .Plugin(id) && id == "clipboard" {
+                                .None
+                            } else {
+                                match p.config.section_errors.lookup("clipboard") {
+                                    .Some(reason) => .Some(reason.clone()),
+                                    .None => .None
+                                }
+                            }
+                        }
+                    }
+                }
+                match generic_error {
+                    .Some(msg) => {
+                        v.row("field-error", ui.Box { style: banner_st, w: .Fill, pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 } }) { mut v =>
+                            v.text_box("message", msg, .Fill, .Hug, err_st)
+                        }
+                    }
+                    .None => {}
+                }
+                match p.page.clone() {
+                    .General => {
+                        v.col("fields", ui.Box { style: group_st, w: .Fill, gap: 15.0, pad: ui.Insets { left: 18.0, top: 18.0, right: 18.0, bottom: 18.0 } }) { mut v =>
+                            recorder_row(p, mut v, RecorderRow { row_key: "record-hotkey", field_key: "hotkey", title: "Show Sigil", help: "Open or hide Sigil from any app.", spec: p.config.hotkey.clone() }, theme, styles)
+                            v.rect("div1", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
+                            v.row("streamer-row", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                                v.col("texts", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                    v.text("title", "Streamer mode", title_st)
+                                    v.text("help", "Mask sensitive results, queries and feedback.", help_st)
+                                }
+                                theme_switch(theme, mut v, "streamer-toggle", "Streamer mode", p.streamer, Msg.Settings(SettingsMsg.ToggleStreamer))
+                            }
+                            v.rect("div2", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
+                            v.row("login-row", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                                v.col("texts", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                    v.text("title", "Launch at login", title_st)
+                                    v.text("help", "Start Sigil in the background when you sign in.", help_st)
+                                }
+                                theme_switch(theme, mut v, "login-toggle", "Launch at login", p.login, Msg.Settings(SettingsMsg.ToggleLogin))
+                            }
+                        }
+                    }
+                    .Hotkeys => {
+                        v.text("hint", "Select a shortcut and press the new keys. Backspace clears it. Escape cancels.", help_st)
+                        v.col("fields", ui.Box { style: group_st, w: .Fill, gap: 15.0, pad: ui.Insets { left: 18.0, top: 18.0, right: 18.0, bottom: 18.0 } }) { mut v =>
+                            let rows = Preferences.command_rows(p)
+                            for i in 0..rows.len() {
+                                if i > 0u64 {
+                                    v.rect("div-$i", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
+                                }
+                                recorder_row(p, mut v, RecorderRow { row_key: "record-${rows[i].key}", field_key: rows[i].key.clone(), title: rows[i].title.clone(), help: "", spec: rows[i].spec.clone() }, theme, styles)
+                            }
+                        }
+                    }
+                    .Updates => {
+                        v.col("fields", ui.Box { style: group_st, w: .Fill, gap: 15.0, pad: ui.Insets { left: 18.0, top: 18.0, right: 18.0, bottom: 18.0 } }) { mut v =>
+                            v.row("version-row", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                                v.col("texts", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                    v.text("title", "Installed version", title_st)
+                                }
+                                v.col("version-value", ui.Box { w: .Fixed(300.0) }) { mut v =>
+                                    let vfont = ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, ui.TextAlign.Right)
+                                    let vlines = version_lines("v${p.version}", 300.0, vfont, mut v)
+                                    for li in 0..vlines.len() {
+                                        v.text_box("value-$li", vlines[li].clone(), .Fixed(300.0), .Hug, version_st)
+                                    }
+                                }
+                            }
+                            v.rect("div-version", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
+                            v.col("channel-row", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                                v.text("title", "Release channel", title_st)
+                                v.text_box("help", "Dev builds come from every push to main and may be unstable. Switching to Stable keeps your build until a newer stable release ships. Without the install script, you get a download link instead of automatic installation.", .Fill, .Hug, help_st)
+                                v.row("choices", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                    v.button_box("ch-stable", "Stable", .Hug, .Fixed(30.0), if p.config.updates.channel == "stable" { btn_sel_st } else { btn_st }, Msg.Settings(SettingsMsg.SetChannel { channel: "stable" }))
+                                    v.button_box("ch-dev", "Dev", .Hug, .Fixed(30.0), if p.config.updates.channel == "dev" { btn_sel_st } else { btn_st }, Msg.Settings(SettingsMsg.SetChannel { channel: "dev" }))
+                                }
+                            }
+                            v.rect("div1", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
+                            v.row("check-row", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                                v.col("texts", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                    v.text("title", "Check automatically", title_st)
+                                    v.text_box("help", "Check hourly on Stable and every 10 minutes on Dev. Check for Updates still works when this is off. Sigil never checks in debug builds, on unsupported platforms, or with SIGIL_DISABLE_UPDATES=1.", .Fill, .Hug, help_st)
+                                }
+                                theme_switch(theme, mut v, "check-toggle", "Check automatically", p.config.updates.check, Msg.Settings(SettingsMsg.CheckUpdates))
+                            }
+                        }
+                    }
+                    .Appearance => {
+                        draw_appearance(p, mut v)
+                    }
+                    .Plugin(id) => {
+                        v.col("fields", ui.Box { style: group_st, w: .Fill, gap: 15.0, pad: ui.Insets { left: 18.0, top: 18.0, right: 18.0, bottom: 18.0 } }) { mut v =>
+                            v.row("enabled-row", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                                v.col("texts", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                    v.text("title", "Enabled", title_st)
+                                    if id == "calendar" {
+                                        v.text("help", "Show current meetings and calls starting in the next 30 minutes from all accounts synced with Apple Calendar.", help_st)
+                                    } else if p.config.switch_on(id.clone()) && !p.config.enabled(id.clone()) {
+                                        // Requested on but not running: a broken
+                                        // provider section keeps switch_on as
+                                        // parsed while enabled() stays false.
+                                        // The switch still toggles the request
+                                        // and the fields below stay editable;
+                                        // a valid save repairs the section
+                                        // (Quicklinks repairs in config.toml).
+                                        if id == "quicklinks" {
+                                            v.text("help", "Requested, but not running until [plugins.quicklinks] is repaired in config.toml.", help_st)
+                                        } else {
+                                            v.text("help", "Requested, but not running until this section is repaired. Saving a setting below rewrites it from the defaults shown.", help_st)
+                                        }
+                                    }
+                                }
+                                theme_switch(theme, mut v, "enabled-toggle", "Enabled", p.config.switch_on(id.clone()), Msg.Settings(SettingsMsg.TogglePlugin { plugin: id.clone() }))
+                            }
+                            draw_plugin_fields(p, id.clone(), editor, cred, mut v)
+                            if id == "quicklinks" {
+                                v.rect("div-manage", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
+                                v.row("manage-row", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                                    v.col("texts", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                        v.text("title", "Quicklinks", title_st)
+                                        v.text("help", "Create, edit, and delete links in Sigil.", help_st)
+                                    }
+                                    v.button_box("manage", "Manage in Sigil", .Hug, .Fixed(30.0), if quicklinks_manage_enabled(p) { btn_st } else { btn_dis_st }, Msg.Settings(SettingsMsg.ManageQuicklinks))
+                                }
+                            }
+                        }
+                        if id == "calendar" {
+                            v.text_box("calendar-status", calendar_status_message(p.calendar_access), .Fill, .Hug, small_st)
+                        }
+                        if id == "clipboard" {
+                            v.text_box("clipboard-notice", "Changing clipboard settings clears the current incognito history.", .Fill, .Hug, small_st)
+                        }
+                    }
+                }
+            }
+}
+
+priv fn nav_marker(theme: Theme, entry_h: f32, mut v: ui.View<Msg>) {
+    let c = theme.colors
+    if theme.id == .Arcane || theme.id == .Occult {
+        let top: f32 = (entry_h - 7.0) / 2.0
+        v.col("nav-marker", ui.Box { w: .Fill, h: .Fixed(entry_h), pad: ui.Insets { left: 1.0, top: top, right: 0.0, bottom: 0.0 } }) { mut v =>
+            draw_diamond(ui.Color.from_rgb(c.accent, 1.0), 7.0, 7.0, mut v)
+        }
+        if theme.id == .Occult {
+            v.col("nav-marker-right", ui.Box { w: .Fill, h: .Fixed(entry_h), pad: ui.Insets { left: 172.0, top: top, right: 0.0, bottom: 0.0 } }) { mut v =>
+                draw_diamond(ui.Color.from_rgb(c.accent, 1.0), 7.0, 7.0, mut v)
+            }
+        }
+        return
+    }
+    if !theme.id.has_selection_marker() {
+        return
+    }
+    let geom: (f32, f32, f32, f32) = if theme.id == .Industrial {
+        (4.0, entry_h, 0.0, 1.0)
+    } else if theme.id == .Origami {
+        (4.0, entry_h - 26.0, 0.0, 1.0)
+    } else if theme.id == .Risograph {
+        (3.0, entry_h - 16.0, 8.0, 0.85)
+    } else {
+        (3.0, entry_h - 16.0, 8.0, 1.0)
+    }
+    let (mw, mh, my, alpha) = geom
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.accent, alpha)), radius: mw / 2.0 })
+    v.col("nav-marker", ui.Box { w: .Fill, h: .Fixed(entry_h), pad: ui.Insets { left: 0.0, top: my, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.rect("marker", ui.Box { style: st, w: .Fixed(mw), h: .Fixed(mh) })
+    }
+}
+
+priv fn nav_entry(theme: Theme, p: Preferences, mut v: ui.View<Msg>, id: str, title: str, icon: str, icons: ThemeId, entry_h: f32, entry_st: ui.StyleId, sel_st: ui.StyleId, txt_st: ui.StyleId, sel_txt_st: ui.StyleId) {
+    let page: Page = match id {
+        "general" => .General
+        "hotkeys" => .Hotkeys
+        "updates" => .Updates
+        "appearance" => .Appearance
+        _ => .Plugin(id.clone())
+    }
+    let active: bool = p.page == page
+    v.stack("page-${id}", ui.Box { style: if active { sel_st } else { entry_st }, w: .Fill, h: .Fixed(entry_h) }) { mut v =>
+        v.row("entry", ui.Box { w: .Fill, h: .Fixed(entry_h), pad: ui.Insets.xy(9.0, 0.0), gap: 11.0, align: .Center }) { mut v =>
+            v.on_click(Msg.Settings(SettingsMsg.Page(page)))
+            v.stack("icon", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
+                if active {
+                    match theme.surfaces.icon_backing {
+                        .Some(paint) => {
+                            if is_linear(paint) {
+                                canvas_paint(mut v, "icon-backing", theme, paint, theme.key_radius, ui.Size { w: 28.0, h: 28.0 })
+                            } else {
+                                let st = v.style(surface_style(theme, paint, theme.key_radius))
+                                v.rect("icon-backing", ui.Box { style: st, w: .Fixed(28.0), h: .Fixed(28.0) })
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                if !p.symbols.draw(mut v, icons, icon) {
+                    let tile_rgb: u32 = match classic_tile_color(icon) {
+                        .Some(rgb) => rgb
+                        .None => 0x636d80
+                    }
+                    let tile_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(tile_rgb, 1.0)), radius: 8.0 })
+                    let letter_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(0xffffff, 1.0)).with_font(ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)))
+                    v.col("tile", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: tile_st }) { mut v =>
+                        v.label_styled(badge_letter(icon), letter_st)
+                    }
+                }
+            }
+            v.text("label", title, if active { sel_txt_st } else { txt_st })
+        }
+        if active {
+            nav_marker(theme, entry_h, mut v)
+        }
+    }
+}

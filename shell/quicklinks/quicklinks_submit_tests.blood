@@ -1,0 +1,307 @@
+namespace sigil
+
+// Quicklink submit intake over synthetic Panels: Registry-minted
+// hosts and in-memory catalogs only (qlv helpers in
+// quicklinks_view_tests), forms pushed for real and submitted
+// through handle(.Form Submit). No disk, services, expansion, or
+// commit: take_quicklink_submit only hands back typed outcomes.
+
+priv fn qls_other_host() -> Option<sigil_core.launcher.Host> {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let _first: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_quicklinks.manifest(), true)
+    match sigil_core.launcher.Registry.replace(mut reg, sigil_quicklinks.manifest(), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn qls_submit(mut s: Panel) {
+    let idx: u64 = qlv_top(s)
+    let fid: u64 = s.frames[idx].id
+    let ep: u64 = s.frames[idx].form_epoch
+    handle(mut s, .Form(fid, ep, .Submit))
+}
+
+priv fn qls_template(text: str) -> Option<sigil_quicklinks.Template> {
+    match sigil_quicklinks.Template.parse(text) {
+        .Ok(t) => .Some(t)
+        .Err(_) => .None
+    }
+}
+
+priv fn qls_field_error(s: Panel, id: str) -> Option<str> {
+    match s.frames[qlv_top(s)].layout {
+        .Form(f) => {
+            for field in f.fields.view_of() {
+                if field.id == id {
+                    return field.error.clone()
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn qls_editor_form(name: str, url: str, keyword: str, icon: str, writable: bool) -> sigil_core.launcher.Form {
+    let form: sigil_core.launcher.Form = sigil_quicklinks.editor_form(.None, writable)
+    form.fields[0u64].value = name.clone()
+    form.fields[1u64].value = url.clone()
+    form.fields[2u64].value = keyword.clone()
+    form.fields[3u64].value = icon.clone()
+    form
+}
+
+test "arguments submit validates into the frame form, then opens once with actual values" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qlv_host() else { assert false; return }
+        let catalog = qlv_catalog([], [], true)
+        let session: Option<QuicklinksSession> = qlv_session(host.clone(), catalog)
+        let s: Panel = qlv_panel()
+        let .Some(t) = qls_template("https://x.test/s?q={query}&a={argument name=\"second\"}") else { assert false; return }
+        let form: sigil_core.launcher.Form = t.argument_form(.None)
+        form.fields[0u64].value = "hello"
+        assert form.fields[1u64].value == ""
+        assert qlv_push(mut s, host, "Args", "", .Form(move form), .Arguments { revision: 5u64, template: t.clone() })
+        assert take_quicklink_submit(mut s, session, false).is_none()
+        qls_submit(mut s)
+        assert take_quicklink_submit(mut s, session, false).is_none()
+        assert qls_field_error(s, "query") == .None
+        assert qls_field_error(s, "argument1") == .Some("Enter second")
+        assert qlv_field_value(s, "query") == "hello"
+        let idx: u64 = qlv_top(s)
+        let fid: u64 = s.frames[idx].id
+        let ep: u64 = s.frames[idx].form_epoch
+        handle(mut s, .Form(fid, ep, .Edit(1u64, "world")))
+        qls_submit(mut s)
+        match take_quicklink_submit(mut s, session, false) {
+            .Some(.Open(open)) => {
+                assert open.args == ["hello", "world"]
+                assert open.template.arguments.len() == 2u64
+            }
+            _ => assert false
+        }
+        assert take_quicklink_submit(mut s, session, false).is_none()
+    }
+}
+
+test "editor create submits once to the chosen target, and saving consumes a duplicate" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qlv_host() else { assert false; return }
+        let catalog = qlv_catalog([], [], true)
+        let session: Option<QuicklinksSession> = qlv_session(host.clone(), catalog)
+        let s: Panel = qlv_panel()
+        let form: sigil_core.launcher.Form = qls_editor_form("Docs", "https://docs.test/{query}", "docs", "", true)
+        assert qlv_push(mut s, host, "Create Quicklink", "", .Form(form), .Editor { revision: 5u64, id: .None, origin: .Root })
+        let fid: u64 = s.frames[qlv_top(s)].id
+        qls_submit(mut s)
+        assert take_quicklink_submit(mut s, session, true).is_none()
+        assert qlv_hud_msg(s) == "Saving quicklink"
+        assert take_quicklink_submit(mut s, session, false).is_none()
+        qls_submit(mut s)
+        match take_quicklink_submit(mut s, session, false) {
+            .Some(.Commit { revision, frame, origin, change }) => {
+                assert revision == 5u64
+                assert frame == fid
+                assert origin == sigil_quicklinks.Origin.Root
+                match change {
+                    .CreateSaved(spec) => {
+                        assert spec.name == "Docs"
+                        assert spec.url == "https://docs.test/{query}"
+                        assert spec.keyword == .Some("docs")
+                        assert spec.icon == .None
+                    }
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        assert take_quicklink_submit(mut s, session, false).is_none()
+        let s2: Panel = qlv_panel()
+        let form2: sigil_core.launcher.Form = qls_editor_form("Cfg", "https://cfg.test", "", "", true)
+        form2.fields[4u64].value = "config"
+        assert qlv_push(mut s2, host, "Create Quicklink", "", .Form(move form2), .Editor { revision: 5u64, id: .None, origin: .Manage })
+        qls_submit(mut s2)
+        match take_quicklink_submit(mut s2, session, false) {
+            .Some(.Commit { origin, change, .. }) => {
+                assert origin == sigil_quicklinks.Origin.Manage
+                match change {
+                    .AppendConfig(spec) => assert spec.name == "Cfg"
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        let s3: Panel = qlv_panel()
+        let form3: sigil_core.launcher.Form = qls_editor_form("Bogus", "https://bogus.test", "", "", true)
+        form3.fields[4u64].value = "bogus"
+        assert qlv_push(mut s3, host, "Create Quicklink", "", .Form(move form3), .Editor { revision: 5u64, id: .None, origin: .Root })
+        qls_submit(mut s3)
+        assert take_quicklink_submit(mut s3, session, false).is_none()
+        assert qls_field_error(s3, "target") == .Some("Choose where to save")
+        assert s3.hud.is_none()
+    }
+}
+
+test "editor validation retains field errors and selection; own keyword and one grapheme pass" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qlv_host() else { assert false; return }
+        let docs = qlv_spec_kw("Docs", "https://docs.test/{query}", "docs")
+        let catalog = qlv_catalog([docs.clone(), qlv_spec_kw("Other", "https://other.test", "other")], [], true)
+        let session: Option<QuicklinksSession> = qlv_session(host.clone(), catalog)
+        let s: Panel = qlv_panel()
+        assert qlv_push(mut s, host, "Edit Quicklink", "", .Form(sigil_quicklinks.editor_form(.Some(docs), false)), .Editor { revision: 5u64, id: .Some(.Config(0u64)), origin: .Manage })
+        let idx: u64 = qlv_top(s)
+        let fid: u64 = s.frames[idx].id
+        let ep: u64 = s.frames[idx].form_epoch
+        handle(mut s, .Form(fid, ep, .Edit(2u64, "OTHER")))
+        handle(mut s, .Form(fid, ep, .Edit(3u64, "ab")))
+        assert s.frames[qlv_top(s)].form_focus == .Some(3u64)
+        qls_submit(mut s)
+        assert take_quicklink_submit(mut s, session, false).is_none()
+        assert qls_field_error(s, "keyword") == .Some("Keyword already in use")
+        assert qls_field_error(s, "icon") == .Some("Enter one emoji")
+        assert qls_field_error(s, "name") == .None
+        assert s.frames[qlv_top(s)].form_focus == .Some(3u64)
+        assert s.hud.is_none()
+        handle(mut s, .Form(fid, ep, .Edit(2u64, "docs")))
+        handle(mut s, .Form(fid, ep, .Edit(3u64, "\u{1f525}")))
+        qls_submit(mut s)
+        match take_quicklink_submit(mut s, session, false) {
+            .Some(.Commit { revision, origin, change, .. }) => {
+                assert revision == 5u64
+                assert origin == sigil_quicklinks.Origin.Manage
+                match change {
+                    .Existing { id, next } => {
+                        assert id == .Config(0u64)
+                        match next {
+                            .Some(spec) => {
+                                assert spec.keyword == .Some("docs")
+                                assert spec.icon == .Some("\u{1f525}")
+                            }
+                            .None => assert false
+                        }
+                    }
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "stale and read-only rejects HUD before commit; retired sessions never consume" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qlv_host() else { assert false; return }
+        let .Some(other_host) = qls_other_host() else { assert false; return }
+        let docs = qlv_spec("Docs", "https://docs.test")
+        let catalog = qlv_catalog([docs.clone()], [], true)
+        let session: Option<QuicklinksSession> = qlv_session(host.clone(), catalog)
+        let s: Panel = qlv_panel()
+        assert qlv_push(mut s, host, "Edit Quicklink", "", .Form(sigil_quicklinks.editor_form(.Some(docs.clone()), false)), .Editor { revision: 4u64, id: .Some(.Config(0u64)), origin: .Manage })
+        qls_submit(mut s)
+        assert take_quicklink_submit(mut s, session, false).is_none()
+        assert qlv_hud_msg(s) == QUICKLINKS_STALE
+        assert take_quicklink_submit(mut s, session, false).is_none()
+        let ro_catalog = qlv_catalog([docs.clone()], [], false)
+        let ro_session: Option<QuicklinksSession> = qlv_session(host.clone(), ro_catalog)
+        let s2: Panel = qlv_panel()
+        assert qlv_push(mut s2, host, "Edit Quicklink", "", .Form(sigil_quicklinks.editor_form(.Some(docs.clone()), false)), .Editor { revision: 5u64, id: .Some(.Config(0u64)), origin: .Manage })
+        qls_submit(mut s2)
+        assert take_quicklink_submit(mut s2, ro_session, false).is_none()
+        assert qlv_hud_msg(s2) == "Read-only quicklink"
+        let s3: Panel = qlv_panel()
+        let form3: sigil_core.launcher.Form = qls_editor_form("New", "https://new.test", "", "", true)
+        assert qlv_push(mut s3, host, "Create Quicklink", "", .Form(form3), .Editor { revision: 5u64, id: .None, origin: .Root })
+        qls_submit(mut s3)
+        assert take_quicklink_submit(mut s3, .None, false).is_none()
+        let foreign: Option<QuicklinksSession> = qlv_session(other_host, qlv_catalog([], [], true))
+        assert take_quicklink_submit(mut s3, foreign, false).is_none()
+        match take_quicklink_submit(mut s3, session, false) {
+            .Some(.Commit { change, .. }) => match change {
+                .CreateSaved(spec) => assert spec.name == "New"
+                _ => assert false
+            }
+            _ => assert false
+        }
+        let s4: Panel = qlv_panel()
+        let form4: sigil_core.launcher.Form = qls_editor_form("Gone", "https://gone.test", "", "", true)
+        assert qlv_push(mut s4, host, "Create Quicklink", "", .Form(form4), .Editor { revision: 5u64, id: .None, origin: .Root })
+        qls_submit(mut s4)
+        let _back: Option<sigil_core.launcher.SearchRequest> = s4.pop_view()
+        assert take_quicklink_submit(mut s4, session, false).is_none()
+    }
+}
+
+test "delete submits the exact id and revision from Manage, stale app delete rejects" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qlv_host() else { assert false; return }
+        let catalog = qlv_catalog([], [qlv_spec("Home", "https://home.test")], true)
+        assert catalog.get(.App(1u64)).is_some()
+        let session: Option<QuicklinksSession> = qlv_session(host.clone(), catalog)
+        let s: Panel = qlv_panel()
+        assert qlv_push(mut s, host, "Delete Quicklink", "", .Form(sigil_quicklinks.delete_form("Home")), .Delete { revision: 5u64, id: .App(1u64) })
+        let fid: u64 = s.frames[qlv_top(s)].id
+        qls_submit(mut s)
+        match take_quicklink_submit(mut s, session, false) {
+            .Some(.Commit { revision, frame, origin, change }) => {
+                assert revision == 5u64
+                assert frame == fid
+                assert origin == sigil_quicklinks.Origin.Manage
+                match change {
+                    .Existing { id, next } => {
+                        assert id == .App(1u64)
+                        assert next.is_none()
+                    }
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        let s2: Panel = qlv_panel()
+        assert qlv_push(mut s2, host, "Delete Quicklink", "", .Form(sigil_quicklinks.delete_form("Home")), .Delete { revision: 4u64, id: .App(1u64) })
+        qls_submit(mut s2)
+        assert take_quicklink_submit(mut s2, session, false).is_none()
+        assert qlv_hud_msg(s2) == "Quicklink changed"
+    }
+}
+
+test "arguments stale revision rejects before open; idle large template is untouched until submit" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qlv_host() else { assert false; return }
+        let catalog = qlv_catalog([], [], true)
+        let session: Option<QuicklinksSession> = qlv_session(host.clone(), catalog)
+        let url: str = "https://x.test/"
+        let n: u64 = 0u64
+        while n < 500u64 {
+            url.push("aaaaaaaaaa")
+            n += 1u64
+        }
+        url.push("{query}")
+        let .Some(t) = qls_template(url) else { assert false; return }
+        let s: Panel = qlv_panel()
+        let form: sigil_core.launcher.Form = t.argument_form(.None)
+        form.fields[0u64].value = "hello"
+        assert qlv_push(mut s, host, "Args", "", .Form(move form), .Arguments { revision: 5u64, template: t.clone() })
+        assert s.frames[qlv_top(s)].form_submit == false
+        assert take_quicklink_submit(mut s, session, false).is_none()
+        assert s.frames[qlv_top(s)].form_submit == false
+        qls_submit(mut s)
+        match take_quicklink_submit(mut s, session, false) {
+            .Some(.Open(open)) => {
+                assert open.args == ["hello"]
+                assert open.template.arguments.len() == 1u64
+            }
+            _ => assert false
+        }
+        let _back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        let s2: Panel = qlv_panel()
+        let stale_form: sigil_core.launcher.Form = t.argument_form(.None)
+        stale_form.fields[0u64].value = "hello"
+        assert qlv_push(mut s2, host, "Args", "", .Form(move stale_form), .Arguments { revision: 4u64, template: t.clone() })
+        qls_submit(mut s2)
+        assert take_quicklink_submit(mut s2, session, false).is_none()
+        assert qlv_hud_msg(s2) == "Quicklink changed"
+        assert take_quicklink_submit(mut s2, session, false).is_none()
+    }
+}
