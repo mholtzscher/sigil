@@ -12,18 +12,18 @@ Sigil is a keyboard-driven launcher written in Blood. This file is the contract 
 
 ## Layout and boundaries
 
-- The Blood workspace is `native/workspace.blood`, pinned to stock Blood 0.0.28. No Sigil source, build step, or precompiled library uses Rust. The Linux graphics build uses the pinned external `wgpu-native` v29. That library contains Rust, but no Sigil build step compiles Rust.
-- `native/core` (`sigil_core`) holds the data types, registry, search, frecency, settings schema, and privacy policy. It has no user-interface dependency.
-- `native/core/store` (`sigil_store`) holds config, history, streamer persistence, and atomic private writes.
-- `native/shell` (`sigil`) is the only application package that draws windows. It wires plugins, executes effects, owns hotkeys and config, and hosts Settings.
-- `native/host` (`sigil_host`) holds narrow C and Objective-C bindings for platform calls. `native/https` (`sigil_https`) holds the provider-facing transport contract and its live layer. `native/message` (`sigil_message`) holds encrypted-text operations over a pinned reference age library. It is not a plugin: it registers no commands, publishes no items, and owns no catalog slot.
-- Each plugin lives in `native/plugins/<name>` and returns data, never drawn elements. A plugin writes only its own catalog slot. The registry merges catalogs at search time.
-- Keep platform and library calls behind host services. Add a thin native binding only for a capability that stock Blood lacks. Record the reason in `native/host/NOTICE`. Unsupported capabilities fail closed with the existing HUD or error text.
-- The shell consumes prebuilt asset data under `native/assets`. The app does not regenerate artwork on every build.
+- The Blood workspace is `workspace.blood`, pinned to stock Blood 0.0.28. No Sigil source, build step, or precompiled library uses Rust. The Linux graphics build uses the pinned external `wgpu-native` v29. That library contains Rust, but no Sigil build step compiles Rust.
+- `core` (`sigil_core`) holds the data types, registry, search, frecency, settings schema, and privacy policy. It has no user-interface dependency.
+- `core/store` (`sigil_store`) holds config, history, streamer persistence, and atomic private writes.
+- `shell` (`sigil`) is the only application package that draws windows. It wires plugins, executes effects, owns hotkeys and config, and hosts Settings.
+- `host` (`sigil_host`) holds narrow C and Objective-C bindings for platform calls. `https` (`sigil_https`) holds the provider-facing transport contract and its live layer. `message` (`sigil_message`) holds encrypted-text operations over a pinned reference age library. It is not a plugin: it registers no commands, publishes no items, and owns no catalog slot.
+- Each plugin lives in `plugins/<name>` and returns data, never drawn elements. A plugin writes only its own catalog slot. The registry merges catalogs at search time.
+- Keep platform and library calls behind host services. Add a thin native binding only for a capability that stock Blood lacks. Record the reason in `host/NOTICE`. Unsupported capabilities fail closed with the existing HUD or error text.
+- The shell consumes prebuilt asset data under `assets`. The app does not regenerate artwork on every build.
 
 ## Core data contract
 
-The types below are the real Blood types in `native/core`. Writers may add private helpers. Writers may not add public surface without approval.
+The types below are the real Blood types in `core`. Writers may add private helpers. Writers may not add public surface without approval.
 
 - `ItemRef { plugin: str, key: str }` identifies an item. Its wire form is `plugin/key`, split on the first slash. `CommandRef { plugin: str, command: str }` identifies a command. `Run` is an effect or an opaque plugin payload string.
 - `Item` has an id, title, optional subtitle, keywords, an icon, accessories, optional attention, inline arguments, and a non-empty `Actions` value. The primary action is always first. `Item.sensitive` holds an optional stand-in label. A sensitive item shows that label, not its title, in streamer mode.
@@ -42,7 +42,7 @@ The core ranking types are `Query`, `Hit { item, stratum, score }`, and `Stratum
 
 ## Search
 
-- Text matching is `pub fn match_score(query: str, text: str) -> Option<i64>` in `native/core/matcher.blood`. It returns `.None` for a miss, `.Some(0)` for a blank query, and a positive score otherwise. The matcher adapts Switchblade's MIT-licensed matcher at the pinned revision recorded in that file and in `THIRD_PARTY_NOTICES.md`. Sigil does not import Switchblade's catalog, ranking, or UI.
+- Text matching is `pub fn match_score(query: str, text: str) -> Option<i64>` in `core/matcher.blood`. It returns `.None` for a miss, `.Some(0)` for a blank query, and a positive score otherwise. The matcher adapts Switchblade's MIT-licensed matcher at the pinned revision recorded in that file and in `THIRD_PARTY_NOTICES.md`. Sigil does not import Switchblade's catalog, ranking, or UI.
 - The matcher tries a contiguous match first, then acronyms, then tight fuzzy matches. It folds case and accents, so composed and decomposed forms meet. It never splits a UTF-8 scalar. Multi-term queries match in any order.
 - Approved limits: a contiguous substring matches at any length and any position. A fuzzy or acronym match may miss after byte 64 of the text, or when a term exceeds 32 bytes. Results can therefore differ from a full fuzzy matcher on long names. Sigil scales the text score once, so history boosts can still break near ties.
 - Candidates are suggestions first, then the catalog, deduplicated by `ItemRef`. A suggestion wins a duplicate. Slow suggestion work must not delay catalog hits: deliver catalog hits first or run suggestions in a cancellable latest-wins job, and drop stale replies.
@@ -251,7 +251,7 @@ The core ranking types are `Query`, `Hit { item, stratum, score }`, and `Stratum
 
 ## Updates and releases
 
-- The version source is `native/shell/build_identity.blood`. `sigil --version` prints the version before the app starts.
+- The version source is `shell/build_identity.blood`. `sigil --version` prints the version before the app starts.
 - Checks start 10 seconds after launch, then repeat hourly on stable and every ten minutes on dev. A feed 404 means no release exists yet. Failures retry after one minute, doubling to an hour. `check = false` in `[updates]` stops automatic checks and leaves manual checks available. Debug builds, fixtures, headless scenes, and `SIGIL_DISABLE_UPDATES=1` skip all checks.
 - A failed check or download preserves the last offer. Starting a restart takes the staged offer, so a failed restart does not restore it, and a fresh fetch is rescheduled instead.
 - On macOS, script installs prefer a writable, free `/Applications/Sigil.app`, otherwise `~/Applications/Sigil.app`. The installer never prompts for administrator rights and never knowingly overwrites an unrelated app. Updates are per-account: Sigil updates itself only when its path matches the account's install receipt, and self-updates stay at that path. Rerunning the installer may migrate a validated, receipt-backed `~/Applications/Sigil.app` to `/Applications/Sigil.app` with no duplicate and no overwrite; settings are preserved, the receipt updates, Launch at Login is restored if it was on, and a failure rolls back. Older downloads install in place. Other copies point at the release page.

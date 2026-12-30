@@ -4,28 +4,30 @@
 # Properties --seeds 0:1000, *_model_tests --seeds 0:200; default
 # engine as-is. Extracted count must equal blood's picked= count.
 set -euo pipefail
-repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 blood_bin=${BLOOD_BIN:-blood}
 "$blood_bin" --version 2>/dev/null | grep -qF 'blood 0.0.28 ' || {
   echo "test-seeded: need blood 0.0.28" >&2; exit 1; }
-for d in native/assets/generated native/assets/fixtures; do
+for d in assets/generated assets/fixtures; do
   [ -d "$repo/$d" ] || { echo "test-seeded: missing $d" >&2; exit 1; }
 done
-files=$(cd "$repo" && grep -rlE '^test "[^"]+" \(seed:' --include='*_tests.blood' --exclude-dir=target native | LC_ALL=C sort)
+# Discover from the checkout root. Excluding .git/target/dist keeps
+# VCS, build, and staging output out, so no stale copy can yield a
+# duplicate path; workspace sources live in the remaining top-level
+# dirs (core, shell, host, https, message, plugins).
+files=$(cd "$repo" && grep -rlE '^test "[^"]+" \(seed:' --include='*_tests.blood' \
+  --exclude-dir=.git --exclude-dir=target --exclude-dir=dist . | LC_ALL=C sort)
+files=$(printf '%s\n' "$files" | sed 's|^\./||')
 [ -n "$files" ] || { echo "test-seeded: no seeded tests found" >&2; exit 1; }
 for m in core/registry_model_tests.blood shell/driver_model_tests.blood \
          shell/registry_model_tests.blood plugins/apps/scan_model_tests.blood; do
-  case "
-$files
-" in
-    *"native/$m"*) ;;
-    *) echo "test-seeded: missing model coverage: $m" >&2; exit 1 ;;
-  esac
+  printf '%s\n' "$files" | grep -qxF "$m" || {
+    echo "test-seeded: missing model coverage: $m" >&2; exit 1; }
 done
 log=$(mktemp "${TMPDIR:-/tmp}/sigil-test-seeded.XXXXXX")
 trap 'rm -f "$log"' EXIT
 for f in $files; do
-  rel=${f#native/}
+  rel=$f
   names=$(sed -nE 's/^test "([^"]+)" \(seed:.*/\1/p' "$repo/$f")
   count=$(printf '%s\n' "$names" | grep -c .)
   [ "$count" -gt 0 ] || { echo "test-seeded: no seeded names in $rel" >&2; exit 1; }
@@ -50,7 +52,7 @@ EOF
     shell/overflow_properties_tests.blood) cmd+=(--engine native) ;;
   esac
   cmd+=("${kargs[@]}")
-  (cd "$repo/native" && "${cmd[@]}") 2>&1 | tee "$log"
+  (cd "$repo" && "${cmd[@]}") 2>&1 | tee "$log"
   picked=$(grep -oE 'picked=[0-9]+' "$log" | tail -1 | cut -d= -f2)
   [ "$picked" = "$count" ] || {
     echo "test-seeded: $rel picked=${picked:-none} seeded=$count" >&2; exit 1; }

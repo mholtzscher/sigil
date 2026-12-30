@@ -4,20 +4,20 @@
 
 ## Run the checks
 
-The workspace is `native/workspace.blood`, pinned to stock Blood 0.0.28. Require `blood --version` to report 0.0.28 (`$BLOOD_BIN` may name the binary; Clang 16+ is required). Run Blood commands from `native/` with `--frozen` so the lockfile cannot drift. CI (.github/workflows/ci.yml) is the source of truth.
+The workspace is `workspace.blood`, pinned to stock Blood 0.0.28. Require `blood --version` to report 0.0.28 (`$BLOOD_BIN` may name the binary; Clang 16+ is required). Run Blood commands from the repo root with `--frozen` so the lockfile cannot drift. CI (.github/workflows/ci.yml) is the source of truth.
 
-Prepare the pinned native dependencies from the repo root first (verifies assets, builds the pinned libsodium and the fresh Go age archive; `prepare_build` in the same script does this in an isolated copy for `native/scripts/stage-macos.sh`):
+Prepare the pinned native dependencies from the repo root first (verifies assets, builds the pinned libsodium and the fresh Go age archive; `prepare_build` in the same script does this in an isolated copy for `scripts/stage-macos.sh`). Source `prepare-build.sh` in Bash: the default zsh fails because the script uses `BASH_SOURCE` and version splitting.
 
-```sh
-. native/scripts/prepare-build.sh
+```bash
+. scripts/prepare-build.sh
 prepare_native_deps
 ```
 
-Then, from `native/`:
+Then, from the repo root:
 
 ```sh
 blood pkg fetch
-git -C .. diff --exit-code -- native/package.lock
+git diff --exit-code -- package.lock
 blood --frozen check
 blood --frozen lint
 blood build --frozen --release sigil.main -o "$OUT/sigil"
@@ -25,7 +25,13 @@ blood build --frozen --release sigil.driver.main -o "$OUT/sigil-driver"
 blood test --frozen --engine native --all-reaching --timeout 60
 ```
 
-`$OUT` must be an empty absolute directory outside the worktree. CI runs these on macOS and Linux; on macOS it also runs `native/scripts/stage-macos.sh "$OUT/mac"` (ad-hoc signing checks only — never install, notarize, publish, or launch the staged app in checks).
+On macOS only, also run the signing test:
+
+```sh
+blood run --frozen .github/release/test-macos-signing.blood
+```
+
+`$OUT` must be an empty absolute directory outside the worktree. CI runs these on macOS and Linux; on macOS it also runs the signing test above and `scripts/stage-macos.sh "$OUT/mac"` (ad-hoc signing checks only — never install, notarize, publish, or launch the staged app in checks).
 
 ## Test with seeded properties and models
 
@@ -42,10 +48,10 @@ Write plain `test` blocks in `*_tests.blood` for single examples and boundaries.
 Run the seeded gate from the checkout root (the aggregate CI runs; it extracts seeded names per file, runs properties at 1,000 seeds and `*_model_tests.blood` at 200, and fails on a zero-pick):
 
 ```sh
-native/scripts/test-seeded.sh
+scripts/test-seeded.sh
 ```
 
-For a targeted iteration, run one test from `native/` with the same counts and no engine override, e.g.:
+For a targeted iteration, run one test from the repo root with the same counts and no engine override, e.g.:
 
 ```sh
 blood test --frozen -k 'driver state model holds' --seeds 0:200 --timeout 'driver state model holds over generated sequences=120'
@@ -57,7 +63,7 @@ blood test --frozen -k 'NAME' --seeds 0:1000 --timeout 'FULL TEST NAME=120'
 Prove each property and model can fail before you rely on it:
 
 1. Copy the worktree to a scratch directory: `rsync -a --exclude target --exclude dist ./ /tmp/opencode/<name>/`.
-2. In the copy, break one line of the code under test, re-run `prepare_native_deps` there if the test links native dependencies, and run the same seeded command from the copy's `native/`.
+2. In the copy, break one line of the code under test, re-run `prepare_native_deps` there if the test links native dependencies, and run the same seeded command from the copy root.
 3. Read the minimized counterexample, then replay it once: a `bt1_…` token with `blood test --replay bt1_…` (the token alone — no targets or `-k`; `--trace --replay bt1_…` shows one case), or one plain seeded case with `blood test --frozen --exact -k 'FULL TEST NAME' --seed N --timeout 'FULL TEST NAME=120'` (`--exact` also needs the full test name, not a substring).
 4. Revert the copy. Never plant a bug in the shared worktree.
 
@@ -70,18 +76,18 @@ Show every changed screen in the PR description. Show before and after for exist
 
 Fixture scenes are the default and are required for public PR evidence: every such capture runs with a synthetic `HOME` containing an empty `.sigil-fixture` marker, and headless scenes stay synthetic-only per `docs/design.md`. Live app/desktop captures and launching the live app are otherwise forbidden without explicit user authorization. Exception: when the user explicitly authorizes it for that session, you may run focused manual tests of the live app — including launching it for that scoped test — and take app-window-only screenshots or video (never the desktop or unrelated windows). Unit and seeded tests are unchanged: they still run offline in synthetic homes only. Keep live media local and outside the worktree, never commit it, and share or publish it only if the user separately approves that specific media after review. Frame and check live media to avoid exposing unrelated content and any credentials, clipboard history, or personal records beyond what the authorized test strictly requires. Live-test authorization does not authorize installs, destructive actions, or external writes; each needs its own authority. The numbered steps below are for fixture PR captures.
 
-1. Add missing scenes to `scene_list()`/`scene_known()` in `native/shell/fixture.blood` (launcher scenes, with fixture setup in `native/shell/fixture.blood`, `fixture_views.blood`, or `fixture_images.blood` as appropriate) or to `settings_scene_list()`/`settings_scene_known()` in `native/shell/settings_fixture.blood` (Settings scenes).
+1. Add missing scenes to `scene_list()`/`scene_known()` in `shell/fixture.blood` (launcher scenes, with fixture setup in `shell/fixture.blood`, `fixture_views.blood`, or `fixture_images.blood` as appropriate) or to `settings_scene_list()`/`settings_scene_known()` in `shell/settings_fixture.blood` (Settings scenes).
 2. For existing screens, check out the PR's comparison (base) branch in a scratch worktree — `gh pr view --json baseRefName -q .baseRefName` for an existing PR, otherwise the PR's target branch — e.g. `git worktree add /tmp/opencode/<name>-base <comparison-branch>`. Copy any new scene entry and its fixture setup into this scratch worktree.
 3. Build and capture in each worktree. Use `before` for the base and `after` for the PR in place of `WHEN`. Save every PNG outside both worktrees. Never commit screenshots.
 
    ```sh
    OUT=/tmp/opencode/shots/<when>   # empty dir outside both worktrees, per worktree
    mkdir -p /tmp/opencode/shots "$OUT/assets"
-   . native/scripts/prepare-build.sh
+   . scripts/prepare-build.sh
    prepare_native_deps
-   (cd native && blood build --frozen --release sigil.main -o "$OUT/sigil")
-   cp -R native/assets/generated/. "$OUT/assets/"
-   cp -R native/assets/fixtures "$OUT/assets/"
+   blood build --frozen --release sigil.main -o "$OUT/sigil"
+   cp -R assets/generated/. "$OUT/assets/"
+   cp -R assets/fixtures "$OUT/assets/"
    home=$(mktemp -d /tmp/opencode/shots/home.XXXXXX)
    : > "$home/.sigil-fixture"
    HOME="$home" "$OUT/sigil" --list-scenes

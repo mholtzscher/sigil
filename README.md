@@ -1,6 +1,6 @@
 # Sigil
 
-Sigil is a keyboard-driven app launcher. This tree contains one app, written in Blood in `native/` on stock Blood 0.0.28 — no Rune app and no Cargo build. Search for apps and commands on Apple Silicon macOS 15 or newer (primary) and Linux x86_64 (Debian 12 baseline, secondary).
+Sigil is a keyboard-driven app launcher. This tree contains one app, written in Blood on stock Blood 0.0.28 — no Rune app and no Cargo build. Search for apps and commands on Apple Silicon macOS 15 or newer (primary) and Linux x86_64 (Debian 12 baseline, secondary).
 
 ## What differs in this Blood build
 
@@ -120,7 +120,7 @@ refresh_minutes = 30
 
 ## Building from source
 
-You need stock Blood 0.0.28 and Go 1.27.3 (for the age binding, with `CGO_ENABLED=1`) on `PATH`. `native/workspace.blood` pins Blood 0.0.28. A Rust toolchain is not needed to build Sigil.
+You need stock Blood 0.0.28 and Go 1.27.3 (for the age binding, with `CGO_ENABLED=1`) on `PATH`. `workspace.blood` pins Blood 0.0.28. A Rust toolchain is not needed to build Sigil.
 
 On Debian or Ubuntu, install the system libraries first:
 
@@ -131,17 +131,16 @@ sudo apt-get install clang pkg-config libxkbcommon-dev libwayland-dev libvulkan1
   libdbus-1-dev libglib2.0-dev libsqlite3-dev libsecret-1-dev libsodium-dev
 ```
 
-`libsecret-1-dev` provides the Linux Secret Service keyring. `libsodium-dev` provides the system libsodium on Linux; on macOS, `prepare_native_deps` builds the pinned libsodium 1.0.20 into `native/host/sodium/`.
+`libsecret-1-dev` provides the Linux Secret Service keyring. `libsodium-dev` provides the system libsodium on Linux; on macOS, `prepare_native_deps` builds the pinned libsodium 1.0.20 into `host/sodium/`.
 
 In **bash** from the repository root (Clang 16+ required; `$BLOOD_BIN` may name the Blood binary), prepare the native dependencies, then build with Blood. Set `$OUT` to an empty absolute directory outside the checkout (`mkdir -p "$OUT"`):
 
 ```sh
 blood --version   # must report blood 0.0.28
-. native/scripts/prepare-build.sh
+. scripts/prepare-build.sh
 prepare_native_deps
-cd native
 blood pkg fetch
-git -C .. diff --exit-code -- native/package.lock
+git diff --exit-code -- package.lock
 blood --frozen check
 blood --frozen lint
 blood test --frozen --engine native --all-reaching --timeout 60
@@ -152,17 +151,17 @@ To stage a local candidate package instead, run a stage script directly; each pr
 
 ### Updating assets
 
-Standard builds use the checked-in files under `native/assets/generated/`. No asset generator runs at build time, and the archived Rust generator is not used. Edit paired files together, then refresh the hashes:
+Standard builds use the checked-in files under `assets/generated/`. No asset generator runs at build time, and the archived Rust generator is not used. Edit paired files together, then refresh the hashes:
 
-- **Icons:** edit the source SVG under `native/assets/themes/` (or `native/assets/meeting/`) **and** its corresponding `.rgba` under `native/assets/generated/` (classic sources map through `native/assets/manifest.json`).
-- **Celebrations:** edit the shader body or prelude under `native/assets/celebration/` **and both** generated counterparts, `.wgsl` and `.metal`, under `native/assets/generated/celebration/`.
-- **Curated files** have no counterpart and change alone: `native/assets/generated/emoji.json`, `native/assets/icon/`, `native/assets/fixtures/`, and the licenses under `native/assets/lucide/` and `native/assets/meeting/`.
+- **Icons:** edit the source SVG under `assets/themes/` (or `assets/meeting/`) **and** its corresponding `.rgba` under `assets/generated/` (classic sources map through `assets/manifest.json`).
+- **Celebrations:** edit the shader body or prelude under `assets/celebration/` **and both** generated counterparts, `.wgsl` and `.metal`, under `assets/generated/celebration/`.
+- **Curated files** have no counterpart and change alone: `assets/generated/emoji.json`, `assets/icon/`, `assets/fixtures/`, and the licenses under `assets/lucide/` and `assets/meeting/`.
 
 Check visual changes in fixture scenes only (synthetic `HOME`, `--scene` / `--settings-fixture`), never the live app or desktop. From the repository root:
 
 ```sh
-python3 native/scripts/verify-assets.py --refresh   # refuses unpaired source/output edits
-python3 native/scripts/verify-assets.py             # must pass; commit the refreshed manifest.json too
+python3 scripts/verify-assets.py --refresh   # refuses unpaired source/output edits
+python3 scripts/verify-assets.py             # must pass; commit the refreshed manifest.json too
 ```
 
 See also [third-party notices](THIRD_PARTY_NOTICES.md).

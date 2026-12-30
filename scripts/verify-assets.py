@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Rust-free asset check and hash refresh for native/assets.
+"""Rust-free asset check and hash refresh for assets.
 
 Normal check (no arguments, from repo root):
-    python3 native/scripts/verify-assets.py
+    python3 scripts/verify-assets.py
 
 Maintainer update after manually editing paired files (source AND its
 output counterpart together):
-    python3 native/scripts/verify-assets.py --refresh
+    python3 scripts/verify-assets.py --refresh
 Pairs are SVG->RGBA (themes/meeting/classic map in manifest.json) and
 celebration bodies/prelude->generated WGSL+Metal. --refresh refuses,
 without writing manifest.json, any source-only or output-only change,
 any structural break, or any extra/missing file. Directly curated
 files with no counterpart (emoji.json, icon/, fixtures/, licenses)
 may change alone. Release-key changes are never blessed here.
-native/assets/roots.pem is checked byte-for-byte against the embedded
-PEM and pinned header sha256 in native/https/roots.blood (never refreshed).
+assets/roots.pem is checked byte-for-byte against the embedded
+PEM and pinned header sha256 in https/roots.blood (never refreshed).
 Maintaining assets needs no Rust and no generator.
 """
 import hashlib
@@ -23,8 +23,8 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-ASSETS = ROOT / "native" / "assets"
+ROOT = Path(__file__).resolve().parents[1]
+ASSETS = ROOT / "assets"
 MANIFEST_PATH = ASSETS / "manifest.json"
 
 
@@ -131,27 +131,27 @@ def structural(manifest, inputs, generated):
             elif "[[buffer(0)]]" not in metal.read_text() or any(f"[[buffer({i})]]" in metal.read_text() for i in range(1, 16)):
                 fails.append(f"celebration {eid}: .metal must use only [[buffer(0)]]")
     # Roots: audited asset must byte-match embedded PEM and pinned header hash.
-    roots_blood = ROOT / "native/https/roots.blood"
+    roots_blood = ROOT / "https/roots.blood"
     roots_pem = ASSETS / "roots.pem"
     if not roots_blood.is_file() or not roots_pem.is_file():
         fails.append("roots.pem/roots.blood missing")
     else:
         blood = roots_blood.read_bytes()
         m = re.search(rb'priv const ROOTS_PEM: str = """\n(.*?)"""', blood, re.S)
-        pinned = re.search(rb"native/assets/roots\.pem sha256: ([0-9a-f]{64})", blood)
+        pinned = re.search(rb"assets/roots\.pem sha256: ([0-9a-f]{64})", blood)
         if not m or not pinned:
             fails.append("roots.blood: embedded PEM or pinned sha256 not found")
         else:
             if m.group(1) != roots_pem.read_bytes():
-                fails.append("roots.pem != embedded ROOTS_PEM in native/https/roots.blood")
+                fails.append("roots.pem != embedded ROOTS_PEM in https/roots.blood")
             if sha(roots_pem) != pinned.group(1).decode():
-                fails.append("roots.pem sha256 != pinned hash in native/https/roots.blood header")
+                fails.append("roots.pem sha256 != pinned hash in https/roots.blood header")
     # Release key (identity change is separate; never refreshed here).
-    key_path = ROOT / "native/packaging/release-key.bin"
+    key_path = ROOT / "packaging/release-key.bin"
     key_ok = key_path.is_file() and len(key_path.read_bytes()) == 32 and key_path.read_bytes() != bytes(32) \
         and sha(key_path) == manifest["release_key_sha256"]
     if not key_ok:
-        fails.append("native/packaging/release-key.bin missing, malformed, or != manifest hash")
+        fails.append("packaging/release-key.bin missing, malformed, or != manifest hash")
     else:
         old = ROOT / "shell/src/update/release-key.bin"
         if old.is_file() and old.read_bytes() != key_path.read_bytes():
@@ -177,7 +177,7 @@ def main():
         print(__doc__.splitlines()[3].strip(), file=sys.stderr)
         return 2
     if not MANIFEST_PATH.is_file():
-        print("verify-assets: native/assets/manifest.json missing", file=sys.stderr)
+        print("verify-assets: assets/manifest.json missing", file=sys.stderr)
         return 1
     manifest = load()
     inputs, generated = inventories()

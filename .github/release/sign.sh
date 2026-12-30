@@ -14,8 +14,8 @@ unset SIGIL_UPDATE_SIGNING_KEY
 openssl pkey -in "$tmp/key" -pubout -out "$tmp/pub"
 openssl pkey -pubin -in "$tmp/pub" -text -noout | grep '^ED25519 ' >/dev/null
 openssl pkey -pubin -in "$tmp/pub" -outform DER | tail -c 32 > "$tmp/raw"
-if ! cmp -s "$tmp/raw" native/packaging/release-key.bin; then
-  echo 'SIGIL_UPDATE_SIGNING_KEY does not match native/packaging/release-key.bin; see docs/releasing.md' >&2
+if ! cmp -s "$tmp/raw" packaging/release-key.bin; then
+  echo 'SIGIL_UPDATE_SIGNING_KEY does not match packaging/release-key.bin; see docs/releasing.md' >&2
   exit 1
 fi
 cd dist

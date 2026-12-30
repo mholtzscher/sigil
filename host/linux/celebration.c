@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-// Linux offscreen celebration renderer behind native/host/celebration.blood:
+// Linux offscreen celebration renderer behind host/celebration.blood:
 // one opaque handle owns one wgpu-native v29 instance/device/pipeline and
 // renders the caller's WGSL (vs_main/fs_main, @group(0) @binding(0) uniform)
 // as RGBA8Unorm straight-alpha bytes. No global mutable state, no surface,

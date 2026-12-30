@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# prepare-sodium.sh - put a static libsodium in native/host/sodium/
+# prepare-sodium.sh - put a static libsodium in host/sodium/
 # (lib/libsodium.a, include/sodium.h, include/sodium/*.h) for
-# native/host/package.blood to link. No arguments; run from the
-# repo root (paths derive from this script, so isolated native/
-# copies work too). No host installs; outputs stay under sodium/,
-# which native/host/.gitignore excludes.
+# host/package.blood to link. No arguments; run from the
+# repo root (paths derive from this script, so isolated
+# $WORK/src copies work too). No host installs; outputs stay
+# under sodium/, which host/.gitignore excludes.
 #
 # Pin: libsodium 1.0.20 immutable release tarball (never the
 # auto-updated -stable files on download.libsodium.org):

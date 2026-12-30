@@ -21,12 +21,12 @@ def fail(message):
 
 
 def main():
-    root = Path(__file__).resolve().parents[2]
+    root = Path(__file__).resolve().parents[1]
     version = os.environ.get("SIGIL_VERSION", "")
     if not version:
         # Default version source (D7): the checked-in development const in
-        # native/shell/build_identity.blood. SIGIL_VERSION still overrides.
-        identity = root / "native" / "shell" / "build_identity.blood"
+        # shell/build_identity.blood. SIGIL_VERSION still overrides.
+        identity = root / "shell" / "build_identity.blood"
         try:
             text = identity.read_text()
         except OSError as exc:
@@ -38,7 +38,7 @@ def main():
     match = SEMVER.fullmatch(version) if isinstance(version, str) else None
     if match is None or any(int(part) > U64_MAX for part in match.groups()[:3]):
         fail(f"invalid version: {version!r}")
-    key_path = root / "native" / "packaging" / "release-key.bin"
+    key_path = root / "packaging" / "release-key.bin"
     try:
         key = key_path.read_bytes()
     except OSError as exc:

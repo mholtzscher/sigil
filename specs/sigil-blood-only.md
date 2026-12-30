@@ -8,6 +8,8 @@
 
 **Baseline:** [PR #69 at 4a7e154](https://github.com/mholtzscher/sigil/tree/4a7e154c7b06830684140dcfd6369220a9809c31)
 
+> Note: This RFC is historical, and its `native/` paths describe the original migration. The current workspace is at the repository root; see [Building from source](../README.md#building-from-source) in the README.
+
 ## Summary
 
 Keep the Blood launcher in `native/`. Remove the other launcher, replace the remaining Rust libraries and tests, and build both packages without Cargo or rustc. Use stock Blood 0.0.28. Keep all 11 plugins, Settings, 13 themes and eight celebration effects.

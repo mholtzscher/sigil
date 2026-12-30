@@ -1,5 +1,5 @@
 // SHA-256 and strict Ed25519 verification for the Blood host, via
-// libsodium (pinned by native/scripts/prepare-sodium.sh). This
+// libsodium (pinned by scripts/prepare-sodium.sh). This
 // replaces the retired Rust digest crate; the C ABI is unchanged:
 // sigil_sha256_fd, sigil_sha256_bytes, sigil_verify_ed25519.
 //
