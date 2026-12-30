@@ -54,6 +54,36 @@ priv fn rem_card_link_key(r: Reminders, at: u64) -> str {
     }
 }
 
+/// Page read through the borrowed card view (999 when hidden).
+priv fn rem_card_page(r: Reminders) -> u64 {
+    match r.card_view() {
+        .Some(card) => card.page,
+        .None => 999u64
+    }
+}
+
+priv fn rem_card_links_len(r: Reminders) -> u64 {
+    match r.card_view() {
+        .Some(card) => card.links.len(),
+        .None => 999u64
+    }
+}
+
+priv fn rem_zoom_urls(count: u64) -> str {
+    let urls: str = ""
+    for i in 0..count {
+        if i > 0u64 {
+            urls.push(" ")
+        }
+        urls.push("https://zoom.us/j/10000000$i")
+    }
+    urls
+}
+
+priv fn rem_many(count: u64) -> sigil_calendar.Event {
+    rem_event("evt-many", "Many", 11000i64, 12000i64, rem_zoom_urls(count))
+}
+
 test "reminders due and expiry boundaries" {
     let nk: u64 = 1u64
     let meetings: Vec<sigil_calendar.Meeting> = sigil_calendar.select([rem_alpha()], 10000i64, [], mut nk)
@@ -254,4 +284,104 @@ test "reminders root join settles after a transient hide" {
     assert changed2 == true
     assert wake2 == .Some(11300i64)
     assert rem_card_title(r) == "Alpha"
+}
+
+test "reminders paging six links guards shrink busy and reset" {
+    let nk: u64 = 1u64
+    let six: Vec<sigil_calendar.Meeting> = sigil_calendar.select([rem_many(6u64)], 10000i64, [], mut nk)
+    let r: Reminders = Reminders.new()
+    let (changed0, wake0) = r.evaluate(10940i64, .Some(60u64), six.view_of())
+    assert changed0 == true
+    assert wake0 == .Some(11300i64)
+    assert rem_card_links_len(r) == 6u64
+    assert rem_card_page(r) == 0u64
+    let key: str = rem_card_key(r)
+    // Stale key and out-of-range (zero-based pages 0..1) refuse.
+    assert r.set_page("stale", 1u64) == false
+    assert r.set_page(key, 2u64) == false
+    assert rem_card_page(r) == 0u64
+    assert r.set_page(key, 1u64) == true
+    assert rem_card_page(r) == 1u64
+    // A refresh with the same identity clamps and keeps the page.
+    let (changed1, _) = r.evaluate(10940i64, .Some(60u64), six.view_of())
+    assert changed1 == false
+    assert rem_card_page(r) == 1u64
+    // Shrinking to 4 links keeps page 1; to 3 links clamps to 0.
+    let four: Vec<sigil_calendar.Meeting> = sigil_calendar.select([rem_many(4u64)], 10000i64, six.clone(), mut nk)
+    let (changed2, _) = r.evaluate(10940i64, .Some(60u64), four.view_of())
+    assert changed2 == true
+    assert rem_card_links_len(r) == 4u64
+    assert rem_card_page(r) == 1u64
+    let three: Vec<sigil_calendar.Meeting> = sigil_calendar.select([rem_many(3u64)], 10000i64, four.clone(), mut nk)
+    let (changed3, _) = r.evaluate(10940i64, .Some(60u64), three.view_of())
+    assert changed3 == true
+    assert rem_card_links_len(r) == 3u64
+    assert rem_card_page(r) == 0u64
+    // Busy refuses paging; after a failed join (Failed) it works again.
+    let shown_key: str = rem_card_key(r)
+    let choice: str = rem_card_link_key(r, 0u64)
+    let token: u64 = match r.begin_join(shown_key, choice) {
+        .Some(t) => t,
+        .None => {
+            assert false
+            0u64
+        }
+    }
+    assert r.set_page(shown_key, 0u64) == false
+    assert r.finish_join(token, false) == true
+    assert rem_card_phase(r) == .Failed
+    assert r.set_page(shown_key, 0u64) == true
+    // Grow back to 6 (same identity, inherited keys), page to 1, then a
+    // transient hide clears the card and the page resets on return.
+    let six_again: Vec<sigil_calendar.Meeting> = sigil_calendar.select([rem_many(6u64)], 10000i64, three.clone(), mut nk)
+    let (changed4, _) = r.evaluate(10940i64, .Some(60u64), six_again.view_of())
+    assert changed4 == true
+    assert rem_card_page(r) == 0u64
+    let key2: str = rem_card_key(r)
+    assert r.set_page(key2, 1u64) == true
+    assert rem_card_page(r) == 1u64
+    let (changed5, wake5) = r.evaluate(10940i64, .None, six_again.view_of())
+    assert changed5 == true
+    assert wake5 == .None
+    assert r.card_view().is_none()
+    assert rem_card_page(r) == 999u64
+    let (changed6, _) = r.evaluate(10940i64, .Some(60u64), six_again.view_of())
+    assert changed6 == true
+    assert rem_card_page(r) == 0u64
+    // Replacing the occurrence (dismiss, then Beta) resets the page.
+    let key3: str = rem_card_key(r)
+    assert r.set_page(key3, 1u64) == true
+    assert r.dismiss(key3) == true
+    let beta: Vec<sigil_calendar.Meeting> = sigil_calendar.select([rem_beta()], 10000i64, [], mut nk)
+    let (changed7, wake7) = r.evaluate(10950i64, .Some(60u64), beta.view_of())
+    assert changed7 == true
+    assert wake7 == .Some(11100i64)
+    assert rem_card_title(r) == "Beta"
+    assert rem_card_page(r) == 0u64
+}
+
+test "reminders action carries opaque keys only" {
+    let page: ReminderAction = ReminderAction.Page { key: "7", target: 1u64 }
+    match page {
+        .Page { key, target } => {
+            assert key == "7"
+            assert target == 1u64
+        }
+        _ => assert false
+    }
+    let dismiss: ReminderAction = ReminderAction.Dismiss("7")
+    match dismiss {
+        .Dismiss(key) => assert key == "7",
+        _ => assert false
+    }
+    let join: ReminderAction = ReminderAction.Join { key: "7", choice: "9" }
+    match join {
+        .Join { key, choice } => {
+            assert key == "7"
+            assert choice == "9"
+            assert choice.contains("zoom") == false
+            assert choice.contains("://") == false
+        }
+        _ => assert false
+    }
 }
