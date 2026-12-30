@@ -1,0 +1,238 @@
+namespace sigil_host
+
+// Purely synthetic Clipboard layer: records staged calls and
+// returns scripted values. No general pasteboard, real pid query,
+// accessibility prompt, keystroke, or desktop is ever touched.
+
+priv struct ClipboardSeen {
+    pub begins: u64 = 0
+    pub stage_calls: u64 = 0
+    pub fail_stage_call: u64 = 0
+    pub staged: Vec<str> = []
+    pub commits: u64 = 0
+    pub aborts: u64 = 0
+    pub commit_revision: u64 = 77
+    pub frontmost: i32 = 4242
+    pub change: u64 = 77
+    pub trusted: bool = true
+    pub prompts: Vec<bool> = []
+    pub post_calls: u64 = 0
+    pub post_pid: i32 = 0
+    pub post_revision: u64 = 0
+    pub post_ok: bool = true
+}
+
+priv fn clip_wire_text(xs: [u8]) -> str {
+    match try std.text.from_utf8_slice(xs) {
+        .Ok(text) => text
+        .Err(_) => ""
+    }
+}
+
+priv fn clip_record_stage(mut s: ClipboardSeen, label: str, data: str) -> bool {
+    s.stage_calls += 1u64
+    if s.fail_stage_call == s.stage_calls {
+        return false
+    }
+    s.staged.push("$label:$data")
+    true
+}
+
+priv layer FakeClipboard(move box: std.sync.Shared<std.sync.Mutex<ClipboardSeen>>): Clipboard {
+    fn begin() -> bool {
+        std.sync.Shared.with_mutex<ClipboardSeen, bool>(box, |mut s: ClipboardSeen| {
+            s.begins += 1u64
+            true
+        })
+    }
+    fn stage_text(bytes: [u8]) -> bool {
+        let text: str = clip_wire_text(bytes)
+        std.sync.Shared.with_mutex<ClipboardSeen, bool>(box, |mut s: ClipboardSeen| clip_record_stage(mut s, "text", text))
+    }
+    fn stage_html(bytes: [u8]) -> bool {
+        let text: str = clip_wire_text(bytes)
+        std.sync.Shared.with_mutex<ClipboardSeen, bool>(box, |mut s: ClipboardSeen| clip_record_stage(mut s, "html", text))
+    }
+    fn stage_png(bytes: [u8]) -> bool {
+        let text: str = clip_wire_text(bytes)
+        std.sync.Shared.with_mutex<ClipboardSeen, bool>(box, |mut s: ClipboardSeen| clip_record_stage(mut s, "png", text))
+    }
+    fn stage_file_url(bytes: [u8]) -> bool {
+        let text: str = clip_wire_text(bytes)
+        std.sync.Shared.with_mutex<ClipboardSeen, bool>(box, |mut s: ClipboardSeen| clip_record_stage(mut s, "file", text))
+    }
+    fn stage_url(bytes: [u8]) -> bool {
+        let text: str = clip_wire_text(bytes)
+        std.sync.Shared.with_mutex<ClipboardSeen, bool>(box, |mut s: ClipboardSeen| clip_record_stage(mut s, "url", text))
+    }
+    fn stage_custom(kind: [u8], bytes: [u8]) -> bool {
+        let type_name: str = clip_wire_text(kind)
+        let text: str = clip_wire_text(bytes)
+        std.sync.Shared.with_mutex<ClipboardSeen, bool>(box, |mut s: ClipboardSeen| clip_record_stage(mut s, "custom:$type_name", text))
+    }
+    fn commit() -> u64 {
+        std.sync.Shared.with_mutex<ClipboardSeen, u64>(box, |mut s: ClipboardSeen| {
+            s.commits += 1u64
+            s.commit_revision
+        })
+    }
+    fn abort() -> bool {
+        std.sync.Shared.with_mutex<ClipboardSeen, bool>(box, |mut s: ClipboardSeen| {
+            s.aborts += 1u64
+            true
+        })
+    }
+    fn frontmost_pid() -> i32 {
+        std.sync.Shared.with_mutex<ClipboardSeen, i32>(box, |mut s: ClipboardSeen| s.frontmost)
+    }
+    fn change_count() -> u64 {
+        std.sync.Shared.with_mutex<ClipboardSeen, u64>(box, |mut s: ClipboardSeen| s.change)
+    }
+    fn ax_trusted(prompt: bool) -> bool {
+        std.sync.Shared.with_mutex<ClipboardSeen, bool>(box, |mut s: ClipboardSeen| {
+            s.prompts.push(prompt)
+            s.trusted
+        })
+    }
+    fn post_cmd_v(expected_pid: i32, expected_revision: u64) -> bool {
+        std.sync.Shared.with_mutex<ClipboardSeen, bool>(box, |mut s: ClipboardSeen| {
+            s.post_calls += 1u64
+            s.post_pid = expected_pid
+            s.post_revision = expected_revision
+            s.post_ok
+        })
+    }
+}
+
+priv fn clip_fake(fail_stage_call: u64) -> std.sync.Shared<std.sync.Mutex<ClipboardSeen>> {
+    std.sync.Shared.new_mutex<ClipboardSeen>(ClipboardSeen { stage_calls: 0, fail_stage_call: fail_stage_call, staged: [], prompts: [] })
+}
+
+priv fn clip_snapshot(box: std.sync.Shared<std.sync.Mutex<ClipboardSeen>>) -> ClipboardSeen {
+    std.sync.Shared.with_mutex<ClipboardSeen, ClipboardSeen>(box, |mut s: ClipboardSeen| s.clone())
+}
+
+test "gif clip stages custom gif types url and files with no plain text" {
+    let box = clip_fake(0u64)
+    let layer_box = box.share()
+    provide { FakeClipboard(move layer_box) } {
+        let bytes: Vec<u8> = std.bytes.of_str("GIF89a-bytes")
+        let clip: sigil_core.launcher.Clip = sigil_core.launcher.Clip {
+            files: ["/tmp/a.gif", "/tmp/b.gif"]
+            url: .Some("https://media.example/cat.gif")
+            custom: [("com.compuserve.gif", bytes.clone()), ("image/gif", bytes.clone())]
+        }
+        assert write_clip(clip) == .Some(77u64)
+        let seen = clip_snapshot(box)
+        assert seen.begins == 1u64
+        assert seen.commits == 1u64
+        assert seen.aborts == 0u64
+        assert seen.staged == ["file:/tmp/a.gif", "file:/tmp/b.gif", "url:https://media.example/cat.gif", "custom:com.compuserve.gif:GIF89a-bytes", "custom:image/gif:GIF89a-bytes"]
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "text html png clip commits once with the revision" {
+    let box = clip_fake(0u64)
+    let layer_box = box.share()
+    provide { FakeClipboard(move layer_box) } {
+        let clip: sigil_core.launcher.Clip = sigil_core.launcher.Clip {
+            text: .Some("hello")
+            html: .Some("<b>hello</b>")
+            image_png: .Some(std.bytes.of_str("PNGBYTES"))
+        }
+        assert write_clip(clip) == .Some(77u64)
+        let seen = clip_snapshot(box)
+        assert seen.staged == ["text:hello", "html:<b>hello</b>", "png:PNGBYTES"]
+        assert seen.commits == 1u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "empty plain text alone commits and is suppressed beside rich data" {
+    let box = clip_fake(0u64)
+    let layer_box = box.share()
+    provide { FakeClipboard(move layer_box) } {
+        let alone: sigil_core.launcher.Clip = sigil_core.launcher.Clip { text: .Some("") }
+        assert write_clip(alone) == .Some(77u64)
+        let rich: sigil_core.launcher.Clip = sigil_core.launcher.Clip { text: .Some(""), html: .Some("<b>x</b>") }
+        assert write_clip(rich) == .Some(77u64)
+        let seen = clip_snapshot(box)
+        assert seen.staged == ["text:", "html:<b>x</b>"]
+        assert seen.commits == 2u64
+        assert seen.aborts == 0u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "invalid clips never begin or commit" {
+    let box = clip_fake(0u64)
+    let layer_box = box.share()
+    provide { FakeClipboard(move layer_box) } {
+        assert write_clip(sigil_core.launcher.Clip {}).is_none()
+        assert write_clip(sigil_core.launcher.Clip { html: .Some("".clone()) }).is_none()
+        assert write_clip(sigil_core.launcher.Clip { files: ["relative.gif"] }).is_none()
+        assert write_clip(sigil_core.launcher.Clip { url: .Some("no-scheme") }).is_none()
+        let bad_custom: sigil_core.launcher.Clip = sigil_core.launcher.Clip { custom: [("text/plain", std.bytes.of_str("x"))] }
+        assert write_clip(bad_custom).is_none()
+        let empty_png: sigil_core.launcher.Clip = sigil_core.launcher.Clip { image_png: .Some(std.bytes.of_str("")) }
+        assert write_clip(empty_png).is_none()
+        let seen = clip_snapshot(box)
+        assert seen.begins == 0u64
+        assert seen.commits == 0u64
+        assert seen.aborts == 0u64
+        assert seen.staged.is_empty()
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "a failed stage aborts the whole write without committing" {
+    let box = clip_fake(1u64)
+    let layer_box = box.share()
+    provide { FakeClipboard(move layer_box) } {
+        let clip: sigil_core.launcher.Clip = sigil_core.launcher.Clip { text: .Some("hello"), html: .Some("<b>hello</b>") }
+        assert write_clip(clip).is_none()
+        let seen = clip_snapshot(box)
+        assert seen.begins == 1u64
+        assert seen.stage_calls == 1u64
+        assert seen.commits == 0u64
+        assert seen.aborts == 1u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "service begin stage abort releases without committing" {
+    let box = clip_fake(0u64)
+    let layer_box = box.share()
+    provide { FakeClipboard(move layer_box) } {
+        assert Clipboard.begin()
+        assert Clipboard.stage_text("hello")
+        assert Clipboard.abort()
+        let seen = clip_snapshot(box)
+        assert seen.begins == 1u64
+        assert seen.aborts == 1u64
+        assert seen.commits == 0u64
+        assert seen.staged == ["text:hello"]
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "paste guards run before any extern post and prompt only when asked" {
+    let box = clip_fake(0u64)
+    let layer_box = box.share()
+    provide { FakeClipboard(move layer_box) } {
+        assert frontmost_pid() == 4242i32
+        assert change_count() == 77u64
+        assert ax_trusted(false)
+        assert post_paste(0i32, 77u64) == false
+        assert post_paste(4242i32, 0u64) == false
+        assert post_paste(4242i32, 77u64)
+        assert ax_trusted(true)
+        let seen = clip_snapshot(box)
+        assert seen.post_calls == 1u64
+        assert seen.post_pid == 4242i32
+        assert seen.post_revision == 77u64
+        assert seen.prompts == [false, true]
+    }
+    std.sync.Shared.release_mutex(move box)
+}
