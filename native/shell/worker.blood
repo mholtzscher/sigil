@@ -1,11 +1,14 @@
 namespace sigil
 
+@derive(Copy, Eq)
+pub enum ProviderId { Github, Aws, Gif }
+
 priv enum WorkerRequest {
     Search { generation: u64, query: str, on_show: bool }
     Record { id: sigil_core.launcher.ItemRef, policy: sigil_core.launcher.Recording }
     SetStreamer { on: bool }
     SetApps { enabled: bool }
-    SetGithub { enabled: bool, restart: bool }
+    SetProvider { provider: ProviderId, enabled: bool, restart: bool }
     GithubLoad { host: sigil_core.launcher.Host }
     GithubCache { host: sigil_core.launcher.Host, action: sigil_github.CacheAction, state: sigil_github.State }
     GithubRecent { host: sigil_core.launcher.Host, names: Vec<str> }
@@ -17,7 +20,7 @@ priv enum WorkerReply {
     Results { generation: u64, hits: Vec<sigil_core.launcher.Hit>, refresh_pending: bool }
     CatalogChanged
     SetAppsDone { retired: Option<sigil_core.launcher.Host>, failed: bool }
-    SetGithubDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
+    SetProviderDone { provider: ProviderId, ready: Option<sigil_core.launcher.Host>, failed: bool }
     GithubLoaded { host: sigil_core.launcher.Host, snapshot: Option<sigil_github.Snapshot>, recent: Vec<str> }
 }
 
@@ -67,23 +70,50 @@ priv fn worker_publish(mut reg: sigil_core.launcher.Registry, host: Option<sigil
     }
 }
 
-/// The ackable host: Some only for the exact Ready host, so a
-/// Starting or retired token is never sent as ready.
-priv fn ready_host(reg: sigil_core.launcher.Registry, move host: Option<sigil_core.launcher.Host>) -> Option<sigil_core.launcher.Host> {
-    match move host {
-        .Some(h) => {
-            if sigil_core.launcher.Registry.is_ready(reg, h) { .Some(h) } else { .None }
-        }
-        .None => .None
+pub fn ProviderId.id(provider: ProviderId) -> str {
+    match provider {
+        .Github => "github"
+        .Aws => "aws"
+        .Gif => "gif"
     }
 }
 
-/// Disk ops run only for the current exact Ready GitHub host:
-/// a replaced, disabled, or still-Starting host touches nothing.
-priv fn github_current(reg: sigil_core.launcher.Registry, host: Option<sigil_core.launcher.Host>, want: sigil_core.launcher.Host) -> bool {
-    match host {
-        .Some(h) => h == want && sigil_core.launcher.Registry.is_ready(reg, h),
-        .None => false
+priv fn ProviderId.manifest(provider: ProviderId) -> sigil_core.launcher.Manifest {
+    match provider {
+        .Github => sigil_github.manifest()
+        .Aws => sigil_aws.manifest()
+        .Gif => sigil_gif.manifest()
+    }
+}
+
+priv fn ProviderId.suggest(provider: ProviderId, query: sigil_core.launcher.Query) -> Vec<sigil_core.launcher.Item> {
+    match provider {
+        .Github => sigil_github.suggest(query)
+        .Aws => sigil_aws.suggest(query)
+        .Gif => sigil_gif.suggest(query)
+    }
+}
+
+// One provider toggle in the single Registry, which solely owns
+// every registration: returns the exact Ready host (or None) and
+// failed. A changed enabled bit (or a forced restart) replaces
+// and readies; no change preserves the registration; a refused
+// replacement leaves it untouched, so the old host stands.
+priv fn provider_toggle(mut reg: sigil_core.launcher.Registry, provider: ProviderId, enabled: bool, restart: bool) -> (Option<sigil_core.launcher.Host>, bool) {
+    let current: Option<sigil_core.launcher.Host> = sigil_core.launcher.Registry.ready_host(reg, provider.id())
+    let force: bool = enabled && restart && current.is_some()
+    if !force && enabled == current.is_some() {
+        return (current, false)
+    }
+    match sigil_core.launcher.Registry.replace(mut reg, provider.manifest(), enabled) {
+        .Ok(new_host) => {
+            let is_ready: bool = match new_host {
+                .Some(h) => sigil_core.launcher.Registry.ready(mut reg, h),
+                .None => true
+            }
+            (sigil_core.launcher.Registry.ready_host(reg, provider.id()), !is_ready)
+        }
+        .Err(_) => (sigil_core.launcher.Registry.ready_host(reg, provider.id()), true)
     }
 }
 
@@ -128,9 +158,11 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
         .Ok(h) => h
         .Err(_) => .None
     }
-    let github_host: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, sigil_github.manifest(), false) {
-        .Ok(h) => h
-        .Err(_) => .None
+    // All provider slots registered inert in the single
+    // Registry, which solely owns their hosts from here on.
+    let providers: Vec<ProviderId> = [.Github, .Aws, .Gif]
+    for i in 0..providers.len() {
+        let _started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, providers[i].manifest(), false)
     }
     let login_state: LoginState = .Unsupported
     worker_publish(mut reg, sigil_host, sigil_items(streamer, login_state))
@@ -224,30 +256,13 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                     }
                 }
             }
-            .SetGithub { enabled, restart } => {
-                // Exactly one ack per request: ready carries the
+            .SetProvider { provider, enabled, restart } => {
+                // Exactly one ack per request, for no-op, restart
+                // and failure alike: ready carries that provider's
                 // current exact Ready host, or None when disabled
-                // (a non-Ready host is never sent). A changed
-                // enabled bit replaces and readies; no change
-                // preserves the host; a refused replacement leaves
-                // the registration untouched, so the old host stands.
-                let force: bool = enabled && restart && github_host.is_some()
-                let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = if !force && enabled == github_host.is_some() {
-                    (ready_host(reg, github_host.clone()), false)
-                } else {
-                    match sigil_core.launcher.Registry.replace(mut reg, sigil_github.manifest(), enabled) {
-                        .Ok(new_host) => {
-                            github_host = new_host
-                            let is_ready: bool = match github_host {
-                                .Some(h) => sigil_core.launcher.Registry.ready(mut reg, h),
-                                .None => true
-                            }
-                            (ready_host(reg, github_host.clone()), !is_ready)
-                        }
-                        .Err(_) => (ready_host(reg, github_host.clone()), true)
-                    }
-                }
-                match reply.send(.SetGithubDone { ready: ready, failed: failed }) {
+                // (a non-Ready host is never sent).
+                let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = provider_toggle(mut reg, provider, enabled, restart)
+                match reply.send(.SetProviderDone { provider: provider, ready: ready, failed: failed }) {
                     .Ok(()) => {}
                     .Err(_) => {
                         done = true
@@ -258,7 +273,7 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                 // Serialized with every other request; always one
                 // reply, even for a stale host or a missing cache
                 // (then None/[]), so the caller can drop it by host.
-                let (snapshot, recent): (Option<sigil_github.Snapshot>, Vec<str>) = if github_current(reg, github_host, host) {
+                let (snapshot, recent): (Option<sigil_github.Snapshot>, Vec<str>) = if sigil_core.launcher.Host.plugin(host) == "github" && sigil_core.launcher.Registry.is_ready(reg, host) {
                     match github_files() {
                         .Some(files) => (files.load_catalog(), files.load_recent()),
                         .None => (.None, [])
@@ -275,7 +290,7 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
             }
             .GithubCache { host, action, state } => {
                 // Silent, and Keep never touches the disk at all.
-                if action != .Keep && github_current(reg, github_host, host) {
+                if action != .Keep && sigil_core.launcher.Host.plugin(host) == "github" && sigil_core.launcher.Registry.is_ready(reg, host) {
                     match github_files() {
                         .Some(files) => {
                             let _ok: bool = files.apply(action, state)
@@ -285,7 +300,7 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                 }
             }
             .GithubRecent { host, names } => {
-                if github_current(reg, github_host, host) {
+                if sigil_core.launcher.Host.plugin(host) == "github" && sigil_core.launcher.Registry.is_ready(reg, host) {
                     match github_files() {
                         .Some(files) => {
                             let _ok: bool = files.save_recent(names)
@@ -313,11 +328,22 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                     catalog = sigil_core.launcher.Registry.snapshot(reg)
                     cached_version = version
                 }
-                let gh_suggestions: Vec<sigil_core.launcher.Item> = match github_host {
-                    .Some(h) => sigil_core.launcher.Registry.accept_suggestions(reg, h, sigil_github.suggest(sigil_core.launcher.Query.new(query))),
-                    .None => []
+                // One parsed Query, combined suggestions from every
+                // Ready provider, ranked once below; disabled
+                // providers have no Ready host and are skipped.
+                let parsed_query: sigil_core.launcher.Query = sigil_core.launcher.Query.new(query)
+                let provider_suggestions: Vec<sigil_core.launcher.Item> = []
+                for i in 0..providers.len() {
+                    let provider: ProviderId = providers[i]
+                    match sigil_core.launcher.Registry.ready_host(reg, provider.id()) {
+                        .Some(h) => {
+                            let accepted: Vec<sigil_core.launcher.Item> = sigil_core.launcher.Registry.accept_suggestions(reg, h, provider.suggest(parsed_query))
+                            provider_suggestions.append_move(move accepted)
+                        }
+                        .None => {}
+                    }
                 }
-                let stepped3: (Option<sigil_store.History>, Vec<sigil_core.launcher.Hit>) = rank_with_hist(move hist, catalog.view_of(), gh_suggestions.view_of(), query, wall_secs())
+                let stepped3: (Option<sigil_store.History>, Vec<sigil_core.launcher.Hit>) = rank_with_hist(move hist, catalog.view_of(), provider_suggestions.view_of(), query, wall_secs())
                 hist = stepped3.0
                 let hits: Vec<sigil_core.launcher.Hit> = stepped3.1
                 match reply.send(.Results { generation: generation, hits: move hits, refresh_pending: due }) {
