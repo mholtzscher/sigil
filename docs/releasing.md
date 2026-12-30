@@ -22,6 +22,13 @@ Before merging this branch, go to **Settings** → **Actions** → **General** �
    gh secret set SIGIL_UPDATE_SIGNING_KEY --env release < "$HOME/sigil-signing/sigil-update.pem"
    ```
 
+6. Create the GitHub Actions environment `apple-signing`, restricted to deployments from `main`. Add these environment secrets:
+   - `APPLE_CERTIFICATE_P12`: base64 of a `.p12` containing the Developer ID Application certificate and its private key.
+   - `APPLE_CERTIFICATE_PASSWORD`: the password for that `.p12`.
+   - `APPLE_API_KEY`: raw contents of the App Store Connect API key `.p8` file, authorized for notarization.
+   - `APPLE_API_KEY_ID` and `APPLE_API_ISSUER_ID`: that API key's ID and issuer ID.
+   Set the repository variable `APPLE_TEAM_ID` to the 10-character team ID (a variable, not a secret). Only the `sign-macos` step receives the Apple secrets.
+
 ## Publish
 
 1. Review the release PR that release-please opens or updates on each push to `main`. Check the version in `shell/Cargo.toml` and `Cargo.lock` and the new entry in `CHANGELOG.md`.
@@ -45,6 +52,16 @@ If the merge commit cannot build, retrying it cannot fix the build.
 ### Check a build
 
 Run `gh workflow run release.yml --ref main -f channel=check`. Inspect both archives, `SHA256SUMS`, and `stable.json` in the `signed` artifact. This run signs the build and publishes nothing.
+
+### Check a signed Blood macOS build (not a release)
+
+```sh
+gh workflow run blood-macos.yml --ref main
+```
+
+Manual `workflow_dispatch` on `main` only, using the `apple-signing` (step 6) and `release` environments; independent of Linux compat CI in `ci.yml`. The hosted run builds macOS 15 arm64, uploads intermediate `macos`/`macos-signed` artifacts, sends the bundle to Apple for notarization, Ed25519-signs it, and uploads `blood-macos15-arm64-signed-check-candidate`. That final artifact is a signed candidate, not a published release — the run publishes no GitHub release or feed and promotes nothing. Never publish it to stable/dev, mark it latest, or migrate a feed to it: macOS 13–14 Rune clients may install it and cannot run it.
+
+Gates: `SIGIL_BLOOD_MACOS=1` requires `CHANNEL=check` in `sign-macos.sh`, `verify-artifacts.sh`, `sign.sh`, and `feed.sh` (unset keeps the Rune two-target behavior). The workflow passes the Apple secrets as step environment from the start; `sign-macos.sh` writes them to private files/a temporary keychain only after the build digest and bundle inventory pass. Notarization must return `Accepted`.
 
 ### Publish a dev build
 

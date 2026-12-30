@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+[[ -f $script_dir/blood-mode.sh ]] || { echo 'Missing blood-mode.sh helper' >&2; exit 1; }
+blood_macos=0
+# shellcheck source=/dev/null
+. "$script_dir/blood-mode.sh"
 [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev\.[0-9]+)?$ ]]
 mkdir dist
 verify() {
@@ -15,4 +20,6 @@ verify() {
   )
 }
 verify macos "$MACOS_DIGEST" macos-arm64.zip
-verify linux "$LINUX_DIGEST" linux-x64.tar.gz
+if (( ! blood_macos )); then
+  verify linux "$LINUX_DIGEST" linux-x64.tar.gz
+fi

@@ -1249,7 +1249,11 @@ rules for the Blood app under `native/`.
 - **Signed updates.** Downloaded bytes are verified — size, SHA-256, then Ed25519 under
   the fixed release key — before staging (see “Releases and updates”). A failed check or
   download preserves the last offer; starting a restart takes the staged offer, so a
-  failed restart does not restore it and a fresh fetch is rescheduled instead.
+  failed restart does not restore it and a fresh fetch is rescheduled instead. The manual
+  Blood macOS 15 arm64 check (docs/releasing.md) runs hosted, uploads intermediate
+  artifacts, and sends the bundle to Apple for notarization. Its final artifact is a
+  signed candidate, not a published release: never publish it to stable/dev, mark it
+  latest, or migrate a feed to it — macOS 13–14 Rune clients may install it and cannot run it.
 - **Cutover, rollback, publication.** After macOS parity across all 11 plugins, get
   separate approval for a manual, single-owner switch. Quit Rune, back up any existing
   profile while stopped, then start Blood. Never run both at once. Rollback quits Blood

@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+[[ -f $script_dir/blood-mode.sh ]] || { echo 'Missing blood-mode.sh helper' >&2; exit 1; }
+blood_macos=0
+# shellcheck source=/dev/null
+. "$script_dir/blood-mode.sh"
 umask 077
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -14,7 +19,11 @@ if ! cmp -s "$tmp/raw" shell/src/update/release-key.bin; then
   exit 1
 fi
 cd dist
-for target in macos-arm64 linux-x64; do
+targets=(macos-arm64 linux-x64)
+if (( blood_macos )); then
+  targets=(macos-arm64)
+fi
+for target in "${targets[@]}"; do
   case $target in
     macos-arm64) ext=zip ;;
     linux-x64) ext=tar.gz ;;

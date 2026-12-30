@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+[[ -f $script_dir/blood-mode.sh ]] || { echo 'Missing blood-mode.sh helper' >&2; exit 1; }
+blood_macos=0
+# shellcheck source=/dev/null
+. "$script_dir/blood-mode.sh"
 shopt -s inherit_errexit
 case ${CHANNEL:?} in
   dev) channel=dev tag=dev ;;
@@ -18,10 +23,13 @@ target() {
     '{url:$url, size:$size, sha256:$sha256, signature:$signature}'
 }
 mac=$(target macos-arm64 zip)
-linux=$(target linux-x64 tar.gz)
+linux=null
+if (( ! blood_macos )); then
+  linux=$(target linux-x64 tar.gz)
+fi
 jq -n --arg channel "$channel" --arg version "$VERSION" \
   --arg notes "$base/tag/$tag" --argjson mac "$mac" --argjson linux "$linux" \
   '{schema:1, app:"sigil", channel:$channel, release:{
     version:$version, published_at:(now|todateiso8601), notes_url:$notes,
-    targets:{"macos-arm64":$mac, "linux-x64":$linux}
+    targets: ({"macos-arm64":$mac} + (if $linux == null then {} else {"linux-x64":$linux} end))
   }}' > "$channel.json"
