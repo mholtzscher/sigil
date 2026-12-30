@@ -17,6 +17,8 @@
 
 #include "clipboard.h"
 
+void sigil_appearance_shutdown(void);
+
 #define SIGIL_EXE_PROBE_MIN 256u
 #define SIGIL_EXE_PROBE_MAX (4u << 20)
 
@@ -112,6 +114,7 @@ bool sigil_selection_read(uint64_t expected, bool explicit_text, SigilClip *out)
 bool sigil_desktop_teardown(void) {
     sigil_x11_shutdown();
     sigil_wl_shutdown();
+    sigil_appearance_shutdown();
     return false;
 }
 
