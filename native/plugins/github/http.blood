@@ -1,0 +1,98 @@
+namespace sigil_github
+
+// HTTP transport for GitHub GraphQL, mirroring GraphQl::query in
+// plugins/github/src/provider.rs: one POST per fetch through
+// sigil_https.Transport (HTTPS only, no redirects, 10 s, 8 MiB),
+// the token only as a sensitive bearer header, never in the URL.
+
+priv const GRAPHQL_URL: str = "https://api.github.com/graphql"
+
+priv const TIMEOUT_SECS: u64 = 10u64
+
+/// 8 MiB, the Rust provider's response body limit.
+priv const BODY_LIMIT: u64 = 8388608u64
+
+// sigil_https rate flags: bit 0 is Retry-After present, bit 1 is
+// X-RateLimit-Remaining equal to "0".
+priv fn rate_limited(rate: u32) -> bool {
+    rate & 1u32 == 1u32 || rate & 2u32 == 2u32
+}
+
+// The verdict the status and rate flags alone decide, as the Rust
+// provider decides before reading the body. None means the body
+// decides: a 2xx success, a plain 403, or status 0 (no response).
+priv fn status_verdict(status: u32, rate: u32) -> Option<Error> {
+    if status == 401u32 {
+        return .Some(.Unauthorized)
+    }
+    if status == 429u32 {
+        return .Some(.RateLimited)
+    }
+    if status == 403u32 && rate_limited(rate) {
+        return .Some(.RateLimited)
+    }
+    if status == 403u32 || status == 0u32 || (status >= 200u32 && status <= 299u32) {
+        return .None
+    }
+    .Some(.Http(status.to_u64()))
+}
+
+// Plain-403 check: a JSON body searches only its top-level
+// "message" string, any other body searches the raw text. Invalid
+// UTF-8 never matches, as in Rust.
+priv fn secondary_rate_limited(body: [u8]) -> bool {
+    let .Ok(text) = try std.text.from_utf8_slice(body) else { return false }
+    match try std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject }) {
+        .Ok(doc) => {
+            let .Some(message) = doc.root().get("message").and_then({ move n => n.as_str() }) else { return false }
+            std.text.ascii_lower_str(message).contains("secondary rate limit")
+        }
+        .Err(_) => std.text.ascii_lower_str(text).contains("secondary rate limit")
+    }
+}
+
+priv fn handle_response(operation: Operation, response: sigil_https.Response) -> Result<Reply, Error> {
+    let .Some(error) = status_verdict(response.status, response.rate) else {
+        if response.status == 403u32 {
+            if secondary_rate_limited(response.body.view_of()) {
+                return .Err(.RateLimited)
+            }
+            return .Err(.Http(403u64))
+        }
+        if response.status == 0u32 {
+            return .Err(.Http(0u64))
+        }
+        match try std.text.from_utf8_slice(response.body.view_of()) {
+            .Ok(text) => return decode_reply(operation, text)
+            .Err(_) => return .Err(.Decode)
+        }
+    }
+    .Err(error)
+}
+
+// Body read failed after headers (Transport) or the body was
+// oversize: a status-only verdict still wins, otherwise the
+// body-read failure decides, as ureq's errors map in Rust.
+priv fn body_failure(status: u32, rate: u32, oversize: bool) -> Error {
+    let .Some(error) = status_verdict(status, rate) else {
+        return if oversize { .Decode } else { .Network }
+    }
+    error
+}
+
+/// Fetch one GraphQL operation and decode its reply. An invalid
+/// authorization value is Unauthorized, as in the Rust provider.
+pub fn fetch(operation: Operation, token: std.Redacted<str>, user_agent: str) -> Result<Reply, Error> needs { sigil_https.Transport } {
+    let auth = sigil_https.Auth {
+        name: "Authorization",
+        value: std.Redacted.new("bearer ${std.Redacted.expose(token)}")
+    }
+    let result = sigil_https.post_json(GRAPHQL_URL, user_agent, .Some(auth), request_body(operation), TIMEOUT_SECS, 0, BODY_LIMIT)
+    match result {
+        .Ok(response) => handle_response(operation, response)
+        .Err(.InvalidAuth) => .Err(.Unauthorized)
+        .Err(.InvalidRequest) => .Err(.Network)
+        .Err(.Transport { status, rate }) => .Err(body_failure(status, rate, false))
+        .Err(.Oversize { status, rate }) => .Err(body_failure(status, rate, true))
+    }
+}
