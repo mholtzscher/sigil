@@ -265,3 +265,181 @@ fn blood_gif_driver_parse_page_variants() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+#[derive(Debug, Deserialize)]
+struct AwsSyncStepOut {
+    transition: String,
+    delay: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct AwsSyncOut {
+    steps: Vec<AwsSyncStepOut>,
+    terminal: String,
+    calls: u64,
+    #[serde(default)]
+    catalog: Vec<String>,
+}
+
+#[tear_pbt::test]
+fn blood_aws_sync_driver_transitions() {
+    property(
+        (
+            gens::usize_range(0..=5usize),
+            gens::usize_range(0..=2usize),
+            gens::usize_range(0..=2usize),
+            gens::usize_range(0..=2usize),
+            gens::usize_range(0..=1usize),
+            gens::usize_range(0..=2usize),
+        ),
+        |_cx, (kind, ttl_pick, int_pick, pend, slow, rate_pick)| {
+            let mut interval = [1u64, 2, 5][int_pick];
+            let (ttl, polls, rate_accounts, repeat): (u64, Vec<&str>, u64, bool) = match kind {
+                0 => {
+                    let mut script = vec!["pending"; pend];
+                    script.extend(vec!["slow_down"; slow]);
+                    script.push("ready");
+                    (
+                        [30u64, 600, 10000][ttl_pick],
+                        script,
+                        rate_pick as u64,
+                        false,
+                    )
+                }
+                1 => {
+                    let mut script = vec!["pending"; pend];
+                    script.push("denied");
+                    (600, script, 0, false)
+                }
+                2 => (0, vec!["ready"], 0, false),
+                3 => (3, vec!["ready"], 0, false),
+                4 => (600, vec!["ready"], 3 + rate_pick as u64, false),
+                _ => (600, vec!["ready"], 0, true),
+            };
+            if kind == 3 {
+                interval = 10;
+            } else if kind >= 4 {
+                interval = 5;
+            }
+            let mut d = Driver::open().expect("open driver");
+            let out: AwsSyncOut = d
+                .request(serde_json::json!({
+                    "event": "aws-sync", "ttl": ttl, "interval": interval,
+                    "polls": polls, "rate_accounts": rate_accounts, "repeat_page": repeat,
+                }))
+                .expect("aws-sync driver request");
+            assert!(!out.steps.is_empty(), "sync made progress");
+            assert!(
+                out.steps.iter().all(|s| s.delay <= 600),
+                "delays bounded by ttl cap"
+            );
+            let waiting = out
+                .steps
+                .iter()
+                .filter(|s| s.transition == "waiting")
+                .count();
+            let fetching = out
+                .steps
+                .iter()
+                .filter(|s| s.transition == "fetching")
+                .count();
+            let last = out.steps.last().expect("last step");
+            assert_eq!(
+                last.transition == "done",
+                out.terminal == "done",
+                "terminal step is last"
+            );
+            match kind {
+                0 => {
+                    assert_eq!(out.terminal, "done", "scripted success completes");
+                    assert_eq!(
+                        out.catalog,
+                        ["222/Admin", "111/Admin", "111/ReadOnly", "333/Admin"],
+                        "literal catalog on success"
+                    );
+                    assert_eq!(
+                        (waiting, fetching),
+                        (1, 1),
+                        "one browser launch, one fetch phase"
+                    );
+                    assert_eq!(
+                        out.calls,
+                        2 + polls.len() as u64 + 2 + rate_accounts + 3,
+                        "exactly one provider call per scripted step"
+                    );
+                    if slow == 1 {
+                        assert!(
+                            out.steps.iter().any(|s| s.delay == interval + 5),
+                            "slow_down lengthens the next poll delay"
+                        );
+                    }
+                }
+                1 => {
+                    assert_eq!(
+                        out.terminal, "failed:access-denied",
+                        "denial fails the sync"
+                    );
+                    assert!(out.catalog.is_empty(), "no partial catalog on denial");
+                    assert_eq!((waiting, fetching), (1, 0), "launched once, never fetched");
+                    assert_eq!(out.calls, 2 + polls.len() as u64, "no call after denial");
+                }
+                2 => {
+                    assert_eq!(
+                        out.terminal, "failed:expired",
+                        "zero ttl expires at authorize"
+                    );
+                    assert!(out.catalog.is_empty(), "no partial catalog on zero ttl");
+                    assert_eq!(
+                        (waiting, out.calls),
+                        (0, 2),
+                        "no launch and no poll on zero ttl"
+                    );
+                }
+                3 => {
+                    assert_eq!(
+                        out.terminal, "failed:expired",
+                        "deadline expires before polling"
+                    );
+                    assert!(out.catalog.is_empty(), "no partial catalog on expiry");
+                    assert_eq!(
+                        (waiting, out.calls),
+                        (1, 2),
+                        "one launch, no poll after expiry"
+                    );
+                }
+                4 => {
+                    assert_eq!(
+                        out.terminal, "failed:rate-limited",
+                        "exhausted 429 retries fail"
+                    );
+                    assert!(
+                        out.catalog.is_empty(),
+                        "no partial catalog on rate limiting"
+                    );
+                    assert_eq!(
+                        out.steps.iter().filter(|s| s.delay == 1).count(),
+                        2,
+                        "exactly two 1s retry backoffs"
+                    );
+                    assert_eq!(
+                        (fetching, out.calls),
+                        (1, 6),
+                        "fetching after poll, bounded calls"
+                    );
+                }
+                _ => {
+                    assert_eq!(out.terminal, "failed:decode", "repeated page token fails");
+                    assert!(
+                        out.catalog.is_empty(),
+                        "no partial catalog on repeated page"
+                    );
+                    assert_eq!((fetching, out.calls), (1, 5), "fails on the repeated page");
+                }
+            }
+        },
+    )
+    .runs(48)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
