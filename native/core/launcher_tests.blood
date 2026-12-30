@@ -38,6 +38,34 @@ priv fn two_hits() -> Vec<Hit> {
     hits
 }
 
+priv fn cal_hit(key: str, title: str, first: str, second: str) -> Hit {
+    let item = Item.new_with(
+        ItemRef.new("cal", key),
+        title,
+        Action.new("Open first", .Plugin(first.clone())),
+    )
+    item.actions.add(Action.new("Open second", .Plugin(second.clone())))
+    Hit.new(item)
+}
+
+priv fn cal_hit_one(key: str, title: str, only: str) -> Hit {
+    Hit.new(Item.new_with(
+        ItemRef.new("cal", key),
+        title,
+        Action.new("Open", .Plugin(only.clone())),
+    ))
+}
+
+priv fn must_hit(l: Launcher, index: u64) -> Hit {
+    match l.hit_at(index) {
+        .Some(hit) => hit
+        .None => {
+            assert false
+            app_hit("/none.app", "None")
+        }
+    }
+}
+
 test "stale reply after hide and reopen is dropped" {
     let l = Launcher.new()
     let first = must_request(l.show())
@@ -519,4 +547,233 @@ test "update view preserves identity without a request or activation" {
     l.update_view("ignored", two_hits())
     assert l.query() == ""
     assert l.hits().is_empty()
+}
+
+test "replace prefix splices only leading hits and keeps query and generation" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let root = must_request(l.set_query("root"))
+    assert root.generation > shown.generation
+    let hits: Vec<Hit> = []
+    hits.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    hits.push(app_hit("/a.app", "A"))
+    hits.push(cal_hit_one("m2", "Meet 2", "dest-b"))
+    hits.push(app_hit("/b.app", "B"))
+    l.apply_reply(root.generation, hits)
+    l.move_down()
+    let gen_before: u64 = l.generation()
+    let rows: Vec<Hit> = []
+    rows.push(cal_hit_one("m9", "Meet 9", "dest-z"))
+    assert l.replace_prefix("cal", rows, false)
+    assert l.generation() == gen_before
+    assert l.query() == "root"
+    assert l.hits().len() == 4u64
+    assert must_hit(l, 0u64).item.id == ItemRef.new("cal", "m9")
+    assert must_hit(l, 1u64).item.id == ItemRef.new("apps", "/a.app")
+    assert must_hit(l, 2u64).item.id == ItemRef.new("cal", "m2")
+    assert must_hit(l, 3u64).item.id == ItemRef.new("apps", "/b.app")
+    assert l.selected_id() == .Some(ItemRef.new("apps", "/a.app"))
+    assert l.selected_index() == .Some(1u64)
+}
+
+test "replace prefix retains ordinary selection and falls back after removal" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    l.move_down()
+    let gen_before: u64 = l.generation()
+    let rows: Vec<Hit> = []
+    rows.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    rows.push(cal_hit_one("m2", "Meet 2", "dest-b"))
+    assert l.replace_prefix("cal", rows, false)
+    assert l.generation() == gen_before
+    assert l.selected_id() == .Some(ItemRef.new("apps", "/b.app"))
+    assert l.selected_index() == .Some(3u64)
+    assert l.select(1u64)
+    let fewer: Vec<Hit> = []
+    fewer.push(cal_hit_one("m3", "Meet 3", "dest-c"))
+    assert l.replace_prefix("cal", fewer, false)
+    assert l.hits().len() == 3u64
+    assert must_hit(l, 0u64).item.id == ItemRef.new("cal", "m3")
+    assert must_hit(l, 1u64).item.id == ItemRef.new("apps", "/a.app")
+    assert must_hit(l, 2u64).item.id == ItemRef.new("apps", "/b.app")
+    assert l.selected_id() == .Some(ItemRef.new("cal", "m3"))
+    assert l.selected_index() == .Some(0u64)
+}
+
+test "replace prefix cold select and select_first forces the first row" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let empty: Vec<Hit> = []
+    l.apply_reply(shown.generation, empty)
+    assert l.selected_index() == .None
+    assert l.is_current()
+    let rows: Vec<Hit> = []
+    rows.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    rows.push(cal_hit_one("m2", "Meet 2", "dest-b"))
+    assert l.replace_prefix("cal", rows, true)
+    assert l.selected_id() == .Some(ItemRef.new("cal", "m1"))
+    assert l.selected_index() == .Some(0u64)
+    let other = Launcher.new()
+    let shown2 = must_request(other.show())
+    other.apply_reply(shown2.generation, two_hits())
+    other.move_down()
+    assert other.selected_path() == .Some("/b.app")
+    let rows2: Vec<Hit> = []
+    rows2.push(cal_hit_one("m9", "Meet 9", "dest-z"))
+    assert other.replace_prefix("cal", rows2, true)
+    assert other.selected_id() == .Some(ItemRef.new("cal", "m9"))
+    assert other.selected_index() == .Some(0u64)
+    assert must_hit(other, 1u64).item.id == ItemRef.new("apps", "/a.app")
+    assert must_hit(other, 2u64).item.id == ItemRef.new("apps", "/b.app")
+}
+
+test "replace prefix keeps picker by plugin payload across reorder and closes on removal" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let hits: Vec<Hit> = []
+    hits.push(cal_hit("m1", "Meet 1", "dest-a", "dest-b"))
+    hits.push(app_hit("/a.app", "A"))
+    l.apply_reply(shown.generation, hits)
+    assert l.toggle_actions()
+    l.move_down()
+    assert l.selected_action_index() == .Some(1u64)
+    let gen_before: u64 = l.generation()
+    let rows: Vec<Hit> = []
+    rows.push(cal_hit("m1", "Meet 1", "dest-b", "dest-a"))
+    assert l.replace_prefix("cal", rows, false)
+    assert l.generation() == gen_before
+    assert l.selected_id() == .Some(ItemRef.new("cal", "m1"))
+    assert l.menu_open()
+    assert l.selected_action_index() == .Some(0u64)
+    match l.pick_action(0u64) {
+        .Some(act) => assert act.run() == .Plugin("dest-b")
+        .None => assert false
+    }
+    let gone: Vec<Hit> = []
+    gone.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    assert l.replace_prefix("cal", gone, false)
+    assert l.selected_id() == .Some(ItemRef.new("cal", "m1"))
+    assert l.menu_open() == false
+    assert l.selected_action_index() == .None
+    assert l.toggle_actions()
+    let other_rows: Vec<Hit> = []
+    other_rows.push(cal_hit_one("m2", "Meet 2", "dest-c"))
+    assert l.replace_prefix("cal", other_rows, false)
+    assert l.selected_id() == .Some(ItemRef.new("cal", "m2"))
+    assert l.menu_open() == false
+}
+
+test "prefixed reply keeps picker by payload and ordinary menus by index" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let hits: Vec<Hit> = []
+    hits.push(cal_hit("m1", "Meet 1", "dest-a", "dest-b"))
+    hits.push(app_hit("/a.app", "A"))
+    l.apply_reply(shown.generation, hits)
+    assert l.toggle_actions()
+    l.move_down()
+    assert l.selected_action_index() == .Some(1u64)
+    let refreshed = must_request(l.refresh())
+    let rows: Vec<Hit> = []
+    rows.push(cal_hit("m1", "Meet 1", "dest-b", "dest-a"))
+    rows.push(app_hit("/a.app", "A"))
+    assert l.apply_prefixed_reply(refreshed.generation, rows, "cal").is_none()
+    assert l.selected_id() == .Some(ItemRef.new("cal", "m1"))
+    assert l.menu_open()
+    assert l.selected_action_index() == .Some(0u64)
+    match l.pick_action(0u64) {
+        .Some(act) => assert act.run() == .Plugin("dest-b")
+        .None => assert false
+    }
+    let refreshed2 = must_request(l.refresh())
+    let gone: Vec<Hit> = []
+    gone.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    gone.push(app_hit("/a.app", "A"))
+    assert l.apply_prefixed_reply(refreshed2.generation, gone, "cal").is_none()
+    assert l.menu_open() == false
+    let ordinary = Launcher.new()
+    let shown_o = must_request(ordinary.show())
+    let ohits: Vec<Hit> = []
+    ohits.push(rich_hit("/a.app", "A"))
+    ohits.push(app_hit("/b.app", "B"))
+    ordinary.apply_reply(shown_o.generation, ohits)
+    assert ordinary.toggle_actions()
+    ordinary.move_down()
+    assert ordinary.selected_action_index() == .Some(1u64)
+    let orows: Vec<Hit> = []
+    orows.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    assert ordinary.replace_prefix("cal", orows, false)
+    assert ordinary.selected_id() == .Some(ItemRef.new("apps", "/a.app"))
+    assert ordinary.selected_index() == .Some(1u64)
+    assert ordinary.menu_open()
+    assert ordinary.selected_action_index() == .Some(1u64)
+    match ordinary.pick_action(1u64) {
+        .Some(act) => assert act.run() == .Effect(.Reveal("/a.app"))
+        .None => assert false
+    }
+    let refreshed_o = must_request(ordinary.refresh())
+    let reordered: Vec<Hit> = []
+    reordered.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    reordered.push(app_hit("/b.app", "B"))
+    reordered.push(rich_hit("/a.app", "A"))
+    assert ordinary.apply_prefixed_reply(refreshed_o.generation, reordered, "cal").is_none()
+    assert ordinary.selected_id() == .Some(ItemRef.new("apps", "/a.app"))
+    assert ordinary.menu_open()
+    assert ordinary.selected_action_index() == .Some(1u64)
+}
+
+test "replace prefix and prefixed reply guard hidden pending and stale replies" {
+    let hidden = Launcher.new()
+    let hrows: Vec<Hit> = []
+    hrows.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    assert hidden.replace_prefix("cal", hrows, true) == false
+    assert hidden.visible() == false
+    assert hidden.hits().is_empty()
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    let edited = must_request(l.set_query("x"))
+    let rows: Vec<Hit> = []
+    rows.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    assert l.replace_prefix("cal", rows.clone(), false) == false
+    assert l.generation() == edited.generation
+    assert l.query() == "x"
+    assert l.hits().len() == 2u64
+    assert must_hit(l, 0u64).item.id == ItemRef.new("apps", "/a.app")
+    assert l.accept().is_none()
+    assert l.replace_prefix("cal", rows.clone(), false) == false
+    assert l.generation() == edited.generation
+    match l.apply_reply(edited.generation, two_hits()) {
+        .Some(act) => assert act.query == "x"
+        .None => assert false
+    }
+    let edited2 = must_request(l.set_query("y"))
+    l.focus_args()
+    assert l.focus_args_pending()
+    assert l.replace_prefix("cal", rows.clone(), false) == false
+    assert l.focus_args_pending()
+    assert l.generation() == edited2.generation
+    assert l.apply_reply(edited2.generation, two_hits()).is_none()
+    assert l.focus_args_pending() == false
+    let stale = Launcher.new()
+    let shown_s = must_request(stale.show())
+    let shits: Vec<Hit> = []
+    shits.push(cal_hit("m1", "Meet 1", "dest-a", "dest-b"))
+    shits.push(app_hit("/a.app", "A"))
+    stale.apply_reply(shown_s.generation, shits)
+    assert stale.toggle_actions()
+    stale.move_down()
+    let refreshed = must_request(stale.refresh())
+    let srows: Vec<Hit> = []
+    srows.push(cal_hit("m1", "Meet 1", "dest-b", "dest-a"))
+    assert stale.apply_prefixed_reply(shown_s.generation, srows.clone(), "cal").is_none()
+    assert stale.generation() == refreshed.generation
+    assert stale.selected_id() == .Some(ItemRef.new("cal", "m1"))
+    assert stale.menu_open()
+    assert stale.selected_action_index() == .Some(1u64)
+    assert must_hit(stale, 0u64).item.id == ItemRef.new("cal", "m1")
+    stale.hide()
+    assert stale.apply_prefixed_reply(stale.generation(), srows, "cal").is_none()
+    assert stale.visible() == false
 }

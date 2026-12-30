@@ -426,6 +426,90 @@ pub fn Launcher.focus_args_pending(l: Launcher) -> bool {
 }
 
 pub fn Launcher.apply_reply(mut l: Launcher, generation: u64, move hits: Vec<Hit>) -> Option<Activation> {
+    l.apply_reply_keyed(generation, hits, .None, false)
+}
+
+/// A catalog reply whose rows may begin with hits for `plugin` (for
+/// example a root display prefix): the same reply rules as
+/// apply_reply, plus menu identity for that plugin's rows. An open
+/// menu on a `plugin` row whose highlighted action is a Plugin
+/// payload is restored by that payload on the same row, and closes
+/// when the payload is gone; every other menu keeps the index rule.
+pub fn Launcher.apply_prefixed_reply(mut l: Launcher, generation: u64, move hits: Vec<Hit>, plugin: str) -> Option<Activation> {
+    l.apply_reply_keyed(generation, hits, .Some(plugin.clone()), false)
+}
+
+/// Replaces only the consecutive leading hits for `plugin` with
+/// `rows`, keeping the remaining hits in their existing order:
+/// the generic in-place update for a root display prefix. The
+/// caller ensures this is the root list; core has no prefix owner.
+/// Shown-and-current only (false otherwise, changing nothing): no
+/// generation bump, no pending intent and no activation. The
+/// selected ItemRef is retained when it survives, otherwise the
+/// first row is selected; `select_first` forces the first row.
+/// Menu identity follows apply_prefixed_reply for `plugin` rows.
+pub fn Launcher.replace_prefix(mut l: Launcher, plugin: str, move rows: Vec<Hit>, select_first: bool) -> bool {
+    if !l.visible || !(l.state is .Current) {
+        return false
+    }
+    let prefix_len: u64 = 0
+    for i in 0..l.hits.len() {
+        if prefix_len == i && l.hits[i].item.id.plugin == plugin {
+            prefix_len += 1
+        }
+    }
+    // Capture selection and menu identity before the taken hits are
+    // spliced: install_reply never reads the pre-splice list.
+    let was_menu: bool = l.menu_open
+    let old_action: u64 = l.action_index
+    let old_id: Option<ItemRef> = l.selected_id()
+    let keyed_payload: Option<str> = captured_payload(l, .Some(plugin.clone()))
+    let old: Vec<Hit> = std.mem.take(mut l.hits)
+    old.drop_front(prefix_len)
+    let combined: Vec<Hit> = rows
+    combined.append_move(move old)
+    let _ignored: Option<Activation> = l.install_reply(combined, true, false, .None, was_menu, old_action, old_id, keyed_payload, select_first)
+    true
+}
+
+priv fn plugin_payload(actions: Actions, index: u64) -> Option<str> {
+    match actions.at(index) {
+        .Some(action) => match action.run.clone() {
+            .Plugin(payload) => .Some(payload)
+            .Effect(_) => .None
+        }
+        .None => .None
+    }
+}
+
+/// The highlighted Plugin payload of the selected row when it
+/// belongs to the keyed plugin and a menu is open on a current
+/// list; otherwise None, and the menu keeps the index rule. Read
+/// from the list as it stands, before any hits are replaced.
+priv fn captured_payload(l: Launcher, move keyed_plugin: Option<str>) -> Option<str> {
+    if !(l.state is .Current) || !l.menu_open {
+        return .None
+    }
+    let payload: Option<str> = .None
+    match move keyed_plugin {
+        .Some(plugin) => match l.selected {
+            .Some(row) => {
+                if row < l.hits.len() && l.hits[row].item.id.plugin == plugin {
+                    payload = plugin_payload(l.hits[row].item.actions, l.action_index)
+                }
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    payload
+}
+
+/// The one reply path. `keyed_plugin` names the plugin whose open
+/// menu is restored by Plugin payload instead of action index;
+/// `force_first` selects row 0 instead of the retained row (and so
+/// closes a menu whose row was retained elsewhere).
+priv fn Launcher.apply_reply_keyed(mut l: Launcher, generation: u64, move hits: Vec<Hit>, move keyed_plugin: Option<str>, force_first: bool) -> Option<Activation> {
     if !l.visible || generation != l.generation {
         return .None
     }
@@ -441,6 +525,15 @@ pub fn Launcher.apply_reply(mut l: Launcher, generation: u64, move hits: Vec<Hit
     let was_menu: bool = l.menu_open
     let old_action: u64 = l.action_index
     let old_id: Option<ItemRef> = if preserve { l.selected_id() } else { .None }
+    let keyed_payload: Option<str> = captured_payload(l, move keyed_plugin)
+    l.install_reply(hits, preserve, pending_submit, pending_shortcut, was_menu, old_action, old_id, keyed_payload, force_first)
+}
+
+/// Installs `hits` as the current list from state captured before
+/// the replacement (selection identity, menu and any pending
+/// intent): the tail of the one reply path, shared with
+/// replace_prefix, which captures the same state before splicing.
+priv fn Launcher.install_reply(mut l: Launcher, move hits: Vec<Hit>, preserve: bool, pending_submit: bool, move pending_shortcut: Option<str>, was_menu: bool, old_action: u64, move old_id: Option<ItemRef>, move keyed_payload: Option<str>, force_first: bool) -> Option<Activation> {
     l.hits = hits
     let found: Option<u64> = .None
     if preserve {
@@ -455,20 +548,56 @@ pub fn Launcher.apply_reply(mut l: Launcher, generation: u64, move hits: Vec<Hit
             .None => {}
         }
     }
-    let retained_hit: bool = found.is_some()
-    if found.is_none() && !l.hits.is_empty() {
+    let retained: Option<u64> = found
+    if force_first && !l.hits.is_empty() {
+        found = .Some(0)
+    } else if found.is_none() && !l.hits.is_empty() {
         found = .Some(0)
     }
     l.selected = found
     l.state = .Current
     l.menu_open = false
     l.action_index = 0
-    if preserve && was_menu && retained_hit {
-        if found is .Some(row) {
-            if old_action < l.hits[row].item.actions.len() {
-                l.menu_open = true
-                l.action_index = old_action
+    if preserve && was_menu {
+        match retained {
+            .Some(retained_row) => match found {
+                .Some(row) => {
+                    if row == retained_row {
+                        match move keyed_payload {
+                            .Some(payload) => {
+                                let new_action: Option<u64> = .None
+                                for a in 0..l.hits[row].item.actions.len() {
+                                    if new_action.is_none() {
+                                        match l.hits[row].item.actions.at(a) {
+                                            .Some(act) => {
+                                                if act.run == .Plugin(payload.clone()) {
+                                                    new_action = .Some(a)
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                }
+                                match move new_action {
+                                    .Some(a) => {
+                                        l.menu_open = true
+                                        l.action_index = a
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {
+                                if old_action < l.hits[row].item.actions.len() {
+                                    l.menu_open = true
+                                    l.action_index = old_action
+                                }
+                            }
+                        }
+                    }
+                }
+                .None => {}
             }
+            .None => {}
         }
     }
     if pending_submit {
