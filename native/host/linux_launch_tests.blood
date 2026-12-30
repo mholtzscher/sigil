@@ -1,0 +1,180 @@
+namespace sigil_host
+
+// launch_desktop is never called here: spawn_io fails Denied under
+// test layers and SystemProcess is never provided. Fallback tests
+// read the fake helper's recorded calls; poll tests drive the
+// production poll_loop on Clock.Test with scripted closures.
+
+priv struct HelperSeen {
+    pub calls: u64 = 0
+    pub programs: Vec<str> = []
+    pub args_list: Vec<Vec<str>> = []
+    pub results: Vec<bool> = []
+    pub next: u64 = 0
+}
+
+priv layer FakeLaunchHelper(move box: std.sync.Shared<std.sync.Mutex<HelperSeen>>): LaunchHelper {
+    fn run(program: str, args: Vec<str>) -> bool {
+        std.sync.Shared.with_mutex<HelperSeen, bool>(box, |mut s: HelperSeen| {
+            s.calls += 1u64
+            s.programs.push(program.clone())
+            s.args_list.push(args.clone())
+            let scripted: bool = match s.results.get_cloned(s.next) {
+                .Some(r) => r
+                .None => false,
+            }
+            s.next += 1u64
+            scripted
+        })
+    }
+}
+
+priv fn helper_box(results: Vec<bool>) -> std.sync.Shared<std.sync.Mutex<HelperSeen>> {
+    std.sync.Shared.new_mutex<HelperSeen>(HelperSeen { results: results.clone() })
+}
+
+priv fn helper_snapshot(box: std.sync.Shared<std.sync.Mutex<HelperSeen>>) -> HelperSeen {
+    std.sync.Shared.with_mutex<HelperSeen, HelperSeen>(box, |mut s: HelperSeen| s.clone())
+}
+
+test "launch_with falls back to gtk-launch when gio fails" {
+    let box = helper_box([false, true])
+    let layer_box = box.share()
+    provide { FakeLaunchHelper(move layer_box) } {
+        assert launch_with("/usr/share/applications/org.example.Editor.desktop", "org.example.Editor")
+        let s: HelperSeen = helper_snapshot(box)
+        assert s.calls == 2u64
+        assert s.programs == ["gio", "gtk-launch"]
+        assert s.args_list == [["launch", "/usr/share/applications/org.example.Editor.desktop"], ["org.example.Editor"]]
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "launch_with never runs gtk-launch after gio succeeds" {
+    let box = helper_box([true, true])
+    let layer_box = box.share()
+    provide { FakeLaunchHelper(move layer_box) } {
+        assert launch_with("/usr/share/applications/org.example.Editor.desktop", "org.example.Editor")
+        let s: HelperSeen = helper_snapshot(box)
+        assert s.calls == 1u64
+        assert s.programs == ["gio"]
+        assert s.args_list == [["launch", "/usr/share/applications/org.example.Editor.desktop"]]
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "launch_with passes spaces and metacharacters as single argv entries" {
+    let box = helper_box([true])
+    let layer_box = box.share()
+    provide { FakeLaunchHelper(move layer_box) } {
+        assert launch_with("/tmp/Foo'; rm -rf ~.desktop", "my editor")
+        let s: HelperSeen = helper_snapshot(box)
+        assert s.calls == 1u64
+        assert s.args_list == [["launch", "/tmp/Foo'; rm -rf ~.desktop"]]
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "launch_with reports false when both helpers fail" {
+    let box = helper_box([false, false])
+    let layer_box = box.share()
+    provide { FakeLaunchHelper(move layer_box) } {
+        assert launch_with("/usr/share/applications/org.example.Editor.desktop", "org.example.Editor") == false
+        let s: HelperSeen = helper_snapshot(box)
+        assert s.calls == 2u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "launch_with refuses unsafe targets without running anything" {
+    let box = helper_box([true, true])
+    let layer_box = box.share()
+    provide { FakeLaunchHelper(move layer_box) } {
+        assert launch_with("", "org.example.Editor") == false
+        assert launch_with("/", "org.example.Editor") == false
+        assert launch_with("relative/Editor.desktop", "org.example.Editor") == false
+        assert launch_with("-oProxyCommand", "org.example.Editor") == false
+        assert launch_with("/tmp/a\0b.desktop", "org.example.Editor") == false
+        assert launch_with("/tmp/", "org.example.Editor") == false
+        assert launch_with("/tmp/Editor.desktop", "") == false
+        assert launch_with("/tmp/Editor.desktop", "-h") == false
+        assert launch_with("/tmp/Editor.desktop", "a/b") == false
+        assert launch_with("/tmp/Editor.desktop", "a\0b") == false
+        assert launch_with("/tmp/Editor.desktop", "a\nb") == false
+        let s: HelperSeen = helper_snapshot(box)
+        assert s.calls == 0u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "slow helper finishes at the deadline after 10ms polls" {
+    provide { std.sys.Clock.Test } {
+        let polls: u64 = 0u64
+        let ok: bool = poll_loop(|| {
+            polls += 1u64
+            PollVerdict.Running
+        })
+        assert ok
+        assert polls == 100u64
+        assert std.sys.Clock.Test.reading() == POLL_LIMIT_NS
+    }
+}
+
+test "helper failing at 990ms finishes false before the deadline" {
+    provide { std.sys.Clock.Test } {
+        let polls: u64 = 0u64
+        let ok: bool = poll_loop(|| {
+            polls += 1u64
+            if polls >= 100u64 { PollVerdict.Exited { ok: false } } else { PollVerdict.Running }
+        })
+        assert ok == false
+        assert polls == 100u64
+        assert std.sys.Clock.Test.reading() == 990000000u64
+    }
+}
+
+// The clock jumps past the deadline during the first poll. A
+// second poll would report failure, so it must never happen: if
+// poll_step polled before checking the deadline this returns
+// false with polls == 2.
+test "overshot sleep counts as launched without polling again" {
+    provide { std.sys.Clock.Test } {
+        let polls: u64 = 0u64
+        let ok: bool = poll_loop(|| {
+            polls += 1u64
+            if polls >= 2u64 {
+                PollVerdict.Exited { ok: false }
+            } else {
+                std.sys.Clock.Test.advance(std.time.millis(1195i64))
+                PollVerdict.Running
+            }
+        })
+        assert ok
+        assert polls == 1u64
+        assert std.sys.Clock.Test.reading() == 1205000000u64
+    }
+}
+
+test "poll_step caps sleeps, shrinks near the deadline, and skips polling at it" {
+    match poll_step(0u64, || PollVerdict.Running) {
+        PollStep.Sleep { ns } => assert ns == POLL_INTERVAL_NS
+        _ => assert false,
+    }
+    match poll_step(POLL_LIMIT_NS - 5000000u64, || PollVerdict.Running) {
+        PollStep.Sleep { ns } => assert ns == 5000000u64
+        _ => assert false,
+    }
+    let polls: u64 = 0u64
+    match poll_step(POLL_LIMIT_NS, || {
+        polls += 1u64
+        PollVerdict.Exited { ok: false }
+    }) {
+        PollStep.Finish { ok } => assert ok
+        _ => assert false,
+    }
+    assert polls == 0u64
+    match poll_step(0u64, || PollVerdict.Failed) {
+        PollStep.Finish { ok } => assert ok == false
+        _ => assert false,
+    }
+}

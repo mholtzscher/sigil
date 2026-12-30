@@ -1,0 +1,111 @@
+namespace sigil_host
+
+// Blocking worker-only launch: gio launch <path>, fallback
+// gtk-launch <id>. Separate argv (no shell), null stdio, own
+// process group, no timeout budget. The caller validates that
+// path is under a scanned root; nothing unsafe reaches argv.
+
+priv const POLL_LIMIT_NS: u64 = 1000000000u64
+priv const POLL_INTERVAL_NS: u64 = 10000000u64
+
+@derive(Copy, Eq)
+priv enum PollVerdict {
+    Running,
+    Exited { ok: bool },
+    Failed,
+}
+
+@derive(Copy, Eq)
+priv enum PollStep {
+    Sleep { ns: u64 },
+    Finish { ok: bool },
+}
+
+// Single deadline rule: at or past the limit, finish as launched
+// without polling again.
+priv fn poll_step(elapsed_ns: u64, poll: () -> PollVerdict) -> PollStep {
+    if elapsed_ns >= POLL_LIMIT_NS {
+        return PollStep.Finish { ok: true }
+    }
+    match poll() {
+        PollVerdict.Running => PollStep.Sleep { ns: std.num.min(POLL_INTERVAL_NS, POLL_LIMIT_NS.saturating_sub(elapsed_ns)) }
+        PollVerdict.Exited { ok } => PollStep.Finish { ok }
+        PollVerdict.Failed => PollStep.Finish { ok: false }
+    }
+}
+
+priv fn poll_loop(poll: () -> PollVerdict) -> bool needs { std.sys.Clock } {
+    let start_ns: u64 = std.sys.Clock.now()
+    loop {
+        let elapsed_ns: u64 = std.sys.Clock.now().saturating_sub(start_ns)
+        match poll_step(elapsed_ns, poll) {
+            PollStep.Finish { ok } => return ok
+            PollStep.Sleep { ns } => std.sys.Clock.sleep(std.time.nanos(ns))
+        }
+    }
+}
+
+priv fn path_ok(path: str) -> bool {
+    path.len() > 1u64 && path.starts_with("/") && !path.ends_with("/") && !path.contains("\0")
+}
+
+// Desktop id: no separator, option-leading dash, control byte, or
+// NUL. Spaces are safe in a single argv entry.
+priv fn id_ok(id: str) -> bool {
+    if id.is_empty() || id.starts_with("-") || id.contains("/") || id.contains("\0") {
+        return false
+    }
+    for i in 0..id.len() {
+        let b: u8 = id.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_helper(program: str, args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let cmd: std.sys.Command = std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, timeout_ns: 0u64 }
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, options)
+    let child: std.sys.IoChild = match spawned {
+        .Ok(c) => c
+        .Err(_) => return false,
+    }
+    let ok: bool = poll_loop(|| {
+        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try std.sys.IoChild.try_wait(mut child)
+        match waited {
+            .Ok(Option.None) => PollVerdict.Running
+            .Ok(Option.Some(exit)) => PollVerdict.Exited { ok: exit == std.sys.Exit.Code { code: 0 } }
+            .Err(_) => PollVerdict.Failed,
+        }
+    })
+    let _closed: Result<std.sys.Output, std.sys.IoError> = try std.sys.IoChild.close(move child)
+    ok
+}
+
+priv service LaunchHelper {
+    fn run(program: str, args: Vec<str>) -> bool;
+}
+
+priv layer LaunchHelper.Live: LaunchHelper needs { std.sys.Process, std.sys.Clock } {
+    fn run(program: str, args: Vec<str>) -> bool {
+        run_helper(program, args)
+    }
+}
+
+priv fn launch_with(path: str, id: str) -> bool needs { LaunchHelper } {
+    if !path_ok(path) || !id_ok(id) {
+        return false
+    }
+    LaunchHelper.run("gio", ["launch", path.clone()]) || LaunchHelper.run("gtk-launch", [id.clone()])
+}
+
+/// Blocking, worker-only. The gtk-launch fallback runs only when
+/// gio failed before the 1s deadline; unsafe targets launch
+/// nothing. Caller validates that path is under a scanned root.
+pub fn launch_desktop(path: str, id: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    provide { LaunchHelper.Live } {
+        launch_with(path, id)
+    }
+}
