@@ -1,0 +1,321 @@
+namespace sigil
+
+// Real-Scene interaction tests for the GitHub plugin fields
+// (plugin_fields_view) through draw_settings and the production
+// live_on -> settings_on route (the same route send_live uses for
+// the launcher; pf_send_live swaps in the settings draw). Focus
+// asserted here is the Scene's retained stock focus — nothing here
+// forces a refocus after the fact.
+
+priv fn pf_draw(s: Panel, mut v: ui.View<Msg>) {
+    if s.preferences is .Some(p) {
+        draw_settings(p, mut v)
+    }
+}
+
+priv fn pf_send_live(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, input: ui.Input) {
+    w.input_with(mut s, input, pf_draw, on_msg_live)
+    if s.place_pending {
+        s.place_pending = false
+    }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, pf_draw)
+}
+
+priv fn pf_open(move p: Preferences, wd: f32, ht: f32) -> (ui.Scene<Msg>, Panel, ui.FakeShell) {
+    let s: Panel = Panel.new()
+    s.preferences = .Some(p)
+    let w: ui.Scene<Msg> = ui.Scene.open<Msg>(64u64, wd, ht)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, pf_draw)
+    (move w, move s, move sh)
+}
+
+priv fn pf_click(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, x: f32, y: f32) {
+    pf_send_live(mut w, mut s, mut sh, ui.Input.Down { x: x, y: y })
+    pf_send_live(mut w, mut s, mut sh, ui.Input.Up { x: x, y: y })
+}
+
+priv fn pf_click_id(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, id: ui.Id) {
+    let rect: ui.Rect = must_rect(w, id)
+    pf_click(mut w, mut s, mut sh, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+}
+
+// Click near the right edge so the stock caret lands at the end of
+// the existing text, making Backspace counts deterministic.
+priv fn pf_click_field_end(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, id: ui.Id) {
+    let rect: ui.Rect = must_rect(w, id)
+    pf_click(mut w, mut s, mut sh, rect.x + rect.w - 3.0, rect.y + rect.h / 2.0)
+}
+
+priv fn pf_key(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, key: ui.KeyIn) {
+    pf_send_live(mut w, mut s, mut sh, ui.Input.Key { key: key })
+}
+
+priv fn pf_type(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, text: str) {
+    for c in text.chars() {
+        pf_send_live(mut w, mut s, mut sh, key_char(c))
+    }
+}
+
+priv fn pf_backspaces(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, n: u64) {
+    for _i in 0..n {
+        pf_key(mut w, mut s, mut sh, ui.KeyIn.Backspace)
+    }
+}
+
+priv fn pf_fields_root() -> ui.Id {
+    ui.key("settings").child("body").child("body-col").child("fields")
+}
+
+priv fn pf_org_field(row: u64) -> ui.Id {
+    pf_fields_root().child("field-orgs").child("row-${row}").child("field")
+}
+
+priv fn pf_org_remove(row: u64) -> ui.Id {
+    pf_fields_root().child("field-orgs").child("row-${row}").child("remove-${row}")
+}
+
+priv fn pf_refresh_field() -> ui.Id {
+    pf_fields_root().child("field-refresh_minutes").child("control-row").child("field")
+}
+
+priv fn pf_active(s: Panel) -> Option<ActiveField> {
+    if s.preferences is .Some(p) {
+        return p.active_field.clone()
+    }
+    .None
+}
+
+priv fn pf_page(s: Panel) -> Page {
+    if s.preferences is .Some(p) {
+        return p.page.clone()
+    }
+    .General
+}
+
+priv fn pf_detach(mut s: Panel) -> Option<Preferences> {
+    std.mem.replace(mut s.preferences, .None)
+}
+
+priv fn pf_draft(s: Panel, key: str) -> PluginFieldDraft {
+    if s.preferences is .Some(p) {
+        for d in p.plugin_drafts {
+            if d.key == key {
+                return d.clone()
+            }
+        }
+    }
+    PluginFieldDraft { plugin: "", key: "", revision: 0u64, saved_revision: 0u64, text: "", rows: [], next_row: 1u64, list: false }
+}
+
+priv fn pf_row_texts(d: PluginFieldDraft) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in d.rows {
+        out.push(r.text.clone())
+    }
+    out
+}
+
+priv fn pf_has_intent(s: Panel, intent: EditIntent) -> bool {
+    for req in s.desktop_requests {
+        match req {
+            .Edit(e) => {
+                if e == intent {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn pf_intent_count(s: Panel, plugin: str, key: str) -> u64 {
+    let n: u64 = 0u64
+    for req in s.desktop_requests {
+        match req {
+            .Edit(.PluginField { plugin: pl, key: ky, .. }) => {
+                if pl == plugin && ky == key {
+                    n += 1u64
+                }
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+test "github fields render non-secret rows; pointer transfer commits, Add focuses, Remove commits" {
+    let p: Preferences = settings_fixture_prefs("github", "")
+    let (w, s, sh) = pf_open(move p, 760.0, 600.0)
+    let fields = pf_fields_root()
+    assert w.rect_of(fields.child("enabled-row").child("enabled-toggle")).is_some()
+    assert w.rect_of(pf_org_field(1u64)).is_some()
+    assert w.rect_of(pf_org_field(2u64)).is_some()
+    assert w.rect_of(fields.child("field-orgs").child("add-row").child("add")).is_some()
+    assert w.rect_of(pf_refresh_field()).is_some()
+    assert w.rect_of(fields.child("field-token")).is_none()
+    pf_click_field_end(mut w, mut s, mut sh, pf_org_field(1u64))
+    assert w.focused() == pf_org_field(1u64)
+    assert pf_active(s) == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(1u64) })
+    pf_backspaces(mut w, mut s, mut sh, 4u64)
+    pf_type(mut w, mut s, mut sh, "acme2")
+    assert pf_row_texts(pf_draft(s, "orgs")) == ["acme2", "example"]
+    // Actual pointer transfer: clicking row 2 blurs row 1 (commit
+    // ticket) and focuses row 2 through stock focus events.
+    pf_click_field_end(mut w, mut s, mut sh, pf_org_field(2u64))
+    assert w.focused() == pf_org_field(2u64)
+    assert pf_active(s) == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(2u64) })
+    assert pf_intent_count(s, "github", "orgs") >= 1u64
+    // Add appends a row and settings_on requests its exact field id.
+    pf_click_id(mut w, mut s, mut sh, fields.child("field-orgs").child("add-row").child("add"))
+    assert w.focused() == pf_org_field(3u64)
+    assert pf_active(s) == .Some(ActiveField { plugin: "github", key: "orgs", row: .Some(3u64) })
+    pf_type(mut w, mut s, mut sh, "neworg")
+    pf_key(mut w, mut s, mut sh, ui.KeyIn.Enter)
+    assert pf_row_texts(pf_draft(s, "orgs")) == ["acme2", "example", "neworg"]
+    assert w.focused() == pf_org_field(3u64)
+    // Remove commits the post-removal list.
+    pf_click_id(mut w, mut s, mut sh, pf_org_remove(2u64))
+    let d: PluginFieldDraft = pf_draft(s, "orgs")
+    assert pf_row_texts(d) == ["acme2", "neworg"]
+    assert d.rows[0u64].id == 1u64
+    assert d.rows[1u64].id == 3u64
+    assert pf_intent_count(s, "github", "orgs") >= 2u64
+}
+
+test "github integer: root keys do not steal edits, Enter submits, invalid shows inline error" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-plugin-view-int")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let seeded: str = "[plugins.github]\norgs=['acme']\nrefresh_minutes=30\n"
+        let p: Preferences = open_bridge(path, seeded, dir)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let b: Bindings = Bindings.new(0u64)
+        let panel_prefs: Preferences = p
+        panel_prefs.manifests = settings_fixture_manifests()
+        panel_prefs.page = .Plugin("github")
+        let (w, s, sh) = pf_open(move panel_prefs, 760.0, 600.0)
+        pf_click_field_end(mut w, mut s, mut sh, pf_refresh_field())
+        assert w.focused() == pf_refresh_field()
+        assert pf_active(s) == .Some(ActiveField { plugin: "github", key: "refresh_minutes", row: .None })
+        pf_key(mut w, mut s, mut sh, ui.KeyIn.Down)
+        pf_key(mut w, mut s, mut sh, ui.KeyIn.Up)
+        assert pf_page(s) == .Plugin("github")
+        assert s.desktop_requests.is_empty()
+        assert pf_draft(s, "refresh_minutes").text == "30"
+        pf_backspaces(mut w, mut s, mut sh, 2u64)
+        pf_type(mut w, mut s, mut sh, "45")
+        pf_key(mut w, mut s, mut sh, ui.KeyIn.Enter)
+        assert pf_intent_count(s, "github", "refresh_minutes") == 1u64
+        assert w.focused() == pf_refresh_field()
+        // Drain the queued ticket through the real save bridge.
+        let intent: Option<EditIntent> = match s.desktop_requests.get_cloned(0u64) {
+            .Some(.Edit(e)) => .Some(e)
+            _ => .None
+        }
+        match pf_detach(mut s) {
+            .Some(pp) => {
+                match move intent {
+                    .Some(i) => assert save_preference(mut pp, mut b, file, i)
+                    .None => assert false
+                }
+                assert pp.error == .None
+                assert pp.plugin_drafts[1u64].text == "45"
+                s.preferences = .Some(pp)
+            }
+            .None => assert false
+        }
+        assert disk_text(path).contains("45")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, pf_draw)
+        // Out-of-range value: draft kept, nothing written, inline error.
+        pf_backspaces(mut w, mut s, mut sh, 2u64)
+        pf_type(mut w, mut s, mut sh, "4")
+        pf_key(mut w, mut s, mut sh, ui.KeyIn.Enter)
+        let intent2: Option<EditIntent> = match s.desktop_requests.get_cloned(1u64) {
+            .Some(.Edit(e)) => .Some(e)
+            _ => .None
+        }
+        match pf_detach(mut s) {
+            .Some(pp) => {
+                match move intent2 {
+                    .Some(i) => assert save_preference(mut pp, mut b, file, i) == false
+                    .None => assert false
+                }
+                assert pp.error == .Some(FieldError { key: "github.refresh_minutes", message: "Enter a value between 5 and 1440" })
+                s.preferences = .Some(pp)
+            }
+            .None => assert false
+        }
+        assert disk_text(path).contains("1440") == false
+        assert disk_text(path).contains("refresh_minutes=45")
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, pf_draw)
+        let inline_err = pf_fields_root().child("field-refresh_minutes").child("field-error")
+        assert w.rect_of(inline_err).is_some()
+        let generic_err = ui.key("settings").child("body").child("body-col").child("field-error").child("message")
+        assert w.rect_of(generic_err).is_none()
+        assert w.focused() == pf_refresh_field()
+        // Cmd+W still closes while a field is being edited.
+        pf_send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'w' }, mods: ui.Mods { cmd: true } })
+        let saw_close: bool = false
+        for req in s.desktop_requests {
+            if req == .CloseSettings {
+                saw_close = true
+            }
+        }
+        assert saw_close
+    }
+}
+
+test "github fields scroll at 760x510 and a page change commits the edit" {
+    let p: Preferences = settings_fixture_prefs("github", "")
+    let (w, s, sh) = pf_open(move p, 760.0, 510.0)
+    let add_id = pf_fields_root().child("field-orgs").child("add-row").child("add")
+    pf_click_id(mut w, mut s, mut sh, add_id)
+    pf_click_id(mut w, mut s, mut sh, add_id)
+    assert pf_draft(s, "orgs").rows.len() == 4u64
+    pf_send_live(mut w, mut s, mut sh, ui.Input.Wheel { x: 500.0, y: 300.0, dy: 900.0 })
+    let refresh_rect: ui.Rect = must_rect(w, pf_refresh_field())
+    assert refresh_rect.y >= 0.0 && refresh_rect.y + refresh_rect.h <= 510.0
+    pf_click_id(mut w, mut s, mut sh, pf_refresh_field())
+    assert w.focused() == pf_refresh_field()
+    pf_send_live(mut w, mut s, mut sh, ui.Input.Wheel { x: 500.0, y: 300.0, dy: 0.0 - 900.0 })
+    let first_rect: ui.Rect = must_rect(w, pf_org_field(1u64))
+    assert first_rect.y >= 0.0 && first_rect.y + first_rect.h <= 510.0
+    // Editing then clicking another page: the blur commits first and
+    // the draft text survives the page change.
+    pf_click_field_end(mut w, mut s, mut sh, pf_org_field(1u64))
+    pf_backspaces(mut w, mut s, mut sh, 4u64)
+    pf_type(mut w, mut s, mut sh, "changed")
+    let general_id = ui.key("settings").child("nav").child("page-general")
+    pf_click_id(mut w, mut s, mut sh, general_id)
+    assert pf_page(s) == .General
+    assert pf_intent_count(s, "github", "orgs") >= 1u64
+    assert pf_row_texts(pf_draft(s, "orgs"))[0u64] == "changed"
+}
+
+test "broken github section shows switch on and a real toggle click requests off once" {
+    let config: Config = Config.parse("[plugins.github]\nrefresh_minutes=4\n")
+    assert config.switch_on("github")
+    assert config.enabled("github") == false
+    let p: Preferences = Preferences.new(config, settings_fixture_manifests(), "", SystemToggles {})
+    p.page = .Plugin("github")
+    let (w, s, sh) = pf_open(move p, 760.0, 600.0)
+    let toggle = pf_fields_root().child("enabled-row").child("enabled-toggle")
+    assert w.rect_of(toggle.child("action")).is_some()
+    pf_click_id(mut w, mut s, mut sh, toggle.child("action"))
+    assert s.desktop_requests == [DesktopRequest.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false })]
+    if s.preferences is .Some(pp) {
+        assert pp.config.switch_on("github")
+        assert pp.config.enabled("github") == false
+    } else {
+        assert false
+    }
+}
