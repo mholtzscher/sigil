@@ -100,6 +100,65 @@ pub fn multiline_change(frame_id: u64, line_start: u64, line_shown: str, secure:
     .Some(MaskChange { frame_id: frame_id, basis: change.basis, op: op, anchor: anchor, caret: caret, text: text })
 }
 
+/// Where a Select movement lands: the query editor or bar, or
+/// one form field. Selection-only changes never bump rev or epoch.
+@derive(Copy, Eq)
+pub enum EditMotionTarget {
+    Query
+    Form { index: u64, epoch: u64 }
+}
+
+/// Binds Left/Right/Home/End (plain, Shift, Option, Command and
+/// their Shift forms) on the focused line to a whole-text Select:
+/// stock movement alone updates only the field's ephemeral
+/// selection, while Enter, typing and Backspace act on the
+/// semantic anchor/caret. Steps run on the shown focused line
+/// only (bullets when secure, so plaintext never enters the
+/// step); a Grapheme step at a line edge crosses one newline
+/// when an adjacent line exists, empty lines included, while
+/// Word and Line steps stay within the line. The four step
+/// targets are computed once, not rescanned per modifier combo.
+priv fn edit_motion(mut v: ui.View<Msg>, target: EditMotionTarget, frame: u64, rev: u64, line: str, start: u64, anchor: u64, caret: u64, has_prev: bool, has_next: bool) {
+    let line_scalars: u64 = scalar_count(line)
+    let local: u64 = if caret >= start { ml_clamp(caret - start, line_scalars) } else { 0u64 }
+    let at: u64 = byte_offset(line, local)
+    let bytes = std.bytes.of_str(line)
+    let grapheme_left: u64 = if local == 0u64 && has_prev {
+        start - 1u64
+    } else {
+        start + ml_scalar_at_byte(line, ui.edit_step(bytes.view_of(), 0, line.len(), at, false, .Grapheme))
+    }
+    let grapheme_right: u64 = if local == line_scalars && has_next {
+        start + local + 1u64
+    } else {
+        start + ml_scalar_at_byte(line, ui.edit_step(bytes.view_of(), 0, line.len(), at, true, .Grapheme))
+    }
+    let word_left: u64 = start + ml_scalar_at_byte(line, ui.edit_step(bytes.view_of(), 0, line.len(), at, false, .Word))
+    let word_right: u64 = start + ml_scalar_at_byte(line, ui.edit_step(bytes.view_of(), 0, line.len(), at, true, .Word))
+    for key in [ui.KeyIn.Left, ui.KeyIn.Right, ui.KeyIn.Home, ui.KeyIn.End] {
+        for mods in [ui.Mods {}, ui.Mods { shift: true }, ui.Mods { opt: true }, ui.Mods { opt: true, shift: true }, ui.Mods { cmd: true }, ui.Mods { cmd: true, shift: true }] {
+            let .Move { unit, right, extend } = ui.edit_key(key, mods) else { continue }
+            let stepped: u64 = match unit {
+                .Grapheme => if right { grapheme_right } else { grapheme_left }
+                .Word => if right { word_right } else { word_left }
+                .Line => if right { start + line_scalars } else { start }
+            }
+            let next: u64 = if !extend && anchor != caret && unit is .Grapheme {
+                if right { std.num.max(anchor, caret) } else { std.num.min(anchor, caret) }
+            } else { stepped }
+            let change = MaskChange {
+                frame_id: frame, basis: .Some(rev), op: .Select,
+                anchor: if extend { anchor } else { next }, caret: next,
+            }
+            let msg: Msg = match target {
+                .Query => Msg.QueryEdit(.Change(move change)),
+                .Form { index, epoch } => Msg.Form(frame, epoch, .Change(index, move change)),
+            }
+            v.on_key(key, mods, msg)
+        }
+    }
+}
+
 /// Draws one Multiline field as bounded window of stock
 /// single-line fields, one per visible logical line. Only the
 /// focused line carries the semantic selection (mapped whole-text
@@ -148,6 +207,7 @@ pub fn draw_form_multiline(frame: Frame, index: u64, field: sigil_core.launcher.
             let line_key: str = if secure { "line-secure-${n}" } else { "line-${n}" }
             v.text_field(line_key, if n == 0u64 { field.label.clone() } else { "" }, tf, spec) { move change =>
                 match multiline_change(fid, start, shown_c.clone(), secure, change) {
+                    .Some(mc) if change.operation is .Paste => Msg.RequestPaste(.Form { index: index, epoch: epoch }, mc)
                     .Some(mc) => Msg.Form(fid, epoch, .Change(index, mc)),
                     .None => Msg.Poll
                 }
@@ -175,6 +235,7 @@ pub fn draw_form_multiline(frame: Frame, index: u64, field: sigil_core.launcher.
                 v.on_key(ui.KeyIn.Down, plain, Msg.Form(fid, epoch, .Change(index, MaskChange {
                     frame_id: fid, basis: .Some(cursor.rev), op: .Select, anchor: down_target, caret: down_target,
                 })))
+                edit_motion(mut v, .Form { index: index, epoch: epoch }, fid, cursor.rev, shown, start, cursor.anchor, cursor.caret, n > 0u64, n + 1u64 < lines.len())
             }
         }
     }

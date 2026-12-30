@@ -117,6 +117,24 @@ fn blood_driver_navigation_sequences() {
         let i_qchild = push(&mut sent, serde_json::json!({"edit": "push", "index": 1}));
         let i_qpop = push(&mut sent, serde_json::json!({"edit": "pop"}));
         let i_qlate = push(&mut sent, serde_json::json!({"edit": "qpoll", "text": "late"}));
+        // Real .Query paste through paste_text on the generated
+        // tokens: LF/CRLF/CR separators in the raw text must land
+        // as plain LF. That order keeps an empty token from fusing
+        // a CR before an LF into one CRLF, so the normalized text
+        // keeps one LF per separator. The bar step carries a
+        // mid-text selection the whole-input replace must ignore;
+        // the editor step pastes over the exact middle token only.
+        let pasted_bar_raw = format!("{p_tok}\n{s_tok}\r\n{x_tok}\r{r_tok}");
+        let pasted_bar = format!("{p_tok}\n{s_tok}\n{x_tok}\n{r_tok}");
+        let i_qedit3 = push(&mut sent, serde_json::json!({"edit": "qedit", "text": format!("{p_tok}{s_tok}{x_tok}")}));
+        let i_qpaste_bar = push(&mut sent, serde_json::json!({"edit": "qpaste", "text": pasted_bar_raw, "anchor": plen, "caret": plen + slen, "frame": 0}));
+        let i_qpaste_stale = push(&mut sent, serde_json::json!({"edit": "qpaste", "text": pasted_bar_raw.clone(), "anchor": plen, "caret": plen + slen, "frame": 2}));
+        let i_qpshift = push(&mut sent, serde_json::json!({"edit": "qshift_enter"}));
+        let i_qpsel = push(&mut sent, serde_json::json!({"edit": "qselect", "anchor": plen + 1, "caret": plen + 1 + slen}));
+        let pasted_ed_raw = format!("{r_tok}\r\n{p_tok}");
+        let pasted_ed = format!("{r_tok}\n{p_tok}");
+        let i_qpaste_ed = push(&mut sent, serde_json::json!({"edit": "qpaste", "text": pasted_ed_raw.clone(), "anchor": plen + 1, "caret": plen + 1 + slen, "frame": 0}));
+        let i_qpaste_ed_stale = push(&mut sent, serde_json::json!({"edit": "qpaste", "text": pasted_ed_raw, "anchor": plen + 1, "caret": plen + 1 + slen, "frame": 2}));
         let i_qpop2 = push(&mut sent, serde_json::json!({"edit": "pop"}));
         let i_wrong = push(&mut sent, serde_json::json!({"edit": "set_preview_wrong"}));
         let i_set = push(&mut sent, serde_json::json!({"edit": "set_preview"}));
@@ -211,6 +229,13 @@ fn blood_driver_navigation_sequences() {
         assert_eq!((s(i_qchild).depth, s(i_qchild).selected.as_deref(), s(i_qchild).query.as_str()), (3, Some("emoji/c"), ""));
         assert_eq!((s(i_qpop).depth, s(i_qpop).selected.as_deref(), s(i_qpop).query.as_str(), s(i_qpop).mode.as_str(), s(i_qpop).caret), (2, Some("emoji/s"), format!("{p_tok}\n{s_tok}\n{x_tok}").as_str(), "chip_clipboard", plen + 1 + slen + 1 + postlen));
         assert_eq!((s(i_qlate).accepted, s(i_qlate).query.as_str(), s(i_qlate).rev), (false, format!("{p_tok}\n{s_tok}\n{x_tok}").as_str(), s(i_qpop).rev));
+        assert_eq!((s(i_qedit3).query.as_str(), s(i_qedit3).mode.as_str()), (whole.as_str(), "bar"));
+        assert_eq!((s(i_qpaste_bar).accepted, s(i_qpaste_bar).query.as_str(), s(i_qpaste_bar).mode.as_str(), s(i_qpaste_bar).caret, s(i_qpaste_bar).anchor), (true, pasted_bar.as_str(), "chip_pasted", plen + 1 + slen + 1 + postlen + 1 + replen, plen + 1 + slen + 1 + postlen + 1 + replen));
+        assert_eq!((s(i_qpaste_stale).accepted, s(i_qpaste_stale).query.as_str(), s(i_qpaste_stale).rev, s(i_qpaste_stale).caret), (false, pasted_bar.as_str(), s(i_qpaste_bar).rev, plen + 1 + slen + 1 + postlen + 1 + replen));
+        assert_eq!((s(i_qpshift).query.as_str(), s(i_qpshift).mode.as_str()), (pasted_bar.as_str(), "editor"));
+        assert_eq!((s(i_qpsel).anchor, s(i_qpsel).caret, s(i_qpsel).query.as_str()), (plen + 1, plen + 1 + slen, pasted_bar.as_str()));
+        assert_eq!((s(i_qpaste_ed).accepted, s(i_qpaste_ed).query.as_str(), s(i_qpaste_ed).mode.as_str(), s(i_qpaste_ed).caret, s(i_qpaste_ed).anchor), (true, format!("{p_tok}\n{pasted_ed}\n{x_tok}\n{r_tok}").as_str(), "editor", plen + 1 + replen + 1 + plen, plen + 1 + replen + 1 + plen));
+        assert_eq!((s(i_qpaste_ed_stale).accepted, s(i_qpaste_ed_stale).query.as_str(), s(i_qpaste_ed_stale).rev), (false, format!("{p_tok}\n{pasted_ed}\n{x_tok}\n{r_tok}").as_str(), s(i_qpaste_ed).rev));
         assert_eq!((s(i_qpop2).depth, s(i_qpop2).selected.as_deref(), s(i_qpop2).query.as_str()), (1, Some("emoji/s"), ""));
         assert_eq!((s(i_wrong).accepted, s(i_wrong).preview_installed), (false, false));
         assert_eq!((s(i_set).accepted, s(i_set).preview_installed, s(i_set).preview_visible), (true, true, false));

@@ -794,3 +794,97 @@ test "reopen validation lands once per load and blocks apply" {
     }
     std.sync.Shared.release_mutex(move state)
 }
+
+test "chip cut tickets a CopyQuery and a failed write preserves the query" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = ml_panel(true)
+        let (fid, ticket): (u64, u64) = panel.query_editor_ticket()
+        panel.poll_query_editor(fid, ticket, .Some("a\nb"), .Clipboard)
+        assert panel.query_mode() == .Chip { source: .Clipboard }
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        let ticket: u64 = panel.query_rev
+        handle(mut panel, .QueryEdit(.ChipCut))
+        assert panel.pending_activation.is_none()
+        assert panel.launcher.query() == "a\nb"
+        assert panel.desktop_requests.len() == 1u64
+        match panel.desktop_requests[0u64] {
+            .CopyQuery { frame, rev, cut } => {
+                assert frame == fid
+                assert rev == ticket
+                assert cut
+            }
+            _ => assert false
+        }
+        // Headless clipboard_write fails: the cut must preserve the query.
+        let (_lc, _sc, _q, _login) = drain_desktop_requests(mut panel, mut r, sink, login)
+        assert panel.launcher.query() == "a\nb"
+        assert panel.launcher.visible()
+        match panel.hud {
+            .Some(h) => assert h.message == "Clipboard write failed"
+            .None => assert false
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "stale and masked chip copy tickets never copy" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let s: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    assert s.push_view(clip, "History", "Search history", "", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), true)
+    assert s.frames[0].query_protected
+    let (fid, ticket): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid, ticket, .Some("secret\nline2"), .Clipboard)
+    handle(mut s, .QueryEdit(.ChipCut))
+    assert s.desktop_requests.is_empty()
+    assert s.launcher.query() == "secret\nline2"
+
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = ml_panel(true)
+        let (fid2, ticket2): (u64, u64) = panel.query_editor_ticket()
+        panel.poll_query_editor(fid2, ticket2, .Some("a\nb"), .Clipboard)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        panel.desktop_requests.push(.CopyQuery { frame: fid2, rev: ticket2 + 99u64, cut: true })
+        let (_lc, _sc, _q, _login) = drain_desktop_requests(mut panel, mut r, sink, login)
+        assert panel.launcher.query() == "a\nb"
+        assert panel.hud.is_none()
+        assert panel.launcher.visible()
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "successful chip writes never arm dismissal and only cut clears the query" {
+    let s = ml_panel(true)
+    handle(mut s, .Edit("x\ny"))
+    finish_chip_write(mut s, false, true, 10)
+    assert s.launcher.query() == "x\ny"
+    assert expire_hud(mut s, 2_000_000_000)
+    assert s.launcher.visible()
+    finish_chip_write(mut s, true, true, 3_000_000_000)
+    assert s.launcher.query().is_empty()
+    assert s.query_mode() == .Bar
+    assert expire_hud(mut s, 5_000_000_000)
+    assert s.launcher.visible()
+}

@@ -439,7 +439,7 @@ priv fn draw_list_rows(s: Panel, theme: Theme, headers: [SectionHeader], row_st:
     if !s.launcher.menu_open() { results_wheel(mut v, window.offset, window.limit) }
 }
 
-priv fn draw_list_body(s: Panel, theme: Theme, headers: [SectionHeader], row_st: ui.StyleId, row_sel_st: ui.StyleId, styles: RowStyles, empty_text_st: ui.StyleId, protected: bool, mut v: ui.View<Msg>) {
+priv fn draw_list_body(s: Panel, theme: Theme, headers: [SectionHeader], row_st: ui.StyleId, row_sel_st: ui.StyleId, styles: RowStyles, empty_text_st: ui.StyleId, protected: bool, row_w: f32, mut v: ui.View<Msg>) {
     v.col("results", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
         let hits = s.launcher.hits_view()
         if hits.is_empty() {
@@ -449,7 +449,7 @@ priv fn draw_list_body(s: Panel, theme: Theme, headers: [SectionHeader], row_st:
             }
         } else {
             match s.preview_view() {
-                .Some(dv) => {
+                .Some(dv) if !(s.query_mode() is .Editor) => {
                     let list_w: f32 = split_list_width(v.vp().w)
                     let animate: bool = animate_attention(s)
                     let history: bool = match s.active() {
@@ -469,7 +469,7 @@ priv fn draw_list_body(s: Panel, theme: Theme, headers: [SectionHeader], row_st:
                         }
                     }
                 }
-                .None => draw_list_rows(s, theme, headers, row_st, row_sel_st, styles, animate_attention(s), false, v.vp().w - 16.0, mut v)
+                _ => draw_list_rows(s, theme, headers, row_st, row_sel_st, styles, animate_attention(s), false, row_w, mut v)
             }
         }
     }
@@ -654,24 +654,38 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
                     .None => {}
                 }
                 if !is_form {
-                if query_protected {
-                    let actual_count: u64 = scalar_count(s.launcher.query())
-                    let mask: str = mask_text(actual_count)
-                    let anchor_s: u64 = if s.query_mask_anchor > actual_count { actual_count } else { s.query_mask_anchor }
-                    let caret_s: u64 = if s.query_mask_caret > actual_count { actual_count } else { s.query_mask_caret }
-                    let tf: ui.TextField = ui.TextField { value: mask.clone(), rev: s.query_rev }
-                    tf.selection.anchor = anchor_s * 3
-                    tf.selection.caret = caret_s * 3
-                    v.text_field("query-secure", query_placeholder, tf, spec) { move change =>
-                        match mask_change_from(change, mask.clone(), query_frame_id) {
-                            .Some(mc) => Msg.QueryMask(mc)
-                            .None => Msg.Poll
-                        }
+                let multi = editor_can_open(s)
+                match s.query_mode() {
+                    .Editor => {
+                        draw_query_editor_pill(s, theme, mut v)
+                        v.space()
                     }
-                    guard_secure_composing(mut v, true)
-                } else {
-                    v.field("query", query_placeholder, s.launcher.query(), spec) { move value =>
-                        Msg.Edit(move value)
+                    .Chip { .. } => draw_query_chip(s, theme, spec, mut v)
+                    .Bar => {
+                        if multi || query_protected {
+                            let shown = if query_protected { mask_text(scalar_count(s.launcher.query())) } else { s.launcher.query() }
+                            let tf = ui.TextField { value: shown.clone(), rev: s.query_rev }
+                            tf.selection.anchor = byte_offset(shown, s.query_mask_anchor)
+                            tf.selection.caret = byte_offset(shown, s.query_mask_caret)
+                            let key = if query_protected { "query-secure" } else { "query" }
+                            v.text_field(key, query_placeholder, tf, spec) { move change =>
+                                match multiline_change(query_frame_id, 0, shown, query_protected, change) {
+                                    .Some(mc) if multi && change.operation is .Paste => Msg.RequestPaste(.Query, mc)
+                                    .Some(mc) => if multi { Msg.QueryEdit(.Change(mc)) } else { Msg.QueryMask(mc) }
+                                    .None => Msg.Poll
+                                }
+                            }
+                            guard_secure_composing(mut v, query_protected)
+                            if multi { edit_motion(mut v, .Query, query_frame_id, s.query_rev, shown, 0, s.query_mask_anchor, s.query_mask_caret, false, false) }
+                        } else {
+                            v.field("query", query_placeholder, s.launcher.query(), spec) { move value =>
+                                Msg.Edit(move value)
+                            }
+                        }
+                        if multi {
+                            v.on_key(ui.KeyIn.Enter, ui.Mods { shift: true }, Msg.QueryEdit(.ShiftEnter))
+                            v.on_key(ui.KeyIn.Char { ch: 'e' }, ui.Mods { cmd: true }, Msg.QueryEdit(.OpenEditor))
+                        }
                     }
                 }
                 v.on_key(ui.KeyIn.Up, plain, Msg.Up)
@@ -710,15 +724,54 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
         } else {
             match s.active() {
                 .Some(f) => match f.layout {
-                    .Grid { columns, headers, rows } => draw_grid(s, theme, columns, headers.view_of(), rows.view_of(), mut v)
+                    .Grid { columns, headers, rows } => {
+                        if s.query_mode() is .Editor {
+                            let list_w: f32 = split_list_width(v.vp().w)
+                            let clip_st = v.style(ui.Style { clip_children: true })
+                            v.row("query-editor-split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                                v.col("split-list", ui.Box { style: clip_st, w: .Fixed(list_w), h: .Fill }) { mut v =>
+                                    draw_grid(s, theme, columns, headers.view_of(), rows.view_of(), mut v)
+                                }
+                                v.rect("query-editor-divider", ui.Box { style: divider_st, w: .Fixed(1.0), h: .Fill })
+                                v.col("query-editor-pane", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+                                    draw_query_editor_pane(s, theme, mut v)
+                                }
+                            }
+                        } else {
+                            draw_grid(s, theme, columns, headers.view_of(), rows.view_of(), mut v)
+                        }
+                    }
                     .Detail(_) => match s.preview_view() {
                         .Some(dv) => draw_detail(theme, dv, f.history, false, s.preview_image(), v.vp().w, v.vp().h - 120.0, mut v)
                         .None => {}
                     }
                     .Form(_) => draw_form(s, theme, mut v)
-                    .List { headers } => draw_list_body(s, theme, headers.view_of(), row_st, row_sel_st, row_styles, empty_text_st, query_protected, mut v)
+                    .List { headers } => {
+                        if s.query_mode() is .Editor {
+                            let list_w: f32 = split_list_width(v.vp().w)
+                            let clip_st = v.style(ui.Style { clip_children: true })
+                            v.row("query-editor-split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                                v.col("split-list", ui.Box { style: clip_st, w: .Fixed(list_w), h: .Fill }) { mut v =>
+                                    if s.launcher.hits_view().is_empty() {
+                                        let note: str = if query_protected || s.launcher.query().is_empty() { "No results" } else { "No results for ${s.launcher.query()}" }
+                                        v.row_ix(0u64, ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                                            v.text("empty", note, empty_text_st)
+                                        }
+                                    } else {
+                                        draw_list_rows(s, theme, headers.view_of(), row_st, row_sel_st, row_styles, animate_attention(s), true, list_w - 16.0, mut v)
+                                    }
+                                }
+                                v.rect("query-editor-divider", ui.Box { style: divider_st, w: .Fixed(1.0), h: .Fill })
+                                v.col("query-editor-pane", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+                                    draw_query_editor_pane(s, theme, mut v)
+                                }
+                            }
+                        } else {
+                            draw_list_body(s, theme, headers.view_of(), row_st, row_sel_st, row_styles, empty_text_st, query_protected, v.vp().w - 16.0, mut v)
+                        }
+                    }
                 }
-                .None => draw_list_body(s, theme, [], row_st, row_sel_st, row_styles, empty_text_st, query_protected, mut v)
+                .None => draw_list_body(s, theme, [], row_st, row_sel_st, row_styles, empty_text_st, query_protected, v.vp().w - 16.0, mut v)
             }
         }
         v.rect("footer-divider", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
@@ -742,7 +795,21 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
                 }
             }
             v.space()
-            if is_form {
+            if s.query_mode() is .Editor {
+                v.row("editor-hint", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("new-line", "New line", footer_st_text)
+                    v.col("enter-key", ui.Box { style: enter_st, w: .Hug, h: .Fixed(22.0), align: .Center, justify: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                        v.label_styled("Enter", enter_st)
+                    }
+                    v.row("editor-done", ui.Box { w: .Hug, h: .Hug, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                        v.on_click(Msg.QueryEdit(.CmdEnter))
+                        v.text("done", "Done", footer_st_text)
+                    }
+                    v.col("esc-key", ui.Box { style: enter_st, w: .Hug, h: .Fixed(22.0), align: .Center, justify: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                        v.label_styled("Esc", enter_st)
+                    }
+                }
+            } else if is_form {
                 match form_submit_title.clone() {
                     .Some(submit_title) => v.col("submit", ui.Box { style: enter_st, w: .Hug, h: .Fixed(26.0), align: .Center, justify: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                         v.on_click(Msg.Form(query_frame_id, form_epoch, .Submit))

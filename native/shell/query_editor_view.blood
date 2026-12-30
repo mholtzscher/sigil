@@ -1,0 +1,244 @@
+namespace sigil
+
+// Command chip + multiline query editor rendering. The launcher owns
+// the query text; QueryMode (frame state) owns presentation. The chip
+// replace field is ephemeral stock field state declared empty every
+// frame — its first accepted change replaces the query (see
+// handle_query_editor), so no mirrored query text lives here. Editor
+// lines reuse the controlled multiline helpers from multiline.blood.
+
+priv fn query_header_row_id() -> ui.Id {
+    ui.key("panel").child("base").child("header").child("header-row")
+}
+
+/// The plain chip-replace field (focus target while a chip is shown).
+pub fn query_chip_id() -> ui.Id {
+    query_header_row_id().child("query-chip")
+}
+
+/// The masked chip-replace field: distinct identity from both the plain
+/// replace field and the bar fields, so no preedit can cross over.
+pub fn query_chip_secure_id() -> ui.Id {
+    query_header_row_id().child("query-chip-secure")
+}
+
+/// One editor line field (plain), under the editor split in the body.
+pub fn query_editor_line_id(line: u64) -> ui.Id {
+    ui.key("panel").child("base").child("query-editor-split").child("query-editor-pane").child("query-editor").child("query-editor-scroll").child("query-editor-lines").child("line-${line}")
+}
+
+/// One editor line field (secure bullets).
+pub fn query_editor_secure_line_id(line: u64) -> ui.Id {
+    ui.key("panel").child("base").child("query-editor-split").child("query-editor-pane").child("query-editor").child("query-editor-scroll").child("query-editor-lines").child("line-secure-${line}")
+}
+
+/// The editor line holding the semantic caret (whole-text scalars).
+pub fn query_editor_focus_id(s: Panel) -> ui.Id {
+    let text: str = s.launcher.query()
+    let lines: Vec<str> = text.split("\n")
+    let line: u64 = ml_focused_line(ml_line_starts(lines.view_of()), s.query_mask_caret)
+    match s.active() {
+        .Some(f) => if f.query_protected { query_editor_secure_line_id(line) } else { query_editor_line_id(line) }
+        .None => query_editor_line_id(line)
+    }
+}
+
+/// Chip pill label: source + line/size stats, or the fixed masked label.
+pub fn chip_label(s: Panel, text: str, protected: bool) -> str {
+    if protected { return "Masked input" }
+    let prefix: str = match s.query_mode() {
+        .Chip { source: .Clipboard } => "Clipboard · "
+        .Chip { source: .Pasted } => "Pasted · "
+        _ => ""
+    }
+    let (lines, bytes): (u64, u64) = chip_stats(text)
+    let unit: str = if lines == 1u64 { "line" } else { "lines" }
+    let size: str = if bytes < 1024u64 {
+        "${bytes} B"
+    } else {
+        let tenths: u64 = (bytes * 10u64 + 512u64) / 1024u64
+        "${tenths / 10u64}.${tenths % 10u64} KB"
+    }
+    "${prefix}${lines} ${unit} · ${size}"
+}
+
+/// Header pill shown while the editor is open; clicking it closes back
+/// to the chip/bar (same toggle as Cmd+E).
+pub fn draw_query_editor_pill(s: Panel, theme: Theme, mut v: ui.View<Msg>) {
+    let c = theme.colors
+    let pill_st = v.style(ui.Style { bg: .Some(theme_rgb(c.field)), border_w: 1.0, border: .Some(theme_rgb(c.field_border)), radius: theme.key_radius })
+    let text_st = v.style(ui.Style.plain().with_color(theme_rgb(c.text_strong)).with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)))
+    v.row("query-editor-pill", ui.Box { style: pill_st, w: .Hug, h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(Msg.QueryEdit(.OpenEditor))
+        v.text("label", "Editing input", text_st)
+    }
+}
+
+/// The inline command chip: summary pill (click opens the editor, ×
+/// clears) beside an ephemeral replace field. Typing replaces the chip;
+/// Backspace/Delete on the empty replace field clears it; Cmd+C/Cmd+X
+/// copy/cut the whole buffer through the normal activation clipboard
+/// drain, and are no-ops while masked.
+pub fn draw_query_chip(s: Panel, theme: Theme, spec: ui.FieldSpec, mut v: ui.View<Msg>) {
+    let c = theme.colors
+    let protected: bool = match s.active() {
+        .Some(f) => f.query_protected
+        .None => false
+    }
+    let pill_st = v.style(ui.Style { bg: .Some(theme_rgb(c.field)), border_w: 1.0, border: .Some(theme_rgb(c.field_border)), radius: theme.key_radius })
+    let label_st = v.style(ui.Style.plain().with_color(theme_rgb(c.text_strong)).with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)))
+    let muted_st = v.style(ui.Style.plain().with_color(theme_rgb(c.placeholder)).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+    let cmd_mods = ui.Mods { cmd: true }
+    v.row("multiline-chip", ui.Box { style: pill_st, w: .Hug, h: .Fixed(28.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(Msg.QueryEdit(.OpenEditor))
+        v.text("query-chip-label", chip_label(s, s.launcher.query(), protected), label_st)
+        v.row("query-chip-clear", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+            v.on_click(Msg.QueryEdit(.ChipClear))
+            v.text("x", "×", muted_st)
+        }
+    }
+    let (fid, rev) = s.query_editor_ticket()
+    let tf = ui.TextField { value: "", rev: rev }
+    let key = if protected { "query-chip-secure" } else { "query-chip" }
+    v.text_field(key, "type or paste to replace", tf, spec) { move change =>
+        match change.operation {
+            .Type | .Commit => Msg.QueryEdit(.ChipEdit(move change.text))
+            .Paste => Msg.RequestPaste(.Chip, MaskChange {
+                frame_id: fid, basis: change.basis, op: .Type, anchor: 0, caret: 0, text: move change.text
+            })
+            _ => Msg.Poll
+        }
+    }
+    guard_secure_composing(mut v, protected)
+    v.on_key(ui.KeyIn.Backspace, ui.Mods {}, Msg.QueryEdit(.ChipClear))
+    v.on_key(ui.KeyIn.Delete, ui.Mods {}, Msg.QueryEdit(.ChipClear))
+    v.on_key(ui.KeyIn.Char { ch: 'c' }, cmd_mods, Msg.QueryEdit(.ChipCopy))
+    v.on_key(ui.KeyIn.Char { ch: 'x' }, cmd_mods, Msg.QueryEdit(.ChipCut))
+    v.on_key(ui.KeyIn.Enter, ui.Mods { shift: true }, Msg.QueryEdit(.ShiftEnter))
+    v.on_key(ui.KeyIn.Char { ch: 'e' }, cmd_mods, Msg.QueryEdit(.OpenEditor))
+}
+
+/// Scrollable monospace editor pane (right of the split while open).
+/// Lines are controlled stock fields over the launcher query: plain
+/// lines show text, secure lines show bullets, and every change maps
+/// back through multiline_change to whole-text scalar offsets.
+pub fn draw_query_editor_pane(s: Panel, theme: Theme, mut v: ui.View<Msg>) {
+    let .Some(frame) = s.active() else { return }
+    let fid: u64 = frame.id
+    let secure: bool = frame.query_protected
+    let text: str = s.launcher.query()
+    let (line_count, _bytes): (u64, u64) = chip_stats(text)
+    let lines: Vec<str> = text.split("\n")
+    let starts: Vec<u64> = ml_line_starts(lines.view_of())
+    let focused_line: u64 = ml_focused_line(starts.view_of(), s.query_mask_caret)
+    let c = theme.colors
+    let outer_st = v.style(ui.Style { bg: .Some(theme_rgb(c.field)), border_w: 1.0, border: .Some(theme_rgb(c.field_border)), radius: theme.row_radius, pad: ui.Insets.all(10.0) })
+    let head_st = v.style(ui.Style.plain().with_color(theme_rgb(c.placeholder)).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+    let done_st = v.style(ui.Style.plain().with_color(theme_rgb(c.accent_text)).with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)))
+    let inner_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 0.0, border: .None, radius: 0.0, color: .Some(theme_rgb(theme.colors.text_strong)), caret_ink: .Some(theme_rgb(theme.colors.accent)), font: ui.Font.sized(13.0, ui.FACE_MONO), pad: ui.Insets.xy(2.0, 0.0) })
+    let plain = ui.Mods {}
+    let cmd_mods = ui.Mods { cmd: true }
+    v.col("query-editor", ui.Box { style: outer_st, w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        v.row("query-editor-head", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("query-editor-title", "Input · ${line_count} lines", head_st)
+            v.space()
+            v.row("query-editor-done", ui.Box { w: .Hug, h: .Hug, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                v.on_click(Msg.QueryEdit(.CmdEnter))
+                v.text("label", "Done", done_st)
+            }
+        }
+        let room = (v.vp().h - 168.0).max(48.0)
+        let pitch = 24.0
+        let limit = (lines.len().to_f32() * pitch - 2.0 - room).max(0.0)
+        let follow = ((focused_line + 1).to_f32() * pitch - 2.0 - room).max(0.0)
+        let shown_y = std.num.clamp(frame.editor_scroll ?? follow, 0.0, limit)
+        let first = (shown_y / pitch).to_u64()
+        let end = std.num.min(lines.len(), ((shown_y + room) / pitch).to_u64() + 1)
+        // Keep the caret line mounted as one clipped extra row when
+        // the wheel carried the viewport past it, so keyboard focus
+        // and typing survive; visible rows keep their exact offsets.
+        let before: bool = focused_line < first
+        let after: bool = focused_line >= end
+        let extra: u64 = if before || after { 1u64 } else { 0u64 }
+        let top: f32 = first.to_f32() * pitch - shown_y - if before { pitch } else { 0.0 }
+        let at = ui.ListAt { first: 0, end: 1, anchor: 0, top: top, sticky: .None, count: 1 }
+        v.list("query-editor-scroll", ui.Box { w: .Fill, h: .Fixed(room) }, at) { mut v =>
+            v.col("query-editor-lines", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                for k in 0..end - first + extra {
+                    let n: u64 = first + k
+                    if before && k == 0u64 { n = focused_line }
+                    if before && k > 0u64 { n = first + k - 1u64 }
+                    if after && k == end - first { n = focused_line }
+                    let line_text: str = lines[n].clone()
+                    let shown: str = if secure { mask_text(scalar_count(line_text)) } else { line_text.clone() }
+                    let line_scalars: u64 = scalar_count(line_text)
+                    let tf: ui.TextField = ui.TextField { value: shown.clone(), rev: s.query_rev }
+                    if n == focused_line {
+                        let la: u64 = if s.query_mask_anchor >= starts[n] { ml_clamp(s.query_mask_anchor - starts[n], line_scalars) } else { 0u64 }
+                        let lc: u64 = if s.query_mask_caret >= starts[n] { ml_clamp(s.query_mask_caret - starts[n], line_scalars) } else { 0u64 }
+                        tf.selection.anchor = byte_offset(shown, la)
+                        tf.selection.caret = byte_offset(shown, lc)
+                    }
+                    let start: u64 = starts[n]
+                    let shown_c: str = shown.clone()
+                    let spec = ui.FieldSpec { w: .Fill, h: .Fixed(22.0), font: .Some(ui.Font.sized(13.0, ui.FACE_MONO)), style: inner_st }
+                    let line_key: str = if secure { "line-secure-${n}" } else { "line-${n}" }
+                    v.text_field(line_key, "Input line ${n + 1u64}", tf, spec) { move change =>
+                        match multiline_change(fid, start, shown_c.clone(), secure, change) {
+                            .Some(mc) if change.operation is .Paste => Msg.RequestPaste(.Query, mc)
+                            .Some(mc) => Msg.QueryEdit(.Change(mc)),
+                            .None => Msg.Poll
+                        }
+                    }
+                    guard_secure_composing(mut v, secure)
+                    if s.launcher.menu_open() {
+                        // Panel fallbacks cannot fire while a line field
+                        // holds focus, so the open menu binds its own keys
+                        // here: Enter accepts, Escape closes only the menu
+                        // (the events cascade), never the editor.
+                        v.on_key(ui.KeyIn.Enter, plain, Msg.Accept)
+                        v.on_key(ui.KeyIn.Escape, plain, Msg.Escape)
+                    } else {
+                        v.on_key(ui.KeyIn.Enter, plain, Msg.QueryEdit(.Enter))
+                        v.on_key(ui.KeyIn.Enter, cmd_mods, Msg.QueryEdit(.CmdEnter))
+                        v.on_key(ui.KeyIn.Enter, ui.Mods { shift: true }, Msg.QueryEdit(.ShiftEnter))
+                        v.on_key(ui.KeyIn.Escape, plain, Msg.QueryEdit(.CmdEnter))
+                    }
+                    v.on_key(ui.KeyIn.Char { ch: 'e' }, cmd_mods, Msg.QueryEdit(.OpenEditor))
+                    if n == focused_line {
+                        edit_motion(mut v, .Query, fid, s.query_rev, shown, start, s.query_mask_anchor, s.query_mask_caret, n > 0u64, n + 1u64 < lines.len())
+                        let col: u64 = if s.query_mask_caret >= starts[n] { s.query_mask_caret - starts[n] } else { 0u64 }
+                        let up_target: u64 = if n == 0u64 {
+                            starts[n] + col
+                        } else {
+                            starts[n - 1u64] + ml_clamp(col, scalar_count(lines[n - 1u64].clone()))
+                        }
+                        let down_target: u64 = if n + 1u64 < lines.len() {
+                            starts[n + 1u64] + ml_clamp(col, scalar_count(lines[n + 1u64].clone()))
+                        } else {
+                            starts[n] + col
+                        }
+                        if s.launcher.menu_open() {
+                            v.on_key(ui.KeyIn.Up, plain, Msg.Up)
+                            v.on_key(ui.KeyIn.Down, plain, Msg.Down)
+                        } else {
+                            v.on_key(ui.KeyIn.Up, plain, Msg.QueryEdit(.Change(MaskChange {
+                                frame_id: fid, basis: .Some(s.query_rev), op: .Select, anchor: up_target, caret: up_target,
+                            })))
+                            v.on_key(ui.KeyIn.Down, plain, Msg.QueryEdit(.Change(MaskChange {
+                                frame_id: fid, basis: .Some(s.query_rev), op: .Select, anchor: down_target, caret: down_target,
+                            })))
+                        }
+                    }
+                }
+            }
+        }
+        let rev = s.query_rev
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+            match ev.kind {
+                .Wheel { dy, .. } => ui.Reply.Send(Msg.QueryEdit(.Scroll(fid, rev, std.num.clamp(shown_y + dy, 0.0, limit))))
+                _ => ui.Reply.Pass
+            }
+        }
+    }
+}

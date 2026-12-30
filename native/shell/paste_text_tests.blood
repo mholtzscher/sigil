@@ -1,0 +1,128 @@
+namespace sigil
+
+// Paste last-mile regressions: bar replace vs editor/form splice,
+// queued-paste invalidation on a later user selection, and the
+// headless Runner drain taking the exact scene clipboard text.
+
+priv fn paste_edit(s: Panel, anchor: u64, caret: u64, text: str) -> MaskChange {
+    let (fid, rev) = s.query_editor_ticket()
+    MaskChange { frame_id: fid, basis: .Some(rev), op: .Type, anchor: anchor, caret: caret, text: text.clone() }
+}
+
+test "multiline paste into the bar replaces the whole input, single-line bar paste splices" {
+    let s = ml_panel(true)
+    handle(mut s, .Edit("z"))
+    assert paste_text(mut s, .Query, paste_edit(s, 1u64, 1u64, "abc def"), "abc\ndef")
+    assert s.launcher.query() == "abc\ndef"
+    assert s.query_mode() == .Chip { source: .Pasted }
+
+    let s2 = ml_panel(true)
+    handle(mut s2, .Edit("z"))
+    assert paste_text(mut s2, .Query, paste_edit(s2, 1u64, 1u64, "ab"), "ab")
+    assert s2.launcher.query() == "zab"
+    assert s2.query_mode() == .Bar
+}
+
+test "editor paste still splices at the stock selection" {
+    let s = ml_panel(true)
+    handle(mut s, .Edit("replace\nthis"))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    assert paste_text(mut s, .Query, paste_edit(s, 12u64, 12u64, " again"), "\nagain")
+    assert s.launcher.query() == "replace\nthis\nagain"
+    assert s.query_mode() == .Editor
+}
+
+test "a selection after enqueue drops the queued query paste, no intervening selection keeps it" {
+    let s = ml_panel(true)
+    handle(mut s, .Edit("z"))
+    let (fid, rev) = s.query_editor_ticket()
+    handle(mut s, .RequestPaste(.Query, paste_edit(s, 1u64, 1u64, "abc def")))
+    assert s.desktop_requests.len() == 1u64
+    handle(mut s, .QueryEdit(.Change(MaskChange {
+        frame_id: fid, basis: .Some(rev), op: .Select, anchor: 0u64, caret: 0u64,
+    })))
+    assert s.desktop_requests.is_empty()
+    assert s.launcher.query() == "z"
+
+    let s2 = ml_panel(true)
+    handle(mut s2, .Edit("z"))
+    handle(mut s2, .RequestPaste(.Query, paste_edit(s2, 1u64, 1u64, "abc def")))
+    let .Some(.Paste(target, edit)) = s2.desktop_requests.get_cloned(0u64) else { assert false; return }
+    assert paste_text(mut s2, target, move edit, "abc\ndef")
+    assert s2.launcher.query() == "abc\ndef"
+}
+
+test "a form selection after enqueue drops the queued form paste" {
+    let s = ml_form_panel("ab")
+    let fid: u64 = s.frames[0].id
+    let epoch: u64 = s.frames[0].form_epoch
+    let rev: u64 = s.frames[0].form_cursors[0].rev
+    handle(mut s, .RequestPaste(.Form { index: 0u64, epoch: epoch }, MaskChange {
+        frame_id: fid, basis: .Some(rev), op: .Type, anchor: 2u64, caret: 2u64, text: "ab",
+    }))
+    assert s.desktop_requests.len() == 1u64
+    handle(mut s, .Form(fid, epoch, .Change(0u64, MaskChange {
+        frame_id: fid, basis: .Some(rev), op: .Select, anchor: 0u64, caret: 0u64,
+    })))
+    assert s.desktop_requests.is_empty()
+    assert form_value_of(s, 0u64) == "ab"
+}
+
+test "a stale selection basis never drops a newer queued paste" {
+    let s = ml_panel(true)
+    handle(mut s, .Edit("z"))
+    let (fid, stale_rev) = s.query_editor_ticket()
+    handle(mut s, .Edit("zz"))
+    handle(mut s, .RequestPaste(.Query, paste_edit(s, 2u64, 2u64, "abc def")))
+    assert s.desktop_requests.len() == 1u64
+    // Stale Select from before the edit above: basis no longer current.
+    handle(mut s, .QueryEdit(.Change(MaskChange {
+        frame_id: fid, basis: .Some(stale_rev), op: .Select, anchor: 0u64, caret: 0u64,
+    })))
+    assert s.desktop_requests.len() == 1u64
+    let .Some(.Paste(target, edit)) = s.desktop_requests.get_cloned(0u64) else { assert false; return }
+    assert paste_text(mut s, target, move edit, "abc\ndef")
+    assert s.launcher.query() == "abc\ndef"
+}
+
+test "runner drain takes the exact scene clipboard text with no host read" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel = ml_panel(true)
+        handle(mut panel, .Edit("z"))
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        assert r.is_open(.Launcher)
+
+        // Synthetic clipboard in the Launcher slot only: a headless
+        // host read would return None, so success below proves the
+        // drain consumed this exact slot text (CRLF unsanitized).
+        let .Some(ix) = r.find_slot(.Launcher) else { assert false; return }
+        let .Some(lw) = r.take_slot(ix) else { assert false; return }
+        lw.session.scene.clipboard = "abc\r\ndef"
+        r.restore_slot(ix, move lw)
+
+        handle(mut panel, .RequestPaste(.Query, paste_edit(panel, 1u64, 1u64, "abc def")))
+        let (lc, _sc, _q, _login) = drain_desktop_requests(mut panel, mut r, sink, login)
+        assert lc
+        assert panel.launcher.query() == "abc\ndef"
+        assert panel.query_mode() == .Chip { source: .Pasted }
+
+        // The slot text was taken, not cloned back.
+        let .Some(ix2) = r.find_slot(.Launcher) else { assert false; return }
+        let .Some(lw2) = r.take_slot(ix2) else { assert false; return }
+        assert lw2.session.scene.clipboard.is_empty()
+        r.restore_slot(ix2, move lw2)
+
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}

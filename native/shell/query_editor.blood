@@ -24,6 +24,9 @@ pub enum QueryEditorMsg {
     CmdEnter
     ChipEdit(str)
     ChipClear
+    ChipCopy
+    ChipCut
+    Scroll(u64, u64, f32)
     Change(MaskChange)
 }
 
@@ -53,7 +56,7 @@ priv fn query_presentation(multiline: bool, text: str, source: ChipSource) -> Qu
     if multiline && (text.contains("\n") || text.contains("\r")) { .Chip { source: source } } else { .Bar }
 }
 
-priv fn editor_can_open(p: Panel) -> bool {
+pub fn editor_can_open(p: Panel) -> bool {
     let .Some(f) = p.active() else { return false }
     f.multiline && !(f.layout is .Form(_)) && !(f.layout is .Detail(_))
 }
@@ -61,6 +64,7 @@ priv fn editor_can_open(p: Panel) -> bool {
 priv fn editor_close_on_escape(mut p: Panel) -> bool {
     let .Some(i) = panel_top(p) else { return false }
     if !(p.frames[i].query_mode is .Editor) { return false }
+    p.frames[i].editor_scroll = .None
     p.frames[i].query_mode = query_presentation(true, p.launcher.query(), .Edited)
     p.query_rev += 1
     true
@@ -74,6 +78,7 @@ pub fn Panel.poll_query_editor(mut p: Panel, frame_id: u64, ticket: u64, replace
     let .Some(text) = replacement else { return }
     if !apply_query(mut p, text) { return }
     p.frames[i].query_mode = query_presentation(p.frames[i].multiline, text, source)
+    if p.frames[i].query_mode is .Bar { p.query_mask_anchor = 0 }
 }
 
 priv fn apply_query_change(mut p: Panel, move change: MaskChange) {
@@ -88,8 +93,21 @@ priv fn apply_query_change(mut p: Panel, move change: MaskChange) {
     }
     let edit = apply_mask_change(p.launcher.query(), change)
     if edit.changed && !apply_query(mut p, edit.text) { return }
+    if panel_top(p) is .Some(i) { p.frames[i].editor_scroll = .None }
     p.query_mask_anchor = edit.anchor
     p.query_mask_caret = edit.caret
+}
+
+/// Whole-buffer chip copy/cut queues a ticketed DesktopRequest; the
+/// live drain re-resolves the query only for the same visible,
+/// unmasked chip at the same revision, writes it, and clears on cut
+/// only after a successful write. Nothing here hides the panel or
+/// synthesizes an activation. Masked frames never queue.
+priv fn queue_chip_clipboard(mut p: Panel, cut: bool) {
+    let .Some(i) = panel_top(p) else { return }
+    if p.frames[i].query_protected { return }
+    if p.launcher.query().is_empty() { return }
+    p.desktop_requests.push(.CopyQuery { frame: p.frames[i].id, rev: p.query_rev, cut: cut })
 }
 
 priv fn handle_query_editor(mut p: Panel, move command: QueryEditorMsg) {
@@ -119,6 +137,15 @@ priv fn handle_query_editor(mut p: Panel, move command: QueryEditorMsg) {
             if apply_query(mut p, text) { p.frames[i].query_mode = query_presentation(true, text, .Pasted) }
         }
         .ChipClear => if chip { let _ = apply_query(mut p, "") }
-        .Change(change) => if !chip { apply_query_change(mut p, move change) }
+        .Scroll(fid, rev, y) => if editing && p.frames[i].id == fid && p.query_rev == rev { p.frames[i].editor_scroll = .Some(y) }
+        .ChipCopy => if chip { queue_chip_clipboard(mut p, false) }
+        .ChipCut => if chip { queue_chip_clipboard(mut p, true) }
+        .Change(change) => if !chip {
+            let pasted = !editing && (change.text.contains("\n") || change.text.contains("\r"))
+            apply_query_change(mut p, move change)
+            if pasted && p.frames[i].query_mode is .Chip { .. } {
+                p.frames[i].query_mode = .Chip { source: .Pasted }
+            }
+        }
     }
 }
