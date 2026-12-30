@@ -4,7 +4,11 @@ namespace sigil
 // nothing is executed here. The scan lane discovers, refreshes,
 // and answers a missing marker explicitly; the execution lane
 // drops prestart-stale and closed-queue jobs without running
-// or publishing (their arguments are wiped on those paths).
+// or publishing (their arguments are wiped on those paths, and
+// a closed queue is fully drained before the loop exits).
+// No-event assertions run only after the producers are closed
+// and the worker is joined, so they are plain try_recv checks
+// on a channel nobody can still publish to.
 
 priv fn sl_recv(ch: std.sync.Channel<ScriptEvent>) -> Option<ScriptEvent> {
     match ch.recv_timeout(3000000000u64) {
@@ -13,8 +17,15 @@ priv fn sl_recv(ch: std.sync.Channel<ScriptEvent>) -> Option<ScriptEvent> {
     }
 }
 
-priv fn sl_no_event(ch: std.sync.Channel<ScriptEvent>) -> bool {
-    match ch.recv_timeout(400000000u64) {
+priv fn sl_no_event_now(ch: std.sync.Channel<ScriptEvent>) -> bool {
+    match ch.try_recv() {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn sl_no_job_now(ch: std.sync.Channel<ScriptJob>) -> bool {
+    match ch.try_recv() {
         .Ok(_) => false,
         .Err(_) => true,
     }
@@ -82,10 +93,9 @@ test "script lanes scan refresh fifo permissions decoy and markerless reply" {
             }
             assert !scr_host_is(gate, host)
             let _s5: Result<(), std.sync.SendError<ScriptLaneRequest>> = req_sink.send(.Scan { host: host.clone(), dirs: [scripts_dir.clone()] })
-            assert sl_no_event(events)
             std.sync.Sink.close(req_sink)
             std.tasks.Task.join_ok(move worker)
-            assert sl_no_event(events)
+            assert sl_no_event_now(events)
         }
         sl_finish(move gate, move reqs, move req_sink, move jobs, move job_sink, move events, move ev_sink)
     }
@@ -113,16 +123,16 @@ test "script lanes exec prestart stale host drops job without event" {
         scope {
             let worker = fork { script_exec_loop(jobs, ev_sink, gate) }
             let _s1: Result<(), std.sync.SendError<ScriptJob>> = job_sink.send(sj_job(host, script, ["secret"], .Hud))
-            assert sl_no_event(events)
             std.sync.Sink.close(job_sink)
             std.tasks.Task.join_ok(move worker)
-            assert sl_no_event(events)
+            assert sl_no_event_now(events)
+            assert sl_no_job_now(jobs)
         }
         sl_finish(move gate, move reqs, move req_sink, move jobs, move job_sink, move events, move ev_sink)
     }
 }
 
-test "script lanes exec closed queue skips queued job and joins" {
+test "script lanes exec closed queue skips queued jobs and joins" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.FsSys, sigil_host.DigestNative, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("sigil-script-lanes-closed")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -142,11 +152,20 @@ test "script lanes exec closed queue skips queued job and joins" {
         let events: std.sync.Channel<ScriptEvent> = std.sync.Channel.new(16u64)
         let ev_sink: std.sync.Sink<ScriptEvent> = events.sink()
         scope {
-            let worker = fork { script_exec_loop(jobs, ev_sink, gate) }
-            let _s1: Result<(), std.sync.SendError<ScriptJob>> = job_sink.send(sj_job(host, script, ["secret"], .Hud))
+            // Queue every job and close both sinks BEFORE the
+            // worker starts, so the pre-closed queue is exact:
+            // the loop can only drain and wipe them, never
+            // execute one, even though the gate still holds
+            // this host and the profile is marked.
+            let _s1: Result<(), std.sync.SendError<ScriptJob>> = job_sink.send(sj_job(host, script, ["secret-one"], .Hud))
+            let _s2: Result<(), std.sync.SendError<ScriptJob>> = job_sink.send(sj_job(host, script, ["secret-two"], .Hud))
+            let _s3: Result<(), std.sync.SendError<ScriptJob>> = job_sink.send(sj_job(host, script, ["secret-three"], .Hud))
             std.sync.Sink.close(job_sink)
+            std.sync.Sink.close(ev_sink)
+            let worker = fork { script_exec_loop(jobs, ev_sink, gate) }
             std.tasks.Task.join_ok(move worker)
-            assert sl_no_event(events)
+            assert sl_no_event_now(events)
+            assert sl_no_job_now(jobs)
         }
         sl_finish(move gate, move reqs, move req_sink, move jobs, move job_sink, move events, move ev_sink)
     }
@@ -182,10 +201,10 @@ test "script lanes exec markerless profile replies failed without running" {
             }
             assert !scr_host_is(gate, host)
             let _s2: Result<(), std.sync.SendError<ScriptJob>> = job_sink.send(sj_job(host, script, ["second"], .Hud))
-            assert sl_no_event(events)
             std.sync.Sink.close(job_sink)
             std.tasks.Task.join_ok(move worker)
-            assert sl_no_event(events)
+            assert sl_no_event_now(events)
+            assert sl_no_job_now(jobs)
         }
         sl_finish(move gate, move reqs, move req_sink, move jobs, move job_sink, move events, move ev_sink)
     }
