@@ -1,0 +1,101 @@
+namespace sigil_github
+
+// Pure session tests: title/screen gating, activation
+// interpretation, and loading transitions. Frame/host binding
+// stays shell-side and is covered by shell/github tests.
+
+priv fn sess_host() -> Option<sigil_core.launcher.Host> {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    match sigil_core.launcher.Registry.begin_start(mut reg, manifest(), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn sess_other_host() -> Option<sigil_core.launcher.Host> {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let other: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new("other", "Other")
+    match sigil_core.launcher.Registry.begin_start(mut reg, other, true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn sess_repo(name: str) -> Repo {
+    Repo {
+        name_with_owner: name.clone()
+        url: "https://github.com/$name"
+        description: .None
+        private: false
+        fork: false
+        pushed_at: .None
+    }
+}
+
+priv fn sess_ready(error: Option<Error>) -> State {
+    .Ready {
+        snapshot: Snapshot {
+            version: 1u32
+            login: "tester"
+            fetched_at: 0u64
+            repos: [sess_repo("acme/alpha"), sess_repo("acme/beta")]
+            prs: PrGroups { review_requested: [], mine: [], assigned: [] }
+        }
+        error: error.clone()
+    }
+}
+
+test "session titles come from the manifest" {
+    assert Session.title("repos") == .Some("Search Repositories")
+    assert Session.title("prs") == .Some("Pull Requests")
+    assert Session.title("bogus").is_none()
+}
+
+test "session screen gates on the github host and known command" {
+    let .Some(host) = sess_host() else { assert false; return }
+    let sess: Session = Session.new(move host)
+    assert sess.screen("repos", "").is_some()
+    assert sess.screen("bogus", "").is_none()
+    let .Some(other) = sess_other_host() else { assert false; return }
+    let foreign: Session = Session.new(move other)
+    assert foreign.screen("repos", "").is_none()
+}
+
+test "session activate opens a repo and moves it to the front of recent" {
+    let .Some(host) = sess_host() else { assert false; return }
+    let sess: Session = Session { host: move host, state: sess_ready(.None), recent: ["acme/beta"] }
+    assert sess.activate("repos", "open:acme/alpha", "acme/alpha") == .Some(.Open("https://github.com/acme/alpha"))
+    assert sess.recent.len() == 2u64 && sess.recent[0] == "acme/alpha"
+}
+
+test "session activate rejects mismatched key prs open and unknown repo" {
+    let .Some(host) = sess_host() else { assert false; return }
+    let sess: Session = Session { host: move host, state: sess_ready(.None), recent: [] }
+    assert sess.activate("repos", "open:acme/alpha", "acme/beta").is_none()
+    assert sess.activate("prs", "open:acme/alpha", "acme/alpha").is_none()
+    assert sess.activate("repos", "open:acme/missing", "acme/missing").is_none()
+    assert sess.activate("repos", "bogus", "acme/alpha").is_none()
+}
+
+test "session activate retries only real error rows" {
+    let .Some(host) = sess_host() else { assert false; return }
+    let failed: Session = Session { host: host.clone(), state: .Failed(Error.Network), recent: [] }
+    assert failed.activate("repos", "retry", "error") == .Some(.Retry)
+    assert failed.activate("repos", "retry", "other").is_none()
+    let warned: Session = Session { host: host.clone(), state: sess_ready(.Some(Error.Unauthorized)), recent: [] }
+    assert warned.activate("prs", "retry", "error") == .Some(.Retry)
+    let clean: Session = Session { host: host.clone(), state: sess_ready(.None), recent: [] }
+    assert clean.activate("repos", "retry", "error").is_none()
+    let tokenless: Session = Session { host: move host, state: .NoToken, recent: [] }
+    assert tokenless.activate("repos", "retry", "error").is_none()
+}
+
+test "session show_loading honors only_failed" {
+    let .Some(host) = sess_host() else { assert false; return }
+    let failed: Session = Session { host: host.clone(), state: .Failed(Error.Network), recent: [] }
+    assert failed.show_loading(true) && failed.state is .Loading
+    let ready: Session = Session { host: host.clone(), state: sess_ready(.None), recent: [] }
+    assert !ready.show_loading(true) && ready.state is .Ready { .. }
+    let tokenless: Session = Session { host: move host, state: .NoToken, recent: [] }
+    assert tokenless.show_loading(false) && tokenless.state is .Loading
+}

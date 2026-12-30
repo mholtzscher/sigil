@@ -1,46 +1,21 @@
 namespace sigil
 
-// GitHub view binding: the Panel projection of GitHub state. The
-// session is a plain projection (host, state, recent) with no
-// registry or workers; frames opened here record their command in
-// Frame.github_command. Both entry points score with the pure core
-// matcher; no service needs providing.
-
-pub struct GitHubSession {
-    pub host: sigil_core.launcher.Host
-    pub state: sigil_github.State = .NoToken
-    pub recent: Vec<str> = []
-}
-
-@derive(Eq)
-priv enum GitHubAction {
-    Open(str)
-    Retry
-}
-
-priv fn github_title(command: str) -> Option<str> {
-    let manifest: sigil_core.launcher.Manifest = sigil_github.manifest()
-    for i in 0..manifest.commands.len() {
-        if manifest.commands[i].id == command {
-            return .Some(manifest.commands[i].title.clone())
-        }
-    }
-    .None
-}
+// GitHub view binding: thin Panel adapters over
+// sigil_github.Session. The plugin owns session state, screen
+// projection, and activation interpretation; shell owns frames
+// (Frame.github_command), the visible/host gates, and pushing or
+// updating the drawn Screen in the view stack.
 
 /// Opens the GitHub view for a manifest command above the current
 /// list. False (and no frame) when hidden, unknown command, no
 /// session, or a non-GitHub session host.
-priv fn open_github(mut s: Panel, command: str, query: str) -> bool  {
+priv fn open_github(mut s: Panel, command: str, query: str) -> bool {
     if !s.launcher.visible() {
         return false
     }
-    let .Some(title) = github_title(command) else { return false }
+    let .Some(title) = sigil_github.Session.title(command) else { return false }
     if s.github is .Some(session) {
-        if sigil_core.launcher.Host.plugin(session.host) != "github" {
-            return false
-        }
-        let .Some(screen) = sigil_github.screen(command, session.state, session.recent.view_of(), query) else { return false }
+        let .Some(screen) = session.screen(command, query) else { return false }
         if !s.push_view(session.host, title, "Search", query, move screen, false) {
             return false
         }
@@ -54,21 +29,18 @@ priv fn open_github(mut s: Panel, command: str, query: str) -> bool  {
 /// Refreshes the active GitHub frame in place from the session:
 /// only the exact top frame bound to the session host and a GitHub
 /// command, with the launcher query. No new frame is pushed.
-priv fn refresh_github(mut s: Panel) -> bool  {
+priv fn refresh_github(mut s: Panel) -> bool {
     if !s.launcher.visible() {
         return false
     }
     let .Some(idx) = panel_top(s) else { return false }
     if s.frames[idx].github_command is .Some(command) {
         if s.github is .Some(session) {
-            if sigil_core.launcher.Host.plugin(session.host) != "github" {
-                return false
-            }
             if session.host != s.frames[idx].host {
                 return false
             }
             let query: str = s.launcher.query()
-            let .Some(screen) = sigil_github.screen(command, session.state, session.recent.view_of(), query) else { return false }
+            let .Some(screen) = session.screen(command, query) else { return false }
             // Screen is owned; the borrowed command/session views have ended.
             return s.update_view(query, move screen, false)
         }
@@ -77,10 +49,10 @@ priv fn refresh_github(mut s: Panel) -> bool  {
 }
 
 /// Live dispatch for a GitHub view activation: the payload is its
-/// own .Plugin run. .Open(url) (repo moved to front of recent) or
-/// .Retry, with no opening, refresh, or disk work; None if forged,
-/// stale, hidden, or not the bound top frame on the session host.
-priv fn github_action(mut s: Panel, a: sigil_core.launcher.Activation) -> Option<GitHubAction> {
+/// own .Plugin run. The shell validates the bound top frame and
+/// session host, then delegates interpretation to the session.
+/// None if forged, stale, hidden, or not the bound frame.
+priv fn github_action(mut s: Panel, a: sigil_core.launcher.Activation) -> Option<sigil_github.SessionAction> {
     if !s.launcher.visible() {
         return .None
     }
@@ -94,37 +66,21 @@ priv fn github_action(mut s: Panel, a: sigil_core.launcher.Activation) -> Option
     if origin != s.frames[idx].host || a.frame != s.frames[idx].id {
         return .None
     }
-    let .Some(sess) = s.github else { return .None }
-    if sess.host != s.frames[idx].host || sigil_core.launcher.Host.plugin(sess.host) != "github" {
+    let valid: bool = match s.github {
+        .Some(sess) => sess.host == s.frames[idx].host && sigil_core.launcher.Host.plugin(sess.host) == "github"
+        .None => false
+    }
+    if !valid {
         return .None
     }
-    if payload == "retry" {
-        if a.hit.item.id.key != "error" || (command != "repos" && command != "prs") {
-            return .None
-        }
-        match sess.state {
-            .Failed(_) => return .Some(.Retry)
-            .Ready { error: .Some(_), .. } => return .Some(.Retry)
-            _ => return .None
-        }
-    }
-    if command != "repos" || !payload.starts_with("open:") || payload.len() <= 5u64 {
-        return .None
-    }
-    if payload[5..payload.len()] != a.hit.item.id.key {
-        return .None
-    }
-    // Move the owned session out for the one mutating open_repo
-    // call (no snapshot clone), then put it straight back.
-    let taken: Option<GitHubSession> = std.mem.replace(mut s.github, .None)
+    // Take the owned session for the one mutating activate call
+    // (no snapshot clone), then put it straight back.
+    let taken: Option<sigil_github.Session> = std.mem.replace(mut s.github, .None)
     match move taken {
-        .Some(owned) => {
-            let url: Option<str> = owned.state.open_repo(mut owned.recent, a.hit.item.id.key)
-            s.github = .Some(owned)
-            match url {
-                .Some(u) => .Some(.Open(u))
-                .None => .None
-            }
+        .Some(sess) => {
+            let action: Option<sigil_github.SessionAction> = sess.activate(command, payload, a.hit.item.id.key)
+            s.github = .Some(sess)
+            action
         }
         .None => .None
     }
