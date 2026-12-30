@@ -1,0 +1,110 @@
+namespace sigil_host
+
+// macOS Keychain generic-password access for service "sigil":
+// stock Blood 0.0.26 exposes no Keychain API, hence the scoped
+// FFI adapter in mac/keychain.m. Only the three named accounts
+// are accepted; the shell layer passes exactly its closed
+// CredentialAccount strings (github.token, gif.api_key) and
+// cannot route devtools.ssh_passphrase here.
+
+pub const KEYCHAIN_SERVICE: str = "sigil"
+pub const KEYCHAIN_MAX_VALUE_BYTES: u64 = 1048576u64
+pub const KEYCHAIN_INITIAL_BYTES: u64 = 4096u64
+
+@derive(Copy, Eq)
+pub enum KeychainError {
+    Unavailable
+}
+
+pub extern service Keychain {
+    fn get(service: [u8], account: [u8], mut out: [u8]) -> i64 = "sigil_keychain_get"
+    fn set(service: [u8], account: [u8], value: [u8]) -> i64 = "sigil_keychain_set"
+    fn delete(service: [u8], account: [u8]) -> i64 = "sigil_keychain_delete"
+}
+
+priv fn keychain_account_named(account: [u8]) -> bool {
+    std.bytes.eq(account, b"github.token") || std.bytes.eq(account, b"gif.api_key") || std.bytes.eq(account, b"devtools.ssh_passphrase")
+}
+
+// Pure status mapping, kept separate so tests never touch the OS:
+// -1 is the distinct missing result, every other negative (and an
+// over-long report) is the one sanitized unavailable error. The
+// buffer moves in once and is truncated to the reported length;
+// the unused tail is zeroized by truncate_zeroize.
+priv fn keychain_from_raw(code: i64, move buf: Vec<u8>) -> Result<Option<Vec<u8>>, KeychainError> {
+    if code == -1i64 {
+        buf.zeroize()
+        return .Ok(.None)
+    }
+    if code < 0i64 {
+        buf.zeroize()
+        return .Err(.Unavailable)
+    }
+    let len: u64 = code.to_u64()
+    if len > buf.len() {
+        buf.zeroize()
+        return .Err(.Unavailable)
+    }
+    buf.truncate_zeroize(len)
+    .Ok(.Some(move buf))
+}
+
+priv fn keychain_next_cap(cap: u64) -> Option<u64> {
+    if cap >= KEYCHAIN_MAX_VALUE_BYTES {
+        return .None
+    }
+    .Some(std.num.min(cap * 2u64, KEYCHAIN_MAX_VALUE_BYTES))
+}
+
+// Blood-level store interface (the Clipboard pattern): tests
+// fake this service directly, so layer mapping above it can be
+// exercised without ever providing the extern Keychain service.
+pub service KeychainStore {
+    fn get(account: [u8]) -> Result<Option<Vec<u8>>, KeychainError>;
+    fn set(account: [u8], value: [u8]) -> Result<(), KeychainError>;
+    fn delete(account: [u8]) -> Result<(), KeychainError>;
+}
+
+pub layer KeychainStore.Live: KeychainStore needs { Keychain } {
+    fn get(account: [u8]) -> Result<Option<Vec<u8>>, KeychainError> {
+        if !keychain_account_named(account) {
+            return .Err(.Unavailable)
+        }
+        let cap: u64 = KEYCHAIN_INITIAL_BYTES
+        loop {
+            let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+            let code: i64 = Keychain.get(std.bytes.of_str(KEYCHAIN_SERVICE), account, mut buf)
+            if code == -3i64 {
+                buf.zeroize()
+                match keychain_next_cap(cap) {
+                    .Some(next) => {
+                        cap = next
+                        continue
+                    }
+                    .None => return .Err(.Unavailable),
+                }
+            }
+            return keychain_from_raw(code, move buf)
+        }
+    }
+    fn set(account: [u8], value: [u8]) -> Result<(), KeychainError> {
+        if !keychain_account_named(account) || value.len() > KEYCHAIN_MAX_VALUE_BYTES {
+            return .Err(.Unavailable)
+        }
+        if Keychain.set(std.bytes.of_str(KEYCHAIN_SERVICE), account, value) == 0i64 {
+            .Ok(())
+        } else {
+            .Err(.Unavailable)
+        }
+    }
+    fn delete(account: [u8]) -> Result<(), KeychainError> {
+        if !keychain_account_named(account) {
+            return .Err(.Unavailable)
+        }
+        if Keychain.delete(std.bytes.of_str(KEYCHAIN_SERVICE), account) == 0i64 {
+            .Ok(())
+        } else {
+            .Err(.Unavailable)
+        }
+    }
+}
