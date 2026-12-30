@@ -151,3 +151,179 @@ test "drain replies applies matching once and returns at most one copy" {
     std.sync.Sink.release(move reply_sink)
     std.sync.Channel.release(move replies)
 }
+priv struct CapSeen {
+    pub revision: u64 = 0
+    pub reads: u64 = 0
+    pub text: Option<str> = .None
+}
+
+priv layer FakeCapText(move box: std.sync.Shared<std.sync.Mutex<CapSeen>>): sigil_host.Capture {
+    fn revision() -> u64 {
+        std.sync.Shared.with_mutex<CapSeen, u64>(box, |mut s: CapSeen| s.revision)
+    }
+    fn frontmost_bundle() -> str {
+        ""
+    }
+    fn read(revision: u64) -> Option<sigil_core.launcher.Clip> {
+        std.sync.Shared.with_mutex<CapSeen, Option<sigil_core.launcher.Clip>>(box, |mut s: CapSeen| {
+            s.reads += 1u64
+            .None
+        })
+    }
+}
+
+priv layer FakeExplicitText(move box: std.sync.Shared<std.sync.Mutex<CapSeen>>): sigil_host.ExplicitText {
+    fn read(revision: u64) -> Option<str> {
+        std.sync.Shared.with_mutex<CapSeen, Option<str>>(box, |mut s: CapSeen| {
+            s.reads += 1u64
+            match s.text {
+                .Some(t) => if revision == s.revision { .Some(t.clone()) } else { .None }
+                .None => .None
+            }
+        })
+    }
+}
+
+priv fn cap_box() -> std.sync.Shared<std.sync.Mutex<CapSeen>> {
+    std.sync.Shared.new_mutex<CapSeen>(CapSeen { revision: 0u64, reads: 0u64, text: .None })
+}
+
+priv fn cap_seed(box: std.sync.Shared<std.sync.Mutex<CapSeen>>, revision: u64, move text: Option<str>) {
+    std.sync.Shared.with_mutex<CapSeen, ()>(box, |mut s: CapSeen| {
+        s.revision = revision
+        s.text = text
+    })
+}
+
+priv fn cap_reads(box: std.sync.Shared<std.sync.Mutex<CapSeen>>) -> u64 {
+    std.sync.Shared.with_mutex<CapSeen, u64>(box, |mut s: CapSeen| s.reads)
+}
+
+test "clipboard read queues once, delivers exact ticket, edits invalidate" {
+    let cap = cap_box()
+    defer std.sync.Shared.release_mutex(move cap)
+    let cap_layer = cap.share()
+    provide { FakeCapText(move cap_layer), std.tasks.Tasks = std.tasks.PoolTasks } {
+        cap_seed(cap, 7u64, .Some(mv_armor()))
+        let p: Panel = mv_shown_panel()
+        let host: sigil_core.launcher.Host = mw_host()
+        assert p.open_message(host, "hello")
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.new(1u64)
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+        assert p.message_queue_clipboard_read(request_sink)
+        assert p.message_queue_clipboard_read(request_sink) == false
+        let ticket: MessageTicket = match requests.try_recv() {
+            .Ok(.MessageRead { ticket: ticket, clipboard_revision: rev, .. }) => {
+                assert rev == 7u64
+                ticket
+            }
+            _ => {
+                assert false
+                return
+            }
+        }
+        let wrong: MessageTicket = MessageTicket { host: host.clone(), frame: ticket.frame, revision: ticket.revision + 99u64 }
+        assert p.apply_message_read(job_sink, host, ticket.frame, wrong.revision, .Some(mv_armor()), .None) == false
+        let form0: sigil_core.launcher.Form = mv_form_or_empty(p)
+        assert form0.fields[1].value == ""
+        assert p.apply_message_read(job_sink, host, ticket.frame, ticket.revision, .Some(mv_armor()), .None) == false
+        let form: sigil_core.launcher.Form = mv_form_or_empty(p)
+        assert form.fields[1].value == mv_armor()
+        assert form.submit_title == "Decrypt Message"
+        assert p.apply_message_read(job_sink, host, ticket.frame, ticket.revision, .Some(mv_armor()), .None) == false
+        let p2: Panel = mv_shown_panel()
+        assert p2.open_message(host, "hello")
+        p2.message_set_draft("octocat", "user typed")
+        assert p2.message_queue_clipboard_read(request_sink)
+        let ticket2: MessageTicket = match requests.try_recv() {
+            .Ok(.MessageRead { ticket: ticket, .. }) => ticket
+            _ => {
+                assert false
+                return
+            }
+        }
+        let idx: u64 = panel_top(p2).unwrap_or(0u64)
+        let flow_opt: Option<MessageFlow> = std.mem.replace(mut p2.frames[idx].message_flow, .None)
+        match flow_opt {
+            .Some(flow) => {
+                flow.edit_field("message")
+                p2.frames[idx].message_flow = .Some(move flow)
+            }
+            .None => {}
+        }
+        assert p2.apply_message_read(job_sink, host, ticket2.frame, ticket2.revision, .Some(mv_armor()), .None) == false
+        let form2: sigil_core.launcher.Form = mv_form_or_empty(p2)
+        assert form2.fields[1].value == "user typed"
+        let p3: Panel = mv_shown_panel()
+        assert p3.open_message(host, "hello")
+        cap_seed(cap, 0u64, .None)
+        assert p3.message_queue_clipboard_read(request_sink) == false
+        cap_seed(cap, 7u64, .Some(mv_armor()))
+        assert p3.message_queue_clipboard_read(request_sink) == false
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Sink.release(move request_sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+
+test "worker MessageRead gates on ready host and the 4MiB message bound" {
+    let cap = cap_box()
+    defer std.sync.Shared.release_mutex(move cap)
+    let cap_layer = cap.share()
+    let cap_layer2 = cap.share()
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo, FakeCapText(move cap_layer), NoProcesses, FakeExplicitText(move cap_layer2), sigil_quicklinks.Jiff, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        std.sys.Fs.make_dir_all("/synthetic-home")?
+        std.sys.write_text("/synthetic-home/.sigil-fixture", "")?
+        let big_armor: str = "-----BEGIN AGE ENCRYPTED FILE-----\n${std.text.repeat("x", 1048577u64)}\n-----END AGE ENCRYPTED FILE-----"
+        cap_seed(cap, 7u64, .Some(big_armor.clone()))
+        let (requests, request_sink, replies, reply_sink) = pw_channels()
+        scope {
+            let worker = fork { registry_loop(requests, reply_sink, false, .None) }
+            pw_send(request_sink, .SetDevtools { settings: .Some(sigil_devtools.Settings.default()) })
+            let ack: Option<(Option<sigil_core.launcher.Host>, bool)> = dvw_ack(replies)
+            let .Some((ready, failed)) = ack else { assert false; return }
+            assert !failed
+            let .Some(ready_host) = ready else { assert false; return }
+            let ticket: MessageTicket = MessageTicket { host: ready_host.clone(), frame: 7u64, revision: 9u64 }
+            pw_send(request_sink, .MessageRead { ticket: ticket, clipboard_revision: 7u64 })
+            match worker_recv(replies) {
+                .Some(.DevtoolsReadDone { host: rhost, frame: rframe, ticket: rticket, text: text }) => {
+                    assert rhost == ready_host
+                    assert rframe == 7u64
+                    assert rticket == 9u64
+                    match text {
+                        .Some(t) => assert t.len() > 1048576u64
+                        .None => assert false
+                    }
+                }
+                _ => assert false
+            }
+            assert cap_reads(cap) == 1u64
+            let foreign: sigil_core.launcher.Host = mw_host()
+            pw_send(request_sink, .MessageRead { ticket: MessageTicket { host: foreign.clone(), frame: 7u64, revision: 10u64 }, clipboard_revision: 7u64 })
+            match worker_recv(replies) {
+                .Some(.DevtoolsReadDone { text: text, .. }) => assert text.is_none()
+                _ => assert false
+            }
+            assert cap_reads(cap) == 1u64
+            let huge_armor: str = "-----BEGIN AGE ENCRYPTED FILE-----\n${std.text.repeat("x", 4194305u64)}\n-----END AGE ENCRYPTED FILE-----"
+            cap_seed(cap, 7u64, .Some(huge_armor))
+            pw_send(request_sink, .MessageRead { ticket: MessageTicket { host: ready_host.clone(), frame: 7u64, revision: 11u64 }, clipboard_revision: 7u64 })
+            match worker_recv(replies) {
+                .Some(.DevtoolsReadDone { text: text, .. }) => assert text.is_none()
+                _ => assert false
+            }
+            assert cap_reads(cap) == 2u64
+            pw_send(request_sink, .Stop)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Sink.release(move request_sink)
+        std.sync.Channel.release(move requests)
+        std.sync.Sink.release(move reply_sink)
+        std.sync.Channel.release(move replies)
+    }
+}
