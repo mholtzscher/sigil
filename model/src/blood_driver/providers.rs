@@ -637,3 +637,140 @@ fn blood_gif_panel_driver_sequences() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+#[derive(Debug, Deserialize)]
+struct GifAnimStepOut {
+    frame: u64,
+    has_deadline: bool,
+    deadline: u64,
+    elapsed: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct GifAnimOut {
+    steps: Vec<GifAnimStepOut>,
+}
+
+// Metamorphic timing invariants over the real shared
+// GifAnimation playback core, probed through the gif-anim
+// driver route. No frame/deadline arithmetic is recomputed:
+// deadlines reported by the driver are the oracle for boundary
+// probes, and equal elapsed values reached by different advance
+// partitions (pause gaps, jumps, resets) must agree.
+#[tear_pbt::test]
+fn blood_gif_anim_driver_timing() {
+    let sequence = gens::tuple((
+        gens::vec(gens::usize_range(0..=4usize), 1..=4usize),
+        gens::usize_range(0..=3usize),
+        gens::vec(gens::usize_range(0..=6usize), 3..=8usize),
+        gens::usize_range(0..=8usize),
+    ));
+    property(sequence, |_cx, (picks, plays_code, ops, cut)| {
+        let delays: Vec<u64> = picks
+            .iter()
+            .map(|&p| [10u64, 11, 50, 100, 200][p])
+            .collect();
+        let cut = cut % (ops.len() + 1);
+        let mut steps: Vec<usize> = ops[..cut].to_vec();
+        steps.extend([6usize, 5]);
+        steps.extend(ops[cut..].iter().copied());
+        let sent: Vec<serde_json::Value> = steps
+            .iter()
+            .map(|&op| serde_json::json!({"op": op}))
+            .collect();
+        let mut d = Driver::open().expect("open driver");
+        let out: GifAnimOut = d
+            .request(serde_json::json!({
+                "event": "gif-anim", "delays": delays, "plays_code": plays_code, "steps": sent,
+            }))
+            .expect("gif-anim request");
+        assert_eq!(out.steps.len(), steps.len());
+        let last_idx = delays.len() as u64 - 1;
+        let mut seen: std::collections::HashMap<u64, (u64, bool, u64)> =
+            std::collections::HashMap::new();
+        let (mut p_elapsed, mut p_frame, mut p_deadline, mut p_op) =
+            (0u64, 0u64, None::<u64>, usize::MAX);
+        let mut terminal = false;
+        for (op, r) in steps.iter().zip(&out.steps) {
+            if *op == 0 {
+                assert_eq!(r.elapsed, 0, "reset returns elapsed to zero");
+                seen.clear();
+                terminal = false;
+            } else {
+                assert!(
+                    r.elapsed >= p_elapsed,
+                    "elapsed never runs backwards within a segment"
+                );
+            }
+            assert!(
+                r.frame < delays.len() as u64,
+                "frame index within the animation"
+            );
+            if r.has_deadline {
+                assert!(
+                    r.deadline > r.elapsed,
+                    "next deadline is strictly in the future"
+                );
+            }
+            if delays.len() == 1 {
+                assert_eq!(
+                    (r.frame, r.has_deadline),
+                    (0, false),
+                    "single frame is a still"
+                );
+            }
+            if terminal {
+                assert_eq!(
+                    (r.frame, r.has_deadline),
+                    (last_idx, false),
+                    "finite exhaustion is sticky"
+                );
+            }
+            if !r.has_deadline && plays_code > 0 && delays.len() > 1 {
+                assert_eq!(
+                    r.frame, last_idx,
+                    "finite exhaustion rests on the last frame"
+                );
+            }
+            if *op == 5
+                && p_op == 6
+                && let Some(d) = p_deadline
+            {
+                assert_eq!(
+                    r.elapsed, d,
+                    "deadline probe lands on the reported deadline"
+                );
+                if r.has_deadline {
+                    assert_ne!(r.frame, p_frame, "frame changes exactly at the deadline");
+                } else {
+                    assert_eq!(r.frame, last_idx, "final deadline rests on the last frame");
+                }
+            }
+            match seen.get(&r.elapsed) {
+                Some(&prev) => assert_eq!(
+                    (r.frame, r.has_deadline, r.deadline),
+                    prev,
+                    "same elapsed agrees across partitions and pause gaps"
+                ),
+                None => {
+                    seen.insert(r.elapsed, (r.frame, r.has_deadline, r.deadline));
+                }
+            }
+            if !r.has_deadline && plays_code > 0 {
+                terminal = true;
+            }
+            p_elapsed = r.elapsed;
+            p_frame = r.frame;
+            p_deadline = if r.has_deadline {
+                Some(r.deadline)
+            } else {
+                None
+            };
+            p_op = *op;
+        }
+    })
+    .runs(48)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
