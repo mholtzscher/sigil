@@ -1,0 +1,212 @@
+namespace sigil_scripts
+
+// Synthetic per-mode finish tests: chunks and statuses are built
+// here, every path is a string, so nothing runs or reads a file.
+
+priv fn res_raw(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+
+test "hud modes accumulate stdout only and finish through hud_effect" {
+    let out: RunOutput = RunOutput.new(.Silent, false)
+    assert out.snapshot() == .None
+    assert out.append(false, res_raw("first\n"), 0u64) == false
+    assert out.append(true, res_raw("stderr is dropped\n"), 1u64) == false
+    assert out.append(false, res_raw("second line\n\n"), 2u64) == false
+    assert out.snapshot() == .None
+    let result: ScriptResult = out.finish("/tmp/scripts/run", .Ok(0i32), 0u64)
+    match move result {
+        .Hud(.Some(.SensitiveHud { text, masked })) => {
+            assert text == "second line"
+            assert masked == "Script finished"
+        }
+        _ => assert false
+    }
+    // Manual inline runs take the same HUD branch.
+    let manual: RunOutput = RunOutput.new(.Inline, false)
+    manual.append(false, res_raw("manual line\n"), 0u64)
+    match move manual.finish("/tmp/scripts/run", .Ok(0i32), 0u64) {
+        .Hud(.Some(.SensitiveHud { text, masked })) => {
+            assert text == "manual line"
+            assert masked == "Script finished"
+        }
+        _ => assert false
+    }
+    let empty: RunOutput = RunOutput.new(.Compact, false)
+    empty.append(true, res_raw("only stderr\n"), 0u64)
+    match move empty.finish("/tmp/scripts/run", .Ok(0i32), 0u64) {
+        .Hud(.None) => {}
+        _ => assert false
+    }
+    let failed: RunOutput = RunOutput.new(.Silent, false)
+    failed.append(false, res_raw("boom text\n"), 0u64)
+    match move failed.finish("/tmp/scripts/run", .Ok(4i32), 0u64) {
+        .Hud(.Some(.SensitiveHud { text, masked })) => {
+            assert text == "Script failed: 4"
+            assert masked == "Script failed (4)"
+        }
+        _ => assert false
+    }
+    let errored: RunOutput = RunOutput.new(.Silent, false)
+    match move errored.finish("/tmp/scripts/run", .Err("boom"), 0u64) {
+        .Hud(.Some(.Hud(text))) => assert text == "Script failed: boom"
+        _ => assert false
+    }
+}
+
+
+test "automatic inline collects the first line and finishes as a subtitle" {
+    let out: RunOutput = RunOutput.new(.Inline, true)
+    assert out.append(false, res_raw("ab"), 0u64) == false
+    assert out.append(true, res_raw("stderr\n"), 1u64) == false
+    assert out.append(false, res_raw("c\nignored after\n"), 2u64) == false
+    assert out.snapshot() == .None
+    match move out.finish("/tmp/scripts/run", .Ok(0i32), 0u64) {
+        .InlineSubtitle(text) => assert text == "abc"
+        _ => assert false
+    }
+    let failed: RunOutput = RunOutput.new(.Inline, true)
+    failed.append(false, res_raw("first\n"), 0u64)
+    match move failed.finish("/tmp/scripts/run", .Err("boom"), 0u64) {
+        .InlineSubtitle(text) => assert text == "Script failed: boom"
+        _ => assert false
+    }
+}
+
+test "full streams combined output and finishes with snapshot and metadata" {
+    let out: RunOutput = RunOutput.new(.FullOutput, false)
+    assert out.append(false, res_raw("one\n"), 0u64)
+    assert out.append(true, res_raw("two\n"), 1u64) == false
+    assert out.snapshot() == .Some("one\ntwo\n")
+    assert out.snapshot() == .None
+    assert out.append(false, res_raw("three"), 50000000u64)
+    assert out.snapshot() == .Some("one\ntwo\nthree")
+    match move out.finish("/tmp/scripts/run", .Ok(0i32), 12345678u64) {
+        .Detail { text, metadata, hud } => {
+            // Clean at finish: no new text, prior text stands.
+            assert text == .None
+            assert metadata == [
+                sigil_core.launcher.Metadata.new("Exit code", "0")
+                sigil_core.launcher.Metadata.new("Duration", "12 ms")
+            ]
+            assert hud == .None
+        }
+        _ => assert false
+    }
+}
+
+test "full appends the failure line only on error and huds special errors" {
+    let errored: RunOutput = RunOutput.new(.FullOutput, false)
+    errored.append(false, res_raw("out"), 0u64)
+    errored.append(true, res_raw("err"), 1u64)
+    match move errored.finish("/tmp/scripts/run", .Err("boom"), 0u64) {
+        .Detail { text, metadata, hud } => {
+            assert text == .Some("outerr\nScript failed: boom")
+            assert metadata == [
+                sigil_core.launcher.Metadata.new("Exit code", "boom")
+                sigil_core.launcher.Metadata.new("Duration", "0 ms")
+            ]
+            assert hud == .None
+        }
+        _ => assert false
+    }
+    let changed: RunOutput = RunOutput.new(.FullOutput, false)
+    changed.append(false, res_raw("x"), 0u64)
+    match move changed.finish("/tmp/scripts/run", .Err(CHANGED.clone()), 1000000u64) {
+        .Detail { text, metadata, hud } => {
+            assert text == .Some("x\nScript changed — run it again")
+            assert metadata[0u64].value == CHANGED.clone()
+            assert hud == .Some(.Hud(CHANGED.clone()))
+        }
+        _ => assert false
+    }
+    let cwd: RunOutput = RunOutput.new(.FullOutput, false)
+    cwd.append(false, res_raw("y"), 0u64)
+    match move cwd.finish("/tmp/scripts/run", .Err("Working directory not found: /nope"), 0u64) {
+        .Detail { text, metadata, hud } => {
+            assert text == .Some("y\nWorking directory not found: /nope")
+            assert hud == .Some(.Hud("Working directory not found: /nope"))
+        }
+        _ => assert false
+    }
+    let nonzero: RunOutput = RunOutput.new(.FullOutput, false)
+    nonzero.append(false, res_raw("z"), 0u64)
+    match move nonzero.finish("/tmp/scripts/run", .Ok(3i32), 2000000u64) {
+        .Detail { text, metadata, hud } => {
+            assert text == .Some("z")
+            assert metadata[0u64].value == "3"
+            assert hud == .None
+        }
+        _ => assert false
+    }
+}
+
+test "list valid output yields items, even when empty" {
+    let empty: RunOutput = RunOutput.new(.List, false)
+    assert empty.append(false, res_raw("{\"items\":["), 0u64) == false
+    assert empty.append(true, res_raw("warn\n"), 1u64) == false
+    assert empty.append(false, res_raw("]}"), 2u64) == false
+    assert empty.snapshot() == .None
+    match move empty.finish("/tmp/scripts/run", .Ok(0i32), 0u64) {
+        .List(items) => assert items.len() == 0u64
+        _ => assert false
+    }
+    let one: RunOutput = RunOutput.new(.List, false)
+    one.append(false, res_raw("{\"items\":[{\"title\":\"Docs\",\"subtitle\":\"Guide\",\"actions\":[{\"title\":\"Copy\",\"copy\":\"hi\"}]}]}"), 0u64)
+    match move one.finish("/tmp/scripts/run", .Ok(0i32), 0u64) {
+        .List(items) => {
+            assert items.len() == 1u64
+            assert items[0u64].item.title == "Docs"
+            assert items[0u64].item.subtitle == .Some("Guide")
+        }
+        _ => assert false
+    }
+}
+
+test "list failures become a detail of error, raw stdout, raw stderr" {
+    let bad: RunOutput = RunOutput.new(.List, false)
+    bad.append(false, res_raw("not json"), 0u64)
+    bad.append(true, res_raw("bad\n"), 1u64)
+    match move bad.finish("/tmp/scripts/run", .Ok(0i32), 3000000u64) {
+        .Detail { text, metadata, hud } => {
+            assert text == .Some("Invalid list JSON\n\nnot json\nbad\n")
+            assert metadata == [
+                sigil_core.launcher.Metadata.new("Exit code", "0")
+                sigil_core.launcher.Metadata.new("Duration", "3 ms")
+            ]
+            assert hud == .None
+        }
+        _ => assert false
+    }
+    let noaction: RunOutput = RunOutput.new(.List, false)
+    noaction.append(false, res_raw("{\"items\":[{\"title\":\"Nope\",\"actions\":[]}]}"), 0u64)
+    match move noaction.finish("/tmp/scripts/run", .Ok(0i32), 0u64) {
+        .Detail { text, metadata, hud } => {
+            assert text == .Some("Missing action for Nope\n\n{\"items\":[{\"title\":\"Nope\",\"actions\":[]}]}\n")
+            assert hud == .None
+        }
+        _ => assert false
+    }
+    // A failed status wins over otherwise-valid JSON.
+    let failed: RunOutput = RunOutput.new(.List, false)
+    failed.append(false, res_raw("{\"items\":[]}"), 0u64)
+    failed.append(true, res_raw("e1"), 1u64)
+    match move failed.finish("/tmp/scripts/run", .Err("boom"), 0u64) {
+        .Detail { text, metadata, hud } => {
+            assert text == .Some("Script failed: boom\n\n{\"items\":[]}\ne1")
+            assert hud == .None
+        }
+        _ => assert false
+    }
+    let changed: RunOutput = RunOutput.new(.List, false)
+    changed.append(false, res_raw("raw"), 0u64)
+    changed.append(true, res_raw("err"), 1u64)
+    match move changed.finish("/tmp/scripts/run", .Err(CHANGED.clone()), 0u64) {
+        .Detail { text, metadata, hud } => {
+            assert text == .Some("Script changed — run it again\n\nraw\nerr")
+            assert hud == .Some(.Hud(CHANGED.clone()))
+        }
+        _ => assert false
+    }
+}

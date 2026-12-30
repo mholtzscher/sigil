@@ -1,0 +1,176 @@
+namespace sigil_scripts
+
+// Mode-specific output state for one script run, mirroring the
+// launch branches in plugins/scripts/src/view.rs and the inline
+// collector in lib.rs. Pure: chunks, statuses, paths, and clock
+// readings are caller-supplied; nothing runs, waits, or draws.
+
+/// Where one run's output goes while it streams. Hud accumulates
+/// stdout only (stderr is dropped, as in Rust); Inline keeps the
+/// first-line bytes; Full keeps the bounded combined tail; List
+/// keeps stdout and stderr apart for its JSON parse and error
+/// detail.
+pub enum RunOutput {
+    Hud(Vec<u8>)
+    Inline(InlineLine)
+    Full(Tail)
+    List { stdout: Vec<u8>, stderr: Vec<u8> }
+}
+
+/// The starting state for a run of `mode`. A manual inline run
+/// goes through the HUD branch like silent/compact; only an
+/// automatic (timer) inline run collects the first line.
+pub fn RunOutput.new(mode: Mode, automatic: bool) -> RunOutput {
+    match mode {
+        .Silent => .Hud([])
+        .Compact => .Hud([])
+        .Inline => if automatic { .Inline(InlineLine.new()) } else { .Hud([]) }
+        .FullOutput => .Full(Tail.new())
+        .List => .List { stdout: [], stderr: [] }
+    }
+}
+
+/// What a finished run produced, by mode.
+pub enum ScriptResult {
+    Hud(Option<sigil_core.launcher.Effect>)
+    InlineSubtitle(str)
+    List(Vec<ListItem>)
+    Detail {
+        text: Option<str>
+        metadata: Vec<sigil_core.launcher.Metadata>
+        hud: Option<sigil_core.launcher.Effect>
+    }
+}
+
+priv fn extend_bytes(mut dst: Vec<u8>, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        dst.push(bytes[i])
+    }
+}
+
+/// Feed one output chunk. Returns whether the caller should wake
+/// the view: only Full can say yes (its Tail 50 ms rule); the
+/// other modes never wake on append.
+pub fn RunOutput.append(mut out: RunOutput, stderr: bool, bytes: [u8], now_ns: u64) -> bool {
+    match move out {
+        .Hud(stdout) => {
+            if !stderr {
+                extend_bytes(mut stdout, bytes)
+            }
+            out = .Hud(stdout)
+            false
+        }
+        .Inline(line) => {
+            if !stderr {
+                line.append(bytes)
+            }
+            out = .Inline(line)
+            false
+        }
+        .Full(tail) => {
+            let woke: bool = tail.append(bytes, now_ns)
+            out = .Full(tail)
+            woke
+        }
+        .List { stdout, stderr: err } => {
+            if stderr {
+                extend_bytes(mut err, bytes)
+            } else {
+                extend_bytes(mut stdout, bytes)
+            }
+            out = .List { stdout: stdout, stderr: err }
+            false
+        }
+    }
+}
+
+/// Incremental fullOutput text since the last snapshot; None
+/// when clean (callers keep the prior text) and for every other
+/// mode.
+pub fn RunOutput.snapshot(mut out: RunOutput) -> Option<str> {
+    match move out {
+        .Hud(stdout) => {
+            out = .Hud(stdout)
+            .None
+        }
+        .Inline(line) => {
+            out = .Inline(line)
+            .None
+        }
+        .Full(tail) => {
+            let text: Option<str> = tail.snapshot()
+            out = .Full(tail)
+            text
+        }
+        .List { stdout, stderr } => {
+            out = .List { stdout: stdout, stderr: stderr }
+            .None
+        }
+    }
+}
+
+/// The plain HUD Rust emits for a Full/List run whose error is
+/// the script-changed or missing-working-directory one. failure
+/// returns those errors verbatim and wraps every other error, so
+/// equality with the raw error identifies exactly the special
+/// cases without repeating their strings.
+priv fn special_hud(status: Result<i32, str>) -> Option<sigil_core.launcher.Effect> {
+    let raw: str = match status {
+        .Err(e) => e.clone()
+        .Ok(_) => return .None
+    }
+    match failure(status) {
+        .Some(text) => if text == raw { .Some(.Hud(text)) } else { .None }
+        .None => .None
+    }
+}
+
+/// Finish a run. `path` is the script path list icons resolve
+/// against. Full: on any error the failure line is appended to
+/// the tail first, then the final snapshot is taken (None when
+/// clean, so prior text stands), with finished metadata and the
+/// special-error HUD when there is one. List: a failed status or
+/// bad JSON becomes a Detail of "{error}\n\n{stdout}\n{stderr}"
+/// (lossy, exact) with finished metadata; valid output, even an
+/// empty item list, is a List.
+pub fn RunOutput.finish(move out: RunOutput, path: str, status: Result<i32, str>, duration_ns: u64) -> ScriptResult {
+    match move out {
+        .Hud(stdout) => .Hud(hud_effect(status, stdout.view_of()))
+        .Inline(line) => .InlineSubtitle(inline_subtitle(status, line.view_of()))
+        .Full(tail) => {
+            if status.is_err() {
+                match failure(status) {
+                    .Some(error) => {
+                        let framed: Vec<u8> = std.bytes.of_str("\n$error")
+                        tail.append(framed, 0u64)
+                    }
+                    .None => {}
+                }
+            }
+            let text: Option<str> = tail.snapshot()
+            .Detail {
+                text: text
+                metadata: finished_metadata(status, duration_ns)
+                hud: special_hud(status)
+            }
+        }
+        .List { stdout, stderr } => {
+            let out_text: str = std.text.from_utf8_lossy(stdout.view_of())
+            let parsed: Result<Vec<ListItem>, str> = match failure(status) {
+                .Some(e) => .Err(e)
+                .None => parse_list(path, out_text)
+            }
+            match parsed {
+                .Ok(items) => .List(items)
+                .Err(e) => {
+                    let err_text: str = std.text.from_utf8_lossy(stderr.view_of())
+                    .Detail {
+                        text: .Some("$e\n\n$out_text\n$err_text")
+                        metadata: finished_metadata(status, duration_ns)
+                        hud: special_hud(status)
+                    }
+                }
+            }
+        }
+    }
+}
