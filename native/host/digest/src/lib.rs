@@ -5,6 +5,12 @@
 //! descriptor itself are untouched, and the path is never reopened.
 //! Returns 32 and writes the digest on success, -1 otherwise (output
 //! untouched). No signing or verification lives here.
+//!
+//! `sigil_sha256_bytes` is the same digest over borrowed in-memory
+//! bytes instead of a descriptor: the input is read through a
+//! raw pointer/length pair and never copied into an owned buffer,
+//! empty input (including a null pointer with length 0) hashes as
+//! the empty string, and exactly 32 bytes are written on success.
 
 use sha2::{Digest, Sha256};
 use std::io;
@@ -91,6 +97,52 @@ pub unsafe extern "C" fn sigil_sha256_fd(
     .unwrap_or(-1)
 }
 
+/// # Safety
+/// `input` must be valid for reads of `len` bytes (null only when
+/// `len == 0`, the allowed empty input), and `out` must be valid
+/// for `cap` writable bytes (null only when `cap < 32`, which fails
+/// without touching it). The input is only borrowed for the hash:
+/// the digest is computed into a local array first, so no reference
+/// to the input is alive while the output slice is created, and no
+/// owned copy of the input is made. On failure `out` is untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sigil_sha256_bytes(
+    input: *const u8,
+    len: u64,
+    out: *mut u8,
+    cap: u64,
+) -> i64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if cap < DIGEST_LEN as u64 || out.is_null() {
+            return -1;
+        }
+        // Both lengths must fit the `isize` limit `from_raw_parts`
+        // requires; an oversize input or output claim is refused
+        // before either pointer is dereferenced.
+        if len > isize::MAX as u64 || cap > isize::MAX as u64 {
+            return -1;
+        }
+        let digest: [u8; DIGEST_LEN] = if len == 0 {
+            Sha256::digest([]).into()
+        } else {
+            if input.is_null() {
+                return -1;
+            }
+            // SAFETY: non-null, `len` fits `isize` and `usize` (checked
+            // above), and the caller guarantees `len` readable bytes.
+            let bytes = unsafe { slice::from_raw_parts(input, len as usize) };
+            Sha256::digest(bytes).into()
+        };
+        // SAFETY: non-null and `cap >= 32` checked above; `bytes`
+        // above is out of scope, so input and output never alias
+        // through live references.
+        let dst = unsafe { slice::from_raw_parts_mut(out, DIGEST_LEN) };
+        dst.copy_from_slice(&digest);
+        DIGEST_LEN as i64
+    }))
+    .unwrap_or(-1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +162,12 @@ mod tests {
         0x15, 0xad,
     ];
 
+    const A_NUL_B: [u8; 32] = [
+        0x59, 0xb2, 0x71, 0xae, 0x1b, 0xbc, 0xb1, 0xd3, 0x1d, 0x41, 0x92, 0x98, 0x17, 0xf4, 0xb1,
+        0x6f, 0xb4, 0x39, 0xeb, 0x4f, 0x31, 0x52, 0x0b, 0x5a, 0xd1, 0xd5, 0xce, 0x98, 0x92, 0x0a,
+        0x71, 0x38,
+    ];
+
     fn temp_file(bytes: &[u8]) -> (File, std::path::PathBuf) {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
@@ -127,6 +185,10 @@ mod tests {
 
     fn call(fd: i32, len: u64, out: &mut [u8]) -> i64 {
         unsafe { sigil_sha256_fd(fd, len, out.as_mut_ptr(), out.len() as u64) }
+    }
+
+    fn call_bytes(input: *const u8, len: u64, out: &mut [u8]) -> i64 {
+        unsafe { sigil_sha256_bytes(input, len, out.as_mut_ptr(), out.len() as u64) }
     }
 
     #[test]
@@ -155,6 +217,56 @@ mod tests {
         assert_eq!(&rest, b"bc");
         drop(file);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn bytes_empty_abc_and_embedded_nul() {
+        // Empty input is permitted, including a null pointer.
+        let mut out = [0xA5u8; 64];
+        assert_eq!(call_bytes(std::ptr::null(), 0, &mut out), 32);
+        assert_eq!(&out[..32], &EMPTY);
+        assert!(out[32..].iter().all(|&b| b == 0xA5));
+
+        let mut out = [0xA5u8; 64];
+        assert_eq!(call_bytes(b"abc".as_ptr(), 3, &mut out), 32);
+        assert_eq!(&out[..32], &ABC);
+        assert!(out[32..].iter().all(|&b| b == 0xA5));
+
+        // An interior NUL is data, not a terminator.
+        let mut out = [0xA5u8; 64];
+        assert_eq!(call_bytes(b"a\0b".as_ptr(), 3, &mut out), 32);
+        assert_eq!(&out[..32], &A_NUL_B);
+        assert!(out[32..].iter().all(|&b| b == 0xA5));
+    }
+
+    #[test]
+    fn bytes_failures_leave_output_untouched() {
+        let mut out = [0xA5u8; 64];
+        // Null input with a nonzero length.
+        assert_eq!(call_bytes(std::ptr::null(), 3, &mut out), -1);
+        // Too-small output capacity.
+        assert_eq!(
+            unsafe { sigil_sha256_bytes(b"abc".as_ptr(), 3, out.as_mut_ptr(), 31) },
+            -1
+        );
+        // Null output with room claimed.
+        assert_eq!(
+            unsafe { sigil_sha256_bytes(b"abc".as_ptr(), 3, std::ptr::null_mut(), 32) },
+            -1
+        );
+        // Input length past `isize::MAX` is refused before any read.
+        assert_eq!(
+            call_bytes(b"abc".as_ptr(), isize::MAX as u64 + 1, &mut out),
+            -1
+        );
+        // Oversize output claim past `isize::MAX` is refused too.
+        assert_eq!(
+            unsafe {
+                sigil_sha256_bytes(b"abc".as_ptr(), 3, out.as_mut_ptr(), isize::MAX as u64 + 1)
+            },
+            -1
+        );
+        assert!(out.iter().all(|&b| b == 0xA5));
     }
 
     #[test]
