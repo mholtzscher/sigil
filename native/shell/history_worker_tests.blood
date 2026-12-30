@@ -1,0 +1,267 @@
+namespace sigil
+
+// Synthetic history worker tests: the real registry_loop in a fork
+// under the counting FakeCaptureWatch and HsFake codec, over a
+// marked TempDir home. No live clipboard or profile is touched.
+
+priv fn hw_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>, move layer_box: std.sync.Shared<std.sync.Mutex<CapwSeen>>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+    provide { FakeCaptureWatch(move layer_box), NoProcesses, NoExplicitText } {
+        registry_loop(rx, reply, false, .None)
+    }
+}
+
+priv fn hw_ack(replies: std.sync.Channel<WorkerReply>) -> Option<(Option<sigil_core.launcher.Host>, bool)> {
+    match worker_recv(replies) {
+        .Some(.SetHistoryDone { ready, failed }) => .Some((ready, failed)),
+        _ => .None
+    }
+}
+
+priv fn hw_done(replies: std.sync.Channel<WorkerReply>) -> Option<(sigil_core.launcher.Host, u64, u64, HistoryResult)> {
+    match worker_recv(replies) {
+        .Some(.HistoryDone { host, frame, generation, result }) => .Some((host, frame, generation, result)),
+        _ => .None
+    }
+}
+
+priv fn hw_result(sink: std.sync.Sink<WorkerRequest>, replies: std.sync.Channel<WorkerReply>, move host: sigil_core.launcher.Host, frame: u64, generation: u64, move action: HistoryAction) -> HistoryResult {
+    pw_send(sink, .History { host: host.clone(), frame: frame, generation: generation, action: action })
+    match hw_done(replies) {
+        .Some((done_host, done_frame, done_generation, result)) => {
+            assert done_host == host
+            assert done_frame == frame
+            assert done_generation == generation
+            result
+        }
+        .None => {
+            assert(false)
+            .Failed(.Sql)
+        }
+    }
+}
+
+priv fn hw_rows(move r: HistoryResult) -> Vec<sigil_clipboard.HistoryRow> {
+    match move r {
+        .Rows(rows) => rows
+        _ => []
+    }
+}
+
+priv fn hw_search_history(sink: std.sync.Sink<WorkerRequest>, replies: std.sync.Channel<WorkerReply>, generation: u64) -> Option<Option<sigil_core.launcher.Host>> {
+    pw_send(sink, .Search { generation: generation, query: "", on_show: false })
+    match worker_recv(replies) {
+        .Some(.Results { history, .. }) => .Some(history),
+        _ => .None
+    }
+}
+
+test "history FIFO: enable publishes and readies, capture reads once, snapshot/detail/toggle work" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-worker-main")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        hs_mark_home(home)?
+        std.sys.Env.Test.set("HOME", home)
+        let (box, layer_box) = capw_setup()
+        let (requests, request_sink, replies, reply_sink) = pw_channels()
+        scope {
+            let worker = fork { hw_loop(requests, reply_sink, layer_box.share()) }
+            capw_set(box, 7u64, "com.example.app", .Some(capw_clip("hello")), false)
+            pw_send(request_sink, .ClipboardChanged { revision: 7u64, source: .Some("com.example.app") })
+            assert hw_search_history(request_sink, replies, 1u64) == .Some(.None)
+            assert capw_calls(box).2 == 0u64
+            pw_send(request_sink, .SetHistory { settings: .Some(hs_settings()) })
+            let ack1 = hw_ack(replies)
+            let .Some((ready1, failed1)) = ack1 else { assert false; return }
+            assert !failed1
+            let .Some(host1) = ready1 else { assert false; return }
+            assert worker_no_extra(replies)
+            assert hw_search_history(request_sink, replies, 2u64) == .Some(.Some(host1.clone()))
+            pw_send(request_sink, .ClipboardChanged { revision: 7u64, source: .Some("com.example.app") })
+            let _barrier1 = hw_search_history(request_sink, replies, 3u64)
+            assert capw_calls(box).2 == 1u64
+            let rows = hw_rows(hw_result(request_sink, replies, host1.clone(), 10u64, 1u64, .Snapshot))
+            assert rows.len() == 1u64
+            let r1 = sigil_clipboard.HistoryRow.identity(rows[0u64])
+            match hw_result(request_sink, replies, host1.clone(), 11u64, 1u64, .Detail(r1.clone())) {
+                .Detail { detail, .. } => assert detail.markdown == "hello"
+                .Failed(_) => assert(false)
+                _ => assert(false)
+            }
+            match hw_result(request_sink, replies, host1.clone(), 12u64, 1u64, .Message(r1.clone())) {
+                .Message(t) => assert t == "hello"
+                .Failed(_) => assert(false)
+                _ => assert(false)
+            }
+            match hw_result(request_sink, replies, host1.clone(), 13u64, 1u64, .Toggle) {
+                .Toggled(on) => assert on
+                .Failed(_) => assert(false)
+                _ => assert(false)
+            }
+            capw_set(box, 8u64, "com.example.app", .Some(capw_clip("secret-temp")), false)
+            pw_send(request_sink, .ClipboardChanged { revision: 8u64, source: .Some("com.example.app") })
+            let _barrier2 = hw_search_history(request_sink, replies, 4u64)
+            assert capw_calls(box).2 == 2u64
+            let rows2 = hw_rows(hw_result(request_sink, replies, host1.clone(), 14u64, 1u64, .Snapshot))
+            assert rows2.len() == 2u64
+            let temp_ref = sigil_clipboard.HistoryRow.identity(rows2[0u64])
+            match hw_result(request_sink, replies, host1.clone(), 15u64, 1u64, .Copy(temp_ref.clone())) {
+                .Copy(c) => assert c.text == .Some("secret-temp")
+                .Failed(_) => assert(false)
+                _ => assert(false)
+            }
+            match hw_result(request_sink, replies, host1.clone(), 16u64, 1u64, .Toggle) {
+                .Toggled(on) => assert !on
+                .Failed(_) => assert(false)
+                _ => assert(false)
+            }
+            let rows3 = hw_rows(hw_result(request_sink, replies, host1.clone(), 17u64, 1u64, .Snapshot))
+            assert rows3.len() == 1u64
+            pw_send(request_sink, .Stop)
+            std.tasks.Task.join_ok(move worker)
+            pw_close(move request_sink, move requests, move reply_sink, move replies)
+            std.sync.Shared.release_mutex(move layer_box)
+        }
+        std.sync.Shared.release_mutex(move box)
+    }
+}
+
+test "disabled and stale hosts never read or mutate; re-enable reopens persisted history" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-worker-stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        hs_mark_home(home)?
+        std.sys.Env.Test.set("HOME", home)
+        let (box, layer_box) = capw_setup()
+        let (requests, request_sink, replies, reply_sink) = pw_channels()
+        scope {
+            let worker = fork { hw_loop(requests, reply_sink, layer_box.share()) }
+            capw_set(box, 7u64, "com.example.app", .Some(capw_clip("hello")), false)
+            pw_send(request_sink, .SetHistory { settings: .Some(hs_settings()) })
+            let ack1 = hw_ack(replies)
+            let .Some((ready1, failed1)) = ack1 else { assert false; return }
+            assert !failed1
+            let .Some(host1) = ready1 else { assert false; return }
+            pw_send(request_sink, .ClipboardChanged { revision: 7u64, source: .Some("com.example.app") })
+            let _barrier3 = hw_search_history(request_sink, replies, 1u64)
+            assert capw_calls(box).2 == 1u64
+            pw_send(request_sink, .SetHistory { settings: .None })
+            let ack2 = hw_ack(replies)
+            let .Some((ready2, failed2)) = ack2 else { assert false; return }
+            assert ready2.is_none()
+            assert !failed2
+            capw_set(box, 8u64, "com.example.app", .Some(capw_clip("after-disable")), false)
+            pw_send(request_sink, .ClipboardChanged { revision: 8u64, source: .Some("com.example.app") })
+            let _barrier4 = hw_search_history(request_sink, replies, 2u64)
+            assert capw_calls(box).2 == 1u64
+            match hw_result(request_sink, replies, host1.clone(), 20u64, 1u64, .Snapshot) {
+                .Failed(e) => assert e == .Refused
+                _ => assert(false)
+            }
+            pw_send(request_sink, .SetHistory { settings: .Some(hs_settings()) })
+            let ack3 = hw_ack(replies)
+            let .Some((ready3, failed3)) = ack3 else { assert false; return }
+            assert !failed3
+            let .Some(host2) = ready3 else { assert false; return }
+            assert host2 != host1
+            match hw_result(request_sink, replies, host1.clone(), 21u64, 1u64, .Snapshot) {
+                .Failed(e) => assert e == .Refused
+                _ => assert(false)
+            }
+            let rows = hw_rows(hw_result(request_sink, replies, host2.clone(), 22u64, 1u64, .Snapshot))
+            assert rows.len() == 1u64
+            assert sigil_clipboard.HistoryRow.identity(rows[0u64]).id == "1"
+            pw_send(request_sink, .Stop)
+            std.tasks.Task.join_ok(move worker)
+            pw_close(move request_sink, move requests, move reply_sink, move replies)
+            std.sync.Shared.release_mutex(move layer_box)
+        }
+        std.sync.Shared.release_mutex(move box)
+    }
+}
+
+test "failed enable at the worker never saves and recovers after the fault clears" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-worker-sticky")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        hs_mark_home(home)?
+        std.sys.Env.Test.set("HOME", home)
+        let dir = match profile_dir() {
+            .Some(d) => d
+            .None => {
+                assert(false)
+                ""
+            }
+        }
+        let dbpath = std.path.join(std.path.join(dir, "clipboard"), "history.sqlite3")
+        let (box, layer_box) = capw_setup()
+        let (requests, request_sink, replies, reply_sink) = pw_channels()
+        scope {
+            let worker = fork { hw_loop(requests, reply_sink, layer_box.share()) }
+            pw_send(request_sink, .SetHistory { settings: .Some(hs_settings()) })
+            let ack1 = hw_ack(replies)
+            let .Some((ready1, failed1)) = ack1 else { assert false; return }
+            assert !failed1
+            let .Some(host1) = ready1 else { assert false; return }
+            let db = match try sigil_clipboard.Conn.open(dbpath) {
+                .Ok(d) => d
+                .Err(_) => {
+                    assert(false)
+                    return
+                }
+            }
+            defer sigil_clipboard.Conn.close(move db)
+            match move sigil_clipboard.Conn.exec_one(db, "CREATE TRIGGER corrupt_settings AFTER UPDATE OF incognito ON settings BEGIN UPDATE settings SET incognito=9; END") {
+                .Ok(()) => {}
+                .Err(_) => assert(false)
+            }
+            match hw_result(request_sink, replies, host1.clone(), 30u64, 1u64, .Toggle) {
+                .Failed(e) => assert e == .Sql
+                _ => assert(false)
+            }
+            capw_set(box, 7u64, "com.example.app", .Some(capw_clip("must-not-save")), false)
+            pw_send(request_sink, .ClipboardChanged { revision: 7u64, source: .Some("com.example.app") })
+            let rows = hw_rows(hw_result(request_sink, replies, host1.clone(), 31u64, 1u64, .Snapshot))
+            assert rows.len() == 1u64
+            assert sigil_clipboard.HistoryRow.identity(rows[0u64]).id.starts_with("i")
+            // Explicit disable while the fault persists: the flush
+            // fails, but the sticky private intent must survive.
+            pw_send(request_sink, .SetHistory { settings: .None })
+            let ack2 = hw_ack(replies)
+            let .Some((ready2, failed2)) = ack2 else { assert false; return }
+            assert ready2.is_none()
+            assert failed2
+            // Retry while the fault persists: still a failed ack,
+            // and the intent must survive this failure too.
+            pw_send(request_sink, .SetHistory { settings: .Some(hs_settings()) })
+            let ack3 = hw_ack(replies)
+            let .Some((ready3, failed3)) = ack3 else { assert false; return }
+            assert ready3.is_none()
+            assert failed3
+            match move sigil_clipboard.Conn.exec_one(db, "DROP TRIGGER corrupt_settings") {
+                .Ok(()) => {}
+                .Err(_) => assert(false)
+            }
+            pw_send(request_sink, .SetHistory { settings: .Some(hs_settings()) })
+            let ack4 = hw_ack(replies)
+            let .Some((ready4, failed4)) = ack4 else { assert false; return }
+            assert !failed4
+            let .Some(host4) = ready4 else { assert false; return }
+            capw_set(box, 9u64, "com.example.app", .Some(capw_clip("after-recovery")), false)
+            pw_send(request_sink, .ClipboardChanged { revision: 9u64, source: .Some("com.example.app") })
+            let _barrier5 = hw_search_history(request_sink, replies, 33u64)
+            let rows2 = hw_rows(hw_result(request_sink, replies, host4.clone(), 34u64, 1u64, .Snapshot))
+            assert rows2.len() == 1u64
+            let recovered_id = sigil_clipboard.HistoryRow.identity(rows2[0u64]).id.clone()
+            assert recovered_id.starts_with("i")
+            assert recovered_id != "1"
+            pw_send(request_sink, .Stop)
+            std.tasks.Task.join_ok(move worker)
+            pw_close(move request_sink, move requests, move reply_sink, move replies)
+            std.sync.Shared.release_mutex(move layer_box)
+        }
+        std.sync.Shared.release_mutex(move box)
+    }
+}

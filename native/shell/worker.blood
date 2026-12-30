@@ -18,6 +18,8 @@ priv enum WorkerRequest {
     SetScripts { enabled: bool, restart: bool }
     PublishScripts { host: sigil_core.launcher.Host, items: Vec<sigil_core.launcher.Item> }
     SetDevtools { settings: Option<sigil_devtools.Settings> }
+    SetHistory { settings: Option<sigil_clipboard.Settings> }
+    History { host: sigil_core.launcher.Host, frame: u64, generation: u64, action: HistoryAction }
     DevtoolsRead { host: sigil_core.launcher.Host, frame: u64, ticket: u64, clipboard_revision: u64 }
     SetEmoji { tone: Option<sigil_emoji.SkinTone>, assets: str }
     PanelShown
@@ -34,7 +36,7 @@ priv enum WorkerRequest {
 }
 
 priv enum WorkerReply {
-    Results { generation: u64, hits: Vec<sigil_core.launcher.Hit>, refresh_pending: bool, apps: Option<sigil_core.launcher.Host>, quicklinks: Option<(sigil_core.launcher.Host, u64)>, scripts: Option<sigil_core.launcher.Host>, devtools: Option<sigil_core.launcher.Host> }
+    Results { generation: u64, hits: Vec<sigil_core.launcher.Hit>, refresh_pending: bool, apps: Option<sigil_core.launcher.Host>, quicklinks: Option<(sigil_core.launcher.Host, u64)>, scripts: Option<sigil_core.launcher.Host>, devtools: Option<sigil_core.launcher.Host>, history: Option<sigil_core.launcher.Host> }
     CatalogChanged
     SetAppsDone { retired: Option<sigil_core.launcher.Host>, failed: bool }
     SetProviderDone { provider: ProviderId, ready: Option<sigil_core.launcher.Host>, failed: bool }
@@ -46,6 +48,8 @@ priv enum WorkerReply {
     QuicklinksReadDone { host: sigil_core.launcher.Host, generation: u64, text: Option<str> }
     SetScriptsDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
     SetDevtoolsDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
+    SetHistoryDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
+    HistoryDone { host: sigil_core.launcher.Host, frame: u64, generation: u64, result: HistoryResult }
     DevtoolsReadDone { host: sigil_core.launcher.Host, frame: u64, ticket: u64, text: Option<str> }
     SetEmojiDone { session: Option<EmojiSession>, failed: bool }
     PanelShownDone { recipients: Vec<sigil_core.launcher.Host> }
@@ -283,7 +287,8 @@ priv fn emoji_suggestions(reg: sigil_core.launcher.Registry, host: sigil_core.la
     }
 }
 
-priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>, apps_enabled: bool, move file: Option<sigil_store.ConfigFile>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_core.launcher.Nucleo, sigil_host.Capture, ProcessAccess, sigil_host.ExplicitText, sigil_quicklinks.Jiff } {
+priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>, apps_enabled: bool, move file: Option<sigil_store.ConfigFile>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_core.launcher.Nucleo, sigil_host.Capture, ProcessAccess, sigil_host.ExplicitText, sigil_quicklinks.Jiff, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+    provide { ClipboardCodec.Live } {
     // Quicklinks session share for config commits (None when the
     // caller has no usable session file); released after the
     // loop exits below.
@@ -331,6 +336,9 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
     // replaces it with the configured manifest and publishes
     // the UUID items on the exact new host in the same turn.
     let _devtools_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_devtools.manifest(sigil_devtools.Settings.default()), false)
+    // Clipboard history's inert slot: enabled only by SetHistory,
+    // which replaces it after a successful store open.
+    let _history_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_clipboard.manifest(), false)
     let login_state: LoginState = .Unsupported
     worker_publish(mut reg, sigil_host, sigil_items(streamer, login_state))
     match sigil_host {
@@ -368,6 +376,10 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
         }
         .None => .None
     }
+    // The single HistoryStore session lives here on the worker
+    // thread; disabled until SetHistory opens it. Closed after
+    // the loop below on every shutdown path.
+    let history_session: HistorySession = HistorySession.new(sigil_clipboard.Settings.default())
     let save_failed: bool = false
     let done: bool = false
     while !done {
@@ -384,12 +396,9 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                 save_failed = rec_stepped.1
             }
             .ClipboardChanged { revision, source } => {
-                // Silent in FIFO order: dispatch to Ready Clipboard
-                // subscribers in the owned Registry and never ack,
-                // so a following Search keeps its reply count.
-                // dispatch_capture refuses before any capture read
-                // unless a Ready subscriber is registered.
-                let _recipients: Vec<sigil_core.launcher.Host> = dispatch_capture(mut reg, revision, source)
+                // Silent in FIFO order, never acked; the helper
+                // guards the exact Ready host before any read.
+                history_on_clip_change(mut history_session, mut reg, revision, source, wall_secs().to_i64())
             }
             .SetStreamer { on } => {
                 // Republish the sigil slot with the flipped toggle.
@@ -584,6 +593,36 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                     .None => {}
                 }
             }
+            .SetHistory { settings } => {
+                // Exactly one ack per request. history_set replaces
+                // the registration, reconfigures the session store,
+                // publishes the toggle, and readies only on success;
+                // failure neutralizes the registration disabled.
+                let ready_failed: (Option<sigil_core.launcher.Host>, bool) = history_set(mut history_session, mut reg, move settings, wall_secs().to_i64())
+                match reply.send(.SetHistoryDone { ready: ready_failed.0, failed: ready_failed.1 }) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        done = true
+                    }
+                }
+            }
+            .History { host, frame, generation, action } => {
+                // Exactly one ack per call, FIFO ordered. The
+                // session guard inside history_action refuses
+                // stale hosts before any read or mutation.
+                let result: HistoryResult = history_action(mut history_session, mut reg, host, move action, wall_secs().to_i64())
+                match reply.send(.HistoryDone { host: host, frame: frame, generation: generation, result: result }) {
+                    .Ok(()) => {}
+                    .Err(std.sync.SendError.Full { item }) => {
+                        qo_wipe_reply(move item)
+                        done = true
+                    }
+                    .Err(std.sync.SendError.Closed { item }) => {
+                        qo_wipe_reply(move item)
+                        done = true
+                    }
+                }
+            }
             .SetDevtools { settings } => {
                 // Exactly one ack per request, for no-op,
                 // restart, and failure alike: ready carries
@@ -704,6 +743,7 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                 // queue the event inside the Registry. Exactly
                 // one counted ack per show request.
                 let recipients: Vec<sigil_core.launcher.Host> = sigil_core.launcher.Registry.dispatch(mut reg, .PanelShown)
+                history_on_panel_shown(mut history_session, mut reg, wall_secs().to_i64())
                 match reply.send(.PanelShownDone { recipients: recipients }) {
                     .Ok(()) => {}
                     .Err(_) => {
@@ -852,7 +892,7 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                     }
                     .None => .None
                 }
-                match reply.send(.Results { generation: generation, hits: move hits, refresh_pending: due, apps: sigil_core.launcher.Registry.ready_host(reg, "apps"), quicklinks: quicklinks_id, scripts: sigil_core.launcher.Registry.ready_host(reg, sigil_scripts.ID), devtools: sigil_core.launcher.Registry.ready_host(reg, sigil_devtools.ID) }) {
+                match reply.send(.Results { generation: generation, hits: move hits, refresh_pending: due, apps: sigil_core.launcher.Registry.ready_host(reg, "apps"), quicklinks: quicklinks_id, scripts: sigil_core.launcher.Registry.ready_host(reg, sigil_scripts.ID), devtools: sigil_core.launcher.Registry.ready_host(reg, sigil_devtools.ID), history: sigil_core.launcher.Registry.ready_host(reg, "clipboard") }) {
                     .Ok(()) => {}
                     .Err(_) => {
                         done = true
@@ -872,6 +912,7 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
         }
     }
     release_session_config(move quicklinks_file)
+    let _history_closed: Result<(), sigil_clipboard.HistoryError> = HistorySession.close(move history_session)
     match move emoji_pending_recent {
         .Some(names) => {
             let _saved: bool = save_emoji_recent(names)
@@ -889,5 +930,6 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
             sigil_store.History.release(move h)
         }
         .None => {}
+    }
     }
 }
