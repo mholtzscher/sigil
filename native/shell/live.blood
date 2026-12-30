@@ -499,7 +499,7 @@ priv fn pop_originating(mut s: Panel, frame_id: u64) -> (bool, Option<sigil_core
     (true, refresh)
 }
 
-priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, sigil_processes.Probe, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
+priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, sigil_processes.Probe, sigil_quicklinks.Jiff, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
     let preview_installed: bool = sigil_host.Desktop.preview_install()
     let _watched: bool = sigil_host.Desktop.watch_launch()
     let r = ui.app.Runner.open<WinId, Msg>()
@@ -587,7 +587,21 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
         let saw_focus: bool = false
         let desktop_apps_host: Option<sigil_core.launcher.Host> = .None
-        let worker = fork { provide { sigil_host.Capture.Live, ProcessAccess.Live } { registry_loop(requests, reply_sink, apps_enabled) } }
+        // The registry worker's Quicklinks session share, handed
+        // over the same one-shot pattern as the credential worker
+        // below and released by the loop after it exits.
+        let quicklinks_handoff: std.sync.Channel<Option<sigil_store.ConfigFile>> = std.sync.Channel.unbounded()
+        let quicklinks_handoff_sink: std.sync.Sink<Option<sigil_store.ConfigFile>> = quicklinks_handoff.sink()
+        let ql_initial: Option<sigil_store.ConfigFile> = credential_shared_file(session_file)
+        match quicklinks_handoff_sink.send(move ql_initial) {
+            .Ok(()) => {}
+            .Err(std.sync.SendError.Full { item }) => release_session_config(move item)
+            .Err(std.sync.SendError.Closed { item }) => release_session_config(move item)
+        }
+        let worker = fork { provide { sigil_host.Capture.Live, ProcessAccess.Live } {
+            let initial: Option<sigil_store.ConfigFile> = try { quicklinks_handoff.recv()? } catch { std.sync.ChannelClosed {} => .None }
+            registry_loop(requests, reply_sink, apps_enabled, move initial)
+        } }
         let preview_jobs: std.sync.Channel<PreviewJob> = std.sync.Channel.new(1u64)
         let preview_job_sink: std.sync.Sink<PreviewJob> = preview_jobs.sink()
         let preview_results: std.sync.Channel<PreviewResult> = std.sync.Channel.new(1u64)
@@ -816,7 +830,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     .Ok(reply) => {
                         changed = true
                         match move reply {
-                            .Results { generation, hits, refresh_pending, apps } => {
+                            .Results { generation, hits, refresh_pending, apps, .. } => {
                                 reply_received(mut panel)
                                 if refresh_pending {
                                     panel.expected_replies += 1u64
@@ -879,6 +893,12 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                 if process_apply_done(mut panel, mut r, host, move result) {
                                     changed = true
                                 }
+                            }
+                            .SetQuicklinksDone { .. } => {
+                                reply_received(mut panel)
+                            }
+                            .QuicklinksCommitDone { .. } => {
+                                reply_received(mut panel)
                             }
                             .SetEmojiDone { session, failed } => {
                                 let (emoji_installed, emoji_settings) = apply_emoji_ack(mut panel, mut r, move session, failed)
@@ -1424,6 +1444,8 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.sync.Channel.release(move credential_replies)
         std.sync.Sink.release(move credential_handoff_sink)
         std.sync.Channel.close_drain(move credential_handoff, { move item => release_session_config(move item) })
+        std.sync.Sink.release(move quicklinks_handoff_sink)
+        std.sync.Channel.close_drain(move quicklinks_handoff, { move item => release_session_config(move item) })
         std.sync.Sink.release(move gif_job_sink)
         std.sync.Channel.release(move gif_jobs)
         std.sync.Sink.release(move gif_completion_sink)

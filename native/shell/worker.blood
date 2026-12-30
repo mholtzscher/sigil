@@ -12,6 +12,8 @@ priv enum WorkerRequest {
     SetCalendar { enabled: bool }
     SetProcesses { enabled: bool }
     Processes { host: sigil_core.launcher.Host, job: ProcessJob }
+    SetQuicklinks { links: Option<Vec<sigil_quicklinks.LinkSpec>> }
+    QuicklinksCommit { host: sigil_core.launcher.Host, revision: u64, frame: u64, change: LinkMutation }
     SetEmoji { tone: Option<sigil_emoji.SkinTone>, assets: str }
     PanelShown
     GithubLoad { host: sigil_core.launcher.Host }
@@ -27,13 +29,15 @@ priv enum WorkerRequest {
 }
 
 priv enum WorkerReply {
-    Results { generation: u64, hits: Vec<sigil_core.launcher.Hit>, refresh_pending: bool, apps: Option<sigil_core.launcher.Host> }
+    Results { generation: u64, hits: Vec<sigil_core.launcher.Hit>, refresh_pending: bool, apps: Option<sigil_core.launcher.Host>, quicklinks: Option<(sigil_core.launcher.Host, u64)> }
     CatalogChanged
     SetAppsDone { retired: Option<sigil_core.launcher.Host>, failed: bool }
     SetProviderDone { provider: ProviderId, ready: Option<sigil_core.launcher.Host>, failed: bool }
     SetCalendarDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
     SetProcessesDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
     ProcessesDone { host: sigil_core.launcher.Host, result: ProcessResult }
+    SetQuicklinksDone { session: Option<QuicklinksSession>, failed: bool }
+    QuicklinksCommitDone { host: sigil_core.launcher.Host, frame: u64, result: Result<sigil_quicklinks.Catalog, str> }
     SetEmojiDone { session: Option<EmojiSession>, failed: bool }
     PanelShownDone { recipients: Vec<sigil_core.launcher.Host> }
     GithubLoaded { host: sigil_core.launcher.Host, snapshot: Option<sigil_github.Snapshot>, recent: Vec<str> }
@@ -266,7 +270,11 @@ priv fn emoji_suggestions(reg: sigil_core.launcher.Registry, host: sigil_core.la
     }
 }
 
-priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>, apps_enabled: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_core.launcher.Nucleo, sigil_host.Capture, ProcessAccess } {
+priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>, apps_enabled: bool, move file: Option<sigil_store.ConfigFile>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_core.launcher.Nucleo, sigil_host.Capture, ProcessAccess, sigil_quicklinks.Jiff } {
+    // Quicklinks session share for config commits (None when the
+    // caller has no usable session file); released after the
+    // loop exits below.
+    let quicklinks_file: Option<sigil_store.ConfigFile> = move file
     let streamer: bool = read_streamer()
     let scanned_at: u64 = std.sys.Clock.now()
     // The single Registry owner lives here: apps (only when enabled,
@@ -300,6 +308,9 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
     // Processes' inert slot: enabled only by SetProcesses, so no
     // process access runs until its exact Ready host exists.
     let _processes_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_processes.manifest(), false)
+    // Quicklinks' inert slot: enabled only by a successful
+    // SetQuicklinks session install.
+    let _quicklinks_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_quicklinks.manifest(), false)
     let login_state: LoginState = .Unsupported
     worker_publish(mut reg, sigil_host, sigil_items(streamer, login_state))
     match sigil_host {
@@ -319,6 +330,7 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
     }
     // Emoji worker state: the indexed catalog (the Registry's
     // Ready host gates it) and the latest unsaved recent snapshot.
+    let quicklinks_session: Option<QuicklinksSession> = .None
     let emoji_cat: Option<sigil_emoji.Catalog> = .None
     let emoji_pending_recent: Option<Vec<str>> = .None
     let catalog: Vec<sigil_core.launcher.Item> = []
@@ -451,6 +463,46 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                 // foreign host is one Stale ack and no service call.
                 let result: ProcessResult = process_job_result(reg, host, job)
                 match reply.send(.ProcessesDone { host: host, result: result }) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        done = true
+                    }
+                }
+            }
+            .SetQuicklinks { links } => {
+                // Exactly one ack per request: set_quicklinks owns
+                // install/preserve/disable (true on success,
+                // including disable); the session copy rides only
+                // on success, a refused replacement keeps the
+                // worker session and acks failed with None.
+                let ok: bool = set_quicklinks(mut reg, mut quicklinks_session, quicklinks_file, move links)
+                let session: Option<QuicklinksSession> = if ok {
+                    match quicklinks_session {
+                        .Some(s) => .Some(s.clone())
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                match reply.send(.SetQuicklinksDone { session: session, failed: !ok }) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        done = true
+                    }
+                }
+            }
+            .QuicklinksCommit { host, revision, frame, change } => {
+                // Always one ack: commit_quicklink gates on the
+                // exact session host + revision before any write;
+                // the catalog copy rides only on success.
+                let result: Result<sigil_quicklinks.Catalog, str> = match commit_quicklink(mut reg, mut quicklinks_session, quicklinks_file, host, revision, change) {
+                    .Ok(()) => match quicklinks_session {
+                        .Some(s) => .Ok(s.catalog.clone())
+                        .None => .Err(QUICKLINKS_STALE)
+                    }
+                    .Err(e) => .Err(e)
+                }
+                match reply.send(.QuicklinksCommitDone { host: host, frame: frame, result: result }) {
                     .Ok(()) => {}
                     .Err(_) => {
                         done = true
@@ -664,10 +716,20 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                     }
                     .None => {}
                 }
+                let quicklinks_accepted: Vec<sigil_core.launcher.Item> = quicklinks_suggestions(reg, quicklinks_session, parsed_query)
+                provider_suggestions.append_move(move quicklinks_accepted)
                 let stepped3: (Option<sigil_store.History>, Vec<sigil_core.launcher.Hit>) = rank_with_hist(move hist, catalog.view_of(), provider_suggestions.view_of(), query, wall_secs())
                 hist = stepped3.0
                 let hits: Vec<sigil_core.launcher.Hit> = stepped3.1
-                match reply.send(.Results { generation: generation, hits: move hits, refresh_pending: due, apps: sigil_core.launcher.Registry.ready_host(reg, "apps") }) {
+                let quicklinks_id: Option<(sigil_core.launcher.Host, u64)> = match quicklinks_session {
+                    .Some(s) => if sigil_core.launcher.Registry.is_ready(reg, s.host) {
+                        .Some((s.host.clone(), s.catalog.revision))
+                    } else {
+                        .None
+                    }
+                    .None => .None
+                }
+                match reply.send(.Results { generation: generation, hits: move hits, refresh_pending: due, apps: sigil_core.launcher.Registry.ready_host(reg, "apps"), quicklinks: quicklinks_id }) {
                     .Ok(()) => {}
                     .Err(_) => {
                         done = true
@@ -686,6 +748,7 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
             }
         }
     }
+    release_session_config(move quicklinks_file)
     match move emoji_pending_recent {
         .Some(names) => {
             let _saved: bool = save_emoji_recent(names)
