@@ -7,7 +7,8 @@ namespace sigil
 // sections are preserved raw in sections for the schema consumers that own
 // their fields; only the enable switches, calendar reminder, clipboard
 // shape, switch-only plugins, updates and appearance are read here;
-// [plugins.github] is additionally decoded into typed settings below.
+// [plugins.github], [plugins.aws] and [plugins.gif] are additionally
+// decoded into typed settings below.
 
 pub struct UpdateSettings {
     pub channel: str
@@ -72,29 +73,48 @@ pub fn Config.enabled(c: Config, id: str) -> bool {
     !c.disabled.contains(id)
 }
 
-/// GitHub settings decoded on demand from the raw section in
-/// sections (no typed copy stored): default when absent, decoded
+/// Typed provider settings decoded on demand from the raw section
+/// in sections (no typed copy stored): default when absent, decoded
 /// when valid, .None only when broken. Callers gate on the enable
-/// switch with enabled(c, "github").
-pub fn Config.github_settings(c: Config) -> Option<sigil_github.Settings> {
-    if c.section_errors.lookup("github").is_some() {
+/// switch with enabled(c, id). Absent yields an empty entry list,
+/// whose from_values result is each plugin's default.
+priv fn Config.section_entries(c: Config, id: str) -> Option<Vec<toml.Entry>> {
+    if c.section_errors.lookup(id).is_some() {
         return .None
     }
-    match c.sections.get_cloned("github") {
-        .Some(v) => match table_entries(move v) {
-            .Some(es) => github_decode_entries(es)
-            .None => .None
-        }
-        .None => .Some(sigil_github.Settings.default())
+    match c.sections.get_cloned(id) {
+        .Some(v) => table_entries(move v)
+        .None => .Some([])
     }
 }
 
-// Decode one raw GitHub section through the plugin schema: entries
-// convert with sigil_store.from_toml_value (unconvertible values fail),
-// then Settings.from_values validates against settings_schema(). The
-// validation error is discarded here, never echoed or logged, so a bad
-// token cannot leak into a message.
-priv fn github_decode_entries(entries: [toml.Entry]) -> Option<sigil_github.Settings> {
+pub fn Config.github_settings(c: Config) -> Option<sigil_github.Settings> {
+    match c.section_entries("github") {
+        .Some(es) => github_decode_entries(es)
+        .None => .None
+    }
+}
+
+pub fn Config.aws_settings(c: Config) -> Option<sigil_aws.Settings> {
+    match c.section_entries("aws") {
+        .Some(es) => aws_decode_entries(es)
+        .None => .None
+    }
+}
+
+pub fn Config.gif_settings(c: Config) -> Option<sigil_gif.Settings> {
+    match c.section_entries("gif") {
+        .Some(es) => gif_decode_entries(es).ok()
+        .None => .None
+    }
+}
+
+// The one TOML-entries to setting-values conversion shared by the
+// typed plugin sections: sigil_store.from_toml_value per entry
+// (unconvertible values fail). Each plugin then validates through
+// its own Settings.from_values against its schema; callers discard
+// validation errors, never echoing them, so bad secrets cannot leak.
+priv fn entry_values(entries: [toml.Entry]) -> Option<Map<str, sigil_core.settings.SettingValue>> {
     let values: Map<str, sigil_core.settings.SettingValue> = Map.new<str, sigil_core.settings.SettingValue>()
     for en in entries {
         match sigil_store.from_toml_value(en.value.clone()) {
@@ -102,9 +122,35 @@ priv fn github_decode_entries(entries: [toml.Entry]) -> Option<sigil_github.Sett
             .None => return .None
         }
     }
-    match sigil_github.Settings.from_values(values) {
-        .Ok(s) => .Some(s)
-        .Err(_) => .None
+    .Some(values)
+}
+
+priv fn github_decode_entries(entries: [toml.Entry]) -> Option<sigil_github.Settings> {
+    match entry_values(entries) {
+        .Some(values) => match sigil_github.Settings.from_values(values) {
+            .Ok(s) => .Some(s)
+            .Err(_) => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn aws_decode_entries(entries: [toml.Entry]) -> Option<sigil_aws.Settings> {
+    match entry_values(entries) {
+        .Some(values) => match sigil_aws.Settings.from_values(values) {
+            .Ok(s) => .Some(s)
+            .Err(_) => .None
+        }
+        .None => .None
+    }
+}
+
+// Result (not Option) so apply_provider can replicate the Rust locale
+// passthrough message; the error strings never echo values.
+priv fn gif_decode_entries(entries: [toml.Entry]) -> Result<sigil_gif.Settings, str> {
+    match entry_values(entries) {
+        .Some(values) => sigil_gif.Settings.from_values(values)
+        .None => .Err("Wrong value type for this setting")
     }
 }
 
@@ -317,8 +363,8 @@ priv fn Config.apply_plugins(mut c: Config, move v: toml.Value) {
             c.apply_switch_only(id, move settings)
         } else if id == "clipboard" {
             c.apply_clipboard(move settings)
-        } else if id == "github" {
-            c.apply_github(move settings)
+        } else if id == "github" || id == "aws" || id == "gif" {
+            c.apply_provider(id, move settings)
         } else if is_plugin_id(id) {
             if is_table(settings) {
                 c.sections.insert(id.clone(), move settings)
@@ -395,25 +441,43 @@ priv fn Config.apply_calendar(mut c: Config, move settings: toml.Value) {
     }
 }
 
-// GitHub decodes through its plugin schema at load: a broken section
-// disables GitHub only and records the fixed Rust marker message (no
-// values echoed), as with Apps, while the raw section stays preserved
-// in sections so intact values survive valid edits and the section
-// remains repairable. Siblings are never touched.
-priv fn Config.apply_github(mut c: Config, move settings: toml.Value) {
+// Typed provider sections decode through their plugin schemas at
+// load: a broken section disables that plugin only and records the
+// fixed Rust marker (no values echoed), as with Apps, while the raw
+// section stays preserved in sections so intact values survive
+// valid edits and the section remains repairable.
+priv fn Config.apply_provider(mut c: Config, id: str, move settings: toml.Value) {
     match table_entries(settings.clone()) {
         .None => {
-            c.section_error("github", "[plugins.github] disabled: expected a table")
-            let _ = c.disabled.insert("github")
+            c.section_error(id, "[plugins.$id] disabled: expected a table")
+            let _ = c.disabled.insert(id.clone())
         }
         .Some(es) => {
-            c.sections.insert("github", move settings)
-            match github_decode_entries(es) {
-                .Some(_) => {}
-                .None => {
-                    c.section_error("github", "[plugins.github] disabled: Invalid GitHub settings. Check the token, organizations and refresh interval.")
-                    let _ = c.disabled.insert("github")
+            c.sections.insert(id.clone(), move settings)
+            let message: Option<str> = match id {
+                "github" => match github_decode_entries(es) {
+                    .Some(_) => .None
+                    .None => .Some("[plugins.github] disabled: Invalid GitHub settings. Check the token, organizations and refresh interval.")
                 }
+                "aws" => match aws_decode_entries(es) {
+                    .Some(_) => .None
+                    .None => .Some("[plugins.aws] disabled: Invalid AWS settings. Check the start URL and region.")
+                }
+                _ => match gif_decode_entries(es) {
+                    .Ok(_) => .None
+                    .Err(e) => .Some(if e == "Enter two ASCII letters for the locale or leave it empty." {
+                        "[plugins.gif] disabled: expected an ISO alpha-2 locale (two ASCII letters)"
+                    } else {
+                        "[plugins.gif] disabled: Invalid GIF settings. Check the key, content filter and cache size."
+                    })
+                }
+            }
+            match message {
+                .Some(m) => {
+                    c.section_error(id, m)
+                    let _ = c.disabled.insert(id.clone())
+                }
+                .None => {}
             }
         }
     }

@@ -419,8 +419,14 @@ priv fn save_updates_check(file: sigil_store.ConfigFile, on: bool) -> Config nee
     c
 }
 
-priv fn plugin_field_check(_k: str, _v: str) -> Result<(), str> {
-    .Ok(())
+// Actual per-field validators for .Validated fields, delegated
+// directly to each plugin's check; errors never echo the value.
+priv fn plugin_check(plugin: str, k: str, v: str) -> Result<(), str> {
+    match plugin {
+        "aws" => sigil_aws.check_value(k, v)
+        "gif" => sigil_gif.check_locale(k, v)
+        _ => .Ok(())
+    }
 }
 
 // (secret, unset) for key in schema, or None when unknown. Unset is
@@ -480,7 +486,7 @@ priv fn plugin_field_edit_text(text: str, plugin: str, schema: sigil_core.settin
                 if unset {
                     base
                 } else {
-                    match sigil_store.apply_setting(base, ["plugins", plugin.clone()], schema, key, value, plugin_field_check) {
+                    match sigil_store.apply_setting(base, ["plugins", plugin.clone()], schema, key, value, { ck, cv => plugin_check(plugin.clone(), ck, cv) }) {
                         .Ok(e) => e
                         .Err(m) => return .Err(sigil_store.ConfigError.Refused { message: m })
                     }
@@ -494,7 +500,7 @@ priv fn plugin_field_edit_text(text: str, plugin: str, schema: sigil_core.settin
             .Err(e) => return .Err(e)
         }
     } else {
-        match sigil_store.apply_setting(text, ["plugins", plugin.clone()], schema, key, value, plugin_field_check) {
+        match sigil_store.apply_setting(text, ["plugins", plugin.clone()], schema, key, value, { ck, cv => plugin_check(plugin.clone(), ck, cv) }) {
             .Ok(e) => e
             .Err(m) => return .Err(sigil_store.ConfigError.Refused { message: m })
         }
@@ -506,17 +512,21 @@ priv fn plugin_field_edit_text(text: str, plugin: str, schema: sigil_core.settin
     }
 }
 
-/// Saves one plugin field through the shared editor. Only the GitHub
-/// schema is wired; the enabled switch (save_enabled) and Secret
-/// fields (apply_setting refuses them) never reach config.toml here.
+/// Saves one plugin field through the shared editor. Exactly the
+/// GitHub, AWS and GIF schemas are wired; the enabled switch
+/// (save_enabled) and Secret fields (apply_setting refuses them)
+/// never reach config.toml here. Validated fields pass through the
+/// owning plugin's check (see plugin_check).
 priv fn save_plugin_field(file: sigil_store.ConfigFile, plugin: str, key: str, value: sigil_core.settings.SettingValue) -> Config needs { std.sys.Fs, std.os.Libc } fails { sigil_store.ConfigError } {
-    if plugin != "github" {
-        fail sigil_store.ConfigError.Refused { message: "Unsupported plugin" }
-    }
     if key == "enabled" {
         fail sigil_store.ConfigError.Refused { message: "Use the enable switch" }
     }
-    let schema: sigil_core.settings.SettingsSchema = sigil_github.settings_schema()
+    let schema: sigil_core.settings.SettingsSchema = match plugin {
+        "github" => sigil_github.settings_schema()
+        "aws" => sigil_aws.settings_schema()
+        "gif" => sigil_gif.settings_schema()
+        _ => fail sigil_store.ConfigError.Refused { message: "Unsupported plugin" }
+    }
     let (secret, unset): (bool, bool) = match field_flags(schema, key, value) {
         .Some(f) => f
         .None => fail sigil_store.ConfigError.Refused { message: "Unknown setting" }
@@ -524,7 +534,7 @@ priv fn save_plugin_field(file: sigil_store.ConfigFile, plugin: str, key: str, v
     if unset {
         // Removing skips apply_setting, so validate here; a secret
         // must not be removed through this path either.
-        match sigil_core.settings.validate(schema, key, value, plugin_field_check) {
+        match sigil_core.settings.validate(schema, key, value, { ck, cv => plugin_check(plugin.clone(), ck, cv) }) {
             .Ok(()) => {}
             .Err(m) => fail sigil_store.ConfigError.Refused { message: m }
         }

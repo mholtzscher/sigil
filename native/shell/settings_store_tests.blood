@@ -736,3 +736,146 @@ test "github valid disabled section keeps its fallback, broken disabled section 
         assert disk3.contains("enabled") == false
     }
 }
+test "aws field saves validate, trim, unset and keep disabled switch" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-aws-field")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = seed_file(td, "config.toml", "# keep\n[plugins.aws]\nenabled=false\nstart_url='https://acme.awsapps.com/start'\nregion='eu-west-1'\n")?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let c: Config = save_plugin_field(file, "aws", "region", .String(" us-east-1 "))?
+        assert c.enabled("aws") == false
+        assert c.section_errors.lookup("aws").is_some() == false
+        match c.aws_settings() {
+            .Some(s) => {
+                assert s.r#region == .Some("us-east-1")
+                assert s.start_url == .Some("https://acme.awsapps.com/start")
+            }
+            .None => assert false
+        }
+        assert disk_text(path).contains("# keep")
+        let cleared: Config = save_plugin_field(file, "aws", "region", .String(""))?
+        match cleared.aws_settings() {
+            .Some(s) => assert s.r#region == .None
+            .None => assert false
+        }
+        assert disk_text(path).contains("region") == false
+        assert disk_text(path).contains("acme.awsapps.com")
+    }
+}
+
+test "aws validated refusals write nothing and never echo values" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-aws-refused")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let seeded: str = "[plugins.aws]\nregion='eu-west-1'\n"
+        let path: str = seed_file(td, "config.toml", seeded)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let bad_url: str = refused_message(move plugin_field_try(file, "aws", "start_url", .String("http://canary-secret.example/start")) )
+        assert bad_url == "Enter an HTTPS portal URL without credentials, query or fragment."
+        assert bad_url.contains("canary") == false
+        assert refused_message(move plugin_field_try(file, "aws", "region", .String("US-EAST-1")) ) == "Enter an AWS region such as us-east-1."
+        assert refused_message(move plugin_field_try(file, "aws", "missing", .String("canary-x")) ) == "Unknown setting"
+        assert refused_message(move plugin_field_try(file, "clipboard", "max_entries", .Integer(2)) ) == "Unsupported plugin"
+        assert disk_text(path) == seeded
+    }
+}
+
+test "gif field saves keep secret fallback and unrelated fields" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-gif-field")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = seed_file(td, "config.toml", "# keep\n[plugins.gif]\napi_key='fallback'\nlocale='US'\n")?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let c: Config = save_plugin_field(file, "gif", "cache_max_mb", .Integer(50))?
+        assert c.section_errors.lookup("gif").is_some() == false
+        match c.gif_settings() {
+            .Some(s) => {
+                assert s.cache_max_mb == 50u64
+                assert s.api_key == .Some("fallback")
+                assert s.locale == .Some("US")
+                assert s.content_filter == .Medium
+            }
+            .None => assert false
+        }
+        let disk: str = disk_text(path)
+        assert disk.contains("# keep")
+        assert disk.contains("fallback")
+        let located: Config = save_plugin_field(file, "gif", "locale", .String("fr"))?
+        match located.gif_settings() {
+            .Some(s) => assert s.locale == .Some("fr")
+            .None => assert false
+        }
+        let cleared: Config = save_plugin_field(file, "gif", "locale", .String(""))?
+        match cleared.gif_settings() {
+            .Some(s) => assert s.locale == .None
+            .None => assert false
+        }
+        assert disk_text(path).contains("locale") == false
+    }
+}
+
+test "gif validated and secret refusals write nothing and never echo" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-gif-refused")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let seeded: str = "[plugins.gif]\nlocale='US'\n"
+        let path: str = seed_file(td, "config.toml", seeded)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let bad_locale: str = refused_message(move plugin_field_try(file, "gif", "locale", .String("canaryland")) )
+        assert bad_locale == "Enter two ASCII letters for the locale or leave it empty."
+        assert bad_locale.contains("canary") == false
+        let secret: str = refused_message(move plugin_field_try(file, "gif", "api_key", .String("canary-secret")) )
+        assert secret == "Secrets are not written to config.toml"
+        assert secret.contains("canary") == false
+        let bad_filter: str = refused_message(move plugin_field_try(file, "gif", "content_filter", .String("canary")) )
+        assert bad_filter == "Choose an available option"
+        assert bad_filter.contains("canary") == false
+        assert refused_message(move plugin_field_try(file, "gif", "cache_max_mb", .Integer(-1)) ) == "Enter a value between 0 and 9223372036854776000"
+        assert disk_text(path) == seeded
+    }
+}
+
+test "broken aws and gif sections are repaired by a valid field save" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-broken-repair")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = seed_file(td, "aws.toml", "[plugins.aws]\nenabled=false\nregion='bad region'\nstart_url='https://acme.awsapps.com/start?q=1'\n")?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let broken: Config = Config.parse(disk_text(path))
+        assert broken.enabled("aws") == false
+        assert broken.section_errors.lookup("aws").is_some()
+        let fixed: Config = save_plugin_field(file, "aws", "region", .String("us-east-1"))?
+        assert fixed.enabled("aws") == false
+        assert fixed.section_errors.lookup("aws").is_some() == false
+        match fixed.aws_settings() {
+            .Some(s) => {
+                assert s.r#region == .Some("us-east-1")
+                assert s.start_url == .None
+            }
+            .None => assert false
+        }
+        let disk: str = disk_text(path)
+        assert disk.contains("enabled")
+        assert disk.contains("bad region") == false
+        assert disk.contains("q=1") == false
+        let path2: str = seed_file(td, "gif.toml", "[plugins.gif]\ncache_max_mb=-1\nlocale='US'\n")?
+        let file2: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path2)?
+        defer sigil_store.ConfigFile.release(move file2)
+        let repaired: Config = save_plugin_field(file2, "gif", "locale", .String("fr"))?
+        assert repaired.enabled("gif") == true
+        assert repaired.section_errors.lookup("gif").is_some() == false
+        match repaired.gif_settings() {
+            .Some(s) => {
+                assert s.locale == .Some("fr")
+                assert s.cache_max_mb == 200u64
+            }
+            .None => assert false
+        }
+        assert disk_text(path2).contains("cache_max_mb") == false
+    }
+}

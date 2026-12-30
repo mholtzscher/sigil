@@ -272,6 +272,149 @@ test "broken github keeps intact neighbors and raw section for repair" {
     assert good.capture_enabled(manifests.view_of()) == false
 }
 
+test "aws defaults absent and empty, valid values normalized" {
+    let absent: Config = Config.parse("")
+    assert absent.enabled("aws") == true
+    match absent.aws_settings() {
+        .Some(s) => assert s == sigil_aws.Settings.default()
+        .None => assert false
+    }
+    let c: Config = Config.parse("[plugins.aws]\nstart_url='https://acme.awsapps.com/start/'\nregion=' us-east-1 '\ndefault_console_region='eu-west-1'")
+    assert c.errors.is_empty()
+    match c.aws_settings() {
+        .Some(s) => {
+            assert s.start_url == .Some("https://acme.awsapps.com/start")
+            assert s.r#region == .Some("us-east-1")
+            assert s.default_console_region == .Some("eu-west-1")
+        }
+        .None => assert false
+    }
+    match c.sections.lookup("aws") {
+        .Some(v) => assert v.get_str("start_url") == .Some("https://acme.awsapps.com/start/")
+        .None => assert false
+    }
+}
+
+test "aws disabled decodes independently, broken aws fails closed alone" {
+    let off: Config = Config.parse("[plugins.aws]\nenabled=false\nregion='us-east-1'")
+    assert off.errors.is_empty()
+    assert off.enabled("aws") == false
+    match off.aws_settings() {
+        .Some(s) => assert s.r#region == .Some("us-east-1")
+        .None => assert false
+    }
+    let manifests: Vec<sigil_core.launcher.Manifest> = [clipboard_manifest()]
+    let cases: Vec<str> = [
+        "[plugins.aws]\nstart_url='http://acme.awsapps.com/start'",
+        "[plugins.aws]\nstart_url='https://acme.awsapps.com/start?q=1'",
+        "[plugins.aws]\nregion='US-EAST-1'",
+        "[plugins.aws]\ndefault_console_region='bad region'",
+        "[plugins.aws]\nextra='synthetic-secret'",
+        "[plugins.aws]\nregion=1",
+    ]
+    for text in cases {
+        let c: Config = Config.parse("$text\n[plugins.clipboard]\nmax_entries=2\n[plugins.github]\nrefresh_minutes=30")
+        assert has_section(c, "aws")
+        assert c.enabled("aws") == false
+        assert c.aws_settings().is_none()
+        assert c.capture_enabled(manifests.view_of()) == true
+        assert c.enabled("github") == true
+        match c.github_settings() {
+            .Some(s) => assert s.refresh_minutes == 30u64
+            .None => assert false
+        }
+        match c.section_errors.lookup("aws") {
+            .Some(m) => {
+                assert m == "[plugins.aws] disabled: Invalid AWS settings. Check the start URL and region."
+                assert !m.contains("synthetic-secret")
+            }
+            .None => assert false
+        }
+    }
+    let non_table: Config = Config.parse("[plugins]\naws='bad'")
+    assert non_table.enabled("aws") == false
+    assert non_table.aws_settings().is_none()
+    match non_table.section_errors.lookup("aws") {
+        .Some(m) => assert m == "[plugins.aws] disabled: expected a table"
+        .None => assert false
+    }
+    let bad_switch: Config = Config.parse("[plugins.aws]\nenabled=1\nregion='us-east-1'")
+    assert has_section(bad_switch, "aws")
+    assert bad_switch.enabled("aws") == false
+    assert bad_switch.aws_settings().is_none()
+}
+
+test "gif defaults absent and empty, valid values decode" {
+    let absent: Config = Config.parse("")
+    match absent.gif_settings() {
+        .Some(s) => assert s == sigil_gif.Settings.default()
+        .None => assert false
+    }
+    let c: Config = Config.parse("[plugins.gif]\napi_key=' synthetic-key '\ncontent_filter='high'\nlocale='US'\ncache_max_mb=0")
+    assert c.errors.is_empty()
+    match c.gif_settings() {
+        .Some(s) => {
+            assert s.api_key == .Some(" synthetic-key ")
+            assert s.content_filter == .High
+            assert s.locale == .Some("US")
+            assert s.cache_max_mb == 0u64
+        }
+        .None => assert false
+    }
+    let off: Config = Config.parse("[plugins.gif]\nenabled=false\nlocale='fr'")
+    assert off.enabled("gif") == false
+    match off.gif_settings() {
+        .Some(s) => assert s.locale == .Some("fr")
+        .None => assert false
+    }
+}
+
+test "broken gif fails closed alone with exact messages, no value echo" {
+    let generic: str = "[plugins.gif] disabled: Invalid GIF settings. Check the key, content filter and cache size."
+    let cases: Vec<str> = [
+        "[plugins.gif]\ncontent_filter='synthetic-secret'",
+        "[plugins.gif]\ncache_max_mb=-1",
+        "[plugins.gif]\ncache_max_mb=200.0",
+        "[plugins.gif]\napi_key=1",
+        "[plugins.gif]\nlocale=12",
+        "[plugins.gif]\nextra='synthetic-secret'",
+    ]
+    for text in cases {
+        let c: Config = Config.parse(text)
+        assert has_section(c, "gif")
+        assert c.enabled("gif") == false
+        assert c.gif_settings().is_none()
+        match c.section_errors.lookup("gif") {
+            .Some(m) => {
+                assert m == generic
+                assert !m.contains("synthetic-secret")
+            }
+            .None => assert false
+        }
+    }
+    let locale: Config = Config.parse("[plugins.gif]\nlocale='USA'\napi_key='synthetic-secret'")
+    assert locale.enabled("gif") == false
+    assert locale.gif_settings().is_none()
+    match locale.section_errors.lookup("gif") {
+        .Some(m) => {
+            assert m == "[plugins.gif] disabled: expected an ISO alpha-2 locale (two ASCII letters)"
+            assert !m.contains("synthetic-secret")
+        }
+        .None => assert false
+    }
+    match locale.sections.lookup("gif") {
+        .Some(v) => assert v.get_str("api_key") == .Some("synthetic-secret")
+        .None => assert false
+    }
+    let non_table: Config = Config.parse("[plugins]\ngif=[]")
+    assert non_table.enabled("gif") == false
+    assert non_table.gif_settings().is_none()
+    match non_table.section_errors.lookup("gif") {
+        .Some(m) => assert m == "[plugins.gif] disabled: expected a table"
+        .None => assert false
+    }
+}
+
 test "updates validate independently" {
     let c: Config = Config.parse("[updates]\nchannel='dev'\ncheck=false")
     assert c.errors.is_empty()
