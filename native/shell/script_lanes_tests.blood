@@ -1,0 +1,192 @@
+namespace sigil
+
+// Script lane boundaries over synthetic TempDir files only:
+// nothing is executed here. The scan lane discovers, refreshes,
+// and answers a missing marker explicitly; the execution lane
+// drops prestart-stale and closed-queue jobs without running
+// or publishing (their arguments are wiped on those paths).
+
+priv fn sl_recv(ch: std.sync.Channel<ScriptEvent>) -> Option<ScriptEvent> {
+    match ch.recv_timeout(3000000000u64) {
+        .Ok(e) => .Some(move e),
+        .Err(_) => .None,
+    }
+}
+
+priv fn sl_no_event(ch: std.sync.Channel<ScriptEvent>) -> bool {
+    match ch.recv_timeout(400000000u64) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn sl_finish(move gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>, move reqs: std.sync.Channel<ScriptLaneRequest>, move req_sink: std.sync.Sink<ScriptLaneRequest>, move jobs: std.sync.Channel<ScriptJob>, move job_sink: std.sync.Sink<ScriptJob>, move events: std.sync.Channel<ScriptEvent>, move ev_sink: std.sync.Sink<ScriptEvent>) {
+    std.sync.Sink.release(move req_sink)
+    std.sync.Sink.release(move job_sink)
+    std.sync.Sink.release(move ev_sink)
+    std.sync.Channel.release(move reqs)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move events)
+    std.sync.Shared.release_mutex(move gate)
+}
+
+test "script lanes scan refresh fifo permissions decoy and markerless reply" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.FsSys, sigil_host.DigestNative, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("sigil-script-lanes-scan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        std.sys.Env.Test.set("HOME", home)
+        let scripts_dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(scripts_dir)?
+        let demo: str = write_script(scripts_dir, "demo", "# @sigil.title Demo\necho hi\n", 493u32)?
+        let _plain: str = write_script(scripts_dir, "plain", "# @sigil.title Plain\necho p\n", 420u32)?
+        let other_dir: str = std.path.join(root, "other")
+        std.sys.Fs.make_dir_all(other_dir)?
+        let decoy: str = write_script(other_dir, "evil", "# @sigil.title Evil\necho e\n", 493u32)?
+        let unmarked: str = std.path.join(root, "unmarked")
+        std.sys.Fs.make_dir_all(unmarked)?
+        let .Some(host) = sj_host() else { assert false }
+        let gate = script_host_gate(.Some(host.clone()))
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let events: std.sync.Channel<ScriptEvent> = std.sync.Channel.new(16u64)
+        let ev_sink: std.sync.Sink<ScriptEvent> = events.sink()
+        scope {
+            let worker = fork { script_scan_loop(reqs, ev_sink, gate) }
+            let _s1: Result<(), std.sync.SendError<ScriptLaneRequest>> = req_sink.send(.Scan { host: host.clone(), dirs: [scripts_dir.clone()] })
+            match sl_recv(events) {
+                .Some(.Scan { scripts, .. }) => {
+                    assert scripts.len() == 1u64
+                    assert scripts[0].header.title == "Demo"
+                }
+                _ => assert false,
+            }
+            let _s2: Result<(), std.sync.SendError<ScriptLaneRequest>> = req_sink.send(.Refresh { host: host.clone(), path: demo, revision: 5u64 })
+            let _s3: Result<(), std.sync.SendError<ScriptLaneRequest>> = req_sink.send(.Refresh { host: host.clone(), path: decoy.clone(), revision: 3u64 })
+            match sl_recv(events) {
+                .Some(.Replacement { revision: 5u64, script: .Some(s), .. }) => assert s.header.title == "Demo",
+                _ => assert false,
+            }
+            match sl_recv(events) {
+                .Some(.Replacement { revision: 3u64, script: .None, .. }) => {}
+                _ => assert false,
+            }
+            std.sys.Env.Test.set("HOME", unmarked)
+            let _s4: Result<(), std.sync.SendError<ScriptLaneRequest>> = req_sink.send(.Scan { host: host.clone(), dirs: [scripts_dir.clone()] })
+            match sl_recv(events) {
+                .Some(.ProfileUnavailable(h)) => assert h == host,
+                _ => assert false,
+            }
+            assert !scr_host_is(gate, host)
+            let _s5: Result<(), std.sync.SendError<ScriptLaneRequest>> = req_sink.send(.Scan { host: host.clone(), dirs: [scripts_dir.clone()] })
+            assert sl_no_event(events)
+            std.sync.Sink.close(req_sink)
+            std.tasks.Task.join_ok(move worker)
+            assert sl_no_event(events)
+        }
+        sl_finish(move gate, move reqs, move req_sink, move jobs, move job_sink, move events, move ev_sink)
+    }
+}
+
+test "script lanes exec prestart stale host drops job without event" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.FsSys, sigil_host.DigestNative, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("sigil-script-lanes-stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        std.sys.Env.Test.set("HOME", home)
+        let scripts_dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(scripts_dir)?
+        let path: str = write_script(scripts_dir, "demo", "# @sigil.title Demo\necho hi\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let .Some(host) = sj_host() else { assert false }
+        let gate = script_host_gate(.None)
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let events: std.sync.Channel<ScriptEvent> = std.sync.Channel.new(16u64)
+        let ev_sink: std.sync.Sink<ScriptEvent> = events.sink()
+        scope {
+            let worker = fork { script_exec_loop(jobs, ev_sink, gate) }
+            let _s1: Result<(), std.sync.SendError<ScriptJob>> = job_sink.send(sj_job(host, script, ["secret"], .Hud))
+            assert sl_no_event(events)
+            std.sync.Sink.close(job_sink)
+            std.tasks.Task.join_ok(move worker)
+            assert sl_no_event(events)
+        }
+        sl_finish(move gate, move reqs, move req_sink, move jobs, move job_sink, move events, move ev_sink)
+    }
+}
+
+test "script lanes exec closed queue skips queued job and joins" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.FsSys, sigil_host.DigestNative, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("sigil-script-lanes-closed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        std.sys.Env.Test.set("HOME", home)
+        let scripts_dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(scripts_dir)?
+        let path: str = write_script(scripts_dir, "demo", "# @sigil.title Demo\necho hi\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let .Some(host) = sj_host() else { assert false }
+        let gate = script_host_gate(.Some(host.clone()))
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let events: std.sync.Channel<ScriptEvent> = std.sync.Channel.new(16u64)
+        let ev_sink: std.sync.Sink<ScriptEvent> = events.sink()
+        scope {
+            let worker = fork { script_exec_loop(jobs, ev_sink, gate) }
+            let _s1: Result<(), std.sync.SendError<ScriptJob>> = job_sink.send(sj_job(host, script, ["secret"], .Hud))
+            std.sync.Sink.close(job_sink)
+            std.tasks.Task.join_ok(move worker)
+            assert sl_no_event(events)
+        }
+        sl_finish(move gate, move reqs, move req_sink, move jobs, move job_sink, move events, move ev_sink)
+    }
+}
+
+test "script lanes exec markerless profile replies failed without running" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.FsSys, sigil_host.DigestNative, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("sigil-script-lanes-markerless")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        let scripts_dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(scripts_dir)?
+        let path: str = write_script(scripts_dir, "demo", "# @sigil.title Demo\necho hi\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let unmarked: str = std.path.join(root, "unmarked")
+        std.sys.Fs.make_dir_all(unmarked)?
+        std.sys.Env.Test.set("HOME", unmarked)
+        let .Some(host) = sj_host() else { assert false }
+        let gate = script_host_gate(.Some(host.clone()))
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let events: std.sync.Channel<ScriptEvent> = std.sync.Channel.new(16u64)
+        let ev_sink: std.sync.Sink<ScriptEvent> = events.sink()
+        scope {
+            let worker = fork { script_exec_loop(jobs, ev_sink, gate) }
+            let _s1: Result<(), std.sync.SendError<ScriptJob>> = job_sink.send(sj_job(host, script, ["secret"], .Hud))
+            match sl_recv(events) {
+                .Some(.ProfileUnavailable(h)) => assert h == host,
+                _ => assert false,
+            }
+            assert !scr_host_is(gate, host)
+            let _s2: Result<(), std.sync.SendError<ScriptJob>> = job_sink.send(sj_job(host, script, ["second"], .Hud))
+            assert sl_no_event(events)
+            std.sync.Sink.close(job_sink)
+            std.tasks.Task.join_ok(move worker)
+            assert sl_no_event(events)
+        }
+        sl_finish(move gate, move reqs, move req_sink, move jobs, move job_sink, move events, move ev_sink)
+    }
+}
