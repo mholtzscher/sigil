@@ -8,14 +8,25 @@
 //! `Authorization` or `x-amz-sso_bearer_token` (sensitive), never with
 //! redirects. Method `2` is a public plain-text GET: no auth, no
 //! payload, no redirects, and a fixed `Accept: text/plain` header.
+//!
+//! Timeout units by method: methods 0-2 take the timeout in seconds
+//! (1..=600); methods 3-4 take milliseconds (1..=5000). Method `3` is
+//! an unauthenticated favicon GET with a hard byte cap (oversize is
+//! code 4); method `4` is the same GET truncating the body at the
+//! cap. Both refuse auth, payload and redirects, share one agent,
+//! and apply the timeout per request.
 
+use std::io::Read as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::OnceLock;
 use std::time::Duration;
 use ureq::http::{HeaderValue, Request, Response, Uri};
 
 const MAX_BODY: usize = 25 * 1024 * 1024;
 const MAX_TIMEOUT_SECS: u64 = 600;
 const MAX_REDIRECTS: u32 = 10;
+const FAVICON_LIMIT: usize = 256 * 1024;
+const MAX_TIMEOUT_MS: u64 = 5000;
 const OK: i32 = 0;
 const INVALID: i32 = 1;
 const INVALID_AUTH: i32 = 2;
@@ -30,7 +41,8 @@ struct Inputs<'a> {
     auth_name: &'a [u8],
     auth_value: &'a [u8],
     payload: &'a [u8],
-    timeout_secs: u64,
+    // Timeout in seconds (methods 0-2) or milliseconds (methods 3-4).
+    timeout_units: u64,
     redirects: u32,
     cap: usize,
 }
@@ -76,15 +88,16 @@ fn parse_auth(name_b: &[u8], value_b: &[u8]) -> Result<Option<(&'static str, Hea
 
 impl Inputs<'_> {
     fn prepare(self) -> Result<Request<String>, i32> {
-        if self.cap > MAX_BODY
-            || self.timeout_secs == 0
-            || self.timeout_secs > MAX_TIMEOUT_SECS
-            || self.redirects > MAX_REDIRECTS
-        {
+        let timeout_ok = if matches!(self.method, 3 | 4) {
+            (1..=MAX_TIMEOUT_MS).contains(&self.timeout_units)
+        } else {
+            (1..=MAX_TIMEOUT_SECS).contains(&self.timeout_units)
+        };
+        if self.cap > MAX_BODY || !timeout_ok || self.redirects > MAX_REDIRECTS {
             return Err(INVALID);
         }
         let payload_text = match self.method {
-            0 | 2 if self.payload.is_empty() => "",
+            0 | 2 | 3 | 4 if self.payload.is_empty() => "",
             1 => {
                 let text = std::str::from_utf8(self.payload).map_err(|_| INVALID)?;
                 if text.is_empty() {
@@ -122,7 +135,7 @@ impl Inputs<'_> {
         if auth.is_some() && self.redirects > 0 {
             return Err(INVALID);
         }
-        if self.method == 2 && (auth.is_some() || self.redirects != 0) {
+        if matches!(self.method, 2..=4) && (auth.is_some() || self.redirects != 0) {
             return Err(INVALID);
         }
         let mut builder = if self.method == 1 {
@@ -162,16 +175,30 @@ impl Inputs<'_> {
                     .get("x-ratelimit-remaining")
                     .is_some_and(|v| v == "0"),
             ) << 1);
-        // One byte past the cap separates "exactly cap" from "over cap".
-        let read = response
-            .body_mut()
-            .with_config()
-            .limit(self.cap as u64 + 1)
-            .read_to_vec();
-        let (code, body) = match read {
-            Ok(bytes) if bytes.len() <= self.cap => (OK, bytes),
-            Ok(_) | Err(ureq::Error::BodyExceedsLimit(_)) => (OVERSIZE, Vec::new()),
-            Err(_) => (TRANSPORT, Vec::new()),
+        let (code, body) = if self.method == 4 {
+            // Prefix fetch: the first cap bytes are the response.
+            let mut bytes = Vec::new();
+            match response
+                .body_mut()
+                .as_reader()
+                .take(self.cap as u64)
+                .read_to_end(&mut bytes)
+            {
+                Ok(_) => (OK, bytes),
+                Err(_) => (TRANSPORT, Vec::new()),
+            }
+        } else {
+            // One byte past the cap separates "exactly cap" from "over cap".
+            let read = response
+                .body_mut()
+                .with_config()
+                .limit(self.cap as u64 + 1)
+                .read_to_vec();
+            match read {
+                Ok(bytes) if bytes.len() <= self.cap => (OK, bytes),
+                Ok(_) | Err(ureq::Error::BodyExceedsLimit(_)) => (OVERSIZE, Vec::new()),
+                Err(_) => (TRANSPORT, Vec::new()),
+            }
         };
         Outcome {
             code,
@@ -208,6 +235,28 @@ unsafe fn slice_mut_or_empty<'a>(ptr: *mut u8, len: usize) -> Option<&'a mut [u8
     Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
 }
 
+/// Agent settings shared by every method; callers supply only the
+/// timeout and redirect policy.
+fn agent_with(timeout: Option<Duration>, redirects: u32) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(timeout)
+        .https_only(true)
+        .http_status_as_error(false)
+        .max_redirects(redirects)
+        .max_redirects_will_error(false)
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+        .build()
+        .new_agent()
+}
+
+/// The one agent behind favicon methods 3-4: no redirects, no auth
+/// headers on redirect, and no global timeout (each request carries
+/// its own millisecond budget via `configure()`).
+fn favicon_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| agent_with(None, 0))
+}
+
 /// One HTTPS request; see crate docs for codes and outputs.
 ///
 /// # Safety
@@ -230,7 +279,7 @@ pub unsafe extern "C" fn sigil_https_request(
     auth_value_len: usize,
     payload: *const u8,
     payload_len: usize,
-    timeout_secs: u64,
+    timeout_units: u64,
     redirects: u32,
     status: *mut u32,
     body: *mut u8,
@@ -272,20 +321,32 @@ pub unsafe extern "C" fn sigil_https_request(
                 auth_name,
                 auth_value,
                 payload,
-                timeout_secs,
+                timeout_units,
                 redirects,
-                cap: body_out.len(),
+                cap: if matches!(method, 3 | 4) {
+                    body_out.len().min(FAVICON_LIMIT)
+                } else {
+                    body_out.len()
+                },
             };
-            let agent = ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_secs(inputs.timeout_secs)))
-                .https_only(true)
-                .http_status_as_error(false)
-                .max_redirects(inputs.redirects)
-                .max_redirects_will_error(false)
-                .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
-                .build()
-                .new_agent();
-            let outcome = inputs.execute(|request| agent.run(request));
+            let outcome = if matches!(inputs.method, 3 | 4) {
+                let agent = favicon_agent();
+                let timeout_ms = inputs.timeout_units;
+                inputs.execute(move |request| {
+                    use ureq::RequestExt as _;
+                    request
+                        .with_agent(agent)
+                        .configure()
+                        .timeout_global(Some(Duration::from_millis(timeout_ms)))
+                        .run()
+                })
+            } else {
+                let agent = agent_with(
+                    Some(Duration::from_secs(inputs.timeout_units)),
+                    inputs.redirects,
+                );
+                inputs.execute(|request| agent.run(request))
+            };
             *status = outcome.status;
             *rate = outcome.rate;
             if outcome.code == OK {

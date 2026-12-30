@@ -15,7 +15,7 @@ fn inputs() -> Inputs<'static> {
         auth_name: b"",
         auth_value: b"",
         payload: b"",
-        timeout_secs: 10,
+        timeout_units: 10,
         redirects: 0,
         cap: 64,
     }
@@ -234,7 +234,7 @@ fn invalid_inputs_never_reach_transport() {
         (|i| i.url = b"https://e.co:99999/", INVALID),
         (|i| i.url = b"https://e.co/#frag", INVALID),
         (|i| i.url = b"", INVALID),
-        (|i| i.method = 3, INVALID),
+        (|i| i.method = 5, INVALID),
         (
             |i| {
                 i.method = 2;
@@ -259,8 +259,8 @@ fn invalid_inputs_never_reach_transport() {
         ),
         (|i| i.payload = b"{}", INVALID),
         (|i| i.method = 1, INVALID),
-        (|i| i.timeout_secs = 0, INVALID),
-        (|i| i.timeout_secs = 601, INVALID),
+        (|i| i.timeout_units = 0, INVALID),
+        (|i| i.timeout_units = 601, INVALID),
         (|i| i.redirects = 11, INVALID),
         (|i| i.cap = MAX_BODY + 1, INVALID),
         (|i| i.user_agent = b"", INVALID),
@@ -390,4 +390,81 @@ fn ffi_rejects_null_and_pre_io_without_network() {
     // SAFETY: deliberate null `url` with length 3; checked before use.
     let rc = unsafe { ffi(std::ptr::null(), 3, sp, bp, 16, lp, rp) };
     assert_eq!(rc, INVALID);
+}
+
+fn favicon_inputs(method: u32) -> Inputs<'static> {
+    let mut input = inputs();
+    input.method = method;
+    input.url = b"https://e.co/favicon.ico";
+    input.timeout_units = 1000;
+    input
+}
+
+#[test]
+fn favicon_hard_cap_rejects_over_but_prefix_truncates() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let out = favicon_inputs(3).execute(recorded(&log, response(200, &[], (0..100u8).collect())));
+    assert_eq!((out.code, out.status, out.body.len()), (OVERSIZE, 200, 0));
+    let out = favicon_inputs(4).execute(recorded(&log, response(200, &[], (0..100u8).collect())));
+    assert_eq!((out.code, out.body.len()), (OK, 64));
+    assert_eq!(out.body, (0..64u8).collect::<Vec<_>>());
+    let out = favicon_inputs(4).execute(recorded(&log, response(200, &[], (0..32u8).collect())));
+    assert_eq!((out.code, out.body.len()), (OK, 32));
+    let out = favicon_inputs(3).execute(recorded(&log, response(200, &[], (0..64u8).collect())));
+    assert_eq!((out.code, out.body.len()), (OK, 64));
+}
+
+#[test]
+fn favicon_refusals() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let mut with_auth = favicon_inputs(3);
+    (with_auth.auth_name, with_auth.auth_value) = (b"Authorization", b"bearer x");
+    assert_eq!(
+        with_auth
+            .execute(recorded(&log, response(200, &[], vec![1])))
+            .code,
+        INVALID
+    );
+    let mut redirected = favicon_inputs(4);
+    redirected.redirects = 1;
+    assert_eq!(
+        redirected
+            .execute(recorded(&log, response(200, &[], vec![1])))
+            .code,
+        INVALID
+    );
+    let mut with_payload = favicon_inputs(3);
+    with_payload.payload = b"x";
+    assert_eq!(
+        with_payload
+            .execute(recorded(&log, response(200, &[], vec![1])))
+            .code,
+        INVALID
+    );
+    for timeout_units in [0, 5001] {
+        let mut timed = favicon_inputs(3);
+        timed.timeout_units = timeout_units;
+        assert_eq!(
+            timed
+                .execute(recorded(&log, response(200, &[], vec![1])))
+                .code,
+            INVALID
+        );
+    }
+    let mut plain = favicon_inputs(3);
+    plain.url = b"http://e.co/favicon.ico";
+    assert_eq!(
+        plain
+            .execute(recorded(&log, response(200, &[], vec![1])))
+            .code,
+        INVALID
+    );
+    let mut longest = favicon_inputs(3);
+    longest.timeout_units = 5000;
+    assert_eq!(
+        longest
+            .execute(recorded(&log, response(200, &[], vec![1])))
+            .code,
+        OK
+    );
 }
