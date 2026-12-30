@@ -915,12 +915,26 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                     let _quicklinks_replayed: bool = replay_provider_global(mut panel, mut r, .Quicklinks)
                                 }
                             }
-                            .QuicklinksCommitDone { .. } => {
+                            .QuicklinksCommitDone { host, frame, result } => {
                                 reply_received(mut panel)
+                                let (ql_changed, ql_settings) = apply_quicklinks_commit(mut panel, mut r, host, frame, move result)
+                                if ql_changed {
+                                    changed = true
+                                }
+                                if ql_settings {
+                                    settings_changed = true
+                                }
                             }
-                            .QuicklinksReadDone { text, .. } => {
+                            .QuicklinksReadDone { host, generation, text } => {
                                 reply_received(mut panel)
-                                qo_wipe_text(move text)
+                                let (ql_url, ql_failed) = quicklink_panel_finish(mut panel, host, generation, move text)
+                                match ql_url {
+                                    .Some(url) => quicklink_open_url(mut panel, mut r, url)
+                                    .None => {}
+                                }
+                                if ql_failed {
+                                    changed = true
+                                }
                             }
                             .SetScriptsDone { .. } => {
                                 reply_received(mut panel)
@@ -1061,6 +1075,9 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
 
             let act = panel.take_activation()
             match move act {
+                // An authorized row can be retired while it waits for dispatch.
+                // Check once before either recording or executing any effect.
+                .Some(a) if !quicklink_dispatch_stamp_ok(panel, a) => {}
                 .Some(a) => {
                     changed = true
                     match record_activation(a, panel.streamer) {
@@ -1082,7 +1099,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     match chosen {
                         .Plugin(_) | .Effect(.OpenCommand(_)) => {
                             if !(chosen is .Plugin(_) && a.hit.item.id.plugin == sigil_calendar.ID) {
-                                provider_open = github_root(mut panel, a) || aws_root(mut panel, a) || gif_root(mut panel, a, gif_now_ms) || emoji_root(mut panel, a) || process_root(mut panel, a)
+                                provider_open = github_root(mut panel, a) || aws_root(mut panel, a) || gif_root(mut panel, a, gif_now_ms) || emoji_root(mut panel, a) || process_root(mut panel, a) || quicklink_root(mut panel, a)
                             }
                         }
                         _ => {}
@@ -1110,6 +1127,9 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                             }
                         }
                         .Effect(.OpenUrl(url)) => {
+                            if a.hit.item.id.plugin == sigil_quicklinks.ID {
+                                discard_quicklink_read(mut panel.quicklink_pending.read)
+                            }
                             open_url_activation(mut panel, mut r, url)
                         }
                         .Effect(.Hud(title)) => {
@@ -1153,6 +1173,11 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                 let emoji_effect: Option<sigil_core.launcher.Effect> = emoji_action(mut panel, a, request_sink)
                                 if clipboard_feedback_effect(mut panel, mut r, move emoji_effect) {
                                     changed = true
+                                }
+                            } else if a.hit.item.id.plugin == sigil_quicklinks.ID {
+                                match quicklink_panel_action(mut panel, a, request_sink) {
+                                    .Some(url) => quicklink_open_url(mut panel, mut r, url)
+                                    .None => {}
                                 }
                             } else if a.origin.is_none() && a.hit.item.id.plugin == sigil_calendar.ID {
                                 // Root calendar row, handled once here:
@@ -1228,6 +1253,19 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                         cont = false
                     }
                 }
+                .None => {}
+            }
+
+            // Quicklinks postturn submit: takes an armed form submit
+            // from the exact top frame at most once this turn; a direct
+            // Open URL opens here, a clipboard read or commit is now
+            // pending on the Panel slot. Inactive ticks send nothing.
+            let (ql_url, ql_touched) = quicklink_panel_submit(mut panel, request_sink)
+            if ql_touched {
+                changed = true
+            }
+            match ql_url {
+                .Some(url) => quicklink_open_url(mut panel, mut r, url)
                 .None => {}
             }
 
@@ -1428,6 +1466,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.sync.Channel.release(move media_jobs)
         std.sync.Sink.release(move media_out)
         std.sync.Channel.release(move media_results)
+        discard_quicklink_pending(mut panel.quicklink_pending)
         let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
         std.tasks.Task.join_ok(move worker)
         let _pstop: std.Result<(), std.sync.SendError<PreviewJob>> = preview_job_sink.send(.Stop)
