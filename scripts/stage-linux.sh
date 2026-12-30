@@ -32,7 +32,7 @@ check_version_ceiling() {
 # meeting/lucide asset licenses; dump must cmp equal.
 embed_notices() {
   local bin=$1 rel notices=$WORK/notices.txt extracted=$WORK/notices.extracted
-  local rels=(native/host/NOTICE THIRD_PARTY_NOTICES.md native/assets/meeting/LICENSE native/assets/lucide/LICENSE)
+  local rels=(host/NOTICE THIRD_PARTY_NOTICES.md assets/meeting/LICENSE assets/lucide/LICENSE)
   : > "$notices"
   for rel in "${rels[@]}"; do
     [ -f "$REPO/$rel" ] || fail "notice source missing: $rel"
@@ -49,7 +49,7 @@ embed_notices() {
 [ "$(uname -s)" = "Linux" ] || fail "needs a Linux host (got $(uname -s))"
 [ "$(uname -m)" = "x86_64" ] || fail "needs x86_64 (got $(uname -m))"
 
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WGPU_SHA256=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
 
 OUT=${1:-}
@@ -94,11 +94,11 @@ trap 'rm -rf "$WORK"' EXIT
 echo "stage-linux: work=$WORK out=$OUT clang_major=$CVER"
 
 # shellcheck disable=SC1091
-. "$REPO/native/scripts/prepare-build.sh"
+. "$REPO/scripts/prepare-build.sh"
 prepare_build "$WORK"
-find "$WORK/native/assets/generated" -type l > "$WORK/asset-symlinks.txt"
+find "$WORK/src/assets/generated" -type l > "$WORK/asset-symlinks.txt"
 [ ! -s "$WORK/asset-symlinks.txt" ] || fail "symlinks in prepared assets: $(head -1 "$WORK/asset-symlinks.txt")"
-python3 "$WORK/native/scripts/embed-assets.py" "$WORK/native/assets/generated" > "$WORK/native/shell/embedded_assets.blood"
+python3 "$WORK/src/scripts/embed-assets.py" "$WORK/src/assets/generated" > "$WORK/src/shell/embedded_assets.blood"
 
 echo "stage-linux: selective wgpu extraction (lib/libwgpu_native.a + include/ only)"
 mkdir -p "$WORK/wgpu/lib" "$WORK/wgpu/include"
@@ -168,10 +168,10 @@ mv libwgpu_native.a.new libwgpu_native.a
 cd "$REPO"
 
 echo "stage-linux: frozen 0.0.28 blood build --release (cleared env, wgpu-clang wrapper)"
-cp "$REPO/native/scripts/wgpu-clang" "$WORK/wgpu-clang"
+cp "$REPO/scripts/wgpu-clang" "$WORK/wgpu-clang"
 chmod +x "$WORK/wgpu-clang"
 BLOOD_BIN=${BLOOD_BIN:-blood}
-( cd "$WORK/native" && env -i PATH="$PATH" HOME="$HOME" BLOOD_KEEP_SYMS=1 BLOOD_CC="$WORK/wgpu-clang" WGPU_CC="$CLANG" WGPU_STAGE="$WORK/wgpu" "$BLOOD_BIN" build --frozen --release sigil.main -o "$WORK/sigil" ) \
+( cd "$WORK/src" && env -i PATH="$PATH" HOME="$HOME" BLOOD_KEEP_SYMS=1 BLOOD_CC="$WORK/wgpu-clang" WGPU_CC="$CLANG" WGPU_STAGE="$WORK/wgpu" "$BLOOD_BIN" build --frozen --release sigil.main -o "$WORK/sigil" ) \
   || fail "blood build failed"
 BIN="$WORK/sigil"
 [ -f "$BIN" ] && [ ! -L "$BIN" ] || fail "built binary missing or a symlink: $BIN"
@@ -209,9 +209,9 @@ if grep -q "built without the wgpu" "$WORK/strings.txt"; then
 fi
 
 echo "stage-linux: verifying exact build identity in marked temp HOME"
-EXPECTED_VERSION=$(sed -n 's/^priv const BUILD_VERSION: str = "\(.*\)"$/\1/p' "$WORK/native/shell/build_identity.blood" | head -1)
+EXPECTED_VERSION=$(sed -n 's/^priv const BUILD_VERSION: str = "\(.*\)"$/\1/p' "$WORK/src/shell/build_identity.blood" | head -1)
 [ -n "$EXPECTED_VERSION" ] || fail "BUILD_VERSION not found in generated build_identity.blood"
-grep -q "RELEASE_BUILD: bool = true" "$WORK/native/shell/build_identity.blood" \
+grep -q "RELEASE_BUILD: bool = true" "$WORK/src/shell/build_identity.blood" \
   || fail "generated identity is not a release build"
 mkdir -p "$WORK/home"
 : > "$WORK/home/.sigil-fixture"

@@ -48,7 +48,7 @@ even if copied out of the artifact. On
 any other ref `sign-check` is skipped, so builds still run but no
 signed artifact appears. `sign.sh` fails closed unless that secret
 is an Ed25519 key whose public key matches
-`native/packaging/release-key.bin`. This workflow publishes nothing
+`packaging/release-key.bin`. This workflow publishes nothing
 and submits nothing to Apple; the separate `blood-macos.yml` above
 is the only Apple submission path in this tree. Treat the artifact as
 a candidate for inspection only. Never promote it to Stable or Dev,
@@ -62,7 +62,7 @@ that flag set, the signing scripts require `CHANNEL=check` and refuse
 Stable or Dev. `release.yml` does not set the flag; `blood-macos.yml`
 sets it together with `CHANNEL=check`.
 
-Local staging with `native/scripts/stage-macos.sh` is a third, purely
+Local staging with `scripts/stage-macos.sh` is a third, purely
 local path: it produces an ad-hoc signed bundle and zip on your
 machine. It does not notarize, submit, or publish anything.
 
@@ -70,19 +70,19 @@ machine. It does not notarize, submit, or publish anything.
 
 Use stock tools; do not build Blood, Go, or libsodium from this repo.
 
-- **Blood 0.0.28.** `native/workspace.blood` pins `toolchain: "0.0.28"`.
+- **Blood 0.0.28.** `workspace.blood` pins `toolchain: "0.0.28"`.
   Verify `blood --version` reports 0.0.28 before you build
   (`$BLOOD_BIN` may name the binary).
 - **Go 1.27.3** with `CGO_ENABLED=1`, for the reference age library
-  archive under `native/message/age/`.
+  archive under `message/age/`.
 - **Clang 16 or newer** and the platform libraries below. No Cargo or
   rustc step builds Sigil. Run the command blocks below in **bash**
   from the repository root: `prepare-build.sh` locates the checkout
   through `BASH_SOURCE`, so sourcing it from another shell fails.
 - **libsodium.** On Linux, install `libsodium-dev` and preparation
   copies the system static library and headers into
-  `native/host/sodium/`. On macOS, preparation builds the pinned
-  libsodium 1.0.20 (SHA-256 checked by `native/scripts/prepare-sodium.sh`)
+  `host/sodium/`. On macOS, preparation builds the pinned
+  libsodium 1.0.20 (SHA-256 checked by `scripts/prepare-sodium.sh`)
   into the same directory.
 - **Linux only:** `libsecret-1-dev` for the Secret Service keyring,
   plus the libraries CI installs:
@@ -102,18 +102,18 @@ and the Go age archive) in one step:
 
 ```sh
 blood --version
-. native/scripts/prepare-build.sh
+. scripts/prepare-build.sh
 prepare_native_deps
 ```
 
-Then, from `native/`, fetch dependencies and run the frozen checks.
+Then, from the repo root, fetch dependencies and run the frozen checks.
 Set `$OUT` to an empty absolute directory outside the checkout first
 (`mkdir -p "$OUT"`). The lockfile must not drift, so check it right
 after fetching:
 
 ```sh
 blood pkg fetch
-git -C .. diff --exit-code -- native/package.lock
+git diff --exit-code -- package.lock
 blood --frozen check
 blood --frozen lint
 blood build --frozen --release sigil.main -o "$OUT/sigil"
@@ -124,7 +124,7 @@ blood test --frozen --engine native --all-reaching --timeout 60
 CI also runs the seeded gate from the repository root:
 
 ```sh
-native/scripts/test-seeded.sh
+scripts/test-seeded.sh
 ```
 
 Never smoke-test a built binary against your real `HOME`. Fixture
@@ -146,11 +146,11 @@ anything; `stage-macos.sh` signs ad-hoc only.
 
 ```sh
 # macOS 15 or newer, Apple Silicon: ad-hoc signed Sigil.app, zip, SHA256SUMS
-native/scripts/stage-macos.sh "$OUT/mac"
+scripts/stage-macos.sh "$OUT/mac"
 
 # Debian 12 x86_64, inside a disposable container only: one-file tarball and SHA256SUMS
 WGPU_ZIP=/absolute/path/wgpu-linux-x86_64-release.zip \
-  native/scripts/stage-linux.sh "$OUT/linux"
+  scripts/stage-linux.sh "$OUT/linux"
 ```
 
 Linux staging has one extra, staging-only requirement: Blood 0.0.28's
@@ -179,10 +179,10 @@ codesign --verify --deep --strict "$OUT/mac/Sigil.app"   # macOS
 ## Identity and trust
 
 The version comes from `BUILD_VERSION` in
-`native/shell/build_identity.blood` (development default `0.6.0`),
+`shell/build_identity.blood` (development default `0.6.0`),
 overridden by `SIGIL_VERSION` through
-`native/scripts/release-identity.py`. The fixed Ed25519 public key is
-the 32 bytes in `native/packaging/release-key.bin`. Update
+`scripts/release-identity.py`. The fixed Ed25519 public key is
+the 32 bytes in `packaging/release-key.bin`. Update
 verification is unchanged in intent: size, then SHA-256, then the
 Ed25519 signature over the unchanged `sigil.update.v1` payload. A
 candidate check exercises signing only in the `sign-check` job

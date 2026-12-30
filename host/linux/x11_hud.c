@@ -2,7 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-// X11 borrowed-screen HUD presentation behind native/host/x11_hud.blood:
+// X11 borrowed-screen HUD presentation behind host/x11_hud.blood:
 // one dedicated XCB connection and one override-redirect ARGB window
 // per handle, never any other window. The window is unkeyed (no event
 // mask at all) and carries an empty checked XFixes Input shape set
