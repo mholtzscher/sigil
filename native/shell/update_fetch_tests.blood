@@ -195,8 +195,9 @@ test "fetch loop maps missing unchanged current and transport errors" {
             let _s3: std.Result<(), std.sync.SendError<UpdateCheck>> = job_sink.send(UpdateCheck { id: 3u64, channel: "stable", etag: .Some("tag-1"), pending: .None })
             let _s4: std.Result<(), std.sync.SendError<UpdateCheck>> = job_sink.send(UpdateCheck { id: 4u64, channel: "stable", etag: .None, pending: .None })
             std.sync.Channel.close(jobs)
-            update_fetch_loop(jobs, events_sink)
+            let owned: Vec<OwnedStage> = update_fetch_loop(jobs, events_sink)
             let evs: Vec<UpdateEvent> = fetch_drain(events)
+            assert owned.is_empty()
             assert evs.len() == 4u64
             match evs.get_cloned(0u64) {
                 .Some(.Done { id, result }) => {
@@ -258,8 +259,9 @@ test "fetch loop announces available only when the install root does not match" 
             ], Vec.filled<u8>(fetch_size(), 0u8))
             let _s1: std.Result<(), std.sync.SendError<UpdateCheck>> = job_sink.send(UpdateCheck { id: 1u64, channel: "stable", etag: .None, pending: .None })
             std.sync.Channel.close(jobs)
-            update_fetch_loop(jobs, events_sink)
+            let owned: Vec<OwnedStage> = update_fetch_loop(jobs, events_sink)
             let evs: Vec<UpdateEvent> = fetch_drain(events)
+            assert owned.is_empty()
             assert evs.len() == 1u64
             match evs.get_cloned(0u64) {
                 .Some(.Done { id, result }) => {
@@ -304,8 +306,9 @@ test "fetch loop skips pending newer or equal then downloads before staging" {
             let _s2: std.Result<(), std.sync.SendError<UpdateCheck>> = job_sink.send(UpdateCheck { id: 2u64, channel: "stable", etag: .None, pending: .Some("0.8.0") })
             let _s3: std.Result<(), std.sync.SendError<UpdateCheck>> = job_sink.send(UpdateCheck { id: 3u64, channel: "stable", etag: .None, pending: .Some("0.6.0") })
             std.sync.Channel.close(jobs)
-            update_fetch_loop(jobs, events_sink)
+            let owned: Vec<OwnedStage> = update_fetch_loop(jobs, events_sink)
             let evs: Vec<UpdateEvent> = fetch_drain(events)
+            assert owned.is_empty()
             assert evs.len() == 4u64
             match evs.get_cloned(0u64) {
                 .Some(.Done { id, result }) => {
@@ -348,5 +351,162 @@ test "fetch loop skips pending newer or equal then downloads before staging" {
             std.sync.Channel.release(move events)
         }
         std.sync.Shared.release_mutex(move box)
+    }
+}
+
+priv fn fetch_make_stage(unique_name: str, version: str, app: bool) -> (str, OwnedStage) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(cache) = profile_cache_dir() else { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    let unique: str = std.path.join(std.path.join(cache, "updates"), unique_name)
+    std.sys.Fs.make_dir_all(unique)?
+    let staged: str = if app {
+        let app_dir: str = std.path.join(unique, "Sigil.app")
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(app_dir, "Contents"), "MacOS"))?
+        std.sys.write_text(std.path.join(std.path.join(std.path.join(app_dir, "Contents"), "MacOS"), "sigil"), "#!/bin/sh\n")?
+        app_dir
+    } else {
+        let exe: str = std.path.join(unique, "sigil")
+        std.sys.write_text(exe, "#!/bin/sh\n")?
+        exe
+    }
+    let .Some(captured) = stage_capture(staged, version) else { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    (unique, captured)
+}
+
+priv fn fetch_versions(owned: Vec<OwnedStage>) -> Vec<str> {
+    let out: Vec<str> = []
+    for stage in owned.view_of() {
+        out.push(stage.version.clone())
+    }
+    out
+}
+
+test "retire stages keeps the pending offer and removes verified older stages" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-fetch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.path.join(std.r#test.TempDir.path(td), "my home")
+        stg_use_home(home)?
+        let (old_unique, old_stage) = fetch_make_stage("0.5.0-a", "0.5.0", false)?
+        let (new_unique, new_stage) = fetch_make_stage("0.7.0-b", "0.7.0", false)?
+        let unknown: str = std.path.join(stg_updates(), "unknown-sibling")
+        std.sys.Fs.make_dir_all(unknown)?
+        std.sys.write_text(std.path.join(unknown, "keep.txt"), "keep")?
+        let owned: Vec<OwnedStage> = [old_stage, new_stage]
+        let kept: Vec<OwnedStage> = retire_stages(move owned, .Some("0.7.0"))
+        assert fetch_versions(kept) == ["0.7.0"]
+        assert !std.sys.Fs.exists(old_unique)?
+        assert std.sys.Fs.exists(new_unique)?
+        assert std.sys.Fs.read_text(std.path.join(unknown, "keep.txt"))? == "keep"
+        let kept2: Vec<OwnedStage> = retire_stages(move kept, .None)
+        assert kept2.is_empty()
+        assert !std.sys.Fs.exists(new_unique)?
+        assert std.sys.Fs.exists(std.path.join(unknown, "keep.txt"))?
+    }
+}
+
+test "retire stages fail closed on replaced renamed and symlinked directories" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-fetch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.path.join(std.r#test.TempDir.path(td), "my home")
+        stg_use_home(home)?
+        let (unique1, stage1) = fetch_make_stage("0.5.0-a", "0.5.0", false)?
+        std.sys.Fs.remove_tree(unique1)?
+        std.sys.Fs.make_dir_all(unique1)?
+        std.sys.write_text(std.path.join(unique1, "sigil"), "#!/bin/sh\n")?
+        let kept1: Vec<OwnedStage> = retire_stages([stage1], .None)
+        assert kept1.len() == 0u64
+        assert std.sys.Fs.exists(std.path.join(unique1, "sigil"))?
+        let (unique2, stage2) = fetch_make_stage("0.6.0-b", "0.6.0", true)?
+        let renamed: str = std.path.join(stg_updates(), "renamed-away")
+        std.sys.Fs.rename(unique2, renamed)?
+        let kept2: Vec<OwnedStage> = retire_stages([stage2], .None)
+        assert kept2.len() == 0u64
+        assert std.sys.Fs.exists(renamed)?
+        let (unique3, stage3) = fetch_make_stage("0.6.5-c", "0.6.5", false)?
+        let victim: str = std.path.join(home, "victim")
+        std.sys.Fs.make_dir_all(victim)?
+        std.sys.write_text(std.path.join(victim, "sigil"), "victim")?
+        std.sys.Fs.remove_tree(unique3)?
+        std.sys.Fs.symlink(victim, unique3)?
+        let kept3: Vec<OwnedStage> = retire_stages([stage3], .None)
+        assert kept3.len() == 0u64
+        assert std.sys.Fs.read_text(std.path.join(victim, "sigil"))? == "victim"
+    }
+}
+
+test "stage capture rejects wrong shapes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-fetch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.path.join(std.r#test.TempDir.path(td), "my home")
+        stg_use_home(home)?
+        let updates: str = stg_updates()
+        std.sys.Fs.make_dir_all(updates)?
+        std.sys.write_text(std.path.join(updates, "sigil"), "#!/bin/sh\n")?
+        assert stage_capture(std.path.join(updates, "sigil"), "0.5.0").is_none()
+        assert stage_capture(std.path.join(home, "nowhere/sigil"), "0.5.0").is_none()
+        let (unique, captured) = fetch_make_stage("0.5.0-a", "0.5.0", false)?
+        assert captured.version == "0.5.0"
+        assert captured.path == std.path.join(unique, "sigil")
+        assert std.sys.Fs.exists(unique)?
+    }
+}
+
+test "retire retains exact pending on mismatch and forgets when updates root is replaced" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-fetch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.path.join(std.r#test.TempDir.path(td), "my home")
+        stg_use_home(home)?
+        let (unique, stage) = fetch_make_stage("0.7.0-a", "0.7.0", false)?
+        std.sys.Fs.remove_tree(unique)?
+        std.sys.Fs.make_dir_all(unique)?
+        std.sys.write_text(std.path.join(unique, "sigil"), "#!/bin/sh\n")?
+        let kept: Vec<OwnedStage> = retire_stages([stage], .Some("0.7.0"))
+        assert kept.len() == 1u64
+        assert std.sys.Fs.exists(std.path.join(unique, "sigil"))?
+        let kept2: Vec<OwnedStage> = retire_stages(move kept, .None)
+        assert kept2.is_empty()
+        assert std.sys.Fs.exists(std.path.join(unique, "sigil"))?
+        let (unique2, stage2) = fetch_make_stage("0.6.0-b", "0.6.0", false)?
+        let updates: str = stg_updates()
+        let moved: str = std.path.join(home, "updates-moved")
+        std.sys.Fs.rename(updates, moved)?
+        let victim: str = std.path.join(home, "victim-updates")
+        std.sys.Fs.make_dir_all(victim)?
+        std.sys.write_text(std.path.join(victim, "keep.txt"), "keep")?
+        std.sys.Fs.symlink(victim, updates)?
+        let kept3: Vec<OwnedStage> = retire_stages([stage2], .Some("0.6.0"))
+        assert kept3.len() == 1u64
+        let kept4: Vec<OwnedStage> = retire_stages(move kept3, .None)
+        assert kept4.is_empty()
+        assert std.sys.Fs.exists(std.path.join(std.path.join(moved, "0.6.0-b"), "sigil"))?
+        assert std.sys.Fs.read_text(std.path.join(victim, "keep.txt"))? == "keep"
+        assert unique2 != ""
+    }
+}
+
+test "retire retains stage when only its marker was removed but dir and payload remain" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-fetch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.path.join(std.r#test.TempDir.path(td), "my home")
+        stg_use_home(home)?
+        let (unique, stage) = fetch_make_stage("0.7.0-a", "0.7.0", false)?
+        let original_id: std.sys.FileId = stage.dir_id
+        let marker_path: str = stage.marker_path.clone()
+        assert std.sys.Fs.exists(marker_path)?
+        std.sys.Fs.remove_tree(marker_path)?
+        std.sys.write_text(std.path.join(unique, "unrelated.txt"), "unrelated")?
+        let .Ok(st) = try std.sys.Fs.lstat(unique) else { assert false; return }
+        let .Some(now_id) = st.file_id() else { assert false; return }
+        assert now_id == original_id
+        assert std.sys.Fs.exists(std.path.join(unique, "sigil"))?
+        let kept: Vec<OwnedStage> = retire_stages([stage], .None)
+        assert kept.is_empty()
+        assert std.sys.Fs.read_text(std.path.join(unique, "unrelated.txt"))? == "unrelated"
+        assert std.sys.Fs.exists(std.path.join(unique, "sigil"))?
+        assert !std.sys.Fs.exists(marker_path)?
     }
 }
