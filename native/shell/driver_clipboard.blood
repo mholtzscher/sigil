@@ -113,6 +113,21 @@ priv layer FakeClipboardExec(move box: std.sync.Shared<std.sync.Mutex<ClipboardE
     }
 }
 
+// Separate Capture fake over the same shared cell: its revision
+// is the executor fake's change counter, so a "change" step moves
+// both views at once. No payload is ever read back.
+priv layer FakeCaptureExec(move box: std.sync.Shared<std.sync.Mutex<ClipboardExecSeen>>): sigil_host.Capture {
+    fn revision() -> u64 {
+        std.sync.Shared.with_mutex<ClipboardExecSeen, u64>(box, |mut s: ClipboardExecSeen| s.change)
+    }
+    fn frontmost_bundle() -> str {
+        ""
+    }
+    fn read(_revision: u64) -> Option<sigil_core.launcher.Clip> {
+        .None
+    }
+}
+
 priv fn clipx_setup() -> (std.sync.Shared<std.sync.Mutex<ClipboardExecSeen>>, std.sync.Shared<std.sync.Mutex<ClipboardExecSeen>>) {
     let box: std.sync.Shared<std.sync.Mutex<ClipboardExecSeen>> = std.sync.Shared.new_mutex<ClipboardExecSeen>(ClipboardExecSeen { staged: [], prompts: [] })
     let layer_box: std.sync.Shared<std.sync.Mutex<ClipboardExecSeen>> = box.share()
@@ -196,19 +211,35 @@ priv fn clipboard_step_snapshot(panel: Panel, box: std.sync.Shared<std.sync.Mute
     }
 }
 
+priv fn clipx_capture_manifests(subscribed: bool) -> Vec<sigil_core.launcher.Manifest> {
+    let m: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new("clipboard", "clipboard")
+    if subscribed {
+        m.add_subscription(sigil_core.launcher.Topic.Clipboard)
+    }
+    [m]
+}
+
 priv fn clipboard_text_clip() -> sigil_core.launcher.Clip {
     sigil_core.launcher.Clip { text: .Some("hi") }
 }
 
 /// Runs one clipboard scenario against a fresh Panel and the fake
 /// Clipboard layer: steps apply in order (capture/frontmost/
-/// change/trust/paste/copy/fire) and every step reports the actual
-/// post count, prompt count, own revision, and ticket state.
+/// change/trust/paste/copy/fire/watch/sample) and every step
+/// reports the actual post count, prompt count, own revision,
+/// and ticket state. A watch step reconciles the real capture
+/// gate (value 0 disabled, 1 subscribed, 2 unsubscribed, 3 invalid
+/// clipboard section) at the simulated clock; a sample step
+/// advances that clock and reports "changed:<revision>" only
+/// when sample_due actually queued a ClipboardChanged.
 pub fn handle_clipboard_event(input: DriverInput) -> ClipboardOutput {
     let (box, layer_box) = clipx_setup()
+    let capture_layer_box: std.sync.Shared<std.sync.Mutex<ClipboardExecSeen>> = box.share()
     let out: ClipboardOutput = ClipboardOutput { steps: [] }
-    provide { FakeClipboardExec(move layer_box) } {
+    provide { FakeClipboardExec(move layer_box), FakeCaptureExec(move capture_layer_box) } {
         let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
         let clock: u64 = input.now_ns
         for step in input.clipboard_steps {
             let outcome: str = ""
@@ -237,9 +268,39 @@ pub fn handle_clipboard_event(input: DriverInput) -> ClipboardOutput {
             } else if step.op == "fire" {
                 clock += step.value
                 outcome = if panel.clipboard_paste_fire(clock) { "posted" } else { "none" }
+            } else if step.op == "watch" {
+                if step.value == 0u64 {
+                    panel.capture_reconcile(Config.parse("[plugins.clipboard]\nenabled=false"), clipx_capture_manifests(true).view_of(), clock)
+                } else if step.value == 1u64 {
+                    panel.capture_reconcile(Config.parse(""), clipx_capture_manifests(true).view_of(), clock)
+                } else if step.value == 2u64 {
+                    panel.capture_reconcile(Config.parse(""), clipx_capture_manifests(false).view_of(), clock)
+                } else if step.value == 3u64 {
+                    panel.capture_reconcile(Config.parse("[plugins.clipboard]\nmax_entries='many'"), clipx_capture_manifests(true).view_of(), clock)
+                }
+            } else if step.op == "sample" {
+                clock = std.u64.saturating_add(clock, step.value)
+                let _queued: bool = panel.capture_sample_due(sink, clock)
+                match requests.try_recv() {
+                    .Ok(req) => {
+                        match move req {
+                            .ClipboardChanged { revision, source: _src } => {
+                                outcome = "changed:$revision"
+                            }
+                            _ => {
+                                outcome = "none"
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        outcome = "none"
+                    }
+                }
             }
             out.steps.push(clipboard_step_snapshot(panel, box, outcome))
         }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
     }
     std.sync.Shared.release_mutex(move box)
     out
