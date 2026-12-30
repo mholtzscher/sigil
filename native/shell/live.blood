@@ -9,6 +9,7 @@ pub enum WinId {
     Settings
     Reminder
     Toast
+    Celebration(u64)
 }
 
 priv fn panel_spec(visible: bool) -> ui.app.WindowSpec {
@@ -55,6 +56,17 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     // it cannot steal input or focus.
     if toast_due(s) {
         sh.window_with(.Toast, "Toast", toast_window_spec(s.toast_placed))
+    }
+    // Celebration: keyed by the effect start, declared hidden
+    // first and revealed only once placed with a first frame
+    // (celebration_live); never declared on the X11 path.
+    match celebration_id(s) {
+        .Some(id) => {
+            if celebration_stock_due(s) {
+                sh.window_with(id, "Celebration", celebration_window_spec(s))
+            }
+        }
+        .None => {}
     }
     sh.on_quit(Msg.Quit)
     // GitHub work and a pending portal candidate share the heartbeat.
@@ -112,6 +124,16 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     if animate_attention(s) {
         sh.every("attention", std.time.millis(16i64), Msg.Poll)
     }
+    // Celebration cadence: the keyed 16ms poll only while the
+    // overlay wants it (never for a held reduced frame), plus
+    // the exact expiry one-shot.
+    if CelebrationOverlay.wants_every(s.celebration, s.reduced_motion) {
+        sh.every("celebration", std.time.millis(16i64), Msg.Poll)
+    }
+    match CelebrationOverlay.deadline_ns(s.celebration) {
+        .Some(deadline) => sh.at("celebration-deadline", deadline, Msg.Poll)
+        .None => {}
+    }
 }
 
 priv fn live_draw(id: WinId, s: Panel, mut v: ui.View<Msg>) {
@@ -126,6 +148,7 @@ priv fn live_draw(id: WinId, s: Panel, mut v: ui.View<Msg>) {
             draw_reminder(s, clock, ampm, mut v)
         }
         .Toast => draw_toast(s, mut v)
+        .Celebration(_) => draw_celebration_image(s.celebration.image, mut v)
     }
 }
 
@@ -574,7 +597,7 @@ priv fn live_browse_pending(mut s: Panel) -> bool needs { ui.desktop.Host, std.s
     drained
 }
 
-priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, PortalHost, BrowseHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, sigil_processes.Probe, sigil_quicklinks.Jiff, sigil_devtools.Chrono, ui.desktop.Host, sigil_https.Transport, sigil_https.UpdateTransport, sigil_https.Native, Vault, sigil_host.KeychainStore, sigil_host.DigestNative, sigil_message.Age, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
+priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, PortalHost, BrowseHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, sigil_processes.Probe, sigil_quicklinks.Jiff, sigil_devtools.Chrono, ui.desktop.Host, sigil_https.Transport, sigil_https.UpdateTransport, sigil_https.Native, Vault, sigil_host.KeychainStore, sigil_host.DigestNative, sigil_host.CelebrationNative, sigil_host.X11Hud, ui.WaylandHost, sigil_host.ShortcutPortal, sigil_message.Age, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
     // macOS observer only: Linux arms holds from Msg.PreviewInput, so
     // none of the preview FFI calls may exist in Linux IR.
     let preview_installed: bool = if std.os.linux() { false } else { sigil_host.Desktop.preview_install() }
@@ -799,6 +822,13 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let calendar_replies: std.sync.Channel<CalendarReply> = std.sync.Channel.unbounded()
         let calendar_reply_sink: std.sync.Sink<CalendarReply> = calendar_replies.sink()
         let calendar_worker = fork { provide { sigil_host.Calendar.Live } { calendar_loop(calendar_jobs, calendar_reply_sink) } }
+        // The one celebration renderer worker: cap-1 channels,
+        // native renderer and filesystem confined to its fork.
+        let celebration_jobs: std.sync.Channel<CelebrationJob> = std.sync.Channel.new(1u64)
+        let celebration_job_sink: std.sync.Sink<CelebrationJob> = celebration_jobs.sink()
+        let celebration_replies: std.sync.Channel<CelebrationReply> = std.sync.Channel.new(1u64)
+        let celebration_reply_sink: std.sync.Sink<CelebrationReply> = celebration_replies.sink()
+        let celebration_worker = fork { provide { sigil_host.CelebrationNative, std.sys.FsSys } { celebration_loop(celebration_jobs, celebration_reply_sink) } }
         // Linux desktop launches run on their own serial worker;
         // off Linux the fork returns at once and no job is queued.
         let desktop_jobs: std.sync.Channel<DesktopJob> = std.sync.Channel.unbounded()
@@ -840,6 +870,9 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let cont: bool = true
         let preview_area: ui.Rect = preview_rect(PANEL_W, PANEL_H)
         let cold_open: bool = true
+        // Single-shot disabled-credential probe latch (see
+        // Panel.probe_disabled_credential in credential_live).
+        let last_probed: Option<CredentialAccount> = .None
         let settings_symbols_loaded: bool = false
         let focus_id_prev: ui.Id = ui.Id.none()
         r.wake_now()
@@ -865,7 +898,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             if ps_changed {
                 changed = true
             }
-            if panel.launcher.visible() {
+            if panel.launcher.visible() || panel.celebration.active.is_some() {
                 let rm: bool = sigil_host.Desktop.reduce_motion()
                 if rm != panel.reduced_motion {
                     panel.reduced_motion = rm
@@ -1280,8 +1313,20 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     // payloads route to github_action in their arm.
                     let chosen: sigil_core.launcher.Run = a.run()
                     let gif_now_ms: u64 = r.now_ns() / 1000000u64
+                    // Celebration root route, after the authorized
+                    // take and recording above: never a provider
+                    // and never the Settings queue below.
+                    let celebration_open: bool = match chosen {
+                        .Effect(.OpenCommand(cmdref)) => celebration_root(mut panel, a, sigil_core.launcher.CommandRef { plugin: cmdref.plugin.clone(), command: cmdref.command.clone() }),
+                        _ => false
+                    }
+                    if celebration_open {
+                        hide_host(mut r)
+                        changed = true
+                    }
                     let provider_open: bool = false
                     match chosen {
+                        _ if celebration_open => {}
                         .Effect(.OpenCommand(cmdref)) if cmdref.plugin == sigil_clipboard.ID => {
                             if a.hit.item.id.plugin == sigil_clipboard.ID {
                                 provider_open = history_open_command(mut panel, cmdref.command)
@@ -1479,7 +1524,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                             }
                         }
                         .Effect(.OpenCommand(cmdref)) => {
-                            if !provider_open {
+                            if !provider_open && !celebration_open {
                                 let _queued: bool = queue_settings_open(mut panel, .Effect(.OpenCommand(cmdref)))
                             }
                         }
@@ -1677,10 +1722,28 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                 r.invalidate(.Toast)
             }
 
+            // Celebration pump: latest staged request first, then
+            // placement, replies, presentation and one tick. Its
+            // services are rooted once in main (see main.blood).
+            let cel_changed: bool = celebration_turn(mut panel, mut r, celebration_job_sink, celebration_replies)
+            if cel_changed {
+                match celebration_id(panel) {
+                    .Some(id) => r.invalidate(id)
+                    .None => {}
+                }
+            }
+
             // Flush reads marked at successful Settings open/reload
             // or newly-enabling saves (before any pump this turn).
             let cred_flushed: u64 = panel.flush_credential_read_marks(credential_job_sink)
             if cred_flushed > 0u64 {
+                settings_changed = true
+            }
+            // Single-shot status probe for a disabled account's
+            // open Settings page: after the desktop-request drain
+            // and the read-mark flush above, so real runtime reads
+            // win the queue. A queued probe arms the poll.
+            if panel.probe_disabled_credential(mut last_probed, credential_job_sink, session_file) {
                 settings_changed = true
             }
 
@@ -1751,7 +1814,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             if settings_changed {
                 r.invalidate(.Settings)
             }
-            if changed || settings_changed || rem_changed || toast_changed {
+            if changed || settings_changed || rem_changed || toast_changed || cel_changed {
                 r.wake_now()
             }
             // A secure/plain identity flip outside a launcher message
@@ -1764,6 +1827,26 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             focus_id_prev = focus_id_now
         }
 
+        // Celebration shutdown: close the job sink so the worker
+        // exits (releasing its renderer), join it, drain any last
+        // reply, then release both channels.
+        std.sync.Sink.close(celebration_job_sink)
+        std.tasks.Task.join_ok(move celebration_worker)
+        let cel_draining: bool = true
+        while cel_draining {
+            match celebration_replies.try_recv() {
+                .Ok(reply) => {
+                    let CelebrationReply { effect: _, pixels: _ } = move reply
+                }
+                .Err(_) => {
+                    cel_draining = false
+                }
+            }
+        }
+        std.sync.Sink.release(move celebration_job_sink)
+        std.sync.Channel.release(move celebration_jobs)
+        std.sync.Sink.release(move celebration_reply_sink)
+        std.sync.Channel.release(move celebration_replies)
         sigil_https.stop_updates()
         std.sync.Sink.close(update_check_sink)
         std.sync.Sink.close(update_restart_sink)
@@ -1908,6 +1991,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.sync.Sink.release(move reply_sink)
         std.sync.Channel.close_drain(move replies, { move item => qo_wipe_reply(move item) })
     }
+    celebration_shutdown(mut panel, mut r)
     panel.cancel_browse()
     let _rem_gone: bool = r.with_window(.Reminder, { mut w =>
         panel.reminder_icons.release(mut w)
