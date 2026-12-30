@@ -10,10 +10,17 @@ namespace sigil
 // executed here: apply only reports which inline scripts newly
 // claimed a timer slot.
 
+@derive(Copy, Eq)
+pub enum InlineTimerState {
+    Idle
+    Armed(u64)
+    Running
+}
+
 pub struct ScriptCatalogEntry {
     pub script: ScriptFile
     pub revision: u64
-    pub inline_claimed: bool
+    pub timer: InlineTimerState
     pub subtitle: Option<str>
 }
 
@@ -24,14 +31,6 @@ pub struct ScriptCatalog {
 
 pub fn ScriptCatalog.new() -> ScriptCatalog {
     ScriptCatalog { entries: [], next_revision: 1u64 }
-}
-
-pub fn ScriptCatalog.len(c: ScriptCatalog) -> u64 {
-    c.entries.len()
-}
-
-pub fn ScriptCatalog.is_empty(c: ScriptCatalog) -> bool {
-    c.entries.is_empty()
 }
 
 // Monotonic and nonzero, following AwsSession: when the next id
@@ -52,7 +51,7 @@ priv fn inline_eligible(script: ScriptFile) -> bool {
 
 priv fn fresh_entry(mut c: ScriptCatalog, move script: ScriptFile) -> Option<ScriptCatalogEntry> {
     let .Some(revision) = catalog_alloc_revision(mut c) else { return .None }
-    .Some(ScriptCatalogEntry { script: script, revision: revision, inline_claimed: false, subtitle: .None })
+    .Some(ScriptCatalogEntry { script: script, revision: revision, timer: .Idle, subtitle: .None })
 }
 
 // Lexical path order, exact-path dedup (duplicates can only come
@@ -92,12 +91,13 @@ priv fn entry_index(c: ScriptCatalog, path: str) -> Option<u64> {
 // suffices: advance the old index while its path sorts first, then
 // either carry an unchanged file over with its old revision, claim
 // and subtitle, or allocate a fresh entry. One shared claim pass
-// per entry starts timers for eligible unclaimed entries. The next
+// per entry arms eligible idle entries due at `now_ns`. The next
 // catalog replaces this one only on total success; revision
-// exhaustion aborts with the catalog untouched and no starts.
-pub fn ScriptCatalog.apply(mut c: ScriptCatalog, move discoveries: Vec<ScriptFile>) -> Vec<str> {
+// exhaustion aborts with the catalog untouched. Returns whether
+// the published items changed (script, revision or subtitle,
+// including removals), for the caller's republication decision.
+pub fn ScriptCatalog.apply(mut c: ScriptCatalog, move discoveries: Vec<ScriptFile>, now_ns: u64) -> bool {
     let next = ScriptCatalog { entries: [], next_revision: c.next_revision }
-    let started: Vec<str> = []
     let old_at: u64 = 0u64
     for script in move discoveries {
         while old_at < c.entries.len() && c.entries[old_at].script.path < script.path {
@@ -105,20 +105,36 @@ pub fn ScriptCatalog.apply(mut c: ScriptCatalog, move discoveries: Vec<ScriptFil
         }
         let same: bool = old_at < c.entries.len() && c.entries[old_at].script.path == script.path && c.entries[old_at].script == script
         let entry: ScriptCatalogEntry = match same {
-            true => ScriptCatalogEntry { script: script, revision: c.entries[old_at].revision, inline_claimed: c.entries[old_at].inline_claimed, subtitle: c.entries[old_at].subtitle.clone() }
+            true => ScriptCatalogEntry { script: script, revision: c.entries[old_at].revision, timer: c.entries[old_at].timer, subtitle: c.entries[old_at].subtitle.clone() }
             false => {
-                let .Some(fresh) = fresh_entry(mut next, script) else { return [] }
+                let .Some(fresh) = fresh_entry(mut next, script) else { return false }
                 fresh
             }
         }
-        if !entry.inline_claimed && inline_eligible(entry.script) {
-            entry.inline_claimed = true
-            started.push(entry.script.path.clone())
+        if entry.timer == .Idle && inline_eligible(entry.script) {
+            entry.timer = .Armed(now_ns)
         }
         next.entries.push(entry)
     }
+    let changed: bool = items_changed(c.entries, next.entries)
     c = next
-    started
+    changed
+}
+
+// Published identity only: script, revision and subtitle. Timer
+// state and deadlines never trigger a republication by themselves.
+priv fn items_changed(old: [ScriptCatalogEntry], new: [ScriptCatalogEntry]) -> bool {
+    if old.len() != new.len() {
+        return true
+    }
+    let index: u64 = 0u64
+    while index < old.len() {
+        if old[index].script != new[index].script || old[index].revision != new[index].revision || old[index].subtitle != new[index].subtitle {
+            return true
+        }
+        index += 1u64
+    }
+    false
 }
 
 priv fn insert_sorted(mut c: ScriptCatalog, move entry: ScriptCatalogEntry) {
@@ -166,18 +182,6 @@ pub fn ScriptCatalog.refresh_one(mut c: ScriptCatalog, path: str, move fresh: Op
             }
         }
     }
-}
-
-// Record the first inline output line as the published subtitle,
-// but only for the currently claimed entry at the exact revision:
-// a stale timer from a replaced or refreshed entry cannot write.
-pub fn ScriptCatalog.apply_inline(mut c: ScriptCatalog, path: str, revision: u64, subtitle: str) -> bool {
-    let .Some(index) = entry_index(c, path) else { return false }
-    if c.entries[index].revision != revision || !c.entries[index].inline_claimed {
-        return false
-    }
-    c.entries[index].subtitle = .Some(subtitle.clone())
-    true
 }
 
 // Published items in lexical path order, each carrying its current
