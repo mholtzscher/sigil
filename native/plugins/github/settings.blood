@@ -1,0 +1,145 @@
+namespace sigil_github
+
+// GitHub settings, mirroring plugins/github/src/lib.rs: the typed
+// sigil_core.settings schema (token / orgs / refresh_minutes) plus
+// validated construction from typed SettingValue entries. This module
+// does no TOML parsing, reads no environment or keychain, and holds no
+// credentials of its own: callers supply the config values as
+// SettingValue (e.g. via sigil_store.from_toml_value over the plugin
+// section preserved in shell Config.sections) and pass any keychain
+// token in explicitly to token_value. Errors come from
+// sigil_core.settings.validate, which never echoes a value, so a
+// rejected token cannot leak into a message.
+
+/// Keychain account for the GitHub token, as in the Rust schema.
+pub const TOKEN_ACCOUNT: str = "github.token"
+
+@derive(Eq)
+pub struct Settings {
+    pub token: Option<str>
+    pub orgs: Vec<str>
+    pub refresh_minutes: u64
+}
+
+pub fn Settings.default() -> Settings {
+    Settings { token: .None, orgs: [], refresh_minutes: 15u64 }
+}
+
+pub fn settings_schema() -> sigil_core.settings.SettingsSchema {
+    let fields: Vec<sigil_core.settings.SettingField> = []
+    fields.push(sigil_core.settings.SettingField {
+        key: "token"
+        label: "Personal access token"
+        help: "Classic token with the repo and read:org scopes. Fine-grained tokens see one owner only."
+        kind: .Secret { account: "github.token" }
+        default: .String("")
+    })
+    fields.push(sigil_core.settings.SettingField {
+        key: "orgs"
+        label: "Organizations"
+        help: "List GitHub organization logins to include their repositories."
+        kind: .List
+        default: .List([])
+    })
+    fields.push(sigil_core.settings.SettingField {
+        key: "refresh_minutes"
+        label: "Refresh interval (minutes)"
+        help: "Refresh repositories and pull requests every 5 to 1440 minutes."
+        kind: .Number { min: 5.0, max: 1440.0, integer: true }
+        default: .Integer(15i64)
+    })
+    sigil_core.settings.SettingsSchema { fields: fields }
+}
+
+priv fn ok_check(_k: str, _v: str) -> Result<(), str> {
+    .Ok(())
+}
+
+// Rust str::trim (Unicode White_Space at both ends), via the shared
+// Query trim rather than Blood's ASCII-only str.trim().
+priv fn trimmed(s: str) -> str {
+    sigil_core.launcher.Query.new(s).as_str()
+}
+
+// Rust str::to_lowercase: full Unicode lowercase (sigil_core.launcher
+// lower_chars), rebuilt as text for use as a dedup key only.
+priv fn lower_key(s: str) -> str {
+    let out: str = ""
+    for c in sigil_core.launcher.lower_chars(s) {
+        out.push_char(c)
+    }
+    out
+}
+
+// Trim each name, drop blanks, and remove duplicates case-insensitively
+// on the full lowercase form, preserving the first spelling and order:
+// Set.insert reports whether the key was new, so first occurrence wins.
+priv fn normalize_orgs(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    for raw in items {
+        let name: str = trimmed(raw)
+        if !name.is_empty() && seen.insert(lower_key(name)) {
+            out.push(name)
+        }
+    }
+    out
+}
+
+/// Build Settings from typed setting values keyed by schema field.
+///
+/// Every supplied entry is first checked with
+/// sigil_core.settings.validate against settings_schema() (unknown keys
+/// and wrong types fail there, without echoing the value), then read as
+/// the Rust deserializer did: an empty token string means no token,
+/// orgs are normalized by normalize_orgs, and refresh_minutes must be
+/// an integer in 5..=1440. Missing entries fall back to the defaults.
+pub fn Settings.from_values(values: Map<str, sigil_core.settings.SettingValue>) -> Result<Settings, str> {
+    let schema: sigil_core.settings.SettingsSchema = settings_schema()
+    let out: Settings = Settings.default()
+    for key in values.keys_view() {
+        let .Some(value) = values.get_view(key) else { continue }
+        match sigil_core.settings.validate(schema, key, value, ok_check) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+        // Validation has already rejected unknown keys and wrong types,
+        // so the fallback arm (and its generic, value-free message) is
+        // unreachable; the token is cloned only because it is stored.
+        match (key, value) {
+            ("token", .String(s)) => out.token = if s.is_empty() { .None } else { .Some(s.clone()) }
+            ("orgs", .List(items)) => out.orgs = normalize_orgs(items)
+            ("refresh_minutes", .Integer(n)) => out.refresh_minutes = n.to_u64()
+            _ => return .Err("Wrong value type for this setting")
+        }
+    }
+    .Ok(out)
+}
+
+/// The token to use: a non-blank keychain token wins (trimmed, as Rust
+/// Settings::token trims); otherwise the trimmed config token; blank
+/// or missing on both sides means no token. The config token is the
+/// fallback the shell injects the keychain value over, never the
+/// reverse, and GITHUB_TOKEN is never consulted.
+pub fn Settings.token_value(s: Settings, keychain_token: Option<str>) -> Option<str> {
+    match keychain_token {
+        .Some(t) => {
+            let keychain: str = trimmed(t)
+            if !keychain.is_empty() {
+                return .Some(keychain)
+            }
+        }
+        .None => {}
+    }
+    match s.token {
+        .Some(t) => {
+            let config: str = trimmed(t)
+            if config.is_empty() {
+                .None
+            } else {
+                .Some(config)
+            }
+        }
+        .None => .None
+    }
+}

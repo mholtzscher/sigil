@@ -1,0 +1,161 @@
+namespace sigil_github
+
+// Synthetic settings tests: invented values only, no real credentials,
+// no environment, no keychain access (the keychain token is passed in).
+
+priv fn always_ok(_k: str, _v: str) -> Result<(), str> {
+    .Ok(())
+}
+
+priv fn err_of(r: Result<Settings, str>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn ok_of(move r: Result<Settings, str>) -> Settings {
+    match move r {
+        .Ok(s) => s
+        .Err(_) => Settings.default()
+    }
+}
+
+priv fn empty_values() -> Map<str, sigil_core.settings.SettingValue> {
+    Map.new<str, sigil_core.settings.SettingValue>()
+}
+
+priv fn refresh_only(n: i64) -> Map<str, sigil_core.settings.SettingValue> {
+    let values: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    values.insert("refresh_minutes", .Integer(n))
+    values
+}
+
+test "schema has the Rust fields, secret account, and usable defaults" {
+    let schema: sigil_core.settings.SettingsSchema = settings_schema()
+    assert schema.fields.len() == 3u64
+    assert schema.fields[0u64].key == "token"
+    assert schema.fields[0u64].label == "Personal access token"
+    match schema.fields[0u64].kind.clone() {
+        .Secret { account } => assert account == "github.token"
+        _ => assert false
+    }
+    assert TOKEN_ACCOUNT == "github.token"
+    assert schema.fields[1u64].key == "orgs"
+    match schema.fields[1u64].kind.clone() {
+        .List => {}
+        _ => assert false
+    }
+    assert schema.fields[2u64].key == "refresh_minutes"
+    match schema.fields[2u64].kind.clone() {
+        .Number { min, max, integer } => {
+            assert min == 5.0
+            assert max == 1440.0
+            assert integer == true
+        }
+        _ => assert false
+    }
+    match schema.fields[0u64].default.clone() {
+        .String(s) => assert s == ""
+        _ => assert false
+    }
+    match schema.fields[1u64].default.clone() {
+        .List(items) => assert items.len() == 0u64
+        _ => assert false
+    }
+    match schema.fields[2u64].default.clone() {
+        .Integer(n) => assert n == 15i64
+        _ => assert false
+    }
+    assert sigil_core.settings.validate(schema.clone(), "token", .String(""), always_ok).is_ok()
+    assert sigil_core.settings.validate(schema.clone(), "orgs", .List([]), always_ok).is_ok()
+    assert sigil_core.settings.validate(schema.clone(), "refresh_minutes", .Integer(15i64), always_ok).is_ok()
+}
+
+test "missing entries fall back to the defaults" {
+    let got: Settings = ok_of(Settings.from_values(empty_values()))
+    assert got.token == .None
+    assert got.orgs == []
+    assert got.refresh_minutes == 15u64
+    assert got == Settings.default()
+    let partial: Settings = ok_of(Settings.from_values(refresh_only(30i64)))
+    assert partial.refresh_minutes == 30u64
+    assert partial.token == .None
+    assert partial.orgs == []
+}
+
+test "refresh_minutes accepts both bounds and rejects either side" {
+    assert ok_of(Settings.from_values(refresh_only(5i64))).refresh_minutes == 5u64
+    assert ok_of(Settings.from_values(refresh_only(1440i64))).refresh_minutes == 1440u64
+    assert err_of(Settings.from_values(refresh_only(4i64))) == "Enter a value between 5 and 1440"
+    assert err_of(Settings.from_values(refresh_only(1441i64))) == "Enter a value between 5 and 1440"
+    assert err_of(Settings.from_values(refresh_only(0i64))) == "Enter a value between 5 and 1440"
+    assert err_of(Settings.from_values(refresh_only(-1i64))) == "Enter a value between 5 and 1440"
+    assert err_of(Settings.from_values(refresh_only(i64.MAX))) == "Enter a value between 5 and 1440"
+    let floaty: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    floaty.insert("refresh_minutes", .Float(15.0))
+    assert err_of(Settings.from_values(floaty)) == "Expected an integer"
+    let texty: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    texty.insert("refresh_minutes", .String("15"))
+    assert err_of(Settings.from_values(texty)) == "Expected an integer"
+}
+
+test "wrong types and unknown keys fail without echoing the value" {
+    let bad_token: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    bad_token.insert("token", .Integer(1i64))
+    assert err_of(Settings.from_values(bad_token)) == "Wrong value type for this setting"
+    let bad_orgs: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    bad_orgs.insert("orgs", .String("synthetic-secret"))
+    let e1: str = err_of(Settings.from_values(bad_orgs))
+    assert e1 == "Wrong value type for this setting"
+    assert !e1.contains("synthetic-secret")
+    let unknown: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    unknown.insert("surprise", .String("synthetic-secret"))
+    let e2: str = err_of(Settings.from_values(unknown))
+    assert e2 == "Unknown setting"
+    assert !e2.contains("synthetic-secret")
+    let mixed: Map<str, sigil_core.settings.SettingValue> = refresh_only(15i64)
+    mixed.insert("token", .Bool(true))
+    assert err_of(Settings.from_values(mixed)) == "Wrong value type for this setting"
+}
+
+test "orgs are Unicode-trimmed, blanks dropped, deduped by lowercase keeping first" {
+    let values: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    values.insert("orgs", .List([" A ", "a", "", "\t\u{2003}", "\u{00c9}clair", "\u{00e9}clair", "B", "b ", "a b", "A B", "\u{2003}C\u{2003}"]))
+    let got: Settings = ok_of(Settings.from_values(values))
+    assert got.orgs == ["A", "\u{00c9}clair", "B", "a b", "C"]
+    let blank: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    blank.insert("orgs", .List(["", "  "]))
+    assert ok_of(Settings.from_values(blank)).orgs == []
+}
+
+test "token is stored as the Rust deserializer stored it and trimmed when used" {
+    let empty: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    empty.insert("token", .String(""))
+    let got_empty: Settings = ok_of(Settings.from_values(empty))
+    assert got_empty.token == .None
+    assert got_empty.token_value(.None) == .None
+    let padded: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    padded.insert("token", .String(" synthetic-token "))
+    let got: Settings = ok_of(Settings.from_values(padded))
+    assert got.token == .Some(" synthetic-token ")
+    assert got.token_value(.None) == .Some("synthetic-token")
+    let blank: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    blank.insert("token", .String(" \t\u{2003}"))
+    let got_blank: Settings = ok_of(Settings.from_values(blank))
+    assert got_blank.token_value(.None) == .None
+}
+
+test "keychain token wins and blank keychain falls back to the config token" {
+    let values: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    values.insert("token", .String(" config-token "))
+    let got: Settings = ok_of(Settings.from_values(values))
+    assert got.token_value(.Some(" keychain-token ")) == .Some("keychain-token")
+    assert got.token_value(.Some("  ")) == .Some("config-token")
+    assert got.token_value(.Some("")) == .Some("config-token")
+    assert got.token_value(.None) == .Some("config-token")
+    let bare: Settings = Settings.default()
+    assert bare.token_value(.Some(" keychain-token ")) == .Some("keychain-token")
+    assert bare.token_value(.Some(" \t")) == .None
+    assert bare.token_value(.None) == .None
+}

@@ -1,0 +1,161 @@
+namespace sigil_github
+
+// Synthetic checks for commands.blood against the Rust plugin contract:
+// exact manifest, root suggestions, payload parsing, and registry routing.
+// All terms and titles are invented; nothing touches the network or disk.
+
+priv fn payload_of(items: Vec<sigil_core.launcher.Item>) -> str {
+    assert items.len() == 1u64
+    let run = items[0u64].actions.primary().run.clone()
+    match move run {
+        .Plugin(p) => p
+        .Effect(_) => assert false
+    }
+}
+
+priv fn pushed(payload: str) -> sigil_core.launcher.ViewRequest {
+    match perform(payload) {
+        .Push(route) => route
+        .Done(_) => assert false
+    }
+}
+
+test "manifest is the exact Rust github manifest" {
+    let m: sigil_core.launcher.Manifest = manifest()
+    assert m.id == "github"
+    assert m.name == "GitHub"
+    assert m.subscriptions.len() == 0u64
+    assert m.commands.len() == 2u64
+    assert m.commands[0u64].id == "repos"
+    assert m.commands[0u64].title == "Search Repositories"
+    assert m.commands[0u64].keywords == ["github"]
+    assert m.commands[0u64].icon == .Symbol("repo")
+    assert m.commands[0u64].default_hotkey == .None
+    assert m.commands[1u64].id == "prs"
+    assert m.commands[1u64].title == "Pull Requests"
+    assert m.commands[1u64].keywords == ["github"]
+    assert m.commands[1u64].icon == .Symbol("pull-request")
+    assert m.commands[1u64].default_hotkey == .None
+}
+
+test "manifest registers ready and routes both commands and the suggestion" {
+    let r = sigil_core.launcher.Registry.new()
+    let .Ok(.Some(h)) = r.begin_start(manifest(), true) else { assert false }
+    assert r.command_routable(h, "repos") == false
+    assert r.ready(h)
+    assert r.command_routable(h, "repos")
+    assert r.command_routable(h, "prs")
+    assert r.command_routable(h, "bogus") == false
+    let snap: Vec<sigil_core.launcher.Item> = r.snapshot()
+    assert snap.len() == 2u64
+    assert snap[0u64].id == sigil_core.launcher.ItemRef.new("github", "command/repos")
+    assert snap[0u64].title == "Search Repositories"
+    assert snap[0u64].keywords == ["github"]
+    assert snap[1u64].id == sigil_core.launcher.ItemRef.new("github", "command/prs")
+    assert snap[1u64].title == "Pull Requests"
+    let items: Vec<sigil_core.launcher.Item> = suggest(sigil_core.launcher.Query.new("gh widgets"))
+    let kept: Vec<sigil_core.launcher.Item> = r.accept_suggestions(h, items)
+    assert kept.len() == 1u64
+    assert kept[0u64].id == sigil_core.launcher.ItemRef.new("github", "suggest")
+    assert r.action_routable(h, sigil_core.launcher.ItemRef.new("github", "suggest"))
+    assert r.action_routable(h, sigil_core.launcher.ItemRef.new("github", "command/repos"))
+    assert r.action_routable(h, sigil_core.launcher.ItemRef.new("github", "command/bogus")) == false
+    assert r.action_routable(h, sigil_core.launcher.ItemRef.new("other", "suggest")) == false
+}
+
+test "suggest repos item carries exact id title action icon and payload" {
+    let items: Vec<sigil_core.launcher.Item> = suggest(sigil_core.launcher.Query.new("gh widgets"))
+    assert items.len() == 1u64
+    let item: sigil_core.launcher.Item = items[0u64].clone()
+    assert item.id == sigil_core.launcher.ItemRef.new("github", "suggest")
+    assert item.title == "Search GitHub repositories for “widgets”"
+    assert item.icon == .Symbol("repo")
+    assert item.keywords.len() == 0u64
+    assert item.actions.len() == 1u64
+    let action: sigil_core.launcher.Action = item.actions.primary()
+    assert action.title == "Search GitHub repositories"
+    assert action.shortcut == .None
+    assert action.run == .Plugin("repos:widgets")
+}
+
+test "suggest prs item carries exact id title action icon and payload" {
+    let items: Vec<sigil_core.launcher.Item> = suggest(sigil_core.launcher.Query.new("GH Pr #3"))
+    assert items.len() == 1u64
+    let item: sigil_core.launcher.Item = items[0u64].clone()
+    assert item.id == sigil_core.launcher.ItemRef.new("github", "suggest")
+    assert item.title == "Search pull requests for “#3”"
+    assert item.icon == .Symbol("pull-request")
+    let action: sigil_core.launcher.Action = item.actions.primary()
+    assert action.title == "Search pull requests"
+    assert action.run == .Plugin("prs:#3")
+}
+
+test "suggest ignores case and runs of whitespace around both prefixes" {
+    assert payload_of(suggest(sigil_core.launcher.Query.new("  gH   widgets  "))) == "repos:widgets"
+    assert payload_of(suggest(sigil_core.launcher.Query.new("GH\tpr\n  foo  bar\t"))) == "prs:foo  bar"
+    assert payload_of(suggest(sigil_core.launcher.Query.new("gh prism"))) == "repos:prism"
+    assert payload_of(suggest(sigil_core.launcher.Query.new("gh foo  pr  x"))) == "repos:foo  pr  x"
+    let raw: str = ""
+    raw.push("GH")
+    raw.push_scalar(8195u32)
+    raw.push("pR")
+    raw.push_scalar(12288u32)
+    raw.push("x:y")
+    assert payload_of(suggest(sigil_core.launcher.Query.new(raw))) == "prs:x:y"
+}
+
+test "suggest keeps colon and unicode terms verbatim in title and payload" {
+    let items: Vec<sigil_core.launcher.Item> = suggest(sigil_core.launcher.Query.new("gh a:b:c"))
+    assert items[0u64].title == "Search GitHub repositories for “a:b:c”"
+    assert payload_of(items) == "repos:a:b:c"
+    let prs_items: Vec<sigil_core.launcher.Item> = suggest(sigil_core.launcher.Query.new("gh pr a:b"))
+    assert payload_of(prs_items) == "prs:a:b"
+    let uni: Vec<sigil_core.launcher.Item> = suggest(sigil_core.launcher.Query.new("gh 猫:a"))
+    assert payload_of(uni) == "repos:猫:a"
+}
+
+test "suggest is empty without gh plus terms or with bare pr" {
+    for text in ["", "gh", "gh ", "gh pr", "gh PR", "gh Pr ", "gh pr  \t", "github cats", "ghost cats", "pr cats", "cats", "ghpr cats"] {
+        assert suggest(sigil_core.launcher.Query.new(text)).is_empty()
+    }
+}
+
+test "perform pushes repos and prs routes with verbatim terms as query" {
+    let repos: sigil_core.launcher.ViewRequest = pushed("repos:widgets")
+    assert repos == sigil_core.launcher.ViewRequest {
+        plugin: "github"
+        command: "repos"
+        query: .Some("widgets")
+    }
+    assert repos.payload == .None
+    let prs: sigil_core.launcher.ViewRequest = pushed("prs:a:b:c")
+    assert prs.plugin == "github"
+    assert prs.command == "prs"
+    assert prs.query == .Some("a:b:c")
+    assert prs.payload == .None
+    assert pushed("repos:").query == .Some("")
+    assert pushed("prs: x ").query == .Some(" x ")
+}
+
+test "perform round-trips every suggestion payload" {
+    for text in ["gh widgets", "gh pr #3", "gh a:b:c", "GH PR x:y"] {
+        let payload: str = payload_of(suggest(sigil_core.launcher.Query.new(text)))
+        let route: sigil_core.launcher.ViewRequest = pushed(payload)
+        assert route.plugin == "github"
+        assert route.command == "repos" || route.command == "prs"
+        assert route.query.is_some()
+    }
+    let repos_route: sigil_core.launcher.ViewRequest = pushed(payload_of(suggest(sigil_core.launcher.Query.new("gh widgets"))))
+    assert repos_route.command == "repos"
+    assert repos_route.query == .Some("widgets")
+    let prs_route: sigil_core.launcher.ViewRequest = pushed(payload_of(suggest(sigil_core.launcher.Query.new("gh pr #3"))))
+    assert prs_route.command == "prs"
+    assert prs_route.query == .Some("#3")
+}
+
+test "perform is Done with no effects for malformed payloads" {
+    let done: sigil_core.launcher.Outcome = .Done([])
+    for payload in ["", "repos", "prs", ":x", ":", "Repos:x", "REPOS:x", "repos :x", " repos:x", "unknown:x", "reposx:y", "pr:x"] {
+        assert perform(payload) == done
+    }
+}
