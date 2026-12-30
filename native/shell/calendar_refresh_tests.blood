@@ -18,6 +18,12 @@ priv struct CalrSeen {
     pub events: Vec<sigil_calendar.Event> = []
     pub fail_unavailable: bool = false
     pub fail_access: Option<sigil_calendar.Access> = .None
+    pub request_token: u64 = 0
+    pub request_fail: Option<sigil_calendar.Failure> = .None
+    pub poll_fail: Option<sigil_calendar.Failure> = .None
+    pub poll_done: bool = false
+    pub last_poll_token: u64 = 0
+    pub last_cancel_token: u64 = 0
 }
 
 priv layer FakeCalrCalendar(move box: std.sync.Shared<std.sync.Mutex<CalrSeen>>): sigil_host.Calendar {
@@ -30,19 +36,39 @@ priv layer FakeCalrCalendar(move box: std.sync.Shared<std.sync.Mutex<CalrSeen>>)
     fn request() -> Result<sigil_host.CalendarRequest, sigil_calendar.Failure> {
         std.sync.Shared.with_mutex<CalrSeen, Result<sigil_host.CalendarRequest, sigil_calendar.Failure>>(box, |mut s: CalrSeen| {
             s.calls_request += 1
-            .Err(.Unavailable)
+            match s.request_fail {
+                .Some(f) => .Err(f),
+                .None => {
+                    if s.request_token == 0u64 {
+                        .Ok(.Done(s.access))
+                    } else {
+                        .Ok(.Pending(s.request_token))
+                    }
+                }
+            }
         })
     }
     fn poll(token: u64) -> Result<sigil_host.CalendarRequest, sigil_calendar.Failure> {
         std.sync.Shared.with_mutex<CalrSeen, Result<sigil_host.CalendarRequest, sigil_calendar.Failure>>(box, |mut s: CalrSeen| {
             s.calls_poll += 1
-            .Err(.Unavailable)
+            s.last_poll_token = token
+            match s.poll_fail {
+                .Some(f) => .Err(f),
+                .None => {
+                    if s.poll_done {
+                        .Ok(.Done(s.access))
+                    } else {
+                        .Ok(.Pending(token))
+                    }
+                }
+            }
         })
     }
     fn cancel(token: u64) -> bool {
         std.sync.Shared.with_mutex<CalrSeen, bool>(box, |mut s: CalrSeen| {
             s.calls_cancel += 1
-            false
+            s.last_cancel_token = token
+            token != 0u64
         })
     }
     fn events(from: i64, until: i64) -> Result<Vec<sigil_calendar.Event>, sigil_calendar.Failure> {
@@ -78,6 +104,20 @@ priv fn calr_set_failures(box: std.sync.Shared<std.sync.Mutex<CalrSeen>>, fail_a
     std.sync.Shared.with_mutex<CalrSeen, ()>(box, |mut s: CalrSeen| {
         s.fail_access = fail_access
         s.fail_unavailable = fail_unavailable
+    })
+}
+
+priv fn calr_set_prompt(box: std.sync.Shared<std.sync.Mutex<CalrSeen>>, token: u64, request_fail: Option<sigil_calendar.Failure>, poll_fail: Option<sigil_calendar.Failure>) {
+    std.sync.Shared.with_mutex<CalrSeen, ()>(box, |mut s: CalrSeen| {
+        s.request_token = token
+        s.request_fail = request_fail
+        s.poll_fail = poll_fail
+    })
+}
+
+priv fn calr_set_poll_done(box: std.sync.Shared<std.sync.Mutex<CalrSeen>>) {
+    std.sync.Shared.with_mutex<CalrSeen, ()>(box, |mut s: CalrSeen| {
+        s.poll_done = true
     })
 }
 
@@ -505,4 +545,222 @@ test "calendar worker skips a read already superseded by stop" {
             calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
         }
     }
+}
+
+test "calendar prompt grants once and queues a fresh read" {
+    let .Some((first, second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        assert s.request_access(first, job_sink) == .NotRequested
+        assert s.poll_access(first, job_sink) == .NotRequested
+        let unseen: CalrSeen = calr_snapshot(box)
+        assert unseen.calls_access == 0u64
+        assert unseen.calls_request == 0u64
+        assert unseen.calls_poll == 0u64
+        assert unseen.calls_cancel == 0u64
+        assert s.install(first, job_sink, 1000000u64)
+        calr_expect_job(calr_job(jobs), first, 1u64, 0u64)
+        assert s.accept(CalendarReply { host: first.clone(), ticket: 1u64, result: .Ok(calr_meetings("Alpha", "https://zoom.us/j/111")) })
+        assert s.meetings_view().len() == 1u64
+        assert s.refresh(job_sink)
+        calr_expect_job(calr_job(jobs), first, 2u64, 1u64)
+        calr_set_access(box, .Unknown)
+        calr_set_prompt(box, 7u64, .None, .None)
+        assert s.request_access(second, job_sink) == .NotRequested
+        assert calr_snapshot(box).calls_request == 0u64
+        assert s.request_access(first, job_sink) == .Pending(7u64)
+        assert s.prompt() == .Pending(7u64)
+        assert s.meetings_view().len() == 1u64
+        assert calr_snapshot(box).calls_request == 1u64
+        assert s.request_access(first, job_sink) == .Pending(7u64)
+        assert calr_snapshot(box).calls_request == 1u64
+        assert s.poll_access(first, job_sink) == .Pending(7u64)
+        let polled: CalrSeen = calr_snapshot(box)
+        assert polled.calls_poll == 1u64
+        assert polled.last_poll_token == 7u64
+        assert !s.accept(CalendarReply { host: first.clone(), ticket: 99u64, result: .Ok(calr_meetings("Beta", "https://zoom.us/j/222")) })
+        assert s.meetings_view()[0u64].title == "Alpha"
+        assert s.prompt() == .Pending(7u64)
+        calr_set_access(box, .Readable)
+        calr_set_poll_done(box)
+        assert s.poll_access(first, job_sink) == .Finished
+        assert s.prompt() == .Finished
+        assert s.access() == .Readable
+        assert s.meetings_view().is_empty()
+        assert s.pending()
+        calr_expect_job(calr_job(jobs), first, 3u64, 0u64)
+        assert s.request_access(first, job_sink) == .Finished
+        assert calr_snapshot(box).calls_request == 1u64
+        assert s.poll_access(first, job_sink) == .Finished
+        assert calr_snapshot(box).calls_poll == 2u64
+        assert s.accept(CalendarReply { host: first.clone(), ticket: 3u64, result: .Ok(calr_meetings("Beta", "https://zoom.us/j/222")) })
+        assert s.meetings_view()[0u64].title == "Beta"
+        assert s.prompt() == .Finished
+    }
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
+}
+test "calendar prompt completes without prompting when access is decided" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, s) = calr_setup(.Denied, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        assert s.install(first, job_sink, 1000000u64)
+        calr_expect_job(calr_job(jobs), first, 1u64, 0u64)
+        assert s.request_access(first, job_sink) == .Finished
+        assert s.prompt() == .Finished
+        assert s.access() == .Denied
+        assert s.meetings_view().is_empty()
+        assert !s.pending()
+        assert calr_no_job(jobs)
+        assert calr_snapshot(box).calls_request == 0u64
+        assert s.request_access(first, job_sink) == .Finished
+        assert calr_snapshot(box).calls_request == 0u64
+        assert s.poll_access(first, job_sink) == .Finished
+        assert calr_snapshot(box).calls_poll == 0u64
+    }
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
+}
+
+test "calendar prompt request failure consumes the one attempt" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, s) = calr_setup(.Unknown, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        assert s.install(first, job_sink, 1000000u64)
+        calr_expect_job(calr_job(jobs), first, 1u64, 0u64)
+        calr_set_prompt(box, 7u64, .Some(.Unavailable), .None)
+        assert s.request_access(first, job_sink) == .Finished
+        assert s.prompt() == .Finished
+        assert s.access() == .Unknown
+        assert s.meetings_view().is_empty()
+        assert !s.pending()
+        assert calr_snapshot(box).calls_request == 1u64
+        assert s.request_access(first, job_sink) == .Finished
+        assert calr_snapshot(box).calls_request == 1u64
+        assert s.poll_access(first, job_sink) == .Finished
+        assert calr_snapshot(box).calls_poll == 0u64
+    }
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
+}
+
+test "calendar prompt poll failure consumes the one attempt" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, s) = calr_setup(.Unknown, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        assert s.install(first, job_sink, 1000000u64)
+        calr_expect_job(calr_job(jobs), first, 1u64, 0u64)
+        calr_set_prompt(box, 9u64, .None, .Some(.Access(.Restricted)))
+        assert s.request_access(first, job_sink) == .Pending(9u64)
+        assert calr_snapshot(box).calls_request == 1u64
+        assert s.poll_access(first, job_sink) == .Finished
+        assert s.prompt() == .Finished
+        assert s.access() == .Restricted
+        assert s.meetings_view().is_empty()
+        assert !s.pending()
+        let polled: CalrSeen = calr_snapshot(box)
+        assert polled.calls_poll == 1u64
+        assert polled.last_poll_token == 9u64
+        assert s.request_access(first, job_sink) == .Finished
+        assert calr_snapshot(box).calls_request == 1u64
+    }
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
+}
+
+test "calendar prompt cancels on stop and replacement" {
+    let .Some((first, second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, s) = calr_setup(.Unknown, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        assert s.install(first, job_sink, 1000000u64)
+        calr_expect_job(calr_job(jobs), first, 1u64, 0u64)
+        calr_set_prompt(box, 7u64, .None, .None)
+        assert s.request_access(first, job_sink) == .Pending(7u64)
+        assert s.stop(first)
+        let stopped: CalrSeen = calr_snapshot(box)
+        assert stopped.calls_cancel == 1u64
+        assert stopped.last_cancel_token == 7u64
+        assert s.prompt() == .NotRequested
+        assert s.host() == .None
+        assert s.install(second, job_sink, 2000000u64)
+        calr_expect_job(calr_job(jobs), second, 2u64, 0u64)
+        calr_set_prompt(box, 8u64, .None, .None)
+        assert s.request_access(second, job_sink) == .Pending(8u64)
+        assert s.install(first, job_sink, 3000000u64)
+        let replaced: CalrSeen = calr_snapshot(box)
+        assert replaced.calls_cancel == 2u64
+        assert replaced.last_cancel_token == 8u64
+        assert s.prompt() == .NotRequested
+        calr_expect_job(calr_job(jobs), first, 3u64, 0u64)
+        calr_set_prompt(box, 9u64, .None, .None)
+        assert s.request_access(first, job_sink) == .Pending(9u64)
+        assert calr_snapshot(box).calls_request == 3u64
+        assert s.stop(first)
+        let cancelled: CalrSeen = calr_snapshot(box)
+        assert cancelled.calls_cancel == 3u64
+        assert cancelled.last_cancel_token == 9u64
+        assert s.prompt() == .NotRequested
+        assert s.install(first, job_sink, 4000000u64)
+        calr_expect_job(calr_job(jobs), first, 4u64, 0u64)
+        calr_set_prompt(box, 10u64, .None, .None)
+        assert s.request_access(first, job_sink) == .Pending(10u64)
+        assert calr_snapshot(box).calls_request == 4u64
+    }
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
+}
+
+test "calendar finished prompt resets on stop and reinstall" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, s) = calr_setup(.Denied, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        assert s.install(first, job_sink, 1000000u64)
+        calr_expect_job(calr_job(jobs), first, 1u64, 0u64)
+        assert s.request_access(first, job_sink) == .Finished
+        assert s.prompt() == .Finished
+        assert s.stop(first)
+        assert s.prompt() == .NotRequested
+        calr_set_access(box, .Unknown)
+        calr_set_prompt(box, 7u64, .None, .None)
+        assert s.install(first, job_sink, 2000000u64)
+        calr_expect_job(calr_job(jobs), first, 2u64, 0u64)
+        assert s.request_access(first, job_sink) == .Pending(7u64)
+        assert calr_snapshot(box).calls_request == 1u64
+    }
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
+}
+
+test "calendar finished prompt resets on host replacement" {
+    let .Some((first, second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, s) = calr_setup(.Denied, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        assert s.install(first, job_sink, 1000000u64)
+        calr_expect_job(calr_job(jobs), first, 1u64, 0u64)
+        assert s.request_access(first, job_sink) == .Finished
+        assert s.install(second, job_sink, 2000000u64)
+        calr_expect_job(calr_job(jobs), second, 2u64, 0u64)
+        assert s.prompt() == .NotRequested
+        calr_set_access(box, .Unknown)
+        calr_set_prompt(box, 8u64, .None, .None)
+        assert s.request_access(second, job_sink) == .Pending(8u64)
+        assert calr_snapshot(box).calls_request == 1u64
+    }
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
+}
+
+test "calendar already readable click keeps snapshot and in flight read" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        assert s.install(first, job_sink, 1000000u64)
+        calr_expect_job(calr_job(jobs), first, 1u64, 0u64)
+        assert s.accept(CalendarReply { host: first.clone(), ticket: 1u64, result: .Ok(calr_meetings("Alpha", "https://zoom.us/j/111")) })
+        assert s.refresh(job_sink)
+        calr_expect_job(calr_job(jobs), first, 2u64, 1u64)
+        assert s.request_access(first, job_sink) == .NotRequested
+        assert s.prompt() == .NotRequested
+        assert s.meetings_view().len() == 1u64
+        assert s.meetings_view()[0u64].title == "Alpha"
+        assert s.access() == .Readable
+        assert calr_no_job(jobs)
+        assert calr_snapshot(box).calls_request == 0u64
+        assert s.accept(CalendarReply { host: first.clone(), ticket: 2u64, result: .Ok(calr_meetings("Beta", "https://zoom.us/j/222")) })
+        assert s.meetings_view()[0u64].title == "Beta"
+    }
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
 }
