@@ -398,3 +398,357 @@ test "aws edit refreshes the bound frame in the same live_input turn" {
         assert panel.depth() == 1u64
     }
 }
+
+test "emoji hotkey opens pick fresh above clean root and rejects bogus command and foreign host" {
+    let .Some((host, _second)) = emojov_hosts() else { assert false; return }
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let foreign_opt: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, sigil_core.launcher.Manifest.new("foreign", "Foreign"), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+    let .Some(foreign) = foreign_opt else { assert false; return }
+    let panel: Panel = emojov_panel(host.clone(), [])
+    gh_bind(mut panel, 31u32, "emoji", "pick")
+    gh_bind(mut panel, 32u32, "emoji", "bogus")
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        gh_next(mut r, mut panel)
+        // A non-manifest emoji command is not routed at all: no
+        // ticket, no frame, and the panel is left untouched.
+        assert gh_send(mut r, mut panel, .Global(32u32))
+        assert panel.launcher.visible()
+        assert panel.frames.is_empty()
+        assert panel.provider_global_pending.is_none()
+        // The manifest pick opens fresh above the clean root.
+        assert gh_send(mut r, mut panel, .Global(31u32))
+        assert panel.launcher.visible()
+        assert panel.depth() == 1u64
+        assert panel.frames[0].title == "Search Emoji"
+        assert panel.frames[0].placeholder == "Search emoji…"
+        assert emojov_has_title(panel, "fire")
+        assert emojov_has_title(panel, "thumbs up: dark skin tone")
+        assert panel.place_pending
+        assert panel.pending.is_none()
+        assert panel.provider_global_pending.is_none()
+        match panel.emoji {
+            .Some(sess) => assert sess.viewed_frame == .Some(panel.frames[0].id)
+            .None => assert false
+        }
+        // A foreign session host never opens, even named emoji.
+        let foreign_panel: Panel = emojov_panel(foreign, [])
+        gh_bind(mut foreign_panel, 31u32, "emoji", "pick")
+        gh_next(mut r, mut foreign_panel)
+        assert gh_send(mut r, mut foreign_panel, .Global(31u32))
+        assert foreign_panel.frames.is_empty()
+        assert foreign_panel.provider_global_pending.is_none()
+        assert foreign_panel.depth() == 0u64
+    }
+}
+
+test "emoji hotkey during pending startup replays on the emoji ack only" {
+    let .Some((host, _second)) = emojov_hosts() else { assert false; return }
+    let panel: Panel = Panel.new()
+    gh_bind(mut panel, 31u32, "emoji", "pick")
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let cfg_dark: Config = Config.parse("[plugins.emoji]\nskin_tone='dark'\n")
+        configure_emoji(mut panel, mut r, sink, cfg_dark)
+        assert panel.emoji_pending == 1u64
+        assert panel.emoji_tone == .Some(.Dark)
+        assert panel.expected_replies == 1u64
+        match emojow_next_request(requests) {
+            .Some(.SetEmoji { tone: .Some(.Dark), assets: got }) => assert got == ""
+            _ => assert false
+        }
+        gh_next(mut r, mut panel)
+        assert gh_send(mut r, mut panel, .Global(31u32))
+        assert !panel.launcher.visible()
+        assert panel.frames.is_empty()
+        match panel.provider_global_pending {
+            .Some(ticket) => assert ticket.provider == .Emoji && ticket.id == 31u32
+            .None => assert false
+        }
+        // A skipped same-tone reconfigure keeps the ticket.
+        configure_emoji(mut panel, mut r, sink, cfg_dark)
+        assert panel.emoji_pending == 1u64
+        assert panel.expected_replies == 1u64
+        assert panel.provider_global_pending.is_some()
+        assert emojov_no_request(requests)
+        // Another provider's replay or drop never touches it.
+        assert !replay_provider_global(mut panel, mut r, .Github)
+        assert !drop_provider_global(mut panel, .Github)
+        assert panel.provider_global_pending.is_some()
+        // The final ack installs but does not drop the ticket;
+        // only the Emoji replay consumes it.
+        let (installed, settings_changed) = apply_emoji_ack(mut panel, mut r, .Some(emojov_session(host.clone(), [])), false)
+        assert installed
+        assert !settings_changed
+        assert panel.emoji.is_some()
+        assert panel.provider_global_pending.is_some()
+        assert replay_provider_global(mut panel, mut r, .Emoji)
+        assert panel.launcher.visible()
+        assert panel.depth() == 1u64
+        assert panel.frames[0].title == "Search Emoji"
+        assert emojov_has_title(panel, "fire")
+        assert panel.place_pending
+        assert panel.provider_global_pending.is_none()
+        match panel.emoji {
+            .Some(sess) => assert sess.viewed_frame == .Some(panel.frames[0].id)
+            .None => assert false
+        }
+        assert !replay_provider_global(mut panel, mut r, .Emoji)
+        assert panel.depth() == 1u64
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "deferred emoji hotkey is rejected after edit dismissal rebind disable change and failures" {
+    let .Some((host, _second)) = emojov_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let cfg_dark: Config = Config.parse("[plugins.emoji]\nskin_tone='dark'\n")
+    let cfg_light: Config = Config.parse("[plugins.emoji]\nskin_tone='light'\n")
+    let cfg_off: Config = Config.parse("[plugins.emoji]\nenabled=false\n")
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        // Intervening user edit rejects the replay.
+        let edited: Panel = Panel.new()
+        let _shown1: Option<sigil_core.launcher.SearchRequest> = edited.launcher.show()
+        gh_bind(mut edited, 31u32, "emoji", "pick")
+        configure_emoji(mut edited, mut r, sink, cfg_dark)
+        gh_next(mut r, mut edited)
+        assert gh_send(mut r, mut edited, .Global(31u32))
+        assert edited.provider_global_pending.is_some()
+        assert gh_send(mut r, mut edited, .Edit("fir"))
+        let (inst1, _set1) = apply_emoji_ack(mut edited, mut r, .Some(emojov_session(host.clone(), [])), false)
+        assert inst1
+        assert edited.emoji.is_some()
+        assert !replay_provider_global(mut edited, mut r, .Emoji)
+        assert edited.frames.is_empty()
+        assert edited.launcher.visible()
+        assert edited.launcher.query() == "fir"
+        assert edited.provider_global_pending.is_none()
+        // Intervening dismissal rejects the replay.
+        let dismissed: Panel = Panel.new()
+        let _shown2: Option<sigil_core.launcher.SearchRequest> = dismissed.launcher.show()
+        gh_bind(mut dismissed, 31u32, "emoji", "pick")
+        configure_emoji(mut dismissed, mut r, sink, cfg_dark)
+        gh_next(mut r, mut dismissed)
+        assert gh_send(mut r, mut dismissed, .Global(31u32))
+        assert gh_send(mut r, mut dismissed, .Escape)
+        assert !dismissed.launcher.visible()
+        let (inst2, _set2) = apply_emoji_ack(mut dismissed, mut r, .Some(emojov_session(host.clone(), [])), false)
+        assert inst2
+        assert !replay_provider_global(mut dismissed, mut r, .Emoji)
+        assert dismissed.frames.is_empty()
+        assert !dismissed.launcher.visible()
+        assert dismissed.provider_global_pending.is_none()
+        // A binding rebound to another provider never replays.
+        let rebound: Panel = Panel.new()
+        gh_bind(mut rebound, 31u32, "emoji", "pick")
+        configure_emoji(mut rebound, mut r, sink, cfg_dark)
+        gh_next(mut r, mut rebound)
+        assert gh_send(mut r, mut rebound, .Global(31u32))
+        assert rebound.provider_global_pending.is_some()
+        rebound.bindings.active = [ActiveBinding { owner: cmd("github", "repos"), shortcut: spec_shortcut("ctrl+g"), id: 31u32 }]
+        let (inst3, _set3) = apply_emoji_ack(mut rebound, mut r, .Some(emojov_session(host.clone(), [])), false)
+        assert inst3
+        assert !replay_provider_global(mut rebound, mut r, .Emoji)
+        assert rebound.frames.is_empty()
+        assert rebound.provider_global_pending.is_none()
+        // A binding removed before the ack never replays.
+        let stale: Panel = Panel.new()
+        gh_bind(mut stale, 31u32, "emoji", "pick")
+        configure_emoji(mut stale, mut r, sink, cfg_dark)
+        gh_next(mut r, mut stale)
+        assert gh_send(mut r, mut stale, .Global(31u32))
+        stale.bindings.active = []
+        let (inst4, _set4) = apply_emoji_ack(mut stale, mut r, .Some(emojov_session(host.clone(), [])), false)
+        assert inst4
+        assert !replay_provider_global(mut stale, mut r, .Emoji)
+        assert stale.frames.is_empty()
+        assert stale.provider_global_pending.is_none()
+        // Disable before the ack drops the press at send time;
+        // the superseded enable ack installs nothing.
+        let disabled: Panel = Panel.new()
+        gh_bind(mut disabled, 31u32, "emoji", "pick")
+        configure_emoji(mut disabled, mut r, sink, cfg_dark)
+        gh_next(mut r, mut disabled)
+        assert gh_send(mut r, mut disabled, .Global(31u32))
+        configure_emoji(mut disabled, mut r, sink, cfg_off)
+        assert disabled.provider_global_pending.is_none()
+        assert disabled.emoji_pending == 2u64
+        assert disabled.emoji_tone.is_none()
+        let (inst5, _set5) = apply_emoji_ack(mut disabled, mut r, .Some(emojov_session(host.clone(), [])), false)
+        assert !inst5
+        assert disabled.emoji.is_none()
+        assert disabled.emoji_pending == 1u64
+        let (inst6, _set6) = apply_emoji_ack(mut disabled, mut r, .None, false)
+        assert !inst6
+        assert disabled.emoji_pending == 0u64
+        assert !replay_provider_global(mut disabled, mut r, .Emoji)
+        assert disabled.frames.is_empty()
+        // A tone change before the ack drops the press too; the
+        // final light ack installs but replays nothing.
+        let changed: Panel = Panel.new()
+        gh_bind(mut changed, 31u32, "emoji", "pick")
+        configure_emoji(mut changed, mut r, sink, cfg_dark)
+        gh_next(mut r, mut changed)
+        assert gh_send(mut r, mut changed, .Global(31u32))
+        configure_emoji(mut changed, mut r, sink, cfg_light)
+        assert changed.provider_global_pending.is_none()
+        assert changed.emoji_pending == 2u64
+        let (inst7, _set7) = apply_emoji_ack(mut changed, mut r, .Some(emojov_session(host.clone(), [])), false)
+        assert !inst7
+        assert changed.emoji.is_none()
+        let (inst8, _set8) = apply_emoji_ack(mut changed, mut r, .Some(emojov_session(host.clone(), [])), false)
+        assert inst8
+        assert changed.emoji.is_some()
+        assert !replay_provider_global(mut changed, mut r, .Emoji)
+        assert changed.frames.is_empty()
+        // A failed final ack drops only the Emoji press.
+        let failed: Panel = Panel.new()
+        gh_bind(mut failed, 31u32, "emoji", "pick")
+        configure_emoji(mut failed, mut r, sink, cfg_dark)
+        gh_next(mut r, mut failed)
+        assert gh_send(mut r, mut failed, .Global(31u32))
+        let (inst9, set9) = apply_emoji_ack(mut failed, mut r, .None, true)
+        assert !inst9
+        assert set9
+        assert failed.emoji.is_none()
+        assert failed.emoji_tone.is_none()
+        assert failed.provider_global_pending.is_none()
+        assert !replay_provider_global(mut failed, mut r, .Emoji)
+        assert failed.frames.is_empty()
+        // A failed configure send drops the press and resets
+        // intent, so the queued dark ack cannot resurrect it.
+        let send_failed: Panel = Panel.new()
+        gh_bind(mut send_failed, 31u32, "emoji", "pick")
+        configure_emoji(mut send_failed, mut r, sink, cfg_dark)
+        gh_next(mut r, mut send_failed)
+        assert gh_send(mut r, mut send_failed, .Global(31u32))
+        let dead_requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let dead_sink: std.sync.Sink<WorkerRequest> = dead_requests.sink()
+        std.sync.Channel.release(move dead_requests)
+        configure_emoji(mut send_failed, mut r, dead_sink, cfg_light)
+        assert send_failed.provider_global_pending.is_none()
+        assert send_failed.emoji_tone.is_none()
+        assert send_failed.emoji_pending == 1u64
+        let (inst10, _set10) = apply_emoji_ack(mut send_failed, mut r, .Some(emojov_session(host.clone(), [])), false)
+        assert !inst10
+        assert send_failed.emoji.is_none()
+        assert !replay_provider_global(mut send_failed, mut r, .Emoji)
+        std.sync.Sink.release(move dead_sink)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "latest provider press wins the single ticket slot across emoji and github" {
+    let .Some((emoji_host, _second)) = emojov_hosts() else { assert false; return }
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(gh_host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        // Emoji press supersedes an earlier GitHub press.
+        let panel: Panel = Panel.new()
+        gh_bind(mut panel, 11u32, "github", "repos")
+        gh_bind(mut panel, 31u32, "emoji", "pick")
+        panel.github_pending = 1u64
+        panel.emoji_pending = 1u64
+        gh_next(mut r, mut panel)
+        assert gh_send(mut r, mut panel, .Global(11u32))
+        match panel.provider_global_pending {
+            .Some(ticket) => assert ticket.provider == .Github && ticket.id == 11u32
+            .None => assert false
+        }
+        assert gh_send(mut r, mut panel, .Global(31u32))
+        match panel.provider_global_pending {
+            .Some(ticket) => assert ticket.provider == .Emoji && ticket.id == 31u32
+            .None => assert false
+        }
+        panel.emoji = .Some(emojov_session(emoji_host.clone(), []))
+        panel.github = .Some(GitHubSession { host: gh_host.clone(), state: .NoToken })
+        assert !replay_provider_global(mut panel, mut r, .Github)
+        assert panel.provider_global_pending.is_some()
+        assert replay_provider_global(mut panel, mut r, .Emoji)
+        assert panel.depth() == 1u64
+        assert panel.frames[0].title == "Search Emoji"
+        assert panel.provider_global_pending.is_none()
+        // GitHub press supersedes an earlier Emoji press.
+        let panel2: Panel = Panel.new()
+        gh_bind(mut panel2, 11u32, "github", "repos")
+        gh_bind(mut panel2, 31u32, "emoji", "pick")
+        panel2.github_pending = 1u64
+        panel2.emoji_pending = 1u64
+        gh_next(mut r, mut panel2)
+        assert gh_send(mut r, mut panel2, .Global(31u32))
+        match panel2.provider_global_pending {
+            .Some(ticket) => assert ticket.provider == .Emoji && ticket.id == 31u32
+            .None => assert false
+        }
+        assert gh_send(mut r, mut panel2, .Global(11u32))
+        match panel2.provider_global_pending {
+            .Some(ticket) => assert ticket.provider == .Github && ticket.id == 11u32
+            .None => assert false
+        }
+        panel2.emoji = .Some(emojov_session(emoji_host.clone(), []))
+        panel2.github = .Some(GitHubSession { host: gh_host.clone(), state: .NoToken })
+        assert !replay_provider_global(mut panel2, mut r, .Emoji)
+        assert panel2.provider_global_pending.is_some()
+        assert replay_provider_global(mut panel2, mut r, .Github)
+        assert panel2.depth() == 1u64
+        assert panel2.frames[0].github_command == .Some("repos")
+        assert panel2.provider_global_pending.is_none()
+    }
+}
+
+test "emoji picker follows batched query edits synchronously through live_input" {
+    let .Some((host, _second)) = emojov_hosts() else { assert false; return }
+    let panel: Panel = emojov_panel(host.clone(), ["🔥"])
+    gh_bind(mut panel, 31u32, "emoji", "pick")
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        gh_next(mut r, mut panel)
+        assert gh_send(mut r, mut panel, .Global(31u32))
+        assert panel.depth() == 1u64
+        assert emojov_has_title(panel, "fire")
+        assert emojov_has_title(panel, "thumbs up: dark skin tone")
+        let fid: u64 = panel.frames[0].id
+        // Each edit refreshes the bound frame in the same turn,
+        // before any following event is handled.
+        assert gh_send(mut r, mut panel, .Edit("thumbs"))
+        assert panel.launcher.query() == "thumbs"
+        assert emojov_has_title(panel, "thumbs up: dark skin tone")
+        assert !emojov_has_title(panel, "fire")
+        assert panel.depth() == 1u64
+        assert gh_send(mut r, mut panel, .Edit("fire"))
+        assert panel.launcher.query() == "fire"
+        assert emojov_has_title(panel, "fire")
+        assert !emojov_has_title(panel, "thumbs up: dark skin tone")
+        assert panel.depth() == 1u64
+        assert gh_send(mut r, mut panel, .Edit(""))
+        assert panel.launcher.query() == ""
+        assert emojov_has_title(panel, "fire")
+        assert emojov_has_title(panel, "thumbs up: dark skin tone")
+        assert panel.depth() == 1u64
+        assert panel.frames[0].id == fid
+        match panel.emoji {
+            .Some(sess) => assert sess.viewed_frame == .Some(fid)
+            .None => assert false
+        }
+    }
+}
