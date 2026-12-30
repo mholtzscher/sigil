@@ -479,3 +479,72 @@ test "github closed job channel leaves a Failed session failed" {
     std.sync.Channel.release(move requests)
     std.sync.Sink.release(move job_sink)
 }
+test "github closed job send turns a Loading session into Failed Network" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let s: Panel = ghv_shown(host.clone(), .NoToken, [])
+    let (requests, request_sink, jobs, job_sink) = gsy_channels()
+    provide { sigil_core.launcher.Nucleo } {
+        assert github_configure(mut s, gsy_token_config(), .None)
+        let _inv: bool = github_pump(mut s, request_sink, job_sink, 1000u64)
+        assert gsy_phase(s) == .Some(.Reading)
+        assert gsy_state_is_loading(s)
+        match gsy_req(requests) {
+            .Some(.GithubLoad { host: h }) => assert h == host
+            _ => assert false
+        }
+        // Missing cache: the loaded receipt leaves the session Loading.
+        assert github_loaded(mut s, host)
+        let _applied: bool = apply_github_loaded(mut s, host.clone(), .None, [])
+        assert gsy_state_is_loading(s)
+        assert gsy_phase(s) == .Some(.Due)
+        // The job sink is closed: parking must not strand Loading.
+        std.sync.Channel.release(move jobs)
+        let _inv2: bool = github_pump(mut s, request_sink, job_sink, 2000u64)
+        assert gsy_phase(s) == .Some(.Idle)
+        assert gsy_next(s) == .Some(300_000_002_000u64)
+        assert !gsy_state_is_loading(s)
+        match s.github {
+            .Some(sess) => match sess.state {
+                .Failed(sigil_github.Error.Network) => {}
+                _ => assert false
+            }
+            .None => assert false
+        }
+        assert s.expected_replies == 1u64
+        assert gsy_no_req(requests)
+    }
+    std.sync.Sink.release(move request_sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Sink.release(move job_sink)
+}
+
+test "github closed job send warns Network on Ready and keeps its rows" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let state: sigil_github.State = ghv_repos_state([ghv_repo("acme/widgets")])
+    let s: Panel = ghv_shown(host.clone(), move state, [])
+    s.github_sync = gsy_sync("synthetic-token", .Due, 0u64)
+    let (requests, request_sink, jobs, job_sink) = gsy_channels()
+    provide { sigil_core.launcher.Nucleo } {
+        std.sync.Channel.release(move jobs)
+        let _inv: bool = github_pump(mut s, request_sink, job_sink, 2000u64)
+        assert gsy_phase(s) == .Some(.Idle)
+        match s.github {
+            .Some(sess) => match sess.state {
+                .Ready { snapshot: snap, error: err } => {
+                    assert snap.repos.len() == 1u64
+                    assert snap.repos[0u64].name_with_owner == "acme/widgets"
+                    assert err == .Some(sigil_github.Error.Network)
+                }
+                _ => assert false
+            }
+            .None => assert false
+        }
+        // No cache write of any kind: the failure keeps the cache.
+        assert gsy_no_req(requests)
+    }
+    std.sync.Sink.release(move request_sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Sink.release(move job_sink)
+}
