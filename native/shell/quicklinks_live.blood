@@ -1,0 +1,149 @@
+namespace sigil
+
+// Live Quicklinks registration: configure_quicklinks is the one
+// SetQuicklinks send path (boot and apply_config);
+// apply_quicklinks_ack consumes SetQuicklinksDone in FIFO order
+// and installs the prepared QuicklinksUi only on the final ack.
+// The worker owns the registry slot and catalog (including
+// preserving an unchanged session); the Panel holds the UI from
+// the last applied ack. Plugin activations, submits/commits/
+// reads, and Settings Manage/Reveal dispatch are later units.
+
+priv fn quicklinks_retire_session(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    let old_host: Option<sigil_core.launcher.Host> = match s.quicklinks {
+        .Some(ui) => .Some(ui.session.host.clone()),
+        .None => .None
+    }
+    s.quicklinks = .None
+    s.quicklinks_root = .None
+    match old_host {
+        .Some(h) => {
+            let (popped, refresh) = retire_on_panel(mut s, h)
+            provider_pop_focus(mut s, mut r, popped, move refresh)
+        }
+        .None => {}
+    }
+}
+
+// Fail closed: no session, no bound root, no deferred press, and
+// the desired bit reset so a later configure retries and a queued
+// ack cannot resurrect the session.
+priv fn quicklinks_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    let _dropped: bool = drop_provider_global(mut s, .Quicklinks)
+    quicklinks_retire_session(mut s, mut r)
+    s.quicklinks_desired = false
+    set_prefs_error(mut s, "quicklinks", "Could not update the Quicklinks plugin")
+}
+
+// The one SetQuicklinks send path (boot and apply_config). A
+// broken or disabled section sends None (disable); an enabled
+// one sends its decoded links. While a send is outstanding,
+// every later config queues behind it in FIFO order (the
+// worker acks in order and only the final ack applies), so no
+// latest config — disable, re-enable, or payload change — is
+// ever swallowed. The unchanged skip applies only when idle:
+// same desired bit and the installed catalog already matches.
+// Counts move only on a successful send. A disable drops the
+// deferred press and retires the installed session at send
+// time; an enable send retires nothing (activation and global
+// opens are already gated on pending zero) and preserves any
+// deferred press for the now-queued registration.
+priv fn configure_quicklinks(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, cfg: Config) needs { ui.WindowHost } {
+    let want: Option<Vec<sigil_quicklinks.LinkSpec>> = if cfg.enabled("quicklinks") { cfg.quicklinks() } else { .None }
+    let disabling: bool = want.is_none()
+    if s.quicklinks_pending == 0u64 {
+        let unchanged: bool = match want {
+            .Some(w) => match s.quicklinks {
+                .Some(ui) => ui.session.catalog.config == w,
+                .None => false
+            }
+            .None => s.quicklinks.is_none()
+        }
+        if s.quicklinks_desired == !disabling && unchanged {
+            return
+        }
+    }
+    if disabling {
+        let _dropped: bool = drop_provider_global(mut s, .Quicklinks)
+    }
+    s.quicklinks_desired = !disabling
+    match sink.send(.SetQuicklinks { links: want }) {
+        .Ok(()) => {
+            s.expected_replies += 1u64
+            s.quicklinks_pending += 1u64
+            if disabling {
+                quicklinks_retire_session(mut s, mut r)
+            }
+        }
+        .Err(_) => quicklinks_fail_closed(mut s, mut r)
+    }
+}
+
+// Consume one SetQuicklinksDone: an ack with nothing outstanding
+// is unsolicited and ignored before any count moves. Superseded
+// payloads drop while another request is outstanding; only the
+// final ack applies.
+// An unchanged effective session (same host and catalog) is
+// preserved untouched, stamp included. A replacement retires
+// the exact old host's frames, clears the bound root stamp, and
+// refreshes Manage/root; a failed ack fails closed. Returns
+// (installed, settings_changed); the caller replays the hotkey
+// ticket only when installed.
+priv fn apply_quicklinks_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move session: Option<QuicklinksSession>, failed: bool) -> (bool, bool) needs { ui.WindowHost, sigil_quicklinks.Jiff } {
+    if s.quicklinks_pending == 0u64 {
+        return (false, false)
+    }
+    reply_received(mut s)
+    s.quicklinks_pending -= 1u64
+    if s.quicklinks_pending > 0u64 {
+        return (false, false)
+    }
+    if failed {
+        quicklinks_fail_closed(mut s, mut r)
+        enroll_refresh(mut s)
+        return (false, true)
+    }
+    match move session {
+        .Some(sess) => {
+            if !s.quicklinks_desired {
+                let _dropped: bool = drop_provider_global(mut s, .Quicklinks)
+                enroll_refresh(mut s)
+                return (false, false)
+            }
+            if sigil_core.launcher.Host.plugin(sess.host) != sigil_quicklinks.ID {
+                quicklinks_fail_closed(mut s, mut r)
+                enroll_refresh(mut s)
+                return (false, true)
+            }
+            let preserve: bool = match s.quicklinks {
+                .Some(ui) => ui.session.host == sess.host && ui.session.catalog.revision == sess.catalog.revision && ui.session.catalog.config == sess.catalog.config && ui.session.catalog.config_writable == sess.catalog.config_writable && ui.session.catalog.read_error == sess.catalog.read_error,
+                .None => false
+            }
+            if preserve {
+                enroll_refresh(mut s)
+                return (true, false)
+            }
+            let old_host: Option<sigil_core.launcher.Host> = match s.quicklinks {
+                .Some(ui) => .Some(ui.session.host.clone()),
+                .None => .None
+            }
+            match old_host.clone() {
+                .Some(oh) => if oh != sess.host {
+                    quicklinks_retire_session(mut s, mut r)
+                }
+                .None => {}
+            }
+            s.quicklinks_root = .None
+            s.quicklinks = .Some(prepare_quicklinks(move sess))
+            let _refreshed: bool = refresh_quicklinks(mut s)
+            enroll_refresh(mut s)
+            (true, false)
+        }
+        .None => {
+            let _dropped: bool = drop_provider_global(mut s, .Quicklinks)
+            quicklinks_retire_session(mut s, mut r)
+            enroll_refresh(mut s)
+            (false, false)
+        }
+    }
+}
