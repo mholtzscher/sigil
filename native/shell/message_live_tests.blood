@@ -1,0 +1,153 @@
+namespace sigil
+
+// Live-helper tests: actual handoff through a bounded(1) job
+// channel to the real worker loop, with only the transport and
+// passphrase vault faked (shared helpers from the other suites).
+// No network, keychain, clipboard or user data is touched.
+
+test "submit pending consumes once and derives configured path while devtools disabled" {
+    let p: Panel = mv_shown_panel()
+    let host: sigil_core.launcher.Host = mw_host()
+    assert p.open_message(host, "decrypt")
+    let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.new(1u64)
+    let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+    assert p.apply_message_clipboard(job_sink, .Some(mv_armor()), .None)
+    let t1: MessageTicket = match jobs.try_recv() {
+        .Ok(.Decrypt { ticket: ticket, .. }) => ticket
+        .Ok(_) => {
+            assert false
+            return
+        }
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let _e: Option<sigil_core.launcher.Effect> = p.apply_message_reply(job_sink, .Decrypt { ticket: t1, result: .Err(.PassphraseRequired) })
+    let idx: u64 = panel_top(p).unwrap_or(0u64)
+    mv_set_field(mut p.frames[idx], "passphrase", "pw-one")
+    p.frames[idx].form_submit = true
+    let cfg: Config = Config.parse("[plugins.devtools]\nmessage=false\nssh_key_path='~/id_cfg'\n")
+    assert p.message_submit_pending(job_sink, cfg)
+    assert p.message_submit_pending(job_sink, cfg) == false
+    let t2: MessageTicket = match jobs.try_recv() {
+        .Ok(.Decrypt { ticket: ticket, key_path: key_path, typed: typed, .. }) => {
+            assert key_path == "~/id_cfg"
+            assert typed.is_some()
+            ticket
+        }
+        .Ok(_) => {
+            assert false
+            return
+        }
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match jobs.try_recv() {
+        .Err(_) => {}
+        .Ok(_) => assert false
+    }
+    assert p.message_pending_ticket() == .Some(t2)
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+}
+
+test "stale drain discards queued jobs only when nothing pending" {
+    let rc = rc_box()
+    defer std.sync.Shared.release_mutex(move rc)
+    let vault = mk_fake_box()
+    defer std.sync.Shared.release_mutex(move vault)
+    let rc_layer = rc.share()
+    let vault_layer = vault.share()
+    provide { sigil_message.Age, sigil_host.DigestNative, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, FakeRcTransport(move rc_layer), FakeMkStored(move vault_layer), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p: Panel = mv_shown_panel()
+        let host: sigil_core.launcher.Host = mw_host()
+        let stale_ticket: MessageTicket = MessageTicket { host: host.clone(), frame: 1u64, revision: 1u64 }
+        let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.new(1u64)
+        let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+        let replies: std.sync.Channel<MessageReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<MessageReply> = replies.sink()
+        assert message_send_job(job_sink, .Decrypt { ticket: stale_ticket.clone(), armor: "armor", key_path: "~/id_enc", typed: .Some(std.Redacted.new("pw-one")) })
+        assert message_send_job(job_sink, .Decrypt { ticket: stale_ticket.clone(), armor: "armor", key_path: "~/id_enc", typed: .Some(std.Redacted.new("pw-one")) }) == false
+        let _sent: Result<(), std.sync.SendError<MessageReply>> = reply_sink.send(.Decrypt { ticket: stale_ticket.clone(), result: .Ok(std.Redacted.new("stale secret")) })
+        assert p.message_pending_ticket().is_none()
+        p.message_drain_stale(jobs, replies)
+        match jobs.try_recv() {
+            .Err(_) => {}
+            .Ok(_) => assert false
+        }
+        match replies.try_recv() {
+            .Err(_) => {}
+            .Ok(_) => assert false
+        }
+        assert p.open_message_history(host)
+        assert p.apply_message_history(job_sink, .Some(mv_armor()), .Some("~/id_enc"))
+        let pending: Option<MessageTicket> = p.message_pending_ticket()
+        assert pending.is_some()
+        p.message_drain_stale(jobs, replies)
+        match jobs.try_recv() {
+            .Ok(.Decrypt { ticket: ticket, .. }) => assert pending == .Some(ticket)
+            _ => assert false
+        }
+        std.sync.Sink.close(job_sink)
+        scope {
+            let worker = fork { message_loop(jobs, reply_sink) }
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert rc_seen(rc).calls == 0u64
+        assert mk_calls(vault) == 0u64
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Sink.release(move reply_sink)
+        std.sync.Channel.release(move replies)
+    }
+}
+
+test "drain replies applies matching once and returns at most one copy" {
+    let p: Panel = mv_shown_panel()
+    let host: sigil_core.launcher.Host = mw_host()
+    assert p.open_message(host, "encrypt")
+    p.message_set_draft("octocat", "hello presenter")
+    let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+    let replies: std.sync.Channel<MessageReply> = std.sync.Channel.unbounded()
+    let reply_sink: std.sync.Sink<MessageReply> = replies.sink()
+    assert p.message_submit(job_sink, .None)
+    let t1: MessageTicket = match jobs.try_recv() {
+        .Ok(.Lookup(ticket, _login)) => ticket
+        _ => {
+            assert false
+            return
+        }
+    }
+    let _s1: Result<(), std.sync.SendError<MessageReply>> = reply_sink.send(.Lookup { ticket: MessageTicket { host: host.clone(), frame: t1.frame, revision: t1.revision + 99u64 }, result: .Ok(mv_recipients()) })
+    let _s2: Result<(), std.sync.SendError<MessageReply>> = reply_sink.send(.Lookup { ticket: t1.clone(), result: .Ok(mv_recipients()) })
+    assert p.drain_message_replies(job_sink, replies).is_none()
+    assert mv_hit_titles(p) == ["Encrypt & Copy", "Use a Different Username"]
+    assert p.message_perform(job_sink, "confirm").is_none()
+    let t2: MessageTicket = match jobs.try_recv() {
+        .Ok(.Encrypt { ticket: ticket, .. }) => ticket
+        _ => {
+            assert false
+            return
+        }
+    }
+    let _s3: Result<(), std.sync.SendError<MessageReply>> = reply_sink.send(.Encrypt { ticket: MessageTicket { host: host.clone(), frame: t2.frame, revision: t2.revision + 99u64 }, result: .Ok("old armor") })
+    let _s4: Result<(), std.sync.SendError<MessageReply>> = reply_sink.send(.Encrypt { ticket: t2.clone(), result: .Ok(mv_armor()) })
+    let _s5: Result<(), std.sync.SendError<MessageReply>> = reply_sink.send(.Encrypt { ticket: t2.clone(), result: .Ok("leftover armor") })
+    match p.drain_message_replies(job_sink, replies) {
+        .Some(.Copy(clip)) => assert clip.text == .Some(mv_armor())
+        _ => assert false
+    }
+    assert p.drain_message_replies(job_sink, replies).is_none()
+    match replies.try_recv() {
+        .Err(_) => {}
+        .Ok(_) => assert false
+    }
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+    std.sync.Sink.release(move reply_sink)
+    std.sync.Channel.release(move replies)
+}

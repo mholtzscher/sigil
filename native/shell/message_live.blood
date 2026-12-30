@@ -1,0 +1,85 @@
+namespace sigil
+
+// Caller-side live helpers for the upcoming runner (live.blood):
+// they adapt the existing Panel presenter and worker channels
+// without a new worker, protocol, queue type or Panel fields.
+// The runner retains one bounded(1) job channel + sink and one
+// reply channel; these helpers consume form submits exactly
+// once, report the active pending ticket for heartbeat/stale
+// decisions, drain stale queued work only when nothing is
+// pending, and apply replies until at most one copy effect is
+// produced for the runner to execute. No file is read on the UI
+// path (the configured SSH path is derived from the parsed
+// Config value only), and no clipboard/history input is
+// scheduled here.
+
+/// Consume the exact top message form's pending submit (once)
+/// and queue its job. The configured SSH path is derived from
+/// `cfg.devtools()` at submit time -- even when the Dev Tools
+/// message tool is disabled -- and passed to the presenter;
+/// a missing/broken devtools section yields no configured path.
+/// Returns true iff a job was queued.
+pub fn Panel.message_submit_pending(mut p: Panel, sink: std.sync.Sink<MessageJob>, cfg: Config) -> bool {
+    let .Some(idx) = panel_top(p) else { return false }
+    if p.frames[idx].message_flow.is_none() {
+        return false
+    }
+    let frame_id: u64 = p.frames[idx].id
+    if !p.take_form_submit(frame_id) {
+        return false
+    }
+    let configured: Option<str> = match cfg.devtools() {
+        .Some(settings) => .Some(settings.ssh_key_path)
+        .None => .None
+    }
+    p.message_submit(sink, configured)
+}
+
+/// The top frame's active pending ticket, for the runner
+/// heartbeat: the exact ticket the next matching reply must
+/// carry. `None` when no message flow is visible on top or no
+/// job is in flight (a live job is never consumed by peeking).
+pub fn Panel.message_pending_ticket(p: Panel) -> Option<MessageTicket> {
+    let .Some(idx) = panel_top(p) else { return .None }
+    match p.frames[idx].message_flow {
+        .Some(flow) => mf_pending(flow)
+        .None => .None
+    }
+}
+
+/// Invalidate stale queued work when nothing is pending: drain
+/// and wipe every unstarted job (they can never run) and wipe
+/// every buffered reply. A fresh live job (pending ticket
+/// present) is never touched. Running work may still finish;
+/// the runner closes both sinks before joining.
+pub fn Panel.message_drain_stale(mut p: Panel, jobs: std.sync.Channel<MessageJob>, replies: std.sync.Channel<MessageReply>) {
+    if p.message_pending_ticket().is_some() {
+        return
+    }
+    mw_drain_jobs(jobs)
+    loop {
+        match replies.try_recv() {
+            .Ok(reply) => mw_wipe_reply(move reply),
+            .Err(_) => break (),
+        }
+    }
+}
+
+/// Drain buffered replies through the presenter until the queue
+/// empties or one matching copy effect is produced (returned
+/// for the runner to execute; at most one per call). Stale
+/// replies are wiped inside apply_message_reply without a
+/// rebuild, and draining continues past them.
+pub fn Panel.drain_message_replies(mut p: Panel, sink: std.sync.Sink<MessageJob>, replies: std.sync.Channel<MessageReply>) -> Option<sigil_core.launcher.Effect> {
+    loop {
+        match replies.try_recv() {
+            .Ok(reply) => {
+                match p.apply_message_reply(sink, move reply) {
+                    .Some(effect) => return .Some(effect),
+                    .None => {}
+                }
+            }
+            .Err(_) => return .None,
+        }
+    }
+}
