@@ -17,7 +17,7 @@ priv fn write_text_file(path: str, text: str) needs { std.sys.Fs } {
 }
 
 priv fn next_request(requests: std.sync.Channel<WorkerRequest>) -> Option<WorkerRequest> {
-    match try requests.recv() {
+    match requests.try_recv() {
         .Ok(req) => .Some(move req)
         .Err(_) => .None
     }
@@ -151,7 +151,7 @@ test "gated external reload on reopen and reconcile failure reaches Settings" {
         let (lc0, _sc0, _q0, login_next0) = drain_desktop_requests(mut panel, mut r, sink, login)
         login = login_next0
         assert lc0
-        assert panel.expected_replies == 6u64
+        assert panel.expected_replies == 7u64
         match next_request(requests) {
             .Some(.SetApps { enabled: apps_on }) => assert apps_on
             _ => assert false
@@ -176,7 +176,12 @@ test "gated external reload on reopen and reconcile failure reaches Settings" {
             .Some(.SetScripts { enabled: scr_on, restart: scr_rst }) => assert scr_on && !scr_rst,
             _ => assert false
         }
+        match next_request(requests) {
+            .Some(.SetDevtools { settings: .Some(_) }) => {}
+            _ => assert false
+        }
         assert requests_empty(requests)
+        assert panel.devtools_pending == 1u64
         assert panel.emoji_pending == 1u64
         assert panel.process_pending == 1u64
         assert panel.quicklinks_pending == 1u64
@@ -1210,8 +1215,13 @@ test "github boot token then settings credential change restarts worker without 
             .Some(.SetScripts { enabled: scr_on, restart: scr_rst }) => assert scr_on && !scr_rst,
             _ => assert false
         }
+        match next_request(requests) {
+            .Some(.SetDevtools { settings: .Some(_) }) => {}
+            _ => assert false
+        }
         assert requests_empty(requests)
-        assert panel.expected_replies == 5u64
+        assert panel.expected_replies == 6u64
+        assert panel.devtools_pending == 1u64
         assert panel.emoji_pending == 1u64
         assert panel.process_pending == 1u64
         assert panel.quicklinks_pending == 1u64
@@ -1244,7 +1254,7 @@ test "github boot token then settings credential change restarts worker without 
             _ => assert false
         }
         assert requests_empty(requests)
-        assert panel.expected_replies == 9u64
+        assert panel.expected_replies == 10u64
         assert panel.github_pending == 1u64
         assert panel.quicklinks_pending == 2u64
         assert panel.scripts_pending == 2u64
@@ -1277,7 +1287,7 @@ test "github boot token then settings credential change restarts worker without 
             _ => assert false
         }
         assert requests_empty(requests)
-        assert panel.expected_replies == 13u64
+        assert panel.expected_replies == 14u64
         assert panel.github_pending == 2u64
         assert panel.quicklinks_pending == 3u64
         assert panel.scripts_pending == 3u64
@@ -1289,7 +1299,7 @@ test "github boot token then settings credential change restarts worker without 
         let last_changed: bool = apply_provider_ack(mut panel, mut r, sink, .Github, .Some(host_c.clone()), false)
         assert !last_changed
         assert panel.github_pending == 0u64
-        assert panel.expected_replies == 11u64
+        assert panel.expected_replies == 12u64
         assert panel.quicklinks_pending == 3u64
         assert panel.scripts_pending == 3u64
         match panel.github {
@@ -1372,6 +1382,10 @@ test "github disable tokenless re-enable and send or ack failures fail closed" {
             .Some(.SetScripts { enabled: scr_on_off, restart: scr_rst_off }) => assert scr_on_off && !scr_rst_off,
             _ => assert false
         }
+        match next_request(requests) {
+            .Some(.SetDevtools { settings: .Some(_) }) => {}
+            _ => assert false
+        }
         assert requests_empty(requests)
         assert panel.emoji_pending == 1u64
         assert panel.process_pending == 1u64
@@ -1438,6 +1452,7 @@ test "github disable tokenless re-enable and send or ack failures fail closed" {
             .Some(.SetScripts { enabled: scr_on_b2, restart: scr_rst_b2 }) => assert scr_on_b2 && !scr_rst_b2,
             _ => assert false
         }
+        assert requests_empty(requests)
         assert panel.quicklinks_pending == 3u64
         assert panel.scripts_pending == 3u64
         assert panel.github_pending == 1u64
@@ -2021,4 +2036,47 @@ test "quicklinks Manage still opens config links when the saved store failed to 
         std.sync.Channel.release(move requests)
     }
     std.sync.Shared.release_mutex(move state)
+}
+
+priv fn devtools_commands(manifests: [sigil_core.launcher.Manifest]) -> Vec<str> {
+    let ids: Vec<str> = []
+    for m in manifests {
+        if m.id == "devtools" {
+            for c in m.commands.view_of() {
+                ids.push(c.id.clone())
+            }
+        }
+    }
+    ids
+}
+
+test "devtools manifests flow into open Preferences and refresh on apply_config" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let cfg_on = Config.parse("[plugins.devtools]\n")
+        panel.preferences = .Some(Preferences.new(cfg_on, shell_manifests_for(cfg_on), "", SystemToggles {}))
+        if panel.preferences is .Some(p) {
+            assert devtools_commands(p.manifests.view_of()) == ["jwt", "timestamp", "url", "json", "base64", "case", "message"]
+        } else {
+            assert false
+        }
+        let off = Config.parse("[plugins.devtools]\nenabled=false\njwt=false\n")
+        assert !off.enabled("devtools")
+        apply_config(mut panel, mut r, sink, off)
+        if panel.preferences is .Some(p) {
+            assert devtools_commands(p.manifests.view_of()) == ["timestamp", "url", "json", "base64", "case", "message"]
+        } else {
+            assert false
+        }
+        assert panel.devtools_desired.is_none()
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+        std.sync.Shared.release_mutex(move state)
+    }
 }

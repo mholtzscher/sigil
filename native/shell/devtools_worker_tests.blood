@@ -1,0 +1,89 @@
+namespace sigil
+
+// Synthetic DevTools worker tests over the real registry_loop:
+// inert slot, enable/publish, restart on settings change,
+// gated clipboard read, and disable. No UUID generation (the
+// published items carry payloads only) and no clipboard
+// access beyond the NoExplicitText fake.
+
+priv fn dvw_ack(replies: std.sync.Channel<WorkerReply>) -> Option<(Option<sigil_core.launcher.Host>, bool)> {
+    match worker_recv(replies) {
+        .Some(.SetDevtoolsDone { ready, failed }) => .Some((ready, failed)),
+        _ => .None
+    }
+}
+
+priv fn dvw_search(request_sink: std.sync.Sink<WorkerRequest>, replies: std.sync.Channel<WorkerReply>, generation: u64, query: str) -> (Vec<str>, Option<sigil_core.launcher.Host>) {
+    pw_send(request_sink, .Search { generation: generation, query: query.clone(), on_show: false })
+    match worker_recv(replies) {
+        .Some(.Results { generation: gen, hits, devtools, .. }) => {
+            assert gen == generation
+            let titles: Vec<str> = []
+            for i in 0..hits.len() {
+                titles.push(hits[i].item.title.clone())
+            }
+            (titles, devtools)
+        }
+        _ => {
+            assert false
+            ([], .None)
+        }
+    }
+}
+
+test "devtools toggle publishes uuid items replaces on settings change and gates reads" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let (requests, request_sink, replies, reply_sink) = pw_channels()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, false) }
+            let (before, stamp0) = dvw_search(request_sink, replies, 1u64, "dev")
+            assert !qlw_has(before.clone(), "Inspect JWT")
+            assert stamp0.is_none()
+            pw_send(request_sink, .SetDevtools { settings: .Some(sigil_devtools.Settings.default()) })
+            let ack1 = dvw_ack(replies)
+            let .Some((ready1, failed1)) = ack1 else { assert false; return }
+            assert !failed1
+            let .Some(host1) = ready1 else { assert false; return }
+            assert sigil_core.launcher.Host.plugin(host1) == sigil_devtools.ID
+            let (uuid_titles, stamp1) = dvw_search(request_sink, replies, 2u64, "uuid")
+            assert qlw_has(uuid_titles.clone(), "Generate UUID v4")
+            assert qlw_has(uuid_titles, "Generate UUID v7")
+            assert stamp1 == .Some(host1.clone())
+            let (dev_titles, _stamp2) = dvw_search(request_sink, replies, 3u64, "dev")
+            assert qlw_has(dev_titles, "Inspect JWT")
+            let changed: sigil_devtools.Settings = sigil_devtools.Settings.default()
+            changed.jwt = false
+            pw_send(request_sink, .SetDevtools { settings: .Some(changed) })
+            let ack2 = dvw_ack(replies)
+            let .Some((ready2, failed2)) = ack2 else { assert false; return }
+            assert !failed2
+            let .Some(host2) = ready2 else { assert false; return }
+            assert host2 != host1
+            let (after, stamp3) = dvw_search(request_sink, replies, 4u64, "jwt")
+            assert !qlw_has(after, "Inspect JWT")
+            assert stamp3 == .Some(host2.clone())
+            pw_send(request_sink, .DevtoolsRead { host: host1.clone(), frame: 7u64, ticket: 9u64, clipboard_revision: 0u64 })
+            match worker_recv(replies) {
+                .Some(.DevtoolsReadDone { host, frame, ticket, text }) => {
+                    assert host == host1
+                    assert frame == 7u64
+                    assert ticket == 9u64
+                    assert text.is_none()
+                }
+                _ => assert false
+            }
+            pw_send(request_sink, .SetDevtools { settings: .None })
+            let ack3 = dvw_ack(replies)
+            let .Some((ready3, failed3)) = ack3 else { assert false; return }
+            assert !failed3
+            assert ready3.is_none()
+            let (gone, stamp4) = dvw_search(request_sink, replies, 5u64, "dev")
+            assert !qlw_has(gone, "Inspect JWT")
+            assert stamp4.is_none()
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            pw_close(move request_sink, move requests, move reply_sink, move replies)
+        }
+    }
+}

@@ -1,0 +1,109 @@
+namespace sigil
+
+// Live DevTools registration: configure_devtools is the one
+// SetDevtools send path (boot caller and apply_config);
+// apply_devtools_ack consumes SetDevtoolsDone in FIFO order
+// and installs only the final desired exact host. The worker
+// owns the registry slot and publishes the UUID items itself
+// in the SetDevtools turn; no session or snapshot is kept
+// here beyond the exact host. Opening tools and clipboard
+// delivery are later units; nothing here opens a view.
+
+// Retire before returning from a configuration turn: clear
+// the root stamp and pop the exact host's frames.
+priv fn devtools_retire_session(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    s.devtools_root = .None
+    let old = std.mem.replace(mut s.devtools_host, .None)
+    if old is .Some(host) {
+        let (popped, refresh) = retire_on_panel(mut s, host)
+        provider_pop_focus(mut s, mut r, popped, move refresh)
+    }
+}
+
+priv fn devtools_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    devtools_retire_session(mut s, mut r)
+    s.devtools_desired = .None
+    set_prefs_error(mut s, "devtools", "Could not update the Dev Tools plugin")
+}
+
+// The one SetDevtools send path. Desired equality is the
+// whole skip rule, installed or merely outstanding: the
+// worker always restarts on enable, so a same-settings
+// resend would only replace the host for nothing. A changed
+// desired (including A->B->A while earlier sends are still
+// outstanding) always enqueues behind them in FIFO order.
+// A disable or a replace retires the exact host's frames
+// and stamp at send time.
+priv fn configure_devtools(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, cfg: Config) needs { ui.WindowHost } {
+    let want: Option<sigil_devtools.Settings> = if cfg.enabled("devtools") { cfg.devtools() } else { .None }
+    if want == s.devtools_desired {
+        return
+    }
+    let payload: Option<sigil_devtools.Settings> = want.clone()
+    s.devtools_desired = want
+    match sink.send(.SetDevtools { settings: payload }) {
+        .Ok(()) => {
+            s.expected_replies += 1u64
+            s.devtools_pending += 1u64
+            if s.devtools_host.is_some() {
+                devtools_retire_session(mut s, mut r)
+            }
+        }
+        .Err(_) => {
+            devtools_fail_closed(mut s, mut r)
+        }
+    }
+}
+
+// Consume one SetDevtoolsDone. An ack with nothing
+// outstanding is unsolicited and ignored before any count
+// moves. Only the final ack applies: an unchanged exact
+// host preserves the installation untouched; a replacement
+// retires the old host's frames first. Returns (installed,
+// settings_changed) for the caller's changed flags.
+priv fn apply_devtools_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move ready: Option<sigil_core.launcher.Host>, failed: bool) -> (bool, bool) needs { ui.WindowHost } {
+    if s.devtools_pending == 0u64 {
+        return (false, false)
+    }
+    reply_received(mut s)
+    s.devtools_pending -= 1u64
+    if s.devtools_pending > 0u64 {
+        return (false, false)
+    }
+    if !failed && s.devtools_desired.is_none() {
+        devtools_retire_session(mut s, mut r)
+        enroll_refresh(mut s)
+        return (false, false)
+    }
+    if !failed && s.devtools_desired.is_some() {
+        if ready is .Some(host) {
+            if sigil_core.launcher.Host.plugin(host) == sigil_devtools.ID {
+                if s.devtools_host == .Some(host.clone()) {
+                    enroll_refresh(mut s)
+                    return (true, false)
+                }
+                devtools_retire_session(mut s, mut r)
+                s.devtools_host = .Some(host)
+                enroll_refresh(mut s)
+                return (true, false)
+            }
+        }
+    }
+    devtools_fail_closed(mut s, mut r)
+    enroll_refresh(mut s)
+    (false, true)
+}
+
+// Bind the accepted root reply's exact devtools host stamp
+// before receive/apply_reply: only an accepted reply (exact
+// generation, visible, no frames) with the installed exact
+// host and no registration pending binds; an accepted reply
+// with a missing or conflicting stamp clears the prior
+// binding, and a rejected reply leaves it untouched.
+priv fn devtools_bind_root(mut s: Panel, move stamp: Option<sigil_core.launcher.Host>, generation: u64) {
+    if generation != s.launcher.generation() || !s.launcher.visible() || !s.frames.is_empty() {
+        return
+    }
+    let bound: bool = s.devtools_pending == 0u64 && stamp == s.devtools_host
+    s.devtools_root = if bound { stamp } else { .None }
+}

@@ -1,0 +1,193 @@
+namespace sigil
+
+// Live DevTools registration tests: fake worker channel and
+// headless runner only. No registry worker runs and no view
+// opens; the ack/bind helpers are exercised directly.
+
+priv fn dvx_hosts() -> Option<(sigil_core.launcher.Host, sigil_core.launcher.Host)> {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let first: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, sigil_devtools.manifest(sigil_devtools.Settings.default()), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+    let second: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.replace(mut reg, sigil_devtools.manifest(sigil_devtools.Settings.default()), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+    match (move first, move second) {
+        (.Some(a), .Some(b)) => .Some((a, b))
+        _ => .None
+    }
+}
+
+priv fn dvx_shown() -> Panel {
+    let s: Panel = Panel.new()
+    let _req: Option<sigil_core.launcher.SearchRequest> = s.launcher.show()
+    s
+}
+
+test "devtools boot configure ack installs exact host and unchanged resends nothing" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        let .Some((host, _second)) = dvx_hosts() else { assert false; return }
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let cfg_on: Config = Config.parse("[plugins.devtools]\n")
+        configure_devtools(mut panel, mut r, sink, cfg_on)
+        assert panel.devtools_desired == .Some(sigil_devtools.Settings.default())
+        assert panel.devtools_pending == 1u64
+        assert panel.expected_replies == 1u64
+        match next_request(requests) {
+            .Some(.SetDevtools { settings }) => assert settings == .Some(sigil_devtools.Settings.default()),
+            _ => assert false
+        }
+        let (installed, settings_changed) = apply_devtools_ack(mut panel, mut r, .Some(host.clone()), false)
+        assert installed
+        assert !settings_changed
+        assert panel.devtools_pending == 0u64
+        assert panel.devtools_host == .Some(host.clone())
+        configure_devtools(mut panel, mut r, sink, cfg_on)
+        assert requests_empty(requests)
+        assert panel.devtools_pending == 0u64
+        assert panel.devtools_host == .Some(host)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+test "devtools settings change restarts and retires at send before the ack" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        let .Some((host1, host2)) = dvx_hosts() else { assert false; return }
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        configure_devtools(mut panel, mut r, sink, Config.parse("[plugins.devtools]\n"))
+        match next_request(requests) {
+            .Some(.SetDevtools { settings: .Some(_) }) => {}
+            _ => assert false
+        }
+        let _ack0: (bool, bool) = apply_devtools_ack(mut panel, mut r, .Some(host1.clone()), false)
+        assert panel.devtools_host == .Some(host1.clone())
+        configure_devtools(mut panel, mut r, sink, Config.parse("[plugins.devtools]\njwt=false\n"))
+        match next_request(requests) {
+            .Some(.SetDevtools { settings: .Some(s) }) => assert !s.jwt,
+            _ => assert false
+        }
+        assert panel.devtools_host.is_none()
+        assert panel.devtools_root.is_none()
+        let (installed, settings_changed) = apply_devtools_ack(mut panel, mut r, .Some(host2.clone()), false)
+        assert installed
+        assert !settings_changed
+        assert panel.devtools_host == .Some(host2)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+test "devtools acks are FIFO unsolicited acks ignored and failures fail closed" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        let .Some((host1, host2)) = dvx_hosts() else { assert false; return }
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let stray: (bool, bool) = apply_devtools_ack(mut panel, mut r, .Some(host1.clone()), false)
+        assert !stray.0
+        assert !stray.1
+        assert panel.devtools_host.is_none()
+        let cfg_a: Config = Config.parse("[plugins.devtools]\n")
+        let cfg_b: Config = Config.parse("[plugins.devtools]\njwt=false\n")
+        configure_devtools(mut panel, mut r, sink, cfg_a)
+        configure_devtools(mut panel, mut r, sink, cfg_a)
+        assert panel.devtools_pending == 1u64
+        assert panel.expected_replies == 1u64
+        configure_devtools(mut panel, mut r, sink, cfg_b)
+        configure_devtools(mut panel, mut r, sink, cfg_b)
+        assert panel.devtools_pending == 2u64
+        configure_devtools(mut panel, mut r, sink, cfg_a)
+        assert panel.devtools_pending == 3u64
+        assert panel.expected_replies == 3u64
+        assert panel.devtools_desired == .Some(sigil_devtools.Settings.default())
+        let first: (bool, bool) = apply_devtools_ack(mut panel, mut r, .Some(host1.clone()), false)
+        assert !first.0
+        assert panel.devtools_pending == 2u64
+        assert panel.devtools_host.is_none()
+        let second: (bool, bool) = apply_devtools_ack(mut panel, mut r, .Some(host2.clone()), false)
+        assert !second.0
+        assert panel.devtools_pending == 1u64
+        assert panel.devtools_host.is_none()
+        let third: (bool, bool) = apply_devtools_ack(mut panel, mut r, .Some(host1.clone()), false)
+        assert third.0
+        assert !third.1
+        assert panel.devtools_pending == 0u64
+        assert panel.devtools_host == .Some(host1.clone())
+        configure_devtools(mut panel, mut r, sink, Config.parse("[plugins.devtools]\njson=false\n"))
+        let failed_ack: (bool, bool) = apply_devtools_ack(mut panel, mut r, .Some(host1.clone()), true)
+        assert !failed_ack.0
+        assert failed_ack.1
+        assert panel.devtools_desired.is_none()
+        assert panel.devtools_host.is_none()
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+
+test "devtools disable sends None retires at send and the ack stays uninstalled" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        let .Some((host, _second)) = dvx_hosts() else { assert false; return }
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        configure_devtools(mut panel, mut r, sink, Config.parse("[plugins.devtools]\n"))
+        match next_request(requests) {
+            .Some(.SetDevtools { settings: .Some(_) }) => {}
+            _ => assert false
+        }
+        let _ack: (bool, bool) = apply_devtools_ack(mut panel, mut r, .Some(host.clone()), false)
+        assert panel.devtools_host == .Some(host)
+        configure_devtools(mut panel, mut r, sink, Config.parse("[plugins.devtools]\nenabled=false\n"))
+        match next_request(requests) {
+            .Some(.SetDevtools { settings: .None }) => {}
+            _ => assert false
+        }
+        assert panel.devtools_host.is_none()
+        let (installed, settings_changed) = apply_devtools_ack(mut panel, mut r, .None, false)
+        assert !installed
+        assert !settings_changed
+        assert panel.devtools_desired.is_none()
+        assert panel.devtools_pending == 0u64
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+test "devtools root stamp binds only accepted exact replies" {
+    let .Some((host, other)) = dvx_hosts() else { assert false; return }
+    let panel: Panel = dvx_shown()
+    panel.devtools_host = .Some(host.clone())
+    let gen: u64 = panel.launcher.generation()
+    devtools_bind_root(mut panel, .Some(host.clone()), gen)
+    assert panel.devtools_root == .Some(host.clone())
+    devtools_bind_root(mut panel, .None, gen + 1u64)
+    assert panel.devtools_root == .Some(host.clone())
+    devtools_bind_root(mut panel, .Some(other.clone()), gen)
+    assert panel.devtools_root.is_none()
+    devtools_bind_root(mut panel, .Some(host.clone()), gen)
+    assert panel.devtools_root == .Some(host.clone())
+    panel.devtools_pending = 1u64
+    devtools_bind_root(mut panel, .Some(host.clone()), gen)
+    assert panel.devtools_root.is_none()
+    panel.devtools_pending = 0u64
+    devtools_bind_root(mut panel, .Some(host.clone()), gen)
+    assert panel.devtools_root == .Some(host)
+    devtools_bind_root(mut panel, .None, gen)
+    assert panel.devtools_root.is_none()
+}
