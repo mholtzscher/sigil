@@ -558,3 +558,175 @@ priv fn save_plugin_field(file: sigil_store.ConfigFile, plugin: str, key: str, v
         .None => fail sigil_store.ConfigError.Refused { message: "plugin field edit did not stage" }
     }
 }
+
+// Credential saves (worker-callable, not UI): the vault changes
+// before and outside the config lock; the TOML edit never receives
+// the secret (a placeholder goes to the unset repair path only).
+// Set preserves a healthy plaintext fallback, Remove deletes it,
+// and broken sections repair through plugin_field_edit_text.
+priv const VAULT_UNAVAILABLE: str = "Keychain unavailable. Check access or use config.toml or KLIPY_API_KEY (GIFs only)."
+priv const VAULT_ROLLBACK_FAILED: str = "Save failed and Keychain could not be restored. Check the stored key."
+priv const EMPTY_CREDENTIAL: str = "Enter a non-empty key or choose Remove."
+
+priv fn credential_edit_text(text: str, plugin: str, schema: sigil_core.settings.SettingsSchema, key: str, remove: bool) -> Result<str, sigil_store.ConfigError> {
+    let current: Config = Config.parse(text)
+    if remove || current.section_errors.lookup(plugin).is_some() {
+        return plugin_field_edit_text(text, plugin, schema, key, .String(""), true)
+    }
+    .Ok(text.clone())
+}
+
+priv fn wipe_credential(move value: Option<std.Redacted<str>>) {
+    match move value {
+        .Some(r) => {
+            let plain: str = std.Redacted.into_inner(r)
+            std.text.zeroize(mut plain)
+        }
+        .None => {}
+    }
+}
+
+// Direct Unicode trim by byte offsets (one output copy, no rescan
+// rebuild): Query.new would rebuild through a scalar Vec and
+// as_str would clone again; neither normalizes beyond trimming.
+priv fn credential_trim(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = 0u64
+    let seen: bool = false
+    let at: u64 = 0u64
+    while at < s.len() {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        if std.text.is_whitespace(d.c) {
+            if !seen {
+                start = at + d.len
+            }
+        } else {
+            seen = true
+            end = at + d.len
+        }
+        at += d.len
+    }
+    if !seen {
+        return ""
+    }
+    s[start..end].clone()
+}
+
+/// Set or remove one GitHub/GIF credential. Trims Unicode whitespace
+/// and rejects empty Set values before any vault call. On any config
+/// error the previous vault value is restored; if that rollback also
+/// fails, the distinct VAULT_ROLLBACK_FAILED message is returned.
+/// Returns the staged Config and the authoritative key (trimmed Set
+/// value, no vault reread), or None for Remove. Every consumed
+/// Redacted input and intermediate is wiped via into_inner+zeroize
+/// on success and failure paths alike. Limits: zeroize covers only
+/// owned strings still held here; the caller's original buffer, the
+/// authoritative Redacted returned on success, the vault backend's
+/// copy, and trimmed_text-style rebuilds elsewhere are outside it.
+pub fn save_credential(file: sigil_store.ConfigFile, plugin: str, key: str, move change: CredentialChange) -> (Config, Option<std.Redacted<str>>) needs { Vault, std.sys.Fs, std.os.Libc } fails { sigil_store.ConfigError } {
+    let remove: bool = false
+    let raw_secret: Option<std.Redacted<str>> = .None
+    match move change {
+        .Remove => {
+            remove = true
+        }
+        .Set(r) => {
+            raw_secret = .Some(r)
+        }
+    }
+    let schema: Option<sigil_core.settings.SettingsSchema> = match plugin {
+        "github" => .Some(sigil_github.settings_schema())
+        "gif" => .Some(sigil_gif.settings_schema())
+        _ => .None
+    }
+    let schema: sigil_core.settings.SettingsSchema = match move schema {
+        .Some(s) => s
+        .None => {
+            wipe_credential(raw_secret)
+            fail sigil_store.ConfigError.Refused { message: "Unsupported plugin" }
+        }
+    }
+    let known: bool = false
+    for field in schema.fields {
+        if field.key == key {
+            known = true
+        }
+    }
+    let account: CredentialAccount = match credential_account(schema, key) {
+        .Some(a) => a
+        .None => {
+            wipe_credential(raw_secret)
+            fail sigil_store.ConfigError.Refused { message: if known { "Use the credential editor" } else { "Unknown setting" } }
+        }
+    }
+    let authoritative: Option<std.Redacted<str>> = .None
+    match move raw_secret {
+        .Some(r) => {
+            let owned: str = std.Redacted.into_inner(r)
+            let next: str = credential_trim(owned)
+            std.text.zeroize(mut owned)
+            if next.is_empty() {
+                let blank: str = next
+                std.text.zeroize(mut blank)
+                fail sigil_store.ConfigError.Refused { message: EMPTY_CREDENTIAL }
+            }
+            authoritative = .Some(std.Redacted.new(next))
+        }
+        .None => {}
+    }
+    let old: Option<std.Redacted<str>> = match Vault.get(account) {
+        .Ok(v) => v
+        .Err(_) => {
+            wipe_credential(authoritative)
+            fail sigil_store.ConfigError.Refused { message: VAULT_UNAVAILABLE }
+        }
+    }
+    match Vault.put(account, authoritative) {
+        .Ok(()) => {}
+        .Err(_) => {
+            wipe_credential(old)
+            wipe_credential(authoritative)
+            fail sigil_store.ConfigError.Refused { message: VAULT_UNAVAILABLE }
+        }
+    }
+    let path: str = sigil_store.ConfigFile.path(file)
+    let staged: Option<Config> = .None
+    let edit_result: Result<(), sigil_store.ConfigError> = try {
+        file.edit { text =>
+            match credential_edit_text(text, plugin, schema, key, remove) {
+                .Ok(edited) => {
+                    staged = .Some(staged_config(path, edited))
+                    .Ok(edited)
+                }
+                .Err(e) => .Err(e)
+            }
+        }?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match move edit_result {
+        .Err(e) => {
+            let rollback_failed: bool = match Vault.put(account, old) {
+                .Ok(()) => false
+                .Err(_) => true
+            }
+            wipe_credential(old)
+            wipe_credential(authoritative)
+            if rollback_failed {
+                fail sigil_store.ConfigError.Refused { message: VAULT_ROLLBACK_FAILED }
+            } else {
+                fail e
+            }
+        }
+        .Ok(()) => {}
+    }
+    let config: Config = match move staged {
+        .Some(c) => c
+        .None => {
+            wipe_credential(old)
+            wipe_credential(authoritative)
+            fail sigil_store.ConfigError.Refused { message: "credential edit did not stage" }
+        }
+    }
+    wipe_credential(old)
+    (config, authoritative)
+}
