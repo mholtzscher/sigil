@@ -12,6 +12,40 @@ unset TAR_OPTIONS
 
 fail() { echo "stage-linux: $*" >&2; exit 1; }
 
+# check_version_ceiling <PREFIX_> <ceiling>: fail if readelf -V
+# refs in family PREFIX_ exceed the Debian 12 max <ceiling>
+# (GLIBC_2.36, GLIBCXX_3.4.30, CXXABI_1.3.13, GCC_12.0.0).
+# Prints max found (empty if unreferenced).
+check_version_ceiling() {
+  local prefix=$1 ceiling=$2 max top grc=0
+  grep -o "${prefix}[0-9.]*" "$WORK/readelf-V.txt" > "$WORK/${prefix%_}-versions.raw" || grc=$?
+  [ "$grc" -le 1 ] || fail "grep ${prefix%_} versions failed rc=$grc"
+  sort -Vu "$WORK/${prefix%_}-versions.raw" > "$WORK/${prefix%_}-versions.txt"
+  max=$(tail -1 "$WORK/${prefix%_}-versions.txt")
+  top=$(printf '%s\n%s\n' "$ceiling" "$max" | sort -V | tail -1)
+  [ "$top" = "$ceiling" ] || fail "max ${prefix%_} $max exceeds Debian 12 $ceiling"
+  printf '%s\n' "$max"
+}
+
+# embed_notices <bin>: add readonly non-loaded .sigil.notices
+# holding headed NOTICE, THIRD_PARTY_NOTICES.md and the
+# meeting/lucide asset licenses; dump must cmp equal.
+embed_notices() {
+  local bin=$1 rel notices=$WORK/notices.txt extracted=$WORK/notices.extracted
+  local rels=(native/host/NOTICE THIRD_PARTY_NOTICES.md shell/assets/meeting/LICENSE shell/assets/lucide/LICENSE)
+  : > "$notices"
+  for rel in "${rels[@]}"; do
+    [ -f "$REPO/$rel" ] || fail "notice source missing: $rel"
+    { printf '===== %s =====\n' "$rel"; cat "$REPO/$rel"; printf '\n'; } >> "$notices"
+  done
+  objcopy --add-section ".sigil.notices=$notices" \
+    --set-section-flags .sigil.notices=readonly "$bin" \
+    || fail "objcopy embed_notices failed"
+  objcopy --dump-section ".sigil.notices=$extracted" "$bin" \
+    || fail "objcopy dump-section failed"
+  cmp "$notices" "$extracted" || fail "notices section roundtrip mismatch"
+}
+
 [ "$(uname -s)" = "Linux" ] || fail "needs a Linux host (got $(uname -s))"
 [ "$(uname -m)" = "x86_64" ] || fail "needs x86_64 (got $(uname -m))"
 
@@ -134,6 +168,9 @@ BLOOD_BIN=${BLOOD_BIN:-blood}
 BIN="$WORK/sigil"
 [ -f "$BIN" ] && [ ! -L "$BIN" ] || fail "built binary missing or a symlink: $BIN"
 
+echo "stage-linux: embedding notices into final executable (.sigil.notices, readonly non-loaded)"
+embed_notices "$BIN"
+
 echo "stage-linux: verifying binary (ELF, NEEDED, rpath, GLIBC, wgpu) from files"
 file "$BIN" > "$WORK/file.txt"
 grep -q "ELF 64-bit" "$WORK/file.txt" || fail "binary is not ELF64"
@@ -148,10 +185,10 @@ awk '/RUNPATH|RPATH/ {print}' "$WORK/readelf-d.txt" > "$WORK/rpath.txt"
 if grep -qE "/usr/local/lib|$WORK" "$WORK/rpath.txt"; then
   fail "forbidden rpath (temp or /usr/local/lib) present"
 fi
-grep -o 'GLIBC_[0-9.]*' "$WORK/readelf-V.txt" | sort -Vu > "$WORK/glibc-versions.txt"
-MAXGLIBC=$(tail -1 "$WORK/glibc-versions.txt")
-TOP=$(printf '%s\n%s\n' "GLIBC_2.36" "$MAXGLIBC" | sort -V | tail -1)
-[ "$TOP" = "GLIBC_2.36" ] || fail "max GLIBC $MAXGLIBC exceeds Debian 12 GLIBC_2.36"
+MAXGLIBC=$(check_version_ceiling GLIBC_ GLIBC_2.36)
+check_version_ceiling GLIBCXX_ GLIBCXX_3.4.30 >/dev/null
+check_version_ceiling CXXABI_ CXXABI_1.3.13 >/dev/null
+check_version_ceiling GCC_ GCC_12.0.0 >/dev/null
 if grep -q "built without the wgpu" "$WORK/strings.txt"; then
   fail "wgpu stub compiled in (staged wgpu headers not found)"
 fi

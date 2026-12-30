@@ -41,6 +41,7 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/sigil-stage.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
+# shellcheck disable=SC1091
 . "$repo/native/scripts/prepare-build.sh"
 prepare_build "$work"
 
@@ -69,6 +70,8 @@ cp -R "$work/assets/." "$bundle/Contents/Resources/assets/"
 install -m 644 "$work/shell/assets/icon/sigil.png" "$bundle/Contents/Resources/assets/sigil.png"
 install -m 644 "$work/shell/assets/meeting/LICENSE" "$bundle/Contents/Resources/assets/meeting/LICENSE"
 install -m 644 "$work/shell/assets/lucide/LICENSE" "$bundle/Contents/Resources/assets/lucide/LICENSE"
+install -m 644 "$repo/native/host/NOTICE" "$bundle/Contents/Resources/NOTICE"
+install -m 644 "$repo/THIRD_PARTY_NOTICES.md" "$bundle/Contents/Resources/THIRD_PARTY_NOTICES.md"
 
 codesign --force --deep --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"
