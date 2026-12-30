@@ -139,16 +139,75 @@ priv fn refresh_gif(mut s: Panel, now_ms: u64) -> bool {
             owned.grid.set_query(launcher_query, now_ms)
             let screen: sigil_core.launcher.Screen = owned.grid.screen()
             s.gif = .Some(owned)
-            s.update_view(launcher_query, move screen, false)
+            let updated: bool = s.update_view(launcher_query, move screen, false)
+            if updated {
+                let _synced: bool = s.sync_gif_detail()
+            }
+            updated
         }
         .None => false
     }
 }
 
+priv fn gif_detail_equal(a: sigil_core.launcher.Detail, b: sigil_core.launcher.Detail) -> bool {
+    a.markdown == b.markdown && a.image == b.image && a.metadata == b.metadata
+}
+
+// Sync the installed preview to the actual selected GIF row:
+// installs via Panel.set_preview when identity or content
+// changed, clears on empty/more/unknown selection. Returns true
+// only when a new preview was installed. Call after selection
+// moves and after updates; unchanged previews are not rebuilt.
+pub fn Panel.sync_gif_detail(mut p: Panel) -> bool {
+    if !gif_session_matches(p) {
+        return false
+    }
+    let .Some(idx) = panel_top(p) else { return false }
+    let frame_id: u64 = p.frames[idx].id
+    let clear: bool = false
+    match p.launcher.selected_id() {
+        .Some(sel) => {
+            if sel.plugin != "gif" {
+                clear = true
+            } else {
+                let detail: Option<sigil_core.launcher.Detail> = match p.gif {
+                    .Some(sess) => sess.grid.detail(sel.key)
+                    .None => .None
+                }
+                match move detail {
+                    .Some(d) => {
+                        let unchanged: bool = p.frames[idx].preview_item == .Some(sel.clone()) && match p.frames[idx].preview_detail {
+                            .Some(cur) => gif_detail_equal(cur, d)
+                            .None => false
+                        }
+                        if unchanged {
+                            return false
+                        }
+                        return p.set_preview(frame_id, move sel, move d)
+                    }
+                    .None => {
+                        clear = true
+                    }
+                }
+            }
+        }
+        .None => {
+            clear = true
+        }
+    }
+    if clear {
+        p.frames[idx].preview_detail = .None
+        p.frames[idx].preview_item = .None
+    }
+    false
+}
 /// Advances the grid clock once. The returned GridAction is the
 /// caller's to consume (Fetch goes to the provider); a cache hit
 /// repaints the top GIF frame.
 pub fn Panel.gif_tick(mut p: Panel, now_ms: u64) -> sigil_gif.GridAction {
+    if !gif_session_matches(p) {
+        return .Idle
+    }
     let taken: Option<GifSession> = std.mem.replace(mut p.gif, .None)
     match move taken {
         .Some(owned) => {
@@ -180,23 +239,24 @@ pub fn Panel.gif_accept(mut p: Panel, move completion: GifCompletion) -> bool {
                 p.gif = .Some(owned)
                 return false
             }
-            let issued: bool = match owned.grid.pending_request() {
-                .Some(pr) => pr.generation == completion.request.generation && pr.query == completion.request.query && pr.page == completion.request.page
-                .None => false
-            }
-            if !issued {
-                p.gif = .Some(owned)
-                return false
-            }
             let applied: bool = match move completion.result {
-                .Ok(page) => owned.grid.apply_page(completion.request, page, owned.recent.clone())
+                .Ok(page) => owned.grid.apply_page(completion.request, page, owned.recent)
                 .Err(message) => owned.grid.apply_error(completion.request, message)
             }
-            let screen: sigil_core.launcher.Screen = owned.grid.screen()
             p.gif = .Some(owned)
             if applied && was_top {
                 let launcher_query: str = p.launcher.query()
-                let _updated: bool = p.update_view(launcher_query, move screen, false)
+                let screen: Option<sigil_core.launcher.Screen> = match p.gif {
+                    .Some(sess) => .Some(sess.grid.screen())
+                    .None => .None
+                }
+                match move screen {
+                    .Some(scr) => {
+                        let _updated: bool = p.update_view(launcher_query, move scr, false)
+                        let _synced: bool = p.sync_gif_detail()
+                    }
+                    .None => {}
+                }
             }
             applied
         }
