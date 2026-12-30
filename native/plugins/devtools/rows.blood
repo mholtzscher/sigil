@@ -1,0 +1,210 @@
+namespace sigil_devtools
+
+// Shared result rows and their launcher projection, mirroring the
+// Row in plugins/devtools/src/lib.rs and Tool::show in
+// plugins/devtools/src/view.rs. Pure data: tool functions return
+// Result<Vec<Row>, str> and project_result turns that into the
+// core Screen plus per-item detail previews. The copied value is
+// never clipped; only titles and detail previews are bounded.
+
+/// Inline titles are clipped to this many bytes (on a char
+/// boundary, plus an ellipsis), as in view.rs.
+pub const TITLE_LIMIT: u64 = 128u64
+
+/// Detail preview text is clipped to this many bytes.
+pub const PREVIEW_LIMIT: u64 = 4096u64
+
+/// One tool result. label is fixed, safe static text chosen by
+/// the tool (for example "UTC" or "Claim"); it must never carry
+/// input, because it becomes the streamer-mode stand-in. key is
+/// the only input-derived title part (a JWT field name, a URL
+/// query parameter), passed separately through Row.keyed so the
+/// two can never be confused. section is the group heading,
+/// preview replaces value for display only, and json is the
+/// detail-language hint kept on the preview.
+@derive(Eq)
+pub struct Row {
+    pub label: str
+    pub key: Option<str> = .None
+    pub section: Option<str> = .None
+    pub preview: Option<str> = .None
+    pub json: bool = false
+    pub value: str
+}
+
+pub fn Row.new(label: str, move value: str) -> Row {
+    Row { label: label.clone(), value: move value }
+}
+
+pub fn Row.json(label: str, move value: str) -> Row {
+    Row { label: label.clone(), json: true, value: move value }
+}
+
+/// A row whose title carries an input-derived key beside the
+/// fixed label. The key shows in the title but never in the
+/// subtitle or the sensitive stand-in, which stays the label.
+pub fn Row.keyed(label: str, key: str, move value: str) -> Row {
+    Row { label: label.clone(), key: .Some(key.clone()), value: move value }
+}
+
+/// One item's detail pane: bounded preview text plus the explicit
+/// language hint (Some("json") for JSON results, else None),
+/// mirroring Preview and View::detail/detail_language in view.rs.
+pub struct Preview {
+    pub detail: sigil_core.launcher.Detail
+    pub language: Option<str> = .None
+}
+
+/// The projected rows: the list screen plus the detail preview
+/// for each item key, in row order. Keys are opaque
+/// "revision:index" strings built only from the caller-supplied
+/// monotonic revision and the row index, so no input is ever in
+/// a key and a new revision never reuses a stale item identity.
+pub struct Projection {
+    pub screen: sigil_core.launcher.Screen
+    pub previews: Map<str, Preview>
+}
+
+pub fn Projection.detail(p: Projection, key: str) -> Option<sigil_core.launcher.Detail> {
+    match p.previews.lookup(key) {
+        .Some(preview) => .Some(preview.detail)
+        .None => .None
+    }
+}
+
+pub fn Projection.detail_language(p: Projection, key: str) -> Option<str> {
+    match p.previews.lookup(key) {
+        .Some(preview) => preview.language.clone()
+        .None => .None
+    }
+}
+
+priv fn bounded(text: str, limit: u64) -> str {
+    if text.len() <= limit {
+        return text.clone()
+    }
+    let cut: u64 = text.floor_char_boundary(limit)
+    let out: str = text[0..cut].clone()
+    out.push("…")
+    out
+}
+
+priv fn fresh_key(revision: u64, index: u64) -> str {
+    let key: str = ""
+    std.text.push_u64(mut key, revision)
+    key.push(":")
+    std.text.push_u64(mut key, index)
+    key
+}
+
+priv fn preview_text(r: Row) -> str {
+    match r.preview.clone() {
+        .Some(preview) => preview
+        .None => r.value.clone()
+    }
+}
+
+// Inline means the launcher may put the preview itself in the
+// title: non-JSON, nonempty, and single-line, as in view.rs.
+priv fn is_inline(r: Row, preview: str) -> bool {
+    !r.json && !preview.is_empty() && !preview.contains("\r") && !preview.contains("\n")
+}
+
+// A decoded key can contain line breaks; each becomes a space so
+// the title stays on one line (input keys get a subtitle never).
+priv fn shown_key(r: Row) -> Option<str> {
+    match r.key.clone() {
+        .Some(key) => .Some(key.replace("\r", " ").replace("\n", " "))
+        .None => .None
+    }
+}
+
+priv fn keyed_title(name: str, preview: str) -> str {
+    let title: str = ""
+    title.push(name)
+    title.push(": ")
+    title.push(preview)
+    bounded(title, TITLE_LIMIT)
+}
+
+priv fn row_item(r: Row, key: str, preview: str, inline: bool, shown: Option<str>) -> sigil_core.launcher.Item {
+    let title: str = match (shown.clone(), inline) {
+        (.Some(name), true) => keyed_title(name, preview)
+        (.Some(name), false) => bounded(name, TITLE_LIMIT)
+        (.None, true) => bounded(preview, TITLE_LIMIT)
+        (.None, false) => r.label.clone()
+    }
+    let copy: sigil_core.launcher.Action = sigil_core.launcher.Action.new("Copy", .Effect(.Copy(sigil_core.launcher.Clip.text(r.value))))
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef { plugin: ID, key: key.clone() },
+        title,
+        copy,
+    )
+    item.icon = .Symbol("devtools")
+    if inline && shown.is_none() {
+        item.subtitle = .Some(r.label.clone())
+    }
+    item.sensitive = .Some(r.label.clone())
+    let paste: sigil_core.launcher.Action = sigil_core.launcher.Action.new("Paste", .Effect(.Paste(sigil_core.launcher.Clip.text(r.value))))
+    paste.shortcut = .Some("cmd+enter")
+    item.actions.add(paste)
+    item
+}
+
+/// Project result rows into the list screen and detail previews.
+/// Rows group into consecutive sections by their section heading,
+/// matching view.rs group(): a heading that returns later starts
+/// a new section. revision must be fresh for every render so item
+/// keys never carry over between results.
+pub fn project(rows: [Row], revision: u64) -> Projection {
+    let sections: Vec<sigil_core.launcher.Section> = []
+    let previews: Map<str, Preview> = Map.new<str, Preview>()
+    let current: sigil_core.launcher.Section = sigil_core.launcher.Section { title: .None }
+    let have: bool = false
+    for i in 0..rows.len() {
+        let r: Row = rows[i].clone()
+        let preview: str = preview_text(r)
+        let inline: bool = is_inline(r, preview)
+        let shown: Option<str> = shown_key(r)
+        let key: str = fresh_key(revision, i)
+        let item: sigil_core.launcher.Item = row_item(r, key, preview, inline, shown)
+        let language: Option<str> = if r.json { .Some("json") } else { .None }
+        previews.insert(key, Preview { detail: sigil_core.launcher.Detail.new(bounded(preview, PREVIEW_LIMIT)), language: language })
+        if !have || current.title != r.section {
+            if have {
+                sections.push(current)
+            }
+            current = sigil_core.launcher.Section { title: r.section.clone() }
+            have = true
+        }
+        current.items.push(item)
+    }
+    if have {
+        sections.push(current)
+    }
+    Projection { screen: .List { sections: sections }, previews: previews }
+}
+
+/// Project a tool result: rows as above, or the single error item
+/// (bounded message as title, warning icon, "Input error"
+/// stand-in, Edit Input as the only action) from view.rs.
+pub fn project_result(move output: Result<Vec<Row>, str>, revision: u64) -> Projection {
+    match move output {
+        .Ok(rows) => project(rows.view_of(), revision)
+        .Err(message) => error_projection(message, revision)
+    }
+}
+
+priv fn error_projection(message: str, revision: u64) -> Projection {
+    let key: str = fresh_key(revision, 0u64)
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef { plugin: ID, key: key.clone() },
+        bounded(message, TITLE_LIMIT),
+        sigil_core.launcher.Action.new("Edit Input", .Effect(.EditInput)),
+    )
+    item.icon = .Symbol("warning")
+    item.sensitive = .Some("Input error")
+    let previews: Map<str, Preview> = Map.new<str, Preview>()
+    previews.insert(key, Preview { detail: sigil_core.launcher.Detail.new(bounded(message, PREVIEW_LIMIT)), language: .None })
+    Projection { screen: .List { sections: [sigil_core.launcher.Section { title: .None, items: [item] }] }, previews: previews }
+}

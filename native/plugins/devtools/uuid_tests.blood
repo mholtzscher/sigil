@@ -1,0 +1,115 @@
+namespace sigil_devtools
+
+// uuid.rs projection + uuid_effect routing. Live generation runs only
+// under fixed test layers: 0xab-filled random bytes and the epoch clock.
+
+priv layer FixedRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        Vec.filled(n, 0xabu8)
+    }
+}
+
+priv layer BrokenRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+priv fn clip_text(effect: sigil_core.launcher.Effect) -> str {
+    match effect {
+        .Paste(clip) => match clip.text {
+            .Some(text) => text.clone()
+            .None => ""
+        }
+        .Copy(clip) => match clip.text {
+            .Some(text) => text.clone()
+            .None => ""
+        }
+        _ => ""
+    }
+}
+
+priv fn parsed(text: str) -> Option<std.Uuid> {
+    match try std.Uuid.parse(text) {
+        .Ok(u) => .Some(u)
+        .Err(_) => .None
+    }
+}
+
+priv fn check_item(item: sigil_core.launcher.Item, key: str, title: str, subtitle: str, keywords: str, paste: str, copy: str) {
+    assert item.id == sigil_core.launcher.ItemRef { plugin: "devtools", key: key.clone() }
+    assert item.title == title
+    assert item.subtitle == .Some(subtitle.clone())
+    assert item.icon == .Symbol("uuid")
+    assert std.text.join(item.keywords, ",") == keywords
+    assert item.actions.len() == 2u64
+    let primary: sigil_core.launcher.Action = item.actions.primary()
+    assert primary.title == "Paste UUID"
+    assert primary.shortcut == .None
+    assert primary.run == .Plugin(paste.clone())
+    match item.actions.at(1u64) {
+        .Some(action) => {
+            assert action.title == "Copy UUID"
+            assert action.shortcut == .Some("cmd+enter")
+            assert action.run == .Plugin(copy.clone())
+        }
+        .None => assert false
+    }
+}
+
+test "items publish the exact v4 and v7 projection, and none when disabled" {
+    let found: Vec<sigil_core.launcher.Item> = items(Settings.default())
+    assert found.len() == 2u64
+    check_item(found[0u64].clone(), "v4", "Generate UUID v4", "Random", "uuid,dev,guid,v4,random", "paste:v4", "copy:v4")
+    check_item(found[1u64].clone(), "v7", "Generate UUID v7", "Time-ordered", "uuid,dev,guid,v7,time,sortable", "paste:v7", "copy:v7")
+    let s: Settings = Settings.default()
+    s.uuid = false
+    assert items(s).is_empty()
+}
+
+test "uuid_effect routes paste and copy with canonical v4 and v7 ids" {
+    provide { std.sys.Clock.Fixed, FixedRandom } {
+        let v4_text: str = "abababab-abab-4bab-abab-abababababab"
+        assert uuid_effect("paste:v4") == .Paste(sigil_core.launcher.Clip.text(v4_text))
+        assert uuid_effect("copy:v4") == .Copy(sigil_core.launcher.Clip.text(v4_text))
+        let .Some(v4) = parsed(v4_text) else { assert false }
+        assert std.Uuid.version(v4) == 4u8
+        assert v4.lo >> 62u64 == 2u64
+        assert v4.text() == v4_text
+        for payload in ["paste:v7", "copy:v7"] {
+            let effect: sigil_core.launcher.Effect = uuid_effect(payload)
+            let text: str = clip_text(effect)
+            assert text.len() == 36u64
+            assert text.starts_with("00000000-0000-7")
+            let .Some(v7) = parsed(text) else { assert false }
+            assert std.Uuid.version(v7) == 7u8
+            assert v7.lo >> 62u64 == 2u64
+            assert v7.hi >> 16u64 == 0u64
+            assert v7.text() == text
+        }
+        assert uuid_effect("paste:v7") == .Paste(sigil_core.launcher.Clip.text(clip_text(uuid_effect("paste:v7"))))
+    }
+}
+
+test "Paste and Copy variants stay distinct for v7" {
+    provide { std.sys.Clock.Fixed, FixedRandom } {
+        let paste: sigil_core.launcher.Effect = uuid_effect("paste:v7")
+        let copy: sigil_core.launcher.Effect = uuid_effect("copy:v7")
+        assert paste != copy
+        assert clip_text(paste) == clip_text(copy)
+    }
+}
+
+test "unknown payloads return only the exact HUD and never generate" {
+    let hud: sigil_core.launcher.Effect = .Hud("Unknown UUID action")
+    provide { std.sys.Clock.Fixed, FixedRandom } {
+        for bad in ["", "v4", "paste:v5", "copy:v5", "paste:v7:", "paste:v4:extra", "Paste:v4", "paste: v4", "paste:v4 "] {
+            assert uuid_effect(bad) == hud
+        }
+    }
+    provide { std.sys.Clock.Fixed, BrokenRandom } {
+        assert uuid_effect("copy:v5") == hud
+        assert uuid_effect("paste:v4") == .Hud("UUID generation failed")
+        assert uuid_effect("copy:v7") == .Hud("UUID generation failed")
+    }
+}
