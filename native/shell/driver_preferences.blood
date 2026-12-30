@@ -9,12 +9,20 @@
 // actual disk text and mode afterwards plus a fresh Config.load_from
 // reload, so a failed save is visible as ok=false with the untouched
 // disk state. Edits: theme <slug>, icons <slug>, match, reset, apps
-// (toggle), auto-update (toggle), channel stable|dev, reopen (reload).
+// (toggle), auto-update (toggle), channel stable|dev, reopen (reload),
+// plus the GitHub plugin fields: org-add, org-row/org-remove/org-blur
+// (index = draft row position), int-text, int-submit, int-blur.
+// Draft-only steps return no intent, so they report ok=false with a
+// "No change" error while still moving the reported draft rows/text.
+// hold-submit/hold-blur park the next integer ticket instead of
+// saving it; drain saves the parked ticket (stale or already-saved
+// tickets are refused by save_preference). Never reports the token.
 
 @derive(std.Json)
 pub struct PreferenceStepInput {
     pub edit: str = ""
     pub text: str = ""
+    pub index: u64 = 0u64
 }
 
 @derive(std.Json)
@@ -28,6 +36,12 @@ pub struct PreferenceStepOutput {
     pub apps_enabled: bool = true
     pub check: bool = false
     pub channel: str = ""
+    pub orgs: Vec<str> = []
+    pub refresh_minutes: u64 = 15u64
+    pub org_rows: Vec<str> = []
+    pub org_row_ids: Vec<u64> = []
+    pub int_text: str = ""
+    pub held: bool = false
 }
 
 @derive(std.Json)
@@ -42,6 +56,15 @@ priv fn preference_snapshot(path: str, ok: bool, error: Option<str>) -> Preferen
         .Some(id) => .Some(id.slug())
         .None => .None
     }
+    let gh_orgs: Vec<str> = []
+    let gh_refresh: u64 = 15u64
+    match fresh.github_settings() {
+        .Some(s) => {
+            gh_orgs = s.orgs.clone()
+            gh_refresh = s.refresh_minutes
+        }
+        .None => {}
+    }
     PreferenceStepOutput {
         ok: ok
         error: error.clone()
@@ -52,7 +75,35 @@ priv fn preference_snapshot(path: str, ok: bool, error: Option<str>) -> Preferen
         apps_enabled: fresh.enabled("apps")
         check: fresh.updates.check
         channel: fresh.updates.channel.clone()
+        orgs: gh_orgs
+        refresh_minutes: gh_refresh
     }
+}
+
+priv fn preference_snapshot_with(path: str, ok: bool, error: Option<str>, p: Preferences, held: bool) -> PreferenceStepOutput needs { std.sys.Fs } {
+    let out: PreferenceStepOutput = preference_snapshot(path, ok, error)
+    out.held = held
+    for d in p.plugin_drafts {
+        if d.plugin == "github" && d.key == "orgs" {
+            for r in d.rows {
+                out.org_rows.push(r.text.clone())
+                out.org_row_ids.push(r.id)
+            }
+        }
+        if d.plugin == "github" && d.key == "refresh_minutes" {
+            out.int_text = d.text.clone()
+        }
+    }
+    out
+}
+
+priv fn org_row_id(p: Preferences, pos: u64) -> Option<u64> {
+    for d in p.plugin_drafts {
+        if d.plugin == "github" && d.key == "orgs" && pos < d.rows.len() {
+            return .Some(d.rows[pos].id)
+        }
+    }
+    .None
 }
 
 /// Runs one preferences request: steps apply in order against one
@@ -94,6 +145,7 @@ pub fn handle_preferences_event(input: DriverInput) -> PreferencesOutput needs {
     provide { BindingHost.Fake(state) } {
         let b: Bindings = Bindings.new(0u64)
         let p: Preferences = Preferences.new(Config.load_from(path), [], dir, SystemToggles {})
+        let held: Option<EditIntent> = .None
         for step in input.preferences.clone() {
             let ok: bool = false
             let error: Option<str> = .None
@@ -118,6 +170,28 @@ pub fn handle_preferences_event(input: DriverInput) -> PreferencesOutput needs {
                         error = .Some("Choose an available option")
                     }
                 }
+                "org-add" => intent = Preferences.handle(mut p, .PluginListAdd { plugin: "github", key: "orgs" })
+                "org-row" => match org_row_id(p, step.index) {
+                    .Some(id) => intent = Preferences.handle(mut p, .PluginListRowText { plugin: "github", key: "orgs", row: id, text: step.text.clone() })
+                    .None => error = .Some("No change")
+                }
+                "org-remove" => match org_row_id(p, step.index) {
+                    .Some(id) => intent = Preferences.handle(mut p, .PluginListRemove { plugin: "github", key: "orgs", row: id })
+                    .None => error = .Some("No change")
+                }
+                "org-blur" => match org_row_id(p, step.index) {
+                    .Some(id) => intent = Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "orgs", row: .Some(id) })
+                    .None => error = .Some("No change")
+                }
+                "int-text" => intent = Preferences.handle(mut p, .PluginFieldText { plugin: "github", key: "refresh_minutes", text: step.text.clone() })
+                "int-submit" => intent = Preferences.handle(mut p, .PluginFieldSubmit { plugin: "github", key: "refresh_minutes" })
+                "int-blur" => intent = Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "refresh_minutes", row: .None })
+                "hold-submit" => held = Preferences.handle(mut p, .PluginFieldSubmit { plugin: "github", key: "refresh_minutes" })
+                "hold-blur" => held = Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "refresh_minutes", row: .None })
+                "drain" => match std.mem.replace(mut held, .None) {
+                    .Some(i) => intent = .Some(i)
+                    .None => {}
+                }
                 "reopen" => {
                     p = Preferences.new(Config.load_from(path), [], dir, SystemToggles {})
                     ok = true
@@ -139,7 +213,7 @@ pub fn handle_preferences_event(input: DriverInput) -> PreferencesOutput needs {
             if !ok && error.is_none() {
                 error = .Some("No change")
             }
-            out.push(preference_snapshot(path, ok, error))
+            out.push(preference_snapshot_with(path, ok, error, p, held.is_some()))
         }
     }
     std.sync.Shared.release_mutex(move state)
