@@ -25,11 +25,12 @@ priv fn show_panel(mut s: Panel) {
 /// activation slot; other runs stay visible for the executor.
 priv fn activate(mut s: Panel, move act: sigil_core.launcher.Activation) {
     let run = act.run()
-    let dismiss: bool = match move run {
-        .Effect(.Open(_)) => true
-        .Effect(.OpenUrl(_)) => true
-        .Effect(.Reveal(_)) => true
-        _ => false
+    let (dismiss, edit_input): (bool, bool) = match move run {
+        .Effect(.Open(_)) => (true, false)
+        .Effect(.OpenUrl(_)) => (true, false)
+        .Effect(.Reveal(_)) => (true, false)
+        .Effect(.EditInput) => (false, true)
+        _ => (false, false)
     }
     match panel_top(s) {
         .Some(i) => {
@@ -37,6 +38,16 @@ priv fn activate(mut s: Panel, move act: sigil_core.launcher.Activation) {
             act.frame = s.frames[i].id
         }
         .None => {}
+    }
+    if edit_input && editor_can_open(s) {
+        match panel_top(s) {
+            .Some(i) => {
+                s.frames[i].query_mode = .Editor
+            }
+            .None => {}
+        }
+        let _ = s.launcher.close_actions()
+        return
     }
     s.pending_activation = .Some(act)
     if dismiss {
@@ -278,18 +289,27 @@ priv fn route_global(mut s: Panel, id: u32) {
     }
 }
 
-priv fn apply_query(mut s: Panel, text: str) {
+priv fn apply_query(mut s: Panel, text: str) -> bool {
     if s.frames.is_empty() {
-        let req = s.launcher.set_query(text)
-        if req is .Some(r) {
-            s.pending = .Some(r)
-            s.pending_activation = .None
-            s.hud = .None
-        }
+        let .Some(req) = s.launcher.set_query(text) else { return false }
+        s.pending = .Some(req)
+        s.hud = .None
     } else {
-        s.launcher.set_view_query(text)
-        s.pending_activation = .None
+        let .Some(i) = panel_top(s) else { return false }
+        let multi = s.frames[i].multiline
+        if multi && text.len() > MAX_QUERY_BYTES { return false }
+        if multi && text.contains("\r") {
+            s.launcher.set_view_query(text.replace("\r\n", "\n").replace("\r", "\n"))
+        } else {
+            s.launcher.set_view_query(text)
+        }
+        if !(s.frames[i].query_mode is .Editor) {
+            s.frames[i].query_mode = query_presentation(multi, text, .Edited)
+        }
+        panel_mask_context(mut s, false)
     }
+    s.pending_activation = .None
+    true
 }
 
 priv fn handle(mut s: Panel, move msg: Msg) {
@@ -306,33 +326,10 @@ priv fn handle(mut s: Panel, move msg: Msg) {
         .Open => {
             open_panel(mut s)
         }
-        .Edit(text) => {
-            apply_query(mut s, text)
-        }
+        .Edit(text) => { let _ = apply_query(mut s, text) }
         .QueryMask(change) => {
             let .Some(frame) = s.active() else { return }
-            if !frame.query_protected || frame.id != change.frame_id {
-                return
-            }
-            match change.basis {
-                .Some(rev) => {
-                    if rev != s.query_rev {
-                        return
-                    }
-                }
-                .None => {
-                    if change.anchor != s.query_mask_anchor || change.caret != s.query_mask_caret {
-                        return
-                    }
-                }
-            }
-            let applied: MaskApply = apply_mask_change(s.launcher.query(), change)
-            if applied.changed {
-                apply_query(mut s, applied.text)
-                s.query_rev += 1
-            }
-            s.query_mask_anchor = applied.anchor
-            s.query_mask_caret = applied.caret
+            if frame.query_protected { apply_query_change(mut s, move change) }
         }
         .Up => {
             if !s.frames.is_empty() {
@@ -382,6 +379,7 @@ priv fn handle(mut s: Panel, move msg: Msg) {
         .Escape => {
             if s.launcher.close_actions() {
             } else if s.inline_args.escape() {
+            } else if editor_close_on_escape(mut s) {
             } else if !s.frames.is_empty() {
                 match s.pop_view() {
                     .Some(req) => s.pending = .Some(req)
@@ -415,6 +413,9 @@ priv fn handle(mut s: Panel, move msg: Msg) {
         }
         .Inline(command) => {
             handle_inline(mut s, move command)
+        }
+        .QueryEdit(command) => {
+            handle_query_editor(mut s, move command)
         }
         .Form(frame_id, epoch, command) => {
             handle_form(mut s, frame_id, epoch, move command)
