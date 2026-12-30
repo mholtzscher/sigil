@@ -1,0 +1,248 @@
+namespace sigil_aws
+
+// Single-owner sequential AWS sync state machine, mirroring the
+// device-login and paged-fetch flow in plugins/aws/src/sync.rs
+// (authorize, poll, pages, fetch) without its host, worker, TLB, or
+// timers: the caller owns the active id, the clock (`now` per step),
+// and dispatch timing (it waits `delay_secs`, then steps again).
+// Cancellation is dropping the state; no step runs a network loop.
+// Each step makes at most one provider call. Secrets stay
+// std.Redacted in the state and are dropped on finish or failure;
+// nothing here saves, publishes, or shows a HUD.
+
+pub enum Step {
+    Continue { phase: Option<SyncPhase>, delay_secs: u64 }
+    Done(Catalog)
+    Failed(Error)
+}
+
+pub struct Sync {
+    priv id: u64
+    priv portal: PortalConfig
+    priv user_agent: str
+    priv seen: std.SecureMap<str, u8>
+    priv phase: Phase
+}
+
+priv enum Phase {
+    Register
+    Authorize { client: ClientRegistration }
+    Poll {
+        client: ClientRegistration
+        device_code: std.Redacted<str>
+        deadline: i64
+        interval: u64
+    }
+    Accounts {
+        token: std.Redacted<str>
+        next: Option<str>
+        pages: u64
+        retries: u64
+        accounts: Vec<Account>
+    }
+    Roles {
+        token: std.Redacted<str>
+        queue: Vec<Account>
+        idx: u64
+        current: Account
+        roles: Vec<str>
+        next: Option<str>
+        pages: u64
+        retries: u64
+        assignments: Vec<(Account, Vec<str>)>
+    }
+    Finished
+}
+
+priv const ACCOUNT_PAGE_LIMIT: u64 = 50u64
+priv const ROLE_PAGE_LIMIT: u64 = 20u64
+priv const TTL_CAP_SECS: u64 = 600u64
+priv const MAX_RETRIES: u64 = 2u64
+
+pub fn Sync.begin(id: u64, portal: PortalConfig, user_agent: str, seed: std.crypto.SipKey) -> Sync {
+    Sync {
+        id: id
+        portal: portal.clone()
+        user_agent: user_agent.clone()
+        seen: std.SecureMap.with_key(seed)
+        phase: .Register
+    }
+}
+
+pub fn Sync.id(s: Sync) -> u64 {
+    s.id
+}
+
+priv fn unix_secs() -> i64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns < 0i64 { 0i64 } else { ns / 1000000000i64 }
+}
+
+priv fn catalog_of(portal: PortalConfig, now: i64, assignments: Vec<(Account, Vec<str>)>) -> Catalog {
+    Catalog {
+        version: CATALOG_VERSION
+        start_url: portal.start_url.clone()
+        r#region: portal.r#region.clone()
+        synced_at_unix: now
+        environments: build_environments(assignments)
+    }
+}
+
+priv fn failed(move s: Sync, error: Error) -> (Sync, Step) {
+    s.seen.clear()
+    s.phase = .Finished
+    (s, .Failed(error))
+}
+
+priv fn page_token(page_next: Option<str>) -> Option<str> {
+    match page_next {
+        .Some(token) => if token.is_empty() { .None } else { .Some(token.clone()) }
+        .None => .None
+    }
+}
+
+pub fn Sync.step(move s: Sync) -> (Sync, Step) needs { sigil_https.Transport, std.sys.Clock } {
+    let portal: PortalConfig = s.portal.clone()
+    let user_agent: str = s.user_agent.clone()
+    let reg: str = portal.r#region.clone()
+    let phase = std.mem.replace(mut s.phase, .Finished)
+    match move phase {
+        .Finished => (s, .Failed(.Decode))
+        .Register => match register_client(reg, user_agent) {
+            .Err(error) => failed(s, error)
+            .Ok(client) => {
+                s.phase = .Authorize { client: client }
+                (s, .Continue { phase: .None, delay_secs: 0u64 })
+            }
+        }
+        .Authorize { client } => match start_device_authorization(reg, client, portal.start_url, user_agent) {
+            .Err(error) => failed(s, error)
+            .Ok(auth) => {
+                let ttl: u64 = std.num.min(auth.expires_in_secs, TTL_CAP_SECS)
+                if ttl == 0u64 {
+                    return failed(s, .ExpiredToken)
+                }
+                let deadline: i64 = unix_secs().saturating_add(ttl.to_i64())
+                let interval: u64 = std.num.min(std.num.max(auth.interval_secs, 1u64), ttl)
+                let progress: AuthProgress = AuthProgress { user_code: std.Redacted.expose(auth.user_code).to_owned(), verification_uri_complete: std.Redacted.expose(auth.verification_uri_complete).to_owned(), expires_at_unix: deadline }
+                s.phase = .Poll {
+                    client: client.clone()
+                    device_code: auth.device_code.clone()
+                    deadline: deadline
+                    interval: interval
+                }
+                (s, .Continue { phase: .Some(.WaitingForBrowser(progress)), delay_secs: interval })
+            }
+        }
+        .Poll { client, device_code, deadline, interval } => {
+            if unix_secs() >= deadline {
+                return failed(s, .ExpiredToken)
+            }
+            match poll_token(reg, client, device_code, user_agent) {
+                .Err(error) => failed(s, error)
+                .Ok(.Ready(token)) => {
+                    s.seen.clear()
+                    s.phase = .Accounts { token: token, next: .None, pages: 0u64, retries: 0u64, accounts: [] }
+                    (s, .Continue { phase: .Some(.Fetching), delay_secs: 0u64 })
+                }
+                .Ok(.Pending) => poll_wait(s, move client, move device_code, deadline, interval)
+                .Ok(.SlowDown) => poll_wait(s, move client, move device_code, deadline, interval.saturating_add(5u64))
+            }
+        }
+        .Accounts { token, next, pages, retries, accounts } => match list_accounts(reg, token, next, user_agent) {
+            .Err(.RateLimited) if retries < MAX_RETRIES => {
+                let next_retries: u64 = retries + 1u64
+                s.phase = .Accounts { token: token, next: next, pages: pages, retries: next_retries, accounts: accounts }
+                (s, .Continue { phase: .None, delay_secs: 1u64 })
+            }
+            .Err(error) => failed(s, error)
+            .Ok(page) => {
+                let all: Vec<Account> = accounts
+                for account in page.accounts {
+                    all.push(account.clone())
+                }
+                let pages2: u64 = pages + 1u64
+                match page_token(page.next_token) {
+                    .None => {
+                        s.seen.clear()
+                        let queue: Vec<Account> = []
+                        for account in all {
+                            if !s.seen.contains_str(account.account_id) {
+                                s.seen.insert(account.account_id.clone(), 1u8)
+                                queue.push(account.clone())
+                            }
+                        }
+                        if queue.is_empty() {
+                            return (s, .Done(catalog_of(portal, unix_secs(), [])))
+                        }
+                        s.seen.clear()
+                        let current: Account = queue[0u64].clone()
+                        s.phase = .Roles { token: token, queue: queue, idx: 1u64, current: current, roles: [], next: .None, pages: 0u64, retries: 0u64, assignments: [] }
+                        (s, .Continue { phase: .None, delay_secs: 0u64 })
+                    }
+                    .Some(next_token) => {
+                        if s.seen.contains_str(next_token) {
+                            return failed(s, .Decode)
+                        }
+                        s.seen.insert(next_token.clone(), 1u8)
+                        if pages2 >= ACCOUNT_PAGE_LIMIT {
+                            return failed(s, .Decode)
+                        }
+                        s.phase = .Accounts { token: token, next: .Some(next_token), pages: pages2, retries: 0u64, accounts: all }
+                        (s, .Continue { phase: .None, delay_secs: 0u64 })
+                    }
+                }
+            }
+        }
+        .Roles { token, queue, idx, current, roles, next, pages, retries, assignments } => match list_account_roles(reg, token, current.account_id, next, user_agent) {
+            .Err(.RateLimited) if retries < MAX_RETRIES => {
+                let next_retries: u64 = retries + 1u64
+                s.phase = .Roles { token: token, queue: queue, idx: idx, current: current, roles: roles, next: next, pages: pages, retries: next_retries, assignments: assignments }
+                (s, .Continue { phase: .None, delay_secs: 1u64 })
+            }
+            .Err(error) => failed(s, error)
+            .Ok(page) => {
+                let all_roles: Vec<str> = roles
+                for role in page.role_names {
+                    all_roles.push(role.clone())
+                }
+                let pages2: u64 = pages + 1u64
+                match page_token(page.next_token) {
+                    .Some(next_token) => {
+                        if s.seen.contains_str(next_token) {
+                            return failed(s, .Decode)
+                        }
+                        s.seen.insert(next_token.clone(), 1u8)
+                        if pages2 >= ROLE_PAGE_LIMIT {
+                            return failed(s, .Decode)
+                        }
+                        s.phase = .Roles { token: token, queue: queue, idx: idx, current: current, roles: all_roles, next: .Some(next_token), pages: pages2, retries: 0u64, assignments: assignments }
+                        (s, .Continue { phase: .None, delay_secs: 0u64 })
+                    }
+                    .None => {
+                        let done_assignments: Vec<(Account, Vec<str>)> = assignments
+                        done_assignments.push((current, all_roles))
+                        if idx < queue.len() {
+                            s.seen.clear()
+                            let next_current: Account = queue[idx].clone()
+                            s.phase = .Roles { token: token, queue: queue, idx: idx + 1u64, current: next_current, roles: [], next: .None, pages: 0u64, retries: 0u64, assignments: done_assignments }
+                            (s, .Continue { phase: .None, delay_secs: 0u64 })
+                        } else {
+                            (s, .Done(catalog_of(portal, unix_secs(), done_assignments)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn poll_wait(move s: Sync, move client: ClientRegistration, move device_code: std.Redacted<str>, deadline: i64, interval: u64) -> (Sync, Step) needs { std.sys.Clock } {
+    let sampled: i64 = unix_secs()
+    let remaining: u64 = if deadline > sampled { (deadline - sampled).to_u64() } else { 0u64 }
+    if interval > remaining {
+        return failed(s, .ExpiredToken)
+    }
+    s.phase = .Poll { client: client, device_code: device_code, deadline: deadline, interval: interval }
+    (s, .Continue { phase: .None, delay_secs: interval })
+}
