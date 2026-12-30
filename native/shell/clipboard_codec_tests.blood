@@ -1,0 +1,304 @@
+namespace sigil
+
+// Synthetic codec tests: tiny generated PNGs only, driven through the
+// real sigil_clipboard.capture with ClipboardCodec.Live over
+// sigil_host.DigestNative. Expected hashes are the Rust oracle
+// (store.rs decode_image replica) values for the same bytes.
+
+priv fn rgba8_png(w: u32, h: u32, move pixels: Vec<u8>) -> Vec<u8> {
+    image.png_encode(image.Image { w: w, h: h, pixels: pixels }) ?? []
+}
+
+priv fn png16_png(w: u32, h: u32, color: image.ColorType, move samples: Vec<u16>) -> Vec<u8> {
+    image.png_encode_16(image.Image16 { width: w, height: h, color: color, samples: samples }) ?? []
+}
+
+priv fn capture_image(move png: Vec<u8>) -> Option<sigil_clipboard.Entry> needs { sigil_clipboard.CaptureCodec } {
+    let clip = sigil_core.launcher.Clip { image_png: .Some(png) }
+    sigil_clipboard.capture(move clip, sigil_clipboard.Settings.default(), 1700000000i64)
+}
+
+priv fn is_none_entry(move r: Option<sigil_clipboard.Entry>) -> bool {
+    match move r {
+        .None => true
+        .Some(_) => false
+    }
+}
+
+priv fn thumb_pixels(png: [u8]) -> Vec<u8> {
+    match try image.png_decode(png, image.Caps {}, .Libpng) {
+        .Ok(img) => img.pixels
+        .Err(_) => []
+    }
+}
+
+priv fn thumb_dims(png: [u8]) -> (u32, u32) {
+    match try image.png_decode(png, image.Caps {}, .Libpng) {
+        .Ok(img) => (img.w, img.h)
+        .Err(_) => (0u32, 0u32)
+    }
+}
+
+priv fn push_be32(mut v: Vec<u8>, x: u32) {
+    v.push((x >> 24).to_u8())
+    v.push((x >> 16).to_u8())
+    v.push((x >> 8).to_u8())
+    v.push(x.to_u8())
+}
+
+priv fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 4294967295u32
+    for b in data {
+        crc ^= b.to_u32()
+        for _ in 0..8u64 {
+            crc = if crc & 1u32 == 1u32 { (crc >> 1) ^ 3988292384u32 } else { crc >> 1 }
+        }
+    }
+    crc ^ 4294967295u32
+}
+
+priv fn zlib_stored(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [120u8, 1u8, 1u8]
+    let len: u64 = raw.len()
+    out.push((len & 255u64).to_u8())
+    out.push(((len >> 8) & 255u64).to_u8())
+    let nlen: u64 = 65535u64 - len
+    out.push((nlen & 255u64).to_u8())
+    out.push(((nlen >> 8) & 255u64).to_u8())
+    out.push_bytes(raw)
+    let a0: u32 = 1u32
+    let b0: u32 = 0u32
+    for byte in raw {
+        a0 = (a0 + byte.to_u32()) % 65521u32
+        b0 = (b0 + a0) % 65521u32
+    }
+    push_be32(mut out, (b0 << 16) | a0)
+    out
+}
+
+priv fn png_chunk(name: str, data: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_be32(mut out, data.len().to_u32())
+    let name_bytes: Vec<u8> = std.bytes.of_str(name)
+    out.push_bytes(name_bytes.view_of())
+    out.push_bytes(data.view_of())
+    let crc_input: Vec<u8> = []
+    crc_input.push_bytes(name_bytes.view_of())
+    crc_input.push_bytes(data.view_of())
+    push_be32(mut out, crc32(crc_input.view_of()))
+    out
+}
+
+priv fn make_png(w: u32, h: u32, depth: u8, color: u8, pre: Vec<Vec<u8>>, rows: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let ihdr: Vec<u8> = []
+    push_be32(mut ihdr, w)
+    push_be32(mut ihdr, h)
+    ihdr.push(depth)
+    ihdr.push(color)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    out.push_bytes(png_chunk("IHDR", ihdr).view_of())
+    for chunk in pre.view_of() {
+        out.push_bytes(chunk.view_of())
+    }
+    out.push_bytes(png_chunk("IDAT", zlib_stored(rows.view_of())).view_of())
+    out.push_bytes(png_chunk("IEND", []).view_of())
+    out
+}
+
+test "hash hashes bytes as lowercase hex sha256" {
+    provide { ClipboardCodec.Live, sigil_host.DigestNative } {
+        assert sigil_clipboard.CaptureCodec.hash(std.bytes.of_str("abc")) == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        assert sigil_clipboard.CaptureCodec.hash([]) == .Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    }
+}
+
+test "rgba8 capture keeps oracle hash dims and zero-alpha thumbnail pixels" {
+    let png: Vec<u8> = rgba8_png(2u32, 2u32, [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 128u8, 0u8, 0u8, 255u8, 0u8, 10u8, 20u8, 30u8, 40u8])
+    provide { ClipboardCodec.Live, sigil_host.DigestNative } {
+        match capture_image(move png) {
+            .Some(entry) => {
+                assert entry.kind == .Image
+                assert entry.hash == "324fd0815021fcb2610d2bac481b68d2a19f654938547fe70dfab2c996cdab3a"
+                assert entry.width == .Some(2u32)
+                assert entry.height == .Some(2u32)
+                let .Some(thumb) = entry.thumbnail else { assert false; return }
+                assert thumb_dims(thumb.view_of()) == (2u32, 2u32)
+                assert thumb_pixels(thumb.view_of()) == [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 128u8, 0u8, 0u8, 0u8, 0u8, 10u8, 20u8, 30u8, 40u8]
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "alpha-weighted bins average pairs by alpha at the 96px edge" {
+    let pixels: Vec<u8> = []
+    for _ in 0..96u64 {
+        for b in [255u8, 0u8, 0u8, 255u8, 0u8, 0u8, 255u8, 0u8] {
+            pixels.push(b)
+        }
+    }
+    let png: Vec<u8> = rgba8_png(192u32, 1u32, move pixels)
+    provide { ClipboardCodec.Live, sigil_host.DigestNative } {
+        match capture_image(move png) {
+            .Some(entry) => {
+                assert entry.hash == "1457df01013b6615b4d77567a7a427f8f3bc4f7648907489b7fc5a06d11a2ccc"
+                assert entry.width == .Some(192u32)
+                assert entry.height == .Some(1u32)
+                let .Some(thumb) = entry.thumbnail else { assert false; return }
+                assert thumb_dims(thumb.view_of()) == (96u32, 1u32)
+                let px: Vec<u8> = thumb_pixels(thumb.view_of())
+                assert px.len() == 384u64
+                for i in 0..96u64 {
+                    assert px[i * 4u64] == 255u8
+                    assert px[i * 4u64 + 1u64] == 0u8
+                    assert px[i * 4u64 + 2u64] == 0u8
+                    assert px[i * 4u64 + 3u64] == 128u8
+                }
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "16-bit low bytes enter the hash but not the thumbnail" {
+    let a: Vec<u8> = png16_png(2u32, 1u32, .Rgba, [0xAB34u16, 0xCD00u16, 0xEF01u16, 0xFFFFu16, 0x1122u16, 0x3344u16, 0x5566u16, 0x7788u16])
+    let b: Vec<u8> = png16_png(2u32, 1u32, .Rgba, [0xAB99u16, 0xCD00u16, 0xEF01u16, 0xFFFFu16, 0x1122u16, 0x3344u16, 0x5566u16, 0x7788u16])
+    provide { ClipboardCodec.Live, sigil_host.DigestNative } {
+        match capture_image(move a) {
+            .Some(entry) => {
+                assert entry.hash == "77bb84b88bc821d8f525e3c3bd2f0380679ec2b44b69c3318e089d6c34669e4c"
+                let .Some(thumb) = entry.thumbnail else { assert false; return }
+                assert thumb_pixels(thumb.view_of()) == [171u8, 205u8, 239u8, 255u8, 17u8, 51u8, 85u8, 119u8]
+            }
+            .None => assert false
+        }
+        match capture_image(move b) {
+            .Some(entry) => {
+                assert entry.hash == "57a33002561d62613e84cb31326e40ee8dac77c9b2b40f8f54db9b7d3553092e"
+                let .Some(thumb) = entry.thumbnail else { assert false; return }
+                assert thumb_pixels(thumb.view_of()) == [171u8, 205u8, 239u8, 255u8, 17u8, 51u8, 85u8, 119u8]
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "8-bit duplication and gray/rgb expansion collide with 16-bit identity" {
+    let rgba8: Vec<u8> = rgba8_png(1u32, 1u32, [0xABu8, 0xCDu8, 0xEFu8, 0x12u8])
+    let rgba16: Vec<u8> = png16_png(1u32, 1u32, .Rgba, [0xABABu16, 0xCDCDu16, 0xEFEFu16, 0x1212u16])
+    let gray16: Vec<u8> = png16_png(1u32, 1u32, .Gray, [0x4040u16])
+    let gray_rgba8: Vec<u8> = rgba8_png(1u32, 1u32, [0x40u8, 0x40u8, 0x40u8, 0xFFu8])
+    let rgb16: Vec<u8> = png16_png(1u32, 1u32, .Rgb, [0xABABu16, 0xCDCDu16, 0xEFEFu16])
+    provide { ClipboardCodec.Live, sigil_host.DigestNative } {
+        match capture_image(move rgba8) {
+            .Some(entry) => assert entry.hash == "398999bcc66843932fa832bb5a6cade828456dc5f5e5bf12e46196c215ef4fa8"
+            .None => assert false
+        }
+        match capture_image(move rgba16) {
+            .Some(entry) => assert entry.hash == "398999bcc66843932fa832bb5a6cade828456dc5f5e5bf12e46196c215ef4fa8"
+            .None => assert false
+        }
+        match capture_image(move gray16) {
+            .Some(entry) => assert entry.hash == "3a20dd9162f1c802f57894bc65d7991846bd02ed55ff6e6ec81d852489e8b9b1"
+            .None => assert false
+        }
+        match capture_image(move gray_rgba8) {
+            .Some(entry) => assert entry.hash == "3a20dd9162f1c802f57894bc65d7991846bd02ed55ff6e6ec81d852489e8b9b1"
+            .None => assert false
+        }
+        match capture_image(move rgb16) {
+            .Some(entry) => assert entry.hash == "43ef1dd31f30997df698200b8ebb2ccc1f34388605568f0b496604904685cc5d"
+            .None => assert false
+        }
+    }
+}
+
+test "libpng expansion forms match the Rust oracle (palette low-bit tRNS)" {
+    let plte: Vec<u8> = png_chunk("PLTE", [255u8, 0u8, 0u8, 0u8, 255u8, 0u8])
+    let pal: Vec<u8> = make_png(2u32, 1u32, 8u8, 3u8, [plte.clone()], [0u8, 0u8, 1u8])
+    let pal_trns: Vec<u8> = make_png(2u32, 1u32, 8u8, 3u8, [plte.clone(), png_chunk("tRNS", [128u8, 255u8])], [0u8, 0u8, 1u8])
+    let gray2: Vec<u8> = make_png(4u32, 1u32, 2u8, 0u8, [], [0u8, 0x1Bu8])
+    let gray4: Vec<u8> = make_png(2u32, 1u32, 4u8, 0u8, [], [0u8, 0xA5u8])
+    let rgb_trns: Vec<u8> = make_png(2u32, 1u32, 8u8, 2u8, [png_chunk("tRNS", [0u8, 255u8, 0u8, 0u8, 0u8, 0u8])], [0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8])
+    let gray_trns: Vec<u8> = make_png(2u32, 1u32, 8u8, 0u8, [png_chunk("tRNS", [0u8, 64u8])], [0u8, 64u8, 128u8])
+    provide { ClipboardCodec.Live, sigil_host.DigestNative } {
+        match capture_image(move pal) {
+            .Some(entry) => {
+                assert entry.hash == "a24ad256faa4556f5369c91b22d54c8dfeea7801ec788936dfb5e4ea057bbacf"
+                let .Some(thumb) = entry.thumbnail else { assert false; return }
+                // Opaque red->green must still be strict RGBA8 (the
+                // stock encoder would emit RGB8 here): IHDR depth 8,
+                // color type 6, and the strict validator accepts it
+                // while refusing the stock RGB8 encoding.
+                assert thumb[24u64] == 8u8
+                assert thumb[25u64] == 6u8
+                assert validate_thumbnail_png(thumb.view_of())
+                let stock_rgb: Vec<u8> = image.png_encode(image.Image { w: 2u32, h: 1u32, pixels: [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8] }) ?? []
+                assert stock_rgb[25u64] == 2u8
+                assert !validate_thumbnail_png(stock_rgb.view_of())
+                assert thumb_pixels(thumb.view_of()) == [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8]
+            }
+            .None => assert false
+        }
+        match capture_image(move pal_trns) {
+            .Some(entry) => {
+                assert entry.hash == "cace1df53b92ee7c157272352b28231d819896986908257646deb4c75cb83ecf"
+                let .Some(thumb) = entry.thumbnail else { assert false; return }
+                assert thumb_pixels(thumb.view_of()) == [255u8, 0u8, 0u8, 128u8, 0u8, 255u8, 0u8, 255u8]
+            }
+            .None => assert false
+        }
+        match capture_image(move gray2) {
+            .Some(entry) => {
+                assert entry.hash == "e5b90e1ae5d163aab88e45cbf5484b2e9de19a21cc832c71277a668f7f93bda9"
+                let .Some(thumb) = entry.thumbnail else { assert false; return }
+                assert thumb_pixels(thumb.view_of()) == [0u8, 0u8, 0u8, 255u8, 85u8, 85u8, 85u8, 255u8, 170u8, 170u8, 170u8, 255u8, 255u8, 255u8, 255u8, 255u8]
+            }
+            .None => assert false
+        }
+        match capture_image(move gray4) {
+            .Some(entry) => {
+                assert entry.hash == "d04edde62098558a547f86b2e7061bd938aa68996aedbff35eb5b7e9a5194903"
+                let .Some(thumb) = entry.thumbnail else { assert false; return }
+                assert thumb_pixels(thumb.view_of()) == [170u8, 170u8, 170u8, 255u8, 85u8, 85u8, 85u8, 255u8]
+            }
+            .None => assert false
+        }
+        match capture_image(move rgb_trns) {
+            .Some(entry) => {
+                assert entry.hash == "e574da4949842169e3f352a8c015ba9b4f192667cb416bc2c7d7bb2778e6b6fc"
+                let .Some(thumb) = entry.thumbnail else { assert false; return }
+                assert thumb_pixels(thumb.view_of()) == [0u8, 0u8, 0u8, 0u8, 0u8, 255u8, 0u8, 255u8]
+            }
+            .None => assert false
+        }
+        match capture_image(move gray_trns) {
+            .Some(entry) => {
+                assert entry.hash == "0699dbcb12b5be4a392ed6d62aca1c24689265476f8b035b59ef9f726f272ace"
+                let .Some(thumb) = entry.thumbnail else { assert false; return }
+                assert thumb_pixels(thumb.view_of()) == [0u8, 0u8, 0u8, 0u8, 128u8, 128u8, 128u8, 255u8]
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "non-PNG truncated and oversize-dimension inputs are refused" {
+    let jpeg: Vec<u8> = image.jpeg_encode(image.Image { w: 2u32, h: 1u32, pixels: [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8] }, 90u32) ?? []
+    let good: Vec<u8> = rgba8_png(2u32, 1u32, [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8])
+    let huge_header: Vec<u8> = [
+        137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8
+        0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8, 0u8, 0u8, 0x4Eu8, 32u8,
+        0u8, 0u8, 0x4Eu8, 32u8, 8u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+    ]
+    provide { ClipboardCodec.Live, sigil_host.DigestNative } {
+        assert is_none_entry(capture_image(std.bytes.of_str("not a png at all")))
+        assert is_none_entry(capture_image(move jpeg))
+        assert is_none_entry(capture_image([]))
+        assert is_none_entry(capture_image(good.slice(0u64, 40u64)))
+        assert is_none_entry(capture_image(move huge_header))
+    }
+}
