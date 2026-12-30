@@ -40,7 +40,7 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     sh.on_quit(Msg.Quit)
     // GitHub running work shares the one 25ms poll heartbeat;
     // a parked Idle runtime keeps only its one-shot deadline.
-    if s.expected_replies > 0u64 || s.hud.is_some() || s.preview_pending.is_some() || github_running(s) || aws_running(s) {
+    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.hud.is_some() || s.preview_pending.is_some() || github_running(s) || aws_running(s) {
         sh.every("poll", std.time.millis(25i64), Msg.Poll)
     }
     match github_deadline(s) {
@@ -181,6 +181,32 @@ priv fn session_config_current(f: sigil_store.ConfigFile) -> bool needs { std.sy
     }
 }
 
+// The worker fork's share of the one session handle (borrowed
+// param in, new shared handle out); UI saves keep borrowing the
+// run_live original.
+priv fn credential_shared_file(file: Option<sigil_store.ConfigFile>) -> Option<sigil_store.ConfigFile> {
+    match file {
+        .Some(f) => .Some(f.share())
+        .None => .None
+    }
+}
+
+// Latest valid config through a current session file, for applying
+// credential acks to the runtime. None when absent/stale/invalid.
+priv fn session_reload_config(file: Option<sigil_store.ConfigFile>) -> Option<Config> needs { std.sys.Fs, std.sys.Env } {
+    if !credential_session_ok(file) {
+        return .None
+    }
+    match file {
+        .Some(f) => {
+            let cfg: Config = Config.load_from(sigil_store.ConfigFile.path(f))
+            cfg.validate_plugins()
+            if cfg.errors.is_empty() { .Some(cfg) } else { .None }
+        }
+        .None => .None
+    }
+}
+
 /// Turns a taken activation into the worker Record request. The verdict
 /// is computed here, before dispatch, so a Skip sends nothing and a
 /// Global carries no query; only Affinity forwards the root query, to
@@ -246,6 +272,9 @@ priv fn enroll_refresh(mut s: Panel) {
 
 priv fn apply_streamer(mut s: Panel, sink: std.sync.Sink<WorkerRequest>, on: bool) {
     s.set_streamer(on)
+    if on {
+        s.credential_streamer_on()
+    }
     let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = sink.send(.SetStreamer { on: on })
     enroll_refresh(mut s)
 }
@@ -510,14 +539,51 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let aws_completions: std.sync.Channel<AwsCompletion> = std.sync.Channel.unbounded()
         let aws_completion_sink: std.sync.Sink<AwsCompletion> = aws_completions.sink()
         let aws_worker = fork { provide { sigil_https.Transport.Live } { aws_fetch_loop(aws_jobs, aws_completion_sink) } }
+        let credential_jobs: std.sync.Channel<CredentialJob> = std.sync.Channel.unbounded()
+        let credential_job_sink: std.sync.Sink<CredentialJob> = credential_jobs.sink()
+        let credential_replies: std.sync.Channel<CredentialReply> = std.sync.Channel.unbounded()
+        let credential_reply_sink: std.sync.Sink<CredentialReply> = credential_replies.sink()
+        // The session handle cannot be captured into the fork
+        // (Option<ConfigFile> is not Shareable, and match-arm/helper
+        // forks escape their scope), so the worker's share is handed
+        // over a one-shot channel and released by the fork after the
+        // loop exits. No file: the fork returns immediately and the
+        // session gates ensure no jobs are ever queued.
+        let credential_handoff: std.sync.Channel<Option<sigil_store.ConfigFile>> = std.sync.Channel.unbounded()
+        let credential_handoff_sink: std.sync.Sink<Option<sigil_store.ConfigFile>> = credential_handoff.sink()
+        let cred_initial: Option<sigil_store.ConfigFile> = credential_shared_file(session_file)
+        match credential_handoff_sink.send(move cred_initial) {
+            .Ok(()) => {}
+            .Err(std.sync.SendError.Full { item }) => release_session_config(move item)
+            .Err(std.sync.SendError.Closed { item }) => release_session_config(move item)
+        }
+        let credential_worker = fork { provide { Vault.Unavailable } {
+            let initial: Option<sigil_store.ConfigFile> = try { credential_handoff.recv()? } catch { std.sync.ChannelClosed {} => .None }
+            match move initial {
+                .Some(shared) => {
+                    credential_loop(credential_jobs, credential_reply_sink, shared)
+                    release_session_config(.Some(shared))
+                }
+                .None => {}
+            }
+        } }
         let login: LoginState = login_state()
         if login.supported() {
             let _sent0: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetLogin { state: login })
         }
-        // Boot sync runtime from config first; the ack below then
-        // delivers the exact Ready host into the session.
-        let _github_configured: bool = github_configure(mut panel, config, .None)
-        request_provider(mut panel, mut r, request_sink, .Github, Config.enabled(config, "github"))
+        // Startup credential precedence: queue enabled-account
+        // reads on a current session first, and gate the GitHub
+        // token runtime until the answer lands (the ack batch in
+        // the loop then applies it). Unmarked/stale: no jobs are
+        // queued and the boot-config path runs as before.
+        let _cred_queued_boot: u64 = panel.queue_live_credential_reads(credential_job_sink, config, session_file)
+        let github_enabled_boot: bool = Config.enabled(config, "github")
+        // Token runtime gated until the read answers (sync stays
+        // None meanwhile); registration/hotkey enable immediately.
+        if !github_enabled_boot || panel.github_token_ready() {
+            let _github_configured: bool = github_configure(mut panel, config, panel.github_vault_token())
+        }
+        request_provider(mut panel, mut r, request_sink, .Github, github_enabled_boot)
         configure_aws(mut panel, mut r, request_sink, config)
 
         let cont: bool = true
@@ -884,6 +950,39 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                 .None => {}
             }
 
+            // Credential editor dispatch (session-gated) plus the
+            // nonblocking reply drain. A changed batch reloads the
+            // latest valid config into the runtime and any open
+            // Preferences (drafts/errors preserved); a late ack
+            // never opens or changes Settings.
+            if panel.credential_pending.is_some() {
+                if credential_session_ok(session_file) {
+                    if panel.drain_credential_request(credential_job_sink) {
+                        settings_changed = true
+                    }
+                } else if panel.refuse_pending_credential() {
+                    settings_changed = true
+                }
+            }
+            let cred_expected_before: u64 = panel.credential_expected
+            let cred_changed: bool = panel.drain_credential_replies(credential_replies)
+            if panel.credential_expected != cred_expected_before {
+                settings_changed = true
+            }
+            if cred_changed {
+                changed = true
+                match session_reload_config(session_file) {
+                    .Some(fresh) => {
+                        if panel.preferences.is_some() {
+                            panel.replace_open_config(fresh.clone())
+                            settings_changed = true
+                        }
+                        apply_config(mut panel, mut r, request_sink, fresh)
+                    }
+                    .None => {}
+                }
+            }
+
             let (desk_launcher, desk_settings, desk_quit, login_next) = drain_desktop_requests_with_config(mut panel, mut r, request_sink, login, session_file)
             login = login_next
             if desk_launcher {
@@ -916,6 +1015,12 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                         aws_draining = false
                     }
                 }
+            }
+            // Flush reads marked at successful Settings open/reload
+            // or newly-enabling saves (before any pump this turn).
+            let cred_flushed: u64 = panel.flush_credential_read_marks(credential_job_sink)
+            if cred_flushed > 0u64 {
+                settings_changed = true
             }
 
             if aws_pump(mut panel, aws_job_sink) {
@@ -981,6 +1086,16 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.tasks.Task.join_ok(move github_worker)
         let _astop: std.Result<(), std.sync.SendError<AwsJob>> = aws_job_sink.send(.Stop)
         std.tasks.Task.join_ok(move aws_worker)
+        let _cstop: std.Result<(), std.sync.SendError<CredentialJob>> = credential_job_sink.send(.Stop)
+        std.tasks.Task.join_ok(move credential_worker)
+        let cred_draining: bool = true
+        while cred_draining {
+            match credential_replies.try_recv() {
+                .Ok(rep) => wipe_reply(move rep)
+                .Err(_) => { cred_draining = false }
+            }
+        }
+        panel.wipe_credential_records()
         std.sync.Sink.release(move preview_job_sink)
         std.sync.Channel.release(move preview_jobs)
         std.sync.Sink.release(move preview_result_sink)
@@ -993,6 +1108,12 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.sync.Channel.release(move aws_jobs)
         std.sync.Sink.release(move aws_completion_sink)
         std.sync.Channel.release(move aws_completions)
+        std.sync.Sink.release(move credential_job_sink)
+        std.sync.Channel.release(move credential_jobs)
+        std.sync.Sink.release(move credential_reply_sink)
+        std.sync.Channel.release(move credential_replies)
+        std.sync.Sink.release(move credential_handoff_sink)
+        std.sync.Channel.close_drain(move credential_handoff, { move item => release_session_config(move item) })
         std.sync.Sink.release(move request_sink)
         std.sync.Channel.release(move requests)
         std.sync.Sink.release(move reply_sink)

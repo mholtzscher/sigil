@@ -14,6 +14,7 @@ namespace sigil
 // retained and the existing window is raised. Returns the valid
 // reload config (Some only when error-free) for reconciliation.
 priv fn open_settings(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, login: LoginState, file: Option<sigil_store.ConfigFile>) -> Option<Config> needs { std.sys.Fs, std.sys.Env, sigil_host.Desktop, ui.WindowHost } {
+    s.credential_close()
     hide_panel(mut s)
     let present: bool = s.preferences is .Some(_)
     // With a session file, reload reads its canonical target only
@@ -37,6 +38,12 @@ priv fn open_settings(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, login: Log
         cfg.validate_plugins()
     }
     let valid: Option<Config> = if cfg.errors.is_empty() && !stale { .Some(cfg.clone()) } else { .None }
+    // Successful reload: mark enabled-account reads before the
+    // caller applies this config (fail closed on a stale session).
+    match valid {
+        .Some(v) => s.mark_credential_reads_for_open(v, file)
+        .None => {}
+    }
     let root: str = match asset_root() {
         .Some(found) => found
         .None => ""
@@ -61,6 +68,7 @@ priv fn open_settings(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, login: Log
 }
 
 priv fn close_settings(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) -> bool needs { ui.WindowHost } {
+    s.credential_close()
     let taken: Option<Preferences> = std.mem.replace(mut s.preferences, .None)
     let .Some(p) = taken else { return false }
     if r.is_open(.Settings) {
@@ -409,7 +417,14 @@ priv fn apply_config(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.s
     // retired by the restart send); every other case keeps the
     // plain enabled-bit request path.
     let github_enabled: bool = cfg.enabled("github")
-    let runtime_changed: bool = github_configure(mut s, cfg, .None)
+    // Vault precedence: the stored github.token overrides TOML via
+    // token_value, and while its read is outstanding with nothing
+    // stored only the token runtime stays gated (sync stays as-is,
+    // typically None), so no plaintext fallback is fetched ahead
+    // of the answer. Registration/hotkeys are never gated, and a
+    // disabled provider always retires immediately above/below.
+    let gated: bool = github_enabled && !s.github_token_ready()
+    let runtime_changed: bool = if gated { false } else { github_configure(mut s, cfg, s.github_vault_token()) }
     if runtime_changed && github_enabled {
         send_provider(mut s, mut r, sink, .Github, true, true)
     } else {
@@ -451,9 +466,11 @@ priv fn apply_edit(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.syn
             }
             match file {
                 .Some(f) if current => {
+                    let prior_cfg: Config = p.config.clone()
                     let ok: bool = save_preference(mut p, mut s.bindings, f, intent)
                     if ok {
                         let cfg_now: Config = p.config.clone()
+                        s.mark_newly_enabled_credential_reads(prior_cfg, cfg_now, file)
                         s.preferences = .Some(p)
                         apply_config(mut s, mut r, sink, cfg_now)
                         (true, true, login)
