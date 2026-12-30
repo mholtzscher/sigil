@@ -1070,3 +1070,258 @@ test "github loaded receipt updates only the exact session host" {
         }
     }
 }
+
+test "github boot token then settings credential change restarts worker without resurrecting stale receipts" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let .Some(host_a) = nav_host(mut reg, "github") else { assert false; return }
+        let host_b: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.replace(mut reg, sigil_github.manifest(), true) {
+            .Ok(h) => h
+            .Err(_) => .None
+        }
+        let .Some(host_b) = host_b else { assert false; return }
+        let host_c: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.replace(mut reg, sigil_github.manifest(), true) {
+            .Ok(h) => h
+            .Err(_) => .None
+        }
+        let .Some(host_c) = host_c else { assert false; return }
+
+        // Boot (live-owner order): configure, then request enable.
+        let cfg_a: Config = Config.parse("hotkey='alt+space'\n[plugins.github]\ntoken=' token-a '\norgs=['acme']\nrefresh_minutes=5\n")
+        assert github_configure(mut panel, cfg_a, .None)
+        match panel.github_sync {
+            .Some(sync) => {
+                assert std.Redacted.expose(sync.token) == "token-a"
+                assert sync.orgs == ["acme"]
+                assert sync.interval_ns == 300_000_000_000u64
+            }
+            .None => assert false
+        }
+        request_github(mut panel, mut r, sink, true)
+        assert panel.expected_replies == 1u64
+        assert panel.github_pending == 1u64
+        match next_request(requests) {
+            .Some(.SetGithub { enabled: on, restart: rst }) => { assert on; assert !rst }
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        let boot_changed: bool = apply_github_ack(mut panel, mut r, .Some(host_a.clone()), false)
+        assert !boot_changed
+        assert panel.expected_replies == 0u64
+        assert panel.github_pending == 0u64
+        match panel.github {
+            .Some(sess) => assert sess.host == host_a
+            .None => assert false
+        }
+        let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+        assert open_github(mut panel, "repos", "")
+
+        // Reapplying the same config sends no GitHub request at all
+        // (only the always-sent SetApps), and keeps the session.
+        apply_config(mut panel, mut r, sink, cfg_a)
+        match next_request(requests) {
+            .Some(.SetApps { enabled: apps_on }) => assert apps_on
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        assert panel.expected_replies == 1u64
+        assert panel.github_pending == 0u64
+        assert panel.frames.len() == 1u64
+        match panel.github {
+            .Some(sess) => assert sess.host == host_a
+            .None => assert false
+        }
+
+        // Credential change while open: restart send, old session
+        // retired at once, frame popped, root refresh queued.
+        let cfg_b: Config = Config.parse("hotkey='alt+space'\n[plugins.github]\ntoken='token-b'\norgs=['acme']\nrefresh_minutes=5\n")
+        apply_config(mut panel, mut r, sink, cfg_b)
+        match next_request(requests) {
+            .Some(.SetApps { enabled: apps_on2 }) => assert apps_on2
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetGithub { enabled: on2, restart: rst2 }) => { assert on2; assert rst2 }
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        assert panel.expected_replies == 3u64
+        assert panel.github_pending == 1u64
+        assert panel.github.is_none()
+        assert panel.frames.is_empty()
+        assert panel.pending.is_some()
+        match panel.github_sync {
+            .Some(sync) => assert std.Redacted.expose(sync.token) == "token-b"
+            .None => assert false
+        }
+
+        // A second change before the ack forces one more restart;
+        // the superseded receipt must not resurrect a session.
+        let cfg_c: Config = Config.parse("hotkey='alt+space'\n[plugins.github]\ntoken='token-c'\norgs=['acme']\nrefresh_minutes=5\n")
+        apply_config(mut panel, mut r, sink, cfg_c)
+        match next_request(requests) {
+            .Some(.SetApps { enabled: apps_on3 }) => assert apps_on3
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetGithub { enabled: on3, restart: rst3 }) => { assert on3; assert rst3 }
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        assert panel.expected_replies == 5u64
+        assert panel.github_pending == 2u64
+        assert panel.github.is_none()
+        let stale_changed: bool = apply_github_ack(mut panel, mut r, .Some(host_b.clone()), false)
+        assert !stale_changed
+        assert panel.github_pending == 1u64
+        assert panel.github.is_none()
+        let last_changed: bool = apply_github_ack(mut panel, mut r, .Some(host_c.clone()), false)
+        assert !last_changed
+        assert panel.github_pending == 0u64
+        assert panel.expected_replies == 3u64
+        match panel.github {
+            .Some(sess) => assert sess.host == host_c
+            .None => assert false
+        }
+        match panel.github_sync {
+            .Some(sync) => assert std.Redacted.expose(sync.token) == "token-c"
+            .None => assert false
+        }
+        assert !apply_github_loaded(mut panel, host_a.clone(), .Some(gl_snapshot("ada", 1700000000u64)), ["stale/name"])
+        match panel.github {
+            .Some(sess) => {
+                assert sess.host == host_c
+                assert sess.state == .NoToken
+                assert sess.recent.is_empty()
+            }
+            .None => assert false
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "github disable tokenless re-enable and send or ack failures fail closed" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let .Some(host_a) = nav_host(mut reg, "github") else { assert false; return }
+        let host_b: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.replace(mut reg, sigil_github.manifest(), true) {
+            .Ok(h) => h
+            .Err(_) => .None
+        }
+        let .Some(host_b) = host_b else { assert false; return }
+
+        let cfg_token: Config = Config.parse("hotkey='alt+space'\n[plugins.github]\ntoken='token-a'\nrefresh_minutes=5\n")
+        assert github_configure(mut panel, cfg_token, .None)
+        request_github(mut panel, mut r, sink, true)
+        match next_request(requests) {
+            .Some(.SetGithub { enabled: on, restart: rst }) => { assert on; assert !rst }
+            _ => assert false
+        }
+        let _ch0: bool = apply_github_ack(mut panel, mut r, .Some(host_a.clone()), false)
+        assert panel.github.is_some()
+        assert panel.github_pending == 0u64
+
+        // Disable: runtime dropped, session retired at send time.
+        let cfg_off: Config = Config.parse("hotkey='alt+space'\n[plugins.github]\nenabled=false\ntoken='token-a'\nrefresh_minutes=5\n")
+        apply_config(mut panel, mut r, sink, cfg_off)
+        match next_request(requests) {
+            .Some(.SetApps { enabled: apps_on }) => assert apps_on
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetGithub { enabled: on2, restart: rst2 }) => { assert !on2; assert !rst2 }
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        assert panel.github_sync.is_none()
+        assert panel.github.is_none()
+        assert panel.github_pending == 1u64
+        let _ch1: bool = apply_github_ack(mut panel, mut r, .None, false)
+        assert panel.github_pending == 0u64
+        assert panel.github.is_none()
+
+        // Tokenless re-enable: command stays enabled (session
+        // installed), but no runtime and no fetch poll.
+        let cfg_tokenless: Config = Config.parse("hotkey='alt+space'\n[plugins.github]\nrefresh_minutes=5\n")
+        apply_config(mut panel, mut r, sink, cfg_tokenless)
+        match next_request(requests) {
+            .Some(.SetApps { enabled: apps_on2 }) => assert apps_on2
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetGithub { enabled: on3, restart: rst3 }) => { assert on3; assert !rst3 }
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        let _ch2: bool = apply_github_ack(mut panel, mut r, .Some(host_b.clone()), false)
+        match panel.github {
+            .Some(sess) => {
+                assert sess.host == host_b
+                assert sess.state == .NoToken
+            }
+            .None => assert false
+        }
+        assert panel.github_sync.is_none()
+        assert panel.github_pending == 0u64
+
+        // Ack failure on a restart receipt fails closed: fetch
+        // cancelled, runtime dropped, no session rows left.
+        let cfg_token_b: Config = Config.parse("hotkey='alt+space'\n[plugins.github]\ntoken='token-b'\nrefresh_minutes=5\n")
+        apply_config(mut panel, mut r, sink, cfg_token_b)
+        match next_request(requests) {
+            .Some(.SetApps { enabled: apps_on3 }) => assert apps_on3
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetGithub { enabled: on4, restart: rst4 }) => { assert on4; assert rst4 }
+            _ => assert false
+        }
+        assert panel.github_pending == 1u64
+        assert github_transition(mut panel, .NeedLoad, .Fetching)
+        let changed_fail: bool = apply_github_ack(mut panel, mut r, .Some(host_a.clone()), true)
+        assert changed_fail
+        assert panel.github_sync.is_none()
+        assert panel.github_cancel_pending
+        assert panel.github.is_none()
+        assert panel.github_pending == 0u64
+
+        // Send failure fails closed the same way, with no counts.
+        assert github_configure(mut panel, cfg_token, .None)
+        panel.github = .Some(GitHubSession { host: host_a.clone() })
+        assert github_transition(mut panel, .NeedLoad, .Fetching)
+        let dead_requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let dead_sink: std.sync.Sink<WorkerRequest> = dead_requests.sink()
+        std.sync.Channel.release(move dead_requests)
+        let expected_before: u64 = panel.expected_replies
+        request_github(mut panel, mut r, dead_sink, false)
+        assert panel.expected_replies == expected_before
+        assert panel.github_pending == 0u64
+        assert panel.github_sync.is_none()
+        assert panel.github_cancel_pending
+        assert panel.github.is_none()
+        std.sync.Sink.release(move dead_sink)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}

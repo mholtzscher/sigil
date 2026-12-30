@@ -122,25 +122,48 @@ priv fn apply_github_ready(mut s: Panel, move ready: Option<sigil_core.launcher.
 // bit differs from the live session. Both pending counts move
 // only on a successful send. A disable clears any live session
 // immediately, so no stale row can open while its ack is in flight.
+// Retire the live session exactly once: drop any queued hotkey
+// ticket for the stale registration, pop its frame (root refresh
+// preserved), and refocus when the pop moved focus.
+priv fn retire_github_session(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    s.github_global_pending = .None
+    let (popped, refresh) = apply_github_ready(mut s, .None)
+    if popped {
+        if s.pending.is_none() { s.pending = move refresh }
+        let _foc: bool = r.send(mut s, .Launcher, .Poll, focus_only)
+    }
+}
+
+// Fail closed: cancel any active fetch, drop the runtime so the
+// pump cannot poll indefinitely, retire the session (no old
+// rows), and surface the failure in Settings.
+priv fn fail_github_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    s.github_cancel_pending = true
+    s.github_sync = .None
+    retire_github_session(mut s, mut r)
+    note_github_failed(mut s)
+}
+
+// The one SetGithub send: counts move only on success; a disable
+// or a forced restart retires the old session immediately.
+priv fn send_github(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, enabled: bool, restart: bool) needs { ui.WindowHost } {
+    match sink.send(.SetGithub { enabled: enabled, restart: restart }) {
+        .Ok(()) => {
+            s.expected_replies += 1u64
+            s.github_pending += 1u64
+            if !enabled || restart {
+                retire_github_session(mut s, mut r)
+            }
+        }
+        .Err(_) => fail_github_closed(mut s, mut r)
+    }
+}
+
 priv fn request_github(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, enabled: bool) needs { ui.WindowHost } {
     if s.github_pending == 0u64 && enabled == s.github.is_some() {
         return
     }
-    match sink.send(.SetGithub { enabled: enabled, restart: false }) {
-        .Ok(()) => {
-            s.expected_replies += 1u64
-            s.github_pending += 1u64
-            if !enabled {
-                s.github_global_pending = .None
-                let (popped, refresh) = apply_github_ready(mut s, .None)
-                if popped {
-                    if s.pending.is_none() { s.pending = move refresh }
-                    let _foc: bool = r.send(mut s, .Launcher, .Poll, focus_only)
-                }
-            }
-        }
-        .Err(_) => note_github_failed(mut s)
-    }
+    send_github(mut s, mut r, sink, enabled, false)
 }
 
 // Consume one SetGithubDone ack: both counts drop per receipt.
@@ -157,8 +180,7 @@ priv fn apply_github_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move re
         return false
     }
     if failed {
-        s.github_global_pending = .None
-        note_github_failed(mut s)
+        fail_github_closed(mut s, mut r)
         return true
     }
     let (popped, refresh) = apply_github_ready(mut s, move ready)
@@ -221,7 +243,18 @@ priv fn apply_config(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.s
         .Ok(()) => s.expected_replies += 1u64,
         .Err(_) => note_apps_failed(mut s)
     }
-    request_github(mut s, mut r, sink, cfg.enabled("github"))
+    // Reconcile the authenticated runtime first: a credential,
+    // org, or interval change restarts the worker registration
+    // even when the enabled bit is unchanged (the old session is
+    // retired by the restart send); every other case keeps the
+    // plain enabled-bit request path.
+    let github_enabled: bool = cfg.enabled("github")
+    let runtime_changed: bool = github_configure(mut s, cfg, .None)
+    if runtime_changed && github_enabled {
+        send_github(mut s, mut r, sink, true, true)
+    } else {
+        request_github(mut s, mut r, sink, github_enabled)
+    }
     enroll_refresh(mut s)
 }
 
