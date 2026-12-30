@@ -477,3 +477,79 @@ test "poll_browse stale answer after cancel is never applied, refused begin drai
         std.sync.Shared.release_mutex(move bbox)
     }
 }
+
+test "poll_browse queued close and reopen cancels the dialog, reopened editor only accepts its own delayed answer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-browse-reopen-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = sb_marked_home(std.r#test.TempDir.path(td))?
+        let (bbox, layer_box) = sb_browse_setup()
+        provide { FakeBrowseHost(move layer_box), std.sys.Env.Test } {
+            fixture_use_home(home)
+            let chosen: str = std.path.join(home, ".ssh/id_ed25519")
+            let answer: str = "file://$chosen"
+            sb_browse_set(bbox, 42u64, answer.len().to_i64(), answer)
+            let s: Panel = sb_panel_with_browse()
+            assert !s.poll_browse()
+            assert s.browse_busy()
+            s.desktop_requests.push(.CloseSettings)
+            assert !s.poll_browse()
+            assert !s.browse_busy()
+            let seen: BrowseSeen = sb_browse_seen(bbox)
+            assert seen.cancels == 1u64
+            assert seen.cancel_token == 42u64
+            assert seen.polls == 0u64
+            assert s.desktop_requests.len() == 1u64
+            match s.preferences {
+                .Some(p) => {
+                    assert sb_draft_text(p) == "~/.ssh/id_ed25519"
+                    assert p.error.is_none()
+                }
+                .None => assert false
+            }
+            // The close drains and Settings reopens as a fresh
+            // editor; the still-ready fake answer belongs to the
+            // cancelled dialog, so the first beat of the new
+            // editor only opens its own dialog.
+            s.preferences = .None
+            s.desktop_requests.clear()
+            s.preferences = .Some(sb_prefs())
+            assert !s.poll_browse()
+            assert s.browse_busy()
+            assert sb_browse_seen(bbox).begins == 2u64
+            assert sb_browse_seen(bbox).polls == 0u64
+            assert s.desktop_requests.is_empty()
+            assert s.poll_browse()
+            assert !s.browse_busy()
+            assert s.desktop_requests.len() == 1u64
+            match s.desktop_requests[0u64] {
+                .Edit(intent) => assert intent == EditIntent.PluginField { plugin: "devtools", key: "ssh_key_path", revision: 2u64 }
+                _ => assert false
+            }
+            match s.preferences {
+                .Some(p) => assert sb_draft_text(p) == chosen
+                .None => assert false
+            }
+            // A queued OpenSettings fences the same way.
+            sb_browse_set(bbox, 43u64, 0i64, "")
+            let s2: Panel = sb_panel_with_browse()
+            assert !s2.poll_browse()
+            assert s2.browse_busy()
+            let polls_before: u64 = sb_browse_seen(bbox).polls
+            s2.desktop_requests.push(.OpenSettings)
+            assert !s2.poll_browse()
+            assert !s2.browse_busy()
+            assert sb_browse_seen(bbox).polls == polls_before
+            assert sb_browse_seen(bbox).cancel_token == 43u64
+            // Dropped Preferences (implicit close) fences too.
+            let s3: Panel = sb_panel_with_browse()
+            assert !s3.poll_browse()
+            assert s3.browse_busy()
+            s3.preferences = .None
+            assert !s3.poll_browse()
+            assert !s3.browse_busy()
+            assert sb_browse_seen(bbox).polls == polls_before
+        }
+        std.sync.Shared.release_mutex(move bbox)
+    }
+}
