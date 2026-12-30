@@ -273,7 +273,127 @@ priv fn draw_row_icon(s: Panel, theme: Theme, hit: sigil_core.launcher.Hit, is_s
     }
 }
 
-priv fn draw_row_content(s: Panel, theme: Theme, hit: sigil_core.launcher.Hit, is_sel: bool, styles: RowStyles, stacked: bool, mut v: ui.View<Msg>) {
+priv const ROW_TITLE_PT: f32 = 15.0
+priv const ROW_SUB_PT: f32 = 13.0
+
+/// Byte offset after the first count graphemes of bytes (stock
+/// editor segmentation, so combining marks and ZWJ sequences
+/// stay whole), saturating at len.
+priv fn row_grapheme_pos(bytes: [u8], len: u64, count: u64) -> u64 {
+    let pos: u64 = 0u64
+    let n: u64 = 0u64
+    while n < count && pos < len {
+        pos = ui.edit_step(bytes, 0, len, pos, true, .Grapheme)
+        n += 1u64
+    }
+    pos
+}
+
+/// Measured single-line fit for non-stacked rows (Rune fades
+/// overflow with truncate_fade; stock ui has no horizontal fade):
+/// longest grapheme prefix + ellipsis within max_w, found by an
+/// exponential probe over grapheme counts then binary search.
+/// Empty when even the ellipsis cannot fit.
+priv fn fit_row_text(text: str, max_w: f32, font: ui.Font, mut v: ui.View<Msg>) -> str {
+    if max_w <= 0.0 || text.is_empty() {
+        return ""
+    }
+    let bounded: bool = text.len() <= 1024
+    if bounded && v.measure_text(text, font) <= max_w {
+        return text.clone()
+    }
+    let ell: str = "…"
+    if v.measure_text(ell, font) > max_w {
+        return ""
+    }
+    let bytes = std.bytes.of_str(text)
+    let bview = bytes.view_of()
+    let len: u64 = text.len()
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    let probe: u64 = 1u64
+    let done: bool = false
+    while !done {
+        let pos: u64 = row_grapheme_pos(bview, len, probe)
+        if pos >= len {
+            if !bounded && v.measure_text(text, font) <= max_w {
+                return text.clone()
+            }
+            hi = probe
+            done = true
+        } else {
+            let cand: str = text[0..pos].clone()
+            cand.push("\u{2026}")
+            if v.measure_text(cand, font) <= max_w {
+                lo = probe
+                probe *= 2u64
+            } else {
+                hi = probe
+                done = true
+            }
+        }
+    }
+    while lo + 1u64 < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        let cand: str = text[0..row_grapheme_pos(bview, len, mid)].clone()
+        cand.push("\u{2026}")
+        if v.measure_text(cand, font) <= max_w {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return ""
+    }
+    let out: str = text[0..row_grapheme_pos(bview, len, lo)].clone()
+    out.push("\u{2026}")
+    out
+}
+
+/// Title/subtitle fit for a non-stacked row. One priority rule:
+/// the title takes the space the fixed chrome leaves, the
+/// subtitle takes what the title did not use (omitted at zero).
+/// Gaps are the real row junctions (12pt each): icon->title,
+/// into the spacer, one per trailing badge/accessory (including
+/// spacer->first), plus title->subtitle when present.
+priv fn fit_row_texts(s: Panel, hit: sigil_core.launcher.Hit, row_w: f32, mut v: ui.View<Msg>) -> (str, Option<str>) {
+    let title: str = sigil_core.launcher.display_title(hit.item, s.streamer)
+    let title_font: ui.Font = ui.Font.sized(ROW_TITLE_PT, ui.FACE_REGULAR)
+    let sub_font: ui.Font = ui.Font.sized(ROW_SUB_PT, ui.FACE_REGULAR)
+    let trailing: u64 = hit.item.accessories.len()
+    match hit.item.attention {
+        .Some(_) => trailing += 1u64
+        .None => {}
+    }
+    let has_sub: bool = hit.item.subtitle.is_some()
+    let gaps: f32 = 12.0 * (2.0 + trailing.to_f32()) + if has_sub { 12.0 } else { 0.0 }
+    let reserve: f32 = 24.0 + 28.0 + gaps
+    match hit.item.attention {
+        .Some(level) => reserve += v.measure_text(attention_label(level), ui.Font.sized(11.0, ui.FACE_MEDIUM)) + 14.0
+        .None => {}
+    }
+    for j in 0..hit.item.accessories.len() {
+        match hit.item.accessories[j] {
+            .Text(t) => reserve += v.measure_text(t, sub_font)
+            .Tag(t) => reserve += v.measure_text(t, sub_font) + 14.0
+        }
+    }
+    let avail: f32 = std.num.max(row_w - reserve, 0.0)
+    let shown_title: str = fit_row_text(title, avail, title_font, mut v)
+    let used_title: f32 = v.measure_text(shown_title, title_font)
+    let sub_budget: f32 = std.num.max(avail - used_title, 0.0)
+    let shown_sub: Option<str> = match hit.item.subtitle {
+        .Some(t) => {
+            let fitted: str = fit_row_text(t, sub_budget, sub_font, mut v)
+            if fitted.is_empty() { .None } else { .Some(fitted) }
+        }
+        .None => .None
+    }
+    (shown_title, shown_sub)
+}
+
+priv fn draw_row_content(s: Panel, theme: Theme, hit: sigil_core.launcher.Hit, is_sel: bool, styles: RowStyles, stacked: bool, row_w: f32, mut v: ui.View<Msg>) {
     let note_st = if is_sel { styles.sub_sel } else { styles.sub }
     draw_row_icon(s, theme, hit, is_sel, styles.letter, mut v)
     if stacked {
@@ -288,8 +408,9 @@ priv fn draw_row_content(s: Panel, theme: Theme, hit: sigil_core.launcher.Hit, i
             }
         }
     } else {
-        v.text("title", sigil_core.launcher.display_title(hit.item, s.streamer), if is_sel { styles.title_sel } else { styles.title })
-        match hit.item.subtitle {
+        let (fit_title, fit_sub) = fit_row_texts(s, hit, row_w, mut v)
+        v.text("title", fit_title, if is_sel { styles.title_sel } else { styles.title })
+        match fit_sub {
             .Some(sub) => v.text("subtitle", sub, note_st)
             .None => {}
         }
@@ -422,7 +543,7 @@ priv fn draw_list_row(s: Panel, theme: Theme, hit: sigil_core.launcher.Hit, inde
             }
             v.row("sel-row", ui.Box { style: this_st, w: .Fill, h: .Fixed(44.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                 v.on_click(Msg.Pick(index))
-                draw_row_content(s, theme, hit, is_sel, styles, stacked, mut v)
+                draw_row_content(s, theme, hit, is_sel, styles, stacked, row_w, mut v)
             }
         }
     } else if hit.item.attention is .Some(level) {
@@ -430,13 +551,13 @@ priv fn draw_list_row(s: Panel, theme: Theme, hit: sigil_core.launcher.Hit, inde
             attention_overlay(theme, level, animate, row_w, 44.0, mut v)
             v.row_ix(index, ui.Box { style: this_st, w: .Fill, h: .Fixed(44.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                 v.on_click(Msg.Pick(index))
-                draw_row_content(s, theme, hit, is_sel, styles, stacked, mut v)
+                draw_row_content(s, theme, hit, is_sel, styles, stacked, row_w, mut v)
             }
         }
     } else {
         v.row_ix(index, ui.Box { style: this_st, w: .Fill, h: .Fixed(44.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
             v.on_click(Msg.Pick(index))
-            draw_row_content(s, theme, hit, is_sel, styles, stacked, mut v)
+            draw_row_content(s, theme, hit, is_sel, styles, stacked, row_w, mut v)
         }
     }
 }
@@ -572,14 +693,14 @@ priv fn draw(s: Panel, mut v: ui.View<Msg>) {
         caret_ink: .Some(caret_c)
         font: ui.Font.sized(17.0, ui.FACE_REGULAR)
     })
-    let title_st = v.style(ui.Style.plain().with_color(text_c).with_font(ui.Font.sized(15.0, ui.FACE_REGULAR)))
-    let title_sel_st = v.style(ui.Style.plain().with_color(on_sel_c).with_font(ui.Font.sized(15.0, ui.FACE_REGULAR)))
-    let sub_st = v.style(ui.Style.plain().with_color(muted_c).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
-    let sub_sel_st = v.style(ui.Style.plain().with_color(selected_muted_c).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+    let title_st = v.style(ui.Style.plain().with_color(text_c).with_font(ui.Font.sized(ROW_TITLE_PT, ui.FACE_REGULAR)))
+    let title_sel_st = v.style(ui.Style.plain().with_color(on_sel_c).with_font(ui.Font.sized(ROW_TITLE_PT, ui.FACE_REGULAR)))
+    let sub_st = v.style(ui.Style.plain().with_color(muted_c).with_font(ui.Font.sized(ROW_SUB_PT, ui.FACE_REGULAR)))
+    let sub_sel_st = v.style(ui.Style.plain().with_color(selected_muted_c).with_font(ui.Font.sized(ROW_SUB_PT, ui.FACE_REGULAR)))
     let tag_pair = tag_colors(theme, false)
-    let tag_text_st = v.style(ui.Style.plain().with_color(theme_rgb(tag_pair.fg)).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+    let tag_text_st = v.style(ui.Style.plain().with_color(theme_rgb(tag_pair.fg)).with_font(ui.Font.sized(ROW_SUB_PT, ui.FACE_REGULAR)))
     let tag_sel_pair = tag_colors(theme, true)
-    let tag_sel_st = v.style(ui.Style.plain().with_color(theme_rgb(tag_sel_pair.fg)).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+    let tag_sel_st = v.style(ui.Style.plain().with_color(theme_rgb(tag_sel_pair.fg)).with_font(ui.Font.sized(ROW_SUB_PT, ui.FACE_REGULAR)))
     let row_st = v.style(ui.Style { radius: theme.row_radius })
     let sel_bg: ui.Color = match ink(theme, theme.surfaces.selection) {
         .Some(col) => col
