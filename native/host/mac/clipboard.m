@@ -156,9 +156,13 @@ int32_t sigil_clipboard_frontmost_pid(void) {
 }
 
 uint64_t sigil_clipboard_change_count(void) {
-    NSInteger change_count = [NSPasteboard generalPasteboard].changeCount;
-    if (change_count <= 0) return 0;
-    return (uint64_t)change_count;
+    // Pooled so worker-thread callers (capture_snapshot's
+    // post-read recheck) are safe without a surrounding pool.
+    @autoreleasepool {
+        NSInteger change_count = [NSPasteboard generalPasteboard].changeCount;
+        if (change_count <= 0) return 0;
+        return (uint64_t)change_count;
+    }
 }
 
 bool sigil_clipboard_ax_trusted(bool prompt) {
