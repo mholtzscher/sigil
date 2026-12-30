@@ -7,13 +7,39 @@ namespace sigil
 // Caller obligations from ScriptDispatchOutcome are consumed
 // here: publish on CatalogChanged / Finished-changed / Stale,
 // close on Close, pop on repeat-submit Pop, focus on a pushed
-// frame, and fail-closed retirement on ProfileRetired.
+// frame, and fail-closed retirement plus a FIFO disable on
+// profile loss (lane event, activation, or confirmation).
 
 priv fn script_turn_wipe_args(mut act: sigil_core.launcher.Activation) {
     for value in mut act.args {
         std.text.zeroize(mut value)
     }
     act.args.clear()
+}
+
+// Marker-loss fail-closed path shared by lane ProfileRetired
+// events (exact-host only, via the runtime), manual activation,
+// and confirmation: retire the exact runtime now (frames and
+// stamp go with it, old host stored for the gate drain), then
+// queue the narrow FIFO disable so the worker Registry drops
+// its Ready host — a later enable must register fresh instead
+// of reinstalling the same stale catalog generation. The
+// disable counts pending/expected only on a successful send,
+// and the root refresh queues behind it in the same FIFO.
+priv fn script_turn_profile_lost(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, worker_sink: std.sync.Sink<WorkerRequest>) -> bool needs { ui.WindowHost } {
+    script_fail_closed(mut s, mut r)
+    match worker_sink.send(.SetScripts { enabled: false, restart: false }) {
+        .Ok(()) => {
+            s.expected_replies += 1u64
+            s.scripts_pending += 1u64
+            enroll_refresh(mut s)
+            true
+        }
+        .Err(_) => {
+            enroll_refresh(mut s)
+            false
+        }
+    }
 }
 
 // Earliest armed inline deadline for the scheduler, and whether
@@ -90,7 +116,7 @@ priv fn script_turn_events(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, gate:
                                 changed = true
                             }
                             .ProfileRetired => {
-                                script_fail_closed(mut s, mut r)
+                                let _lost: bool = script_turn_profile_lost(mut s, mut r, worker_sink)
                                 let _cleared: bool = script_clear_retired_gate(mut s, gate)
                                 changed = true
                             }
@@ -128,6 +154,7 @@ priv fn script_turn_confirm(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, work
     let .Some(home) = profile_home() else {
         let _taken: bool = s.take_form_submit(top_id)
         wipe_frame_script(mut s.frames[idx])
+        let _lost: bool = script_turn_profile_lost(mut s, mut r, worker_sink)
         feedback(mut s, "Script failed: cancelled", false, std.perf.now_ns())
         return true
     }
@@ -184,6 +211,7 @@ priv fn script_turn_activation(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, w
     let .Plugin(payload) = act.run() else { return false }
     let .Some(home) = profile_home() else {
         script_turn_wipe_args(mut act)
+        let _lost: bool = script_turn_profile_lost(mut s, mut r, worker_sink)
         feedback(mut s, "Script failed: cancelled", false, std.perf.now_ns())
         return true
     }
