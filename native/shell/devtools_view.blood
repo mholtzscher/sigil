@@ -1,0 +1,153 @@
+namespace sigil
+
+pub struct DevtoolsFrame {
+    pub tool: sigil_devtools.Tool
+    pub previews: Map<str, sigil_devtools.Preview>
+}
+
+priv const DEVTOOLS_PLACEHOLDER: str = "Type or paste input…"
+
+// Top frame index when visible and carrying a live
+// (non-message) devtools slot.
+priv fn devtools_top(s: Panel) -> Option<u64> {
+    if !s.launcher.visible() {
+        return .None
+    }
+    let .Some(idx) = panel_top(s) else { return .None }
+    if s.frames[idx].devtools is .Some(slot) {
+        if slot.tool == .Message {
+            return .None
+        }
+        return .Some(idx)
+    }
+    .None
+}
+
+// Splits a projection into the screen to install and the
+// previews to keep, moving both out (never cloning a screen).
+priv fn devtools_split(move proj: sigil_devtools.Projection) -> (sigil_core.launcher.Screen, Map<str, sigil_devtools.Preview>) {
+    (proj.screen, proj.previews)
+}
+
+priv fn devtools_store(mut s: Panel, tool: sigil_devtools.Tool, move previews: Map<str, sigil_devtools.Preview>) -> bool {
+    let .Some(idx) = panel_top(s) else { return false }
+    s.frames[idx].devtools = .Some(DevtoolsFrame { tool: tool, previews: move previews })
+    true
+}
+
+// Item keys include the projection revision. A matching installed
+// preview is current; never compare or copy its contents on a poll.
+priv fn sync_devtools_preview(mut s: Panel) -> bool {
+    let .Some(idx) = devtools_top(s) else { return false }
+    panel_sync_preview(mut s)
+    let .Some(sel) = s.launcher.selected_id() else { return false }
+    if s.frames[idx].preview_item.is_some() && s.frames[idx].preview_detail.is_some() {
+        return true
+    }
+    let frame_id = s.frames[idx].id
+    if s.frames[idx].devtools is .Some(slot) {
+        let .Some(p) = slot.previews.get_view(sel.key) else { return false }
+        let format: DetailFormat = if p.language == .Some("json") { .Json } else { .Plain }
+        let detail = p.detail.clone()
+        return s.set_formatted_preview(frame_id, move sel, move detail, format)
+    }
+    false
+}
+
+/// Opens one live tool at a visible clean root on the exact
+/// installed devtools host, as a multiline view with the
+/// view.rs placeholder. Message never opens here (its form
+/// is a separate flow). The view starts empty; the caller's
+/// one clipboard read may still arrive afterwards through
+/// deliver_devtools_clipboard with the post-open ticket.
+priv fn open_devtools(mut s: Panel, host: sigil_core.launcher.Host, tool: sigil_devtools.Tool) -> bool needs { sigil_devtools.Chrono, std.sys.Clock } {
+    if tool == .Message || !s.launcher.visible() || !s.frames.is_empty() {
+        return false
+    }
+    if sigil_core.launcher.Host.plugin(host) != sigil_devtools.ID {
+        return false
+    }
+    let proj: sigil_devtools.Projection = sigil_devtools.project_query(tool, "", 0u64)
+    let (screen, previews) = devtools_split(move proj)
+    if !s.push_view(host, sigil_devtools.Tool.title(tool), DEVTOOLS_PLACEHOLDER, "", move screen, true) {
+        return false
+    }
+    if !devtools_store(mut s, tool, move previews) {
+        return false
+    }
+    let _synced: bool = sync_devtools_preview(mut s)
+    true
+}
+
+/// Projects the committed launcher query synchronously for
+/// the top live devtools frame: one project_query, installed
+/// through update_view, then the exact selected preview
+/// synced. The caller runs this after a query edit (before
+/// any later batched Accept) and sync_devtools_preview alone
+/// after selection moves.
+priv fn refresh_devtools(mut s: Panel) -> bool needs { sigil_devtools.Chrono, std.sys.Clock } {
+    let .Some(idx) = devtools_top(s) else { return false }
+    let tool: sigil_devtools.Tool = .Message
+    if s.frames[idx].devtools is .Some(slot) {
+        tool = slot.tool
+    } else {
+        return false
+    }
+    let query: str = s.launcher.query()
+    let proj: sigil_devtools.Projection = sigil_devtools.project_query(tool, query, s.query_rev)
+    let (screen, previews) = devtools_split(move proj)
+    if !s.update_view(query, move screen, true) {
+        return false
+    }
+    if !devtools_store(mut s, tool, move previews) {
+        return false
+    }
+    let _synced: bool = sync_devtools_preview(mut s)
+    true
+}
+
+// Preserve raw clipboard line endings and use the projection already built
+// by automatic_clipboard. The ordinary edit path normalizes CR to LF.
+priv fn deliver_devtools_clipboard(mut s: Panel, host: sigil_core.launcher.Host, frame_id: u64, ticket: u64, move text: Option<str>) -> bool needs { sigil_devtools.Chrono, std.sys.Clock } {
+    let .Some(raw) = text else { return false }
+    let .Some(idx) = panel_top(s) else {
+        std.text.zeroize(mut raw)
+        return false
+    }
+    if !s.launcher.visible() || s.frames[idx].id != frame_id || s.frames[idx].host != host || s.query_rev != ticket || s.frames[idx].query_protected || !s.launcher.query().is_empty() {
+        std.text.zeroize(mut raw)
+        return false
+    }
+    let tool: sigil_devtools.Tool = .Message
+    if s.frames[idx].devtools is .Some(slot) {
+        tool = slot.tool
+    } else {
+        std.text.zeroize(mut raw)
+        return false
+    }
+    if tool == .Message {
+        std.text.zeroize(mut raw)
+        return false
+    }
+    match sigil_devtools.automatic_clipboard(tool, move raw, ticket) {
+        .None => false
+        .Some(insert) => {
+            let mode: QueryMode = query_presentation(true, insert.query, .Clipboard)
+            s.launcher.set_view_query(insert.query)
+            s.frames[idx].query_mode = mode
+            let (screen, previews) = devtools_split(insert.projection)
+            if !s.update_view(insert.query, move screen, true) {
+                return false
+            }
+            if !devtools_store(mut s, tool, move previews) {
+                return false
+            }
+            if mode is .Bar {
+                s.query_mask_anchor = 0u64
+                s.query_mask_caret = scalar_count(s.launcher.query())
+            }
+            let _synced: bool = sync_devtools_preview(mut s)
+            true
+        }
+    }
+}
