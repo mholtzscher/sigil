@@ -1,0 +1,211 @@
+namespace sigil_clipboard
+
+// Pure detail projection for one selected entry, mirroring Rune
+// Entry::detail/detail_markdown/image in view.rs. No I/O: the
+// caller supplies the entry and, for saved entries whose compact
+// text was truncated, the loaded full text when it has arrived
+// (loaded is None while pending, Some("") when known-empty).
+// Markdown is capped at 8 KiB on a char boundary plus an ellipsis.
+
+priv const DETAIL_PREVIEW_LIMIT: u64 = 8192u64
+
+priv fn detail_append(move out: str, field: str) -> (str, bool) {
+    if out.len() >= DETAIL_PREVIEW_LIMIT {
+        return (out, false)
+    }
+    let remaining: u64 = DETAIL_PREVIEW_LIMIT - out.len()
+    if field.len() > remaining {
+        let take: u64 = field.floor_char_boundary(remaining)
+        out.push(field[0..take])
+        out.push("\u{2026}")
+        return (out, false)
+    }
+    out.push(field)
+    (out, true)
+}
+
+priv fn detail_preview_one(field: str) -> str {
+    if field.len() > DETAIL_PREVIEW_LIMIT {
+        let out: str = bounded(field, DETAIL_PREVIEW_LIMIT)
+        out.push("\u{2026}")
+        return out
+    }
+    field.clone()
+}
+
+priv fn detail_preview_files(files: [str]) -> str {
+    let out = ""
+    for i in 0..files.len() {
+        if i > 0u64 {
+            let (next, ok): (str, bool) = detail_append(move out, "\n")
+            out = next
+            if !ok {
+                return out
+            }
+        }
+        let (next, ok): (str, bool) = detail_append(move out, files[i])
+        out = next
+        if !ok {
+            return out
+        }
+    }
+    out
+}
+
+// Rune preview(): text when present (even empty), else url, else
+// the full file paths joined with newlines.
+priv fn detail_preview_clip(e: Entry) -> str {
+    if e.clip.text is .Some(t) {
+        return detail_preview_one(t)
+    }
+    if e.clip.url is .Some(u) {
+        return detail_preview_one(u)
+    }
+    detail_preview_files(e.clip.files.view_of())
+}
+
+priv fn joined_paths(files: [str]) -> str {
+    let out = ""
+    for i in 0..files.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(files[i])
+    }
+    out
+}
+
+// Exact comparison after trimming only trailing CR/LF characters.
+priv fn matches_joined(joined: Option<str>, text: str) -> bool {
+    if joined is .Some(j) {
+        let end: u64 = text.len()
+        while end > 0u64 {
+            let b: u8 = text.byte(end - 1u64)
+            if b != 10u8 && b != 13u8 {
+                break
+            }
+            end -= 1u64
+        }
+        return text[0..end] == j
+    }
+    false
+}
+
+priv fn detail_markdown(e: Entry, loaded: Option<str>) -> str {
+    let joined: Option<str> = .None
+    if e.kind == .Image {
+        if !e.clip.files.is_empty() {
+            joined = .Some(joined_paths(e.clip.files.view_of()))
+        }
+    }
+    // Pending truncated text with file provenance is treated as a
+    // possible path duplicate until the full text loads, so its
+    // prefix is never shown.
+    let duplicate: bool = loaded.is_none() && e.text_truncated && joined.is_some()
+    if !duplicate {
+        if loaded is .Some(t) {
+            duplicate = matches_joined(joined, t)
+        } else if !e.text_truncated {
+            if e.clip.text is .Some(t) {
+                duplicate = matches_joined(joined, t)
+            }
+        }
+    }
+    if duplicate {
+        if e.clip.url is .Some(u) {
+            if !matches_joined(joined, u) {
+                return detail_preview_one(u)
+            }
+        }
+        return ""
+    }
+    let suppress: bool = false
+    if loaded.is_none() && joined.is_some() {
+        if e.clip.text.is_none() {
+            if e.clip.url is .Some(u) {
+                if matches_joined(joined, u) {
+                    suppress = true
+                }
+            } else {
+                suppress = true
+            }
+        }
+    }
+    if suppress {
+        return ""
+    }
+    if loaded is .Some(t) {
+        return detail_preview_one(t)
+    }
+    if e.text_truncated {
+        let out: str = detail_preview_clip(e)
+        out.push("\u{2026}")
+        return out
+    }
+    detail_preview_clip(e)
+}
+
+// Saved entries reference the original file; in-memory entries
+// clone their PNG bytes only here, for the requested selection,
+// keyed by the plain hash id (negation is the row thumbnail key).
+priv fn detail_image(e: Entry) -> Option<sigil_core.launcher.ImageSrc> {
+    if e.path is .Some(p) {
+        return .Some(.File(p.clone()))
+    }
+    if hash_id(e.hash) is .Some(id) {
+        if e.clip.image_png is .Some(b) {
+            return .Some(.Bytes { id: id, data: b.clone() })
+        }
+    }
+    .None
+}
+
+pub fn Entry.detail(e: Entry, loaded: Option<str>) -> sigil_core.launcher.Detail {
+    let size: str = ""
+    if e.kind == .Image {
+        size = "${e.image_size} bytes"
+    } else if e.kind == .Files {
+        size = "${e.clip.files.len()} files"
+    } else {
+        let n: u64 = 0
+        if e.clip.text.is_some() {
+            n = e.text_len
+        } else if e.clip.url is .Some(u) {
+            n = u.len()
+        }
+        size = "${n} bytes"
+    }
+    let source: str = "Unknown"
+    if e.clip.source_app is .Some(s) {
+        source = s.clone()
+    }
+    let metadata: Vec<sigil_core.launcher.Metadata> = [
+        sigil_core.launcher.Metadata.new("Source", source)
+        sigil_core.launcher.Metadata.new("Type", EntryKind.as_str(e.kind))
+        sigil_core.launcher.Metadata.new("Size", size)
+    ]
+    if e.kind == .Image {
+        let names = ""
+        for i in 0..e.clip.files.len() {
+            match std.path.file_name_view(e.clip.files[i]) {
+                .Some(name) => {
+                    if !names.is_empty() {
+                        names.push(", ")
+                    }
+                    names.push(name)
+                }
+                .None => {}
+            }
+        }
+        if !names.is_empty() {
+            let row: sigil_core.launcher.Metadata = sigil_core.launcher.Metadata.new("Filename", names)
+            row.sensitive = true
+            metadata.push(row)
+        }
+    }
+    sigil_core.launcher.Detail {
+        markdown: detail_markdown(e, loaded)
+        image: detail_image(e)
+        metadata: metadata
+    }
+}
