@@ -1,0 +1,57 @@
+namespace runtime
+
+// Live-side adapter for the pure update coordinator: try_sends
+// Check and Restart actions to their workers and folds refusals
+// back as matching Done/Restarted errors, so a closed or full
+// worker channel can never wedge the coordinator busy. No
+// workers run here; the caller owns selection, polling and quit.
+
+priv fn publish_updates(s: Panel, sink: std.sync.Sink<WorkerRequest>) {
+    let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = sink.send(.SetUpdates { enabled: s.updates.enabled(), offer: s.updates.offer() })
+}
+
+/// Apply coordinator actions in order. Returns true only when a
+/// Quit action appears (a completed restart install); failures
+/// synthesize their matching error event and apply its actions,
+/// which never themselves spawn a job.
+priv fn apply_update_actions(mut s: Panel, move actions: Vec<UpdateAction>, sink: std.sync.Sink<WorkerRequest>, checks: std.sync.Sink<UpdateCheck>, restarts: std.sync.Sink<UpdateRestart>, now_ns: u64) -> bool {
+    let quit: bool = false
+    for action in move actions {
+        let synthetic: Option<UpdateEvent> = match move action {
+            .Check(check) => {
+                let id: u64 = check.id
+                match checks.try_send(move check) {
+                    .Ok(()) => .None
+                    .Err(_) => .Some(UpdateEvent.Done { id: id, result: .Err("update worker unavailable") })
+                }
+            }
+            .Restart { version, staged } => match restarts.try_send(UpdateRestart { version: version, staged: staged }) {
+                .Ok(()) => .None
+                .Err(_) => .Some(UpdateEvent.Restarted(.Err("update worker unavailable")))
+            }
+            .Message(text) => {
+                feedback(mut s, text, false, now_ns)
+                .None
+            }
+            .CatalogChanged => {
+                publish_updates(s, sink)
+                enroll_refresh(mut s)
+                .None
+            }
+            .Quit => {
+                quit = true
+                .None
+            }
+        }
+        match move synthetic {
+            .Some(event) => {
+                let failed: Vec<UpdateAction> = s.updates.on_event(move event, now_ns / 1000000u64)
+                if apply_update_actions(mut s, move failed, sink, checks, restarts, now_ns) {
+                    quit = true
+                }
+            }
+            .None => {}
+        }
+    }
+    quit
+}

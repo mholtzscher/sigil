@@ -1,0 +1,314 @@
+namespace runtime
+
+// Strict update-feed parsing and selection mirroring Rune
+// shell/src/update/feed.rs: named fields only at every level (no
+// positional arrays), duplicate or unknown keys rejected even
+// under escaped aliases, schema/app/channel pinned, every target
+// validated even when unselected, and precedence-ordered
+// selection (stable after its prereleases, build metadata
+// ignored). Invalid input fails UpdateFeedError.Invalid; .None is
+// only a valid current version or a missing selected target. No
+// network, signing, or ETag handling: selection is a pure function
+// of the given bytes and arguments.
+
+pub struct UpdateTarget {
+    pub url: str
+    pub size: u64
+    pub sha256: str
+    pub signature: Vec<u8>
+}
+
+pub struct UpdateRelease {
+    pub version: str
+    pub notes_url: str
+    pub published_at: str
+    pub target: UpdateTarget
+}
+
+@derive(Copy, Eq)
+pub enum UpdateFeedError {
+    Invalid
+}
+
+priv const FEED_RELEASES_URL: str = "https://github.com/mholtzscher/sigil/releases/"
+priv const FEED_DOWNLOAD_URL: str = "https://github.com/mholtzscher/sigil/releases/download/"
+priv const FEED_MAX_SIZE: u64 = 268435456u64
+
+priv fn feed_valid_url(url: str, prefix: str) -> bool {
+    if !url.starts_with(prefix) {
+        return false
+    }
+    let path: str = url[prefix.len()..].clone()
+    if path.is_empty() {
+        return false
+    }
+    if url.contains("?") || url.contains("#") || url.contains("\\") {
+        return false
+    }
+    for c in url.chars() {
+        if c <= ' ' || c > '~' {
+            return false
+        }
+    }
+    for bad in ["\"", "<", ">", "[", "]", "^", "`", "{", "|", "}"] {
+        if url.contains(bad) {
+            return false
+        }
+    }
+    let lowered: str = std.text.ascii_lower_str(path)
+    if lowered.contains("%2f") || lowered.contains("%5c") {
+        return false
+    }
+    for seg in path.split("/") {
+        let decoded: str = std.text.ascii_lower_str(seg).replace("%2e", ".")
+        if decoded == "." || decoded == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn feed_valid_sha256(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    for c in s.chars() {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn feed_target_from(mut c: std.json.Cursor) -> Option<UpdateTarget> fails { std.json.Bad } {
+    if c.kind()? != std.json.Kind.Object {
+        return .None
+    }
+    let url: Option<str> = .None
+    let size: Option<u64> = .None
+    let sha256: Option<str> = .None
+    let signature: Option<str> = .None
+    loop {
+        let .Some(field) = c.next_field()? else { break }
+        let key: str = field.key_str()?
+        if key == "url" {
+            if url.is_some() {
+                return .None
+            }
+            url = .Some(field.value.as_str()?)
+        } else if key == "size" {
+            if size.is_some() {
+                return .None
+            }
+            size = .Some(field.value.as_u64()?)
+        } else if key == "sha256" {
+            if sha256.is_some() {
+                return .None
+            }
+            sha256 = .Some(field.value.as_str()?)
+        } else if key == "signature" {
+            if signature.is_some() {
+                return .None
+            }
+            signature = .Some(field.value.as_str()?)
+        } else {
+            return .None
+        }
+    }
+    let .Some(url_v) = url else { return .None }
+    let .Some(size_v) = size else { return .None }
+    let .Some(sha_v) = sha256 else { return .None }
+    let .Some(sig_v) = signature else { return .None }
+    if size_v < 1u64 || size_v > FEED_MAX_SIZE {
+        return .None
+    }
+    if !feed_valid_url(url_v, FEED_DOWNLOAD_URL) {
+        return .None
+    }
+    if !feed_valid_sha256(sha_v) {
+        return .None
+    }
+    let sb: [u8] = sig_v
+    let decoded: Vec<u8> = match try std.enc.base64_decode_vec(sb, std.enc.Base64.Standard) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    if decoded.len() != 64u64 {
+        return .None
+    }
+    .Some(UpdateTarget { url: url_v, size: size_v, sha256: sha_v, signature: decoded })
+}
+
+priv struct FeedParts {
+    pub version: semver.Version
+    pub notes_url: str
+    pub published_at: str
+    pub selected: Option<UpdateTarget>
+}
+
+priv fn feed_release_from(mut c: std.json.Cursor, target_key: str) -> Option<FeedParts> fails { std.json.Bad } {
+    if c.kind()? != std.json.Kind.Object {
+        return .None
+    }
+    let version: Option<semver.Version> = .None
+    let published_at: Option<str> = .None
+    let notes_url: Option<str> = .None
+    let selected: Option<UpdateTarget> = .None
+    let have_targets: bool = false
+    loop {
+        let .Some(field) = c.next_field()? else { break }
+        let key: str = field.key_str()?
+        if key == "version" {
+            if version.is_some() {
+                return .None
+            }
+            let raw: str = field.value.as_str()?
+            version = match try semver.Version.parse(raw) {
+                .Ok(v) => .Some(v),
+                .Err(_) => return .None,
+            }
+        } else if key == "published_at" {
+            if published_at.is_some() {
+                return .None
+            }
+            published_at = .Some(field.value.as_str()?)
+        } else if key == "notes_url" {
+            if notes_url.is_some() {
+                return .None
+            }
+            notes_url = .Some(field.value.as_str()?)
+        } else if key == "targets" {
+            if have_targets {
+                return .None
+            }
+            have_targets = true
+            if field.value.kind()? != std.json.Kind.Object {
+                return .None
+            }
+            let seen_mac: bool = false
+            let seen_linux: bool = false
+            loop {
+                let .Some(tf) = field.value.next_field()? else { break }
+                let tkey: str = tf.key_str()?
+                if tkey == "macos-arm64" {
+                    if seen_mac {
+                        return .None
+                    }
+                    seen_mac = true
+                } else if tkey == "linux-x64" {
+                    if seen_linux {
+                        return .None
+                    }
+                    seen_linux = true
+                } else {
+                    return .None
+                }
+                let .Some(t) = feed_target_from(mut tf.value)? else { return .None }
+                if tkey == target_key {
+                    selected = .Some(t)
+                }
+            }
+        } else {
+            return .None
+        }
+    }
+    if !have_targets {
+        return .None
+    }
+    let .Some(version_v) = version else { return .None }
+    let .Some(published_v) = published_at else { return .None }
+    let .Some(notes_v) = notes_url else { return .None }
+    if !feed_valid_url(notes_v, FEED_RELEASES_URL) {
+        return .None
+    }
+    .Some(FeedParts { version: version_v, notes_url: notes_v, published_at: published_v, selected: selected })
+}
+
+priv fn feed_parts(bytes: [u8], channel: str, target_key: str) -> Option<FeedParts> fails { std.json.Bad } {
+    let text: str = match try std.text.from_utf8_slice(bytes) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    match try std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject }) {
+        .Ok(_) => {}
+        .Err(_) => return .None,
+    }
+    let doc: std.json.Cursor = std.json.Cursor.new(bytes)
+    if doc.kind()? != std.json.Kind.Object {
+        return .None
+    }
+    let schema: Option<u64> = .None
+    let app: Option<str> = .None
+    let feed_channel: Option<str> = .None
+    let parts: Option<FeedParts> = .None
+    loop {
+        let .Some(field) = doc.next_field()? else { break }
+        let key: str = field.key_str()?
+        if key == "schema" {
+            if schema.is_some() {
+                return .None
+            }
+            schema = .Some(field.value.as_u64()?)
+        } else if key == "app" {
+            if app.is_some() {
+                return .None
+            }
+            app = .Some(field.value.as_str()?)
+        } else if key == "channel" {
+            if feed_channel.is_some() {
+                return .None
+            }
+            feed_channel = .Some(field.value.as_str()?)
+        } else if key == "release" {
+            if parts.is_some() {
+                return .None
+            }
+            parts = feed_release_from(mut field.value, target_key)?
+        } else {
+            return .None
+        }
+    }
+    if doc.at_end() {
+    } else {
+        return .None
+    }
+    let .Some(schema_v) = schema else { return .None }
+    let .Some(app_v) = app else { return .None }
+    let .Some(channel_v) = feed_channel else { return .None }
+    let .Some(parts_v) = parts else { return .None }
+    if schema_v != 1u64 || app_v != "sigil" {
+        return .None
+    }
+    if channel_v != "stable" && channel_v != "dev" {
+        return .None
+    }
+    if channel_v != channel {
+        return .None
+    }
+    .Some(parts_v)
+}
+
+/// Parse and validate the whole feed, then select its release for
+/// the named target when its version exceeds running in semver
+/// precedence (build metadata ignored). Invalid feed, channel, or
+/// running version fails UpdateFeedError.Invalid; .None means the
+/// running version is current or no such target is offered.
+pub fn select_update(bytes: [u8], channel: str, running: str, target_key: str) -> Option<UpdateRelease> fails { UpdateFeedError } {
+    let running_v: semver.Version = match try semver.Version.parse(running) {
+        .Ok(v) => v,
+        .Err(_) => fail .Invalid,
+    }
+    let parts: FeedParts = match try feed_parts(bytes, channel, target_key) {
+        .Ok(.Some(p)) => p,
+        _ => fail .Invalid,
+    }
+    let FeedParts { version, notes_url, published_at, selected } = parts
+    if semver.Version.cmp_precedence(version, running_v) == std.Ordering.Greater {
+        match selected {
+            .Some(t) => .Some(UpdateRelease { version: version.to_str(), notes_url: notes_url, published_at: published_at, target: t }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}

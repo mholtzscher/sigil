@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Check-only planning. The default version comes from the checked-in
-# Blood build identity (shell/build_identity.blood); there is
+# Blood build identity (app/build_identity.blood); there is
 # no Rust-manifest version, no tag-derived stable channel, no dev channel.
 # Only an explicit workflow_dispatch with INPUT_CHANNEL=check (or
 # unset, which defaults to check) is accepted; push and every other
@@ -11,8 +11,8 @@ if [[ ! -f $key || $(wc -c < "$key" | tr -d '[:space:]') != 32 ]] || cmp -s -n 3
   echo 'Invalid or empty release-key.bin: set up the release key first — see docs/releasing.md' >&2
   exit 1
 fi
-version=$(sed -n 's/^priv const BUILD_VERSION: str = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' shell/build_identity.blood)
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid BUILD_VERSION in shell/build_identity.blood" >&2; exit 1; }
+version=$(sed -n 's/^priv const BUILD_VERSION: str = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' app/build_identity.blood)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid BUILD_VERSION in app/build_identity.blood" >&2; exit 1; }
 case "$GITHUB_EVENT_NAME" in
   workflow_dispatch)
     channel=${INPUT_CHANNEL:-check}

@@ -1,0 +1,518 @@
+ namespace runtime
+
+// Fixture-only navigation route: one {"event":"navigation"} line runs a
+// step sequence over a fresh Panel through the real push/pop/retire,
+// preview hold, handle and take_activation paths. Two registry hosts
+// for "emoji" (old, and new after a "replace" step) let retire and
+// activation origin be checked by exact Host identity.
+
+@derive(std.Json)
+pub struct NavigationStepInput {
+    pub edit: str = ""
+    pub text: str = ""
+    pub index: u64 = 0u64
+    pub anchor: u64 = 0u64
+    pub caret: u64 = 0u64
+    pub frame: u64 = 0u64
+}
+
+@derive(std.Json, Eq)
+pub struct NavigationStepOutput {
+    pub visible: bool = false
+    pub depth: u64 = 0u64
+    pub frame_id: Option<u64> = .None
+    pub frame_host: Option<str> = .None
+    pub selected: Option<str> = .None
+    pub preview_installed: bool = false
+    pub preview_visible: bool = false
+    pub accepted: bool = false
+    pub activation: Option<str> = .None
+    pub query: str = ""
+    pub rev: u64 = 0u64
+    pub caret: u64 = 0u64
+    pub anchor: u64 = 0u64
+    pub protected: bool = false
+    pub form_value: str = ""
+    pub form_focus: Option<u64> = .None
+    pub form_caret: u64 = 0u64
+    pub form_anchor: u64 = 0u64
+    pub form_epoch: u64 = 0u64
+    pub submit_pending: bool = false
+    pub mode: str = ""
+}
+
+@derive(std.Json)
+pub struct NavigationOutput {
+    pub steps: Vec<NavigationStepOutput> = []
+}
+
+priv fn drv_nav_item(plugin: str, key: str, title: str, sensitive: bool) -> sigil_core.launcher.Item {
+    let item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new(plugin, key),
+        title,
+        sigil_core.launcher.Action.new("Open", .Effect(.Hud("ran"))),
+    )
+    if sensitive {
+        item.sensitive = .Some("Text")
+    }
+    item
+}
+
+priv fn drv_nav_screen(variant: u64) -> sigil_core.launcher.Screen {
+    let items: Vec<sigil_core.launcher.Item> = []
+    match variant {
+        0u64 => {
+            items.push(drv_nav_item("emoji", "s", "Secret", true))
+            items.push(drv_nav_item("emoji", "p", "Plain", false))
+        }
+        1u64 => items.push(drv_nav_item("emoji", "c", "Child", false))
+        _ => items.push(drv_nav_item("emoji", "n", "New", false))
+    }
+    .List { sections: [sigil_core.launcher.Section { items: items }] }
+}
+
+priv fn drv_nav_detail() -> sigil_core.launcher.Detail {
+    let row: sigil_core.launcher.Metadata = sigil_core.launcher.Metadata.new("Filename", "private-name.png")
+    row.sensitive = true
+    sigil_core.launcher.Detail {
+        markdown: "secret body"
+        metadata: [sigil_core.launcher.Metadata.new("Time", "Yesterday"), row]
+    }
+}
+
+priv fn drv_nav_host_name(host: sigil_core.launcher.Host, old: sigil_core.launcher.Host, new_host: Option<sigil_core.launcher.Host>) -> str {
+    if host == old {
+        "old"
+    } else {
+        match new_host {
+            .Some(n) => if host == n { "new" } else { "other" }
+            .None => "other"
+        }
+    }
+}
+
+priv fn drv_nav_snapshot(panel: Panel, old: sigil_core.launcher.Host, new_host: Option<sigil_core.launcher.Host>, accepted: bool, move activation: Option<str>) -> NavigationStepOutput {
+    let frame_id: Option<u64> = .None
+    let frame_host: Option<str> = .None
+    let installed: bool = false
+    let protected: bool = false
+    let form_value: str = ""
+    let form_focus: Option<u64> = .None
+    let form_caret: u64 = 0u64
+    let form_anchor: u64 = 0u64
+    let form_epoch: u64 = 0u64
+    let submit_pending: bool = false
+    match Panel.active(panel) {
+        .Some(f) => {
+            frame_id = .Some(f.id)
+            frame_host = .Some(drv_nav_host_name(f.host, old, new_host))
+            installed = f.preview_item.is_some()
+            protected = f.query_protected
+            match f.layout {
+                .Form(form) => {
+                    form_epoch = f.form_epoch
+                    form_focus = f.form_focus
+                    submit_pending = f.form_submit
+                    if !form.fields.is_empty() {
+                        form_value = form.fields[0].value.clone()
+                    }
+                    if !f.form_cursors.is_empty() {
+                        form_anchor = f.form_cursors[0].anchor
+                        form_caret = f.form_cursors[0].caret
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+     let selected: Option<str> = match panel.launcher.selected_id() {
+        .Some(id) => .Some(id.wire())
+        .None => .None
+    }
+    let mode: str = match panel.query_mode() {
+        .Bar => "bar"
+        .Editor => "editor"
+        .Chip { source } => match source {
+            .Edited => "chip_edited"
+            .Clipboard => "chip_clipboard"
+            .Pasted => "chip_pasted"
+        }
+    }
+    let revealed: bool = match panel.preview_view() {
+        .Some(v) => !v.hidden
+        .None => false
+    }
+    NavigationStepOutput {
+        visible: panel.launcher.visible()
+        depth: panel.depth()
+        frame_id: frame_id
+        frame_host: frame_host
+        selected: selected
+        preview_installed: installed
+        preview_visible: revealed
+        accepted: accepted
+        activation: activation
+        query: panel.launcher.query()
+        rev: panel.query_rev
+        caret: panel.query_mask_caret
+        anchor: panel.query_mask_anchor
+        protected: protected
+        form_value: form_value
+        form_focus: form_focus
+        form_caret: form_caret
+        form_anchor: form_anchor
+        form_epoch: form_epoch
+        submit_pending: submit_pending
+        mode: mode
+    }
+}
+
+priv fn drv_mask_target(panel: Panel, mode: u64, last_popped: Option<u64>) -> Option<u64> {
+    let active_id: u64 = match Panel.active(panel) {
+        .Some(f) => f.id
+        .None => return .None
+    }
+    let target: u64 = match mode {
+        1u64 => active_id + 99u64
+        3u64 => match last_popped {
+            .Some(id) => id
+            .None => 0u64
+        }
+        _ => active_id
+    }
+    .Some(target)
+}
+
+priv fn drv_form_screen(panel: Panel, renamed: bool) -> sigil_core.launcher.Screen {
+    let v0: str = ""
+    let v1: str = ""
+    match Panel.active(panel) {
+        .Some(f) => match f.layout {
+            .Form(form) => {
+                if form.fields.len() > 1u64 {
+                    v0 = form.fields[0].value.clone()
+                    v1 = form.fields[1].value.clone()
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    let first = sigil_core.launcher.Field.multiline(if renamed { "m2" } else { "m" }, "Memo")
+    first.value = v0
+    let second = sigil_core.launcher.Field.text("t", "Tail")
+    second.value = v1
+    .Form(sigil_core.launcher.Form { fields: [first, second], submit_title: "Save" })
+}
+
+/// Runs one navigation sequence: seed shows the root, push/pop/retire
+/// drive the real frame stack, set_preview/hold drive the real
+/// hold-to-preview state, and every step reports the active frame
+/// and any activation taken once (origin by exact host identity).
+pub fn handle_navigation_event(input: DriverInput) -> NavigationOutput {
+    let out: Vec<NavigationStepOutput> = []
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let manifest = sigil_core.launcher.Manifest.new("emoji", "Emoji")
+    let old_host: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, manifest, true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+    let .Some(old_host) = old_host else {
+        for _step in input.navigation_steps.view_of() {
+            out.push(NavigationStepOutput {})
+        }
+        return NavigationOutput { steps: out }
+    }
+    let new_host: Option<sigil_core.launcher.Host> = .None
+    let panel: Panel = Panel.new()
+    let last_popped: Option<u64> = .None
+    let saved_ticket: Option<(u64, u64)> = .None
+    let prev_form_epoch: Option<u64> = .None
+    for step in input.navigation_steps.view_of() {
+        let accepted: bool = false
+        let activation: Option<str> = .None
+        match step.edit.clone() {
+            "seed" => {
+                handle(mut panel, .Toggle)
+                let gen: u64 = panel.launcher.generation()
+                let _ = std.mem.replace(mut panel.pending, .None)
+                let hits: Vec<sigil_core.launcher.Hit> = [
+                    sigil_core.launcher.Hit.new(drv_nav_item("apps", "a", "A", false)),
+                    sigil_core.launcher.Hit.new(drv_nav_item("apps", "b", "B", false)),
+                ]
+                receive(mut panel, gen, move hits)
+                accepted = true
+            }
+            "streamer" => {
+                panel.set_streamer(step.index != 0u64)
+                accepted = true
+            }
+            "push" => {
+                let host: Option<sigil_core.launcher.Host> = if step.index == 2u64 { new_host.clone() } else { .Some(old_host.clone()) }
+                match host {
+                    .Some(h) => {
+                        let screen: sigil_core.launcher.Screen = if step.index == 3u64 { drv_form_screen(panel, false) } else { drv_nav_screen(step.index) }
+                        accepted = panel.push_view(h, "Emoji", "Search", "", screen, false)
+                    }
+                    .None => {}
+                }
+            }
+            "down" | "up" => {
+                let before: Option<sigil_core.launcher.ItemRef> = panel.launcher.selected_id()
+                if step.edit == "down" {
+                    handle(mut panel, .Down)
+                } else {
+                    handle(mut panel, .Up)
+                }
+                accepted = panel.launcher.selected_id() != before
+            }
+            "set_preview" | "set_preview_wrong" => {
+                let fid: Option<u64> = match Panel.active(panel) {
+                    .Some(f) => .Some(f.id)
+                    .None => .None
+                }
+                match (fid, panel.launcher.selected_id()) {
+                    (.Some(id), .Some(item)) => {
+                        let frame_id: u64 = if step.edit == "set_preview_wrong" { id + 99u64 } else { id }
+                        accepted = panel.set_preview(frame_id, item, drv_nav_detail())
+                    }
+                    _ => {}
+                }
+            }
+            "hold" => accepted = panel.preview_input(.OptionDown { alone: step.index != 2u64, repeat: step.index == 1u64 })
+            "release" => accepted = panel.preview_input(.OptionUp)
+            "cancel" => accepted = panel.preview_input(.OtherKey)
+            "poll" => {
+                handle(mut panel, .Poll)
+                accepted = true
+            }
+            "replace" => match sigil_core.launcher.Registry.replace(mut reg, manifest, true) {
+                .Ok(h) => {
+                    new_host = h
+                    accepted = true
+                }
+                .Err(_) => {}
+            }
+            "pop" => {
+                let before: u64 = panel.depth()
+                let fid_before: Option<u64> = match Panel.active(panel) {
+                    .Some(f) => .Some(f.id)
+                    .None => .None
+                }
+                let _req: Option<sigil_core.launcher.SearchRequest> = panel.pop_view()
+                accepted = panel.depth() < before
+                if accepted {
+                    last_popped = fid_before
+                }
+            }
+            "retire_old" | "retire_new" => {
+                let before: u64 = panel.depth()
+                let host: Option<sigil_core.launcher.Host> = if step.edit == "retire_old" { .Some(old_host.clone()) } else { new_host.clone() }
+                match host {
+                    .Some(h) => {
+                        let fid_before: Option<u64> = match Panel.active(panel) {
+                            .Some(f) => .Some(f.id)
+                            .None => .None
+                        }
+                        let _req: Option<sigil_core.launcher.SearchRequest> = panel.retire(h)
+                        accepted = panel.depth() < before
+                        if accepted {
+                            last_popped = fid_before
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            "accept" => {
+                handle(mut panel, .Accept)
+                match panel.take_activation() {
+                    .Some(act) => {
+                        accepted = true
+                        activation = .Some(match act.origin {
+                            .Some(h) => drv_nav_host_name(h, old_host, new_host)
+                            .None => "root"
+                        })
+                    }
+                    .None => {}
+                }
+            }
+            "mask_select" | "mask_type" => {
+                match drv_mask_target(panel, step.frame, last_popped) {
+                    .Some(fid) => {
+                        let count: u64 = scalar_count(panel.launcher.query())
+                        let probe: ui.TextField = ui.TextField {
+                            value: mask_text(count)
+                            rev: panel.query_rev
+                        }
+                        let basis: u64 = if step.frame == 2u64 && panel.query_rev > 0u64 {
+                            panel.query_rev - 1u64
+                        } else {
+                            panel.query_rev
+                        }
+                        let change: ui.FieldChange = ui.FieldChange {
+                            operation: if step.edit == "mask_select" { .Select } else { .Type }
+                            selection: probe.selection
+                            text: step.text.clone()
+                            basis: .Some(basis)
+                        }
+                        change.selection.anchor = step.anchor * 3u64
+                        change.selection.caret = step.caret * 3u64
+                        match mask_change_from(change, mask_text(count), fid) {
+                            .Some(mc) => {
+                                handle(mut panel, .QueryMask(mc))
+                                accepted = true
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            "form_edit" | "form_tab" | "form_enter" | "form_submit" | "form_change" | "form_select" | "form_stale" | "fundo" | "fredo" => {
+                let sampled: Option<(u64, u64, u64)> = match Panel.active(panel) {
+                    .Some(f) => {
+                        let rev: u64 = if f.form_cursors.is_empty() { 0u64 } else { f.form_cursors[0].rev }
+                        let stale_epoch: bool = step.edit == "form_stale" || (step.frame == 2u64 && (step.edit == "fundo" || step.edit == "fredo"))
+                        let ep: u64 = if stale_epoch {
+                            match prev_form_epoch {
+                                .Some(prev) => prev
+                                .None => f.form_epoch
+                            }
+                        } else {
+                            f.form_epoch
+                        }
+                        .Some((f.id, ep, rev))
+                    }
+                    .None => .None
+                }
+                match sampled {
+                    .Some((fid, ep, rev)) => {
+                        let before = drv_nav_snapshot(panel, old_host, new_host, false, .None)
+                        let change: MaskChange = MaskChange {
+                            frame_id: fid
+                            basis: .Some(rev)
+                            op: if step.edit == "form_select" { .Select } else { .Type }
+                            anchor: step.anchor
+                            caret: step.caret
+                            text: step.text.clone()
+                        }
+                        let command: FormMsg = match step.edit.clone() {
+                            "form_edit" => .Edit(0u64, step.text.clone())
+                            "form_tab" => .Tab
+                            "form_enter" => .Enter
+                            "form_submit" => .Submit
+                            "fundo" => .Undo(0u64)
+                            "fredo" => .Redo(0u64)
+                            _ => .Change(0u64, change)
+                        }
+                        handle(mut panel, .Form(fid, ep, command))
+                        accepted = drv_nav_snapshot(panel, old_host, new_host, false, .None) != before
+                    }
+                    .None => {}
+                }
+            }
+            "form_refresh" => {
+                match Panel.active(panel) {
+                    .Some(f) => prev_form_epoch = .Some(f.form_epoch)
+                    .None => {}
+                }
+                accepted = panel.update_view("", drv_form_screen(panel, step.index != 0u64), false)
+            }
+            "form_take" => {
+                let fid: u64 = match Panel.active(panel) {
+                    .Some(f) => f.id
+                    .None => match last_popped {
+                        .Some(id) => id
+                        .None => 0u64
+                    }
+                }
+                accepted = panel.take_form_submit(fid)
+            }
+            "push_ml" => accepted = panel.push_view(old_host, "View", "Search", "", drv_nav_screen(0), true)
+            "qedit" | "qshift_enter" | "qcmd_enter" | "qundo" | "qredo" => {
+                let before = drv_nav_snapshot(panel, old_host, new_host, false, .None)
+                match step.edit.clone() {
+                    "qedit" => handle(mut panel, .Edit(step.text.clone()))
+                    "qshift_enter" => handle(mut panel, .QueryEdit(.ShiftEnter))
+                    "qundo" => handle(mut panel, .QueryEdit(.Undo))
+                    "qredo" => handle(mut panel, .QueryEdit(.Redo))
+                    _ => handle(mut panel, .QueryEdit(.CmdEnter))
+                }
+                accepted = drv_nav_snapshot(panel, old_host, new_host, false, .None) != before
+            }
+            "qselect" | "qtype" => {
+                let (fid, rev) = panel.query_editor_ticket()
+                if fid != 0u64 {
+                    let before = drv_nav_snapshot(panel, old_host, new_host, false, .None)
+                    let change: MaskChange = MaskChange {
+                        frame_id: fid
+                        basis: .Some(rev)
+                        op: if step.edit == "qselect" { .Select } else { .Type }
+                        anchor: step.anchor
+                        caret: step.caret
+                        text: step.text.clone()
+                    }
+                    handle(mut panel, .QueryEdit(.Change(change)))
+                    accepted = drv_nav_snapshot(panel, old_host, new_host, false, .None) != before
+                }
+            }
+            "qticket" => {
+                let (fid, ticket) = panel.query_editor_ticket()
+                if fid != 0u64 {
+                    saved_ticket = .Some((fid, ticket))
+                    accepted = true
+                }
+            }
+            // Real .Query paste through paste_text: step.text is the
+            // raw clipboard text, the change carries its whole-text
+            // ui.field_single_line flattening exactly as the stock
+            // field would enqueue it. frame 2 names a stale basis
+            // (rev - 1, as in mask_type); every other frame uses the
+            // current ticket revision. Bar vs editor behavior is
+            // paste_text's own branch on the live query mode.
+            "qpaste" => {
+                let (fid, rev) = panel.query_editor_ticket()
+                if fid != 0u64 {
+                    let basis: u64 = if step.frame == 2u64 && rev > 0u64 { rev - 1u64 } else { rev }
+                    let change: MaskChange = MaskChange {
+                        frame_id: fid
+                        basis: .Some(basis)
+                        op: .Type
+                        anchor: step.anchor
+                        caret: step.caret
+                        text: ui.field_single_line(step.text)
+                    }
+                    accepted = paste_text(mut panel, .Query, move change, step.text)
+                }
+            }
+            "qpoll" => match saved_ticket {
+                .Some((fid, ticket)) => {
+                    let before = drv_nav_snapshot(panel, old_host, new_host, false, .None)
+                    panel.poll_query_editor(fid, ticket, .Some(step.text.clone()), .Clipboard)
+                    accepted = drv_nav_snapshot(panel, old_host, new_host, false, .None) != before
+                }
+                .None => {}
+            }
+            "escape" => {
+                let before: u64 = panel.depth()
+                let fid_before: Option<u64> = match Panel.active(panel) {
+                    .Some(f) => .Some(f.id)
+                    .None => .None
+                }
+                handle(mut panel, .Escape)
+                accepted = true
+                if panel.depth() < before {
+                    last_popped = fid_before
+                }
+            }
+            "hide" => {
+                handle(mut panel, .Blur)
+                accepted = true
+            }
+            _ => {}
+        }
+        out.push(drv_nav_snapshot(panel, old_host, new_host, accepted, move activation))
+    }
+    NavigationOutput { steps: out }
+}

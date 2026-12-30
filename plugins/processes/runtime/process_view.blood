@@ -1,0 +1,166 @@
+namespace runtime
+
+// Processes view binding. Raw rows (and command lines) live only
+// in the picker frame's ProcessView on the installed processes
+// host; items, confirms, and feedback never carry them.
+
+pub enum ProcessView {
+    New
+    Loading
+    Rows(Vec<sigil_processes.Row>)
+    Failed
+    Confirm(sigil_processes.Confirm)
+}
+
+// Top frame index when visible and its host is the installed
+// processes host. Borrowed compare only: safe per keystroke.
+priv fn process_top(s: Panel) -> Option<u64> {
+    if !s.launcher.visible() {
+        return .None
+    }
+    let .Some(idx) = panel_top(s) else { return .None }
+    if s.plugins.processes.host is .Some(h) {
+        if h == s.frames[idx].host && sigil_core.launcher.Host.plugin(h) == sigil_processes.ID {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+/// Opens the picker at a visible clean root for the installed host.
+priv fn open_processes(mut s: Panel) -> bool {
+    if !s.launcher.visible() || !s.frames.is_empty() {
+        return false
+    }
+    let .Some(host) = s.plugins.processes.host.clone() else { return false }
+    if sigil_core.launcher.Host.plugin(host) != sigil_processes.ID {
+        return false
+    }
+    let screen: sigil_core.launcher.Screen = .List { sections: [sigil_core.launcher.Section { title: .Some("Loading…"), items: [] }] }
+    if !s.push_view(host, "Kill Process", "Search by name, command line, PID or port", "", move screen, false) {
+        return false
+    }
+    let .Some(idx) = panel_top(s) else { return false }
+    s.frames[idx].plugin_view.process_view = .Some(.New)
+    true
+}
+
+/// Claims the top picker's one scan, returning its host and frame id.
+priv fn claim_process_scan(mut s: Panel) -> Option<(sigil_core.launcher.Host, u64)> {
+    let .Some(idx) = process_top(s) else { return .None }
+    if !(s.frames[idx].plugin_view.process_view is .Some(.New)) {
+        return .None
+    }
+    s.frames[idx].plugin_view.process_view = .Some(.Loading)
+    .Some((s.frames[idx].host.clone(), s.frames[idx].id))
+}
+
+/// Applies a scan result to the exact top Loading frame, screened
+/// with the current query; errors land as a Failed section title.
+priv fn apply_process_scan(mut s: Panel, host: sigil_core.launcher.Host, frame: u64, move rows: Result<Vec<sigil_processes.Row>, str>) -> bool  {
+    let .Some(idx) = process_top(s) else { return false }
+    if s.frames[idx].id != frame || s.frames[idx].host != host {
+        return false
+    }
+    if !(s.frames[idx].plugin_view.process_view is .Some(.Loading)) {
+        return false
+    }
+    let query: str = s.launcher.query()
+    match move rows {
+        .Ok(list) => {
+            let screen: sigil_core.launcher.Screen = sigil_processes.screen(list.view_of(), query, .None)
+            s.frames[idx].plugin_view.process_view = .Some(.Rows(move list))
+            s.update_view(query, move screen, false)
+        }
+        .Err(error) => {
+            let empty: Vec<sigil_processes.Row> = []
+            let screen: sigil_core.launcher.Screen = sigil_processes.screen(empty.view_of(), query, .Some(error))
+            s.frames[idx].plugin_view.process_view = .Some(.Failed)
+            s.update_view(query, move screen, false)
+        }
+    }
+}
+
+/// Re-screens the top picker's stored rows with the current query.
+priv fn refresh_processes(mut s: Panel) -> bool  {
+    let .Some(idx) = process_top(s) else { return false }
+    if s.frames[idx].plugin_view.process_view is .Some(.Rows(rows)) {
+        let query: str = s.launcher.query()
+        let screen: sigil_core.launcher.Screen = sigil_processes.screen(rows.view_of(), query, .None)
+        return s.update_view(query, move screen, false)
+    }
+    false
+}
+
+/// Root dispatch: only the exact processes/kill command row opens.
+priv fn process_root(mut s: Panel, a: sigil_core.launcher.Activation) -> bool {
+    if !s.launcher.visible() || !s.frames.is_empty() || a.origin.is_some() || a.frame != 0u64 || a.hit.item.id.plugin != sigil_processes.ID {
+        return false
+    }
+    match a.run() {
+        .Effect(.OpenCommand(cmd)) => {
+            if cmd.plugin == sigil_processes.ID && cmd.command == "kill" && a.hit.item.id.key == "command/kill" {
+                open_processes(mut s)
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Picker Plugin dispatch: exact frame/host and selected item, with
+/// the Ready confirm's pid/start matching the selected key. Missing
+/// rows get the stale HUD on the picker; Copy PID stays common.
+priv fn process_action(mut s: Panel, a: sigil_core.launcher.Activation) -> bool {
+    if a.hit.item.id.plugin != sigil_processes.ID {
+        return false
+    }
+    let .Plugin(payload) = a.run() else { return false }
+    let .Some(idx) = process_top(s) else { return false }
+    let .Some(origin) = a.origin else { return false }
+    if origin != s.frames[idx].host || a.frame != s.frames[idx].id {
+        return false
+    }
+    let .Some(selected) = s.launcher.selected_id() else { return false }
+    if selected != a.hit.item.id {
+        return false
+    }
+    let confirmation: sigil_processes.Confirmation = match s.frames[idx].plugin_view.process_view {
+        .Some(.Rows(rows)) => sigil_processes.confirmation(rows.view_of(), payload)
+        _ => return false
+    }
+    match move confirmation {
+        .Ready(c) => {
+            if "${c.pid}:${c.start}" != selected.key {
+                return false
+            }
+            let title: str = c.title()
+            let screen: sigil_core.launcher.Screen = c.screen()
+            if !s.push_view(s.frames[idx].host.clone(), title, "", "", move screen, false) {
+                return false
+            }
+            let .Some(top) = panel_top(s) else { return false }
+            s.frames[top].plugin_view.process_view = .Some(.Confirm(move c))
+            true
+        }
+        .Missing => {
+            feedback(mut s, "Process already exited", false, std.perf.now_ns())
+            true
+        }
+        .Invalid => false
+    }
+}
+
+/// Takes the typed confirm from the exact top Confirm frame once.
+priv fn take_process_confirm(mut s: Panel) -> Option<(sigil_core.launcher.Host, sigil_processes.Confirm)> {
+    let .Some(idx) = process_top(s) else { return .None }
+    let confirm: sigil_processes.Confirm = match s.frames[idx].plugin_view.process_view {
+        .Some(.Confirm(c)) => c.clone()
+        _ => return .None
+    }
+    if !s.take_form_submit(s.frames[idx].id) {
+        return .None
+    }
+    .Some((s.frames[idx].host.clone(), confirm))
+}

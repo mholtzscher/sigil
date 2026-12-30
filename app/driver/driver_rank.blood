@@ -1,0 +1,131 @@
+namespace runtime
+
+// Test-only rank route for the driver: one
+// {"event":"rank",...} line ranks the supplied catalog/suggestions with the
+// real sigil_core.launcher.rank against the frecency history in "original",
+// then drives a real Launcher (show/set_query/apply_reply, bounded down
+// moves, refresh with the ranked hits reversed) and reports the ranked hits
+// plus the selection preserved by that refresh. Malformed rank lines
+// return an explicit error object, never a successful empty result.
+
+@derive(std.Json)
+priv struct RankItemInput {
+    pub plugin: str = ""
+    pub key: str = ""
+    pub title: str = ""
+    pub keywords: Vec<str> = []
+    pub sensitive: bool = false
+}
+
+@derive(std.Json)
+priv struct RankRequest {
+    pub event: str = ""
+    pub query: str = ""
+    pub limit: u64 = 0u64
+    pub now: u64 = 0u64
+    pub original: str = ""
+    pub catalog: Vec<RankItemInput> = []
+    pub suggestions: Vec<RankItemInput> = []
+    pub down: u64 = 0u64
+}
+
+@derive(std.Json)
+priv struct RankHitOutput {
+    pub id: str
+    pub title: str
+    pub stratum: str
+    pub score: i64
+}
+
+@derive(std.Json)
+priv struct RankOutput {
+    pub hits: Vec<RankHitOutput> = []
+    pub selected: Option<str> = .None
+}
+
+priv fn rank_error() -> str {
+    "{\"error\":\"malformed rank request\"}"
+}
+
+priv fn rank_item(input: RankItemInput) -> sigil_core.launcher.Item {
+    let sensitive: Option<str> = if input.sensitive { .Some("Private") } else { .None }
+    sigil_core.launcher.Item {
+        id: sigil_core.launcher.ItemRef.new(input.plugin, input.key)
+        title: input.title.clone()
+        sensitive: sensitive
+        keywords: input.keywords.clone()
+        actions: sigil_core.launcher.Actions.new(sigil_core.launcher.Action.new("Open", .Effect(.Hud(""))))
+    }
+}
+
+priv fn rank_items(inputs: Vec<RankItemInput>) -> Vec<sigil_core.launcher.Item> {
+    let out: Vec<sigil_core.launcher.Item> = []
+    for input in inputs.clone() {
+        out.push(rank_item(input))
+    }
+    out
+}
+
+priv fn stratum_name(s: sigil_core.launcher.Stratum) -> str {
+    match s {
+        .Typo => "Typo"
+        .Normal => "Normal"
+        .Latched => "Latched"
+        .Suggested => "Suggested"
+    }
+}
+
+priv fn handle_rank_event(line: str) -> str  {
+    match try std.json.decode<RankRequest>(line) {
+        .Ok(req) => {
+            if req.event != "rank" {
+                return rank_error()
+            }
+            let catalog: Vec<sigil_core.launcher.Item> = rank_items(req.catalog.clone())
+            let suggestions: Vec<sigil_core.launcher.Item> = rank_items(req.suggestions.clone())
+            let history: sigil_core.launcher.FrecencySnapshot = sigil_core.launcher.Frecency.decode(req.original.clone()).snapshot(req.now)
+            let ranked: Vec<sigil_core.launcher.Hit> = sigil_core.launcher.rank(catalog.view_of(), suggestions.view_of(), req.query.clone(), history, req.limit)
+            let launcher: sigil_core.launcher.Launcher = sigil_core.launcher.Launcher.new()
+            let _shown = launcher.show()
+            match launcher.set_query(req.query.clone()) {
+                .Some(edited) => {
+                    let _applied = launcher.apply_reply(edited.generation, ranked.clone())
+                }
+                .None => {}
+            }
+            let steps: u64 = 0u64
+            if !ranked.is_empty() {
+                let max_steps: u64 = ranked.len() - 1u64
+                steps = if req.down < max_steps { req.down } else { max_steps }
+            }
+            for _step in 0..steps {
+                launcher.move_down()
+            }
+            let reversed: Vec<sigil_core.launcher.Hit> = []
+            for i in 0..ranked.len() {
+                reversed.push(ranked[ranked.len() - 1u64 - i].clone())
+            }
+            match launcher.refresh() {
+                .Some(refreshed) => {
+                    let _reapplied = launcher.apply_reply(refreshed.generation, move reversed)
+                }
+                .None => {}
+            }
+            let hits: Vec<RankHitOutput> = []
+            for hit in ranked.clone() {
+                hits.push(RankHitOutput {
+                    id: hit.item.id.wire()
+                    title: hit.item.title.clone()
+                    stratum: stratum_name(hit.stratum)
+                    score: hit.score
+                })
+            }
+            let selected: Option<str> = match launcher.selected_id() {
+                .Some(id) => .Some(id.wire())
+                .None => .None
+            }
+            std.json.encode(RankOutput { hits: hits, selected: selected })
+        }
+        .Err(_) => rank_error()
+    }
+}

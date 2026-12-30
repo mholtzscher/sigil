@@ -1,0 +1,172 @@
+namespace runtime
+
+// Real worker AWS catalog load/commit over a marked TempDir home:
+// compatible startup load publishes to root search, commits save
+// before publish, failures and retired hosts touch neither disk
+// nor registry. No network, keychain, or sync execution here.
+
+priv fn gaw_portal() -> sigil_aws.PortalConfig {
+    sigil_aws.PortalConfig { start_url: "https://example.awsapps.com/start", r#region: "us-east-1", default_console_region: .None }
+}
+
+priv fn gaw_wrong_portal() -> sigil_aws.PortalConfig {
+    sigil_aws.PortalConfig { start_url: "https://example.awsapps.com/start", r#region: "eu-west-1", default_console_region: .None }
+}
+
+priv fn gaw_catalog(name: str) -> sigil_aws.Catalog {
+    sigil_aws.Catalog {
+        version: sigil_aws.CATALOG_VERSION
+        start_url: "https://example.awsapps.com/start"
+        r#region: "us-east-1"
+        synced_at_unix: 1700000000
+        environments: [sigil_aws.Environment {
+            account_id: "111122223333"
+            account_name: name.clone()
+            email_address: "ops@example.com"
+            role_name: "Admin"
+            multi_role: false
+        }]
+    }
+}
+
+priv fn gaw_ack(replies: std.sync.Channel<WorkerReply>) -> Option<(sigil_core.launcher.Host, Option<u64>, Option<sigil_aws.Catalog>)> {
+    match worker_recv(replies) {
+        .Some(.AwsCatalog { host, id, catalog }) => .Some((host, id, catalog))
+        _ => .None
+    }
+}
+
+test "worker AWS load and commit respect compatibility and exact host" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-aws-worker")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let catalog_path: str = match aws_catalog_path() {
+            .Some((_, path)) => path.clone()
+            _ => { assert false; "" }
+        }
+        let portal: sigil_aws.PortalConfig = gaw_portal()
+        let cat1: sigil_aws.Catalog = gaw_catalog("Acme One")
+        let cat2: sigil_aws.Catalog = gaw_catalog("Acme Two")
+        let cat3: sigil_aws.Catalog = gaw_catalog("Acme Three")
+        assert save_aws_catalog(cat1, portal)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, false) }
+            let _e1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Aws, enabled: true, restart: false })
+            let host: sigil_core.launcher.Host = match ghw_p_ack(replies) {
+                (.Aws, .Some(h), false) => h
+                _ => { assert false; return }
+            }
+            // Compatible startup load: ack carries cat1, root search finds it.
+            let _l1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.AwsLoad { host: host.clone(), portal: portal.clone() })
+            match gaw_ack(replies) {
+                .Some((h, id, catalog)) => {
+                    assert h == host
+                    assert id.is_none()
+                    assert catalog == .Some(cat1.clone())
+                }
+                _ => assert false
+            }
+            assert worker_no_extra(replies)
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "Acme One", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.contains("Acme One")
+            // Incompatible load misses silently and keeps the catalog.
+            let _l2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.AwsLoad { host: host.clone(), portal: gaw_wrong_portal() })
+            match gaw_ack(replies) {
+                .Some((h, id, catalog)) => {
+                    assert h == host
+                    assert id.is_none()
+                    assert catalog.is_none()
+                }
+                _ => assert false
+            }
+            assert worker_no_extra(replies)
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "Acme One", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.contains("Acme One")
+            // Compatible commit saves, then replaces root items.
+            let _c1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.AwsCommit { host: host.clone(), portal: portal.clone(), id: 7u64, catalog: cat2.clone() })
+            match gaw_ack(replies) {
+                .Some((h, id, catalog)) => {
+                    assert h == host
+                    assert id == .Some(7u64)
+                    assert catalog == .Some(cat2.clone())
+                }
+                _ => assert false
+            }
+            assert worker_no_extra(replies)
+            assert sigil_aws.decode_catalog(ghw_read_or_empty(catalog_path)) == .Some(cat2.clone())
+            let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 3u64, query: "Acme Two", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.contains("Acme Two")
+            let _s4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 4u64, query: "Acme One", on_show: false })
+            assert !worker_describe(worker_recv(replies)).1.contains("Acme One")
+            // Incompatible commit fails and preserves disk and root.
+            let bad: sigil_aws.Catalog = sigil_aws.Catalog { version: sigil_aws.CATALOG_VERSION, start_url: cat3.start_url.clone(), r#region: "eu-west-1", synced_at_unix: 1700000001, environments: cat3.environments.clone() }
+            let _c2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.AwsCommit { host: host.clone(), portal: portal.clone(), id: 8u64, catalog: bad })
+            match gaw_ack(replies) {
+                .Some((h, id, catalog)) => {
+                    assert h == host
+                    assert id == .Some(8u64)
+                    assert catalog.is_none()
+                }
+                _ => assert false
+            }
+            assert sigil_aws.decode_catalog(ghw_read_or_empty(catalog_path)) == .Some(cat2.clone())
+            let _s5: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 5u64, query: "Acme Two", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.contains("Acme Two")
+            // Retired host cannot touch disk or root.
+            let _r1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Aws, enabled: true, restart: true })
+            let host2: sigil_core.launcher.Host = match ghw_p_ack(replies) {
+                (.Aws, .Some(h), false) => { assert h != host; h }
+                _ => { assert false; return }
+            }
+            let _c3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.AwsCommit { host: host.clone(), portal: portal.clone(), id: 9u64, catalog: cat3.clone() })
+            match gaw_ack(replies) {
+                .Some((h, id, catalog)) => {
+                    assert h == host
+                    assert id == .Some(9u64)
+                    assert catalog.is_none()
+                }
+                _ => assert false
+            }
+            assert sigil_aws.decode_catalog(ghw_read_or_empty(catalog_path)) == .Some(cat2.clone())
+            let _s6: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 6u64, query: "Acme Three", on_show: false })
+            assert !worker_describe(worker_recv(replies)).1.contains("Acme Three")
+            let _l3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.AwsLoad { host: host.clone(), portal: portal.clone() })
+            match gaw_ack(replies) {
+                .Some((h, id, catalog)) => {
+                    assert h == host
+                    assert id.is_none()
+                    assert catalog.is_none()
+                }
+                _ => assert false
+            }
+            assert worker_no_extra(replies)
+            // The new host commits normally.
+            let _c4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.AwsCommit { host: host2.clone(), portal: portal.clone(), id: 10u64, catalog: cat3.clone() })
+            match gaw_ack(replies) {
+                .Some((h, id, catalog)) => {
+                    assert h == host2
+                    assert id == .Some(10u64)
+                    assert catalog == .Some(cat3.clone())
+                }
+                _ => assert false
+            }
+            assert sigil_aws.decode_catalog(ghw_read_or_empty(catalog_path)) == .Some(cat3.clone())
+            let _s7: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 7u64, query: "Acme Three", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.contains("Acme Three")
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}

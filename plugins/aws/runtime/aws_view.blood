@@ -1,0 +1,169 @@
+namespace runtime
+
+// AWS view binding: the Panel projection of AwsSession state. The
+// live frame is bound by the session's viewed_frame id (set on
+// open), not by a flag on Frame. Scoring uses the pure core
+// matcher; no service needs providing.
+// Dispatch stays with the caller: open_aws stashes at most one job
+// in Panel.aws_job for the integrator to send; nothing here touches
+// network, disk, or the worker.
+
+priv fn aws_title(command: str) -> Option<str> {
+    let manifest: sigil_core.launcher.Manifest = sigil_aws.manifest()
+    for i in 0..manifest.commands.len() {
+        if manifest.commands[i].id == command {
+            return .Some(manifest.commands[i].title.clone())
+        }
+    }
+    .None
+}
+
+/// Opens the AWS view for a manifest command above the current
+/// list and binds the new top frame in the session. The sync
+/// command begins its job only after the push succeeds. False (and
+/// no frame, no job) when hidden, unknown command, no session, or
+/// a non-AWS session host.
+priv fn open_aws(mut s: Panel, command: str, query: str) -> bool  {
+    if !s.launcher.visible() {
+        return false
+    }
+    if command != "environments" && command != "sync" {
+        return false
+    }
+    let taken: Option<AwsSession> = std.mem.replace(mut s.plugins.aws.session, .None)
+    let owned: AwsSession = match move taken {
+        .Some(sess) => sess
+        .None => return false
+    }
+    if sigil_core.launcher.Host.plugin(owned.host) != "aws" {
+        s.plugins.aws.session = .Some(owned)
+        return false
+    }
+    let screen: sigil_core.launcher.Screen = sigil_aws.screen(owned.snapshot, owned.portal, query)
+    if !s.push_view(owned.host.clone(), "AWS Environments", "Search AWS environments", query, move screen, false) {
+        s.plugins.aws.session = .Some(owned)
+        return false
+    }
+    let .Some(idx) = panel_top(s) else {
+        s.plugins.aws.session = .Some(owned)
+        return false
+    }
+    owned.viewed_frame = .Some(s.frames[idx].id)
+    let began: bool = false
+    if command == "sync" {
+        match owned.begin() {
+            .Some(job) => {
+                s.plugins.aws.job = .Some(job)
+                began = true
+            }
+            .None => {}
+        }
+    }
+    s.plugins.aws.session = .Some(owned)
+    if began {
+        // The pushed screen predates begin(): redraw in place so
+        // the sync command never shows the stale idle screen.
+        let _refreshed: bool = refresh_aws(mut s)
+    }
+    true
+}
+
+/// Refreshes the bound AWS frame in place from the session: only
+/// the exact top frame whose id is the session's viewed frame on
+/// the session host, filtered by the launcher query. No new frame.
+priv fn refresh_aws(mut s: Panel) -> bool  {
+    if !s.launcher.visible() {
+        return false
+    }
+    let .Some(idx) = panel_top(s) else { return false }
+    if s.plugins.aws.session is .Some(session) {
+        if sigil_core.launcher.Host.plugin(session.host) != "aws" {
+            return false
+        }
+        if session.host != s.frames[idx].host || session.viewed_frame != .Some(s.frames[idx].id) {
+            return false
+        }
+        let query: str = s.launcher.query()
+        let screen: sigil_core.launcher.Screen = sigil_aws.screen(session.snapshot, session.portal, query)
+        return s.update_view(query, move screen, false)
+    }
+    false
+}
+
+priv fn aws_root(mut s: Panel, a: sigil_core.launcher.Activation) -> bool  {
+    if !s.launcher.visible() || !s.frames.is_empty() || a.origin.is_some() || a.frame != 0u64 || a.hit.item.id.plugin != "aws" {
+        return false
+    }
+    match a.run() {
+        .Effect(.OpenCommand(cmd)) => {
+            if cmd.plugin == "aws" && a.hit.item.id.key == "command/${cmd.command}" {
+                open_aws(mut s, cmd.command, "")
+            } else {
+                false
+            }
+        }
+        .Plugin(payload) if a.hit.item.id.key == "suggest/aws" => {
+            match sigil_aws.perform(payload) {
+                .Push(route) if route.plugin == "aws" => {
+                    let .Some(query) = route.query else { return false }
+                    if query.is_empty() {
+                        return false
+                    }
+                    open_aws(mut s, route.command, query)
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Manual Sync/Cancel for a live AWS view activation. Only the
+/// exact bound top frame on the session host with the matching
+/// status-item key may act: "sync" begins a run into the one
+/// aws_job handoff slot, "cancel" invalidates the active run and
+/// queues AwsJob.Cancel there. Environment items keep their
+/// Effect actions for the generic live route; nothing is
+/// dispatched from here.
+priv fn aws_view_action(mut s: Panel, a: sigil_core.launcher.Activation) -> bool {
+    if !s.launcher.visible() {
+        return false
+    }
+    let .Plugin(payload) = a.run() else { return false }
+    if a.hit.item.id.plugin != "aws" {
+        return false
+    }
+    let .Some(idx) = panel_top(s) else { return false }
+    let .Some(origin) = a.origin else { return false }
+    if origin != s.frames[idx].host || a.frame != s.frames[idx].id {
+        return false
+    }
+    let taken: Option<AwsSession> = std.mem.replace(mut s.plugins.aws.session, .None)
+    let owned: AwsSession = match move taken {
+        .Some(sess) => sess
+        .None => return false
+    }
+    if owned.host != s.frames[idx].host || owned.viewed_frame != .Some(s.frames[idx].id) || sigil_core.launcher.Host.plugin(owned.host) != "aws" {
+        s.plugins.aws.session = .Some(owned)
+        return false
+    }
+    let key: str = a.hit.item.id.key.clone()
+    let acted: bool = false
+    if payload == "sync" && (key == "sync" || key == "error" || key == "empty") {
+        match owned.begin() {
+            .Some(job) => {
+                s.plugins.aws.job = .Some(job)
+                acted = true
+            }
+            .None => {}
+        }
+    }
+    if payload == "cancel" && (key == "progress" || key == "waiting") {
+        if owned.cancel() {
+            s.plugins.aws.job = .Some(.Cancel)
+            acted = true
+        }
+    }
+    s.plugins.aws.session = .Some(owned)
+    acted
+}

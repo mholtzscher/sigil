@@ -1,0 +1,155 @@
+namespace runtime
+
+// Verified staging mirroring Rune shell/src/update/stage.rs with
+// one deliberate deviation: a successful stage never removes
+// prior stages (an older in-use offer must survive a stale
+// result or a failed later check; pruning is a separate later
+// cleanup). Verification with the production key runs before
+// any filesystem or command work; only the new unique stage is
+// removed on failure, and the downloaded archive is deleted
+// from it as soon as extraction succeeds. Extraction is private
+// and reuses the install layer's payload validation and
+// staged-shape gate exactly once per operation.
+
+priv fn stage_fail(detail: str) -> str {
+    let s: str = "Couldn't prepare the update: "
+    s.push(detail)
+    s
+}
+
+priv fn stage_cmd(program: str, move args: Vec<str>) -> std.sys.Command {
+    std.sys.Command { program: program.clone(), args: move args, cwd: "", env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"]), stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, timeout_ns: 60000000000u64 }
+}
+
+priv fn stage_run(cmd: std.sys.Command) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            if out.status == (std.sys.Exit.Code { code: 0u8 }) {
+                .Ok(out)
+            } else {
+                .Err(stage_fail("extraction command failed"))
+            }
+        }
+        .Err(_) => .Err(stage_fail("extraction command failed"))
+    }
+}
+
+priv fn stage_chmod_exe(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    match try std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite) {
+        .Ok(fd) => {
+            let r: Result<(), std.sys.IoError> = try std.sys.set_file_mode(fd, 493u32)
+            std.sys.Fs.close_quiet(move fd)
+            match r {
+                .Ok(_) => true
+                .Err(_) => false
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn stage_extract(bytes: [u8], unique: str, version: str, target_key: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let suffix: str = if target_key == "linux-x64" {
+        "tar.gz"
+    } else if target_key == "macos-arm64" {
+        "zip"
+    } else {
+        return .Err(stage_fail("unsupported update target"))
+    }
+    let archive: str = std.path.join(unique, "sigil-$version-$target_key.$suffix")
+    match try std.sys.Fs.write_atomic(archive, bytes) {
+        .Ok(_) => {}
+        .Err(_) => return .Err(stage_fail("archive write failed"))
+    }
+    let staged: str = if target_key == "linux-x64" {
+        let listed: std.sys.Output = match stage_run(stage_cmd("/usr/bin/tar", ["-tzf", archive.clone()])) {
+            .Ok(o) => o,
+            .Err(e) => return .Err(e),
+        }
+        if listed.stdout != "sigil\n" {
+            return .Err(stage_fail("expected one regular sigil file"))
+        }
+        let verbose: std.sys.Output = match stage_run(stage_cmd("/usr/bin/tar", ["-tvzf", archive.clone()])) {
+            .Ok(o) => o,
+            .Err(e) => return .Err(e),
+        }
+        if !verbose.stdout.starts_with("-") {
+            return .Err(stage_fail("expected one regular sigil file"))
+        }
+        match stage_run(stage_cmd("/usr/bin/tar", ["-xzf", archive.clone(), "-C", unique.clone()])) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+        let exe: str = std.path.join(unique, "sigil")
+        match install_kind(exe) {
+            .Some(kind) => {
+                if !(kind is .File) {
+                    return .Err(stage_fail("invalid sigil file"))
+                }
+            }
+            .None => return .Err(stage_fail("invalid sigil file"))
+        }
+        if !stage_chmod_exe(exe) {
+            return .Err(stage_fail("invalid sigil file"))
+        }
+        exe
+    } else {
+        match stage_run(stage_cmd("/usr/bin/ditto", ["-x", "-k", archive.clone(), unique.clone()])) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+        std.path.join(unique, "Sigil.app")
+    }
+    match try std.sys.Fs.remove(archive) {
+        .Ok(_) => {}
+        .Err(_) => return .Err(stage_fail("archive cleanup failed"))
+    }
+    .Ok(staged)
+}
+
+priv fn stage_verified(bytes: [u8], target_key: str, release: UpdateRelease) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let .Some(cache) = profile_cache_dir() else { return .Err(stage_fail("no cache dir")) }
+    let updates: str = std.path.join(cache, "updates")
+    if !ensure_profile_dir(updates) {
+        return .Err(stage_fail("invalid updates directory"))
+    }
+    let .Some(lock_fd) = install_lock(updates) else { return .Err(stage_fail("install lock failed")) }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let .Some(unique) = install_temp_dir(updates, release.version) else { return .Err(stage_fail("stage directory failed")) }
+    let keep: bool = false
+    defer {
+        if !keep {
+            install_cleanup_tree(unique)
+        }
+    }
+    if !tighten_dir(unique) {
+        return .Err(stage_fail("stage directory failed"))
+    }
+    let staged: str = match stage_extract(bytes, unique, release.version, target_key) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if !update_payload_valid(staged, release.version, target_key) {
+        return .Err(stage_fail("invalid staged payload"))
+    }
+    let leaf: str = if target_key == "macos-arm64" { "Sigil.app" } else { "sigil" }
+    match install_staged_canon(staged, updates, leaf) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    keep = true
+    .Ok(staged)
+}
+
+/// Verify with the fixed production release key, then stage the
+/// artifact into a unique private directory under the profile
+/// cache and return the staged payload path. Verification runs
+/// before any filesystem or command work; a failed stage removes
+/// only its own new directory and never prior stages.
+pub fn stage_update(bytes: [u8], target_key: str, release: UpdateRelease) -> Result<str, str> needs { sigil_host.DigestNative, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    match try verify_update(bytes, target_key, release) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(stage_fail(update_verify_message(e)))
+    }
+    stage_verified(bytes, target_key, release)
+}

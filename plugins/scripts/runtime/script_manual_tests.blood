@@ -1,0 +1,203 @@
+namespace runtime
+
+// Synthetic TempDir profiles only; nothing is executed. Guarantees:
+// a valid payload prepares percent-encoded arguments and survives
+// recheck at confirmation; malformed payloads, missing entries and
+// stale revisions are all Stale; a header change or missing file
+// after activation is HeaderChanged carrying the exact (path,
+// revision) for reread; invalid arguments are InvalidArgs; removing
+// the fixture marker closes the marked scope while the trusted
+// .None scope is unchanged.
+
+priv fn man_host() -> sigil_core.launcher.Host {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    match sigil_core.launcher.Registry.begin_start(mut reg, sigil_scripts.manifest(), true) {
+        .Ok(.Some(host)) => host
+        .Ok(.None) => {
+            assert false
+            man_host()
+        }
+        .Err(_) => {
+            assert false
+            man_host()
+        }
+    }
+}
+
+priv fn man_write_script(dir: str, name: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = std.path.join(dir, name)
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+    path
+}
+
+priv fn man_marked_home(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home: str = std.path.join(root, "home")
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.Fs.write(std.path.join(home, ".sigil-fixture"), std.bytes.of_str(""))?
+    home
+}
+
+priv fn man_session(home: str, dir: str, now_ns: u64) -> ScriptSession needs { std.sys.Fs, std.sys.FsSys, std.os.Libc, sigil_host.DigestNative } {
+    let session = ScriptSession.new(man_host())
+    assert session.start_scan(now_ns)
+    let .Some(files) = discover_scripts(.Some(home.clone()), [dir.clone()], { => false }) else { assert false }
+    let _changed: bool = session.finish_scan(files, now_ns)
+    session
+}
+
+priv fn man_payload(session: ScriptSession, path: str) -> str {
+    let .Some(revision) = session.catalog.revision_at(path) else { assert false }
+    "${revision}:$path"
+}
+
+const MAN_TEXT_ARG: str = "# @sigil.title T\n# @sigil.argument1 {\"type\":\"text\",\"placeholder\":\"Name\",\"percentEncoded\":true}\nbody\n"
+const MAN_DROPDOWN: str = "# @sigil.title T\n# @sigil.argument1 {\"type\":\"dropdown\",\"placeholder\":\"Pick\",\"data\":[{\"title\":\"One\",\"value\":\"1\"},{\"title\":\"Two\",\"value\":\"2\"}]}\nbody\n"
+
+test "prepare encodes args and recheck at confirmation keeps them" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-manual-happy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = man_marked_home(root)?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = man_write_script(dir, "demo", MAN_TEXT_ARG)?
+        let session = man_session(home, dir, 1000u64)
+        let scope: Option<str> = .Some(home)
+        let payload: str = man_payload(session, path)
+        let .Ok(manual) = prepare_script(session, scope, payload, ["a b&c"]) else { assert false }
+        assert manual.script.path == path
+        assert manual.args == ["a%20b%26c"]
+        let .Some(revision) = session.catalog.revision_at(path) else { assert false }
+        assert manual.revision == revision
+        let .Ok(again) = recheck_script(session, scope, manual) else { assert false }
+        assert again.args == ["a%20b%26c"]
+        dispose_script_manual(again)
+    }
+}
+
+test "malformed payloads and missing entries are distinct errors" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-manual-malformed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = man_marked_home(root)?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = man_write_script(dir, "demo", MAN_TEXT_ARG)?
+        let session = man_session(home, dir, 1000u64)
+        let scope: Option<str> = .Some(home)
+        assert prepare_script(session, scope, "", ["x"]) == .Err(.Stale)
+        assert prepare_script(session, scope, "abc", ["x"]) == .Err(.Stale)
+        assert prepare_script(session, scope, ":x", ["x"]) == .Err(.Stale)
+        assert prepare_script(session, scope, "99999999999999999999999:x", ["x"]) == .Err(.Stale)
+        let missing: str = std.path.join(dir, "never")
+        assert prepare_script(session, scope, "1:$missing", ["x"]) == .Err(.Stale)
+        let payload: str = man_payload(session, path)
+        assert prepare_script(session, scope, "999:$path", ["x"]) == .Err(.Stale)
+        let _ = payload
+    }
+}
+
+test "invalid dropdown value and wrong argument count are InvalidArgs" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-manual-args")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = man_marked_home(root)?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = man_write_script(dir, "pick", MAN_DROPDOWN)?
+        let session = man_session(home, dir, 1000u64)
+        let scope: Option<str> = .Some(home)
+        let payload: str = man_payload(session, path)
+        assert prepare_script(session, scope, payload, ["9"]) == .Err(.InvalidArgs)
+        assert prepare_script(session, scope, payload, []) == .Err(.InvalidArgs)
+        assert prepare_script(session, scope, payload, ["1", "2"]) == .Err(.InvalidArgs)
+        let .Ok(manual) = prepare_script(session, scope, payload, ["2"]) else { assert false }
+        assert manual.args == ["2"]
+        dispose_script_manual(manual)
+    }
+}
+
+test "a rescan makes the activated manual stale" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-manual-stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = man_marked_home(root)?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = man_write_script(dir, "demo", MAN_TEXT_ARG)?
+        let session = man_session(home, dir, 1000u64)
+        let scope: Option<str> = .Some(home.clone())
+        let payload: str = man_payload(session, path)
+        let .Ok(manual) = prepare_script(session, scope, payload, ["x"]) else { assert false }
+        let changed_text: str = "# @sigil.title T\n# @sigil.argument1 {\"type\":\"text\",\"placeholder\":\"Name\",\"percentEncoded\":true}\nbody2\n"
+        let _again: str = man_write_script(dir, "demo", changed_text)?
+        assert session.start_scan(30000001001u64)
+        let .Some(files) = discover_scripts(scope, [dir.clone()], { => false }) else { assert false }
+        let changed: bool = session.finish_scan(files, 30000001001u64)
+        assert changed
+        assert prepare_script(session, scope, payload, ["x"]) == .Err(.Stale)
+        assert recheck_script(session, scope, manual) == .Err(.Stale)
+        let fresh_payload: str = man_payload(session, path)
+        let .Ok(fresh) = prepare_script(session, scope, fresh_payload, ["y"]) else { assert false }
+        dispose_script_manual(fresh)
+    }
+}
+
+test "header change or missing file after activation is HeaderChanged" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-manual-header")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = man_marked_home(root)?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = man_write_script(dir, "demo", MAN_TEXT_ARG)?
+        let session = man_session(home, dir, 1000u64)
+        let scope: Option<str> = .Some(home)
+        let payload: str = man_payload(session, path)
+        let .Ok(manual) = prepare_script(session, scope, payload, ["x"]) else { assert false }
+        let confirmed_text: str = "# @sigil.title T\n# @sigil.argument1 {\"type\":\"text\",\"placeholder\":\"Name\",\"percentEncoded\":true}\n# @sigil.needsConfirmation true\nbody\n"
+        let _changed: str = man_write_script(dir, "demo", confirmed_text)?
+        let .Some(rev_now) = session.catalog.revision_at(path) else { assert false }
+        assert prepare_script(session, scope, payload, ["x"]) == .Err(.HeaderChanged { path: path.clone(), revision: rev_now })
+        assert recheck_script(session, scope, manual) == .Err(.HeaderChanged { path: path.clone(), revision: rev_now })
+        let _restored: str = man_write_script(dir, "demo", MAN_TEXT_ARG)?
+        assert session.start_scan(60000001002u64)
+        let .Some(files) = discover_scripts(scope, [dir], { => false }) else { assert false }
+        let _rescanned: bool = session.finish_scan(files, 60000001002u64)
+        let payload2: str = man_payload(session, path)
+        let .Some(rev2) = session.catalog.revision_at(path) else { assert false }
+        let .Ok(manual2) = prepare_script(session, scope, payload2, ["x"]) else { assert false }
+        std.sys.Fs.remove(path)?
+        assert recheck_script(session, scope, manual2) == .Err(.HeaderChanged { path: path, revision: rev2 })
+    }
+}
+
+test "removing the marker closes the marked scope but not the trusted one" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-manual-marker")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = man_marked_home(root)?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = man_write_script(dir, "demo", MAN_TEXT_ARG)?
+        let session = man_session(home, dir, 1000u64)
+        let scope: Option<str> = .Some(home.clone())
+        let payload: str = man_payload(session, path)
+        let .Ok(manual) = prepare_script(session, scope, payload, ["x"]) else { assert false }
+        std.sys.Fs.remove(std.path.join(home, ".sigil-fixture"))?
+        assert prepare_script(session, scope, payload, ["x"]) == .Err(.Stale)
+        assert recheck_script(session, scope, manual) == .Err(.Stale)
+        let .Ok(trusted) = prepare_script(session, .None, payload, ["x"]) else { assert false }
+        let .Ok(trusted2) = recheck_script(session, .None, trusted) else { assert false }
+        dispose_script_manual(trusted2)
+    }
+}

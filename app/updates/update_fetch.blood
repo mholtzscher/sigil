@@ -1,0 +1,223 @@
+namespace runtime
+
+// Update check worker mirroring Rune shell/src/update/app.rs
+// check(): one sequential job at a time over the jobs channel,
+// exactly one Done per admitted job, and a Downloading progress
+// event only just before an eligible artifact download. The
+// loop exits when the jobs channel closes. It holds no app
+// state: eligibility is the receipt-backed self-update root,
+// pending precedence comes from the job, and staging is the
+// compiled stage layer. No restart code lives here.
+
+priv const UPDATE_STABLE_URL: str = "https://github.com/mholtzscher/sigil/releases/latest/download/stable.json"
+priv const UPDATE_DEV_URL: str = "https://github.com/mholtzscher/sigil/releases/download/dev/dev.json"
+
+priv fn update_current_target() -> Option<str> {
+    if std.os.macos() {
+        .Some("macos-arm64")
+    } else if std.os.linux() {
+        .Some("linux-x64")
+    } else {
+        .None
+    }
+}
+
+priv fn update_fetch_error(e: sigil_https.Error, artifact: bool) -> str {
+    match e {
+        .InvalidRequest => "Couldn't reach GitHub: invalid request"
+        .InvalidAuth => "Couldn't reach GitHub: authentication failed"
+        .Transport { status, .. } => {
+            if status == 0u32 {
+                "Couldn't reach GitHub: transport failed"
+            } else if artifact {
+                "GitHub returned an unexpected response to the download"
+            } else {
+                "GitHub returned an unexpected response to the update check"
+            }
+        }
+        .Oversize { .. } => "Couldn't reach GitHub: response too large"
+    }
+}
+
+priv fn update_fetch_run(id: u64, channel: str, etag: Option<str>, pending: Option<str>, events: std.sync.Sink<UpdateEvent>) -> Result<UpdateOutcome, str> needs { sigil_https.UpdateTransport, sigil_host.DigestNative, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let url: str = if channel == "dev" { UPDATE_DEV_URL } else { UPDATE_STABLE_URL }
+    let resp: sigil_https.FeedResponse = match sigil_https.update_feed(url, etag, BUILD_VERSION) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(update_fetch_error(e, false)),
+    }
+    match move resp {
+        .Missing => .Ok(.Current(.None)),
+        .NotModified => .Ok(.Unchanged),
+        .Body { body, etag: tag } => {
+            let key: str = match update_current_target() {
+                .Some(k) => k,
+                .None => return .Err("This platform does not support updates"),
+            }
+            let rel: UpdateRelease = match try select_update(body.view_of(), channel, BUILD_VERSION, key) {
+                .Ok(.Some(r)) => r,
+                .Ok(.None) => return .Ok(.Current(tag)),
+                .Err(_) => return .Err("invalid Sigil feed"),
+            }
+            if self_update_root().is_none() {
+                return .Ok(.New(.Available { version: rel.version.clone(), notes_url: rel.notes_url.clone(), published_at: rel.published_at.clone() }))
+            }
+            let skip: bool = match pending {
+                .Some(p) => match try semver.Version.parse(p) {
+                    .Ok(pv) => match try semver.Version.parse(rel.version) {
+                        .Ok(rv) => !(semver.Version.cmp_precedence(rv, pv) == std.Ordering.Greater),
+                        .Err(_) => false,
+                    },
+                    .Err(_) => false,
+                },
+                .None => false,
+            }
+            if skip {
+                return .Ok(.Unchanged)
+            }
+            let _sent_progress: Result<(), std.sync.SendError<UpdateEvent>> = events.send(.Downloading { id: id, version: rel.version.clone() })
+            let artifact: Vec<u8> = match sigil_https.download_artifact(rel.target.url, rel.target.size, BUILD_VERSION) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(update_fetch_error(e, true)),
+            }
+            match stage_update(artifact.view_of(), key, rel) {
+                .Ok(staged) => .Ok(.New(.Staged { version: rel.version.clone(), staged: staged })),
+                .Err(e) => .Err(e),
+            }
+        }
+    }
+}
+
+priv struct OwnedStage {
+    pub version: str
+    pub path: str
+    pub dir_id: std.sys.FileId
+    pub marker_path: str
+    pub marker_id: std.sys.FileId
+}
+
+// Canonical unique dir + its identity for a staged payload, or None.
+priv fn stage_identity(staged: str) -> Option<(str, std.sys.FileId)> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(cache) = profile_cache_dir() else { return .None }
+    let updates: str = std.path.join(cache, "updates")
+    let leaf: str = match std.path.file_name_view(staged) {
+        .Some(name) => if name == "Sigil.app" { "Sigil.app" } else { "sigil" }
+        .None => "sigil"
+    }
+    let canon: str = match install_staged_canon(staged, updates, leaf) {
+        .Ok(c) => c,
+        .Err(_) => return .None,
+    }
+    let .Some(unique) = parent_of(canon) else { return .None }
+    let dir_id: std.sys.FileId = match try std.sys.Fs.lstat(unique) {
+        .Ok(st) => match st.file_id() {
+            .Some(id) => id,
+            .None => return .None,
+        },
+        .Err(_) => return .None,
+    }
+    .Some((unique, dir_id))
+}
+
+// First-claim only: also mint an exclusive empty 0700 marker dir
+// inside the unique dir (outside the payload) and record its
+// identity. Revalidation never creates a marker.
+priv fn stage_capture(staged: str, version: str) -> Option<OwnedStage> needs { std.sys.Fs, std.sys.Env } {
+    let .Some((unique, dir_id)) = stage_identity(staged) else { return .None }
+    let .Some(marker) = install_temp_dir(unique, "stage-marker") else { return .None }
+    let .Ok(mst) = try std.sys.Fs.lstat(marker) else { return .None }
+    if !(mst.kind is std.sys.FileKind.Dir) || mst.mode & 63u16 != 0u16 {
+        return .None
+    }
+    let .Some(marker_id) = mst.file_id() else { return .None }
+    .Some(OwnedStage { version: version.clone(), path: staged.clone(), dir_id: dir_id, marker_path: marker, marker_id: marker_id })
+}
+
+// The claimed marker is still there, a real empty dir with no
+// group/other permissions and the recorded identity. Lstat only:
+// a symlink or replacement fails closed and is never followed.
+priv fn stage_marker_intact(stage: OwnedStage, unique: str) -> bool needs { std.sys.Fs } {
+    let .Some(parent) = parent_of(stage.marker_path) else { return false }
+    if parent != unique {
+        return false
+    }
+    let .Ok(st) = try std.sys.Fs.lstat(stage.marker_path) else { return false }
+    if !(st.kind is std.sys.FileKind.Dir) || st.mode & 63u16 != 0u16 || st.file_id() != .Some(stage.marker_id) {
+        return false
+    }
+    let .Ok(entries) = try std.sys.Fs.list(stage.marker_path) else { return false }
+    entries.is_empty()
+}
+
+priv fn stage_keep_pending(move owned: Vec<OwnedStage>, pending: Option<str>) -> Vec<OwnedStage> {
+    let kept: Vec<OwnedStage> = []
+    for stage in move owned {
+        if pending is .Some(p) && stage.version == p && kept.is_empty() {
+            kept.push(stage)
+        }
+    }
+    kept
+}
+
+// Forget every owned stage except the first pending-matching
+// one. Verified non-pending stages are removed under the
+// updates lock; unverified non-pending claims (shape or identity
+// mismatch, unavailable or replaced updates root) are forgotten
+// without deleting anything. A pending entry is retained even
+// when unverified and rechecked on the next retire. Unknown
+// siblings are never enumerated.
+priv fn retire_stages(move owned: Vec<OwnedStage>, pending: Option<str>) -> Vec<OwnedStage> needs { std.sys.Env, std.sys.Fs } {
+    if owned.is_empty() {
+        return owned
+    }
+    let .Some(cache) = profile_cache_dir() else { return stage_keep_pending(move owned, pending) }
+    let updates: str = std.path.join(cache, "updates")
+    let .Some(kind) = install_kind(updates) else { return stage_keep_pending(move owned, pending) }
+    if !(kind is .Dir) {
+        return stage_keep_pending(move owned, pending)
+    }
+    let .Some(lock_fd) = install_lock(updates) else { return stage_keep_pending(move owned, pending) }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let kept: Vec<OwnedStage> = []
+    let have_pending: bool = false
+    for stage in move owned {
+        if pending is .Some(p) && stage.version == p && !have_pending {
+            have_pending = true
+            kept.push(stage)
+            continue
+        }
+        let .Some((unique, fresh_id)) = stage_identity(stage.path) else { continue }
+        // Dir-id alone is not proof (inode ids are reused): the
+        // recorded empty marker under this same unique dir must
+        // also still be the exact original dir. Anything else is
+        // forgotten without deleting.
+        if fresh_id == stage.dir_id && stage_marker_intact(stage, unique) {
+            install_cleanup_tree(unique)
+        }
+    }
+    kept
+}
+
+priv fn update_fetch_loop(jobs: std.sync.Channel<UpdateCheck>, events: std.sync.Sink<UpdateEvent>) -> Vec<OwnedStage> needs { sigil_https.UpdateTransport, sigil_host.DigestNative, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let owned: Vec<OwnedStage> = []
+    loop {
+        let .Ok(job) = try jobs.recv() else { break }
+        let id: u64 = job.id
+        owned = retire_stages(move owned, job.pending)
+        let result: Result<UpdateOutcome, str> = update_fetch_run(id, job.channel, job.etag, job.pending, events)
+        let result: Result<UpdateOutcome, str> = match move result {
+            .Ok(.New(.Staged { version, staged })) => match stage_capture(staged, version) {
+                .Some(captured) => {
+                    owned.push(captured)
+                    .Ok(.New(.Staged { version: version, staged: staged }))
+                }
+                .None => .Err(stage_fail("invalid staged path")),
+            },
+            other => other,
+        }
+        match events.send(.Done { id: id, result: result }) {
+            .Ok(_) => {}
+            .Err(_) => break
+        }
+    }
+    owned
+}

@@ -1,0 +1,314 @@
+namespace runtime
+
+// Portal session behavior over a controllable fake PortalHost
+// (per-token poll outcomes) and, for edit flows, a real marked
+// TempDir profile. spec_shortcut/cmd/want come from bindings_tests.
+
+priv struct SessionPortalSeen {
+    pub requests: u64 = 0
+    pub finishes: Vec<(u64, bool)> = []
+    pub finish_ok: bool = true
+    pub statuses: Map<u64, u64> = Map.new<u64, u64>()
+    pub next_token: u64 = 100u64
+}
+
+priv layer FakeSessionPortal(move box: std.sync.Shared<std.sync.Mutex<SessionPortalSeen>>): PortalHost {
+    fn wayland() -> bool {
+        true
+    }
+    fn request(_host: u64, _bindings: [ActiveBinding]) -> Option<u64> {
+        std.sync.Shared.with_mutex<SessionPortalSeen, Option<u64>>(box, |mut s: SessionPortalSeen| {
+            s.requests += 1u64
+            let token: u64 = s.next_token
+            s.next_token += 1u64
+            .Some(token)
+        })
+    }
+    fn poll(token: u64) -> PortalStatus {
+        std.sync.Shared.with_mutex<SessionPortalSeen, PortalStatus>(box, |mut s: SessionPortalSeen| {
+            match s.statuses.lookup(token) {
+                .Some(0u64) => .Pending
+                .Some(2u64) => .Refused("portal denied")
+                _ => .Granted
+            }
+        })
+    }
+    fn finish(token: u64, accept: bool) -> bool {
+        std.sync.Shared.with_mutex<SessionPortalSeen, bool>(box, |mut s: SessionPortalSeen| {
+            s.finishes.push((token, accept))
+            s.finish_ok
+        })
+    }
+    fn shutdown() -> bool {
+        true
+    }
+}
+
+priv fn sp_setup() -> (std.sync.Shared<std.sync.Mutex<SessionPortalSeen>>, std.sync.Shared<std.sync.Mutex<SessionPortalSeen>>) {
+    let box: std.sync.Shared<std.sync.Mutex<SessionPortalSeen>> = std.sync.Shared.new_mutex<SessionPortalSeen>(SessionPortalSeen { finishes: [] })
+    let layer_box: std.sync.Shared<std.sync.Mutex<SessionPortalSeen>> = box.share()
+    (move box, move layer_box)
+}
+
+priv fn sp_requests(box: std.sync.Shared<std.sync.Mutex<SessionPortalSeen>>) -> u64 {
+    std.sync.Shared.with_mutex<SessionPortalSeen, u64>(box, |mut s: SessionPortalSeen| s.requests)
+}
+
+priv fn sp_refuse(box: std.sync.Shared<std.sync.Mutex<SessionPortalSeen>>, token: u64) {
+    let _done: () = std.sync.Shared.with_mutex<SessionPortalSeen, ()>(box, |mut s: SessionPortalSeen| {
+        s.statuses.insert(token, 2u64)
+    })
+}
+
+priv fn sp_set_finish_ok(box: std.sync.Shared<std.sync.Mutex<SessionPortalSeen>>, ok: bool) {
+    let _done: () = std.sync.Shared.with_mutex<SessionPortalSeen, ()>(box, |mut s: SessionPortalSeen| {
+        s.finish_ok = ok
+    })
+}
+
+priv fn sp_poll(mut s: Panel, move file: Option<sigil_store.ConfigFile>) -> PortalResult needs { PortalHost, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let result: PortalResult = s.portal_poll(file)
+    match move file {
+        .Some(f) => sigil_store.ConfigFile.release(move f)
+        .None => {}
+    }
+    result
+}
+
+priv fn sp_panel() -> Panel {
+    let s: Panel = Panel.new()
+    s.bindings.active = [
+        ActiveBinding { owner: .None, shortcut: spec_shortcut("alt+space"), id: 41u32 },
+        ActiveBinding { owner: cmd("clipboard", "history"), shortcut: spec_shortcut("cmd+alt+v"), id: 42u32 },
+    ]
+    s.bindings.next_id = 100u32
+    s.portal = .Some(PortalSession {})
+    s
+}
+
+priv fn sp_shortcut_of(s: Panel, plugin: str, command: str) -> Shortcut {
+    for a in s.bindings.active.view_of() {
+        match a.owner {
+            .Some(r) => {
+                if r.plugin == plugin && r.command == command {
+                    return a.shortcut
+                }
+            }
+            .None => {}
+        }
+    }
+    Shortcut { key: KeyCode.Escape }
+}
+
+priv fn sp_setup_panel(td: std.r#test.TempDir, cfg_text: str) -> (Panel, sigil_store.ConfigFile, str) needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.os.Libc } fails { std.sys.IoError, sigil_store.ConfigError } {
+    let home: str = std.r#test.TempDir.path(td)
+    std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+    std.sys.Env.Test.set("HOME", home)
+    let cfg_path: str = match profile_config_path() {
+        .Some(p) => p
+        .None => fail sigil_store.ConfigError.Refused { message: "no config path" }
+    }
+    let parent: str = match try std.path.parent(cfg_path) {
+        .Ok(p) => p
+        .Err(_) => fail sigil_store.ConfigError.Refused { message: "no config parent" }
+    }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.write_text(cfg_path, cfg_text)?
+    let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(cfg_path)?
+    let s: Panel = sp_panel()
+    s.preferences = .Some(Preferences.new(Config.load_from(cfg_path), [], "", SystemToggles {}))
+    (s, file, cfg_path)
+}
+
+test "portal lifecycle: promotion, refusal memory, token loss with pending retained, retry, drop" {
+    let (box, layer_box) = sp_setup()
+    defer std.sync.Shared.release_mutex(move box)
+    provide { FakeSessionPortal(move layer_box), std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let s: Panel = sp_panel()
+        let d_a: Vec<DesiredBinding> = [want(.None, "alt+space"), want(cmd("clipboard", "history"), "ctrl+shift+v")]
+        assert s.portal_reconcile(d_a.view_of()) == .Ok(())
+        assert s.portal_busy()
+        assert sp_requests(box) == 1u64
+        assert s.bindings.active[1].id == 42u32
+        sp_refuse(box, 100u64)
+        let denied: PortalResult = sp_poll(mut s, .None)
+        match denied {
+            .Failed { key, message } => {
+                assert key == ""
+                assert message == "portal denied"
+            }
+            _ => assert false
+        }
+        assert s.portal_busy() == false
+        assert s.bindings.active[1].id == 42u32
+        assert s.portal_reconcile(d_a.view_of()) == .Ok(())
+        assert sp_requests(box) == 1u64
+        let d_b: Vec<DesiredBinding> = [want(.None, "alt+space"), want(cmd("clipboard", "history"), "ctrl+c")]
+        assert s.portal_reconcile(d_b.view_of()) == .Ok(())
+        assert sp_requests(box) == 2u64
+        assert match sp_poll(mut s, .None) { .Installed => true, _ => false }
+        assert s.bindings.active[1].shortcut == spec_shortcut("ctrl+c")
+        assert s.bindings.active[1].id != 42u32
+        assert match sp_poll(mut s, .None) { .Idle => true, _ => false }
+        let d_c: Vec<DesiredBinding> = [want(.None, "alt+space"), want(cmd("clipboard", "history"), "ctrl+o")]
+        assert s.portal_reconcile(d_c.view_of()) == .Ok(())
+        assert sp_requests(box) == 3u64
+        sp_refuse(box, 101u64)
+        let lost: PortalResult = sp_poll(mut s, .None)
+        match lost {
+            .Failed { .. } => {}
+            _ => assert false
+        }
+        assert s.bindings.active.is_empty()
+        assert s.portal_busy()
+        assert match sp_poll(mut s, .None) { .Installed => true, _ => false }
+        assert s.bindings.active[1].shortcut == spec_shortcut("ctrl+o")
+        sp_refuse(box, 102u64)
+        match sp_poll(mut s, .None) {
+            .Failed { .. } => {}
+            _ => assert false
+        }
+        assert s.bindings.active.is_empty()
+        assert s.portal_reconcile(d_c.view_of()) == .Ok(())
+        assert s.portal_busy()
+        assert sp_requests(box) == 4u64
+        assert match sp_poll(mut s, .None) { .Installed => true, _ => false }
+        assert s.bindings.active.len() == 2u64
+        let dropped: Vec<DesiredBinding> = [want(.None, "alt+space")]
+        assert s.portal_reconcile(dropped.view_of()) == .Ok(())
+        assert s.bindings.active.len() == 1u64
+        assert s.bindings.active[0].owner.is_none()
+        assert s.portal_busy()
+        assert match sp_poll(mut s, .None) { .Installed => true, _ => false }
+        assert s.bindings.active.len() == 1u64
+        assert s.bindings.active[0].owner.is_none()
+    }
+}
+
+test "settings edit saves only after consent, survives same-set reload incl clear and first bind, cancels and goes stale" {
+    let (box, layer_box) = sp_setup()
+    defer std.sync.Shared.release_mutex(move box)
+    provide { FakeSessionPortal(move layer_box), std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-portal-edit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let seed: str = "[hotkeys]\n'clipboard.history'='cmd+alt+v'\n"
+        let (s, file, path) = sp_setup_panel(td, seed)?
+        defer sigil_store.ConfigFile.release(move file)
+        match s.portal_edit(file, "clipboard.history", "ctrl+shift+v") {
+            .Ok(.None) => {}
+            _ => assert false
+        }
+        assert disk_text(path) == seed
+        let cfg0: Config = Config.load_from(path)
+        let before: Vec<DesiredBinding> = cfg0.desired(shell_manifests_for(cfg0).view_of())
+        assert s.portal_reconcile(before.view_of()) == .Ok(())
+        assert s.portal_busy()
+        let saved: PortalResult = sp_poll(mut s, .Some(file.share()))
+        match saved {
+            .Saved(cfg) => assert cfg.hotkeys.lookup("clipboard.history") == .Some("ctrl+shift+v")
+            _ => assert false
+        }
+        assert disk_text(path).contains("ctrl+shift+v")
+        match s.portal_edit(file, "clipboard.history", "ctrl+c") {
+            .Ok(.None) => {}
+            _ => assert false
+        }
+        let cancel_token: u64 = match s.portal {
+            .Some(sess) => match sess.pending {
+                .Some(p) => p.offer.token,
+                .None => 0u64
+            }
+            .None => 0u64
+        }
+        s.portal_cancel_edit()
+        assert s.portal_busy() == false
+        let cancel_done: bool = std.sync.Shared.with_mutex<SessionPortalSeen, bool>(box, |mut seen: SessionPortalSeen| {
+            let found: bool = false
+            for f in seen.finishes.view_of() {
+                if f.0 == cancel_token && f.1 == false {
+                    found = true
+                }
+            }
+            found
+        })
+        assert cancel_done
+        assert disk_text(path).contains("ctrl+shift+v")
+        assert disk_text(path).contains("ctrl+c") == false
+        match s.portal_edit(file, "clipboard.history", "ctrl+o") {
+            .Ok(.None) => {}
+            _ => assert false
+        }
+        let external: str = "[hotkeys]\n'clipboard.history'='ctrl+c'\n"
+        std.sys.write_text(path, external)?
+        let stale: PortalResult = sp_poll(mut s, .Some(file.share()))
+        match stale {
+            .Failed { key, message } => {
+                assert key == "clipboard.history"
+                assert message == SHORTCUT_STALE
+            }
+            _ => assert false
+        }
+        assert disk_text(path) == external
+        assert sp_shortcut_of(s, "clipboard", "history") == spec_shortcut("ctrl+shift+v")
+        for trial in 0..2u64 {
+            let cfg_before: Config = Config.load_from(path)
+            let base: Vec<DesiredBinding> = cfg_before.desired(shell_manifests_for(cfg_before).view_of())
+            let key: str = if trial == 0u64 { "clipboard.history" } else { "emoji.pick" }
+            let spec: str = if trial == 0u64 { "" } else { "ctrl+e" }
+            match s.portal_edit(file, key, spec) {
+                .Ok(.None) => {}
+                _ => assert false
+            }
+            assert s.portal_reconcile(base.view_of()) == .Ok(())
+            let retained: bool = match s.portal {
+                .Some(sess) => match sess.pending {
+                    .Some(p) => p.edit.is_some(),
+                    .None => false
+                }
+                .None => false
+            }
+            assert retained
+            s.portal_cancel_edit()
+            assert s.portal_busy() == false
+        }
+    }
+}
+
+test "disabled owner bypasses consent and a lost grant finish reports SavedWithoutGrant" {
+    let (box, layer_box) = sp_setup()
+    defer std.sync.Shared.release_mutex(move box)
+    provide { FakeSessionPortal(move layer_box), std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-portal-disabled")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let seed: str = "[plugins.clipboard]\nenabled=false\n[hotkeys]\n'clipboard.history'='cmd+alt+v'\n"
+        let (s, file, path) = sp_setup_panel(td, seed)?
+        defer sigil_store.ConfigFile.release(move file)
+        match s.portal_edit(file, "clipboard.history", "ctrl+shift+v") {
+            .Ok(.Some(cfg)) => {
+                assert cfg.hotkeys.lookup("clipboard.history") == .Some("ctrl+shift+v")
+                assert cfg.enabled("clipboard") == false
+            }
+            _ => assert false
+        }
+        assert sp_requests(box) == 0u64
+        assert s.bindings.active.len() == 1u64
+        assert s.bindings.active[0].owner.is_none()
+        assert disk_text(path).contains("ctrl+shift+v")
+        let td2 = std.r#test.TempDir.with_prefix("sigil-portal-grantlost")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let (s2, file2, path2) = sp_setup_panel(td2, "[hotkeys]\n'clipboard.history'='cmd+alt+v'\n")?
+        defer sigil_store.ConfigFile.release(move file2)
+        match s2.portal_edit(file2, "clipboard.history", "ctrl+shift+v") {
+            .Ok(.None) => {}
+            _ => assert false
+        }
+        sp_set_finish_ok(box, false)
+        let polled: PortalResult = sp_poll(mut s2, .Some(file2.share()))
+        match polled {
+            .SavedWithoutGrant(cfg) => assert cfg.hotkeys.lookup("clipboard.history") == .Some("ctrl+shift+v")
+            _ => assert false
+        }
+        assert disk_text(path2).contains("ctrl+shift+v")
+        assert s2.bindings.active[1].id == 42u32
+    }
+}

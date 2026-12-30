@@ -1,0 +1,208 @@
+namespace runtime
+
+priv fn pv_ctx() -> PreviewContext {
+    PreviewContext {
+        streamer: true
+        frame: 7u64
+        selected: .Some(sigil_core.launcher.ItemRef.new("clipboard", "x"))
+        sensitive: true
+        preview_ready: true
+    }
+}
+
+priv fn pv_press() -> PreviewInput {
+    .OptionDown { alone: true, repeat: false }
+}
+
+test "fresh Option press arms; repeat, modifiers, and churn do not" {
+    let ctx: PreviewContext = pv_ctx()
+    let held: Option<PreviewHold> = preview_step(.None, pv_press(), ctx)
+    assert held == .Some(PreviewHold { frame: 7u64, item: sigil_core.launcher.ItemRef.new("clipboard", "x") })
+    assert preview_active(held, ctx)
+    assert preview_step(held.clone(), .OptionDown { alone: true, repeat: true }, ctx).is_none()
+    assert preview_step(held.clone(), pv_press(), ctx).is_none()
+    assert preview_step(.None, .OptionDown { alone: true, repeat: true }, ctx).is_none()
+    assert preview_step(.None, .OptionDown { alone: false, repeat: false }, ctx).is_none()
+    assert preview_step(.None, .OtherModifierDown, ctx).is_none()
+}
+
+test "ineligible contexts never arm" {
+    let base: PreviewContext = pv_ctx()
+    let off: PreviewContext = base.clone()
+    off.streamer = false
+    assert preview_step(.None, pv_press(), off).is_none()
+    let plain: PreviewContext = base.clone()
+    plain.sensitive = false
+    assert preview_step(.None, pv_press(), plain).is_none()
+    let unready: PreviewContext = base.clone()
+    unready.preview_ready = false
+    assert preview_step(.None, pv_press(), unready).is_none()
+    let none_selected: PreviewContext = base.clone()
+    none_selected.selected = .None
+    assert preview_step(.None, pv_press(), none_selected).is_none()
+}
+
+test "release other key and focus loss cancel and never rearm without a press" {
+    let ctx: PreviewContext = pv_ctx()
+    let held: Option<PreviewHold> = preview_step(.None, pv_press(), ctx)
+    assert preview_step(held.clone(), .OptionUp, ctx).is_none()
+    assert preview_step(held.clone(), .OtherKey, ctx).is_none()
+    assert preview_step(held.clone(), .OtherModifierDown, ctx).is_none()
+    assert preview_step(held.clone(), .FocusLost, ctx).is_none()
+    let cancelled: Option<PreviewHold> = preview_step(held.clone(), .FocusLost, ctx)
+    assert preview_step(cancelled.clone(), .PassiveMove, ctx).is_none()
+    assert preview_step(cancelled.clone(), .ContextChanged, ctx).is_none()
+    assert preview_step(cancelled.clone(), .Wheel { inside: true }, ctx).is_none()
+    let rearmed: Option<PreviewHold> = preview_step(cancelled.clone(), pv_press(), ctx)
+    assert rearmed == held
+}
+
+test "identity or eligibility drift cancels even on passive input" {
+    let ctx: PreviewContext = pv_ctx()
+    let held: Option<PreviewHold> = preview_step(.None, pv_press(), ctx)
+    let other_item: PreviewContext = ctx.clone()
+    other_item.selected = .Some(sigil_core.launcher.ItemRef.new("clipboard", "y"))
+    assert preview_step(held.clone(), .PassiveMove, other_item).is_none()
+    assert !preview_active(held, other_item)
+    let other_frame: PreviewContext = ctx.clone()
+    other_frame.frame = 8u64
+    assert preview_step(held.clone(), .ContextChanged, other_frame).is_none()
+    assert !preview_active(held, other_frame)
+    let mode_off: PreviewContext = ctx.clone()
+    mode_off.streamer = false
+    assert preview_step(held.clone(), .ContextChanged, mode_off).is_none()
+    let lost_ready: PreviewContext = ctx.clone()
+    lost_ready.preview_ready = false
+    assert preview_step(held.clone(), .Wheel { inside: true }, lost_ready).is_none()
+}
+
+test "inside wheel and passive move keep the hold; any pointer press cancels" {
+    let ctx: PreviewContext = pv_ctx()
+    let held: Option<PreviewHold> = preview_step(.None, pv_press(), ctx)
+    assert preview_step(held.clone(), .PointerPress, ctx).is_none()
+    assert preview_step(held.clone(), .Wheel { inside: true }, ctx) == held
+    assert preview_step(held.clone(), .Wheel { inside: false }, ctx).is_none()
+    assert preview_step(held.clone(), .PassiveMove, ctx) == held
+}
+
+priv fn pv_detail() -> sigil_core.launcher.Detail {
+    let sensitive_row: sigil_core.launcher.Metadata = sigil_core.launcher.Metadata.new("Filename", "private-name.png")
+    sensitive_row.sensitive = true
+    sigil_core.launcher.Detail {
+        markdown: "secret body"
+        image: .Some(.Bytes { id: 9u64, data: [1u8, 2u8, 3u8] })
+        metadata: [
+            sigil_core.launcher.Metadata.new("Time", "Yesterday"),
+            sensitive_row,
+        ]
+    }
+}
+
+test "hidden detail suppresses markdown and masks sensitive metadata only" {
+    let detail: sigil_core.launcher.Detail = pv_detail()
+    let view: DetailView = detail_view(detail, DetailMask { streamer: true, revealed: false })
+    assert view.hidden
+    assert view.markdown == "Hidden in streamer mode"
+    assert view.metadata.len() == 2u64
+    assert view.metadata[0] == sigil_core.launcher.Metadata.new("Time", "Yesterday")
+    assert view.metadata[1].key == "Filename"
+    assert view.metadata[1].value == "••••••"
+    assert view.metadata[1].sensitive
+    assert detail.markdown == "secret body"
+    assert detail.image == .Some(.Bytes { id: 9u64, data: [1u8, 2u8, 3u8] })
+}
+
+test "revealed or unstreamered detail passes through with image untouched" {
+    let detail: sigil_core.launcher.Detail = pv_detail()
+    let revealed: DetailView = detail_view(detail, DetailMask { streamer: true, revealed: true })
+    assert !revealed.hidden
+    assert revealed.markdown == "secret body"
+    assert revealed.metadata[1].value == "private-name.png"
+    assert revealed.metadata[1].sensitive
+    let plain: DetailView = detail_view(detail, DetailMask { streamer: false, revealed: false })
+    assert !plain.hidden
+    assert plain.markdown == "secret body"
+    assert plain.metadata[1].value == "private-name.png"
+    assert detail.image == .Some(.Bytes { id: 9u64, data: [1u8, 2u8, 3u8] })
+}
+
+
+// Handle-level Alt transition via Msg.PreviewInput snapshots.
+
+priv fn pv_install(mut nav: Panel) -> bool {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    match nav_host(mut reg, "clipboard") {
+        .Some(clip) => {
+            if !nav.push_view(clip, "History", "Search", "", nav_list_screen([
+                nav_sensitive_item("clipboard", "s", "Secret"),
+                nav_item("clipboard", "p", "Plain"),
+            ]), false) {
+                return false
+            }
+            let fid: u64 = nav.frames[0].id
+            nav.set_preview(fid, sigil_core.launcher.ItemRef.new("clipboard", "s"), pv_detail())
+        }
+        .None => false
+    }
+}
+
+priv fn pv_panel() -> Panel {
+    let nav: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    assert pv_install(mut nav)
+    nav
+}
+
+priv fn pv_held(s: Panel) -> bool {
+    match panel_top(s) {
+        .Some(i) => s.frames[i].hold.is_some()
+        .None => false
+    }
+}
+
+priv fn pv_alt(mut nav: Panel) {
+    handle(mut nav, .PreviewInput(.Mods(ui.Mods { opt: true })))
+}
+
+priv fn pv_release(mut nav: Panel) {
+    handle(mut nav, .PreviewInput(.Mods(ui.Mods {})))
+}
+
+test "Alt arms only from a known release; cancels and repeats do not rearm" {
+    let nav: Panel = pv_panel()
+    pv_alt(mut nav)
+    assert !pv_held(nav)
+    pv_release(mut nav)
+    pv_alt(mut nav)
+    assert pv_held(nav)
+    match nav.preview_view() {
+        .Some(v) => assert v.markdown == "secret body"
+        .None => assert false
+    }
+    handle(mut nav, .PreviewInput(.Observed(true)))
+    assert !pv_held(nav)
+    pv_alt(mut nav)
+    assert !pv_held(nav)
+    handle(mut nav, .PreviewInput(.Reset))
+    assert nav.preview_alt_prev.is_none()
+    handle(mut nav, .PreviewInput(.Observed(false)))
+    pv_alt(mut nav)
+    assert pv_held(nav)
+}
+
+test "Blur and reopen reset prev; held Alt needs new observed evidence" {
+    let nav: Panel = pv_panel()
+    handle(mut nav, .PreviewInput(.Observed(false)))
+    pv_alt(mut nav)
+    assert pv_held(nav)
+    handle(mut nav, .Blur)
+    assert nav.preview_alt_prev.is_none()
+    assert !pv_held(nav)
+    handle(mut nav, .Open)
+    assert nav.preview_alt_prev.is_none()
+    assert pv_install(mut nav)
+    pv_alt(mut nav)
+    assert !pv_held(nav)
+    handle(mut nav, .PreviewInput(.Observed(false)))
+    pv_alt(mut nav)
+    assert pv_held(nav)
+}

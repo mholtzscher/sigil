@@ -1,0 +1,135 @@
+namespace runtime
+
+pub struct GitHubInstance {
+    pub session: Option<sigil_github.Session> = .None
+    pub sync: Option<sigil_github.Sync> = .None
+    pub pending: u64 = 0u64
+    pub cancel_pending: bool = false
+    pub credential: CredentialVault = .Missing
+    pub read_outstanding: bool = false
+}
+
+pub fn GitHubInstance.new() -> GitHubInstance {
+    GitHubInstance {}
+}
+
+// Apply one GithubLoaded receipt: only the exact session host
+// takes it (a stale host changes nothing). A snapshot becomes
+// Ready, its absence Loading; recent opens ride along. The bound
+// GitHub frame refreshes in place when one is showing.
+priv fn apply_github_loaded(mut s: Panel, move host: sigil_core.launcher.Host, move snapshot: Option<sigil_github.Snapshot>, move recent: Vec<str>) -> bool  {
+    let current: bool = match s.plugins.github.session {
+        .Some(sess) => sess.host == host,
+        .None => false
+    }
+    if !current {
+        return false
+    }
+    let state: sigil_github.State = match move snapshot {
+        .Some(snap) => .Ready { snapshot: snap, error: .None }
+        .None => .Loading
+    }
+    s.plugins.github.session = .Some(sigil_github.Session { host: host, state: state, recent: recent })
+    refresh_github(mut s)
+}
+
+priv fn note_github_failed(mut s: Panel) {
+    set_prefs_error(mut s, "github", "Could not update the GitHub plugin")
+}
+
+// Authoritative vault token for precedence: Stored only. Callers
+// pass this to github_configure/token_value so the vault account
+// (github.token) overrides TOML; env is never consulted for GitHub.
+pub fn Panel.github_vault_token(p: Panel) -> Option<str> {
+    match p.plugins.github.credential {
+        .Stored(r) => .Some(std.Redacted.expose(r).to_owned())
+        _ => .None
+    }
+}
+
+// The precedence check is settled when a stored value exists, or
+// when no credential reply is outstanding (answered, refused, or
+// never queued). While a read is outstanding with nothing stored,
+// the GitHub token runtime stays gated.
+pub fn Panel.github_token_ready(p: Panel) -> bool {
+    match p.plugins.github.credential {
+        .Stored(_) => true
+        _ => !p.plugins.github.read_outstanding && !p.credential_reads_pending.contains(.Github)
+    }
+}
+
+priv fn configure_github(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, cfg: Config) needs { ui.WindowHost } {
+    // Reconcile the authenticated runtime first: a credential,
+    // org, or interval change restarts the worker registration
+    // even when the enabled bit is unchanged (the old session is
+    // retired by the restart send); every other case keeps the
+    // plain enabled-bit request path.
+    let github_enabled: bool = cfg.enabled("github")
+    // Vault precedence: the stored github.token overrides TOML via
+    // token_value, and while its read is outstanding with nothing
+    // stored only the token runtime stays gated (sync stays as-is,
+    // typically None), so no plaintext fallback is fetched ahead
+    // of the answer. Registration/hotkeys are never gated, and a
+    // disabled provider always retires immediately above/below.
+    let gated: bool = github_enabled && !s.github_token_ready()
+    let runtime_changed: bool = if gated { false } else { github_configure(mut s, cfg, s.github_vault_token()) }
+    if runtime_changed && github_enabled {
+        send_provider(mut s, mut r, sink, .Github, true, true)
+    } else {
+        request_provider(mut s, mut r, sink, .Github, github_enabled)
+    }
+}
+
+priv fn start_github(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, request_sink: std.sync.Sink<WorkerRequest>, config: Config) needs { ui.WindowHost } {
+    let github_enabled_boot: bool = Config.enabled(config, "github")
+    // Token runtime gated until the read answers (sync stays
+    // None meanwhile); registration/hotkey enable immediately.
+    if !github_enabled_boot || panel.github_token_ready() {
+        let _github_configured: bool = github_configure(mut panel, config, panel.github_vault_token())
+    }
+    request_provider(mut panel, mut r, request_sink, .Github, github_enabled_boot)
+}
+
+priv fn github_drain(mut panel: Panel, request_sink: std.sync.Sink<WorkerRequest>, github_job_sink: std.sync.Sink<sigil_github.GitHubJob>, github_completions: std.sync.Channel<sigil_github.GitHubCompletion>, gh_now: u64) -> bool {
+    let changed = false
+    // Drain GitHub completions once per turn. Pump first while
+    // still Fetching so a timer slot that elapsed mid-fetch
+    // is consumed (advanced) before finish drops to Idle,
+    // instead of firing a second fetch at once.
+    let gh_busy_expired: bool = match panel.plugins.github.sync {
+        .Some(sync) => sync.phase is .Fetching && sync.next_ns > 0u64 && gh_now >= sync.next_ns
+        .None => false
+    }
+    if gh_busy_expired {
+        let _advanced: bool = github_pump(mut panel, request_sink, github_job_sink, gh_now)
+    }
+    let gh_draining: bool = true
+    while gh_draining {
+        match github_completions.try_recv() {
+            .Ok(completion) => {
+                if github_finish(mut panel, request_sink, move completion) {
+                    changed = true
+                }
+            }
+            .Err(_) => {
+                gh_draining = false
+            }
+        }
+    }
+
+    changed
+}
+
+priv fn github_frame_opened(mut panel: Panel, frame_before: u64) needs { std.sys.Clock } {
+    // A GitHub frame pushed this turn (root hit, hotkey
+    // replay, or settings ack) wants a refresh when due.
+    if panel.next_frame_id != frame_before {
+        let gh_new: bool = match panel.active() {
+            .Some(frame) => frame.plugin_view.github_command.is_some()
+            .None => false
+        }
+        if gh_new {
+            let _wanted: bool = github_want(mut panel, false, wall_secs())
+        }
+    }
+}

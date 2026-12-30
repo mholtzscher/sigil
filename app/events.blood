@@ -1,0 +1,477 @@
+namespace runtime
+
+/// Shell action boundary: core never hides. Open and Reveal dismiss
+/// here, before the executor runs the effect from the one pending
+/// activation slot; other runs stay visible for the executor.
+priv fn activate(mut s: Panel, move act: sigil_core.launcher.Activation) {
+    if !plugin_activation_ok(s, act) {
+        return
+    }
+    advance_action_generation(mut s)
+    let run = act.run()
+    let (dismiss, edit_input): (bool, bool) = match move run {
+        .Effect(.Open(_)) => (true, false)
+        .Effect(.OpenUrl(_)) => (true, false)
+        .Effect(.Reveal(_)) => (true, false)
+        .Effect(.EditInput) => (false, true)
+        _ => (false, false)
+    }
+    match panel_top(s) {
+        .Some(i) => {
+            act.origin = .Some(s.frames[i].host.clone())
+            act.frame = s.frames[i].id
+        }
+        .None => {}
+    }
+    if edit_input && editor_can_open(s) {
+        match panel_top(s) {
+            .Some(i) => {
+                s.frames[i].query_mode = .Editor
+            }
+            .None => {}
+        }
+        let _ = s.launcher.close_actions()
+        return
+    }
+    s.pending_activation = .Some(act)
+    if dismiss {
+        hide_panel(mut s)
+    } else {
+        let _ = s.launcher.close_actions()
+    }
+}
+
+/// Primary activations collect validated inline values into
+/// Activation.args (never logged or recorded); a validation failure
+/// blocks the handoff and leaves the error pill focused. Secondary
+/// activations bypass collection entirely.
+priv fn submit_activation(mut s: Panel, move act: sigil_core.launcher.Activation) {
+    if calendar_opens_picker(s, act) {
+        advance_action_generation(mut s)
+        calendar_open_picker(mut s)
+        return
+    }
+    if !s.frames.is_empty() {
+        activate(mut s, move act)
+    } else if act.action_index == 0 {
+        match s.inline_args.take() {
+            .Some(values) => {
+                act.args = values
+                activate(mut s, move act)
+            }
+            .None => {
+                let _ = s.launcher.close_actions()
+            }
+        }
+    } else {
+        activate(mut s, move act)
+    }
+}
+
+// The one celebration request, shared by the hotkey route and the
+// launcher-root dispatch: latest wins until the UI pump takes it.
+// Supersedes any queued activation and any deferred provider global
+// (its ticket is cleared, so a later startup ack can never replay
+// and open a provider over the effect), dismisses a visible
+// launcher before staging the request, and bypasses a hidden one.
+// Generation advances are the caller's: route_global advances once
+// for the hotkey, and activate already advanced for a launcher row.
+priv fn request_celebration(mut s: Panel, kind: CelebrationKind) {
+    s.pending_activation = .None
+    s.plugins.provider_global_pending = .None
+    if s.launcher.visible() {
+        hide_panel(mut s)
+    }
+    s.celebration_request = .Some(kind)
+}
+
+/// Root dispatch for a celebration command row only: the exact
+/// sigil/command/<cmd.command> OpenCommand on its command row at a
+/// clean root (origin unset, frame 0), for a real celebration kind.
+/// Live dispatch calls this from its .Effect(.OpenCommand(cmd)) arm
+/// after take_activation and recording, so no generation advance
+/// happens here: activate already advanced for the row.
+priv fn celebration_root(mut s: Panel, a: sigil_core.launcher.Activation, cmd: sigil_core.launcher.CommandRef) -> bool {
+    if !s.launcher.visible() || !s.frames.is_empty() || a.origin.is_some() || a.frame != 0u64 {
+        return false
+    }
+    if a.hit.item.id.plugin != "sigil" || a.hit.item.id.key != "command/${cmd.command}" {
+        return false
+    }
+    let .Some(kind) = CelebrationKind.from_command(cmd) else { return false }
+    request_celebration(mut s, kind)
+    true
+}
+
+// Route a delivered global hotkey id at handling time: resolve the
+// live binding now (stale or replaced ids never route), menu Show and
+// Reopen open like .Open and never toggle, the sigil/settings command
+// and menu Settings queue OpenSettings, a sigil celebration command
+// stages a celebration request (dismissing a visible launcher), and
+// menu Quit/Reveal queue the raw id for the live runner. Other
+// commands do not route here; provider hotkeys are handled before
+// this point. The main binding toggles synchronously, in this call
+// stack.
+priv fn route_global(mut s: Panel, id: u32) {
+    match menu_action(id) {
+        .Some(.Show) => open_panel(mut s)
+        .Some(.Reopen) => open_panel(mut s)
+        .Some(.OpenSettings) => {
+            advance_action_generation(mut s)
+            s.desktop_requests.push(DesktopRequest.OpenSettings)
+        }
+        .Some(.Quit) => {
+            advance_action_generation(mut s)
+            s.desktop_requests.push(DesktopRequest.Global(id))
+        }
+        .Some(.Reveal) => {
+            advance_action_generation(mut s)
+            s.desktop_requests.push(DesktopRequest.Global(id))
+        }
+        .None => {
+            let .Some(active) = s.bindings.binding_for_id(id) else { return }
+            match active.owner {
+                .None => toggle_panel(mut s)
+                .Some(cmd) => {
+                    if cmd.plugin == "sigil" && cmd.command == "settings" {
+                        advance_action_generation(mut s)
+                        s.desktop_requests.push(DesktopRequest.OpenSettings)
+                    } else {
+                        match CelebrationKind.from_command(cmd) {
+                            .Some(kind) => {
+                                advance_action_generation(mut s)
+                                request_celebration(mut s, kind)
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_query(mut s: Panel, text: str) -> bool {
+    if s.frames.is_empty() {
+        let .Some(req) = s.launcher.set_query(text) else { return false }
+        s.pending = .Some(req)
+        s.hud = .None
+        s.plugins.calendar.interacted = true
+    } else {
+        let .Some(i) = panel_top(s) else { return false }
+        let multi = s.frames[i].multiline
+        if multi && text.len() > MAX_QUERY_BYTES { return false }
+        if multi && text.contains("\r") {
+            s.launcher.set_view_query(text.replace("\r\n", "\n").replace("\r", "\n"))
+        } else {
+            s.launcher.set_view_query(text)
+        }
+        if !(s.frames[i].query_mode is .Editor) {
+            s.frames[i].query_mode = query_presentation(multi, text, .Edited)
+        }
+        panel_mask_context(mut s, false)
+    }
+    s.results_scroll = .None
+    s.pending_activation = .None
+    true
+}
+
+priv fn handle(mut s: Panel, move msg: Msg) {
+    if !(msg is .Poll) && !(msg is .PreviewInput(_)) {
+        match panel_top(s) {
+            .Some(i) => s.frames[i].hold = .None
+            .None => {}
+        }
+    }
+    if calendar_interaction(s, msg) {
+        s.plugins.calendar.interacted = true
+    }
+    match move msg {
+        .Toggle => {
+            toggle_panel(mut s)
+        }
+        .Open => {
+            open_panel(mut s)
+        }
+        .Edit(text) => { let _ = apply_query(mut s, text) }
+        .QueryMask(change) => {
+            let .Some(frame) = s.active() else { return }
+            if frame.query_protected { apply_query_change(mut s, move change) }
+        }
+        .Up => {
+            if s.launcher.menu_open() { s.actions_scroll = .None } else if !s.inline_args.dropdown_open() { s.results_scroll = .None }
+            if !s.frames.is_empty() {
+                let _ = s.move_active(.Up)
+            } else if s.launcher.menu_open() {
+                s.launcher.move_up()
+            } else if s.inline_args.dropdown_open() {
+                s.inline_args.dropdown_up()
+            } else {
+                s.launcher.move_up()
+                sync_args(mut s)
+            }
+        }
+        .Down => {
+            if s.launcher.menu_open() { s.actions_scroll = .None } else if !s.inline_args.dropdown_open() { s.results_scroll = .None }
+            if !s.frames.is_empty() {
+                let _ = s.move_active(.Down)
+            } else if s.launcher.menu_open() {
+                s.launcher.move_down()
+            } else if s.inline_args.dropdown_open() {
+                s.inline_args.dropdown_down()
+            } else {
+                s.launcher.move_down()
+                sync_args(mut s)
+            }
+        }
+        .Accept => {
+            if !s.launcher.menu_open() && s.inline_args.dropdown_open() {
+                let _ = s.inline_args.dropdown_select()
+            } else {
+                let act = s.launcher.accept()
+                if act is .Some(a) {
+                    submit_activation(mut s, move a)
+                }
+            }
+        }
+        .ScrollResults(y) => if !s.launcher.menu_open() { s.results_scroll = .Some(y) }
+        .ScrollActions(y) => if s.launcher.menu_open() { s.actions_scroll = .Some(y) }
+        .ToggleActions => {
+            s.actions_scroll = .None
+            if s.launcher.toggle_actions() {
+                let _ = s.inline_args.dropdown_cancel()
+            }
+        }
+        .Shortcut(text) => {
+            let act = s.launcher.shortcut(text)
+            if act is .Some(a) {
+                submit_activation(mut s, move a)
+            }
+        }
+        .Escape => {
+            if s.launcher.close_actions() {
+                } else if s.inline_args.escape() {
+            } else if editor_close_on_escape(mut s) {
+            } else if !s.frames.is_empty() {
+                match s.pop_view() {
+                    .Some(req) => s.pending = .Some(req)
+                    .None => {}
+                }
+            } else {
+                if s.launcher.visible() {
+                    advance_action_generation(mut s)
+                }
+                hide_panel(mut s)
+            }
+        }
+        .Blur => {
+            if s.launcher.visible() {
+                advance_action_generation(mut s)
+            }
+            hide_panel(mut s)
+        }
+        .PreviewInput(snap) => {
+            let input: Option<PreviewInput> = match snap {
+                .Mods(mods) => {
+                    let alone: bool = mods.opt && !mods.cmd && !mods.ctrl && !mods.shift
+                    let prev: Option<bool> = s.preview_alt_prev
+                    s.preview_alt_prev = .Some(mods.opt)
+                    if alone && prev == .Some(false) {
+                        .Some(.OptionDown { alone: true, repeat: false })
+                    } else if mods.opt && !alone {
+                        .Some(.OtherModifierDown)
+                    } else if mods.opt {
+                        match panel_top(s) {
+                            .Some(i) => if s.frames[i].hold.is_some() { .Some(.PassiveMove) } else { .None }
+                            .None => .None
+                        }
+                    } else {
+                        .Some(.OptionUp)
+                    }
+                }
+                .Observed(opt) => {
+                    s.preview_alt_prev = .Some(opt)
+                    .Some(.OtherKey)
+                }
+                .Reset => {
+                    s.preview_alt_prev = .None
+                    .Some(.FocusLost)
+                }
+            }
+            match input {
+                .Some(i) => { let _shown: bool = s.preview_input(i) }
+                .None => {}
+            }
+        }
+        .Poll => {}
+        .Quit => {
+            if s.launcher.visible() {
+                advance_action_generation(mut s)
+            }
+            hide_panel(mut s)
+        }
+        .Pick(index) => {
+            let act = s.launcher.pick(index)
+            if act is .Some(a) {
+                if s.frames.is_empty() {
+                    sync_args(mut s)
+                }
+                submit_activation(mut s, move a)
+            }
+        }
+        .PickAction(index) => {
+            let act = s.launcher.pick_action(index)
+            if act is .Some(a) {
+                submit_activation(mut s, move a)
+            }
+        }
+        .Inline(command) => {
+            handle_inline(mut s, move command)
+        }
+        .QueryEdit(command) => {
+            if command is .Change(change) {
+                if change.op is .Select { drop_queued_paste(mut s, .Query, change) }
+            }
+            handle_query_editor(mut s, move command)
+        }
+        .Form(frame_id, epoch, command) => {
+            if command is .Change(index, change) {
+                if change.op is .Select { drop_queued_paste(mut s, .Form { index: index, epoch: epoch }, change) }
+            }
+            let menu_blocked: bool = match command {
+                .Undo(_) | .Redo(_) => s.launcher.menu_open(),
+                _ => false
+            }
+            if !menu_blocked {
+                handle_form(mut s, frame_id, epoch, move command)
+            }
+        }
+        .RequestPaste(target, edit) => s.desktop_requests.push(.Paste(target, move edit))
+        .RequestEditorCopy(target, edit, cut) => if !s.launcher.menu_open() { s.desktop_requests.push(.EditorCopy { target: target, edit: move edit, cut: cut }) }
+        .OpenSettings => {
+            advance_action_generation(mut s)
+            s.desktop_requests.push(DesktopRequest.OpenSettings)
+        }
+        .CloseSettings => {
+            s.desktop_requests.push(DesktopRequest.CloseSettings)
+        }
+        .Global(id) => {
+            route_global(mut s, id)
+        }
+        .Settings(sm) => {
+            let page_change: bool = sm is .Page(_)
+            let taken = std.mem.replace(mut s.preferences, .None)
+            match move taken {
+                .Some(prefs) => {
+                    match Preferences.handle(mut prefs, sm) {
+                        .Some(edit) => s.desktop_requests.push(DesktopRequest.Edit(edit))
+                        .None => {}
+                    }
+                    s.preferences = .Some(prefs)
+                }
+                .None => {}
+            }
+            if page_change {
+                s.credential_close()
+            }
+        }
+        .Credential(cm) => {
+            handle_credential(mut s, move cm)
+        }
+        .Reminder(action) => {
+            s.plugins.calendar.reminder_action = .Some(move action)
+        }
+    }
+}
+
+priv fn receive(mut s: Panel, generation: u64, move hits: Vec<sigil_core.launcher.Hit>) {
+    if !s.frames.is_empty() {
+        return
+    }
+    let current_gen: u64 = s.launcher.generation()
+    let tab_pending: bool = s.launcher.focus_args_pending()
+    // Stale/hidden: no calendar work. Rows ride along only when any.
+    if generation != current_gen {
+        if !s.launcher.visible() {
+            s.pending = .None
+            s.place_pending = false
+        }
+        return
+    }
+    if !s.launcher.visible() {
+        s.pending = .None
+        s.place_pending = false
+        return
+    }
+    // Fresh diagnostics ride at the end of every current reply: read
+    // from the panel here, after the stale/hidden guards above, so a
+    // superseded reply can never resurrect older config errors.
+    hits.append_move(s.config_errors.clone())
+    let act = apply_calendar_rows(mut s, generation, move hits)
+    sync_args(mut s)
+    match move act {
+        .Some(a) => submit_activation(mut s, move a)
+        .None => {
+            if tab_pending && s.launcher.visible() {
+                if s.inline_args.field_count() > 0 {
+                    let _ = s.inline_args.focus_field(0u64)
+                }
+            } else if !s.launcher.visible() {
+                s.pending = .None
+                s.place_pending = false
+            }
+        }
+    }
+}
+
+// Panel show/hide/open/toggle lifecycle for launcher events.
+
+priv fn hide_panel(mut s: Panel) {
+    s.preview_alt_prev = .None
+    s.results_scroll = .None
+    for i in 0..s.frames.len() {
+        wipe_frame_script(mut s.frames[i])
+        wipe_frame_message_flow(mut s.frames[i])
+    }
+    s.frames.clear()
+    s.launcher.hide()
+    s.pending = .None
+    s.place_pending = false
+    s.refocus_pending = false
+    s.hud = .None
+    s.toast_placed = false
+    s.inline_args.clear()
+}
+
+priv fn show_panel(mut s: Panel) {
+    let req = s.launcher.show()
+    if req is .Some(r) {
+        s.pending = .Some(r)
+        s.place_pending = true
+        s.error = .None
+        s.hud = .None
+        s.toast_placed = false
+        s.plugins.calendar.interacted = s.streamer
+    }
+}
+
+priv fn toggle_panel(mut s: Panel) {
+    advance_action_generation(mut s)
+    if s.launcher.visible() {
+        hide_panel(mut s)
+    } else {
+        show_panel(mut s)
+    }
+}
+
+priv fn open_panel(mut s: Panel) {
+    s.preview_alt_prev = .None
+    advance_action_generation(mut s)
+    if s.launcher.visible() {
+        s.hud = .None
+        s.toast_placed = false
+        s.refocus_pending = true
+    } else {
+        show_panel(mut s)
+    }
+}

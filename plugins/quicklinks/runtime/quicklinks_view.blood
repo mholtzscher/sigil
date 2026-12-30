@@ -1,0 +1,250 @@
+namespace runtime
+
+// Quicklinks views on Panel frames: Manage list, editor, delete
+// confirm, and argument forms. The frame's Form layout is the only
+// owner of field values; QuicklinkView carries just the routing
+// state (revision/id/origin or parsed template) a later submit
+// needs. The installed session lives on Panel as prepared
+// QuicklinksUi (see below); quicklink_action still borrows its
+// session from the caller, who moves the UI out briefly.
+
+pub enum QuicklinkView {
+    Manage
+    Editor { revision: u64, id: Option<sigil_quicklinks.LinkId>, origin: sigil_quicklinks.Origin }
+    Delete { revision: u64, id: sigil_quicklinks.LinkId }
+    Arguments { revision: u64, template: sigil_quicklinks.Template }
+}
+
+pub struct QuicklinkOpen {
+    pub template: sigil_quicklinks.Template
+    pub args: Vec<str>
+}
+
+// Installed Quicklinks UI: the live session plus its Manage
+// projection prepared once per catalog snapshot. Only
+// prepare_quicklinks builds it (the clock site); open/refresh
+// read the prepared screen directly and never re-parse.
+pub struct QuicklinksUi {
+    pub session: QuicklinksSession
+    pub manage: sigil_quicklinks.Manage
+}
+
+priv fn prepare_quicklinks(move session: QuicklinksSession) -> QuicklinksUi needs { std.sys.Clock } {
+    let manage: sigil_quicklinks.Manage = session.catalog.prepare_manage()
+    QuicklinksUi { session: session, manage: manage }
+}
+
+// Binds the exact session host/revision stamped on an accepted
+// root reply (generation matches, visible, no frames open).
+// An accepted reply with a missing or conflicting stamp, or
+// with a registration still pending, clears the prior binding
+// so stale rows from an earlier batch can never run under it;
+// only a rejected reply (generation mismatch, hidden, framed)
+// leaves the previous binding untouched.
+priv fn bind_quicklinks_root(mut s: Panel, move stamp: Option<(sigil_core.launcher.Host, u64)>, generation: u64) {
+    if generation != s.launcher.generation() || !s.launcher.visible() || !s.frames.is_empty() {
+        return
+    }
+    let bound: bool = false
+    let mut_host: Option<sigil_core.launcher.Host> = .None
+    match stamp {
+        .Some((host, revision)) => {
+            match s.plugins.quicklinks.ui {
+                .Some(ui) => {
+                    if s.plugins.quicklinks.pending == 0u64 && ui.session.host == host && ui.session.catalog.revision == revision {
+                        bound = true
+                        mut_host = .Some(host)
+                    }
+                }
+                .None => {}
+            }
+            if bound {
+                match mut_host {
+                    .Some(h) => s.plugins.quicklinks.root = .Some((h, revision))
+                    .None => {}
+                }
+                return
+            }
+        }
+        .None => {}
+    }
+    s.plugins.quicklinks.root = .None
+}
+
+priv fn qlv_hud(mut s: Panel, message: str) {
+    feedback(mut s, message, false, std.perf.now_ns())
+}
+
+priv fn qlv_push(mut s: Panel, host: sigil_core.launcher.Host, title: str, placeholder: str, move screen: sigil_core.launcher.Screen, move view: QuicklinkView) -> bool {
+    if !s.push_view(host, title, placeholder, "", move screen, false) {
+        return false
+    }
+    let .Some(idx) = panel_top(s) else { return false }
+    s.frames[idx].plugin_view.quicklink = .Some(move view)
+    true
+}
+
+/// Fresh visible clean-root entry: "create" pushes the editor,
+/// "manage" pushes the Manage list. Anything else is untouched.
+priv fn open_quicklinks(mut s: Panel, command: str) -> bool {
+    if !s.launcher.visible() || !s.frames.is_empty() {
+        return false
+    }
+    if s.plugins.quicklinks.ui is .Some(ui) {
+        if sigil_core.launcher.Host.plugin(ui.session.host) != sigil_quicklinks.ID {
+            return false
+        }
+        match command {
+            "create" => return qlv_push(mut s, ui.session.host, "Create Quicklink", "", .Form(sigil_quicklinks.editor_form(.None, ui.session.catalog.config_writable)), .Editor { revision: ui.session.catalog.revision, id: .None, origin: .Root })
+            "manage" => {
+                let screen: sigil_core.launcher.Screen = ui.manage.screen("")
+                return qlv_push(mut s, ui.session.host, "Manage Quicklinks", "Search", move screen, .Manage)
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+/// Refreshes only a top Manage frame on the session host, with
+/// the raw launcher query as the Manage filter.
+priv fn refresh_quicklinks(mut s: Panel) -> bool {
+    if !s.launcher.visible() {
+        return false
+    }
+    let .Some(idx) = panel_top(s) else { return false }
+    match s.frames[idx].plugin_view.quicklink {
+        .Some(.Manage) => {}
+        _ => return false
+    }
+    if s.plugins.quicklinks.ui is .Some(ui) {
+        if sigil_core.launcher.Host.plugin(ui.session.host) != sigil_quicklinks.ID {
+            return false
+        }
+        if s.frames[idx].host != ui.session.host {
+            return false
+        }
+        let query: str = s.launcher.query()
+        let screen: sigil_core.launcher.Screen = ui.manage.screen(query)
+        // Screen is owned; the borrowed UI view has ended.
+        return s.update_view(query, move screen, false)
+    }
+    false
+}
+
+// Direct expansion for the cases Rune expands without a form:
+// no arguments, or exactly one supplied argument. No clock/IO.
+priv fn qlv_open_template(move t: sigil_quicklinks.Template, move supplied: Option<str>) -> Option<QuicklinkOpen> {
+    if t.arguments.is_empty() {
+        return .Some(QuicklinkOpen { template: t, args: [] })
+    }
+    match supplied {
+        .Some(text) => {
+            if t.arguments.len() == 1u64 {
+                return .Some(QuicklinkOpen { template: t, args: [text] })
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+/// Handles one activation against the borrowed session. Only
+/// Plugin payloads act, and only from a clean root or the
+/// matching selected Manage frame; direct effects pass through
+/// untouched. Returns a QuicklinkOpen only when the link expands
+/// immediately; pushes otherwise return None.
+priv fn quicklink_action(mut s: Panel, session: Option<QuicklinksSession>, a: sigil_core.launcher.Activation) -> Option<QuicklinkOpen> {
+    let .Some(sess) = session else { return .None }
+    if !s.launcher.visible() || sigil_core.launcher.Host.plugin(sess.host) != sigil_quicklinks.ID {
+        return .None
+    }
+    if a.hit.item.id.plugin != sigil_quicklinks.ID {
+        return .None
+    }
+    let .Plugin(payload) = a.run() else { return .None }
+    let origin: sigil_quicklinks.Origin = if s.frames.is_empty() {
+        if a.origin.is_some() || a.frame != 0u64 {
+            return .None
+        }
+        sigil_quicklinks.Origin.Root
+    } else {
+        let .Some(idx) = panel_top(s) else { return .None }
+        if s.frames[idx].host != sess.host {
+            return .None
+        }
+        match s.frames[idx].plugin_view.quicklink {
+            .Some(.Manage) => {}
+            _ => return .None
+        }
+        if s.launcher.selected_id() != .Some(a.hit.item.id.clone()) {
+            return .None
+        }
+        let .Some(o) = a.origin else { return .None }
+        if o != s.frames[idx].host || a.frame != s.frames[idx].id {
+            return .None
+        }
+        sigil_quicklinks.Origin.Manage
+    }
+    if payload == "create" {
+        if origin == sigil_quicklinks.Origin.Root {
+            return .None
+        }
+        let is_create: bool = match a.hit.item.actions.at(a.action_index) {
+            .Some(act) => act == sigil_quicklinks.create_action()
+            .None => false
+        }
+        if !is_create {
+            return .None
+        }
+        let _pushed: bool = qlv_push(mut s, sess.host, "Create Quicklink", "", .Form(sigil_quicklinks.editor_form(.None, sess.catalog.config_writable)), .Editor { revision: sess.catalog.revision, id: .None, origin: sigil_quicklinks.Origin.Manage })
+        return .None
+    }
+    let .Some(action) = sigil_quicklinks.LinkAction.decode(payload) else {
+        qlv_hud(mut s, "Quicklink unavailable")
+        return .None
+    }
+    if action.id.key() != a.hit.item.id.key {
+        return .None
+    }
+    let spec: sigil_quicklinks.LinkSpec = match sess.catalog.resolve(action) {
+        .Ok(sp) => sp
+        .Err(msg) => {
+            qlv_hud(mut s, msg)
+            return .None
+        }
+    }
+    let revision: u64 = action.revision
+    let id: sigil_quicklinks.LinkId = action.id
+    match action.op {
+        .Open(supplied) => {
+            let t: sigil_quicklinks.Template = match sigil_quicklinks.Template.parse(spec.url) {
+                .Ok(t) => t
+                .Err(e) => {
+                    qlv_hud(mut s, e)
+                    return .None
+                }
+            }
+            match qlv_open_template(t.clone(), supplied.clone()) {
+                .Some(open) => .Some(open)
+                .None => {
+                    let _pushed: bool = qlv_push(mut s, sess.host, spec.name, "", .Form(t.argument_form(supplied)), .Arguments { revision: revision, template: t })
+                    .None
+                }
+            }
+        }
+        .Edit => {
+            let _pushed: bool = qlv_push(mut s, sess.host, "Edit Quicklink", "", .Form(sigil_quicklinks.editor_form(.Some(spec), false)), .Editor { revision: revision, id: .Some(id), origin: origin })
+            .None
+        }
+        .Delete => {
+            let _pushed: bool = qlv_push(mut s, sess.host, "Delete Quicklink", "", .Form(sigil_quicklinks.delete_form(spec.name)), .Delete { revision: revision, id: id })
+            .None
+        }
+        .Duplicate => {
+            let dup = sigil_quicklinks.LinkSpec { name: "${spec.name} copy", url: spec.url.clone(), keyword: .None, icon: spec.icon.clone() }
+            let _pushed: bool = qlv_push(mut s, sess.host, "Create Quicklink", "", .Form(sigil_quicklinks.editor_form(.Some(dup), sess.catalog.config_writable)), .Editor { revision: revision, id: .None, origin: origin })
+            .None
+        }
+    }
+}

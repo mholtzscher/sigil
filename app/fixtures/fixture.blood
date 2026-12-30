@@ -1,0 +1,410 @@
+namespace runtime
+
+pub const USAGE: str = "usage: --scene NAME --snap PATH [--size WxH] | --list-scenes | --settings-fixture (--scene NAME --snap PATH [--size WxH] | --list-scenes)"
+priv const MAX_DIM: u64 = 8192u64
+
+priv enum Parsed {
+    List
+    Snap(str, str, u64, u64)
+    SettingsList
+    SettingsSnap(str, str, u64, u64)
+    Bad(str)
+}
+
+priv struct ArgSlots {
+    settings: bool = false
+    list: bool = false
+    scene: Option<str> = .None
+    snap: Option<str> = .None
+    size: Option<str> = .None
+}
+
+priv fn parse_size(text: str) -> Option<(u64, u64)> {
+    let parts: Vec<str> = text.split("x")
+    if parts.len() != 2u64 {
+        return .None
+    }
+    let w_opt: Option<u64> = try std.num.parse_u64(parts[0])
+    let h_opt: Option<u64> = try std.num.parse_u64(parts[1])
+    let .Some(w) = w_opt else { return .None }
+    let .Some(h) = h_opt else { return .None }
+    if w == 0u64 || h == 0u64 || w > MAX_DIM || h > MAX_DIM {
+        return .None
+    }
+    .Some((w, h))
+}
+
+priv const THEME_PREFIX: str = "theme-"
+priv const CELEBRATION_SCENE_PREFIX: str = "celebration-"
+
+// A theme-<slug> scene name resolves through the catalogue's stable
+// slugs; theme-mixed is the Swiss theme with a Graphite icon override.
+priv fn theme_scene_id(scene: str) -> Option<ThemeId> {
+    if !scene.starts_with(THEME_PREFIX) {
+        return .None
+    }
+    ThemeId.decode(scene[THEME_PREFIX.len()..])
+}
+
+priv fn scene_known(scene: str) -> bool {
+    if scene == "fixture" || scene == "wrapped" || scene == "filtered" || scene == "actions" || scene == "attention" || scene == "theme-mixed" || toast_fixture_scene(scene) || celebration_fixture_scene(scene) || script_scene(scene) || view_fixture_scene(scene) || calendar_scene(scene) {
+        return true
+    }
+    theme_scene_id(scene).is_some()
+}
+
+pub fn scene_list() -> Vec<str> {
+    let names: Vec<str> = ["fixture", "wrapped", "filtered", "actions", "attention", "scripts-args", "scripts-args-error", "scripts-args-dropdown", "scripts-args-password"]
+    for name in view_fixture_names() {
+        names.push(name.clone())
+    }
+    for name in calendar_fixture_names() {
+        names.push(name.clone())
+    }
+    for id in ThemeId.all() {
+        names.push("theme-${id.slug()}")
+    }
+    names.push("theme-mixed")
+    names.push("theme-toast")
+    for name in celebration_fixture_names() {
+        names.push(name.clone())
+    }
+    names
+}
+
+pub fn parse_args(args: [str]) -> Parsed {
+    let slots: ArgSlots = ArgSlots {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--settings-fixture" {
+            if slots.settings {
+                return .Bad("duplicate --settings-fixture")
+            }
+            slots.settings = true
+            i += 1u64
+        } else if arg == "--list-scenes" {
+            if slots.list {
+                return .Bad("duplicate --list-scenes")
+            }
+            slots.list = true
+            i += 1u64
+        } else if arg == "--scene" || arg == "--snap" || arg == "--size" {
+            if i + 1u64 >= args.len() || args[i + 1u64].starts_with("--") {
+                return .Bad("missing value for ${arg}")
+            }
+            let value: str = args[i + 1u64].clone()
+            let slot: Option<str> = if arg == "--scene" { slots.scene } else if arg == "--snap" { slots.snap } else { slots.size }
+            if slot.is_some() {
+                return .Bad("duplicate ${arg}")
+            }
+            if arg == "--scene" {
+                slots.scene = .Some(value)
+            } else if arg == "--snap" {
+                slots.snap = .Some(value)
+            } else {
+                slots.size = .Some(value)
+            }
+            i += 2u64
+        } else {
+            return .Bad("unknown argument: ${arg}")
+        }
+    }
+    if slots.settings {
+        if slots.list {
+            if slots.scene.is_some() || slots.snap.is_some() || slots.size.is_some() {
+                return .Bad("--settings-fixture --list-scenes takes no other arguments")
+            }
+            return .SettingsList
+        }
+        let .Some(scene) = slots.scene else { return .Bad("--settings-fixture requires --scene NAME --snap PATH or --list-scenes") }
+        if !settings_scene_known(scene) {
+            return .Bad("unknown settings scene: ${scene}")
+        }
+        let .Some(path) = slots.snap else { return .Bad("--snap is required") }
+        if path.is_empty() {
+            return .Bad("--snap path is empty")
+        }
+        let w: u64 = 850u64
+        let h: u64 = 680u64
+        match slots.size {
+            .Some(text) => {
+                match parse_size(text) {
+                    .Some((sw, sh)) => {
+                        w = sw
+                        h = sh
+                    }
+                    .None => return .Bad("invalid --size: ${text} (expected WxH points, 1..8192)")
+                }
+            }
+            .None => {}
+        }
+        if w < 760u64 {
+            return .Bad("Settings scenes require at least 760pt wide (got ${w})")
+        }
+        return .SettingsSnap(scene, path, w, h)
+    }
+    if slots.list {
+        if slots.scene.is_some() || slots.snap.is_some() || slots.size.is_some() {
+            return .Bad("--list-scenes takes no other arguments")
+        }
+        return .List
+    }
+    let .Some(scene) = slots.scene else { return .Bad("--scene is required") }
+    if !scene_known(scene) {
+        return .Bad("unknown scene: ${scene}")
+    }
+    let .Some(path) = slots.snap else { return .Bad("--snap is required") }
+    if path.is_empty() {
+        return .Bad("--snap path is empty")
+    }
+    let w: u64 = if toast_fixture_scene(scene) { 390u64 } else if reminder_fixture_scene(scene) { 424u64 } else { 720u64 }
+    let h: u64 = if toast_fixture_scene(scene) { 50u64 } else if reminder_fixture_scene(scene) { 120u64 } else { 560u64 }
+    match slots.size {
+        .Some(text) => {
+            match parse_size(text) {
+                .Some((sw, sh)) => {
+                    w = sw
+                    h = sh
+                }
+                .None => return .Bad("invalid --size: ${text} (expected WxH points, 1..8192)")
+            }
+        }
+        .None => {}
+    }
+    .Snap(scene, path, w, h)
+}
+
+priv fn fixture_hits() -> Vec<sigil_core.launcher.Hit> {
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    for (title, subtitle) in [
+        ("Calendar", "Schedule and events")
+        ("Calculator", "Quick calculations")
+        ("Camera", "Photos and video")
+        ("Maps", "Directions and places")
+        ("Mail", "Email client")
+        ("Notes", "Personal workspace")
+        ("Music", "Audio player")
+        ("Terminal", "Command line")
+        ("Preview", "Images and PDFs")
+        ("Weather", "Local forecast")
+    ] {
+        let item = sigil_apps.app_item("/fixtures/${title}.app", title)
+        // Rune fixture icon metadata: the Calendar monogram asset, and
+        // the generic app symbol for every other synthetic app.
+        if title == "Calendar" {
+            item.icon = .File("/fixtures/calendar.png")
+        } else {
+            item.icon = .Symbol("app")
+        }
+        item.subtitle = .Some(subtitle.clone())
+        item.accessories.push(.Text("Application"))
+        hits.push(sigil_core.launcher.Hit.new(item))
+    }
+    hits
+}
+
+// One synthetic reference row for the theme studies, mirroring Rune's
+// PreviewRows::Theme rows: keyed by the fixture app at the same index
+// so ordering matches, with the study's symbol, subtitle and accessory.
+priv fn theme_row(path: str, title: str, symbol: str, subtitle: Option<str>, accessory: Option<str>) -> sigil_core.launcher.Hit {
+    let item = sigil_apps.app_item(path, title)
+    item.icon = .Symbol(symbol.clone())
+    item.subtitle = subtitle.clone()
+    match accessory.clone() {
+        .Some(text) => {
+            item.accessories.push(.Text(text))
+        }
+        .None => {}
+    }
+    item.actions = sigil_core.launcher.Actions.new(sigil_core.launcher.Action.new("Open", .Effect(.Hud("Opening ${title}"))))
+    sigil_core.launcher.Hit.new(item)
+}
+
+priv fn theme_rows() -> Vec<sigil_core.launcher.Hit> {
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    hits.push(theme_row("/fixtures/Calendar.app", "Design review", "calendar", .Some("Google Meet"), .Some("In 10 min")))
+    hits.push(theme_row("/fixtures/Calculator.app", "Clipboard History", "clipboard", .None, .Some("⌥⌘V")))
+    hits.push(theme_row("/fixtures/Camera.app", "Manage Quicklinks", "link", .None, .Some("Quicklinks")))
+    hits.push(theme_row("/fixtures/Maps.app", "JSON", "devtools", .None, .Some("Dev Tools")))
+    hits.push(theme_row("/fixtures/Mail.app", "Build log", "terminal", .Some("Release"), .Some("Scripts")))
+    hits.push(theme_row("/fixtures/Notes.app", "Hotkeys", "hotkeys", .None, .Some("Settings")))
+    hits.push(theme_row("/fixtures/Music.app", "Access tokens", "key", .None, .Some("GitHub")))
+    hits.push(theme_row("/fixtures/Terminal.app", "Kill Process", "process", .None, .Some("Processes")))
+    hits
+}
+
+pub fn fixture_panel(scene: str) -> Panel  {
+    if calendar_scene(scene) {
+        return calendar_fixture_panel(scene)
+    }
+    let panel: Panel = Panel.new()
+    handle(mut panel, .Toggle)
+    if script_scene(scene) {
+        handle(mut panel, .Edit("deploy"))
+    }
+    match panel.pending {
+        .Some(req) => {
+            let hits: Vec<sigil_core.launcher.Hit> = if theme_scene_id(scene).is_some() || scene == "theme-mixed" {
+                theme_rows()
+            } else if scene == "attention" {
+                attention_hits()
+            } else if script_scene(scene) {
+                script_hits()
+            } else {
+                fixture_hits()
+            }
+            receive(mut panel, req.generation, hits)
+        }
+        .None => {}
+    }
+    if view_fixture_scene(scene) {
+        apply_view_fixture(mut panel, scene)
+    } else if scene == "wrapped" {
+        handle(mut panel, .Up)
+    } else if scene == "attention" {
+        handle(mut panel, .Down)
+    } else if script_scene(scene) {
+        if scene == "scripts-args-error" {
+            handle(mut panel, .Accept)
+        } else if scene == "scripts-args-dropdown" || scene == "scripts-args-password" {
+            handle(mut panel, .Inline(.Edit(0u64, "billing")))
+            handle(mut panel, .Inline(.Edit(1u64, "api-key-demo")))
+            handle(mut panel, .Inline(.FocusField(2u64)))
+            handle(mut panel, .Down)
+            handle(mut panel, .Down)
+            if scene == "scripts-args-password" {
+                handle(mut panel, .Accept)
+                handle(mut panel, .Inline(.FocusField(1u64)))
+            }
+        }
+    } else if scene == "actions" {
+        handle(mut panel, .ToggleActions)
+        handle(mut panel, .Down)
+    } else if scene == "filtered" {
+        handle(mut panel, .Edit("cal"))
+        match panel.pending {
+            .Some(req) => {
+                let catalog: Vec<sigil_core.launcher.Item> = []
+                for hit in fixture_hits() {
+                    catalog.push(hit.item.clone())
+                }
+                receive(mut panel, req.generation, sigil_core.launcher.search(catalog.view_of(), req.query))
+            }
+            .None => {}
+        }
+    } else if toast_fixture_scene(scene) {
+        apply_toast_fixture(mut panel)
+    } else {
+        match theme_scene_id(scene) {
+            .Some(id) => {
+                panel.theme = id
+                handle(mut panel, .Down)
+            }
+            .None => {
+                if scene == "theme-mixed" {
+                    panel.theme = .Swiss
+                    panel.icon_set = .Some(.Graphite)
+                    handle(mut panel, .Down)
+                }
+            }
+        }
+    }
+    panel
+}
+
+priv fn calendar_scene(scene: str) -> bool {
+    for name in calendar_fixture_names() {
+        if name == scene {
+            return true
+        }
+    }
+    false
+}
+
+// Reminder fixture presentation: the popup card alone in a
+// headless window (no launcher underneath), provider icons
+// uploaded into that window from the asset root, and the card
+// clock formatted from its fixed fixture start. The caller
+// (capture) already runs under std.sys.Clock.Live.
+pub fn celebration_fixture_kind(scene: str) -> Option<CelebrationKind> {
+    if !scene.starts_with(CELEBRATION_SCENE_PREFIX) {
+        return .None
+    }
+    let id: str = scene[CELEBRATION_SCENE_PREFIX.len()..]
+    for kind in CelebrationKind.all() {
+        if kind.id() == id {
+            return .Some(kind)
+        }
+    }
+    .None
+}
+
+pub fn celebration_fixture_scene(scene: str) -> bool {
+    celebration_fixture_kind(scene).is_some()
+}
+
+priv fn celebration_fixture_names() -> Vec<str> {
+    let names: Vec<str> = []
+    for kind in CelebrationKind.all() {
+        names.push("celebration-${kind.id()}")
+    }
+    names
+}
+
+priv fn attention_hits() -> Vec<sigil_core.launcher.Hit> {
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    let a = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef { plugin: "fixture", key: "/fixtures/Calendar.app" }, "Restart to Update Sigil", sigil_core.launcher.Action.new("Restart to Update Sigil", .Effect(.Hud("Restarting to update Sigil"))))
+    a.icon = .Symbol("update")
+    a.attention = .Some(.Important)
+    hits.push(sigil_core.launcher.Hit.new(a))
+    let b = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef { plugin: "fixture", key: "/fixtures/Calculator.app" }, "Project kickoff", sigil_core.launcher.Action.new("Join meeting", .Effect(.Hud("Opening Project kickoff"))))
+    b.icon = .Symbol("link")
+    b.subtitle = .Some("In 4 min · 2 join options")
+    b.attention = .Some(.TimeSensitive)
+    hits.push(sigil_core.launcher.Hit.new(b))
+    let c = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef { plugin: "fixture", key: "/fixtures/Camera.app" }, "Renew sign-in", sigil_core.launcher.Action.new("Renew sign-in", .Effect(.Hud("Renewing sign-in"))))
+    c.icon = .Symbol("key")
+    c.subtitle = .Some("Session expires soon")
+    c.attention = .Some(.Critical)
+    hits.push(sigil_core.launcher.Hit.new(c))
+    let d = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef { plugin: "fixture", key: "/fixtures/Maps.app" }, "Notes", sigil_core.launcher.Action.new("Open", .Effect(.Hud("Opening Notes"))))
+    d.icon = .Symbol("app")
+    d.subtitle = .Some("Personal workspace")
+    d.accessories.push(.Text("Application"))
+    hits.push(sigil_core.launcher.Hit.new(d))
+    hits
+}
+
+pub fn prepare_fixture(mut state: Panel, scene_name: str) -> bool needs { sigil_host.Desktop, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if scene_name == "emoji" {
+        match asset_root() {
+            .Some(assets) => {
+                match emoji_catalog(assets, .Default) {
+                    .Some(catalog) => apply_emoji_fixture(mut state, catalog)
+                    .None => {
+                        std.sys.Stdio.eprintln("sigil fixture: emoji scene needs a valid emoji catalog at ${assets}/emoji.json")
+                        return false
+                    }
+                }
+            }
+            .None => {
+                std.sys.Stdio.eprintln("sigil fixture: emoji scene needs a valid emoji catalog (no asset root)")
+                return false
+            }
+        }
+    }
+    if quicklinks_fixture_scene(scene_name) {
+        apply_quicklinks_fixture(mut state, scene_name)
+    }
+    if scene_name == "dev-jwt" || scene_name == "dev-timestamp" {
+        apply_time_fixture(mut state, scene_name)
+    }
+    if scene_name == "quicklinks" {
+        apply_quicklinks_root_fixture(mut state)
+    }
+    if icons_fixture_scene(scene_name) {
+        apply_icons_fixture(mut state)
+    }
+    true
+}

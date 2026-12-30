@@ -1,0 +1,242 @@
+namespace runtime
+
+// The serial worker acknowledges provider registrations in FIFO order.
+// Only the last outstanding receipt installs the current session.
+
+priv fn provider_pending_count(s: Panel, provider: ProviderId) -> u64 {
+    match provider {
+        .Github => s.plugins.github.pending
+        .Aws => s.plugins.aws.pending
+        .Gif => s.plugins.gif.pending
+    }
+}
+
+priv fn provider_session_host(s: Panel, provider: ProviderId) -> Option<sigil_core.launcher.Host> {
+    match provider {
+        .Github => match s.plugins.github.session {
+            .Some(sess) => .Some(sess.host.clone())
+            .None => .None
+        }
+        .Aws => match s.plugins.aws.session {
+            .Some(sess) => .Some(sess.host.clone())
+            .None => .None
+        }
+        .Gif => match s.plugins.gif.session {
+            .Some(sess) => .Some(sess.host.clone())
+            .None => .None
+        }
+    }
+}
+
+priv fn note_provider_failed(mut s: Panel, provider: ProviderId) {
+    match provider {
+        .Github => note_github_failed(mut s)
+        .Aws => note_aws_failed(mut s)
+        .Gif => note_gif_failed(mut s)
+    }
+}
+
+// Apply one changed Ready ack for a provider: retire the old exact
+// session host (if any) and hand back any root refresh, then
+// assign the new session or clear it. An unchanged exact host
+// preserves the session (state and recent opens) untouched.
+priv fn apply_provider_ready(mut s: Panel, provider: ProviderId, move ready: Option<sigil_core.launcher.Host>) -> (bool, Option<sigil_core.launcher.SearchRequest>) {
+    let old_host: Option<sigil_core.launcher.Host> = provider_session_host(s, provider)
+    if old_host == ready {
+        return (false, .None)
+    }
+    let (popped, refresh): (bool, Option<sigil_core.launcher.SearchRequest>) = match old_host {
+        .Some(oh) => retire_on_panel(mut s, oh),
+        .None => (false, .None)
+    }
+    match provider {
+        .Github => {
+            s.plugins.github.session = match move ready {
+                .Some(h) => .Some(sigil_github.Session { host: h })
+                .None => .None
+            }
+        }
+        .Aws => {
+            s.plugins.aws.session = match move ready {
+                .Some(h) => .Some(AwsSession.new(h, s.plugins.aws.portal))
+                .None => .None
+            }
+        }
+        .Gif => {
+            s.plugins.gif.session = match move ready {
+                .Some(h) => match s.plugins.gif.sip_key {
+                    .Some(key) => .Some(GifSession.new(h, key, gif_keyed(s), 0u64, ""))
+                    .None => .None
+                }
+                .None => .None
+            }
+        }
+    }
+    (popped, refresh)
+}
+
+priv fn provider_pop_focus(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, popped: bool, move refresh: Option<sigil_core.launcher.SearchRequest>) needs { ui.WindowHost } {
+    if popped {
+        if s.pending.is_none() { s.pending = move refresh }
+        let _foc: bool = r.send(mut s, .Launcher, .Poll, focus_only)
+    }
+}
+
+// Retire the live session exactly once: drop any queued hotkey
+// ticket for that provider only, cancel an active AWS job, pop
+// its frame (root refresh preserved), and refocus when the pop
+// moved focus.
+priv fn retire_provider_session(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, provider: ProviderId) needs { ui.WindowHost } {
+    let _dropped: bool = drop_provider_global(mut s, global_target(provider))
+    if provider == .Gif {
+        s.plugins.gif.cancel_pending = true
+    }
+    if provider == .Aws {
+        let taken: Option<AwsSession> = std.mem.replace(mut s.plugins.aws.session, .None)
+        match move taken {
+            .Some(sess) => {
+                if sess.cancel() {
+                    s.plugins.aws.job = .Some(.Cancel)
+                }
+                s.plugins.aws.session = .Some(sess)
+            }
+            .None => {}
+        }
+    }
+    let (popped, refresh) = apply_provider_ready(mut s, provider, .None)
+    provider_pop_focus(mut s, mut r, popped, move refresh)
+}
+
+// Fail closed for one provider only: cancel its active work, drop
+// its runtime, retire its session (no old rows), and surface the
+// failure in Settings. Other providers are untouched.
+priv fn fail_provider_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, provider: ProviderId) needs { ui.WindowHost } {
+    match provider {
+        .Github => {
+            s.plugins.github.cancel_pending = true
+            s.plugins.github.sync = .None
+        }
+        .Gif => {
+            s.plugins.gif.cancel_pending = true
+            gif_clear_runtime(mut s)
+        }
+        .Aws => {}
+    }
+    retire_provider_session(mut s, mut r, provider)
+    note_provider_failed(mut s, provider)
+}
+
+// The one SetProvider send path (boot and apply_config): send only
+// when a request is already outstanding (FIFO: the newest ack is
+// authoritative, earlier receipts are superseded) or the desired
+// bit differs from the live session. Pending counts move only on
+// a successful send. A disable or forced restart retires the old
+// session immediately, so no stale row can open while its ack is
+// in flight.
+priv fn send_provider(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, provider: ProviderId, enabled: bool, restart: bool) needs { ui.WindowHost } {
+    match sink.send(.SetProvider { provider: provider, enabled: enabled, restart: restart }) {
+        .Ok(()) => {
+            s.expected_replies += 1u64
+            match provider {
+                .Github => s.plugins.github.pending += 1u64
+                .Aws => s.plugins.aws.pending += 1u64
+                .Gif => s.plugins.gif.pending += 1u64
+            }
+            if !enabled || restart {
+                retire_provider_session(mut s, mut r, provider)
+            }
+        }
+        .Err(_) => fail_provider_closed(mut s, mut r, provider)
+    }
+}
+
+priv fn request_provider(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, provider: ProviderId, enabled: bool) needs { ui.WindowHost } {
+    let installed: bool = provider_session_installed(s, global_target(provider))
+    if provider_pending_count(s, provider) == 0u64 && enabled == installed {
+        return
+    }
+    send_provider(mut s, mut r, sink, provider, enabled, false)
+}
+
+// Consume one SetProviderDone ack for a provider: both counts drop
+// per receipt. While another request for that provider is still
+// outstanding this receipt is superseded and skipped (never
+// resurrects a disabled session); only the last ack applies its
+// ready host, surfaces failure, or pops and refocuses. An AWS
+// Ready installs the session and enqueues its startup AwsLoad
+// (counted) before the hotkey replay. Returns whether Settings
+// changed.
+priv fn apply_provider_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, provider: ProviderId, move ready: Option<sigil_core.launcher.Host>, failed: bool) -> bool needs { ui.WindowHost } {
+    reply_received(mut s)
+    match provider {
+        .Github => {
+            if s.plugins.github.pending > 0u64 {
+                s.plugins.github.pending -= 1u64
+            }
+        }
+        .Aws => {
+            if s.plugins.aws.pending > 0u64 {
+                s.plugins.aws.pending -= 1u64
+            }
+        }
+        .Gif => {
+            if s.plugins.gif.pending > 0u64 {
+                s.plugins.gif.pending -= 1u64
+            }
+        }
+    }
+    if provider_pending_count(s, provider) > 0u64 {
+        return false
+    }
+    if failed {
+        fail_provider_closed(mut s, mut r, provider)
+        return true
+    }
+    let ready_host: Option<sigil_core.launcher.Host> = ready.clone()
+    let (popped, refresh) = apply_provider_ready(mut s, provider, move ready)
+    provider_pop_focus(mut s, mut r, popped, move refresh)
+    if provider == .Aws {
+        match ready_host {
+            .Some(h) => {
+                match s.plugins.aws.portal {
+                    .Some(portal) => {
+                        match sink.send(.AwsLoad { host: h, portal: portal.clone() }) {
+                            .Ok(()) => s.expected_replies += 1u64
+                            .Err(_) => {
+                                fail_provider_closed(mut s, mut r, .Aws)
+                                return true
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if provider == .Gif {
+        match provider_session_host(s, .Gif) {
+            .Some(h) => {
+                if gif_keyed(s) {
+                    let budget: u64 = match s.plugins.gif.runtime {
+                        .Some(rt) => std.u64.saturating_mul(rt.budget_mb, 1048576u64)
+                        .None => 200u64 * 1048576u64
+                    }
+                    match sink.send(.GifDisk { host: h, job: .Prepare { budget: budget, candidate: s.plugins.gif.customer_candidate.clone() } }) {
+                        .Ok(()) => s.expected_replies += 1u64,
+                        .Err(_) => {
+                            fail_provider_closed(mut s, mut r, .Gif)
+                            return true
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    // The last ack is the one replay point for a hotkey pressed
+    // during startup: consumes that provider's ticket (or drops
+    // it when this ack installed no session), never a later reopen.
+    let _replayed: bool = replay_provider_global(mut s, mut r, global_target(provider))
+    false
+}

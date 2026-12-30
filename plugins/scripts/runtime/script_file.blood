@@ -1,0 +1,110 @@
+namespace runtime
+
+// Bounded script-file reading, mirroring plugins/scripts preview +
+// read_script: open once (non-blocking, so a path swapped for a FIFO
+// cannot hang the open), require a regular executable file from that
+// same descriptor, stream at most the first 64 physical lines /
+// 256 KiB for the header, and — for a full read — SHA-256 the whole
+// file on the same fd. The path is never reopened between header and
+// digest. Nothing here executes a script.
+
+const SCRIPT_HEADER_CAP: u64 = 262144u64
+const SCRIPT_HEADER_LINES: u64 = 64u64
+const SCRIPT_READ_CHUNK: u64 = 8192u64
+
+@derive(Copy, Eq)
+pub struct Stamp {
+    pub dev: u64
+    pub inode: u64
+    pub inode_hi: u64
+    pub mtime: std.time.Timestamp
+    pub len: u64
+}
+
+@derive(Eq)
+pub struct ScriptFile {
+    pub path: str
+    pub header: sigil_scripts.Header
+    pub stamp: Stamp
+    pub fingerprint: Vec<u8>
+}
+
+priv struct Preview {
+    header: sigil_scripts.Header
+    stamp: Stamp
+}
+
+priv fn stamp_of(stat: std.sys.Stat) -> Stamp {
+    Stamp { dev: stat.dev, inode: stat.inode, inode_hi: stat.inode_hi, mtime: stat.modified, len: stat.len }
+}
+
+// Header + stamp from an already-open descriptor. Reads at most
+// 256 KiB, stopping after the 64th newline; refuses the partial
+// header when the cap was hit before 64 lines while the file
+// continues, since the unseen lines might carry needsConfirmation.
+// The descriptor cursor moves; callers hash with pread, so the
+// digest still covers the file from byte zero.
+priv fn preview_file(fd: std.os.Fd, stat: std.sys.Stat) -> Option<Preview> needs { std.os.Libc } {
+    if stat.kind != .File || stat.mode & 73u16 == 0u16 {
+        return .None
+    }
+    let bytes: Vec<u8> = []
+    let newlines: u64 = 0u64
+    while newlines < SCRIPT_HEADER_LINES && bytes.len() < SCRIPT_HEADER_CAP {
+        let chunk: Vec<u8> = Vec.filled<u8>(SCRIPT_READ_CHUNK, 0u8)
+        let n: u64 = match try fd.borrow().read(mut chunk) {
+            .Ok(count) => count
+            .Err(_) => return .None
+        }
+        if n == 0u64 {
+            break
+        }
+        let take: u64 = std.num.min(n, SCRIPT_HEADER_CAP - bytes.len())
+        for i in 0..take {
+            let b: u8 = chunk[i]
+            bytes.push(b)
+            if b == 10u8 {
+                newlines += 1u64
+            }
+        }
+    }
+    if bytes.len() == SCRIPT_HEADER_CAP && stat.len > bytes.len() && newlines < SCRIPT_HEADER_LINES {
+        return .None
+    }
+    let text: str = std.text.from_utf8_lossy(bytes)
+    let .Ok(header) = sigil_scripts.Header.parse(text) else { return .None }
+    .Some(Preview { header: header, stamp: stamp_of(stat) })
+}
+
+// Full read for a worker about to run: preview, SHA-256 of the whole
+// file on the same fd, then a post-hash stat recheck — the stamp
+// must still match, so a same-size swap during hashing is refused.
+priv fn read_script(path: str) -> Option<ScriptFile> needs { std.sys.Fs, std.os.Libc, sigil_host.DigestNative } {
+    let .Ok(fd) = try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(stat) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    let .Some(preview) = preview_file(fd, stat) else { return .None }
+    let .Some(fingerprint) = sigil_host.sha256_file(fd, preview.stamp.len) else { return .None }
+    let .Ok(after) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    if stamp_of(after) != preview.stamp {
+        return .None
+    }
+    .Some(ScriptFile { path: path.clone(), header: preview.header, stamp: preview.stamp, fingerprint: fingerprint })
+}
+
+// Cheap activation revalidation: header + stamp only, no hashing.
+// A false result means the caller should republish a fresh read.
+priv fn script_header_current(script: ScriptFile) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let .Ok(fd) = try std.sys.Fs.open(script.path, std.sys.OpenHow.ReadNonBlock) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(stat) = try std.sys.Fs.stat_fd(fd) else { return false }
+    let .Some(preview) = preview_file(fd, stat) else { return false }
+    preview.stamp == script.stamp && preview.header == script.header
+}
+
+// Full revalidation before a run: a fresh read_script (header,
+// stamp, and SHA-256 fingerprint) must equal the published script.
+priv fn script_file_current(script: ScriptFile) -> bool needs { std.sys.Fs, std.os.Libc, sigil_host.DigestNative } {
+    let .Some(fresh) = read_script(script.path) else { return false }
+    fresh == script
+}

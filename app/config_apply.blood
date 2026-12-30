@@ -1,0 +1,253 @@
+namespace runtime
+
+// Config TOML parsing and section application: parse/load_from, the private section_error/disable_capture helpers and unreadable, and the per-section apply_* appliers.
+
+priv fn section_error(mut c: Config, id: str, message: str) {
+    c.section_errors.insert(id.clone(), message.clone())
+    c.errors.push(message.clone())
+}
+
+priv fn disable_capture(mut c: Config, reason: str) {
+    c.capture_off = true
+    section_error(mut c, "clipboard", "Clipboard capture is off: $reason")
+}
+
+priv fn unreadable(reason: str) -> Config {
+    let c: Config = Config.default()
+    disable_capture(mut c, reason)
+    c
+}
+
+pub fn Config.parse(text: str) -> Config {
+    let root: toml.Value = match try toml.parse(text) {
+        .Ok(v) => v
+        .Err(_) => return unreadable("Invalid TOML in config.toml")
+    }
+    let entries: Vec<toml.Entry> = match move root {
+        .Table(es) => es
+        _ => return unreadable("Invalid TOML in config.toml")
+    }
+    let config: Config = Config.default()
+    let hotkey_v: Option<toml.Value> = .None
+    let hotkeys_v: Option<toml.Value> = .None
+    let plugins_v: Option<toml.Value> = .None
+    let updates_v: Option<toml.Value> = .None
+    let appearance_v: Option<toml.Value> = .None
+    let unknown: Vec<str> = []
+    for e in move entries {
+        if e.key == "hotkey" {
+            hotkey_v = .Some(e.value)
+        } else if e.key == "hotkeys" {
+            hotkeys_v = .Some(e.value)
+        } else if e.key == "plugins" {
+            plugins_v = .Some(e.value)
+        } else if e.key == "updates" {
+            updates_v = .Some(e.value)
+        } else if e.key == "appearance" {
+            appearance_v = .Some(e.value)
+        } else {
+            unknown.push(e.key.clone())
+        }
+    }
+    match move hotkey_v {
+        .Some(v) => config.apply_hotkey(move v)
+        .None => {}
+    }
+    match move hotkeys_v {
+        .Some(v) => config.apply_hotkeys(move v)
+        .None => {}
+    }
+    match move plugins_v {
+        .Some(v) => config.apply_plugins(move v)
+        .None => {}
+    }
+    match move updates_v {
+        .Some(v) => config.apply_updates(move v)
+        .None => {}
+    }
+    match move appearance_v {
+        .Some(v) => config.apply_appearance(move v)
+        .None => {}
+    }
+    for key in unknown {
+        config.errors.push("Unknown setting: $key")
+    }
+    config
+}
+
+pub fn Config.load_from(path: str) -> Config needs { std.sys.Fs } {
+    let config: Config = try { Config.parse(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => Config.default()
+        std.sys.IoError { .. } => unreadable("Cannot read config.toml")
+        std.Malformed { .. } => unreadable("Cannot read config.toml")
+    }
+    config.path = .Some(path.clone())
+    config
+}
+
+priv fn Config.apply_hotkey(mut c: Config, move v: toml.Value) {
+    match v {
+        .Str(s) => {
+            if Shortcut.is_valid(s) {
+                c.hotkey = s
+            } else {
+                section_error(mut c, "general", "Invalid main hotkey")
+            }
+        }
+        _ => section_error(mut c, "general", "Invalid main hotkey")
+    }
+}
+
+priv fn Config.apply_hotkeys(mut c: Config, move v: toml.Value) {
+    match table_entries(move v) {
+        .None => section_error(mut c, "hotkeys", "Expected a [hotkeys] table")
+        .Some(es) => {
+            for en in move es {
+                let k: str = en.key.clone()
+                match move en.value {
+                    .Str(s) => {
+                        if s.is_empty() || Shortcut.is_valid(s) {
+                            c.hotkeys.insert(k.clone(), s)
+                        } else {
+                            section_error(mut c, "hotkeys", "Invalid hotkey for $k")
+                        }
+                    }
+                    _ => section_error(mut c, "hotkeys", "Invalid hotkey for $k")
+                }
+            }
+        }
+    }
+}
+
+priv fn Config.apply_plugins(mut c: Config, move v: toml.Value) {
+    let entries: Vec<toml.Entry> = match table_entries(move v) {
+        .Some(es) => es
+        .None => {
+            disable_capture(mut c, "Expected a [plugins] table")
+            return
+        }
+    }
+    for e in move entries {
+        let id: str = e.key.clone()
+        let (settings, enabled_raw) = take_enabled(move e.value)
+        let skip: bool = false
+        if is_plugin_id(id) {
+            match move enabled_raw {
+                .Some(raw) => match raw {
+                    .Bool(true) => {
+                        let _ = c.disabled.remove(id)
+                    }
+                    .Bool(false) => {
+                        let _ = c.disabled.insert(id.clone())
+                    }
+                    _ => {
+                        section_error(mut c, id, "[plugins.$id] enabled must be a boolean")
+                        let _ = c.disabled.insert(id.clone())
+                        skip = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        if skip {
+            continue
+        }
+        apply_section(mut c, id, move settings)
+    }
+}
+
+priv fn Config.apply_updates(mut c: Config, move v: toml.Value) {
+    let entries: Vec<toml.Entry> = match table_entries(move v) {
+        .Some(es) => es
+        .None => {
+            section_error(mut c, "updates", "Expected an [updates] table")
+            return
+        }
+    }
+    let channel_raw: Option<toml.Value> = .None
+    let check_raw: Option<toml.Value> = .None
+    let unknown: Option<str> = .None
+    for en in move entries {
+        if en.key == "channel" {
+            channel_raw = .Some(en.value)
+        } else if en.key == "check" {
+            check_raw = .Some(en.value)
+        } else if unknown.is_none() {
+            unknown = .Some(en.key.clone())
+        }
+    }
+    match channel_raw.clone() {
+        .Some(raw) => match raw {
+            .Str(_) => {}
+            _ => {
+                section_error(mut c, "updates", "[updates] channel must be a string")
+                return
+            }
+        }
+        .None => {}
+    }
+    match move unknown {
+        .Some(k) => {
+            section_error(mut c, "updates", "[updates] unknown field `$k`")
+            return
+        }
+        .None => {}
+    }
+    let upd: UpdateSettings = UpdateSettings.default()
+    match move channel_raw {
+        .Some(raw) => match raw {
+            .Str(s) => {
+                if s == "stable" || s == "dev" {
+                    upd.channel = s
+                } else {
+                    section_error(mut c, "updates", "[updates] invalid channel")
+                    return
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    match move check_raw {
+        .Some(raw) => match raw {
+            .Bool(b) => upd.check = b
+            _ => {
+                section_error(mut c, "updates", "[updates] check must be a boolean")
+                return
+            }
+        }
+        .None => {}
+    }
+    c.updates = upd
+}
+
+priv fn Config.apply_appearance(mut c: Config, move v: toml.Value) {
+    match table_entries(move v) {
+        .None => section_error(mut c, "appearance", "Expected an [appearance] table")
+        .Some(es) => {
+            let invalid: bool = false
+            for en in es {
+                if en.key == "theme" {
+                    match en.value {
+                        .Str(s) => match ThemeId.decode(s) {
+                            .Some(id) => c.appearance.theme = id
+                            .None => invalid = true
+                        }
+                        _ => invalid = true
+                    }
+                } else if en.key == "icon_set" {
+                    match en.value {
+                        .Str(s) => match ThemeId.decode(s) {
+                            .Some(id) => c.appearance.icon_set = .Some(id)
+                            .None => invalid = true
+                        }
+                        _ => invalid = true
+                    }
+                }
+            }
+            if invalid {
+                section_error(mut c, "appearance", "Invalid appearance settings")
+            }
+        }
+    }
+}

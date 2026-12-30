@@ -1,0 +1,838 @@
+namespace runtime
+
+// Live Quicklinks registration tests: fake worker channel and
+// Registry-minted hosts only, driven at the real configure/ack/
+// replay boundaries. No desktop, disk, or personal data.
+
+priv fn qlive_hosts() -> Option<(sigil_core.launcher.Host, sigil_core.launcher.Host)> {
+    test_host_pair(sigil_quicklinks.manifest())
+}
+
+priv fn qlive_spec(name: str, url: str, keyword: str) -> sigil_quicklinks.LinkSpec {
+    sigil_quicklinks.LinkSpec { name: name.clone(), url: url.clone(), keyword: .Some(keyword.clone()), icon: .None }
+}
+
+priv fn qlive_session(move host: sigil_core.launcher.Host, move config: Vec<sigil_quicklinks.LinkSpec>, revision: u64) -> QuicklinksSession {
+    QuicklinksSession { host: host, catalog: sigil_quicklinks.Catalog { config: config, saved: sigil_quicklinks.Saved.new(), revision: revision, config_writable: true, read_error: false } }
+}
+
+priv fn qlive_shortcut(spec: str) -> Shortcut {
+    match Shortcut.parse(spec) {
+        .Some(s) => s
+        .None => Shortcut { key: KeyCode.Escape }
+    }
+}
+
+priv fn qlive_bind(mut s: Panel, id: u32, plugin: str, command: str) {
+    s.bindings.active.push(ActiveBinding { owner: .Some(sigil_core.launcher.CommandRef { plugin: plugin.clone(), command: command.clone() }), shortcut: qlive_shortcut("ctrl+shift+q"), id: id })
+    s.bindings.next_id = id + 1u32
+}
+
+priv fn qlive_next_request(requests: std.sync.Channel<WorkerRequest>) -> Option<WorkerRequest> {
+    match try requests.recv() {
+        .Ok(req) => .Some(move req)
+        .Err(_) => .None
+    }
+}
+
+priv fn qlive_no_request(requests: std.sync.Channel<WorkerRequest>) -> bool {
+    match requests.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => true
+        _ => false
+    }
+}
+
+priv fn qlive_next(mut r: ui.app.Runner<WinId, Msg>, mut panel: Panel) needs { ui.WindowHost } {
+    r.wake_now()
+    let _c: bool = r.next(mut panel, live_shell, sigil.live_draw, { mut s, move msg, mut cmds =>
+        live_input(mut s, move msg, mut cmds)
+    })
+}
+
+priv fn qlive_send(mut r: ui.app.Runner<WinId, Msg>, mut panel: Panel, move msg: Msg) -> bool needs { ui.WindowHost } {
+    r.send(mut panel, .Launcher, move msg, { mut s, move msg, mut cmds =>
+        live_input(mut s, move msg, mut cmds)
+    })
+}
+
+priv fn qlive_cfg(name: str, url: str, keyword: str) -> Config {
+    Config.parse("[plugins.quicklinks]\nlinks = [{ name = \"$name\", url = \"$url\", keyword = \"$keyword\" }]\n")
+}
+
+priv fn qlive_has(s: Panel, title: str) -> bool {
+    for hit in s.launcher.hits() {
+        if hit.item.title == title {
+            return true
+        }
+    }
+    false
+}
+
+test "quicklinks boot configure defers the global press and the final ack replays manage once" {
+    let .Some((host, _second)) = qlive_hosts() else { assert false; return }
+    let found_create: bool = false
+    let found_manage: bool = false
+    for m in shell_manifests().view_of() {
+        if m.id == "quicklinks" {
+            for cmd in m.commands.view_of() {
+                if cmd.id == "create" && cmd.title == "Create Quicklink" {
+                    found_create = true
+                }
+                if cmd.id == "manage" && cmd.title == "Manage Quicklinks" {
+                    found_manage = true
+                }
+            }
+        }
+    }
+    assert found_create && found_manage
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { ui.WindowHost, std.sys.Clock.Fixed } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        qlive_bind(mut panel, 51u32, "quicklinks", "manage")
+        configure_quicklinks(mut panel, mut r, sink, Config.default())
+        assert panel.plugins.quicklinks.desired
+        assert panel.plugins.quicklinks.pending == 1u64
+        assert panel.expected_replies == 1u64
+        match qlive_next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(ls) }) => assert ls.is_empty(),
+            _ => assert false
+        }
+        qlive_next(mut r, mut panel)
+        assert qlive_send(mut r, mut panel, .Global(51u32))
+        assert !panel.launcher.visible()
+        assert panel.frames.is_empty()
+        match panel.plugins.provider_global_pending {
+            .Some(ticket) => assert ticket.provider == .Quicklinks && ticket.id == 51u32,
+            .None => assert false
+        }
+        configure_quicklinks(mut panel, mut r, sink, Config.default())
+        assert panel.plugins.quicklinks.pending == 2u64
+        assert panel.plugins.provider_global_pending.is_some()
+        match qlive_next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(ls) }) => assert ls.is_empty(),
+            _ => assert false
+        }
+        let stale = qlive_session(host.clone(), [qlive_spec("Stale", "https://stale.test/{query}", "stale")], 4u64)
+        let (s_installed, _s_settings) = apply_quicklinks_ack(mut panel, mut r, .Some(move stale), false)
+        assert !s_installed
+        assert panel.plugins.quicklinks.ui.is_none()
+        assert panel.plugins.quicklinks.pending == 1u64
+        let session = qlive_session(host.clone(), [qlive_spec("Docs", "https://docs.test/{query}", "docs")], 5u64)
+        let (installed, settings_changed) = apply_quicklinks_ack(mut panel, mut r, .Some(move session), false)
+        assert installed
+        assert !settings_changed
+        assert panel.plugins.quicklinks.ui.is_some()
+        assert panel.plugins.quicklinks.pending == 0u64
+        assert panel.plugins.provider_global_pending.is_some()
+        assert replay_provider_global(mut panel, mut r, .Quicklinks)
+        assert panel.launcher.visible()
+        assert panel.depth() == 1u64
+        assert qlive_has(panel, "Docs")
+        assert panel.plugins.provider_global_pending.is_none()
+        assert !replay_provider_global(mut panel, mut r, .Quicklinks)
+        assert panel.depth() == 1u64
+        assert qlive_send(mut r, mut panel, .Down)
+        let gen0: u64 = panel.action_generation
+        assert qlive_send(mut r, mut panel, .Accept)
+        assert panel.action_generation == gen0 + 1
+        match panel.pending_activation.clone() {
+            .Some(act) => {
+                assert act.hit.item.title == "Docs"
+                match act.run() {
+                    .Plugin(_) => {}
+                    .Effect(_) => assert false
+                }
+            }
+            .None => assert false
+        }
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "quicklinks superseded acks drop and a mid-flight disable wins" {
+    let .Some((host, _second)) = qlive_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let cfg_off: Config = Config.parse("[plugins.quicklinks]\nenabled=false\n")
+    provide { ui.WindowHost, std.sys.Clock.Fixed } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        qlive_bind(mut panel, 51u32, "quicklinks", "manage")
+        configure_quicklinks(mut panel, mut r, sink, Config.default())
+        match qlive_next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(_) }) => {}
+            _ => assert false
+        }
+        qlive_next(mut r, mut panel)
+        assert qlive_send(mut r, mut panel, .Global(51u32))
+        assert panel.plugins.provider_global_pending.is_some()
+        configure_quicklinks(mut panel, mut r, sink, cfg_off)
+        assert panel.plugins.provider_global_pending.is_none()
+        assert panel.plugins.quicklinks.desired == false
+        assert panel.plugins.quicklinks.pending == 2u64
+        match qlive_next_request(requests) {
+            .Some(.SetQuicklinks { links: .None }) => {}
+            _ => assert false
+        }
+        let session = qlive_session(host.clone(), [qlive_spec("Docs", "https://docs.test/{query}", "docs")], 5u64)
+        let (i1, _s1) = apply_quicklinks_ack(mut panel, mut r, .Some(move session), false)
+        assert !i1
+        assert panel.plugins.quicklinks.ui.is_none()
+        assert panel.plugins.quicklinks.pending == 1u64
+        let (i2, _s2) = apply_quicklinks_ack(mut panel, mut r, .None, false)
+        assert !i2
+        assert panel.plugins.quicklinks.pending == 0u64
+        assert panel.plugins.quicklinks.ui.is_none()
+        assert !replay_provider_global(mut panel, mut r, .Quicklinks)
+        assert panel.frames.is_empty()
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "quicklinks ack preserves unchanged session, clears stamp on revision change, retires replaced host" {
+    let .Some((host_a, host_b)) = qlive_hosts() else { assert false; return }
+    provide { ui.WindowHost, std.sys.Clock.Fixed } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        panel.plugins.quicklinks.desired = true
+        panel.plugins.quicklinks.pending = 1u64
+        let (i1, _s1) = apply_quicklinks_ack(mut panel, mut r, .Some(qlive_session(host_a.clone(), [qlive_spec("Docs", "https://docs.test/{query}", "docs")], 5u64)), false)
+        assert i1
+        handle(mut panel, .Toggle)
+        bind_quicklinks_root(mut panel, .Some((host_a.clone(), 5u64)), panel.launcher.generation())
+        assert panel.plugins.quicklinks.root == .Some((host_a.clone(), 5u64))
+        assert open_quicklinks(mut panel, "manage")
+        let frame_id: u64 = panel.frames[0].id
+        assert qlive_has(panel, "Docs")
+        panel.plugins.quicklinks.pending = 1u64
+        let (i2, _s2) = apply_quicklinks_ack(mut panel, mut r, .Some(qlive_session(host_a.clone(), [qlive_spec("Docs", "https://docs.test/{query}", "docs")], 5u64)), false)
+        assert i2
+        assert panel.depth() == 1u64
+        assert panel.frames[0].id == frame_id
+        assert panel.plugins.quicklinks.root == .Some((host_a.clone(), 5u64))
+        panel.plugins.quicklinks.pending = 1u64
+        let (i3, _s3) = apply_quicklinks_ack(mut panel, mut r, .Some(qlive_session(host_a.clone(), [qlive_spec("Docs2", "https://docs2.test/{query}", "docs2")], 6u64)), false)
+        assert i3
+        assert panel.plugins.quicklinks.root.is_none()
+        assert panel.depth() == 1u64
+        assert panel.frames[0].id == frame_id
+        assert qlive_has(panel, "Docs2") && !qlive_has(panel, "Docs")
+        panel.plugins.quicklinks.pending = 1u64
+        let (i4, _s4) = apply_quicklinks_ack(mut panel, mut r, .Some(qlive_session(host_b.clone(), [qlive_spec("Docs3", "https://docs3.test/{query}", "docs3")], 0u64)), false)
+        assert i4
+        assert panel.depth() == 0u64
+        assert panel.plugins.quicklinks.root.is_none()
+        match panel.plugins.quicklinks.ui {
+            .Some(ui) => assert ui.session.host == host_b,
+            .None => assert false
+        }
+    }
+}
+
+test "quicklinks disabled broken send-failed and missing-session paths never dispatch" {
+    let .Some((host, _second)) = qlive_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let cfg_off: Config = Config.parse("[plugins.quicklinks]\nenabled=false\n")
+    let cfg_broken: Config = Config.parse("[plugins.quicklinks]\nlinks = [{ name = 1 }]\n")
+    provide { ui.WindowHost, std.sys.Clock.Fixed } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let disabled: Panel = Panel.new()
+        configure_quicklinks(mut disabled, mut r, sink, cfg_off)
+        assert disabled.plugins.quicklinks.pending == 0u64
+        assert disabled.plugins.quicklinks.desired == false
+        assert disabled.plugins.quicklinks.ui.is_none()
+        assert qlive_no_request(requests)
+        let broken: Panel = Panel.new()
+        configure_quicklinks(mut broken, mut r, sink, cfg_broken)
+        assert broken.plugins.quicklinks.pending == 0u64
+        assert broken.plugins.quicklinks.ui.is_none()
+        assert qlive_no_request(requests)
+        let send_failed: Panel = Panel.new()
+        send_failed.plugins.provider_global_pending = .Some(ProviderGlobalPending { provider: .Quicklinks, id: 51u32, generation: 0u64, revision: 0u64 })
+        let dead_requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let dead_sink: std.sync.Sink<WorkerRequest> = dead_requests.sink()
+        std.sync.Channel.release(move dead_requests)
+        configure_quicklinks(mut send_failed, mut r, dead_sink, Config.default())
+        assert send_failed.plugins.quicklinks.pending == 0u64
+        assert send_failed.plugins.quicklinks.desired == false
+        assert send_failed.plugins.quicklinks.ui.is_none()
+        assert send_failed.plugins.provider_global_pending.is_none()
+        std.sync.Sink.release(move dead_sink)
+        let missing: Panel = Panel.new()
+        missing.plugins.quicklinks.desired = true
+        missing.plugins.quicklinks.pending = 1u64
+        let (m1, _ms1) = apply_quicklinks_ack(mut missing, mut r, .Some(qlive_session(host.clone(), [qlive_spec("Docs", "https://docs.test/{query}", "docs")], 5u64)), false)
+        assert m1
+        assert missing.plugins.quicklinks.ui.is_some()
+        missing.plugins.quicklinks.pending = 1u64
+        missing.plugins.provider_global_pending = .Some(ProviderGlobalPending { provider: .Quicklinks, id: 51u32, generation: 0u64, revision: 0u64 })
+        let (m2, _ms2) = apply_quicklinks_ack(mut missing, mut r, .None, false)
+        assert !m2
+        assert missing.plugins.quicklinks.ui.is_none()
+        assert missing.plugins.provider_global_pending.is_none()
+        assert !replay_provider_global(mut missing, mut r, .Quicklinks)
+        let failed: Panel = Panel.new()
+        configure_quicklinks(mut failed, mut r, sink, Config.default())
+        match qlive_next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(_) }) => {}
+            _ => assert false
+        }
+        let (f1, f_settings) = apply_quicklinks_ack(mut failed, mut r, .None, true)
+        assert !f1
+        assert f_settings
+        assert failed.plugins.quicklinks.ui.is_none()
+        assert failed.plugins.quicklinks.desired == false
+        assert failed.plugins.quicklinks.pending == 0u64
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+test "quicklinks configure queues disable and re-enable behind pending without swallowing the latest" {
+    let .Some((host, _second)) = qlive_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let spec_a = qlive_spec("Docs", "https://docs.test/{query}", "docs")
+    let cfg_a: Config = qlive_cfg("Docs", "https://docs.test/{query}", "docs")
+    let cfg_off: Config = Config.parse("[plugins.quicklinks]\nenabled=false\n")
+    provide { ui.WindowHost, std.sys.Clock.Fixed } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        qlive_bind(mut panel, 51u32, "quicklinks", "manage")
+        configure_quicklinks(mut panel, mut r, sink, cfg_a)
+        assert panel.plugins.quicklinks.pending == 1u64
+        match qlive_next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(ls) }) => assert ls == [spec_a.clone()],
+            _ => assert false
+        }
+        qlive_next(mut r, mut panel)
+        assert qlive_send(mut r, mut panel, .Global(51u32))
+        assert panel.plugins.provider_global_pending.is_some()
+        configure_quicklinks(mut panel, mut r, sink, cfg_a)
+        assert panel.plugins.quicklinks.pending == 2u64
+        assert panel.plugins.provider_global_pending.is_some()
+        match qlive_next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(ls) }) => assert ls == [spec_a.clone()],
+            _ => assert false
+        }
+        configure_quicklinks(mut panel, mut r, sink, cfg_off)
+        assert panel.plugins.quicklinks.pending == 3u64
+        assert panel.plugins.quicklinks.desired == false
+        assert panel.plugins.provider_global_pending.is_none()
+        match qlive_next_request(requests) {
+            .Some(.SetQuicklinks { links: .None }) => {}
+            _ => assert false
+        }
+        configure_quicklinks(mut panel, mut r, sink, cfg_a)
+        assert panel.plugins.quicklinks.pending == 4u64
+        assert panel.plugins.quicklinks.desired
+        match qlive_next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(ls) }) => assert ls == [spec_a.clone()],
+            _ => assert false
+        }
+        assert qlive_send(mut r, mut panel, .Global(51u32))
+        assert panel.plugins.provider_global_pending.is_some()
+        let (i1, _x1) = apply_quicklinks_ack(mut panel, mut r, .Some(qlive_session(host.clone(), [spec_a.clone()], 5u64)), false)
+        assert !i1
+        assert panel.plugins.quicklinks.ui.is_none()
+        assert panel.plugins.quicklinks.pending == 3u64
+        let (i2, _x2) = apply_quicklinks_ack(mut panel, mut r, .None, false)
+        assert !i2
+        assert panel.plugins.quicklinks.pending == 2u64
+        let (i3, _x3) = apply_quicklinks_ack(mut panel, mut r, .Some(qlive_session(host.clone(), [spec_a.clone()], 5u64)), false)
+        assert !i3
+        assert panel.plugins.quicklinks.pending == 1u64
+        assert panel.plugins.provider_global_pending.is_some()
+        let (i4, _x4) = apply_quicklinks_ack(mut panel, mut r, .Some(qlive_session(host.clone(), [spec_a.clone()], 5u64)), false)
+        assert i4
+        assert panel.plugins.quicklinks.pending == 0u64
+        assert panel.plugins.quicklinks.ui.is_some()
+        assert replay_provider_global(mut panel, mut r, .Quicklinks)
+        assert panel.depth() == 1u64
+        assert qlive_has(panel, "Docs")
+        assert panel.plugins.provider_global_pending.is_none()
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "quicklinks enable sends retire nothing and a same-host final ack keeps frames" {
+    let .Some((host_a, host_b)) = qlive_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let spec_a = qlive_spec("Docs", "https://docs.test/{query}", "docs")
+    let spec_b = qlive_spec("Home", "https://home.test/{query}", "home")
+    let cfg_a: Config = qlive_cfg("Docs", "https://docs.test/{query}", "docs")
+    let cfg_b: Config = qlive_cfg("Home", "https://home.test/{query}", "home")
+    provide { ui.WindowHost, std.sys.Clock.Fixed } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        panel.plugins.quicklinks.desired = true
+        panel.plugins.quicklinks.pending = 1u64
+        let (i0, _x0) = apply_quicklinks_ack(mut panel, mut r, .Some(qlive_session(host_a.clone(), [spec_a.clone()], 5u64)), false)
+        assert i0
+        handle(mut panel, .Toggle)
+        bind_quicklinks_root(mut panel, .Some((host_a.clone(), 5u64)), panel.launcher.generation())
+        assert open_quicklinks(mut panel, "manage")
+        let frame_id: u64 = panel.frames[0].id
+        configure_quicklinks(mut panel, mut r, sink, cfg_b)
+        assert panel.plugins.quicklinks.pending == 1u64
+        match panel.plugins.quicklinks.ui {
+            .Some(ui) => assert ui.session.host == host_a,
+            .None => assert false
+        }
+        assert panel.depth() == 1u64 && panel.frames[0].id == frame_id
+        match qlive_next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(ls) }) => assert ls == [spec_b.clone()],
+            _ => assert false
+        }
+        configure_quicklinks(mut panel, mut r, sink, cfg_a)
+        assert panel.plugins.quicklinks.pending == 2u64
+        assert panel.depth() == 1u64 && panel.frames[0].id == frame_id
+        match qlive_next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(ls) }) => assert ls == [spec_a.clone()],
+            _ => assert false
+        }
+        let (i1, _x1) = apply_quicklinks_ack(mut panel, mut r, .Some(qlive_session(host_b.clone(), [spec_b.clone()], 0u64)), false)
+        assert !i1
+        assert panel.plugins.quicklinks.pending == 1u64
+        match panel.plugins.quicklinks.ui {
+            .Some(ui) => assert ui.session.host == host_a,
+            .None => assert false
+        }
+        assert panel.depth() == 1u64 && panel.frames[0].id == frame_id
+        let (i2, _x2) = apply_quicklinks_ack(mut panel, mut r, .Some(qlive_session(host_a.clone(), [spec_a.clone()], 5u64)), false)
+        assert i2
+        assert panel.plugins.quicklinks.pending == 0u64
+        assert panel.depth() == 1u64 && panel.frames[0].id == frame_id
+        assert panel.plugins.quicklinks.root == .Some((host_a.clone(), 5u64))
+        assert qlive_has(panel, "Docs")
+        configure_quicklinks(mut panel, mut r, sink, cfg_a)
+        assert panel.plugins.quicklinks.pending == 0u64
+        assert qlive_no_request(requests)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "quicklinks unsolicited ack corrupts no counts" {
+    let .Some((host, _second)) = qlive_hosts() else { assert false; return }
+    provide { ui.WindowHost, std.sys.Clock.Fixed } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        panel.expected_replies = 3u64
+        panel.plugins.quicklinks.desired = true
+        let session = qlive_session(host.clone(), [qlive_spec("Docs", "https://docs.test/{query}", "docs")], 5u64)
+        let (i1, s1) = apply_quicklinks_ack(mut panel, mut r, .Some(move session), false)
+        assert !i1 && !s1
+        assert panel.expected_replies == 3u64
+        assert panel.plugins.quicklinks.pending == 0u64
+        assert panel.plugins.quicklinks.ui.is_none()
+        assert panel.plugins.quicklinks.desired
+        let (i2, s2) = apply_quicklinks_ack(mut panel, mut r, .None, true)
+        assert !i2 && !s2
+        assert panel.expected_replies == 3u64
+        assert panel.plugins.quicklinks.desired
+        assert panel.plugins.quicklinks.ui.is_none()
+    }
+}
+
+priv layer QliveCapture: sigil_host.Capture {
+    fn revision() -> u64 {
+        42u64
+    }
+    fn frontmost_bundle() -> str {
+        ""
+    }
+    fn read(_revision: u64) -> Option<sigil_core.launcher.Clip> {
+        .None
+    }
+}
+
+priv fn qlive_cat6(move config: Vec<sigil_quicklinks.LinkSpec>) -> sigil_quicklinks.Catalog {
+    sigil_quicklinks.Catalog { config: config, saved: sigil_quicklinks.Saved.new(), revision: 6u64, config_writable: true, read_error: false }
+}
+
+test "quicklinks retire discards the pending read and save with the session" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let .Some(host) = qi_host() else { assert false; return }
+        let .Some(tmpl) = qls_template("https://x.test/{clipboard}") else { assert false; return }
+        let panel: Panel = qlv_panel()
+        qi_install(mut panel, host.clone(), qi_catalog([qlv_spec("Docs", "https://docs.test")], []))
+        panel.plugins.quicklinks.action = QuicklinkPending { read: .Some(QuicklinkRead { host: host.clone(), revision: 5u64, generation: 0u64, clipboard_revision: 42u64, open: QuicklinkOpen { template: tmpl, args: [] } }), save: .Some(QuicklinkSave { host: host.clone(), frame: 3u64, origin: sigil_quicklinks.Origin.Manage, deleted: false, generation: 0u64 }) }
+        quicklinks_retire_session(mut panel, mut r)
+        assert panel.plugins.quicklinks.action.read.is_none()
+        assert panel.plugins.quicklinks.action.save.is_none()
+        assert panel.plugins.quicklinks.ui.is_none()
+        assert panel.plugins.quicklinks.root.is_none()
+    }
+}
+
+priv fn qlive_hits(move items: Vec<sigil_core.launcher.Item>) -> Vec<sigil_core.launcher.Hit> {
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    for item in items.view_of() {
+        hits.push(sigil_core.launcher.Hit.new(item))
+    }
+    hits
+}
+
+test "real activate static root and Manage acts pass the dispatch stamp after hide" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        // Registration pending at activate time: the events gate
+        // records no pending action and the panel stays up.
+        let pending_panel: Panel = qlv_panel()
+        qi_install(mut pending_panel, host.clone(), qi_catalog([qlv_spec("Static", "https://static.test")], []))
+        receive(mut pending_panel, pending_panel.launcher.generation(), qlive_hits(qi_catalog([qlv_spec("Static", "https://static.test")], []).items()))
+        bind_quicklinks_root(mut pending_panel, .Some((host.clone(), 5u64)), pending_panel.launcher.generation())
+        pending_panel.plugins.quicklinks.pending = 1u64
+        handle(mut pending_panel, .Accept)
+        assert pending_panel.take_activation().is_none()
+        assert pending_panel.launcher.visible()
+        // Root static: activate dismisses the Panel before dispatch;
+        // the stamp gate alone still authorizes, and recording is root-only.
+        let panel: Panel = qlv_panel()
+        let catalog = qi_catalog([qlv_spec("Static", "https://static.test")], [])
+        let hits: Vec<sigil_core.launcher.Hit> = qlive_hits(catalog.items())
+        qi_install(mut panel, host.clone(), move catalog)
+        receive(mut panel, panel.launcher.generation(), move hits)
+        bind_quicklinks_root(mut panel, .Some((host.clone(), 5u64)), panel.launcher.generation())
+        let .Some(tmpl) = qls_template("https://x.test/{clipboard}") else { assert false; return }
+        panel.plugins.quicklinks.action.read = .Some(QuicklinkRead { host: host.clone(), revision: 5u64, generation: 0u64, clipboard_revision: 42u64, open: QuicklinkOpen { template: tmpl, args: [] } })
+        handle(mut panel, .Accept)
+        let .Some(act) = panel.take_activation() else { assert false; return }
+        assert !panel.launcher.visible()
+        match act.run() {
+            .Effect(.OpenUrl(url)) => assert url == "https://static.test"
+            _ => assert false
+        }
+        assert quicklink_dispatch_stamp_ok(panel, act)
+        assert record_activation(act, false).is_some()
+        discard_quicklink_read(mut panel.plugins.quicklinks.action.read)
+        assert panel.plugins.quicklinks.action.read.is_none()
+        // Bound stamp moved after activate: dispatch rejects.
+        panel.plugins.quicklinks.root = .Some((host.clone(), 4u64))
+        assert !quicklink_dispatch_stamp_ok(panel, act)
+        panel.plugins.quicklinks.root = .Some((host.clone(), 5u64))
+        panel.plugins.quicklinks.pending = 1u64
+        assert !quicklink_dispatch_stamp_ok(panel, act)
+        panel.plugins.quicklinks.pending = 0u64
+        // Manage static: same post-hide authorization, no root recording.
+        let mpanel: Panel = qlv_panel()
+        qi_install(mut mpanel, host.clone(), qi_catalog([qlv_spec("Static", "https://static.test")], []))
+        assert open_quicklinks(mut mpanel, "manage")
+        assert qlv_select(mut mpanel, "Static")
+        handle(mut mpanel, .Accept)
+        let .Some(mact) = mpanel.take_activation() else { assert false; return }
+        assert !mpanel.launcher.visible()
+        assert mpanel.frames.is_empty()
+        assert quicklink_dispatch_stamp_ok(mpanel, mact)
+        assert record_activation(mact, false).is_none()
+        mpanel.plugins.quicklinks.pending = 1u64
+        assert !quicklink_dispatch_stamp_ok(mpanel, mact)
+    }
+}
+
+test "real activate root command passes the stamp gate only with the exact bound stamp" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let panel: Panel = qlv_panel()
+        qi_install(mut panel, host.clone(), qi_catalog([], []))
+        receive(mut panel, panel.launcher.generation(), [qi_root_hit("command/manage", "Manage Quicklinks", .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: sigil_quicklinks.ID, command: "manage" })))])
+        bind_quicklinks_root(mut panel, .Some((host.clone(), 5u64)), panel.launcher.generation())
+        handle(mut panel, .Accept)
+        let .Some(act) = panel.take_activation() else { assert false; return }
+        assert panel.launcher.visible()
+        assert quicklink_dispatch_stamp_ok(panel, act)
+        assert quicklink_root(mut panel, act)
+        assert panel.depth() == 1u64
+        let _back: Option<sigil_core.launcher.SearchRequest> = panel.pop_view()
+        panel.plugins.quicklinks.root = .Some((host.clone(), 4u64))
+        assert !quicklink_dispatch_stamp_ok(panel, act)
+    }
+}
+
+test "real activate dynamic clipboard act sends one read, failures HUD, and the final URL dismisses" {
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { QliveCapture, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let panel: Panel = qlv_panel()
+        let catalog = qi_catalog([qlv_spec("Clip", "https://x.test/{clipboard}")], [])
+        let hits: Vec<sigil_core.launcher.Hit> = qlive_hits(catalog.items())
+        qi_install(mut panel, host.clone(), move catalog)
+        receive(mut panel, panel.launcher.generation(), move hits)
+        bind_quicklinks_root(mut panel, .Some((host.clone(), 5u64)), panel.launcher.generation())
+        handle(mut panel, .Accept)
+        let .Some(act) = panel.take_activation() else { assert false; return }
+        // Plugin acts stay visible through activate (no dismissal yet).
+        assert panel.launcher.visible()
+        // Registration goes pending before dispatch: no send at all.
+        panel.plugins.quicklinks.pending = 1u64
+        assert !quicklink_dispatch_stamp_ok(panel, act)
+        assert quicklink_panel_action(mut panel, act, sink).is_none()
+        assert panel.expected_replies == 0u64
+        assert qlive_no_request(requests)
+        panel.plugins.quicklinks.pending = 0u64
+        assert quicklink_panel_action(mut panel, act, sink).is_none()
+        assert panel.expected_replies == 1u64
+        assert panel.plugins.quicklinks.action.read.is_some()
+        let .Some(.QuicklinksRead { host: rh, revision: rrev, generation: rgen, clipboard_revision: _ }) = qlive_next_request(requests) else { assert false; return }
+        assert rh == host && rrev == 5u64
+        // Read swallowed by a registration change: consumed failure HUDs.
+        panel.plugins.quicklinks.pending = 1u64
+        let (failed_url, failed) = quicklink_panel_finish(mut panel, rh, rgen, .Some("clip text"))
+        assert failed_url.is_none() && failed
+        assert qlv_hud_msg(panel) == "Quicklink unavailable"
+        assert panel.plugins.quicklinks.action.read.is_none()
+        panel.plugins.quicklinks.pending = 0u64
+        // Fresh read resolves; dismissal happens once, before any opener.
+        assert quicklink_panel_action(mut panel, act, sink).is_none()
+        let .Some(.QuicklinksRead { generation: rgen2, .. }) = qlive_next_request(requests) else { assert false; return }
+        let (url, ok_failed) = quicklink_panel_finish(mut panel, rh, rgen2, .Some("clip text"))
+        assert url == .Some("https://x.test/clip%20text") && !ok_failed
+        assert panel.launcher.visible()
+        quicklink_dismiss_panel(mut panel)
+        assert !panel.launcher.visible()
+        assert panel.frames.is_empty()
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "real activate argument act pushes the form and its submit URL dismisses the panel" {
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { QliveCapture, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let panel: Panel = qlv_panel()
+        let catalog = qi_catalog([qlv_spec("Docs", "https://x.test/{query}")], [])
+        let hits: Vec<sigil_core.launcher.Hit> = qlive_hits(catalog.items())
+        qi_install(mut panel, host.clone(), move catalog)
+        receive(mut panel, panel.launcher.generation(), move hits)
+        bind_quicklinks_root(mut panel, .Some((host.clone(), 5u64)), panel.launcher.generation())
+        handle(mut panel, .Accept)
+        let .Some(act) = panel.take_activation() else { assert false; return }
+        assert quicklink_panel_action(mut panel, act, sink).is_none()
+        assert panel.depth() == 1u64
+        match panel.frames[qlv_top(panel)].plugin_view.quicklink {
+            .Some(.Arguments { .. }) => {}
+            _ => assert false
+        }
+        assert panel.expected_replies == 0u64
+        let fid: u64 = panel.frames[qlv_top(panel)].id
+        let ep: u64 = panel.frames[qlv_top(panel)].form_epoch
+        handle(mut panel, .Form(fid, ep, .Edit(0u64, "a b")))
+        qls_submit(mut panel)
+        let (url, touched) = quicklink_panel_submit(mut panel, sink)
+        assert url == .Some("https://x.test/a%20b") && touched
+        assert panel.launcher.visible()
+        quicklink_dismiss_panel(mut panel)
+        assert !panel.launcher.visible()
+        assert panel.frames.is_empty()
+        assert qlive_no_request(requests)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "quicklinks panel submit sends the commit once and stamps the save" {
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { QliveCapture, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let panel: Panel = qlv_panel()
+        qi_install(mut panel, host.clone(), qi_catalog([], []))
+        let (idle_out, idle_touched) = quicklink_panel_submit(mut panel, sink)
+        assert idle_out.is_none() && !idle_touched
+        assert qlv_push(mut panel, host, "Create Quicklink", "", .Form(qls_editor_form("Docs", "https://docs.test/{query}", "docs", "", true)), .Editor { revision: 5u64, id: .None, origin: .Root })
+        let fid: u64 = panel.frames[qlv_top(panel)].id
+        qls_submit(mut panel)
+        let (out, touched) = quicklink_panel_submit(mut panel, sink)
+        assert out.is_none() && touched
+        assert panel.expected_replies == 1u64
+        match qlive_next_request(requests) {
+            .Some(.QuicklinksCommit { host: ch, revision: crev, frame: cframe, change }) => {
+                assert ch == host && crev == 5u64 && cframe == fid
+                match change {
+                    .CreateSaved(spec) => assert spec.name == "Docs"
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        match panel.plugins.quicklinks.action.save {
+            .Some(save) => assert save.host == host && save.frame == fid && save.origin == sigil_quicklinks.Origin.Root && !save.deleted && save.generation == panel.action_generation
+            .None => assert false
+        }
+        let (out2, touched2) = quicklink_panel_submit(mut panel, sink)
+        assert out2.is_none() && !touched2
+        assert panel.expected_replies == 1u64
+        assert qlive_no_request(requests)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "quicklinks commit ack installs the catalog, pops the Manage editor, and HUDs saved" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let .Some(host) = qi_host() else { assert false; return }
+        let panel: Panel = qlv_panel()
+        qi_install(mut panel, host.clone(), qi_catalog([qlv_spec("Docs", "https://docs.test")], []))
+        assert open_quicklinks(mut panel, "manage")
+        assert qlv_push(mut panel, host, "Edit Quicklink", "", .Form(qls_editor_form("Docs", "https://docs.test", "docs", "", true)), .Editor { revision: 5u64, id: .Some(sigil_quicklinks.LinkId.Config(0u64)), origin: .Manage })
+        let fid: u64 = panel.frames[qlv_top(panel)].id
+        panel.plugins.quicklinks.action.save = .Some(QuicklinkSave { host: host.clone(), frame: fid, origin: sigil_quicklinks.Origin.Manage, deleted: false, generation: panel.action_generation })
+        let (changed, settings) = apply_quicklinks_commit(mut panel, mut r, host, fid, .Ok(qlive_cat6([qlv_spec("Docs", "https://docs.test"), qlv_spec("New", "https://new.test")])))
+        assert changed && settings
+        match panel.plugins.quicklinks.ui {
+            .Some(ui) => assert ui.session.catalog.revision == 6u64 && ui.session.catalog.config.len() == 2u64
+            .None => assert false
+        }
+        assert qlv_hud_msg(panel) == "Quicklink saved"
+        assert panel.depth() == 1u64
+        assert qlive_has(panel, "New")
+        assert panel.plugins.quicklinks.action.save.is_none()
+    }
+}
+
+test "quicklinks commit ack closes a Root save and still installs when navigation is suppressed" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let .Some(host) = qi_host() else { assert false; return }
+        let panel: Panel = qlv_panel()
+        qi_install(mut panel, host.clone(), qi_catalog([qlv_spec("Docs", "https://docs.test")], []))
+        assert qlv_push(mut panel, host, "Create Quicklink", "", .Form(qls_editor_form("Docs", "https://docs.test", "docs", "", true)), .Editor { revision: 5u64, id: .None, origin: .Root })
+        let fid: u64 = panel.frames[qlv_top(panel)].id
+        panel.plugins.quicklinks.action.save = .Some(QuicklinkSave { host: host.clone(), frame: fid, origin: sigil_quicklinks.Origin.Root, deleted: false, generation: panel.action_generation })
+        let (changed, _settings) = apply_quicklinks_commit(mut panel, mut r, host, fid, .Ok(qlive_cat6([qlv_spec("Docs", "https://docs.test")])))
+        assert changed
+        assert !panel.launcher.visible()
+        assert qlv_hud_msg(panel) == "Quicklink saved"
+        match panel.plugins.quicklinks.ui {
+            .Some(ui) => assert ui.session.catalog.revision == 6u64
+            .None => assert false
+        }
+        // Suppressed Pop: generation moved after the send, catalog still installs.
+        let panel2: Panel = qlv_panel()
+        qi_install(mut panel2, host.clone(), qi_catalog([qlv_spec("Docs", "https://docs.test")], []))
+        assert open_quicklinks(mut panel2, "manage")
+        assert qlv_push(mut panel2, host, "Edit Quicklink", "", .Form(qls_editor_form("Docs", "https://docs.test", "docs", "", true)), .Editor { revision: 5u64, id: .Some(sigil_quicklinks.LinkId.Config(0u64)), origin: .Manage })
+        let fid2: u64 = panel2.frames[qlv_top(panel2)].id
+        let depth2: u64 = panel2.depth()
+        panel2.plugins.quicklinks.action.save = .Some(QuicklinkSave { host: host.clone(), frame: fid2, origin: sigil_quicklinks.Origin.Manage, deleted: false, generation: panel2.action_generation })
+        panel2.action_generation += 1u64
+        let (changed2, _s2) = apply_quicklinks_commit(mut panel2, mut r, host, fid2, .Ok(qlive_cat6([qlv_spec("Docs", "https://docs.test")])))
+        assert changed2
+        assert panel2.depth() == depth2
+        assert qlv_hud_msg(panel2) == "Quicklink saved"
+        match panel2.plugins.quicklinks.ui {
+            .Some(ui) => assert ui.session.catalog.revision == 6u64
+            .None => assert false
+        }
+        assert panel2.plugins.quicklinks.action.save.is_none()
+    }
+}
+
+test "quicklinks commit ack ignores foreign frames and HUDs worker errors without installing" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let .Some(host) = qi_host() else { assert false; return }
+        let panel: Panel = qlv_panel()
+        qi_install(mut panel, host.clone(), qi_catalog([qlv_spec("Docs", "https://docs.test")], []))
+        assert qlv_push(mut panel, host, "Edit Quicklink", "", .Form(qls_editor_form("Docs", "https://docs.test", "docs", "", true)), .Editor { revision: 5u64, id: .Some(sigil_quicklinks.LinkId.Config(0u64)), origin: .Manage })
+        let fid: u64 = panel.frames[qlv_top(panel)].id
+        panel.plugins.quicklinks.action.save = .Some(QuicklinkSave { host: host.clone(), frame: fid, origin: sigil_quicklinks.Origin.Manage, deleted: false, generation: panel.action_generation })
+        let (f_changed, _f_settings) = apply_quicklinks_commit(mut panel, mut r, host, fid + 1u64, .Ok(qlive_cat6([qlv_spec("Docs", "https://docs.test")])))
+        assert !f_changed
+        assert qlv_hud_msg(panel) == ""
+        match panel.plugins.quicklinks.ui {
+            .Some(ui) => assert ui.session.catalog.revision == 5u64
+            .None => assert false
+        }
+        assert panel.plugins.quicklinks.action.save.is_some()
+        let (changed, settings) = apply_quicklinks_commit(mut panel, mut r, host, fid, .Err(QUICKLINKS_STALE))
+        assert changed && !settings
+        assert qlv_hud_msg(panel) == QUICKLINKS_STALE
+        assert panel.depth() == 1u64
+        match panel.plugins.quicklinks.ui {
+            .Some(ui) => assert ui.session.catalog.revision == 5u64
+            .None => assert false
+        }
+        assert panel.plugins.quicklinks.action.save.is_none()
+    }
+}
+
+test "quicklinks commit ack for a delete pops and HUDs deleted" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let .Some(host) = qi_host() else { assert false; return }
+        let panel: Panel = qlv_panel()
+        qi_install(mut panel, host.clone(), qi_catalog([qlv_spec("Docs", "https://docs.test")], []))
+        assert qlv_push(mut panel, host, "Delete Quicklink", "", .Form(sigil_quicklinks.delete_form("Docs")), .Delete { revision: 5u64, id: sigil_quicklinks.LinkId.Config(0u64) })
+        let fid: u64 = panel.frames[qlv_top(panel)].id
+        panel.plugins.quicklinks.action.save = .Some(QuicklinkSave { host: host.clone(), frame: fid, origin: sigil_quicklinks.Origin.Manage, deleted: true, generation: panel.action_generation })
+        let (changed, _settings) = apply_quicklinks_commit(mut panel, mut r, host, fid, .Ok(qlive_cat6([])))
+        assert changed
+        assert panel.depth() == 0u64
+        assert qlv_hud_msg(panel) == "Quicklink deleted"
+        match panel.plugins.quicklinks.ui {
+            .Some(ui) => assert ui.session.catalog.revision == 6u64 && ui.session.catalog.config.is_empty()
+            .None => assert false
+        }
+    }
+}
+
+test "real activate Copy act passes the stamp gate only while the bound stamp is exact" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let panel: Panel = qlv_panel()
+        let catalog = qi_catalog([qlv_spec("Static", "https://static.test")], [])
+        let hits: Vec<sigil_core.launcher.Hit> = qlive_hits(catalog.items())
+        qi_install(mut panel, host.clone(), move catalog)
+        receive(mut panel, panel.launcher.generation(), move hits)
+        bind_quicklinks_root(mut panel, .Some((host.clone(), 5u64)), panel.launcher.generation())
+        handle(mut panel, .Shortcut("cmd+shift+c"))
+        let .Some(act) = panel.take_activation() else { assert false; return }
+        match act.run() {
+            .Effect(.Copy(_)) => {}
+            _ => assert false
+        }
+        assert quicklink_dispatch_stamp_ok(panel, act)
+        panel.plugins.quicklinks.root = .Some((host.clone(), 4u64))
+        assert !quicklink_dispatch_stamp_ok(panel, act)
+        panel.plugins.quicklinks.root = .Some((host.clone(), 5u64))
+        panel.plugins.quicklinks.pending = 1u64
+        assert !quicklink_dispatch_stamp_ok(panel, act)
+    }
+}

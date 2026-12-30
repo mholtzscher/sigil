@@ -1,0 +1,172 @@
+namespace runtime
+
+// Contract checks for the paint helpers: Rune's axis/project geometry,
+// sRGB stop sampling at representative parameters, iso-t band polygons,
+// and triangle counts for real theme paints. No live UI: emission is
+// verified against a headless `ui.canvas.Ctx` (count + dropped), and
+// geometry/ink values against pure functions.
+
+priv fn approx(a: f32, b: f32) -> bool {
+    let d: f32 = a - b
+    d * d < 0.000001
+}
+
+priv fn colour_eq(a: ui.Color, b: ui.Color) -> bool {
+    approx(a.r, b.r) && approx(a.g, b.g) && approx(a.b, b.b) && approx(a.a, b.a)
+}
+
+priv fn contains_pt(poly: Vec<ui.canvas.Pt>, x: f32, y: f32) -> bool {
+    for p in poly {
+        if approx(p.x, x) && approx(p.y, y) {
+            return true
+        }
+    }
+    false
+}
+
+test "axis follows Rune CSS convention" {
+    let (dx, dy, span) = sigil.axis(f32.PI, 100.0, 50.0)
+    assert approx(dx, 0.0)
+    assert approx(dy, 1.0)
+    assert approx(span, 50.0)
+    let (dx0, dy0, span0) = sigil.axis(0.0, 100.0, 50.0)
+    assert approx(dx0, 0.0)
+    assert approx(dy0, 0.0 - 1.0)
+    assert approx(span0, 50.0)
+    let (dxr, dyr, spanr) = sigil.axis(f32.PI * 0.5, 100.0, 50.0)
+    assert approx(dxr, 1.0)
+    assert approx(dyr, 0.0)
+    assert approx(spanr, 100.0)
+    let (dxd, dyd, spand) = sigil.axis(1.719686, 200.0, 44.0)
+    assert approx(spand, std.f32.abs(dxd) * 200.0 + std.f32.abs(dyd) * 44.0)
+    assert approx(sigil.project(1.719686, 200.0, 44.0, 0.0, 0.0), 0.0)
+    assert approx(sigil.project(1.719686, 200.0, 44.0, 200.0, 44.0), 1.0)
+}
+
+test "project hits 0, 0.5 and 1 at the Rune edges" {
+    assert approx(sigil.project(f32.PI, 200.0, 100.0, 100.0, 0.0), 0.0)
+    assert approx(sigil.project(f32.PI, 200.0, 100.0, 0.0, 100.0), 1.0)
+    assert approx(sigil.project(f32.PI, 200.0, 100.0, 123.0, 50.0), 0.5)
+    assert approx(sigil.project(f32.PI, 200.0, 100.0, 77.0, 25.0), 0.25)
+    assert approx(sigil.project(f32.PI * 0.25, 100.0, 100.0, 0.0, 100.0), 0.0)
+    assert approx(sigil.project(f32.PI * 0.25, 100.0, 100.0, 100.0, 0.0), 1.0)
+    assert approx(sigil.project(f32.PI * 0.25, 100.0, 100.0, 0.0, 0.0), 0.5)
+    assert approx(sigil.project(f32.PI * 0.25, 100.0, 100.0, 100.0, 100.0), 0.5)
+}
+
+test "sampling interpolates in sRGB and lands exactly on stops" {
+    let bw: [u32; 2] = [0x000000, 0xffffff]
+    assert colour_eq(sigil.sample2(bw, 0.0), ui.Color.srgb(0, 0, 0, 1.0))
+    assert colour_eq(sigil.sample2(bw, 1.0), ui.Color.srgb(255, 255, 255, 1.0))
+    // sRGB-space midpoint is the 128 grey (linear interpolation would
+    // display near 188), matching Rune's premultiplied-sRGB gradient.
+    assert colour_eq(sigil.sample2(bw, 0.5), ui.Color.srgb(128, 128, 128, 1.0))
+    assert colour_eq(sigil.sample2(bw, 0.0 - 1.0), ui.Color.srgb(0, 0, 0, 1.0))
+    assert colour_eq(sigil.sample2(bw, 2.0), ui.Color.srgb(255, 255, 255, 1.0))
+    let bwb: [u32; 3] = [0x000000, 0xffffff, 0x000000]
+    assert colour_eq(sigil.sample3(bwb, 0.25), ui.Color.srgb(128, 128, 128, 1.0))
+    assert colour_eq(sigil.sample3(bwb, 0.5), ui.Color.srgb(255, 255, 255, 1.0))
+    assert colour_eq(sigil.sample3(bwb, 0.75), ui.Color.srgb(128, 128, 128, 1.0))
+    assert colour_eq(sigil.sample3(bwb, 1.0), ui.Color.srgb(0, 0, 0, 1.0))
+    let real: [u32; 2] = [0x392d43, 0x2c2438]
+    assert colour_eq(sigil.sample2(real, 0.0), ui.Color.from_rgb(0x392d43, 1.0))
+    assert colour_eq(sigil.sample2(real, 1.0), ui.Color.from_rgb(0x2c2438, 1.0))
+}
+
+test "band polygons are the iso-t slices of the box" {
+    let quad: Vec<ui.canvas.Pt> = sigil.band_polygon(f32.PI, 100.0, 200.0, 0.25, 0.5)
+    assert quad.len() == 4u64
+    assert contains_pt(quad, 0.0, 50.0)
+    assert contains_pt(quad, 100.0, 50.0)
+    assert contains_pt(quad, 100.0, 100.0)
+    assert contains_pt(quad, 0.0, 100.0)
+    let tri: Vec<ui.canvas.Pt> = sigil.band_polygon(f32.PI * 0.25, 100.0, 100.0, 0.0, 0.5)
+    assert tri.len() >= 3u64
+    for p in tri.clone() {
+        assert sigil.project(f32.PI * 0.25, 100.0, 100.0, p.x, p.y) <= 0.5 + 0.001
+    }
+    assert contains_pt(tri, 0.0, 100.0)
+    assert contains_pt(tri, 0.0, 0.0)
+    assert contains_pt(tri, 100.0, 100.0)
+    let diag: Vec<ui.canvas.Pt> = sigil.band_polygon(1.719686, 200.0, 44.0, 0.0, 0.5)
+    for p in diag.clone() {
+        assert sigil.project(1.719686, 200.0, 44.0, p.x, p.y) <= 0.5 + 0.001
+    }
+    assert sigil.band_polygon(f32.PI, 0.0, 100.0, 0.0, 1.0).is_empty()
+}
+
+test "emit covers real theme gradients within the canvas triangle cap" {
+    let cut = ThemeId.CutGlass.theme()
+    let c1: ui.canvas.Ctx = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 720.0, 560.0), 0u64)
+    sigil.emit(mut c1, cut, cut.surfaces.window)
+    assert c1.tri_len() > 0u64
+    assert c1.tri_len() <= 128u64
+    assert c1.dropped() == 0u64
+    let mini = ThemeId.Miniatures.theme()
+    let c2: ui.canvas.Ctx = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 720.0, 60.0), 0u64)
+    sigil.emit(mut c2, mini, mini.surfaces.header)
+    assert c2.tri_len() == 64u64
+    assert c2.dropped() == 0u64
+    let arcane = ThemeId.Arcane.theme()
+    let c3: ui.canvas.Ctx = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 300.0, 44.0), 0u64)
+    sigil.emit(mut c3, arcane, arcane.surfaces.selection)
+    assert c3.tri_len() > 0u64
+    assert c3.tri_len() <= 128u64
+    assert c3.dropped() == 0u64
+}
+
+test "emit handles flat, preserved and degenerate paints" {
+    let theme = ThemeId.Arcane.theme()
+    let flat: ui.canvas.Ctx = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 100.0, 50.0), 0u64)
+    sigil.emit(mut flat, theme, .Window)
+    assert flat.tri_len() == 2u64
+    assert flat.dropped() == 0u64
+    let kept: ui.canvas.Ctx = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 100.0, 50.0), 0u64)
+    sigil.emit(mut kept, theme, .Preserve)
+    sigil.emit(mut kept, theme, .Transparent)
+    assert kept.tri_len() == 0u64
+    let empty: ui.canvas.Ctx = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 0.0, 50.0), 0u64)
+    sigil.emit(mut empty, theme, .Linear2(f32.PI, [0x111111, 0x222222]))
+    assert empty.tri_len() == 0u64
+}
+
+test "ink and surface_style resolve flat paints and clip for rounding" {
+    let theme = ThemeId.Arcane.theme()
+    match sigil.ink(theme, .Window) {
+        .Some(colour) => {
+            assert colour_eq(colour, ui.Color.from_rgb(0x16131d, 1.0))
+        }
+        .None => {
+            assert false
+        }
+    }
+    match sigil.ink(theme, .Solid(0x434446)) {
+        .Some(colour) => {
+            assert colour_eq(colour, ui.Color.from_rgb(0x434446, 1.0))
+        }
+        .None => {
+            assert false
+        }
+    }
+    assert sigil.ink(theme, .Preserve) == .None
+    assert sigil.ink(theme, theme.surfaces.selection) == .None
+    let flat_st: ui.Style = sigil.surface_style(theme, .Window, 16.0)
+    assert flat_st.bg.is_some()
+    assert approx(flat_st.radius, 16.0)
+    assert flat_st.clip_children
+    let grad_st: ui.Style = sigil.surface_style(theme, theme.surfaces.selection, 9.0)
+    assert grad_st.bg.is_none()
+    assert approx(grad_st.radius, 9.0)
+    assert grad_st.clip_children
+}
+test "is_linear splits gradient surfaces from flat ones" {
+    assert sigil.is_linear(ThemeId.Astral.theme().surfaces.window)
+    assert sigil.is_linear(ThemeId.Arcane.theme().surfaces.selection)
+    assert sigil.is_linear(ThemeId.Miniatures.theme().surfaces.keycap)
+    assert sigil.is_linear(ThemeId.CutGlass.theme().surfaces.selection)
+    assert !sigil.is_linear(ThemeId.Arcane.theme().surfaces.header)
+    assert !sigil.is_linear(ThemeId.Classic.theme().surfaces.window)
+    assert !sigil.is_linear(Paint.Preserve)
+    assert !sigil.is_linear(Paint.Transparent)
+    assert !sigil.is_linear(Paint.Solid(0x434446))
+}

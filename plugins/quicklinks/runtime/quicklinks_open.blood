@@ -1,0 +1,117 @@
+namespace runtime
+
+// Single-use pending payload for a clipboard quicklink open: the
+// caller keeps at most one on the UI thread (not Panel state) and
+// sends only host/revision/generation/clipboard_revision to the
+// worker; template and args stay here until the reply lands.
+// finish_quicklink_read consumes a matched pending exactly once
+// and never touches a newer pending on an out-of-order reply.
+
+pub struct QuicklinkRead {
+    pub host: sigil_core.launcher.Host
+    pub revision: u64
+    pub generation: u64
+    pub clipboard_revision: u64
+    pub open: QuicklinkOpen
+}
+
+priv fn qo_wipe_text(move text: Option<str>) {
+    match move text {
+        .Some(t) => std.text.zeroize(mut t)
+        .None => {}
+    }
+}
+
+priv fn qo_wipe_open(move open: QuicklinkOpen) {
+    for arg in mut open.args {
+        std.text.zeroize(mut arg)
+    }
+}
+
+/// Expand one clipboard quicklink against the reply text.
+/// Unavailable text expands as empty, like Rune; the owned
+/// clipboard and argument copies are wiped on every path.
+priv fn quicklink_expand(move open: QuicklinkOpen, move text: Option<str>) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
+    let QuicklinkOpen { template: t, args: args } = open
+    let clipboard: str = match move text {
+        .Some(reply) => reply
+        .None => ""
+    }
+    let out: Option<str> = sigil_quicklinks.Template.expand(t, args.view_of(), clipboard)
+    for arg in mut args {
+        std.text.zeroize(mut arg)
+    }
+    std.text.zeroize(mut clipboard)
+    out
+}
+
+/// Consume the pending read for one worker reply. A reply whose
+/// host/generation does not match the pending slot (duplicate or
+/// superseded) wipes its text and leaves the slot untouched. A
+/// matched reply consumes the slot once, then requires the exact
+/// installed stamp (host, catalog revision) and the current
+/// action generation before expanding; every denial wipes the
+/// reply text.
+priv fn finish_quicklink_read(s: Panel, stamp: Option<(sigil_core.launcher.Host, u64)>, mut pending: Option<QuicklinkRead>, host: sigil_core.launcher.Host, generation: u64, move text: Option<str>) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
+    let matched: bool = match pending {
+        .Some(p) => p.host == host && p.generation == generation
+        .None => false
+    }
+    if !matched {
+        qo_wipe_text(move text)
+        return .None
+    }
+    let .Some(read) = std.mem.replace(mut pending, .None) else {
+        qo_wipe_text(move text)
+        return .None
+    }
+    let accepted: bool = match stamp {
+        .Some((stamp_host, stamp_revision)) => stamp_host == host && stamp_revision == read.revision && accepts_deferred(s, generation, 0u64, .OpenUrl(""))
+        .None => false
+    }
+    if !accepted {
+        qo_wipe_open(move read.open)
+        qo_wipe_text(move text)
+        return .None
+    }
+    quicklink_expand(read.open, move text)
+}
+
+/// Discard the pending read (cleanup, retirement, replacement),
+/// wiping its owned argument copies.
+priv fn discard_quicklink_read(mut pending: Option<QuicklinkRead>) {
+    let taken: Option<QuicklinkRead> = std.mem.replace(mut pending, .None)
+    match move taken {
+        .Some(read) => qo_wipe_open(move read.open)
+        .None => {}
+    }
+}
+
+// One in-flight commit save, stamped at send time so the caller
+// can match its QuicklinksCommitDone ack (host + frame) and pick
+// the pop/HUD outcome from origin/deleted without re-reading the
+// (possibly replaced) form. No payloads: the change itself rides
+// the worker request only.
+pub struct QuicklinkSave {
+    pub host: sigil_core.launcher.Host
+    pub frame: u64
+    pub origin: sigil_quicklinks.Origin
+    pub deleted: bool
+    pub generation: u64
+}
+
+// The sole UI-owned Quicklinks pending slot (the runner keeps
+// one next to the Panel): at most one clipboard read and one
+// commit save outstanding. Both clear together on retirement,
+// replacement, or shutdown via discard_quicklink_pending.
+pub struct QuicklinkPending {
+    pub read: Option<QuicklinkRead> = .None
+    pub save: Option<QuicklinkSave> = .None
+}
+
+/// Discard the whole pending slot (retirement or shutdown),
+/// wiping the pending read's owned argument copies.
+priv fn discard_quicklink_pending(mut pending: QuicklinkPending) {
+    discard_quicklink_read(mut pending.read)
+    pending.save = .None
+}

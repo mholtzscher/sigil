@@ -1,0 +1,45 @@
+namespace runtime
+
+priv fn aws_publish(mut reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host, catalog: sigil_aws.Catalog, portal: sigil_aws.PortalConfig) -> bool {
+    let items: Vec<sigil_core.launcher.Item> = []
+    for i in 0..catalog.environments.len() {
+        items.push(sigil_aws.environment_item(catalog.environments[i], portal))
+    }
+    sigil_core.launcher.Registry.publish(mut reg, host, move items)
+}
+
+priv fn aws_worker_load(mut reg: sigil_core.launcher.Registry, reply: std.sync.Sink<WorkerReply>, move host: sigil_core.launcher.Host, portal: sigil_aws.PortalConfig) -> bool needs { std.sys.Fs, std.sys.Env } {
+    // Startup load: compatible cache only, published
+    // like a sync. Always exactly one ack (id None);
+    // a miss signals no CatalogChanged.
+    let loaded: Option<sigil_aws.Catalog> = if provider_current(reg, .Aws, host) { load_aws_catalog(portal) } else { .None }
+    let ack_catalog: Option<sigil_aws.Catalog> = match move loaded {
+        .Some(cat) => {
+            let _pub: bool = aws_publish(mut reg, host, cat, portal)
+            .Some(cat)
+        }
+        .None => .None
+    }
+    if reply.send(.AwsCatalog { host: host, id: .None, catalog: ack_catalog }).is_err() {
+        return false
+    }
+    true
+}
+
+priv fn aws_worker_commit(mut reg: sigil_core.launcher.Registry, reply: std.sync.Sink<WorkerReply>, move host: sigil_core.launcher.Host, portal: sigil_aws.PortalConfig, id: u64, move catalog: sigil_aws.Catalog) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    // The UI owns id and cancellation checks before
+    // handing off; FIFO order is the linearization, so
+    // the worker keeps no shadow sync state. Save
+    // before publish: any failure preserves the
+    // existing disk and registry catalog.
+    let committed: Option<sigil_aws.Catalog> = if provider_current(reg, .Aws, host) && save_aws_catalog(catalog, portal) {
+        let _pub: bool = aws_publish(mut reg, host, catalog, portal)
+        .Some(move catalog)
+    } else {
+        .None
+    }
+    if reply.send(.AwsCatalog { host: host, id: .Some(id), catalog: committed }).is_err() {
+        return false
+    }
+    true
+}

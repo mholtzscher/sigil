@@ -1,0 +1,123 @@
+namespace runtime
+
+priv fn cfgdiag_bad_text() -> str {
+    "hotkey='canary-hotkey-value'\nbogus_setting='canary-top-secret'\n[appearance]\ntheme='canary-theme-secret'\nicon_set='mon'\n"
+}
+
+priv fn cfgdiag_expect(hit: sigil_core.launcher.Hit, key: str, title: str) {
+    assert hit.item.id.plugin == "shell"
+    assert hit.item.id.key == key
+    assert hit.item.title == title
+    assert hit.item.subtitle == .Some("config.toml")
+    assert hit.item.icon == .Symbol("warning")
+    assert hit.stratum == .Normal
+    assert hit.score == std.i64.MAX
+    assert hit.item.actions.len() == 1u64
+    assert hit.item.actions.primary().title == "Show Error"
+    assert hit.item.actions.primary().run == .Effect(.Hud(title.clone()))
+}
+
+test "real parse errors become exact diagnostic rows with appearance last" {
+    let panel: Panel = Panel.new()
+    panel.set_config_errors(Config.parse(cfgdiag_bad_text()))
+    assert panel.config_errors.len() == 3u64
+    cfgdiag_expect(panel.config_errors[0].clone(), "config/0", "Invalid main hotkey")
+    cfgdiag_expect(panel.config_errors[1].clone(), "config/1", "Unknown setting: bogus_setting")
+    cfgdiag_expect(panel.config_errors[2].clone(), "config/appearance", "Invalid appearance settings")
+}
+
+test "clean parse clears diagnostics and reinstalling replaces rather than duplicates" {
+    let panel: Panel = Panel.new()
+    panel.set_config_errors(Config.parse(cfgdiag_bad_text()))
+    panel.set_config_errors(Config.parse(cfgdiag_bad_text()))
+    assert panel.config_errors.len() == 3u64
+    panel.set_config_errors(Config.parse(""))
+    assert panel.config_errors.is_empty()
+    panel.set_config_errors(Config.parse(cfgdiag_bad_text()))
+    assert panel.config_errors.len() == 3u64
+    assert panel.config_errors[2].item.id.key == "config/appearance"
+}
+
+test "current reply appends diagnostics below hits stale reply is ignored and Hud activation records nothing" {
+    let panel: Panel = Panel.new()
+    handle(mut panel, .Toggle)
+    panel.set_config_errors(Config.parse(cfgdiag_bad_text()))
+    let gen: u64 = panel.launcher.generation()
+    receive(mut panel, gen, [sigil_core.launcher.Hit.new(sigil_core.launcher.Item.new("/a.app", "A"))])
+    let rows: Vec<sigil_core.launcher.Hit> = panel.launcher.hits()
+    assert rows.len() == 4u64
+    assert rows[0].item.id == sigil_core.launcher.ItemRef.new("apps", "/a.app")
+    assert rows[1].item.id.key == "config/0"
+    assert rows[2].item.id.key == "config/1"
+    assert rows[3].item.id.key == "config/appearance"
+    assert rows[3].item.title == "Invalid appearance settings"
+    handle(mut panel, .Edit("b"))
+    let latest: u64 = panel.launcher.generation()
+    receive(mut panel, gen, [sigil_core.launcher.Hit.new(sigil_core.launcher.Item.new("/b.app", "B"))])
+    let stale_rows: Vec<sigil_core.launcher.Hit> = panel.launcher.hits()
+    assert stale_rows.len() == 4u64
+    assert stale_rows[0].item.title == "A"
+    assert stale_rows[3].item.id.key == "config/appearance"
+    receive(mut panel, latest, [sigil_core.launcher.Hit.new(sigil_core.launcher.Item.new("/b.app", "B"))])
+    let fresh_rows: Vec<sigil_core.launcher.Hit> = panel.launcher.hits()
+    assert fresh_rows.len() == 4u64
+    assert fresh_rows[0].item.title == "B"
+    assert fresh_rows[3].item.id.key == "config/appearance"
+    // Diagnostics-only reply: the selected row is config/0; accepting it
+    // activates its Hud effect and records no frecency.
+    handle(mut panel, .Edit("c"))
+    receive(mut panel, panel.launcher.generation(), [])
+    assert panel.launcher.hits().len() == 3u64
+    handle(mut panel, .Accept)
+    match panel.take_activation() {
+        .Some(act) => {
+            assert act.hit.item.id.plugin == "shell"
+            assert act.hit.item.id.key == "config/0"
+            assert act.hit.item.title == "Invalid main hotkey"
+            assert act.run() == .Effect(.Hud("Invalid main hotkey"))
+            let verdict: sigil_core.launcher.Recording = sigil_core.launcher.recording(act.hit, act.run(), .Some(act.query.clone()), false)
+            assert verdict == .Skip
+            assert record_request(act.hit, act.run(), act.query, false).is_none()
+            assert record_request(act.hit, act.run(), act.query, true).is_none()
+        }
+        .None => assert false
+    }
+    assert panel.take_activation().is_none()
+}
+
+test "invalid settings reload installs diagnostics and clean reload repairs them" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        write_text_file("/synthetic-home/.sigil-fixture", "")
+        write_text_file("/synthetic-home/.config/sigil/config.toml", cfgdiag_bad_text())
+        let session: Option<sigil_store.ConfigFile> = session_config_file()
+        defer release_session_config(move session)
+        assert session.is_some()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, sigil.live_draw, live_on)
+        let (valid, _unsafe) = open_settings(mut panel, mut r, .Disabled, session)
+        assert valid.is_none()
+        assert panel.config_errors.len() == 3u64
+        cfgdiag_expect(panel.config_errors[0].clone(), "config/0", "Invalid main hotkey")
+        cfgdiag_expect(panel.config_errors[2].clone(), "config/appearance", "Invalid appearance settings")
+        r.wake_now()
+        let _c1: bool = r.next(mut panel, live_shell, sigil.live_draw, live_on)
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey='alt+space'\n")
+        let (valid2, _unsafe2) = open_settings(mut panel, mut r, .Disabled, session)
+        match valid2 {
+            .Some(cfg) => apply_config(mut panel, mut r, sink, cfg),
+            .None => assert false
+        }
+        assert panel.config_errors.is_empty()
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}

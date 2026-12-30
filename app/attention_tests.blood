@@ -1,0 +1,253 @@
+namespace runtime
+
+test "sweep centre is centred at t=0, period-2s and off-row at cycle ends" {
+    assert approx(sigil.sweep_center(0u64), 0.5)
+    assert approx(sigil.sweep_center(500_000_000u64), 0.9)
+    assert approx(sigil.sweep_center(1_000_000_000u64), 0.0 - 0.30)
+    assert sigil.sweep_center(2_000_000_000u64) == sigil.sweep_center(0u64)
+    assert sigil.sweep_center(2_500_000_000u64) == sigil.sweep_center(500_000_000u64)
+    assert sigil.sweep_center(7_300_000_000u64) == sigil.sweep_center(1_300_000_000u64)
+}
+
+test "sweep fall feathers smoothly from the centre and vanishes past support" {
+    assert approx(sigil.sweep_fall(0.5, 0.5), 1.0)
+    assert approx(sigil.sweep_fall(0.64, 0.5), 0.5)
+    assert approx(sigil.sweep_fall(0.85, 0.5), 0.0)
+    assert approx(sigil.sweep_fall(0.15, 0.5), 0.0)
+}
+
+test "attention colours and labels match the theme catalogue and Rune badge text" {
+    let theme: Theme = ThemeId.Arcane.theme()
+    assert sigil.attention_rgb(theme, .Important) == theme.colors.attention_important
+    assert sigil.attention_rgb(theme, .TimeSensitive) == theme.colors.attention_time_sensitive
+    assert sigil.attention_rgb(theme, .Critical) == theme.colors.attention_critical
+    assert sigil.attention_label(.Important) == "Important"
+    assert sigil.attention_label(.TimeSensitive) == "Time-sensitive"
+    assert sigil.attention_label(.Critical) == "Critical"
+}
+
+@derive(Copy)
+priv struct ProbeApp {
+    pub theme: ThemeId
+    pub overlay: u8 = 0u8
+    pub badge: bool = true
+}
+
+priv fn probe_draw(app: ProbeApp, mut v: ui.View<Msg>) {
+    let theme = app.theme.theme()
+    v.now_ns = 0u64 // Centre the sweep for both themes.
+    let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(theme.colors.window, 1.0)) })
+    let title_st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(theme.colors.text_strong, 1.0)), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        v.stack("row", ui.Box { w: .Fixed(200.0), h: .Fixed(44.0) }) { mut v =>
+            if app.overlay == 1u8 {
+                sigil.attention_overlay(theme, .Important, false, 200.0, 44.0, mut v)
+            } else if app.overlay == 2u8 {
+                sigil.attention_overlay(theme, .Important, true, 200.0, 44.0, mut v)
+            }
+            v.row("row-content", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.text("title", "Calendar", title_st)
+                v.space()
+                if app.badge {
+                    sigil.attention_badge(theme, .Important, false, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn render_probe(id: ThemeId, mode: u8, badge: bool) -> Vec<u8> needs { ui.WindowHost } {
+    let app: ProbeApp = ProbeApp { theme: id, overlay: mode, badge: badge }
+    let sh: ui.Window = ui.Window.open(240.0, 120.0, "attention", .Dark, .Headless {})
+    defer sh.close()
+    let scene: ui.Scene<Msg> = ui.Scene.open<Msg>(64u64, 240.0, 120.0)
+    scene.prefer(.Instant)
+    let kind: ui.engine.FrameKind = scene.step_host_with(app, mut sh, probe_draw)
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    let size: u64 = sh.pixel_size().byte_len()
+    let pixels: Vec<u8> = Vec.filled<u8>(size, 0u8)
+    let _read: u64 = sh.read_pixels(mut pixels)
+    pixels
+}
+
+priv fn diff_bytes(a: [u8], b: [u8]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn within_band(plain: [u8], statik: [u8], anim: [u8]) -> bool {
+    for i in 0..plain.len() {
+        let p: i64 = plain[i].to_u64().to_i64()
+        let s: i64 = statik[i].to_u64().to_i64()
+        let a: i64 = anim[i].to_u64().to_i64()
+        let lo: i64 = if p < s { p } else { s }
+        let hi: i64 = if p < s { s } else { p }
+        // ±16 levels of slack for rasterizer AA at strip seams (measured
+        // overshoot ~10 levels); a wrong peak alpha overshoots by far more.
+        if a < lo - 16i64 || a > hi + 16i64 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tint_delta(plain: [u8], tinted: [u8]) -> u64 {
+    assert plain.len() == tinted.len()
+    let total: u64 = 0
+    for i in 0..plain.len() {
+        total += (plain[i].to_i64() - tinted[i].to_i64()).abs().to_u64()
+    }
+    total
+}
+
+test "static tint and badge render visibly; Blood renders a lighter tint and sweep than Arcane" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let plain = render_probe(.Arcane, 0u8, true)
+        let no_badge = render_probe(.Arcane, 0u8, false)
+        let statik = render_probe(.Arcane, 1u8, true)
+        let anim = render_probe(.Arcane, 2u8, true)
+        assert plain.len() > 0u64
+        assert plain.len() == statik.len()
+        assert plain.len() == anim.len()
+        assert diff_bytes(plain.view_of(), statik.view_of()) > 100u64
+        assert diff_bytes(plain.view_of(), no_badge.view_of()) > 10u64
+        assert within_band(plain.view_of(), statik.view_of(), anim.view_of())
+        let blood = render_probe(.Blood, 0u8, true)
+        let tint = render_probe(.Blood, 1u8, true)
+        let sweep = render_probe(.Blood, 2u8, true)
+        // Compare whole-frame changes with slack for gamma and antialiasing.
+        let flat_delta = tint_delta(blood, tint)
+        let sweep_delta = tint_delta(blood, sweep)
+        assert flat_delta > 100 && flat_delta * 3 < tint_delta(plain, statik) * 2
+        assert sweep_delta > 100 && sweep_delta * 3 < tint_delta(plain, anim) * 2
+        assert within_band(blood, tint, sweep)
+    }
+}
+priv fn hits_with_attention(count: u64, at: Option<u64>) -> Vec<sigil_core.launcher.Hit> {
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    for i in 0..count {
+        let item = sigil_apps.app_item("/fixtures/App${i}.app", "App${i}")
+        if at is .Some(a) && a == i {
+            item.attention = .Some(.Critical)
+        }
+        hits.push(sigil_core.launcher.Hit.new(item))
+    }
+    hits
+}
+
+priv fn shown_panel(count: u64, at: Option<u64>, reduced: bool) -> Panel  {
+    let p: Panel = Panel.new()
+    p.reduced_motion = reduced
+    handle(mut p, .Toggle)
+    match p.pending {
+        .Some(req) => receive(mut p, req.generation, hits_with_attention(count, at))
+        .None => {}
+    }
+    p
+}
+
+test "animate_attention gates on visible, reduced motion and rendered slice" {
+            let shown: Panel = shown_panel(3u64, .Some(1u64), false)
+        assert animate_attention(shown)
+        let reduced: Panel = shown_panel(3u64, .Some(1u64), true)
+        assert !animate_attention(reduced)
+        let none: Panel = shown_panel(3u64, .None, false)
+        assert !animate_attention(none)
+        let hidden: Panel = shown_panel(3u64, .Some(1u64), false)
+        handle(mut hidden, .Escape)
+        assert !animate_attention(hidden)
+        let far: Panel = shown_panel(30u64, .Some(29u64), false)
+        assert !animate_attention(far)
+        let stepped: Panel = shown_panel(30u64, .Some(29u64), false)
+        let n: u64 = 0u64
+        while n < 29u64 {
+            handle(mut stepped, .Down)
+            n += 1u64
+        }
+        assert animate_attention(stepped)
+}
+
+priv fn render_panel(count: u64, at: Option<u64>, reduced: bool) -> Vec<u8> needs { ui.WindowHost } {
+    let p: Panel = shown_panel(count, at, reduced)
+    let sh: ui.Window = ui.Window.open(720.0, 560.0, "attention rows", .Dark, .Headless {})
+    defer sh.close()
+    let scene: ui.Scene<Msg> = ui.Scene.open<Msg>(256u64, 720.0, 560.0)
+    scene.prefer(.Instant)
+    let _ = scene.step_host_with(p, mut sh, sigil.draw)
+    scene.invalidate()
+    let kind: ui.engine.FrameKind = scene.step_host_with(p, mut sh, sigil.draw)
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    let size: u64 = sh.pixel_size().byte_len()
+    let pixels: Vec<u8> = Vec.filled<u8>(size, 0u8)
+    let _read: u64 = sh.read_pixels(mut pixels)
+    pixels
+}
+
+priv fn region_diff(a: [u8], b: [u8], stride: u64, x0: u64, x1: u64, y0: u64, y1: u64) -> u64 {
+    let n: u64 = 0u64
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i: u64 = (y * stride + x) * 4u64
+            if a[i] != b[i] || a[i + 1u64] != b[i + 1u64] || a[i + 2u64] != b[i + 2u64] || a[i + 3u64] != b[i + 3u64] {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+test "real rows render static tint and animated sweep, badge in accessory zone" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let plain: Vec<u8> = render_panel(3u64, .None, true)
+        let statik: Vec<u8> = render_panel(3u64, .Some(0u64), true)
+        let row1: Vec<u8> = render_panel(3u64, .Some(1u64), true)
+        let anim: Vec<u8> = render_panel(3u64, .Some(0u64), false)
+        assert plain.len() > 0u64
+        assert plain.len() == statik.len()
+        assert plain.len() == anim.len()
+        let stride: u64 = plain.len() / (1120u64 * 4u64)
+        assert region_diff(plain.view_of(), statik.view_of(), stride, 0u64, stride, 120u64, 240u64) > 1000u64
+        assert region_diff(plain.view_of(), row1.view_of(), stride, 0u64, stride, 240u64, 360u64) > 1000u64
+        assert region_diff(plain.view_of(), statik.view_of(), stride, 1100u64, stride, 130u64, 230u64) > 50u64
+        assert diff_bytes(plain.view_of(), anim.view_of()) > 100u64
+        assert within_band(plain.view_of(), statik.view_of(), anim.view_of())
+    }
+}
+priv fn range_is(count: u64, sel: u64, height: f32, first: u64, end: u64) {
+    let (f, e): (u64, u64) = rendered_range(count, sel, height)
+    assert f == first
+    assert e == end
+}
+
+test "rendered_range windows whole 44pt rows for a panel height" {
+    range_is(30u64, 0u64, 560.0, 0u64, 10u64)
+    range_is(30u64, 29u64, 560.0, 20u64, 30u64)
+    range_is(3u64, 0u64, 560.0, 0u64, 3u64)
+    range_is(30u64, 0u64, 390.0, 0u64, 6u64)
+    range_is(30u64, 29u64, 390.0, 24u64, 30u64)
+    range_is(10u64, 5u64, 100.0, 5u64, 6u64)
+    range_is(0u64, 0u64, 560.0, 0u64, 0u64)
+}
+
+test "animate_attention is off while an error row replaces the list" {
+            let p: Panel = shown_panel(3u64, .Some(1u64), false)
+        assert animate_attention(p)
+        p.error = .Some("boom")
+        assert !animate_attention(p)
+}
+
+test "attention follows scrolled rows instead of the offscreen selection" {
+            let p = shown_panel(30, .Some(29), false)
+        assert !animate_attention(p)
+        handle(mut p, .ScrollResults(880.0))
+        assert animate_attention(p)
+        handle(mut p, .Down)
+        assert !animate_attention(p)
+}

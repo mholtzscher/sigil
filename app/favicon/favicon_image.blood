@@ -1,0 +1,328 @@
+namespace runtime
+
+// Favicon decode: fetched icon bytes (<= 256 KiB) become a <= 56 px
+// raster. Raw PNG/JPEG/GIF/WebP/BMP go straight to the stock decoder
+// (still images; stock decode yields the first frame for animated
+// GIF/WebP, animation is not played); ICO/CUR
+// has no stock container decoder, so this is a small directory shim:
+// every entry is preflighted (bounds, caps, internal dimensions)
+// before the best entry is picked exactly as Rune e3d4646
+// crates/rune-image/src/ico.rs does (max (bpp, area), first wins
+// ties, directory dimensions must match the payload). PNG entries
+// decode via stock image; DIB entries are wrapped in a synthesized
+// 14-byte BMP file header (height halved, palette and pixel offset
+// preserved) and decoded via stock image, then the 1-bpp AND mask
+// zeroes alpha where set. Anything unsupported fails closed (.None):
+// RLE and BI_ALPHABITFIELDS/compression 6 DIBs, raw formats the
+// stock decoder reports outside PNG/JPEG/GIF/WebP/BMP (QOI/PPM/TGA/
+// TIFF/SVG), and entries over the caps below.
+
+priv const FAVICON_MAX_BYTES: u64 = 256 * 1024
+priv const FAVICON_MAX_SIDE: u64 = 1024
+priv const FAVICON_MAX_PIXELS: u64 = 1024 * 1024
+priv const FAVICON_EDGE: u64 = 56
+
+@derive(Copy)
+priv struct FaviconDib {
+    xor_end: u64
+    pixel_start: u64
+    height_field: u64
+    core: bool
+    has_mask: bool
+}
+
+@derive(Copy)
+priv struct FaviconEntry {
+    off: u64
+    len: u64
+    w: u64
+    h: u64
+    bpp: u64
+    area: u64
+}
+
+priv fn favicon_caps() -> image.Caps {
+    let caps: image.Caps = image.Caps.default()
+    caps.max_pixels = FAVICON_MAX_PIXELS
+    caps
+}
+
+priv fn favicon_dims_ok(w: u64, h: u64) -> bool {
+    if w == 0u64 || h == 0u64 {
+        return false
+    }
+    if w > FAVICON_MAX_SIDE || h > FAVICON_MAX_SIDE {
+        return false
+    }
+    w * h <= FAVICON_MAX_PIXELS
+}
+
+priv fn favicon_fit(move img: image.Image) -> Option<image.Image> {
+    if !favicon_dims_ok(img.w.to_u64(), img.h.to_u64()) {
+        return .None
+    }
+    let (tw, th) = preview_target(img.w.to_u64(), img.h.to_u64(), FAVICON_EDGE)
+    if tw == img.w && th == img.h {
+        return .Some(img)
+    }
+    match try image.resize_with_cap(img, tw, th, FAVICON_EDGE * FAVICON_EDGE) {
+        .Ok(r) => .Some(r)
+        .Err(_) => .None
+    }
+}
+
+priv fn favicon_is_png(bytes: [u8]) -> bool {
+    bytes.len() >= 8u64 && std.bytes.eq(bytes[0u64..8u64], [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+}
+
+priv fn favicon_is_ico(bytes: [u8]) -> bool {
+    bytes.len() >= 6u64 && bytes[0u64] == 0u8 && bytes[1u64] == 0u8 && (bytes[2u64] == 1u8 || bytes[2u64] == 2u8) && bytes[3u64] == 0u8
+}
+
+priv fn favicon_decode_stock(bytes: [u8]) -> Option<image.Image> {
+    let caps: image.Caps = favicon_caps()
+    let header: image.Header = match try image.inspect(bytes, caps) {
+        .Ok(h) => h
+        .Err(_) => return .None
+    }
+    match header.format {
+        .Png => {}
+        .Jpeg => {}
+        .Gif => {}
+        .Webp => {}
+        .Bmp => {}
+        _ => return .None
+    }
+    if !favicon_dims_ok(header.w.to_u64(), header.h.to_u64()) {
+        return .None
+    }
+    let img: image.Image = match try image.decode(bytes, caps) {
+        .Ok(i) => i
+        .Err(_) => return .None
+    }
+    if img.w != header.w || img.h != header.h {
+        return .None
+    }
+    favicon_fit(move img)
+}
+
+// Validate one ICO DIB payload against the directory dimensions and
+// locate its XOR pixels and optional AND mask. Mirrors the bounds in
+// Rune bmp.rs parse_dib/decode_ico_dib and header.rs check_ico.
+priv fn favicon_dib_info(payload: [u8], dir_w: u64, dir_h: u64) -> Option<FaviconDib> {
+    if payload.len() < 4u64 {
+        return .None
+    }
+    let dib_size: u64 = std.bytes.load_u32_le(payload, 0u64).to_u64()
+    let bits: u64 = 0u64
+    let meta: u64 = 0u64
+    let entries: u64 = 0u64
+    let entry_size: u64 = 4u64
+    let height_field: u64 = 0u64
+    let core: bool = false
+    if dib_size == 12u64 {
+        if payload.len() < 12u64 {
+            return .None
+        }
+        if std.bytes.load_u16_le(payload, 8u64) != 1u16 {
+            return .None
+        }
+        if std.bytes.load_u16_le(payload, 4u64).to_u64() != dir_w {
+            return .None
+        }
+        let raw_h: u64 = std.bytes.load_u16_le(payload, 6u64).to_u64()
+        if raw_h % 2u64 != 0u64 || raw_h / 2u64 != dir_h {
+            return .None
+        }
+        let b: u64 = std.bytes.load_u16_le(payload, 10u64).to_u64()
+        if b != 1u64 && b != 4u64 && b != 8u64 && b != 24u64 {
+            return .None
+        }
+        bits = b
+        meta = 12u64
+        core = true
+        height_field = raw_h / 2u64
+        entry_size = 3u64
+        if b <= 8u64 {
+            entries = 1u64 << b.to_u32()
+        }
+    } else if dib_size == 40u64 || dib_size == 52u64 || dib_size == 56u64 || dib_size == 108u64 || dib_size == 124u64 {
+        if payload.len() < dib_size {
+            return .None
+        }
+        let raw_w: u64 = std.bytes.load_u32_le(payload, 4u64).to_u64()
+        if raw_w == 0u64 || raw_w > 2147483647u64 || raw_w != dir_w {
+            return .None
+        }
+        let raw_h: u64 = std.bytes.load_u32_le(payload, 8u64).to_u64()
+        if raw_h == 0u64 || raw_h == 2147483648u64 {
+            return .None
+        }
+        let top_down: bool = raw_h > 2147483647u64
+        let abs_h: u64 = if top_down { 4294967296u64 - raw_h } else { raw_h }
+        if abs_h % 2u64 != 0u64 || abs_h / 2u64 != dir_h {
+            return .None
+        }
+        if std.bytes.load_u16_le(payload, 12u64) != 1u16 {
+            return .None
+        }
+        let b: u64 = std.bytes.load_u16_le(payload, 14u64).to_u64()
+        if b != 1u64 && b != 4u64 && b != 8u64 && b != 16u64 && b != 24u64 && b != 32u64 {
+            return .None
+        }
+        let comp: u64 = std.bytes.load_u32_le(payload, 16u64).to_u64()
+        if comp != 0u64 && comp != 3u64 {
+            return .None
+        }
+        if comp == 3u64 && b != 16u64 && b != 32u64 {
+            return .None
+        }
+        let extra: u64 = if dib_size == 40u64 && comp == 3u64 { 12u64 } else { 0u64 }
+        if payload.len() < dib_size + extra {
+            return .None
+        }
+        bits = b
+        meta = dib_size + extra
+        height_field = abs_h / 2u64
+        if top_down {
+            height_field = abs_h / 2u64 + 2147483648u64
+        }
+        if b <= 8u64 {
+            let used: u64 = std.bytes.load_u32_le(payload, 32u64).to_u64()
+            let count: u64 = if used == 0u64 { 1u64 << b.to_u32() } else { used }
+            if count > 1u64 << b.to_u32() {
+                return .None
+            }
+            entries = count
+        }
+    } else {
+        return .None
+    }
+    let pixel_start: u64 = meta + entries * entry_size
+    let stride: u64 = (dir_w * bits + 31u64) / 32u64 * 4u64
+    let xor_end: u64 = pixel_start + stride * dir_h
+    if xor_end > payload.len() {
+        return .None
+    }
+    let mask_stride: u64 = (dir_w + 31u64) / 32u64 * 4u64
+    let mask_len: u64 = mask_stride * dir_h
+    let has_mask: bool = payload.len() > xor_end
+    if has_mask && payload.len() < xor_end + mask_len {
+        return .None
+    }
+    .Some(FaviconDib { xor_end: xor_end, pixel_start: pixel_start, height_field: height_field, core: core, has_mask: has_mask })
+}
+
+priv fn favicon_decode_ico(bytes: [u8]) -> Option<image.Image> {
+    let count: u64 = std.bytes.load_u16_le(bytes, 4u64).to_u64()
+    if count == 0u64 {
+        return .None
+    }
+    if 6u64 + count * 16u64 > bytes.len() {
+        return .None
+    }
+    let caps: image.Caps = favicon_caps()
+    let chosen: FaviconEntry = FaviconEntry { off: 0u64, len: 0u64, w: 0u64, h: 0u64, bpp: 0u64, area: 0u64 }
+    let have: bool = false
+    for i in 0..count {
+        let base: u64 = 6u64 + i * 16u64
+        let dir_w: u64 = if bytes[base] == 0u8 { 256u64 } else { bytes[base].to_u64() }
+        let dir_h: u64 = if bytes[base + 1u64] == 0u8 { 256u64 } else { bytes[base + 1u64].to_u64() }
+        if std.bytes.load_u16_le(bytes, base + 4u64).to_u64() > 256u64 || std.bytes.load_u16_le(bytes, base + 6u64).to_u64() > 256u64 {
+            return .None
+        }
+        let bpp: u64 = std.bytes.load_u16_le(bytes, base + 6u64).to_u64()
+        let elen: u64 = std.bytes.load_u32_le(bytes, base + 8u64).to_u64()
+        let eoff: u64 = std.bytes.load_u32_le(bytes, base + 12u64).to_u64()
+        if elen == 0u64 || eoff + elen > bytes.len() {
+            return .None
+        }
+        if !favicon_dims_ok(dir_w, dir_h) {
+            return .None
+        }
+        let payload: [u8] = bytes[eoff..eoff + elen]
+        if favicon_is_png(payload) {
+            let header: image.Header = match try image.inspect(payload, caps) {
+                .Ok(h) => h
+                .Err(_) => return .None
+            }
+            if header.format != .Png || header.w.to_u64() != dir_w || header.h.to_u64() != dir_h {
+                return .None
+            }
+        } else {
+            let .Some(_info) = favicon_dib_info(payload, dir_w, dir_h) else { return .None }
+        }
+        let area: u64 = dir_w * dir_h
+        if !have || bpp > chosen.bpp || (bpp == chosen.bpp && area > chosen.area) {
+            chosen.off = eoff
+            chosen.len = elen
+            chosen.w = dir_w
+            chosen.h = dir_h
+            chosen.bpp = bpp
+            chosen.area = area
+            have = true
+        }
+    }
+    if !have {
+        return .None
+    }
+    let payload: [u8] = bytes[chosen.off..chosen.off + chosen.len]
+    if favicon_is_png(payload) {
+        return favicon_decode_stock(payload)
+    }
+    let .Some(info) = favicon_dib_info(payload, chosen.w, chosen.h) else { return .None }
+    let synth: Vec<u8> = []
+    synth.push_bytes(b"BM")
+    synth.push((14u64 + info.xor_end).to_u8())
+    synth.push(((14u64 + info.xor_end) >> 8u64).to_u8())
+    synth.push(((14u64 + info.xor_end) >> 16u64).to_u8())
+    synth.push(((14u64 + info.xor_end) >> 24u64).to_u8())
+    synth.push(0u8)
+    synth.push(0u8)
+    synth.push(0u8)
+    synth.push(0u8)
+    synth.push((14u64 + info.pixel_start).to_u8())
+    synth.push(((14u64 + info.pixel_start) >> 8u64).to_u8())
+    synth.push(((14u64 + info.pixel_start) >> 16u64).to_u8())
+    synth.push(((14u64 + info.pixel_start) >> 24u64).to_u8())
+    synth.push_bytes(payload[0u64..info.xor_end])
+    if info.core {
+        synth[20u64] = info.height_field.to_u8()
+        synth[21u64] = (info.height_field >> 8u64).to_u8()
+    } else {
+        synth.put_u32_le(22u64, info.height_field.to_u32())
+    }
+    let img: image.Image = match try image.decode(synth.view_of(), caps) {
+        .Ok(i) => i
+        .Err(_) => return .None
+    }
+    if img.w.to_u64() != chosen.w || img.h.to_u64() != chosen.h {
+        return .None
+    }
+    let pixels: Vec<u8> = img.pixels
+    if info.has_mask {
+        let mask_stride: u64 = (chosen.w + 31u64) / 32u64 * 4u64
+        for row in 0..chosen.h {
+            let dst_y: u64 = chosen.h - 1u64 - row
+            for x in 0..chosen.w {
+                let bit: u64 = 128u64 >> (x % 8u64)
+                let at: u64 = info.xor_end + row * mask_stride + x / 8u64
+                if payload[at].to_u64() & bit != 0u64 {
+                    pixels[(dst_y * chosen.w + x) * 4u64 + 3u64] = 0u8
+                }
+            }
+        }
+    }
+    let masked: image.Image = image.Image { w: img.w, h: img.h, pixels: pixels }
+    favicon_fit(move masked)
+}
+
+pub fn decode_favicon(bytes: [u8]) -> Option<image.Image> {
+    if bytes.len() == 0u64 || bytes.len() > FAVICON_MAX_BYTES {
+        return .None
+    }
+    if favicon_is_ico(bytes) {
+        return favicon_decode_ico(bytes)
+    }
+    favicon_decode_stock(bytes)
+}

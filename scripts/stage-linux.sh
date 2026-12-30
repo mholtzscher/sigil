@@ -98,7 +98,7 @@ echo "stage-linux: work=$WORK out=$OUT clang_major=$CVER"
 prepare_build "$WORK"
 find "$WORK/src/assets/generated" -type l > "$WORK/asset-symlinks.txt"
 [ ! -s "$WORK/asset-symlinks.txt" ] || fail "symlinks in prepared assets: $(head -1 "$WORK/asset-symlinks.txt")"
-python3 "$WORK/src/scripts/embed-assets.py" "$WORK/src/assets/generated" > "$WORK/src/shell/embedded_assets.blood"
+python3 "$WORK/src/scripts/embed-assets.py" "$WORK/src/assets/generated" > "$WORK/src/app/embedded_assets.blood"
 
 echo "stage-linux: selective wgpu extraction (lib/libwgpu_native.a + include/ only)"
 mkdir -p "$WORK/wgpu/lib" "$WORK/wgpu/include"
@@ -209,9 +209,9 @@ if grep -q "built without the wgpu" "$WORK/strings.txt"; then
 fi
 
 echo "stage-linux: verifying exact build identity in marked temp HOME"
-EXPECTED_VERSION=$(sed -n 's/^priv const BUILD_VERSION: str = "\(.*\)"$/\1/p' "$WORK/src/shell/build_identity.blood" | head -1)
+EXPECTED_VERSION=$(sed -n 's/^priv const BUILD_VERSION: str = "\(.*\)"$/\1/p' "$WORK/src/app/build_identity.blood" | head -1)
 [ -n "$EXPECTED_VERSION" ] || fail "BUILD_VERSION not found in generated build_identity.blood"
-grep -q "RELEASE_BUILD: bool = true" "$WORK/src/shell/build_identity.blood" \
+grep -q "RELEASE_BUILD: bool = true" "$WORK/src/app/build_identity.blood" \
   || fail "generated identity is not a release build"
 mkdir -p "$WORK/home"
 : > "$WORK/home/.sigil-fixture"

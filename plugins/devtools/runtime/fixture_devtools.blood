@@ -1,0 +1,225 @@
+namespace runtime
+
+priv fn fixture_recipients() -> Recipients {
+    Recipients {
+        login: "fixture-user",
+        keys: [
+            RecipientKey { key_type: "ssh-ed25519", fingerprint: "SHA256:fixture00000000000000000000000000000000000", canonical: "ssh-ed25519 AAAA-fixture" },
+            RecipientKey { key_type: "ssh-rsa", fingerprint: "SHA256:fixture11111111111111111111111111111111111", canonical: "ssh-rsa BBBB-fixture" }
+        ]
+    }
+}
+
+priv fn fixture_message_pending(panel: Panel) -> Option<MessageTicket> {
+    let .Some(idx) = panel_top(panel) else { return .None }
+    match panel.frames[idx].plugin_view.message_flow {
+        .Some(flow) => match flow.stage {
+            .Encrypt(state) => state.pending.clone()
+            .Decrypt(state) => state.pending.clone()
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn show_tool_fixture(mut panel: Panel, scene: str, tool: sigil_devtools.Tool, query: str, move proj: sigil_devtools.Projection) {
+    let .Some(host) = begin_fixture_host("devtools", "Dev Tools") else { return }
+    panel.set_streamer(scene == "dev-json-streamer" || scene == "query-chip-masked")
+    let (screen, previews) = devtools_split(proj)
+    if !panel.push_view(host, sigil_devtools.Tool.title(tool), "Type or paste input…", query, move screen, true) { return }
+    let _stored: bool = devtools_store(mut panel, tool, move previews, .None)
+    if scene == "dev-clipboard" || scene == "dev-json-clipboard" || scene.starts_with("query-") {
+        let (id, ticket) = panel.query_editor_ticket()
+        panel.poll_query_editor(id, ticket, .Some(query.clone()), .Clipboard)
+    }
+    let _synced: bool = sync_devtools_preview(mut panel)
+    if scene == "dev-json-edit" || scene == "query-editor" {
+        handle(mut panel, .QueryEdit(.OpenEditor))
+    }
+}
+
+// Preview tests and captures share a projection. Clipboard scenes
+// inject Rune's fixture text, never a pasteboard read.
+priv fn apply_tool_fixture(mut panel: Panel, scene: str) -> bool {
+    let (tool, query): (sigil_devtools.Tool, str) = match scene {
+        "dev-url" => (.Url, "https://docs.example.org/guides/search?q=rust+apps&lang=en#results")
+        "dev-base64" => (.Base64, "SGVsbG8sIFNpZ2lsIQ==")
+        "dev-case" => (.Case, "Search developer tools")
+        "dev-json" | "dev-json-streamer" => (.Json, "{\n  \"name\": \"Sigil\",\n  \"tools\": [\"JSON\", \"URL\"]\n}")
+        "dev-json-string" => (.Json, "\"{\\\"name\\\":\\\"Sigil\\\"}\"")
+        "dev-clipboard" => (.Json, "{\"name\":\"Sigil\",\"enabled\":true}")
+        "dev-json-clipboard" | "dev-json-edit" | "query-editor" | "query-chip" | "query-chip-masked" =>
+            (.Json, "{\n  \"name\": \"Sigil\",\n  \"version\": \"1.0.0\",\n  \"enabled\": true,\n  \"tools\": [\"JSON\", \"URL\", \"Base64\"],\n  \"settings\": { \"indent\": 2 }\n}")
+        _ => return false
+    }
+    let rows: Result<Vec<sigil_devtools.Row>, str> = match tool {
+        .Url => .Ok(sigil_devtools.url_rows(query))
+        .Base64 => .Ok(sigil_devtools.base64_rows(query))
+        .Case => .Ok(sigil_devtools.case_rows(query))
+        .Json => sigil_devtools.json_rows(query)
+        _ => return false
+    }
+    show_tool_fixture(mut panel, scene, tool, query, sigil_devtools.project_result(move rows, 1u64))
+    true
+}
+
+// The clock is supplied at capture, not by the pure fixture_panel.
+// Both scenes project under the ambient live clock, as in Rune.
+// The jwt token carries no exp/iat/nbf claim, so its clock read
+// is unobservable; the timestamp Relative row needs the real now.
+priv fn apply_time_fixture(mut panel: Panel, scene: str) needs { std.sys.Clock } {
+    let (tool, query): (sigil_devtools.Tool, str) = if scene == "dev-jwt" {
+        (.Jwt, "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMiLCJuYW1lIjoiQWRhIn0.ZGVtbw")
+    } else {
+        (.Timestamp, "1735689600")
+    }
+    let proj = sigil_devtools.project_query(tool, query, 0u64)
+    show_tool_fixture(mut panel, scene, tool, query, move proj)
+}
+
+priv fn setup_message_result_fixture(mut panel: Panel, scene: str) {
+    if scene == "message-masked" {
+        panel.set_streamer(true)
+    }
+    match begin_fixture_host("devtools", "Dev Tools") {
+        .Some(host) => {
+            if panel.open_message_history(host) {
+                let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+                let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+                let _queued: bool = panel.apply_message_history(job_sink, .Some(fixture_armor()), .Some(sigil_devtools.DEFAULT_SSH_KEY_PATH))
+                match fixture_message_pending(panel) {
+                    .Some(ticket) => {
+                        let reply: MessageReply = if scene == "message-result" || scene == "message-masked" {
+                            .Decrypt { ticket: ticket, result: .Ok(std.Redacted.new("Fixture plaintext")) }
+                        } else if scene == "message-passphrase" {
+                            .Decrypt { ticket: ticket, result: .Err(.PassphraseRequired) }
+                        } else {
+                            .Decrypt { ticket: ticket, result: .Err(.Failed("SSH key file not found; check the path and try again")) }
+                        }
+                        let _effect: Option<sigil_core.launcher.Effect> = panel.apply_message_reply(job_sink, move reply)
+                    }
+                    .None => {}
+                }
+                std.sync.Sink.release(move job_sink)
+                std.sync.Channel.release(move jobs)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn setup_message_keys_fixture(mut panel: Panel, scene: str) {
+    match begin_fixture_host("devtools", "Encrypt Message") {
+        .Some(host) => {
+            if panel.open_message(host, "encrypt") {
+                panel.message_set_draft("fixture-user", "Fixture message\nSecond line")
+                let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+                let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+                let _submitted: bool = panel.message_submit(job_sink, .Some(sigil_devtools.DEFAULT_SSH_KEY_PATH))
+                match fixture_message_pending(panel) {
+                    .Some(ticket) => {
+                        let reply: MessageReply = .Lookup { ticket: ticket, result: .Ok(fixture_recipients()) }
+                        let _effect: Option<sigil_core.launcher.Effect> = panel.apply_message_reply(job_sink, move reply)
+                    }
+                    .None => {}
+                }
+                std.sync.Sink.release(move job_sink)
+                std.sync.Channel.release(move jobs)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn setup_message_compose_fixture(mut panel: Panel, scene: str) {
+    if scene == "message-compose-masked" {
+        panel.set_streamer(true)
+    }
+    match begin_fixture_host("devtools", "Encrypt Message") {
+        .Some(host) => {
+            if panel.open_message(host, "encrypt") {
+                panel.message_set_draft("fixture-user", "Fixture message\nSecond line")
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn setup_dev_fixture(mut panel: Panel, scene: str) {
+    let query: str = if scene == "dev" { "dev" } else if scene == "uuid" { "uuid" } else { "encrypt" }
+    handle(mut panel, .Edit(query.clone()))
+    match panel.pending {
+        .Some(req) => {
+            let catalog: Vec<sigil_core.launcher.Item> = root_search_catalog()
+            receive(mut panel, req.generation, sigil_core.launcher.search(catalog.view_of(), req.query))
+        }
+        .None => {}
+    }
+}
+
+priv fn setup_message_identity_fixture(mut panel: Panel, scene: str) {
+    match begin_fixture_host("devtools", "Dev Tools") {
+        .Some(host) => {
+            if panel.open_message_history(host) {
+                let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+                let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+                let _applied: bool = panel.apply_message_history(job_sink, .Some("Fixture message"), .Some(sigil_devtools.DEFAULT_SSH_KEY_PATH))
+                std.sync.Sink.release(move job_sink)
+                std.sync.Channel.release(move jobs)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn setup_message_cancelled_fixture(mut panel: Panel, scene: str) {
+    match begin_fixture_host("devtools", "Dev Tools") {
+        .Some(host) => {
+            if panel.open_message_history(host) {
+                let .Some(idx) = panel_top(panel) else { return }
+                let taken: Option<MessageFlow> = std.mem.replace(mut panel.frames[idx].plugin_view.message_flow, .None)
+                match taken {
+                    .Some(flow) => {
+                        let cancelled: MessageFlow = MessageFlow {
+                            host: flow.host.clone()
+                            frame: flow.frame
+                            next_revision: flow.next_revision
+                            stage: .Decrypt(DecryptState { armor: fixture_armor(), phase: .Path, path_error: .None, passphrase_error: .None, passphrase_needed: false, pending: .None, resolved_path: .None })
+                        }
+                        panel.frames[idx].plugin_view.message_flow = .Some(cancelled)
+                    }
+                    .None => {}
+                }
+                let _presented: bool = panel.present_message()
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn setup_message_paste_fixture(mut panel: Panel, scene: str) {
+    match begin_fixture_host("devtools", "Decrypt Message") {
+        .Some(host) => {
+            let _opened: bool = panel.open_message(host, "decrypt")
+        }
+        .None => {}
+    }
+}
+
+// Root catalog for the search scenes (dev, uuid, message-command):
+// the fixture apps plus the real DevTools manifest command items
+// and UUID items, mirroring Rune's search() over its plugins.
+priv fn root_search_catalog() -> Vec<sigil_core.launcher.Item> {
+    let catalog: Vec<sigil_core.launcher.Item> = []
+    for hit in fixture_hits().view_of() {
+        catalog.push(hit.item.clone())
+    }
+    let manifest: sigil_core.launcher.Manifest = sigil_devtools.manifest(sigil_devtools.Settings.default())
+    for command in manifest.commands.view_of() {
+        catalog.push(manifest.command_item(command))
+    }
+    for item in sigil_devtools.items(sigil_devtools.Settings.default()).view_of() {
+        catalog.push(item.clone())
+    }
+    catalog
+}

@@ -1,0 +1,204 @@
+namespace runtime
+
+// Synthetic ProcessAccess tests only: a recording fake layer over
+// hand-built rows and live values. Nothing here provides
+// ProcessAccess.Live, enumerates real processes, or sends a real
+// signal.
+
+@derive(Eq)
+priv struct ProcessAccessSeen {
+    pub rows: Vec<sigil_processes.Row> = []
+    pub rows_error: Option<str> = .None
+    pub own: u32 = 1234u32
+    pub live: sigil_processes.LiveCheck = .Missing
+    pub send_error: Option<sigil_processes.TargetError> = .None
+    pub requests: Vec<str> = []
+    pub current_pids: Vec<u32> = []
+    pub send_pids: Vec<u32> = []
+    pub send_signals: Vec<sigil_processes.Signal> = []
+}
+
+priv fn pa_signal_name(signal: sigil_processes.Signal) -> str {
+    match signal {
+        .Terminate => "Terminate"
+        .ForceKill => "ForceKill"
+    }
+}
+
+priv layer FakeProcessAccess(move box: std.sync.Shared<std.sync.Mutex<ProcessAccessSeen>>): ProcessAccess {
+    fn read_rows() -> Result<Vec<sigil_processes.Row>, str> {
+        std.sync.Shared.with_mutex<ProcessAccessSeen, Result<Vec<sigil_processes.Row>, str>>(box, |mut s: ProcessAccessSeen| {
+            s.requests.push("read_rows")
+            match s.rows_error.clone() {
+                .Some(e) => .Err(e)
+                .None => .Ok(s.rows.clone())
+            }
+        })
+    }
+    fn current(pid: u32) -> sigil_processes.LiveCheck {
+        std.sync.Shared.with_mutex<ProcessAccessSeen, sigil_processes.LiveCheck>(box, |mut s: ProcessAccessSeen| {
+            s.requests.push("current:$pid")
+            s.current_pids.push(pid)
+            s.live.clone()
+        })
+    }
+    fn own_pid() -> u32 {
+        std.sync.Shared.with_mutex<ProcessAccessSeen, u32>(box, |mut s: ProcessAccessSeen| {
+            s.requests.push("own")
+            s.own
+        })
+    }
+    fn send(pid: u32, signal: sigil_processes.Signal) -> Result<(), sigil_processes.TargetError> {
+        std.sync.Shared.with_mutex<ProcessAccessSeen, Result<(), sigil_processes.TargetError>>(box, |mut s: ProcessAccessSeen| {
+            s.requests.push("send:$pid:${pa_signal_name(signal)}")
+            s.send_pids.push(pid)
+            s.send_signals.push(signal)
+            match s.send_error.clone() {
+                .Some(e) => .Err(e)
+                .None => .Ok(())
+            }
+        })
+    }
+}
+
+priv fn pa_setup(live: sigil_processes.LiveCheck) -> (std.sync.Shared<std.sync.Mutex<ProcessAccessSeen>>, std.sync.Shared<std.sync.Mutex<ProcessAccessSeen>>) {
+    let box: std.sync.Shared<std.sync.Mutex<ProcessAccessSeen>> = std.sync.Shared.new_mutex<ProcessAccessSeen>(ProcessAccessSeen { live: live.clone() })
+    let layer_box = box.share()
+    (move box, move layer_box)
+}
+
+priv fn pa_seen(box: std.sync.Shared<std.sync.Mutex<ProcessAccessSeen>>) -> ProcessAccessSeen {
+    std.sync.Shared.with_mutex<ProcessAccessSeen, ProcessAccessSeen>(box, |mut s: ProcessAccessSeen| s.clone())
+}
+
+priv fn pa_set_live(box: std.sync.Shared<std.sync.Mutex<ProcessAccessSeen>>, live: sigil_processes.LiveCheck) {
+    std.sync.Shared.with_mutex<ProcessAccessSeen, ()>(box, |mut s: ProcessAccessSeen| {
+        s.live = live.clone()
+    })
+}
+
+priv fn pa_set_send_error(box: std.sync.Shared<std.sync.Mutex<ProcessAccessSeen>>, error: Option<sigil_processes.TargetError>) {
+    std.sync.Shared.with_mutex<ProcessAccessSeen, ()>(box, |mut s: ProcessAccessSeen| {
+        s.send_error = error.clone()
+    })
+}
+
+priv fn pa_finish(move box: std.sync.Shared<std.sync.Mutex<ProcessAccessSeen>>) {
+    std.sync.Shared.release_mutex(move box)
+}
+
+priv fn pa_confirm(pid: u32, signal: sigil_processes.Signal) -> sigil_processes.Confirm {
+    sigil_processes.Confirm { pid: pid, start: 99u64, name: "Widget", signal: signal }
+}
+
+test "signal_confirmed refuses zero and out-of-range pids before any service call" {
+    let (box, layer_box) = pa_setup(.Present(99u64))
+    provide { FakeProcessAccess(move layer_box) } {
+        for pid in [0u32, 2147483648u32, 4294967295u32] {
+            assert signal_confirmed(pa_confirm(pid, .Terminate)) == .Err("Invalid target")
+            assert signal_confirmed(pa_confirm(pid, .ForceKill)) == .Err("Invalid target")
+        }
+    }
+    let seen: ProcessAccessSeen = pa_seen(box)
+    assert seen.requests.is_empty()
+    assert seen.current_pids.is_empty()
+    assert seen.send_pids.is_empty()
+    assert seen.send_signals.is_empty()
+    pa_finish(move box)
+}
+
+test "signal_confirmed refuses the own pid without a target lookup or signal" {
+    let (box, layer_box) = pa_setup(.Present(99u64))
+    provide { FakeProcessAccess(move layer_box) } {
+        assert signal_confirmed(pa_confirm(1234u32, .Terminate)) == .Err("Invalid target")
+        assert signal_confirmed(pa_confirm(1234u32, .ForceKill)) == .Err("Invalid target")
+    }
+    let seen: ProcessAccessSeen = pa_seen(box)
+    assert seen.requests == ["own", "own"]
+    assert seen.current_pids.is_empty()
+    assert seen.send_pids.is_empty()
+    pa_finish(move box)
+}
+
+test "signal_confirmed sends no signal on missing reused denied or failed lookups" {
+    let (box, layer_box) = pa_setup(.Missing)
+    let cases: Vec<(sigil_processes.LiveCheck, str)> = [
+        (.Missing, "Widget (4242) already exited"),
+        (.Present(100u64), "PID 4242 was reused. No signal sent."),
+        (.Denied, "Permission denied"),
+        (.Failed("lookup exploded"), "lookup exploded"),
+    ]
+    provide { FakeProcessAccess(move layer_box) } {
+        for (live, message) in cases {
+            pa_set_live(box, live)
+            assert signal_confirmed(pa_confirm(4242u32, .Terminate)) == .Err(message.clone())
+            assert signal_confirmed(pa_confirm(4242u32, .ForceKill)) == .Err(message.clone())
+        }
+    }
+    let seen: ProcessAccessSeen = pa_seen(box)
+    assert seen.send_pids.is_empty()
+    assert seen.send_signals.is_empty()
+    assert seen.current_pids.len() == 8u64
+    for pid in seen.current_pids.clone() {
+        assert pid == 4242u32
+    }
+    pa_finish(move box)
+}
+
+test "signal_confirmed sends each signal exactly once to the exact pid" {
+    let (box, layer_box) = pa_setup(.Present(99u64))
+    let cases: Vec<sigil_processes.Signal> = [.Terminate, .ForceKill]
+    provide { FakeProcessAccess(move layer_box) } {
+        for signal in cases {
+            assert signal_confirmed(pa_confirm(4242u32, signal)) == .Ok(())
+        }
+    }
+    let seen: ProcessAccessSeen = pa_seen(box)
+    assert seen.requests == ["own", "current:4242", "send:4242:Terminate", "own", "current:4242", "send:4242:ForceKill"]
+    assert seen.send_pids == [4242u32, 4242u32]
+    assert seen.send_signals == [.Terminate, .ForceKill]
+    pa_finish(move box)
+}
+
+test "signal_confirmed maps send denied missing and failed results to their messages" {
+    let (box, layer_box) = pa_setup(.Present(99u64))
+    pa_set_send_error(box, .Some(.Denied))
+    provide { FakeProcessAccess(move layer_box) } {
+        assert signal_confirmed(pa_confirm(4242u32, .Terminate)) == .Err("Permission denied")
+        pa_set_send_error(box, .Some(.Missing))
+        assert signal_confirmed(pa_confirm(4242u32, .ForceKill)) == .Err("Widget (4242) already exited")
+        pa_set_send_error(box, .Some(.Failed("signal exploded")))
+        assert signal_confirmed(pa_confirm(4242u32, .Terminate)) == .Err("signal exploded")
+    }
+    let seen: ProcessAccessSeen = pa_seen(box)
+    assert seen.send_pids == [4242u32, 4242u32, 4242u32]
+    assert seen.send_signals == [.Terminate, .ForceKill, .Terminate]
+    pa_finish(move box)
+}
+
+test "process_feedback rechecks current and distinguishes every live outcome" {
+    let (box, layer_box) = pa_setup(.Present(99u64))
+    let term: sigil_processes.Confirm = pa_confirm(4242u32, .Terminate)
+    let force: sigil_processes.Confirm = pa_confirm(4242u32, .ForceKill)
+    provide { FakeProcessAccess(move layer_box) } {
+        assert process_feedback(term) == "Widget (4242) is still running. Try Force Kill."
+        assert process_feedback(force) == "Widget (4242) is still running"
+        pa_set_live(box, .Missing)
+        assert process_feedback(term) == "Terminated Widget (4242)"
+        assert process_feedback(force) == "Killed Widget (4242)"
+        pa_set_live(box, .Present(100u64))
+        assert process_feedback(term) == "Terminated Widget (4242)"
+        assert process_feedback(force) == "Killed Widget (4242)"
+        pa_set_live(box, .Denied)
+        assert process_feedback(term) == "Permission denied"
+        pa_set_live(box, .Failed("lookup exploded"))
+        assert process_feedback(force) == "lookup exploded"
+    }
+    let seen: ProcessAccessSeen = pa_seen(box)
+    assert seen.send_pids.is_empty()
+    assert seen.current_pids.len() == 8u64
+    for pid in seen.current_pids.clone() {
+        assert pid == 4242u32
+    }
+    pa_finish(move box)
+}

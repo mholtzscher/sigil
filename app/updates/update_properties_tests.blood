@@ -1,0 +1,429 @@
+namespace runtime
+
+// Seeded ports of the Rust tear-pbt updater properties
+// (a298c0a shell/src/update/{feed,verify,receipt_config,app}_props.rs
+// and stage_props.rs expectations) that the example tests in
+// update_feed_tests.blood, update_verify_tests.blood,
+// update_stage_tests.blood and updates_tests.blood do not already
+// pin for every generated input. Each case starts from the real
+// select_update / verify_update_with / Updates / stage_update_with
+// code and the existing signed fixtures (dalek seed [7; 32]); the
+// expected side is only the inputs the case itself generated.
+// Run with: blood test update_properties --seeds 0:1000
+
+priv fn uprop_hex64(fill: u8) -> str {
+    let raw: Vec<u8> = [fill]
+    let pair: str = std.enc.hex_str(raw.view_of())
+    let out: str = ""
+    for _ in 0..32u64 {
+        out.push(pair)
+    }
+    out
+}
+
+priv fn uprop_replace_at(s: str, at: u64, ch: str) -> str {
+    let out: str = ""
+    out.push(s[0..at].clone())
+    out.push(ch)
+    out.push(s[at + 1u64..].clone())
+    out
+}
+
+priv fn uprop_dev(idx: u64) -> u64 {
+    match idx {
+        0u64 => 0u64
+        1u64 => 9u64
+        2u64 => 10u64
+        3u64 => 255u64
+        _ => 1u64
+    }
+}
+
+priv fn uprop_ver(maj: u64, min: u64, pat: u64, dev: u64, build: u64) -> str {
+    let b: str = if build == 0u64 {
+        ""
+    } else if build == 1u64 {
+        "+build.1"
+    } else {
+        "+build.2"
+    }
+    if dev == 255u64 {
+        "$maj.$min.$pat$b"
+    } else {
+        "$maj.$min.$pat-dev.$dev$b"
+    }
+}
+
+priv fn uprop_newer(cand: (u64, u64, u64, u64), run: (u64, u64, u64, u64)) -> bool {
+    let (cmaj, cmin, cpat, cdev) = cand
+    let (rmaj, rmin, rpat, rdev) = run
+    if cmaj != rmaj {
+        return cmaj > rmaj
+    }
+    if cmin != rmin {
+        return cmin > rmin
+    }
+    if cpat != rpat {
+        return cpat > rpat
+    }
+    let crank: u64 = if cdev == 255u64 { 1000u64 } else { cdev }
+    let rrank: u64 = if rdev == 255u64 { 1000u64 } else { rdev }
+    crank > rrank
+}
+
+test "property: valid manifest fields round trip for any channel byte and boundary size" (seed: u64, mut t: std.Tape) {
+    let dev_channel: bool = t.bool()
+    let fill: u8 = t.pick(256u64).to_u8()
+    let size_idx: u64 = t.pick(3u64)
+    let sizes: Vec<u64> = [1u64, 268435455u64, 268435456u64]
+    let size_strs: Vec<str> = ["1", "268435455", "268435456"]
+    let size: u64 = sizes[size_idx]
+    let sha: str = uprop_hex64(fill)
+    let sig: str = uf_sig(fill, 64u64)
+    let channel: str = if dev_channel { "dev" } else { "stable" }
+    let fill_num: u64 = fill.to_u64()
+    let version: str = if dev_channel {
+        "0.3.0-dev.$fill_num+build.1"
+    } else {
+        "0.3.0"
+    }
+    let url: str = "https://github.com/mholtzscher/sigil/releases/download/v0.3.0/file"
+    let feed: str = uf_feed(channel, version, "{\"linux-x64\":${uf_target(url, size_strs[size_idx].clone(), sha, sig)}}")
+    match uf_select(feed, channel, "0.0.0", "linux-x64") {
+        .Ok(.Some(rel)) => {
+            assert rel.version == version.clone()
+            assert rel.target.url == url.clone()
+            assert rel.target.size == size
+            assert rel.target.sha256 == sha.clone()
+            assert rel.target.signature == Vec.filled<u8>(64u64, fill)
+        }
+        _ => assert false
+    }
+}
+
+test "property: offer iff candidate precedence exceeds running and requested target present" (seed: u64, mut t: std.Tape) {
+    let cand: (u64, u64, u64, u64) = (t.pick(3u64), t.pick(3u64), t.pick(3u64), uprop_dev(t.pick(5u64)))
+    let run: (u64, u64, u64, u64) = (t.pick(3u64), t.pick(3u64), t.pick(3u64), uprop_dev(t.pick(5u64)))
+    let (cmaj, cmin, cpat, cdev) = cand
+    let (rmaj, rmin, rpat, rdev) = run
+    let cand_str: str = uprop_ver(cmaj, cmin, cpat, cdev, t.pick(3u64))
+    let run_str: str = uprop_ver(rmaj, rmin, rpat, rdev, t.pick(3u64))
+    let channel: str = if cdev == 255u64 { "stable" } else { "dev" }
+    let inc_linux: bool = t.bool()
+    let inc_mac: bool = t.bool()
+    let linux_t: str = uf_target("https://github.com/mholtzscher/sigil/releases/download/v0.3.0/file", "8", uf_sha("a", 64u64), uf_sig(7u8, 64u64))
+    let mac_t: str = uf_target("https://github.com/mholtzscher/sigil/releases/download/v0.3.0/mac", "42", uf_sha("b", 64u64), uf_sig(9u8, 64u64))
+    let tgts: str = "{"
+    if inc_linux {
+        tgts.push("\"linux-x64\":$linux_t")
+    }
+    if inc_mac {
+        if inc_linux {
+            tgts.push(",")
+        }
+        tgts.push("\"macos-arm64\":$mac_t")
+    }
+    tgts.push("}")
+    let feed: str = uf_feed(channel, cand_str, tgts)
+    let keys: Vec<str> = ["linux-x64", "macos-arm64", "", "linux"]
+    let key: str = keys[t.pick(4u64)].clone()
+    let present: bool = (key == "linux-x64" && inc_linux) || (key == "macos-arm64" && inc_mac)
+    let want_some: bool = uprop_newer(cand, run) && present
+    match uf_select(feed, channel, run_str, key) {
+        .Ok(.Some(rel)) => {
+            assert want_some
+            assert rel.version == cand_str.clone()
+            if key == "macos-arm64" {
+                assert rel.target.size == 42u64
+                assert rel.target.sha256 == uf_sha("b", 64u64)
+                assert rel.target.signature == Vec.filled<u8>(64u64, 9u8)
+            } else {
+                assert rel.target.size == 8u64
+                assert rel.target.sha256 == uf_sha("a", 64u64)
+                assert rel.target.signature == Vec.filled<u8>(64u64, 7u8)
+            }
+        }
+        .Ok(.None) => assert !want_some
+        .Err(_) => assert false
+    }
+}
+
+test "property: digest and signature encoding mutations at any position are rejected" (seed: u64, mut t: std.Tape) {
+    let c: str = uf_control()
+    uf_control_ok()
+    let fill: u8 = t.pick(256u64).to_u8()
+    let sha: str = uprop_hex64(fill)
+    let good_sha: str = uf_sha("a", 64u64)
+    let at: u64 = t.pick(64u64)
+    let bad_chars: Vec<str> = ["A", "F", "g", " ", "Z"]
+    let bad_sha: str = uprop_replace_at(good_sha, at, bad_chars[t.pick(5u64)].clone())
+    let sha_kind: u64 = t.pick(4u64)
+    let use_sha: str = if sha_kind == 1u64 {
+        uf_sha("b", 63u64)
+    } else if sha_kind == 2u64 {
+        uf_sha("b", 65u64)
+    } else if sha_kind == 3u64 {
+        // Control shape with the generated fill digest is valid.
+        sha.clone()
+    } else {
+        bad_sha.clone()
+    }
+    if sha_kind == 3u64 {
+        match uf_select(uf_swap(c, "\"sha256\":\"$good_sha\"", "\"sha256\":\"$use_sha\""), "stable", "0.0.0", "linux-x64") {
+            .Ok(.Some(rel)) => assert rel.target.sha256 == sha.clone()
+            _ => assert false
+        }
+    } else {
+        uf_rejected(uf_swap(c, "\"sha256\":\"$good_sha\"", "\"sha256\":\"$use_sha\""), "stable", "0.0.0", "linux-x64")
+    }
+    let sig: str = uf_sig(fill, 64u64)
+    let good_sig: str = uf_sig(7u8, 64u64)
+    let sig_kind: u64 = t.pick(5u64)
+    let use_sig: str = if sig_kind == 0u64 {
+        uf_sig(fill, 63u64)
+    } else if sig_kind == 1u64 {
+        uf_sig(fill, 65u64)
+    } else if sig_kind == 2u64 {
+        "!$sig"
+    } else if sig_kind == 3u64 {
+        sig[0..86].clone()
+    } else {
+        sig.clone()
+    }
+    let trail: str = ""
+    trail.push(sig[0..85].clone())
+    trail.push("B==")
+    let use_sig2: str = if sig_kind == 4u64 { trail } else { use_sig.clone() }
+    uf_rejected(uf_swap(c, "\"signature\":\"$good_sig\"", "\"signature\":\"$use_sig2\""), "stable", "0.0.0", "linux-x64")
+    match uf_select(c, "stable", "0.0.0", "linux-x64") {
+        .Ok(.Some(rel)) => assert rel.version == "0.3.0"
+        _ => assert false
+    }
+}
+
+test "property: traversal query fragment and space in either feed url are rejected" (seed: u64, mut t: std.Tape) {
+    let c: str = uf_control()
+    uf_control_ok()
+    let tokens: Vec<str> = [".", "%2E", "%2e", "..", "%2e%2e", ".%2E", "%2E.", "%2E%2e", "a%2fb", "a%5Cb", "a\\b", "a?x", "a#x", "a b"]
+    let token: str = tokens[t.pick(14u64)].clone()
+    if t.bool() {
+        let good: str = "https://github.com/mholtzscher/sigil/releases/tag/v0.3.0"
+        let bad: str = "https://github.com/mholtzscher/sigil/releases/tag/$token/x"
+        uf_rejected(uf_swap(c, good, bad), "stable", "0.0.0", "linux-x64")
+    } else {
+        let good: str = "https://github.com/mholtzscher/sigil/releases/download/v0.3.0/file"
+        let bad: str = "https://github.com/mholtzscher/sigil/releases/download/v0.3.0/$token/x"
+        uf_rejected(uf_swap(c, good, bad), "stable", "0.0.0", "linux-x64")
+    }
+    match uf_select(c, "stable", "0.0.0", "linux-x64") {
+        .Ok(.Some(rel)) => assert rel.version == "0.3.0"
+        _ => assert false
+    }
+}
+
+test "property: signature corruption is rejected and exact restoration verifies" (seed: u64, mut t: std.Tape) {
+    provide { sigil_host.DigestNative } {
+        let key: Vec<u8> = uv_pubkey()
+        let rel: UpdateRelease = uv_select(uv_stable_feed(), "stable")
+        let art: Vec<u8> = std.bytes.of_str("artifact")
+        uv_ok(key.view_of(), art.view_of(), "linux-x64", rel)
+        let original: Vec<u8> = rel.target.signature.clone()
+        let corrupted: Vec<u8> = original.clone()
+        let edits: u64 = t.pick(4u64) + 1u64
+        let ats: Vec<u64> = []
+        let masks: Vec<u8> = []
+        for _ in 0..edits {
+            let at: u64 = t.pick(64u64)
+            let mask: u8 = t.uint_span(1u64, 255u64).to_u8()
+            ats.push(at)
+            masks.push(mask)
+            corrupted[at] = corrupted[at] ^ mask
+        }
+        let bad_rel: UpdateRelease = uv_rebuild(rel, rel.version, rel.target.size, rel.target.sha256, corrupted)
+        if corrupted.view_of() == original.view_of() {
+            uv_ok(key.view_of(), art.view_of(), "linux-x64", bad_rel)
+        } else {
+            uv_reject(key.view_of(), art.view_of(), "linux-x64", bad_rel, .Signature)
+        }
+        for k in 0..edits {
+            let j: u64 = edits - 1u64 - k
+            corrupted[ats[j]] = corrupted[ats[j]] ^ masks[j]
+        }
+        assert corrupted.view_of() == original.view_of()
+        let good_rel: UpdateRelease = uv_rebuild(rel, rel.version, rel.target.size, rel.target.sha256, corrupted)
+        uv_ok(key.view_of(), art.view_of(), "linux-x64", good_rel)
+    }
+}
+
+test "property: size and hash failures precede signature and signature binds version key and target" (seed: u64, mut t: std.Tape) {
+    provide { sigil_host.DigestNative } {
+        let key: Vec<u8> = uv_pubkey()
+        let rel: UpdateRelease = uv_select(uv_stable_feed(), "stable")
+        let art: Vec<u8> = std.bytes.of_str("artifact")
+        uv_ok(key.view_of(), art.view_of(), "linux-x64", rel)
+        assert rel.target.signature.len() == 64u64
+        let flipped_sig: Vec<u8> = rel.target.signature.clone()
+        flipped_sig[0u64] = flipped_sig[0u64] ^ t.uint_span(1u64, 255u64).to_u8()
+        let kind: u64 = t.pick(7u64)
+        if kind == 0u64 {
+            let bad_art: Vec<u8> = art.clone()
+            let at: u64 = t.pick(8u64)
+            bad_art[at] = bad_art[at] ^ t.uint_span(1u64, 255u64).to_u8()
+            let bad_rel: UpdateRelease = uv_rebuild(rel, rel.version, rel.target.size, rel.target.sha256, flipped_sig)
+            uv_reject(key.view_of(), bad_art.view_of(), "linux-x64", bad_rel, .Hash)
+        } else if kind == 1u64 {
+            let bad_rel: UpdateRelease = uv_rebuild(rel, rel.version, rel.target.size + t.uint_span(1u64, 3u64), rel.target.sha256, flipped_sig)
+            uv_reject(key.view_of(), art.view_of(), "linux-x64", bad_rel, .Size)
+        } else if kind == 2u64 {
+            let at: u64 = t.pick(64u64)
+            let orig_ch: str = rel.target.sha256[at..at + 1u64].clone()
+            let repl: str = if orig_ch == "0" { "1" } else { "0" }
+            let bad_sha: str = uprop_replace_at(rel.target.sha256, at, repl)
+            let bad_rel: UpdateRelease = uv_rebuild(rel, rel.version, rel.target.size, bad_sha, rel.target.signature)
+            uv_reject(key.view_of(), art.view_of(), "linux-x64", bad_rel, .Hash)
+        } else if kind == 3u64 {
+            let bad_key: Vec<u8> = key.clone()
+            let at: u64 = t.pick(32u64)
+            bad_key[at] = bad_key[at] ^ t.uint_span(1u64, 255u64).to_u8()
+            uv_reject(bad_key.view_of(), art.view_of(), "linux-x64", rel, .Signature)
+        } else if kind == 4u64 {
+            let versions: Vec<str> = ["0.3.1", "0.3.0+build.2", "0.3.0-rc.1", "0.4.0"]
+            let bad_rel: UpdateRelease = uv_rebuild(rel, versions[t.pick(4u64)].clone(), rel.target.size, rel.target.sha256, rel.target.signature)
+            uv_reject(key.view_of(), art.view_of(), "linux-x64", bad_rel, .Signature)
+        } else if kind == 5u64 {
+            uv_reject(key.view_of(), art.view_of(), "macos-arm64", rel, .Signature)
+        } else {
+            let short_sig: Vec<u8> = rel.target.signature[0..63].to_vec()
+            let bad_rel: UpdateRelease = uv_rebuild(rel, rel.version, rel.target.size, rel.target.sha256, short_sig)
+            uv_reject(key.view_of(), art.view_of(), "linux-x64", bad_rel, .Signature)
+        }
+    }
+}
+
+priv fn uprop_staged(version: str, path: str) -> Updates {
+    let u: Updates = Updates.new(true, upd_settings("stable", true), 0u64)
+    let _started: Vec<UpdateAction> = u.request_manual()
+    let _done: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.New(staged(version, path))) }, 0u64)
+    u
+}
+
+test "property: failed checks preserve the staged offer double retry to the cap and success resets" (seed: u64, mut t: std.Tape) {
+    let version: str = "1.2.${t.pick(10u64)}"
+    let path: str = "stage-${t.pick(1000u64)}"
+    let u: Updates = uprop_staged(version, path)
+    let errors: Vec<str> = ["offline", "timeout", "connection reset"]
+    let streak: u64 = t.pick(8u64) + 1u64
+    let id: u64 = 1u64
+    let delay: u64 = 60u64
+    for _ in 0..streak {
+        id += 1u64
+        let started: Vec<UpdateAction> = u.request_manual()
+        assert first_check(started.view_of().to_vec()).is_some()
+        let e: str = errors[t.pick(3u64)].clone()
+        let done: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: id, result: .Err(e.clone()) }, 5000u64)
+        assert messages_of(done.view_of().to_vec()) == ["Update failed: $e"]
+        match u.offer() {
+            .Some(.Staged { version: v, staged: p }) => {
+                assert v == version
+                assert p == path
+            }
+            _ => assert false
+        }
+        assert !u.busy()
+        assert u.deadline() == .Some(5000u64 + delay * 1000u64)
+        delay = if delay * 2u64 > 3600u64 { 3600u64 } else { delay * 2u64 }
+    }
+    id += 1u64
+    let _again: Vec<UpdateAction> = u.request_manual()
+    let _ok: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: id, result: .Ok(UpdateOutcome.Current(.None)) }, 5000u64)
+    assert u.offer() == .None
+    assert u.deadline() == .Some(5000u64 + 3600000u64)
+    id += 1u64
+    let _third: Vec<UpdateAction> = u.request_manual()
+    let _failed: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: id, result: .Err("offline") }, 5000u64)
+    assert u.deadline() == .Some(5000u64 + 60000u64)
+}
+
+test "property: failed restart rolls back to idle and reschedules while a stray restart error is ignored" (seed: u64, mut t: std.Tape) {
+    let version: str = "2.${t.pick(10u64)}.1"
+    let path: str = "stage-r-${t.pick(1000u64)}"
+    let e: str = "nope-${t.pick(100u64)}"
+    if t.bool() {
+        let u: Updates = uprop_staged(version, path)
+        let acts: Vec<UpdateAction> = u.on_event(UpdateEvent.Restarted(.Err(e.clone())), 7000u64)
+        assert acts.len() == 0u64
+        assert u.offer() == .Some(staged(version, path))
+        assert u.deadline() == .Some(3600000u64)
+        assert !u.busy()
+    } else {
+        let u: Updates = uprop_staged(version, path)
+        let restarted: Vec<UpdateAction> = u.restart()
+        assert restarted.len() == 2u64
+        match restarted[1u64] {
+            .Restart { version: v, staged: s } => {
+                assert v == version.clone()
+                assert s == path.clone()
+            }
+            _ => assert false
+        }
+        assert u.offer() == .None
+        assert u.busy()
+        let failed: Vec<UpdateAction> = u.on_event(UpdateEvent.Restarted(.Err(e.clone())), 9000u64)
+        assert messages_of(failed.view_of().to_vec()) == ["Update failed: $e"]
+        assert u.offer() == .None
+        assert !u.busy()
+        assert u.deadline() == .Some(19000u64)
+        assert u.restart().len() == 0u64
+        let started: Vec<UpdateAction> = u.request_manual()
+        match first_check(started.view_of().to_vec()) {
+            .Some(check) => assert check.pending.is_none()
+            .None => assert false
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "property: corrupted archive staging fails verification and preserves the prior staged payload" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-stage-prop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.path.join(std.r#test.TempDir.path(td), "my home")
+        stg_use_home(home)?
+        let key: Vec<u8> = stg_pubkey()
+        let (bytes, rel) = stg_linux_case()
+        let staged1: str = match stage_update_with(key.view_of(), bytes.view_of(), "linux-x64", rel) {
+            .Ok(s) => s
+            .Err(e) => {
+                dbg(e.clone())
+                assert false
+                ""
+            }
+        }
+        assert std.sys.Fs.read_text(staged1)? == "#!/bin/sh\necho sigil\n"
+        assert stg_count() == 1u64
+        let at: u64 = t.pick(bytes.len())
+        let mask: u8 = t.uint_span(1u64, 255u64).to_u8()
+        let corrupted: Vec<u8> = bytes.clone()
+        corrupted[at] = corrupted[at] ^ mask
+        let (_b2, rel2) = stg_linux_case()
+        match stage_update_with(key.view_of(), corrupted.view_of(), "linux-x64", rel2) {
+            .Err(e) => assert e == "Couldn't prepare the update: The download checksum does not match"
+            .Ok(_) => assert false
+        }
+        assert stg_count() == 1u64
+        assert std.sys.Fs.read_text(staged1)? == "#!/bin/sh\necho sigil\n"
+        corrupted[at] = corrupted[at] ^ mask
+        let (_b3, rel3) = stg_linux_case()
+        match stage_update_with(key.view_of(), corrupted.view_of(), "linux-x64", rel3) {
+            .Ok(staged2) => {
+                assert staged2 != staged1.clone()
+                assert stg_count() == 2u64
+                assert std.sys.Fs.read_text(staged1)? == "#!/bin/sh\necho sigil\n"
+            }
+            .Err(e) => {
+                dbg(e.clone())
+                assert false
+            }
+        }
+    }
+}

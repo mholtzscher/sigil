@@ -1,0 +1,143 @@
+namespace runtime
+
+// GIF playback for PreviewCache entries: the decoded animation
+// lives inside the existing cache entry (no separate cache), the
+// currently shown frame is the entry's uploaded PreviewImage, and
+// tick_visible advances visible animations by replacing that same
+// image id's pixels. Entries are always moved, never cloned, so
+// frame buffers are not duplicated on touch/evict/tick. Scheduling
+// stays with the caller: tick_visible reports the next absolute
+// deadline and hidden or finished entries never wake it.
+
+pub struct PreviewPlayback {
+    pub anim: GifAnimation
+    pub started_ms: u64
+    pub current: u64
+    pub deadline_ms: Option<u64>
+}
+
+priv fn preview_deadline(started_ms: u64, next_elapsed: Option<u64>) -> Option<u64> {
+    match next_elapsed {
+        .Some(e) => .Some(std.u64.saturating_add(started_ms, e))
+        .None => .None
+    }
+}
+
+/// Ingests one decoded animation under `key`: uploads its first
+/// frame once and caches it with playback state. A repeat key
+/// touches the existing entry (same uploaded id, counted once)
+/// and drops the new animation. Decoded bytes count against the
+/// cache budget alongside the uploaded frame; if the aggregate
+/// stays over budget after eviction, the entry degrades to a
+/// still (first frame, no playback).
+pub fn PreviewCache.put_animation(mut c: PreviewCache, mut window: ui.Window, key: PreviewKey, move anim: GifAnimation, keep: [PreviewKey], now_ms: u64) -> bool needs { ui.WindowHost } {
+    if c.has(key) {
+        preview_cache_touch(mut c, key)
+        return c.cached(key).is_some()
+    }
+    if anim.frames.is_empty() {
+        c.put_failed(key, keep)
+        return false
+    }
+    let w: u64 = anim.width.to_u64()
+    let h: u64 = anim.height.to_u64()
+    let uploaded: ui.ImageId = window.upload_image(anim.frames[0u64].pixels.view_of(), w, h)
+    if uploaded.is_none() {
+        c.put_failed(key, keep)
+        return false
+    }
+    let uploaded_bytes: u64 = w * h * 4u64
+    let animated: bool = anim.frames.len() > 1u64
+    let decoded: u64 = anim.decoded_bytes
+    let first_deadline: Option<u64> = preview_deadline(now_ms, gif_frame_at(anim, 0u64).1)
+    let playback: Option<PreviewPlayback> = if animated {
+        .Some(PreviewPlayback { anim: move anim, started_ms: now_ms, current: 0u64, deadline_ms: first_deadline })
+    } else {
+        .None
+    }
+    let accounted: u64 = std.u64.saturating_add(uploaded_bytes, if animated { decoded } else { 0u64 })
+    c.bytes = std.u64.saturating_add(c.bytes, accounted)
+    c.entries.push(PreviewCacheEntry {
+        key: preview_key_clone(key)
+        entry: .Ready(PreviewImage { id: uploaded, w: w.to_u32(), h: h.to_u32() })
+        playback: playback
+    })
+    let keep_all: Vec<PreviewKey> = []
+    for i in 0..keep.len() {
+        keep_all.push(preview_key_clone(keep[i]))
+    }
+    keep_all.push(preview_key_clone(key))
+    preview_cache_evict(mut c, keep_all.view_of())
+    if c.bytes > c.max_bytes {
+        match preview_cache_index(c, key) {
+            .Some(at) => {
+                let dropped_decoded: u64 = match c.entries[at].playback {
+                    .Some(pb) => pb.anim.decoded_bytes
+                    .None => 0u64
+                }
+                if dropped_decoded > 0u64 {
+                    c.entries[at].playback = .None
+                    c.bytes -= dropped_decoded
+                }
+            }
+            .None => {}
+        }
+    }
+    c.cached(key).is_some()
+}
+
+/// Advances every visible animated entry to its frame at now_ms,
+/// replacing the uploaded pixels in place (same ImageId). Returns
+/// (changed, next absolute deadline) where the deadline is the
+/// earliest frame boundary among visible unfinished animations;
+/// hidden entries and finished finite animations contribute no
+/// deadline, so offscreen or completed playback never wakes.
+pub fn PreviewCache.tick_visible(mut c: PreviewCache, mut window: ui.Window, visible_keys: [PreviewKey], now_ms: u64) -> (bool, Option<u64>) needs { ui.WindowHost } {
+    let changed: bool = false
+    let next: Option<u64> = .None
+    let touched: Vec<PreviewKey> = []
+    for i in 0..c.entries.len() {
+        let key: PreviewKey = preview_key_clone(c.entries[i].key)
+        if !preview_key_listed(visible_keys, key) {
+            continue
+        }
+        let taken: Option<PreviewPlayback> = std.mem.replace(mut c.entries[i].playback, .None)
+        match move taken {
+            .Some(pb) => {
+                let elapsed: u64 = if now_ms >= pb.started_ms { now_ms - pb.started_ms } else { 0u64 }
+                let (frame_idx, next_elapsed) = gif_frame_at(pb.anim, elapsed)
+                let deadline: Option<u64> = preview_deadline(pb.started_ms, next_elapsed)
+                match deadline {
+                    .Some(d) => {
+                        next = .Some(match next {
+                            .Some(n) => std.num.min(n, d)
+                            .None => d
+                        })
+                    }
+                    .None => {}
+                }
+                if frame_idx != pb.current {
+                    let current_image: PreviewImage = match c.entries[i].entry {
+                        .Ready(pi) => pi
+                        .Failed => PreviewImage { id: ui.ImageId.none(), w: 0u32, h: 0u32 }
+                    }
+                    if !current_image.id.is_none() {
+                        let replaced: ui.ImageId = window.replace_image(current_image.id, pb.anim.frames[frame_idx].pixels.view_of(), pb.anim.width.to_u64(), pb.anim.height.to_u64())
+                        if !replaced.is_none() {
+                            pb.current = frame_idx
+                            changed = true
+                        }
+                    }
+                }
+                pb.deadline_ms = deadline
+                c.entries[i].playback = .Some(pb)
+                touched.push(key)
+            }
+            .None => {}
+        }
+    }
+    for key in touched.view_of() {
+        preview_cache_touch(mut c, key)
+    }
+    (changed, next)
+}

@@ -1,0 +1,327 @@
+namespace runtime
+
+// quicklinks_worker tests: real Registry + marked TempDir profile.
+
+priv fn qlw_spec(name: str, url: str) -> sigil_quicklinks.LinkSpec {
+    sigil_quicklinks.LinkSpec { name: name.clone(), url: url.clone() }
+}
+
+priv fn qlw_spec_kw(name: str, url: str, keyword: str) -> sigil_quicklinks.LinkSpec {
+    sigil_quicklinks.LinkSpec { name: name.clone(), url: url.clone(), keyword: .Some(keyword.clone()), icon: .None }
+}
+
+priv fn qlw_write(path: str, text: str) needs { std.sys.Fs } {
+    match try std.path.parent(path) {
+        .Ok(parent) => {
+            let _made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent)
+        }
+        .Err(_) => {}
+    }
+    let _written: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, std.bytes.of_str(text))
+}
+
+priv fn qlw_home(config_text: str) -> (str, str) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(config_path) = profile_config_path() else { assert false }
+    let .Some(dir) = profile_dir() else { assert false }
+    qlw_write(config_path, config_text)
+    (config_path, dir)
+}
+
+priv fn qlw_host(session: Option<QuicklinksSession>) -> Option<sigil_core.launcher.Host> {
+    match session {
+        .Some(s) => .Some(s.host.clone())
+        .None => .None
+    }
+}
+
+priv fn qlw_titles(move items: Vec<sigil_core.launcher.Item>) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in move items {
+        out.push(it.title.clone())
+    }
+    out
+}
+
+priv fn qlw_has(move titles: Vec<str>, title: str) -> bool {
+    for t in titles.view_of() {
+        if t == title {
+            return true
+        }
+    }
+    false
+}
+
+priv fn qlw_enable(mut reg: sigil_core.launcher.Registry, mut session: Option<QuicklinksSession>, file: Option<sigil_store.ConfigFile>, move links: Vec<sigil_quicklinks.LinkSpec>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    set_quicklinks(mut reg, mut session, file, .Some(move links))
+}
+
+test "quicklinks_worker enable preserves generation on same config, reloads on change, disables, and survives corruption" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("sigil-qlw-enable")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let (config_path, dir) = qlw_home("[plugins.quicklinks]\nlinks = [{ name = \"One\", url = \"https://one.test\" }]\n")
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let _started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = reg.begin_start(sigil_quicklinks.manifest(), false)
+        let session: Option<QuicklinksSession> = .None
+        let file: Option<sigil_store.ConfigFile> = session_config_file()
+        defer release_session_config(move file)
+        assert file.is_some()
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec("One", "https://one.test")])
+        let .Some(host1) = qlw_host(session) else { assert false }
+        assert reg.ready_host(sigil_quicklinks.ID) == .Some(host1.clone())
+        match session {
+            .Some(s) => {
+                assert s.catalog.config_writable
+                assert !s.catalog.read_error
+                assert s.catalog.revision == 0u64
+            }
+            .None => assert false
+        }
+        assert qlw_has(qlw_titles(reg.snapshot()), "One")
+        assert commit_quicklink(mut reg, mut session, file, host1, 0u64, .CreateSaved(qlw_spec("SavedOne", "https://saved.test"))) == .Ok(())
+        match session {
+            .Some(s) => assert s.catalog.revision == 1u64
+            .None => assert false
+        }
+        assert qlw_has(qlw_titles(reg.snapshot()), "SavedOne")
+        assert std.sys.Fs.exists(ql_links_path(dir))?
+        assert !std.sys.Fs.exists(std.path.join(dir, "links.json"))?
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec("One", "https://one.test")])
+        assert qlw_host(session) == .Some(host1.clone())
+        match session {
+            .Some(s) => {
+                assert s.catalog.revision == 1u64
+                assert s.catalog.saved.entries().len() == 1u64
+            }
+            .None => assert false
+        }
+        qlw_write(config_path, "[plugins.quicklinks]\nlinks = [{ name = \"One\", url = \"https://one.test\" }, { name = \"Two\", url = \"https://two.test\" }]\n")
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec("One", "https://one.test"), qlw_spec("Two", "https://two.test")])
+        let .Some(host2) = qlw_host(session) else { assert false }
+        assert !(host2 == host1)
+        match session {
+            .Some(s) => {
+                assert s.catalog.revision == 0u64
+                assert s.catalog.saved.entries().len() == 1u64
+            }
+            .None => assert false
+        }
+        assert qlw_has(qlw_titles(reg.snapshot()), "Two")
+        assert qlw_has(qlw_titles(reg.snapshot()), "SavedOne")
+        qlw_write(ql_links_path(dir), "not json")
+        qlw_write(config_path, "[plugins.quicklinks]\nlinks = [{ name = \"Three\", url = \"https://three.test\" }]\n")
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec("Three", "https://three.test")])
+        match session {
+            .Some(s) => {
+                assert s.catalog.read_error
+                assert s.catalog.saved.entries().is_empty()
+                assert s.catalog.config == [qlw_spec("Three", "https://three.test")]
+            }
+            .None => assert false
+        }
+        assert qlw_has(qlw_titles(reg.snapshot()), "Three")
+        assert !std.sys.Fs.exists(std.path.join(dir, "links.json"))?
+        let .Some(host3) = qlw_host(session) else { assert false }
+        assert commit_quicklink(mut reg, mut session, file, host3, 0u64, .CreateSaved(qlw_spec("Nope", "https://nope.test"))) == .Err(QUICKLINKS_REFUSED)
+        assert set_quicklinks(mut reg, mut session, file, .None)
+        assert qlw_host(session) == .None
+        assert reg.snapshot().is_empty()
+        assert set_quicklinks(mut reg, mut session, file, .None)
+        assert qlw_host(session) == .None
+    }
+}
+
+test "quicklinks_worker suggestions commit publication stale host and stale revision" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("sigil-qlw-commit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let (config_path, dir) = qlw_home("[plugins.quicklinks]\nlinks = [{ name = \"Docs\", url = \"https://docs.test/{query}\", keyword = \"docs\" }]\n")
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let _started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = reg.begin_start(sigil_quicklinks.manifest(), false)
+        let session: Option<QuicklinksSession> = .None
+        let file: Option<sigil_store.ConfigFile> = session_config_file()
+        defer release_session_config(move file)
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec_kw("Docs", "https://docs.test/{query}", "docs")])
+        let .Some(host1) = qlw_host(session) else { assert false }
+        assert commit_quicklink(mut reg, mut session, file, host1, 0u64, .CreateSaved(qlw_spec_kw("Home", "https://home.test/{query}", "home"))) == .Ok(())
+        assert std.sys.Fs.exists(ql_links_path(dir))?
+        assert !std.sys.Fs.exists(std.path.join(dir, "links.json"))?
+        assert qlw_has(qlw_titles(quicklinks_suggestions(reg, session, sigil_core.launcher.Query.new("docs example"))), "Docs")
+        assert qlw_has(qlw_titles(quicklinks_suggestions(reg, session, sigil_core.launcher.Query.new("home page"))), "Home")
+        let version_before: u64 = reg.version()
+        assert commit_quicklink(mut reg, mut session, file, host1, 0u64, .CreateSaved(qlw_spec("Nope", "https://nope.test"))) == .Err("Quicklink changed")
+        assert reg.version() == version_before
+        match session {
+            .Some(s) => assert s.catalog.revision == 1u64
+            .None => assert false
+        }
+        qlw_write(config_path, "[plugins.quicklinks]\nlinks = [{ name = \"Docs\", url = \"https://docs.test/{query}\", keyword = \"docs\" }, { name = \"Extra\", url = \"https://extra.test\" }]\n")
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec_kw("Docs", "https://docs.test/{query}", "docs"), qlw_spec("Extra", "https://extra.test")])
+        let .Some(host2) = qlw_host(session) else { assert false }
+        assert commit_quicklink(mut reg, mut session, file, host1, 0u64, .Existing { id: .App(1u64), next: .None }) == .Err("Quicklink changed")
+        match session {
+            .Some(s) => {
+                assert s.catalog.revision == 0u64
+                assert s.catalog.saved.entries().len() == 1u64
+            }
+            .None => assert false
+        }
+        assert commit_quicklink(mut reg, mut session, file, host2, 0u64, .Existing { id: .App(1u64), next: .None }) == .Ok(())
+        match session {
+            .Some(s) => {
+                assert s.catalog.revision == 1u64
+                assert s.catalog.saved.entries().is_empty()
+            }
+            .None => assert false
+        }
+        assert !qlw_has(qlw_titles(quicklinks_suggestions(reg, session, sigil_core.launcher.Query.new("home page"))), "Home")
+        assert !qlw_has(qlw_titles(reg.snapshot()), "Home")
+        assert set_quicklinks(mut reg, mut session, file, .None)
+        assert quicklinks_suggestions(reg, session, sigil_core.launcher.Query.new("docs example")).is_empty()
+    }
+}
+
+test "quicklinks_worker refused replacement preserves the prior session" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("sigil-qlw-refused")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let (_config_path, _dir) = qlw_home("[plugins.quicklinks]\nlinks = [{ name = \"One\", url = \"https://one.test\" }]\n")
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let _started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = reg.begin_start(sigil_quicklinks.manifest(), false)
+        let session: Option<QuicklinksSession> = .None
+        let file: Option<sigil_store.ConfigFile> = session_config_file()
+        defer release_session_config(move file)
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec("One", "https://one.test")])
+        let .Some(host1) = qlw_host(session) else { assert false }
+        assert reg.stop(host1)
+        assert !qlw_enable(mut reg, mut session, file, [qlw_spec("One", "https://one.test")])
+        assert qlw_host(session) == .Some(host1.clone())
+        match session {
+            .Some(s) => {
+                assert s.catalog.config == [qlw_spec("One", "https://one.test")]
+                assert s.catalog.revision == 0u64
+            }
+            .None => assert false
+        }
+        assert !set_quicklinks(mut reg, mut session, file, .None)
+        assert qlw_host(session) == .Some(host1.clone())
+        assert quicklinks_suggestions(reg, session, sigil_core.launcher.Query.new("One x")).is_empty()
+    }
+}
+
+test "quicklinks_worker queued stale set after appended commit reflects disk, and disabled or broken latest config does not enable" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("sigil-qlw-queued")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let (config_path, _dir) = qlw_home("[plugins.quicklinks]\nlinks = [{ name = \"One\", url = \"https://one.test\" }]\n")
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let _started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = reg.begin_start(sigil_quicklinks.manifest(), false)
+        let session: Option<QuicklinksSession> = .None
+        let file: Option<sigil_store.ConfigFile> = session_config_file()
+        defer release_session_config(move file)
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec("One", "https://one.test")])
+        let .Some(host1) = qlw_host(session) else { assert false }
+        assert commit_quicklink(mut reg, mut session, file, host1, 0u64, .AppendConfig(qlw_spec("Two", "https://two.test"))) == .Ok(())
+        match session {
+            .Some(s) => {
+                assert s.catalog.revision == 1u64
+                assert s.catalog.config == [qlw_spec("One", "https://one.test"), qlw_spec("Two", "https://two.test")]
+            }
+            .None => assert false
+        }
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec("One", "https://one.test")])
+        assert qlw_host(session) == .Some(host1.clone())
+        match session {
+            .Some(s) => {
+                assert s.catalog.revision == 1u64
+                assert s.catalog.config == [qlw_spec("One", "https://one.test"), qlw_spec("Two", "https://two.test")]
+            }
+            .None => assert false
+        }
+        assert qlw_has(qlw_titles(reg.snapshot()), "Two")
+        assert commit_quicklink(mut reg, mut session, file, host1, 1u64, .Existing { id: .Config(0u64), next: .Some(qlw_spec("Uno", "https://one.test")) }) == .Ok(())
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec("One", "https://one.test"), qlw_spec("Two", "https://two.test")])
+        assert qlw_host(session) == .Some(host1.clone())
+        match session {
+            .Some(s) => {
+                assert s.catalog.revision == 2u64
+                assert s.catalog.config == [qlw_spec("Uno", "https://one.test"), qlw_spec("Two", "https://two.test")]
+            }
+            .None => assert false
+        }
+        qlw_write(config_path, "[plugins.quicklinks]\nenabled = false\nlinks = [{ name = \"Uno\", url = \"https://one.test\" }]\n")
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec("Uno", "https://one.test"), qlw_spec("Two", "https://two.test")])
+        assert qlw_host(session) == .None
+        assert reg.snapshot().is_empty()
+        qlw_write(config_path, "[plugins.quicklinks]\nlinks = [{ name = \"Broken\" }]\n")
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec("Back", "https://back.test")])
+        assert qlw_host(session) == .None
+        assert reg.snapshot().is_empty()
+        qlw_write(config_path, "[plugins.quicklinks]\nlinks = [{ name = \"Back\", url = \"https://back.test\" }]\n")
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec("Back", "https://back.test")])
+        assert qlw_has(qlw_titles(reg.snapshot()), "Back")
+        assert set_quicklinks(mut reg, mut session, file, .None)
+        let version_before: u64 = reg.version()
+        assert set_quicklinks(mut reg, mut session, file, .None)
+        assert reg.version() == version_before
+    }
+}
+
+test "quicklinks_worker unrelated emoji section error does not disable healthy quicklinks, malformed whole file rejects, missing file defaults empty" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("sigil-qlw-emoji")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let (config_path, _dir) = qlw_home("[plugins.emoji]\nenabled = \"yes\"\n[plugins.quicklinks]\nlinks = [{ name = \"One\", url = \"https://one.test\" }]\n")
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let _started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = reg.begin_start(sigil_quicklinks.manifest(), false)
+        let session: Option<QuicklinksSession> = .None
+        let file: Option<sigil_store.ConfigFile> = session_config_file()
+        defer release_session_config(move file)
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec("One", "https://one.test")])
+        let .Some(host1) = qlw_host(session) else { assert false }
+        match session {
+            .Some(s) => {
+                assert s.catalog.config_writable
+                assert s.catalog.config == [qlw_spec("One", "https://one.test")]
+            }
+            .None => assert false
+        }
+        assert qlw_has(qlw_titles(reg.snapshot()), "One")
+        assert commit_quicklink(mut reg, mut session, file, host1, 0u64, .AppendConfig(qlw_spec("Two", "https://two.test"))) == .Ok(())
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec("One", "https://one.test")])
+        assert qlw_host(session) == .Some(host1.clone())
+        match session {
+            .Some(s) => {
+                assert s.catalog.revision == 1u64
+                assert s.catalog.config == [qlw_spec("One", "https://one.test"), qlw_spec("Two", "https://two.test")]
+            }
+            .None => assert false
+        }
+        qlw_write(config_path, "not toml [\n")
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec("One", "https://one.test"), qlw_spec("Two", "https://two.test")])
+        assert qlw_host(session) == .None
+        assert reg.snapshot().is_empty()
+        std.sys.Fs.remove(config_path)?
+        assert qlw_enable(mut reg, mut session, file, [qlw_spec("Back", "https://back.test")])
+        match session {
+            .Some(s) => assert s.catalog.config.is_empty()
+            .None => assert false
+        }
+        assert !qlw_has(qlw_titles(reg.snapshot()), "Back")
+    }
+}

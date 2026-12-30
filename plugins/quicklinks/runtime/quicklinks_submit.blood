@@ -1,0 +1,176 @@
+namespace runtime
+
+// Quicklink form submits, taken once from the exact visible top
+// frame. The frame Form owns values and errors; a successful
+// submit becomes one QuicklinkSubmit for the caller to commit
+// or expand. No IO, expansion, or Registry wiring here.
+
+pub enum QuicklinkSubmit {
+    Open(QuicklinkOpen)
+    Commit { revision: u64, frame: u64, origin: sigil_quicklinks.Origin, change: LinkMutation }
+}
+
+priv fn qls_one_grapheme(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.of_str(text)
+    row_grapheme_pos(bytes.view_of(), text.len(), 1u64) == text.len()
+}
+
+// The one existing-id gate for editor and delete, mirroring the
+// commit gates: config ids check writability, then stale, then
+// existence (config-stale wording); saved ids check stale, then
+// existence. Some(message) is the HUD rejection.
+priv fn qls_existing_rejection(catalog: sigil_quicklinks.Catalog, revision: u64, id: sigil_quicklinks.LinkId) -> Option<str> {
+    match id {
+        .Config(i) => {
+            if !catalog.config_writable {
+                .Some("Read-only quicklink")
+            } else if revision != catalog.revision {
+                .Some(QUICKLINKS_STALE)
+            } else if catalog.get(.Config(i)).is_none() {
+                .Some(QUICKLINKS_STALE)
+            } else {
+                .None
+            }
+        }
+        .App(a) => {
+            if revision != catalog.revision {
+                .Some("Quicklink changed")
+            } else if catalog.get(.App(a)).is_none() {
+                .Some("Quicklink unavailable")
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn qls_editor_submit(mut form: sigil_core.launcher.Form, catalog: sigil_quicklinks.Catalog, revision: u64, id: Option<sigil_quicklinks.LinkId>, origin: sigil_quicklinks.Origin, frame: u64) -> Result<QuicklinkSubmit, Option<str>> needs { std.sys.Clock } {
+    let spec: Option<sigil_quicklinks.LinkSpec> = sigil_quicklinks.editor_value(mut form, { w => catalog.keyword_taken(id, w) }, qls_one_grapheme)
+    let .Some(spec) = spec else { return .Err(.None) }
+    match id {
+        .Some(existing) => match qls_existing_rejection(catalog, revision, existing) {
+            .Some(message) => .Err(.Some(message))
+            .None => .Ok(.Commit { revision: revision, frame: frame, origin: origin, change: .Existing { id: existing, next: .Some(spec) } })
+        }
+        .None => {
+            let target: Option<(u64, str)> = .None
+            for j in 0..form.fields.len() {
+                if form.fields[j].id == "target" {
+                    target = .Some((j, form.fields[j].value.clone()))
+                }
+            }
+            match target {
+                .Some((_, "config")) => {
+                    if !catalog.config_writable {
+                        .Err(.Some("Read-only quicklink"))
+                    } else if revision != catalog.revision {
+                        .Err(.Some(QUICKLINKS_STALE))
+                    } else {
+                        .Ok(.Commit { revision: revision, frame: frame, origin: origin, change: .AppendConfig(spec) })
+                    }
+                }
+                .Some((_, "sigil")) => {
+                    if revision != catalog.revision {
+                        .Err(.Some("Quicklink changed"))
+                    } else {
+                        .Ok(.Commit { revision: revision, frame: frame, origin: origin, change: .CreateSaved(spec) })
+                    }
+                }
+                .Some((j, _)) => {
+                    form.fields[j].error = .Some("Choose where to save")
+                    .Err(.None)
+                }
+                .None => {
+                    if revision != catalog.revision {
+                        .Err(.Some("Quicklink changed"))
+                    } else {
+                        .Ok(.Commit { revision: revision, frame: frame, origin: origin, change: .CreateSaved(spec) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn qls_arguments_submit(mut form: sigil_core.launcher.Form, current: u64, revision: u64, template: sigil_quicklinks.Template) -> Result<QuicklinkSubmit, Option<str>> {
+    if revision != current {
+        return .Err(.Some("Quicklink changed"))
+    }
+    match sigil_quicklinks.argument_values(mut form) {
+        .Some(args) => .Ok(.Open(QuicklinkOpen { template: template.clone(), args: args }))
+        .None => .Err(.None)
+    }
+}
+
+/// Takes the pending submit from the visible top Editor, Delete
+/// or Arguments frame on the session host, once. Guards run
+/// before anything is copied; while saving, a taken submit is
+/// consumed without a second mutation.
+priv fn take_quicklink_submit(mut s: Panel, session: Option<QuicklinksSession>, saving: bool) -> Option<QuicklinkSubmit> needs { std.sys.Clock } {
+    let .Some(sess) = session else { return .None }
+    if !s.launcher.visible() || sigil_core.launcher.Host.plugin(sess.host) != sigil_quicklinks.ID {
+        return .None
+    }
+    let .Some(idx) = panel_top(s) else { return .None }
+    if s.frames[idx].host != sess.host {
+        return .None
+    }
+    let frame_id: u64 = s.frames[idx].id
+    if !s.frames[idx].form_submit {
+        return .None
+    }
+    let is_form: bool = match s.frames[idx].layout {
+        .Form(_) => true
+        _ => false
+    }
+    if !is_form {
+        return .None
+    }
+    let accepted: bool = match s.frames[idx].plugin_view.quicklink {
+        .Some(.Editor { .. }) => true
+        .Some(.Delete { .. }) => true
+        .Some(.Arguments { .. }) => true
+        _ => false
+    }
+    if !accepted {
+        return .None
+    }
+    if !s.take_form_submit(frame_id) {
+        return .None
+    }
+    if saving {
+        qlv_hud(mut s, "Saving quicklink")
+        return .None
+    }
+    let layout = std.mem.replace(mut s.frames[idx].layout, .List { headers: [] })
+    let outcome: Result<QuicklinkSubmit, Option<str>> = match move layout {
+        .Form(form) => {
+            let result: Result<QuicklinkSubmit, Option<str>> = match s.frames[idx].plugin_view.quicklink {
+                .Some(.Editor { revision, id, origin }) => qls_editor_submit(mut form, sess.catalog, revision, id, origin, frame_id)
+                .Some(.Delete { revision, id }) => match qls_existing_rejection(sess.catalog, revision, id) {
+                    .Some(message) => .Err(.Some(message))
+                    .None => .Ok(.Commit { revision: revision, frame: frame_id, origin: .Manage, change: .Existing { id: id, next: .None } })
+                }
+                .Some(.Arguments { revision, template }) => qls_arguments_submit(mut form, sess.catalog.revision, revision, template)
+                _ => .Err(.None)
+            }
+            s.frames[idx].layout = .Form(move form)
+            result
+        }
+        other => {
+            s.frames[idx].layout = move other
+            .Err(.None)
+        }
+    }
+    match move outcome {
+        .Ok(x) => .Some(x)
+        .Err(.Some(message)) => {
+            qlv_hud(mut s, message)
+            .None
+        }
+        .Err(.None) => .None
+    }
+}

@@ -1,0 +1,137 @@
+namespace runtime
+
+// Bounded GIF animation decode for the worker, mirroring the Rune
+// animated-image contract: stock image.gif_open/gif_next compose
+// each frame onto the reader canvas in place (disposal handled by
+// the decoder); this module materializes an owned finite frame
+// vector at the preview target size, under an explicit per-asset
+// budget, plus pure playback timing. Decoded frames are retained
+// for later cache/schedule use under a reused image id.
+
+@derive(Copy)
+pub struct GifAnimBudget {
+    pub max_encoded_bytes: u64
+    pub max_pixels: u64
+    pub max_frames: u64
+    pub max_scaled_bytes: u64
+}
+
+pub struct GifAnimFrame {
+    pub delay_ms: u64
+    pub pixels: Vec<u8>
+}
+
+pub struct GifAnimation {
+    pub frames: Vec<GifAnimFrame>
+    pub plays: Option<u64>
+    pub width: u32
+    pub height: u32
+    pub decoded_bytes: u64
+}
+
+// Browser timing rule from Rune: a delay of 10 ms or less
+// displays for 100 ms.
+priv fn gif_delay_ms(raw_ms: u64) -> u64 {
+    if raw_ms <= 10u64 { 100u64 } else { raw_ms }
+}
+
+// Rune Repeat mapping: NETSCAPE 0 and an absent extension both
+// play forever; Finite(n >= 1) plays n+1 times in total.
+priv fn gif_plays(loop_count: Option<u32>) -> Option<u64> {
+    match loop_count {
+        .Some(0u32) => .None
+        .Some(n) => .Some(n.to_u64() + 1u64)
+        .None => .None
+    }
+}
+
+// Decodes a GIF into owned scaled frames. Fail-closed: oversized
+// encoded input, an over-budget canvas, or any invalid/truncated
+// frame data yields None. Budget exhaustion after at least one
+// frame (frame count or scaled RGBA bytes) yields the first
+// frame still, with plays = 1.
+priv fn decode_gif_animation(bytes: [u8], max_edge: u64, budget: GifAnimBudget) -> Option<GifAnimation> {
+    if max_edge == 0u64 || bytes.is_empty() || bytes.len() > budget.max_encoded_bytes || budget.max_frames == 0u64 || budget.max_pixels == 0u64 {
+        return .None
+    }
+    let caps: image.Caps = image.Caps.default()
+    caps.max_pixels = budget.max_pixels
+    let reader: image.GifReader = match try image.gif_open(bytes, caps) {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    let (tw, th) = preview_target(reader.frame().w.to_u64(), reader.frame().h.to_u64(), max_edge)
+    let scaled_bytes: u64 = tw.to_u64() * th.to_u64() * 4u64
+    let frames: Vec<GifAnimFrame> = []
+    let decoded_bytes: u64 = 0u64
+    let exhausted: bool = false
+    while true {
+        let step: Option<image.GifFrame> = match try image.gif_next(bytes, mut reader) {
+            .Ok(s) => s
+            .Err(_) => return .None
+        }
+        let .Some(frame) = step else { break }
+        if frames.len() >= budget.max_frames || scaled_bytes > budget.max_scaled_bytes || decoded_bytes > budget.max_scaled_bytes - scaled_bytes {
+            exhausted = true
+            break
+        }
+        let canvas = reader.frame()
+        let pixels: Vec<u8> = if tw == canvas.w && th == canvas.h {
+            canvas.pixels.clone()
+        } else {
+            match try image.resize_with_cap(canvas, tw, th, budget.max_pixels) {
+                .Ok(img) => img.pixels
+                .Err(_) => return .None
+            }
+        }
+        decoded_bytes += scaled_bytes
+        frames.push(GifAnimFrame { delay_ms: gif_delay_ms(frame.delay_ms.to_u64()), pixels: pixels })
+    }
+    if frames.is_empty() {
+        return .None
+    }
+    if exhausted {
+        let first_delay: u64 = frames[0u64].delay_ms
+        let first_pixels: Vec<u8> = std.mem.replace(mut frames[0u64].pixels, [])
+        let first_bytes: u64 = first_pixels.len()
+        let first: GifAnimFrame = GifAnimFrame { delay_ms: first_delay, pixels: move first_pixels }
+        return .Some(GifAnimation { frames: [move first], plays: .Some(1u64), width: tw, height: th, decoded_bytes: first_bytes })
+    }
+    .Some(GifAnimation { frames: move frames, plays: gif_plays(reader.loop_count()), width: tw, height: th, decoded_bytes: decoded_bytes })
+}
+
+// Frame index at elapsed_ms after playback started, and the
+// absolute elapsed-ms deadline when the next frame shows; second
+// is None once finite plays are exhausted. Pure arithmetic on
+// cumulative ends (Rune at_ends): no accumulated drift.
+priv fn gif_frame_at(anim: GifAnimation, elapsed_ms: u64) -> (u64, Option<u64>) {
+    if anim.frames.is_empty() {
+        return (0u64, .None)
+    }
+    if anim.frames.len() == 1u64 {
+        return (0u64, .None)
+    }
+    let last: u64 = anim.frames.len() - 1u64
+    let period: u64 = 0u64
+    for i in 0..anim.frames.len() {
+        period += anim.frames[i].delay_ms
+    }
+    if period == 0u64 {
+        return (0u64, .None)
+    }
+    let play: u64 = elapsed_ms / period
+    if anim.plays is .Some(plays) && play >= plays {
+        return (last, .None)
+    }
+    let within: u64 = elapsed_ms - play * period
+    let acc: u64 = 0u64
+    let at: u64 = last
+    for i in 0..anim.frames.len() {
+        acc += anim.frames[i].delay_ms
+        if within < acc {
+            at = i
+            break
+        }
+    }
+    (at, .Some(play * period + acc))
+}

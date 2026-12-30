@@ -1,0 +1,171 @@
+namespace runtime
+
+// Frame-level script confirmation and output state, mirroring the
+// Rust Confirm/Output views. ScriptView is a typed enum: a
+// consumable Confirm(manual), a Running(job_id), or terminal
+// List(rows). Progress text lives only in the frame's Detail
+// layout and is moved, never copied; the manual moves exactly
+// once on consume and on wipe. Terminal Detail and consumed
+// confirmations leave script_view as .None. The caller gates the
+// exact host, owns frames/jobs, and maps outcomes to HUDs;
+// nothing here runs or allocates jobs.
+
+pub enum ScriptView {
+    Confirm(ScriptManual)
+    Running(u64)
+    List(Vec<sigil_scripts.ListItem>)
+}
+
+@derive(Eq)
+pub enum ScriptConfirmOutcome {
+    Run(ScriptManual)
+    Stale(ScriptManualError)
+    Pop
+}
+
+// Zeroize and drop a frame's prepared manual, if any. Called on
+// every path that discards a frame: pop, retire, hide.
+pub fn wipe_script_view(move view: ScriptView) {
+    match move view {
+        .Confirm(manual) => dispose_script_manual(move manual)
+        .Running(_) => {}
+        .List(_) => {}
+    }
+}
+
+pub fn wipe_frame_script(mut frame: Frame) {
+    let taken: Option<ScriptView> = std.mem.replace(mut frame.plugin_view.script_view, .None)
+    match move taken {
+        .Some(view) => wipe_script_view(move view)
+        .None => {}
+    }
+}
+
+// Configure an existing frame as the confirmation form for a
+// prepared manual: zero fields, submit "Run", manual consumable
+// exactly once by consume_script_confirmation.
+pub fn push_script_confirm(mut frame: Frame, move manual: ScriptManual) {
+    let laid: (ViewLayout, Vec<sigil_core.launcher.Hit>) = layout_screen(frame.host, manual.script.header.confirm_screen(), false)
+    let prior: ViewLayout = std.mem.replace(mut frame.layout, laid.0)
+    sync_form(mut frame, prior)
+    frame.plugin_view.script_view = .Some(.Confirm(manual))
+}
+
+// Consume the pending form submit on the top frame. The caller
+// gates the exact host (the session's): a foreign frame, a
+// non-confirmation frame (other forms, Running/List outputs),
+// or no pending submit answers Pop without taking anything. A
+// consumed confirmation (script_view already .None on this
+// host's form frame) also answers Pop, taking the repeat submit
+// as Rune does. The manual moves into recheck_script exactly
+// once: Run carries it to the job queue, Stale carries the
+// error identity for the caller's HUD/reread.
+pub fn Panel.consume_script_confirmation(mut p: Panel, session: ScriptSession, home: Option<str>) -> ScriptConfirmOutcome needs { std.sys.Fs, std.os.Libc } {
+    let .Some(idx) = panel_top(p) else { return .Pop }
+    if p.frames[idx].host != session.host {
+        return .Pop
+    }
+    let is_confirm: bool = match p.frames[idx].plugin_view.script_view {
+        .Some(.Confirm(_)) => true
+        _ => false
+    }
+    let is_form: bool = match p.frames[idx].layout {
+        .Form(_) => true
+        _ => false
+    }
+    if !is_confirm && !(p.frames[idx].plugin_view.script_view.is_none() && is_form) {
+        return .Pop
+    }
+    if !p.take_form_submit(p.frames[idx].id) {
+        return .Pop
+    }
+    if !is_confirm {
+        return .Pop
+    }
+    let taken: Option<ScriptView> = std.mem.replace(mut p.frames[idx].plugin_view.script_view, .None)
+    match move taken {
+        .Some(.Confirm(manual)) => match recheck_script(session, home, move manual) {
+            .Ok(ready) => .Run(ready)
+            .Err(error) => .Stale(error)
+        }
+        _ => .Pop
+    }
+}
+
+// Configure an existing frame as the running output Detail for one
+// job: empty progress, Status metadata, no manual retained.
+pub fn push_script_output(mut frame: Frame, job_id: u64) {
+    let prior: ViewLayout = std.mem.replace(mut frame.layout, .Detail(sigil_core.launcher.Detail { markdown: "", image: .None, metadata: [sigil_core.launcher.Metadata.new("Status", "Running…")] }))
+    sync_form(mut frame, prior)
+    frame.plugin_view.script_view = .Some(.Running(job_id))
+}
+
+priv fn running_job(frame: Frame, job_id: u64) -> bool {
+    match frame.plugin_view.script_view {
+        .Some(.Running(id)) => id == job_id
+        _ => false
+    }
+}
+
+// Move the running job's latest snapshot into the Detail layout
+// (metadata and image carried over by move). Wrong job, terminal
+// or non-output frames drop the update untouched.
+pub fn apply_script_progress(mut frame: Frame, job_id: u64, move text: str) -> bool {
+    if !running_job(frame, job_id) {
+        return false
+    }
+    let prior: ViewLayout = std.mem.replace(mut frame.layout, .Detail(sigil_core.launcher.Detail.new("")))
+    match prior {
+        .Detail(detail) => {
+            frame.layout = .Detail(sigil_core.launcher.Detail { markdown: text, image: detail.image, metadata: detail.metadata })
+            true
+        }
+        other => {
+            frame.layout = other
+            false
+        }
+    }
+}
+
+// Terminal Detail completion for the running job: the progress
+// body moves into the finished Detail unchanged, metadata
+// replaces the Running status, and the view becomes .None so
+// late updates drop. Foreign or repeat finishes are dropped.
+pub fn finish_script_detail(mut frame: Frame, job_id: u64, move metadata: Vec<sigil_core.launcher.Metadata>) -> bool {
+    if !running_job(frame, job_id) {
+        return false
+    }
+    let prior: ViewLayout = std.mem.replace(mut frame.layout, .Detail(sigil_core.launcher.Detail.new("")))
+    match prior {
+        .Detail(detail) => {
+            frame.plugin_view.script_view = .None
+            frame.layout = .Detail(sigil_core.launcher.Detail { markdown: detail.markdown, image: detail.image, metadata: metadata })
+            true
+        }
+        other => {
+            frame.layout = other
+            false
+        }
+    }
+}
+
+// Refresh both the layout and the launcher selection before the next
+// input in the batch. Only the visible subset becomes launcher hits.
+priv fn script_list_live_refresh(mut p: Panel) {
+    let .Some(idx) = panel_top(p) else { return }
+    if p.frames[idx].plugin_view.script_view is .Some(.List(rows)) {
+        let query = p.launcher.query()
+        let screen = sigil_scripts.list_screen(rows, query)
+        let _ = p.update_view(query, move screen, false)
+    }
+}
+
+pub fn finish_script_list(mut p: Panel, frame_id: u64, job_id: u64, move rows: Vec<sigil_scripts.ListItem>) -> bool {
+    let .Some(idx) = panel_top(p) else { return false }
+    if p.frames[idx].id != frame_id || !running_job(p.frames[idx], job_id) {
+        return false
+    }
+    p.frames[idx].plugin_view.script_view = .Some(.List(rows))
+    script_list_live_refresh(mut p)
+    true
+}

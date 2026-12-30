@@ -1,0 +1,469 @@
+namespace runtime
+
+priv fn nav_item(plugin: str, key: str, title: str) -> sigil_core.launcher.Item {
+    sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new(plugin, key),
+        title,
+        sigil_core.launcher.Action.new("Open", .Effect(.Hud("hi"))),
+    )
+}
+
+priv fn nav_sensitive_item(plugin: str, key: str, title: str) -> sigil_core.launcher.Item {
+    let item: sigil_core.launcher.Item = nav_item(plugin, key, title)
+    item.sensitive = .Some("Text")
+    item
+}
+
+priv fn nav_list_screen(move items: Vec<sigil_core.launcher.Item>) -> sigil_core.launcher.Screen {
+    .List { sections: [sigil_core.launcher.Section { items: items }] }
+}
+
+priv fn nav_shown(streamer: bool, move root_hits: Vec<sigil_core.launcher.Hit>) -> Panel {
+    let nav: Panel = Panel.new()
+    nav.streamer = streamer
+    let _req: Option<sigil_core.launcher.SearchRequest> = nav.launcher.show()
+    let gen: u64 = nav.launcher.generation()
+    let _act: Option<sigil_core.launcher.Activation> = nav.launcher.apply_reply(gen, move root_hits)
+    nav
+}
+
+priv fn nav_root_hit(key: str, title: str) -> sigil_core.launcher.Hit {
+    sigil_core.launcher.Hit.new(nav_item("apps", key, title))
+}
+
+priv fn nav_host(mut reg: sigil_core.launcher.Registry, plugin: str) -> Option<sigil_core.launcher.Host> {
+    let manifest: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new(plugin, plugin)
+    match sigil_core.launcher.Registry.begin_start(mut reg, manifest, true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn nav_titles(nav: Panel) -> Vec<str> {
+    let out: Vec<str> = []
+    for hit in nav.launcher.hits() {
+        out.push(hit.item.title.clone())
+    }
+    out
+}
+
+test "push update and pop restore the same launcher through nested frames" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(emoji) = nav_host(mut reg, "emoji") else { assert false; return }
+    let root_hits: Vec<sigil_core.launcher.Hit> = [nav_root_hit("a", "A"), nav_root_hit("b", "B")]
+    let nav: Panel = nav_shown(false, root_hits)
+    let root_gen: u64 = nav.launcher.generation()
+    assert nav.launcher.select(1u64)
+    assert nav.push_view( emoji, "Emoji", "Search emoji", "", nav_list_screen([nav_item("emoji", "e1", "E1"), nav_item("emoji", "e2", "E2")]), false)
+    assert nav.depth() == 1u64
+    assert nav_titles(nav) == ["E1", "E2"]
+    assert nav.launcher.selected_id() == .Some(sigil_core.launcher.ItemRef.new("emoji", "e1"))
+    let _stale: Option<sigil_core.launcher.Activation> = nav.launcher.apply_reply(root_gen, [nav_root_hit("x", "X")])
+    assert nav_titles(nav) == ["E1", "E2"]
+    assert nav.push_view( emoji, "Child", "Search", "", nav_list_screen([nav_item("emoji", "c1", "C1")]), false)
+    assert nav.depth() == 2u64
+    assert nav.update_view( "", nav_list_screen([nav_item("emoji", "c2", "C2")]), false)
+    assert nav_titles(nav) == ["C2"]
+    let back: Option<sigil_core.launcher.SearchRequest> = nav.pop_view()
+    assert back.is_none()
+    assert nav.depth() == 1u64
+    assert nav_titles(nav) == ["E1", "E2"]
+    let root_req: Option<sigil_core.launcher.SearchRequest> = nav.pop_view()
+    assert root_req.is_some()
+    assert nav.depth() == 0u64
+    assert nav_titles(nav) == ["A", "B"]
+    assert nav.launcher.selected_id() == .Some(sigil_core.launcher.ItemRef.new("apps", "b"))
+    assert nav.pop_view().is_none()
+}
+
+test "retire pops the exact old host and descendants and is idempotent" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(old) = nav_host(mut reg, "emoji") else { assert false; return }
+    let nav: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    assert nav.push_view( old, "Emoji", "Search", "", nav_list_screen([nav_item("emoji", "e1", "E1")]), false)
+    assert nav.push_view( old, "Child", "Search", "", nav_list_screen([nav_item("emoji", "c1", "C1")]), false)
+    assert nav.depth() == 2u64
+    let replaced: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.replace(mut reg, sigil_core.launcher.Manifest.new("emoji", "emoji"), true)
+    let new_host: sigil_core.launcher.Host = match replaced {
+        .Ok(.Some(h)) => h
+        _ => { assert false; return }
+    }
+    assert nav.retire(old).is_some()
+    assert nav.depth() == 0u64
+    assert nav_titles(nav) == ["A"]
+    assert nav.retire(old).is_none()
+    assert nav.push_view( new_host, "Emoji", "Search", "", nav_list_screen([nav_item("emoji", "n1", "N1")]), false)
+    assert nav.retire(old).is_none()
+    assert nav.depth() == 1u64
+    assert nav_titles(nav) == ["N1"]
+    assert nav.retire(new_host).is_some()
+    assert nav.depth() == 0u64
+    assert nav_titles(nav) == ["A"]
+}
+
+test "query protection covers clipboard history sensitive hits and prior secure text" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let .Some(emoji) = nav_host(mut reg, "emoji") else { assert false; return }
+    let nav: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    assert nav.push_view( emoji, "Emoji", "Search", "sec", nav_list_screen([nav_sensitive_item("emoji", "s", "S")]), false)
+    assert nav.frames[0].query_protected
+    assert !nav.frames[0].history
+    assert nav.update_view( "sec", nav_list_screen([nav_item("emoji", "p", "P")]), false)
+    assert nav.frames[0].query_protected
+    assert nav.update_view( "", nav_list_screen([nav_item("emoji", "p", "P")]), false)
+    assert !nav.frames[0].query_protected
+    let back: Option<sigil_core.launcher.SearchRequest> = nav.pop_view()
+    assert back.is_some()
+    assert nav.push_view( clip, "History", "Search", "", nav_list_screen([nav_item("clipboard", "h", "H")]), false)
+    assert nav.frames[0].history
+    assert nav.frames[0].query_protected
+    assert nav.push_view( clip, "Message", "Search", "", nav_list_screen([nav_item("clipboard", "m", "M")]), false)
+    assert !nav.frames[1].history
+    assert !nav.frames[1].query_protected
+}
+
+test "grid movement steps through selection and the action menu keeps priority" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(emoji) = nav_host(mut reg, "emoji") else { assert false; return }
+    let nav: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    let screen: sigil_core.launcher.Screen = .Grid { columns: 2u64, sections: [
+        sigil_core.launcher.Section { items: [
+            nav_item("emoji", "a", "A"), nav_item("emoji", "b", "B"),
+            nav_item("emoji", "c", "C"), nav_item("emoji", "d", "D"),
+        ] },
+    ] }
+    assert nav.push_view( emoji, "Grid", "Search", "", screen, false)
+    assert nav.launcher.selected_index() == .Some(0u64)
+    assert nav.move_active( .Right)
+    assert nav.launcher.selected_index() == .Some(1u64)
+    assert nav.move_active( .Down)
+    assert nav.launcher.selected_index() == .Some(3u64)
+    assert nav.move_active( .Left)
+    assert nav.launcher.selected_index() == .Some(2u64)
+    assert nav.launcher.toggle_actions()
+    assert nav.launcher.menu_open()
+    assert nav.move_active( .Down)
+    assert nav.launcher.selected_index() == .Some(2u64)
+    assert nav.launcher.selected_action_index().is_some()
+    assert !nav.move_active( .Left)
+    assert nav.launcher.selected_index() == .Some(2u64)
+}
+
+test "mask context clamps on push update pop retire and streamer flip" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let nav: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    let rev0: u64 = nav.query_rev
+    assert nav.push_view(clip, "History", "Search history", "sec", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), false)
+    assert nav.query_mask_anchor == 3u64
+    assert nav.query_mask_caret == 3u64
+    assert nav.query_rev == rev0 + 1u64
+    nav.query_mask_caret = 1u64
+    assert nav.update_view("sec", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), false)
+    assert nav.query_mask_caret == 1u64
+    assert nav.query_rev == rev0 + 2u64
+    assert nav.update_view("xyz", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), false)
+    assert nav.query_mask_anchor == 3u64
+    assert nav.query_mask_caret == 3u64
+    nav.query_mask_caret = 2u64
+    nav.set_streamer(false)
+    assert nav.query_mask_caret == 2u64
+    let rev_flip: u64 = nav.query_rev
+    nav.set_streamer(true)
+    assert nav.query_mask_caret == 2u64
+    assert nav.query_rev == rev_flip + 1u64
+    let back: Option<sigil_core.launcher.SearchRequest> = nav.pop_view()
+    assert back.is_some()
+    assert nav.query_mask_anchor == 0u64
+    assert nav.query_mask_caret == 0u64
+    assert nav.push_view(clip, "History", "Search history", "", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), false)
+    assert nav.query_mask_anchor == 0u64
+    assert nav.query_mask_caret == 0u64
+    assert nav.retire(clip).is_some()
+    assert nav.depth() == 0u64
+    assert nav.query_mask_anchor == 0u64
+}
+
+test "form focus is requested on push and reset clears the stack on hide" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(emoji) = nav_host(mut reg, "emoji") else { assert false; return }
+    let nav: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    let form: sigil_core.launcher.Form = sigil_core.launcher.Form {
+        fields: [
+            sigil_core.launcher.Field.text("one", "One"),
+            sigil_core.launcher.Field.password("two", "Two"),
+        ],
+        submit_title: "Go",
+    }
+    assert nav.push_view( emoji, "Form", "Search", "", .Form(form), false)
+    assert nav.frames[0].form_focus == .Some(0u64)
+    assert nav.push_view( emoji, "Child", "Search", "", nav_list_screen([nav_item("emoji", "c", "C")]), false)
+    assert nav.depth() == 2u64
+    handle(mut nav, .Blur)
+    assert nav.depth() == 0u64
+    assert !nav.launcher.visible()
+    assert !nav.push_view( emoji, "Emoji", "Search", "", nav_list_screen([nav_item("emoji", "e", "E")]), false)
+}
+
+test "escape pops before hide then hides and queues the root refresh" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(emoji) = nav_host(mut reg, "emoji") else { assert false; return }
+    let nav: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    assert nav.push_view(emoji, "Emoji", "Search", "", nav_list_screen([nav_item("emoji", "e1", "E1")]), false)
+    handle(mut nav, .Escape)
+    assert nav.depth() == 0u64
+    assert nav.launcher.visible()
+    assert nav.pending.is_some()
+    handle(mut nav, .Escape)
+    assert !nav.launcher.visible()
+}
+
+test "view activations carry their host origin and bypass root inline collection" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(emoji) = nav_host(mut reg, "emoji") else { assert false; return }
+    let nav: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    handle(mut nav, .Accept)
+    match nav.take_activation() {
+        .Some(act) => assert act.origin.is_none()
+        .None => assert false
+    }
+    assert nav.take_activation().is_none()
+    assert nav.push_view(emoji, "Emoji", "Search", "", nav_list_screen([nav_item("emoji", "e1", "E1")]), false)
+    handle(mut nav, .Accept)
+    match nav.take_activation() {
+        .Some(act) => assert act.origin == .Some(emoji)
+        .None => assert false
+    }
+    assert nav.take_activation().is_none()
+    handle(mut nav, .Edit("x"))
+    assert nav.pending.is_none()
+    assert nav.launcher.query() == "x"
+    assert nav.launcher.is_current()
+}
+
+test "edit inside a view changes query immediately and keeps navigation usable" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(emoji) = nav_host(mut reg, "emoji") else { assert false; return }
+    let nav: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    assert nav.push_view(emoji, "Emoji", "Search", "", nav_list_screen([nav_item("emoji", "e1", "E1"), nav_item("emoji", "e2", "E2")]), false)
+    handle(mut nav, .Edit("e2"))
+    assert nav.pending.is_none()
+    assert nav.launcher.query() == "e2"
+    assert nav.launcher.is_current()
+    handle(mut nav, .Down)
+    assert nav.launcher.selected_index() == .Some(1u64)
+}
+
+test "preview arms only on an installed preview and drops on drift" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let nav: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    assert nav.push_view(clip, "History", "Search", "", nav_list_screen([
+        nav_sensitive_item("clipboard", "s", "Secret"),
+        nav_item("clipboard", "p", "Plain"),
+    ]), false)
+    assert nav.frames[0].preview_item.is_none()
+    assert nav.preview_view().is_none()
+    assert !nav.preview_input(.OptionDown { alone: true, repeat: false })
+    let frame_id: u64 = nav.frames[0].id
+    let secret_id: sigil_core.launcher.ItemRef = sigil_core.launcher.ItemRef.new("clipboard", "s")
+    let plain_id: sigil_core.launcher.ItemRef = sigil_core.launcher.ItemRef.new("clipboard", "p")
+    assert !nav.set_preview(frame_id + 99u64, secret_id.clone(), pv_detail())
+    assert !nav.set_preview(frame_id, plain_id, pv_detail())
+    assert nav.set_preview(frame_id, secret_id.clone(), pv_detail())
+    assert nav.frames[0].preview_item == .Some(secret_id.clone())
+    match nav.preview_view() {
+        .Some(v) => {
+            assert v.hidden
+            assert v.markdown == "Hidden in streamer mode"
+            assert v.metadata[1].value == "••••••"
+            assert v.metadata[1].sensitive
+        }
+        .None => assert false
+    }
+    assert nav.preview_input(.OptionDown { alone: true, repeat: false })
+    assert nav.frames[0].hold.is_some()
+    match nav.preview_view() {
+        .Some(v) => {
+            assert !v.hidden
+            assert v.markdown == "secret body"
+            assert v.metadata[1].value == "private-name.png"
+        }
+        .None => assert false
+    }
+    handle(mut nav, .Poll)
+    assert nav.frames[0].hold.is_some()
+    handle(mut nav, .ToggleActions)
+    assert nav.frames[0].hold.is_none()
+    assert !nav.preview_input(.OptionDown { alone: true, repeat: false })
+    assert nav.frames[0].hold.is_none()
+    match nav.preview_view() {
+        .Some(v) => assert v.hidden
+        .None => assert false
+    }
+    handle(mut nav, .Escape)
+    assert !nav.launcher.menu_open()
+    assert nav.frames[0].hold.is_none()
+    assert nav.preview_input(.OptionDown { alone: true, repeat: false })
+    handle(mut nav, .Down)
+    assert nav.launcher.selected_index() == .Some(1u64)
+    assert nav.frames[0].hold.is_none()
+    assert nav.frames[0].preview_item.is_none()
+    assert nav.preview_view().is_none()
+    assert !nav.preview_input(.OptionDown { alone: true, repeat: false })
+}
+
+test "hold does not survive push pop or a streamer flip" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let .Some(emoji) = nav_host(mut reg, "emoji") else { assert false; return }
+    let nav: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    assert nav.push_view(clip, "History", "Search", "", nav_list_screen([nav_sensitive_item("clipboard", "s", "Secret")]), false)
+    let frame_id: u64 = nav.frames[0].id
+    assert nav.set_preview(frame_id, sigil_core.launcher.ItemRef.new("clipboard", "s"), pv_detail())
+    assert nav.preview_input(.OptionDown { alone: true, repeat: false })
+    assert nav.frames[0].hold.is_some()
+    assert nav.push_view(emoji, "Child", "Search", "", nav_list_screen([nav_item("emoji", "e", "E")]), false)
+    assert nav.frames[0].hold.is_none()
+    let back: Option<sigil_core.launcher.SearchRequest> = nav.pop_view()
+    assert back.is_none()
+    assert nav.frames[0].hold.is_none()
+    assert nav.preview_input(.OptionDown { alone: true, repeat: false })
+    nav.set_streamer(false)
+    assert nav.frames[0].hold.is_none()
+}
+
+test "pop and retire to root resync required inline args immediately" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(emoji) = nav_host(mut reg, "emoji") else { assert false; return }
+    let arg_item: sigil_core.launcher.Item = nav_item("apps", "arg", "Arg")
+    arg_item.arguments = [sigil_core.launcher.Argument { placeholder: "Name", optional: false, kind: .Text }]
+    let nav: Panel = nav_shown(false, [sigil_core.launcher.Hit.new(arg_item)])
+    sync_args(mut nav)
+    assert nav.inline_args.field_count() == 1u64
+    assert nav.push_view(emoji, "Emoji", "Search", "", nav_list_screen([nav_item("emoji", "e1", "E1")]), false)
+    assert nav.inline_args.field_count() == 0u64
+    let req: Option<sigil_core.launcher.SearchRequest> = nav.pop_view()
+    assert req.is_some()
+    assert nav.inline_args.field_count() == 1u64
+    handle(mut nav, .Accept)
+    assert nav.take_activation().is_none()
+    assert nav.push_view(emoji, "Emoji", "Search", "", nav_list_screen([nav_item("emoji", "e1", "E1")]), false)
+    assert nav.inline_args.field_count() == 0u64
+    let req2: Option<sigil_core.launcher.SearchRequest> = nav.retire(emoji)
+    assert req2.is_some()
+    assert nav.inline_args.field_count() == 1u64
+    handle(mut nav, .Accept)
+    assert nav.take_activation().is_none()
+}
+
+test "standalone Detail stays readable under streamer, unbound and unarmed" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(emoji) = nav_host(mut reg, "emoji") else { assert false; return }
+    let nav: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    let detail: sigil_core.launcher.Detail = sigil_core.launcher.Detail { markdown: "secret body" }
+    assert nav.push_view(emoji, "Detail", "Search", "", .Detail(detail), false)
+    assert nav.frames[0].preview_item.is_none()
+    match nav.preview_view() {
+        .Some(v) => {
+            assert !v.hidden
+            assert v.markdown == "secret body"
+        }
+        .None => assert false
+    }
+    assert !nav.preview_input(.OptionDown { alone: true, repeat: false })
+    assert nav.frames[0].hold.is_none()
+}
+
+test "inline Left and Right drive grid selection inside views only" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(emoji) = nav_host(mut reg, "emoji") else { assert false; return }
+    let nav: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    let screen: sigil_core.launcher.Screen = .Grid { columns: 2u64, sections: [
+        sigil_core.launcher.Section { items: [
+            nav_item("emoji", "a", "A"), nav_item("emoji", "b", "B"),
+            nav_item("emoji", "c", "C"), nav_item("emoji", "d", "D"),
+        ] },
+    ] }
+    assert nav.push_view(emoji, "Grid", "Search", "", screen, false)
+    handle(mut nav, .Inline(.Right))
+    assert nav.launcher.selected_index() == .Some(1u64)
+    handle(mut nav, .Inline(.Left))
+    assert nav.launcher.selected_index() == .Some(0u64)
+}
+
+test "hide clears frames and holds" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let nav: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    assert nav.push_view(clip, "History", "Search", "", nav_list_screen([nav_sensitive_item("clipboard", "s", "Secret")]), false)
+    assert nav.set_preview(nav.frames[0].id, sigil_core.launcher.ItemRef.new("clipboard", "s"), pv_detail())
+    assert nav.preview_input(.OptionDown { alone: true, repeat: false })
+    assert nav.frames[0].hold.is_some()
+    handle(mut nav, .Blur)
+    assert nav.depth() == 0u64
+    assert !nav.launcher.visible()
+}
+test "public installed preview stays readable; stale selection stays hidden" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let nav: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    assert nav.push_view(clip, "History", "Search", "", nav_list_screen([nav_sensitive_item("clipboard", "s", "Secret"), nav_item("clipboard", "p", "Plain")]), false)
+    let frame_id: u64 = nav.frames[0].id
+    let secret_id: sigil_core.launcher.ItemRef = sigil_core.launcher.ItemRef.new("clipboard", "s")
+    let plain_id: sigil_core.launcher.ItemRef = sigil_core.launcher.ItemRef.new("clipboard", "p")
+    assert nav.set_preview(frame_id, secret_id.clone(), pv_detail())
+    match nav.preview_view() {
+        .Some(v) => assert v.hidden
+        .None => assert false
+    }
+    assert nav.launcher.select(1u64)
+    match nav.preview_view() {
+        .Some(v) => {
+            assert v.hidden
+            assert v.markdown == "Hidden in streamer mode"
+        }
+        .None => assert false
+    }
+    nav.frames[0].preview_item = .Some(plain_id.clone())
+    nav.frames[0].preview_detail = .Some(pv_detail())
+    match nav.preview_view() {
+        .Some(v) => {
+            assert !v.hidden
+            assert v.markdown == "secret body"
+            assert v.metadata[1].value == "private-name.png"
+        }
+        .None => assert false
+    }
+}
+
+test "standalone Detail stays readable under streamer and never arms hold" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let nav: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    assert nav.push_view(clip, "Detail", "Search", "", .Detail(pv_detail()), false)
+    match nav.preview_view() {
+        .Some(v) => {
+            assert !v.hidden
+            assert v.markdown == "secret body"
+            assert v.metadata[1].value == "private-name.png"
+        }
+        .None => assert false
+    }
+    assert !nav.preview_input(.OptionDown { alone: true, repeat: false })
+    assert nav.frames[0].hold.is_none()
+}
+
+test "preview_input never arms while the panel is hidden" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let nav: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    assert nav.push_view(clip, "History", "Search", "", nav_list_screen([nav_sensitive_item("clipboard", "s", "Secret")]), false)
+    let frame_id: u64 = nav.frames[0].id
+    assert nav.set_preview(frame_id, sigil_core.launcher.ItemRef.new("clipboard", "s"), pv_detail())
+    handle(mut nav, .Toggle)
+    assert !nav.preview_input(.OptionDown { alone: true, repeat: false })
+    handle(mut nav, .Toggle)
+    assert !nav.preview_input(.OptionDown { alone: true, repeat: false })
+}

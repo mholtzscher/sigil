@@ -1,0 +1,167 @@
+namespace runtime
+
+// Seeded ports of the Rune tear-pbt settings properties
+// (shell/src/settings/store_props.rs edit safety, page_props.rs
+// schema events and plugins/scripts/src/schema_props.rs folder
+// list) that the example tests in preferences_tests,
+// plugin_fields_tests and settings_store_tests do not pin for
+// every generated input. Synthetic TempDir configs and the shared
+// BindingHost fake only; no real user settings are touched.
+// Run with: blood test settings_properties --seeds 0:1000
+
+priv fn setp_ok(_k: str, _v: str) -> Result<(), str> {
+    .Ok(())
+}
+
+priv fn setp_prefs(config_text: str) -> Preferences {
+    let manifests: Vec<sigil_core.launcher.Manifest> = []
+    Preferences.new(Config.parse(config_text), manifests, "", SystemToggles {})
+}
+
+priv fn setp_edit(mut t: std.Tape) -> AppearanceEdit {
+    match t.pick(5u64) {
+        0u64 => AppearanceEdit.Theme(.Mon)
+        1u64 => AppearanceEdit.Theme(.Swiss)
+        2u64 => AppearanceEdit.Icons(.Some(.Classic))
+        3u64 => AppearanceEdit.Icons(.None)
+        _ => AppearanceEdit.Reset
+    }
+}
+
+test "property: channel intents only for a valid different channel, config untouched" (seed: u64, mut t: std.Tape) {
+    let cur: str = if t.bool() { "dev" } else { "stable" }
+    let pool: Vec<str> = ["stable", "dev", "beta", "", "DEV", "nightly"]
+    let chan: str = pool[t.pick(6u64)].clone()
+    let p: Preferences = setp_prefs("[updates]\nchannel = '$cur'\n")
+    assert p.config.updates.channel == cur.clone()
+    let want: bool = (chan == "stable" || chan == "dev") && chan != cur.clone()
+    match Preferences.handle(mut p, .SetChannel { channel: chan.clone() }) {
+        .Some(intent) => {
+            assert want
+            assert intent == .UpdatesChannel { channel: chan.clone() }
+        }
+        .None => assert want == false
+    }
+    assert p.config.updates.channel == cur.clone()
+}
+
+test "property: plugin toggles never emit for sigil or empty, appearance commits never stack" (seed: u64, mut t: std.Tape) {
+    if t.pick(2u64) == 0u64 {
+        let pool: Vec<str> = ["", "sigil", "github", "calendar"]
+        let plugin: str = pool[t.pick(4u64)].clone()
+        let p: Preferences = setp_prefs("[plugins.github]\nenabled = false\n")
+        let was_on: bool = p.config.switch_on(plugin)
+        match Preferences.handle(mut p, .TogglePlugin { plugin: plugin.clone() }) {
+            .Some(intent) => {
+                assert !plugin.is_empty() && plugin != "sigil"
+                assert intent == .PluginEnable { plugin: plugin.clone(), enabled: !was_on }
+            }
+            .None => assert plugin.is_empty() || plugin == "sigil"
+        }
+        assert p.config.switch_on(plugin) == was_on
+    } else {
+        let p: Preferences = setp_prefs("")
+        let first: AppearanceEdit = setp_edit(mut t)
+        let second: AppearanceEdit = setp_edit(mut t)
+        match Preferences.handle(mut p, .ChooseAppearance(first)) {
+            .Some(intent) => assert intent == .Appearance(first)
+            .None => assert false
+        }
+        assert p.appearance_saving == .Some(first)
+        assert Preferences.handle(mut p, .ChooseAppearance(second)) == .None
+        assert p.appearance_saving == .Some(first)
+        assert p.preview == .None
+    }
+}
+
+test "property: scripts extra_dirs validates as a list verbatim and rejects wrong keys and types" (seed: u64, mut t: std.Tape) {
+    let schema: sigil_core.settings.SettingsSchema = sigil_scripts.settings_schema()
+    assert schema.fields.len() == 1u64
+    assert schema.fields[0u64].key == "extra_dirs"
+    let pool: Vec<str> = ["", "a", "a/", "a//b", "../a", " /tmp ", "a,b", "é", "a\nb"]
+    let paths: Vec<str> = []
+    let n: u64 = t.pick(7u64)
+    for _ in 0..n {
+        paths.push(pool[t.pick(9u64)].clone())
+    }
+    assert sigil_core.settings.validate(schema, "extra_dirs", .List(paths.clone()), setp_ok).is_ok()
+    assert sigil_core.settings.validate(schema, "extra_dir", .List(paths.clone()), setp_ok).is_err()
+    assert sigil_core.settings.validate(schema, "extra_dirs", .String("a,b"), setp_ok).is_err()
+    assert sigil_core.settings.validate(schema, "extra_dirs", .Integer(0i64), setp_ok).is_err()
+    assert sigil_core.settings.validate(schema, "extra_dirs", .Bool(false), setp_ok).is_err()
+    assert sigil_core.settings.validate(schema, "extra_dirs", .Float(1.0), setp_ok).is_err()
+    assert sigil_core.settings.validate(schema, "extra_dirs", schema.fields[0u64].default.clone(), setp_ok).is_ok()
+    let values: Map<str, sigil_core.settings.SettingValue> = Map.new()
+    values.insert("extra_dirs", .List(paths.clone()))
+    match sigil_scripts.Settings.from_values(values) {
+        .Ok(s) => assert s.extra_dirs == paths.clone()
+        .Err(_) => assert false
+    }
+}
+
+@timeout(ms: 60000)
+test "property: github refresh_minutes saves only in-range integers and invalid edits write nothing" (seed: u64, mut t: std.Tape) {
+    let valid_texts: Vec<str> = ["5", "15", "45", "1440", " 30 "]
+    let valid_vals: Vec<i64> = [5i64, 15i64, 45i64, 1440i64, 30i64]
+    let range_texts: Vec<str> = ["0", "4", "1441", "-1"]
+    let junk_texts: Vec<str> = ["abc", "1.5", "", "12x", "999999999999999999999"]
+    let cat: u64 = t.pick(3u64)
+    let text: str = ""
+    let want_val: i64 = 0i64
+    let want_msg: str = ""
+    if cat == 0u64 {
+        let idx: u64 = t.pick(5u64)
+        text = valid_texts[idx].clone()
+        want_val = valid_vals[idx]
+    } else if cat == 1u64 {
+        text = range_texts[t.pick(4u64)].clone()
+        want_msg = "Enter a value between 5 and 1440"
+    } else {
+        text = junk_texts[t.pick(5u64)].clone()
+        want_msg = "Enter a whole number."
+    }
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let seed_text: str = "[plugins.github]\nrefresh_minutes=20\n"
+        let bridge = seeded_bridge(seed_text)?
+        defer seeded_close(move bridge)
+        let path: str = bridge.path.clone()
+        let p: Preferences = open_bridge(bridge.path, seed_text, bridge.dir)?
+        let b: Bindings = Bindings.new(0u64)
+        let _ = Preferences.handle(mut p, .Page(.Plugin("github")))
+        assert Preferences.handle(mut p, .PluginFieldText { plugin: "github", key: "refresh_minutes", text: text.clone() }) == .None
+        let draft: PluginFieldDraft = draft_of(p, "refresh_minutes")
+        assert draft.text == text.clone()
+        assert draft.revision == 1u64
+        assert draft.saved_revision == 0u64
+        let intent: Option<EditIntent> = Preferences.handle(mut p, .PluginFieldSubmit { plugin: "github", key: "refresh_minutes" })
+        assert intent == .Some(EditIntent.PluginField { plugin: "github", key: "refresh_minutes", revision: 1u64 })
+        let saved: bool = match move intent {
+            .Some(i) => save_preference(mut p, mut b, bridge.file, i)
+            .None => false
+        }
+        if cat == 0u64 {
+            assert saved
+            assert p.error == .None
+            match p.config.github_settings() {
+                .Some(s) => assert s.refresh_minutes == want_val.to_u64()
+                .None => assert false
+            }
+            assert draft_of(p, "refresh_minutes").saved_revision == 1u64
+            assert disk_text(path) != seed_text
+            assert Preferences.handle(mut p, .PluginFieldBlur { plugin: "github", key: "refresh_minutes", row: .None }) == .None
+        } else {
+            assert saved == false
+            assert p.error == .Some(FieldError { key: "github.refresh_minutes", message: want_msg.clone() })
+            let kept: PluginFieldDraft = draft_of(p, "refresh_minutes")
+            assert kept.text == text.clone()
+            assert kept.saved_revision == 0u64
+            match p.config.github_settings() {
+                .Some(s) => assert s.refresh_minutes == 20u64
+                .None => assert false
+            }
+            assert disk_text(path) == seed_text
+        }
+    }
+}

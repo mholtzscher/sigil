@@ -1,0 +1,133 @@
+namespace runtime
+
+priv fn begin_gif_fixture_host() -> Option<sigil_core.launcher.Host> {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    match sigil_core.launcher.Registry.begin_start(mut reg, sigil_gif.manifest(), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+// Rune's Pets provider page (fixture.rs): eight synthetic titles
+// cycling over sixteen items, no next page. URLs are invented
+// .invalid names; nothing ever fetches them.
+priv fn gif_fixture_page() -> sigil_gif.Page {
+    let names: Vec<str> = ["Happy cat", "Hello bear", "Peach kitten", "Sleepy bear", "Midnight cat", "Dancing bear", "Garden kitten", "Purple bear"]
+    let items: Vec<sigil_gif.GifItem> = []
+    for i in 0..16u64 {
+        let n: u64 = i % 8u64
+        items.push(sigil_gif.GifItem { slug: "pet-$i", title: names[n].clone(), preview: "https://fixture.invalid/small/$n", gif: "https://fixture.invalid/large/$n" })
+    }
+    sigil_gif.Page { items: items, has_next: false }
+}
+
+// The pet index in a fixture preview URL (.../small/<n> or
+// .../large/<n>), the Rune Pets title<->index mapping.
+priv fn gif_fixture_pet_index(url: str) -> Option<u64> {
+    let slash: u64 = 0u64
+    let found: bool = false
+    for i in 0..url.len() {
+        if url.byte(i) == 47u8 {
+            slash = i + 1u64
+            found = true
+        }
+    }
+    if !found || slash >= url.len() {
+        return .None
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(url[slash..url.len()].clone())
+    let .Some(n) = parsed else { return .None }
+    if n < 8u64 { .Some(n) } else { .None }
+}
+
+// Uploads the decoded pet animation for every key in the panel's
+// visible GIF demand (gif scenes only), reading
+// <root>/fixtures/pet<n>.gif by the key URL's index. Already
+// cached keys are neither re-read nor re-uploaded. Ok(demanded
+// key count) once every demanded key is cached; Err names the
+// unavailable media, undecodable file, or empty install.
+pub fn fixture_seed_previews(mut s: Panel, mut sh: ui.Window, vp_w: f32, vp_h: f32, scene: str, root: Option<str>) -> Result<u64, str> needs { ui.WindowHost, std.sys.Fs } {
+    if scene != "gif-grid" && scene != "gif-error" && scene != "gif-nokey" {
+        return .Ok(0u64)
+    }
+    let demand: Vec<PreviewKey> = s.gif_demand(vp_w, vp_h)
+    if demand.is_empty() {
+        if scene == "gif-grid" {
+            return .Err("gif-grid fixture media installed no preview images")
+        }
+        return .Ok(0u64)
+    }
+    let all_cached: bool = true
+    for key in demand.view_of() {
+        if !s.previews.has(preview_key_clone(key)) {
+            all_cached = false
+        }
+    }
+    if all_cached {
+        return .Ok(demand.len())
+    }
+    let .Some(asset_root) = root else { return .Err("gif-grid fixture media unavailable: no asset root") }
+    let fixtures: str = std.path.join(asset_root, "fixtures")
+    let budget: GifAnimBudget = gif_media_budget()
+    for key in demand.view_of() {
+        let k: PreviewKey = preview_key_clone(key)
+        if s.previews.has(preview_key_clone(k)) {
+            continue
+        }
+        let url: str = match k {
+            .Remote { url, .. } => url.clone()
+            _ => return .Err("gif-grid fixture media unavailable: bad preview key")
+        }
+        let index: u64 = match gif_fixture_pet_index(url) {
+            .Some(n) => n
+            .None => return .Err("gif-grid fixture media unavailable: bad preview key $url")
+        }
+        let path: str = std.path.join(fixtures, "pet${index}.gif")
+        let bytes: Vec<u8> = match try std.sys.Fs.read(path) {
+            .Ok(b) => b
+            .Err(_) => return .Err("gif-grid fixture media unavailable: $path")
+        }
+        let anim: GifAnimation = match decode_gif_animation(bytes.view_of(), k.edge(), budget) {
+            .Some(a) => a
+            .None => return .Err("gif-grid fixture media cannot decode: $path")
+        }
+        if anim.frames.is_empty() {
+            return .Err("gif-grid fixture media cannot decode: $path")
+        }
+        let _uploaded: bool = s.previews.put_animation(mut sh, k, anim, demand.view_of(), 0u64)
+    }
+    for key in demand.view_of() {
+        if !s.previews.has(preview_key_clone(key)) {
+            return .Err("gif-grid fixture media installed no preview images")
+        }
+    }
+    .Ok(demand.len())
+}
+
+priv fn setup_gif_grid_fixture(mut panel: Panel, scene: str) {
+    let .Some(host) = begin_gif_fixture_host() else { return }
+    let has_key: bool = scene != "gif-nokey"
+    panel.plugins.gif.session = .Some(GifSession.new(host.clone(), std.crypto.SipKey.from_bytes([0u8; 16]), has_key, 0u64, ""))
+    let _opened: bool = open_gif(mut panel, "search", "", 0u64)
+    if has_key {
+        let _action: sigil_gif.GridAction = panel.gif_tick(0u64)
+        let request: Option<sigil_gif.GridRequest> = match panel.plugins.gif.session {
+            .Some(sess) => sess.grid.pending_request()
+            .None => .None
+        }
+        match request {
+            .Some(req) => {
+                let result: Result<sigil_gif.Page, str> = if scene == "gif-error" {
+                    .Err("Klipy request failed (429)")
+                } else {
+                    .Ok(gif_fixture_page())
+                }
+                let accepted: bool = panel.gif_accept(GifCompletion { host: host.clone(), request: req, result: result })
+                if accepted && scene == "gif-grid" {
+                    let _selected: sigil_gif.GridAction = panel.gif_selected(0u64)
+                }
+            }
+            .None => {}
+        }
+    }
+}

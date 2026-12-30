@@ -1,0 +1,220 @@
+namespace runtime
+
+// Synthetic worker-command tests over a real HistoryStore in a
+// marked TempDir home, driving history_action with a fake codec.
+
+priv fn ha_start(home: str) -> (HistorySession, sigil_core.launcher.Registry, sigil_core.launcher.Host) needs { sigil_clipboard.CaptureCodec, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.os.Libc } fails { sigil_clipboard.HistoryError, std.sys.IoError } {
+    hs_mark_home(home)?
+    std.sys.Env.Test.set("HOME", home)
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let _s = sigil_core.launcher.Registry.begin_start(mut reg, sigil_clipboard.manifest(), false)
+    let host = match sigil_core.launcher.Registry.replace(mut reg, sigil_clipboard.manifest(), true) {
+        .Ok(.Some(h)) => h
+        _ => fail sigil_clipboard.HistoryError.Sql
+    }
+    let session = HistorySession.new(hs_settings())
+    let opened: Result<(), sigil_clipboard.HistoryError> = try { hs_open(mut session, mut reg, host, 1000i64)?; .Ok(()) } catch { e => .Err(e) }
+    match move opened {
+        .Ok(()) => {
+            let _ready: bool = sigil_core.launcher.Registry.ready(mut reg, host)
+            (session, reg, host)
+        }
+        .Err(e) => {
+            let _ = HistorySession.close(move session)
+            fail e
+        }
+    }
+}
+
+priv fn ha_rows(move r: HistoryResult) -> Vec<sigil_clipboard.HistoryRow> {
+    match move r {
+        .Rows(rows) => rows
+        _ => []
+    }
+}
+
+test "snapshot, detail, copy, paste, and message over saved text, image, and url entries" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-actions-main")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        let (session, reg, host) = ha_start(home)?
+        defer HistorySession.close(move session)
+        let text_clip = sigil_core.launcher.Clip {
+            text: .Some(std.text.repeat("a", 400u64))
+            html: .Some("<p>hi</p>")
+        }
+        match HistorySession.apply(mut session, mut reg, host, .Capture(text_clip, 1000i64)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let img_clip = sigil_core.launcher.Clip {
+            text: .Some("cap")
+            image_png: .Some(std.bytes.of_str("FAKEPNG"))
+        }
+        match HistorySession.apply(mut session, mut reg, host, .Capture(img_clip, 1100i64)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let url_clip = sigil_core.launcher.Clip { url: .Some("https://example.com/x") }
+        match HistorySession.apply(mut session, mut reg, host, .Capture(url_clip, 1200i64)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let rows = ha_rows(history_action(mut session, mut reg, host, .Snapshot, 1300i64))
+        assert rows.len() == 3u64
+        let url_ref = sigil_clipboard.HistoryRow.identity(rows[0u64])
+        let img_ref = sigil_clipboard.HistoryRow.identity(rows[1u64])
+        let text_ref = sigil_clipboard.HistoryRow.identity(rows[2u64])
+        match history_action(mut session, mut reg, host, .Detail(text_ref.clone()), 1400i64) {
+            .Detail { reference, detail } => {
+                assert reference.id == text_ref.id
+                assert detail.markdown == std.text.repeat("a", 400u64)
+                assert detail.metadata.len() == 3u64
+                assert detail.metadata[2u64].value == "400 bytes"
+            }
+            .Failed(e) => fail e
+            _ => assert(false)
+        }
+        match history_action(mut session, mut reg, host, .Copy(text_ref.clone()), 1500i64) {
+            .Copy(c) => {
+                assert c.text == .Some(std.text.repeat("a", 400u64))
+                assert c.html == .Some("<p>hi</p>")
+            }
+            .Failed(e) => fail e
+            _ => assert(false)
+        }
+        match HistorySession.store(session) {
+            .Some(s) => assert sigil_clipboard.HistoryStore.saved(s)[0u64].used == 1500i64
+            .None => assert(false)
+        }
+        match history_action(mut session, mut reg, host, .Paste(img_ref.clone()), 1600i64) {
+            .Paste(c) => assert c.image_png == .Some(std.bytes.of_str("FAKEPNG"))
+            .Failed(e) => fail e
+            _ => assert(false)
+        }
+        match history_action(mut session, mut reg, host, .Message(text_ref.clone()), 1700i64) {
+            .Message(t) => assert t == std.text.repeat("a", 400u64)
+            .Failed(e) => fail e
+            _ => assert(false)
+        }
+        match HistorySession.store(session) {
+            .Some(s) => assert sigil_clipboard.HistoryStore.saved(s)[0u64].used == 1600i64
+            .None => assert(false)
+        }
+        match history_action(mut session, mut reg, host, .Message(url_ref), 1800i64) {
+            .Message(t) => assert t == "https://example.com/x"
+            .Failed(e) => fail e
+            _ => assert(false)
+        }
+        match history_action(mut session, mut reg, host, .Message(img_ref), 1900i64) {
+            .Failed(e) => assert e == .Refused
+            _ => assert(false)
+        }
+    }
+}
+
+test "stale id and hash, stale host, delete and clear refresh rows" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-actions-stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        let (session, reg, host) = ha_start(home)?
+        defer HistorySession.close(move session)
+        match HistorySession.apply(mut session, mut reg, host, .Capture(hs_clip("one"), 1000i64)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistorySession.apply(mut session, mut reg, host, .Capture(hs_clip("two"), 1100i64)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let rows = ha_rows(history_action(mut session, mut reg, host, .Snapshot, 1200i64))
+        assert rows.len() == 2u64
+        let first = sigil_clipboard.HistoryRow.identity(rows[0u64])
+        let bad_hash = sigil_clipboard.HistoryRef { id: first.id.clone(), hash: "bogus" }
+        match history_action(mut session, mut reg, host, .Detail(bad_hash), 1300i64) {
+            .Failed(e) => assert e == .Sql
+            _ => assert(false)
+        }
+        match history_action(mut session, mut reg, host, .Delete(first.clone()), 1400i64) {
+            .Rows(after) => {
+                assert after.len() == 1u64
+                assert sigil_clipboard.HistoryRow.identity(after[0u64]).id != first.id
+            }
+            .Failed(e) => fail e
+            _ => assert(false)
+        }
+        match history_action(mut session, mut reg, host, .Detail(first.clone()), 1500i64) {
+            .Failed(e) => assert e == .Sql
+            _ => assert(false)
+        }
+        let host2 = match sigil_core.launcher.Registry.replace(mut reg, sigil_clipboard.manifest(), true) {
+            .Ok(.Some(h)) => h
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        match history_action(mut session, mut reg, host, .Snapshot, 1600i64) {
+            .Failed(e) => assert e == .Refused
+            _ => assert(false)
+        }
+        match HistorySession.reconfigure(mut session, host2, hs_settings(), 1700i64) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let _published: bool = HistorySession.publish_toggle(session, mut reg, host2)
+        let _ready: bool = sigil_core.launcher.Registry.ready(mut reg, host2)
+        let cleared = ha_rows(history_action(mut session, mut reg, host2, .Clear, 1800i64))
+        assert cleared.len() == 0u64
+        match HistorySession.store(session) {
+            .Some(s) => assert sigil_clipboard.HistoryStore.saved(s).len() == 0u64
+            .None => assert(false)
+        }
+    }
+}
+
+test "toggle action flips private, captures stay in memory, and setting failure surfaces" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-actions-toggle")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        let (session, reg, host) = ha_start(home)?
+        defer HistorySession.close(move session)
+        match history_action(mut session, mut reg, host, .Toggle, 1000i64) {
+            .Toggled(on) => assert on
+            .Failed(e) => fail e
+            _ => assert(false)
+        }
+        assert HistorySession.incognito(session)
+        match HistorySession.apply(mut session, mut reg, host, .Capture(hs_clip("secret"), 1100i64)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistorySession.store(session) {
+            .Some(s) => {
+                assert sigil_clipboard.HistoryStore.temporary(s).len() == 1u64
+                assert sigil_clipboard.HistoryStore.saved(s).len() == 0u64
+            }
+            .None => assert(false)
+        }
+        let rows = ha_rows(history_action(mut session, mut reg, host, .Snapshot, 1200i64))
+        assert rows.len() == 1u64
+        let temp_ref = sigil_clipboard.HistoryRow.identity(rows[0u64])
+        match history_action(mut session, mut reg, host, .Detail(temp_ref), 1300i64) {
+            .Detail { detail, .. } => assert detail.markdown == "secret"
+            .Failed(e) => fail e
+            _ => assert(false)
+        }
+        match history_action(mut session, mut reg, host, .Toggle, 1400i64) {
+            .Toggled(on) => assert !on
+            .Failed(e) => fail e
+            _ => assert(false)
+        }
+        match HistorySession.store(session) {
+            .Some(s) => assert sigil_clipboard.HistoryStore.temporary(s).len() == 0u64
+            .None => assert(false)
+        }
+    }
+}

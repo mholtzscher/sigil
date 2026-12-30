@@ -1,0 +1,116 @@
+namespace runtime
+
+// Bridge from Preferences EditIntent to the settings_store saves: applies
+// only config-backed intents through the shared ConfigFile editor and the
+// register-first shortcut save. Streamer and login are the runner's
+// direct effects and are left untouched here; CheckUpdates is the
+// Updates page automatic-check toggle and persists per-field like the
+// channel, so neither clobbers a sibling edited on disk meanwhile. On success the
+// Preferences config is replaced by the staged save result and the field
+// error clears, page preserved; on failure the prior settings stay and
+// the error lands on the edited row. Live side effects beyond the
+// shortcut registration itself (command reconciliation after enable,
+// appearance application) stay with the caller.
+
+priv fn Preferences.succeed(mut p: Preferences, move c: Config) -> bool {
+    p.config = c
+    p.error = .None
+    true
+}
+
+priv fn Preferences.fail_with(mut p: Preferences, key: str, move message: str) -> bool {
+    p.error = .Some(FieldError { key: key.clone(), message: message })
+    false
+}
+
+priv fn Preferences.fail_config(mut p: Preferences, file: sigil_store.ConfigFile, key: str, move e: sigil_store.ConfigError) -> bool needs { std.sys.Fs } {
+    let changed: bool = match e {
+        sigil_store.ConfigError.Changed => true
+        _ => false
+    }
+    let message: str = config_error_text(move e)
+    if changed {
+        p.config = Config.load_from(sigil_store.ConfigFile.path(file))
+    }
+    p.fail_with(key, move message)
+}
+
+priv fn save_preference(mut p: Preferences, mut bindings: Bindings, file: sigil_store.ConfigFile, edit: EditIntent) -> bool needs { std.sys.Fs, std.os.Libc, BindingHost } {
+    let calendar_opt_in: bool = false
+    save_preference_with_opt_in(mut p, mut bindings, file, edit, mut calendar_opt_in)
+}
+
+// The workhorse behind save_preference: same success bool, plus the
+// calendar opt-in out-flag for the runner's prompt wiring. The flag
+// starts false on every call (failures included) and is set only by
+// a successful real Calendar opt-in from save_enabled; Preferences
+// state (calendar_access included) is never used as the signal.
+priv fn save_preference_with_opt_in(mut p: Preferences, mut bindings: Bindings, file: sigil_store.ConfigFile, edit: EditIntent, mut calendar_opt_in: bool) -> bool needs { std.sys.Fs, std.os.Libc, BindingHost } {
+    calendar_opt_in = false
+    match edit {
+        .Appearance(appearance_edit) => match try save_appearance(file, appearance_edit) {
+            .Ok(c) => {
+                p.preview = .None
+                finish_appearance_save(mut p)
+                p.succeed(move c)
+            }
+            .Err(e) => {
+                finish_appearance_save(mut p)
+                p.fail_config(file, "appearance", move e)
+            }
+        }
+        .Shortcut { key, spec } => match save_shortcut(file, mut bindings, p.manifests.view_of(), key, spec) {
+            .Ok(c) => {
+                p.recording = .None
+                p.succeed(move c)
+            }
+            .Err(message) => {
+                if message == config_error_text(sigil_store.ConfigError.Changed) {
+                    p.config = Config.load_from(sigil_store.ConfigFile.path(file))
+                }
+                p.fail_with(key, move message)
+            }
+        }
+        .PluginEnable { plugin, enabled } => match try save_enabled(file, plugin, enabled) {
+            .Ok(pair) => {
+                calendar_opt_in = pair.1
+                p.succeed(move pair.0)
+            }
+            .Err(e) => p.fail_config(file, plugin, move e)
+        }
+        .UpdatesChannel { channel } => match try save_updates_channel(file, channel) {
+            .Ok(c) => p.succeed(move c)
+            .Err(e) => p.fail_config(file, "updates", move e)
+        }
+        .CheckUpdates => match try save_updates_check(file, !p.config.updates.check) {
+            .Ok(c) => p.succeed(move c)
+            .Err(e) => p.fail_config(file, "updates", move e)
+        }
+        .PluginField { plugin, key, revision } => {
+            let ekey: str = "$plugin.$key"
+            match draft_index(p, plugin, key) {
+                .Some(i) => {
+                    if p.plugin_drafts[i].revision != revision || revision == p.plugin_drafts[i].saved_revision {
+                        // Stale or already-saved ticket: never write.
+                        false
+                    } else {
+                        match draft_setting_value(p.plugin_drafts[i]) {
+                            .Some(value) => match try save_plugin_field(file, plugin, key, value) {
+                                .Ok(c) => {
+                                    mark_plugin_field_saved(mut p, plugin, key, c)
+                                    p.succeed(move c)
+                                }
+                                .Err(e) => p.fail_config(file, ekey, move e)
+                            }
+                            .None => p.fail_with(ekey, "Enter a whole number.")
+                        }
+                    }
+                }
+                .None => p.fail_with(ekey, "Unknown setting")
+            }
+        }
+        // Manage/Reveal dispatch live outside the saver (next
+        // wiring slice); they are never persisted here.
+        .Streamer { .. } | .Login { .. } | .ManageQuicklinks | .RevealConfig => false
+    }
+}

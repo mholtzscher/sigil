@@ -1,0 +1,96 @@
+namespace runtime
+
+// Prepared manual-run request, mirroring Rust run_with_args and the
+// Confirm view: an action payload names an exact (revision, path);
+// activation revalidates the catalog entry and the file header,
+// then prepares arguments. Confirmation revalidates again before
+// the future worker runs. The caller gates the exact host, shows
+// the confirmation form, and maps errors to HUDs: Stale shows
+// sigil_scripts.CHANGED and republishes the current catalog;
+// HeaderChanged { path, revision } shows the same HUD and requests
+// a deferred targeted reread of exactly that pair; InvalidArgs
+// shows only its HUD. Nothing here mutates the session, hashes,
+// or runs.
+
+@derive(Eq)
+pub enum ScriptManualError {
+    Stale
+    HeaderChanged { path: str, revision: u64 }
+    InvalidArgs
+}
+
+@derive(Eq)
+pub struct ScriptManual {
+    pub revision: u64
+    pub script: ScriptFile
+    pub args: Vec<str>
+}
+
+priv fn wipe_manual_args(move args: Vec<str>) {
+    for value in move args {
+        let owned: str = value
+        std.text.zeroize(mut owned)
+    }
+}
+
+// Zeroize every prepared argument. Callers dispose on cancel,
+// dismissal and every other path that drops a prepared request;
+// the failure paths below wipe before returning their error.
+pub fn dispose_script_manual(move manual: ScriptManual) {
+    wipe_manual_args(move manual.args)
+}
+
+// The one activation/confirmation gate: the catalog must still hold
+// this exact revision of this exact file, the path must still be in
+// scope, and the cheap header check must still pass. A header
+// failure carries the exact (path, revision) for the caller's
+// deferred targeted reread.
+priv fn validate_entry(session: ScriptSession, home: Option<str>, revision: u64, path: str, expected: ScriptFile) -> Result<(), ScriptManualError> needs { std.sys.Fs, std.os.Libc } {
+    let .Some(entry) = session.catalog.find(path) else { return .Err(.Stale) }
+    if entry.revision != revision || entry.script != expected {
+        return .Err(.Stale)
+    }
+    if !script_path_allowed(home, path) {
+        return .Err(.Stale)
+    }
+    if !script_header_current(expected) {
+        return .Err(.HeaderChanged { path: path.clone(), revision: revision })
+    }
+    .Ok(())
+}
+
+pub fn prepare_script(session: ScriptSession, home: Option<str>, payload: str, move args: Vec<str>) -> Result<ScriptManual, ScriptManualError> needs { std.sys.Fs, std.os.Libc } {
+    let .Some((revision, path)) = sigil_scripts.parse_run(payload) else {
+        wipe_manual_args(move args)
+        return .Err(.Stale)
+    }
+    let .Some(entry) = session.catalog.find(path) else {
+        wipe_manual_args(move args)
+        return .Err(.Stale)
+    }
+    match validate_entry(session, home, revision, path, entry.script) {
+        .Ok(()) => match entry.script.header.prepare_args(args) {
+            .Ok(prepared) => .Ok(ScriptManual { revision: revision, script: entry.script.clone(), args: prepared })
+            .Err(_) => .Err(.InvalidArgs)
+        }
+        .Err(error) => {
+            wipe_manual_args(move args)
+            .Err(error)
+        }
+    }
+}
+
+// Confirmation recheck: the same gate as activation. The prepared
+// arguments stay valid because the header is unchanged; the
+// worker revalidates the full fingerprint before spawning. The
+// manual (and its args) moves through untouched on success.
+pub fn recheck_script(session: ScriptSession, home: Option<str>, move manual: ScriptManual) -> Result<ScriptManual, ScriptManualError> needs { std.sys.Fs, std.os.Libc } {
+    let path: str = manual.script.path.clone()
+    match validate_entry(session, home, manual.revision, path, manual.script) {
+        .Ok(()) => .Ok(manual)
+        .Err(error) => {
+            wipe_manual_args(move manual.args)
+            .Err(error)
+        }
+    }
+}

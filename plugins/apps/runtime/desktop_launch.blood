@@ -1,0 +1,190 @@
+namespace runtime
+
+// Linux desktop launching on its own serial worker loop: the job is
+// validated once against the exact apps host and a scanned root,
+// then sigil_host.DesktopLaunches runs gio / gtk-launch. Helpers
+// still running at their deadline stay in that launch set and are
+// reaped between jobs; the set is consumed only when the loop
+// exits.
+
+priv const DESKTOP_REAP_POLL_NS: u64 = 50000000u64
+
+priv struct DesktopJob {
+    host: sigil_core.launcher.Host
+    path: str
+    id: str
+}
+
+priv struct DesktopDone {
+    host: sigil_core.launcher.Host
+    error: Option<str>
+}
+
+// Root-only apps activation or None: exact apps host and item
+// plugin, no origin host or frame, an in-range action whose run is
+// the .Plugin payload, and that payload contained in a root with
+// the item key launch_id derives for it (the key the real scan
+// assigned). A stale or retargeted activation never becomes a job.
+priv fn desktop_job(host: sigil_core.launcher.Host, roots: [str], a: sigil_core.launcher.Activation) -> Option<DesktopJob> {
+    if sigil_core.launcher.Host.plugin(host) != "apps" {
+        return .None
+    }
+    if a.origin.is_some() || a.frame != 0u64 {
+        return .None
+    }
+    if a.hit.item.id.plugin != "apps" {
+        return .None
+    }
+    if a.action_index >= a.hit.item.actions.len() {
+        return .None
+    }
+    let path: str = match a.run() {
+        .Plugin(payload) => payload
+        .Effect(_) => return .None
+    }
+    let .Some(id) = sigil_apps.launch_id(roots, path) else { return .None }
+    if a.hit.item.id.key != id {
+        return .None
+    }
+    .Some(DesktopJob { host: host.clone(), path: path, id: id })
+}
+
+priv fn desktop_display_name(path: str) -> str needs { std.sys.Fs } {
+    if sigil_apps.desktop_title(path) is .Some(title) {
+        return title
+    }
+    let .Some(name) = std.path.file_name_view(path) else { return "" }
+    if name.ends_with(".desktop") && name.len() > 8u64 {
+        return name[0..name.len() - 8u64].clone()
+    }
+    name.to_owned()
+}
+
+priv fn desktop_attempt(mut launches: sigil_host.DesktopLaunches, reply: std.sync.Sink<DesktopDone>, job: DesktopJob) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let launched: bool = launches.launch(job.path, job.id)
+    let done: DesktopDone = DesktopDone { host: job.host.clone(), error: if launched { .None } else { .Some("Could not launch ${desktop_display_name(job.path)}") } }
+    match reply.send(move done) {
+        .Ok(()) => true
+        .Err(std.sync.SendError.Full { item: _item }) => false
+        .Err(std.sync.SendError.Closed { item: _item }) => false
+    }
+}
+
+// Serial loop: one attempted job sends exactly one completion. A
+// queued job already visible when the channel has closed is
+// skipped unattempted at shutdown (no completion), and the launch
+// set is consumed on every exit path. The receive is inlined so
+// the timed job is used in place, never kept past its borrow.
+priv fn desktop_loop(rx: std.sync.Channel<DesktopJob>, reply: std.sync.Sink<DesktopDone>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let launches: sigil_host.DesktopLaunches = sigil_host.DesktopLaunches.new()
+    loop {
+        if launches.reap() {
+            match move rx.recv_timeout(DESKTOP_REAP_POLL_NS) {
+                .Ok(job) => {
+                    if rx.is_closed() {
+                        break ()
+                    }
+                    if !desktop_attempt(mut launches, reply, job) {
+                        break ()
+                    }
+                }
+                .Err(std.sync.RecvTimeoutError.Timeout) => {}
+                .Err(std.sync.RecvTimeoutError.Closed) => break ()
+            }
+        } else {
+            match try rx.recv() {
+                .Ok(job) => {
+                    if rx.is_closed() {
+                        break ()
+                    }
+                    if !desktop_attempt(mut launches, reply, job) {
+                        break ()
+                    }
+                }
+                .Err(_) => break ()
+            }
+        }
+    }
+    sigil_host.DesktopLaunches.shutdown(move launches)
+}
+
+// The exact Ready apps host bound to the currently displayed root
+// reply lives only in the run-local token in live.blood, never on
+// Panel. It binds before receive() only for an exact-generation
+// reply while the Panel is visible with no frames open; any other
+// reply leaves it intact.
+priv fn desktop_bind_root(mut token: Option<sigil_core.launcher.Host>, move apps: Option<sigil_core.launcher.Host>, generation: u64, panel: Panel) {
+    if generation == panel.launcher.generation() && panel.launcher.visible() && panel.frames.is_empty() {
+        token = move apps
+    }
+}
+
+// A retired apps host clears the token only on an exact identity
+// match, even while the launcher is hidden.
+priv fn desktop_retire_root(mut token: Option<sigil_core.launcher.Host>, retired: Option<sigil_core.launcher.Host>) {
+    if retired.is_some() && token == retired {
+        token = .None
+    }
+}
+
+// One desktop completion: the expected count drops on every
+// receipt, stale included, but only the still-current bound host
+// may show its failure feedback (even while hidden). No
+// action-sequence suppression applies to this HUD.
+priv fn desktop_apply_done(mut s: Panel, token: Option<sigil_core.launcher.Host>, move done: DesktopDone, now_ns: u64) -> bool {
+    reply_received(mut s)
+    if done.error is .Some(msg) && token is .Some(h) && h == done.host {
+        feedback(mut s, msg, false, now_ns)
+        return true
+    }
+    false
+}
+
+priv fn launch_desktop(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, a: sigil_core.launcher.Activation, payload: str, desktop_apps_host: Option<sigil_core.launcher.Host>, desktop_job_sink: std.sync.Sink<DesktopJob>) needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    // Linux root Apps launch: validate via
+    // desktop_job against the exact Ready token
+    // bound to the displayed reply and the XDG
+    // roots. Invalid never hides; valid closes
+    // immediately, then queues the job.
+    match desktop_apps_host {
+        .Some(host) => {
+            match desktop_job(host, sigil_apps.xdg_roots().view_of(), a) {
+                .Some(job) => {
+                    close_activation(mut panel, mut r)
+                    match desktop_job_sink.send(move job) {
+                        .Ok(()) => {
+                            panel.expected_replies += 1u64
+                        }
+                        .Err(_) => {
+                            feedback(mut panel, "Could not launch ${desktop_display_name(payload)}", false, std.perf.now_ns())
+                        }
+                    }
+                }
+                .None => feedback(mut panel, "Invalid application path", false, std.perf.now_ns()),
+            }
+        }
+        .None => feedback(mut panel, "Invalid application path", false, std.perf.now_ns()),
+    }
+}
+
+priv fn desktop_drain(mut panel: Panel, desktop_apps_host: Option<sigil_core.launcher.Host>, desktop_replies: std.sync.Channel<DesktopDone>) -> bool {
+    let changed = false
+    // Drain desktop launch completions after the registry
+    // replies, in FIFO order; only a still-current bound
+    // host shows failure feedback there.
+    let desktop_draining: bool = true
+    while desktop_draining {
+        match desktop_replies.try_recv() {
+            .Ok(done) => {
+                if desktop_apply_done(mut panel, desktop_apps_host, move done, std.perf.now_ns()) {
+                    changed = true
+                }
+            }
+            .Err(_) => {
+                desktop_draining = false
+            }
+        }
+    }
+
+    changed
+}

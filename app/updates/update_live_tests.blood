@@ -1,0 +1,333 @@
+namespace runtime
+
+// Real coordinator + recording channels: no workers run, sinks
+// are channel ends whose queues are drained and asserted FIFO.
+
+priv fn upd_worker_requests(requests: std.sync.Channel<WorkerRequest>) -> Vec<WorkerRequest> {
+    let out: Vec<WorkerRequest> = []
+    let draining: bool = true
+    while draining {
+        match requests.try_recv() {
+            .Ok(req) => out.push(move req)
+            .Err(_) => draining = false
+        }
+    }
+    out
+}
+
+priv fn upd_set_updates_count(requests: std.sync.Channel<WorkerRequest>) -> (u64, Option<UpdateOffer>) {
+    let mut_requests: Vec<WorkerRequest> = upd_worker_requests(requests)
+    let count: u64 = 0u64
+    let last_offer: Option<UpdateOffer> = .None
+    for req in mut_requests.view_of() {
+        match req {
+            .SetUpdates { offer, .. } => {
+                count += 1u64
+                last_offer = offer.clone()
+            }
+            _ => {}
+        }
+    }
+    (count, last_offer)
+}
+
+priv fn upd_hud(s: Panel) -> str {
+    match s.hud {
+        .Some(h) => h.message.clone()
+        .None => ""
+    }
+}
+
+priv fn upd_staged_panel() -> Panel {
+    let s: Panel = Panel.new()
+    s.updates = Updates.new(true, UpdateSettings { channel: "stable", check: true }, 0u64)
+    let _started: Vec<UpdateAction> = s.updates.request_manual()
+    let _done: Vec<UpdateAction> = s.updates.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.New(UpdateOffer.Staged { version: "1.2.3", staged: "stage-a" })) }, 0u64)
+    s
+}
+
+test "manual check with auto checks off sends one job and publishes the catalog silently" {
+    let s: Panel = Panel.new()
+    s.updates = Updates.new(true, UpdateSettings { channel: "stable", check: false }, 0u64)
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let worker_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let checks: std.sync.Channel<UpdateCheck> = std.sync.Channel.unbounded()
+    let check_sink: std.sync.Sink<UpdateCheck> = checks.sink()
+    let restarts: std.sync.Channel<UpdateRestart> = std.sync.Channel.unbounded()
+    let restart_sink: std.sync.Sink<UpdateRestart> = restarts.sink()
+    let actions: Vec<UpdateAction> = s.updates.request_manual()
+    assert !apply_update_actions(mut s, move actions, worker_sink, check_sink, restart_sink, 0u64)
+    assert s.updates.busy()
+    match checks.try_recv() {
+        .Ok(check) => assert check == UpdateCheck { id: 1u64, channel: "stable", etag: .None, pending: .None }
+        .Err(_) => assert false
+    }
+    let (count0, _) = upd_set_updates_count(requests)
+    assert count0 == 0u64
+    let done_actions: Vec<UpdateAction> = s.updates.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.Current(.None)) }, 100u64)
+    assert !apply_update_actions(mut s, move done_actions, worker_sink, check_sink, restart_sink, 100000000u64)
+    let (count1, offer1) = upd_set_updates_count(requests)
+    assert count1 == 1u64
+    assert offer1.is_none()
+    assert upd_hud(s) == "Sigil v${BUILD_VERSION} is up to date"
+    assert s.updates.deadline().is_none()
+    assert !s.updates.busy()
+    std.sync.Sink.release(move worker_sink)
+    std.sync.Sink.release(move check_sink)
+    std.sync.Sink.release(move restart_sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move checks)
+    std.sync.Channel.release(move restarts)
+}
+
+test "staged restart hands off exactly once and publishes the cleared offer" {
+    let s: Panel = upd_staged_panel()
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let worker_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let checks: std.sync.Channel<UpdateCheck> = std.sync.Channel.unbounded()
+    let check_sink: std.sync.Sink<UpdateCheck> = checks.sink()
+    let restarts: std.sync.Channel<UpdateRestart> = std.sync.Channel.unbounded()
+    let restart_sink: std.sync.Sink<UpdateRestart> = restarts.sink()
+    let actions: Vec<UpdateAction> = s.updates.restart()
+    assert !apply_update_actions(mut s, move actions, worker_sink, check_sink, restart_sink, 0u64)
+    match restarts.try_recv() {
+        .Ok(job) => {
+            assert job.version == "1.2.3"
+            assert job.staged == "stage-a"
+        }
+        .Err(_) => assert false
+    }
+    let (count, offer) = upd_set_updates_count(requests)
+    assert count == 1u64
+    assert offer.is_none()
+    assert s.updates.offer().is_none()
+    assert s.updates.busy()
+    std.sync.Sink.release(move worker_sink)
+    std.sync.Sink.release(move check_sink)
+    std.sync.Sink.release(move restart_sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move checks)
+    std.sync.Channel.release(move restarts)
+}
+
+test "stale events are ignored and a closed check worker retires the flight" {
+    let s: Panel = Panel.new()
+    s.updates = Updates.new(true, UpdateSettings { channel: "stable", check: true }, 0u64)
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let worker_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let checks: std.sync.Channel<UpdateCheck> = std.sync.Channel.unbounded()
+    let check_sink: std.sync.Sink<UpdateCheck> = checks.sink()
+    let restarts: std.sync.Channel<UpdateRestart> = std.sync.Channel.unbounded()
+    let restart_sink: std.sync.Sink<UpdateRestart> = restarts.sink()
+    let started: Vec<UpdateAction> = s.updates.request_manual()
+    assert !apply_update_actions(mut s, move started, worker_sink, check_sink, restart_sink, 5000000000u64)
+    let _job: UpdateCheck = match checks.try_recv() {
+        .Ok(c) => c
+        .Err(_) => UpdateCheck { id: 0u64, channel: "", etag: .None, pending: .None }
+    }
+    let done: Vec<UpdateAction> = s.updates.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.Current(.None)) }, 5000u64)
+    assert !apply_update_actions(mut s, move done, worker_sink, check_sink, restart_sink, 5000000000u64)
+    let (count1, _) = upd_set_updates_count(requests)
+    assert count1 == 1u64
+    assert s.updates.deadline() == .Some(5000u64 + 3600000u64)
+    let dup: Vec<UpdateAction> = s.updates.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.Current(.None)) }, 6000u64)
+    assert dup.len() == 0u64
+    assert !apply_update_actions(mut s, move dup, worker_sink, check_sink, restart_sink, 6000000000u64)
+    let (count2, _) = upd_set_updates_count(requests)
+    assert count2 == 0u64
+    assert s.updates.deadline() == .Some(5000u64 + 3600000u64)
+    std.sync.Channel.release(move checks)
+    let manual: Vec<UpdateAction> = s.updates.request_manual()
+    assert !apply_update_actions(mut s, move manual, worker_sink, check_sink, restart_sink, 5000000000u64)
+    assert !s.updates.busy()
+    assert upd_hud(s) == "Update failed: update worker unavailable"
+    assert s.updates.deadline() == .Some(65000u64)
+    let (count3, _) = upd_set_updates_count(requests)
+    assert count3 == 1u64
+    std.sync.Sink.release(move worker_sink)
+    std.sync.Sink.release(move check_sink)
+    std.sync.Sink.release(move restart_sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move restarts)
+}
+
+test "restart refusal never quits and a completed restart quits once" {
+    let s: Panel = upd_staged_panel()
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let worker_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let checks: std.sync.Channel<UpdateCheck> = std.sync.Channel.unbounded()
+    let check_sink: std.sync.Sink<UpdateCheck> = checks.sink()
+    let restarts: std.sync.Channel<UpdateRestart> = std.sync.Channel.unbounded()
+    let restart_sink: std.sync.Sink<UpdateRestart> = restarts.sink()
+    std.sync.Channel.release(move restarts)
+    let actions: Vec<UpdateAction> = s.updates.restart()
+    assert !apply_update_actions(mut s, move actions, worker_sink, check_sink, restart_sink, 1000000000u64)
+    assert upd_hud(s) == "Update failed: update worker unavailable"
+    assert !s.updates.busy()
+    assert s.updates.deadline() == .Some(11000u64)
+    let v: Panel = upd_staged_panel()
+    let restarts2: std.sync.Channel<UpdateRestart> = std.sync.Channel.unbounded()
+    let restart_sink2: std.sync.Sink<UpdateRestart> = restarts2.sink()
+    let actions2: Vec<UpdateAction> = v.updates.restart()
+    assert !apply_update_actions(mut v, move actions2, worker_sink, check_sink, restart_sink2, 1000000000u64)
+    let quit_actions: Vec<UpdateAction> = v.updates.on_event(UpdateEvent.Restarted(.Ok(())), 2000u64)
+    assert apply_update_actions(mut v, move quit_actions, worker_sink, check_sink, restart_sink2, 2000000000u64)
+    std.sync.Sink.release(move restart_sink2)
+    std.sync.Channel.release(move restarts2)
+    std.sync.Sink.release(move worker_sink)
+    std.sync.Sink.release(move check_sink)
+    std.sync.Sink.release(move restart_sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move checks)
+}
+
+test "settings channel switch through apply_config publishes once and resets the staged offer" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = upd_staged_panel()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, sigil.live_draw, live_on)
+        let cfg: Config = Config.default()
+        cfg.updates = UpdateSettings { channel: "dev", check: true }
+        apply_config(mut panel, mut r, sink, cfg)
+        let (count, offer) = upd_set_updates_count(requests)
+        assert count == 1u64
+        assert offer.is_none()
+        assert panel.updates.offer().is_none()
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+        std.sync.Shared.release_mutex(move state)
+    }
+}
+
+test "full check queue refuses without blocking and retires the flight" {
+    let s: Panel = Panel.new()
+    s.updates = Updates.new(true, UpdateSettings { channel: "stable", check: true }, 0u64)
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let worker_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let checks: std.sync.Channel<UpdateCheck> = std.sync.Channel.new(1u64)
+    let check_sink: std.sync.Sink<UpdateCheck> = checks.sink()
+    let restarts: std.sync.Channel<UpdateRestart> = std.sync.Channel.unbounded()
+    let restart_sink: std.sync.Sink<UpdateRestart> = restarts.sink()
+    let _prefilled: std.Result<(), std.sync.SendError<UpdateCheck>> = check_sink.send(UpdateCheck { id: 99u64, channel: "stable", etag: .None, pending: .None })
+    let actions: Vec<UpdateAction> = s.updates.request_manual()
+    assert !apply_update_actions(mut s, move actions, worker_sink, check_sink, restart_sink, 5000000000u64)
+    assert !s.updates.busy()
+    assert upd_hud(s) == "Update failed: update worker unavailable"
+    assert s.updates.deadline() == .Some(65000u64)
+    match checks.try_recv() {
+        .Ok(c) => assert c.id == 99u64
+        .Err(_) => assert false
+    }
+    match checks.try_recv() {
+        .Ok(_) => assert false
+        .Err(_) => {}
+    }
+    let (count, _) = upd_set_updates_count(requests)
+    assert count == 1u64
+    std.sync.Sink.release(move worker_sink)
+    std.sync.Sink.release(move check_sink)
+    std.sync.Sink.release(move restart_sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move checks)
+    std.sync.Channel.release(move restarts)
+}
+
+test "full restart queue refuses without blocking and never quits" {
+    let s: Panel = upd_staged_panel()
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let worker_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let checks: std.sync.Channel<UpdateCheck> = std.sync.Channel.unbounded()
+    let check_sink: std.sync.Sink<UpdateCheck> = checks.sink()
+    let restarts: std.sync.Channel<UpdateRestart> = std.sync.Channel.new(1u64)
+    let restart_sink: std.sync.Sink<UpdateRestart> = restarts.sink()
+    let _prefilled: std.Result<(), std.sync.SendError<UpdateRestart>> = restart_sink.send(UpdateRestart { version: "0.0.0", staged: "dummy" })
+    let actions: Vec<UpdateAction> = s.updates.restart()
+    assert !apply_update_actions(mut s, move actions, worker_sink, check_sink, restart_sink, 1000000000u64)
+    assert upd_hud(s) == "Update failed: update worker unavailable"
+    assert !s.updates.busy()
+    assert s.updates.deadline() == .Some(11000u64)
+    assert s.updates.offer().is_none()
+    match restarts.try_recv() {
+        .Ok(job) => assert job.version == "0.0.0"
+        .Err(_) => assert false
+    }
+    match restarts.try_recv() {
+        .Ok(_) => assert false
+        .Err(_) => {}
+    }
+    std.sync.Sink.release(move worker_sink)
+    std.sync.Sink.release(move check_sink)
+    std.sync.Sink.release(move restart_sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move checks)
+    std.sync.Channel.release(move restarts)
+}
+
+test "live_shell schedules update checks hidden in ns and shares the busy heartbeat" {
+    // Auto on: first check 10s out, declared in ns even hidden.
+    let s: Panel = Panel.new()
+    s.updates = Updates.new(true, UpdateSettings { channel: "stable", check: true }, 2000u64)
+    assert !s.launcher.visible()
+    assert s.updates.deadline() == .Some(12000u64)
+    let sh: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+    live_shell(s, mut sh)
+    assert sh.ats.len() == 1u64
+    assert sh.ats[0].deadline_ns == 12_000_000_000u64
+    assert sh.everies.is_empty()
+    // Manual: deadline gone, only the shared 25ms heartbeat.
+    let _started: Vec<UpdateAction> = s.updates.request_manual()
+    assert s.updates.busy()
+    assert s.updates.deadline().is_none()
+    let sh2: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+    live_shell(s, mut sh2)
+    assert sh2.ats.is_empty()
+    assert sh2.everies.len() == 1u64
+    assert sh2.everies[0].interval_ns == 25_000_000u64
+    // Completion reschedules the stable hour interval, still hidden.
+    let _done: Vec<UpdateAction> = s.updates.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.Current(.None)) }, 100000u64)
+    assert !s.updates.busy()
+    assert s.updates.deadline() == .Some(3700000u64)
+    let sh3: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+    live_shell(s, mut sh3)
+    assert sh3.ats.len() == 1u64
+    assert sh3.ats[0].deadline_ns == 3_700_000_000_000u64
+    assert sh3.everies.is_empty()
+    // Auto off: manual still runs on the heartbeat, completion arms nothing.
+    let off: Panel = Panel.new()
+    off.updates = Updates.new(true, UpdateSettings { channel: "stable", check: false }, 0u64)
+    let sh4: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+    live_shell(off, mut sh4)
+    assert sh4.ats.is_empty()
+    assert sh4.everies.is_empty()
+    let _off_started: Vec<UpdateAction> = off.updates.request_manual()
+    assert off.updates.busy()
+    let sh5: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+    live_shell(off, mut sh5)
+    assert sh5.ats.is_empty()
+    assert sh5.everies.len() == 1u64
+    assert sh5.everies[0].interval_ns == 25_000_000u64
+    let _off_done: Vec<UpdateAction> = off.updates.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.Current(.None)) }, 50000u64)
+    assert off.updates.deadline().is_none()
+    let sh6: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+    live_shell(off, mut sh6)
+    assert sh6.ats.is_empty()
+    assert sh6.everies.is_empty()
+    // Disabled: inert, manual refused, shell silent.
+    let dis: Panel = Panel.new()
+    dis.updates = Updates.new(false, UpdateSettings { channel: "stable", check: true }, 0u64)
+    let refused: Vec<UpdateAction> = dis.updates.request_manual()
+    assert refused.is_empty()
+    assert !dis.updates.busy()
+    assert dis.updates.deadline().is_none()
+    let sh7: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+    live_shell(dis, mut sh7)
+    assert sh7.ats.is_empty()
+    assert sh7.everies.is_empty()
+}

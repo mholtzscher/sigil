@@ -1,0 +1,133 @@
+namespace runtime
+
+// Controlled multiline editing over stock single-line text_fields:
+// the Form in the frame layout is the only text state. Each
+// wrapped row (form_rows over the whole text) renders as one
+// stock field inside a windowed column (at most four rows
+// around the focused row, so unbounded text never renders
+// unbounded rows); the semantic cursor stays in whole-text
+// scalar offsets (FormCursor) and every stock FieldChange is
+// converted back to a MaskChange in that space. No mirror text.
+
+/// Visible rows rendered by draw_form_multiline.
+priv const MULTILINE_WINDOW: u64 = 4u64
+
+/// Stable id of one wrapped row's field, under the form field
+/// container for (frame, index). Row indices are the shared
+/// editor_rows indices, which equal logical-line indices only
+/// when nothing wraps.
+pub fn multiline_line_id(frame_id: u64, index: u64, line: u64) -> ui.Id {
+    let _fid: u64 = frame_id
+    ui.key("panel").child("base").child("form").child("form-scroll").child("form-fields").child("field-${index}").child("field").child("line-${line}")
+}
+
+/// Secure (streamer-masked) rows use distinct identities from plain
+/// rows (see query_secure_id in view.blood).
+pub fn multiline_secure_line_id(frame_id: u64, index: u64, line: u64) -> ui.Id {
+    let _fid: u64 = frame_id
+    ui.key("panel").child("base").child("form").child("form-scroll").child("form-fields").child("field-${index}").child("field").child("line-secure-${line}")
+}
+
+pub fn ml_clamp(v: u64, max: u64) -> u64 {
+    if v > max { max } else { v }
+}
+
+pub fn ml_scalar_at_byte(line: str, byte: u64) -> u64 {
+    let at: u64 = 0u64
+    let seen: u64 = 0u64
+    while at < byte && at < line.len() {
+        let n: u64 = std.text.decode_char(line, at).len
+        if n == 0u64 || at + n > byte {
+            break
+        }
+        at += n
+        seen += 1u64
+    }
+    seen
+}
+
+priv fn ml_local_scalar(byte: u64, secure: bool, line_shown: str, line_scalars: u64) -> u64 {
+    if secure {
+        ml_clamp(byte / 3u64, line_scalars)
+    } else {
+        ml_clamp(ml_scalar_at_byte(line_shown, byte), line_scalars)
+    }
+}
+
+/// Converts one stock line-field change into a whole-text scalar
+/// MaskChange. Positions in the change are byte offsets in the
+/// shown line (bullets when secure); the result is offset by the
+/// line's scalar start in the whole text. Paste text is carried
+/// unmodified, newlines included. Undo/Redo degrade to a Select
+/// of the mapped selection (never a text restore of bullets).
+pub fn multiline_change(frame_id: u64, line_start: u64, line_shown: str, secure: bool, change: ui.FieldChange) -> Option<MaskChange> {
+    let line_scalars: u64 = scalar_count(line_shown)
+    let anchor: u64 = line_start + ml_local_scalar(change.selection.anchor, secure, line_shown, line_scalars)
+    let caret: u64 = line_start + ml_local_scalar(change.selection.caret, secure, line_shown, line_scalars)
+    let op: MaskOp = match change.operation {
+        .Select => .Select
+        .Type => .Type
+        .Commit => .Type
+        .Paste => .Type
+        .Backspace => .Backspace
+        .ForwardDelete => .ForwardDelete
+        .Cut => .Cut
+        .Undo => .Select
+        .Redo => .Select
+    }
+    let text: str = match op {
+        .Type => change.text.clone()
+        _ => ""
+    }
+    .Some(MaskChange { frame_id: frame_id, basis: change.basis, op: op, anchor: anchor, caret: caret, text: text })
+}
+
+/// Where a Select movement lands: the query editor or bar, or
+/// one form field. Selection-only changes never bump rev or epoch.
+@derive(Copy, Eq)
+pub enum EditMotionTarget {
+    Query
+    Form { index: u64, epoch: u64 }
+}
+
+/// Binds Left/Right/Home/End (plain, Shift, Option, Command and
+/// their Shift forms) on the focused row to a whole-text Select:
+/// stock movement alone updates only the field's ephemeral
+/// selection, while Enter, typing and Backspace act on the
+/// semantic anchor/caret. Steps run on the shown focused row
+/// only (bullets when secure, so plaintext never enters the
+/// step); a Grapheme step at a row edge crosses into the
+/// adjacent row when one exists, empty rows included, while
+/// Line steps stay within the row. A Word step that cannot move
+/// inside the row falls back to that Grapheme crossing, so
+/// Option+arrows never stick at a soft-wrap edge. The four step
+/// targets are computed once, not rescanned per modifier combo.
+pub fn ml_row_first(rows: [EditorRow], f: u64) -> u64 {
+    let first: u64 = f
+    while first > 0u64 && rows[first - 1u64].line == rows[f].line {
+        first -= 1u64
+    }
+    first
+}
+
+pub fn ml_row_last(rows: [EditorRow], f: u64) -> u64 {
+    let last: u64 = f
+    while last + 1u64 < rows.len() && rows[last + 1u64].line == rows[f].line {
+        last += 1u64
+    }
+    last
+}
+
+/// The drawn form window (first, end) around the focused row:
+/// the one geometry draw_form_multiline mounts.
+pub fn multiline_window(rows: u64, focused: u64) -> (u64, u64) {
+    let first: u64 = if focused > 0u64 { focused - 1u64 } else { 0u64 }
+    let end: u64 = first + MULTILINE_WINDOW
+    if end > rows {
+        end = rows
+    }
+    if focused >= end {
+        end = focused + 1u64
+    }
+    (first, end)
+}

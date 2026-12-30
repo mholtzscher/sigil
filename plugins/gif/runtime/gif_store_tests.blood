@@ -1,0 +1,357 @@
+namespace runtime
+
+// Synthetic TempDir tests for the GIF files: gated paths, customer id
+// preservation, recent MRU persistence, cache lookup/store/cleanup.
+// HOME always points at a TempDir; no real profile, network, clipboard,
+// randomness, or sleeps (timestamps are set explicitly).
+
+priv fn gif_mode_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    (st.mode & 4095u16).to_u64()
+}
+
+priv fn gif_item(slug: str) -> sigil_gif.GifItem {
+    sigil_gif.GifItem {
+        slug: slug.clone()
+        title: "Title $slug"
+        preview: "https://preview.example/$slug"
+        gif: "https://media.example/$slug.gif"
+    }
+}
+
+priv fn gif_set_ns(path: str, ns: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: ns } })?
+}
+
+priv fn gif_ns_of(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.modified.ns
+}
+
+test "gif files need an absolute marked HOME and touch nothing without it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-gif-unmarked")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        assert gif_files().is_none()
+        fixture_use_home(home)
+        assert gif_files().is_none()
+        assert !std.sys.Fs.exists(fixture_data_first(home))?
+        assert !std.sys.Fs.exists(fixture_cache_first(home))?
+        std.sys.Env.Test.set("HOME", "relative/home")
+        assert gif_files().is_none()
+        fixture_use_home(home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let .Some(files) = gif_files() else { assert false }
+        assert files.customer_id == std.path.join(std.path.join(fixture_data_dir(home), "gif"), "customer_id")
+        assert files.recent == std.path.join(std.path.join(fixture_data_dir(home), "gif"), "recent.json")
+        assert files.cache == std.path.join(fixture_cache_dir(home), "gifs")
+        assert !std.sys.Fs.exists(fixture_data_first(home))?
+        assert !std.sys.Fs.exists(fixture_cache_first(home))?
+    }
+}
+
+test "customer id preserves a stored v4 verbatim and only writes a valid candidate" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-gif-customer")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        fixture_use_home(home)
+        let .Some(files) = gif_files() else { assert false }
+        let candidate: str = "123e4567-e89b-42d3-a456-426614174000"
+        let other: str = "123e4567-e89b-42d3-a456-426614174001"
+        assert files.load_customer_id() == .None
+        assert files.ensure_customer_id("nope") == .None
+        assert files.ensure_customer_id("123e4567-e89b-12d3-a456-426614174000") == .None
+        assert !std.sys.Fs.exists(files.customer_id)?
+        assert files.ensure_customer_id(candidate) == .Some(candidate.clone())
+        assert gif_mode_of(files.customer_id)? == 384u64
+        assert files.load_customer_id() == .Some(candidate.clone())
+        assert files.ensure_customer_id(other) == .Some(candidate.clone())
+        assert files.load_customer_id() == .Some(candidate.clone())
+        std.sys.write_text(files.customer_id, "123E4567-E89B-42D3-A456-426614174000")?
+        assert files.load_customer_id() == .Some("123E4567-E89B-42D3-A456-426614174000")
+        assert files.ensure_customer_id(other) == .Some("123E4567-E89B-42D3-A456-426614174000")
+        std.sys.write_text(files.customer_id, "garbage")?
+        assert files.load_customer_id() == .None
+        assert files.ensure_customer_id(other) == .Some(other.clone())
+        assert files.load_customer_id() == .Some(other)
+    }
+}
+
+test "cache file names match Rust DefaultHasher str hashing" {
+    assert gif_cache_file_name("a") == "719b50b9a4f0e9f3.gif"
+    assert gif_cache_file_name("café-猫") == "f1fa3fc31794bfcd.gif"
+    assert gif_cache_file_name("gif-slug-123") == "f969b8032616c2d2.gif"
+    assert gif_cache_file_name("") == "30406ea523c53def.gif"
+}
+
+test "recent records most recent first deduped by slug capped at fifty" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-gif-recent")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        fixture_use_home(home)
+        let .Some(files) = gif_files() else { assert false }
+        assert files.load_recent() == Vec<sigil_gif.GifItem>.new()
+        assert files.record_recent(gif_item("alpha"))
+        assert gif_mode_of(files.recent)? == 384u64
+        assert files.record_recent(gif_item("beta"))
+        assert files.load_recent() == [gif_item("beta"), gif_item("alpha")]
+        let again: sigil_gif.GifItem = sigil_gif.GifItem {
+            slug: "alpha"
+            title: "Alpha again"
+            preview: "https://preview.example/alpha2"
+            gif: "https://media.example/alpha2.gif"
+        }
+        assert files.record_recent(again)
+        assert files.load_recent() == [again, gif_item("beta")]
+        for i in 0..55u64 {
+            assert files.record_recent(gif_item("slug$i"))
+        }
+        let loaded: Vec<sigil_gif.GifItem> = files.load_recent()
+        assert loaded.len() == 50u64
+        assert loaded[0u64].slug == "slug54"
+        assert loaded[49u64].slug == "slug5"
+        std.sys.write_text(files.recent, "not json")?
+        assert files.load_recent() == Vec<sigil_gif.GifItem>.new()
+        std.sys.write_text(files.recent, "[{\"slug\":\"x\"}]")?
+        assert files.load_recent() == Vec<sigil_gif.GifItem>.new()
+    }
+}
+
+test "cache lookup misses without creating dirs, refuses symlinks, refreshes mtime" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-gif-lookup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        fixture_use_home(home)
+        let .Some(files) = gif_files() else { assert false }
+        assert files.cached_gif("missing") == .None
+        assert !std.sys.Fs.exists(files.cache)?
+        let stored: Option<sigil_core.launcher.Clip> = files.store_gif(gif_item("cats"), std.bytes.of_str("GIF89a-bytes"), 1048576u64)
+        assert stored.is_some()
+        assert files.cached_gif("cats") == .Some(std.bytes.of_str("GIF89a-bytes"))
+        let cached_path: str = std.path.join(files.cache, gif_cache_file_name("cats"))
+        gif_set_ns(cached_path, 1000000000i64)?
+        assert gif_ns_of(cached_path)? == 1000000000i64
+        assert files.cached_gif("cats") == .Some(std.bytes.of_str("GIF89a-bytes"))
+        assert gif_ns_of(cached_path)? > 1000000000i64
+        let target: str = std.path.join(home, "target.gif")
+        std.sys.write_text(target, "linked-bytes")?
+        std.sys.Fs.symlink(target, std.path.join(files.cache, gif_cache_file_name("linked")))?
+        assert files.cached_gif("linked") == .None
+        std.sys.write_text(std.path.join(files.cache, gif_cache_file_name("empty")), "")?
+        assert files.cached_gif("empty") == .None
+    }
+}
+
+test "store validates limits writes a private clip and evicts others keeping current" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-gif-store")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        fixture_use_home(home)
+        let .Some(files) = gif_files() else { assert false }
+        assert files.store_gif(gif_item("empty"), [], 1048576u64) == .None
+        assert files.store_gif(gif_item("over"), std.bytes.of_str("12345"), 4u64) == .None
+        assert !std.sys.Fs.exists(files.cache)?
+        let hundred: Vec<u8> = []
+        for _ in 0..100u64 {
+            hundred.push(71u8)
+        }
+        let .Some(clip) = files.store_gif(gif_item("dogs"), hundred.clone(), 100u64) else { assert false }
+        let path: str = std.path.join(files.cache, gif_cache_file_name("dogs"))
+        assert clip.files == [path.clone()]
+        assert clip.custom == [("com.compuserve.gif", hundred.clone()), ("image/gif", hundred.clone())]
+        assert clip.url == .Some("https://media.example/dogs.gif")
+        assert clip.text == .None
+        assert clip.html == .None
+        assert clip.image_png == .None
+        assert clip.source_app == .None
+        assert clip.concealed == false
+        assert gif_mode_of(path)? == 384u64
+        assert gif_mode_of(files.cache)? == 448u64
+        gif_set_ns(path, 1000000000i64)?
+        let fifty: Vec<u8> = []
+        for _ in 0..50u64 {
+            fifty.push(72u8)
+        }
+        let .Some(clip2) = files.store_gif(gif_item("fish"), fifty.clone(), 100u64) else { assert false }
+        assert clip2.files == [std.path.join(files.cache, gif_cache_file_name("fish"))]
+        assert !std.sys.Fs.exists(path)?
+        assert files.cached_gif("dogs") == .None
+        assert files.cached_gif("fish") == .Some(fifty.clone())
+    }
+}
+
+test "cleanup evicts oldest regular gifs only and works with no current file" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-gif-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        fixture_use_home(home)
+        let .Some(files) = gif_files() else { assert false }
+        assert files.enforce_budget(10u64)
+        assert !std.sys.Fs.exists(files.cache)?
+        std.sys.Fs.make_dir_all(files.cache)?
+        let ten: str = "0123456789"
+        std.sys.write_text(std.path.join(files.cache, "a.gif"), ten)?
+        std.sys.write_text(std.path.join(files.cache, "b.gif"), ten)?
+        std.sys.write_text(std.path.join(files.cache, "c.gif"), ten)?
+        std.sys.write_text(std.path.join(files.cache, "note.txt"), ten)?
+        std.sys.Fs.make_dir_all(std.path.join(files.cache, "dir.gif"))?
+        std.sys.Fs.symlink(std.path.join(files.cache, "c.gif"), std.path.join(files.cache, "link.gif"))?
+        gif_set_ns(std.path.join(files.cache, "a.gif"), 1000000000i64)?
+        gif_set_ns(std.path.join(files.cache, "b.gif"), 2000000000i64)?
+        gif_set_ns(std.path.join(files.cache, "c.gif"), 3000000000i64)?
+        assert files.enforce_budget(15u64)
+        assert !std.sys.Fs.exists(std.path.join(files.cache, "a.gif"))?
+        assert !std.sys.Fs.exists(std.path.join(files.cache, "b.gif"))?
+        assert std.sys.Fs.exists(std.path.join(files.cache, "c.gif"))?
+        assert std.sys.Fs.exists(std.path.join(files.cache, "note.txt"))?
+        assert std.sys.Fs.exists(std.path.join(files.cache, "dir.gif"))?
+        match try std.sys.Fs.lstat(std.path.join(files.cache, "link.gif")) {
+            .Ok(st) => assert st.kind is .Symlink
+            .Err(_) => assert false
+        }
+        std.sys.write_text(std.path.join(files.cache, "a.gif"), ten)?
+        std.sys.write_text(std.path.join(files.cache, "b.gif"), ten)?
+        gif_set_ns(std.path.join(files.cache, "a.gif"), 1000000000i64)?
+        gif_set_ns(std.path.join(files.cache, "b.gif"), 2000000000i64)?
+        gif_set_ns(std.path.join(files.cache, "c.gif"), 3000000000i64)?
+        assert files.cleanup_cache(15u64, .Some(std.path.join(files.cache, "a.gif")), 10u64)
+        assert std.sys.Fs.exists(std.path.join(files.cache, "a.gif"))?
+        assert !std.sys.Fs.exists(std.path.join(files.cache, "b.gif"))?
+        assert !std.sys.Fs.exists(std.path.join(files.cache, "c.gif"))?
+    }
+}
+priv fn gif_set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn gif_inode_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.inode
+}
+
+priv layer FailingRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+test "boot candidate fails under broken entropy, stored id still resolves" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-gif-entropy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        fixture_use_home(home)
+        let .Some(files) = gif_files() else { assert false }
+        provide { FailingRandom } {
+            assert gif_boot_customer_candidate().is_none()
+            std.sys.Fs.make_dir_all(std.path.join(fixture_data_dir(home), "gif"))?
+            std.sys.write_text(files.customer_id, "123E4567-E89B-42D3-A456-426614174000")?
+            assert files.load_customer_id() == .Some("123E4567-E89B-42D3-A456-426614174000")
+            assert files.ensure_customer_id("") == .Some("123E4567-E89B-42D3-A456-426614174000")
+            std.sys.Fs.remove(files.customer_id)?
+            assert files.ensure_customer_id("") == .None
+        }
+    }
+}
+test "cached clip reuses the hit file without rewriting it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-gif-hit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        fixture_use_home(home)
+        let .Some(files) = gif_files() else { assert false }
+        let .Some(stored) = files.store_gif(gif_item("cats"), std.bytes.of_str("GIF89a-bytes"), 1048576u64) else { assert false }
+        let path: str = std.path.join(files.cache, gif_cache_file_name("cats"))
+        let inode_before: u64 = gif_inode_of(path)?
+        let .Some(hit) = files.cached_clip(gif_item("cats")) else { assert false }
+        assert hit == stored
+        assert hit.files == [path.clone()]
+        assert gif_inode_of(path)? == inode_before
+        assert std.sys.Fs.read_text(path)? == "GIF89a-bytes"
+        assert files.cached_clip(gif_item("dogs")) == .None
+    }
+}
+
+test "missing cache chain lookup and cleanup create nothing" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-gif-missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        fixture_use_home(home)
+        let .Some(files) = gif_files() else { assert false }
+        assert files.cached_gif("cats") == .None
+        assert files.cached_clip(gif_item("cats")) == .None
+        assert files.enforce_budget(0u64)
+        assert !std.sys.Fs.exists(fixture_cache_first(home))?
+    }
+}
+
+test "symlinked ancestor cache component is rejected and the victim is untouched" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-gif-link-ancestor")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        fixture_use_home(home)
+        let .Some(files) = gif_files() else { assert false }
+        let victim_root: str = std.path.join(home, "victim")
+        let victim_gifs: str = std.path.join(std.path.join(victim_root, "sigil"), "gifs")
+        std.sys.Fs.make_dir_all(victim_gifs)?
+        let victim: str = std.path.join(victim_gifs, gif_cache_file_name("cats"))
+        std.sys.write_text(victim, "victim-bytes")?
+        gif_set_mode(victim, 416u32)?
+        gif_set_ns(victim, 123456789i64)?
+        fixture_link_cache(home, victim_root)?
+        assert files.cached_gif("cats") == .None
+        assert files.cached_clip(gif_item("cats")) == .None
+        assert !files.enforce_budget(0u64)
+        assert !files.cleanup_cache(0u64, .None, 0u64)
+        assert files.store_gif(gif_item("dogs"), std.bytes.of_str("GIF89a-bytes"), 1048576u64) == .None
+        assert std.sys.Fs.read_text(victim)? == "victim-bytes"
+        assert gif_mode_of(victim)? == 416u64
+        assert gif_ns_of(victim)? == 123456789i64
+        assert !std.sys.Fs.exists(std.path.join(victim_gifs, gif_cache_file_name("dogs")))?
+    }
+}
+
+test "symlinked cache dir is rejected and the victim is untouched" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-gif-link-cache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        fixture_use_home(home)
+        let .Some(files) = gif_files() else { assert false }
+        let sigil_cache: str = fixture_cache_dir(home)
+        std.sys.Fs.make_dir_all(sigil_cache)?
+        let victim_dir: str = std.path.join(home, "victim2")
+        std.sys.Fs.make_dir_all(victim_dir)?
+        let victim: str = std.path.join(victim_dir, gif_cache_file_name("cats"))
+        std.sys.write_text(victim, "victim-bytes")?
+        gif_set_mode(victim, 416u32)?
+        gif_set_ns(victim, 123456789i64)?
+        std.sys.Fs.symlink(victim_dir, std.path.join(sigil_cache, "gifs"))?
+        assert files.cached_gif("cats") == .None
+        assert files.cached_clip(gif_item("cats")) == .None
+        assert !files.enforce_budget(0u64)
+        assert files.store_gif(gif_item("dogs"), std.bytes.of_str("GIF89a-bytes"), 1048576u64) == .None
+        assert std.sys.Fs.read_text(victim)? == "victim-bytes"
+        assert gif_mode_of(victim)? == 416u64
+        assert gif_ns_of(victim)? == 123456789i64
+        assert !std.sys.Fs.exists(std.path.join(victim_dir, gif_cache_file_name("dogs")))?
+    }
+}

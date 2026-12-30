@@ -1,0 +1,145 @@
+namespace runtime
+// Seeded D8 privacy properties (streamer_props / effects paste):
+// fake Clipboard/Capture layers only; existing examples pin single
+// cases, these pin the same invariants for generated inputs.
+
+priv struct PrivacyCapSeen {
+    pub revision: u64 = 0
+    pub clip: Option<sigil_core.launcher.Clip> = .None
+    pub reads: u64 = 0
+    pub bump_on_read: bool = false
+}
+priv layer PrivacyFakeCapture(move box: std.sync.Shared<std.sync.Mutex<PrivacyCapSeen>>): sigil_host.Capture {
+    fn revision() -> u64 { std.sync.Shared.with_mutex<PrivacyCapSeen, u64>(box, |mut s: PrivacyCapSeen| s.revision) }
+    fn frontmost_bundle() -> str { "" }
+    fn read(_revision: u64) -> Option<sigil_core.launcher.Clip> {
+        std.sync.Shared.with_mutex<PrivacyCapSeen, Option<sigil_core.launcher.Clip>>(box, |mut s: PrivacyCapSeen| {
+            s.reads += 1u64
+            if s.bump_on_read { s.revision = 8u64 }
+            s.clip.clone()
+        })
+    }
+}
+priv fn priv_cap_set(box: std.sync.Shared<std.sync.Mutex<PrivacyCapSeen>>, revision: u64, move clip: Option<sigil_core.launcher.Clip>, bump: bool) {
+    let _done: bool = std.sync.Shared.with_mutex<PrivacyCapSeen, bool>(box, |mut s: PrivacyCapSeen| { s.revision = revision; s.clip = clip; s.bump_on_read = bump; true })
+}
+priv fn priv_cap_reads(box: std.sync.Shared<std.sync.Mutex<PrivacyCapSeen>>) -> u64 {
+    std.sync.Shared.with_mutex<PrivacyCapSeen, u64>(box, |mut s: PrivacyCapSeen| s.reads)
+}
+
+test "property: paste ticket fires only when focus revision and trust unchanged" (seed: u64, mut t: std.Tape) {
+    let kind: u64 = t.pick(6u64)
+    let (box, layer_box) = clipx_setup()
+    defer std.sync.Shared.release_mutex(move box)
+    provide { FakeClipboardExec(move layer_box) } {
+        let s: Panel = Panel.new()
+        s.clipboard_capture_target()
+        assert s.clipboard_paste(sigil_core.launcher.Clip { text: .Some("hi") }, 1000u64) == .Posted { revision: 77u64 }
+        assert s.clipboard_paste_fire(60000999u64) == false && s.paste_ticket.is_some() && clipx_snapshot(box).post_calls == 0u64
+        if kind == 1u64 { clipx_set_frontmost(box, 9999i32) }
+        else if kind == 2u64 { clipx_set_change(box, 78u64) }
+        else if kind == 3u64 { clipx_set_trusted(box, false) }
+        else if kind == 4u64 {
+            clipx_set_frontmost(box, 5555i32)
+            s.clipboard_capture_target()
+            assert s.paste_ticket.is_none()
+        } else if kind == 5u64 {
+            assert s.clipboard_copy(sigil_core.launcher.Clip { text: .Some("newer") }) == .Copied { revision: 77u64 }
+            assert s.paste_ticket.is_none()
+        }
+        let fired: bool = s.clipboard_paste_fire(60001000u64)
+        let seen = clipx_snapshot(box)
+        if kind == 0u64 {
+            assert fired && seen.post_calls == 1u64 && seen.post_pid == 4242i32 && seen.post_revision == 77u64
+            assert s.clipboard_paste_fire(60001000u64) == false && clipx_snapshot(box).post_calls == 1u64
+        } else {
+            assert fired == false && seen.post_calls == 0u64 && s.paste_ticket.is_none()
+            assert s.clipboard_paste_fire(60001000u64) == false && clipx_snapshot(box).post_calls == 0u64
+        }
+    }
+}
+
+test "property: concealed capture refused unless exact revision ordinary clip" (seed: u64, mut t: std.Tape) {
+    let kind: u64 = t.pick(5u64)
+    let box: std.sync.Shared<std.sync.Mutex<PrivacyCapSeen>> = std.sync.Shared.new_mutex<PrivacyCapSeen>(PrivacyCapSeen {})
+    let layer_box = box.share()
+    defer std.sync.Shared.release_mutex(move box)
+    provide { PrivacyFakeCapture(move layer_box) } {
+        let clip: sigil_core.launcher.Clip = sigil_core.launcher.Clip {
+            text: .Some("ordinary")
+            custom: [("com.compuserve.gif", [71u8, 73u8, 70u8])]
+            source_app: .Some("com.wrong.app")
+            concealed: kind == 1u64
+        }
+        if kind == 3u64 {
+            priv_cap_set(box, 7u64, .Some(clip), false)
+            assert sigil_host.capture_snapshot(0u64, .Some("com.example.app")).is_none() && priv_cap_reads(box) == 0u64
+            return
+        }
+        priv_cap_set(box, if kind == 4u64 { 8u64 } else { 7u64 }, .Some(clip), kind == 2u64)
+        let got: Option<sigil_core.launcher.Clip> = sigil_host.capture_snapshot(7u64, .Some("com.example.app"))
+        if kind == 0u64 {
+            match got {
+                .Some(g) => assert g.text == .Some("ordinary") && !g.concealed && g.source_app == .Some("com.example.app") && g.custom.is_empty()
+                .None => assert false
+            }
+        } else {
+            assert got.is_none()
+        }
+        assert priv_cap_reads(box) == 1u64
+    }
+}
+
+test "property: streamer masks sensitive projections and secure rows hide every scalar" (seed: u64, mut t: std.Tape) {
+    let sensitive: bool = t.bool()
+    let streamer: bool = t.bool()
+    let revealed: bool = t.bool()
+    let labels: Vec<str> = ["Text", "Key", "Password"]
+    let label: str = labels[t.pick(3u64)].clone()
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Item {
+        id: sigil_core.launcher.ItemRef.new("passwords", "main")
+        title: "VaultTitle"
+        sensitive: if sensitive { .Some(label.clone()) } else { .None }
+        icon: .File("secret.png")
+        actions: sigil_core.launcher.Actions.new(sigil_core.launcher.Action.new("Copy", .Effect(.Hud("copied"))))
+    }
+    let shown_title: str = sigil_core.launcher.display_title(item, streamer)
+    if streamer && sensitive {
+        assert shown_title == "$label \u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}" && !shown_title.contains("VaultTitle")
+        assert sigil_core.launcher.display_icon(item, streamer) == .Symbol("private")
+    } else {
+        assert shown_title == "VaultTitle" && sigil_core.launcher.display_icon(item, streamer) == .File("secret.png")
+    }
+    assert sigil_core.launcher.display_sensitive_hud("PrivateResult", "MaskedResult", streamer) == if streamer { "MaskedResult" } else { "PrivateResult" }
+    let rec: sigil_core.launcher.Recording = sigil_core.launcher.recording(sigil_core.launcher.Hit.new(item), .Effect(.Hud("copied")), .Some("bank"), streamer)
+    if sensitive { assert rec == .Skip } else if streamer { assert rec == .Global } else { assert rec == .Affinity("bank") }
+    let detail: sigil_core.launcher.Detail = sigil_core.launcher.Detail {
+        markdown: "secret body"
+        metadata: [
+            sigil_core.launcher.Metadata { key: "Time", value: "Yesterday", sensitive: false },
+            sigil_core.launcher.Metadata { key: "Filename", value: "private-name.png", sensitive: true },
+        ]
+    }
+    let view: DetailView = detail_view(detail, DetailMask { streamer: streamer, revealed: revealed })
+    let masked: bool = streamer && !revealed
+    assert view.hidden == masked && view.markdown == if masked { "Hidden in streamer mode" } else { "secret body" }
+    assert view.metadata.len() == 2u64 && view.metadata[0].value == "Yesterday" && view.metadata[1].key == "Filename"
+    assert view.metadata[1].value == if masked { "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}" } else { "private-name.png" }
+    let pool: Vec<str> = ["a", "\u{e9}", "\u{1F986}", "b", " "]
+    let text: str = ""
+    let n: u64 = t.pick(11u64)
+    for _i in 0..n { text.push(pool[t.pick(5u64)].clone()) }
+    let widths: Vec<f32> = [120.0, 420.0, 720.0]
+    let rows: Vec<EditorRow> = query_rows(text, widths[t.pick(3u64)], true)
+    assert !rows.is_empty()
+    let bullets: u64 = 0u64
+    let prev_end: u64 = 0u64
+    for i in 0..rows.len() {
+        let row: EditorRow = rows[i]
+        let shown: str = editor_row_shown(text, row, true)
+        assert row.start == prev_end && shown == mask_text(row.end - row.start) && !shown.contains("a")
+        bullets += row.end - row.start
+        prev_end = row.end
+    }
+    assert bullets == scalar_count(text) && prev_end == scalar_count(text)
+}

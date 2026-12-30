@@ -179,7 +179,7 @@ codesign --verify --deep --strict "$OUT/mac/Sigil.app"   # macOS
 ## Identity and trust
 
 The version comes from `BUILD_VERSION` in
-`shell/build_identity.blood` (development default `0.6.0`),
+`app/build_identity.blood` (development default `0.6.0`),
 overridden by `SIGIL_VERSION` through
 `scripts/release-identity.py`. The fixed Ed25519 public key is
 the 32 bytes in `packaging/release-key.bin`. Update

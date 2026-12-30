@@ -1,0 +1,111 @@
+namespace runtime
+
+// Relaunch after a successful self-update install, mirroring Rune
+// shell/src/update/linux.rs relaunch_after_exit and macos.rs
+// relaunch_after_exit. The caller passes an already canonical,
+// validated installed root (only called after a successful install
+// in release builds). No shell interpolation anywhere: the wait
+// scripts are constants and pid/target travel as positional argv
+// ("$1"/"$2"), never spliced into script text. Both scripts carry
+// the sigil-update-relaunch marker so the new process stays quiet
+// (see main.blood); on Linux the marker is the exe's sole argument.
+
+priv const RELAUNCH_WAIT_LINUX: str = "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec \"$2\" sigil-update-relaunch"
+priv const RELAUNCH_WAIT_MACOS: str = "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open \"$2\" --args sigil-update-relaunch"
+priv const RELAUNCH_SERVICE: str = "sigil.service"
+priv const RELAUNCH_QUERY_TIMEOUT_NS: u64 = 5000000000u64
+
+// Exact MainPID text from `systemctl --user show`, captured (never
+// Null: the value is the whole point) with a bounded budget. Any
+// spawn failure, nonzero exit, or empty output is None (unmanaged).
+priv fn relaunch_service_main_pid() -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.Command { program: "systemctl", args: ["--user", "show", "-p", "MainPID", "--value", RELAUNCH_SERVICE.clone()], cwd: "", stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Null, timeout_ns: RELAUNCH_QUERY_TIMEOUT_NS }
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return .None }
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) {
+        return .None
+    }
+    let text: str = out.stdout.trim()
+    if text.is_empty() {
+        .None
+    } else {
+        .Some(text)
+    }
+}
+
+priv fn relaunch_restart_service() -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.Command { program: "systemctl", args: ["--user", "--no-block", "restart", RELAUNCH_SERVICE.clone()], cwd: "", stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, timeout_ns: RELAUNCH_QUERY_TIMEOUT_NS }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => out.status == (std.sys.Exit.Code { code: 0u8 }),
+        .Err(_) => false,
+    }
+}
+
+// One detached spawn of the constant waiter (own session via
+// detached; that already implies process-group leadership, so no
+// separate own_group). No retry: a missing /bin/sh cannot be fixed
+// by exec'ing it again. On detach failure the child is aborted,
+// never closed: close would wait on a waiter that is itself
+// waiting for this process to exit.
+priv fn relaunch_spawn_waiter(script: str, pid: u32, target: str) -> bool needs { std.sys.Process } {
+    let pid_text: str = "${pid}"
+    let cmd: std.sys.Command = std.sys.Command { program: "/bin/sh", args: ["-c", script.clone(), "sh", pid_text.clone(), target.clone()], cwd: "", stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, timeout_ns: 0u64 }
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: false, reset_sigpipe: true, detached: true }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, options)
+    match spawned {
+        .Ok(child) => match std.sys.IoChild.detach(move child) {
+            .Ok(_) => true,
+            .Err(std.sys.IoDetachError { child: kept, .. }) => {
+                std.sys.IoChild.abort(move kept)
+                false
+            }
+        }
+        .Err(_) => false,
+    }
+}
+
+// Linux: only an exact MainPID match takes the managed restart, and
+// a failed managed restart is final (never falls through to the
+// manual waiter, which would double-launch beside systemd).
+priv fn relaunch_linux(pid: u32, exe: str) -> Result<(), str> needs { std.sys.Process } {
+    let pid_text: str = "${pid}"
+    match relaunch_service_main_pid() {
+        .Some(text) if text == pid_text => {
+            if relaunch_restart_service() {
+                return .Ok(())
+            }
+            return .Err("sigil.service restart failed")
+        }
+        _ => {}
+    }
+    if relaunch_spawn_waiter(RELAUNCH_WAIT_LINUX, pid, exe) {
+        .Ok(())
+    } else {
+        .Err("relaunch spawn failed")
+    }
+}
+
+priv fn relaunch_macos(pid: u32, bundle: str) -> Result<(), str> needs { std.sys.Process } {
+    if relaunch_spawn_waiter(RELAUNCH_WAIT_MACOS, pid, bundle) {
+        .Ok(())
+    } else {
+        .Err("relaunch spawn failed")
+    }
+}
+
+/// Relaunch the just-installed Sigil after this process exits.
+/// `root` is the already canonical, validated installed root: on
+/// Linux the new executable is root/current/sigil (or, when this
+/// process is sigil.service's MainPID exactly, a managed
+/// `systemctl --user restart` and no manual spawn at all); on
+/// macOS it is the .app bundle, opened quietly via the constant
+/// wait script's `--args sigil-update-relaunch` marker.
+pub fn relaunch_update(root: str) -> Result<(), str> needs { std.sys.Process } {
+    let pid: u32 = std.os.current_pid()
+    if std.os.linux() {
+        relaunch_linux(pid, std.path.join(std.path.join(root, "current"), "sigil"))
+    } else if std.os.macos() {
+        relaunch_macos(pid, root)
+    } else {
+        .Err("unsupported platform")
+    }
+}
