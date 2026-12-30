@@ -1,0 +1,67 @@
+namespace sigil
+
+// Linux listening ports for process rows, mirroring listening() in
+// plugins/processes/src/ports.rs: inode -> port from /proc/net/tcp
+// and /proc/net/tcp6, then each row's /proc/<pid>/fd socket links.
+// This file signals nothing, draws no UI, and reads no process
+// table; the caller supplies the rows.
+
+priv fn linux_listeners() -> Map<u64, u16> needs { std.sys.Fs } {
+    let listeners: Map<u64, u16> = Map.new()
+    let paths: Vec<str> = ["/proc/net/tcp", "/proc/net/tcp6"]
+    for path in paths {
+        let table: Option<str> = try std.sys.Fs.read_text(path)
+        let .Some(text) = table else { continue }
+        for line in text.lines() {
+            let .Some((inode, port)) = sigil_processes.parse_listener(line) else { continue }
+            listeners.insert(inode, port)
+        }
+    }
+    listeners
+}
+
+priv fn linux_row_ports(pid: u32, listeners: Map<u64, u16>) -> Vec<u16> needs { std.sys.Fs } {
+    let found: Vec<u16> = []
+    if pid == 0u32 {
+        return found
+    }
+    let fd_dir: str = "/proc/${pid}/fd"
+    let listed: Option<Vec<std.sys.DirEntry>> = match try std.sys.Fs.list(fd_dir) {
+        .Ok(entries) => .Some(entries)
+        .Err(_) => .None
+    }
+    let .Some(entries) = listed else { return found }
+    for entry in entries {
+        let path: str = std.path.join(fd_dir, entry.name)
+        let target: Option<str> = match try std.sys.Fs.read_link(path) {
+            .Ok(link) => .Some(link)
+            .Err(_) => .None
+        }
+        let .Some(link) = target else { continue }
+        let .Some(inode) = sigil_processes.socket_inode(link) else { continue }
+        if listeners.lookup(inode) is .Some(port) {
+            found.push(port)
+        }
+    }
+    found
+}
+
+/// Fills each row's ports from the Linux /proc tables, replacing any
+/// ports the row already had (as scan.rs assigns listening()).
+/// Missing tables, pid, or fd dirs leave the row with no ports.
+/// Ports keep fd-listing order and are neither sorted nor deduped
+/// here; order_rows owns that.
+///
+/// Tables are read with Fs.read_text: verified offline in the std
+/// source (std/sys/fs/os.blood in the std pack), SystemFs.read_text
+/// goes through os.read_file -> read_to_end, which treats the fstat
+/// size (0 for /proc, per regular_file_prealloc) as a prealloc hint
+/// only and loops read_from_fd until a zero read (EOF). No
+/// size-based read is used, so zero-size procfs files are safe.
+priv fn linux_process_ports(mut rows: Vec<sigil_processes.Row>) needs { std.sys.Fs } {
+    let listeners: Map<u64, u16> = linux_listeners()
+    for i in 0..rows.len() {
+        let pid: u32 = rows[i].pid
+        rows[i].ports = linux_row_ports(pid, listeners)
+    }
+}
