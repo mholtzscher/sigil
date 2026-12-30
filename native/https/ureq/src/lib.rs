@@ -1,0 +1,295 @@
+//! Thin HTTPS-only transport for Blood over `ureq` + rustls.
+//!
+//! Codes: `0` success (any HTTP status, body within caller's buffer),
+//! `1` invalid request, `2` invalid auth, `3` transport, `4` oversize.
+//! `status`/`rate` (bit0 Retry-After present, bit1 remaining=`0`) are set
+//! before the body read, so they survive read failures; on non-zero codes
+//! `len` is `0` and the body buffer is untouched. Auth: only
+//! `Authorization` or `x-amz-sso_bearer_token` (sensitive), never with
+//! redirects.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Duration;
+use ureq::http::{HeaderValue, Request, Response, Uri};
+
+const MAX_BODY: usize = 25 * 1024 * 1024;
+const MAX_TIMEOUT_SECS: u64 = 600;
+const MAX_REDIRECTS: u32 = 10;
+const OK: i32 = 0;
+const INVALID: i32 = 1;
+const INVALID_AUTH: i32 = 2;
+const TRANSPORT: i32 = 3;
+const OVERSIZE: i32 = 4;
+
+#[derive(Clone, Copy)]
+struct Inputs<'a> {
+    method: u32,
+    url: &'a [u8],
+    user_agent: &'a [u8],
+    auth_name: &'a [u8],
+    auth_value: &'a [u8],
+    payload: &'a [u8],
+    timeout_secs: u64,
+    redirects: u32,
+    cap: usize,
+}
+
+struct Outcome {
+    code: i32,
+    status: u32,
+    rate: u32,
+    body: Vec<u8>,
+}
+
+impl Outcome {
+    fn fail(code: i32) -> Self {
+        Self {
+            code,
+            status: 0,
+            rate: 0,
+            body: Vec::new(),
+        }
+    }
+}
+
+fn parse_auth(name_b: &[u8], value_b: &[u8]) -> Result<Option<(&'static str, HeaderValue)>, i32> {
+    let name = std::str::from_utf8(name_b).map_err(|_| INVALID_AUTH)?;
+    let value = std::str::from_utf8(value_b).map_err(|_| INVALID_AUTH)?;
+    if name.is_empty() && value.is_empty() {
+        return Ok(None);
+    }
+    if name.is_empty() || value.is_empty() {
+        return Err(INVALID_AUTH);
+    }
+    let canonical = if name.eq_ignore_ascii_case("authorization") {
+        "Authorization"
+    } else if name.eq_ignore_ascii_case("x-amz-sso_bearer_token") {
+        "x-amz-sso_bearer_token"
+    } else {
+        return Err(INVALID_AUTH);
+    };
+    let mut value = HeaderValue::from_str(value).map_err(|_| INVALID_AUTH)?;
+    value.set_sensitive(true);
+    Ok(Some((canonical, value)))
+}
+
+impl Inputs<'_> {
+    fn prepare(self) -> Result<Request<String>, i32> {
+        if self.cap > MAX_BODY
+            || self.timeout_secs == 0
+            || self.timeout_secs > MAX_TIMEOUT_SECS
+            || self.redirects > MAX_REDIRECTS
+        {
+            return Err(INVALID);
+        }
+        let payload_text = match self.method {
+            0 if self.payload.is_empty() => "",
+            1 => {
+                let text = std::str::from_utf8(self.payload).map_err(|_| INVALID)?;
+                if text.is_empty() {
+                    return Err(INVALID);
+                }
+                text
+            }
+            _ => return Err(INVALID),
+        };
+        let url = std::str::from_utf8(self.url).map_err(|_| INVALID)?;
+        let uri: Uri = url.parse().map_err(|_| INVALID)?;
+        let authority = uri.authority().ok_or(INVALID)?;
+        let authority_str = authority.as_str();
+        // Uri accepts out-of-range port text; Authority::port is then None.
+        let has_port = match authority_str.strip_prefix('[').and_then(|s| s.find(']')) {
+            Some(end) => authority_str[end + 2..].starts_with(':'),
+            None => !authority_str.starts_with('[') && authority_str.contains(':'),
+        };
+        if !uri
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+            || url.contains('#')
+            || authority_str.contains('@')
+            || authority.host().is_empty()
+            || (has_port && authority.port().is_none())
+        {
+            return Err(INVALID);
+        }
+        let ua_text = std::str::from_utf8(self.user_agent).map_err(|_| INVALID)?;
+        if ua_text.is_empty() {
+            return Err(INVALID);
+        }
+        let user_agent = HeaderValue::from_str(ua_text).map_err(|_| INVALID)?;
+        let auth = parse_auth(self.auth_name, self.auth_value)?;
+        if auth.is_some() && self.redirects > 0 {
+            return Err(INVALID);
+        }
+        let mut builder = if self.method == 0 {
+            Request::get(uri)
+        } else {
+            Request::post(uri)
+        }
+        .header("User-Agent", user_agent);
+        if let Some((name, value)) = auth {
+            builder = builder.header(name, value);
+        }
+        if self.method == 1 {
+            builder = builder.header("Content-Type", "application/json");
+        }
+        builder.body(payload_text.to_owned()).map_err(|_| INVALID)
+    }
+
+    fn execute<F>(self, send: F) -> Outcome
+    where
+        F: FnOnce(Request<String>) -> Result<Response<ureq::Body>, ureq::Error>,
+    {
+        let request = match self.prepare() {
+            Ok(request) => request,
+            Err(code) => return Outcome::fail(code),
+        };
+        let Ok(mut response) = send(request) else {
+            return Outcome::fail(TRANSPORT);
+        };
+        let status = u32::from(response.status().as_u16());
+        let headers = response.headers();
+        let rate = u32::from(headers.contains_key("retry-after"))
+            | (u32::from(
+                headers
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|v| v == "0"),
+            ) << 1);
+        // One byte past the cap separates "exactly cap" from "over cap".
+        let read = response
+            .body_mut()
+            .with_config()
+            .limit(self.cap as u64 + 1)
+            .read_to_vec();
+        let (code, body) = match read {
+            Ok(bytes) if bytes.len() <= self.cap => (OK, bytes),
+            Ok(_) | Err(ureq::Error::BodyExceedsLimit(_)) => (OVERSIZE, Vec::new()),
+            Err(_) => (TRANSPORT, Vec::new()),
+        };
+        Outcome {
+            code,
+            status,
+            rate,
+            body,
+        }
+    }
+}
+/// # Safety
+/// `ptr` must be readable for `len` bytes for the returned lifetime, or
+/// null iff `len == 0`; `len` must not exceed `isize::MAX`.
+unsafe fn slice_or_empty<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    if ptr.is_null() || len > isize::MAX as usize {
+        return None;
+    }
+    // SAFETY: caller contract above; null/oversize rejected before this.
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// # Safety
+/// Like `slice_or_empty`, but writable and exclusively borrowed for 'a.
+unsafe fn slice_mut_or_empty<'a>(ptr: *mut u8, len: usize) -> Option<&'a mut [u8]> {
+    if len == 0 {
+        return Some(&mut []);
+    }
+    if ptr.is_null() || len > isize::MAX as usize {
+        return None;
+    }
+    // SAFETY: caller contract above; null/oversize rejected before this.
+    Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+}
+
+/// One HTTPS request; see crate docs for codes and outputs.
+///
+/// # Safety
+/// Each input pointer must be valid for reads of its length for the call,
+/// or null exactly when its length is 0 (lengths ≤ `isize::MAX`); `body`
+/// must be valid for writes of `body_len` bytes (or null iff 0) and
+/// `status`/`len`/`rate` for one write each. The Blood `[u8]` crossing
+/// provides this; null/malformed/oversize inputs are rejected here.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn sigil_https_request(
+    method: u32,
+    url: *const u8,
+    url_len: usize,
+    user_agent: *const u8,
+    user_agent_len: usize,
+    auth_name: *const u8,
+    auth_name_len: usize,
+    auth_value: *const u8,
+    auth_value_len: usize,
+    payload: *const u8,
+    payload_len: usize,
+    timeout_secs: u64,
+    redirects: u32,
+    status: *mut u32,
+    body: *mut u8,
+    body_len: usize,
+    len: *mut u64,
+    rate: *mut u32,
+) -> i32 {
+    let run = || -> i32 {
+        // SAFETY: Blood caller upholds this fn's contract.
+        unsafe {
+            if status.is_null() || len.is_null() || rate.is_null() {
+                return INVALID;
+            }
+            *status = 0;
+            *len = 0;
+            *rate = 0;
+            let (
+                Some(url),
+                Some(user_agent),
+                Some(auth_name),
+                Some(auth_value),
+                Some(payload),
+                Some(body_out),
+            ) = (
+                slice_or_empty(url, url_len),
+                slice_or_empty(user_agent, user_agent_len),
+                slice_or_empty(auth_name, auth_name_len),
+                slice_or_empty(auth_value, auth_value_len),
+                slice_or_empty(payload, payload_len),
+                slice_mut_or_empty(body, body_len),
+            )
+            else {
+                return INVALID;
+            };
+            let inputs = Inputs {
+                method,
+                url,
+                user_agent,
+                auth_name,
+                auth_value,
+                payload,
+                timeout_secs,
+                redirects,
+                cap: body_out.len(),
+            };
+            let agent = ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(inputs.timeout_secs)))
+                .https_only(true)
+                .http_status_as_error(false)
+                .max_redirects(inputs.redirects)
+                .max_redirects_will_error(false)
+                .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+                .build()
+                .new_agent();
+            let outcome = inputs.execute(|request| agent.run(request));
+            *status = outcome.status;
+            *rate = outcome.rate;
+            if outcome.code == OK {
+                body_out[..outcome.body.len()].copy_from_slice(&outcome.body);
+                *len = outcome.body.len() as u64;
+            }
+            outcome.code
+        }
+    };
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or(TRANSPORT)
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,127 @@
+namespace sigil_https
+
+/// Largest response body a caller may offer (25 MiB), matching the
+/// native transport. A larger limit is refused before any allocation
+/// or request.
+pub const MAX_BODY: u64 = 26214400u64
+
+/// One sensitive auth header. The native transport accepts only
+/// `Authorization` and `x-amz-sso_bearer_token` (any case) and sends
+/// the value as a sensitive header, never with redirects. The value is
+/// redacted in `Show`/`dbg` output.
+pub struct Auth {
+    pub name: str
+    pub value: std.Redacted<str>
+}
+
+/// A completed response. Any HTTP status is a completed response;
+/// `rate` bit 0 is `Retry-After` present, bit 1 is
+/// `X-RateLimit-Remaining` equal to `0`.
+@derive(Eq)
+pub struct Response {
+    pub status: u32
+    pub rate: u32
+    pub body: Vec<u8>
+}
+
+pub fn Response.retry_after(r: Response) -> bool {
+    r.rate & 1u32 == 1u32
+}
+
+pub fn Response.quota_exhausted(r: Response) -> bool {
+    r.rate & 2u32 == 2u32
+}
+
+/// Why a request did not complete. `Transport` and `Oversize` keep
+/// the response `status` and `rate` flags when the failure happened
+/// after headers arrived (body read failure or an over-limit body);
+/// both are zero when no response arrived.
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidRequest
+    InvalidAuth
+    Transport { status: u32, rate: u32 }
+    Oversize { status: u32, rate: u32 }
+}
+
+/// Transport-level result: the native code (0 ok, 1 invalid request,
+/// 2 invalid auth, 3 transport, 4 oversize) with its status, rate
+/// flags and, on code 0 only, the body bytes truncated to the actual
+/// response length.
+@derive(Eq)
+pub struct Raw {
+    pub code: i32
+    pub status: u32
+    pub rate: u32
+    pub body: Vec<u8>
+}
+
+/// One HTTPS request per call, no retries. Providers fake this service
+/// in tests; production provides `Transport.Live`.
+pub service Transport {
+    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> Raw;
+}
+
+/// The native `sigil_https_request` binding (HTTPS only, one request).
+pub shareable extern service Native {
+    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, mut status: u32, mut body: [u8], mut len: u64, mut rate: u32) -> i32 = "sigil_https_request";
+}
+
+pub layer Transport.Live: Transport needs { Native } {
+    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> Raw {
+        if body_limit > MAX_BODY {
+            return Raw { code: 1, status: 0, rate: 0, body: [] }
+        }
+        let status: u32 = 0
+        let len: u64 = 0
+        let rate: u32 = 0
+        let body = Vec.filled<u8>(body_limit, 0)
+        let rc = Native.request(method, url, user_agent, auth_name, auth_value, payload, timeout_secs, redirects, mut status, mut body, mut len, mut rate)
+        if rc == 0 && len <= body_limit {
+            body.truncate(len)
+            Raw { code: rc, status: status, rate: rate, body: body }
+        } else if rc == 0 {
+            Raw { code: 3, status: status, rate: rate, body: [] }
+        } else {
+            Raw { code: rc, status: status, rate: rate, body: [] }
+        }
+    }
+}
+
+priv fn auth_bytes(auth: Option<Auth>) -> (Vec<u8>, Vec<u8>) {
+    match auth {
+        .Some(a) => (std.bytes.of_str(a.name), std.bytes.of_str(std.Redacted.expose(a.value))),
+        .None => ([], []),
+    }
+}
+
+priv fn run(method: u32, url: str, user_agent: str, auth: Option<Auth>, payload: str, timeout_secs: u64, redirects: u32, body_limit: u64) -> Result<Response, Error> needs { Transport } {
+    if body_limit > MAX_BODY {
+        return .Err(.InvalidRequest)
+    }
+    let (auth_name, auth_value) = auth_bytes(auth)
+    let raw = Transport.request(method, std.bytes.of_str(url), std.bytes.of_str(user_agent), auth_name, auth_value, std.bytes.of_str(payload), timeout_secs, redirects, body_limit)
+    if raw.code == 0 {
+        .Ok(Response { status: raw.status, rate: raw.rate, body: raw.body })
+    } else if raw.code == 1 {
+        .Err(.InvalidRequest)
+    } else if raw.code == 2 {
+        .Err(.InvalidAuth)
+    } else if raw.code == 4 {
+        .Err(.Oversize { status: raw.status, rate: raw.rate })
+    } else {
+        .Err(.Transport { status: raw.status, rate: raw.rate })
+    }
+}
+
+/// One HTTPS GET with no body. `auth`, when present, is sent as a
+/// sensitive header and forbids redirects in the native transport.
+pub fn get(url: str, user_agent: str, auth: Option<Auth>, timeout_secs: u64, redirects: u32, body_limit: u64) -> Result<Response, Error> needs { Transport } {
+    run(0, url, user_agent, auth, "", timeout_secs, redirects, body_limit)
+}
+
+/// One HTTPS POST with a JSON body (`Content-Type: application/json`
+/// is set by the native transport); an empty payload is refused there.
+pub fn post_json(url: str, user_agent: str, auth: Option<Auth>, payload: str, timeout_secs: u64, redirects: u32, body_limit: u64) -> Result<Response, Error> needs { Transport } {
+    run(1, url, user_agent, auth, payload, timeout_secs, redirects, body_limit)
+}
