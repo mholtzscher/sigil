@@ -16,6 +16,20 @@ priv fn write_text_file(path: str, text: str) needs { std.sys.Fs } {
     let _written: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, std.bytes.of_str(text))
 }
 
+priv fn next_request(requests: std.sync.Channel<WorkerRequest>) -> Option<WorkerRequest> {
+    match try requests.recv() {
+        .Ok(req) => .Some(move req)
+        .Err(_) => .None
+    }
+}
+
+priv fn requests_empty(requests: std.sync.Channel<WorkerRequest>) -> bool {
+    match requests.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => true
+        _ => false
+    }
+}
+
 priv fn registration_of(spec: str) -> MacRegistration {
     match Shortcut.parse(spec) {
         .Some(s) => match s.mac_registration() {
@@ -112,7 +126,16 @@ test "gated external reload on reopen and reconcile failure reaches Settings" {
         let (lc0, _sc0, _q0, login_next0) = drain_desktop_requests(mut panel, mut r, sink, login)
         login = login_next0
         assert lc0
-        assert panel.expected_replies == 1u64
+        assert panel.expected_replies == 2u64
+        match next_request(requests) {
+            .Some(.SetApps { enabled: apps_on }) => assert apps_on
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetGithub { enabled: github_on }) => assert github_on
+            _ => assert false
+        }
+        assert requests_empty(requests)
         assert panel.bindings.main_spec() == .Some("alt+space")
 
         // External edit, close, reopen: reload picks it up.
@@ -887,4 +910,103 @@ test "successful chip writes never arm dismissal and only cut clears the query" 
     assert s.query_mode() == .Bar
     assert expire_hud(mut s, 5_000_000_000)
     assert s.launcher.visible()
+}
+
+test "rapid GitHub enable then disable before ack cannot resurrect the session" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let .Some(host) = nav_host(mut reg, "github") else { assert false; return }
+        let replaced: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.replace(mut reg, sigil_github.manifest(), true) {
+            .Ok(h) => h
+            .Err(_) => .None
+        }
+        let .Some(host2) = replaced else { assert false; return }
+
+        // Boot-pending shape: enable sent, no session yet, then a
+        // disable lands before the first ack. The pending leg
+        // forces the disable send, and the superseded enable ack
+        // must not resurrect the session.
+        request_github(mut panel, mut r, sink, true)
+        assert panel.expected_replies == 1u64
+        assert panel.github_pending == 1u64
+        request_github(mut panel, mut r, sink, false)
+        assert panel.expected_replies == 2u64
+        assert panel.github_pending == 2u64
+        let changed1: bool = apply_github_ack(mut panel, mut r, .Some(host2.clone()), false)
+        assert !changed1
+        assert panel.expected_replies == 1u64
+        assert panel.github_pending == 1u64
+        assert panel.github.is_none()
+        let changed2: bool = apply_github_ack(mut panel, mut r, .None, false)
+        assert !changed2
+        assert panel.expected_replies == 0u64
+        assert panel.github_pending == 0u64
+        assert panel.github.is_none()
+        match next_request(requests) {
+            .Some(.SetGithub { enabled: on1 }) => assert on1
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetGithub { enabled: on2 }) => assert !on2
+            _ => assert false
+        }
+        assert requests_empty(requests)
+
+        // Live-session shape: a disable clears the session and pops
+        // its frame immediately (root refresh preserved); a rapid
+        // re-enable is forced by the pending leg, and its ack
+        // applies only as the last receipt with the exact new host.
+        let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+        panel.github = .Some(GitHubSession { host: host.clone() })
+        assert open_github(mut panel, "repos", "")
+        assert panel.frames.len() == 1u64
+        request_github(mut panel, mut r, sink, true)
+        assert panel.expected_replies == 0u64
+        assert panel.github_pending == 0u64
+        assert requests_empty(requests)
+        request_github(mut panel, mut r, sink, false)
+        assert panel.expected_replies == 1u64
+        assert panel.github_pending == 1u64
+        assert panel.github.is_none()
+        assert panel.frames.is_empty()
+        assert panel.pending.is_some()
+        request_github(mut panel, mut r, sink, true)
+        assert panel.expected_replies == 2u64
+        assert panel.github_pending == 2u64
+        let changed3: bool = apply_github_ack(mut panel, mut r, .None, false)
+        assert !changed3
+        assert panel.expected_replies == 1u64
+        assert panel.github_pending == 1u64
+        assert panel.github.is_none()
+        assert panel.pending.is_some()
+        let changed4: bool = apply_github_ack(mut panel, mut r, .Some(host2.clone()), false)
+        assert !changed4
+        assert panel.expected_replies == 0u64
+        assert panel.github_pending == 0u64
+        match panel.github {
+            .Some(sess) => assert sess.host == host2
+            .None => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetGithub { enabled: on3 }) => assert !on3
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetGithub { enabled: on4 }) => assert on4
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
 }

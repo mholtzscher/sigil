@@ -1,0 +1,244 @@
+namespace sigil
+
+// Same-batch proof through the production dispatch function:
+// the slot scene is seeded by a real Scene click on the leased
+// runner slot (as in pointer_selection_tests), then the actual
+// turn_dispatch_on used by launcher_turn is called with the
+// runner, panel, slot, message, and the single hint.
+
+priv fn batch_click_mid(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, id: ui.Id) {
+    let rect: ui.Rect = must_rect(w, id)
+    let x: f32 = rect.x + rect.w / 2.0
+    let y: f32 = rect.y + rect.h / 2.0
+    send_live(mut w, mut s, mut sh, ui.Input.Down { x: x, y: y })
+    send_live(mut w, mut s, mut sh, ui.Input.Up { x: x, y: y })
+}
+
+priv fn leased_click_mid(mut r: ui.app.Runner<WinId, Msg>, mut s: Panel, id: ui.Id) needs { ui.WindowHost } {
+    let .Some(ix) = r.find_slot(.Launcher) else { return }
+    let .Some(lw) = r.take_slot(ix) else { return }
+    defer r.restore_slot(ix, move lw)
+    let sh: ui.FakeShell = ui.FakeShell {}
+    batch_click_mid(mut lw.session.scene, mut s, mut sh, id)
+}
+
+priv fn batch_frame(s: Panel) -> (u64, u64) {
+    match s.active() {
+        .Some(f) => (f.id, f.form_epoch)
+        .None => (0u64, 0u64)
+    }
+}
+
+test "production dispatch query pre-click keyboard then click then Enter" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel = ml_panel(true)
+        handle(mut panel, .Edit("one\ntwo\nthree"))
+        handle(mut panel, .QueryEdit(.OpenEditor))
+        r.wake_now()
+        let (c0, _ch0) = launcher_turn(mut r, mut panel)
+        assert c0
+        assert r.is_open(.Launcher)
+        let .Some(ix) = r.find_slot(.Launcher) else { assert false; return }
+        let hint: Option<PointerHint> = .Some(pointer_capture_runner(panel, mut r))
+        let (fid, _epoch) = batch_frame(panel)
+        let rev: u64 = panel.query_rev
+        // Pre-click keyboard edit (Select to caret 12) through the
+        // production dispatch: recapture inside must re-stamp.
+        let sel = Msg.QueryEdit(.Change(MaskChange {
+            frame_id: fid, basis: .Some(rev), op: .Select, anchor: 12u64, caret: 12u64,
+        }))
+        let _p0: ui.app.TurnPump<Msg> = turn_dispatch_on(mut r, mut panel, .Some(ix), move sel, mut hint)
+        assert panel.query_mask_caret == 12u64
+        leased_click_mid(mut r, mut panel, query_editor_line_id(0u64))
+        let _p1: ui.app.TurnPump<Msg> = turn_dispatch_on(mut r, mut panel, .Some(ix), .QueryEdit(.Enter), mut hint)
+        assert panel.launcher.query() == "one\n\ntwo\nthree"
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "production dispatch form click then Enter inserts at click" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel = ml_form_panel("one\ntwo\nthree")
+        r.wake_now()
+        let (c0, _ch0) = launcher_turn(mut r, mut panel)
+        assert c0
+        assert r.is_open(.Launcher)
+        let .Some(ix) = r.find_slot(.Launcher) else { assert false; return }
+        let (fid, epoch) = batch_frame(panel)
+        let hint: Option<PointerHint> = .Some(pointer_capture_runner(panel, mut r))
+        leased_click_mid(mut r, mut panel, multiline_line_id(fid, 0u64, 1u64))
+        let _p1: ui.app.TurnPump<Msg> = turn_dispatch_on(mut r, mut panel, .Some(ix), .Form(fid, epoch, .Enter), mut hint)
+        assert form_value_of(panel, 0u64) == "one\ntwo\n\nthree"
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "production dispatch click then typing then Enter keeps typed caret" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel = ml_panel(true)
+        handle(mut panel, .Edit("one\ntwo\nthree"))
+        handle(mut panel, .QueryEdit(.OpenEditor))
+        r.wake_now()
+        let (c0, _ch0) = launcher_turn(mut r, mut panel)
+        assert c0
+        let .Some(ix) = r.find_slot(.Launcher) else { assert false; return }
+        let (fid, _epoch) = batch_frame(panel)
+        let hint: Option<PointerHint> = .Some(pointer_capture_runner(panel, mut r))
+        leased_click_mid(mut r, mut panel, query_editor_line_id(0u64))
+        let probe: ui.TextField = ui.TextField {}
+        let sel = probe.selection
+        sel.anchor = 3u64
+        sel.caret = 3u64
+        let fc = ui.FieldChange {
+            operation: .Type,
+            selection: sel,
+            text: "x",
+            basis: .Some(panel.query_rev),
+        }
+        let .Some(mc) = multiline_change(fid, 0u64, "one", false, fc) else { assert false; return }
+        let _p1: ui.app.TurnPump<Msg> = turn_dispatch_on(mut r, mut panel, .Some(ix), .QueryEdit(.Change(mc)), mut hint)
+        assert panel.launcher.query() == "onex\ntwo\nthree"
+        assert panel.query_mask_caret == 4u64
+        let _p2: ui.app.TurnPump<Msg> = turn_dispatch_on(mut r, mut panel, .Some(ix), .QueryEdit(.Enter), mut hint)
+        assert panel.launcher.query() == "onex\n\ntwo\nthree"
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "launcher_turn settings close and quit match runner lifecycle" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let (c0, _ch0) = launcher_turn(mut r, mut panel)
+        assert c0
+        assert r.is_open(.Launcher)
+        assert !r.is_open(.Settings)
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc0, _sc0, _q0, login0) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login0
+        assert panel.preferences is .Some(_)
+        r.wake_now()
+        let (c1, _ch1) = launcher_turn(mut r, mut panel)
+        assert c1
+        assert r.is_open(.Settings)
+        assert r.is_open(.Launcher)
+        assert r.send(mut panel, .Settings, .CloseSettings, live_on)
+        let (_lc1, _sc1, _q1, login1) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login1
+        assert panel.preferences is .None
+        r.wake_now()
+        let (c2, _ch2) = launcher_turn(mut r, mut panel)
+        assert c2
+        assert !r.is_open(.Settings)
+        assert r.is_open(.Launcher)
+        assert r.send(mut panel, .Launcher, .Quit, live_on)
+        let (c3, _ch3) = launcher_turn(mut r, mut panel)
+        assert !c3
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "production dispatch click then Poll then Enter inserts at click" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel = ml_panel(true)
+        handle(mut panel, .Edit("one\ntwo\nthree"))
+        handle(mut panel, .QueryEdit(.OpenEditor))
+        r.wake_now()
+        let (c0, _ch0) = launcher_turn(mut r, mut panel)
+        assert c0
+        let .Some(ix) = r.find_slot(.Launcher) else { assert false; return }
+        let hint: Option<PointerHint> = .Some(pointer_capture_runner(panel, mut r))
+        leased_click_mid(mut r, mut panel, query_editor_line_id(0u64))
+        let _p0: ui.app.TurnPump<Msg> = turn_dispatch_on(mut r, mut panel, .Some(ix), .Poll, mut hint)
+        assert panel.query_mask_caret == 3u64
+        let _p1: ui.app.TurnPump<Msg> = turn_dispatch_on(mut r, mut panel, .Some(ix), .QueryEdit(.Enter), mut hint)
+        assert panel.launcher.query() == "one\n\ntwo\nthree"
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "production dispatch click then Settings event then Enter inserts at click" {
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel = ml_panel(true)
+        handle(mut panel, .Edit("one\ntwo\nthree"))
+        handle(mut panel, .QueryEdit(.OpenEditor))
+        r.wake_now()
+        let (c0, _ch0) = launcher_turn(mut r, mut panel)
+        assert c0
+        let .Some(ix) = r.find_slot(.Launcher) else { assert false; return }
+        let hint: Option<PointerHint> = .Some(pointer_capture_runner(panel, mut r))
+        leased_click_mid(mut r, mut panel, query_editor_line_id(0u64))
+        let _p0: ui.app.TurnPump<Msg> = turn_dispatch_on(mut r, mut panel, .Some(ix), .Settings(.ToggleStreamer), mut hint)
+        assert panel.query_mask_caret == 3u64
+        let _p1: ui.app.TurnPump<Msg> = turn_dispatch_on(mut r, mut panel, .Some(ix), .QueryEdit(.Enter), mut hint)
+        assert panel.launcher.query() == "one\n\ntwo\nthree"
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+
+test "production dispatch Ready repo edit then Accept opens the filtered repo" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let gh_state: sigil_github.State = ghv_repos_state([ghv_repo("acme/alpha"), ghv_repo("acme/beta"), ghv_repo("acme/gamma")])
+    let panel: Panel = ghv_shown(host.clone(), move gh_state, [])
+    let state = fake()
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        assert open_github(mut panel, "repos", "")
+        assert ghv_titles(panel) == ["acme/alpha", "acme/beta", "acme/gamma"]
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.wake_now()
+        let (c0, _ch0) = launcher_turn(mut r, mut panel)
+        assert c0
+        assert r.is_open(.Launcher)
+        let .Some(ix) = r.find_slot(.Launcher) else { assert false; return }
+        let hint: Option<PointerHint> = .Some(pointer_capture_runner(panel, mut r))
+        let _p0: ui.app.TurnPump<Msg> = turn_dispatch_on(mut r, mut panel, .Some(ix), .Edit("bet"), mut hint)
+        assert panel.launcher.query() == "bet"
+        assert ghv_titles(panel) == ["acme/beta"]
+        let _p1: ui.app.TurnPump<Msg> = turn_dispatch_on(mut r, mut panel, .Some(ix), .Accept, mut hint)
+        match panel.take_activation() {
+            .Some(act) => assert act.run() == .Plugin("open:acme/beta")
+            .None => assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move state)
+}

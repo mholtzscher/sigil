@@ -89,6 +89,90 @@ priv fn note_apps_failed(mut s: Panel) {
     set_prefs_error(mut s, "apps", "Could not update the Apps plugin")
 }
 
+priv fn note_github_failed(mut s: Panel) {
+    set_prefs_error(mut s, "github", "Could not update the GitHub plugin")
+}
+
+// Apply one changed Ready ack: retire the old exact session host
+// (if any) and hand back any root refresh, then assign the new
+// session or clear it. An unchanged exact host preserves the
+// session (state and recent opens) untouched.
+priv fn apply_github_ready(mut s: Panel, move ready: Option<sigil_core.launcher.Host>) -> (bool, Option<sigil_core.launcher.SearchRequest>) {
+    let old_host: Option<sigil_core.launcher.Host> = match s.github {
+        .Some(sess) => .Some(sess.host.clone()),
+        .None => .None
+    }
+    if old_host == ready {
+        return (false, .None)
+    }
+    let (popped, refresh): (bool, Option<sigil_core.launcher.SearchRequest>) = match old_host {
+        .Some(oh) => retire_on_panel(mut s, oh),
+        .None => (false, .None)
+    }
+    s.github = match move ready {
+        .Some(h) => .Some(GitHubSession { host: h })
+        .None => .None
+    }
+    (popped, refresh)
+}
+
+// The one SetGithub send path (boot and apply_config): send only
+// when a request is already outstanding (FIFO: the newest ack is
+// authoritative, earlier receipts are superseded) or the desired
+// bit differs from the live session. Both pending counts move
+// only on a successful send. A disable clears any live session
+// immediately, so no stale row can open while its ack is in flight.
+priv fn request_github(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, enabled: bool) needs { ui.WindowHost } {
+    if s.github_pending == 0u64 && enabled == s.github.is_some() {
+        return
+    }
+    match sink.send(.SetGithub { enabled: enabled }) {
+        .Ok(()) => {
+            s.expected_replies += 1u64
+            s.github_pending += 1u64
+            if !enabled {
+                s.github_global_pending = .None
+                let (popped, refresh) = apply_github_ready(mut s, .None)
+                if popped {
+                    if s.pending.is_none() { s.pending = move refresh }
+                    let _foc: bool = r.send(mut s, .Launcher, .Poll, focus_only)
+                }
+            }
+        }
+        .Err(_) => note_github_failed(mut s)
+    }
+}
+
+// Consume one SetGithubDone ack: both counts drop per receipt.
+// While another request is still outstanding this receipt is
+// superseded and skipped (never resurrects a disabled session);
+// only the last ack applies its ready host, surfaces failure, or
+// pops and refocuses. Returns whether Settings changed.
+priv fn apply_github_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move ready: Option<sigil_core.launcher.Host>, failed: bool) -> bool needs { ui.WindowHost, sigil_core.launcher.Nucleo } {
+    reply_received(mut s)
+    if s.github_pending > 0u64 {
+        s.github_pending -= 1u64
+    }
+    if s.github_pending > 0u64 {
+        return false
+    }
+    if failed {
+        s.github_global_pending = .None
+        note_github_failed(mut s)
+        return true
+    }
+    let (popped, refresh) = apply_github_ready(mut s, move ready)
+    if popped {
+        if s.pending.is_none() { s.pending = move refresh }
+        let _foc: bool = r.send(mut s, .Launcher, .Poll, focus_only)
+    }
+    // The last ack is the one replay point for a GitHub hotkey
+    // pressed during startup: consumes the ticket (or drops it
+    // when this ack installed no session), never a later reopen.
+    let _replayed: bool = replay_github_global(mut s, mut r)
+    false
+}
+
 // Apply a valid config to the live shell: register-first binding
 // reconcile (failures land in Settings, old bindings intact), tray
 // title, theme/icon cache (previous launcher glyphs released first),
@@ -117,6 +201,7 @@ priv fn apply_config(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.s
         .Ok(()) => s.expected_replies += 1u64,
         .Err(_) => note_apps_failed(mut s)
     }
+    request_github(mut s, mut r, sink, cfg.enabled("github"))
     enroll_refresh(mut s)
 }
 

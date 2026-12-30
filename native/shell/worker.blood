@@ -5,6 +5,7 @@ priv enum WorkerRequest {
     Record { id: sigil_core.launcher.ItemRef, policy: sigil_core.launcher.Recording }
     SetStreamer { on: bool }
     SetApps { enabled: bool }
+    SetGithub { enabled: bool }
     SetLogin { state: LoginState }
     Stop
 }
@@ -13,6 +14,7 @@ priv enum WorkerReply {
     Results { generation: u64, hits: Vec<sigil_core.launcher.Hit>, refresh_pending: bool }
     CatalogChanged
     SetAppsDone { retired: Option<sigil_core.launcher.Host>, failed: bool }
+    SetGithubDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
 }
 
 priv const RESCAN_NS: u64 = 60_000_000_000u64
@@ -61,6 +63,17 @@ priv fn worker_publish(mut reg: sigil_core.launcher.Registry, host: Option<sigil
     }
 }
 
+/// The ackable host: Some only for the exact Ready host, so a
+/// Starting or retired token is never sent as ready.
+priv fn ready_host(reg: sigil_core.launcher.Registry, move host: Option<sigil_core.launcher.Host>) -> Option<sigil_core.launcher.Host> {
+    match move host {
+        .Some(h) => {
+            if sigil_core.launcher.Registry.is_ready(reg, h) { .Some(h) } else { .None }
+        }
+        .None => .None
+    }
+}
+
 priv fn apps_manifest() -> sigil_core.launcher.Manifest {
     sigil_core.launcher.Manifest.new("apps", "Apps")
 }
@@ -70,16 +83,16 @@ priv fn apps_manifest() -> sigil_core.launcher.Manifest {
 /// history the empty-history search runs over the same catalog.
 /// The caller refreshes the catalog only on Registry.version change,
 /// so no snapshot clone happens per keypress.
-priv fn rank_with_hist(move hist: Option<sigil_store.History>, catalog: [sigil_core.launcher.Item], query: str, now: u64) -> (Option<sigil_store.History>, Vec<sigil_core.launcher.Hit>) needs { sigil_core.launcher.Nucleo } {
+priv fn rank_with_hist(move hist: Option<sigil_store.History>, catalog: [sigil_core.launcher.Item], suggestions: [sigil_core.launcher.Item], query: str, now: u64) -> (Option<sigil_store.History>, Vec<sigil_core.launcher.Hit>) needs { sigil_core.launcher.Nucleo } {
     match move hist {
         .Some(h) => {
             let snap: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = sigil_store.History.snapshot_shared(mut h, now)
-            let ranked: Vec<sigil_core.launcher.Hit> = std.sync.Shared.with(snap) { s => sigil_core.launcher.rank(catalog, [], query, s, 100u64) }
+            let ranked: Vec<sigil_core.launcher.Hit> = std.sync.Shared.with(snap) { s => sigil_core.launcher.rank(catalog, suggestions, query, s, 100u64) }
             std.sync.Shared.release(move snap)
             (.Some(move h), ranked)
         }
         .None => {
-            let hits: Vec<sigil_core.launcher.Hit> = sigil_core.launcher.search(catalog, query)
+            let hits: Vec<sigil_core.launcher.Hit> = sigil_core.launcher.rank(catalog, suggestions, query, sigil_core.launcher.FrecencySnapshot.new(), 100u64)
             (.None, hits)
         }
     }
@@ -99,6 +112,10 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
         .Err(_) => .None
     }
     let apps_host: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, apps_manifest(), apps_enabled) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+    let github_host: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, sigil_github.manifest(), false) {
         .Ok(h) => h
         .Err(_) => .None
     }
@@ -194,6 +211,35 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                     }
                 }
             }
+            .SetGithub { enabled } => {
+                // Exactly one ack per request: ready carries the
+                // current exact Ready host, or None when disabled
+                // (a non-Ready host is never sent). A changed
+                // enabled bit replaces and readies; no change
+                // preserves the host; a refused replacement leaves
+                // the registration untouched, so the old host stands.
+                let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = if enabled == github_host.is_some() {
+                    (ready_host(reg, github_host.clone()), false)
+                } else {
+                    match sigil_core.launcher.Registry.replace(mut reg, sigil_github.manifest(), enabled) {
+                        .Ok(new_host) => {
+                            github_host = new_host
+                            let is_ready: bool = match github_host {
+                                .Some(h) => sigil_core.launcher.Registry.ready(mut reg, h),
+                                .None => true
+                            }
+                            (ready_host(reg, github_host.clone()), !is_ready)
+                        }
+                        .Err(_) => (ready_host(reg, github_host.clone()), true)
+                    }
+                }
+                match reply.send(.SetGithubDone { ready: ready, failed: failed }) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        done = true
+                    }
+                }
+            }
             .SetLogin { state } => {
                 // Same single republish path as a streamer flip, so
                 // the toggle and login rows always move together.
@@ -213,7 +259,11 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                     catalog = sigil_core.launcher.Registry.snapshot(reg)
                     cached_version = version
                 }
-                let stepped3: (Option<sigil_store.History>, Vec<sigil_core.launcher.Hit>) = rank_with_hist(move hist, catalog.view_of(), query, wall_secs())
+                let gh_suggestions: Vec<sigil_core.launcher.Item> = match github_host {
+                    .Some(h) => sigil_core.launcher.Registry.accept_suggestions(reg, h, sigil_github.suggest(sigil_core.launcher.Query.new(query))),
+                    .None => []
+                }
+                let stepped3: (Option<sigil_store.History>, Vec<sigil_core.launcher.Hit>) = rank_with_hist(move hist, catalog.view_of(), gh_suggestions.view_of(), query, wall_secs())
                 hist = stepped3.0
                 let hits: Vec<sigil_core.launcher.Hit> = stepped3.1
                 match reply.send(.Results { generation: generation, hits: move hits, refresh_pending: due }) {

@@ -166,7 +166,7 @@ priv fn hide_host(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
 }
 
 priv fn shell_manifests() -> Vec<sigil_core.launcher.Manifest> {
-    [shell_manifest(), apps_manifest()]
+    [shell_manifest(), apps_manifest(), sigil_github.manifest()]
 }
 
 priv fn desired_has_main(desired: [DesiredBinding]) -> bool {
@@ -429,6 +429,9 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         if login.supported() {
             let _sent0: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetLogin { state: login })
         }
+        // GitHub first, before any search can be sent: the ack
+        // delivers the exact Ready host into the session.
+        request_github(mut panel, mut r, request_sink, Config.enabled(config, "github"))
 
         let cont: bool = true
         let preview_area: ui.Rect = preview_rect(PANEL_W, PANEL_H)
@@ -445,10 +448,10 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             } else {
                 .None
             }
-            let ps_hint: PointerHint = pointer_capture_runner(panel, mut r)
-            cont = r.next(mut panel, live_shell, live_draw, live_on)
+            let (turn_cont, ps_changed) = launcher_turn(mut r, mut panel)
+            cont = turn_cont
             let changed: bool = false
-            if pointer_sync_runner(mut panel, mut r, ps_hint) {
+            if ps_changed {
                 changed = true
             }
             if panel.launcher.visible() {
@@ -571,6 +574,11 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                     }
                                 }
                             }
+                            .SetGithubDone { ready, failed } => {
+                                if apply_github_ack(mut panel, mut r, move ready, failed) {
+                                    settings_changed = true
+                                }
+                            }
                         }
                     }
                     .Err(_) => {
@@ -636,6 +644,20 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                         .None => {}
                     }
                     let quit_now: bool = false
+                    // GitHub root hits open their view here, through the
+                    // same single take_activation above: a successful
+                    // push refocuses and skips the dispatch below, so
+                    // nothing executes twice. View-origin Plugin
+                    // payloads stay reserved for a separate owner.
+                    let github_open: bool = false
+                    match a.run() {
+                        .Plugin(_) => { github_open = github_root(mut panel, a) }
+                        .Effect(.OpenCommand(_)) => { github_open = github_root(mut panel, a) }
+                        _ => {}
+                    }
+                    if github_open {
+                        let _foc: bool = r.send(mut panel, .Launcher, .Poll, focus_only)
+                    }
                     match move a.run() {
                         .Effect(.Open(path)) => {
                             hide_host(mut r)
@@ -692,7 +714,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                             }
                         }
                         .Plugin(payload) => {
-                            if root_reserved(a, payload) {
+                            if !github_open && root_reserved(a, payload) {
                                 if payload == "\0sigil/quit" {
                                     quit_now = true
                                 } else {
@@ -705,7 +727,9 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                             }
                         }
                         .Effect(.OpenCommand(_)) => {
-                            let _queued: bool = queue_settings_open(mut panel, a.run())
+                            if !github_open {
+                                let _queued: bool = queue_settings_open(mut panel, a.run())
+                            }
                         }
                         _ => {}
                     }

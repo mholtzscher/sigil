@@ -1,0 +1,151 @@
+namespace sigil
+
+// Real worker GitHub lifecycle over the synthetic MemFs helpers:
+// SetGithub enable/no-op/disable/re-enable acks carry the exact
+// Ready host, root search gains only the manifest commands plus
+// ephemeral gh suggestions, and a disabled plugin stays silent.
+// No network, keychain, or transport is involved. Replies are
+// read through worker_describe, whose generation/change flags
+// fail loudly on any unexpected reply instead of reading as empty.
+
+priv fn ghw_ack(replies: std.sync.Channel<WorkerReply>) -> Option<(Option<sigil_core.launcher.Host>, bool)> {
+    match worker_recv(replies) {
+        .Some(.SetGithubDone { ready, failed }) => .Some((ready, failed)),
+        _ => .None
+    }
+}
+
+test "worker GitHub enable noop disable and re-enable carry exact ready hosts" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo } {
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            // Disabled at registration: no commands, no suggestions.
+            let _s0: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "github", on_show: false })
+            let d0 = worker_describe(worker_recv(replies))
+            assert d0.0 == 1u64
+            assert d0.1.is_empty()
+            assert !d0.2
+            assert !d0.3
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "gh widgets", on_show: false })
+            let d1 = worker_describe(worker_recv(replies))
+            assert d1.0 == 2u64
+            assert d1.1.is_empty()
+            assert !d1.3
+            let _c0: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetGithub { enabled: false })
+            assert ghw_ack(replies) == .Some((.None, false))
+            assert worker_no_extra(replies)
+            // Enable: one ack with the exact Ready host.
+            let _c1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetGithub { enabled: true })
+            let first_host: Option<sigil_core.launcher.Host> = match ghw_ack(replies) {
+                .Some((.Some(h), false)) => {
+                    assert sigil_core.launcher.Host.plugin(h) == "github"
+                    .Some(h)
+                }
+                _ => {
+                    assert false
+                    .None
+                }
+            }
+            let .Some(first) = first_host else { assert false; return }
+            // No-change enable preserves the exact same host.
+            let _c2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetGithub { enabled: true })
+            match ghw_ack(replies) {
+                .Some((.Some(h), false)) => assert h == first
+                _ => assert false
+            }
+            // Root gains only the manifest commands (keyword github)
+            // plus the ephemeral gh suggestion, on both spellings.
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 3u64, query: "github", on_show: false })
+            let d2 = worker_describe(worker_recv(replies))
+            assert d2.0 == 3u64
+            assert !d2.3
+            assert d2.1.contains("Search Repositories")
+            assert d2.1.contains("Pull Requests")
+            let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 4u64, query: "gh widgets", on_show: false })
+            let d3 = worker_describe(worker_recv(replies))
+            assert d3.0 == 4u64
+            assert !d3.3
+            assert d3.1 == ["Search GitHub repositories for “widgets”"]
+            let _s4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 5u64, query: "gh pr widgets", on_show: false })
+            let d4 = worker_describe(worker_recv(replies))
+            assert d4.0 == 5u64
+            assert !d4.3
+            assert d4.1.len() == 1u64
+            assert d4.1[0u64].contains("pull requests")
+            assert worker_no_extra(replies)
+            // Disable: ack ready is None; commands and suggestions vanish.
+            let _c3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetGithub { enabled: false })
+            assert ghw_ack(replies) == .Some((.None, false))
+            let _s5: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 6u64, query: "github", on_show: false })
+            let d5 = worker_describe(worker_recv(replies))
+            assert d5.0 == 6u64
+            assert d5.1.is_empty()
+            assert !d5.3
+            let _s6: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 7u64, query: "gh widgets", on_show: false })
+            let d6 = worker_describe(worker_recv(replies))
+            assert d6.0 == 7u64
+            assert d6.1.is_empty()
+            assert !d6.3
+            // Re-enable mints a new exact host, not the retired one.
+            let _c4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetGithub { enabled: true })
+            match ghw_ack(replies) {
+                .Some((.Some(h), false)) => assert h != first
+                _ => assert false
+            }
+            let _s7: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 8u64, query: "github", on_show: false })
+            let d7 = worker_describe(worker_recv(replies))
+            assert d7.0 == 8u64
+            assert !d7.3
+            assert d7.1.contains("Search Repositories")
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "worker GitHub suggestion merges through the history ranking path" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo } {
+        std.sys.Fs.make_dir_all("/synthetic/Library/Application Support/sigil")?
+        std.sys.write_text("/synthetic/.sigil-fixture", "")?
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            let _c1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetGithub { enabled: true })
+            match ghw_ack(replies) {
+                .Some((.Some(h), false)) => assert sigil_core.launcher.Host.plugin(h) == "github"
+                _ => assert false
+            }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "gh widgets", on_show: false })
+            let d1 = worker_describe(worker_recv(replies))
+            assert d1.0 == 1u64
+            assert !d1.3
+            assert d1.1 == ["Search GitHub repositories for “widgets”"]
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "github", on_show: false })
+            let d2 = worker_describe(worker_recv(replies))
+            assert d2.0 == 2u64
+            assert !d2.3
+            assert d2.1.contains("Search Repositories")
+            assert d2.1.contains("Pull Requests")
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}

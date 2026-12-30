@@ -1,0 +1,105 @@
+namespace sigil
+
+// One launcher turn over the public ui.app.TurnPump steps. The
+// driver owns a single PointerHint from pre-poll capture to the
+// end-of-turn sync (returned as changed): before each routed
+// message a changed click selection whose stamp is untouched is
+// adopted, and the hint is recaptured before end_on_any so a
+// click routed by ending that dispatch is not the baseline.
+// Stock lifecycle otherwise, with abort cleanup on unclean exit.
+
+priv fn turn_begin_shell(mut r: ui.app.Runner<WinId, Msg>, s: Panel) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    r.sh.clear()
+    live_shell(s, mut r.sh)
+    r.reconcile_windows()
+    r.begin_pre_shell()
+}
+
+priv fn turn_change_probe(mut r: ui.app.Runner<WinId, Msg>, s: Panel, slot: u64, info: ui.WindowInfo) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    r.sh.begin_change_probe(r.slot_id(slot), info)
+    live_shell(s, mut r.sh)
+    r.finish_shell_change(slot, info)
+}
+
+/// Dispatch one routed message: adopt a changed click selection
+/// first (the stamp guard leaves message-owned edits intact),
+/// dispatch, recapture the hint, then end the dispatch.
+priv fn turn_dispatch_on(mut r: ui.app.Runner<WinId, Msg>, mut s: Panel, slot: Option<u64>, move msg: Msg, mut hint: Option<PointerHint>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost, sigil_core.launcher.Nucleo } {
+    match hint {
+        .Some(h) => {
+            let _synced: bool = pointer_sync_runner(mut s, mut r, h)
+        }
+        .None => {}
+    }
+    let sink: ui.Cmds<Msg> = r.begin_on_any(slot)
+    live_input(mut s, move msg, mut sink)
+    if hint.is_some() {
+        hint = .Some(pointer_capture_runner(s, mut r))
+    }
+    r.end_on_any(slot, move sink)
+}
+
+priv fn launcher_turn(mut r: ui.app.Runner<WinId, Msg>, mut s: Panel) -> (bool, bool) needs { ui.WindowHost, sigil_core.launcher.Nucleo } {
+    if r.should_exit() { return (false, false) }
+    let clean: bool = false
+    defer { if !clean { r.abort_turn() } }
+    let shell_retries: u8 = 0u8
+    let hint: Option<PointerHint> = .None
+    let cont: bool = true
+    let pump: ui.app.TurnPump<Msg> = turn_begin_shell(mut r, s)
+    loop {
+        match move pump {
+            .Done => {
+                if r.is_post_route() { break }
+                if r.should_exit() { cont = false; break }
+                if r.take_shell_dirty() {
+                    if shell_retries < 4u8 {
+                        shell_retries += 1u8
+                        pump = turn_begin_shell(mut r, s)
+                        continue
+                    }
+                    r.wake_now()
+                }
+                if r.take_shell_then_step() {
+                    let sp: ui.app.TurnPump<Msg> = r.begin_step()
+                    if !(sp is .Done) {
+                        pump = move sp
+                        continue
+                    }
+                }
+                if r.check_quit_after_step() { cont = false; break }
+                if r.open_count() == 0u64 { r.sample_clock() }
+                let qp: ui.app.TurnPump<Msg> = r.maybe_queue_quit()
+                if !(qp is .Done) {
+                    pump = move qp
+                    continue
+                }
+                r.reconcile_wakes()
+                r.begin_post_route()
+                hint = .Some(pointer_capture_runner(s, mut r))
+                pump = r.poll_and_begin_route()
+            }
+            .Draw { slot } => {
+                let wid: WinId = r.slot_id(slot)
+                let leased: Option<ui.app.WindowSlot<WinId, Msg>> = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(slot, move lw)
+                    live_draw(wid, s, mut lw.session.scene.draft)
+                }
+                pump = r.after_draw()
+            }
+            .On { slot, msg } => {
+                pump = turn_dispatch_on(mut r, mut s, slot, move msg, mut hint)
+            }
+            .ShellChange { slot, info } => {
+                pump = turn_change_probe(mut r, s, slot, info)
+            }
+        }
+    }
+    let changed: bool = match hint {
+        .Some(h) => pointer_sync_runner(mut s, mut r, h)
+        .None => false
+    }
+    clean = true
+    (cont && !r.should_exit(), changed)
+}

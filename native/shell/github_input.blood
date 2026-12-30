@@ -1,0 +1,98 @@
+namespace sigil
+
+// Live GitHub routing for the update callback and root activations.
+// Needs Nucleo; call only from inline closures in Nucleo contexts.
+
+priv fn live_input(mut s: Panel, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sigil_core.launcher.Nucleo } {
+    if msg is .Global(id) {
+        if route_github_global(mut s, id, mut cmds) {
+            return
+        }
+    }
+    let before_rev: u64 = s.query_rev
+    live_on(mut s, move msg, mut cmds)
+    if s.query_rev != before_rev {
+        let _refreshed: bool = refresh_github(mut s)
+    }
+}
+
+priv fn github_global_command(s: Panel, id: u32) -> Option<str> {
+    let .Some(active) = s.bindings.binding_for_id(id) else { return .None }
+    match active.owner {
+        .Some(cmd) => {
+            if cmd.plugin == "github" && (cmd.command == "repos" || cmd.command == "prs") {
+                return .Some(cmd.command.clone())
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+// Fresh open above a clean root; untouched panel when it cannot open.
+priv fn open_github_fresh(mut s: Panel, command: str) -> bool needs { sigil_core.launcher.Nucleo } {
+    let ready: bool = false
+    if s.github is .Some(session) {
+        if sigil_core.launcher.Host.plugin(session.host) == "github" && github_title(command).is_some() {
+            ready = true
+        }
+    }
+    if !ready {
+        return false
+    }
+    hide_panel(mut s)
+    s.pending_activation = .None
+    show_panel(mut s)
+    open_github(mut s, command, "")
+}
+
+// True only for a live github/repos|prs binding: open now when a
+// session is installed, else stamp the press for the startup ack.
+priv fn route_github_global(mut s: Panel, id: u32, mut cmds: ui.Cmds<Msg>) -> bool needs { sigil_core.launcher.Nucleo } {
+    let .Some(command) = github_global_command(s, id) else { return false }
+    if s.github.is_some() {
+        s.github_global_pending = .None
+        let _opened: bool = open_github_fresh(mut s, command)
+    } else if s.github_pending > 0u64 {
+        s.github_global_pending = .Some(GitHubGlobalPending { id: id, generation: s.launcher.generation(), revision: s.query_rev })
+    }
+    focus_launcher(s, mut cmds)
+    true
+}
+
+// Replay a deferred press once the startup ack installs the
+// session; the ticket is consumed whatever the verdict.
+priv fn replay_github_global(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) -> bool needs { ui.WindowHost, sigil_core.launcher.Nucleo } {
+    let .Some(ticket) = std.mem.replace(mut s.github_global_pending, .None) else { return false }
+    if s.launcher.generation() != ticket.generation || s.query_rev != ticket.revision {
+        return false
+    }
+    let .Some(command) = github_global_command(s, ticket.id) else { return false }
+    if !open_github_fresh(mut s, command) {
+        return false
+    }
+    let _foc: bool = r.send(mut s, .Launcher, .Poll, focus_only)
+    true
+}
+
+priv fn github_root(mut s: Panel, a: sigil_core.launcher.Activation) -> bool needs { sigil_core.launcher.Nucleo } {
+    if !s.launcher.visible() || !s.frames.is_empty() || a.origin.is_some() || a.frame != 0u64 || a.hit.item.id.plugin != "github" {
+        return false
+    }
+    match a.run() {
+        .Effect(.OpenCommand(cmd)) if cmd.plugin == "github" && a.hit.item.id.key.starts_with("command/") && a.hit.item.id.key.ends_with(cmd.command) && a.hit.item.id.key.len() == 8u64 + cmd.command.len() => open_github(mut s, cmd.command, "")
+        .Plugin(payload) if a.hit.item.id.key == "suggest" => {
+            match sigil_github.perform(payload) {
+                .Push(route) if route.plugin == "github" => {
+                    let .Some(query) = route.query else { return false }
+                    if query.is_empty() {
+                        return false
+                    }
+                    open_github(mut s, route.command, query)
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
