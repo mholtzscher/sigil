@@ -320,3 +320,128 @@ test "clipboard armor prefill syncs caret and submit title" {
     std.sync.Sink.release(move job_sink)
     std.sync.Channel.release(move jobs)
 }
+
+test "integration history encrypt then decrypt through the real worker loop" {
+    let rc = rc_box()
+    defer std.sync.Shared.release_mutex(move rc)
+    let vault = mk_fake_box()
+    defer std.sync.Shared.release_mutex(move vault)
+    let rc_layer = rc.share()
+    let vault_layer = vault.share()
+    provide { sigil_message.Age, sigil_host.DigestNative, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, FakeRcTransport(move rc_layer), FakeMkStored(move vault_layer), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("sigil-msgint-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let home: str = mk_home(dir, "home")?
+        fixture_use_home(home)
+        let key = mk_gen_key(home, "id_enc", "ed25519", "pw-one")?
+        rc_reply(rc, 0, 200u32, std.bytes.of_str("${key.public.trim()}\n"))
+        let host: sigil_core.launcher.Host = mw_host()
+        let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+        let replies: std.sync.Channel<MessageReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<MessageReply> = replies.sink()
+        scope {
+            let worker = fork { message_loop(jobs, reply_sink) }
+            let p: Panel = mv_shown_panel()
+            assert p.open_message_history(host)
+            assert p.apply_message_history(job_sink, .Some("integration secret text"), .None) == false
+            let form: sigil_core.launcher.Form = mv_form_or_empty(p)
+            assert form.fields.len() == 1u64
+            assert form.fields[0].id == "username"
+            p.message_set_draft("Tester", "")
+            assert p.message_submit(job_sink, .None)
+            let lookup_reply: MessageReply = match mw_recv(replies) {
+                .Some(reply) => reply
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            let seen: RcSeen = rc_seen(rc)
+            assert seen.calls == 1u64
+            assert seen.url == std.bytes.of_str("https://github.com/Tester.keys")
+            assert seen.payload.is_empty()
+            assert seen.auth_name.is_empty()
+            assert p.apply_message_reply(job_sink, lookup_reply).is_none()
+            assert mv_hit_titles(p) == ["Encrypt & Copy", "Use a Different Username"]
+            assert p.message_perform(job_sink, "confirm").is_none()
+            let encrypt_reply: MessageReply = match mw_recv(replies) {
+                .Some(reply) => reply
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            let armor_text: str = match p.apply_message_reply(job_sink, encrypt_reply) {
+                .Some(.Copy(clip)) => match clip.text {
+                    .Some(text) => {
+                        assert text.starts_with("-----BEGIN AGE ENCRYPTED FILE-----")
+                        text.clone()
+                    }
+                    .None => {
+                        assert false
+                        return
+                    }
+                }
+                _ => {
+                    assert false
+                    return
+                }
+            }
+            assert mv_hit_titles(p) == ["Encrypted message"]
+            let _popped: Option<sigil_core.launcher.SearchRequest> = p.pop_view()
+            assert p.open_message_history(host)
+            assert p.apply_message_history(job_sink, .Some(armor_text), .Some("~/id_enc"))
+            let decrypt_reply: MessageReply = match mw_recv(replies) {
+                .Some(reply) => reply
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            assert p.apply_message_reply(job_sink, decrypt_reply).is_none()
+            assert mk_calls(vault) == 1u64
+            let path_form: sigil_core.launcher.Form = mv_form_or_empty(p)
+            assert path_form.fields.len() == 2u64
+            assert path_form.fields[0].id == "passphrase"
+            assert path_form.fields[0].kind == .Password
+            assert path_form.fields[1].id == "key_path"
+            assert path_form.fields[1].value == "~/id_enc"
+            let idx: u64 = panel_top(p).unwrap_or(0u64)
+            mv_set_field(mut p.frames[idx], "passphrase", "pw-one")
+            assert p.message_submit(job_sink, .None)
+            let ok_reply: MessageReply = match mw_recv(replies) {
+                .Some(reply) => reply
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            assert p.apply_message_reply(job_sink, ok_reply).is_none()
+            assert mk_calls(vault) == 1u64
+            assert mv_hit_titles(p) == ["Copy Plaintext"]
+            let idx2: u64 = panel_top(p).unwrap_or(0u64)
+            match p.frames[idx2].preview_detail {
+                .Some(detail) => assert detail.markdown == "integration secret text"
+                .None => assert false
+            }
+            p.set_streamer(true)
+            match p.preview_view() {
+                .Some(view) => assert view.hidden
+                .None => assert false
+            }
+            p.set_streamer(false)
+            match p.message_perform(job_sink, "copy") {
+                .Some(.Copy(clip)) => assert clip.text == .Some("integration secret text")
+                _ => assert false
+            }
+            std.sync.Sink.close(job_sink)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Sink.release(move reply_sink)
+        std.sync.Channel.release(move replies)
+    }
+}
