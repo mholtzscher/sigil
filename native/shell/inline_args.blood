@@ -26,6 +26,7 @@ pub struct InlineArgs {
     priv focus: InlineFocus
     priv popup_arg: Option<u64>
     priv highlight: u64
+    priv dropdown_scroll: Option<f32>
     priv mask_gen: u64
     priv mask_clock: u64
 }
@@ -37,6 +38,7 @@ pub fn InlineArgs.new() -> InlineArgs {
         focus: .Query
         popup_arg: .None
         highlight: 0
+        dropdown_scroll: .None
         mask_gen: 0
         mask_clock: 0
     }
@@ -91,6 +93,28 @@ priv fn selected_row(f: InlineField) -> Option<u64> {
     }
 }
 
+/// Popup geometry: rows are 34pt and the 240pt popup fits six of
+/// them in its 228pt inner height.
+priv const DROPDOWN_ROW_H: f32 = 34.0
+priv const DROPDOWN_VISIBLE: u64 = 6u64
+
+/// The keyboard row window [first, end) for a popup of count rows
+/// with hl highlighted: whole rows only, scrolled only enough to
+/// keep the highlight visible. Stateless: derived from hl each
+/// draw, like rendered_range for the main list.
+priv fn popup_range(count: u64, hl: u64) -> (u64, u64) {
+    let max_first: u64 = if count > DROPDOWN_VISIBLE { count - DROPDOWN_VISIBLE } else { 0u64 }
+    let want_first: u64 = if hl >= DROPDOWN_VISIBLE { hl - DROPDOWN_VISIBLE + 1u64 } else { 0u64 }
+    let first: u64 = if want_first > max_first { max_first } else { want_first }
+    let end: u64 = if first + DROPDOWN_VISIBLE > count { count } else { first + DROPDOWN_VISIBLE }
+    (first, end)
+}
+
+/// Greatest wheel offset in points: the last full window.
+priv fn dropdown_scroll_limit(count: u64) -> f32 {
+    if count > DROPDOWN_VISIBLE { (count - DROPDOWN_VISIBLE).to_f32() * DROPDOWN_ROW_H } else { 0.0 }
+}
+
 priv fn InlineArgs.bump_mask_gen(mut a: InlineArgs) {
     a.mask_gen += 1u64
     for i in 0..a.fields.len() {
@@ -113,6 +137,7 @@ priv fn InlineArgs.reset_fields(mut a: InlineArgs) {
     }
     a.fields = fresh
     a.popup_arg = .None
+    a.dropdown_scroll = .None
     a.highlight = 0
     a.bump_mask_gen()
 }
@@ -122,6 +147,7 @@ priv fn InlineArgs.pick_at(mut a: InlineArgs, index: u64, row: u64) {
     a.fields[index].selected = if row >= offset { .Some(row - offset) } else { .None }
     a.fields[index].error = false
     a.popup_arg = .None
+    a.dropdown_scroll = .None
 }
 
 /// Sync to the selected item by identity plus descriptors: same
@@ -159,6 +185,7 @@ pub fn InlineArgs.sync(mut a: InlineArgs, item: sigil_core.launcher.Item) -> boo
     a.bump_mask_gen()
     a.focus = .Query
     a.popup_arg = .None
+    a.dropdown_scroll = .None
     a.highlight = 0
     true
 }
@@ -168,6 +195,7 @@ pub fn InlineArgs.clear(mut a: InlineArgs) {
     a.fields = []
     a.focus = .Query
     a.popup_arg = .None
+    a.dropdown_scroll = .None
     a.highlight = 0
 }
 
@@ -251,6 +279,7 @@ pub fn InlineArgs.focus(a: InlineArgs) -> InlineFocus {
 pub fn InlineArgs.focus_query(mut a: InlineArgs) {
     a.focus = .Query
     a.popup_arg = .None
+    a.dropdown_scroll = .None
 }
 
 pub fn InlineArgs.focus_field(mut a: InlineArgs, index: u64) -> bool {
@@ -261,10 +290,12 @@ pub fn InlineArgs.focus_field(mut a: InlineArgs, index: u64) -> bool {
     match selected_row(a.fields[index]) {
         .Some(row) => {
             a.popup_arg = .Some(index)
+            a.dropdown_scroll = .None
             a.highlight = row
         }
         .None => {
             a.popup_arg = .None
+            a.dropdown_scroll = .None
         }
     }
     true
@@ -399,6 +430,7 @@ pub fn InlineArgs.backspace(mut a: InlineArgs) -> bool {
     }
     if a.popup_arg is .Some(i) {
         a.popup_arg = .None
+        a.dropdown_scroll = .None
     }
     let f = a.fields[i].clone()
     let is_dropdown: bool = match f.spec.kind {
@@ -425,6 +457,7 @@ pub fn InlineArgs.backspace(mut a: InlineArgs) -> bool {
 pub fn InlineArgs.escape(mut a: InlineArgs) -> bool {
     if a.popup_arg.is_some() {
         a.popup_arg = .None
+        a.dropdown_scroll = .None
         return true
     }
     let .Arg(_) = a.focus else { return false }
@@ -439,6 +472,56 @@ pub fn InlineArgs.dropdown_open(a: InlineArgs) -> bool {
 
 pub fn InlineArgs.dropdown_highlight(a: InlineArgs) -> Option<u64> {
     if a.popup_arg.is_some() { .Some(a.highlight) } else { .None }
+}
+
+/// The realized popup window (first, end, top): the wheel offset
+/// when one is stored (top carries the partial row), otherwise the
+/// keyboard window around the highlight. None when closed.
+pub fn InlineArgs.dropdown_window(a: InlineArgs) -> Option<(u64, u64, f32)> {
+    let .Some(i) = a.popup_arg else { return .None }
+    if i >= a.fields.len() {
+        return .None
+    }
+    let count: u64 = popup_len(a.fields[i])
+    if count == 0u64 {
+        return .None
+    }
+    match a.dropdown_scroll {
+        .Some(o) => {
+            let off: f32 = std.num.clamp(o, 0.0, dropdown_scroll_limit(count))
+            let first: u64 = (off / DROPDOWN_ROW_H).to_u64()
+            let end: u64 = if first + DROPDOWN_VISIBLE + 1u64 > count { count } else { first + DROPDOWN_VISIBLE + 1u64 }
+            .Some((first, end, 0.0 - off + first.to_f32() * DROPDOWN_ROW_H))
+        }
+        .None => {
+            let (first, end): (u64, u64) = popup_range(count, a.highlight)
+            .Some((first, end, 0.0))
+        }
+    }
+}
+
+/// Wheel over the open popup: moves only the viewport offset,
+/// clamped to the last full window; the highlight (selection) is
+/// untouched. The first wheel after keyboard movement starts from
+/// the keyboard window offset, never a stale zero.
+pub fn InlineArgs.scroll_dropdown(mut a: InlineArgs, dy: f32) {
+    if !dy.is_finite() {
+        return
+    }
+    let .Some(i) = a.popup_arg else { return }
+    if i >= a.fields.len() {
+        return
+    }
+    let count: u64 = popup_len(a.fields[i])
+    if count == 0u64 {
+        return
+    }
+    let limit: f32 = dropdown_scroll_limit(count)
+    let base: f32 = match a.dropdown_scroll {
+        .Some(o) => std.num.clamp(o, 0.0, limit)
+        .None => popup_range(count, a.highlight).0.to_f32() * DROPDOWN_ROW_H
+    }
+    a.dropdown_scroll = .Some(std.num.clamp(base + dy, 0.0, limit))
 }
 
 pub fn InlineArgs.dropdown_options(a: InlineArgs) -> Vec<(str, str)> {
@@ -460,6 +543,7 @@ pub fn InlineArgs.open_dropdown(mut a: InlineArgs) -> bool {
     match selected_row(a.fields[i]) {
         .Some(row) => {
             a.popup_arg = .Some(i)
+            a.dropdown_scroll = .None
             a.highlight = row
             true
         }
@@ -472,6 +556,7 @@ pub fn InlineArgs.dropdown_down(mut a: InlineArgs) {
     let n: u64 = popup_len(a.fields[i])
     if n > 0 {
         a.highlight = (a.highlight + 1) % n
+        a.dropdown_scroll = .None
     }
 }
 
@@ -480,6 +565,7 @@ pub fn InlineArgs.dropdown_up(mut a: InlineArgs) {
     let n: u64 = popup_len(a.fields[i])
     if n > 0 {
         a.highlight = (a.highlight + n - 1) % n
+        a.dropdown_scroll = .None
     }
 }
 
@@ -521,6 +607,7 @@ pub fn InlineArgs.dropdown_cancel(mut a: InlineArgs) -> bool {
         return false
     }
     a.popup_arg = .None
+    a.dropdown_scroll = .None
     true
 }
 
