@@ -57,9 +57,8 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
         sh.window_with(.Toast, "Toast", toast_window_spec(s.toast_placed))
     }
     sh.on_quit(Msg.Quit)
-    // GitHub running work shares the one 25ms poll heartbeat;
-    // a parked Idle runtime keeps only its one-shot deadline.
-    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.message_expected > 0u64 || s.gif_fetch_in_flight() || s.gif_download_pending() || s.hud.is_some() || s.preview_pending.is_some() || !s.gif_media.inflight.is_empty() || github_running(s) || aws_running(s) || script_active(s) || s.calendar.pending() || s.calendar.prompt() is .Pending(_) {
+    // GitHub work and a pending portal candidate share the heartbeat.
+    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.message_expected > 0u64 || s.gif_fetch_in_flight() || s.gif_download_pending() || s.hud.is_some() || s.preview_pending.is_some() || !s.gif_media.inflight.is_empty() || github_running(s) || aws_running(s) || script_active(s) || s.calendar.pending() || s.calendar.prompt() is .Pending(_) || s.portal_busy() {
         sh.every("poll", std.time.millis(25i64), Msg.Poll)
     }
     match github_deadline(s) {
@@ -571,7 +570,7 @@ priv fn live_browse_pending(mut s: Panel) -> bool needs { ui.desktop.Host, std.s
     drained
 }
 
-priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, sigil_processes.Probe, sigil_quicklinks.Jiff, sigil_devtools.Chrono, ui.desktop.Host, sigil_host.DigestNative, sigil_message.Age, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
+priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, PortalHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, sigil_processes.Probe, sigil_quicklinks.Jiff, sigil_devtools.Chrono, ui.desktop.Host, sigil_host.DigestNative, sigil_message.Age, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
     // macOS observer only: Linux arms holds from Msg.PreviewInput, so
     // none of the preview FFI calls may exist in Linux IR.
     let preview_installed: bool = if std.os.linux() { false } else { sigil_host.Desktop.preview_install() }
@@ -602,15 +601,27 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
 
     let panel: Panel = Panel.new()
     panel.bindings = Bindings.new(host_handle)
+    if PortalHost.wayland() {
+        panel.portal = .Some(PortalSession {})
+    }
     defer {
-        let _free: bool = free_bindings(mut panel.bindings)
+        if panel.portal.is_some() {
+            let _portal_down: bool = PortalHost.shutdown()
+        } else {
+            let _free: bool = free_bindings(mut panel.bindings)
+        }
         let _desk: (bool, bool) = teardown_desktop()
     }
     let config: Config = load_boot_config()
     let desired: Vec<DesiredBinding> = config.desired(shell_manifests_for(config).view_of())
     let has_main: bool = desired_has_main(desired.view_of())
     let startup_warn: bool = false
-    match Bindings.reconcile(mut panel.bindings, move desired) {
+    let boot_result: Result<(), str> = if panel.portal.is_some() {
+        panel.portal_reconcile(desired.view_of())
+    } else {
+        Bindings.reconcile(mut panel.bindings, move desired)
+    }
+    match boot_result {
         .Err(e) => {
             std.sys.Stdio.eprintln("sigil: $e")
             if has_main && panel.bindings.main_spec() is .None {
