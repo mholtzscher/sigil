@@ -1,0 +1,241 @@
+namespace sigil_clipboard
+
+// Saved-history load mirroring store.rs load(): typed strict rows in
+// last_used_at/sequence order, image files validated against the
+// canonical images directory, compact applied per row, invalid rows
+// deleted only after the whole load succeeds. No orphan sweeping,
+// thumbnail staging, or retention here.
+
+pub struct LoadedHistory {
+    pub saved: Vec<Entry>
+    pub serial: i64
+}
+
+priv enum RowOutcome {
+    Retained(Entry, i64)
+    Invalid(i64)
+}
+
+priv fn col_type_or_fail(st: Stmt, idx: u64) -> ColType needs { SqliteSys } fails { HistoryError } {
+    try { Stmt.column_type(st, idx)? } catch { _ => fail HistoryError.Sql }
+}
+
+priv fn col_int_strict(st: Stmt, idx: u64) -> i64 needs { SqliteSys } fails { HistoryError } {
+    if col_type_or_fail(st, idx)? != .Int {
+        fail HistoryError.Sql
+    }
+    try { Stmt.column_int(st, idx)? } catch { _ => fail HistoryError.Sql }
+}
+
+priv fn col_opt_text(st: Stmt, idx: u64) -> Option<str> needs { SqliteSys } fails { HistoryError } {
+    match col_type_or_fail(st, idx)? {
+        .Null => .None
+        .Text => {
+            let bytes: Vec<u8> = try { Stmt.column_bytes(st, idx)? } catch { _ => fail HistoryError.Sql }
+            .Some(try { std.text.from_utf8(bytes)? } catch { _ => fail HistoryError.Sql })
+        }
+        _ => fail HistoryError.Sql
+    }
+}
+
+priv fn col_req_text(st: Stmt, idx: u64) -> str needs { SqliteSys } fails { HistoryError } {
+    match col_opt_text(st, idx)? {
+        .Some(s) => s
+        .None => fail HistoryError.Sql
+    }
+}
+
+priv fn col_opt_u32(st: Stmt, idx: u64) -> Option<u32> needs { SqliteSys } fails { HistoryError } {
+    match col_type_or_fail(st, idx)? {
+        .Null => .None
+        .Int => {
+            let v: i64 = try { Stmt.column_int(st, idx)? } catch { _ => fail HistoryError.Sql }
+            if v < 0i64 || v > 4294967295i64 {
+                fail HistoryError.Sql
+            }
+            .Some(v.to_u32())
+        }
+        _ => fail HistoryError.Sql
+    }
+}
+
+priv fn is_hex64(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    for b in std.bytes.of_str(s) {
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_row(st: Stmt, images: str) -> RowOutcome needs { SqliteSys, std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    let id = col_int_strict(st, 0)?
+    let hash = col_req_text(st, 1)?
+    let kind_s = col_req_text(st, 2)?
+    let kind: EntryKind = match kind_s {
+        "text" => .Text
+        "files" => .Files
+        "url" => .Url
+        "image" => .Image
+        _ => return .Invalid(id)
+    }
+    // Preflight byte length before materializing text: rows above
+    // the capture cap are corruption, never copied into Blood.
+    if col_type_or_fail(st, 3)? == .Text {
+        if col_int_strict(st, 12)? > 1048576i64 {
+            fail HistoryError.Sql
+        }
+    }
+    let text = col_opt_text(st, 3)?
+    let html_present = col_int_strict(st, 4)?
+    if html_present != 0i64 && html_present != 1i64 {
+        fail HistoryError.Sql
+    }
+    let url = col_opt_text(st, 5)?
+    let files_raw = col_req_text(st, 6)?
+    let files: Vec<str> = try { std.json.decode(files_raw)? } catch { _ => fail HistoryError.Sql }
+    let source_app = col_opt_text(st, 7)?
+
+    let path: Option<str> = .None
+    let image_size = 0u64
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    if kind == .Image {
+        if !is_hex64(hash) {
+            return .Invalid(id)
+        }
+        let fname = hash.clone()
+        fname.push(".png")
+        let fpath = std.path.join(images, fname)
+        match lstat_opt(fpath)? {
+            .None => return .Invalid(id)
+            .Some(fst) => {
+                if fst.kind != std.sys.FileKind.File {
+                    fail HistoryError.Refused
+                }
+                repair_mode(fpath, 384u32, std.sys.OpenHow.ReadWriteNoFollow)?
+                if fst.len > IMAGE_LIMIT {
+                    return .Invalid(id)
+                }
+                image_size = fst.len
+                path = .Some(fpath)
+                width = col_opt_u32(st, 10)?
+                height = col_opt_u32(st, 11)?
+            }
+        }
+    }
+    let seq = col_int_strict(st, 9)?
+    let used = col_int_strict(st, 8)?
+    let clip = sigil_core.launcher.Clip {
+        text: text
+        html: .None
+        image_png: .None
+        files: files
+        url: url
+        custom: []
+        source_app: source_app
+        concealed: false
+    }
+    let armored = classify_armored(kind, clip)
+    let search = search_text(clip)
+    let text_len = match clip.text {
+        .Some(t) => t.len()
+        .None => 0u64
+    }
+    let entry = Entry {
+        id: "${id}"
+        hash: hash
+        kind: kind
+        clip: clip
+        deferred: false
+        text_len: text_len
+        text_truncated: false
+        armored: armored
+        search: search
+        path: path
+        thumbnail_path: .None
+        thumbnail: .None
+        image_size: image_size
+        width: width
+        height: height
+        used: used
+    }
+    let sketched = Entry.compact(move entry)
+    sketched.deferred = sketched.deferred || html_present == 1i64
+    .Retained(sketched, seq)
+}
+
+pub fn HistoryDb.load(db: HistoryDb) -> Result<LoadedHistory, HistoryError> needs { SqliteSys, std.sys.Fs, std.os.Libc } {
+    // Images dir is derived, never caller-supplied: it is always the
+    // sibling provisioned next to this database file, so a caller
+    // cannot aim validation or mode repair at an unrelated tree.
+    let parent: str = try { std.path.parent(db.path)? } catch { _ => return .Err(.Refused) }
+    let images = std.path.join(parent, "images")
+    let ist = match move canonical_stat(images) {
+        .Ok(s) => s
+        .Err(_) => return .Err(.Refused)
+    }
+    if ist.kind != std.sys.FileKind.Dir {
+        return .Err(.Refused)
+    }
+    let st = match move prepare_sql(db.conn, "SELECT id,hash,kind,text,html IS NOT NULL,url,files,source_app,last_used_at,sequence,width,height,length(CAST(text AS BLOB)) FROM history ORDER BY last_used_at DESC,sequence DESC") {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let saved: Vec<Entry> = []
+    let invalid: Vec<i64> = []
+    let serial = 0i64
+    let work: Result<(), HistoryError> = {
+        let failure: Option<HistoryError> = .None
+        loop {
+            let stepped: Result<Step, Error> = try { .Ok(Stmt.step(st)?) } catch { e => .Err(e) }
+            match move stepped {
+                .Err(_) => {
+                    failure = .Some(.Sql)
+                    break
+                }
+                .Ok(.Done) => break
+                .Ok(.Row) => {
+                    let outcome: Result<RowOutcome, HistoryError> = try { .Ok(read_row(st, images)?) } catch { e => .Err(e) }
+                    match move outcome {
+                        .Ok(.Retained(entry, seq)) => {
+                            saved.push(entry)
+                            if seq > serial {
+                                serial = seq
+                            }
+                        }
+                        .Ok(.Invalid(id)) => invalid.push(id)
+                        .Err(e) => {
+                            failure = .Some(e)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        match move failure {
+            .Some(e) => .Err(e)
+            .None => .Ok(())
+        }
+    }
+    let fin = Stmt.finalize(move st)
+    match move work {
+        .Err(e) => return .Err(e)
+        .Ok(()) => {}
+    }
+    match move fin {
+        .Ok(()) => {}
+        .Err(_) => return .Err(.Sql)
+    }
+    if !invalid.is_empty() {
+        match move HistoryDb.delete_saved(db, invalid) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(LoadedHistory { saved: saved, serial: serial })
+}
