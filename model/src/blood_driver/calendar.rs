@@ -271,3 +271,210 @@ fn blood_calendar_driver_rows_match_rust_oracle() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+#[derive(Debug, Deserialize)]
+struct RemOut {
+    title: String,
+    key: String,
+    start: i64,
+    phase: String,
+    wake: Option<i64>,
+    acted: bool,
+}
+
+#[tear_pbt::test]
+fn blood_reminders_driver_wake_suppression_and_replacement() {
+    // One occurrence (evt-alpha@11000, due 10940, expiry 11300) under
+    // a generated offset and small actions, then a deterministic
+    // suffix: clear, reappearance, same-id replacement, its expiry.
+    const DUE: i64 = 10_940;
+    const EXPIRY: i64 = 11_300;
+    const DELTAS: [i64; 15] = [
+        -120, -61, -60, -59, -1, 0, 1, 59, 60, 120, 299, 300, 301, 360, 720,
+    ];
+    let input = gens::tuple((
+        gens::usize_range(0..=14usize),
+        gens::vec(gens::usize_range(0..=7usize), 1..=6),
+    ));
+    property(input, |_cx, (offset_pick, actions)| {
+        let alpha = ev("evt-alpha", 11_000, 12_000, "Alpha", ZOOM);
+        // (now, lead, action, events); 6 clears events, 7 drops the lead.
+        let mut snaps: Vec<(i64, Option<u64>, &str, Vec<Event>)> = Vec::new();
+        let mut now = DUE + DELTAS[offset_pick];
+        for &a in &actions {
+            let (lead, events) = match a {
+                6 => (Some(60), Vec::new()),
+                7 => (None, vec![alpha.clone()]),
+                _ => (Some(60), vec![alpha.clone()]),
+            };
+            let action = match a {
+                1 => "dismiss",
+                2 => "join",
+                3 => "ok",
+                4 => "fail",
+                5 => "stale",
+                _ => "",
+            };
+            snaps.push((now, lead, action, events));
+            now += 60;
+        }
+        // Monotonic suffix. While the old window is still open the
+        // replacement starts 31s after the probe (never the old start)
+        // and is already due at the probe, within any settlement of
+        // the old occurrence; past expiry it follows the sequence.
+        let last = now - 60;
+        let reappear_now = if last >= EXPIRY { now } else { DUE.max(last) };
+        let (repl_start, repl_probe) = if reappear_now < EXPIRY {
+            (reappear_now + 31, reappear_now)
+        } else {
+            (now + 540, now + 480)
+        };
+        let repl_expiry = repl_start + 300;
+        let replacement = ev("evt-alpha", repl_start, repl_start + 1000, "Alpha", ZOOM);
+        snaps.push((reappear_now, Some(60), "", Vec::new()));
+        snaps.push((reappear_now, Some(60), "", vec![alpha]));
+        snaps.push((repl_probe, Some(60), "", vec![replacement.clone()]));
+        snaps.push((repl_expiry, Some(60), "", vec![replacement]));
+        let req = serde_json::json!({
+            "event": "reminders",
+            "snapshots": snaps.iter().map(|(now, lead, action, events)| serde_json::json!({
+                "now": now, "lead": lead, "action": action,
+                "events": events.iter().map(event_json).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        });
+        let mut d = Driver::open().expect("open driver");
+        let out: Vec<RemOut> = d.request(req).expect("reminders driver request");
+        assert_eq!(out.len(), snaps.len(), "one reminder output per snapshot");
+
+        let (mut settled, mut outstanding, mut last_key) = (false, false, String::new());
+        for ((now, lead, action, events), row) in snaps[..actions.len()].iter().zip(&out) {
+            let shown = !row.title.is_empty();
+            if shown {
+                last_key = row.key.clone();
+            }
+            // Expected acceptance from step inputs plus state tracked
+            // from observed outputs; completion needs only an
+            // outstanding attempt, even while hidden.
+            let live = lead.is_some()
+                && !events.is_empty()
+                && *now >= DUE
+                && *now < EXPIRY
+                && !settled
+                && !outstanding;
+            match *action {
+                "dismiss" => {
+                    assert_eq!(row.acted, live, "dismiss accepted iff a live card is shown");
+                    if row.acted {
+                        settled = true;
+                        assert!(!shown, "dismissed card hides");
+                    }
+                }
+                "join" => {
+                    assert_eq!(row.acted, live, "join accepted iff a live card is shown");
+                    if row.acted {
+                        outstanding = true;
+                        assert_eq!(row.phase, "busy", "successful begin shows busy");
+                    }
+                }
+                "ok" => {
+                    assert_eq!(
+                        row.acted, outstanding,
+                        "ok completion accepted iff an attempt is outstanding"
+                    );
+                    if row.acted {
+                        outstanding = false;
+                        settled = true;
+                        assert!(!shown, "successful opening settles and hides");
+                    }
+                }
+                "fail" => {
+                    assert_eq!(
+                        row.acted, outstanding,
+                        "fail completion accepted iff an attempt is outstanding"
+                    );
+                    if row.acted {
+                        outstanding = false;
+                        assert!(
+                            !shown || row.phase == "failed",
+                            "failed opening shows the failed phase"
+                        );
+                    }
+                }
+                "stale" => assert!(!row.acted, "stale completion is refused"),
+                _ => {}
+            }
+            if lead.is_none() {
+                assert!(
+                    !shown && row.wake.is_none(),
+                    "no lead hides transiently with no wake"
+                );
+            }
+            if shown {
+                assert!(
+                    lead.is_some() && !events.is_empty(),
+                    "card shown only with lead and events"
+                );
+                assert_eq!(
+                    (row.start, row.wake),
+                    (11_000, Some(EXPIRY)),
+                    "shown card wakes at expiry"
+                );
+                assert!(
+                    *now >= DUE && *now < EXPIRY,
+                    "card shown only inside the due window"
+                );
+            } else if lead.is_some() && !events.is_empty() && *now < DUE {
+                assert_eq!(row.wake, Some(DUE), "hidden before due wakes at due");
+            } else if lead.is_some() && !events.is_empty() && *now >= DUE && *now < EXPIRY {
+                assert!(settled, "hidden inside the due window only when settled");
+            }
+        }
+
+        let reappear = &out[actions.len() + 1];
+        if settled || reappear_now >= EXPIRY {
+            assert_eq!(
+                (reappear.title.as_str(), reappear.wake),
+                ("", None),
+                "settled or expired occurrence stays suppressed after clear and re-key"
+            );
+        } else {
+            assert_eq!(
+                (reappear.title.as_str(), reappear.start, reappear.wake),
+                ("Alpha", 11_000, Some(EXPIRY)),
+                "unsettled occurrence reappears after clear"
+            );
+            assert!(
+                matches!(reappear.phase.as_str(), "ready" | "busy"),
+                "reappeared card is ready or busy, never failed"
+            );
+            if !last_key.is_empty() {
+                assert_ne!(reappear.key, last_key, "reappearance after clear re-keys");
+            }
+        }
+        assert!(
+            !reappear.key.contains("evt-alpha") && !reappear.key.contains("zoom"),
+            "reminder key leaks no id or url"
+        );
+        let replacement = &out[actions.len() + 2];
+        assert_eq!(
+            (
+                replacement.title.as_str(),
+                replacement.start,
+                replacement.phase.as_str(),
+                replacement.wake
+            ),
+            ("Alpha", repl_start, "ready", Some(repl_expiry)),
+            "replacement same-id occurrence is not suppressed"
+        );
+        let gone = &out[actions.len() + 3];
+        assert_eq!(
+            (gone.title.as_str(), gone.wake),
+            ("", None),
+            "replacement hides at its expiry"
+        );
+    })
+    // PBT_PROFILE=nightly outranks .runs() with 1000 cases.
+    .runs(32)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
