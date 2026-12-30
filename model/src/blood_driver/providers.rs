@@ -443,3 +443,197 @@ fn blood_aws_sync_driver_transitions() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+#[derive(Debug, Deserialize)]
+struct GifPanelStepOut {
+    status: String,
+    query: String,
+    generation: u64,
+    frames: u64,
+    shown: bool,
+    now_ms: u64,
+    issued_now: bool,
+    cache_hit: bool,
+    accepted: bool,
+    issued_count: u64,
+    req_generation: u64,
+    req_query: String,
+    req_page: u64,
+    #[serde(default)]
+    visible: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GifPanelOut {
+    steps: Vec<GifPanelStepOut>,
+}
+
+fn gif_panel_titles(query: &str) -> Vec<String> {
+    let slugs = match query {
+        "cats" => ["synthetic-cat-1", "synthetic-cat-2"],
+        "dogs" => ["synthetic-dog-1", "synthetic-dog-2"],
+        _ => ["synthetic-trend-1", "synthetic-trend-2"],
+    };
+    slugs.iter().map(|s| format!("Title {s}")).collect()
+}
+
+// Generated instruction sequences over the real GIF panel/grid:
+// each step is checked against the previous reported public
+// state (status, query, generation, visible titles, clock). A
+// witnessed fetch+deliver segment is spliced in at a generated
+// cut so a successful visible result is always exercised.
+#[tear_pbt::test]
+fn blood_gif_panel_driver_sequences() {
+    let sequence = gens::tuple((
+        gens::bool(),
+        gens::vec(gens::usize_range(0..=11usize), 3..=8usize),
+        gens::usize_range(0..=8usize),
+    ));
+    property(sequence, |_cx, (has_key, ops, cut)| {
+        let cut = cut % (ops.len() + 1);
+        let witness: [(usize, u8); 6] = [(11, 0), (0, 0), (2, 0), (6, 0), (8, 0), (9, 1)];
+        let mut steps: Vec<(usize, u8)> = ops[..cut].iter().map(|&op| (op, 0u8)).collect();
+        steps.extend(witness);
+        steps.extend(ops[cut..].iter().map(|&op| (op, 0u8)));
+        let sent: Vec<serde_json::Value> = steps
+            .iter()
+            .map(|&(op, _)| serde_json::json!({"op": op}))
+            .collect();
+        let mut d = Driver::open().expect("open driver");
+        let out: GifPanelOut = d
+            .request(serde_json::json!({"event": "gif-panel", "has_key": has_key, "steps": sent}))
+            .expect("gif-panel request");
+        assert_eq!(out.steps.len(), steps.len());
+        let (mut p_status, mut p_query, mut p_gen, mut p_frames, mut p_shown, mut p_now) = (
+            if has_key { "loading" } else { "missing-key" },
+            "",
+            1u64,
+            0u64,
+            true,
+            0u64,
+        );
+        let mut p_visible: Vec<String> = Vec::new();
+        let mut p_issued = 0u64;
+        let mut basis = 0u64;
+        let mut opened_once = false;
+        let mut outstanding: Option<(u64, String, u64)> = None;
+        for ((op, tag), r) in steps.iter().zip(&out.steps) {
+            assert!(
+                ["missing-key", "loading", "ready", "failed"].contains(&r.status.as_str()),
+                "known grid status"
+            );
+            assert!(r.frames <= 1, "at most the gif frame is pushed");
+            assert!(r.generation >= 1, "generation starts at one");
+            assert!(["", "cats", "dogs"].contains(&r.query.as_str()), "known query");
+            if !has_key {
+                assert_eq!(r.status.as_str(), "missing-key", "no key shows the missing-key state");
+                assert_eq!((r.issued_count, r.issued_now, r.cache_hit), (0, false, false), "no network without a key");
+            }
+            match *op {
+                0 => {
+                    if opened_once && p_shown && has_key {
+                        assert_eq!(r.generation, p_gen + 1, "reopen replaces the generation");
+                    } else {
+                        assert_eq!(r.generation, p_gen, "first open keeps the generation");
+                    }
+                    if p_shown {
+                        assert_eq!(r.frames, 1, "open while shown tops the gif frame");
+                    } else {
+                        assert_eq!(r.frames, p_frames, "open while hidden is refused");
+                    }
+                }
+                1 => {
+                    assert!(r.frames <= p_frames, "escape never pushes frames");
+                    assert_eq!((r.generation, r.query.as_str()), (p_gen, p_query), "escape keeps grid state");
+                }
+                2..=4 => {
+                    let target = ["cats", "dogs", ""][*op - 2];
+                    if !has_key {
+                        assert_eq!(r.query.as_str(), p_query, "no-key grid ignores query changes");
+                    } else if p_frames > 0 {
+                        assert_eq!(r.query.as_str(), target, "query syncs into the grid on its frame");
+                        if target != p_query {
+                            assert_eq!(r.generation, p_gen + 1, "query change replaces the generation");
+                        }
+                    } else {
+                        assert_eq!(r.query.as_str(), p_query, "query change off-frame leaves the grid");
+                    }
+                }
+                5..=7 => {
+                    assert_eq!(r.now_ms, p_now + [100u64, 300, 1000][*op - 5], "clock advances by the injected amount");
+                }
+                8 => {
+                    if p_frames == 0 {
+                        assert!(!r.issued_now && !r.cache_hit, "offscreen tick issues and repaints nothing");
+                    }
+                    if r.issued_now {
+                        assert_eq!((r.req_page, r.req_query.as_str(), r.req_generation), (1, r.query.as_str(), r.generation), "issued request facts match the grid");
+                        if !r.query.is_empty() {
+                            assert!(r.now_ms >= basis + 300, "no search before the debounce window");
+                        }
+                        assert_eq!(r.issued_count, p_issued + 1, "issue increments the request count");
+                    } else {
+                        assert_eq!(r.issued_count, p_issued, "idle tick issues nothing");
+                        if !r.cache_hit {
+                            assert_eq!(r.visible, p_visible, "idle tick leaves visible contents");
+                        }
+                    }
+                }
+                9 | 10 => {
+                    let expect_accept = matches!(&outstanding, Some((g, q, page)) if *g == p_gen && q == p_query && *page == 1);
+                    assert_eq!(r.accepted, expect_accept, "only the current issued page is accepted");
+                    if !r.accepted {
+                        assert_eq!(r.visible, p_visible, "stale reply never changes visible contents");
+                        assert_eq!(r.status.as_str(), p_status, "stale reply never changes status");
+                    } else if *op == 9 {
+                        assert_eq!(r.status.as_str(), "ready", "successful page becomes ready");
+                        let want_q = outstanding.as_ref().map(|(_, q, _)| q.clone()).unwrap_or_default();
+                        if p_frames > 0 {
+                            assert_eq!(r.visible, gif_panel_titles(&want_q), "successful visible result");
+                        } else {
+                            assert_eq!(r.visible, p_visible, "accepted reply off-frame does not repaint");
+                        }
+                    } else {
+                        assert_eq!(r.status.as_str(), "failed", "failed page becomes failed");
+                        if p_frames > 0 {
+                            assert_eq!(r.visible.len(), 1, "failed page shows one error item");
+                        } else {
+                            assert_eq!(r.visible, p_visible, "accepted failure off-frame does not repaint");
+                        }
+                    }
+                    if *tag == 1 && has_key {
+                        assert!(r.accepted && r.visible == gif_panel_titles("cats"), "witness: issued page delivered visibly");
+                    }
+                }
+                _ => assert!(r.shown, "ensure-visible leaves the launcher shown"),
+            }
+            if r.issued_now {
+                outstanding = Some((r.req_generation, r.req_query.clone(), r.req_page));
+            }
+            if *op == 9 || *op == 10 {
+                outstanding = None;
+            }
+            if r.query != p_query || r.generation != p_gen {
+                basis = r.now_ms;
+            }
+            if r.frames > 0 {
+                opened_once = true;
+            }
+            p_status = &r.status;
+            p_query = &r.query;
+            p_gen = r.generation;
+            p_frames = r.frames;
+            p_shown = r.shown;
+            p_now = r.now_ms;
+            p_visible.clone_from(&r.visible);
+            p_issued = r.issued_count;
+        }
+        if has_key {
+            assert!(opened_once || steps.iter().all(|&(op, _)| op != 0), "witness opened the gif frame");
+        }
+    })
+    .runs(48)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
