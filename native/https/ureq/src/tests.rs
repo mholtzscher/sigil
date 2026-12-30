@@ -74,6 +74,38 @@ fn get_sends_user_agent_and_no_auth() {
 }
 
 #[test]
+fn get_text_sends_plain_text_get_without_auth_or_body() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let mut input = inputs();
+    (input.method, input.url) = (2, b"https://github.com/octocat.keys");
+    let out = input.execute(recorded(
+        &log,
+        response(200, &[], b"ssh-ed25519 AAAA\n".to_vec()),
+    ));
+    assert_eq!(
+        (out.code, out.status, out.body.as_slice()),
+        (OK, 200, b"ssh-ed25519 AAAA\n".as_slice())
+    );
+    let log = log.borrow();
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        (log[0].method().as_str(), log[0].body().as_str()),
+        ("GET", "")
+    );
+    assert_eq!(log[0].uri().to_string(), "https://github.com/octocat.keys");
+    assert_eq!(header(&log[0], "accept"), Some(("text/plain", false)));
+    assert_eq!(header(&log[0], "user-agent"), Some(("sigil/9.9.9", false)));
+    assert_eq!(
+        (
+            header(&log[0], "authorization"),
+            header(&log[0], "x-amz-sso_bearer_token"),
+            header(&log[0], "content-type")
+        ),
+        (None, None, None)
+    );
+}
+
+#[test]
 fn post_json_sends_sensitive_authorization() {
     let log: Log = Rc::new(RefCell::new(Vec::new()));
     let mut input = inputs();
@@ -202,7 +234,29 @@ fn invalid_inputs_never_reach_transport() {
         (|i| i.url = b"https://e.co:99999/", INVALID),
         (|i| i.url = b"https://e.co/#frag", INVALID),
         (|i| i.url = b"", INVALID),
-        (|i| i.method = 2, INVALID),
+        (|i| i.method = 3, INVALID),
+        (
+            |i| {
+                i.method = 2;
+                i.payload = b"x";
+            },
+            INVALID,
+        ),
+        (
+            |i| {
+                i.method = 2;
+                i.redirects = 1;
+            },
+            INVALID,
+        ),
+        (
+            |i| {
+                i.method = 2;
+                i.auth_name = b"Authorization";
+                i.auth_value = b"secret";
+            },
+            INVALID,
+        ),
         (|i| i.payload = b"{}", INVALID),
         (|i| i.method = 1, INVALID),
         (|i| i.timeout_secs = 0, INVALID),

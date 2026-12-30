@@ -6,7 +6,8 @@
 //! before the body read, so they survive read failures; on non-zero codes
 //! `len` is `0` and the body buffer is untouched. Auth: only
 //! `Authorization` or `x-amz-sso_bearer_token` (sensitive), never with
-//! redirects.
+//! redirects. Method `2` is a public plain-text GET: no auth, no
+//! payload, no redirects, and a fixed `Accept: text/plain` header.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
@@ -83,7 +84,7 @@ impl Inputs<'_> {
             return Err(INVALID);
         }
         let payload_text = match self.method {
-            0 if self.payload.is_empty() => "",
+            0 | 2 if self.payload.is_empty() => "",
             1 => {
                 let text = std::str::from_utf8(self.payload).map_err(|_| INVALID)?;
                 if text.is_empty() {
@@ -121,12 +122,18 @@ impl Inputs<'_> {
         if auth.is_some() && self.redirects > 0 {
             return Err(INVALID);
         }
-        let mut builder = if self.method == 0 {
-            Request::get(uri)
-        } else {
+        if self.method == 2 && (auth.is_some() || self.redirects != 0) {
+            return Err(INVALID);
+        }
+        let mut builder = if self.method == 1 {
             Request::post(uri)
+        } else {
+            Request::get(uri)
         }
         .header("User-Agent", user_agent);
+        if self.method == 2 {
+            builder = builder.header("Accept", "text/plain");
+        }
         if let Some((name, value)) = auth {
             builder = builder.header(name, value);
         }
