@@ -1,0 +1,670 @@
+namespace sigil
+
+// Production presenter for MessageFlow (no live runner yet): builds
+// the frame screen/detail from flow stage, reads drafts from the
+// frame's Form layout, queues transitions as worker jobs, and
+// installs previews through the existing preview semantics.
+// Titles/rows/keys/payloads never carry plaintext, armor or
+// passphrases; decrypted text appears only in the result detail
+// (masked like other sensitive previews) and copies only via the
+// explicit Copy Plaintext action.
+
+priv fn mv_form_value(frame: Frame, id: str) -> str {
+    match frame.layout {
+        .Form(form) => {
+            for field in form.fields {
+                if field.id == id {
+                    return field.value.clone()
+                }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+priv fn mv_form_has(frame: Frame, id: str) -> bool {
+    match frame.layout {
+        .Form(form) => {
+            for field in form.fields {
+                if field.id == id {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn mv_set_field(mut frame: Frame, id: str, value: str) {
+    let prior: ViewLayout = std.mem.replace(mut frame.layout, .List { headers: [] })
+    match move prior {
+        .Form(form) => {
+            for field in mut form.fields {
+                if field.id == id {
+                    let old: str = std.mem.replace(mut field.value, value.clone())
+                    std.text.zeroize(mut old)
+                }
+            }
+            frame.layout = .Form(form)
+        }
+        other => {
+            frame.layout = other
+        }
+    }
+}
+
+priv fn mv_item(flow: MessageFlow, key: str, title: str, action: sigil_core.launcher.Action, move icon: str, move sensitive: Option<str>) -> sigil_core.launcher.Item {
+    let plugin: str = sigil_core.launcher.Host.plugin(flow.host)
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new(plugin, key), title, action)
+    item.icon = .Symbol(icon)
+    item.sensitive = sensitive
+    item
+}
+
+priv fn mv_sym_item(flow: MessageFlow, key: str, title: str, action: sigil_core.launcher.Action, move icon: str, move label: str) -> sigil_core.launcher.Item {
+    mv_item(flow, key, title, action, icon, .Some(label))
+}
+
+priv fn mv_list(move items: Vec<sigil_core.launcher.Item>) -> sigil_core.launcher.Screen {
+    if items.is_empty() {
+        .List { sections: [] }
+    } else {
+        .List { sections: [sigil_core.launcher.Section { title: .None, items: items }] }
+    }
+}
+
+priv fn mv_title(f: MessageFlow) -> str {
+    match f.stage {
+        .Decrypt(_) => "Decrypt Message"
+        .Encrypt(state) => {
+            if state.mode == .DecryptOnly && state.phase == .Username {
+                "Decrypt Message"
+            } else {
+                "Encrypt Message"
+            }
+        }
+        _ => "Message"
+    }
+}
+
+priv fn mv_screen(f: MessageFlow, username_val: str, message_val: str, path_val: str, pass_val: str) -> (sigil_core.launcher.Screen, bool) {
+    match f.stage {
+        .Loading => (.List { sections: [sigil_core.launcher.Section { title: .None, items: [mv_sym_item(f, "loading", "Loading message…", sigil_core.launcher.Action.new("Close", .Effect(.Close)), "terminal", "Message")] }] }, false),
+        .LoadFailed(message) => {
+            let item: sigil_core.launcher.Item = mv_sym_item(f, "error", "Couldn't load that text", sigil_core.launcher.Action.new("Back", .Effect(.Pop)), "warning", "Message")
+            item.subtitle = .Some(message.clone())
+            (.List { sections: [sigil_core.launcher.Section { title: .None, items: [item] }] }, false)
+        }
+        .Encrypt(state) => {
+            match state.phase {
+                .Username => {
+                    let fields: Vec<sigil_core.launcher.Field> = []
+                    if state.mode != .DecryptOnly {
+                        let user: sigil_core.launcher.Field = sigil_core.launcher.Field.text("username", "GitHub username")
+                        user.value = username_val.clone()
+                        user.placeholder = "octocat"
+                        user.error = state.username_error.clone()
+                        fields.push(move user)
+                    }
+                    if state.mode != .History {
+                        let decrypt_only: bool = state.mode == .DecryptOnly
+                        let msg: sigil_core.launcher.Field = sigil_core.launcher.Field.multiline("message", if decrypt_only { "Encrypted message" } else { "Message" })
+                        msg.value = message_val.clone()
+                        msg.placeholder = if decrypt_only { "Paste the encrypted message…" } else { "Type or paste a message…" }
+                        msg.error = state.message_error.clone()
+                        fields.push(move msg)
+                    }
+                    let decrypting: bool = match state.mode {
+                        .DecryptOnly => true
+                        .Combined => sigil_clipboard.is_armored(message_val)
+                        .History => false
+                    }
+                    (.Form(sigil_core.launcher.Form { fields: fields, submit_title: if decrypting { "Decrypt Message" } else { "Review Keys" } }), state.mode == .DecryptOnly)
+                }
+                .LookingUp => {
+                    let login_text: str = match state.login {
+                        .Some(login) => login.clone()
+                        .None => ""
+                    }
+                    let item: sigil_core.launcher.Item = mv_sym_item(f, "status", "Looking up keys…", sigil_core.launcher.Action.new("Cancel", .Plugin("cancel")), "key", "Recipient")
+                    item.subtitle = .Some("@$login_text")
+                    (mv_list([item]), false)
+                }
+                .Keys(recipients) => {
+                    let count: u64 = recipients.keys.len()
+                    let confirm: sigil_core.launcher.Item = mv_item(f, "confirm", "Encrypt & Copy", sigil_core.launcher.Action.new("Encrypt & Copy", .Plugin("confirm")), "key", .None)
+                    confirm.subtitle = .Some("@${recipients.login} · $count supported key${if count == 1u64 { "" } else { "s" }}")
+                    let change: sigil_core.launcher.Item = mv_sym_item(f, "change", "Use a Different Username", sigil_core.launcher.Action.new("Use a Different Username", .Plugin("change-username")), "key", "Recipient")
+                    (mv_list([confirm, change]), false)
+                }
+                .Encrypting { .. } => (mv_list([mv_sym_item(f, "status", "Encrypting…", sigil_core.launcher.Action.new("Cancel", .Plugin("cancel")), "key", "Recipient")]), false),
+                .Ready => (mv_list([mv_sym_item(f, "ready", "Encrypted message", sigil_core.launcher.Action.new("Close", .Effect(.Close)), "key", "Encrypted message")]), false),
+                .LookupError(message) => {
+                    let item: sigil_core.launcher.Item = mv_sym_item(f, "error", "Key lookup failed", sigil_core.launcher.Action.new("Try Again", .Plugin("retry-lookup")), "warning", "Message")
+                    item.subtitle = .Some(message.clone())
+                    item.actions.add(sigil_core.launcher.Action.new("Change Username", .Plugin("change-username")))
+                    (mv_list([item]), false)
+                }
+                .EncryptError { message: message, .. } => {
+                    let item: sigil_core.launcher.Item = mv_sym_item(f, "error", "Encryption failed", sigil_core.launcher.Action.new("Try Again", .Plugin("confirm")), "warning", "Message")
+                    item.subtitle = .Some(message.clone())
+                    item.actions.add(sigil_core.launcher.Action.new("Change Username", .Plugin("change-username")))
+                    (mv_list([item]), false)
+                }
+            }
+        }
+        .Decrypt(state) => {
+            match state.phase {
+                .Path => {
+                    let fields: Vec<sigil_core.launcher.Field> = []
+                    if state.passphrase_needed {
+                        let pass: sigil_core.launcher.Field = sigil_core.launcher.Field.password("passphrase", "Key passphrase")
+                        pass.value = pass_val.clone()
+                        pass.placeholder = "Passphrase"
+                        pass.error = state.passphrase_error.clone()
+                        fields.push(move pass)
+                    }
+                    let path: sigil_core.launcher.Field = sigil_core.launcher.Field.text("key_path", "SSH private key path")
+                    path.value = path_val.clone()
+                    path.placeholder = match state.resolved_path {
+                        .Some(_) => "~/.ssh/id_ed25519"
+                        .None => "Use key from Settings"
+                    }
+                    path.error = state.path_error.clone()
+                    fields.push(move path)
+                    (.Form(sigil_core.launcher.Form { fields: fields, submit_title: if state.passphrase_needed { "Decrypt Message" } else { "Continue" } }), false)
+                }
+                .Decrypting => (mv_list([mv_sym_item(f, "status", "Decrypting…", sigil_core.launcher.Action.new("Cancel", .Plugin("cancel")), "key", "Encrypted message")]), false),
+                .Result(_) => {
+                    let item: sigil_core.launcher.Item = mv_sym_item(f, "copy", "Copy Plaintext", sigil_core.launcher.Action.new("Copy Plaintext", .Plugin("copy")), "key", "Decrypted message")
+                    item.subtitle = .Some("Decrypted locally")
+                    item.actions.add(sigil_core.launcher.Action.new("Close", .Effect(.Close)))
+                    (mv_list([item]), false)
+                }
+            }
+        }
+    }
+}
+
+priv fn mv_detail(f: MessageFlow, key: str) -> Option<sigil_core.launcher.Detail> {
+    match f.stage {
+        .LoadFailed(message) => .Some(sigil_core.launcher.Detail { markdown: message.clone() }),
+        .Loading => .Some(sigil_core.launcher.Detail { markdown: "Loading…" }),
+        .Encrypt(state) => {
+            match state.phase {
+                .Keys(recipients) => {
+                    if key != "confirm" {
+                        return .None
+                    }
+                    let prints: Vec<str> = []
+                    for entry in recipients.keys {
+                        prints.push(entry.fingerprint.clone())
+                    }
+                    let joined: str = std.text.join(prints, "\n")
+                    let count: u64 = recipients.keys.len()
+                    .Some(sigil_core.launcher.Detail {
+                        markdown: "Encrypt for @${recipients.login} using $count supported SSH key${if count == 1u64 { "" } else { "s" }}.\n\n$joined\n\nOnly the encrypted message is copied.",
+                        metadata: [
+                            sigil_core.launcher.Metadata.new("GitHub", "@${recipients.login}"),
+                            sigil_core.launcher.Metadata.new("Supported keys", "$count")
+                        ]
+                    })
+                }
+                .LookupError(message) => {
+                    if key != "error" {
+                        return .None
+                    }
+                    .Some(sigil_core.launcher.Detail { markdown: "$message. Try again, or change the username." })
+                }
+                .EncryptError { message: message, .. } => {
+                    if key != "error" {
+                        return .None
+                    }
+                    .Some(sigil_core.launcher.Detail { markdown: "$message. Try again, or change the username." })
+                }
+                _ => .None
+            }
+        }
+        .Decrypt(state) => {
+            match state.phase {
+                .Result(text) => {
+                    if key != "copy" {
+                        return .None
+                    }
+                    .Some(sigil_core.launcher.Detail { markdown: std.Redacted.expose(text).to_owned() })
+                }
+                _ => .None
+            }
+        }
+    }
+}
+
+/// Rebuild the active frame's screen (and preview detail for the
+/// selected item) from its message flow, preserving form drafts.
+pub fn Panel.present_message(mut p: Panel) -> bool {
+    let .Some(idx) = panel_top(p) else { return false }
+    if p.frames[idx].message_flow.is_none() {
+        return false
+    }
+    let has_username_field: bool = mv_form_has(p.frames[idx], "username")
+    let has_message_field: bool = mv_form_has(p.frames[idx], "message")
+    let has_path_field: bool = mv_form_has(p.frames[idx], "key_path")
+    let username_val: str = mv_form_value(p.frames[idx], "username")
+    let message_val: str = mv_form_value(p.frames[idx], "message")
+    let path_val: str = mv_form_value(p.frames[idx], "key_path")
+    let pass_val: str = mv_form_value(p.frames[idx], "passphrase")
+    let flow: MessageFlow = match std.mem.replace(mut p.frames[idx].message_flow, .None) {
+        .Some(flow) => flow
+        .None => return false
+    }
+    if !has_path_field {
+        match flow.stage {
+            .Decrypt(state) => {
+                match state.resolved_path.clone() {
+                    .Some(resolved) => path_val = resolved,
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_username_field {
+        match flow.stage {
+            .Encrypt(state) => {
+                match state.login.clone() {
+                    .Some(login) => username_val = login,
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_message_field {
+        match flow.stage {
+            .Encrypt(state) => {
+                match state.plaintext {
+                    .Some(retained) => message_val = std.Redacted.expose(retained).to_owned(),
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let title: str = mv_title(flow)
+    let (screen, multiline): (sigil_core.launcher.Screen, bool) = mv_screen(flow, username_val, message_val, path_val, pass_val)
+    p.frames[idx].title = title
+    let query: str = p.launcher.query()
+    let frame_id: u64 = p.frames[idx].id
+    let ok: bool = p.update_view(query, screen, multiline)
+    let detail: Option<sigil_core.launcher.Detail> = match p.launcher.selected_id() {
+        .Some(selected) => mv_detail(flow, selected.key)
+        .None => .None
+    }
+    p.frames[idx].message_flow = .Some(flow)
+    if ok {
+        match detail {
+            .Some(detail) => {
+                match p.launcher.selected_id() {
+                    .Some(selected) => {
+                        let _installed: bool = p.set_preview(frame_id, selected, move detail)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    ok
+}
+priv fn mv_take_flow(mut p: Panel) -> Option<MessageFlow> {
+    let .Some(idx) = panel_top(p) else { return .None }
+    std.mem.replace(mut p.frames[idx].message_flow, .None)
+}
+
+priv fn mv_put_flow(mut p: Panel, move flow: MessageFlow) {
+    let .Some(idx) = panel_top(p) else { return }
+    p.frames[idx].message_flow = .Some(flow)
+}
+
+priv fn mv_queue(mut p: Panel, sink: std.sync.Sink<MessageJob>, move transition: MessageTransition) -> bool {
+    match move transition {
+        .Job(job) => {
+            if message_send_job(sink, move job) {
+                p.present_message()
+                true
+            } else {
+                match mv_take_flow(mut p) {
+                    .Some(flow) => {
+                        flow.abandon_pending()
+                        mv_put_flow(mut p, move flow)
+                    }
+                    .None => {}
+                }
+                p.present_message()
+                false
+            }
+        }
+        _ => {
+            p.present_message()
+            false
+        }
+    }
+}
+
+/// Open the combined/decrypt message form for a root query and
+/// present it. Clipboard/history arrivals are applied afterwards
+/// via apply_message_clipboard / apply_message_history.
+pub fn Panel.open_message(mut p: Panel, host: sigil_core.launcher.Host, query: str) -> bool {
+    let word: view str = query.trim()
+    let decrypt_word: bool = word.eq_ignore_ascii_case("decrypt")
+    let title: str = if decrypt_word { "Decrypt Message" } else { "Encrypt Message" }
+    if !p.push_view(host, title, "", query, .List { sections: [] }, decrypt_word) {
+        return false
+    }
+    let .Some(idx) = panel_top(p) else { return false }
+    let frame_id: u64 = p.frames[idx].id
+    let revision: u64 = p.query_rev
+    p.frames[idx].message_flow = .Some(message_flow_compose(host.clone(), frame_id, revision, query))
+    p.present_message()
+}
+
+/// Open the history message flow (Loading) for a host.
+pub fn Panel.open_message_history(mut p: Panel, host: sigil_core.launcher.Host) -> bool {
+    if !p.push_view(host, "Message", "", "", .List { sections: [] }, false) {
+        return false
+    }
+    let .Some(idx) = panel_top(p) else { return false }
+    let frame_id: u64 = p.frames[idx].id
+    let revision: u64 = p.query_rev
+    p.frames[idx].message_flow = .Some(message_flow_history(host.clone(), frame_id, revision))
+    p.present_message()
+}
+
+/// Set draft values in the active message form (fixtures and
+/// draft restoration); fields absent from the form are ignored.
+pub fn Panel.message_set_draft(mut p: Panel, username: str, message: str) {
+    let .Some(idx) = panel_top(p) else { return }
+    let prior: ViewLayout = p.frames[idx].layout.clone()
+    mv_set_field(mut p.frames[idx], "username", username)
+    mv_set_field(mut p.frames[idx], "message", message)
+    sync_form(mut p.frames[idx], prior)
+}
+
+/// Set decrypt draft values in the active message form.
+pub fn Panel.message_set_decrypt_draft(mut p: Panel, key_path: str, passphrase: str) {
+    let .Some(idx) = panel_top(p) else { return }
+    let prior: ViewLayout = p.frames[idx].layout.clone()
+    mv_set_field(mut p.frames[idx], "key_path", key_path)
+    mv_set_field(mut p.frames[idx], "passphrase", passphrase)
+    sync_form(mut p.frames[idx], prior)
+}
+
+/// Form submit for the active message frame: reads drafts from
+/// the layout form, advances the flow, queues any job. The typed
+/// passphrase form copy is cleared only when a job is actually
+/// emitted (consumed on the job only); validation failures leave
+/// the form untouched so nothing is lost or retyped.
+pub fn Panel.message_submit(mut p: Panel, sink: std.sync.Sink<MessageJob>, move configured_key_path: Option<str>) -> bool {
+    let .Some(idx) = panel_top(p) else { return false }
+    let username_val: str = mv_form_value(p.frames[idx], "username")
+    let message_val: str = mv_form_value(p.frames[idx], "message")
+    let path_val: str = mv_form_value(p.frames[idx], "key_path")
+    let has_pass_field: bool = mv_form_has(p.frames[idx], "passphrase")
+    let pass_val: str = mv_form_value(p.frames[idx], "passphrase")
+    let flow: MessageFlow = match mv_take_flow(mut p) {
+        .Some(flow) => flow
+        .None => return false
+    }
+    let flow: MessageFlow = flow
+    let transition: MessageTransition = match flow.stage {
+        .Encrypt(state) => {
+            if state.phase == .Username {
+                std.text.zeroize(mut pass_val)
+                flow.submit_encrypt(move username_val, move message_val, move configured_key_path)
+            } else {
+                .Idle
+            }
+        }
+        .Decrypt(state) => {
+            if state.phase is .Path {
+                let typed: Option<std.Redacted<str>> = if has_pass_field { .Some(std.Redacted.new(pass_val)) } else { .None }
+                let field_path: Option<str> = if mv_form_has(p.frames[idx], "key_path") { .Some(path_val) } else { .None }
+                flow.submit_decrypt(field_path, move configured_key_path, typed)
+            } else {
+                .Idle
+            }
+        }
+        _ => .Idle
+    }
+    mv_put_flow(mut p, move flow)
+    match transition {
+        .Job(job) => {
+            if has_pass_field {
+                mv_set_field(mut p.frames[idx], "passphrase", "")
+            }
+            mv_queue(mut p, sink, .Job(job))
+        }
+        other => mv_queue(mut p, sink, other)
+    }
+}
+/// List-action perform for the active message frame. Returns the
+/// clipboard-copy effect for Copy Plaintext / encrypted output
+/// when applicable; the caller executes effects.
+pub fn Panel.message_perform(mut p: Panel, sink: std.sync.Sink<MessageJob>, payload: str) -> Option<sigil_core.launcher.Effect> {
+    let flow: MessageFlow = match mv_take_flow(mut p) {
+        .Some(flow) => flow
+        .None => return .None
+    }
+    match payload {
+        "confirm" => {
+            let transition: MessageTransition = flow.confirm_encrypt()
+            mv_put_flow(mut p, move flow)
+            let _queued: bool = mv_queue(mut p, sink, transition)
+            .None
+        }
+        "retry-lookup" => {
+            let transition: MessageTransition = flow.retry_lookup()
+            mv_put_flow(mut p, move flow)
+            let _queued: bool = mv_queue(mut p, sink, transition)
+            .None
+        }
+        "change-username" => {
+            let transition: MessageTransition = flow.back_to_username()
+            mv_put_flow(mut p, move flow)
+            p.present_message()
+            mv_apply_restore(mut p, move transition)
+            .None
+        }
+        "cancel" => {
+            let is_encrypt: bool = match flow.stage {
+                .Encrypt(_) => true
+                _ => false
+            }
+            if is_encrypt {
+                let transition: MessageTransition = flow.back_to_username()
+                mv_put_flow(mut p, move flow)
+                p.present_message()
+                mv_apply_restore(mut p, move transition)
+            } else {
+                flow.abandon_pending()
+                mv_put_flow(mut p, move flow)
+                p.present_message()
+            }
+            .None
+        }
+        "copy" => {
+            let taken: Option<std.Redacted<str>> = flow.take_decrypted()
+            mv_put_flow(mut p, move flow)
+            p.present_message()
+            match taken {
+                .Some(text) => {
+                    let clip: sigil_core.launcher.Clip = sigil_core.launcher.Clip.text(std.Redacted.expose(text).to_owned())
+                    wipe_credential(.Some(move text))
+                    .Some(sigil_core.launcher.Effect.Copy(clip))
+                }
+                .None => .None
+            }
+        }
+        _ => {
+            mv_put_flow(mut p, move flow)
+            .None
+        }
+    }
+}
+
+priv fn mv_apply_restore(mut p: Panel, move transition: MessageTransition) {
+    match move transition {
+        .RestoreDraft(plain) => {
+            let .Some(idx) = panel_top(p) else { return }
+            let login_text: str = match p.frames[idx].message_flow {
+                .Some(flow) => match flow.stage {
+                    .Encrypt(state) => match state.login {
+                        .Some(login) => login.clone()
+                        .None => ""
+                    }
+                    _ => ""
+                }
+                .None => ""
+            }
+            let prior: ViewLayout = p.frames[idx].layout.clone()
+            mv_set_field(mut p.frames[idx], "username", login_text)
+            let plain_text: str = std.Redacted.expose(plain).to_owned()
+            mv_set_field(mut p.frames[idx], "message", plain_text)
+            std.text.zeroize(mut plain_text)
+            sync_form(mut p.frames[idx], prior)
+            wipe_credential(.Some(move plain))
+        }
+        _ => {}
+    }
+}
+
+/// Apply one worker reply to the active message frame. Stale or
+/// unmatched replies are wiped without rebuilding the screen (no
+/// focus/submit reset). Returns the copy effect for a fresh
+/// encrypted armor payload.
+pub fn Panel.apply_message_reply(mut p: Panel, sink: std.sync.Sink<MessageJob>, move reply: MessageReply) -> Option<sigil_core.launcher.Effect> {
+    let .Some(idx) = panel_top(p) else {
+        mw_wipe_reply(move reply)
+        return .None
+    }
+    let pending: Option<MessageTicket> = match p.frames[idx].message_flow {
+        .Some(flow) => mf_pending(flow)
+        .None => .None
+    }
+    let actual: MessageTicket = mf_reply_ticket(reply)
+    match pending {
+        .Some(expected) => {
+            if expected != actual {
+                mw_wipe_reply(move reply)
+                return .None
+            }
+        }
+        .None => {
+            mw_wipe_reply(move reply)
+            return .None
+        }
+    }
+    let flow: MessageFlow = match mv_take_flow(mut p) {
+        .Some(flow) => flow
+        .None => {
+            mw_wipe_reply(move reply)
+            return .None
+        }
+    }
+    let transition: MessageTransition = flow.apply_reply(move reply)
+    mv_put_flow(mut p, move flow)
+    match transition {
+        .CopyEncrypted(armor) => {
+            p.present_message()
+            .Some(sigil_core.launcher.Effect.Copy(sigil_core.launcher.Clip.text(armor)))
+        }
+        .Job(job) => {
+            let _queued: bool = mv_queue(mut p, sink, .Job(job))
+            .None
+        }
+        _ => {
+            p.present_message()
+            .None
+        }
+    }
+}
+
+priv fn mv_apply_transition(mut p: Panel, sink: std.sync.Sink<MessageJob>, move transition: MessageTransition) -> bool {
+    match move transition {
+        .PrefillMessage(value) => {
+            let .Some(idx) = panel_top(p) else { return false }
+            let prior: ViewLayout = p.frames[idx].layout.clone()
+            mv_set_field(mut p.frames[idx], "message", value)
+            sync_form(mut p.frames[idx], prior)
+            p.present_message()
+            false
+        }
+        .Job(job) => mv_queue(mut p, sink, .Job(job)),
+        _ => {
+            p.present_message()
+            false
+        }
+    }
+}
+
+/// Apply a clipboard arrival (presenter read it; the flow decides).
+/// Irrelevant arrivals (no pending read) wipe the text without
+/// rebuilding the screen.
+pub fn Panel.apply_message_clipboard(mut p: Panel, sink: std.sync.Sink<MessageJob>, move text: Option<str>, move configured_key_path: Option<str>) -> bool {
+    let .Some(idx) = panel_top(p) else {
+        qo_wipe_text(move text)
+        return false
+    }
+    let relevant: bool = match p.frames[idx].message_flow {
+        .Some(flow) => match flow.stage {
+            .Encrypt(state) => state.pending_clipboard && state.phase == .Username,
+            _ => false
+        }
+        .None => false
+    }
+    if !relevant {
+        qo_wipe_text(move text)
+        return false
+    }
+    let flow: MessageFlow = match mv_take_flow(mut p) {
+        .Some(flow) => flow
+        .None => {
+            qo_wipe_text(move text)
+            return false
+        }
+    }
+    let transition: MessageTransition = flow.apply_clipboard(move text, move configured_key_path)
+    mv_put_flow(mut p, move flow)
+    mv_apply_transition(mut p, sink, transition)
+}
+
+/// Apply a loaded clipboard-history entry text (explicit action only).
+pub fn Panel.apply_message_history(mut p: Panel, sink: std.sync.Sink<MessageJob>, move text: Option<str>, move configured_key_path: Option<str>) -> bool {
+    let .Some(idx) = panel_top(p) else {
+        qo_wipe_text(move text)
+        return false
+    }
+    let relevant: bool = match p.frames[idx].message_flow {
+        .Some(flow) => match flow.stage {
+            .Loading => true
+            _ => false
+        }
+        .None => false
+    }
+    if !relevant {
+        qo_wipe_text(move text)
+        return false
+    }
+    let flow: MessageFlow = match mv_take_flow(mut p) {
+        .Some(flow) => flow
+        .None => {
+            qo_wipe_text(move text)
+            return false
+        }
+    }
+    let transition: MessageTransition = flow.apply_history_text(move text, move configured_key_path)
+    mv_put_flow(mut p, move flow)
+    mv_apply_transition(mut p, sink, transition)
+}

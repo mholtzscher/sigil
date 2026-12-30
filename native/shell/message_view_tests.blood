@@ -1,0 +1,322 @@
+namespace sigil
+
+// Presenter tests: synthetic flows/replies only (no services, no
+// worker, no network). Assertions are on actual frame layout,
+// form fields, list items, preview detail and queued job shapes.
+
+priv fn mv_armor() -> str {
+    "-----BEGIN AGE ENCRYPTED FILE-----\nAAAA\n-----END AGE ENCRYPTED FILE-----\n"
+}
+
+priv fn mv_recipients() -> Recipients {
+    Recipients {
+        login: "Tester",
+        keys: [
+            RecipientKey { key_type: "ssh-ed25519", fingerprint: "SHA256:abc123", canonical: "ssh-ed25519 AAAA" },
+            RecipientKey { key_type: "ssh-rsa", fingerprint: "SHA256:xyz789", canonical: "ssh-rsa BBBB" }
+        ]
+    }
+}
+
+priv fn mv_frame_form(p: Panel) -> Option<sigil_core.launcher.Form> {
+    let .Some(idx) = panel_top(p) else { return .None }
+    match p.frames[idx].layout {
+        .Form(form) => .Some(form.clone())
+        _ => .None
+    }
+}
+
+priv fn mv_hit_titles(p: Panel) -> Vec<str> {
+    let hits: [sigil_core.launcher.Hit] = p.launcher.hits_view()
+    let titles: Vec<str> = []
+    for hit in hits {
+        titles.push(hit.item.title.clone())
+    }
+    titles
+}
+
+priv fn mv_form_or_empty(p: Panel) -> sigil_core.launcher.Form {
+    match mv_frame_form(p) {
+        .Some(form) => form
+        .None => sigil_core.launcher.Form { fields: [], submit_title: "" }
+    }
+}
+
+priv fn mv_shown_panel() -> Panel {
+    let panel: Panel = live_panel("devtools")
+    let _req: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+    panel
+}
+
+test "presenter compose forms per mode and submit queues login-only lookup" {
+    let p: Panel = mv_shown_panel()
+    let host: sigil_core.launcher.Host = mw_host()
+    assert p.open_message(host, "encrypt")
+    let form: sigil_core.launcher.Form = mv_form_or_empty(p)
+    assert form.fields.len() == 2u64
+    assert form.fields[0].id == "username"
+    assert form.fields[1].id == "message"
+    assert form.fields[1].kind == .Multiline
+    assert form.submit_title == "Review Keys"
+    p.message_set_draft("octocat", "hello presenter")
+    let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+    assert p.message_submit(job_sink, .None)
+    match jobs.try_recv() {
+        .Ok(.Lookup(ticket, login)) => {
+            assert ticket.frame == p.frames[panel_top(p).unwrap_or(0u64)].id
+            assert login == "octocat"
+        }
+        _ => assert false
+    }
+    assert mv_hit_titles(p) == ["Looking up keys…"]
+    let dec_panel: Panel = mv_shown_panel()
+    assert dec_panel.open_message(host, "decrypt")
+    let dform: sigil_core.launcher.Form = mv_form_or_empty(dec_panel)
+    assert dform.fields.len() == 1u64
+    assert dform.fields[0].id == "message"
+    assert dform.fields[0].label == "Encrypted message"
+    assert dform.submit_title == "Decrypt Message"
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+}
+
+test "review list, detail fingerprints, confirm and copy armor effect" {
+    let p: Panel = mv_shown_panel()
+    let host: sigil_core.launcher.Host = mw_host()
+    assert p.open_message(host, "encrypt")
+    p.message_set_draft("octocat", "hello presenter")
+    let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+    assert p.message_submit(job_sink, .None)
+    let lookup_ticket: MessageTicket = match jobs.try_recv() {
+        .Ok(.Lookup(ticket, _login)) => ticket
+        _ => {
+            assert false
+            return
+        }
+    }
+    let effect: Option<sigil_core.launcher.Effect> = p.apply_message_reply(job_sink, .Lookup { ticket: lookup_ticket, result: .Ok(mv_recipients()) })
+    assert effect.is_none()
+    assert mv_hit_titles(p) == ["Encrypt & Copy", "Use a Different Username"]
+    let detail: Option<sigil_core.launcher.Detail> = match p.frames[panel_top(p).unwrap_or(0u64)].preview_detail {
+        .Some(detail) => .Some(detail.clone())
+        .None => .None
+    }
+    match detail {
+        .Some(detail) => {
+            assert detail.markdown.contains("SHA256:abc123")
+            assert detail.markdown.contains("SHA256:xyz789")
+            assert detail.markdown.contains("Only the encrypted message is copied.")
+        }
+        .None => assert false
+    }
+    assert p.message_perform(job_sink, "confirm").is_none()
+    let encrypt_ticket: MessageTicket = match jobs.try_recv() {
+        .Ok(.Encrypt { ticket: ticket, plaintext: plain, .. }) => {
+            assert std.Redacted.expose(plain) == "hello presenter"
+            ticket
+        }
+        _ => {
+            assert false
+            return
+        }
+    }
+    let effect2: Option<sigil_core.launcher.Effect> = p.apply_message_reply(job_sink, .Encrypt { ticket: encrypt_ticket, result: .Ok(mv_armor()) })
+    match effect2 {
+        .Some(.Copy(clip)) => assert clip.text == .Some(mv_armor())
+        _ => assert false
+    }
+    assert mv_hit_titles(p) == ["Encrypted message"]
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+}
+
+test "change-username restores draft into the form" {
+    let p: Panel = mv_shown_panel()
+    let host: sigil_core.launcher.Host = mw_host()
+    assert p.open_message(host, "encrypt")
+    p.message_set_draft("octocat", "draft text")
+    let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+    assert p.message_submit(job_sink, .None)
+    let ticket: MessageTicket = match jobs.try_recv() {
+        .Ok(.Lookup(ticket, _login)) => ticket
+        _ => {
+            assert false
+            return
+        }
+    }
+    let _e: Option<sigil_core.launcher.Effect> = p.apply_message_reply(job_sink, .Lookup { ticket: ticket, result: .Ok(mv_recipients()) })
+    assert p.message_perform(job_sink, "change-username").is_none()
+    let form: sigil_core.launcher.Form = mv_form_or_empty(p)
+    assert form.fields.len() == 2u64
+    assert form.fields[0].value == "octocat"
+    assert form.fields[1].value == "draft text"
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+}
+
+test "history decrypt flow presents path form, retries passphrase, copies only on action" {
+    let p: Panel = mv_shown_panel()
+    let host: sigil_core.launcher.Host = mw_host()
+    assert p.open_message_history(host)
+    let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+    assert p.apply_message_history(job_sink, .Some(mv_armor()), .Some("~/id_config"))
+    let t1: MessageTicket = match jobs.try_recv() {
+        .Ok(.Decrypt { ticket: ticket, key_path: key_path, .. }) => {
+            assert key_path == "~/id_config"
+            ticket
+        }
+        _ => {
+            assert false
+            return
+        }
+    }
+    let _e: Option<sigil_core.launcher.Effect> = p.apply_message_reply(job_sink, .Decrypt { ticket: t1, result: .Err(.PassphraseRequired) })
+    let form: sigil_core.launcher.Form = mv_form_or_empty(p)
+    assert form.fields.len() == 2u64
+    assert form.fields[0].id == "passphrase"
+    assert form.fields[0].kind == .Password
+    assert form.fields[1].id == "key_path"
+    assert form.submit_title == "Decrypt Message"
+    let path_form: sigil_core.launcher.Form = mv_form_or_empty(p)
+    assert path_form.fields[1].value == "~/id_config"
+    let idx0: u64 = panel_top(p).unwrap_or(0u64)
+    mv_set_field(mut p.frames[idx0], "passphrase", "wrong")
+    assert p.message_submit(job_sink, .None)
+    let t_wrong: MessageTicket = match jobs.try_recv() {
+        .Ok(.Decrypt { ticket: ticket, key_path: key_path, typed: typed, .. }) => {
+            assert key_path == "~/id_config"
+            assert typed.is_some()
+            ticket
+        }
+        _ => {
+            assert false
+            return
+        }
+    }
+    let _e2: Option<sigil_core.launcher.Effect> = p.apply_message_reply(job_sink, .Decrypt { ticket: t_wrong, result: .Err(.WrongPassphrase) })
+    let form2: sigil_core.launcher.Form = mv_form_or_empty(p)
+    assert form2.fields[0].error == .Some("Wrong passphrase for that SSH key")
+    assert form2.fields[0].value == ""
+    mv_set_field(mut p.frames[idx0], "passphrase", "pw-one")
+    mv_set_field(mut p.frames[idx0], "key_path", "")
+    assert p.message_submit(job_sink, .None) == false
+    let form3: sigil_core.launcher.Form = mv_form_or_empty(p)
+    assert form3.fields[0].value == "pw-one"
+    assert form3.fields[1].error == .Some("Enter the path to your SSH private key")
+    mv_set_field(mut p.frames[idx0], "key_path", "~/id_enc")
+    assert p.message_submit(job_sink, .None)
+    let t2: MessageTicket = match jobs.try_recv() {
+        .Ok(.Decrypt { ticket: ticket, armor: armor, key_path: key_path, .. }) => {
+            assert armor == mv_armor()
+            assert key_path == "~/id_enc"
+            ticket
+        }
+        _ => {
+            assert false
+            return
+        }
+    }
+    let _e3: Option<sigil_core.launcher.Effect> = p.apply_message_reply(job_sink, .Decrypt { ticket: t2, result: .Ok(std.Redacted.new("secret text")) })
+    assert mv_hit_titles(p) == ["Copy Plaintext"]
+    let idx: u64 = panel_top(p).unwrap_or(0u64)
+    match p.frames[idx].layout {
+        .List { .. } => {}
+        _ => assert false
+    }
+    match p.frames[idx].preview_detail {
+        .Some(detail) => assert detail.markdown == "secret text"
+        .None => assert false
+    }
+    p.set_streamer(true)
+    match p.preview_view() {
+        .Some(view) => assert view.hidden
+        .None => assert false
+    }
+    p.set_streamer(false)
+    match p.message_perform(job_sink, "copy") {
+        .Some(.Copy(clip)) => assert clip.text == .Some("secret text")
+        _ => assert false
+    }
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+}
+
+test "stale replies are wiped and ignored with ticket intact" {
+    let p: Panel = mv_shown_panel()
+    let host: sigil_core.launcher.Host = mw_host()
+    assert p.open_message(host, "encrypt")
+    p.message_set_draft("octocat", "hello")
+    let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+    assert p.message_submit(job_sink, .None)
+    let ticket: MessageTicket = match jobs.try_recv() {
+        .Ok(.Lookup(ticket, _login)) => ticket
+        _ => {
+            assert false
+            return
+        }
+    }
+    let stale: MessageTicket = MessageTicket { host: host.clone(), frame: ticket.frame, revision: ticket.revision + 99u64 }
+    let epoch_before: u64 = p.frames[panel_top(p).unwrap_or(0u64)].form_epoch
+    let effect: Option<sigil_core.launcher.Effect> = p.apply_message_reply(job_sink, .Lookup { ticket: stale, result: .Ok(mv_recipients()) })
+    assert effect.is_none()
+    assert p.frames[panel_top(p).unwrap_or(0u64)].form_epoch == epoch_before
+    match p.frames[panel_top(p).unwrap_or(0u64)].message_flow {
+        .Some(flow) => match flow.stage {
+            .Encrypt(state) => assert state.phase is .LookingUp
+            _ => assert false
+        }
+        .None => assert false
+    }
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+}
+test "cancel from looking-up and refused queue restore the draft" {
+    let p: Panel = mv_shown_panel()
+    let host: sigil_core.launcher.Host = mw_host()
+    assert p.open_message(host, "encrypt")
+    p.message_set_draft("octocat", "hello presenter")
+    let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+    assert p.message_submit(job_sink, .None)
+    match jobs.try_recv() {
+        .Ok(.Lookup(_, _)) => {}
+        _ => assert false
+    }
+    assert p.message_perform(job_sink, "cancel").is_none()
+    let form: sigil_core.launcher.Form = mv_form_or_empty(p)
+    assert form.fields[0].value == "octocat"
+    assert form.fields[1].value == "hello presenter"
+    let tight: std.sync.Channel<MessageJob> = std.sync.Channel.new(1u64)
+    let tight_sink: std.sync.Sink<MessageJob> = tight.sink()
+    let filler: MessageTicket = MessageTicket { host: host.clone(), frame: 0u64, revision: 0u64 }
+    assert message_send_job(tight_sink, .Lookup(filler, "filler"))
+    assert p.message_submit(tight_sink, .None) == false
+    let form2: sigil_core.launcher.Form = mv_form_or_empty(p)
+    assert form2.fields[0].value == "octocat"
+    assert form2.fields[1].value == "hello presenter"
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+    std.sync.Sink.release(move tight_sink)
+    std.sync.Channel.release(move tight)
+}
+
+test "clipboard armor prefill syncs caret and submit title" {
+    let p: Panel = mv_shown_panel()
+    let host: sigil_core.launcher.Host = mw_host()
+    assert p.open_message(host, "hello")
+    let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+    assert p.apply_message_clipboard(job_sink, .Some(mv_armor()), .None) == false
+    let form: sigil_core.launcher.Form = mv_form_or_empty(p)
+    assert form.fields[1].value == mv_armor()
+    assert form.submit_title == "Decrypt Message"
+    let idx: u64 = panel_top(p).unwrap_or(0u64)
+    assert p.frames[idx].form_cursors[1].caret == scalar_count(mv_armor())
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+}

@@ -255,3 +255,233 @@ test "wheel clamps preserves fractions and reverses immediately after overscroll
     handle(mut s, .Form(fid, epoch + 99u64, .Wheel { dy: 25.0, limit: 40.0 }))
     assert s.frames[0].form_scroll == 30.0
 }
+priv fn form_armor_text() -> str {
+    "-----BEGIN AGE ENCRYPTED FILE-----\nbody\n-----END AGE ENCRYPTED FILE-----"
+}
+
+priv fn form_encrypt_flow(host: sigil_core.launcher.Host, fid: u64) -> MessageFlow {
+    MessageFlow {
+        host: host.clone()
+        frame: fid
+        next_revision: 0u64
+        stage: .Encrypt(EncryptState {
+            mode: .Combined
+            phase: .Username
+            username_error: .Some("bad user")
+            message_error: .Some("bad msg")
+            pending_clipboard: true
+        })
+    }
+}
+
+@derive(Copy)
+priv struct FormFlowState {
+    pub pending_clipboard: bool = false
+    pub username_error: bool = false
+    pub message_error: bool = false
+    pub path_error: bool = false
+    pub passphrase_error: bool = false
+    pub passphrase_needed: bool = false
+}
+
+// One typed read of the attached flow stage (no flow copies).
+priv fn form_flow_state(s: Panel) -> FormFlowState {
+    let out: FormFlowState = FormFlowState {}
+    match s.frames[0].message_flow {
+        .Some(flow) => match flow.stage {
+            .Encrypt(state) => {
+                out.pending_clipboard = state.pending_clipboard
+                out.username_error = state.username_error.is_some()
+                out.message_error = state.message_error.is_some()
+            }
+            .Decrypt(state) => {
+                out.path_error = state.path_error.is_some()
+                out.passphrase_error = state.passphrase_error.is_some()
+                out.passphrase_needed = state.passphrase_needed
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn form_layout_count(s: Panel) -> u64 {
+    match s.frames[0].layout {
+        .Form(f) => f.fields.len(),
+        _ => 0u64
+    }
+}
+
+priv fn form_layout_field_id(s: Panel, index: u64) -> str {
+    match s.frames[0].layout {
+        .Form(f) => f.fields[index].id.clone(),
+        _ => ""
+    }
+}
+
+priv fn form_submit_title_of(s: Panel) -> str {
+    match s.frames[0].layout {
+        .Form(f) => f.submit_title.clone(),
+        _ => ""
+    }
+}
+
+// Applies a clipboard arrival to the attached flow; true iff the
+// flow answered PrefillMessage (the presenter would overwrite).
+priv fn form_apply_clipboard_text(mut s: Panel, move text: str) -> bool {
+    let taken: Option<MessageFlow> = std.mem.replace(mut s.frames[0].message_flow, .None)
+    let .Some(flow) = taken else { return false }
+    let transition: MessageTransition = flow.apply_clipboard(.Some(text), .None)
+    s.frames[0].message_flow = .Some(flow)
+    match transition {
+        .PrefillMessage(_) => true
+        _ => false
+    }
+}
+
+test "accepted edits clear both errors and cancel the pending armor read" {
+    let user = valued_text("username", "GitHub username", "")
+    user.error = .Some("form user err")
+    let msg = sigil_core.launcher.Field.multiline("message", "Message")
+    msg.error = .Some("form msg err")
+    let s: Panel = form_panel([user, msg])
+    let fid: u64 = s.frames[0].id
+    let host: sigil_core.launcher.Host = s.frames[0].host.clone()
+    s.frames[0].message_flow = .Some(form_encrypt_flow(host, fid))
+    assert form_flow_state(s).pending_clipboard
+    assert form_flow_state(s).username_error
+    let epoch: u64 = s.frames[0].form_epoch
+    handle(mut s, .Form(fid, epoch, .Edit(0u64, "octocat")))
+    assert form_value(s, 0u64) == "octocat"
+    assert !form_error(s, 0u64)
+    assert !form_flow_state(s).username_error
+    assert form_flow_state(s).message_error
+    assert !form_flow_state(s).pending_clipboard
+    handle(mut s, .Form(fid, epoch, .Edit(1u64, "typed draft")))
+    assert form_value(s, 1u64) == "typed draft"
+    assert !form_error(s, 1u64)
+    assert !form_flow_state(s).message_error
+    assert form_submit_title_of(s) == "Review Keys"
+    assert !form_apply_clipboard_text(mut s, form_armor_text())
+    assert form_value(s, 1u64) == "typed draft"
+    assert form_value(s, 0u64) == "octocat"
+}
+
+test "rejected stale and caret-only input keeps the pending armor read" {
+    let user = valued_text("username", "GitHub username", "")
+    user.error = .Some("form user err")
+    let msg = sigil_core.launcher.Field.multiline("message", "Message")
+    msg.error = .Some("form msg err")
+    let s: Panel = form_panel([user, msg, sigil_core.launcher.Field.password("pw", "Token")])
+    let fid: u64 = s.frames[0].id
+    let host: sigil_core.launcher.Host = s.frames[0].host.clone()
+    s.frames[0].message_flow = .Some(form_encrypt_flow(host, fid))
+    let epoch: u64 = s.frames[0].form_epoch
+    handle(mut s, .Form(fid, epoch, .Tab))
+    handle(mut s, .Form(fid, epoch, .Left))
+    handle(mut s, .Form(fid, epoch, .FocusField(1u64)))
+    let rev: u64 = s.frames[0].form_cursors[1].rev
+    let select: MaskChange = MaskChange { frame_id: fid, basis: .Some(rev), op: .Select, anchor: 0, caret: 0 }
+    handle(mut s, .Form(fid, epoch, .Change(1u64, select)))
+    let stale: MaskChange = MaskChange { frame_id: fid, basis: .Some(rev + 99u64), op: .Type, anchor: 0, caret: 0, text: "x" }
+    handle(mut s, .Form(fid, epoch, .Change(1u64, stale)))
+    handle(mut s, .Form(fid, epoch, .Edit(2u64, "secret")))
+    handle(mut s, .Form(fid, epoch, .Edit(9u64, "x")))
+    handle(mut s, .Form(fid, epoch + 99u64, .Edit(0u64, "late")))
+    assert form_value(s, 0u64) == ""
+    assert form_value(s, 1u64) == ""
+    assert form_value(s, 2u64) == ""
+    assert form_flow_state(s).pending_clipboard
+    assert form_flow_state(s).username_error
+    assert form_flow_state(s).message_error
+    assert form_error(s, 1u64)
+    let rev2: u64 = s.frames[0].form_cursors[1].rev
+    let accepted: MaskChange = MaskChange { frame_id: fid, basis: .Some(rev2), op: .Type, anchor: 0, caret: 0, text: "a" }
+    handle(mut s, .Form(fid, epoch, .Change(1u64, accepted)))
+    assert form_value(s, 1u64) == "a"
+    assert !form_flow_state(s).pending_clipboard
+    assert !form_flow_state(s).message_error
+    assert !form_error(s, 1u64)
+}
+
+test "key path edit retires the passphrase field and stale password edits cannot land as path" {
+    let pass = sigil_core.launcher.Field.password("passphrase", "Key passphrase")
+    pass.value = "secret123"
+    pass.error = .Some("form pass err")
+    let pathf = valued_text("key_path", "SSH private key path", "/old/key")
+    pathf.error = .Some("form path err")
+    let s: Panel = form_panel([pass, pathf])
+    let fid: u64 = s.frames[0].id
+    let host: sigil_core.launcher.Host = s.frames[0].host.clone()
+    let flow: MessageFlow = MessageFlow {
+        host: host
+        frame: fid
+        next_revision: 0u64
+        stage: .Decrypt(DecryptState {
+            armor: form_armor_text()
+            phase: .Path
+            path_error: .Some("bad path")
+            passphrase_error: .Some("wrong")
+            passphrase_needed: true
+            resolved_path: .Some("/old/key")
+        })
+    }
+    s.frames[0].message_flow = .Some(flow)
+    let epoch_before: u64 = s.frames[0].form_epoch
+    let pass_rev: u64 = s.frames[0].form_cursors[0].rev
+    handle(mut s, .Form(fid, epoch_before, .Edit(1u64, "/new/key")))
+    assert form_layout_count(s) == 1u64
+    assert form_layout_field_id(s, 0u64) == "key_path"
+    assert form_value(s, 0u64) == "/new/key"
+    assert !form_error(s, 0u64)
+    assert form_submit_title_of(s) == "Continue"
+    assert s.frames[0].form_focus == .Some(0u64)
+    assert s.frames[0].form_cursors[0].anchor == 8u64
+    assert s.frames[0].form_cursors[0].caret == 8u64
+    assert s.frames[0].form_epoch == epoch_before + 1u64
+    let state: FormFlowState = form_flow_state(s)
+    assert !state.path_error
+    assert !state.passphrase_error
+    assert !state.passphrase_needed
+    let ghost: MaskChange = MaskChange { frame_id: fid, basis: .Some(pass_rev), op: .Type, anchor: 0, caret: 0, text: "ghost" }
+    handle(mut s, .Form(fid, epoch_before, .Change(0u64, ghost)))
+    assert form_value(s, 0u64) == "/new/key"
+    assert form_layout_count(s) == 1u64
+    handle(mut s, .Form(fid, epoch_before, .Edit(0u64, "ghostpath")))
+    assert form_value(s, 0u64) == "/new/key"
+    let epoch_now: u64 = s.frames[0].form_epoch
+    let ghost2: MaskChange = MaskChange { frame_id: fid, basis: .Some(pass_rev), op: .Type, anchor: 0, caret: 0, text: "ghost" }
+    handle(mut s, .Form(fid, epoch_now, .Change(0u64, ghost2)))
+    assert form_value(s, 0u64) == "/new/key"
+    assert form_layout_count(s) == 1u64
+    handle(mut s, .Form(fid, epoch_now, .Edit(0u64, "/final/key")))
+    assert form_value(s, 0u64) == "/final/key"
+    assert form_layout_field_id(s, 0u64) == "key_path"
+    assert s.frames[0].form_epoch == epoch_before + 1u64
+}
+
+test "combined submit label follows armor detection on accepted message edits" {
+    let s: Panel = form_panel([valued_text("username", "GitHub username", ""), sigil_core.launcher.Field.multiline("message", "Message")])
+    let fid: u64 = s.frames[0].id
+    let host: sigil_core.launcher.Host = s.frames[0].host.clone()
+    s.frames[0].message_flow = .Some(form_encrypt_flow(host, fid))
+    let epoch: u64 = s.frames[0].form_epoch
+    handle(mut s, .Form(fid, epoch, .Edit(1u64, "plain hello")))
+    assert form_submit_title_of(s) == "Review Keys"
+    handle(mut s, .Form(fid, epoch, .Edit(1u64, form_armor_text())))
+    assert form_submit_title_of(s) == "Decrypt Message"
+    handle(mut s, .Form(fid, epoch, .Edit(1u64, "plain again")))
+    assert form_submit_title_of(s) == "Review Keys"
+    s.set_streamer(true)
+    let epoch2: u64 = s.frames[0].form_epoch
+    let rev: u64 = s.frames[0].form_cursors[1].rev
+    let select_all: MaskChange = MaskChange { frame_id: fid, basis: .Some(rev), op: .Select, anchor: 0, caret: 11 }
+    handle(mut s, .Form(fid, epoch2, .Change(1u64, select_all)))
+    assert form_submit_title_of(s) == "Review Keys"
+    let rev2: u64 = s.frames[0].form_cursors[1].rev
+    let typed: MaskChange = MaskChange { frame_id: fid, basis: .Some(rev2), op: .Type, anchor: 0, caret: 11, text: form_armor_text() }
+    handle(mut s, .Form(fid, epoch2, .Change(1u64, typed)))
+    assert form_value(s, 1u64) == form_armor_text()
+    assert form_submit_title_of(s) == "Decrypt Message"
+}

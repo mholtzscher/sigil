@@ -86,6 +86,79 @@ priv fn form_cycle(mut field: sigil_core.launcher.Field, right: bool) {
     field.error = .None
 }
 
+// Accepted-edit hook for a message-flow frame: the flow clears
+// its corresponding error (and any pending clipboard read) via
+// edit_field, moved out and back in place so the flow is never
+// copied. A key-path edit retires the passphrase field right
+// away (Rune drops it from the next screen once passphrase_needed
+// clears): its value is zeroized, the field and its cursor are
+// removed, focus is remapped to the same field identity, the
+// submit title becomes Continue, and the form epoch bumps so
+// queued events addressed to the old field indices go stale
+// instead of landing in the shifted layout. A message edit in
+// Combined mode retitles the submit action by armor detection,
+// as the presenter does when it rebuilds the screen.
+priv fn form_message_edit(mut frame: Frame, mut form: sigil_core.launcher.Form, i: u64) {
+    if frame.message_flow.is_none() {
+        return
+    }
+    let field_id: str = form.fields[i].id.clone()
+    let taken: Option<MessageFlow> = std.mem.replace(mut frame.message_flow, .None)
+    let .Some(flow) = taken else { return }
+    flow.edit_field(field_id)
+    frame.message_flow = .Some(flow)
+    if field_id == "key_path" {
+        let at: Option<u64> = .None
+        for j in 0..form.fields.len() {
+            if form.fields[j].id == "passphrase" {
+                at = .Some(j)
+            }
+        }
+        match at {
+            .Some(j) => {
+                let old: str = std.mem.replace(mut form.fields[j].value, "")
+                std.text.zeroize(mut old)
+                let _retired: sigil_core.launcher.Field = match try form.fields.remove(j) {
+                    .Ok(f) => f
+                    .Err(_) => return
+                }
+                if j < frame.form_cursors.len() {
+                    match try frame.form_cursors.remove(j) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+                match frame.form_focus {
+                    .Some(f) => {
+                        if f > j {
+                            frame.form_focus = .Some(f - 1u64)
+                        } else if f == j {
+                            frame.form_focus = if form.fields.is_empty() { .None } else { .Some(std.num.min(j, form.fields.len() - 1u64)) }
+                        }
+                    }
+                    .None => {}
+                }
+                frame.form_epoch += 1
+                frame.form_submit = false
+                form.submit_title = "Continue"
+            }
+            .None => {}
+        }
+    }
+    if field_id == "message" {
+        let combined: bool = match frame.message_flow {
+            .Some(flow) => match flow.stage {
+                .Encrypt(state) => state.mode == .Combined
+                _ => false
+            }
+            .None => false
+        }
+        if combined {
+            form.submit_title = if sigil_clipboard.is_armored(form.fields[i].value) { "Decrypt Message" } else { "Review Keys" }
+        }
+    }
+}
+
 priv fn form_change(mut frame: Frame, mut form: sigil_core.launcher.Form, i: u64, change: MaskChange) {
     if i >= form.fields.len() || change.frame_id != frame.id { return }
     match form.fields[i].kind {
@@ -106,6 +179,7 @@ priv fn form_change(mut frame: Frame, mut form: sigil_core.launcher.Form, i: u64
         frame.form_cursors[i].rev += 1
         form.fields[i].value = edit.text
         form.fields[i].error = .None
+        form_message_edit(mut frame, mut form, i)
     }
 }
 
@@ -127,12 +201,16 @@ priv fn form_event(mut frame: Frame, mut form: sigil_core.launcher.Form, move co
                 .Multiline => if streamer { return }
                 _ => return
             }
+            let changed: bool = form.fields[i].value != text
             let end = scalar_count(text)
             frame.form_cursors[i] = FormCursor { anchor: end, caret: end, rev: frame.form_cursors[i].rev + 1 }
             form.fields[i].value = move text
             form.fields[i].error = .None
             frame.form_focus = .Some(i)
             frame.form_reveal = true
+            if changed {
+                form_message_edit(mut frame, mut form, i)
+            }
         }
         .Change(i, change) => form_change(mut frame, mut form, i, change)
         .Left | .Right => {

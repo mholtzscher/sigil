@@ -89,19 +89,6 @@ priv fn clipboard_fixture_view(long: bool) -> (sigil_core.launcher.Screen, sigil
     (.List { sections: [sigil_core.launcher.Section { title: .Some("History"), items: items }] }, detail)
 }
 
-priv fn message_fixture_view() -> (sigil_core.launcher.Screen, sigil_core.launcher.Detail) {
-    let item = sigil_core.launcher.Item.new_with(
-        sigil_core.launcher.ItemRef.new("devtools", "message-result"),
-        "Copy Plaintext",
-        sigil_core.launcher.Action.new("Copy Plaintext", .Effect(.Copy(sigil_core.launcher.Clip.text("Fixture plaintext")))),
-    )
-    item.icon = .Symbol("key")
-    item.subtitle = .Some("Decrypted locally")
-    item.sensitive = .Some("Text")
-    let detail: sigil_core.launcher.Detail = sigil_core.launcher.Detail { markdown: "Fixture plaintext" }
-    (.List { sections: [sigil_core.launcher.Section { title: .None, items: [item] }] }, detail)
-}
-
 priv fn begin_fixture_host(plugin: str, title: str) -> Option<sigil_core.launcher.Host> {
     let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
     match sigil_core.launcher.Registry.begin_start(mut reg, sigil_core.launcher.Manifest.new(plugin, title), true) {
@@ -339,6 +326,22 @@ priv fn github_fixture_state() -> sigil_github.State {
     }
 }
 
+priv fn fixture_armor() -> str {
+    "-----BEGIN AGE ENCRYPTED FILE-----\nAAAA\n-----END AGE ENCRYPTED FILE-----\n"
+}
+
+priv fn fixture_message_pending(panel: Panel) -> Option<MessageTicket> {
+    let .Some(idx) = panel_top(panel) else { return .None }
+    match panel.frames[idx].message_flow {
+        .Some(flow) => match flow.stage {
+            .Encrypt(state) => state.pending.clone()
+            .Decrypt(state) => state.pending.clone()
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
 priv fn install_fixture_preview(mut panel: Panel, move detail: sigil_core.launcher.Detail) {
     let .Some(id) = panel.launcher.selected_id() else { return }
     let frame_id: u64 = panel.next_frame_id
@@ -350,26 +353,6 @@ priv fn install_fixture_preview(mut panel: Panel, move detail: sigil_core.launch
 priv fn view_fixture_names() -> Vec<str> {
     let names: Vec<str> = ["emoji", "clipboard-text", "clipboard-text-streamer", "clipboard-long-streamer", "message-result", "dev-json", "message-compose", "message-compose-masked", "message-passphrase", "message-path", "form-validation", "clipboard-image-saved", "clipboard-image-incognito", "clipboard-images-streamer", "clipboard-image-revealed", "query-chip", "query-editor", "query-chip-masked", "github-repos", "github-prs", "github-token", "github-actions", "aws-environments", "aws-unconfigured", "aws-waiting", "aws-error", "gif-grid", "gif-error", "gif-nokey", "processes", "processes-confirm", "quicklinks-manage", "quicklinks-edit", "quicklinks-arguments", "quicklinks-delete"]
     names
-}
-
-priv fn message_compose_form() -> sigil_core.launcher.Form {
-    let user: sigil_core.launcher.Field = sigil_core.launcher.Field.text("username", "GitHub username")
-    user.value = "fixture-user"
-    let msg: sigil_core.launcher.Field = sigil_core.launcher.Field.multiline("message", "Message")
-    msg.value = "Fixture message\nSecond line"
-    sigil_core.launcher.Form { fields: [user, msg], submit_title: "Review Keys" }
-}
-
-priv fn message_decrypt_form(passphrase_needed: bool) -> sigil_core.launcher.Form {
-    let path: sigil_core.launcher.Field = sigil_core.launcher.Field.text("key_path", "SSH private key path")
-    path.value = "~/.ssh/id_ed25519"
-    if !passphrase_needed {
-        path.error = .Some("SSH key file not found; check the path and try again.")
-        return sigil_core.launcher.Form { fields: [path], submit_title: "Continue" }
-    }
-    let pass: sigil_core.launcher.Field = sigil_core.launcher.Field.password("passphrase", "Key passphrase")
-    pass.placeholder = "Passphrase"
-    sigil_core.launcher.Form { fields: [pass, path], submit_title: "Decrypt Message" }
 }
 
 /// Rune's Deploy form (fixture.rs Deploy) verbatim: the terse
@@ -548,31 +531,52 @@ priv fn apply_view_fixture(mut panel: Panel, scene: str) needs { sigil_core.laun
         if scene == "query-editor" { handle(mut panel, .QueryEdit(.OpenEditor)) }
         return
     }
-    if scene == "message-result" {
+    if scene == "message-result" || scene == "message-passphrase" || scene == "message-path" {
         match begin_fixture_host("devtools", "Dev Tools") {
             .Some(host) => {
-                let (screen, detail): (sigil_core.launcher.Screen, sigil_core.launcher.Detail) = message_fixture_view()
-                let _pushed: bool = panel.push_view(host, "Decrypt Message", "", "", screen, false)
-                install_fixture_preview(mut panel, move detail)
+                if panel.open_message_history(host) {
+                    let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+                    let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+                    let _queued: bool = panel.apply_message_history(job_sink, .Some(fixture_armor()), .None)
+                    match fixture_message_pending(panel) {
+                        .Some(ticket) => {
+                            let reply: MessageReply = if scene == "message-result" {
+                                .Decrypt { ticket: ticket, result: .Ok(std.Redacted.new("Fixture plaintext")) }
+                            } else if scene == "message-passphrase" {
+                                .Decrypt { ticket: ticket, result: .Err(.PassphraseRequired) }
+                            } else {
+                                .Decrypt { ticket: ticket, result: .Err(.Failed("SSH key file not found; check the path and try again")) }
+                            }
+                            let _effect: Option<sigil_core.launcher.Effect> = panel.apply_message_reply(job_sink, move reply)
+                        }
+                        .None => {}
+                    }
+                    std.sync.Sink.release(move job_sink)
+                    std.sync.Channel.release(move jobs)
+                }
             }
             .None => {}
         }
         return
     }
-    if scene == "message-compose" || scene == "message-compose-masked" || scene == "message-passphrase" || scene == "message-path" || scene == "form-validation" {
+    if scene == "message-compose" || scene == "message-compose-masked" {
         if scene == "message-compose-masked" {
             panel.set_streamer(true)
         }
-        let (plugin, title, form): (str, str, sigil_core.launcher.Form) = if scene == "message-compose" || scene == "message-compose-masked" {
-            ("devtools", "Encrypt Message", message_compose_form())
-        } else if scene == "form-validation" {
-            ("fixture", "Deploy release", form_validation_form())
-        } else {
-            ("devtools", "Decrypt Message", message_decrypt_form(scene == "message-passphrase"))
-        }
-        match begin_fixture_host(plugin, title) {
+        match begin_fixture_host("devtools", "Encrypt Message") {
             .Some(host) => {
-                let _pushed: bool = panel.push_view(host, title, "", "", .Form(form), false)
+                if panel.open_message(host, "encrypt") {
+                    panel.message_set_draft("fixture-user", "Fixture message\nSecond line")
+                }
+            }
+            .None => {}
+        }
+        return
+    }
+    if scene == "form-validation" {
+        match begin_fixture_host("fixture", "Deploy release") {
+            .Some(host) => {
+                let _pushed: bool = panel.push_view(host, "Deploy release", "", "", .Form(form_validation_form()), false)
             }
             .None => {}
         }

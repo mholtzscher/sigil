@@ -38,6 +38,7 @@ pub struct EncryptState {
     pub pending_clipboard: bool = false
     pub pending: Option<MessageTicket> = .None
     pub plaintext: Option<std.Redacted<str>> = .None
+    pub login: Option<str> = .None
 }
 
 pub enum DecryptPhase {
@@ -102,7 +103,7 @@ priv fn mf_ticket(mut f: MessageFlow) -> MessageTicket {
 }
 
 priv fn mf_encrypt_state(mode: MessageInputMode, pending_clipboard: bool) -> EncryptState {
-    EncryptState { mode: mode, phase: .Username, username_error: .None, message_error: .None, pending_clipboard: pending_clipboard, pending: .None, plaintext: .None }
+    EncryptState { mode: mode, phase: .Username, username_error: .None, message_error: .None, pending_clipboard: pending_clipboard, pending: .None, plaintext: .None, login: .None }
 }
 
 // Caller has already put the stage back; this installs the
@@ -284,7 +285,7 @@ pub fn MessageFlow.edit_field(mut f: MessageFlow, field_id: str) {
 /// Username-phase submit with the form's current values. Armor
 /// bypasses the GitHub lookup entirely; plaintext validates the
 /// login and emits a Lookup job carrying only the login.
-pub fn MessageFlow.submit_encrypt(mut f: MessageFlow, username_field: str, message_field: str, move configured_key_path: Option<str>) -> MessageTransition {
+pub fn MessageFlow.submit_encrypt(mut f: MessageFlow, move username_field: str, move message_field: str, move configured_key_path: Option<str>) -> MessageTransition {
     let stage: MessageStage = std.mem.replace(mut f.stage, .Loading)
     match move stage {
         .Encrypt(state) => {
@@ -323,8 +324,9 @@ pub fn MessageFlow.submit_encrypt(mut f: MessageFlow, username_field: str, messa
                 .Ok(login) => {
                     let ticket: MessageTicket = mf_ticket(mut f)
                     if state.mode != .History {
-                        wipe_credential(std.mem.replace(mut state.plaintext, .Some(std.Redacted.new(message_field.clone()))))
+                        wipe_credential(std.mem.replace(mut state.plaintext, .Some(std.Redacted.new(message_field))))
                     }
+                    state.login = .Some(login.clone())
                     state.phase = .LookingUp
                     state.username_error = .None
                     state.pending = .Some(ticket.clone())
@@ -386,7 +388,7 @@ pub fn MessageFlow.confirm_encrypt(mut f: MessageFlow) -> MessageTransition {
 }
 
 /// Retry a failed lookup with the form's current username field.
-pub fn MessageFlow.retry_lookup(mut f: MessageFlow, username_field: str) -> MessageTransition {
+pub fn MessageFlow.retry_lookup(mut f: MessageFlow) -> MessageTransition {
     let stage: MessageStage = std.mem.replace(mut f.stage, .Loading)
     match move stage {
         .Encrypt(state) => {
@@ -398,21 +400,19 @@ pub fn MessageFlow.retry_lookup(mut f: MessageFlow, username_field: str) -> Mess
                 f.stage = .Encrypt(state)
                 return .Idle
             }
-            match valid_login(username_field) {
-                .Ok(login) => {
-                    let ticket: MessageTicket = mf_ticket(mut f)
-                    state.phase = .LookingUp
-                    state.username_error = .None
-                    state.pending = .Some(ticket.clone())
+            let login: str = match state.login {
+                .Some(login) => login.clone()
+                .None => {
                     f.stage = .Encrypt(state)
-                    .Job(.Lookup(ticket, login))
-                }
-                .Err(message) => {
-                    state.username_error = .Some(message)
-                    f.stage = .Encrypt(state)
-                    .Idle
+                    return .Idle
                 }
             }
+            let ticket: MessageTicket = mf_ticket(mut f)
+            state.phase = .LookingUp
+            state.username_error = .None
+            state.pending = .Some(ticket.clone())
+            f.stage = .Encrypt(state)
+            .Job(.Lookup(ticket, login))
         }
         other => {
             f.stage = other
@@ -450,6 +450,38 @@ pub fn MessageFlow.back_to_username(mut f: MessageFlow) -> MessageTransition {
     }
 }
 
+/// Abandon any pending job (queue refused it, or a cancel before
+/// it ran): pending clears so its late reply is wiped as stale;
+/// encrypt returns to Username (draft retained in the stage),
+/// decrypt returns to Path.
+pub fn MessageFlow.abandon_pending(mut f: MessageFlow) {
+    let stage: MessageStage = std.mem.replace(mut f.stage, .Loading)
+    match move stage {
+        .Encrypt(state) => {
+            let state: EncryptState = state
+            state.pending = .None
+            state.phase = match state.phase {
+                .LookingUp => .Username
+                .Encrypting { recipients: recipients } => .Keys(recipients)
+                other => other
+            }
+            f.stage = .Encrypt(state)
+        }
+        .Decrypt(state) => {
+            let state: DecryptState = state
+            state.pending = .None
+            state.phase = match state.phase {
+                .Decrypting => .Path
+                other => other
+            }
+            f.stage = .Decrypt(state)
+        }
+        other => {
+            f.stage = other
+        }
+    }
+}
+
 /// Decrypt-stage submit with the form's current values. A typed
 /// passphrase is used only while the prompt is showing (and wiped
 /// by the worker loop after use, including on error); otherwise
@@ -471,13 +503,17 @@ pub fn MessageFlow.submit_decrypt(mut f: MessageFlow, key_path_field: Option<str
             let field_path: Option<str> = match key_path_field {
                 .Some(path) => {
                     let trimmed: view str = path.trim()
-                    if trimmed.is_empty() {
+                    if trimmed.is_empty() && state.resolved_path.is_some() {
                         state.path_error = .Some("Enter the path to your SSH private key")
                         wipe_credential(move typed)
                         f.stage = .Decrypt(state)
                         return .Idle
                     }
-                    .Some(trimmed.to_owned())
+                    if trimmed.is_empty() {
+                        .None
+                    } else {
+                        .Some(trimmed.to_owned())
+                    }
                 }
                 .None => .None
             }
