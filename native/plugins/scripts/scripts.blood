@@ -1,0 +1,132 @@
+namespace sigil_scripts
+
+// Scripts plugin identity, settings, and directory/working-dir
+// path rules, mirroring plugins/scripts/src/lib.rs (Settings,
+// settings_schema, Scripts::with_home, Manifest) and runner.rs
+// (working_dir / expand_home). Pure string functions only: no
+// files are read or created, nothing is scanned or run, and no
+// service is registered here. User paths are never normalized:
+// after a leading-tilde expansion the remainder is kept verbatim, so
+// "..", "." and repeated separators inside it survive as written.
+
+pub const ID: str = "scripts"
+
+pub fn manifest() -> sigil_core.launcher.Manifest {
+    let m = sigil_core.launcher.Manifest.new(ID, "Scripts")
+    m.add_subscription(.PanelShown)
+    m
+}
+
+@derive(Eq)
+pub struct Settings {
+    pub extra_dirs: Vec<str> = []
+}
+
+pub fn Settings.default() -> Settings {
+    Settings { extra_dirs: [] }
+}
+
+pub fn settings_schema() -> sigil_core.settings.SettingsSchema {
+    let fields: Vec<sigil_core.settings.SettingField> = []
+    fields.push(sigil_core.settings.SettingField {
+        key: "extra_dirs"
+        label: "Additional script folders"
+        help: "Only add trusted folders. Inline scripts can run automatically."
+        kind: .List
+        default: .List([])
+    })
+    sigil_core.settings.SettingsSchema { fields: fields }
+}
+
+priv fn ok_check(_k: str, _v: str) -> Result<(), str> {
+    .Ok(())
+}
+
+/// Build Settings from typed setting values keyed by schema field.
+///
+/// Every supplied entry is first checked with
+/// sigil_core.settings.validate against settings_schema() (unknown
+/// keys and wrong types fail there, without echoing the value),
+/// then read as the Rust deserializer did: extra_dirs is a list of
+/// paths kept verbatim, in order, with no trimming, deduplication,
+/// or normalization. A missing entry falls back to the default.
+pub fn Settings.from_values(values: Map<str, sigil_core.settings.SettingValue>) -> Result<Settings, str> {
+    let schema: sigil_core.settings.SettingsSchema = settings_schema()
+    let out: Settings = Settings.default()
+    for key in values.keys_view() {
+        let .Some(value) = values.get_view(key) else { continue }
+        match sigil_core.settings.validate(schema, key, value, ok_check) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+        // Validation has already rejected unknown keys and wrong types,
+        // so the fallback arm (and its generic, value-free message) is
+        // unreachable.
+        match (key, value) {
+            ("extra_dirs", .List(items)) => out.extra_dirs = items.clone()
+            _ => return .Err("Wrong value type for this setting")
+        }
+    }
+    .Ok(out)
+}
+
+// Rust expand_home: a leading "~" component (the path is exactly
+// "~" or starts with "~/") is replaced by home; anything else
+// ("~other", "a/~/b", an absolute path through "~") is untouched,
+// and without a home nothing expands. Separators right after the
+// "~" are part of the join, not of the user remainder.
+priv fn expand_home(path: str, home: Option<str>) -> Option<str> {
+    let .Some(h) = home else { return .None }
+    if path == "~" {
+        return .Some(std.path.join(h, ""))
+    }
+    if !path.starts_with("~/") {
+        return .None
+    }
+    let start: u64 = 2u64
+    while start < path.len() && path.byte(start) == 47u8 {
+        start += 1u64
+    }
+    let rest: str = path[start..path.len()].clone()
+    .Some(std.path.join(h, rest))
+}
+
+/// The directories to scan, in Rust order: Sigil's default
+/// ~/.config/sigil/scripts under home (absent without a home),
+/// then extra_dirs in order, each with a leading "~" component
+/// expanded against home when one is given.
+pub fn Settings.directories(s: Settings, home: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    match home {
+        .Some(h) => out.push(std.path.join(h, ".config/sigil/scripts"))
+        .None => {}
+    }
+    for dir in s.extra_dirs.view_of() {
+        match expand_home(dir, home) {
+            .Some(expanded) => out.push(expanded)
+            .None => out.push(dir.clone())
+        }
+    }
+    out
+}
+
+/// The directory a script runs in, mirroring runner.rs: the
+/// header currentDirectoryPath (cwd) when present, else "."; a
+/// leading "~" component expands against home, an absolute path
+/// stands alone, and any other relative path joins the script's
+/// own directory (the parent of path). Without a home, "~..."
+/// paths fall through to that same join, as in Rust.
+pub fn working_dir(path: str, cwd: Option<str>, home: Option<str>) -> str {
+    let text: str = match cwd {
+        .Some(c) => c.clone()
+        .None => "."
+    }
+    let .Some(expanded) = expand_home(text, home) else {
+        let dir: str = match std.path.parent_view(path) {
+            .Some(parent) => parent.to_owned()
+            .None => ""
+        }
+        return std.path.join(dir, text)
+    }
+    expanded
+}
