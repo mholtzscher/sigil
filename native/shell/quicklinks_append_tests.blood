@@ -1,0 +1,210 @@
+namespace sigil
+
+// append_quicklink against the Rust append() contract in
+// plugins/quicklinks/src/config.rs: inline arrays gain one inline
+// table in place (indentation, comments, trailing comma and
+// unrelated sections preserved), AoT or missing links gain a
+// [[plugins.quicklinks.links]] block, and any count mismatch or
+// unsupported shape refuses with the stale message.
+
+priv fn qla_spec(name: str, url: str) -> sigil_quicklinks.LinkSpec {
+    sigil_quicklinks.LinkSpec { name: name.clone(), url: url.clone() }
+}
+
+priv fn qla_spec_full(name: str, url: str, keyword: str, icon: str) -> sigil_quicklinks.LinkSpec {
+    sigil_quicklinks.LinkSpec { name: name.clone(), url: url.clone(), keyword: .Some(keyword.clone()), icon: .Some(icon.clone()) }
+}
+
+priv fn qla_refused(r: Result<str, sigil_store.ConfigError>) -> bool {
+    match r {
+        .Err(sigil_store.ConfigError.Refused { message }) => message == "config.toml changed — reopen Sigil"
+        _ => false
+    }
+}
+
+priv fn qla_refused_unit(r: Result<(), sigil_store.ConfigError>) -> bool {
+    match r {
+        .Err(sigil_store.ConfigError.Refused { message }) => message == "config.toml changed — reopen Sigil"
+        _ => false
+    }
+}
+
+priv fn qla_stale_case(text: str, count: u64) -> bool {
+    qla_refused(try append_quicklink(text, count, qla_spec("New", "https://new.test")))
+}
+
+priv fn qla_first_inline_field(text: str, field: str) -> str {
+    let root: toml.Value = match try toml.parse(text) {
+        .Ok(v) => v
+        .Err(_) => return ""
+    }
+    let links: Option<toml.Value> = root.select(["plugins", "quicklinks", "links"])
+    match links {
+        .Some(.Array(items)) => {
+            for it in items {
+                match it {
+                    .Table(es) => {
+                        for en in es {
+                            if en.key == field {
+                                match en.value {
+                                    .Str(s) => return s.clone()
+                                    _ => return ""
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+priv fn qla_edit_as(f: sigil_store.ConfigFile, count: u64, link: sigil_quicklinks.LinkSpec) -> Result<(), sigil_store.ConfigError> needs { std.sys.Fs, std.os.Libc } {
+    let edited = try f.edit { text =>
+        match try append_quicklink(text, count, link) {
+            .Ok(s) => .Ok(s)
+            .Err(e) => .Err(e)
+        }
+    }
+    match edited {
+        .Ok(()) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+test "append to a single-line inline array preserves entry comment, quoted fields and adjacent sections" {
+    let text: str = "# keep\n[plugins.quicklinks]\nlinks = [{ \"name\" = 'Old \"quoted\"', 'url' = \"https://old.test\" }] # inline\n[appearance]\ntheme = \"dark\" # untouched\n"
+    let out: str = append_quicklink(text, 1u64, qla_spec("New", "https://new.test"))?
+    assert out == "# keep\n[plugins.quicklinks]\nlinks = [{ \"name\" = 'Old \"quoted\"', 'url' = \"https://old.test\" }, { name = \"New\", url = \"https://new.test\" }] # inline\n[appearance]\ntheme = \"dark\" # untouched\n"
+}
+
+test "append to a multiline inline array keeps the leading comment once and the trailing comma" {
+    let text: str = "[plugins.quicklinks]\nlinks = [\n    { name = \"First\", url = \"https://first.test\" },\n    # last\n    { name = \"Old\", url = \"https://old.test\" },\n] # inline\n"
+    let out: str = append_quicklink(text, 2u64, qla_spec_full("New", "https://new.test", "new", "N"))?
+    assert out == "[plugins.quicklinks]\nlinks = [\n    { name = \"First\", url = \"https://first.test\" },\n    # last\n    { name = \"Old\", url = \"https://old.test\" },\n    { name = \"New\", url = \"https://new.test\", keyword = \"new\", icon = \"N\" },\n] # inline\n"
+}
+
+test "append after a trailing inline comment on the last item keeps the comment with the old item" {
+    let text: str = "[plugins.quicklinks]\nlinks = [\n  { name = \"Old\", url = \"https://old.test\" } # mine\n]\n"
+    let out: str = append_quicklink(text, 1u64, qla_spec("New", "https://new.test"))?
+    assert out == "[plugins.quicklinks]\nlinks = [\n  { name = \"Old\", url = \"https://old.test\" }, # mine\n  { name = \"New\", url = \"https://new.test\" }\n]\n"
+}
+
+test "append with a comment trailing after the last comma preserves the comment" {
+    let text: str = "[plugins.quicklinks]\nlinks = [\n    { name = \"Old\", url = \"https://old.test\" },\n    # trailing\n]\n"
+    let out: str = append_quicklink(text, 1u64, qla_spec("New", "https://new.test"))?
+    assert out == "[plugins.quicklinks]\nlinks = [\n    { name = \"Old\", url = \"https://old.test\" },\n    # trailing\n    { name = \"New\", url = \"https://new.test\" },\n]\n"
+}
+
+test "append keeps a single-line trailing comma and a multiline comma inline comment" {
+    let single: str = "[plugins.quicklinks]\nlinks = [{ name = \"Old\", url = \"https://old.test\" }, ]\n"
+    let sout: str = append_quicklink(single, 1u64, qla_spec("New", "https://new.test"))?
+    assert sout == "[plugins.quicklinks]\nlinks = [{ name = \"Old\", url = \"https://old.test\" }, { name = \"New\", url = \"https://new.test\" }, ]\n"
+    let text: str = "[plugins.quicklinks]\nlinks = [\n    { name = \"Old\", url = \"https://old.test\" }, # mine\n]\n"
+    let out: str = append_quicklink(text, 1u64, qla_spec("New", "https://new.test"))?
+    assert out == "[plugins.quicklinks]\nlinks = [\n    { name = \"Old\", url = \"https://old.test\" }, # mine\n    { name = \"New\", url = \"https://new.test\" },\n]\n"
+}
+
+test "append with no comma and a trailing comment adds the comma at the last item" {
+    let text: str = "[plugins.quicklinks]\nlinks = [\n    { name = \"Old\", url = \"https://old.test\" }\n    # trailing\n]\n"
+    let out: str = append_quicklink(text, 1u64, qla_spec("New", "https://new.test"))?
+    assert out == "[plugins.quicklinks]\nlinks = [\n    { name = \"Old\", url = \"https://old.test\" },\n    # trailing\n    { name = \"New\", url = \"https://new.test\" }\n]\n"
+}
+
+test "append to an empty inline array inserts one inline table" {
+    let text: str = "[plugins.quicklinks]\nlinks = []\n"
+    let out: str = append_quicklink(text, 0u64, qla_spec("New", "https://new.test"))?
+    assert out == "[plugins.quicklinks]\nlinks = [{ name = \"New\", url = \"https://new.test\" }]\n"
+}
+
+test "append to existing AoT entries adds a block at end of file past an adjacent section" {
+    let text: str = "[[plugins.quicklinks.links]]\nname = \"Old\"\nurl = \"https://old.test\"\n[appearance]\ntheme = \"dark\"\n"
+    let out: str = append_quicklink(text, 1u64, qla_spec_full("New", "https://new.test", "new", "N"))?
+    assert out == "[[plugins.quicklinks.links]]\nname = \"Old\"\nurl = \"https://old.test\"\n[appearance]\ntheme = \"dark\"\n\n[[plugins.quicklinks.links]]\nname = \"New\"\nurl = \"https://new.test\"\nkeyword = \"new\"\nicon = \"N\"\n"
+}
+
+test "append with no links key adds an AoT block, and an empty file gets just the block" {
+    let text: str = "[plugins.quicklinks]\nenabled = true\n[appearance]\ntheme = \"dark\"\n"
+    let out: str = append_quicklink(text, 0u64, qla_spec("New", "https://new.test"))?
+    assert out == "[plugins.quicklinks]\nenabled = true\n[appearance]\ntheme = \"dark\"\n\n[[plugins.quicklinks.links]]\nname = \"New\"\nurl = \"https://new.test\"\n"
+    let fresh: str = append_quicklink("", 0u64, qla_spec("New", "https://new.test"))?
+    assert fresh == "[[plugins.quicklinks.links]]\nname = \"New\"\nurl = \"https://new.test\"\n"
+}
+
+test "append escapes quoted field values and reads them back" {
+    let text: str = "[\"plugins\".\"quicklinks\"]\nlinks = []\n"
+    let name: str = "say \"hi\" \\o/"
+    let out: str = append_quicklink(text, 0u64, qla_spec(name, "https://x.test/?q=\"v\"\\z"))?
+    assert out == "[\"plugins\".\"quicklinks\"]\nlinks = [{ name = \"say \\\"hi\\\" \\\\o/\", url = \"https://x.test/?q=\\\"v\\\"\\\\z\" }]\n"
+    assert qla_first_inline_field(out, "name") == name
+    assert qla_first_inline_field(out, "url") == "https://x.test/?q=\"v\"\\z"
+}
+
+test "append recognises dotted links keys at the root and under [plugins]" {
+    let root: str = "plugins.quicklinks.links = [\n    { name = \"Old\", url = \"https://old.test\" }\n]\n"
+    let rout: str = append_quicklink(root, 1u64, qla_spec("New", "https://new.test"))?
+    assert rout == "plugins.quicklinks.links = [\n    { name = \"Old\", url = \"https://old.test\" },\n    { name = \"New\", url = \"https://new.test\" }\n]\n"
+    let quoted: str = "\"plugins\".\"quicklinks\".\"links\" = []\n"
+    let qout: str = append_quicklink(quoted, 0u64, qla_spec("New", "https://new.test"))?
+    assert qout == "\"plugins\".\"quicklinks\".\"links\" = [{ name = \"New\", url = \"https://new.test\" }]\n"
+    let nested: str = "[plugins]\nquicklinks.links = [{ name = \"Old\", url = \"https://old.test\" }] # inline\n"
+    let nout: str = append_quicklink(nested, 1u64, qla_spec("New", "https://new.test"))?
+    assert nout == "[plugins]\nquicklinks.links = [{ name = \"Old\", url = \"https://old.test\" }, { name = \"New\", url = \"https://new.test\" }] # inline\n"
+}
+test "stale counts and unsupported shapes refuse with the stale message" {
+    assert qla_stale_case("[plugins.quicklinks]\nlinks = [{ name = \"Old\", url = \"https://old.test\" }]\n", 0u64)
+    assert qla_stale_case("[plugins.quicklinks]\nlinks = [{ name = \"Old\", url = \"https://old.test\" }]\n", 2u64)
+    assert qla_stale_case("[[plugins.quicklinks.links]]\nname = \"Old\"\nurl = \"https://old.test\"\n", 0u64)
+    assert qla_stale_case("[[plugins.quicklinks.links]]\nname = \"Old\"\nurl = \"https://old.test\"\n", 2u64)
+    assert qla_stale_case("[plugins.quicklinks]\nenabled = true\n", 1u64)
+    assert qla_stale_case("[plugins.quicklinks]\nlinks = \"nope\"\n", 0u64)
+    assert qla_stale_case("[plugins.quicklinks.links]\nname = \"Old\"\n", 0u64)
+    assert qla_stale_case("plugins.quicklinks.links = [{ name = \"Old\", url = \"https://old.test\" }]\n", 2u64)
+    assert qla_stale_case("plugins = { quicklinks = { links = [{ name = \"Old\", url = \"https://old.test\" }] } }\n", 1u64)
+    assert qla_stale_case("[plugins]\nquicklinks = { links = [{ name = \"Old\", url = \"https://old.test\" }] }\n", 1u64)
+    assert qla_stale_case("[plugins.quicklinks]\nlinks = [\"nope\"]\n", 1u64)
+    let bad = try append_quicklink("[plugins.quicklinks]\nlinks = [\n", 0u64, qla_spec("New", "https://new.test"))
+    assert bad is .Err(sigil_store.ConfigError.Parse)
+}
+
+test "append through ConfigFile.edit keeps CRLF and an absent terminal newline" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-qlappend-crlf")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let original: str = "# keep\r\n[plugins.quicklinks]\r\nlinks = [{ name = 'Old', url = 'https://old.test' }]"
+        std.sys.Fs.write(path, std.bytes.of_str(original))?
+        let f = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move f)
+        qla_edit_as(f, 1u64, qla_spec("New", "https://new.test"))?
+        assert sigil_store.read_optional(path)? == .Some("# keep\r\n[plugins.quicklinks]\r\nlinks = [{ name = 'Old', url = 'https://old.test' }, { name = \"New\", url = \"https://new.test\" }]")
+        assert qla_refused_unit(qla_edit_as(f, 9u64, qla_spec("New", "https://new.test")))
+        assert sigil_store.read_optional(path)? == .Some("# keep\r\n[plugins.quicklinks]\r\nlinks = [{ name = 'Old', url = 'https://old.test' }, { name = \"New\", url = \"https://new.test\" }]")
+        std.sys.Fs.write(path, std.bytes.of_str("[plugins.quicklinks]\r\nenabled = true\r\n"))?
+        qla_edit_as(f, 0u64, qla_spec_full("New", "https://new.test", "new", "N"))?
+        assert sigil_store.read_optional(path)? == .Some("[plugins.quicklinks]\r\nenabled = true\r\n\r\n[[plugins.quicklinks.links]]\r\nname = \"New\"\r\nurl = \"https://new.test\"\r\nkeyword = \"new\"\r\nicon = \"N\"\r\n")
+    }
+}
+
+test "append through ConfigFile.edit keeps an unterminated file unterminated and creates a terminated new file" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-qlappend-open")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        std.sys.Fs.write(path, std.bytes.of_str("[plugins.quicklinks]"))?
+        let f = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move f)
+        qla_edit_as(f, 0u64, qla_spec("New", "https://new.test"))?
+        assert sigil_store.read_optional(path)? == .Some("[plugins.quicklinks]\n\n[[plugins.quicklinks.links]]\nname = \"New\"\nurl = \"https://new.test\"")
+        let fresh_path: str = std.path.join(dir, "fresh.toml")
+        let g = sigil_store.ConfigFile.open(fresh_path)?
+        defer sigil_store.ConfigFile.release(move g)
+        qla_edit_as(g, 0u64, qla_spec("New", "https://new.test"))?
+        assert sigil_store.read_optional(fresh_path)? == .Some("[[plugins.quicklinks.links]]\nname = \"New\"\nurl = \"https://new.test\"\n")
+    }
+}
