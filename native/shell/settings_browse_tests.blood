@@ -1,0 +1,135 @@
+namespace sigil
+
+// Memory-host picker tests: ui.desktop.Host.Memory answers the dialog,
+// std.sys.Env.Test points HOME at a synthetic marked TempDir profile,
+// and SystemFs backs both the TempDir and the symlink/containment
+// checks. No real picker or user profile is ever touched.
+
+priv fn sb_marked_home(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home: str = std.path.join(dir, "home")
+    std.sys.Fs.make_dir_all(std.path.join(home, ".ssh"))?
+    std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+    home
+}
+
+priv fn sb_prefs() -> Preferences {
+    let p: Preferences = Preferences.new(Config.parse("[plugins.devtools]\nssh_key_path='~/.ssh/id_ed25519'\n"), settings_fixture_manifests(), "", SystemToggles {})
+    p.page = .Plugin("devtools")
+    let _ = Preferences.handle(mut p, .PluginBrowse { plugin: "devtools", key: "ssh_key_path" })
+    p
+}
+
+priv fn sb_draft_text(p: Preferences) -> str {
+    for d in p.plugin_drafts {
+        if d.plugin == "devtools" && d.key == "ssh_key_path" {
+            return d.text.clone()
+        }
+    }
+    ""
+}
+
+test "browse_pending: chosen inside the marked home saves via ticket, picker starts at draft dir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-browse-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = sb_marked_home(std.r#test.TempDir.path(td))?
+        provide { ui.desktop.Host.Memory, std.sys.Env.Test } {
+            fixture_use_home(home)
+            let chosen: str = std.path.join(home, ".ssh/id_ed25519")
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([chosen.clone()]))
+            let p: Preferences = sb_prefs()
+            let intent: Option<EditIntent> = p.browse_pending()
+            assert intent == .Some(EditIntent.PluginField { plugin: "devtools", key: "ssh_key_path", revision: 2u64 })
+            assert sb_draft_text(p) == chosen
+            assert p.error == .None
+            match p.config.devtools() {
+                .Some(s) => assert s.ssh_key_path == "~/.ssh/id_ed25519"
+                .None => assert false
+            }
+            let calls: Vec<ui.desktop.OpenFileOptions> = ui.desktop.MemoryDesktopCtrl.open_calls()
+            assert calls.len() == 1u64
+            assert calls[0u64].directory == .Some(std.path.join(home, ".ssh"))
+            assert calls[0u64].can_choose_files == true
+            assert calls[0u64].can_choose_directories == false
+            assert calls[0u64].allows_multiple == false
+        }
+    }
+}
+
+test "browse_pending: chosen outside the marked home or through a symlink is refused inline" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-browse-out-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let home: str = sb_marked_home(dir)?
+        let outside: str = std.path.join(dir, "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.symlink(outside, std.path.join(home, "linkdir"))?
+        provide { ui.desktop.Host.Memory, std.sys.Env.Test } {
+            fixture_use_home(home)
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/etc/passwd"]))
+            let p: Preferences = sb_prefs()
+            assert p.browse_pending().is_none()
+            assert p.error == .Some(FieldError { key: "devtools.ssh_key_path", message: "Chosen file is outside your home folder. Type the path instead." })
+            assert sb_draft_text(p) == "~/.ssh/id_ed25519"
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([std.path.join(home, "linkdir/key")]))
+            let p2: Preferences = sb_prefs()
+            assert p2.browse_pending().is_none()
+            assert p2.error == .Some(FieldError { key: "devtools.ssh_key_path", message: "Chosen file is outside your home folder. Type the path instead." })
+            assert sb_draft_text(p2) == "~/.ssh/id_ed25519"
+        }
+    }
+}
+
+test "browse_pending: cancel changes nothing, picker failure and unmarked home never save" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-browse-cancel-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let home: str = sb_marked_home(dir)?
+        provide { ui.desktop.Host.Memory, std.sys.Env.Test } {
+            fixture_use_home(home)
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.None)
+            let p: Preferences = sb_prefs()
+            assert p.browse_pending().is_none()
+            assert p.error == .None
+            assert sb_draft_text(p) == "~/.ssh/id_ed25519"
+            ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Unsupported))
+            let p2: Preferences = sb_prefs()
+            assert p2.browse_pending().is_none()
+            assert p2.error == .Some(FieldError { key: "devtools.ssh_key_path", message: "The file picker is unavailable. Type the path instead." })
+            assert sb_draft_text(p2) == "~/.ssh/id_ed25519"
+            let unmarked: str = std.path.join(dir, "unmarked")
+            std.sys.Fs.make_dir_all(unmarked)?
+            fixture_use_home(unmarked)
+            ui.desktop.MemoryDesktopCtrl.reset()
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([std.path.join(unmarked, "key")]))
+            let p3: Preferences = sb_prefs()
+            assert p3.browse_pending().is_none()
+            assert p3.error == .Some(FieldError { key: "devtools.ssh_key_path", message: "The file picker is unavailable. Type the path instead." })
+            assert sb_draft_text(p3) == "~/.ssh/id_ed25519"
+            assert ui.desktop.MemoryDesktopCtrl.open_calls().is_empty()
+        }
+    }
+}
+test "browse_pending: missing start directory under a marked home falls back to home" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-browse-missing-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.path.join(std.r#test.TempDir.path(td), "home")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        provide { ui.desktop.Host.Memory, std.sys.Env.Test } {
+            fixture_use_home(home)
+            let chosen: str = std.path.join(home, "id_ed25519")
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([chosen.clone()]))
+            let p: Preferences = sb_prefs()
+            let intent: Option<EditIntent> = p.browse_pending()
+            assert intent == .Some(EditIntent.PluginField { plugin: "devtools", key: "ssh_key_path", revision: 2u64 })
+            assert sb_draft_text(p) == chosen
+            let calls: Vec<ui.desktop.OpenFileOptions> = ui.desktop.MemoryDesktopCtrl.open_calls()
+            assert calls.len() == 1u64
+            assert calls[0u64].directory == .Some(home)
+        }
+    }
+}

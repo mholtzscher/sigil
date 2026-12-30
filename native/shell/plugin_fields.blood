@@ -196,6 +196,120 @@ priv fn draft_setting_value(d: PluginFieldDraft) -> Option<sigil_core.settings.S
     }
 }
 
+@derive(Eq)
+pub struct PluginBrowseRequest {
+    pub plugin: str
+    pub key: str
+    pub revision: u64
+    pub session: u64
+    pub start_directory: str
+}
+
+pub enum PluginBrowseResult {
+    Chosen(str)
+    Cancelled
+    Unavailable
+    Rejected
+}
+
+priv fn path_parent_or_empty(s: str) -> str {
+    let t: str = s.trim()
+    if (t.starts_with("~/") && t.len() > 2u64) || (t.starts_with("/") && t.len() > 1u64) {
+        return match try std.path.parent(t) {
+            .Ok(par) => par.clone()
+            .Err(_) => ""
+        }
+    }
+    ""
+}
+
+// Parent of the draft path, else of the schema default (~/ kept as written).
+priv fn browse_start_directory(current: str, fallback: str) -> str {
+    let from_current: str = path_parent_or_empty(current)
+    if !from_current.is_empty() {
+        from_current
+    } else {
+        path_parent_or_empty(fallback)
+    }
+}
+
+// A still-pending (untaken) browse blocks a second; begin bumps the revision token.
+priv fn plugin_browse(mut p: Preferences, plugin: str, key: str) -> Option<EditIntent> {
+    if p.plugin_browse.is_some() {
+        return .None
+    }
+    for i in 0..p.plugin_drafts.len() {
+        if p.plugin_drafts[i].plugin == plugin && p.plugin_drafts[i].key == key {
+            let is_file: bool = match p.plugin_drafts[i].kind.clone() {
+                .File => true
+                _ => false
+            }
+            if is_file {
+                p.plugin_drafts[i].revision += 1u64
+                p.browse_session += 1u64
+                let fallback: str = match schema_default(plugin, key) {
+                    .String(s) => s
+                    _ => ""
+                }
+                p.plugin_browse = .Some(PluginBrowseRequest {
+                    plugin: plugin.clone()
+                    key: key.clone()
+                    revision: p.plugin_drafts[i].revision
+                    session: p.browse_session
+                    start_directory: browse_start_directory(p.plugin_drafts[i].text.clone(), fallback)
+                })
+            }
+        }
+    }
+    .None
+}
+
+// Pending picker request for the caller; taking clears the transient.
+pub fn Preferences.take_plugin_browse(mut p: Preferences) -> Option<PluginBrowseRequest> {
+    std.mem.replace(mut p.plugin_browse, .None)
+}
+
+// Stale/off-page/replayed answers change nothing; a valid answer consumes
+// the session, and Chosen saves at once via plugin_field_text + ticket.
+pub fn Preferences.complete_plugin_browse(mut p: Preferences, request: PluginBrowseRequest, move result: PluginBrowseResult) -> Option<EditIntent> {
+    let on_page: bool = match p.page {
+        .Plugin(id) => id == request.plugin
+        _ => false
+    }
+    if !on_page || request.session != p.browse_session {
+        return .None
+    }
+    let .Some(i) = draft_index(p, request.plugin, request.key) else { return .None }
+    let is_file: bool = match p.plugin_drafts[i].kind.clone() {
+        .File => true
+        _ => false
+    }
+    if !is_file || p.plugin_drafts[i].revision != request.revision {
+        return .None
+    }
+    p.browse_session += 1u64
+    p.plugin_browse = .None
+    match move result {
+        .Cancelled => .None
+        .Rejected => {
+            p.error = .Some(FieldError { key: "${request.plugin}.${request.key}", message: "Chosen file is outside your home folder. Type the path instead." })
+            .None
+        }
+        .Unavailable => {
+            p.error = .Some(FieldError { key: "${request.plugin}.${request.key}", message: "The file picker is unavailable. Type the path instead." })
+            .None
+        }
+        .Chosen(path) => {
+            if path.is_empty() {
+                p.error = .Some(FieldError { key: "${request.plugin}.${request.key}", message: "Chosen path is not valid text. Type the path instead." })
+                return .None
+            }
+            let _ = plugin_field_text(mut p, request.plugin, request.key, path)
+            plugin_field_ticket(p, request.plugin, request.key)
+        }
+    }
+}
+
 priv fn plugin_field_ticket(p: Preferences, plugin: str, key: str) -> Option<EditIntent> {
     for d in p.plugin_drafts {
         if d.plugin == plugin && d.key == key && d.revision != d.saved_revision {

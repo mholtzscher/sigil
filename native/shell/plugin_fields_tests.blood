@@ -954,3 +954,139 @@ test "devtools drafts expose toggles and the file path, save and reset the path"
         assert draft_of(p, "ssh_key_path").text == "~/.ssh/id_ed25519"
     }
 }
+test "plugin browse: begin fences re-entry, taken chosen saves at once, replay is stale" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-plugin-browse")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "# keep\n[plugins.devtools]\nssh_key_path='/keys/a'\n", dir)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let b: Bindings = Bindings.new(0u64)
+        let _ = Preferences.handle(mut p, .Page(.Plugin("devtools")))
+        assert Preferences.handle(mut p, .PluginBrowse { plugin: "devtools", key: "ssh_key_path" }) == .None
+        assert Preferences.handle(mut p, .PluginBrowse { plugin: "devtools", key: "ssh_key_path" }) == .None
+        let req: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        assert req.plugin == "devtools"
+        assert req.key == "ssh_key_path"
+        assert req.start_directory == "/keys"
+        assert req.revision == draft_of(p, "ssh_key_path").revision
+        assert p.take_plugin_browse().is_none()
+        let intent: Option<EditIntent> = p.complete_plugin_browse(req, .Chosen("/keys/b"))
+        match move intent {
+            .Some(i) => assert save_preference(mut p, mut b, file, i)
+            .None => assert false
+        }
+        assert p.error == .None
+        match p.config.devtools() {
+            .Some(s) => assert s.ssh_key_path == "/keys/b"
+            .None => assert false
+        }
+        assert disk_text(path).contains("/keys/b")
+        assert disk_text(path).contains("# keep")
+        assert p.complete_plugin_browse(req, .Chosen("/keys/c")).is_none()
+        assert draft_of(p, "ssh_key_path").text == "/keys/b"
+    }
+}
+
+priv fn browse_begin(mut p: Preferences) {
+    let _ = Preferences.handle(mut p, .PluginBrowse { plugin: "devtools", key: "ssh_key_path" })
+}
+
+test "plugin browse fences: stale edit, left page, superseded, cancel, unavailable, empty" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-plugin-browse-fences")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[plugins.devtools]\nssh_key_path='/keys/a'\n", dir)?
+        let _ = Preferences.handle(mut p, .Page(.Plugin("devtools")))
+        browse_begin(mut p)
+        let stale: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        let _ = Preferences.handle(mut p, .PluginFieldText { plugin: "devtools", key: "ssh_key_path", text: "/keys/edited" })
+        assert p.complete_plugin_browse(stale, .Chosen("/keys/b")).is_none()
+        assert draft_of(p, "ssh_key_path").text == "/keys/edited"
+        browse_begin(mut p)
+        let left: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        let _ = Preferences.handle(mut p, .Page(.General))
+        assert p.complete_plugin_browse(left, .Chosen("/keys/nope")).is_none()
+        assert draft_of(p, "ssh_key_path").text == "/keys/edited"
+        let _ = Preferences.handle(mut p, .Page(.Plugin("devtools")))
+        assert p.complete_plugin_browse(left, .Cancelled).is_none()
+        assert draft_of(p, "ssh_key_path").text == "/keys/edited"
+        assert p.error == .None
+        browse_begin(mut p)
+        let first: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        browse_begin(mut p)
+        let second: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        assert p.complete_plugin_browse(first, .Chosen("/keys/a2")).is_none()
+        assert p.complete_plugin_browse(second, .Cancelled).is_none()
+        assert p.complete_plugin_browse(second, .Chosen("/keys/b2")).is_none()
+        assert draft_of(p, "ssh_key_path").text == "/keys/edited"
+        browse_begin(mut p)
+        let unavail: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        assert p.complete_plugin_browse(unavail, .Unavailable).is_none()
+        assert p.error == .Some(FieldError { key: "devtools.ssh_key_path", message: "The file picker is unavailable. Type the path instead." })
+        assert draft_of(p, "ssh_key_path").text == "/keys/edited"
+        browse_begin(mut p)
+        let empty: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        assert p.complete_plugin_browse(empty, .Chosen("")).is_none()
+        assert p.error == .Some(FieldError { key: "devtools.ssh_key_path", message: "Chosen path is not valid text. Type the path instead." })
+        assert draft_of(p, "ssh_key_path").text == "/keys/edited"
+        let p2: Preferences = open_bridge(std.path.join(dir, "second.toml"), "[plugins.devtools]\n", dir)?
+        let _ = Preferences.handle(mut p2, .Page(.Plugin("devtools")))
+        let _ = Preferences.handle(mut p2, .PluginBrowse { plugin: "devtools", key: "ssh_key_path" })
+        match p2.take_plugin_browse() {
+            .Some(r) => assert r.start_directory == "~/.ssh"
+            .None => assert false
+        }
+    }
+}
+test "browse taken, then page left and returned: the old answer is stale" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-plugin-browse-left")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "config.toml")
+        let p: Preferences = open_bridge(path, "[plugins.devtools]\nssh_key_path='/keys/a'\n", dir)?
+        let _ = Preferences.handle(mut p, .Page(.Plugin("devtools")))
+        browse_begin(mut p)
+        let req: PluginBrowseRequest = match p.take_plugin_browse() {
+            .Some(r) => r
+            .None => PluginBrowseRequest { plugin: "", key: "", revision: 0u64, session: 0u64, start_directory: "" }
+        }
+        let _ = Preferences.handle(mut p, .Page(.General))
+        let _ = Preferences.handle(mut p, .Page(.Plugin("devtools")))
+        assert p.complete_plugin_browse(req, .Chosen("/keys/b")).is_none()
+        assert draft_of(p, "ssh_key_path").text == "/keys/a"
+        assert p.error == .None
+    }
+}

@@ -1,0 +1,89 @@
+namespace sigil
+
+// Synchronous Settings file picker for pending .File browse requests.
+// The picker only opens inside the marked profile home (profile_home):
+// start and chosen paths resolve through resolve_key_path, which
+// refuses symlink/escape components, so a synthetic profile can never
+// steer a save outside its home. Never called from renderer code.
+
+priv fn browse_dir_or_home(start_directory: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let home: str = match profile_home() {
+        .Some(h) => h
+        .None => return .None
+    }
+    if start_directory.is_empty() {
+        return .Some(home)
+    }
+    let cur: str = match resolve_key_path(start_directory) {
+        .Ok(clean) => clean
+        .Err(_) => return .None
+    }
+    // A missing start directory resolves cleanly but no picker can open
+    // there: walk up to the nearest existing directory (home at worst).
+    loop {
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Dir {
+                    return .Some(cur)
+                }
+                return .Some(home)
+            }
+            .Err(_) => {
+                if cur == home {
+                    return .Some(home)
+                }
+                match try std.path.parent(cur) {
+                    .Ok(par) => cur = par
+                    .Err(_) => return .Some(home)
+                }
+            }
+        }
+    }
+}
+
+priv fn browse_title(plugin: str, key: str) -> str {
+    for field in plugin_schema(plugin).fields {
+        if field.key == key {
+            return "Choose ${field.label}"
+        }
+    }
+    "Choose file"
+}
+
+/// Drains the pending browse (if any), opens the single-file picker at
+/// the guarded start directory, and completes it: chosen saves at once,
+/// cancel changes nothing, picker failure and outside-home choices are
+/// inline errors on the field. Returns the save intent, if any.
+pub fn Preferences.browse_pending(mut p: Preferences) -> Option<EditIntent> needs { ui.desktop.Host, std.sys.Env, std.sys.Fs } {
+    let .Some(req) = p.take_plugin_browse() else { return .None }
+    let .Some(start) = browse_dir_or_home(req.start_directory) else {
+        return p.complete_plugin_browse(req, .Unavailable)
+    }
+    let opts: ui.desktop.OpenFileOptions = ui.desktop.OpenFileOptions {
+        title: .Some(browse_title(req.plugin, req.key))
+        prompt: .Some("Choose")
+        directory: .Some(start)
+        can_choose_files: true
+        can_choose_directories: false
+        allows_multiple: false
+        allowed_extensions: []
+    }
+    let picked: Result<Option<Vec<str>>, ui.desktop.Error> = try {
+        let paths: Option<Vec<str>> = ui.desktop.open_files(opts)?
+        .Ok(paths)
+    } catch { e => .Err(e) }
+    match picked {
+        .Err(_) => p.complete_plugin_browse(req, .Unavailable)
+        .Ok(.None) => p.complete_plugin_browse(req, .Cancelled)
+        .Ok(.Some(paths)) => {
+            if paths.len() != 1u64 {
+                return p.complete_plugin_browse(req, .Cancelled)
+            }
+            let chosen: str = paths[0u64].clone()
+            match resolve_key_path(chosen) {
+                .Ok(clean) => p.complete_plugin_browse(req, .Chosen(clean))
+                .Err(_) => p.complete_plugin_browse(req, .Rejected)
+            }
+        }
+    }
+}
