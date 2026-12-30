@@ -52,3 +52,75 @@ pub fn open_url(url: str) -> bool needs { std.sys.Process } {
     }
     run_open(["--", url.clone()])
 }
+
+// Meeting links open in-process via NSWorkspace (mac/meeting.m),
+// never through the /usr/bin/open child above: a meeting URL in a
+// child argv is readable by every local process, passcode included.
+// This service is for Calendar destinations only (provider
+// allowlisting already happened in sigil_calendar); ordinary URLs
+// keep using open_url. No callbacks and no error detail cross
+// this boundary: open reports one bool, true only when
+// NSWorkspace accepted the URL, and nothing is logged.
+pub const MEETING_URL_MAX_BYTES: u64 = 8192u64
+
+pub service MeetingOpener {
+    fn open(url: str) -> bool;
+}
+
+/// The native macOS binding (mac/meeting.m): the URL bytes are
+/// handed over as (ptr, len), never as a NUL-terminated string or
+/// an argv entry, and the result is the bare NSWorkspace verdict.
+pub extern service MeetingOpenerNative {
+    fn open(url: [u8]) -> bool = "sigil_meeting_open"
+}
+
+// Defense in depth ahead of the native call (the C side rechecks
+// every rule): bounded length, no NUL or control bytes, valid
+// UTF-8, the authority form https://<host> (so hostless WHATWG
+// oddities like https:///j/1 never reach the opener), and a
+// parsed absolute HTTPS URL with a host and no userinfo.
+// Anything else fails closed without a native call.
+priv fn meeting_url_ok(url: str) -> bool {
+    if url.is_empty() || url.len() > MEETING_URL_MAX_BYTES || url.contains("\0") {
+        return false
+    }
+    for i in 0..url.len() {
+        let b: u8 = url.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 92u8 {
+            return false
+        }
+    }
+    let utf8_ok: bool = match try std.bytes.validate_utf8(std.bytes.of_str(url)) {
+        .Ok(_) => true
+        .Err(_) => false,
+    }
+    if !utf8_ok || url.len() <= 8u64 {
+        return false
+    }
+    let prefix: str = "https://"
+    for i in 0..8u64 {
+        let b0: u8 = url.byte(i)
+        let lowered: u8 = if b0 >= 65u8 && b0 <= 90u8 { b0 + 32u8 } else { b0 }
+        if lowered != prefix.byte(i) {
+            return false
+        }
+    }
+    let auth_first: u8 = url.byte(8u64)
+    if auth_first == 47u8 || auth_first == 63u8 || auth_first == 35u8 {
+        return false
+    }
+    let parsed: std.url.Url = match try std.url.parse(url) {
+        .Ok(u) => u
+        .Err(_) => return false,
+    }
+    std.text.eq_ignore_ascii_case(parsed.scheme, "https") && !parsed.host.is_empty() && parsed.userinfo.is_empty()
+}
+
+pub layer MeetingOpener.Live: MeetingOpener needs { MeetingOpenerNative } {
+    fn open(url: str) -> bool {
+        if !meeting_url_ok(url) {
+            return false
+        }
+        MeetingOpenerNative.open(std.bytes.of_str(url))
+    }
+}

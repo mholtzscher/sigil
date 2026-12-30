@@ -229,3 +229,100 @@ test "open_app and reveal_path refuse option-leading and NUL targets without run
     }
     std.sync.Shared.release_mutex(move box)
 }
+
+// MeetingOpener proofs over a synthetic layer only. The extern
+// MeetingOpenerNative service is never provided here and
+// MeetingOpener.Live is never installed, so no test reaches a
+// real NSWorkspace, desktop, or network call: the URL gate is
+// checked directly as a pure function, and the service shape is
+// checked through a recording fake. The Blood-to-C ABI and the
+// NSWorkspace call itself are proven by the disposable stub
+// harness sibling (Foundation-only NSWorkspace stub), never by
+// opening a real meeting link from a test.
+
+@derive(Eq)
+priv struct MeetingSeen {
+    pub calls: u64 = 0
+    pub urls: Vec<str> = []
+    pub result: bool = true
+}
+
+priv layer FakeMeetingOpener(move box: std.sync.Shared<std.sync.Mutex<MeetingSeen>>): MeetingOpener {
+    fn open(url: str) -> bool {
+        std.sync.Shared.with_mutex<MeetingSeen, bool>(box, |mut s: MeetingSeen| {
+            s.calls += 1u64
+            s.urls.push(url.clone())
+            s.result
+        })
+    }
+}
+
+priv fn meeting_box() -> std.sync.Shared<std.sync.Mutex<MeetingSeen>> {
+    std.sync.Shared.new_mutex<MeetingSeen>(MeetingSeen { calls: 0 })
+}
+
+priv fn meeting_snapshot(box: std.sync.Shared<std.sync.Mutex<MeetingSeen>>) -> MeetingSeen {
+    std.sync.Shared.with_mutex<MeetingSeen, MeetingSeen>(box, |mut s: MeetingSeen| s.clone())
+}
+
+priv fn meeting_repeated(n: u64) -> str {
+    let s: str = ""
+    for i in 0..n {
+        s.push("a")
+    }
+    s
+}
+
+test "meeting_url_ok accepts absolute https meeting urls" {
+    assert meeting_url_ok("https://zoom.us/j/123456789?pwd=abc%2Fdef")
+    assert meeting_url_ok("https://meet.google.com/abc-defg-hij")
+    assert meeting_url_ok("https://teams.microsoft.com/l/meetup-join/19%3ameeting%5fabc")
+    assert meeting_url_ok("https://app.slack.com/huddle/T1/C1#frag")
+    assert meeting_url_ok("HTTPS://zoom.us/my/team%20room")
+    assert meeting_url_ok("https://zoom.us/j/1?x=${meeting_repeated(MEETING_URL_MAX_BYTES - 22u64)}")
+}
+
+test "meeting_url_ok rejects non-https userinfo schemeless and hostless urls" {
+    assert !meeting_url_ok("")
+    assert !meeting_url_ok("http://zoom.us/j/1")
+    assert !meeting_url_ok("ftp://zoom.us/j/1")
+    assert !meeting_url_ok("mailto:someone@example.com")
+    assert !meeting_url_ok("https://user@zoom.us/j/1")
+    assert !meeting_url_ok("https://user:pass@zoom.us/j/1")
+    assert !meeting_url_ok("//zoom.us/j/1")
+    assert !meeting_url_ok("zoom.us/j/1")
+    assert !meeting_url_ok("https://")
+    assert !meeting_url_ok("https:///j/1")
+    assert !meeting_url_ok("https:j/1")
+}
+
+test "meeting_url_ok rejects NUL control space backslash and oversize urls" {
+    assert !meeting_url_ok("https://zoom.us/j/\0")
+    assert !meeting_url_ok("https://zoom.us/j/1\n")
+    assert !meeting_url_ok("https://zoom.us/j 1")
+    assert !meeting_url_ok("https://zoom.us\\j\\1")
+    assert !meeting_url_ok("https://zoom.us/j/1?${meeting_repeated(MEETING_URL_MAX_BYTES - 20u64 + 1u64)}")
+}
+
+test "MeetingOpener reports only the bare bool from its layer" {
+    let box = meeting_box()
+    let layer_box = box.share()
+    provide { FakeMeetingOpener(move layer_box) } {
+        assert MeetingOpener.open("https://zoom.us/j/1?pwd=x")
+        let s: MeetingSeen = meeting_snapshot(box)
+        assert s.calls == 1u64
+        assert s.urls == ["https://zoom.us/j/1?pwd=x"]
+    }
+    std.sync.Shared.release_mutex(move box)
+    let box2 = meeting_box()
+    let layer_box2 = box2.share()
+    provide { FakeMeetingOpener(move layer_box2) } {
+        std.sync.Shared.with_mutex<MeetingSeen, ()>(box2, |mut s: MeetingSeen| {
+            s.result = false
+        })
+        assert MeetingOpener.open("https://zoom.us/j/1") == false
+        let s2: MeetingSeen = meeting_snapshot(box2)
+        assert s2.calls == 1u64
+    }
+    std.sync.Shared.release_mutex(move box2)
+}
