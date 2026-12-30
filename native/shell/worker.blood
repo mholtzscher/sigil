@@ -10,6 +10,8 @@ priv enum WorkerRequest {
     SetApps { enabled: bool }
     SetProvider { provider: ProviderId, enabled: bool, restart: bool }
     SetCalendar { enabled: bool }
+    SetProcesses { enabled: bool }
+    Processes { host: sigil_core.launcher.Host, job: ProcessJob }
     SetEmoji { tone: Option<sigil_emoji.SkinTone>, assets: str }
     PanelShown
     GithubLoad { host: sigil_core.launcher.Host }
@@ -30,6 +32,8 @@ priv enum WorkerReply {
     SetAppsDone { retired: Option<sigil_core.launcher.Host>, failed: bool }
     SetProviderDone { provider: ProviderId, ready: Option<sigil_core.launcher.Host>, failed: bool }
     SetCalendarDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
+    SetProcessesDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
+    ProcessesDone { host: sigil_core.launcher.Host, result: ProcessResult }
     SetEmojiDone { session: Option<EmojiSession>, failed: bool }
     PanelShownDone { recipients: Vec<sigil_core.launcher.Host> }
     GithubLoaded { host: sigil_core.launcher.Host, snapshot: Option<sigil_github.Snapshot>, recent: Vec<str> }
@@ -262,7 +266,7 @@ priv fn emoji_suggestions(reg: sigil_core.launcher.Registry, host: sigil_core.la
     }
 }
 
-priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>, apps_enabled: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_core.launcher.Nucleo, sigil_host.Capture } {
+priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>, apps_enabled: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_core.launcher.Nucleo, sigil_host.Capture, ProcessAccess } {
     let streamer: bool = read_streamer()
     let scanned_at: u64 = std.sys.Clock.now()
     // The single Registry owner lives here: apps (only when enabled,
@@ -293,6 +297,9 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
     }
     // Emoji's inert slot, readied only by a successful SetEmoji load.
     let _emoji_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_emoji.manifest(), false)
+    // Processes' inert slot: enabled only by SetProcesses, so no
+    // process access runs until its exact Ready host exists.
+    let _processes_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_processes.manifest(), false)
     let login_state: LoginState = .Unsupported
     worker_publish(mut reg, sigil_host, sigil_items(streamer, login_state))
     match sigil_host {
@@ -418,6 +425,32 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                 // events; reads run in calendar_loop.
                 let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = manifest_toggle(mut reg, sigil_calendar.manifest(), enabled, false)
                 match reply.send(.SetCalendarDone { ready: ready, failed: failed }) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        done = true
+                    }
+                }
+            }
+            .SetProcesses { enabled } => {
+                // Exactly one ack per request, for no-op and
+                // failure alike: ready carries Processes' current
+                // exact Ready host, or None when disabled. The
+                // toggle itself touches no process access.
+                let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = manifest_toggle(mut reg, sigil_processes.manifest(), enabled, false)
+                match reply.send(.SetProcessesDone { ready: ready, failed: failed }) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        done = true
+                    }
+                }
+            }
+            .Processes { host, job } => {
+                // Serialized with every other request; always one
+                // ack: process_job_result gates on the exact Ready
+                // processes host before any access, so a stale or
+                // foreign host is one Stale ack and no service call.
+                let result: ProcessResult = process_job_result(reg, host, job)
+                match reply.send(.ProcessesDone { host: host, result: result }) {
                     .Ok(()) => {}
                     .Err(_) => {
                         done = true
