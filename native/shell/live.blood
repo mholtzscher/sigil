@@ -58,7 +58,7 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     }
     sh.on_quit(Msg.Quit)
     // GitHub work and a pending portal candidate share the heartbeat.
-    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.message_expected > 0u64 || s.gif_fetch_in_flight() || s.gif_download_pending() || s.hud.is_some() || s.preview_pending.is_some() || !s.gif_media.inflight.is_empty() || github_running(s) || aws_running(s) || script_active(s) || s.calendar.pending() || s.calendar.prompt() is .Pending(_) || s.portal_busy() || s.browse_busy() {
+    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.message_expected > 0u64 || s.gif_fetch_in_flight() || s.gif_download_pending() || s.hud.is_some() || s.preview_pending.is_some() || !s.gif_media.inflight.is_empty() || github_running(s) || aws_running(s) || script_active(s) || s.calendar.pending() || s.calendar.prompt() is .Pending(_) || s.portal_busy() || s.browse_busy() || s.favicons.busy() {
         sh.every("poll", std.time.millis(25i64), Msg.Poll)
     }
     match github_deadline(s) {
@@ -710,6 +710,13 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let preview_results: std.sync.Channel<PreviewResult> = std.sync.Channel.new(1u64)
         let preview_result_sink: std.sync.Sink<PreviewResult> = preview_results.sink()
         let preview_worker = fork { preview_decode_loop(preview_jobs, preview_result_sink) }
+        let favicon_jobs: std.sync.Channel<str> = std.sync.Channel.new(FAVICON_MAX_INFLIGHT)
+        let favicon_job_sink: std.sync.Sink<str> = favicon_jobs.sink()
+        let favicon_results: std.sync.Channel<FaviconReply> = std.sync.Channel.new(FAVICON_MAX_INFLIGHT)
+        let favicon_reply_sink1: std.sync.Sink<FaviconReply> = favicon_results.sink()
+        let favicon_reply_sink2: std.sync.Sink<FaviconReply> = favicon_results.sink()
+        let favicon_worker1 = fork { provide { sigil_https.Transport.Live } { favicon_worker_loop(favicon_jobs, favicon_reply_sink1) } }
+        let favicon_worker2 = fork { provide { sigil_https.Transport.Live } { favicon_worker_loop(favicon_jobs, favicon_reply_sink2) } }
         let github_jobs: std.sync.Channel<GitHubJob> = std.sync.Channel.unbounded()
         let github_job_sink: std.sync.Sink<GitHubJob> = github_jobs.sink()
         let github_completions: std.sync.Channel<GitHubCompletion> = std.sync.Channel.unbounded()
@@ -1186,10 +1193,11 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             // Ingest uploads only a completion that still matches the
             // pending key and current demand at the actual launcher
             // height; anything else is discarded without waking.
-            let vp_h: f32 = match r.window(.Launcher) {
-                .Some(info) => info.h
-                .None => PANEL_H
+            let (vp_w, vp_h): (f32, f32) = match r.window(.Launcher) {
+                .Some(info) => (info.w, info.h)
+                .None => (PANEL_W, PANEL_H)
             }
+            let fav_now_ms: u64 = r.now_ns() / 1000000u64
             let pdemand: Vec<PreviewKey> = panel.preview_demand(vp_h)
             let preview_changed: bool = false
             let _pw: bool = r.with_window(.Launcher, { mut w =>
@@ -1201,6 +1209,9 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                         }
                     }
                     .Err(_) => {}
+                }
+                if favicon_beat(mut panel, mut w, favicon_job_sink, favicon_results, vp_w, vp_h, fav_now_ms) {
+                    preview_changed = true
                 }
             })
             if preview_changed {
@@ -1220,6 +1231,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     .None => {}
                 }
             }
+
 
             if expire_hud(mut panel, std.perf.now_ns()) {
                 changed = true
@@ -1696,6 +1708,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.sync.Sink.close(message_job_sink)
         std.sync.Sink.close(message_reply_sink)
         script_shutdown_lanes(mut panel, script_gate, script_scan_sink, script_job_sink, script_events)
+        favicon_shutdown_lanes(mut panel, favicon_job_sink, favicon_results)
         // Close desktop jobs before any join below: a pending
         // Calendar read must not keep the serial launch loop
         // working through queued launches after quit. The desktop
@@ -1711,6 +1724,8 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.tasks.Task.join_ok(move calendar_worker)
         std.tasks.Task.join_ok(move desktop_worker)
         std.tasks.Task.join_ok(move message_worker)
+        std.tasks.Task.join_ok(move favicon_worker1)
+        std.tasks.Task.join_ok(move favicon_worker2)
         let _msg_drained: u64 = mw_drain_jobs(message_jobs)
         loop {
             match message_replies.try_recv() {
@@ -1771,6 +1786,11 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.sync.Channel.release(move preview_jobs)
         std.sync.Sink.release(move preview_result_sink)
         std.sync.Channel.release(move preview_results)
+        std.sync.Sink.release(move favicon_job_sink)
+        std.sync.Channel.release(move favicon_jobs)
+        std.sync.Sink.release(move favicon_reply_sink1)
+        std.sync.Sink.release(move favicon_reply_sink2)
+        std.sync.Channel.release(move favicon_results)
         std.sync.Sink.release(move github_job_sink)
         std.sync.Channel.release(move github_jobs)
         std.sync.Sink.release(move github_completion_sink)
@@ -1819,6 +1839,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
     let _gone: bool = r.with_window(.Launcher, { mut w =>
         panel.symbols.release_all(mut w)
         panel.previews.release_all(mut w)
+        panel.favicons.release_all(mut w)
     })
     0u8
 }
