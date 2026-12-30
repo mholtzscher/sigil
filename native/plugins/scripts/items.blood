@@ -1,0 +1,167 @@
+namespace sigil_scripts
+
+// Pure catalog/run-boundary helpers for parsed script headers,
+// mirroring Script::item in plugins/scripts/src/lib.rs and
+// prepare_args plus the confirmation form in view.rs. Nothing
+// here reads files, spawns processes, or registers anything:
+// paths are plain strings and payloads are plain text.
+
+priv fn is_ascii(text: str) -> bool {
+    for c in text.chars() {
+        if c > 127 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn icon_for(path: str, value: Option<str>) -> sigil_core.launcher.Icon {
+    match value {
+        .None => .Symbol("terminal")
+        .Some(s) => {
+            if !is_ascii(s) && !s.contains("/") && !s.contains(".") {
+                return .Emoji(s.clone())
+            }
+            let dir: str = match try std.path.parent(path) {
+                .Ok(parent) => parent
+                .Err(_) => ""
+            }
+            .Image(.File(std.path.join(dir, s)))
+        }
+    }
+}
+
+/// The editor doc placeholder Rust inserts for an empty one.
+priv fn core_argument(spec: ScriptArgument, position: u64) -> sigil_core.launcher.Argument {
+    let argument: sigil_core.launcher.Argument = spec.argument.clone()
+    if argument.placeholder.is_empty() {
+        argument.placeholder = "Argument ${position + 1u64}"
+    }
+    argument
+}
+
+/// The catalog item for one script: id scripts/<path>, subtitle
+/// packageName or description, the Rust icon rule, published
+/// arguments in order, primary Run carrying "<revision>:<path>",
+/// then Show Script in Finder and Copy Path actions.
+pub fn Header.item(h: Header, path: str, revision: u64) -> sigil_core.launcher.Item {
+    let arguments: Vec<sigil_core.launcher.Argument> = []
+    let position: u64 = 0u64
+    for spec in h.args.view_of() {
+        arguments.push(core_argument(spec, position))
+        position += 1u64
+    }
+    let payload: str = "${revision}:$path"
+    let item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("scripts", path),
+        h.title,
+        sigil_core.launcher.Action.new("Run", .Plugin(payload)),
+    )
+    item.arguments = arguments
+    item.subtitle = match h.package {
+        .Some(package) => .Some(package.clone())
+        .None => h.description.clone()
+    }
+    item.icon = icon_for(path, h.icon)
+    let reveal = sigil_core.launcher.Action.new(
+        "Show Script in Finder",
+        .Effect(.Reveal(path.clone())),
+    )
+    reveal.shortcut = .Some("cmd+enter")
+    item.actions.add(reveal)
+    let copy_path = sigil_core.launcher.Action.new(
+        "Copy Path",
+        .Effect(.Copy(sigil_core.launcher.Clip.text(path))),
+    )
+    copy_path.shortcut = .Some("cmd+shift+c")
+    item.actions.add(copy_path)
+    item
+}
+
+/// Split a Run payload at the first ':' only, so colons inside
+/// the path survive. The revision parses like a Rust u64
+/// (optional +, leading zeros, overflow rejected); anything else
+/// is None, which callers treat as a stale payload.
+pub fn parse_run(payload: str) -> Option<(u64, str)> {
+    let at: Option<u64> = .None
+    for i in 0..payload.len() {
+        if at.is_none() && payload.byte(i) == 58u8 {
+            at = .Some(i)
+        }
+    }
+    let .Some(split) = at else { return .None }
+    let counted: Option<u64> = try std.num.parse_u64(payload[0..split])
+    let .Some(revision) = counted else { return .None }
+    .Some((revision, payload[split + 1u64..payload.len()].clone()))
+}
+
+priv fn arg_value_ok(spec: ScriptArgument, value: str) -> bool {
+    if value.is_empty() {
+        return spec.argument.optional
+    }
+    match spec.argument.kind {
+        .Dropdown(options) => {
+            for option in options {
+                if option.0 == value {
+                    return true
+                }
+            }
+            false
+        }
+        .Text | .Password | .Multiline => true
+    }
+}
+
+/// Wipe every owned value before the vec is dropped. Limits:
+/// zeroize covers the owned strings held here; copies a caller
+/// kept elsewhere are outside it.
+priv fn wipe_values(move values: Vec<str>) {
+    for value in move values {
+        let owned: str = value
+        std.text.zeroize(mut owned)
+    }
+}
+
+/// Validate collected argument values against the header exactly
+/// as Rust prepare_args does: counts must match, empty values
+/// need optional arguments (and keep their slot), dropdown values
+/// must be a listed value, and percentEncoded arguments are
+/// component-encoded (RFC 3986 unreserved set, as Rust's set).
+/// Rejection wipes every owned raw value held here; on success a
+/// percent-encoded source value is wiped after its copy is built.
+pub fn Header.prepare_args(h: Header, move raw: Vec<str>) -> Result<Vec<str>, str> {
+    if h.args.len() != raw.len() {
+        wipe_values(move raw)
+        return .Err("Invalid script arguments")
+    }
+    for i in 0..h.args.len() {
+        if arg_value_ok(h.args[i], raw[i]) {
+            continue
+        }
+        wipe_values(move raw)
+        return .Err("Invalid script arguments")
+    }
+    let out: Vec<str> = []
+    for i in 0..h.args.len() {
+        let value: str = std.mem.replace(mut raw[i], "")
+        if h.args[i].percent_encoded {
+            let encoded: str = ""
+            std.url.encode_component(mut encoded, value)
+            let owned: str = value
+            std.text.zeroize(mut owned)
+            out.push(encoded)
+        } else {
+            out.push(value)
+        }
+    }
+    .Ok(out)
+}
+
+/// The zero-field confirmation form Rust pushes after arguments
+/// are prepared: submit "Run", no fields.
+pub fn Header.confirm_screen(_h: Header) -> sigil_core.launcher.Screen {
+    .Form(sigil_core.launcher.Form {
+        fields: []
+        submit_title: "Run"
+    })
+}
