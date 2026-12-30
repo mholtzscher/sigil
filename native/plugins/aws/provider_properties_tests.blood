@@ -1,0 +1,340 @@
+namespace sigil_aws
+
+// Seeded ports of the Rust provider properties in
+// plugins/aws/src/provider_tests.rs, over the sigil_https_testing
+// fake transport only. The 8 MiB limit is asserted on the wire; the
+// byte boundary is enforced by the real transport.
+
+priv const AP_UA: str = "sigil-test/0"
+
+priv fn ap_join(parts: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(parts[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn ap_push(move parts: Vec<str>, move frag: Option<str>) -> Vec<str> {
+    match move frag {
+        .Some(f) => parts.push(f)
+        .None => {}
+    }
+    parts
+}
+
+priv fn ap_field(idx: u64, corrupt: u64, kind: u64, key: str, value: str) -> Option<str> {
+    if corrupt == idx {
+        match kind {
+            0u64 => .None
+            1u64 => .Some("\"$key\":null")
+            _ => .Some("\"$key\":false")
+        }
+    } else {
+        .Some("\"$key\":$value")
+    }
+}
+
+priv fn ap_reg_tag(r: Result<ClientRegistration, Error>) -> str {
+    match r {
+        .Ok(_) => "ok"
+        .Err(e) => "err:${Error.message(e)}"
+    }
+}
+
+priv fn ap_auth_tag(r: Result<DeviceAuth, Error>) -> str {
+    match r {
+        .Ok(_) => "ok"
+        .Err(e) => "err:${Error.message(e)}"
+    }
+}
+
+priv fn ap_poll_tag(r: Result<TokenPoll, Error>) -> str {
+    match r {
+        .Ok(.Pending) => "pending"
+        .Ok(.SlowDown) => "slow"
+        .Ok(.Ready(tok)) => "ready:${std.Redacted.expose(tok)}"
+        .Err(e) => "err:${Error.message(e)}"
+    }
+}
+
+priv fn ap_wire(xs: Vec<u8>) -> str {
+    match try std.text.from_utf8_slice(xs.view_of()) {
+        .Ok(text) => text
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn ap_status(pick: u64) -> (u32, Error) {
+    match pick {
+        0u64 => (302u32, .Http(302u64))
+        1u64 => (401u32, .Unauthorized)
+        2u64 => (403u32, .AccessDenied)
+        3u64 => (429u32, .RateLimited)
+        4u64 => (500u32, .Http(500u64))
+        _ => (503u32, .Http(503u64))
+    }
+}
+
+priv fn ap_dev_body(device: str, user: str, uri: str, complete: str, expires: u64, corrupt: u64, kind: u64, move interval: Option<str>) -> str {
+    let parts: Vec<str> = []
+    parts = ap_push(move parts, ap_field(0u64, corrupt, kind, "deviceCode", "\"$device\""))
+    parts = ap_push(move parts, ap_field(1u64, corrupt, kind, "userCode", "\"$user\""))
+    parts = ap_push(move parts, ap_field(2u64, corrupt, kind, "verificationUri", "\"$uri\""))
+    parts = ap_push(move parts, ap_field(3u64, corrupt, kind, "verificationUriComplete", "\"$complete\""))
+    parts = ap_push(move parts, ap_field(4u64, corrupt, kind, "expiresIn", "$expires"))
+    parts = ap_push(move parts, interval)
+    "{${ap_join(parts)}}"
+}
+
+const AP_DECODE: str = "err:Unexpected response from AWS."
+
+test "generated oidc fields reject corruption and map interval" (seed: u64, mut t: std.Tape) {
+    let box = sigil_https_testing.fake_box()
+    let layer_box = box.share()
+    provide { sigil_https_testing.FakeTransport(move layer_box) } {
+        let iter: u64 = 0u64
+        while iter < 6u64 {
+            let n: u64 = t.pick(10u64)
+            let id: str = "cid-$n"
+            let secret: str = "csecret-$n"
+            sigil_https_testing.set_reply_text(box, 0, 200, 0, "{\"clientId\":\"$id\",\"clientSecret\":\"$secret\"}")
+            match register_client("us-east-1", AP_UA) {
+                .Ok(reg) => {
+                    assert reg.client_id == id
+                    assert std.Redacted.eq_str(reg.client_secret, secret)
+                }
+                .Err(_) => assert false
+            }
+            let kind: u64 = t.pick(3u64)
+            let corrupt: u64 = t.pick(2u64)
+            let parts: Vec<str> = []
+            parts = ap_push(move parts, ap_field(0u64, corrupt, kind, "clientId", "\"$id\""))
+            parts = ap_push(move parts, ap_field(1u64, corrupt, kind, "clientSecret", "\"$secret\""))
+            sigil_https_testing.set_reply_text(box, 0, 200, 0, "{${ap_join(parts)}}")
+            assert ap_reg_tag(register_client("us-east-1", AP_UA)) == AP_DECODE
+            let device: str = "devkode-$n"
+            let user: str = "userkode-$n"
+            let uri: str = "https://example.org/$n"
+            let complete: str = "https://example.org/?c=$n"
+            let expires: u64 = 600u64 + n
+            let client: ClientRegistration = ClientRegistration { client_id: id, client_secret: std.Redacted.new(secret) }
+            sigil_https_testing.set_reply_text(box, 0, 200, 0, ap_dev_body(device, user, uri, complete, expires, 99u64, 0u64, .None))
+            match start_device_authorization("us-east-1", client, "https://example.awsapps.com/start", AP_UA) {
+                .Ok(auth) => {
+                    assert std.Redacted.eq_str(auth.device_code, device)
+                    assert std.Redacted.eq_str(auth.user_code, user)
+                    assert auth.verification_uri == uri
+                    assert std.Redacted.eq_str(auth.verification_uri_complete, complete)
+                    assert auth.expires_in_secs == expires
+                    assert auth.interval_secs == 5u64
+                }
+                .Err(_) => assert false
+            }
+            sigil_https_testing.set_reply_text(box, 0, 200, 0, ap_dev_body(device, user, uri, complete, expires, t.pick(5u64), kind, .None))
+            assert ap_auth_tag(start_device_authorization("us-east-1", client, "https://example.awsapps.com/start", AP_UA)) == AP_DECODE
+            let mode: u64 = t.pick(5u64)
+            let ifrag: Option<str> = match mode {
+                0u64 => .None
+                1u64 => .Some("\"interval\":null")
+                2u64 => .Some("\"interval\":$n")
+                3u64 => .Some("\"interval\":-1")
+                _ => .Some("\"interval\":\"5\"")
+            }
+            sigil_https_testing.set_reply_text(box, 0, 200, 0, ap_dev_body(device, user, uri, complete, expires, 99u64, 0u64, ifrag))
+            let res = start_device_authorization("us-east-1", client, "https://example.awsapps.com/start", AP_UA)
+            if mode >= 3u64 {
+                assert ap_auth_tag(res) == AP_DECODE
+            } else {
+                match res {
+                    .Ok(auth) => assert auth.interval_secs == if mode == 2u64 { n } else { 5u64 }
+                    .Err(_) => assert false
+                }
+            }
+            iter += 1u64
+        }
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "generated poll codes map per key prefix and status" (seed: u64, mut t: std.Tape) {
+    let box = sigil_https_testing.fake_box()
+    let layer_box = box.share()
+    provide { sigil_https_testing.FakeTransport(move layer_box) } {
+        let codes: Vec<str> = ["authorization_pending", "slow_down", "access_denied", "expired_token", "invalid_client", "unauthorized_client", "unknown"]
+        let aliases: Vec<str> = ["AuthorizationPendingException", "SlowDownException", "AccessDeniedException", "ExpiredTokenException", "InvalidClientException", "UnauthorizedException", "UnknownException"]
+        let want_tags: Vec<str> = ["pending", "slow", "err:AWS access denied", "err:AWS sign-in expired. Try again.", "err:Sign in to AWS again.", "err:Sign in to AWS again.", "err:AWS request failed (HTTP 400)"]
+        let client: ClientRegistration = ClientRegistration { client_id: "cid-poll", client_secret: std.Redacted.new("csecret-poll") }
+        let device: std.Redacted<str> = std.Redacted.new("devkode-poll")
+        let iter: u64 = 0u64
+        while iter < 6u64 {
+            let index: u64 = t.pick(7u64)
+            let key: str = if t.pick(2u64) == 0u64 { "error" } else { "__type" }
+            let base_name: str = if t.pick(2u64) == 0u64 { codes[index] } else { aliases[index] }
+            let value: str = match t.pick(3u64) {
+                0u64 => base_name
+                1u64 => "aws#$base_name"
+                _ => "aws.$base_name"
+            }
+            sigil_https_testing.set_reply_text(box, 0, 400, 0, "{\"$key\":\"$value\",\"message\":\"csecret-poll\",\"extra\":\"atoken-poll\"}")
+            assert ap_poll_tag(poll_token("us-east-1", client, device, AP_UA)) == want_tags[index]
+            let snap = sigil_https_testing.snapshot(box)
+            assert ap_wire(snap.url) == "https://oidc.us-east-1.amazonaws.com/token"
+            assert ap_wire(snap.payload) == "{\"clientId\":\"cid-poll\",\"clientSecret\":\"csecret-poll\",\"deviceCode\":\"devkode-poll\",\"grantType\":\"urn:ietf:params:oauth:grant-type:device_code\"}"
+            assert snap.body_limit == 8388608u64
+            sigil_https_testing.set_reply_text(box, 0, 400, 0, "{\"$key\":\"$value\",\"message\":\"csecret-poll\",\"extra\":\"atoken-poll\"}")
+            let reg_tag: str = ap_reg_tag(register_client("us-east-1", AP_UA))
+            assert reg_tag == if index < 2u64 { "err:AWS request failed (HTTP 400)" } else { want_tags[index] }
+            let (code, err) = ap_status(t.pick(6u64))
+            sigil_https_testing.set_reply_text(box, 0, code, 0, "csecret-poll atoken-poll")
+            assert ap_poll_tag(poll_token("us-east-1", client, device, AP_UA)) == "err:${Error.message(err)}"
+            let raw: str = match t.pick(4u64) {
+                0u64 => "csecret-poll atoken-poll"
+                1u64 => "{\"extra\":\"atoken-poll\"}"
+                2u64 => "{\"accessToken\":\"\"}"
+                _ => "{\"accessToken\":123}"
+            }
+            sigil_https_testing.set_reply_text(box, 0, 200, 0, raw)
+            assert ap_poll_tag(poll_token("us-east-1", client, device, AP_UA)) == AP_DECODE
+            sigil_https_testing.set_reply_text(box, 0, 200, 0, "{\"accessToken\":\"atoken-poll\"}")
+            assert ap_poll_tag(poll_token("us-east-1", client, device, AP_UA)) == "ready:atoken-poll"
+            iter += 1u64
+        }
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "generated portal pages decode rows tokens and corrupt shapes" (seed: u64, mut t: std.Tape) {
+    let box = sigil_https_testing.fake_box()
+    let layer_box = box.share()
+    provide { sigil_https_testing.FakeTransport(move layer_box) } {
+        let tok: std.Redacted<str> = std.Redacted.new("atoken-portal")
+        let acc_ids: Vec<str> = ["1&2 #", "a+b", "x?y=z", "é"]
+        let iter: u64 = 0u64
+        while iter < 5u64 {
+            let accounts_json: Vec<str> = []
+            let roles_json: Vec<str> = []
+            let want_accounts: Vec<Account> = []
+            let want_roles: Vec<str> = []
+            let r: u64 = 0u64
+            let rows: u64 = t.pick(5u64)
+            while r < rows {
+                let aid: u64 = t.pick(4u64)
+                let email_pick: u64 = t.pick(3u64)
+                let frag: str = match email_pick {
+                    0u64 => "{\"accountId\":\"$aid\",\"accountName\":\"acct-$aid\",\"emailAddress\":\"$aid@example.org\"}"
+                    1u64 => "{\"accountId\":\"$aid\",\"accountName\":\"acct-$aid\",\"emailAddress\":null}"
+                    _ => "{\"accountId\":\"$aid\",\"accountName\":\"acct-$aid\"}"
+                }
+                accounts_json.push(frag)
+                roles_json.push("{\"roleName\":\"role-$aid\"}")
+                want_accounts.push(Account { account_id: "$aid", account_name: "acct-$aid", email_address: if email_pick == 0u64 { "$aid@example.org" } else { "" } })
+                want_roles.push("role-$aid")
+                r += 1u64
+            }
+            let next_pick: u64 = t.pick(5u64)
+            let next_frag: str = match next_pick {
+                0u64 => ""
+                1u64 => ",\"nextToken\":null"
+                2u64 => ",\"nextToken\":\"\""
+                3u64 => ",\"nextToken\":\"more+/=\""
+                _ => ",\"nextToken\":123"
+            }
+            let body: str = "{\"accountList\":[${ap_join(accounts_json)}],\"roleList\":[${ap_join(roles_json)}]$next_frag}"
+            let paged: bool = t.pick(2u64) == 0u64
+            let cursor: Option<str> = if paged { .Some("a+b/=") } else { .None }
+            let acc_id: str = acc_ids[t.pick(4u64)]
+            let suffix: str = if paged { "&next_token=a%2Bb%2F%3D" } else { "" }
+            sigil_https_testing.set_reply_text(box, 0, 200, 0, body)
+            if next_pick == 4u64 {
+                assert list_accounts("us-east-1", tok, cursor, AP_UA) == .Err(.Decode)
+                assert list_account_roles("us-east-1", tok, acc_id, cursor, AP_UA) == .Err(.Decode)
+            } else {
+                assert list_accounts("us-east-1", tok, cursor, AP_UA) == .Ok(AccountPage { accounts: want_accounts, next_token: if next_pick == 3u64 { .Some("more+/=") } else { .None } })
+                let snap_a = sigil_https_testing.snapshot(box)
+                assert ap_wire(snap_a.url) == "https://portal.sso.us-east-1.amazonaws.com/assignment/accounts?max_result=100$suffix"
+                assert ap_wire(snap_a.auth_name) == "x-amz-sso_bearer_token"
+                assert ap_wire(snap_a.auth_value) == "atoken-portal"
+                assert list_account_roles("us-east-1", tok, acc_id, cursor, AP_UA) == .Ok(RolePage { role_names: want_roles, next_token: if next_pick == 3u64 { .Some("more+/=") } else { .None } })
+                let enc_acc: str = ""
+                std.url.encode_component(mut enc_acc, acc_id)
+                assert ap_wire(sigil_https_testing.snapshot(box).url) == "https://portal.sso.us-east-1.amazonaws.com/assignment/roles?account_id=$enc_acc&max_result=100$suffix"
+            }
+            let (code, err) = ap_status(t.pick(6u64))
+            sigil_https_testing.set_reply_text(box, 0, code, 0, body)
+            assert list_accounts("us-east-1", tok, cursor, AP_UA) == .Err(err)
+            assert list_account_roles("us-east-1", tok, acc_id, cursor, AP_UA) == .Err(err)
+            let kind: u64 = t.pick(3u64)
+            let mode: u64 = t.pick(3u64)
+            if mode == 0u64 {
+                let parts: Vec<str> = []
+                parts = ap_push(move parts, ap_field(0u64, 0u64, kind, "accountList", "[]"))
+                parts = ap_push(move parts, ap_field(1u64, 1u64, kind, "roleList", "[]"))
+                sigil_https_testing.set_reply_text(box, 0, 200, 0, "{${ap_join(parts)}}")
+                assert list_accounts("us-east-1", tok, .None, AP_UA) == .Err(.Decode)
+                assert list_account_roles("us-east-1", tok, "1", .None, AP_UA) == .Err(.Decode)
+            } else if mode == 1u64 {
+                let field: u64 = t.pick(2u64)
+                let parts: Vec<str> = []
+                parts = ap_push(move parts, ap_field(0u64, field, kind, "accountId", "\"1\""))
+                parts = ap_push(move parts, ap_field(1u64, field, kind, "accountName", "\"test\""))
+                sigil_https_testing.set_reply_text(box, 0, 200, 0, "{\"accountList\":[${ap_join(parts)}],\"roleList\":[{\"roleName\":\"test\"}]}")
+                assert list_accounts("us-east-1", tok, .None, AP_UA) == .Err(.Decode)
+            } else {
+                let row: str = match kind {
+                    0u64 => "{}"
+                    1u64 => "{\"roleName\":null}"
+                    _ => "{\"roleName\":false}"
+                }
+                sigil_https_testing.set_reply_text(box, 0, 200, 0, "{\"accountList\":[{\"accountId\":\"1\",\"accountName\":\"test\"}],\"roleList\":[$row]}")
+                assert list_account_roles("us-east-1", tok, "1", .None, AP_UA) == .Err(.Decode)
+            }
+            iter += 1u64
+        }
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "generated regions gate endpoints partition and invalid names" (seed: u64, mut t: std.Tape) {
+    let box = sigil_https_testing.fake_box()
+    let layer_box = box.share()
+    provide { sigil_https_testing.FakeTransport(move layer_box) } {
+        let regions: Vec<(str, str)> = [("us-east-1", "amazonaws.com"), ("eu-west-2", "amazonaws.com"), ("us-gov-west-1", "amazonaws.com"), ("us-gov-east-1", "amazonaws.com"), ("cn-north-1", "amazonaws.com.cn"), ("cn-northwest-1", "amazonaws.com.cn")]
+        let invalids: Vec<str> = ["BAD", "", "us-east-1 ", "US-EAST-1", "us_east_1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        let iter: u64 = 0u64
+        while iter < 6u64 {
+            let (reg_name, domain) = regions[t.pick(6u64)]
+            sigil_https_testing.set_reply_text(box, 0, 200, 0, "{\"clientId\":\"cid\",\"clientSecret\":\"csecret-r\"}")
+            match register_client(reg_name, AP_UA) {
+                .Ok(reg) => {
+                    assert reg.client_id == "cid"
+                    assert std.Redacted.eq_str(reg.client_secret, "csecret-r")
+                }
+                .Err(_) => assert false
+            }
+            let snap = sigil_https_testing.snapshot(box)
+            assert ap_wire(snap.url) == "https://oidc.$reg_name.$domain/client/register"
+            assert snap.body_limit == 8388608u64
+            sigil_https_testing.set_reply_text(box, 0, 200, 0, "{\"accountList\":[]}")
+            match list_accounts(reg_name, std.Redacted.new("atoken-r"), .None, AP_UA) {
+                .Ok(page) => assert page.accounts.is_empty()
+                .Err(_) => assert false
+            }
+            assert ap_wire(sigil_https_testing.snapshot(box).url) == "https://portal.sso.$reg_name.$domain/assignment/accounts?max_result=100"
+            let before: u64 = sigil_https_testing.snapshot(box).calls
+            sigil_https_testing.set_reply_text(box, 0, 200, 0, "{\"clientId\":\"cid\",\"clientSecret\":\"csecret-r\"}")
+            assert ap_reg_tag(register_client(invalids[t.pick(6u64)], AP_UA)) == AP_DECODE
+            assert sigil_https_testing.snapshot(box).calls == before
+            iter += 1u64
+        }
+    }
+    std.sync.Shared.release_mutex(move box)
+}

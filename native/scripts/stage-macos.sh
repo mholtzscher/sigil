@@ -5,12 +5,14 @@
 #   native/scripts/stage-macos.sh [OUTPUT_DIR]
 #
 # OUTPUT_DIR defaults to <repo>/dist. An explicit OUTPUT_DIR must
-# be absolute and new (missing or empty). Existing Rune assets in
+# be absolute and new (missing or empty). Existing staged assets in
 # the output dir (Sigil.app, the versioned zip, SHA256SUMS) are
 # never clobbered. The build happens in a unique mktemp tree via
 # prepare_build (removed on exit); only the finished bundle, zip,
 # and SHA256SUMS are published. No install, notarization, publish,
-# or live launch. Requires blood 0.0.26 (PATH or $BLOOD_BIN).
+# or live launch. Assets come from the verified
+# native/assets/generated tree in the isolated copy. Requires
+# blood 0.0.28 (PATH or $BLOOD_BIN).
 set -euo pipefail
 
 if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
@@ -61,19 +63,19 @@ fi
 bundle="$work/stage/Sigil.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/assets" "$bundle/Contents/Resources/assets/lucide"
 install -m 755 "$work/sigil-bin" "$bundle/Contents/MacOS/sigil"
-install -m 644 "$work/shell/assets/icon/sigil.icns" "$bundle/Contents/Resources/sigil.icns"
+install -m 644 "$work/native/assets/icon/sigil.icns" "$bundle/Contents/Resources/sigil.icns"
 cp "$repo/native/packaging/macos/Info.plist" "$bundle/Contents/Info.plist"
 plist="$bundle/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER:-1}" "$plist"
-cp -R "$work/assets/." "$bundle/Contents/Resources/assets/"
+cp -R "$work/native/assets/generated/." "$bundle/Contents/Resources/assets/"
 # macOS uses the generated Metal shaders; drop only their WGSL counterparts.
 for shader in confetti fireworks snow spell fire blood wasted rage; do
     rm -f "$bundle/Contents/Resources/assets/celebration/$shader.wgsl"
 done
-install -m 644 "$work/shell/assets/icon/sigil.png" "$bundle/Contents/Resources/assets/sigil.png"
-install -m 644 "$work/shell/assets/meeting/LICENSE" "$bundle/Contents/Resources/assets/meeting/LICENSE"
-install -m 644 "$work/shell/assets/lucide/LICENSE" "$bundle/Contents/Resources/assets/lucide/LICENSE"
+install -m 644 "$work/native/assets/icon/sigil.png" "$bundle/Contents/Resources/assets/sigil.png"
+install -m 644 "$work/native/assets/meeting/LICENSE" "$bundle/Contents/Resources/assets/meeting/LICENSE"
+install -m 644 "$work/native/assets/lucide/LICENSE" "$bundle/Contents/Resources/assets/lucide/LICENSE"
 install -m 644 "$repo/native/host/NOTICE" "$bundle/Contents/Resources/NOTICE"
 install -m 644 "$repo/THIRD_PARTY_NOTICES.md" "$bundle/Contents/Resources/THIRD_PARTY_NOTICES.md"
 

@@ -1,0 +1,565 @@
+namespace sigil_https
+
+// Live HTTP transport over Blood's stock http client: Transport.Live
+// and UpdateTransport.Live adapt the provider-facing Raw contract
+// onto http.Client (Reactor in production wiring; see shell main).
+// TLS 1.3 comes from the explicitly provided tls.Tls backend
+// (tls.awslc.Live in production) and pinned roots from
+// RootsPinned (roots.blood); there is no fallback and no
+// cleartext path. This layer validates exactly like the former
+// native transport (HTTPS only, no authority credentials, no
+// fragments, auth-header allowlist, auth never redirects, per-method
+// timeout/cap ranges) before any dial, then reads headers first via
+// Client.open and bounds the streamed body itself.
+
+priv fn fail_raw(code: i32) -> Raw {
+    Raw { code: code, status: 0, rate: 0, body: [] }
+}
+
+priv fn text_of(bytes: [u8]) -> Option<str> {
+    match try std.text.from_utf8_slice(bytes) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+priv fn bytes_index_of(hay: [u8], needle: [u8]) -> Option<u64> {
+    let n: u64 = hay.len()
+    let m: u64 = needle.len()
+    if m == 0u64 || m > n {
+        return .None
+    }
+    let last: u64 = n - m
+    for i in 0u64..=last {
+        let ok: bool = true
+        for j in 0u64..m {
+            if hay[i + j] != needle[j] {
+                ok = false
+            }
+        }
+        if ok {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_port(digits: [u8]) -> bool {
+    if digits.is_empty() {
+        return false
+    }
+    let value: u64 = 0u64
+    for i in 0u64..digits.len() {
+        let b: u8 = digits[i]
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        value = value * 10u64 + (b - 48u8).to_u64()
+        if value > 65535u64 {
+            return false
+        }
+    }
+    value >= 1u64
+}
+
+priv fn host_bytes_ok(host: [u8]) -> bool {
+    if host.is_empty() {
+        return false
+    }
+    for i in 0u64..host.len() {
+        let b: u8 = host[i]
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+// HTTPS-only URL check mirroring the former native transport: scheme
+// is https (any case), no fragment, no userinfo in the authority,
+// non-empty host, and a valid port when one is written.
+priv fn valid_https_url(url: str) -> bool {
+    let b: [u8] = url
+    let n: u64 = b.len()
+    if n < 9u64 {
+        return false
+    }
+    if !ascii_eq_ci(b[0u64..8u64], b"https://") {
+        return false
+    }
+    let rest: [u8] = b[8u64..n]
+    if bytes_index_of(rest, b"#") is .Some(_) {
+        return false
+    }
+    let auth_len: u64 = rest.len()
+    for i in 0u64..rest.len() {
+        let c: u8 = rest[i]
+        if c == 47u8 || c == 63u8 {
+            auth_len = i
+            break
+        }
+    }
+    let authority: [u8] = rest[0u64..auth_len]
+    if authority.is_empty() {
+        return false
+    }
+    if bytes_index_of(authority, b"@") is .Some(_) {
+        return false
+    }
+    if authority[0u64] == 91u8 {
+        // Bracketed IP literal: host up to ']', optional ":port" after.
+        let close: u64 = authority.len()
+        for i in 0u64..authority.len() {
+            if authority[i] == 93u8 {
+                close = i
+            }
+        }
+        if close == authority.len() {
+            return false
+        }
+        if !host_bytes_ok(authority[1u64..close]) {
+            return false
+        }
+        let tail: [u8] = authority[close + 1u64..authority.len()]
+        if tail.is_empty() {
+            return true
+        }
+        return tail[0u64] == 58u8 && valid_port(tail[1u64..tail.len()])
+    }
+    let colon: u64 = authority.len()
+    for i in 0u64..authority.len() {
+        if authority[i] == 58u8 {
+            colon = i
+        }
+    }
+    if colon == authority.len() {
+        return host_bytes_ok(authority)
+    }
+    host_bytes_ok(authority[0u64..colon]) && valid_port(authority[colon + 1u64..authority.len()])
+}
+
+// Converts and validates the four text inputs. Err code 2 is reserved
+// for auth problems (bad UTF-8, unknown name, invalid value, or a
+// half-empty pair); every other failure is code 1. On Ok the auth
+// name is canonicalized.
+priv fn live_texts(url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8]) -> Result<(str, str, str, str), i32> {
+    let url_s: str = match text_of(url) {
+        .Some(text) => text,
+        .None => return .Err(1i32),
+    }
+    let ua_s: str = match text_of(user_agent) {
+        .Some(text) => text,
+        .None => return .Err(1i32),
+    }
+    if !valid_https_url(url_s) {
+        return .Err(1i32)
+    }
+    if ua_s.is_empty() || !http.is_valid_header("User-Agent", ua_s) {
+        return .Err(1i32)
+    }
+    if auth_name.is_empty() && auth_value.is_empty() {
+        return .Ok((url_s, ua_s, "", ""))
+    }
+    if auth_name.is_empty() || auth_value.is_empty() {
+        return .Err(2i32)
+    }
+    let name_s: str = match text_of(auth_name) {
+        .Some(text) => text,
+        .None => return .Err(2i32),
+    }
+    let value_s: str = match text_of(auth_value) {
+        .Some(text) => text,
+        .None => return .Err(2i32),
+    }
+    let canon: str = if ascii_eq_ci(name_s, b"authorization") {
+        "Authorization"
+    } else if ascii_eq_ci(name_s, b"x-amz-sso_bearer_token") {
+        "x-amz-sso_bearer_token"
+    } else {
+        return .Err(2i32)
+    }
+    if !http.is_valid_header(canon, value_s) {
+        return .Err(2i32)
+    }
+    .Ok((url_s, ua_s, canon, value_s))
+}
+
+priv fn secs_timeout(secs: u64) -> http.ClientTimeout {
+    let total: u64 = secs * 1000u64
+    let connect: u64 = if total > 30000u64 { 30000u64 } else { total }
+    http.ClientTimeout { connect_ms: connect, headers_ms: total, total_ms: total, idle_ms: total }
+}
+
+priv fn ms_timeout(ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+}
+
+priv fn rate_flags(headers: http.ClientHeaders) -> u32 {
+    let retry: u32 = if headers.get_bytes("Retry-After") is .Some(_) { 1u32 } else { 0u32 }
+    let quota: u32 = match headers.get("X-RateLimit-Remaining") {
+        .Some(value) => if value == "0" { 2u32 } else { 0u32 },
+        .None => 0u32,
+    }
+    retry | quota
+}
+
+priv fn etag_of(headers: http.ClientHeaders) -> Vec<u8> {
+    match headers.get_bytes("ETag") {
+        .Some(value) => if value.len() <= ETAG_MAX { value.to_vec() } else { [] },
+        .None => [],
+    }
+}
+
+priv fn map_client_error(move err: http.ClientError) -> (i32, u32, u32) {
+    match move err {
+        .Request { kind, .. } => {
+            let code: i32 = match kind {
+                .InvalidUrl { .. } => 1i32,
+                .InvalidHeader { .. } => 1i32,
+                _ => 3i32,
+            }
+            (code, 0u32, 0u32)
+        },
+        .Response { status, headers, kind, .. } => {
+            let rate: u32 = rate_flags(headers)
+            let code: i32 = match kind {
+                .BodyTooLarge { .. } => 4i32,
+                _ => 3i32,
+            }
+            (code, status.to_u32(), rate)
+        },
+    }
+}
+
+priv fn is_idle_timeout(err: http.ClientError) -> bool {
+    match err {
+        http.ClientError.Request { kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Idle }, .. } => true,
+        _ => false,
+    }
+}
+
+// Opens through the redirect layer when redirects were allowed; the
+// handle is read and closed by the caller inside this same scope
+// stack, so the layer instance lives for exactly one exchange.
+priv fn live_open(req: http.ClientRequest, redirects: u32) -> http.OpenedResponse needs { http.Client } fails { http.ClientError } {
+    if redirects == 0u32 {
+        http.Client.open(req)?
+    } else {
+        provide { http.Client.Redirects(http.RedirectConfig { max_redirects: redirects }) } {
+            http.Client.open(req)?
+        }
+    }
+}
+
+// Streams the body under an inclusive byte cap. Over-cap is code 4;
+// in prefix mode the first limit bytes are code 0, completing as soon
+// as limit bytes arrive rather than waiting for more. A read failure
+// is code 3. The handle is closed on every exit. An idle
+// timeout leaves the Reactor stream open, so it is retried until
+// the total deadline fails the read.
+priv fn bounded_body(move handle: http.BodyHandle, limit: u64, prefix: bool) -> (i32, Vec<u8>) needs { http.Client } {
+    let out: Vec<u8> = []
+    loop {
+        let chunk: Option<http.ClientBodyChunk> = match try http.Client.read_body(mut handle, 16384u64) {
+            .Ok(value) => .Some(value),
+            .Err(err) => {
+                if is_idle_timeout(err) {
+                    .None
+                } else {
+                    http.Client.close_body_quiet(move handle)
+                    return (3i32, [])
+                }
+            },
+        }
+        if chunk is .Some(value) {
+            let done: bool = value.done
+            out.push_bytes(value.data.view_of())
+            if prefix && out.len() >= limit {
+                out.truncate(limit)
+                http.Client.close_body_quiet(move handle)
+                return (0i32, out)
+            }
+            if out.len() > limit {
+                http.Client.close_body_quiet(move handle)
+                return (4i32, [])
+            }
+            if done {
+                http.Client.close_body_quiet(move handle)
+                return (0i32, out)
+            }
+        }
+    }
+}
+
+// One exchange for methods 0-6 (1 is POST; 5 carries the ETag in
+// auth_value, 4 is prefix mode). Returns the Raw outcome plus the
+// response ETag bytes (method 5 only, empty when unusable).
+// timeout.total_ms is the whole-exchange budget across every
+// redirect hop and the final body read: a bridge fork cancels the
+// exchange scope when the monotonic deadline passes (or when
+// stop_src is cancelled by its owner, the update layer), while the
+// same ClientTimeout still caps each individual hop. This fn
+// consumes stop_src; every exit path closes it.
+priv fn live_exchange(method: u32, url: str, user_agent: str, auth_name: str, auth_value: str, move payload: Vec<u8>, timeout: http.ClientTimeout, redirects: u32, limit: u64, prefix: bool, move stop_src: std.tasks.CancelSource) -> (Raw, Vec<u8>) needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    let budget_ms: u64 = timeout.total_ms
+    let req0: http.ClientRequest = if method == 1u32 { http.ClientRequest.post(url) } else { http.ClientRequest.get(url) }
+    let req1: http.ClientRequest = match try req0.with_header("User-Agent", user_agent) {
+        .Ok(value) => value,
+        .Err(_) => {
+            std.tasks.CancelSource.close(move stop_src)
+            return (fail_raw(1i32), [])
+        },
+    }
+    let req2: http.ClientRequest = if method == 5u32 && !auth_value.is_empty() {
+        match try req1.with_header("If-None-Match", auth_value) {
+            .Ok(value) => value,
+            .Err(_) => {
+                std.tasks.CancelSource.close(move stop_src)
+                return (fail_raw(1i32), [])
+            },
+        }
+    } else if auth_name.is_empty() {
+        req1
+    } else {
+        match try req1.with_header(auth_name, auth_value) {
+            .Ok(value) => value,
+            .Err(_) => {
+                std.tasks.CancelSource.close(move stop_src)
+                return (fail_raw(2i32), [])
+            },
+        }
+    }
+    let req3: http.ClientRequest = if method == 2u32 {
+        match try req2.with_header("Accept", "text/plain") {
+            .Ok(value) => value,
+            .Err(_) => {
+                std.tasks.CancelSource.close(move stop_src)
+                return (fail_raw(1i32), [])
+            },
+        }
+    } else if method == 1u32 {
+        match try req2.with_header("Content-Type", "application/json") {
+            .Ok(value) => value,
+            .Err(_) => {
+                std.tasks.CancelSource.close(move stop_src)
+                return (fail_raw(1i32), [])
+            },
+        }
+    } else {
+        req2
+    }
+    let req4: http.ClientRequest = if payload.is_empty() { req3 } else { req3.with_bytes_body(move payload) }
+    // Hard modes keep the explicit provider cap (it may exceed the stock
+    // 8 MiB default). Prefix mode must not hand its exact limit to the
+    // provider: enforcing providers would fail the crossing chunk
+    // instead of delivering it, and bounded_body completes at exactly
+    // limit without waiting for a hung tail. Direct Reactor streaming
+    // ignores the request cap either way (max_stream_body_bytes=None).
+    let req5: http.ClientRequest = if prefix { req4.with_timeout(timeout) } else { req4.with_timeout(timeout).with_max_response_bytes(limit) }
+    scope {
+        let deadline_ns: u64 = std.u64.saturating_add(std.sys.Clock.now(), budget_ms * 1000000u64)
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let done_src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let fs_share: std.tasks.CancelSource = stop_src.share()
+        let done_share: std.tasks.CancelSource = done_src.share()
+        let bridge = fork {
+            let fs_owned: std.tasks.CancelSource = fs_share.share()
+            let done_owned: std.tasks.CancelSource = done_share.share()
+            defer std.tasks.CancelSource.close(move fs_owned)
+            defer std.tasks.CancelSource.close(move done_owned)
+            loop {
+                if fs_owned.is_cancelled() {
+                    tok.cancel()
+                    break
+                }
+                let now_ns: u64 = std.sys.Clock.now()
+                if budget_ms > 0u64 && now_ns >= deadline_ns {
+                    tok.cancel()
+                    break
+                }
+                let remain_ns: u64 = deadline_ns - now_ns
+                let slice_ns: u64 = if remain_ns > 20000000u64 { 20000000u64 } else { remain_ns }
+                let done_now: bool = done_owned.token().wait_timeout(slice_ns)
+                if done_now {
+                    break
+                }
+            }
+        }
+        let out: (Raw, Vec<u8>) = live_exchange_inner(method, req5, redirects, limit, prefix)
+        done_src.cancel()
+        let _joined = std.tasks.Task.join<(), std.tasks.NoError>(move bridge)
+        std.tasks.CancelSource.close(move done_src)
+        std.tasks.CancelSource.close(move fs_share)
+        std.tasks.CancelSource.close(move done_share)
+        std.tasks.CancelSource.close(move stop_src)
+        out
+    }
+}
+
+// The open-plus-bounded-body core of one exchange, run inside the
+// deadline scope installed by live_exchange.
+priv fn live_exchange_inner(method: u32, req: http.ClientRequest, redirects: u32, limit: u64, prefix: bool) -> (Raw, Vec<u8>) needs { http.Client } {
+    let opened: http.OpenedResponse = match try live_open(req, redirects) {
+        .Ok(value) => value,
+        .Err(err) => {
+            let (code, status, rate): (i32, u32, u32) = map_client_error(move err)
+            return (Raw { code: code, status: status, rate: rate, body: [] }, [])
+        },
+    }
+    let (status16, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    let status: u32 = status16.to_u32()
+    let rate: u32 = rate_flags(headers)
+    let etag_out: Vec<u8> = if method == 5u32 { etag_of(headers) } else { [] }
+    if method == 5u32 && (status == 304u32 || status == 404u32) {
+        http.Client.close_body_quiet(move body)
+        return (Raw { code: 0, status: status, rate: rate, body: [] }, etag_out)
+    }
+    let (code, out_body): (i32, Vec<u8>) = bounded_body(move body, limit, prefix)
+    (Raw { code: code, status: status, rate: rate, body: out_body }, etag_out)
+}
+/// Live provider transport over http.Client (Reactor in
+/// production). Method/timeout/cap validation mirrors the former
+/// native transport and runs before any dial.
+pub layer Transport.Live: Transport needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> Raw {
+        // Update methods belong to UpdateTransport.Live only.
+        if method >= 5u32 {
+            return fail_raw(1i32)
+        }
+        if method <= 2u32 {
+            if timeout_secs < 1u64 || timeout_secs > 600u64 {
+                return fail_raw(1i32)
+            }
+        } else if timeout_secs < 1u64 || timeout_secs > 5000u64 {
+            return fail_raw(1i32)
+        }
+        if redirects > 10u32 {
+            return fail_raw(1i32)
+        }
+        if (method == 2u32 || method == 3u32 || method == 4u32) && redirects != 0u32 {
+            return fail_raw(1i32)
+        }
+        if method == 1u32 {
+            if payload.is_empty() {
+                return fail_raw(1i32)
+            }
+            if text_of(payload) is .None {
+                return fail_raw(1i32)
+            }
+        } else if !payload.is_empty() {
+            return fail_raw(1i32)
+        }
+        let limit: u64 = if method >= 3u32 {
+            if body_limit > FAVICON_LIMIT { FAVICON_LIMIT } else { body_limit }
+        } else {
+            if body_limit > MAX_BODY {
+                return fail_raw(1i32)
+            }
+            body_limit
+        }
+        let (url_s, ua_s, auth_name_s, auth_value_s): (str, str, str, str) = match live_texts(url, user_agent, auth_name, auth_value) {
+            .Ok(value) => value,
+            .Err(code) => return fail_raw(code),
+        }
+        // Authenticated requests are never redirected (the former
+        // native transport refused them outright).
+        if !auth_name_s.is_empty() && redirects > 0u32 {
+            return fail_raw(1i32)
+        }
+        let timeout: http.ClientTimeout = if method <= 2u32 { secs_timeout(timeout_secs) } else { ms_timeout(timeout_secs) }
+        let (raw, _etag): (Raw, Vec<u8>) = live_exchange(method, url_s, ua_s, auth_name_s, auth_value_s, move payload.to_vec(), timeout, redirects, limit, method == 4u32, std.tasks.CancelSource.new())
+        raw
+    }
+}
+
+/// Live update transport over http.Client, cancellable via
+/// stop(): the layer owns a CancelSource whose share is handed to
+/// each exchange as its external stop signal (the exchange bridge
+/// cancels the scope when it fires, alongside the whole-exchange
+/// deadline), so teardown abandons promptly, later calls fail as
+/// transport errors, and no threads are detached.
+pub layer UpdateTransport.Live: UpdateTransport needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move src)
+
+    fn feed(url: [u8], user_agent: [u8], etag: [u8]) -> FeedRaw {
+        if etag.len() > ETAG_MAX {
+            return FeedRaw { raw: fail_raw(1i32), etag: [] }
+        }
+        if src.is_cancelled() {
+            return FeedRaw { raw: fail_raw(3i32), etag: [] }
+        }
+        update_feed_live(url, user_agent, etag, move src.share())
+    }
+
+    fn download(url: [u8], user_agent: [u8], expected_size: u64) -> Raw {
+        if src.is_cancelled() {
+            return fail_raw(3i32)
+        }
+        update_download_live(url, user_agent, expected_size, move src.share())
+    }
+
+    fn stop() {
+        src.cancel()
+    }
+}
+priv fn update_feed_live(url: [u8], user_agent: [u8], etag: [u8], move stop_src: std.tasks.CancelSource) -> FeedRaw needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    let (url_s, ua_s, _auth_name, _auth_value): (str, str, str, str) = match live_texts(url, user_agent, [], []) {
+        .Ok(value) => value,
+        .Err(code) => {
+            std.tasks.CancelSource.close(move stop_src)
+            return FeedRaw { raw: fail_raw(code), etag: [] }
+        },
+    }
+    let etag_s: str = if etag.is_empty() {
+        ""
+    } else {
+        match text_of(etag) {
+            .Some(text) => text,
+            .None => {
+                std.tasks.CancelSource.close(move stop_src)
+                return FeedRaw { raw: fail_raw(1i32), etag: [] }
+            },
+        }
+    }
+    if !etag_s.is_empty() && !http.is_valid_header("If-None-Match", etag_s) {
+        std.tasks.CancelSource.close(move stop_src)
+        return FeedRaw { raw: fail_raw(1i32), etag: [] }
+    }
+    let timeout: http.ClientTimeout = http.ClientTimeout { connect_ms: 30000u64, headers_ms: 30000u64, total_ms: 30000u64, idle_ms: 30000u64 }
+    let (raw, etag_out): (Raw, Vec<u8>) = live_exchange(5u32, url_s, ua_s, "", etag_s, [], timeout, 5u32, FEED_LIMIT, false, move stop_src)
+    FeedRaw { raw: raw, etag: etag_out }
+}
+
+priv fn update_download_live(url: [u8], user_agent: [u8], expected_size: u64, move stop_src: std.tasks.CancelSource) -> Raw needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    if expected_size > ARTIFACT_MAX {
+        std.tasks.CancelSource.close(move stop_src)
+        return fail_raw(1i32)
+    }
+    let (url_s, ua_s, _auth_name, _auth_value): (str, str, str, str) = match live_texts(url, user_agent, [], []) {
+        .Ok(value) => value,
+        .Err(code) => {
+            std.tasks.CancelSource.close(move stop_src)
+            return fail_raw(code)
+        },
+    }
+    let timeout: http.ClientTimeout = http.ClientTimeout { connect_ms: 30000u64, headers_ms: 600000u64, total_ms: 600000u64, idle_ms: 600000u64 }
+    let (raw, _etag): (Raw, Vec<u8>) = live_exchange(6u32, url_s, ua_s, "", "", [], timeout, 5u32, expected_size, false, move stop_src)
+    raw
+}

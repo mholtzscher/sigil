@@ -3,7 +3,7 @@ namespace sigil_https
 // The recording fake comes from sigil_https_testing (test_deps
 // only): it records the one request it was given and replies with a
 // preset raw result, so these tests fake only the transport. The
-// native tests below use only inputs the native transport refuses
+// native tests below use only inputs the live transport refuses
 // before any I/O (non-HTTPS, invalid auth, auth with redirects,
 // empty JSON payload): no valid outbound attempt.
 
@@ -111,27 +111,27 @@ test "a body limit over 25 MiB is refused before any transport call" {
     std.sync.Shared.release_mutex(move box)
 }
 
-test "native transport refuses a non-HTTPS url before any I/O" {
-    provide { Transport.Live, Native } {
+test "live transport refuses a non-HTTPS url before any I/O" {
+    provide { Transport.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
         assert get("http://api.github.com/graphql", "sigil/9.9.9", .None, 10, 0, 64) == .Err(.InvalidRequest)
     }
 }
 
-test "native transport refuses an invalid auth header before any I/O" {
-    provide { Transport.Live, Native } {
+test "live transport refuses an invalid auth header before any I/O" {
+    provide { Transport.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
         let auth = Auth { name: "X-Api-Key", value: std.Redacted.new("test-token") }
         assert get("https://api.github.com/graphql", "sigil/9.9.9", .Some(auth), 10, 0, 64) == .Err(.InvalidAuth)
     }
 }
 
-test "native transport refuses get_text over a non-HTTPS url before any I/O" {
-    provide { Transport.Live, Native } {
+test "live transport refuses get_text over a non-HTTPS url before any I/O" {
+    provide { Transport.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
         assert get_text("http://github.com/octocat.keys", "sigil/9.9.9", 10, 64) == .Err(.InvalidRequest)
     }
 }
 
-test "native transport refuses auth with redirects and an empty JSON payload before any I/O" {
-    provide { Transport.Live, Native } {
+test "live transport refuses auth with redirects and an empty JSON payload before any I/O" {
+    provide { Transport.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
         let auth = Auth { name: "Authorization", value: std.Redacted.new("bearer test-token") }
         assert get("https://example.com/", "sigil/9.9.9", .Some(auth), 10, 1, 64) == .Err(.InvalidRequest)
         assert post_json("https://example.com/", "sigil/9.9.9", .None, "", 10, 0, 64) == .Err(.InvalidRequest)
@@ -212,6 +212,7 @@ priv layer FakeUpdateTransport(move box: std.sync.Shared<std.sync.Mutex<UpdateSe
             Raw { code: s.dl_code, status: s.dl_status, rate: s.dl_rate, body: s.dl_body.clone() }
         })
     }
+    fn stop() {}
 }
 
 priv fn update_box() -> std.sync.Shared<std.sync.Mutex<UpdateSeen>> {
@@ -295,7 +296,7 @@ test "unavailable transport refuses every method with no native call" {
 }
 
 test "live transport refuses update methods before any native call" {
-    provide { Transport.Live, Native } {
+    provide { Transport.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
         let raw5 = Transport.request(5, std.bytes.of_str("https://e.co/feed"), std.bytes.of_str("sigil/9.9.9"), [], [], [], 30, 5, 64)
         assert raw5 == Raw { code: 1, status: 0, rate: 0, body: [] }
         let raw6 = Transport.request(6, std.bytes.of_str("https://e.co/a"), std.bytes.of_str("sigil/9.9.9"), [], [], [], 600, 5, 64)
@@ -310,9 +311,199 @@ test "update transport unavailable refuses feed and download without native call
     }
 }
 
-test "stop_updates signals the native update shutdown" {
-    provide { sigil_https.Native, UpdateTransport.Live } {
-        stop_updates()
-        assert download_artifact("https://e.co/a.tar.gz", 10u64, "9.9.9") == .Err(.Transport { status: 0, rate: 0 })
+test "update stop rejects later update calls without any dial" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, UpdateTransport.Live } {
+        http.ClientStubCtrl.on_get("/a.tar.gz", 200, "DATA")
+        assert download_artifact("https://e.co/a.tar.gz", 4, "9.9.9") == .Ok(std.bytes.of_str("DATA"))
+        assert http.ClientStubCtrl.request_count() == 1
+        UpdateTransport.stop()
+        assert download_artifact("https://e.co/a.tar.gz", 4, "9.9.9") == .Err(.Transport { status: 0, rate: 0 })
+        assert update_feed("https://e.co/feed", .None, "9.9.9") == .Err(.Transport { status: 0, rate: 0 })
+        assert http.ClientStubCtrl.request_count() == 1
     }
+}
+
+test "live get returns status, rate flags and body, and records the mapped request" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Transport.Live } {
+        let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        hdrs.set("Retry-After", "3") ?? ()
+        hdrs.set("X-RateLimit-Remaining", "0") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/x" }, 200u16, move hdrs, std.bytes.of_str("ok")))
+        let r = get("https://example.com/x", "sigil/9.9.9", .None, 10, 0, 1024)
+        assert r == .Ok(Response { status: 200, rate: 3, body: std.bytes.of_str("ok") })
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let req: http.ClientRequest = reqs[0u64].clone()
+        assert req.method == http.Method.Get
+        assert req.url == "https://example.com/x"
+        assert req.headers.get("User-Agent") == .Some("sigil/9.9.9")
+        assert req.timeout.total_ms == 10000u64
+        assert req.timeout.connect_ms == 10000u64
+        assert req.max_response_bytes == 1024u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "live oversize preserves status and rate, prefix mode truncates" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Transport.Live } {
+        http.ClientStubCtrl.on_get("/big", 200, "12345")
+        let raw: Raw = Transport.request(0, std.bytes.of_str("https://example.com/big"), std.bytes.of_str("sigil/9.9.9"), [], [], [], 10, 0, 4)
+        assert raw == Raw { code: 4, status: 200, rate: 0, body: [] }
+        let raw_prefix: Raw = Transport.request(4, std.bytes.of_str("https://example.com/big"), std.bytes.of_str("sigil/0.1.0"), [], [], [], 5000, 0, 4)
+        assert raw_prefix == Raw { code: 0, status: 200, rate: 0, body: std.bytes.of_str("1234") }
+        let raw_hard: Raw = Transport.request(3, std.bytes.of_str("https://example.com/big"), std.bytes.of_str("sigil/0.1.0"), [], [], [], 5000, 0, 4)
+        assert raw_hard == Raw { code: 4, status: 200, rate: 0, body: [] }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "live mid-body read failure preserves status and rate" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Transport.Live } {
+        let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        hdrs.set("Retry-After", "9") ?? ()
+        let route: http.StubRoute = http.StubRoute.any(http.StubMatch.Any, http.StubReply.BodyErr { status: 503u16, headers: move hdrs, prefix: std.bytes.of_str("ab"), kind: http.RequestError.BodyRead { detail: "boom" } })
+        http.ClientStubCtrl.add_route(route)
+        assert get("https://example.com/x", "sigil/9.9.9", .None, 10, 0, 1024) == .Err(.Transport { status: 503, rate: 1 })
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "live post_json sends auth and content type once" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Transport.Live } {
+        http.ClientStubCtrl.on_post("/graphql", 201, "{}")
+        let auth = Auth { name: "Authorization", value: std.Redacted.new("bearer test-token") }
+        let r = post_json("https://api.github.com/graphql", "sigil/9.9.9", .Some(auth), "{\"q\":1}", 10, 0, 1024)
+        assert r == .Ok(Response { status: 201, rate: 0, body: std.bytes.of_str("{}") })
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let req: http.ClientRequest = reqs[0u64].clone()
+        assert req.method == http.Method.Post
+        assert req.headers.get("Authorization") == .Some("bearer test-token")
+        assert req.headers.get("Content-Type") == .Some("application/json")
+    }
+}
+
+test "live redirects are followed only when allowed and never downgrade" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Transport.Live } {
+        let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        hdrs.set("Location", "/final") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/start" }, 302u16, move hdrs, std.bytes.of_str("go")))
+        http.ClientStubCtrl.on_get("/final", 200, "landed")
+        assert get("https://example.com/start", "sigil/9.9.9", .None, 10, 0, 1024) == .Ok(Response { status: 302, rate: 0, body: std.bytes.of_str("go") })
+        assert get("https://example.com/start", "sigil/9.9.9", .None, 10, 1, 1024) == .Ok(Response { status: 200, rate: 0, body: std.bytes.of_str("landed") })
+        let hdrs2: http.ClientHeaders = http.ClientHeaders.new()
+        hdrs2.set("Location", "http://example.com/final") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/down" }, 302u16, move hdrs2, std.bytes.of_str("go")))
+        assert get("https://example.com/down", "sigil/9.9.9", .None, 10, 1, 1024) == .Err(.Transport { status: 0, rate: 0 })
+    }
+}
+
+test "live feed skips bodies on 304 and captures the etag on 200" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, UpdateTransport.Live } {
+        let route304: http.StubRoute = http.StubRoute.any(http.StubMatch.Any, http.StubReply.BodyErr { status: 304u16, headers: http.ClientHeaders.new(), prefix: std.bytes.of_str("unread"), kind: http.RequestError.Transport { detail: "must not be read" } })
+        http.ClientStubCtrl.add_route(route304)
+        assert update_feed("https://e.co/feed", .Some("\"v1\""), "9.9.9") == .Ok(.NotModified)
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        hdrs.set("ETag", "\"v2\"") ?? ()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/feed" }, 200u16, move hdrs, std.bytes.of_str("{}")))
+        assert update_feed("https://e.co/feed", .Some("\"v1\""), "9.9.9") == .Ok(.Body { body: std.bytes.of_str("{}"), etag: .Some("\"v2\"") })
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() >= 1u64
+        let last: http.ClientRequest = reqs[reqs.len() - 1u64].clone()
+        assert last.headers.get("If-None-Match") == .Some("\"v1\"")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+// Regression for the whole-exchange budget: a fake http.Client whose
+// open sleeps 800ms per hop (honoring ambient scope cancellation)
+// proves the deadline spans redirect hops instead of resetting per
+// hop. Two hops take ~1.6s: a 1s budget cancels during hop 2, a 2s
+// budget lets the chain complete.
+priv struct HopFakeState {
+    priv cap: http.BodyMintCap
+    priv body: Vec<u8> = []
+    priv served: bool = false
+}
+
+priv layer HopFakeClient(move box: std.sync.Shared<std.sync.Mutex<HopFakeState>>): http.Client needs { std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let slept: u64 = 0u64
+        loop {
+            if std.tasks.scope_cancelled() {
+                fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: http.RequestError.Cancelled }
+            }
+            if slept >= 800000000u64 {
+                break
+            }
+            std.sys.Clock.sleep(std.time.nanos(50000000u64))
+            slept += 50000000u64
+        }
+        let is_hop1: bool = req.url == "https://example.com/hop1"
+        let cap: http.BodyMintCap = std.sync.Shared.with_mutex<HopFakeState, http.BodyMintCap>(box, |mut s: HopFakeState| s.cap)
+        std.sync.Shared.with_mutex<HopFakeState, ()>(box, |mut s: HopFakeState| {
+            s.served = false
+            if is_hop1 {
+                s.body = []
+            } else {
+                s.body = std.bytes.of_str("ok")
+            }
+        })
+        if is_hop1 {
+            let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+            hdrs.set("Location", "/hop2") ?? ()
+            http.OpenedResponse.new(302u16, hdrs, http.BodyHandle.mint(cap, 0u32, 1u32))
+        } else {
+            http.OpenedResponse.new(200u16, http.ClientHeaders.new(), http.BodyHandle.mint(cap, 0u32, 1u32))
+        }
+    }
+    fn read_body(mut handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let cap: http.BodyMintCap = std.sync.Shared.with_mutex<HopFakeState, http.BodyMintCap>(box, |mut s: HopFakeState| s.cap)
+        match http.BodyHandle.parts(cap, handle) {
+            .Some((0u32, 1u32)) => (),
+            _ => fail http.invalid_body_handle_error(http.Method.Get, "", "foreign handle"),
+        }
+        std.sync.Shared.with_mutex<HopFakeState, http.ClientBodyChunk>(box, |mut s: HopFakeState| {
+            if s.served {
+                http.ClientBodyChunk { data: [], done: true }
+            } else {
+                s.served = true
+                let data: Vec<u8> = std.mem.take(mut s.body)
+                http.ClientBodyChunk { data: data, done: true }
+            }
+        })
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let cap: http.BodyMintCap = std.sync.Shared.with_mutex<HopFakeState, http.BodyMintCap>(box, |mut s: HopFakeState| s.cap)
+        match http.BodyHandle.unpack(cap, move handle) {
+            .Some((0u32, 1u32)) => (),
+            _ => fail http.invalid_body_handle_error(http.Method.Get, "", "foreign handle"),
+        }
+    }
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            out.push(.Err(http.ClientError.Request { method: req.method, url: req.url.clone(), kind: http.RequestError.Transport { detail: "unused" } }))
+        }
+        out
+    }
+}
+
+priv fn hop_box() -> std.sync.Shared<std.sync.Mutex<HopFakeState>> {
+    std.sync.Shared.new_mutex<HopFakeState>(HopFakeState { cap: http.next_client_issuer() })
+}
+
+test "live whole-exchange budget spans redirect hops and body" {
+    let box = hop_box()
+    let layer_box = box.share()
+    provide { HopFakeClient(move layer_box), Transport.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
+        // 2 hops x 800ms exceeds the 1s whole-exchange budget.
+        assert get("https://example.com/hop1", "sigil/9.9.9", .None, 1, 5, 1024) == .Err(.Transport { status: 0, rate: 0 })
+        // The same chain inside a 2s budget completes.
+        assert get("https://example.com/hop1", "sigil/9.9.9", .None, 2, 5, 1024) == .Ok(Response { status: 200, rate: 0, body: std.bytes.of_str("ok") })
+    }
+    std.sync.Shared.release_mutex(move box)
 }

@@ -1,119 +1,189 @@
-# Releasing Sigil
+# Releasing Sigil — candidate checks only
 
-## One-time setup
+This tree publishes nothing automatically. There is no release-please
+job, no tag or GitHub release creation, and no live feed update. A
+push to any branch publishes nothing and submits nothing, and
+existing installs and live feeds stay untouched. Any future
+publication needs a separate decision and process.
 
-Before merging this branch, go to **Settings** → **Actions** → **General** → **Workflow permissions**. Enable **Allow GitHub Actions to create and approve pull requests**. Without this permission, release-please cannot open the release PR.
+Two manual check workflows exist, and routine candidate checks use
+only the first:
 
-1. Make `mholtzscher/sigil` public.
-2. Create the GitHub Actions environment `release`. Set its deployment branch rule to allow only the `main` branch. Required reviewers are optional. This branch restriction is the security boundary. Protect `main` and review workflow and `.github/release/` changes carefully: these scripts run in the job that holds the signing key.
-3. Generate the key with OpenSSL 3 from the repository root. Keep the private key outside the checkout and back it up securely.
+- **`.github/workflows/release.yml`** — check-only. It stages ad-hoc
+  packages and, on `main` only, Ed25519-signs them into a workflow
+  artifact. It submits nothing to Apple.
+- **`.github/workflows/blood-macos.yml`** — the one pre-existing
+  exception. It is manual-only (`workflow_dispatch` on `main`
+  only, no push or schedule trigger). Its `sign-macos` job, in the
+  `apple-signing` environment with `SIGIL_BLOOD_MACOS=1` and
+  `CHANNEL=check`, submits the bundle to Apple for notarization,
+  then a `sign-check` job Ed25519-signs it into the
+  `blood-macos15-arm64-signed-check-candidate` artifact. It still
+  publishes no release, tag, or feed.
 
-   ```sh
-   mkdir -m 700 "$HOME/sigil-signing"
-   key="$HOME/sigil-signing/sigil-update.pem"
-   openssl genpkey -algorithm ed25519 -out "$key"
-   openssl pkey -in "$key" -pubout -outform DER | tail -c 32 > shell/src/update/release-key.bin
-   ```
+Do not dispatch `blood-macos.yml` as a routine check. Triggering it
+sends a real submission to Apple under configured signing secrets, so
+it needs fresh, explicit authorization for that dispatch. This guide
+documenting the path is not that authorization.
 
-4. Commit `shell/src/update/release-key.bin` (32 raw public bytes) when you set up signing. Never commit the PEM file.
-5. Set the environment secret:
+## What a candidate check proves
 
-   ```sh
-   gh secret set SIGIL_UPDATE_SIGNING_KEY --env release < "$HOME/sigil-signing/sigil-update.pem"
-   ```
-
-### Set up Apple signing before you merge the signing change
-
-The first push to `main` after that merge can publish dev at once. `sign-macos` needs this environment on that push. If it or a secret is missing, the run fails and nothing publishes.
-
-1. Create the GitHub Actions environment `apple-signing`. Restrict deployments to the `main` branch.
-2. Add these environment secrets to `apple-signing`:
-   - `APPLE_CERTIFICATE_P12`: base64 of a `.p12` file that contains the Developer ID Application certificate and its private key.
-   - `APPLE_CERTIFICATE_PASSWORD`: the password for that `.p12` file.
-   - `APPLE_API_KEY`: the raw contents of the team App Store Connect API key `.p8` file, authorized for notarization.
-   - `APPLE_API_KEY_ID` and `APPLE_API_ISSUER_ID`: the key ID and team issuer ID for that API key.
-3. Set the repository variable `APPLE_TEAM_ID` to your public 10-character Apple team ID. It is a repository variable, not an environment secret.
-
-Only the sign step in `sign-macos` receives these Apple secrets. No build job receives them.
-
-## Publish
-
-1. Review the release PR that release-please opens or updates on each push to `main`. Check the version in `shell/Cargo.toml` and `Cargo.lock` and the new entry in `CHANGELOG.md`.
-2. Merge the PR to approve the release. The PR skips CI because release-please uses `GITHUB_TOKEN`. A separate release-please job creates the draft and tag before builds start. The job that updates the PR cannot block builds or publication.
-3. Check the release assets and install on both platforms. Only a version newer than the latest stable becomes latest. Stable installs see that version in [stable.json](https://github.com/mholtzscher/sigil/releases/latest/download/stable.json) on their next check.
-
-A push to `main` publishes stable only when `v<Cargo version>` points to that push's commit. Otherwise it publishes dev. The workflow runs CI before signing.
-
-`build-macos` stays ad-hoc signed and has no signing secrets. A separate `sign-macos` job runs on `macos-26` in the `apple-signing` environment. It downloads the `macos` artifact, checks its manifest digest, re-signs the one app with your Developer ID Application certificate, notarizes and staples the app, checks the final bytes, and uploads `macos-signed` with a fresh `SHA256SUMS`. `sign-publish` uses that artifact and its digest, then signs the final archive hash with the Sigil Ed25519 key.
-
-Any Apple signing failure fails the run. Nothing publishes on either platform. There is no ad-hoc fallback.
-
-To include a change in the release notes, use a Conventional Commit on `main`: `feat:` for features, `fix:` for bug fixes, or `perf:` for performance improvements. Before 1.0, `feat:` bumps the minor version and `fix:` bumps the patch. The notes omit `chore`, `ci`, `test`, `docs`, `refactor`, and `build`. The workflow adds the macOS permissions reminder to the changelog entry when it publishes.
-
-### Recover a failed stable release
-
-For a transient failure, select **Re-run failed jobs** on the original run. The tag still points to the same commit, so a stable retry stays stable. Do not start a new run for a failure after `sign-macos` succeeds. **Re-run failed jobs** reuses the completed `macos-signed` artifact. If signing itself failed, **Re-run failed jobs** runs signing again. There is no signed artifact to reuse. The new timestamp can change the archive bytes, which is expected for dev. For stable, the publish guard rejects bytes that differ from already-published assets.
-
-If the merge commit cannot build, retrying it cannot fix the build.
-
-1. Delete the draft release. Keep its tag `v<version>`: release-please falls back to the tag to find where the next release's notes start.
-2. Merge a `fix:` commit into `main` to repair the build.
-3. Review and merge the new release PR. Release-please proposes the next patch because `.release-please-manifest.json` already records the broken version.
-
-### Check a build
-
-Run `gh workflow run release.yml --ref main -f channel=check` after the signing change lands on `main`. This run publishes nothing. Inspect both archives, `SHA256SUMS`, and `stable.json` in the `signed` artifact. Download `macos-signed`. Compare its macOS ZIP with the ZIP in `signed`. The ZIPs must match. Confirm `Accepted` notarization and a passed `spctl` check in the log. Apple submission covers only macOS. Ed25519 signing covers both archives.
-
-A `check` run never runs `publish.sh`. It does not prove the stable publish guard: the exactly-one-release check, the tag and commit match, or the already-published byte comparison. Prove that guard offline with a mocked `gh` that returns different published bytes. The run must fail before any upload.
-
-### Check a signed Blood macOS build (not a release)
+The release workflow (`.github/workflows/release.yml`) is manual and
+check-only:
 
 ```sh
-gh workflow run blood-macos.yml --ref main
+gh workflow run release.yml --ref <branch> -f channel=check
 ```
 
-Manual `workflow_dispatch` on `main` only, using the `apple-signing` environment from “Set up Apple signing before you merge the signing change” and the `release` environment; independent of Linux compat CI in `ci.yml`. The hosted run builds macOS 15 arm64, uploads intermediate `macos`/`macos-signed` artifacts, sends the bundle to Apple for notarization, Ed25519-signs it, and uploads `blood-macos15-arm64-signed-check-candidate`. That final artifact is a signed candidate, not a published release — the run publishes no GitHub release or feed and promotes nothing. Never publish it to stable/dev, mark it latest, or migrate a feed to it: macOS 13–14 Rune clients may install it and cannot run it.
+It runs CI (`ci.yml`), then stages both packages (`build-macos`,
+`build-linux`). The `sign-check` job runs only from `main`, in the
+`release` environment: it verifies the build digests, Ed25519-signs
+the archives with `SIGIL_UPDATE_SIGNING_KEY`, generates `check.json`
+inside the artifact, and uploads the `signed` workflow artifact.
+`feed.sh` maps `CHANNEL=check` to channel and tag `check` — distinct
+from Stable (`stable.json`, tag `v<version>`) and Dev (`dev.json`,
+tag `dev`). The installed updater accepts only Stable and Dev and
+rejects `check`, so this feed file can never be consumed as an update
+even if copied out of the artifact. On
+any other ref `sign-check` is skipped, so builds still run but no
+signed artifact appears. `sign.sh` fails closed unless that secret
+is an Ed25519 key whose public key matches
+`native/packaging/release-key.bin`. This workflow publishes nothing
+and submits nothing to Apple; the separate `blood-macos.yml` above
+is the only Apple submission path in this tree. Treat the artifact as
+a candidate for inspection only. Never promote it to Stable or Dev,
+mark it latest, or point a feed at it: a macOS 15 build served to an
+older client would install and then fail to run.
 
-Gates: `SIGIL_BLOOD_MACOS=1` requires `CHANNEL=check` in `sign-macos.sh`, `verify-artifacts.sh`, `sign.sh`, and `feed.sh` (unset keeps the Rune two-target behavior). The workflow passes the Apple secrets as step environment from the start; `sign-macos.sh` writes them to private files/a temporary keychain only after the build digest and bundle inventory pass. Notarization must return `Accepted`.
+`plan.sh` accepts only a manual `workflow_dispatch` with
+`channel=check` and refuses every other event or channel. Separately,
+CI tests the `SIGIL_BLOOD_MACOS=1` gate in `.github/release/`: with
+that flag set, the signing scripts require `CHANNEL=check` and refuse
+Stable or Dev. `release.yml` does not set the flag; `blood-macos.yml`
+sets it together with `CHANNEL=check`.
 
-### Verify a signed upgrade on a Mac
+Local staging with `native/scripts/stage-macos.sh` is a third, purely
+local path: it produces an ad-hoc signed bundle and zip on your
+machine. It does not notarize, submit, or publish anything.
 
-Use an isolated test account and disposable data. Start with a Developer ID signed stable release. Updating from an ad-hoc build can prompt for access again, so that transition does not test whether access survives subsequent updates.
+## Prerequisites
 
-1. Install the stable build. Record its designated requirement and identifiers, adjusting the app path if needed:
+Use stock tools; do not build Blood, Go, or libsodium from this repo.
 
-   ```sh
-   codesign -d -r- /Applications/Sigil.app
-   codesign -dvv /Applications/Sigil.app 2>&1 | grep -E '^(Identifier|TeamIdentifier)='
-   ```
+- **Blood 0.0.28.** `native/workspace.blood` pins `toolchain: "0.0.28"`.
+  Verify `blood --version` reports 0.0.28 before you build
+  (`$BLOOD_BIN` may name the binary).
+- **Go 1.27.3** with `CGO_ENABLED=1`, for the reference age library
+  archive under `native/message/age/`.
+- **Clang 16 or newer** and the platform libraries below. No Cargo or
+  rustc step builds Sigil. Run the command blocks below in **bash**
+  from the repository root: `prepare-build.sh` locates the checkout
+  through `BASH_SOURCE`, so sourcing it from another shell fails.
+- **libsodium.** On Linux, install `libsodium-dev` and preparation
+  copies the system static library and headers into
+  `native/host/sodium/`. On macOS, preparation builds the pinned
+  libsodium 1.0.20 (SHA-256 checked by `native/scripts/prepare-sodium.sh`)
+  into the same directory.
+- **Linux only:** `libsecret-1-dev` for the Secret Service keyring,
+  plus the libraries CI installs:
 
-2. Grant Accessibility and paste from Sigil into another app.
-3. Create an upcoming test meeting with a supported call link in Calendar. Enable Calendar in Sigil and grant Full Access on macOS 14 or later. Confirm Sigil shows the meeting.
-4. Save and read a disposable secret through Sigil. Choose **Always Allow** if Keychain offers it.
-5. Replace the stable build with a different signed dev build at the same path. Repeat the commands and compare the designated requirement, bundle ID and team ID. They must match. Confirm that paste, the meeting and the same saved secret still work without another prompt. Record any exception.
+  ```sh
+  sudo apt-get install clang pkg-config libxkbcommon-dev libwayland-dev \
+    libvulkan1 mesa-vulkan-drivers libxcb1-dev libxcb-randr0-dev \
+    libxcb-xfixes0-dev libxcb-keysyms1-dev libx11-dev libxkbfile-dev \
+    libharfbuzz-dev libfontconfig-dev libfreetype-dev libdbus-1-dev \
+    libglib2.0-dev libsqlite3-dev libsecret-1-dev libsodium-dev
+  ```
 
-### Publish a dev build
+## Check a build locally
 
-Pushes to `main` that do not publish stable replace the `dev` prerelease and [dev.json](https://github.com/mholtzscher/sigil/releases/download/dev/dev.json) after CI passes. A release merge publishes only stable. Dev installs get their next build on the following push to `main`.
+From the repository root, prepare the native dependencies (libsodium
+and the Go age archive) in one step:
 
-To publish manually, run `gh workflow run release.yml --ref main -f channel=dev`. Dev builds use the next patch after the Cargo version, so they sort above stable. For example, Cargo version `0.1.0` gives `0.1.1-dev.<run number>`.
+```sh
+blood --version
+. native/scripts/prepare-build.sh
+prepare_native_deps
+```
 
-## Trust and rotation
+Then, from `native/`, fetch dependencies and run the frozen checks.
+Set `$OUT` to an empty absolute directory outside the checkout first
+(`mkdir -p "$OUT"`). The lockfile must not drift, so check it right
+after fetching:
 
-Build jobs have read-only access, no signing secrets, environment or OIDC token. The `sign-publish` job checks out only `.github/release/` and `shell/src/update/release-key.bin`. It compares each checksum file to the digest from the corresponding job and verifies the archive without executing or unpacking it. Only the signing step receives the private key. It verifies both signatures with the derived public key. Publishing uses `GITHUB_TOKEN` with contents write access.
+```sh
+blood pkg fetch
+git -C .. diff --exit-code -- native/package.lock
+blood --frozen check
+blood --frozen lint
+blood build --frozen --release sigil.main -o "$OUT/sigil"
+blood build --frozen --release sigil.driver.main -o "$OUT/sigil-driver"
+blood test --frozen --engine native --all-reaching --timeout 60
+```
 
-For rotation, repeat steps 3–5 with a fresh key and coordinate the switch with a release. Existing installs trust the old key and must reinstall with the script. A seamless transition would require separate support for trusting both keys. If the old key is compromised, revoke access immediately and direct users to reinstall from a trusted release.
+CI also runs the seeded gate from the repository root:
 
-macOS bundles that publish are Developer ID signed, notarized, and stapled. Only the sign step in `sign-macos` receives the Apple secrets. The script writes them to a private temporary directory after the downloaded bundle passes its checks, and deletes that directory and the temporary keychain on exit.
+```sh
+native/scripts/test-seeded.sh
+```
 
-This signing keeps the same team identity across updates. It does not promise that macOS keeps Accessibility, Calendar, or Keychain access, or Launch at Login approval, on a given Mac. Users grant Accessibility the first time they paste from Sigil. The ad-hoc to signed transition may prompt again for Accessibility, Calendar, or Keychain access.
+Never smoke-test a built binary against your real `HOME`. Fixture
+scenes and the driver require a marked synthetic home:
 
-### Rotate the Apple certificate and API key
+```sh
+home=$(mktemp -d)
+: > "$home/.sigil-fixture"
+HOME="$home" "$OUT/sigil" --scene fixture
+```
 
-- Renew the certificate: obtain a renewed Developer ID Application certificate for the same team, export it with its private key as `.p12`, and replace `APPLE_CERTIFICATE_P12`. Replace `APPLE_CERTIFICATE_PASSWORD` too if the password changed. Re-exporting the expiring certificate does not renew it.
-- Replace a lost or compromised `.p8` key: create a new App Store Connect API key, replace `APPLE_API_KEY`, `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER_ID`, revoke the old key in App Store Connect, and run `check`.
-- If the certificate is revoked or Apple is unavailable, releases fail until you fix the credential or Apple recovers. Rerun signing after that; there is no ad-hoc fallback.
+## Stage a candidate package
 
-## Installer tests
+The stage scripts run standalone: each prepares its own dependencies
+and needs the prerequisites above, not a manual preparation step.
+Give each an empty absolute output directory outside the checkout.
+Neither script installs, launches, notarizes, submits, or publishes
+anything; `stage-macos.sh` signs ad-hoc only.
 
-Use `SIGIL_INSTALL_FEED=file:///absolute/path/stable.json` to test a local feed and `SIGIL_INSTALL_NO_START=1` to skip Linux systemd calls. Both switches are for tests only. Set `HOME` and `XDG_DATA_HOME` to disposable directories first; the script still writes the install and receipt.
+```sh
+# macOS 15 or newer, Apple Silicon: ad-hoc signed Sigil.app, zip, SHA256SUMS
+native/scripts/stage-macos.sh "$OUT/mac"
+
+# Debian 12 x86_64, inside a disposable container only: one-file tarball and SHA256SUMS
+WGPU_ZIP=/absolute/path/wgpu-linux-x86_64-release.zip \
+  native/scripts/stage-linux.sh "$OUT/linux"
+```
+
+Linux staging has one extra, staging-only requirement: Blood 0.0.28's
+external UI consumes system SDK headers, so the verified wgpu-native
+v29 SDK headers must be at `/usr/local/include/webgpu`, matching the
+`include/webgpu/` tree inside `$WGPU_ZIP` byte for byte. `stage-linux.sh`
+checks this and refuses mismatches or symlinks. CI populates that path
+in its disposable Debian container by calling
+`.github/release/prepare-wgpu-headers.sh` there before staging. Run
+that helper **only inside a disposable container** — never on a real
+host or system install. Normal check and development builds that do
+not stage Linux need none of these headers.
+
+`stage-linux.sh` verifies the `wgpu-native` v29.0.1.1 zip by SHA-256,
+keeps the extracted library in its temporary isolated work tree,
+strictly verifies the staged binary, and checks the result against
+the Debian 12 library ceiling. That graphics library is an external
+pinned dependency; no Sigil build step compiles Rust. Verify the
+output before you use it:
+
+```sh
+codesign --verify --deep --strict "$OUT/mac/Sigil.app"   # macOS
+(cd "$OUT/linux" && sha256sum -c SHA256SUMS)             # Linux
+```
+
+## Identity and trust
+
+The version comes from `BUILD_VERSION` in
+`native/shell/build_identity.blood` (development default `0.6.0`),
+overridden by `SIGIL_VERSION` through
+`native/scripts/release-identity.py`. The fixed Ed25519 public key is
+the 32 bytes in `native/packaging/release-key.bin`. Update
+verification is unchanged in intent: size, then SHA-256, then the
+Ed25519 signature over the unchanged `sigil.update.v1` payload. A
+candidate check exercises signing only in the `sign-check` job
+above; it does not rotate keys, change channels, or touch a live feed.

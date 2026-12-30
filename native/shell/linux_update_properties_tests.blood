@@ -1,0 +1,149 @@
+namespace sigil
+// Seeded Linux-update gaps from a298c0a linux_props.rs (D8-P327 eligible_current,
+// D8-P329 invalid_layout, D8-P330 install_history, D8-P333 redirected_versions)
+// beyond the plain update_root/install examples. TempDir/SystemFs + fake
+// UiFakeProcess only. Run: blood test linux_update_properties --seeds 0:1000
+
+priv fn lxup_payload(fill: u64, n: u64) -> str {
+    let out: str = "lx-$fill:"
+    out.push(urp_repeat("x", n))
+    out
+}
+priv fn lxup_mode(path: str) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => (st.mode & 511u16).to_u64()
+        .Err(_) => 9999u64
+    }
+}
+
+test "property: linux gate accepts only exact current semver exe for canonical receipt roots owned by process" (seed: u64, mut t: std.Tape) {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-linux-gate-prop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let versions: Vec<str> = ["1.0.0", "0.1.0", "1.0.0-dev.9", "01.2.3", "bad", "1.0.0-dev.10"]
+        let v_idx: u64 = t.pick(6u64)
+        let version: str = versions[v_idx].clone()
+        let root: str = std.path.join(home, "app")
+        let dir: str = std.path.join(std.path.join(root.clone(), "versions"), version)
+        let exe: str = std.path.join(dir.clone(), "sigil")
+        ui_write(exe.clone(), lxup_payload(t.pick(256u64), 4u64))?
+        ui_write(std.path.join(dir.clone(), "helper"), "h")?
+        ui_write(std.path.join(std.path.join(root.clone(), "versions/0.0.7"), "sigil"), "o")?
+        ui_write(std.path.join(std.path.join(std.path.join(home.clone(), "other"), "1.0.0"), "sigil"), "o")?
+        std.sys.Fs.symlink(dir.clone(), std.path.join(root.clone(), "current"))?
+        std.sys.Fs.symlink(exe.clone(), std.path.join(home.clone(), "alias-exe"))?
+        std.sys.Fs.symlink(root.clone(), std.path.join(home.clone(), "alias-root"))?
+        ui_write(std.path.join(home.clone(), "owner"), "x")?
+        let cur: str = std.path.join(std.path.join(root.clone(), "current"), "sigil")
+        let exe_forms: Vec<str> = [cur.clone(), std.path.join(home.clone(), "alias-exe"), std.path.join(dir.clone(), "helper"), std.path.join(std.path.join(root.clone(), "current"), "missing"), std.path.join(std.path.join(std.path.join(home.clone(), "other"), "1.0.0"), "sigil"), std.path.join(std.path.join(root.clone(), "versions/0.0.7"), "sigil")]
+        let root_forms: Vec<str> = [root.clone(), std.path.join(root.clone(), "."), std.path.join(home.clone(), "alias-root"), std.path.join(home.clone(), "other"), std.path.join(std.path.join(std.path.join(home.clone(), "missing"), ".."), "app")]
+        let e_idx: u64 = t.pick(6u64)
+        let r_idx: u64 = t.pick(5u64)
+        let owner_ok: bool = t.bool()
+        let owner_path: str = if owner_ok { std.path.join(home.clone(), "owner") } else { std.path.join(home.clone(), "no-owner") }
+        let valid: bool = v_idx != 3u64 && v_idx != 4u64 && r_idx < 3u64 && e_idx < 2u64 && owner_ok
+        let canon: str = std.sys.Fs.resolve(root.clone())?
+        let want: Option<str> = if valid { .Some(canon.clone()) } else { .None }
+        assert update_linux_root(root_forms[r_idx].clone(), exe_forms[e_idx].clone(), owner_path) == want
+    }
+}
+test "property: linux install failure after generated success preserves current bytes mode and versions" (seed: u64, mut t: std.Tape) {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-linux-install-prop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let payload_old: str = lxup_payload(t.pick(256u64), t.pick(24u64))
+        let payload_new: str = lxup_payload(t.pick(256u64), t.pick(24u64))
+        let (root, exe_old) = ui_linux_tree(home.clone(), "install-root", "0.2.0", payload_old.clone())?
+        ui_receipt(root.clone())?
+        let owner: str = std.path.join(home.clone(), "owner")
+        ui_write(owner.clone(), "x")?
+        let staged: str = std.path.join(home.clone(), "staged-bin")
+        ui_write(staged.clone(), payload_new.clone())?
+        ui_chmod(staged.clone(), 493u32)?
+        let (_oroot, exe_other) = ui_linux_tree(home.clone(), "other-root", "0.2.0", "other")?
+        let canon: str = std.sys.Fs.resolve(root.clone())?
+        let (box, layer_box) = ui_box()
+        defer std.sync.Shared.release_mutex(move box)
+        ui_set(box, "", 0u8, exe_old.clone())
+        provide { UiFakeProcess(move layer_box) } {
+            let got: Result<str, str> = install_linux(canon.clone(), staged.clone(), "0.9.9", owner.clone())
+            assert got == .Ok(canon.clone())
+            assert std.sys.Fs.read_text(ui_current_exe(root.clone())?)? == payload_new.clone()
+            assert lxup_mode(ui_current_exe(root.clone())?) == 493u64
+            let kind: u64 = t.pick(5u64)
+            let outside: str = std.path.join(home.clone(), "outside-versions")
+            let attempt: str = if kind == 0u64 { std.path.join(home.clone(), "missing") } else { staged.clone() }
+            if kind == 1u64 {
+                ui_set(box, "", 0u8, exe_other.clone())
+            } else if kind == 2u64 {
+                ui_receipt(std.path.join(home.clone(), "other-root"))?
+            } else if kind == 3u64 {
+                let .Some(pdir) = profile_dir() else { return }
+                std.sys.Fs.remove(std.path.join(pdir, "install.json"))?
+            } else if kind == 4u64 {
+                ui_write(std.path.join(std.path.join(outside.clone(), "0.2.0"), "sigil"), payload_old.clone())?
+                ui_write(std.path.join(std.path.join(outside.clone(), "0.9.9"), "sigil"), payload_new.clone())?
+                ui_chmod(std.path.join(std.path.join(outside.clone(), "0.9.9"), "sigil"), 493u32)?
+                std.sys.Fs.remove_tree(std.path.join(root.clone(), "versions"))?
+                std.sys.Fs.symlink(outside.clone(), std.path.join(root.clone(), "versions"))?
+                ui_set(box, "", 0u8, std.path.join(std.path.join(root.clone(), "current"), "sigil"))
+            }
+            let got2: Result<str, str> = install_linux(canon.clone(), attempt.clone(), "0.10.0", owner.clone())
+            assert got2.is_err()
+            let cur: str = ui_current_exe(root.clone())?
+            assert std.sys.Fs.read_text(cur.clone())? == payload_new.clone()
+            assert lxup_mode(cur.clone()) == 493u64
+            if kind == 4u64 {
+                assert std.sys.Fs.exists(std.path.join(std.path.join(outside.clone(), "0.10.0"), "sigil"))? == false
+                assert std.sys.Fs.read_text(std.path.join(std.path.join(outside.clone(), "0.9.9"), "sigil"))? == payload_new.clone()
+            } else {
+                assert std.sys.Fs.exists(std.path.join(std.path.join(root.clone(), "versions/0.10.0"), "sigil"))? == false
+                assert std.sys.Fs.read_text(std.path.join(std.path.join(root.clone(), "versions/0.9.9"), "sigil"))? == payload_new.clone()
+            }
+        }
+    }
+}
+test "property: linux staged canon rejects linked components and payload requires executable sigil file" (seed: u64, mut t: std.Tape) {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-linux-staged-prop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let .Some(cache) = profile_cache_dir() else { return }
+        let updates: str = std.path.join(cache.clone(), "updates")
+        let modes: Vec<u32> = [493u32, 448u32, 420u32, 384u32]
+        let mode: u32 = modes[t.pick(4u64)]
+        let form: u64 = t.pick(6u64)
+        let good: str = std.path.join(std.path.join(updates.clone(), "u-good"), "sigil")
+        ui_write(good.clone(), lxup_payload(t.pick(256u64), 6u64))?
+        ui_chmod(good.clone(), mode)?
+        ui_write(std.path.join(std.path.join(updates.clone(), "u-good"), "helper"), "h")?
+        std.sys.Fs.make_dir_all(std.path.join(updates.clone(), "u-link"))?
+        std.sys.Fs.symlink(good.clone(), std.path.join(std.path.join(updates.clone(), "u-link"), "sigil"))?
+        std.sys.Fs.symlink(std.path.join(updates.clone(), "u-good"), std.path.join(updates.clone(), "u-alias"))?
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(updates.clone(), "u-dir"), "sigil"))?
+        let staged_forms: Vec<str> = [good.clone(), std.path.join(std.path.join(updates.clone(), "u-link"), "sigil"), std.path.join(std.path.join(updates.clone(), "u-alias"), "sigil"), std.path.join(std.path.join(updates.clone(), "u-good"), "helper"), std.path.join(std.path.join(updates.clone(), "u-dir"), "sigil"), std.path.join(std.path.join(updates.clone(), "u-good"), "missing")]
+        let staged: str = staged_forms[form].clone()
+        let want_ok: bool = form == 0u64 || form == 4u64
+        let want_payload: bool = form == 0u64 && (mode & 73u32) != 0u32
+        let (box, layer_box) = ui_box()
+        defer std.sync.Shared.release_mutex(move box)
+        ui_set(box, "", 0u8, "")
+        provide { UiFakeProcess(move layer_box) } {
+            match install_staged_canon(staged, updates.clone(), "sigil") {
+                .Ok(canon) => {
+                    assert want_ok
+                    assert update_payload_valid(canon.clone(), "1.0.0", "linux-x64") == want_payload
+                }
+                .Err(_) => assert !want_ok
+            }
+        }
+    }
+}

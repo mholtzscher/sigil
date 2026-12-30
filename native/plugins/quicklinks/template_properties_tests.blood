@@ -1,0 +1,160 @@
+namespace sigil_quicklinks
+
+// Seeded properties: query substitution, unsupported formats, saved reload.
+
+priv fn tp_parse(text: str) -> Template {
+    match Template.parse(text) {
+        .Ok(t) => t
+        .Err(_) => Template { parts: [], arguments: [], dynamic: false, clipboard: false }
+    }
+}
+priv fn tp_must_saved(text: str) -> Saved {
+    match Saved.decode(text) {
+        .Some(s) => s
+        .None => Saved.new()
+    }
+}
+priv fn tp_uuid() -> std.Uuid {
+    match try std.Uuid.parse("123e4567-e89b-42d3-a456-426614174000") {
+        .Ok(u) => u
+        .Err(_) => std.Uuid.nil()
+    }
+}
+priv fn tp_unreserved(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+}
+priv fn tp_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+test "generated user values encode once and never reparse" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Clock.Fixed } {
+        let tokens: Vec<str> = ["a", "Z", "0", "-._~", "&", "#", "?", "/", "=", "%", "%20", "+", ";", ",", ":", "@", "!", "$", "'", "(", ")", "*", "[", "]", "{query}", "{uuid}", "{date}", "}", "{", " ", "\n", "é", "☕"]
+        let iter: u64 = 0u64
+        while iter < 30u64 {
+            let value: str = ""
+            let n: u64 = 1u64 + t.pick(18u64)
+            let k: u64 = 0u64
+            while k < n {
+                value.push(tokens[t.pick(tokens.len())].clone())
+                k += 1u64
+            }
+            let single: Template = tp_parse("{argument name=\"x\"}")
+            let segment: Option<str> = Template.expand_at(single, [value.clone()], "", 1700000000000000000i64, tp_uuid())
+            let seg: str = segment.clone() ?? ""
+            assert segment.is_some()
+            let i: u64 = 0u64
+            while i < seg.len() {
+                if seg.byte(i) == 37u8 {
+                    assert i + 2u64 < seg.len() && tp_hex(seg.byte(i + 1u64)) && tp_hex(seg.byte(i + 2u64))
+                    i += 3u64
+                } else {
+                    assert tp_unreserved(seg.byte(i))
+                    i += 1u64
+                }
+            }
+            let raw: Template = tp_parse("before{query|raw}after")
+            assert Template.expand_at(raw, [value.clone()], "", 1700000000000000000i64, tp_uuid()) == .Some("before${value}after")
+            let template: str = "https://x.test/%20?q={query}&q={query}#end"
+            let expected: str = "https://x.test/%20?q=${seg}&q=${seg}#end"
+            assert Template.expand_at(tp_parse(template), [value.clone()], "", 1700000000000000000i64, tp_uuid()) == .Some(expected)
+            let clip: Template = tp_parse("{clipboard}")
+            assert Template.expand_at(clip, [], value, 1700000000000000000i64, tp_uuid()) == .Some(seg)
+            iter += 1u64
+        }
+    }
+}
+test "unsupported formats keep saved and editor text intact" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Clock.Fixed } {
+        let valid: Vec<str> = ["%Y", "%m", "%d", "%H", "%z", "%:z", "%%", "%F", "%Y", "x", "-", ":", " "]
+        let bad: Vec<str> = ["%Z", "%V", "%x", "%Q", "%:", "%é"]
+        let iter: u64 = 0u64
+        while iter < 30u64 {
+            let fmt: str = ""
+            let is_bad: bool = false
+            let n: u64 = 1u64 + t.pick(6u64)
+            let k: u64 = 0u64
+            while k < n {
+                if t.pick(3u64) == 0u64 {
+                    fmt.push(bad[t.pick(bad.len())].clone())
+                    is_bad = true
+                } else {
+                    fmt.push(valid[t.pick(valid.len())].clone())
+                }
+                k += 1u64
+            }
+            if t.pick(5u64) == 0u64 {
+                fmt.push("%")
+                is_bad = true
+            }
+            let url: str = "https://x.test/{date format=\"${fmt}\"}"
+            let spec: LinkSpec = LinkSpec { name: "Dated", url: url.clone() }
+            let saved: Saved = Saved.new()
+            assert saved.put(.None, spec.clone()) == .Ok(1u64)
+            let encoded: str = saved.encode()
+            assert tp_must_saved(encoded).get(1u64) == .Some(spec.clone())
+            match Template.parse(url) {
+                .Err(e) => {
+                    assert is_bad
+                    assert e.starts_with("Invalid placeholder ")
+                }
+                .Ok(_) => assert !is_bad
+            }
+            let form: sigil_core.launcher.Form = editor_form(.Some(spec.clone()), false)
+            let value: Option<LinkSpec> = editor_value(mut form, { _ => false }, { _ => false })
+            if is_bad {
+                assert value == .None
+                assert form.fields[1u64].error.is_some()
+            } else {
+                assert value == .Some(spec)
+                assert form.fields[1u64].error.is_none()
+            }
+            assert form.fields[1u64].value == url
+            iter += 1u64
+        }
+    }
+}
+test "saved edits survive generated reload round trips" (seed: u64, mut t: std.Tape) {
+    let urls: Vec<str> = ["https://x.test/{query}", "https://x.test/{date format=\"%Z\"}", "https://x.test/{argument name=\"q\" default=\"a b\" | raw}", "https://x.test/plain?x=1&y=2", "https://x.test/{uuid}/{clipboard}"]
+    let names: Vec<str> = ["One", "Two", "Café", "One"]
+    let saved: Saved = Saved.new()
+    let step: u64 = 0u64
+    while step < 12u64 {
+        let spec: LinkSpec = LinkSpec { name: names[t.pick(names.len())].clone(), url: urls[t.pick(urls.len())].clone() }
+        let id: u64 = 1u64 + t.pick(3u64)
+        match t.pick(4u64) {
+            0u64 => { let _ = saved.put(.None, spec) }
+            1u64 => { let _ = saved.put(.Some(id), spec) }
+            2u64 => { let _ = saved.remove(id) }
+            _ => {}
+        }
+        let before: Vec<SavedLink> = saved.entries()
+        let reloaded: Saved = tp_must_saved(saved.encode())
+        assert reloaded.entries() == before
+        saved = reloaded
+        step += 1u64
+    }
+    let config_spec: LinkSpec = LinkSpec { name: "Cfg", url: "https://cfg.test/{query}" }
+    let catalog: Catalog = Catalog { config: [config_spec.clone()], saved: saved }
+    assert catalog.get(.Config(0u64)) == .Some(config_spec)
+}
+test "generated escapes and offsets expand in order" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Clock.Fixed } {
+        let fmts: Vec<str> = ["%%", "%z", "%:z", "z", ":z", "a", "%Y"]
+        let expecteds: Vec<str> = ["%", "+0000", "+00:00", "z", ":z", "a", "1970"]
+        let iter: u64 = 0u64
+        while iter < 30u64 {
+            let fmt: str = ""
+            let expected: str = ""
+            let n: u64 = 1u64 + t.pick(8u64)
+            let k: u64 = 0u64
+            while k < n {
+                let pick: u64 = t.pick(fmts.len())
+                fmt.push(fmts[pick].clone())
+                expected.push(expecteds[pick].clone())
+                k += 1u64
+            }
+            assert format_time(fmt, 0i64, false) == .Some(expected)
+            iter += 1u64
+        }
+    }
+}

@@ -1,0 +1,82 @@
+namespace sigil_clipboard
+// Seeded reopen (seed % 4 thumbnail: missing/garbage/blocked/valid):
+// compact rows survive, original is the fallback, mode repaired to 0600,
+// and a row whose image file vanished is dropped. TempDir + sqlite only.
+priv layer RlFake: CaptureCodec {
+    fn hash(bytes: [u8]) -> Option<str> {
+        let h = 0u64
+        for b in bytes { h = (h * 31u64 + b.to_u64()) % 1000000007u64 }
+        .Some("h${h}-${bytes.len()}")
+    }
+    fn decode_png(bytes: [u8]) -> Option<ImageInfo> {
+        let h = repeat("a", 63u64)
+        let d = bytes[0u64] % 16u8
+        h.push_char(std.text.Char(48u32 + d.to_u32() + if d >= 10u8 { 39u32 } else { 0u32 }))
+        .Some(ImageInfo { hash: h, width: 3u32, height: 2u32, thumbnail_png: std.bytes.of_str("THUMB") })
+    }
+}
+priv fn rl_open(parent: str, sub: str, settings: Settings, now: i64) -> HistoryStore needs { SqliteSys, std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    match HistoryStore.open(parent, sub, settings, now) { .Ok(s) => s, .Err(e) => fail e }
+}
+priv fn rl_apply(mut store: HistoryStore, move job: Job, settings: Settings) -> () needs { CaptureCodec, SqliteSys, std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    match HistoryStore.update(mut store, move job, settings) { .Ok(()) => {}, .Err(e) => fail e }
+}
+priv fn rl_png(first: u8) -> sigil_core.launcher.Clip {
+    let bytes: Vec<u8> = []
+    bytes.push(first)
+    for b in std.bytes.of_str("PNGDATA") { bytes.push(b) }
+    sigil_core.launcher.Clip { image_png: .Some(bytes) }
+}
+priv fn rl_chmod(path: str, mode: u32) -> () needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    let set: Result<(), std.sys.IoError> = try { std.sys.set_file_mode(fd, mode)?; .Ok(()) } catch { e => .Err(e) }
+    std.sys.Fs.close_quiet(move fd)
+    match move set { .Ok(()) => {}, .Err(e) => fail e }
+}
+test "seeded reopen keeps compact rows and original when thumbnail damaged and broken image row dropped" (seed: u64) {
+    provide { RlFake, SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-reload")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let settings = Settings { max_age_days: 30u64, max_entries: .None, ignore_apps: [] }
+        let store = rl_open(parent, sub, settings, 1000i64)?
+        defer HistoryStore.close(move store)
+        rl_apply(mut store, .Capture(sigil_core.launcher.Clip { text: .Some(rec_repeat("b", 400u64)), html: .Some("<p>x</p>") }, 1000i64), settings)?
+        rl_apply(mut store, .Capture(rl_png(49u8), 2000i64), settings)?
+        let good_hash = HistoryStore.saved(store)[0u64].hash.clone()
+        let orig = match HistoryStore.saved(store)[0u64].path.clone() { .Some(p) => p, .None => fail HistoryError.Sql }
+        let thumb = match HistoryStore.saved(store)[0u64].thumbnail_path.clone() { .Some(p) => p, .None => fail HistoryError.Sql }
+        rl_apply(mut store, .Capture(rl_png(50u8), 3000i64), settings)?
+        let bad_path = match HistoryStore.saved(store)[0u64].path { .Some(p) => p, .None => fail HistoryError.Sql }
+        match seed % 4u64 {
+            0u64 => std.sys.Fs.remove(thumb)?,
+            1u64 => std.sys.Fs.write(thumb, std.bytes.of_str("not a png"))?,
+            2u64 => {
+                std.sys.Fs.remove(thumb)?
+                std.sys.Fs.create_dir_mode(thumb, 448u32)?
+            }
+            _ => {}
+        }
+        std.sys.Fs.remove(bad_path)?
+        rl_chmod(orig, 420u32)?
+        let reopened = rl_open(parent, sub, settings, 4000i64)?
+        defer HistoryStore.close(move reopened)
+        assert HistoryStore.saved(reopened).len() == 2u64 && HistoryStore.serial(reopened) == 2i64
+        let img = HistoryStore.saved(reopened)[0u64]
+        assert img.kind == .Image && img.hash == good_hash && img.clip.image_png == .None
+        assert img.thumbnail_path == .None && img.thumbnail == .None && img.image_size == 8u64
+        assert img.width == .Some(3u32) && img.height == .Some(2u32)
+        assert std.sys.Fs.read(orig)? == std.bytes.of_str("1PNGDATA") && mode_of(orig)? == 384u64
+        assert img.path == .Some(orig)
+        let text = HistoryStore.saved(reopened)[1u64]
+        assert text.kind == .Text && text.text_len == 400u64 && text.text_truncated && text.deferred
+        assert text.clip.text == .Some(rec_repeat("b", 320u64)) && text.clip.html == .None
+        match seed % 4u64 {
+            0u64 => assert !std.sys.Fs.exists(thumb)?,
+            1u64 => assert std.sys.Fs.read_text(thumb)? == "not a png",
+            2u64 => assert std.sys.Fs.lstat(thumb)?.kind == std.sys.FileKind.Dir,
+            _ => assert std.sys.Fs.read(thumb)? == std.bytes.of_str("THUMB"),
+        }
+    }
+}

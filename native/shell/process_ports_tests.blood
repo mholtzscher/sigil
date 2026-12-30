@@ -138,3 +138,52 @@ test "linux ports keep duplicate fd hits for order_rows to dedupe" {
         assert rows[0u64].ports == [8080u16, 8080u16]
     }
 }
+@overflow(wrap)
+priv fn pp_next(state: u64) -> u64 {
+    state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+priv fn pp_hex4(port: u64) -> str {
+    let digits: str = "0123456789ABCDEF"
+    let out: str = ""
+    for shift in [12u64, 8u64, 4u64, 0u64] {
+        let idx: u64 = (port >> shift) % 16u64
+        out.push(digits[idx..idx + 1u64].clone())
+    }
+    out
+}
+
+test "linux ports seeded property maps generated v4 v6 shared and fake fds" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let state: u64 = pp_next(seed + 11u64)
+        let inode_shared: u64 = 1000u64 + state % 32u64
+        state = pp_next(state)
+        let port_shared: u64 = [80u64, 443u64, 8080u64, 9000u64][(state >> 8u64) % 4u64]
+        state = pp_next(state)
+        let port_v6: u64 = [22u64, 8443u64, 65535u64][(state >> 8u64) % 3u64]
+        let inode_v6: u64 = inode_shared + 5000u64
+        let inode_decoy: u64 = inode_shared + 9000u64
+        std.sys.Fs.make_dir_all("/proc/net")?
+        let decoy: str = tcp4_line(pp_hex4(12345u64), inode_decoy).replace(" 0A ", " 01 ")
+        seed_table("/proc/net/tcp", "sl  local_address rem_address   st tx_queue rx_queue tr tm->when uid timeout inode\n${decoy}\n${tcp4_line(pp_hex4(port_shared), inode_shared)}\nnot a listener line\n")
+        seed_table("/proc/net/tcp6", "${tcp6_line(pp_hex4(port_v6), inode_v6)}\n")
+        std.sys.Fs.make_dir_all("/proc/4100/fd")?
+        seed_fd(4100u32, "3", "socket:[${inode_shared}]")
+        seed_fd(4100u32, "4", "pipe:[77]")
+        seed_fd(4100u32, "5", "socket:[999999]")
+        seed_fd(4100u32, "6", "socket:[bad]")
+        std.sys.Fs.write("/proc/4100/fd/0", std.bytes.of_str("/dev/null"))?
+        std.sys.Fs.make_dir_all("/proc/4200/fd")?
+        seed_fd(4200u32, "3", "socket:[${inode_shared}]")
+        seed_fd(4200u32, "4", "socket:[${inode_v6}]")
+        seed_fd(4200u32, "5", "socket:[${inode_decoy}]")
+        seed_fd(4200u32, "6", "anon_inode:[eventfd]")
+        let rows: Vec<sigil_processes.Row> = [process_port_row(4100u32), process_port_row(4200u32), process_port_row(4300u32)]
+        linux_process_ports(mut rows)
+        assert rows[0u64].ports == [port_shared.to_u16()]
+        assert rows[1u64].ports.len() == 2u64
+        assert rows[1u64].ports.contains(port_shared.to_u16())
+        assert rows[1u64].ports.contains(port_v6.to_u16())
+        assert rows[2u64].ports.is_empty()
+    }
+}

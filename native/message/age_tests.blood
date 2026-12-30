@@ -1,6 +1,6 @@
 namespace sigil_message
 
-// Real native-engine tests against age/target/release/libsigil_age.a.
+// Real native-engine tests against libsigil_age.a (Go c-archive).
 // Keys are synthetic and generated at runtime by ssh-keygen into a
 // TempDir (never a user key file), then deleted with the directory.
 
@@ -10,14 +10,24 @@ priv struct GenKey {
 }
 
 priv fn gen_key(dir: str, name: str, passphrase: str) -> Result<GenKey, Error> needs { std.sys.Process, std.sys.Fs } {
+    gen_key_kind(dir, name, "ed25519", passphrase, "")
+}
+
+priv fn gen_key_kind(dir: str, name: str, kind: str, passphrase: str, bits: str) -> Result<GenKey, Error> needs { std.sys.Process, std.sys.Fs } {
     let path: str = std.path.join(dir, name)
     let cmd: std.sys.Command = std.sys.command("ssh-keygen")
-    for arg in ["-q", "-t", "ed25519", "-N"] {
+    for arg in ["-q", "-t"] {
         std.sys.arg(mut cmd, arg)
     }
+    std.sys.arg(mut cmd, kind)
+    std.sys.arg(mut cmd, "-N")
     std.sys.arg(mut cmd, passphrase)
     std.sys.arg(mut cmd, "-C")
     std.sys.arg(mut cmd, "")
+    if !bits.is_empty() {
+        std.sys.arg(mut cmd, "-b")
+        std.sys.arg(mut cmd, bits)
+    }
     std.sys.arg(mut cmd, "-f")
     std.sys.arg(mut cmd, path)
     let output = match try std.sys.Process.run_status(cmd) {
@@ -40,6 +50,63 @@ priv fn gen_key(dir: str, name: str, passphrase: str) -> Result<GenKey, Error> n
         .Err(_) => return .Err(.Failed("generated key unreadable"))
     }
     .Ok(GenKey { private: private, public: public })
+}
+
+// Rewrites the cipher name inside a synthetic encrypted OpenSSH key
+// (same length, e.g. aes256-ctr -> aes256-cbx, or -> aes128-ctr, which
+// x/crypto/ssh cannot decrypt) so the header names that cipher.
+priv fn bad_cipher_key(key: [u8], replacement: str) -> Result<Vec<u8>, Error> {
+    let text: str = bytes_to_text(key.to_vec(), .Failed("generated key unreadable"))?
+    let joined: str = ""
+    let first: bool = true
+    for line in text.lines() {
+        if first {
+            first = false
+            continue
+        }
+        if line.starts_with("-----") {
+            continue
+        }
+        joined.push(line)
+    }
+    let raw: Vec<u8> = match try std.enc.base64_decode_vec(std.bytes.of_str(joined), std.enc.Base64.Standard) {
+        .Ok(bytes) => bytes
+        .Err(_) => return .Err(.Failed("generated key unreadable"))
+    }
+    // "aes256-ctr" as bytes; overwrite it with the replacement spelling.
+    let needle: [u8] = [97u8, 101u8, 115u8, 50u8, 53u8, 54u8, 45u8, 99u8, 116u8, 114u8]
+    let repl: Vec<u8> = std.bytes.of_str(replacement)
+    if repl.len() != needle.len() {
+        return .Err(.Failed("generated key unreadable"))
+    }
+    if raw.len() > needle.len() {
+        for i in 0u64..raw.len() - needle.len() + 1u64 {
+            let matches: bool = true
+            for j in 0u64..needle.len() {
+                if raw[i + j] != needle[j] {
+                    matches = false
+                }
+            }
+            if matches {
+                for j in 0u64..needle.len() {
+                    raw[i + j] = repl[j]
+                }
+            }
+        }
+    }
+    let b64: str = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+    let pem: str = "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    for i in 0u64..b64.len() / 70u64 + 1u64 {
+        let start: u64 = i * 70u64
+        let next: u64 = start + 70u64
+        let end: u64 = if next < b64.len() { next } else { b64.len() }
+        if end > start {
+            pem.push(b64[start..end])
+            pem.push("\n")
+        }
+    }
+    pem.push("-----END OPENSSH PRIVATE KEY-----\n")
+    .Ok(std.bytes.of_str(pem))
 }
 
 test "round trip with unencrypted key, canonicalize and preflight" {
@@ -125,5 +192,92 @@ test "caps are refused before any native call" {
         let big_key = Vec.filled<u8>(262145u64, 0u8)
         assert verify_passphrase(big_key, std.Redacted.new("x")) == .Err(.Failed("That SSH key file is too large"))
         assert decrypt("armor", big_key, .None) == .Err(.Failed("That SSH key file is too large"))
+    }
+}
+
+test "rsa round trip and passphrase semantics mirror ed25519" {
+    provide { Age, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("sigil-age-rsa-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let plain = gen_key_kind(dir, "id_rsa_plain", "rsa", "", "2048")?
+        let enc = gen_key_kind(dir, "id_rsa_enc", "rsa", "correct horse battery staple", "2048")?
+        let canon_plain = canonicalize_public_key(plain.public)?
+        assert canon_plain.starts_with("ssh-rsa ")
+        let armor = encrypt([canon_plain], "hello rsa")?
+        assert decrypt(armor, plain.private, .None) == .Ok("hello rsa")
+        assert verify_passphrase(plain.private, std.Redacted.new("x")) == .Err(.Failed("That SSH key isn't encrypted"))
+        let canon_enc = canonicalize_public_key(enc.public)?
+        let locked = encrypt([canon_enc], "locked rsa text")?
+        assert verify_passphrase(enc.private, std.Redacted.new("correct horse battery staple")) == .Ok(())
+        assert verify_passphrase(enc.private, std.Redacted.new("wrong")) == .Err(.WrongPassphrase)
+        assert verify_passphrase(enc.private, std.Redacted.new("")) == .Err(.WrongPassphrase)
+        assert decrypt(locked, enc.private, .None) == .Err(.PassphraseRequired)
+        assert decrypt(locked, enc.private, .Some(std.Redacted.new(""))) == .Err(.WrongPassphrase)
+        assert decrypt(locked, enc.private, .Some(std.Redacted.new("wrong"))) == .Err(.WrongPassphrase)
+        assert decrypt(locked, enc.private, .Some(std.Redacted.new("correct horse battery staple"))) == .Ok("locked rsa text")
+        assert decrypt(locked, plain.private, .Some(std.Redacted.new("correct horse battery staple"))) == .Err(.Failed("This SSH key doesn't match the encrypted text; choose the key it was encrypted to"))
+    }
+}
+
+test "rsa and ed25519 recipients decrypt the same armor" {
+    provide { Age, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("sigil-age-both-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let rsa = gen_key_kind(dir, "id_rsa_both", "rsa", "", "2048")?
+        let ed = gen_key(dir, "id_ed_both", "")?
+        let armor = encrypt([canonicalize_public_key(rsa.public)?, canonicalize_public_key(ed.public)?], "both keys")?
+        assert decrypt(armor, rsa.private, .None) == .Ok("both keys")
+        assert decrypt(armor, ed.private, .None) == .Ok("both keys")
+    }
+}
+
+test "tampered armor is rejected" {
+    provide { Age, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("sigil-age-tamper-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let key = gen_key(dir, "id_tamper", "")?
+        let canon = canonicalize_public_key(key.public)?
+        let armor = encrypt([canon], "tamper target text")?
+        let i: u64 = armor.len() / 2u64
+        let flipped: str = if armor.byte(i) == 65u8 { "B" } else { "A" }
+        let tampered: str = "${armor[0..i]}${flipped}${armor[i + 1u64..armor.len()]}"
+        let result = decrypt(tampered, key.private, .None)
+        assert result.is_err()
+    }
+}
+test "encrypted unsupported type and cipher errors stay distinct" {
+    provide { Age, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("sigil-age-unsupported-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let ecdsa_plain = gen_key_kind(dir, "id_ecdsa_plain_u", "ecdsa", "", "")?
+        let ecdsa_enc = gen_key_kind(dir, "id_ecdsa_enc_u", "ecdsa", "correct horse battery staple", "")?
+        let ed_enc = gen_key(dir, "id_ed_enc_u", "correct horse battery staple")?
+        let armor = encrypt([canonicalize_public_key(ed_enc.public)?], "cipher probe")?
+        // Plain unsupported type is its own error; an encrypted one fails
+        // key decryption for every passphrase, exactly as the Rust adapter.
+        assert verify_passphrase(ecdsa_plain.private, std.Redacted.new("x")) == .Err(.Failed("That SSH key type isn't supported; use an RSA or Ed25519 key"))
+        assert verify_passphrase(ecdsa_enc.private, std.Redacted.new("correct horse battery staple")) == .Err(.WrongPassphrase)
+        assert verify_passphrase(ecdsa_enc.private, std.Redacted.new("wrong")) == .Err(.WrongPassphrase)
+        assert decrypt(armor, ecdsa_enc.private, .None) == .Err(.PassphraseRequired)
+        assert decrypt(armor, ecdsa_enc.private, .Some(std.Redacted.new("correct horse battery staple"))) == .Err(.WrongPassphrase)
+        // A cipher x/crypto/ssh cannot decrypt is rejected before any
+        // passphrase outcome, never retried as a wrong passphrase.
+        let bad = bad_cipher_key(ed_enc.private, "aes256-cbx")?
+        assert verify_passphrase(bad, std.Redacted.new("correct horse battery staple")) == .Err(.Failed("That SSH key's encryption isn't supported; save a new key with ssh-keygen"))
+        assert verify_passphrase(bad, std.Redacted.new("wrong")) == .Err(.Failed("That SSH key's encryption isn't supported; save a new key with ssh-keygen"))
+        assert decrypt(armor, bad, .None) == .Err(.Failed("That SSH key's encryption isn't supported; save a new key with ssh-keygen"))
+        assert decrypt(armor, bad, .Some(std.Redacted.new("correct horse battery staple"))) == .Err(.Failed("That SSH key's encryption isn't supported; save a new key with ssh-keygen"))
+        // aes128-ctr has the same length as aes256-ctr but is not a cipher
+        // x/crypto/ssh decrypts (only aes256-ctr/aes256-cbc), so it too is
+        // unsupported for every passphrase outcome, correct included.
+        let bad128 = bad_cipher_key(ed_enc.private, "aes128-ctr")?
+        assert verify_passphrase(bad128, std.Redacted.new("correct horse battery staple")) == .Err(.Failed("That SSH key's encryption isn't supported; save a new key with ssh-keygen"))
+        assert verify_passphrase(bad128, std.Redacted.new("wrong")) == .Err(.Failed("That SSH key's encryption isn't supported; save a new key with ssh-keygen"))
+        assert decrypt(armor, bad128, .None) == .Err(.Failed("That SSH key's encryption isn't supported; save a new key with ssh-keygen"))
+        assert decrypt(armor, bad128, .Some(std.Redacted.new("correct horse battery staple"))) == .Err(.Failed("That SSH key's encryption isn't supported; save a new key with ssh-keygen"))
     }
 }

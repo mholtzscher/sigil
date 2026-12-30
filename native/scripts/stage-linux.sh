@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # stage-linux.sh [absolute-output-dir] — one-file Linux x64 archive.
 # Requires (all local, nothing downloaded): Linux x86_64 host, blood
-# 0.0.26 ($BLOOD_BIN or PATH), clang 16+ ($WGPU_CC or clang), cargo
-# (pinned toolchain), python3, binutils (nm ld objcopy ar readelf
+# 0.0.28 ($BLOOD_BIN or PATH), clang 16+ ($WGPU_CC or clang),
+# python3, binutils (nm ld objcopy ar readelf
 # strings), sha256sum, tar, and WGPU_ZIP = official wgpu-native
 # v29.0.1.1 Linux zip (SHA256 verified). Default output is dist/;
 # an explicit dir must be absolute, is created if missing, and must
@@ -32,7 +32,7 @@ check_version_ceiling() {
 # meeting/lucide asset licenses; dump must cmp equal.
 embed_notices() {
   local bin=$1 rel notices=$WORK/notices.txt extracted=$WORK/notices.extracted
-  local rels=(native/host/NOTICE THIRD_PARTY_NOTICES.md shell/assets/meeting/LICENSE shell/assets/lucide/LICENSE)
+  local rels=(native/host/NOTICE THIRD_PARTY_NOTICES.md native/assets/meeting/LICENSE native/assets/lucide/LICENSE)
   : > "$notices"
   for rel in "${rels[@]}"; do
     [ -f "$REPO/$rel" ] || fail "notice source missing: $rel"
@@ -79,7 +79,7 @@ WGPU_ZIP=${WGPU_ZIP:-}
 [ -n "$WGPU_ZIP" ] || fail "set WGPU_ZIP to the official v29.0.1.1 Linux zip path"
 [ ! -L "$WGPU_ZIP" ] || fail "WGPU_ZIP must not be a symlink: $WGPU_ZIP"
 [ -f "$WGPU_ZIP" ] || fail "WGPU_ZIP not found: $WGPU_ZIP"
-for tool in python3 cargo tar sha256sum nm ld objcopy ar readelf strings file cmp; do
+for tool in python3 tar sha256sum nm ld objcopy ar readelf strings file cmp; do
   command -v "$tool" >/dev/null 2>&1 || fail "missing required tool: $tool"
 done
 CLANG=${WGPU_CC:-clang}
@@ -96,9 +96,9 @@ echo "stage-linux: work=$WORK out=$OUT clang_major=$CVER"
 # shellcheck disable=SC1091
 . "$REPO/native/scripts/prepare-build.sh"
 prepare_build "$WORK"
-find "$WORK/assets" -type l > "$WORK/asset-symlinks.txt"
+find "$WORK/native/assets/generated" -type l > "$WORK/asset-symlinks.txt"
 [ ! -s "$WORK/asset-symlinks.txt" ] || fail "symlinks in prepared assets: $(head -1 "$WORK/asset-symlinks.txt")"
-python3 "$REPO/native/scripts/embed-assets.py" "$WORK/assets" > "$WORK/native/shell/embedded_assets.blood"
+python3 "$WORK/native/scripts/embed-assets.py" "$WORK/native/assets/generated" > "$WORK/native/shell/embedded_assets.blood"
 
 echo "stage-linux: selective wgpu extraction (lib/libwgpu_native.a + include/ only)"
 mkdir -p "$WORK/wgpu/lib" "$WORK/wgpu/include"
@@ -127,6 +127,14 @@ PYEOF
 [ ! -e "$WORK/wgpu/lib/libwgpu_native.so" ] && [ ! -L "$WORK/wgpu/lib/libwgpu_native.so" ] \
   || fail "libwgpu_native.so must not be staged"
 [ -f "$WORK/wgpu/include/webgpu/wgpu.h" ] || fail "staged webgpu/wgpu.h missing"
+# Blood refuses external-package headers outside the package root
+# except system paths (ui searches /usr/local/include). Require the
+# verified v29 headers there, byte-identical to the extracted SDK;
+# a disposable-CI helper populates it (this script never writes
+# outside $WORK). No symlinks, no drift.
+[ -d /usr/local/include/webgpu ] || fail "missing /usr/local/include/webgpu: populate it from the verified wgpu-native v29 SDK headers (disposable CI helper) before staging"
+[ -z "$(find /usr/local/include/webgpu -type l | head -n 1)" ] || fail "symlink in /usr/local/include/webgpu"
+diff -qr "$WORK/wgpu/include/webgpu" /usr/local/include/webgpu >/dev/null || fail "/usr/local/include/webgpu differs from verified extracted \$WORK/wgpu/include/webgpu (wgpu-native v29 SDK)"
 
 echo "stage-linux: isolating wgpu C ABI (ld -r -u wgpu* + objcopy keep-global)"
 cd "$WORK/wgpu/lib"
@@ -159,14 +167,21 @@ ar rcs libwgpu_native.a.new wgpu-abi.o || fail "ar failed"
 mv libwgpu_native.a.new libwgpu_native.a
 cd "$REPO"
 
-echo "stage-linux: frozen .26 blood build --release (cleared env, wgpu-clang wrapper)"
+echo "stage-linux: frozen 0.0.28 blood build --release (cleared env, wgpu-clang wrapper)"
 cp "$REPO/native/scripts/wgpu-clang" "$WORK/wgpu-clang"
 chmod +x "$WORK/wgpu-clang"
 BLOOD_BIN=${BLOOD_BIN:-blood}
-( cd "$WORK/native" && env -i PATH="$PATH" HOME="$HOME" BLOOD_CC="$WORK/wgpu-clang" WGPU_CC="$CLANG" WGPU_STAGE="$WORK/wgpu" "$BLOOD_BIN" build --frozen --release sigil.main -o "$WORK/sigil" ) \
+( cd "$WORK/native" && env -i PATH="$PATH" HOME="$HOME" BLOOD_KEEP_SYMS=1 BLOOD_CC="$WORK/wgpu-clang" WGPU_CC="$CLANG" WGPU_STAGE="$WORK/wgpu" "$BLOOD_BIN" build --frozen --release sigil.main -o "$WORK/sigil" ) \
   || fail "blood build failed"
 BIN="$WORK/sigil"
 [ -f "$BIN" ] && [ ! -L "$BIN" ] || fail "built binary missing or a symlink: $BIN"
+
+# Blood strips release static symbols by default; BLOOD_KEEP_SYMS=1
+# kept them for this assert. Verify the defined GLOBAL DEFAULT
+# wgpu C ABI symbol (numeric section index = not UND), then strip.
+readelf -sW "$BIN" > "$WORK/readelf-presyms.txt"
+grep -qE 'GLOBAL DEFAULT[[:space:]][[:space:]]*[0-9]+[[:space:]][[:space:]]*wgpuInstanceCreateSurface$' "$WORK/readelf-presyms.txt" || fail "wgpu C ABI not defined in binary (pre-strip)"
+objcopy --strip-all "$BIN" || fail "objcopy strip-all failed"
 
 echo "stage-linux: embedding notices into final executable (.sigil.notices, readonly non-loaded)"
 embed_notices "$BIN"
@@ -192,8 +207,6 @@ check_version_ceiling GCC_ GCC_12.0.0 >/dev/null
 if grep -q "built without the wgpu" "$WORK/strings.txt"; then
   fail "wgpu stub compiled in (staged wgpu headers not found)"
 fi
-grep -q "GLOBAL DEFAULT.* wgpuInstanceCreateSurface$" "$WORK/readelf-syms.txt" \
-  || fail "wgpu C ABI not defined in binary"
 
 echo "stage-linux: verifying exact build identity in marked temp HOME"
 EXPECTED_VERSION=$(sed -n 's/^priv const BUILD_VERSION: str = "\(.*\)"$/\1/p' "$WORK/native/shell/build_identity.blood" | head -1)
