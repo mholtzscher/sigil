@@ -18,6 +18,7 @@ priv fn show_panel(mut s: Panel) {
         s.place_pending = true
         s.error = .None
         s.hud = .None
+        s.calendar_interacted = s.streamer
     }
 }
 
@@ -72,6 +73,10 @@ priv fn sync_args(mut s: Panel) {
 /// blocks the handoff and leaves the error pill focused. Secondary
 /// activations bypass collection entirely.
 priv fn submit_activation(mut s: Panel, move act: sigil_core.launcher.Activation) {
+    if calendar_opens_picker(s, act) {
+        calendar_open_picker(mut s)
+        return
+    }
     if !s.frames.is_empty() {
         activate(mut s, move act)
     } else if act.action_index == 0 {
@@ -300,6 +305,7 @@ priv fn apply_query(mut s: Panel, text: str) -> bool {
         let .Some(req) = s.launcher.set_query(text) else { return false }
         s.pending = .Some(req)
         s.hud = .None
+        s.calendar_interacted = true
     } else {
         let .Some(i) = panel_top(s) else { return false }
         let multi = s.frames[i].multiline
@@ -319,12 +325,41 @@ priv fn apply_query(mut s: Panel, text: str) -> bool {
     true
 }
 
+// Root user interaction ends the cold interval. Edits mark in
+// apply_query instead, which other paths (paste, chip) also drive.
+priv fn calendar_interaction(s: Panel, msg: Msg) -> bool {
+    if !s.frames.is_empty() {
+        return false
+    }
+    if msg is .Escape {
+        return s.launcher.menu_open()
+    }
+    if msg is .Inline(.Tab) || msg is .Inline(.ShiftTab) {
+        return true
+    }
+    match msg {
+        .Up => true
+        .Down => true
+        .Accept => true
+        .ToggleActions => true
+        .Shortcut(_) => true
+        .Pick(_) => true
+        .PickAction(_) => true
+        .ScrollResults(_) => true
+        .ScrollActions(_) => true
+        _ => false
+    }
+}
+
 priv fn handle(mut s: Panel, move msg: Msg) {
     if !(msg is .Poll) {
         match panel_top(s) {
             .Some(i) => s.frames[i].hold = .None
             .None => {}
         }
+    }
+    if calendar_interaction(s, msg) {
+        s.calendar_interacted = true
     }
     match move msg {
         .Toggle => {
@@ -390,7 +425,7 @@ priv fn handle(mut s: Panel, move msg: Msg) {
         }
         .Escape => {
             if s.launcher.close_actions() {
-            } else if s.inline_args.escape() {
+                } else if s.inline_args.escape() {
             } else if editor_close_on_escape(mut s) {
             } else if !s.frames.is_empty() {
                 match s.pop_view() {
@@ -468,6 +503,9 @@ priv fn handle(mut s: Panel, move msg: Msg) {
         .Credential(cm) => {
             handle_credential(mut s, move cm)
         }
+        .Reminder(action) => {
+            s.reminder_action = .Some(move action)
+        }
     }
 }
 
@@ -477,13 +515,33 @@ priv fn receive(mut s: Panel, generation: u64, move hits: Vec<sigil_core.launche
     }
     let current_gen: u64 = s.launcher.generation()
     let tab_pending: bool = s.launcher.focus_args_pending()
-    let act = s.launcher.apply_reply(generation, move hits)
+    // Stale/hidden: no calendar work. Rows ride along only when any.
     if generation != current_gen {
         if !s.launcher.visible() {
             s.pending = .None
             s.place_pending = false
         }
         return
+    }
+    if !s.launcher.visible() {
+        s.pending = .None
+        s.place_pending = false
+        return
+    }
+    let cold: bool = calendar_cold(s)
+    let prefixed: Vec<sigil_core.launcher.Hit> = calendar_rows_for(s)
+    let row_count: u64 = prefixed.len()
+    let act = if row_count == 0u64 {
+        s.launcher.apply_prefixed_reply(generation, move hits, sigil_calendar.ID)
+    } else {
+        prefixed.append_move(move hits)
+        s.launcher.apply_prefixed_reply(generation, move prefixed, sigil_calendar.ID)
+    }
+    if cold {
+        s.calendar_interacted = true
+        if act.is_none() && row_count > 0u64 {
+            let _selected: bool = s.launcher.select(0u64)
+        }
     }
     sync_args(mut s)
     match move act {
