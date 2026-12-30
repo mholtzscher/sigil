@@ -111,7 +111,12 @@ static const char *pending_names_[10];
 static size_t pending_n_;
 static WlOffer offers_[WL_MAX_OFFERS];
 static int current_offer_ = -1;
+// Published revision: 0 while unavailable (no connection/device), else the
+// current generation. counter_ is pump-local and monotonic across epochs
+// (never reset), so a generation published after a loss can never equal
+// any pre-loss revision an old request might present.
 static _Atomic uint64_t revision_;
+static uint64_t counter_; // pump-local only: issues the next published value
 
 // --- request mailbox (callers block until the pump answers) ---
 
@@ -131,7 +136,13 @@ static SigilClip *req_out_;
 static _Atomic bool stop_;
 static int wake_r_ = -1, wake_w_ = -1;
 
-static void bump_revision(void) { atomic_fetch_add_explicit(&revision_, 1, memory_order_relaxed); }
+static uint64_t published_rev(void) { return atomic_load_explicit(&revision_, memory_order_relaxed); }
+static void publish_generation(void) { // pump thread only
+    atomic_store_explicit(&revision_, ++counter_, memory_order_relaxed);
+}
+static void invalidate_generation(void) { // pump thread only: unavailable != a new clipboard
+    atomic_store_explicit(&revision_, 0, memory_order_relaxed);
+}
 
 static uint64_t now_ms(void) {
     struct timespec ts;
@@ -168,7 +179,7 @@ static void free_offer(int idx, bool destroy_proxy) {
     if (current_offer_ == idx) current_offer_ = -1;
 }
 
-static void cleanup_connection(bool bump) {
+static void cleanup_connection(void) {
     if (source_) { destroy_request(source_, 1); source_ = NULL; }
     sigil_clip_wipe(&published_);
     for (int i = 0; i < WL_MAX_OFFERS; i++) free_offer(i, true);
@@ -187,7 +198,7 @@ static void cleanup_connection(bool bump) {
     manager_name_ = seat_name_ = 0;
     cand_ext_name_ = cand_ext_ver_ = cand_zwlr_name_ = cand_zwlr_ver_ = cand_seat_name_ = cand_seat_ver_ = 0;
     iface_manager_ = iface_device_ = NULL;
-    if (bump) bump_revision();
+    invalidate_generation();
 }
 
 // --- listeners ---
@@ -259,10 +270,10 @@ static void device_selection(void *data, struct wl_proxy *proxy, struct wl_proxy
     }
     if (current_offer_ >= 0 && current_offer_ != next) free_offer(current_offer_, true);
     current_offer_ = next;
-    bump_revision();
+    publish_generation();
     if (next >= 0 && pending_src_ && !pending_acked_ && offer_matches_pending(next)) {
         pending_acked_ = true;
-        pending_ack_rev_ = atomic_load_explicit(&revision_, memory_order_relaxed);
+        pending_ack_rev_ = published_rev();
         own_offer_ = offers_[next].proxy;
     } else if (next < 0 || offers_[next].proxy != own_offer_) {
         own_offer_ = NULL;
@@ -276,7 +287,7 @@ static void device_finished(void *data, struct wl_proxy *proxy) {
     for (int i = 0; i < WL_MAX_OFFERS; i++) free_offer(i, true);
     current_offer_ = -1;
     if (device_) { destroy_request(device_, 1); device_ = NULL; }
-    bump_revision();
+    invalidate_generation();
 }
 
 static bool write_all_bounded(int fd, const uint8_t *data, size_t len) {
@@ -436,14 +447,14 @@ static bool sync_roundtrip(void) {
 
 static bool ensure_connected(void) {
     if (connected_) return true;
-    if (display_) cleanup_connection(false);
+    if (display_) cleanup_connection();
     display_ = wl_display_connect(NULL);
     if (!display_) return false;
     registry_ = (struct wl_proxy *)wl_display_get_registry(display_);
-    if (!registry_) { cleanup_connection(false); return false; }
+    if (!registry_) { cleanup_connection(); return false; }
     wl_proxy_add_listener(registry_, (void (**)(void))&registry_listener_, NULL);
     collecting_ = true;
-    if (!sync_roundtrip()) { collecting_ = false; cleanup_connection(false); return false; }
+    if (!sync_roundtrip()) { collecting_ = false; cleanup_connection(); return false; }
     collecting_ = false;
     uint32_t ver = 0;
     if (cand_ext_name_) { proto_ = WL_PROTO_EXT; manager_name_ = cand_ext_name_; ver = 1; iface_manager_ = &ext_manager_iface; iface_device_ = &ext_device_iface; }
@@ -451,21 +462,23 @@ static bool ensure_connected(void) {
         proto_ = WL_PROTO_ZWLR; manager_name_ = cand_zwlr_name_;
         ver = cand_zwlr_ver_ > 2 ? 2 : cand_zwlr_ver_;
         iface_manager_ = &zwlr_manager_iface; iface_device_ = &zwlr_device_iface;
-    } else { cleanup_connection(false); return false; }
-    if (ver == 0 || !cand_seat_name_) { cleanup_connection(false); return false; }
+    } else { cleanup_connection(); return false; }
+    if (ver == 0 || !cand_seat_name_) { cleanup_connection(); return false; }
     manager_ = (struct wl_proxy *)wl_registry_bind((struct wl_registry *)registry_, manager_name_, iface_manager_, ver);
-    if (!manager_) { cleanup_connection(false); return false; }
-    if (!bind_seat_and_device(cand_seat_name_, cand_seat_ver_)) { cleanup_connection(false); return false; }
+    if (!manager_) { cleanup_connection(); return false; }
+    if (!bind_seat_and_device(cand_seat_name_, cand_seat_ver_)) { cleanup_connection(); return false; }
     connected_ = true;
-    if (!sync_roundtrip()) { cleanup_connection(false); return false; }
+    if (!sync_roundtrip()) { cleanup_connection(); return false; }
     // A confirmed empty selection is a valid capture baseline, unlike
-    // the zero returned while the compositor connection is still opening.
-    if (device_ && atomic_load(&revision_) == 0) bump_revision();
+    // the zero returned while unavailable. Synthesize it only when no
+    // selection event published a generation this epoch (still zero);
+    // the counter keeps it newer than any pre-loss generation.
+    if (device_ && published_rev() == 0) publish_generation();
     return true;
 }
 
 static void check_flags(void) {
-    if (flag_manager_gone_) { cleanup_connection(true); return; }
+    if (flag_manager_gone_) { cleanup_connection(); return; }
     if (flag_seat_gone_) {
         flag_seat_gone_ = false;
         for (int i = 0; i < WL_MAX_OFFERS; i++) free_offer(i, true);
@@ -473,7 +486,7 @@ static void check_flags(void) {
         if (device_) { destroy_request(device_, 1); device_ = NULL; }
         if (seat_) { wl_proxy_destroy(seat_); seat_ = NULL; }
         seat_name_ = 0;
-        bump_revision();
+        invalidate_generation();
     }
 }
 
@@ -592,11 +605,11 @@ static bool read_one_mime(struct wl_proxy *offer, const char *mime, size_t cap, 
 
 static bool execute_read(uint64_t expected, bool explicit_text, SigilClip *out) {
     sigil_clip_wipe(out);
-    if (expected == 0 || expected != atomic_load_explicit(&revision_, memory_order_relaxed)) return false;
+    if (expected == 0 || expected != published_rev()) return false;
     if (!ensure_connected()) return false;
     if (!sync_roundtrip()) { sigil_clip_wipe(out); return false; } // barrier: drain all prior events first
     check_flags();
-    if (expected != atomic_load_explicit(&revision_, memory_order_relaxed)) return false;
+    if (expected != published_rev()) return false;
     int idx = current_offer_;
     if (idx < 0 || idx >= WL_MAX_OFFERS || !offers_[idx].used || offers_[idx].bad) return false;
     struct wl_proxy *offer_proxy = offers_[idx].proxy;
@@ -621,14 +634,14 @@ static bool execute_read(uint64_t expected, bool explicit_text, SigilClip *out) 
     // same pump thread (it would deadlock); serve explicit text locally.
     // Job mime pointers borrow offer strings, stable until the next dispatch.
     if (offer_proxy == own_offer_) {
-        return explicit_text && choice.text && source_ && published_.text.data &&
-               published_.text.len <= text_cap &&
+        return published_rev() == expected && explicit_text && choice.text && source_ &&
+               published_.text.data && published_.text.len <= text_cap &&
                sigil_bytes_set(&out->text, published_.text.data, published_.text.len);
     }
     size_t total = 0;
     bool ok = true;
     for (size_t i = 0; i < njobs && ok; i++) {
-        if (atomic_load_explicit(&revision_, memory_order_relaxed) != expected) { ok = false; break; }
+        if (published_rev() != expected) { ok = false; break; }
         if (current_offer_ != idx || !offers_[idx].used || offers_[idx].proxy != offer_proxy) { ok = false; break; }
         size_t remain = SIGIL_CLIP_TOTAL_MAX - total;
         size_t cap = jobs[i].cap < remain ? jobs[i].cap : remain;
@@ -638,7 +651,7 @@ static bool execute_read(uint64_t expected, bool explicit_text, SigilClip *out) 
     if (!ok) { sigil_clip_wipe(out); return false; }
     if (!sync_roundtrip()) { sigil_clip_wipe(out); return false; }
     check_flags();
-    if (atomic_load_explicit(&revision_, memory_order_relaxed) != expected ||
+    if (published_rev() != expected ||
         current_offer_ != idx || !offers_[idx].used || offers_[idx].proxy != offer_proxy) {
         sigil_clip_wipe(out);
         return false;
@@ -711,7 +724,7 @@ static void *pump_main(void *unused) {
         int fr = wl_display_flush(display_);
         if (fr < 0 && errno != EAGAIN) {
             wl_display_cancel_read(display_);
-            cleanup_connection(true);
+            cleanup_connection();
             continue;
         }
         struct pollfd fds[2] = {
@@ -721,11 +734,11 @@ static void *pump_main(void *unused) {
         int pr = poll(fds, 2, -1);
         if (pr > 0 && (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) && !(fds[0].revents & POLLIN)) {
             wl_display_cancel_read(display_);
-            cleanup_connection(true);
+            cleanup_connection();
             continue;
         }
         if (pr > 0 && (fds[0].revents & POLLIN)) {
-            if (wl_display_read_events(display_) < 0) { cleanup_connection(true); continue; }
+            if (wl_display_read_events(display_) < 0) { cleanup_connection(); continue; }
         } else {
             wl_display_cancel_read(display_);
         }
@@ -733,7 +746,7 @@ static void *pump_main(void *unused) {
         if (pr > 0 && (fds[1].revents & POLLIN)) drain_wake();
         check_flags();
     }
-    cleanup_connection(false);
+    cleanup_connection();
     return NULL;
 }
 
@@ -807,7 +820,7 @@ uint64_t sigil_wl_publish(SigilClip *clip) {
 
 uint64_t sigil_wl_revision(void) {
     (void)ensure_started();
-    return atomic_load_explicit(&revision_, memory_order_relaxed);
+    return published_rev(); // 0 while unavailable; callers re-prime on 0
 }
 
 bool sigil_wl_read(uint64_t expected, bool explicit_text, SigilClip *out) {
