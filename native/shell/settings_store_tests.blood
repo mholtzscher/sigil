@@ -1177,3 +1177,132 @@ test "clipboard field saves reload and reset, broken sections repair without ech
         assert disk3.contains("false")
     }
 }
+
+priv fn plan_ok(file: sigil_store.ConfigFile, key: str, spec: str) -> ShortcutEdit needs { std.sys.Fs } {
+    match plan_shortcut(file, key, spec) {
+        .Ok(e) => e
+        .Err(_) => {
+            assert false
+            ShortcutEdit { key: "", spec: "", desired: [], owner: .None, source: "" }
+        }
+    }
+}
+
+priv fn commit_ok(file: sigil_store.ConfigFile, edit: ShortcutEdit) -> Config needs { std.sys.Fs, std.os.Libc } {
+    match commit_shortcut(file, edit) {
+        .Ok(c) => c
+        .Err(_) => {
+            assert false
+            Config.default()
+        }
+    }
+}
+
+priv fn commit_err(file: sigil_store.ConfigFile, edit: ShortcutEdit) -> str needs { std.sys.Fs, std.os.Libc } {
+    match commit_shortcut(file, edit) {
+        .Err(m) => m
+        .Ok(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn plan_desired_has(edit: ShortcutEdit, plugin: str, command: str, spec: str) -> bool {
+    let want: Shortcut = match Shortcut.parse(spec) {
+        .Some(s) => s
+        .None => Shortcut { key: KeyCode.Escape }
+    }
+    for d in edit.desired.view_of() {
+        match d.owner {
+            .Some(r) => {
+                if r.plugin == plugin && r.command == command && d.shortcut == want {
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+test "planned shortcut writes nothing until commit, then lands both key kinds" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-plan-shortcut")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let seed: str = "# keep\n[hotkeys]\n'clipboard.history'='cmd+alt+v'\n[appearance]\ntheme='arcane'\n"
+        let path: str = seed_file(td, "config.toml", seed)?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let edit: ShortcutEdit = plan_ok(file, "clipboard.history", "ctrl+shift+v")
+        assert edit.key == "clipboard.history" && edit.spec == "ctrl+shift+v" && edit.source == "cmd+alt+v"
+        assert edit.owner == .Some(sigil_core.launcher.CommandRef { plugin: "clipboard", command: "history" })
+        assert edit.disabled == false
+        assert plan_desired_has(edit, "clipboard", "history", "ctrl+shift+v")
+        assert disk_text(path) == seed
+        let committed: Config = commit_ok(file, edit)
+        assert committed.hotkeys.lookup("clipboard.history") == .Some("ctrl+shift+v")
+        let disk: str = disk_text(path)
+        assert disk.contains("# keep") && disk.contains("arcane") && disk.contains("ctrl+shift+v")
+        let main_edit: ShortcutEdit = plan_ok(file, "hotkey", "ctrl+space")
+        assert main_edit.owner.is_none() && main_edit.disabled == false
+        assert commit_ok(file, main_edit).hotkey == "ctrl+space"
+        match plan_shortcut(file, "bogus.cmd", "ctrl+b") {
+            .Err(m) => assert m == "Unknown command"
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "commit rejects source and desired drift without touching the file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-plan-drift")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = seed_file(td, "config.toml", "[hotkeys]\n'clipboard.history'='cmd+alt+v'\n")?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let edit: ShortcutEdit = plan_ok(file, "clipboard.history", "ctrl+shift+v")
+        let external1: str = "[hotkeys]\n'clipboard.history'='ctrl+c'\n"
+        std.sys.write_text(path, external1)?
+        assert commit_err(file, edit) == "Shortcuts changed. Try again."
+        assert disk_text(path) == external1
+        let edit2: ShortcutEdit = plan_ok(file, "clipboard.history", "ctrl+shift+v")
+        let external2: str = "[hotkeys]\n'clipboard.history'='ctrl+c'\n'emoji.pick'='ctrl+e'\n"
+        std.sys.write_text(path, external2)?
+        assert commit_err(file, edit2) == "Shortcuts changed. Try again."
+        assert disk_text(path) == external2
+    }
+}
+
+test "commit preserves unrelated latest edits exactly" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-plan-unrelated")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = seed_file(td, "config.toml", "[hotkeys]\n'clipboard.history'='cmd+alt+v'\n[appearance]\ntheme='arcane'\n")?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let edit: ShortcutEdit = plan_ok(file, "clipboard.history", "ctrl+shift+v")
+        let external: str = "# external note\n[hotkeys]\n'clipboard.history'='cmd+alt+v'\n[appearance]\ntheme='swiss'\n"
+        std.sys.write_text(path, external)?
+        let committed: Config = commit_ok(file, edit)
+        assert committed.appearance.theme == .Swiss
+        let disk: str = disk_text(path)
+        assert disk.contains("# external note") && disk.contains("'swiss'") && disk.contains("ctrl+shift+v")
+    }
+}
+
+test "disabled owner plans with the disabled flag and commits without binding" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-plan-disabled")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = seed_file(td, "config.toml", "[plugins.clipboard]\nenabled=false\n[hotkeys]\n'clipboard.history'='cmd+alt+v'\n")?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let edit: ShortcutEdit = plan_ok(file, "clipboard.history", "ctrl+shift+v")
+        assert edit.disabled
+        assert plan_desired_has(edit, "clipboard", "history", "ctrl+shift+v") == false
+        let committed: Config = commit_ok(file, edit)
+        assert committed.enabled("clipboard") == false
+        assert committed.hotkeys.lookup("clipboard.history") == .Some("ctrl+shift+v")
+    }
+}

@@ -164,13 +164,26 @@ priv fn shortcut_edit_text(text: str, manifests: [sigil_core.launcher.Manifest],
     }
 }
 
-priv fn find_owner_record(c: Config, manifests: [sigil_core.launcher.Manifest], key: str) -> Option<Option<sigil_core.launcher.CommandRef>> {
+priv fn shortcut_record(c: Config, manifests: [sigil_core.launcher.Manifest], key: str) -> Option<ShortcutRecord> {
     for rec in c.effective(manifests) {
         if rec.key == key {
-            return .Some(rec.owner.clone())
+            return .Some(ShortcutRecord { key: rec.key.clone(), title: rec.title.clone(), owner: rec.owner.clone(), spec: rec.spec.clone() })
         }
     }
     .None
+}
+
+// The latest on-disk config and its raw text (empty when the file is
+// missing), with the same read failures save_shortcut reported.
+priv fn shortcut_current(path: str) -> Result<(Config, str), str> needs { std.sys.Fs } {
+    match try sigil_store.read_optional(path) {
+        .Ok(t) => match t {
+            .Some(text) => .Ok((Config.parse(text), text.clone()))
+            .None => .Ok((Config.default(), ""))
+        }
+        .Err(sigil_store.Error.Malformed) => .Err("Invalid TOML or cannot apply setting")
+        .Err(_) => .Err("I/O error applying setting")
+    }
 }
 
 priv fn live_shortcut(b: Bindings, owner: Option<sigil_core.launcher.CommandRef>) -> Option<Shortcut> {
@@ -190,25 +203,17 @@ priv fn live_shortcut(b: Bindings, owner: Option<sigil_core.launcher.CommandRef>
 /// only when the write lands.
 pub fn save_shortcut(file: sigil_store.ConfigFile, mut bindings: Bindings, manifests: [sigil_core.launcher.Manifest], key: str, spec: str) -> Result<Config, str> needs { std.sys.Fs, std.os.Libc, BindingHost } {
     let path: str = sigil_store.ConfigFile.path(file)
-    let current: Config = match try sigil_store.read_optional(path) {
-        .Ok(t) => match t {
-            .Some(text) => Config.parse(text)
-            .None => Config.default()
-        }
-        .Err(sigil_store.Error.Malformed) => return .Err("Invalid TOML or cannot apply setting")
-        .Err(_) => return .Err("I/O error applying setting")
+    let current: Config = match shortcut_current(path) {
+        .Ok(pair) => pair.0
+        .Err(m) => return .Err(m)
     }
     match current.check_shortcut(manifests, key, spec) {
         .Ok(()) => {}
         .Err(m) => return .Err(m)
     }
-    let owner: Option<sigil_core.launcher.CommandRef> = if key == "hotkey" {
-        .None
-    } else {
-        match find_owner_record(current, manifests, key) {
-            .Some(o) => o
-            .None => return .Err("Unknown command")
-        }
+    let owner: Option<sigil_core.launcher.CommandRef> = match shortcut_record(current, manifests, key) {
+        .Some(rec) => rec.owner,
+        .None => return .Err("Unknown command")
     }
     let enabled_owner: bool = match owner {
         .Some(r) => current.enabled(r.plugin)
@@ -255,6 +260,94 @@ pub fn save_shortcut(file: sigil_store.ConfigFile, mut bindings: Bindings, manif
     match move staged {
         .Some(c) => .Ok(c)
         .None => .Err("shortcut edit did not stage")
+    }
+}
+
+/// A planned shortcut edit awaiting asynchronous consent: key,
+/// spec, owner, the spec it was planned against, whether the
+/// owner is disabled (skip consent+binding), and the full desired
+/// set the edited config produces. No TOML text rides along.
+@derive(Eq)
+pub struct ShortcutEdit {
+    pub key: str
+    pub spec: str
+    pub desired: Vec<DesiredBinding>
+    pub owner: Option<sigil_core.launcher.CommandRef>
+    pub source: str
+    pub disabled: bool = false
+}
+
+priv const SHORTCUT_STALE: str = "Shortcuts changed. Try again."
+
+// One preparation shared by plan and commit: resolve the record,
+// apply shortcut_edit_text, and compute the edited desired set.
+// Returns (edit, edited text, edited config).
+priv fn prepare_shortcut_edit(text: str, key: str, spec: str) -> Result<(ShortcutEdit, str, Config), sigil_store.ConfigError> {
+    let current: Config = Config.parse(text)
+    let manifests: Vec<sigil_core.launcher.Manifest> = shell_manifests_for(current)
+    let rec: ShortcutRecord = match shortcut_record(current, manifests.view_of(), key) {
+        .Some(r) => r
+        .None => return .Err(sigil_store.ConfigError.Refused { message: "Unknown command" })
+    }
+    let edited: str = shortcut_edit_text(text, manifests.view_of(), key, spec)?
+    let edited_config: Config = Config.parse(edited)
+    let disabled: bool = match rec.owner {
+        .Some(r) => !current.enabled(r.plugin)
+        .None => false
+    }
+    let edit: ShortcutEdit = ShortcutEdit {
+        key: key.clone()
+        spec: spec.clone()
+        desired: edited_config.desired(shell_manifests_for(edited_config).view_of())
+        owner: rec.owner.clone()
+        source: rec.spec.clone()
+        disabled: disabled
+    }
+    .Ok((edit, edited, edited_config))
+}
+
+/// Preflight one shortcut edit against the latest config without
+/// writing; disabled owners plan successfully with disabled=true.
+pub fn plan_shortcut(file: sigil_store.ConfigFile, key: str, spec: str) -> Result<ShortcutEdit, str> needs { std.sys.Fs } {
+    let path: str = sigil_store.ConfigFile.path(file)
+    let pair: (Config, str) = match shortcut_current(path) {
+        .Ok(p) => p
+        .Err(m) => return .Err(m)
+    }
+    match prepare_shortcut_edit(pair.1, key, spec) {
+        .Ok(prepared) => .Ok(prepared.0)
+        .Err(e) => .Err(config_error_text(move e))
+    }
+}
+
+/// Applies a planned edit under the lock only when re-preparing it
+/// against the latest text reproduces the approved edit exactly
+/// (owner, source, disabled, desired set); otherwise refuses with
+/// SHORTCUT_STALE and writes nothing. No registration dispatch.
+pub fn commit_shortcut(file: sigil_store.ConfigFile, edit: ShortcutEdit) -> Result<Config, str> needs { std.sys.Fs, std.os.Libc } {
+    let path: str = sigil_store.ConfigFile.path(file)
+    let staged: Option<Config> = .None
+    let edited_result: Result<(), sigil_store.ConfigError> = try file.edit { text =>
+        match prepare_shortcut_edit(text, edit.key, edit.spec) {
+            .Ok(prepared) => {
+                if prepared.0 != edit {
+                    .Err(sigil_store.ConfigError.Refused { message: SHORTCUT_STALE })
+                } else {
+                    let c: Config = prepared.2
+                    c.path = .Some(path.clone())
+                    staged = .Some(c)
+                    .Ok(prepared.1)
+                }
+            }
+            .Err(e) => .Err(e)
+        }
+    }
+    match edited_result {
+        .Ok(()) => match move staged {
+            .Some(c) => .Ok(c)
+            .None => .Err("shortcut edit did not stage")
+        }
+        .Err(e) => .Err(config_error_text(move e))
     }
 }
 
