@@ -1,0 +1,214 @@
+namespace sigil
+
+// desktop_job validation and desktop_loop dispatch over real
+// channels: the loop runs only under the stock Process.Test layer
+// (spawn denied, so no OS process ever launches and no helper is
+// retained) with Clock.Test over a seeded MemFs. Shutdown is
+// channel close.
+
+priv fn dl_host(plugin: str) -> Option<sigil_core.launcher.Host> {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    match sigil_core.launcher.Registry.begin_start(mut reg, sigil_core.launcher.Manifest.new(plugin, plugin), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn dl_item(key: str, path: str) -> sigil_core.launcher.Item {
+    let item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("apps", key), "Editor", sigil_core.launcher.Action.new("Open", .Plugin(path.clone())))
+    item.actions.add(sigil_core.launcher.Action { title: "Copy Path", shortcut: .Some("cmd+shift+c"), run: .Effect(.Copy(sigil_core.launcher.Clip.text(path))) })
+    item
+}
+
+priv fn dl_activation(item: sigil_core.launcher.Item) -> sigil_core.launcher.Activation {
+    sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: 0u64, query: "" }
+}
+
+priv fn dl_job(host: sigil_core.launcher.Host, path: str, id: str) -> DesktopJob {
+    DesktopJob { host: host.clone(), path: path.clone(), id: id.clone() }
+}
+
+priv fn dl_recv(replies: std.sync.Channel<DesktopDone>) -> Option<DesktopDone> {
+    match try replies.recv() {
+        .Ok(d) => .Some(move d)
+        .Err(_) => .None
+    }
+}
+
+priv fn dl_no_reply(replies: std.sync.Channel<DesktopDone>) -> bool {
+    match replies.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => true
+        _ => false
+    }
+}
+
+priv fn dl_finish(move jobs: std.sync.Channel<DesktopJob>, move job_sink: std.sync.Sink<DesktopJob>, move replies: std.sync.Channel<DesktopDone>, move reply_sink: std.sync.Sink<DesktopDone>) {
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+    std.sync.Sink.release(move reply_sink)
+    std.sync.Channel.release(move replies)
+}
+
+test "desktop_job accepts a scanned root activation with its launch id" {
+    let .Some(host) = dl_host("apps") else { assert false; return }
+    let roots: Vec<str> = ["/r"]
+    let act: sigil_core.launcher.Activation = dl_activation(dl_item("sub-org.example.Editor.desktop", "/r/sub/org.example.Editor.desktop"))
+    let .Some(job) = desktop_job(host, roots.view_of(), act) else { assert false; return }
+    assert job.host == host
+    assert job.path == "/r/sub/org.example.Editor.desktop"
+    assert job.id == "sub-org.example.Editor.desktop"
+}
+
+test "desktop_job rejects wrong host or item plugin" {
+    let .Some(apps) = dl_host("apps") else { assert false; return }
+    let .Some(other) = dl_host("gif") else { assert false; return }
+    let roots: Vec<str> = ["/r"]
+    let act: sigil_core.launcher.Activation = dl_activation(dl_item("org.example.Editor.desktop", "/r/org.example.Editor.desktop"))
+    assert desktop_job(other, roots.view_of(), act).is_none()
+    let wrong_item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new("gif", "org.example.Editor.desktop"), "Editor", sigil_core.launcher.Action.new("Open", .Plugin("/r/org.example.Editor.desktop")))
+    assert desktop_job(apps, roots.view_of(), dl_activation(wrong_item)).is_none()
+}
+
+test "desktop_job rejects origin, frame, secondary and out-of-range actions" {
+    let .Some(host) = dl_host("apps") else { assert false; return }
+    let roots: Vec<str> = ["/r"]
+    let base: sigil_core.launcher.Activation = dl_activation(dl_item("org.example.Editor.desktop", "/r/org.example.Editor.desktop"))
+    let by_origin: sigil_core.launcher.Activation = base.clone()
+    by_origin.origin = .Some(host.clone())
+    assert desktop_job(host, roots.view_of(), by_origin).is_none()
+    let by_frame: sigil_core.launcher.Activation = base.clone()
+    by_frame.frame = 1u64
+    assert desktop_job(host, roots.view_of(), by_frame).is_none()
+    let by_copy: sigil_core.launcher.Activation = base.clone()
+    by_copy.action_index = 1u64
+    assert desktop_job(host, roots.view_of(), by_copy).is_none()
+    let by_range: sigil_core.launcher.Activation = base.clone()
+    by_range.action_index = 9u64
+    assert desktop_job(host, roots.view_of(), by_range).is_none()
+}
+
+test "desktop_job rejects an Effect payload instead of the Plugin path" {
+    let .Some(host) = dl_host("apps") else { assert false; return }
+    let roots: Vec<str> = ["/r"]
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Item.new("/r/org.example.Editor.desktop", "Editor")
+    assert desktop_job(host, roots.view_of(), dl_activation(item)).is_none()
+}
+
+test "desktop_job rejects stale keys and unsafe or uncontained targets" {
+    let .Some(host) = dl_host("apps") else { assert false; return }
+    let roots: Vec<str> = ["/r", "/r2"]
+    // Stale: the key is the id another root (or no root) assigned.
+    assert desktop_job(host, roots.view_of(), dl_activation(dl_item("org.example.Editor.desktop", "/r/sub/org.example.Editor.desktop"))).is_none()
+    assert desktop_job(host, roots.view_of(), dl_activation(dl_item("r2-sub-org.example.Editor.desktop", "/r2/sub/org.example.Editor.desktop"))).is_none()
+    assert desktop_job(host, roots.view_of(), dl_activation(dl_item("elsewhere-editor.desktop", "/elsewhere/editor.desktop"))).is_none()
+    assert desktop_job(host, roots.view_of(), dl_activation(dl_item("evil.desktop", "/r/../evil.desktop"))).is_none()
+    assert desktop_job(host, roots.view_of(), dl_activation(dl_item("a.desktop", "/r//a.desktop"))).is_none()
+    assert desktop_job(host, roots.view_of(), dl_activation(dl_item("a.desktop", "/r/./a.desktop"))).is_none()
+    assert desktop_job(host, roots.view_of(), dl_activation(dl_item("a.txt", "/r/a.txt"))).is_none()
+    assert desktop_job(host, roots.view_of(), dl_activation(dl_item(".desktop", "/r/.desktop"))).is_none()
+    assert desktop_job(host, roots.view_of(), dl_activation(dl_item("a.desktop", "r/a.desktop"))).is_none()
+    let empty_roots: Vec<str> = []
+    assert desktop_job(host, empty_roots.view_of(), dl_activation(dl_item("a.desktop", "/r/a.desktop"))).is_none()
+}
+
+test "desktop_display_name uses the scanned Name title distinct from the filename" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        std.sys.write_text("/r/org.example.Editor.desktop", "[Desktop Entry]\nType=Application\nName=Editor Pro\n")?
+        assert desktop_display_name("/r/org.example.Editor.desktop") == "Editor Pro"
+    }
+}
+
+test "desktop_display_name falls back to the file stem when the file is missing" {
+    provide { std.sys.MemFs } {
+        assert desktop_display_name("/r/org.example.Editor.desktop") == "org.example.Editor"
+    }
+}
+
+test "desktop_display_name falls back to the file stem when the entry is malformed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        std.sys.write_text("/r/bad.desktop", "not a desktop entry\n")?
+        assert desktop_display_name("/r/bad.desktop") == "bad"
+    }
+}
+
+test "desktop_loop replies once per denied attempt with Rune wording" {
+    let .Some(host) = dl_host("apps") else { assert false; return }
+    let jobs: std.sync.Channel<DesktopJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<DesktopJob> = jobs.sink()
+    let replies: std.sync.Channel<DesktopDone> = std.sync.Channel.unbounded()
+    let reply_sink: std.sync.Sink<DesktopDone> = replies.sink()
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        match try std.sys.Fs.make_dir_all("/r") {
+            .Ok(()) => {}
+            .Err(_) => assert false
+        }
+        match try std.sys.Fs.make_dir_all("/r/sub") {
+            .Ok(()) => {}
+            .Err(_) => assert false
+        }
+        match try std.sys.write_text("/r/org.example.Editor.desktop", "[Desktop Entry]\nType=Application\nName=Editor Pro\n") {
+            .Ok(()) => {}
+            .Err(_) => assert false
+        }
+        match try std.sys.write_text("/r/bad.desktop", "not a desktop entry\n") {
+            .Ok(()) => {}
+            .Err(_) => assert false
+        }
+        scope {
+            let worker = fork { desktop_loop(jobs, reply_sink) }
+            let _s1: std.Result<(), std.sync.SendError<DesktopJob>> = job_sink.send(dl_job(host, "/r/org.example.Editor.desktop", "org.example.Editor.desktop"))
+            let .Some(done) = dl_recv(replies) else { assert false; return }
+            assert done.host == host
+            assert done.error == .Some("Could not launch Editor Pro")
+            let _s2: std.Result<(), std.sync.SendError<DesktopJob>> = job_sink.send(dl_job(host, "/r/sub/my-editor.desktop", "sub-my-editor.desktop"))
+            let .Some(done2) = dl_recv(replies) else { assert false; return }
+            assert done2.host == host
+            assert done2.error == .Some("Could not launch my-editor")
+            let _s3: std.Result<(), std.sync.SendError<DesktopJob>> = job_sink.send(dl_job(host, "/r/bad.desktop", "bad.desktop"))
+            let .Some(done3) = dl_recv(replies) else { assert false; return }
+            assert done3.host == host
+            assert done3.error == .Some("Could not launch bad")
+            assert dl_no_reply(replies)
+            std.sync.Sink.close(job_sink)
+            std.tasks.Task.join_ok(move worker)
+            assert dl_no_reply(replies)
+            dl_finish(move jobs, move job_sink, move replies, move reply_sink)
+        }
+    }
+}
+
+test "desktop_loop shuts down cleanly at idle when the channel closes" {
+    let jobs: std.sync.Channel<DesktopJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<DesktopJob> = jobs.sink()
+    let replies: std.sync.Channel<DesktopDone> = std.sync.Channel.unbounded()
+    let reply_sink: std.sync.Sink<DesktopDone> = replies.sink()
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { desktop_loop(jobs, reply_sink) }
+            std.sync.Sink.close(job_sink)
+            std.tasks.Task.join_ok(move worker)
+            assert dl_no_reply(replies)
+            dl_finish(move jobs, move job_sink, move replies, move reply_sink)
+        }
+    }
+}
+
+test "desktop_loop skips a queued job already closed at shutdown" {
+    let .Some(host) = dl_host("apps") else { assert false; return }
+    let jobs: std.sync.Channel<DesktopJob> = std.sync.Channel.unbounded()
+    let job_sink: std.sync.Sink<DesktopJob> = jobs.sink()
+    let replies: std.sync.Channel<DesktopDone> = std.sync.Channel.unbounded()
+    let reply_sink: std.sync.Sink<DesktopDone> = replies.sink()
+    let _queued: std.Result<(), std.sync.SendError<DesktopJob>> = job_sink.send(dl_job(host, "/r/org.example.Editor.desktop", "org.example.Editor.desktop"))
+    std.sync.Sink.close(job_sink)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { desktop_loop(jobs, reply_sink) }
+            std.tasks.Task.join_ok(move worker)
+            assert dl_no_reply(replies)
+            dl_finish(move jobs, move job_sink, move replies, move reply_sink)
+        }
+    }
+}
