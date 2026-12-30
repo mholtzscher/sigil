@@ -383,3 +383,120 @@ fn blood_driver_clipboard_scenarios() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+fn cs(op: &str, value: u64) -> Value {
+    if value == 0 {
+        serde_json::json!({ "op": op })
+    } else {
+        serde_json::json!({ "op": op, "value": value })
+    }
+}
+
+const INTERVAL_NS: u64 = 250_000_000;
+
+// Capture-watcher blocks over the real Panel watcher on the fake
+// pasteboard copy writes share. Each generated block carries the
+// steps and expected queued/absent outcome per step: disabled
+// (watch 0/2/3, fresh change, sample, re-enable, immediate prime,
+// next fresh change), enabled (fresh change, same-enabled watch,
+// pre-beat split, remaining time, duplicate), or own (copy
+// observed at revision 77, change 77, sample, next fresh change).
+// External revisions increase monotonically from 78; the upfront
+// prime at revision 5 and own-write sample run before any of them,
+// so the own-write suppression is isolated from the baseline.
+#[tear_pbt::test]
+fn blood_driver_clipboard_watcher_scenarios() {
+    property(
+        gens::vec(
+            gens::tuple((gens::usize_range(0..=2usize), gens::usize_range(0..=2usize))),
+            1..=6usize,
+        ),
+        |_cx, blocks| {
+            let mut steps: Vec<Value> = vec![
+                cs("watch", 1),
+                cs("change", 5),
+                cs("sample", 0),
+                cs("copy", 0),
+                cs("change", 77),
+                cs("sample", INTERVAL_NS),
+            ];
+            let mut want: Vec<String> = ["", "", "none", "copied", "", "none"]
+                .map(String::from)
+                .into();
+            let mut fresh: u64 = 78;
+            for (kind, param) in &blocks {
+                match kind {
+                    0 => {
+                        let (gap, next) = (fresh, fresh + 1);
+                        fresh += 2;
+                        steps.extend([
+                            cs("watch", [0, 2, 3][*param]),
+                            cs("change", gap),
+                            cs("sample", INTERVAL_NS),
+                            cs("watch", 1),
+                            cs("sample", 0),
+                            cs("change", next),
+                            cs("sample", INTERVAL_NS),
+                        ]);
+                        want.extend(
+                            ["", "", "none", "", "none", "", &format!("changed:{next}")]
+                                .map(String::from),
+                        );
+                    }
+                    1 => {
+                        let split = [0, 1, INTERVAL_NS - 1][*param];
+                        let rev = fresh;
+                        fresh += 1;
+                        steps.extend([
+                            cs("change", rev),
+                            cs("watch", 1),
+                            cs("sample", split),
+                            cs("sample", INTERVAL_NS - split),
+                            cs("sample", INTERVAL_NS),
+                        ]);
+                        want.extend(
+                            ["", "", "none", &format!("changed:{rev}"), "none"].map(String::from),
+                        );
+                    }
+                    _ => {
+                        let rev = fresh;
+                        fresh += 1;
+                        steps.extend([
+                            cs("copy", 0),
+                            cs("change", 77),
+                            cs("sample", INTERVAL_NS),
+                            cs("change", rev),
+                            cs("sample", INTERVAL_NS),
+                        ]);
+                        want.extend(
+                            ["copied", "", "none", "", &format!("changed:{rev}")].map(String::from),
+                        );
+                    }
+                }
+            }
+            let mut d = Driver::open().expect("open driver");
+            let out: ClipboardOut = d
+                .request(serde_json::json!({
+                    "event": "clipboard",
+                    "now_ns": 0,
+                    "clipboard_steps": steps,
+                }))
+                .expect("clipboard request");
+            assert_eq!(out.error, None);
+            assert_eq!(out.steps.len(), want.len());
+            for (i, (got, want)) in out.steps.iter().zip(&want).enumerate() {
+                assert_eq!(&got.outcome, want, "step {i}");
+                assert!(
+                    got.revision == 0 || got.revision == 77,
+                    "step {i} own revision"
+                );
+                if want == "copied" {
+                    assert_eq!(got.revision, 77, "step {i} own revision after copy");
+                }
+            }
+        },
+    )
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
