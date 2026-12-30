@@ -1,0 +1,146 @@
+namespace sigil
+
+// Frozen scoped tests for toast: OverlayHud spec shape, pure
+// bottom-center placement over full frames, draw-time streamer
+// masking and click-through on a real Scene at 390x50, and the
+// single-Panel.hud lifetimes (1.3s visible / 1.5s hidden) with
+// replacement and show-clearing. No desktop, window server,
+// network or real time is touched.
+
+priv fn tt_draw(s: Panel, mut v: ui.View<Msg>) {
+    draw_toast(s, mut v)
+}
+
+priv fn tt_card() -> ui.Id {
+    ui.key("toast-card")
+}
+
+priv fn tt_message() -> ui.Id {
+    tt_card().child("message")
+}
+
+priv fn tt_open(move s: Panel) -> (ui.Scene<Msg>, Panel, ui.FakeShell) {
+    let w: ui.Scene<Msg> = ui.Scene.open<Msg>(64u64, 390.0, 50.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, tt_draw)
+    (move w, move s, move sh)
+}
+
+priv fn tt_redraw(mut w: ui.Scene<Msg>, s: Panel, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, tt_draw)
+}
+
+priv fn tt_click(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, id: ui.Id) {
+    let rect: ui.Rect = must_rect(w, id)
+    w.input_with(mut s, ui.Input.Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, tt_draw, on_msg_live)
+    w.input_with(mut s, ui.Input.Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, tt_draw, on_msg_live)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, tt_draw)
+}
+
+test "toast spec is a hidden click-through hud at 390x50 until placed" {
+    let hidden: bool = match toast_window_spec(false).kind {
+        .OverlayHud { size, ignores_mouse, visible, .. } => size.w == 390.0 && size.h == 50.0 && ignores_mouse && !visible
+        _ => false
+    }
+    assert hidden
+    let placed: bool = match toast_window_spec(true).kind {
+        .OverlayHud { size, ignores_mouse, visible, .. } => size.w == 390.0 && size.h == 50.0 && ignores_mouse && visible
+        _ => false
+    }
+    assert placed
+}
+
+test "toast origin centers on the full frame 42pt above the bottom" {
+    let (x, y) = toast_origin(ui.Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 })
+    assert x == 765.0
+    assert y == 988.0
+    let (nx, ny) = toast_origin(ui.Rect { x: -2560.0, y: -1080.0, w: 2560.0, h: 1080.0 })
+    assert nx == -1475.0
+    assert ny == -92.0
+}
+
+test "toast draws the full card only while hud is armed and ignores clicks" {
+    let s: Panel = Panel.new()
+    let (w, s, sh) = tt_open(s)
+    assert w.rect_of(tt_card()).is_none()
+    feedback(mut s, "Saved", false, 0u64)
+    tt_redraw(mut w, s, mut sh)
+    let card: ui.Rect = must_rect(w, tt_card())
+    assert card.w == 390.0
+    assert card.h == 50.0
+    let _ = must_rect(w, tt_message())
+    tt_click(mut w, mut s, mut sh, tt_card())
+    assert s.pending_activation.is_none()
+    assert s.launcher.visible() == false
+    assert s.hud.is_some()
+}
+
+test "toast draw masks sensitive text while streamer mode is on" {
+    let s: Panel = Panel.new()
+    hud_sensitive(mut s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "Script finished", 0u64)
+    let (w, s, sh) = tt_open(s)
+    let plain: ui.Rect = must_rect(w, tt_message())
+    match s.hud {
+        .Some(hud) => {
+            assert hud_display(s, hud) == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+        .None => assert false
+    }
+    s.streamer = true
+    tt_redraw(mut w, s, mut sh)
+    let masked: ui.Rect = must_rect(w, tt_message())
+    assert masked.w < plain.w
+    match s.hud {
+        .Some(hud) => assert hud_display(s, hud) == "Script finished"
+        .None => assert false
+    }
+}
+
+test "hud lifetime is 1.3s visible and 1.5s hidden for both feedback kinds" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    assert s.launcher.visible()
+    feedback(mut s, "Copied", true, 0u64)
+    assert expire_hud(mut s, 1299999999u64) == false
+    assert s.launcher.visible()
+    assert expire_hud(mut s, 1300000000u64)
+    assert s.launcher.visible() == false
+    assert s.hud.is_none()
+
+    let s: Panel = Panel.new()
+    assert s.launcher.visible() == false
+    feedback(mut s, "Saved", false, 0u64)
+    assert expire_hud(mut s, 1499999999u64) == false
+    assert expire_hud(mut s, 1500000000u64)
+    assert s.hud.is_none()
+    assert s.launcher.visible() == false
+
+    let s: Panel = Panel.new()
+    hud_sensitive(mut s, "secret", "Script finished", 0u64)
+    assert expire_hud(mut s, 1499999999u64) == false
+    assert expire_hud(mut s, 1500000000u64)
+    assert s.hud.is_none()
+}
+
+test "re-arming hud replaces the message and resets its timer, show clears it" {
+    let s: Panel = Panel.new()
+    feedback(mut s, "First", false, 0u64)
+    feedback(mut s, "Second", false, 1400000000u64)
+    match s.hud {
+        .Some(hud) => assert hud.message == "Second"
+        .None => assert false
+    }
+    assert expire_hud(mut s, 1500000000u64) == false
+    assert expire_hud(mut s, 2899999999u64) == false
+    assert expire_hud(mut s, 2900000000u64)
+    assert s.hud.is_none()
+
+    let s: Panel = Panel.new()
+    feedback(mut s, "Saved", false, 0u64)
+    handle(mut s, .Open)
+    assert s.launcher.visible()
+    assert s.hud.is_none()
+    assert expire_hud(mut s, 1500000000u64) == false
+}
