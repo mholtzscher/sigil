@@ -1,80 +1,24 @@
 namespace sigil_https
 
-// A Transport layer that records the one request it was given and
-// replies with a preset raw result, so provider tests fake only the
-// transport. The real-FI tests below use only inputs the native
-// transport refuses before any I/O (non-HTTPS, invalid auth, auth
-// with redirects, empty JSON payload): no valid outbound attempt.
-
-@derive(Eq)
-priv struct Seen {
-    pub calls: u64 = 0
-    pub method: u32 = 0
-    pub url: Vec<u8> = []
-    pub user_agent: Vec<u8> = []
-    pub auth_name: Vec<u8> = []
-    pub auth_value: Vec<u8> = []
-    pub payload: Vec<u8> = []
-    pub timeout_secs: u64 = 0
-    pub redirects: u32 = 0
-    pub body_limit: u64 = 0
-    pub code: i32 = 0
-    pub status: u32 = 200
-    pub rate: u32 = 0
-    pub reply_body: Vec<u8> = []
-}
-
-priv fn copy_bytes(xs: [u8]) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(xs.len())
-    for i in 0..xs.len() {
-        out.push(xs[i])
-    }
-    out
-}
-
-priv layer FakeTransport(move box: std.sync.Shared<std.sync.Mutex<Seen>>): Transport {
-    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> Raw {
-        std.sync.Shared.with_mutex<Seen, Raw>(box, |mut s: Seen| {
-            s.calls += 1
-            s.method = method
-            s.url = copy_bytes(url)
-            s.user_agent = copy_bytes(user_agent)
-            s.auth_name = copy_bytes(auth_name)
-            s.auth_value = copy_bytes(auth_value)
-            s.payload = copy_bytes(payload)
-            s.timeout_secs = timeout_secs
-            s.redirects = redirects
-            s.body_limit = body_limit
-            Raw { code: s.code, status: s.status, rate: s.rate, body: s.reply_body.clone() }
-        })
-    }
-}
-
-priv fn fake_box() -> std.sync.Shared<std.sync.Mutex<Seen>> {
-    std.sync.Shared.new_mutex<Seen>(Seen { calls: 0 })
-}
-
-priv fn set_reply(box: std.sync.Shared<std.sync.Mutex<Seen>>, code: i32, status: u32, rate: u32, move body: Vec<u8>) {
-    std.sync.Shared.with_mutex<Seen, ()>(box, |mut s: Seen| {
-        s.code = code
-        s.status = status
-        s.rate = rate
-        s.reply_body = body
-    })
-}
+// The recording fake comes from sigil_https_testing (test_deps
+// only): it records the one request it was given and replies with a
+// preset raw result, so these tests fake only the transport. The
+// native tests below use only inputs the native transport refuses
+// before any I/O (non-HTTPS, invalid auth, auth with redirects,
+// empty JSON payload): no valid outbound attempt.
 
 test "get sends one bodiless request and returns status, rate and body" {
-    let box = fake_box()
+    let box = sigil_https_testing.fake_box()
     let layer_box = box.share()
-    provide { FakeTransport(move layer_box) } {
-        set_reply(box, 0, 200, 3, std.bytes.of_str("ok"))
+    provide { sigil_https_testing.FakeTransport(move layer_box) } {
+        sigil_https_testing.set_reply(box, 0, 200, 3, std.bytes.of_str("ok"))
         let r = get("https://api.github.com/graphql", "sigil/9.9.9", .None, 10, 0, 1024)
         assert r == .Ok(Response { status: 200, rate: 3, body: std.bytes.of_str("ok") })
         if r is .Ok(resp) {
             assert resp.retry_after()
             assert resp.quota_exhausted()
         }
-        let s = snapshot(box)
+        let s = sigil_https_testing.snapshot(box)
         assert s.calls == 1
         assert s.method == 0
         assert s.url == std.bytes.of_str("https://api.github.com/graphql")
@@ -90,13 +34,13 @@ test "get sends one bodiless request and returns status, rate and body" {
 }
 
 test "get_text sends one unauthenticated bodiless request with no redirects" {
-    let box = fake_box()
+    let box = sigil_https_testing.fake_box()
     let layer_box = box.share()
-    provide { FakeTransport(move layer_box) } {
-        set_reply(box, 0, 200, 0, std.bytes.of_str("ssh-ed25519 AAAA\n"))
+    provide { sigil_https_testing.FakeTransport(move layer_box) } {
+        sigil_https_testing.set_reply(box, 0, 200, 0, std.bytes.of_str("ssh-ed25519 AAAA\n"))
         let r = get_text("https://github.com/octocat.keys", "sigil/9.9.9", 10, 1024)
         assert r == .Ok(Response { status: 200, rate: 0, body: std.bytes.of_str("ssh-ed25519 AAAA\n") })
-        let s = snapshot(box)
+        let s = sigil_https_testing.snapshot(box)
         assert s.calls == 1
         assert s.method == 2
         assert s.url == std.bytes.of_str("https://github.com/octocat.keys")
@@ -108,24 +52,20 @@ test "get_text sends one unauthenticated bodiless request with no redirects" {
         assert s.redirects == 0
         assert s.body_limit == 1024
         assert get_text("https://github.com/octocat.keys", "sigil/9.9.9", 10, MAX_BODY + 1) == .Err(.InvalidRequest)
-        assert snapshot(box).calls == 1
+        assert sigil_https_testing.snapshot(box).calls == 1
     }
     std.sync.Shared.release_mutex(move box)
 }
 
-priv fn snapshot(box: std.sync.Shared<std.sync.Mutex<Seen>>) -> Seen {
-    std.sync.Shared.with_mutex<Seen, Seen>(box, |mut s: Seen| s.clone())
-}
-
 test "post_json sends the payload and the sensitive auth header once" {
-    let box = fake_box()
+    let box = sigil_https_testing.fake_box()
     let layer_box = box.share()
-    provide { FakeTransport(move layer_box) } {
-        set_reply(box, 0, 201, 0, std.bytes.of_str("{}"))
+    provide { sigil_https_testing.FakeTransport(move layer_box) } {
+        sigil_https_testing.set_reply(box, 0, 201, 0, std.bytes.of_str("{}"))
         let auth = Auth { name: "Authorization", value: std.Redacted.new("bearer test-token") }
         let r = post_json("https://api.github.com/graphql", "sigil/9.9.9", .Some(auth), "{\"query\":\"x\"}", 10, 0, 1024)
         assert r == .Ok(Response { status: 201, rate: 0, body: std.bytes.of_str("{}") })
-        let s = snapshot(box)
+        let s = sigil_https_testing.snapshot(box)
         assert s.calls == 1
         assert s.method == 1
         assert s.payload == std.bytes.of_str("{\"query\":\"x\"}")
@@ -136,35 +76,35 @@ test "post_json sends the payload and the sensitive auth header once" {
 }
 
 test "native codes map to typed errors preserving status and rate" {
-    let box = fake_box()
+    let box = sigil_https_testing.fake_box()
     let layer_box = box.share()
-    provide { FakeTransport(move layer_box) } {
-        set_reply(box, 4, 503, 1, [])
+    provide { sigil_https_testing.FakeTransport(move layer_box) } {
+        sigil_https_testing.set_reply(box, 4, 503, 1, [])
         assert get("https://example.com/", "sigil/9.9.9", .None, 10, 0, 64) == .Err(.Oversize { status: 503, rate: 1 })
-        set_reply(box, 3, 503, 2, [])
+        sigil_https_testing.set_reply(box, 3, 503, 2, [])
         assert get("https://example.com/", "sigil/9.9.9", .None, 10, 0, 64) == .Err(.Transport { status: 503, rate: 2 })
-        set_reply(box, 3, 0, 0, [])
+        sigil_https_testing.set_reply(box, 3, 0, 0, [])
         assert get("https://example.com/", "sigil/9.9.9", .None, 10, 0, 64) == .Err(.Transport { status: 0, rate: 0 })
-        set_reply(box, 2, 0, 0, [])
+        sigil_https_testing.set_reply(box, 2, 0, 0, [])
         assert get("https://example.com/", "sigil/9.9.9", .None, 10, 0, 64) == .Err(.InvalidAuth)
-        set_reply(box, 1, 0, 0, [])
+        sigil_https_testing.set_reply(box, 1, 0, 0, [])
         assert get("https://example.com/", "sigil/9.9.9", .None, 10, 0, 64) == .Err(.InvalidRequest)
-        set_reply(box, 99, 200, 3, [])
+        sigil_https_testing.set_reply(box, 99, 200, 3, [])
         assert get("https://example.com/", "sigil/9.9.9", .None, 10, 0, 64) == .Err(.Transport { status: 200, rate: 3 })
-        assert snapshot(box).calls == 6
+        assert sigil_https_testing.snapshot(box).calls == 6
     }
     std.sync.Shared.release_mutex(move box)
 }
 
 test "a body limit over 25 MiB is refused before any transport call" {
-    let box = fake_box()
+    let box = sigil_https_testing.fake_box()
     let layer_box = box.share()
-    provide { FakeTransport(move layer_box) } {
-        set_reply(box, 0, 200, 0, std.bytes.of_str("ok"))
+    provide { sigil_https_testing.FakeTransport(move layer_box) } {
+        sigil_https_testing.set_reply(box, 0, 200, 0, std.bytes.of_str("ok"))
         assert get("https://example.com/", "sigil/9.9.9", .None, 10, 0, MAX_BODY + 1) == .Err(.InvalidRequest)
-        assert snapshot(box).calls == 0
+        assert sigil_https_testing.snapshot(box).calls == 0
         assert get("https://example.com/", "sigil/9.9.9", .None, 10, 0, MAX_BODY) == .Ok(Response { status: 200, rate: 0, body: std.bytes.of_str("ok") })
-        let s = snapshot(box)
+        let s = sigil_https_testing.snapshot(box)
         assert s.calls == 1
         assert s.body_limit == MAX_BODY
     }
@@ -199,13 +139,13 @@ test "native transport refuses auth with redirects and an empty JSON payload bef
 }
 
 test "favicon_get hard mode sends method 3 with fixed agent and ms timeout" {
-    let box = fake_box()
+    let box = sigil_https_testing.fake_box()
     let layer_box = box.share()
-    provide { FakeTransport(move layer_box) } {
-        set_reply(box, 0, 200, 0, std.bytes.of_str("ICON"))
+    provide { sigil_https_testing.FakeTransport(move layer_box) } {
+        sigil_https_testing.set_reply(box, 0, 200, 0, std.bytes.of_str("ICON"))
         let r = favicon_get("https://example.com/favicon.ico", false, 2500)
         assert r == .Ok(Response { status: 200, rate: 0, body: std.bytes.of_str("ICON") })
-        let s = snapshot(box)
+        let s = sigil_https_testing.snapshot(box)
         assert s.calls == 1
         assert s.method == 3
         assert s.url == std.bytes.of_str("https://example.com/favicon.ico")
@@ -221,12 +161,12 @@ test "favicon_get hard mode sends method 3 with fixed agent and ms timeout" {
 }
 
 test "favicon_get prefix mode sends method 4 and oversize maps with status" {
-    let box = fake_box()
+    let box = sigil_https_testing.fake_box()
     let layer_box = box.share()
-    provide { FakeTransport(move layer_box) } {
-        set_reply(box, 4, 200, 0, [])
+    provide { sigil_https_testing.FakeTransport(move layer_box) } {
+        sigil_https_testing.set_reply(box, 4, 200, 0, [])
         assert favicon_get("https://example.com/", true, 5000) == .Err(.Oversize { status: 200, rate: 0 })
-        let s = snapshot(box)
+        let s = sigil_https_testing.snapshot(box)
         assert s.calls == 1
         assert s.method == 4
         assert s.timeout_secs == 5000
@@ -258,8 +198,8 @@ priv layer FakeUpdateTransport(move box: std.sync.Shared<std.sync.Mutex<UpdateSe
         let _seen_url = url
         std.sync.Shared.with_mutex<UpdateSeen, FeedRaw>(box, |mut s: UpdateSeen| {
             s.feed_calls += 1
-            s.etag_in = copy_bytes(etag)
-            s.user_agent = copy_bytes(user_agent)
+            s.etag_in = etag.to_vec()
+            s.user_agent = user_agent.to_vec()
             FeedRaw { raw: Raw { code: s.feed_code, status: s.feed_status, rate: s.feed_rate, body: s.feed_body.clone() }, etag: s.feed_etag.clone() }
         })
     }
@@ -267,7 +207,7 @@ priv layer FakeUpdateTransport(move box: std.sync.Shared<std.sync.Mutex<UpdateSe
         let _seen_url = url
         std.sync.Shared.with_mutex<UpdateSeen, Raw>(box, |mut s: UpdateSeen| {
             s.download_calls += 1
-            s.user_agent = copy_bytes(user_agent)
+            s.user_agent = user_agent.to_vec()
             s.expected_size = expected_size
             Raw { code: s.dl_code, status: s.dl_status, rate: s.dl_rate, body: s.dl_body.clone() }
         })
