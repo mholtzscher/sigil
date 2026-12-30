@@ -1,0 +1,403 @@
+namespace sigil
+
+// ScriptRuntime boundaries over hand-built ScriptFiles and
+// fake channels only: nothing is spawned, scanned, or read.
+// Guarantees: job ids are nonzero and monotonic, outstanding
+// identities are capped with a manual slot reserved, a full or
+// closed sink returns the prepared manual untouched and never
+// wedges a scan or an inline timer, refresh rereads are
+// deduplicated by exact pair, and every terminal completion
+// releases its slot exactly once while only host- and
+// revision-exact effects are accepted.
+
+priv fn srt_foreign_host() -> sigil_core.launcher.Host {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let manifest: sigil_core.launcher.Manifest = sigil_scripts.manifest()
+    match sigil_core.launcher.Registry.begin_start(mut reg, manifest, true) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    match sigil_core.launcher.Registry.replace(mut reg, manifest, true) {
+        .Ok(.Some(h)) => h,
+        _ => {
+            assert false
+            sched_host()
+        }
+    }
+}
+
+priv fn srt_manual(script: ScriptFile, revision: u64, args: Vec<str>) -> ScriptManual {
+    ScriptManual { revision: revision, script: script.clone(), args: args.clone() }
+}
+
+priv fn srt_completion(host: sigil_core.launcher.Host, id: u64, revision: u64, path: str, target: ScriptTarget, result: sigil_scripts.ScriptResult, change: ScriptChange) -> ScriptJobCompletion {
+    ScriptJobCompletion { host: host.clone(), id: id, revision: revision, path: path.clone(), target: target, result: result.clone(), change: change.clone() }
+}
+
+priv fn srt_release_jobs(move jobs: std.sync.Channel<ScriptJob>, move sink: std.sync.Sink<ScriptJob>) {
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move jobs)
+}
+
+priv fn srt_release_reqs(move reqs: std.sync.Channel<ScriptLaneRequest>, move sink: std.sync.Sink<ScriptLaneRequest>) {
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move reqs)
+}
+
+test "script runtime admits monotonic ids and returns manual on full sink" {
+    let script: ScriptFile = sched_script("/scripts/a", "# @sigil.title A\necho a\n", 1u8, 10u64)
+    let rt = ScriptRuntime.new(sched_host())
+    assert rt.session.catalog.apply([script.clone()], 1000u64)
+    let .Some(rev) = rt.session.catalog.revision_at(script.path) else { assert false }
+    let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.new(2u64)
+    let sink: std.sync.Sink<ScriptJob> = jobs.sink()
+    match rt.admit_manual(sink, srt_manual(script, rev, ["s1"]), .Hud) {
+        .Ok(id) => assert id == 1u64,
+        .Err(_) => assert false,
+    }
+    match rt.admit_manual(sink, srt_manual(script, rev, ["s2"]), .View(4u64)) {
+        .Ok(id) => assert id == 2u64,
+        .Err(_) => assert false,
+    }
+    match rt.admit_manual(sink, srt_manual(script, rev, ["s3"]), .Hud) {
+        .Ok(_) => assert false,
+        .Err(back) => {
+            assert back.args == ["s3"]
+            dispose_script_manual(move back)
+        }
+    }
+    srt_release_jobs(move jobs, move sink)
+}
+
+test "script runtime cap releases exactly once on duplicate completion" {
+    let script: ScriptFile = sched_script("/scripts/a", "# @sigil.title A\necho a\n", 1u8, 10u64)
+    let rt = ScriptRuntime.new(sched_host())
+    assert rt.session.catalog.apply([script.clone()], 1000u64)
+    let .Some(rev) = rt.session.catalog.revision_at(script.path) else { assert false }
+    let host: sigil_core.launcher.Host = rt.host()
+    let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<ScriptJob> = jobs.sink()
+    for _ in 0..8u64 {
+        match rt.admit_manual(sink, srt_manual(script, rev, []), .Hud) {
+            .Ok(_) => {}
+            .Err(_) => assert false,
+        }
+    }
+    match rt.admit_manual(sink, srt_manual(script, rev, ["over"]), .Hud) {
+        .Ok(_) => assert false,
+        .Err(back) => dispose_script_manual(move back),
+    }
+    let done: ScriptJobCompletion = srt_completion(host, 1u64, rev, script.path, .Hud, .Hud(.None), .Unchanged)
+    match rt.apply_event(.Completed(done.clone()), 2000u64) {
+        .Finished { id: 1u64, .. } => {}
+        _ => assert false,
+    }
+    match rt.apply_event(.Completed(done), 2001u64) {
+        .Ignored => {}
+        _ => assert false,
+    }
+    match rt.admit_manual(sink, srt_manual(script, rev, ["again"]), .Hud) {
+        .Ok(id) => assert id == 9u64,
+        .Err(_) => assert false,
+    }
+    match rt.admit_manual(sink, srt_manual(script, rev, ["over2"]), .Hud) {
+        .Ok(_) => assert false,
+        .Err(back) => dispose_script_manual(move back),
+    }
+    srt_release_jobs(move jobs, move sink)
+}
+
+test "script runtime gates foreign host and accepts reordered completions" {
+    let script: ScriptFile = sched_script("/scripts/a", "# @sigil.title A\necho a\n", 1u8, 10u64)
+    let rt = ScriptRuntime.new(sched_host())
+    assert rt.session.catalog.apply([script.clone()], 1000u64)
+    let .Some(rev) = rt.session.catalog.revision_at(script.path) else { assert false }
+    let host: sigil_core.launcher.Host = rt.host()
+    let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<ScriptJob> = jobs.sink()
+    match rt.admit_manual(sink, srt_manual(script, rev, []), .Hud) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    match rt.admit_manual(sink, srt_manual(script, rev, []), .Hud) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    let foreign: ScriptJobCompletion = srt_completion(srt_foreign_host(), 1u64, rev, script.path, .Hud, .Hud(.None), .Unchanged)
+    match rt.apply_event(.Completed(foreign), 2000u64) {
+        .Ignored => {}
+        _ => assert false,
+    }
+    match rt.apply_event(.Completed(srt_completion(host, 2u64, rev, script.path, .Hud, .Hud(.None), .Unchanged)), 2001u64) {
+        .Finished { id: 2u64, .. } => {}
+        _ => assert false,
+    }
+    match rt.apply_event(.Completed(srt_completion(host, 1u64, rev, script.path, .Hud, .Hud(.None), .Unchanged)), 2002u64) {
+        .Finished { id: 1u64, .. } => {}
+        _ => assert false,
+    }
+    srt_release_jobs(move jobs, move sink)
+}
+
+test "script runtime replacement during run rejects stale effects but releases slot" {
+    let script: ScriptFile = sched_script("/scripts/a", "# @sigil.title A\necho one\n", 1u8, 10u64)
+    let rt = ScriptRuntime.new(sched_host())
+    assert rt.session.catalog.apply([script.clone()], 1000u64)
+    let .Some(rev) = rt.session.catalog.revision_at(script.path) else { assert false }
+    let host: sigil_core.launcher.Host = rt.host()
+    let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<ScriptJob> = jobs.sink()
+    match rt.admit_manual(sink, srt_manual(script, rev, []), .View(3u64)) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    match rt.apply_event(.Progress { host: host.clone(), id: 1u64, frame: 3u64, text: "live" }, 1500u64) {
+        .Progress { frame: 3u64, text } => assert text == "live",
+        _ => assert false,
+    }
+    match rt.apply_event(.Progress { host: host.clone(), id: 1u64, frame: 9u64, text: "wrong" }, 1501u64) {
+        .Ignored => {}
+        _ => assert false,
+    }
+    let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+    let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+    let fresh: ScriptFile = sched_script("/scripts/a", "# @sigil.title A\necho two\n", 2u8, 10u64)
+    match rt.apply_event(.Replacement { host: host.clone(), path: script.path.clone(), revision: rev, script: .Some(fresh.clone()) }, 1599u64) {
+        .Ignored => {}
+        _ => assert false,
+    }
+    assert rt.request_refresh(req_sink, script.path, rev)
+    match rt.apply_event(.Replacement { host: host.clone(), path: script.path.clone(), revision: rev, script: .Some(fresh) }, 1600u64) {
+        .CatalogChanged => {}
+        _ => assert false,
+    }
+    match rt.apply_event(.Progress { host: host.clone(), id: 1u64, frame: 3u64, text: "stale" }, 1601u64) {
+        .Ignored => {}
+        _ => assert false,
+    }
+    assert rt.admit_manual(sink, srt_manual(script, rev, []), .Hud).is_err()
+    match rt.apply_event(.Completed(srt_completion(host, 1u64, rev, script.path, .View(3u64), .Hud(.None), .Missing)), 1700u64) {
+        .Ignored => {}
+        _ => assert false,
+    }
+    assert !rt.active()
+    let .Some(rev2) = rt.session.catalog.revision_at(script.path) else { assert false }
+    assert rev2 != rev
+    let .Some(current) = rt.session.catalog.find(script.path) else { assert false }
+    match rt.admit_manual(sink, srt_manual(current.script.clone(), rev2, []), .Hud) {
+        .Ok(id) => assert id == 2u64,
+        .Err(_) => assert false,
+    }
+    srt_release_jobs(move jobs, move sink)
+    srt_release_reqs(move reqs, move req_sink)
+}
+
+test "script runtime scan full rolls back and refresh dedupes by pair" {
+    let script: ScriptFile = sched_script("/scripts/a", "# @sigil.title A\necho a\n", 1u8, 10u64)
+    let rt = ScriptRuntime.new(sched_host())
+    let host: sigil_core.launcher.Host = rt.host()
+    let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.new(1u64)
+    let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+    let fill: Result<(), std.sync.SendError<ScriptLaneRequest>> = req_sink.try_send(.Scan { host: host.clone(), dirs: [] })
+    assert fill.is_ok()
+    assert rt.start_scan_request(req_sink, ["/scripts"], 1000u64) == false
+    assert rt.session.scanning == false
+    let dropped: Vec<ScriptLaneRequest> = std.sync.Channel.into_vec(reqs)
+    assert dropped.len() == 1u64
+    std.sync.Sink.release(move req_sink)
+    let reqs2: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+    let req_sink2: std.sync.Sink<ScriptLaneRequest> = reqs2.sink()
+    assert rt.start_scan_request(req_sink2, ["/scripts"], 1000u64)
+    assert rt.start_scan_request(req_sink2, ["/scripts"], 2000u64) == false
+    match rt.apply_event(.Scan { host: host.clone(), scripts: [script.clone()] }, 3000u64) {
+        .CatalogChanged => {}
+        _ => assert false,
+    }
+    match rt.apply_event(.Scan { host: host.clone(), scripts: [script.clone()] }, 3001u64) {
+        .Ignored => {}
+        _ => assert false,
+    }
+    let .Some(rev) = rt.session.catalog.revision_at(script.path) else { assert false }
+    assert rt.request_refresh(req_sink2, script.path, rev)
+    assert rt.request_refresh(req_sink2, script.path, rev) == false
+    let fresh: ScriptFile = sched_script("/scripts/a", "# @sigil.title A\necho b\n", 2u8, 10u64)
+    match rt.apply_event(.Replacement { host: host.clone(), path: script.path.clone(), revision: rev, script: .Some(fresh) }, 4000u64) {
+        .CatalogChanged => {}
+        _ => assert false,
+    }
+    assert rt.request_refresh(req_sink2, script.path, rev) == false
+    let .Some(rev2) = rt.session.catalog.revision_at(script.path) else { assert false }
+    assert rev2 != rev
+    assert rt.request_refresh(req_sink2, script.path, rev2)
+    srt_release_reqs(move reqs2, move req_sink2)
+}
+
+test "script runtime auto claim rolls back on closed sink and reserves manual slot" {
+    let text: str = sched_inline_text("10s")
+    let script: ScriptFile = sched_script("/scripts/i", text, 1u8, 10u64)
+    let rt = ScriptRuntime.new(sched_host())
+    assert rt.session.catalog.apply([script.clone()], 1000u64)
+    let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<ScriptJob> = jobs.sink()
+    std.sync.Sink.close(sink)
+    assert rt.admit_due_auto(sink, 1000u64).is_none()
+    assert rt.session.due() == .Some(1000u64)
+    let jobs2: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+    let sink2: std.sync.Sink<ScriptJob> = jobs2.sink()
+    match rt.admit_due_auto(sink2, 1000u64) {
+        .Some(id) => assert id == 1u64,
+        .None => assert false,
+    }
+    assert rt.session.due() == .None
+    assert rt.active()
+    let .Some(rev) = rt.session.catalog.revision_at(script.path) else { assert false }
+    for _ in 0..6u64 {
+        match rt.admit_manual(sink2, srt_manual(script, rev, []), .Hud) {
+            .Ok(_) => {}
+            .Err(_) => assert false,
+        }
+    }
+    assert rt.admit_due_auto(sink2, 2000u64).is_none()
+    assert rt.due() == .None
+    match rt.admit_manual(sink2, srt_manual(script, rev, []), .Hud) {
+        .Ok(id) => assert id == 8u64,
+        .Err(_) => assert false,
+    }
+    srt_release_jobs(move jobs, move sink)
+    srt_release_jobs(move jobs2, move sink2)
+}
+
+test "script runtime closed admissions return manual and profile unavailable retires exact host" {
+    let script: ScriptFile = sched_script("/scripts/a", "# @sigil.title A\necho a\n", 1u8, 10u64)
+    let rt = ScriptRuntime.new(sched_host())
+    assert rt.session.catalog.apply([script.clone()], 1000u64)
+    let .Some(rev) = rt.session.catalog.revision_at(script.path) else { assert false }
+    let host: sigil_core.launcher.Host = rt.host()
+    let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<ScriptJob> = jobs.sink()
+    std.sync.Sink.close(sink)
+    match rt.admit_manual(sink, srt_manual(script, rev, ["keep"]), .Hud) {
+        .Ok(_) => assert false,
+        .Err(back) => {
+            assert back.args == ["keep"]
+            dispose_script_manual(move back)
+        }
+    }
+    match rt.apply_event(.ProfileUnavailable(srt_foreign_host()), 6000u64) {
+        .Ignored => {}
+        _ => assert false,
+    }
+    match rt.apply_event(.ProfileUnavailable(host.clone()), 6001u64) {
+        .ProfileRetired => {}
+        _ => assert false,
+    }
+    assert !rt.active()
+    assert rt.due().is_none()
+    assert rt.apply_event(.ProfileUnavailable(host), 6002u64) is .Ignored
+    let jobs2: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+    let sink2: std.sync.Sink<ScriptJob> = jobs2.sink()
+    match rt.admit_manual(sink2, srt_manual(script, rev, ["keep2"]), .Hud) {
+        .Ok(_) => assert false,
+        .Err(back) => dispose_script_manual(move back),
+    }
+    let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+    let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+    assert rt.start_scan_request(req_sink, ["/scripts"], 5000u64) == false
+    srt_release_jobs(move jobs, move sink)
+    srt_release_jobs(move jobs2, move sink2)
+    srt_release_reqs(move reqs, move req_sink)
+}
+
+test "script runtime completion target mismatch does not consume the slot" {
+    let script: ScriptFile = sched_script("/scripts/a", "# @sigil.title A\necho a\n", 1u8, 10u64)
+    let rt = ScriptRuntime.new(sched_host())
+    assert rt.session.catalog.apply([script.clone()], 1000u64)
+    let .Some(rev) = rt.session.catalog.revision_at(script.path) else { assert false }
+    let host: sigil_core.launcher.Host = rt.host()
+    let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<ScriptJob> = jobs.sink()
+    match rt.admit_manual(sink, srt_manual(script, rev, []), .View(3u64)) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    match rt.apply_event(.Completed(srt_completion(host, 1u64, rev, script.path, .Hud, .Hud(.None), .Unchanged)), 2000u64) {
+        .Ignored => {}
+        _ => assert false,
+    }
+    assert rt.active()
+    match rt.apply_event(.Completed(srt_completion(host, 1u64, rev, script.path, .View(3u64), .Hud(.None), .Unchanged)), 2001u64) {
+        .Finished { id: 1u64, target: .View(3u64), catalog_changed: false, .. } => {}
+        _ => assert false,
+    }
+    assert !rt.active()
+    srt_release_jobs(move jobs, move sink)
+}
+
+test "script runtime changed completion applies replacement and reports catalog_changed" {
+    let script: ScriptFile = sched_script("/scripts/a", "# @sigil.title A\necho one\n", 1u8, 10u64)
+    let rt = ScriptRuntime.new(sched_host())
+    assert rt.session.catalog.apply([script.clone()], 1000u64)
+    let .Some(rev) = rt.session.catalog.revision_at(script.path) else { assert false }
+    let host: sigil_core.launcher.Host = rt.host()
+    let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<ScriptJob> = jobs.sink()
+    match rt.admit_manual(sink, srt_manual(script, rev, []), .Hud) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    let fresh: ScriptFile = sched_script("/scripts/a", "# @sigil.title A\necho two\n", 2u8, 10u64)
+    let changed: ScriptJobCompletion = srt_completion(host, 1u64, rev, script.path, .Hud, .Hud(.Some(sigil_core.launcher.Effect.Hud(sigil_scripts.CHANGED.clone()))), .Replacement(fresh))
+    match rt.apply_event(.Completed(changed.clone()), 2000u64) {
+        .Finished { id: 1u64, target: .Hud, catalog_changed: true, result: .Hud(.Some(sigil_core.launcher.Effect.Hud(text))) } => assert text == sigil_scripts.CHANGED,
+        _ => assert false,
+    }
+    let .Some(rev2) = rt.session.catalog.revision_at(script.path) else { assert false }
+    assert rev2 != rev
+    match rt.apply_event(.Completed(changed), 2001u64) {
+        .Ignored => {}
+        _ => assert false,
+    }
+    srt_release_jobs(move jobs, move sink)
+}
+
+test "script runtime missing change completion removes entry and reports catalog_changed" {
+    let script: ScriptFile = sched_script("/scripts/a", "# @sigil.title A\necho a\n", 1u8, 10u64)
+    let rt = ScriptRuntime.new(sched_host())
+    assert rt.session.catalog.apply([script.clone()], 1000u64)
+    let .Some(rev) = rt.session.catalog.revision_at(script.path) else { assert false }
+    let host: sigil_core.launcher.Host = rt.host()
+    let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<ScriptJob> = jobs.sink()
+    match rt.admit_manual(sink, srt_manual(script, rev, []), .Hud) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    match rt.apply_event(.Completed(srt_completion(host, 1u64, rev, script.path, .Hud, .Hud(.None), .Missing)), 2000u64) {
+        .Finished { id: 1u64, catalog_changed: true, .. } => {}
+        _ => assert false,
+    }
+    assert rt.session.catalog.revision_at(script.path) == .None
+    srt_release_jobs(move jobs, move sink)
+}
+
+test "script runtime inline stale change does not rearm the timer" {
+    let text: str = sched_inline_text("10s")
+    let script: ScriptFile = sched_script("/scripts/i", text, 1u8, 10u64)
+    let rt = ScriptRuntime.new(sched_host())
+    assert rt.session.catalog.apply([script.clone()], 1000u64)
+    let .Some(rev) = rt.session.catalog.revision_at(script.path) else { assert false }
+    let host: sigil_core.launcher.Host = rt.host()
+    let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<ScriptJob> = jobs.sink()
+    match rt.admit_due_auto(sink, 1000u64) {
+        .Some(_) => {}
+        .None => assert false,
+    }
+    let fresh: ScriptFile = sched_script("/scripts/i", sched_inline_text("10s"), 9u8, 10u64)
+    match rt.apply_event(.Completed(srt_completion(host, 1u64, rev, script.path, .Inline, .InlineSubtitle(sigil_scripts.CHANGED.clone()), .Replacement(fresh))), 2000u64) {
+        .Finished { id: 1u64, target: .Inline, catalog_changed: true, .. } => {}
+        _ => assert false,
+    }
+    assert rt.session.due() == .None
+    srt_release_jobs(move jobs, move sink)
+}
