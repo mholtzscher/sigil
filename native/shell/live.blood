@@ -58,7 +58,7 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     }
     sh.on_quit(Msg.Quit)
     // GitHub work and a pending portal candidate share the heartbeat.
-    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.message_expected > 0u64 || s.gif_fetch_in_flight() || s.gif_download_pending() || s.hud.is_some() || s.preview_pending.is_some() || !s.gif_media.inflight.is_empty() || github_running(s) || aws_running(s) || script_active(s) || s.calendar.pending() || s.calendar.prompt() is .Pending(_) || s.portal_busy() || s.browse_busy() || s.favicons.busy() {
+    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.message_expected > 0u64 || s.gif_fetch_in_flight() || s.gif_download_pending() || s.hud.is_some() || s.preview_pending.is_some() || !s.gif_media.inflight.is_empty() || github_running(s) || aws_running(s) || script_active(s) || s.calendar.pending() || s.calendar.prompt() is .Pending(_) || s.portal_busy() || s.browse_busy() || s.favicons.busy() || s.updates.busy() {
         sh.every("poll", std.time.millis(25i64), Msg.Poll)
     }
     match github_deadline(s) {
@@ -103,6 +103,10 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     }
     match script_due_at(s) {
         .Some(due) => sh.at("scripts", due, Msg.Poll)
+        .None => {}
+    }
+    match s.updates.deadline() {
+        .Some(due) => sh.at("updates", std.u64.saturating_mul(due, 1000000u64), Msg.Poll)
         .None => {}
     }
     if animate_attention(s) {
@@ -285,7 +289,7 @@ priv fn record_activation(a: sigil_core.launcher.Activation, streamer: bool) -> 
 }
 
 priv fn root_reserved(a: sigil_core.launcher.Activation, payload: str) -> bool {
-    a.origin.is_none() && a.hit.item.id.plugin == "sigil" && (payload == "\0sigil/quit" || payload == "\0sigil/login")
+    a.origin.is_none() && a.hit.item.id.plugin == "sigil" && (payload == "\0sigil/quit" || payload == "\0sigil/login" || payload == UPDATE_CHECK_PAYLOAD || payload == UPDATE_RESTART_PAYLOAD)
 }
 
 priv fn hide_host(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
@@ -570,7 +574,7 @@ priv fn live_browse_pending(mut s: Panel) -> bool needs { ui.desktop.Host, std.s
     drained
 }
 
-priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, PortalHost, BrowseHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, sigil_processes.Probe, sigil_quicklinks.Jiff, sigil_devtools.Chrono, ui.desktop.Host, sigil_https.Transport, Vault, sigil_host.KeychainStore, sigil_host.DigestNative, sigil_message.Age, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
+priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost, PortalHost, BrowseHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, sigil_processes.Probe, sigil_quicklinks.Jiff, sigil_devtools.Chrono, ui.desktop.Host, sigil_https.Transport, sigil_https.UpdateTransport, sigil_https.Native, Vault, sigil_host.KeychainStore, sigil_host.DigestNative, sigil_message.Age, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, sigil_core.launcher.Nucleo } {
     // macOS observer only: Linux arms holds from Msg.PreviewInput, so
     // none of the preview FFI calls may exist in Linux IR.
     let preview_installed: bool = if std.os.linux() { false } else { sigil_host.Desktop.preview_install() }
@@ -613,6 +617,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let _desk: (bool, bool) = teardown_desktop()
     }
     let config: Config = load_boot_config()
+    panel.start_updates(config.updates.clone(), r.now_ns() / 1000000u64)
     let desired: Vec<DesiredBinding> = config.desired(shell_manifests_for(config).view_of())
     let has_main: bool = desired_has_main(desired.view_of())
     let startup_warn: bool = false
@@ -673,6 +678,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
         let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
         let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        publish_updates(panel, request_sink)
         let saw_focus: bool = false
         let desktop_apps_host: Option<sigil_core.launcher.Host> = .None
         // The registry worker's Quicklinks session share, handed
@@ -727,6 +733,15 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let aws_completions: std.sync.Channel<AwsCompletion> = std.sync.Channel.unbounded()
         let aws_completion_sink: std.sync.Sink<AwsCompletion> = aws_completions.sink()
         let aws_worker = fork { aws_fetch_loop(aws_jobs, aws_completion_sink) }
+        let update_checks: std.sync.Channel<UpdateCheck> = std.sync.Channel.new(1u64)
+        let update_check_sink: std.sync.Sink<UpdateCheck> = update_checks.sink()
+        let update_restarts: std.sync.Channel<UpdateRestart> = std.sync.Channel.new(1u64)
+        let update_restart_sink: std.sync.Sink<UpdateRestart> = update_restarts.sink()
+        let update_events: std.sync.Channel<UpdateEvent> = std.sync.Channel.unbounded()
+        let update_event_sink_fetch: std.sync.Sink<UpdateEvent> = update_events.sink()
+        let update_event_sink_restart: std.sync.Sink<UpdateEvent> = update_events.sink()
+        let update_fetch_worker = fork { update_fetch_loop(update_checks, update_event_sink_fetch) }
+        let update_restart_worker = fork { update_restart_loop(update_restarts, update_event_sink_restart) }
         let media_jobs: std.sync.Channel<GifMediaJob> = std.sync.Channel.unbounded()
         let media_sink = media_jobs.sink()
         let media_results: std.sync.Channel<GifMediaCompletion> = std.sync.Channel.unbounded()
@@ -1441,6 +1456,18 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                             } else if !provider_open && root_reserved(a, payload) {
                                 if payload == "\0sigil/quit" {
                                     quit_now = true
+                                } else if payload == UPDATE_CHECK_PAYLOAD {
+                                    changed = true
+                                    let update_actions: Vec<UpdateAction> = panel.updates.request_manual()
+                                    if apply_update_actions(mut panel, move update_actions, request_sink, update_check_sink, update_restart_sink, std.perf.now_ns()) {
+                                        quit_now = true
+                                    }
+                                } else if payload == UPDATE_RESTART_PAYLOAD {
+                                    changed = true
+                                    let update_actions: Vec<UpdateAction> = panel.updates.restart()
+                                    if apply_update_actions(mut panel, move update_actions, request_sink, update_check_sink, update_restart_sink, std.perf.now_ns()) {
+                                        quit_now = true
+                                    }
                                 } else {
                                     login = apply_login_toggle(mut panel, request_sink, login)
                                     sync_open_prefs(mut panel, login)
@@ -1574,6 +1601,37 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             if desk_quit {
                 cont = false
             }
+            // Updates: drain worker events first, then admit one
+            // due check; a completed restart quits the turn. No
+            // new checks are admitted once cont is false.
+            if cont {
+                let upd_draining: bool = true
+                while upd_draining {
+                    match update_events.try_recv() {
+                        .Ok(event) => {
+                            let event_actions: Vec<UpdateAction> = panel.updates.on_event(move event, r.now_ns() / 1000000u64)
+                            if !event_actions.is_empty() {
+                                changed = true
+                            }
+                            if apply_update_actions(mut panel, move event_actions, request_sink, update_check_sink, update_restart_sink, r.now_ns()) {
+                                cont = false
+                            }
+                        }
+                        .Err(_) => {
+                            upd_draining = false
+                        }
+                    }
+                }
+                if cont {
+                    let due_actions: Vec<UpdateAction> = panel.updates.request_due(r.now_ns() / 1000000u64)
+                    if !due_actions.is_empty() {
+                        changed = true
+                    }
+                    if apply_update_actions(mut panel, move due_actions, request_sink, update_check_sink, update_restart_sink, r.now_ns()) {
+                        cont = false
+                    }
+                }
+            }
             // Drain AWS completions after desktop requests and before
             // the pump: a queued Settings disable/replace retires
             // the session first, so an expired approval or commit
@@ -1705,6 +1763,16 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             focus_id_prev = focus_id_now
         }
 
+        sigil_https.stop_updates()
+        std.sync.Sink.close(update_check_sink)
+        std.sync.Sink.close(update_restart_sink)
+        let owned_stages: Vec<OwnedStage> = std.tasks.Task.join_ok(move update_fetch_worker)
+        std.tasks.Task.join_ok(move update_restart_worker)
+        match install_for_quit(mut panel.updates) {
+            .Ok(()) => {}
+            .Err(e) => std.sys.Stdio.eprintln("sigil: Update failed: $e")
+        }
+        let _retired_stages: Vec<OwnedStage> = retire_stages(move owned_stages, .None)
         std.sync.Sink.close(message_job_sink)
         std.sync.Sink.close(message_reply_sink)
         script_shutdown_lanes(mut panel, script_gate, script_scan_sink, script_job_sink, script_events)
@@ -1795,6 +1863,13 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.sync.Channel.release(move github_jobs)
         std.sync.Sink.release(move github_completion_sink)
         std.sync.Channel.release(move github_completions)
+        std.sync.Sink.release(move update_check_sink)
+        std.sync.Channel.release(move update_checks)
+        std.sync.Sink.release(move update_restart_sink)
+        std.sync.Channel.release(move update_restarts)
+        std.sync.Sink.release(move update_event_sink_fetch)
+        std.sync.Sink.release(move update_event_sink_restart)
+        std.sync.Channel.release(move update_events)
         std.sync.Sink.release(move aws_job_sink)
         std.sync.Channel.release(move aws_jobs)
         std.sync.Sink.release(move aws_completion_sink)
