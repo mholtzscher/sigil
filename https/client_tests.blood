@@ -418,29 +418,23 @@ test "live feed skips bodies on 304 and captures the etag on 200" {
     }
 }
 
-// Regression for the whole-exchange budget: a fake http.Client whose
-// open sleeps 800ms per hop (honoring ambient scope cancellation)
-// proves the deadline spans redirect hops instead of resetting per
-// hop. Two hops take ~1.6s: a 1s budget cancels during hop 2, a 2s
-// budget lets the chain complete.
+// Advance the transport's clock by 800 ms per hop. Only the real
+// deadline task can cancel the request, even when the runner is busy.
 priv struct HopFakeState {
     priv cap: http.BodyMintCap
     priv body: Vec<u8> = []
     priv served: bool = false
 }
 
-priv layer HopFakeClient(move box: std.sync.Shared<std.sync.Mutex<HopFakeState>>): http.Client needs { std.sys.Clock } {
+priv layer HopFakeClient(move box: std.sync.Shared<std.sync.Mutex<HopFakeState>>): http.Client needs { std.sys.Clock.TestControl, std.tasks.Tasks } {
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
-        let slept: u64 = 0u64
-        loop {
-            if std.tasks.scope_cancelled() {
+        std.sys.Clock.Test.advance(std.time.millis(800))
+        if std.sys.Clock.Test.reading() >= req.timeout.total_ms * 1000000u64 {
+            // Bound the wait for the deadline task. If it never fires,
+            // the request succeeds and the deadline assertion fails.
+            if (try std.tasks.sleep(std.time.seconds(5))).is_err() {
                 fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: http.RequestError.Cancelled }
             }
-            if slept >= 800000000u64 {
-                break
-            }
-            std.sys.Clock.sleep(std.time.nanos(50000000u64))
-            slept += 50000000u64
         }
         let is_hop1: bool = req.url == "https://example.com/hop1"
         let cap: http.BodyMintCap = std.sync.Shared.with_mutex<HopFakeState, http.BodyMintCap>(box, |mut s: HopFakeState| s.cap)
@@ -499,9 +493,11 @@ priv fn hop_box() -> std.sync.Shared<std.sync.Mutex<HopFakeState>> {
 test "live whole-exchange budget spans redirect hops and body" {
     let box = hop_box()
     let layer_box = box.share()
-    provide { HopFakeClient(move layer_box), Transport.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
+    provide { HopFakeClient(move layer_box), Transport.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Test } {
         // 2 hops x 800ms exceeds the 1s whole-exchange budget.
         assert get("https://example.com/hop1", "sigil/9.9.9", .None, 1, 5, 1024) == .Err(.Transport { status: 0, rate: 0 })
+        assert std.sys.Clock.Test.reading() == 1600000000u64
+        std.sys.Clock.Test.reset()
         // The same chain inside a 2s budget completes.
         assert get("https://example.com/hop1", "sigil/9.9.9", .None, 2, 5, 1024) == .Ok(Response { status: 200, rate: 0, body: std.bytes.of_str("ok") })
     }
