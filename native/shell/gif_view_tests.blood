@@ -1,0 +1,267 @@
+namespace sigil
+
+// Synthetic GIF view tests: a real Registry-minted GIF host bound
+// into the Panel projection, driven through open_gif, gif_tick,
+// gif_accept, gif_view_action, and gif_selected only. No network,
+// disk, media, or live dispatch.
+
+priv fn gv_host(mut reg: sigil_core.launcher.Registry) -> Option<sigil_core.launcher.Host> {
+    match sigil_core.launcher.Registry.begin_start(mut reg, sigil_gif.manifest(), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn gv_shown(move host: sigil_core.launcher.Host, has_key: bool, query: str) -> Panel {
+    let s: Panel = Panel.new()
+    let _req: Option<sigil_core.launcher.SearchRequest> = s.launcher.show()
+    s.gif = .Some(GifSession.new(move host, std.crypto.SipKey.from_bytes([0u8; 16]), has_key, 0u64, query))
+    s
+}
+
+priv fn gv_item(slug: str) -> sigil_gif.GifItem {
+    sigil_gif.GifItem { slug: slug.clone(), title: "Title $slug", preview: "https://p/$slug", gif: "https://g/$slug" }
+}
+
+priv fn gv_page(move items: Vec<sigil_gif.GifItem>, has_next: bool) -> sigil_gif.Page {
+    sigil_gif.Page { items: items, has_next: has_next }
+}
+
+priv fn gv_titles(s: Panel) -> Vec<str> {
+    let out: Vec<str> = []
+    for hit in s.launcher.hits() {
+        out.push(hit.item.title.clone())
+    }
+    out
+}
+
+priv fn gv_act(s: Panel, key: str, run: sigil_core.launcher.Run) -> sigil_core.launcher.Activation {
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("gif", key.clone()),
+        "Row",
+        sigil_core.launcher.Action.new("Open", run),
+    )
+    let act: sigil_core.launcher.Activation = sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: 0, query: "" }
+    match panel_top(s) {
+        .Some(idx) => {
+            act.origin = .Some(s.frames[idx].host.clone())
+            act.frame = s.frames[idx].id
+        }
+        .None => {}
+    }
+    act
+}
+
+priv fn gv_fetch_of(move action: sigil_gif.GridAction) -> sigil_gif.GridRequest {
+    match move action {
+        .Fetch(request) => request
+        _ => {
+            assert false
+            sigil_gif.GridRequest { generation: 0u64, query: "", page: 0u64 }
+        }
+    }
+}
+
+test "open tick accept renders page, stale accept refused, reopen hits cache" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gv_host(mut reg) else { assert false; return }
+    let s: Panel = Panel.new()
+    let _req: Option<sigil_core.launcher.SearchRequest> = s.launcher.show()
+    s.gif = .Some(GifSession { host: host.clone(), grid: sigil_gif.Grid.new("", true, 0u64, std.crypto.SipKey.from_bytes([0u8; 16])), frame_id: 0u64, recent: [gv_item("old1")], customer_id: .None })
+    assert open_gif(mut s, "search", "", 0u64)
+    assert s.frames.len() == 1u64
+    match s.gif {
+        .Some(sess) => assert sess.frame_id == s.frames[0u64].id
+        .None => assert false
+    }
+    let req: sigil_gif.GridRequest = gv_fetch_of(s.gif_tick(0u64))
+    assert req.query == ""
+    assert req.page == 1u64
+    let done: GifCompletion = GifCompletion { host: host.clone(), request: req.clone(), result: .Ok(gv_page([gv_item("cat"), gv_item("dog")], true)) }
+    assert s.gif_accept(move done)
+    let titles: Vec<str> = gv_titles(s)
+    assert titles.contains("Title cat")
+    assert titles.contains("Title old1")
+    let again: GifCompletion = GifCompletion { host: host.clone(), request: req.clone(), result: .Ok(gv_page([gv_item("cat")], false)) }
+    assert s.gif_accept(move again) == false
+    assert open_gif(mut s, "search", "", 10u64)
+    assert s.frames.len() == 1u64
+    match s.gif {
+        .Some(sess) => assert sess.grid.generation() == 2u64
+        .None => assert false
+    }
+    let stale: GifCompletion = GifCompletion { host: host.clone(), request: req, result: .Ok(gv_page([gv_item("zzz")], false)) }
+    assert s.gif_accept(move stale) == false
+    match s.gif_tick(10u64) {
+        .CacheHit => {}
+        _ => assert false
+    }
+    assert gv_titles(s).contains("Title cat")
+}
+
+test "launcher query text syncs into grid on refresh and stales old request" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gv_host(mut reg) else { assert false; return }
+    let s: Panel = gv_shown(host.clone(), true, "")
+    assert open_gif(mut s, "search", "", 0u64)
+    let req1: sigil_gif.GridRequest = gv_fetch_of(s.gif_tick(0u64))
+    s.launcher.set_view_query("dogs")
+    assert refresh_gif(mut s, 100u64)
+    match s.gif {
+        .Some(sess) => assert sess.grid.query() == "dogs"
+        .None => assert false
+    }
+    let stale: GifCompletion = GifCompletion { host: host.clone(), request: req1, result: .Ok(gv_page([gv_item("cat")], false)) }
+    assert s.gif_accept(move stale) == false
+    assert s.gif_tick(399u64) == .Idle
+    let req2: sigil_gif.GridRequest = gv_fetch_of(s.gif_tick(400u64))
+    assert req2.query == "dogs"
+    assert req2.page == 1u64
+}
+
+test "activate more issues page fetch after skip fetches exhaust" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gv_host(mut reg) else { assert false; return }
+    let s: Panel = gv_shown(host.clone(), true, "cats")
+    assert open_gif(mut s, "search", "cats", 0u64)
+    let req1: sigil_gif.GridRequest = gv_fetch_of(s.gif_tick(300u64))
+    assert s.gif_accept(GifCompletion { host: host.clone(), request: req1, result: .Ok(gv_page([gv_item("a"), gv_item("b"), gv_item("c"), gv_item("d"), gv_item("e")], true)) })
+    handle(mut s, .Down)
+    let req2: sigil_gif.GridRequest = gv_fetch_of(s.gif_selected(400u64))
+    assert req2.page == 2u64
+    assert s.gif_accept(GifCompletion { host: host.clone(), request: req2, result: .Ok(gv_page([gv_item("a"), gv_item("b"), gv_item("c"), gv_item("d"), gv_item("e")], true)) })
+    for p in [3u64, 4u64, 5u64] {
+        let req: sigil_gif.GridRequest = gv_fetch_of(s.gif_tick(400u64))
+        assert req.page == p
+        assert s.gif_accept(GifCompletion { host: host.clone(), request: req, result: .Ok(gv_page([gv_item("a"), gv_item("b"), gv_item("c"), gv_item("d"), gv_item("e")], true)) })
+    }
+    let act: sigil_core.launcher.Activation = gv_act(s, "more", .Plugin("more"))
+    let req6: sigil_gif.GridRequest = gv_fetch_of(s.gif_view_action(act, 400u64))
+    assert req6.page == 6u64
+    assert s.gif_accept(GifCompletion { host: host.clone(), request: req6, result: .Ok(gv_page([gv_item("f")], false)) })
+    let titles: Vec<str> = gv_titles(s)
+    assert titles.contains("Title a")
+    assert titles.contains("Title f")
+}
+
+test "no-key view keeps copy configuration on the normal effect path" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gv_host(mut reg) else { assert false; return }
+    let s: Panel = gv_shown(host.clone(), false, "")
+    assert open_gif(mut s, "search", "", 0u64)
+    assert gv_titles(s).contains("Add a Klipy API key")
+    assert s.gif_tick(1000u64) == .Idle
+    let act: sigil_core.launcher.Activation = gv_act(s, "message", .Effect(.Copy(sigil_core.launcher.Clip.text("snippet"))))
+    assert s.gif_view_action(act, 1000u64) == .Idle
+}
+
+test "wrong host and wrong frame activations and completions are refused" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gv_host(mut reg) else { assert false; return }
+    let other: sigil_core.launcher.Host = match sigil_core.launcher.Registry.replace(mut reg, sigil_gif.manifest(), true) {
+        .Ok(h) => match h {
+            .Some(new_host) => new_host
+            .None => host.clone()
+        }
+        .Err(_) => host.clone()
+    }
+    assert other != host
+    let s: Panel = gv_shown(host.clone(), true, "")
+    assert open_gif(mut s, "search", "", 0u64)
+    let req: sigil_gif.GridRequest = gv_fetch_of(s.gif_tick(0u64))
+    let wrong_host: GifCompletion = GifCompletion { host: other.clone(), request: req, result: .Ok(gv_page([gv_item("cat")], false)) }
+    assert s.gif_accept(move wrong_host) == false
+    let act: sigil_core.launcher.Activation = gv_act(s, "Trending/cat", .Plugin("paste:cat"))
+    act.origin = .Some(other.clone())
+    assert s.gif_view_action(act, 0u64) == .Idle
+    let act2: sigil_core.launcher.Activation = gv_act(s, "Trending/cat", .Plugin("paste:cat"))
+    act2.frame = 999u64
+    assert s.gif_view_action(act2, 0u64) == .Idle
+}
+
+test "gif_root opens command row and suggest terms" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gv_host(mut reg) else { assert false; return }
+    let s: Panel = gv_shown(host.clone(), true, "")
+    let manifest: sigil_core.launcher.Manifest = sigil_gif.manifest()
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Manifest.command_item(manifest, manifest.commands[0u64].clone())
+    let act: sigil_core.launcher.Activation = sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: 0, query: "" }
+    assert gif_root(mut s, act, 0u64)
+    assert s.frames.len() == 1u64
+    let s2: Panel = gv_shown(host.clone(), true, "")
+    let suggest_items: Vec<sigil_core.launcher.Item> = sigil_gif.suggest(sigil_core.launcher.Query.new("gif cats"))
+    let act2: sigil_core.launcher.Activation = sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(suggest_items[0u64].clone()), action_index: 0, query: "gif cats" }
+    assert gif_root(mut s2, act2, 0u64)
+    match s2.gif {
+        .Some(sess) => assert sess.grid.query() == "cats"
+        .None => assert false
+    }
+}
+
+test "gif_selected on last row issues next page fetch" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gv_host(mut reg) else { assert false; return }
+    let s: Panel = gv_shown(host.clone(), true, "cats")
+    assert open_gif(mut s, "search", "cats", 0u64)
+    let req1: sigil_gif.GridRequest = gv_fetch_of(s.gif_tick(300u64))
+    assert s.gif_accept(GifCompletion { host: host.clone(), request: req1, result: .Ok(gv_page([gv_item("a"), gv_item("b"), gv_item("c"), gv_item("d"), gv_item("e")], true)) })
+    handle(mut s, .Down)
+    match s.launcher.selected_id() {
+        .Some(sel) => assert sel.key == "Results/e"
+        .None => assert false
+    }
+    let req2: sigil_gif.GridRequest = gv_fetch_of(s.gif_selected(400u64))
+    assert req2.page == 2u64
+}
+
+test "pop then reopen same query stales old completion and resets debounce" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gv_host(mut reg) else { assert false; return }
+    let s: Panel = gv_shown(host.clone(), true, "cats")
+    assert open_gif(mut s, "search", "cats", 0u64)
+    let req1: sigil_gif.GridRequest = gv_fetch_of(s.gif_tick(300u64))
+    assert req1.generation == 1u64
+    let _popped: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+    assert s.frames.is_empty()
+    assert open_gif(mut s, "search", " cats ", 1000u64)
+    assert s.frames.len() == 1u64
+    match s.gif {
+        .Some(sess) => assert sess.grid.generation() == 2u64
+        .None => assert false
+    }
+    let stale: GifCompletion = GifCompletion { host: host.clone(), request: req1, result: .Ok(gv_page([gv_item("cat")], false)) }
+    assert s.gif_accept(move stale) == false
+    assert s.gif_tick(1000u64) == .Idle
+    let req2: sigil_gif.GridRequest = gv_fetch_of(s.gif_tick(1300u64))
+    assert req2.generation == 2u64
+    assert req2.query == "cats"
+    assert s.gif_accept(GifCompletion { host: host.clone(), request: req2, result: .Ok(gv_page([gv_item("cat")], false)) })
+    assert gv_titles(s).contains("Title cat")
+}
+
+test "completion from pre-replacement host is refused after session host swap" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gv_host(mut reg) else { assert false; return }
+    let s: Panel = gv_shown(host.clone(), true, "")
+    assert open_gif(mut s, "search", "", 0u64)
+    let req: sigil_gif.GridRequest = gv_fetch_of(s.gif_tick(0u64))
+    let replacement: sigil_core.launcher.Host = match sigil_core.launcher.Registry.replace(mut reg, sigil_gif.manifest(), true) {
+        .Ok(.Some(h)) => h
+        _ => host.clone()
+    }
+    assert replacement != host
+    let taken: Option<GifSession> = std.mem.replace(mut s.gif, .None)
+    match move taken {
+        .Some(sess) => {
+            sess.host = replacement.clone()
+            s.gif = .Some(sess)
+        }
+        .None => {}
+    }
+    let stale: GifCompletion = GifCompletion { host: host.clone(), request: req, result: .Ok(gv_page([gv_item("cat")], false)) }
+    assert s.gif_accept(move stale) == false
+    match s.gif {
+        .Some(sess) => assert sess.grid.pending_request().is_some()
+        .None => assert false
+    }
+}
