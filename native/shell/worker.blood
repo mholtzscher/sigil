@@ -5,7 +5,10 @@ priv enum WorkerRequest {
     Record { id: sigil_core.launcher.ItemRef, policy: sigil_core.launcher.Recording }
     SetStreamer { on: bool }
     SetApps { enabled: bool }
-    SetGithub { enabled: bool }
+    SetGithub { enabled: bool, restart: bool }
+    GithubLoad { host: sigil_core.launcher.Host }
+    GithubCache { host: sigil_core.launcher.Host, action: sigil_github.CacheAction, state: sigil_github.State }
+    GithubRecent { host: sigil_core.launcher.Host, names: Vec<str> }
     SetLogin { state: LoginState }
     Stop
 }
@@ -15,6 +18,7 @@ priv enum WorkerReply {
     CatalogChanged
     SetAppsDone { retired: Option<sigil_core.launcher.Host>, failed: bool }
     SetGithubDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
+    GithubLoaded { host: sigil_core.launcher.Host, snapshot: Option<sigil_github.Snapshot>, recent: Vec<str> }
 }
 
 priv const RESCAN_NS: u64 = 60_000_000_000u64
@@ -71,6 +75,15 @@ priv fn ready_host(reg: sigil_core.launcher.Registry, move host: Option<sigil_co
             if sigil_core.launcher.Registry.is_ready(reg, h) { .Some(h) } else { .None }
         }
         .None => .None
+    }
+}
+
+/// Disk ops run only for the current exact Ready GitHub host:
+/// a replaced, disabled, or still-Starting host touches nothing.
+priv fn github_current(reg: sigil_core.launcher.Registry, host: Option<sigil_core.launcher.Host>, want: sigil_core.launcher.Host) -> bool {
+    match host {
+        .Some(h) => h == want && sigil_core.launcher.Registry.is_ready(reg, h),
+        .None => false
     }
 }
 
@@ -211,14 +224,15 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                     }
                 }
             }
-            .SetGithub { enabled } => {
+            .SetGithub { enabled, restart } => {
                 // Exactly one ack per request: ready carries the
                 // current exact Ready host, or None when disabled
                 // (a non-Ready host is never sent). A changed
                 // enabled bit replaces and readies; no change
                 // preserves the host; a refused replacement leaves
                 // the registration untouched, so the old host stands.
-                let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = if enabled == github_host.is_some() {
+                let force: bool = enabled && restart && github_host.is_some()
+                let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = if !force && enabled == github_host.is_some() {
                     (ready_host(reg, github_host.clone()), false)
                 } else {
                     match sigil_core.launcher.Registry.replace(mut reg, sigil_github.manifest(), enabled) {
@@ -237,6 +251,46 @@ priv fn worker_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<Wo
                     .Ok(()) => {}
                     .Err(_) => {
                         done = true
+                    }
+                }
+            }
+            .GithubLoad { host } => {
+                // Serialized with every other request; always one
+                // reply, even for a stale host or a missing cache
+                // (then None/[]), so the caller can drop it by host.
+                let (snapshot, recent): (Option<sigil_github.Snapshot>, Vec<str>) = if github_current(reg, github_host, host) {
+                    match github_files() {
+                        .Some(files) => (files.load_catalog(), files.load_recent()),
+                        .None => (.None, [])
+                    }
+                } else {
+                    (.None, [])
+                }
+                match reply.send(.GithubLoaded { host: host, snapshot: snapshot, recent: recent }) {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        done = true
+                    }
+                }
+            }
+            .GithubCache { host, action, state } => {
+                // Silent, and Keep never touches the disk at all.
+                if action != .Keep && github_current(reg, github_host, host) {
+                    match github_files() {
+                        .Some(files) => {
+                            let _ok: bool = files.apply(action, state)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .GithubRecent { host, names } => {
+                if github_current(reg, github_host, host) {
+                    match github_files() {
+                        .Some(files) => {
+                            let _ok: bool = files.save_recent(names)
+                        }
+                        .None => {}
                     }
                 }
             }

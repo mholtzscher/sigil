@@ -132,7 +132,7 @@ test "gated external reload on reopen and reconcile failure reaches Settings" {
             _ => assert false
         }
         match next_request(requests) {
-            .Some(.SetGithub { enabled: github_on }) => assert github_on
+            .Some(.SetGithub { enabled: github_on, restart: github_restart }) => { assert github_on; assert !github_restart }
             _ => assert false
         }
         assert requests_empty(requests)
@@ -1009,4 +1009,64 @@ test "rapid GitHub enable then disable before ack cannot resurrect the session" 
         std.sync.Channel.release(move requests)
     }
     std.sync.Shared.release_mutex(move state)
+}
+
+priv fn gl_snapshot(login: str, fetched_at: u64) -> sigil_github.Snapshot {
+    sigil_github.Snapshot {
+        version: 1u32
+        login: login.clone()
+        fetched_at: fetched_at
+        repos: [sigil_github.Repo {
+            name_with_owner: "acme/widgets"
+            url: "https://github.com/acme/widgets"
+            description: .None
+            private: false
+            fork: false
+            pushed_at: .None
+        }]
+        prs: sigil_github.PrGroups { review_requested: [], mine: [], assigned: [] }
+    }
+}
+
+test "github loaded receipt updates only the exact session host" {
+    provide { sigil_core.launcher.Nucleo } {
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let .Some(host) = nav_host(mut reg, "github") else { assert false; return }
+        let replaced: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.replace(mut reg, sigil_github.manifest(), true) {
+            .Ok(h) => h
+            .Err(_) => .None
+        }
+        let .Some(host2) = replaced else { assert false; return }
+        let panel: Panel = Panel.new()
+        let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+        panel.github = .Some(GitHubSession { host: host.clone() })
+        assert open_github(mut panel, "repos", "")
+        let snap: sigil_github.Snapshot = gl_snapshot("ada", 1700000000u64)
+        assert apply_github_loaded(mut panel, host.clone(), .Some(snap.clone()), ["acme/widgets"])
+        match panel.github {
+            .Some(sess) => {
+                assert sess.host == host
+                assert sess.state == .Ready { snapshot: snap.clone(), error: .None }
+                assert sess.recent == ["acme/widgets"]
+            }
+            .None => assert false
+        }
+        assert panel.frames.len() == 1u64
+        assert !apply_github_loaded(mut panel, host2.clone(), .Some(gl_snapshot("mallory", 1700000999u64)), ["stale/name"])
+        match panel.github {
+            .Some(sess) => {
+                assert sess.state == .Ready { snapshot: snap.clone(), error: .None }
+                assert sess.recent == ["acme/widgets"]
+            }
+            .None => assert false
+        }
+        assert apply_github_loaded(mut panel, host.clone(), .None, [])
+        match panel.github {
+            .Some(sess) => {
+                assert sess.state == .Loading
+                assert sess.recent.is_empty()
+            }
+            .None => assert false
+        }
+    }
 }
