@@ -1,7 +1,6 @@
 namespace sigil
 
-// Bounded GIF media pump (D3): one sequential worker loop on a
-// shared channel fetches and decodes .Remote preview keys; the UI
+// The worker pool fetches and decodes .Remote preview keys; the UI
 // side enforces the cap. The queue is scoped to the whole runner
 // (not one host generation): inflight tracks exact (host, key)
 // pairs under one global cap across host replacements, and a
@@ -258,4 +257,58 @@ pub fn GifMediaQueue.apply_completions(mut q: GifMediaQueue, mut cache: PreviewC
         }
     }
     applied
+}
+
+// No-window retired drain (hidden panels, unavailable window):
+// frees inflight pairs for arriving completions without
+// installing, and clears every inflight pair on Closed.
+pub fn Panel.drain_gif_media_retired(mut p: Panel, rx: std.sync.Channel<GifMediaCompletion>) {
+    loop {
+        let received: Result<GifMediaCompletion, std.sync.TryRecvError> = rx.try_recv()
+        match move received {
+            .Ok(GifMediaCompletion { host: chost, key: ckey, anim: _canim }) => {
+                if gif_media_tracked(p.gif_media, chost, ckey) {
+                    gif_media_forget(mut p.gif_media, chost, ckey)
+                }
+            }
+            .Err(std.sync.TryRecvError.Empty) => break
+            .Err(std.sync.TryRecvError.Closed) => {
+                p.gif_media.inflight = []
+                break
+            }
+        }
+    }
+    p.gif_media_deadline_ms = .None
+}
+
+// All workers borrow one channel. Its close wakes idle receivers at
+// shutdown; the queue limits outstanding media across all generations.
+priv fn gif_media_pool(jobs: std.sync.Channel<GifMediaJob>, replies: std.sync.Sink<GifMediaCompletion>) needs { sigil_https.Transport, std.tasks.Tasks } {
+    scope {
+        let a = fork { gif_media_loop(jobs, replies) }
+        let b = fork { gif_media_loop(jobs, replies) }
+        let c = fork { gif_media_loop(jobs, replies) }
+        let d = fork { gif_media_loop(jobs, replies) }
+        let e = fork { gif_media_loop(jobs, replies) }
+        gif_media_loop(jobs, replies)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+        std.tasks.Task.join_ok(move d)
+        std.tasks.Task.join_ok(move e)
+    }
+}
+
+pub fn Panel.pump_gif_media_turn(mut p: Panel, mut window: ui.Window, replies: std.sync.Channel<GifMediaCompletion>, jobs: std.sync.Sink<GifMediaJob>, vp: ui.Size, now_ms: u64) -> bool needs { ui.WindowHost } {
+    let demand = p.gif_demand(vp.w, vp.h)
+    let host: Option<sigil_core.launcher.Host> = if demand.is_empty() { .None } else { provider_session_host(p, .Gif) }
+    let installed = p.gif_media.apply_completions(mut p.previews, mut window, replies, demand.view_of(), host, now_ms)
+    if demand.is_empty() {
+        p.gif_media_deadline_ms = .None
+        return false
+    }
+    let (changed, next) = p.previews.tick_visible(mut window, demand.view_of(), now_ms)
+    p.gif_media_deadline_ms = next
+    let _sent = p.gif_media.pump(jobs, demand.view_of(), p.previews, host)
+    installed > 0u64 || changed
 }

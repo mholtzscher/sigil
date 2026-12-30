@@ -217,3 +217,51 @@ test "apply on closed replies clears inflight and installs nothing" {
         std.sync.Channel.release(move replies)
     }
 }
+
+test "media turn holds hidden jobs against the cap and parks playback until visible" {
+    let reg = sigil_core.launcher.Registry.new()
+    let .Some(host) = gm_host(mut reg) else { assert false; return }
+    let seen = gm_seen([gat_two(.Some(1u32), 5u32, 10u32)], 0u64)
+    defer std.sync.Shared.release_mutex(move seen)
+    let layer_box = seen.share()
+    provide { ui.WindowHost, std.sys.MemFs, FakeGifMediaTransport(move layer_box), std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ui.host_capabilities().is_empty() { return }
+        let vp = ui.Size.new(520.0, 420.0)
+        let sh = ui.Window.open(vp.w, vp.h, "media-turn", .Dark, .Headless {})
+        defer sh.close()
+        let s = gv_shown(host.clone(), true, "cats")
+        assert open_gif(mut s, "search", "cats", 0u64)
+        let req = gv_fetch_of(s.gif_tick(300u64))
+        assert s.gif_accept(GifCompletion { host: host, request: req, result: .Ok(gv_page([gv_item("a"), gv_item("b")], false)) })
+        let keys = s.gif_demand(vp.w, vp.h)
+        assert keys.len() == 3u64
+        let jobs: std.sync.Channel<GifMediaJob> = std.sync.Channel.unbounded()
+        let sink = jobs.sink()
+        let replies: std.sync.Channel<GifMediaCompletion> = std.sync.Channel.unbounded()
+        let out = replies.sink()
+        let _sent = s.pump_gif_media_turn(mut sh, replies, sink, vp, 1000u64)
+        assert s.gif_media.inflight.len() == 3u64
+        let _popped = s.pop_view()
+        let _retired = s.pump_gif_media_turn(mut sh, replies, sink, vp, 1001u64)
+        assert s.gif_media.inflight.len() == 3u64
+        assert open_gif(mut s, "search", "cats", 1002u64)
+        let _cached = s.gif_tick(1302u64)
+        let _reopened = s.pump_gif_media_turn(mut sh, replies, sink, vp, 1302u64)
+        jobs.close()
+        gif_media_pool(jobs, out)
+        assert s.pump_gif_media_turn(mut sh, replies, sink, vp, 1400u64)
+        assert s.gif_media.inflight.is_empty()
+        assert s.gif_media_deadline_ms == .Some(1450u64)
+        for key in keys.view_of() {
+            assert s.previews.cached(key).is_some()
+        }
+        assert s.pump_gif_media_turn(mut sh, replies, sink, vp, 1450u64)
+        s.launcher.hide()
+        assert !s.pump_gif_media_turn(mut sh, replies, sink, vp, 1451u64)
+        assert s.gif_media_deadline_ms.is_none()
+        std.sync.Sink.release(move out)
+        std.sync.Channel.release(move replies)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move jobs)
+    }
+}

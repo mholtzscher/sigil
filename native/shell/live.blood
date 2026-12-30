@@ -40,11 +40,15 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     sh.on_quit(Msg.Quit)
     // GitHub running work shares the one 25ms poll heartbeat;
     // a parked Idle runtime keeps only its one-shot deadline.
-    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.hud.is_some() || s.preview_pending.is_some() || github_running(s) || aws_running(s) {
+    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.hud.is_some() || s.preview_pending.is_some() || !s.gif_media.inflight.is_empty() || github_running(s) || aws_running(s) {
         sh.every("poll", std.time.millis(25i64), Msg.Poll)
     }
     match github_deadline(s) {
         .Some(deadline) => sh.at("github", deadline, Msg.Poll)
+        .None => {}
+    }
+    match s.gif_media_deadline_ms {
+        .Some(ms) => sh.at("gif-media", std.u64.saturating_mul(ms, 1000000u64), Msg.Poll)
         .None => {}
     }
     if animate_attention(s) {
@@ -544,6 +548,11 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let aws_completions: std.sync.Channel<AwsCompletion> = std.sync.Channel.unbounded()
         let aws_completion_sink: std.sync.Sink<AwsCompletion> = aws_completions.sink()
         let aws_worker = fork { provide { sigil_https.Transport.Live } { aws_fetch_loop(aws_jobs, aws_completion_sink) } }
+        let media_jobs: std.sync.Channel<GifMediaJob> = std.sync.Channel.unbounded()
+        let media_sink = media_jobs.sink()
+        let media_results: std.sync.Channel<GifMediaCompletion> = std.sync.Channel.unbounded()
+        let media_out = media_results.sink()
+        let media_worker = fork { provide { sigil_https.Transport.Live } { gif_media_pool(media_jobs, media_out) } }
         let credential_jobs: std.sync.Channel<CredentialJob> = std.sync.Channel.unbounded()
         let credential_job_sink: std.sync.Sink<CredentialJob> = credential_jobs.sink()
         let credential_replies: std.sync.Channel<CredentialReply> = std.sync.Channel.unbounded()
@@ -1049,6 +1058,20 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                 changed = true
             }
 
+            if gif_session_matches(panel) || !panel.gif_media.inflight.is_empty() || panel.gif_media_deadline_ms.is_some() {
+                let vp = match r.window(.Launcher) {
+                    .Some(info) => ui.Size.new(info.w, info.h)
+                    .None => ui.Size.new(PANEL_W, PANEL_H)
+                }
+                let painted: bool = false
+                let probed = r.with_window(.Launcher, { mut w =>
+                    painted = panel.pump_gif_media_turn(mut w, media_results, media_sink, vp, gh_now / 1000000u64)
+                })
+                if !probed {
+                    panel.drain_gif_media_retired(media_results)
+                }
+                if painted { changed = true }
+            }
             let pending: Option<sigil_core.launcher.SearchRequest> = std.mem.replace(mut panel.pending, .None)
             match move pending {
                 .Some(req) => {
@@ -1084,6 +1107,12 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             focus_id_prev = focus_id_now
         }
 
+        media_jobs.close()
+        std.tasks.Task.join_ok(move media_worker)
+        std.sync.Sink.release(move media_sink)
+        std.sync.Channel.release(move media_jobs)
+        std.sync.Sink.release(move media_out)
+        std.sync.Channel.release(move media_results)
         let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
         std.tasks.Task.join_ok(move worker)
         let _pstop: std.Result<(), std.sync.SendError<PreviewJob>> = preview_job_sink.send(.Stop)
