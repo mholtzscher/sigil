@@ -92,7 +92,9 @@ static uint32_t sigil_preview_finish(SigilPreviewState *state, uint32_t flags_no
     // A hold can span many polls. Recheck it even after a passive
     // scroll or a turn with no delivered modifier event.
     if (state->prior_alt || state->status == 1) {
-        if (flags_now != state->prev_flags || !(flags_now & SIGIL_PREVIEW_ALT) ||
+        // A physical Option event can carry device bits absent from the current flags.
+        uint32_t changed = (flags_now ^ state->prev_flags) & NSEventModifierFlagDeviceIndependentFlagsMask;
+        if (changed || !(flags_now & SIGIL_PREVIEW_ALT) ||
             !sigil_preview_alone(flags_now)) return 2u;
     }
     return (uint32_t)state->status;
