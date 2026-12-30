@@ -406,4 +406,6 @@ mod rank;
 #[cfg(test)]
 mod registry;
 #[cfg(test)]
+mod scripts;
+#[cfg(test)]
 mod settings;
