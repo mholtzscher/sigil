@@ -783,7 +783,7 @@ test "aws validated refusals write nothing and never echo values" {
         assert bad_url.contains("canary") == false
         assert refused_message(move plugin_field_try(file, "aws", "region", .String("US-EAST-1")) ) == "Enter an AWS region such as us-east-1."
         assert refused_message(move plugin_field_try(file, "aws", "missing", .String("canary-x")) ) == "Unknown setting"
-        assert refused_message(move plugin_field_try(file, "clipboard", "max_entries", .Integer(2)) ) == "Unsupported plugin"
+        assert refused_message(move plugin_field_try(file, "gitlab", "max_entries", .Integer(2)) ) == "Unsupported plugin"
         assert disk_text(path) == seeded
     }
 }
@@ -1055,5 +1055,125 @@ test "emoji skin tone saves explicitly including the default, re-reads latest, r
         assert disk2.contains("canary") == false
         assert disk2.contains("unknown") == false
         assert Config.parse(disk2).emoji_tone == sigil_emoji.SkinTone.Default
+    }
+}
+test "devtools toggle and ssh path saves reload, clear resets, refusals write nothing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-devtools-fields")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = seed_file(td, "config.toml", "# keep\n[plugins.devtools]\njwt=false\n# note\nssh_key_path='/keys/a'\n")?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let c: Config = save_plugin_field(file, "devtools", "jwt", .Bool(true))?
+        assert c.enabled("devtools") == true
+        assert c.section_errors.lookup("devtools").is_some() == false
+        match c.devtools() {
+            .Some(s) => {
+                assert s.jwt == true
+                assert s.uuid == true
+                assert s.ssh_key_path == "/keys/a"
+            }
+            .None => assert false
+        }
+        let disk: str = disk_text(path)
+        assert disk.contains("# keep")
+        assert disk.contains("# note")
+        assert disk.contains("/keys/a")
+        let c2: Config = save_plugin_field(file, "devtools", "ssh_key_path", .String("/keys/b"))?
+        match Config.parse(disk_text(path)).devtools() {
+            .Some(s) => assert s.ssh_key_path == "/keys/b"
+            .None => assert false
+        }
+        assert c2.devtools().is_some()
+        let cleared: Config = save_plugin_field(file, "devtools", "ssh_key_path", .String(""))?
+        match cleared.devtools() {
+            .Some(s) => assert s.ssh_key_path == "~/.ssh/id_ed25519"
+            .None => assert false
+        }
+        let before: str = disk_text(path)
+        assert before.contains("ssh_key_path") == false
+        let wrong: str = refused_message(move plugin_field_try(file, "devtools", "jwt", .String("canary-toggle")))
+        assert wrong == "Wrong value type for this setting"
+        assert wrong.contains("canary") == false
+        let vault: str = refused_message(move plugin_field_try(file, "devtools", "ssh_passphrase", .String("canary-pass")))
+        assert vault == "Unknown setting"
+        assert vault.contains("canary") == false
+        assert refused_message(move plugin_field_try(file, "devtools", "enabled", .Bool(false))) == "Use the enable switch"
+        let bad_path: str = refused_message(move plugin_field_try(file, "devtools", "ssh_key_path", .String("relative/canary")))
+        assert bad_path == "Enter an absolute path or a path starting with ~/"
+        assert bad_path.contains("canary") == false
+        assert disk_text(path) == before
+    }
+}
+
+test "clipboard field saves reload and reset, broken sections repair without echoing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("sigil-settings-clipboard-fields")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = seed_file(td, "config.toml", "# keep\n[plugins.clipboard]\nmax_age_days=5\nignore_apps=['a']\n")?
+        let file: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path)?
+        defer sigil_store.ConfigFile.release(move file)
+        let c: Config = save_plugin_field(file, "clipboard", "max_age_days", .Integer(7))?
+        match c.clipboard() {
+            .Some(s) => {
+                assert s.max_age_days == 7u64
+                assert s.ignore_apps == ["a"]
+            }
+            .None => assert false
+        }
+        let c2: Config = save_plugin_field(file, "clipboard", "max_entries", .Integer(0))?
+        match Config.parse(disk_text(path)).clipboard() {
+            .Some(s) => assert s.max_entries == .None
+            .None => assert false
+        }
+        assert c2.enabled("clipboard") == true
+        let cleared: Config = save_plugin_field(file, "clipboard", "ignore_apps", .List([]))?
+        match cleared.clipboard() {
+            .Some(s) => assert s.ignore_apps == []
+            .None => assert false
+        }
+        assert disk_text(path).contains("# keep")
+        assert disk_text(path).contains("ignore_apps") == false
+        let before: str = disk_text(path)
+        let wrong: str = refused_message(move plugin_field_try(file, "clipboard", "max_age_days", .String("canary-age")))
+        assert wrong == "Expected an integer"
+        assert wrong.contains("canary") == false
+        assert refused_message(move plugin_field_try(file, "clipboard", "max_age_days", .Integer(-1))) == "Enter a value between 0 and 4294967295"
+        assert disk_text(path) == before
+        let path2: str = seed_file(td, "broken.toml", "[plugins.clipboard]\nmax_age_days='canary-old'\nignore_apps=['gone']\n")?
+        let file2: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path2)?
+        defer sigil_store.ConfigFile.release(move file2)
+        let fixed: Config = save_plugin_field(file2, "clipboard", "max_age_days", .Integer(9))?
+        assert fixed.enabled("clipboard") == true
+        assert fixed.section_errors.lookup("clipboard").is_some() == false
+        match fixed.clipboard() {
+            .Some(s) => {
+                assert s.max_age_days == 9u64
+                assert s.ignore_apps == []
+            }
+            .None => assert false
+        }
+        let disk2: str = disk_text(path2)
+        assert disk2.contains("canary") == false
+        assert disk2.contains("gone") == false
+        let path3: str = seed_file(td, "broken-devtools.toml", "[plugins.devtools]\nenabled=false\njwt='canary-old'\nssh_key_path='/keys/gone'\n")?
+        let file3: sigil_store.ConfigFile = sigil_store.ConfigFile.open(path3)?
+        defer sigil_store.ConfigFile.release(move file3)
+        let fixed3: Config = save_plugin_field(file3, "devtools", "jwt", .Bool(false))?
+        assert fixed3.enabled("devtools") == false
+        assert fixed3.switch_on("devtools") == false
+        assert fixed3.section_errors.lookup("devtools").is_some() == false
+        match fixed3.devtools() {
+            .Some(s) => {
+                assert s.jwt == false
+                assert s.ssh_key_path == "~/.ssh/id_ed25519"
+            }
+            .None => assert false
+        }
+        let disk3: str = disk_text(path3)
+        assert disk3.contains("canary") == false
+        assert disk3.contains("/keys/gone") == false
+        assert disk3.contains("enabled")
+        assert disk3.contains("false")
     }
 }
