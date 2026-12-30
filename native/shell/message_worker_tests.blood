@@ -1,0 +1,195 @@
+namespace sigil
+
+// Worker tests: fake sigil_https.Transport and fake StoredPassphrase
+// vault (shared with the key tests), real canonicalize/sha256/age
+// adapters, and synthetic ssh-keygen keys in a marked TempDir home.
+// No network, real keychain or user key material is touched.
+
+priv fn mw_recv(replies: std.sync.Channel<MessageReply>) -> Option<MessageReply> {
+    match try replies.recv() {
+        .Ok(reply) => .Some(reply)
+        .Err(_) => .None
+    }
+}
+
+priv fn mw_host() -> sigil_core.launcher.Host {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let manifest: sigil_core.launcher.Manifest = sigil_devtools.manifest(sigil_devtools.Settings.default())
+    match sigil_core.launcher.Registry.begin_start(mut reg, manifest, true) {
+        .Ok(.Some(host)) => host
+        _ => {
+            assert false
+            mw_host()
+        }
+    }
+}
+
+test "worker tickets round-trip lookup encrypt decrypt and stop" {
+    let rc = rc_box()
+    defer std.sync.Shared.release_mutex(move rc)
+    let vault = mk_fake_box()
+    defer std.sync.Shared.release_mutex(move vault)
+    let rc_layer = rc.share()
+    let vault_layer = vault.share()
+    provide { sigil_message.Age, sigil_host.DigestNative, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, FakeRcTransport(move rc_layer), FakeMkStored(move vault_layer), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("sigil-msgw-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let home: str = mk_home(dir, "home")?
+        fixture_use_home(home)
+        let key = mk_gen_key(home, "id_enc", "ed25519", "pw-one")?
+        let record = passphrase_record("~/id_enc", std.Redacted.new("pw-one"))?
+        let record_text: str = std.Redacted.expose(record).to_owned()
+        rc_reply(rc, 0, 200u32, std.bytes.of_str("${key.public.trim()}\n"))
+        let host: sigil_core.launcher.Host = mw_host()
+        let t1: MessageTicket = MessageTicket { host: host.clone(), frame: 7u64, revision: 9u64 }
+        let t2: MessageTicket = MessageTicket { host: host.clone(), frame: 8u64, revision: 10u64 }
+        let t3: MessageTicket = MessageTicket { host: host.clone(), frame: 9u64, revision: 11u64 }
+        let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+        let replies: std.sync.Channel<MessageReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<MessageReply> = replies.sink()
+        scope {
+            let worker = fork { message_loop(jobs, reply_sink) }
+            assert message_send_job(job_sink, .Lookup(t1.clone(), "@Tester"))
+            let recipients: Recipients = match mw_recv(replies) {
+                .Some(.Lookup { ticket: ticket, result: .Ok(recipients) }) => {
+                    assert ticket == t1
+                    recipients
+                }
+                _ => {
+                    assert false
+                    return
+                }
+            }
+            assert recipients.count() == 1u64
+            assert rc_seen(rc).calls == 1u64
+            assert message_send_job(job_sink, .Encrypt { ticket: t2.clone(), reviewed: recipients, plaintext: std.Redacted.new("hello worker") })
+            let armor: str = match mw_recv(replies) {
+                .Some(.Encrypt { ticket: ticket, result: .Ok(armor) }) => {
+                    assert ticket == t2
+                    armor
+                }
+                _ => {
+                    assert false
+                    return
+                }
+            }
+            assert armor.starts_with("-----BEGIN AGE ENCRYPTED FILE-----")
+            assert message_send_job(job_sink, .Decrypt { ticket: t3.clone(), armor: armor.clone(), key_path: "~/id_enc", typed: .Some(std.Redacted.new("pw-one")) })
+            match mw_recv(replies) {
+                .Some(.Decrypt { ticket: ticket, result: .Ok(text) }) => {
+                    assert ticket == t3
+                    assert std.Redacted.expose(text) == "hello worker"
+                }
+                _ => assert false
+            }
+            assert mk_calls(vault) == 0u64
+            mk_seed(vault, .Some(record_text.clone()))
+            assert message_send_job(job_sink, .Decrypt { ticket: t3.clone(), armor: armor.clone(), key_path: "~/id_enc", typed: .None })
+            match mw_recv(replies) {
+                .Some(.Decrypt { ticket: ticket, result: .Ok(text) }) => {
+                    assert ticket == t3
+                    assert std.Redacted.expose(text) == "hello worker"
+                }
+                _ => assert false
+            }
+            assert mk_calls(vault) == 1u64
+            assert message_send_job(job_sink, .Decrypt { ticket: t3.clone(), armor: armor.clone(), key_path: "~/id_enc", typed: .Some(std.Redacted.new("wrong")) })
+            match mw_recv(replies) {
+                .Some(.Decrypt { ticket: ticket, result: .Err(e) }) => {
+                    assert ticket == t3
+                    assert e == .WrongPassphrase
+                }
+                _ => assert false
+            }
+            std.sync.Sink.close(job_sink)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.release(move jobs)
+        assert message_send_job(job_sink, .Decrypt { ticket: t1.clone(), armor: "armor", key_path: "~/id_enc", typed: .Some(std.Redacted.new("pw-one")) }) == false
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move reply_sink)
+        std.sync.Channel.release(move replies)
+    }
+}
+
+test "worker lookup errors keep ticket and never fetch for bad logins" {
+    let rc = rc_box()
+    defer std.sync.Shared.release_mutex(move rc)
+    let vault = mk_fake_box()
+    defer std.sync.Shared.release_mutex(move vault)
+    let rc_layer = rc.share()
+    let vault_layer = vault.share()
+    provide { FakeRcTransport(move rc_layer), FakeMkStored(move vault_layer), sigil_message.Age, sigil_host.DigestNative, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let host: sigil_core.launcher.Host = mw_host()
+        let ticket: MessageTicket = MessageTicket { host: host, frame: 1u64, revision: 2u64 }
+        rc_reply(rc, 0, 404u32, [])
+        let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+        let replies: std.sync.Channel<MessageReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<MessageReply> = replies.sink()
+        scope {
+            let worker = fork { message_loop(jobs, reply_sink) }
+            assert message_send_job(job_sink, .Lookup(ticket.clone(), "not a login!"))
+            match mw_recv(replies) {
+                .Some(.Lookup { ticket: seen, result: .Err(e) }) => {
+                    assert seen == ticket
+                    assert e == "That isn't a valid GitHub username"
+                }
+                _ => assert false
+            }
+            assert rc_seen(rc).calls == 0u64
+            assert message_send_job(job_sink, .Lookup(ticket.clone(), "octocat"))
+            match mw_recv(replies) {
+                .Some(.Lookup { ticket: seen, result: .Err(e) }) => {
+                    assert seen == ticket
+                    assert e == "No public SSH keys found for that GitHub user"
+                }
+                _ => assert false
+            }
+            assert rc_seen(rc).calls == 1u64
+            std.sync.Sink.close(job_sink)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move reply_sink)
+        std.sync.Channel.release(move replies)
+    }
+}
+
+test "prefilled closed queue drains without processing and full queue refuses" {
+    let rc = rc_box()
+    defer std.sync.Shared.release_mutex(move rc)
+    let vault = mk_fake_box()
+    defer std.sync.Shared.release_mutex(move vault)
+    let rc_layer = rc.share()
+    let vault_layer = vault.share()
+    provide { FakeRcTransport(move rc_layer), FakeMkStored(move vault_layer), sigil_message.Age, sigil_host.DigestNative, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let host: sigil_core.launcher.Host = mw_host()
+        let ticket: MessageTicket = MessageTicket { host: host, frame: 3u64, revision: 4u64 }
+        rc_reply(rc, 0, 200u32, std.bytes.of_str("ssh-ed25519 AAAA\n"))
+        let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.new(1u64)
+        let job_sink: std.sync.Sink<MessageJob> = jobs.sink()
+        let replies: std.sync.Channel<MessageReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<MessageReply> = replies.sink()
+        assert message_send_job(job_sink, .Decrypt { ticket: ticket.clone(), armor: "armor", key_path: "~/id_enc", typed: .Some(std.Redacted.new("pw-one")) })
+        assert message_send_job(job_sink, .Decrypt { ticket: ticket.clone(), armor: "armor", key_path: "~/id_enc", typed: .Some(std.Redacted.new("pw-one")) }) == false
+        std.sync.Sink.close(job_sink)
+        scope {
+            let worker = fork { message_loop(jobs, reply_sink) }
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert rc_seen(rc).calls == 0u64
+        assert mk_calls(vault) == 0u64
+        match replies.try_recv() {
+            .Err(_) => {}
+            .Ok(_) => assert false
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move reply_sink)
+        std.sync.Channel.release(move replies)
+    }
+}
