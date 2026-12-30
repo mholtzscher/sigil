@@ -382,6 +382,8 @@ mod bindings;
 #[cfg(test)]
 mod calendar;
 #[cfg(test)]
+mod desktops;
+#[cfg(test)]
 mod github;
 #[cfg(test)]
 mod history;
