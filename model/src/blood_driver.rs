@@ -380,6 +380,8 @@ mod actions;
 #[cfg(test)]
 mod bindings;
 #[cfg(test)]
+mod github;
+#[cfg(test)]
 mod history;
 #[cfg(test)]
 mod inline;
