@@ -40,7 +40,7 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     sh.on_quit(Msg.Quit)
     // GitHub running work shares the one 25ms poll heartbeat;
     // a parked Idle runtime keeps only its one-shot deadline.
-    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.hud.is_some() || s.preview_pending.is_some() || !s.gif_media.inflight.is_empty() || github_running(s) || aws_running(s) {
+    if s.expected_replies > 0u64 || s.credential_expected > 0u64 || s.gif_fetch_in_flight() || s.gif_download_pending() || s.hud.is_some() || s.preview_pending.is_some() || !s.gif_media.inflight.is_empty() || github_running(s) || aws_running(s) {
         sh.every("poll", std.time.millis(25i64), Msg.Poll)
     }
     match github_deadline(s) {
@@ -54,6 +54,9 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     match s.gif_media_deadline_ms {
         .Some(ms) => sh.at("gif-media", std.u64.saturating_mul(ms, 1000000u64), Msg.Poll)
         .None => {}
+    }
+    if gif_ready(s) && s.gif_deadline_ms() is .Some(ms) {
+        sh.at("gif", std.u64.saturating_mul(ms, 1000000u64), Msg.Poll)
     }
     if animate_attention(s) {
         sh.every("attention", std.time.millis(16i64), Msg.Poll)
@@ -540,6 +543,16 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         let media_results: std.sync.Channel<GifMediaCompletion> = std.sync.Channel.unbounded()
         let media_out = media_results.sink()
         let media_worker = fork { provide { sigil_https.Transport.Live } { gif_media_pool(media_jobs, media_out) } }
+        let gif_jobs: std.sync.Channel<GifJob> = std.sync.Channel.unbounded()
+        let gif_job_sink: std.sync.Sink<GifJob> = gif_jobs.sink()
+        let gif_completions: std.sync.Channel<GifCompletion> = std.sync.Channel.unbounded()
+        let gif_completion_sink: std.sync.Sink<GifCompletion> = gif_completions.sink()
+        let gif_worker = fork { provide { sigil_https.Transport.Live } { gif_fetch_loop(gif_jobs, gif_completion_sink) } }
+        let gif_downloads: std.sync.Channel<GifDownloadJob> = std.sync.Channel.unbounded()
+        let gif_download_sink: std.sync.Sink<GifDownloadJob> = gif_downloads.sink()
+        let gif_download_completions: std.sync.Channel<GifDownloadDone> = std.sync.Channel.unbounded()
+        let gif_download_completion_sink: std.sync.Sink<GifDownloadDone> = gif_download_completions.sink()
+        let gif_download_worker = fork { provide { sigil_https.Transport.Live } { gif_download_loop(gif_downloads, gif_download_completion_sink) } }
         let credential_jobs: std.sync.Channel<CredentialJob> = std.sync.Channel.unbounded()
         let credential_job_sink: std.sync.Sink<CredentialJob> = credential_jobs.sink()
         let credential_replies: std.sync.Channel<CredentialReply> = std.sync.Channel.unbounded()
@@ -756,8 +769,12 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                     changed = true
                                 }
                             }
-                            .GifDiskDone { .. } => {
+                            .GifDiskDone { host, result } => {
                                 reply_received(mut panel)
+                                let gif_effect: Option<sigil_core.launcher.Effect> = panel.gif_disk_accept(GifDiskAck { host: host.clone(), result: move result }, gif_download_sink)
+                                if gif_live_effect(mut panel, mut r, move gif_effect) {
+                                    changed = true
+                                }
                             }
                         }
                     }
@@ -857,10 +874,11 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     // nothing executes twice. View-origin Plugin
                     // payloads route to github_action in their arm.
                     let chosen: sigil_core.launcher.Run = a.run()
+                    let gif_now_ms: u64 = r.now_ns() / 1000000u64
                     let provider_open: bool = false
                     match chosen {
                         .Plugin(_) | .Effect(.OpenCommand(_)) => {
-                            provider_open = github_root(mut panel, a) || aws_root(mut panel, a)
+                            provider_open = github_root(mut panel, a) || aws_root(mut panel, a) || gif_root(mut panel, a, gif_now_ms)
                         }
                         _ => {}
                     }
@@ -928,9 +946,16 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                         .Plugin(payload) => {
                             if a.origin.is_some() {
                                 if !aws_view_action(mut panel, a) {
-                                    match github_view_action(mut panel, a, request_sink) {
-                                        .Some(url) => open_url_activation(mut panel, mut r, url)
-                                        .None => {}
+                                    if gif_activation_is_gif(a) {
+                                        let gif_effect = gif_activate(mut panel, a, gif_now_ms, gif_job_sink, request_sink)
+                                        if gif_live_effect(mut panel, mut r, move gif_effect) {
+                                            changed = true
+                                        }
+                                    } else {
+                                        match github_view_action(mut panel, a, request_sink) {
+                                            .Some(url) => open_url_activation(mut panel, mut r, url)
+                                            .None => {}
+                                        }
                                     }
                                 }
                             } else if !provider_open && root_reserved(a, payload) {
@@ -1032,6 +1057,17 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                 settings_changed = true
             }
 
+            let gif_now_turn: u64 = r.now_ns() / 1000000u64
+            if gif_drain_fetches(mut panel, gif_completions) {
+                changed = true
+            }
+            if gif_pump(mut panel, gif_job_sink, gif_now_turn) {
+                changed = true
+            }
+            if gif_drain_downloads(mut panel, mut r, gif_download_completions, request_sink) {
+                changed = true
+            }
+
             if aws_pump(mut panel, aws_job_sink) {
                 changed = true
             }
@@ -1125,6 +1161,11 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
             }
         }
         panel.wipe_credential_records()
+        let _gifstop: std.Result<(), std.sync.SendError<GifJob>> = gif_job_sink.send(.Stop)
+        std.tasks.Task.join_ok(move gif_worker)
+        gif_discard_queued(gif_jobs)
+        let _gifdstop: std.Result<(), std.sync.SendError<GifDownloadJob>> = gif_download_sink.send(.Stop)
+        std.tasks.Task.join_ok(move gif_download_worker)
         std.sync.Sink.release(move preview_job_sink)
         std.sync.Channel.release(move preview_jobs)
         std.sync.Sink.release(move preview_result_sink)
@@ -1143,6 +1184,14 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         std.sync.Channel.release(move credential_replies)
         std.sync.Sink.release(move credential_handoff_sink)
         std.sync.Channel.close_drain(move credential_handoff, { move item => release_session_config(move item) })
+        std.sync.Sink.release(move gif_job_sink)
+        std.sync.Channel.release(move gif_jobs)
+        std.sync.Sink.release(move gif_completion_sink)
+        std.sync.Channel.release(move gif_completions)
+        std.sync.Sink.release(move gif_download_sink)
+        std.sync.Channel.release(move gif_downloads)
+        std.sync.Sink.release(move gif_download_completion_sink)
+        std.sync.Channel.release(move gif_download_completions)
         std.sync.Sink.release(move request_sink)
         std.sync.Channel.release(move requests)
         std.sync.Sink.release(move reply_sink)
