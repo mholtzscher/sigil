@@ -1,0 +1,214 @@
+namespace sigil
+
+// Quicklinks activation dispatch: the handed-in Activation and
+// the installed UI (Panel.quicklinks) are the only inputs; this
+// unit never takes an activation, records history, or opens a
+// URL. Direct opens return their URL for the caller to hand to
+// open_url_activation; clipboard opens register the sole pending
+// read and send one QuicklinksRead, returning None until the
+// guarded reply is finished through finish_quicklink_reply.
+// expected_replies moves only on a successful sink send, and a
+// registration still pending (quicklinks_pending > 0) rejects
+// every input here. The installed session is moved out briefly
+// for the view/submit/open helpers and put straight back: no
+// re-preparation and no catalog clone on input. Commit acks and
+// runner effects stay with the caller (take_quicklink_save only
+// matches and clears the stamped save).
+
+// Exact installed session stamp (host, catalog revision) for a
+// Quicklinks-owned UI, or None when nothing usable is installed.
+priv fn qld_stamp(s: Panel) -> Option<(sigil_core.launcher.Host, u64)> {
+    match s.quicklinks {
+        .Some(ui) => {
+            if sigil_core.launcher.Host.plugin(ui.session.host) != sigil_quicklinks.ID {
+                return .None
+            }
+            .Some((ui.session.host.clone(), ui.session.catalog.revision))
+        }
+        .None => .None
+    }
+}
+
+// Split the installed UI for one borrowed-session helper call:
+// the session rides a local Option (borrowed by the helper,
+// never cloned) and rejoins its Manage projection afterwards,
+// so the installed UI is restored exactly as found.
+priv fn qld_split_ui(move ui: QuicklinksUi) -> (Option<QuicklinksSession>, sigil_quicklinks.Manage) {
+    let QuicklinksUi { session: sess, manage: manage } = ui
+    (.Some(sess), manage)
+}
+
+priv fn qld_join_ui(move session: Option<QuicklinksSession>, move manage: sigil_quicklinks.Manage) -> Option<QuicklinksUi> {
+    match move session {
+        .Some(sess) => .Some(QuicklinksUi { session: sess, manage: manage })
+        .None => .None
+    }
+}
+
+// Expand one direct open now, or register it as the sole pending
+// read: any superseded read is wiped first, one QuicklinksRead
+// is sent stamped with the installed session and the current
+// Capture revision, and only a successful send counts an expected
+// reply and retains the pending read. A failed send wipes the
+// new open and retains nothing. Returns the URL only for a
+// direct (non-clipboard) expansion.
+priv fn qld_open_url(mut s: Panel, mut pending: QuicklinkPending, sink: std.sync.Sink<WorkerRequest>, move open: QuicklinkOpen, host: sigil_core.launcher.Host, revision: u64) -> Option<str> needs { sigil_host.Capture, sigil_quicklinks.Jiff, std.sys.Clock, std.sys.Random } {
+    if !open.template.clipboard {
+        discard_quicklink_read(mut pending.read)
+        return quicklink_expand(move open, .None)
+    }
+    discard_quicklink_read(mut pending.read)
+    let generation: u64 = s.action_generation
+    let clipboard_revision: u64 = sigil_host.Capture.revision()
+    match sink.send(.QuicklinksRead { host: host.clone(), revision: revision, generation: generation, clipboard_revision: clipboard_revision }) {
+        .Ok(()) => {
+            s.expected_replies += 1u64
+            pending.read = .Some(QuicklinkRead { host: host.clone(), revision: revision, generation: generation, clipboard_revision: clipboard_revision, open: open })
+            .None
+        }
+        .Err(_) => {
+            qo_wipe_open(move open)
+            .None
+        }
+    }
+}
+
+/// Root dispatch for the exact quicklinks create/manage command
+/// rows at a clean root. Rejected while a registration is
+/// pending, so a press can never land on a session that is about
+/// to be replaced. True iff open_quicklinks pushed its frame.
+priv fn quicklink_root(mut s: Panel, a: sigil_core.launcher.Activation) -> bool {
+    if s.quicklinks_pending > 0u64 {
+        return false
+    }
+    if !s.launcher.visible() || !s.frames.is_empty() || a.origin.is_some() || a.frame != 0u64 || a.hit.item.id.plugin != sigil_quicklinks.ID {
+        return false
+    }
+    match a.run() {
+        .Effect(.OpenCommand(cmd)) => {
+            if cmd.plugin == sigil_quicklinks.ID && (cmd.command == "create" || cmd.command == "manage") && a.hit.item.id.key == "command/${cmd.command}" {
+                open_quicklinks(mut s, cmd.command)
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Plugin dispatch for one handed-in activation against the
+/// installed UI. Pushes (editor/delete/arguments/manage create)
+/// stay in quicklink_action and return None here; a direct open
+/// returns its URL, and a clipboard open sends one
+/// QuicklinksRead and returns None until its reply is finished.
+priv fn quicklink_plugin_action(mut s: Panel, mut pending: QuicklinkPending, a: sigil_core.launcher.Activation, sink: std.sync.Sink<WorkerRequest>) -> Option<str> needs { sigil_host.Capture, sigil_quicklinks.Jiff, std.sys.Clock, std.sys.Random } {
+    if s.quicklinks_pending > 0u64 {
+        return .None
+    }
+    let .Some((host, revision)) = qld_stamp(s) else { return .None }
+    let (session_arg, manage) = match std.mem.replace(mut s.quicklinks, .None) {
+        .Some(ui) => qld_split_ui(move ui)
+        .None => return .None
+    }
+    let opened: Option<QuicklinkOpen> = quicklink_action(mut s, session_arg, a)
+    s.quicklinks = qld_join_ui(move session_arg, manage)
+    let .Some(open) = opened else { return .None }
+    qld_open_url(mut s, mut pending, sink, move open, host, revision)
+}
+
+/// Consume one QuicklinksReadDone reply against the sole pending
+/// read, through finish_quicklink_read with the Panel's installed
+/// stamp: a matched reply expands once (the text is moved, never
+/// cloned) and an ordinary stale or duplicate reply wipes its
+/// text while leaving any newer pending untouched. While a
+/// registration is pending the installed session may be replaced
+/// at any moment, so the reply never expands: the now-invalidated
+/// pending read is discarded and the text wiped. The same discard
+/// applies with no session installed. The returned URL is for
+/// the caller to open.
+priv fn finish_quicklink_reply(mut s: Panel, mut pending: QuicklinkPending, host: sigil_core.launcher.Host, generation: u64, move text: Option<str>) -> Option<str> needs { sigil_quicklinks.Jiff, std.sys.Clock, std.sys.Random } {
+    if s.quicklinks_pending > 0u64 {
+        discard_quicklink_read(mut pending.read)
+        qo_wipe_text(move text)
+        return .None
+    }
+    let .Some(stamp) = qld_stamp(s) else {
+        discard_quicklink_read(mut pending.read)
+        qo_wipe_text(move text)
+        return .None
+    }
+    finish_quicklink_read(s, .Some(stamp), mut pending.read, host, generation, move text)
+}
+
+/// Postturn submit intake, called once per turn: takes the armed
+/// form submit from the exact top frame at most once. An Open
+/// submit routes like a Plugin open (URL now, or one pending
+/// read). A Commit submit sends one QuicklinksCommit and stamps
+/// the sole pending save; while a save (or a registration) is
+/// outstanding the armed submit is still consumed by
+/// take_quicklink_submit (its saving path) so no stale form is
+/// left armed, and nothing is sent twice. No submit armed and
+/// no session installed both send nothing.
+priv fn quicklink_submit_turn(mut s: Panel, mut pending: QuicklinkPending, sink: std.sync.Sink<WorkerRequest>) -> Option<str> needs { sigil_host.Capture, sigil_quicklinks.Jiff, std.sys.Clock, std.sys.Random } {
+    // Inactive ticks (the common case) exit before the installed
+    // UI is taken apart: only an armed Quicklink form submit on
+    // the top frame proceeds.
+    let .Some(top) = panel_top(s) else { return .None }
+    if !s.frames[top].form_submit {
+        return .None
+    }
+    let armed: bool = match s.frames[top].quicklink {
+        .Some(.Editor { .. }) => true
+        .Some(.Delete { .. }) => true
+        .Some(.Arguments { .. }) => true
+        _ => false
+    }
+    if !armed {
+        return .None
+    }
+    let saving: bool = pending.save.is_some() || s.quicklinks_pending > 0u64
+    let .Some((host, revision)) = qld_stamp(s) else { return .None }
+    let (session_arg, manage) = match std.mem.replace(mut s.quicklinks, .None) {
+        .Some(ui) => qld_split_ui(move ui)
+        .None => return .None
+    }
+    let outcome: Option<QuicklinkSubmit> = take_quicklink_submit(mut s, session_arg, saving)
+    s.quicklinks = qld_join_ui(move session_arg, manage)
+    let .Some(submit) = outcome else { return .None }
+    match move submit {
+        .Open(open) => qld_open_url(mut s, mut pending, sink, move open, host, revision)
+        .Commit { revision: rev, frame, origin, change } => {
+            let deleted: bool = match change {
+                .Existing { next: .None, .. } => true
+                _ => false
+            }
+            let generation: u64 = s.action_generation
+            match sink.send(.QuicklinksCommit { host: host.clone(), revision: rev, frame: frame, change: change }) {
+                .Ok(()) => {
+                    s.expected_replies += 1u64
+                    pending.save = .Some(QuicklinkSave { host: host.clone(), frame: frame, origin: origin, deleted: deleted, generation: generation })
+                    .None
+                }
+                .Err(_) => {
+                    qlv_hud(mut s, "Could not save quicklink")
+                    .None
+                }
+            }
+        }
+    }
+}
+
+/// Match and clear the pending save for one commit ack
+/// (host + frame). A foreign or duplicate ack returns None and
+/// leaves any pending save untouched; the caller owns the ack
+/// effects (install, pop, HUD) from the stamped save.
+priv fn take_quicklink_save(mut pending: QuicklinkPending, host: sigil_core.launcher.Host, frame: u64) -> Option<QuicklinkSave> {
+    let matched: bool = match pending.save {
+        .Some(save) => save.host == host && save.frame == frame
+        .None => false
+    }
+    if !matched {
+        return .None
+    }
+    std.mem.replace(mut pending.save, .None)
+}

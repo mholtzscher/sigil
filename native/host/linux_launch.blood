@@ -1,0 +1,193 @@
+namespace sigil_host
+
+// Worker-owned Linux launches (gio, fallback gtk-launch). A helper
+// still running at the 1s deadline is retained, not closed, and
+// reaped non-blockingly on later turns; only exited helpers are
+// closed. Detach happens only at app shutdown. The caller
+// validates that path is under a scanned root.
+
+priv const POLL_LIMIT_NS: u64 = 1000000000u64
+priv const POLL_INTERVAL_NS: u64 = 10000000u64
+priv const MAX_OUTSTANDING_LAUNCHES: u64 = 32u64
+
+@derive(Copy, Eq)
+priv enum PollVerdict {
+    Running,
+    Exited { ok: bool },
+    Failed,
+}
+
+@derive(Copy, Eq)
+priv enum PollOutcome {
+    Exited { ok: bool },
+    Pending,
+    PollFailed,
+}
+
+@derive(Copy, Eq)
+priv enum PollStep {
+    Sleep { ns: u64 },
+    Finish { outcome: PollOutcome },
+}
+
+// Single deadline rule: at or past the limit, finish as Pending
+// without polling again. A pre-deadline poll IO error finishes as
+// PollFailed instead: retained for reap, but reported failed so
+// the fallback runs (Rune poll_helper returns Err the same way).
+priv fn poll_step(elapsed_ns: u64, poll: () -> PollVerdict) -> PollStep {
+    if elapsed_ns >= POLL_LIMIT_NS {
+        return PollStep.Finish { outcome: PollOutcome.Pending }
+    }
+    match poll() {
+        PollVerdict.Running => PollStep.Sleep { ns: std.num.min(POLL_INTERVAL_NS, POLL_LIMIT_NS.saturating_sub(elapsed_ns)) }
+        PollVerdict.Exited { ok } => PollStep.Finish { outcome: PollOutcome.Exited { ok } }
+        PollVerdict.Failed => PollStep.Finish { outcome: PollOutcome.PollFailed }
+    }
+}
+
+priv fn poll_loop(poll: () -> PollVerdict) -> PollOutcome needs { std.sys.Clock } {
+    let start_ns: u64 = std.sys.Clock.now()
+    loop {
+        let elapsed_ns: u64 = std.sys.Clock.now().saturating_sub(start_ns)
+        match poll_step(elapsed_ns, poll) {
+            PollStep.Finish { outcome } => return outcome
+            PollStep.Sleep { ns } => std.sys.Clock.sleep(std.time.nanos(ns))
+        }
+    }
+}
+
+priv fn path_ok(path: str) -> bool {
+    path.len() > 1u64 && path.starts_with("/") && !path.ends_with("/") && !path.contains("\0")
+}
+
+// Desktop id: no separator, option-leading dash, control byte, or
+// NUL. Spaces are safe in a single argv entry.
+priv fn id_ok(id: str) -> bool {
+    if id.is_empty() || id.starts_with("-") || id.contains("/") || id.contains("\0") {
+        return false
+    }
+    for i in 0..id.len() {
+        let b: u8 = id.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+// Shared launch policy: validate once, refuse when saturated,
+// try gio, short-circuit to gtk-launch only on failure.
+priv fn launch_policy(count: u64, path: str, id: str, run: (str, Vec<str>) -> bool) -> bool {
+    if count >= MAX_OUTSTANDING_LAUNCHES || !path_ok(path) || !id_ok(id) {
+        return false
+    }
+    run("gio", ["launch", path.clone()]) || run("gtk-launch", [id.clone()])
+}
+
+/// Outstanding gio/gtk-launch helpers retained across worker
+/// turns. Handles never cross this API. At most 32 are retained;
+/// past that, launch fails closed rather than abandoning any.
+pub struct DesktopLaunches {
+    priv children: Vec<std.sys.IoChild>
+}
+
+pub fn DesktopLaunches.new() -> DesktopLaunches {
+    DesktopLaunches { children: Vec.new_linear<std.sys.IoChild>() }
+}
+
+// One helper attempt. The live length check matters when a first
+// attempt retained a child: a second attempt must not spawn (and
+// so cannot retain) past the cap.
+priv fn attempt(mut launches: DesktopLaunches, program: str, args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if launches.children.len() >= MAX_OUTSTANDING_LAUNCHES {
+        return false
+    }
+    let cmd: std.sys.Command = std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, timeout_ns: 0u64 }
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, options)
+    let child: std.sys.IoChild = match spawned {
+        .Ok(c) => c
+        .Err(_) => return false,
+    }
+    let outcome: PollOutcome = poll_loop(|| {
+        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try std.sys.IoChild.try_wait(mut child)
+        match waited {
+            .Ok(Option.None) => PollVerdict.Running
+            .Ok(Option.Some(exit)) => PollVerdict.Exited { ok: exit == std.sys.Exit.Code { code: 0 } }
+            .Err(_) => PollVerdict.Failed,
+        }
+    })
+    match outcome {
+        PollOutcome.Exited { ok } => {
+            let _closed: Result<std.sys.Output, std.sys.IoError> = try std.sys.IoChild.close(move child)
+            ok
+        }
+        PollOutcome.Pending => {
+            launches.children.push_linear(move child)
+            true
+        }
+        PollOutcome.PollFailed => {
+            launches.children.push_linear(move child)
+            false
+        }
+    }
+}
+
+priv fn detach_consume(move child: std.sys.IoChild) -> () needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: kept, .. }) => {
+            let _closed: Result<std.sys.Output, std.sys.IoError> = try std.sys.IoChild.close(move kept)
+        }
+    }
+}
+
+/// Blocking for this helper only (<=1s): tries gio first, then
+/// gtk-launch only when gio failed before the deadline. A helper
+/// pending at the deadline counts as launched and is retained
+/// for reap; a pre-deadline poll error is retained but reported
+/// failed. Unsafe targets and a full set of 32 launch nothing.
+pub fn DesktopLaunches.launch(mut launches: DesktopLaunches, path: str, id: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    launch_policy(launches.children.len(), path, id, |program: str, args: Vec<str>| attempt(mut launches, program, args))
+}
+
+/// Non-blocking: closes helpers that have exited, conserves
+/// still-running (and poll-error) helpers. True while any
+/// remain outstanding.
+pub fn DesktopLaunches.reap(mut launches: DesktopLaunches) -> bool needs { std.sys.Process } {
+    let keep: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    loop {
+        let popped: Result<std.sys.IoChild, NotFound> = try launches.children.pop_linear()
+        match popped {
+            .Err(_) => break
+            .Ok(child) => {
+                let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try std.sys.IoChild.try_wait(mut child)
+                match waited {
+                    .Ok(Option.Some(_)) => {
+                        let _closed: Result<std.sys.Output, std.sys.IoError> = try std.sys.IoChild.close(move child)
+                    }
+                    .Ok(Option.None) => keep.push_linear(move child)
+                    .Err(_) => keep.push_linear(move child),
+                }
+            }
+        }
+    }
+    keep.drain_with(|move child: std.sys.IoChild| launches.children.push_linear(move child))
+    launches.children.len() > 0u64
+}
+
+/// App exit only: closes exited helpers and detaches running
+/// survivors so none are killed or leaked. Never per timeout.
+pub fn DesktopLaunches.shutdown(move launches: DesktopLaunches) -> () needs { std.sys.Process } {
+    let DesktopLaunches { children } = move launches
+    children.drain_with(|move child: std.sys.IoChild| {
+        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try std.sys.IoChild.try_wait(mut child)
+        match waited {
+            .Ok(Option.Some(_)) => {
+                let _closed: Result<std.sys.Output, std.sys.IoError> = try std.sys.IoChild.close(move child)
+            }
+            .Ok(Option.None) => detach_consume(move child)
+            .Err(_) => detach_consume(move child),
+        }
+    })
+}

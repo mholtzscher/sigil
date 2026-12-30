@@ -1,0 +1,114 @@
+namespace sigil_scripts
+
+// Synthetic settings/path tests: invented strings only, no files,
+// no environment, and no home directory is read (home is passed in).
+
+priv fn err_of(r: Result<Settings, str>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn ok_of(move r: Result<Settings, str>) -> Settings {
+    match move r {
+        .Ok(s) => s
+        .Err(_) => Settings.default()
+    }
+}
+
+priv fn empty_values() -> Map<str, sigil_core.settings.SettingValue> {
+    Map.new<str, sigil_core.settings.SettingValue>()
+}
+
+priv fn one(key: str, value: sigil_core.settings.SettingValue) -> Map<str, sigil_core.settings.SettingValue> {
+    let values: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    values.insert(key.clone(), value.clone())
+    values
+}
+
+test "manifest has the scripts id, no commands, and the panel-shown subscription" {
+    let m: sigil_core.launcher.Manifest = manifest()
+    assert ID == "scripts"
+    assert m.id == "scripts"
+    assert m.name == "Scripts"
+    assert m.commands.len() == 0u64
+    assert m.subscriptions == [.PanelShown]
+}
+
+test "schema has the one extra_dirs list field with an empty default" {
+    let schema: sigil_core.settings.SettingsSchema = settings_schema()
+    assert schema.fields.len() == 1u64
+    assert schema.fields[0u64].key == "extra_dirs"
+    assert schema.fields[0u64].label == "Additional script folders"
+    assert schema.fields[0u64].help == "Only add trusted folders. Inline scripts can run automatically."
+    match schema.fields[0u64].kind.clone() {
+        .List => {}
+        _ => assert false
+    }
+    match schema.fields[0u64].default.clone() {
+        .List(items) => assert items.len() == 0u64
+        _ => assert false
+    }
+}
+
+test "from_values defaults when missing and keeps the list verbatim" {
+    assert ok_of(Settings.from_values(empty_values())) == Settings.default()
+    assert ok_of(Settings.from_values(empty_values())).extra_dirs == []
+    let dirs: Vec<str> = ["~/tools", "a//b", "../up", "", "~/tools", " spaced ", "~other"]
+    let got: Settings = ok_of(Settings.from_values(one("extra_dirs", .List(dirs))))
+    assert got.extra_dirs == ["~/tools", "a//b", "../up", "", "~/tools", " spaced ", "~other"]
+    assert Settings { extra_dirs: ["x"] }.extra_dirs == ["x"]
+}
+
+test "from_values rejects wrong types and unknown keys without echoing" {
+    assert err_of(Settings.from_values(one("extra_dirs", .String("~/tools")))) == "Wrong value type for this setting"
+    assert err_of(Settings.from_values(one("extra_dirs", .Integer(3i64)))) == "Wrong value type for this setting"
+    assert err_of(Settings.from_values(one("extra_dirs", .Bool(true)))) == "Wrong value type for this setting"
+    assert err_of(Settings.from_values(one("surprise", .List([])))) == "Unknown setting"
+    assert err_of(Settings.from_values(one("extra_dir", .List(["~/tools"])))) == "Unknown setting"
+}
+
+test "directories puts the config scripts dir first, then extras in order with tilde expansion" {
+    let s: Settings = Settings { extra_dirs: ["~/tools", "~", "~other/bin", "local/~/bin", "/abs", "rel", "~/a//b", "~/../up"] }
+    assert s.directories(.Some("/home/dev"), .Some("/home/dev/.config/sigil")) == ["/home/dev/.config/sigil/scripts", "/home/dev/tools", "/home/dev", "~other/bin", "local/~/bin", "/abs", "rel", "/home/dev/a//b", "/home/dev/../up"]
+    assert s.directories(.Some("/home/dev/"), .Some("/home/dev/.config/sigil/"))[0u64] == "/home/dev/.config/sigil/scripts"
+    assert s.directories(.Some("/home/dev/"), .Some("/home/dev/.config/sigil/"))[1u64] == "/home/dev/tools"
+    assert s.directories(.Some("/"), .Some("/"))[0u64] == "/scripts"
+    assert Settings.default().directories(.Some("/home/dev"), .Some("/home/dev/.config/sigil")) == ["/home/dev/.config/sigil/scripts"]
+}
+
+test "directories takes its scripts dir from config_dir, not home" {
+    let s: Settings = Settings { extra_dirs: ["~/tools", "/abs"] }
+    assert s.directories(.Some("/home/dev"), .Some("/xdg/sigil")) == ["/xdg/sigil/scripts", "/home/dev/tools", "/abs"]
+    assert s.directories(.None, .Some("/xdg/sigil")) == ["/xdg/sigil/scripts", "~/tools", "/abs"]
+    assert Settings.default().directories(.None, .Some("/xdg/sigil")) == ["/xdg/sigil/scripts"]
+}
+
+test "directories without a config dir adds no default and keeps extras" {
+    let s: Settings = Settings { extra_dirs: ["~/tools", "~", "/abs"] }
+    assert s.directories(.Some("/home/dev"), .None) == ["/home/dev/tools", "/home/dev", "/abs"]
+    assert s.directories(.None, .None) == ["~/tools", "~", "/abs"]
+    assert Settings.default().directories(.Some("/home/dev"), .None) == []
+    assert Settings.default().directories(.None, .None) == []
+}
+
+test "working_dir joins relatives to the script dir and honors absolute paths" {
+    assert working_dir("/a/b/tool", .None, .Some("/home/dev")) == "/a/b/."
+    assert working_dir("/a/b/tool", .Some("work"), .None) == "/a/b/work"
+    assert working_dir("/a/b/tool", .Some("/abs"), .None) == "/abs"
+    assert working_dir("/tool", .Some("work"), .None) == "/work"
+    assert working_dir("tool", .Some("work"), .None) == "work"
+    assert working_dir("/a/b/tool", .Some("../up"), .None) == "/a/b/../up"
+    assert working_dir("/a/b/tool", .Some("a//b"), .None) == "/a/b/a//b"
+}
+
+test "working_dir expands a leading tilde only with a home" {
+    assert working_dir("/a/b/tool", .Some("~/work"), .Some("/home/dev")) == "/home/dev/work"
+    assert working_dir("/a/b/tool", .Some("~"), .Some("/home/dev")) == "/home/dev"
+    assert working_dir("/a/b/tool", .Some("~/a//b"), .Some("/home/dev")) == "/home/dev/a//b"
+    assert working_dir("/a/b/tool", .Some("~/work"), .None) == "/a/b/~/work"
+    assert working_dir("/a/b/tool", .Some("~"), .None) == "/a/b/~"
+    assert working_dir("/a/b/tool", .Some("~other"), .Some("/home/dev")) == "/a/b/~other"
+    assert working_dir("/a/b/tool", .Some("local/~/bin"), .Some("/home/dev")) == "/a/b/local/~/bin"
+}

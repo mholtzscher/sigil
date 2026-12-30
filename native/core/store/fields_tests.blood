@@ -1,0 +1,195 @@
+namespace sigil_store
+
+// Boundary tests for the SettingValue <-> toml.Value mapping and for
+// apply_setting on synthetic text only: exact Int/Float distinction, string
+// escapes, lists, literal dotted keys, comment preservation, unknown keys,
+// and Secret refusal without echoing the value.
+
+priv fn field(key: str, kind: sigil_core.settings.FieldKind, default: sigil_core.settings.SettingValue) -> sigil_core.settings.SettingField {
+    sigil_core.settings.SettingField { key: key.clone(), label: key.clone(), help: "", kind: kind.clone(), default: default.clone() }
+}
+
+priv fn ok_check(_k: str, _v: str) -> Result<(), str> {
+    .Ok(())
+}
+
+priv fn schema() -> sigil_core.settings.SettingsSchema {
+    let fields: Vec<sigil_core.settings.SettingField> = []
+    fields.push(field("name", .Text, .String("")))
+    fields.push(field("enabled", .Toggle, .Bool(true)))
+    fields.push(field("paths", .List, .List([])))
+    fields.push(field("count", .Number { min: 0.0, max: 100.0, integer: true }, .Integer(1)))
+    fields.push(field("ratio", .Number { min: -10.0, max: 10.0, integer: false }, .Float(0.5)))
+    fields.push(field("token", .Secret { account: "test.token" }, .String("")))
+    fields.push(field("a.b", .Number { min: 0.0, max: 100.0, integer: true }, .Integer(0)))
+    fields.push(field("new.key", .Text, .String("")))
+    sigil_core.settings.SettingsSchema { fields: fields }
+}
+
+priv fn applied(move r: Result<str, str>) -> str {
+    match move r {
+        .Ok(text) => text
+        .Err(e) => {
+            assert false
+            e.clone()
+        }
+    }
+}
+
+priv fn err_of(r: Result<str, str>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn setting_at(text: str, section: [str], key: str) -> Option<sigil_core.settings.SettingValue> fails { toml.Error } {
+    let cur: toml.Value = toml.parse(text)?
+    for i in 0..section.len() {
+        let .Some(next) = cur.get(section[i]) else { return .None }
+        cur = next
+    }
+    let .Some(found) = cur.get(key) else { return .None }
+    from_toml_value(found)
+}
+
+priv fn is_integer(v: Option<sigil_core.settings.SettingValue>, n: i64) -> bool {
+    match v {
+        .Some(.Integer(x)) => x == n
+        _ => false
+    }
+}
+
+priv fn is_float_bits(v: Option<sigil_core.settings.SettingValue>, bits: u64) -> bool {
+    match v {
+        .Some(.Float(x)) => x.to_bits() == bits
+        _ => false
+    }
+}
+
+priv fn is_string(v: Option<sigil_core.settings.SettingValue>, s: str) -> bool {
+    match v {
+        .Some(.String(x)) => x == s
+        _ => false
+    }
+}
+
+priv fn list_equals(v: Option<sigil_core.settings.SettingValue>, expected: [str]) -> bool {
+    let .Some(.List(xs)) = v else { return false }
+    if xs.len() != expected.len() {
+        return false
+    }
+    for i in 0..xs.len() {
+        if xs[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "to_toml_value and from_toml_value keep every type exact, 1.0 included" {
+    assert is_string(from_toml_value(to_toml_value(.String("x"))), "x")
+    assert is_integer(from_toml_value(to_toml_value(.Integer(1))), 1i64)
+    assert is_integer(from_toml_value(to_toml_value(.Integer(i64.MIN))), i64.MIN)
+    assert is_float_bits(from_toml_value(to_toml_value(.Float(1.0))), 1.0f64.to_bits())
+    assert is_float_bits(from_toml_value(to_toml_value(.Float(-0.0))), (-0.0f64).to_bits())
+    match from_toml_value(to_toml_value(.Bool(true))) {
+        .Some(.Bool(b)) => assert b
+        _ => assert false
+    }
+    assert list_equals(from_toml_value(to_toml_value(.List(["a", ""]))), ["a", ""])
+    let mixed: Option<sigil_core.settings.SettingValue> = from_toml_value(.Array([.Str("a"), .Int(1i64)]))
+    assert mixed.is_none()
+    let ints: Option<sigil_core.settings.SettingValue> = from_toml_value(.Array([.Int(1i64)]))
+    assert ints.is_none()
+    assert from_toml_value(.Table { entries: [] }).is_none()
+    assert from_toml_value(.DateTime { raw: "1979-05-27", kind: .LocalDate }).is_none()
+}
+
+test "apply keeps Integer 1 and Float 1.0 distinct and preserves comments and neighbours" {
+    let s: sigil_core.settings.SettingsSchema = schema()
+    let src: str = "# header\n[plugin] # section\nratio = 9 # tail\nother = 1\n"
+    let floated: str = applied(apply_setting(src, ["plugin"], s, "ratio", .Float(1.0), ok_check))
+    assert floated.contains("# header")
+    assert floated.contains("# tail")
+    assert floated.contains("other = 1")
+    assert floated.contains("ratio = 1.0")
+    assert floated.contains("ratio = 1.0 # tail")
+    assert is_float_bits(setting_at(floated, ["plugin"], "ratio")?, 1.0f64.to_bits())
+    let negzero: str = applied(apply_setting(src, ["plugin"], s, "ratio", .Float(-0.0), ok_check))
+    assert negzero.contains("ratio = -0.0")
+    assert is_float_bits(setting_at(negzero, ["plugin"], "ratio")?, (-0.0f64).to_bits())
+    let inted: str = applied(apply_setting(src, ["plugin"], s, "ratio", .Integer(1), ok_check))
+    assert inted.contains("ratio = 1 # tail")
+    assert is_integer(setting_at(inted, ["plugin"], "ratio")?, 1i64)
+    let counted: str = applied(apply_setting(src, ["plugin"], s, "count", .Integer(42), ok_check))
+    assert is_integer(setting_at(counted, ["plugin"], "count")?, 42i64)
+    assert err_of(apply_setting(src, ["plugin"], s, "count", .Float(1.0), ok_check)) == "Expected an integer"
+    assert err_of(apply_setting(src, ["plugin"], s, "ratio", .Float(99.0), ok_check)) == "Enter a value between -10 and 10"
+    assert err_of(apply_setting(src, ["plugin"], s, "ratio", .Float(f64.INFINITY), ok_check)) == "Enter a value between -10 and 10"
+}
+
+test "apply writes bools and exact string escapes and string lists" {
+    let s: sigil_core.settings.SettingsSchema = schema()
+    let src: str = "[plugin]\nenabled = true\nname = \"old\" # keep\npaths = []\n"
+    let off: str = applied(apply_setting(src, ["plugin"], s, "enabled", .Bool(false), ok_check))
+    assert off.contains("enabled = false")
+    match setting_at(off, ["plugin"], "enabled")? {
+        .Some(.Bool(b)) => assert b == false
+        _ => assert false
+    }
+    let tricky: str = "a\"b\\c\nd\te\u{0001}f\u{007f}g \u{00e9} \u{2318},"
+    let named: str = applied(apply_setting(src, ["plugin"], s, "name", .String(tricky.clone()), ok_check))
+    assert named.contains("# keep")
+    assert is_string(setting_at(named, ["plugin"], "name")?, tricky)
+    let listed: str = applied(apply_setting(src, ["plugin"], s, "paths", .List([tricky.clone(), "", "\"quoted\""]), ok_check))
+    assert list_equals(setting_at(listed, ["plugin"], "paths")?, [tricky, "", "\"quoted\""])
+    let emptied: str = applied(apply_setting(src, ["plugin"], s, "paths", .List([]), ok_check))
+    assert list_equals(setting_at(emptied, ["plugin"], "paths")?, [])
+    assert err_of(apply_setting(src, ["plugin"], s, "enabled", .String("true"), ok_check)) == "Wrong value type for this setting"
+    assert err_of(apply_setting(src, ["plugin"], s, "paths", .String("a,b"), ok_check)) == "Wrong value type for this setting"
+}
+
+test "apply treats a dotted key as one literal key, existing and new" {
+    let s: sigil_core.settings.SettingsSchema = schema()
+    let src: str = "# before\n[other.t]\n'a.b'  =  0 # tail\nk = 42\n"
+    let edited: str = applied(apply_setting(src, ["other", "t"], s, "a.b", .Integer(7), ok_check))
+    assert edited.contains("# before")
+    assert edited.contains("'a.b'  =  7 # tail")
+    assert edited.contains("k = 42")
+    assert is_integer(setting_at(edited, ["other", "t"], "a.b")?, 7i64)
+    assert setting_at(edited, ["other", "t"], "a")?.is_none()
+    let fresh_src: str = "[other]\nk = 1\n"
+    let fresh: str = applied(apply_setting(fresh_src, ["other"], s, "new.key", .String("v"), ok_check))
+    assert is_string(setting_at(fresh, ["other"], "new.key")?, "v")
+    assert setting_at(fresh, ["other"], "new")?.is_none()
+    assert is_integer(setting_at(fresh, ["other"], "k")?, 1i64)
+}
+
+test "apply refuses Secret and unknown keys, validates first, and never echoes values" {
+    let s: sigil_core.settings.SettingsSchema = schema()
+    let src: str = "[plugin]\nname = \"x\"\n"
+    let canary: str = "private-canary-secret"
+    let refused: str = err_of(apply_setting(src, ["plugin"], s, "token", .String(canary.clone()), ok_check))
+    assert refused == "Secrets are not written to config.toml"
+    assert !refused.contains(canary)
+    assert err_of(apply_setting(src, ["plugin"], s, "token", .Integer(1), ok_check)) == "Wrong value type for this setting"
+    let unknown: str = err_of(apply_setting(src, ["plugin"], s, "missing", .String(canary.clone()), ok_check))
+    assert unknown == "Unknown setting"
+    assert !unknown.contains(canary)
+    assert err_of(apply_setting(src, ["plugin"], s, "name", .Integer(1), ok_check)) == "Wrong value type for this setting"
+}
+
+test "apply reaches the root, creates missing sections, and keeps dotted section names literal" {
+    let s: sigil_core.settings.SettingsSchema = schema()
+    let rooted: str = applied(apply_setting("# only\n", [], s, "count", .Integer(3), ok_check))
+    assert rooted.starts_with("# only\n")
+    assert is_integer(setting_at(rooted, [], "count")?, 3i64)
+    let nested: str = applied(apply_setting("", ["a", "b"], s, "count", .Integer(4), ok_check))
+    assert is_integer(setting_at(nested, ["a", "b"], "count")?, 4i64)
+    let dotted: str = applied(apply_setting("", ["a.b"], s, "count", .Integer(5), ok_check))
+    assert is_integer(setting_at(dotted, ["a.b"], "count")?, 5i64)
+    assert setting_at(dotted, ["a"], "count")?.is_none()
+    let invalid: str = err_of(apply_setting("[plugin\nname = 1\n", ["plugin"], s, "count", .Integer(1), ok_check))
+    assert invalid == "Invalid TOML or cannot apply setting"
+}

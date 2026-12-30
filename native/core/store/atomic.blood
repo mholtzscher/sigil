@@ -1,0 +1,190 @@
+namespace sigil_store
+
+// Atomic, durable replacement for Sigil's own files: the shared config.toml
+// (replace_config) and private frecency history (write_private). Staging is
+// stock std.sys.AtomicFile: an exclusive sibling temp in the target
+// directory (born mode 0600 here), write-all, exact fchmod, fsync, atomic
+// rename, parent-directory sync. Failures before the rename remove the temp
+// and leave any existing target intact; no lock file is taken here, callers
+// own serialization.
+
+priv const MODE_PRIVATE: u32 = 384u32
+priv const MODE_MASK: u16 = 4095u16
+
+pub enum Error {
+    Io { error: std.sys.IoError }
+    Changed
+    Malformed
+}
+
+priv fn wrap(kind: std.sys.IoKind, path: str) -> Error {
+    Error.Io { error: std.sys.io(kind, path) }
+}
+
+priv fn same_content(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y
+            .None => false
+        }
+        .None => match b {
+            .Some(_) => false
+            .None => true
+        }
+    }
+}
+
+priv fn ensure_parent(path: str) needs { std.sys.Fs } fails { Error } {
+    let parent: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => return () }
+    if parent.is_empty() {
+        return ()
+    }
+    try { std.sys.Fs.make_dir_all(parent)? } catch {
+        std.sys.IoError { kind, .. } => fail wrap(kind, parent)
+    }
+}
+
+priv fn chmod_staged(staged: std.sys.AtomicFile, mode: u32, path: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    let raw: i32 = std.os.BorrowedFd.raw_fd(std.sys.AtomicFile.borrow_fd(staged))
+    try { std.os.fchmod(raw, mode)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path)
+    }
+}
+
+priv fn publish(move staged: std.sys.AtomicFile) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    try {
+        std.sys.AtomicFile.commit_durable_staged(move staged, std.os.SyncMode.Stable)?
+        .None
+    } catch {
+        e => match move e {
+            std.sys.AtomicCommitError.SyncDir { .. } => .None
+            std.sys.AtomicCommitError.Sync { error } => .Some(error)
+            std.sys.AtomicCommitError.Close { error } => .Some(error)
+            std.sys.AtomicCommitError.Rename { error } => .Some(error)
+        }
+    }
+}
+
+priv fn stage_write(path: str, bytes: [u8]) -> std.sys.AtomicFile needs { std.sys.Fs } fails { Error } {
+    ensure_parent(path)?
+    let staged: std.sys.AtomicFile = try { std.sys.AtomicFile.create(path, MODE_PRIVATE)? } catch {
+        std.sys.IoError { kind, .. } => fail wrap(kind, path)
+    }
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, bytes)?
+        .None
+    } catch { e => .Some(e) }
+    match move failed {
+        .Some { value: e } => {
+            std.sys.AtomicFile.abort(move staged)
+            fail Error.Io { error: e }
+        }
+        .None => {}
+    }
+    staged
+}
+
+/// Durably replaces path with bytes at mode 0600 exactly: the staging
+/// file is created 0600 and fchmodded before publication, so a previous
+/// wider mode never survives a private replacement and the umask cannot
+/// strip or widen the result. Missing parent directories are created.
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let staged: std.sys.AtomicFile = stage_write(path, bytes)?
+    try { chmod_staged(staged, MODE_PRIVATE, path)? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail Error.Io { error: e }
+        }
+    }
+    match publish(move staged) {
+        .Some(e) => fail Error.Io { error: e }
+        .None => {}
+    }
+}
+
+/// The text at path, or None only when the path does not exist. Any other
+/// failure (directory, permission, invalid UTF-8) fails instead of silently
+/// reading as empty or missing.
+pub fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None
+        std.sys.IoError { kind, .. } => fail wrap(kind, path)
+        std.Malformed { .. } => fail Error.Malformed
+    }
+    .Some(text)
+}
+
+/// Canonical config path for a caller that will snapshot with read_optional
+/// and later publish with replace_config: an existing file or symlink to one
+/// resolves to its real path (the symlink itself stays in place); a missing
+/// plain path is returned unchanged; a dangling symlink is refused, never
+/// silently redirected.
+pub fn config_path(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return path.clone()
+        std.sys.IoError { kind, .. } => fail wrap(kind, path)
+    }
+    if st.kind != std.sys.FileKind.Symlink {
+        return try { std.sys.Fs.resolve(path)? } catch {
+            std.sys.IoError { kind, .. } => fail wrap(kind, path)
+        }
+    }
+    let resolved: str = try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { kind, .. } => fail wrap(kind, path)
+    }
+    let _ = try { std.sys.Fs.lstat(resolved)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => fail wrap(std.sys.IoKind.NotFound, path)
+        std.sys.IoError { kind, .. } => fail wrap(kind, resolved)
+    }
+    resolved
+}
+
+/// Publishes text over the file whose snapshot the caller took as
+/// original (None = the file was absent). The current file is re-read
+/// just before publication and any difference fails Changed with the temp
+/// removed and the target untouched, including when text is identical to
+/// original (a no-op writes nothing but still reports the change).
+/// Existing Unix permission bits are preserved exactly via fchmod on the
+/// staging file; a new file is created 0600. path must already be the
+/// canonical path from config_path.
+pub fn replace_config(path: str, original: Option<str>, text: str) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if original is .Some(o) && o == text {
+        let current: Option<str> = read_optional(path)?
+        if same_content(current, original) {
+            return ()
+        }
+        fail Error.Changed
+    }
+    let staged: std.sys.AtomicFile = stage_write(path, text)?
+    let current: Option<str> = try { read_optional(path)? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        }
+    }
+    if !same_content(current, original) {
+        std.sys.AtomicFile.abort(move staged)
+        fail Error.Changed
+    }
+    let final_mode: u32 = if original is .Some(_) {
+        let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.AtomicFile.abort(move staged)
+                fail wrap(kind, path)
+            }
+        }
+        (st.mode & MODE_MASK).to_u32()
+    } else {
+        MODE_PRIVATE
+    }
+    try { chmod_staged(staged, final_mode, path)? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail Error.Io { error: e }
+        }
+    }
+    match publish(move staged) {
+        .Some(e) => fail Error.Io { error: e }
+        .None => {}
+    }
+}

@@ -1,0 +1,187 @@
+namespace sigil_quicklinks
+
+// LinkSpec.item and LinkAction payloads against
+// plugins/quicklinks/src/lib.rs item/payload and manage.rs:
+// labels, shortcuts, Config badge, direct vs deferred Open,
+// Copy URL, template errors, keyword-supplied expansion, and
+// payload round trips. Publishing provides Jiff alone (no
+// clock or randomness), so dynamic templates must stay deferred.
+
+priv fn spec_of(name: str, url: str, keyword: Option<str>, icon: Option<str>) -> LinkSpec {
+    LinkSpec { name: name.clone(), url: url.clone(), keyword: keyword.clone(), icon: icon.clone() }
+}
+
+priv fn row_of(link: LinkSpec, id: LinkId, revision: u64, writable: bool, supplied: Option<str>, origin: Origin) -> Option<sigil_core.launcher.Item> needs { Jiff } {
+    link.item(id, revision, writable, supplied, origin)
+}
+
+priv fn must_row(link: LinkSpec, id: LinkId, revision: u64, writable: bool, supplied: Option<str>, origin: Origin) -> sigil_core.launcher.Item needs { Jiff } {
+    match link.item(id, revision, writable, supplied, origin) {
+        .Some(i) => i
+        .None => sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new(ID, "missing"), "missing", create_action())
+    }
+}
+
+priv fn titles_of(item: sigil_core.launcher.Item) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..item.actions.len() {
+        match item.actions.at(i) {
+            .Some(a) => out.push(a.title.clone())
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn action_of(item: sigil_core.launcher.Item, index: u64) -> sigil_core.launcher.Action {
+    match item.actions.at(index) {
+        .Some(a) => a
+        .None => item.actions.primary()
+    }
+}
+
+priv fn decoded_of(item: sigil_core.launcher.Item, index: u64) -> Option<LinkAction> {
+    match action_of(item, index).run.clone() {
+        .Plugin(p) => LinkAction.decode(p)
+        .Effect(_) => .None
+    }
+}
+
+test "create action is exactly the Manage create action" {
+    let a: sigil_core.launcher.Action = create_action()
+    assert a.title == "Create Quicklink"
+    assert a.run == .Plugin("create")
+    assert a.shortcut == .Some("cmd+n")
+}
+
+test "link action payloads round trip and reject malformed input" {
+    let cases: Vec<LinkAction> = [
+        LinkAction { revision: 7u64, id: .App(3u64), op: .Open(.Some("a b")) },
+        LinkAction { revision: 7u64, id: .Config(0u64), op: .Open(.None) },
+        LinkAction { revision: 0u64, id: .App(0u64), op: .Edit },
+        LinkAction { revision: 9u64, id: .Config(12u64), op: .Delete },
+        LinkAction { revision: 9u64, id: .App(4u64), op: .Duplicate },
+    ]
+    for i in 0..cases.len() {
+        let c: LinkAction = cases[i].clone()
+        assert LinkAction.decode(c.encode()) == .Some(c.clone())
+    }
+    assert cases[0u64].encode() == "{\"revision\":7,\"id\":{\"App\":{\"0\":3}},\"op\":{\"Open\":{\"0\":\"a b\"}}}"
+    assert LinkAction.decode("") == .None
+    assert LinkAction.decode("create") == .None
+    assert LinkAction.decode("{}") == .None
+    assert LinkAction.decode("{\"revision\":7}") == .None
+    assert LinkAction.decode("{\"revision\":\"7\",\"id\":{\"App\":{\"0\":3}},\"op\":\"Edit\"}") == .None
+}
+
+test "static root item opens directly with copy edit and delete" {
+    provide { Jiff } {
+        let item = must_row(spec_of("Docs", "https://x.test/path", .Some("docs"), .None), .App(3u64), 41u64, false, .None, .Root)
+        assert item.id == sigil_core.launcher.ItemRef.new("quicklinks", "app:3")
+        assert item.title == "Docs"
+        assert item.subtitle == .Some("https://x.test/path")
+        assert item.icon == .Favicon("https://x.test")
+        assert item.keywords == ["docs"]
+        assert titles_of(item) == ["Open", "Copy URL", "Edit", "Delete"]
+        assert item.actions.primary().run == .Effect(.OpenUrl("https://x.test/path"))
+        let copy = action_of(item, 1u64)
+        assert copy.run == .Effect(.Copy(sigil_core.launcher.Clip.text("https://x.test/path")))
+        assert copy.shortcut == .Some("cmd+shift+c")
+        assert action_of(item, 2u64).shortcut == .Some("cmd+e")
+        assert decoded_of(item, 2u64) == .Some(LinkAction { revision: 41u64, id: .App(3u64), op: .Edit })
+        assert action_of(item, 3u64).shortcut == .Some("ctrl+x")
+        assert decoded_of(item, 3u64) == .Some(LinkAction { revision: 41u64, id: .App(3u64), op: .Delete })
+    }
+}
+
+test "supplied text expands a single static argument directly" {
+    provide { Jiff } {
+        let item = must_row(spec_of("Search", "https://x.test/{query}", .Some("s"), .None), .App(1u64), 5u64, false, .Some("a b&c"), .Root)
+        assert item.actions.primary().run == .Effect(.OpenUrl("https://x.test/a%20b%26c"))
+        assert item.subtitle == .Some("https://x.test/a%20b%26c")
+        assert action_of(item, 1u64).run == .Effect(.Copy(sigil_core.launcher.Clip.text("https://x.test/a%20b%26c")))
+    }
+}
+
+test "supplied text suppresses no-argument and error items" {
+    provide { Jiff } {
+        assert row_of(spec_of("Plain", "https://x.test/p", .Some("p"), .None), .App(1u64), 1u64, false, .Some("x"), .Root).is_none()
+        assert row_of(spec_of("Dated", "https://x.test/{date}", .Some("d"), .None), .App(2u64), 1u64, false, .Some("x"), .Root).is_none()
+        assert row_of(spec_of("Bad", "https://x.test/{bogus}", .Some("b"), .None), .App(3u64), 1u64, false, .Some("x"), .Root).is_none()
+    }
+}
+
+test "arguments and dynamic slots defer Open with the supplied text only" {
+    provide { Jiff } {
+        let need_arg = must_row(spec_of("Search", "https://x.test/{query}", .None, .None), .App(1u64), 8u64, false, .None, .Root)
+        assert decoded_of(need_arg, 0u64) == .Some(LinkAction { revision: 8u64, id: .App(1u64), op: .Open(.None) })
+        assert need_arg.subtitle == .Some("https://x.test/{query}")
+        assert action_of(need_arg, 1u64).run == .Effect(.Copy(sigil_core.launcher.Clip.text("https://x.test/{query}")))
+        let two = must_row(spec_of("Two", "https://x.test/{query}/{argument name=\"n\"}", .None, .None), .App(2u64), 8u64, false, .Some("a b"), .Root)
+        assert decoded_of(two, 0u64) == .Some(LinkAction { revision: 8u64, id: .App(2u64), op: .Open(.Some("a b")) })
+        for url in ["https://x.test/{date}", "https://x.test/{clipboard}", "https://x.test/{uuid}"] {
+            let dyn_item = must_row(spec_of("Dyn", url, .None, .None), .App(9u64), 8u64, false, .None, .Root)
+            assert decoded_of(dyn_item, 0u64) == .Some(LinkAction { revision: 8u64, id: .App(9u64), op: .Open(.None) })
+        }
+        let mixed = must_row(spec_of("Mixed", "https://x.test/{query}/{uuid}", .None, .None), .App(4u64), 8u64, false, .Some("q"), .Root)
+        assert decoded_of(mixed, 0u64) == .Some(LinkAction { revision: 8u64, id: .App(4u64), op: .Open(.Some("q")) })
+    }
+}
+
+test "template error shows the error with no copy action" {
+    provide { Jiff } {
+        let item = must_row(spec_of("Bad", "https://x.test/{bogus}", .Some("bad"), .None), .App(6u64), 3u64, false, .None, .Root)
+        assert item.title == "Quicklink error: Bad"
+        assert item.subtitle == .Some("Invalid placeholder {bogus}")
+        assert item.icon == .Symbol("warning")
+        assert item.actions.primary().title == "Show Error"
+        assert item.actions.primary().run == .Effect(.Hud("Invalid placeholder {bogus}"))
+        assert titles_of(item) == ["Show Error", "Edit", "Delete"]
+        assert item.keywords == ["bad"]
+        let cfg = must_row(spec_of("Bad", "https://x.test/{bogus}", .None, .None), .Config(0u64), 3u64, false, .None, .Root)
+        assert titles_of(cfg) == ["Show Error"]
+        assert cfg.accessories == [.Tag("Config")]
+    }
+}
+
+test "config badge gates edit and delete on writability" {
+    provide { Jiff } {
+        let link = spec_of("Cfg", "https://x.test/c", .None, .None)
+        let readonly = must_row(link, .Config(2u64), 4u64, false, .None, .Root)
+        assert readonly.id == sigil_core.launcher.ItemRef.new("quicklinks", "config:2")
+        assert readonly.accessories == [.Tag("Config")]
+        assert titles_of(readonly) == ["Open", "Copy URL"]
+        let writable = must_row(link, .Config(2u64), 4u64, true, .None, .Root)
+        assert titles_of(writable) == ["Open", "Copy URL", "Edit", "Delete"]
+        assert decoded_of(writable, 2u64) == .Some(LinkAction { revision: 4u64, id: .Config(2u64), op: .Edit })
+    }
+}
+
+test "manage appends duplicate and create after the root actions" {
+    provide { Jiff } {
+        let link = spec_of("Docs", "https://x.test/path", .None, .None)
+        let item = must_row(link, .App(3u64), 2u64, false, .None, .Manage)
+        assert titles_of(item) == ["Open", "Copy URL", "Edit", "Delete", "Duplicate", "Create Quicklink"]
+        assert action_of(item, 4u64).shortcut == .Some("cmd+d")
+        assert decoded_of(item, 4u64) == .Some(LinkAction { revision: 2u64, id: .App(3u64), op: .Duplicate })
+        assert item.actions.at(5u64) == .Some(create_action())
+        let cfg = must_row(link, .Config(1u64), 2u64, false, .None, .Manage)
+        assert titles_of(cfg) == ["Open", "Copy URL", "Duplicate", "Create Quicklink"]
+    }
+}
+
+test "icons prefer a custom emoji then the favicon origin then the link symbol" {
+    provide { Jiff } {
+        let cases: Vec<(LinkSpec, sigil_core.launcher.Icon)> = [
+            (spec_of("E", "https://x.test/{query}", .None, .Some("📚")), .Emoji("📚")),
+            (spec_of("B", "https://x.test/{query}", .None, .Some("")), .Favicon("https://x.test")),
+            (spec_of("S", "https://x.test/", .None, .Some(" ")), .Emoji(" ")),
+            (spec_of("H", "https://{query}.test/", .None, .None), .Symbol("link")),
+            (spec_of("P", "not a url", .None, .None), .Symbol("link")),
+        ]
+        for i in 0..cases.len() {
+            let (link, want): (LinkSpec, sigil_core.launcher.Icon) = cases[i].clone()
+            assert must_row(link, .App(1u64), 1u64, false, .None, .Root).icon == want
+        }
+    }
+}

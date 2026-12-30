@@ -1,0 +1,182 @@
+namespace sigil_calendar
+
+// Calendar shared types: pure data mirroring
+// plugins/calendar/src/lib.rs. Meeting destinations and
+// occurrence identity stay private and URL-free in every
+// projection; nothing here derives Show or serialization for
+// Meeting, MeetingLink, Destination, or MeetingIdentity, so
+// ids and URLs cannot leak through them.
+
+pub const ID: str = "calendar"
+
+pub fn manifest() -> sigil_core.launcher.Manifest {
+    let m = sigil_core.launcher.Manifest.new(ID, "Calendar")
+    m.add_subscription(.PanelShown)
+    m
+}
+
+@derive(Eq, std.Json)
+pub struct Event {
+    pub id: str
+    pub start: i64
+    pub end: i64
+    pub title: str
+    pub all_day: bool
+    pub cancelled: bool
+    pub declined: bool
+    pub url: Option<str> = .None
+    pub location: Option<str> = .None
+    pub notes: Option<str> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Access {
+    Unknown
+    Readable
+    Denied
+    Restricted
+    WriteOnly
+    Unsupported
+}
+
+@derive(Copy, Eq)
+pub enum Failure {
+    Access(Access)
+    Unavailable
+}
+
+@derive(Copy, Eq)
+pub enum Service {
+    SlackHuddle
+    GoogleMeet
+    Teams
+    Zoom
+}
+
+pub fn Service.label(s: Service) -> str {
+    match s {
+        .SlackHuddle => "Slack Huddle"
+        .GoogleMeet => "Google Meet"
+        .Teams => "Microsoft Teams"
+        .Zoom => "Zoom"
+    }
+}
+
+/// URL-free projection of one destination: opaque key, provider
+/// service, and its 1-based ordinal when the same service appears
+/// more than once in the occurrence (None for a sole link).
+@derive(Eq)
+pub struct MeetingLink {
+    pub key: str
+    pub service: Service
+    pub ordinal: Option<u64>
+}
+
+pub fn MeetingLink.label(link: MeetingLink) -> str {
+    match link.ordinal {
+        .Some(n) => "${link.service.label()} $n"
+        .None => link.service.label()
+    }
+}
+
+priv struct Destination {
+    priv key: str
+    priv service: Service
+    priv ordinal: Option<u64>
+    priv url: str
+}
+
+pub struct Meeting {
+    pub key: str
+    pub title: str
+    pub start: i64
+    pub end: i64
+    priv destinations: Vec<Destination>
+    priv id: str
+}
+
+/// Per-occurrence identity: the exact event id and start.
+@derive(Eq)
+pub struct MeetingIdentity {
+    priv id: str
+    priv start: i64
+}
+
+pub fn Meeting.identity(m: Meeting) -> MeetingIdentity {
+    MeetingIdentity { id: m.id.clone(), start: m.start }
+}
+
+/// URL-free links for this occurrence, in destination order.
+pub fn Meeting.links(m: Meeting) -> Vec<MeetingLink> {
+    let out: Vec<MeetingLink> = []
+    for d in m.destinations.view_of() {
+        out.push(MeetingLink { key: d.key.clone(), service: d.service, ordinal: d.ordinal })
+    }
+    out
+}
+
+test "link labels number repeated services only" {
+    let sole: MeetingLink = MeetingLink { key: "k1", service: .Zoom, ordinal: .None }
+    assert sole.label() == "Zoom"
+    let second: MeetingLink = MeetingLink { key: "k2", service: .Zoom, ordinal: .Some(2u64) }
+    assert second.label() == "Zoom 2"
+    let meet: MeetingLink = MeetingLink { key: "k3", service: .GoogleMeet, ordinal: .Some(1u64) }
+    assert meet.label() == "Google Meet 1"
+    let m: Meeting = Meeting {
+        key: "row"
+        title: "Standup"
+        start: 100i64
+        end: 200i64
+        destinations: [
+            Destination { key: "d1", service: .Zoom, ordinal: .Some(1u64), url: "https://zoom.us/j/1" },
+            Destination { key: "d2", service: .Zoom, ordinal: .Some(2u64), url: "https://zoom.us/j/2" },
+        ]
+        id: "evt-1"
+    }
+    let links: Vec<MeetingLink> = m.links()
+    assert links.len() == 2u64
+    assert links[1u64].label() == "Zoom 2"
+    let renamed: Meeting = Meeting {
+        key: "other-row"
+        title: "Renamed standup"
+        start: 100i64
+        end: 200i64
+        destinations: []
+        id: "evt-1"
+    }
+    assert m.identity() == renamed.identity()
+    let rescheduled: Meeting = Meeting {
+        key: "row"
+        title: "Standup"
+        start: 300i64
+        end: 400i64
+        destinations: []
+        id: "evt-1"
+    }
+    assert m.identity() != rescheduled.identity()
+    let other_event: Meeting = Meeting {
+        key: "row"
+        title: "Standup"
+        start: 100i64
+        end: 200i64
+        destinations: []
+        id: "evt-2"
+    }
+    assert m.identity() != other_event.identity()
+}
+
+test "manifest dispatches panel shown to calendar host until disabled" {
+    let m: sigil_core.launcher.Manifest = manifest()
+    assert m.id == ID
+    assert m.name == "Calendar"
+    assert m.commands.len() == 0u64
+    assert m.subscriptions == [.PanelShown]
+    let reg = sigil_core.launcher.Registry.new()
+    let .Ok(.Some(host)) = reg.begin_start(manifest(), true) else { assert false; return }
+    assert reg.ready(host)
+    let delivered: Vec<sigil_core.launcher.Host> = reg.dispatch(.PanelShown)
+    assert delivered.len() == 1u64
+    assert delivered[0u64] == host
+    assert reg.replace(manifest(), false) == .Ok(.None)
+    assert reg.dispatch(.PanelShown).len() == 0u64
+}

@@ -1,0 +1,75 @@
+namespace sigil_host
+
+// Real native-engine ABI test against digest/target/release/lib.
+// Synthetic TempDir file only: known-answer "abc" hash from offset 0
+// even after a read advanced the offset (a buffered header read),
+// the offset is unchanged by hashing, and a size mismatch is refused.
+// No OS credential (keychain) access happens here.
+
+test "sha256_file hashes abc from offset zero and leaves the read offset" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-digest-abc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "abc.txt")
+        std.sys.Fs.write(path, std.bytes.of_str("abc"))?
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+
+        let head: Vec<u8> = Vec.filled<u8>(1u64, 0u8)
+        assert fd.borrow().read(mut head)? == 1u64
+        assert head == std.bytes.of_str("a")
+
+        let digest: Option<Vec<u8>> = sha256_file(fd, 3u64)
+        assert digest == .Some([0xbau8, 0x78u8, 0x16u8, 0xbfu8, 0x8fu8, 0x01u8, 0xcfu8, 0xeau8, 0x41u8, 0x41u8, 0x40u8, 0xdeu8, 0x5du8, 0xaeu8, 0x22u8, 0x23u8, 0xb0u8, 0x03u8, 0x61u8, 0xa3u8, 0x96u8, 0x17u8, 0x7au8, 0x9cu8, 0xb4u8, 0x10u8, 0xffu8, 0x61u8, 0xf2u8, 0x00u8, 0x15u8, 0xadu8])
+
+        let rest: Vec<u8> = Vec.filled<u8>(2u64, 0u8)
+        assert fd.borrow().read(mut rest)? == 2u64
+        assert rest == std.bytes.of_str("bc")
+
+        assert sha256_file(fd, 2u64) == .None
+        assert sha256_file(fd, 4u64) == .None
+    }
+}
+
+// Real native-engine ABI test for the borrowed-bytes form, against
+// the same rebuilt digest library: verified empty and "abc"
+// digests, and an embedded NUL hashed as data (not a terminator).
+// The input is borrowed and unchanged afterwards. Refusals (null
+// nonzero input, oversize lengths, short output) are ABI-level
+// and covered by the Rust tests in digest/src/lib.rs; the Blood
+// wrapper always passes a valid 32-byte buffer.
+
+test "sha256_bytes hashes empty, abc, and embedded NUL bytes" {
+    provide { DigestNative } {
+        let empty: Vec<u8> = Vec.new<u8>()
+        assert sha256_bytes(empty) == .Some([0xe3u8, 0xb0u8, 0xc4u8, 0x42u8, 0x98u8, 0xfcu8, 0x1cu8, 0x14u8, 0x9au8, 0xfbu8, 0xf4u8, 0xc8u8, 0x99u8, 0x6fu8, 0xb9u8, 0x24u8, 0x27u8, 0xaeu8, 0x41u8, 0xe4u8, 0x64u8, 0x9bu8, 0x93u8, 0x4cu8, 0xa4u8, 0x95u8, 0x99u8, 0x1bu8, 0x78u8, 0x52u8, 0xb8u8, 0x55u8])
+
+        let abc: Vec<u8> = std.bytes.of_str("abc")
+        assert sha256_bytes(abc) == .Some([0xbau8, 0x78u8, 0x16u8, 0xbfu8, 0x8fu8, 0x01u8, 0xcfu8, 0xeau8, 0x41u8, 0x41u8, 0x40u8, 0xdeu8, 0x5du8, 0xaeu8, 0x22u8, 0x23u8, 0xb0u8, 0x03u8, 0x61u8, 0xa3u8, 0x96u8, 0x17u8, 0x7au8, 0x9cu8, 0xb4u8, 0x10u8, 0xffu8, 0x61u8, 0xf2u8, 0x00u8, 0x15u8, 0xadu8])
+        assert abc == std.bytes.of_str("abc")
+
+        let with_nul: Vec<u8> = [0x61u8, 0x00u8, 0x62u8]
+        assert sha256_bytes(with_nul) == .Some([0x59u8, 0xb2u8, 0x71u8, 0xaeu8, 0x1bu8, 0xbcu8, 0xb1u8, 0xd3u8, 0x1du8, 0x41u8, 0x92u8, 0x98u8, 0x17u8, 0xf4u8, 0xb1u8, 0x6fu8, 0xb4u8, 0x39u8, 0xebu8, 0x4fu8, 0x31u8, 0x52u8, 0x0bu8, 0x5au8, 0xd1u8, 0xd5u8, 0xceu8, 0x98u8, 0x92u8, 0x0au8, 0x71u8, 0x38u8])
+        assert with_nul == [0x61u8, 0x00u8, 0x62u8]
+    }
+}
+
+// RFC 8032 test vector 1 (empty message) through the real native
+// binding, decoded from the RFC hex: strict verification accepts
+// it, an altered message and one altered signature byte are
+// refused, and short inputs are refused by the native lengths.
+test "verify_ed25519 accepts the RFC 8032 empty-message vector and rejects alterations" {
+    provide { DigestNative } {
+        let key: Vec<u8> = std.enc.hex_decode_vec("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")?
+        let sig: Vec<u8> = std.enc.hex_decode_vec("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")?
+        let empty: Vec<u8> = Vec.new<u8>()
+        assert DigestNative.verify_ed25519(key, empty, sig)
+        assert DigestNative.verify_ed25519(key, [0x00u8], sig) == false
+        let bad_sig: Vec<u8> = sig.clone()
+        bad_sig[0u64] = 0xe4u8
+        assert DigestNative.verify_ed25519(key, empty, bad_sig) == false
+        assert DigestNative.verify_ed25519([0x00u8], empty, sig) == false
+        assert DigestNative.verify_ed25519(key, empty, [0x00u8]) == false
+    }
+}

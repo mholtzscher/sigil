@@ -1,0 +1,119 @@
+namespace sigil_calendar
+
+// Synthetic link discovery tests ported from Rust props cases:
+// representative valid forms, false positives, bounded prose,
+// and title privacy. No network or URL fetching.
+
+test "valid provider forms discovered in order with canonical urls" {
+    let cases: Vec<(str, Service)> = [
+        ("https://app.slack.com/huddle/T1/C2", .SlackHuddle),
+        ("https://my-team.slack.com/huddle/C2", .SlackHuddle),
+        ("https://meet.google.com/abc-defg-hij", .GoogleMeet),
+        ("https://teams.live.com/meet/123", .Teams),
+        ("https://teams.microsoft.com/meet/42", .Teams),
+        ("https://teams.live.com/l/meetup-join/a", .Teams),
+        ("https://teams.microsoft.com/l/meetup-join/19%3ameeting%2Fabc/0", .Teams),
+        ("https://zoom.us/j/42", .Zoom),
+        ("https://us02web.zoom.us/s/12", .Zoom),
+        ("https://a.b.zoom.us/wc/join/34", .Zoom),
+        ("https://zoom.us/my/alex", .Zoom),
+    ]
+    for (url, svc) in cases {
+        let found: Vec<(Service, str)> = call_links("Join $url now")
+        assert found.len() == 1u64
+        assert found[0u64].0 == svc
+        assert found[0u64].1 == url
+    }
+}
+
+test "query fragment and passcode preserved, encoding kept, canonical host" {
+    let found: Vec<(Service, str)> = call_links("x https://ZOOM.US:443/j/123?pwd=private%2B1&x=a%20b#anchor y")
+    assert found.len() == 1u64
+    assert found[0u64].1 == "https://zoom.us/j/123?pwd=private%2B1&x=a%20b#anchor"
+    let teams: Vec<(Service, str)> = call_links("https://teams.microsoft.com/l/meetup-join/19%3ameeting%2Fabc/0?x=1")
+    assert teams.len() == 1u64
+    assert teams[0u64].1 == "https://teams.microsoft.com/l/meetup-join/19%3ameeting%2Fabc/0?x=1"
+}
+
+test "invalid and misleading urls are rejected" {
+    let invalid: Vec<str> = [
+        "http://zoom.us/j/42",
+        "zoommtg://zoom.us/j/42",
+        "https://user:pw@zoom.us/j/42",
+        "https://:pw@zoom.us/j/42",
+        "https://zoom.us:444/j/42",
+        "https://zoom.us.example.org/j/42",
+        "https://fakezoom.us/j/42",
+        "https://zoom.us/j/42a",
+        "https://zoom.us/wc/join/",
+        "https://zoom.us/my/",
+        "https://zoom.us/s/42/more",
+        "https://example.org/?url=https://zoom.us/j/42",
+        "https://meet.google.com/abc-d3fg-hij",
+        "https://meet.google.com/abcd-efg-hij",
+        "https://sub.meet.google.com/abc-defg-hij",
+        "https://teams.microsoft.com/l/meetup-join/",
+        "https://teams.live.com/meet/id",
+        "https://teams.live.com.example.org/meet/123",
+        "https://app.slack.com/huddle/team/",
+        "https://a.b.slack.com/huddle/C2",
+        "https://workspace.slack.com/huddle/C2/extra",
+        "https://zoom.us\\j\\42",
+        "https://zoom.us//j/123",
+        "https://meet.google.com//abc-defg-hij",
+    ]
+    for text in invalid {
+        assert call_links("Join $text now").is_empty()
+    }
+}
+
+test "bounded angles and quotes win over prose punctuation" {
+    let link: str = "https://zoom.us/j/123?pwd=abc!"
+    let standalone: Vec<(Service, str)> = call_links(link)
+    assert standalone.len() == 1u64
+    assert standalone[0u64].1 == link
+    let angled: Vec<(Service, str)> = call_links("Join <$link>")
+    assert angled.len() == 1u64
+    assert angled[0u64].1 == link
+    let quoted: Vec<(Service, str)> = call_links("Join \"$link\"")
+    assert quoted.len() == 1u64
+    assert quoted[0u64].1 == link
+    let single: Vec<(Service, str)> = call_links("Join '$link'")
+    assert single.len() == 1u64
+    assert single[0u64].1 == link
+    let prose: Vec<(Service, str)> = call_links("Join https://zoom.us/j/42.")
+    assert prose.len() == 1u64
+    assert prose[0u64].1 == "https://zoom.us/j/42"
+    let parens: Vec<(Service, str)> = call_links("(see https://zoom.us/j/42)")
+    assert parens.len() == 1u64
+    assert parens[0u64].1 == "https://zoom.us/j/42"
+    let twice: Vec<(Service, str)> = call_links("https://zoom.us/j/1 then https://meet.google.com/abc-defg-hij")
+    assert twice.len() == 2u64
+    assert twice[0u64].0 == .Zoom
+    assert twice[1u64].0 == .GoogleMeet
+}
+
+test "safe titles blank out links and passcode leaks only" {
+    assert safe_title("") == "Untitled meeting"
+    assert safe_title("   ") == "Untitled meeting"
+    assert safe_title("Design Review") == "Design Review"
+    assert safe_title("Review https://meet.google.com/abc-defg-hij") == "Untitled meeting"
+    assert safe_title("Review meet.google.com/abc-defg-hij") == "Untitled meeting"
+    assert safe_title("Review Passcode: 123") == "Untitled meeting"
+    assert safe_title("Review password=secret") == "Untitled meeting"
+    assert safe_title("Review pwd=abc!") == "Untitled meeting"
+    assert safe_title("Review Passcode secret") == "Untitled meeting"
+    assert safe_title("Review Password abc!") == "Untitled meeting"
+    assert safe_title("Passwordless chat") == "Passwordless chat"
+    assert safe_title("mypassword=abc") == "mypassword=abc"
+}
+
+test "nbsp ends the span and bare port or embedded domains blank titles" {
+    let nbsp: Vec<(Service, str)> = call_links("join https://zoom.us/j/123\u{00a0}next")
+    assert nbsp.len() == 1u64
+    assert nbsp[0u64].1 == "https://zoom.us/j/123"
+    assert safe_title("Demo meet.google.com:443/abc-defg-hij") == "Untitled meeting"
+    assert safe_title("Join:zoom.us/j/123?pwd=private") == "Untitled meeting"
+    assert safe_title("Review password: secret") == "Untitled meeting"
+    assert safe_title("Review \u{2003}chat") == "Review \u{2003}chat"
+}

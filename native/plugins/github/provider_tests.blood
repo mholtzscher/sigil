@@ -1,0 +1,140 @@
+namespace sigil_github
+
+// Synthetic request-body checks: bodies are parsed back with the stock
+// JSON decoder and compared against the documents and variables the
+// Rust provider sends. Org and cursor values are invented; quoting,
+// colons, and unicode must survive variables round-tripping untouched
+// and must never leak into the GraphQL document.
+
+@derive(Copy, std.Json)
+priv struct EmptyVariables {}
+
+@derive(std.Json)
+priv struct EmptyBody {
+    pub query: str
+    pub variables: EmptyVariables
+}
+
+@derive(std.Json)
+priv struct AfterVariables {
+    pub after: Option<str>
+}
+
+@derive(std.Json)
+priv struct AfterBody {
+    pub query: str
+    pub variables: AfterVariables
+}
+
+@derive(std.Json)
+priv struct OrgVariables {
+    pub org: str
+    pub after: Option<str>
+}
+
+@derive(std.Json)
+priv struct OrgBody {
+    pub query: str
+    pub variables: OrgVariables
+}
+
+priv fn decode_empty(text: str) -> EmptyBody {
+    let .Ok(body) = try std.json.decode<EmptyBody>(text) else { assert false }
+    body
+}
+
+priv fn decode_after(text: str) -> AfterBody {
+    let .Ok(body) = try std.json.decode<AfterBody>(text) else { assert false }
+    body
+}
+
+priv fn decode_org(text: str) -> OrgBody {
+    let .Ok(body) = try std.json.decode<OrgBody>(text) else { assert false }
+    body
+}
+
+test "viewer request is the login query with empty variables" {
+    let body = decode_empty(request_body(.Viewer))
+    assert body.query == "query { viewer { login } }"
+}
+
+test "viewer repositories page through variables with the Repos fragment" {
+    let body = decode_after(request_body(.Repositories { org: .None, after: .Some("cursor:1") }))
+    assert body.variables.after == .Some("cursor:1")
+    assert body.query.contains("query($$after: String)")
+    assert body.query.contains("viewer {")
+    assert body.query.contains("repositories(first: 100, after: $$after, isArchived: false,")
+    assert body.query.contains("affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],")
+    assert body.query.contains("ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],")
+    assert body.query.contains("orderBy: {field: PUSHED_AT, direction: DESC}) { ...Repos }")
+    assert body.query.contains("fragment Repos on RepositoryConnection {")
+    assert body.query.contains("nodes { nameWithOwner url description isPrivate isFork pushedAt isArchived }")
+    assert body.query.contains("pageInfo { hasNextPage endCursor }")
+    assert !body.query.contains("cursor:1")
+}
+
+test "first viewer repositories page sends a null cursor" {
+    let body = decode_after(request_body(.Repositories { org: .None, after: .None }))
+    assert body.variables.after == .None
+}
+
+test "organization repositories send org and cursor as variables only" {
+    let org: str = "acme-inc"
+    let body = decode_org(request_body(.Repositories { org: .Some(org.clone()), after: .Some("next:2") }))
+    assert body.variables.org == org
+    assert body.variables.after == .Some("next:2")
+    assert body.query.contains("query($$org: String!, $$after: String) {")
+    assert body.query.contains("organization(login: $$org) {")
+    assert body.query.contains("repositories(first: 100, after: $$after, isArchived: false,")
+    assert body.query.contains("orderBy: {field: PUSHED_AT, direction: DESC}) { ...Repos }")
+    assert body.query.contains("fragment Repos on RepositoryConnection {")
+    assert !body.query.contains(org)
+    assert !body.query.contains("next:2")
+}
+
+test "quoted unicode org and cursor survive escaping without entering the document" {
+    let org: str = "zz\"org:é🚀"
+    let after: str = "cu\"rsor:é🚀\nline"
+    let text: str = request_body(.Repositories { org: .Some(org.clone()), after: .Some(after.clone()) })
+    let body = decode_org(text)
+    assert body.variables.org == org
+    assert body.variables.after == .Some(after)
+    assert !body.query.contains("zz")
+    assert !body.query.contains("é🚀")
+    assert !body.query.contains("cu")
+    assert !text.contains("Authorization")
+}
+
+test "pull requests use the three aliased searches with empty variables" {
+    let body = decode_empty(request_body(.PullRequests))
+    assert body.query.contains("reviewRequested: search(type: ISSUE, first: 50, query:")
+    assert body.query.contains("\"is:pr is:open archived:false review-requested:@me\"")
+    assert body.query.contains("mine: search(type: ISSUE, first: 50, query:")
+    assert body.query.contains("\"is:pr is:open archived:false author:@me\"")
+    assert body.query.contains("assigned: search(type: ISSUE, first: 50, query:")
+    assert body.query.contains("\"is:pr is:open archived:false assignee:@me\"")
+    assert body.query.contains("fragment Results on SearchResultItemConnection {")
+    assert body.query.contains("... on PullRequest {")
+    assert body.query.contains("number title url isDraft headRefName updatedAt reviewDecision")
+    assert body.query.contains("repository { nameWithOwner }")
+    assert body.query.contains("commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }")
+}
+
+test "reply and repo page carry the decoded payloads" {
+    let page: RepoPage = RepoPage { repos: [], next: .Some("cursor:9") }
+    let repos_reply: Reply = .Repositories(page)
+    match repos_reply {
+        .Repositories(p) => assert p.next == .Some("cursor:9")
+        _ => assert false
+    }
+    let viewer_reply: Reply = .Viewer("octocat")
+    match viewer_reply {
+        .Viewer(login) => assert login == "octocat"
+        _ => assert false
+    }
+    let prs_reply: Reply = .PullRequests(PrGroups { review_requested: [], mine: [], assigned: [] })
+    match prs_reply {
+        .PullRequests(groups) => assert groups.mine.is_empty()
+        _ => assert false
+    }
+}

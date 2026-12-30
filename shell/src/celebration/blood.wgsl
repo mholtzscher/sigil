@@ -271,5 +271,5 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
         return rune_from_srgb(vec4<f32>(0.0, 0.0, 0.0, 0.0));
     }
     let rgb = premult / max(alpha, 0.0001);
-    return rune_from_srgb(vec4<f32>(clamp(rgb, 0.0, 1.0), out_alpha));
+    return rune_from_srgb(vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), out_alpha));
 }

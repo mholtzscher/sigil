@@ -1,0 +1,347 @@
+namespace sigil
+
+priv fn fav_h(i: u64) -> str {
+    let s: str = "https://h$i.test"
+    s
+}
+
+priv fn fav_reply(origin: str, ttl_ms: u64) -> FaviconReply {
+    FaviconReply { origin: origin.clone(), result: FaviconResolved { image: .None, ttl_ms: ttl_ms } }
+}
+
+priv fn fav_reply_ready(origin: str, ttl_ms: u64) -> FaviconReply {
+    FaviconReply { origin: origin.clone(), result: FaviconResolved { image: .Some(image.Image { w: 2u32, h: 2u32, pixels: Vec.filled<u8>(16u64, 255u8) }), ttl_ms: ttl_ms } }
+}
+
+priv fn fav_recv(jobs: std.sync.Channel<str>) -> str {
+    match jobs.try_recv() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn fav_item(key: str, url: str) -> sigil_core.launcher.Item {
+    let item: sigil_core.launcher.Item = nav_item("quicklinks", key, key)
+    item.icon = .Favicon(url.clone())
+    item
+}
+
+priv fn fav_secret() -> sigil_core.launcher.Item {
+    let item: sigil_core.launcher.Item = nav_sensitive_item("quicklinks", "s", "Secret")
+    item.icon = .Favicon("https://secret.test/")
+    item
+}
+
+test "favicon pump dedupes demand caps in flight and misses cache" {
+    let c: Favicons = Favicons.new()
+    assert c.cached("https://a.test/favicon.ico").is_none()
+    assert !c.busy()
+    let jobs: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<str> = jobs.sink()
+    let demand: Vec<str> = ["https://a.test", "https://a.test", "https://b.test", "https://c.test"]
+    assert c.pump(demand.view_of(), sink, 1000u64) == 2u64
+    assert fav_recv(jobs) == "https://a.test"
+    assert fav_recv(jobs) == "https://b.test"
+    assert c.pump(demand.view_of(), sink, 1000u64) == 0u64
+    assert c.busy()
+    assert c.cached("https://a.test/favicon.ico").is_none()
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move jobs)
+}
+
+test "favicon overflow preserves first two in flight and last 32 queued" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(64.0, 64.0, "favicons", .Dark, .Headless {})
+        defer sh.close()
+        let c: Favicons = Favicons.new()
+        let jobs: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<str> = jobs.sink()
+        let demand: Vec<str> = []
+        for i in 0..40u64 {
+            demand.push(fav_h(i))
+        }
+        assert c.pump(demand.view_of(), sink, 1000u64) == 2u64
+        assert fav_recv(jobs) == fav_h(0u64)
+        assert fav_recv(jobs) == fav_h(1u64)
+        let tail: Vec<str> = []
+        for i in 8..40u64 {
+            tail.push(fav_h(i))
+        }
+        let k: u64 = 8u64
+        while k < 40u64 {
+            let done_origin: str = if k < 10u64 { fav_h(k - 8u64) } else { fav_h(k - 2u64) }
+            assert !c.ingest(mut sh, fav_reply(done_origin, 86400000u64), 2000u64)
+            assert c.pump(tail.view_of(), sink, 2000u64) == 1u64
+            assert fav_recv(jobs) == fav_h(k)
+            k += 1u64
+        }
+        assert c.busy()
+        assert !c.ingest(mut sh, fav_reply(fav_h(38u64), 86400000u64), 3000u64)
+        assert !c.ingest(mut sh, fav_reply(fav_h(39u64), 86400000u64), 3000u64)
+        assert !c.busy()
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move jobs)
+    }
+}
+
+test "favicon ttl zero grace gates retry and drain releases replaced ids" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(64.0, 64.0, "favicons", .Dark, .Headless {})
+        defer sh.close()
+        let c: Favicons = Favicons.new()
+        let jobs: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<str> = jobs.sink()
+        let demand: Vec<str> = ["https://a.test"]
+        assert c.pump(demand.view_of(), sink, 1000u64) == 1u64
+        assert fav_recv(jobs) == "https://a.test"
+        assert !c.ingest(mut sh, fav_reply("https://a.test", 0u64), 1000u64)
+        assert !c.busy()
+        assert c.pump(demand.view_of(), sink, 1000u64) == 0u64
+        assert c.pump(demand.view_of(), sink, 31000u64) == 0u64
+        assert c.pump(demand.view_of(), sink, 61000u64) == 0u64
+        assert c.pump(demand.view_of(), sink, 61001u64) == 1u64
+        assert fav_recv(jobs) == "https://a.test"
+        assert c.ingest(mut sh, fav_reply_ready("https://a.test", 50u64), 61001u64)
+        let .Some(pi) = c.cached("https://a.test/path.ico") else { assert false; return }
+        assert c.pump(demand.view_of(), sink, 61051u64) == 0u64
+        assert c.pump(demand.view_of(), sink, 61052u64) == 1u64
+        assert fav_recv(jobs) == "https://a.test"
+        assert c.releases.len() == 1u64 && c.releases[0u64] == pi.id
+        c.drain_releases(mut sh)
+        assert c.releases.is_empty()
+        assert c.cached("https://a.test/path.ico").is_none()
+        assert c.ingest(mut sh, fav_reply_ready("https://a.test", 50u64), 61052u64)
+        let .Some(fresh) = c.cached("https://a.test/path.ico") else { assert false; return }
+        assert fresh.w == 2u32 && fresh.h == 2u32
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move jobs)
+    }
+}
+
+test "favicon 257th entry evicts oldest non-demanded settled after 256 successes" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(64.0, 64.0, "favicons", .Dark, .Headless {})
+        defer sh.close()
+        let c: Favicons = Favicons.new()
+        let jobs: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<str> = jobs.sink()
+        for i in 0..256u64 {
+            assert c.pump([fav_h(i)], sink, 1000u64) == 1u64
+            assert fav_recv(jobs) == fav_h(i)
+            assert c.ingest(mut sh, fav_reply_ready(fav_h(i), 2592000000u64), 1000u64)
+        }
+        assert c.entries.len() == 256u64
+        let new_url: str = fav_h(256u64)
+        new_url.push("/favicon.ico")
+        let all: Vec<str> = []
+        for i in 0..257u64 {
+            all.push(fav_h(i))
+        }
+        assert c.pump(all.view_of(), sink, 2000u64) == 0u64
+        assert c.entries.len() == 256u64 && c.cached(new_url).is_none()
+        assert c.pump([fav_h(256u64)], sink, 2000u64) == 1u64
+        assert fav_recv(jobs) == fav_h(256u64)
+        assert c.entries.len() == 256u64
+        assert c.cached("https://h0.test/favicon.ico").is_none()
+        assert c.releases.len() == 1u64
+        c.drain_releases(mut sh)
+        assert c.releases.is_empty()
+        assert c.ingest(mut sh, fav_reply_ready(fav_h(256u64), 2592000000u64), 2000u64)
+        assert c.cached(new_url).is_some()
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move jobs)
+    }
+}
+
+test "favicon ingest only lands replies matching an in-flight origin" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(64.0, 64.0, "favicons", .Dark, .Headless {})
+        defer sh.close()
+        let c: Favicons = Favicons.new()
+        let jobs: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<str> = jobs.sink()
+        let demand: Vec<str> = ["https://a.test", "https://b.test", "https://c.test"]
+        assert c.pump(demand.view_of(), sink, 1000u64) == 2u64
+        assert fav_recv(jobs) == "https://a.test"
+        assert fav_recv(jobs) == "https://b.test"
+        assert !c.ingest(mut sh, fav_reply_ready("https://c.test", 1000u64), 1000u64)
+        assert !c.ingest(mut sh, fav_reply_ready("https://z.test", 1000u64), 1000u64)
+        assert !c.ingest(mut sh, fav_reply("https://b.test", 86400000u64), 1000u64)
+        assert c.pump(demand.view_of(), sink, 1000u64) == 1u64
+        assert fav_recv(jobs) == "https://c.test"
+        assert !c.ingest(mut sh, fav_reply("https://b.test", 86400000u64), 1000u64)
+        assert c.ingest(mut sh, fav_reply_ready("https://c.test", 1000u64), 1000u64)
+        assert !c.ingest(mut sh, fav_reply_ready("https://c.test", 1000u64), 1000u64)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move jobs)
+    }
+}
+
+test "favicon pump keeps queued work when the lane is full" {
+    let c: Favicons = Favicons.new()
+    let jobs: std.sync.Channel<str> = std.sync.Channel.new(1u64)
+    let sink: std.sync.Sink<str> = jobs.sink()
+    let demand: Vec<str> = ["https://a.test", "https://b.test"]
+    assert c.pump(demand.view_of(), sink, 1000u64) == 1u64
+    assert fav_recv(jobs) == "https://a.test"
+    assert c.busy()
+    assert c.pump(demand.view_of(), sink, 1000u64) == 1u64
+    assert fav_recv(jobs) == "https://b.test"
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move jobs)
+}
+
+test "favicon empty demand drops queued origins without dispatching them" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(64.0, 64.0, "favicons", .Dark, .Headless {})
+        defer sh.close()
+        let c: Favicons = Favicons.new()
+        let jobs: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<str> = jobs.sink()
+        let demand: Vec<str> = ["https://a.test", "https://b.test", "https://c.test"]
+        assert c.pump(demand.view_of(), sink, 1000u64) == 2u64
+        assert fav_recv(jobs) == "https://a.test"
+        assert fav_recv(jobs) == "https://b.test"
+        assert c.pump([], sink, 2000u64) == 0u64
+        assert fav_recv(jobs) == ""
+        assert c.busy()
+        assert !c.ingest(mut sh, fav_reply("https://a.test", 86400000u64), 2000u64)
+        assert !c.ingest(mut sh, fav_reply("https://b.test", 86400000u64), 2000u64)
+        assert !c.busy()
+        assert c.pump(["https://c.test"], sink, 3000u64) == 1u64
+        assert fav_recv(jobs) == "https://c.test"
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move jobs)
+    }
+}
+
+test "favicon closed lane drops reservations and retires pump" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(64.0, 64.0, "favicons", .Dark, .Headless {})
+        defer sh.close()
+        let c: Favicons = Favicons.new()
+        let jobs: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<str> = jobs.sink()
+        let demand: Vec<str> = ["https://a.test", "https://b.test", "https://c.test"]
+        assert c.pump(demand.view_of(), sink, 1000u64) == 2u64
+        assert !c.ingest(mut sh, fav_reply("https://b.test", 86400000u64), 1000u64)
+        std.sync.Channel.release(move jobs)
+        assert c.pump(demand.view_of(), sink, 2000u64) == 0u64
+        assert c.closed
+        assert !c.busy()
+        assert c.pump(demand.view_of(), sink, 3000u64) == 0u64
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "favicon close_lane drops reservations keeps settled and rejects late replies" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(64.0, 64.0, "favicons", .Dark, .Headless {})
+        defer sh.close()
+        let c: Favicons = Favicons.new()
+        let jobs: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<str> = jobs.sink()
+        let demand: Vec<str> = ["https://a.test", "https://b.test", "https://c.test"]
+        assert c.pump(demand.view_of(), sink, 1000u64) == 2u64
+        assert fav_recv(jobs) == "https://a.test"
+        assert fav_recv(jobs) == "https://b.test"
+        assert c.ingest(mut sh, fav_reply_ready("https://a.test", 2592000000u64), 1000u64)
+        c.close_lane()
+        assert c.closed && !c.busy()
+        assert c.cached("https://a.test/favicon.ico").is_some()
+        assert c.pump(demand.view_of(), sink, 2000u64) == 0u64
+        assert !c.ingest(mut sh, fav_reply_ready("https://b.test", 2592000000u64), 2000u64)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move jobs)
+    }
+}
+
+test "favicon headless ingest caches by origin and release_all frees it" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(64.0, 64.0, "favicons", .Dark, .Headless {})
+        defer sh.close()
+        assert sh.is_open()
+        let c: Favicons = Favicons.new()
+        let jobs: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<str> = jobs.sink()
+        let demand: Vec<str> = ["https://a.test", "https://b.test"]
+        assert c.pump(demand.view_of(), sink, 1000u64) == 2u64
+        assert fav_recv(jobs) == "https://a.test"
+        assert fav_recv(jobs) == "https://b.test"
+        assert c.ingest(mut sh, fav_reply_ready("https://a.test", 2592000000u64), 1000u64)
+        assert c.ingest(mut sh, fav_reply_ready("https://b.test", 2592000000u64), 1000u64)
+        assert c.cached("https://a.test/deep/path.ico").is_some()
+        assert c.cached("http://b.test/").is_some()
+        c.release_all(mut sh)
+        assert c.cached("https://a.test/deep/path.ico").is_none()
+        assert c.cached("https://b.test/").is_none()
+        assert !c.busy() && c.entries.is_empty() && c.releases.is_empty()
+        assert c.pump(demand.view_of(), sink, 2000u64) == 2u64
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move jobs)
+    }
+}
+
+test "favicon demand is visible-only deduped by origin and skips masked sensitive rows" {
+    let hits: Vec<sigil_core.launcher.Hit> = [
+        sigil_core.launcher.Hit.new(fav_item("a1", "https://a.test/one")),
+        sigil_core.launcher.Hit.new(fav_item("a2", "https://a.test/two")),
+        sigil_core.launcher.Hit.new(fav_item("b", "http://B.TEST/")),
+        sigil_core.launcher.Hit.new(nav_item("apps", "plain", "Plain")),
+    ]
+    let panel: Panel = nav_shown(false, hits)
+    assert panel.favicon_demand(720.0, 560.0) == ["https://a.test", "https://b.test"]
+    let masked: Panel = nav_shown(true, [sigil_core.launcher.Hit.new(fav_secret()), sigil_core.launcher.Hit.new(fav_item("n", "https://normal.test/"))])
+    assert masked.favicon_demand(720.0, 560.0) == ["https://normal.test"]
+    let unmasked: Panel = nav_shown(false, [sigil_core.launcher.Hit.new(fav_secret())])
+    assert unmasked.favicon_demand(720.0, 560.0) == ["https://secret.test"]
+    let many: Vec<sigil_core.launcher.Hit> = []
+    for i in 0..30u64 {
+        let key: str = "k$i"
+        let url: str = fav_h(i)
+        url.push("/i")
+        many.push(sigil_core.launcher.Hit.new(fav_item(key, url)))
+    }
+    let long_panel: Panel = nav_shown(false, many)
+    let demand: Vec<str> = long_panel.favicon_demand(720.0, 560.0)
+    assert demand.len() < 30u64
+    assert demand.contains("https://h0.test")
+    assert !demand.contains(fav_h(29u64))
+    long_panel.launcher.hide()
+    assert long_panel.favicon_demand(720.0, 560.0).is_empty()
+}
+
+test "favicon demand covers only the visible grid window" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = nav_host(mut reg, "quicklinks") else { assert false; return }
+    let panel: Panel = Panel.new()
+    let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+    let screen: sigil_core.launcher.Screen = .Grid { columns: 2u64, sections: [sigil_core.launcher.Section { items: [fav_item("a1", "https://a.test/1"), fav_item("a2", "https://a.test/2"), fav_item("b", "https://b.test/")] }] }
+    assert panel.push_view(host, "Links", "Search", "", screen, false)
+    assert panel.favicon_demand(720.0, 560.0) == ["https://a.test", "https://b.test"]
+    let reg2: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host2) = nav_host(mut reg2, "quicklinks") else { assert false; return }
+    let long_panel: Panel = Panel.new()
+    let _shown2: Option<sigil_core.launcher.SearchRequest> = long_panel.launcher.show()
+    let items: Vec<sigil_core.launcher.Item> = []
+    for i in 0..30u64 {
+        let key: str = "g$i"
+        let url: str = fav_h(i)
+        url.push("/g")
+        items.push(fav_item(key, url))
+    }
+    let long_screen: sigil_core.launcher.Screen = .Grid { columns: 2u64, sections: [sigil_core.launcher.Section { items: items }] }
+    assert long_panel.push_view(host2, "Links", "Search", "", long_screen, false)
+    let demand: Vec<str> = long_panel.favicon_demand(720.0, 560.0)
+    assert demand.len() < 30u64
+    assert demand.contains("https://h0.test")
+    assert !demand.contains(fav_h(29u64))
+}

@@ -1,0 +1,233 @@
+namespace sigil
+
+// Synthetic tiny solid-color GIF fixtures (9-bit literal LZW codes)
+// for the bounded animation decoder: alternating frames, disposal,
+// budget exhaustion, corruption, scaling, and pure playback timing.
+
+priv fn gat_lzw(indices: Vec<u32>) -> Vec<u8> {
+    let codes: Vec<u32> = [256u32]
+    for i in 0..indices.len() {
+        codes.push(indices[i])
+    }
+    codes.push(257u32)
+    let packed: Vec<u8> = []
+    for _ in 0..(codes.len() * 9u64 + 7u64) / 8u64 {
+        packed.push(0u8)
+    }
+    let bit: u64 = 0u64
+    for ci in 0..codes.len() {
+        let code: u32 = codes[ci]
+        for i in 0..9u32 {
+            if (code >> i) & 1u32 != 0u32 {
+                packed[bit / 8u64] = packed[bit / 8u64] | (1u32 << (bit % 8u64).to_u32()).to_u8()
+            }
+            bit += 1u64
+        }
+    }
+    packed
+}
+
+priv fn gat_header(mut out: Vec<u8>, w: u32, h: u32) {
+    out.push_bytes(b"GIF89a")
+    out.push(w.to_u8())
+    out.push((w >> 8u32).to_u8())
+    out.push(h.to_u8())
+    out.push((h >> 8u32).to_u8())
+    out.push(0x81u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push_bytes(b"\x00\x00\x00\xff\x00\x00\x00\xff\x00\x00\x00\xff")
+}
+
+priv fn gat_netscape(mut out: Vec<u8>, count: u32) {
+    out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01")
+    out.push(count.to_u8())
+    out.push((count >> 8u32).to_u8())
+    out.push(0u8)
+}
+
+priv fn gat_frame(mut out: Vec<u8>, left: u32, top: u32, w: u32, h: u32, disposal_packed: u8, delay_cs: u32, indices: Vec<u32>) {
+    out.push_bytes(b"\x21\xf9\x04")
+    out.push(disposal_packed)
+    out.push(delay_cs.to_u8())
+    out.push((delay_cs >> 8u32).to_u8())
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0x2cu8)
+    out.push(left.to_u8())
+    out.push((left >> 8u32).to_u8())
+    out.push(top.to_u8())
+    out.push((top >> 8u32).to_u8())
+    out.push(w.to_u8())
+    out.push((w >> 8u32).to_u8())
+    out.push(h.to_u8())
+    out.push((h >> 8u32).to_u8())
+    out.push(0u8)
+    out.push(8u8)
+    let packed: Vec<u8> = gat_lzw(indices)
+    out.push(packed.len().to_u8())
+    out.push_bytes(packed.view_of())
+    out.push(0u8)
+}
+
+priv fn gat_two(loop_count: Option<u32>, delay1_cs: u32, delay2_cs: u32) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    gat_header(mut bytes, 2u32, 1u32)
+    match loop_count {
+        .Some(n) => gat_netscape(mut bytes, n)
+        .None => {}
+    }
+    gat_frame(mut bytes, 0u32, 0u32, 2u32, 1u32, 0x04u8, delay1_cs, [1u32, 1u32])
+    gat_frame(mut bytes, 0u32, 0u32, 2u32, 1u32, 0x04u8, delay2_cs, [2u32, 2u32])
+    bytes.push(0x3bu8)
+    bytes
+}
+
+priv fn gat_disposal() -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    gat_header(mut bytes, 2u32, 1u32)
+    gat_frame(mut bytes, 0u32, 0u32, 2u32, 1u32, 0x04u8, 5u32, [1u32, 1u32])
+    gat_frame(mut bytes, 0u32, 0u32, 1u32, 1u32, 0x0cu8, 5u32, [2u32])
+    gat_frame(mut bytes, 1u32, 0u32, 1u32, 1u32, 0x04u8, 5u32, [3u32])
+    bytes.push(0x3bu8)
+    bytes
+}
+
+priv fn gat_budget() -> GifAnimBudget {
+    GifAnimBudget { max_encoded_bytes: 1000000u64, max_pixels: 4096u64, max_frames: 64u64, max_scaled_bytes: 1000000u64 }
+}
+
+priv fn gat_solid(pixels: Vec<u8>, r: u8, g: u8, b: u8) -> bool {
+    let ok: bool = true
+    let i: u64 = 0u64
+    while i + 4u64 <= pixels.len() {
+        if pixels[i] != r || pixels[i + 1u64] != g || pixels[i + 2u64] != b || pixels[i + 3u64] != 255u8 {
+            ok = false
+        }
+        i += 4u64
+    }
+    ok
+}
+
+test "gif animation decodes alternating frames delays and plays" {
+    let bytes: Vec<u8> = gat_two(.Some(1u32), 5u32, 0u32)
+    let anim: GifAnimation = match decode_gif_animation(bytes.view_of(), 1024u64, gat_budget()) {
+        .Some(a) => a
+        _ => { assert false; return }
+    }
+    assert anim.frames.len() == 2u64
+    assert anim.frames[0u64].delay_ms == 50u64
+    assert anim.frames[1u64].delay_ms == 100u64
+    assert anim.plays == .Some(2u64)
+    assert anim.width == 2u32 && anim.height == 1u32
+    assert anim.decoded_bytes == 16u64
+    assert gat_solid(anim.frames[0u64].pixels.clone(), 255u8, 0u8, 0u8)
+    assert gat_solid(anim.frames[1u64].pixels.clone(), 0u8, 255u8, 0u8)
+}
+
+test "gif animation disposal previous restores the rect" {
+    let bytes: Vec<u8> = gat_disposal()
+    let anim: GifAnimation = match decode_gif_animation(bytes.view_of(), 1024u64, gat_budget()) {
+        .Some(a) => a
+        _ => { assert false; return }
+    }
+    assert anim.frames.len() == 3u64
+    let f2: Vec<u8> = anim.frames[1u64].pixels.clone()
+    assert f2[0u64] == 0u8 && f2[1u64] == 255u8
+    let f3: Vec<u8> = anim.frames[2u64].pixels.clone()
+    assert f3[0u64] == 255u8 && f3[1u64] == 0u8 && f3[4u64] == 0u8 && f3[5u64] == 0u8 && f3[6u64] == 255u8
+}
+
+test "gif animation plays mapping for absent and zero loop" {
+    let absent: Vec<u8> = gat_two(.None, 5u32, 5u32)
+    match decode_gif_animation(absent.view_of(), 1024u64, gat_budget()) {
+        .Some(a) => assert a.plays.is_none()
+        _ => assert false
+    }
+    let zero: Vec<u8> = gat_two(.Some(0u32), 5u32, 5u32)
+    match decode_gif_animation(zero.view_of(), 1024u64, gat_budget()) {
+        .Some(a) => assert a.plays.is_none()
+        _ => assert false
+    }
+    let five: Vec<u8> = gat_two(.Some(5u32), 5u32, 5u32)
+    match decode_gif_animation(five.view_of(), 1024u64, gat_budget()) {
+        .Some(a) => assert a.plays == .Some(6u64)
+        _ => assert false
+    }
+}
+
+test "gif animation budgets exhaust to the first frame still" {
+    let bytes: Vec<u8> = gat_two(.Some(1u32), 5u32, 5u32)
+    let by_frames: GifAnimBudget = GifAnimBudget { max_encoded_bytes: 1000000u64, max_pixels: 4096u64, max_frames: 1u64, max_scaled_bytes: 1000000u64 }
+    match decode_gif_animation(bytes.view_of(), 1024u64, by_frames) {
+        .Some(a) => {
+            assert a.frames.len() == 1u64
+            assert a.plays == .Some(1u64)
+            assert gat_solid(a.frames[0u64].pixels.clone(), 255u8, 0u8, 0u8)
+        }
+        _ => assert false
+    }
+    let by_bytes: GifAnimBudget = GifAnimBudget { max_encoded_bytes: 1000000u64, max_pixels: 4096u64, max_frames: 64u64, max_scaled_bytes: 8u64 }
+    match decode_gif_animation(bytes.view_of(), 1024u64, by_bytes) {
+        .Some(a) => assert a.frames.len() == 1u64
+        _ => assert false
+    }
+    let too_small: GifAnimBudget = GifAnimBudget { max_encoded_bytes: 1000000u64, max_pixels: 4096u64, max_frames: 64u64, max_scaled_bytes: 4u64 }
+    assert decode_gif_animation(bytes.view_of(), 1024u64, too_small).is_none()
+    let encoded: GifAnimBudget = GifAnimBudget { max_encoded_bytes: 8u64, max_pixels: 4096u64, max_frames: 64u64, max_scaled_bytes: 1000000u64 }
+    assert decode_gif_animation(bytes.view_of(), 1024u64, encoded).is_none()
+    let pixels: GifAnimBudget = GifAnimBudget { max_encoded_bytes: 1000000u64, max_pixels: 1u64, max_frames: 64u64, max_scaled_bytes: 1000000u64 }
+    assert decode_gif_animation(bytes.view_of(), 1024u64, pixels).is_none()
+}
+
+test "gif animation corruption and truncation fail closed" {
+    let bytes: Vec<u8> = gat_two(.Some(1u32), 5u32, 5u32)
+    let cut: Vec<u8> = bytes.slice(0u64, bytes.len() - 3u64)
+    assert decode_gif_animation(cut.view_of(), 1024u64, gat_budget()).is_none()
+    assert decode_gif_animation(b"not a gif at all", 1024u64, gat_budget()).is_none()
+    assert decode_gif_animation([], 1024u64, gat_budget()).is_none()
+}
+
+test "gif animation scaling follows the preview target" {
+    let bytes: Vec<u8> = []
+    gat_header(mut bytes, 4u32, 1u32)
+    gat_frame(mut bytes, 0u32, 0u32, 4u32, 1u32, 0x04u8, 5u32, [1u32, 1u32, 1u32, 1u32])
+    gat_frame(mut bytes, 0u32, 0u32, 4u32, 1u32, 0x04u8, 5u32, [2u32, 2u32, 2u32, 2u32])
+    bytes.push(0x3bu8)
+    let anim: GifAnimation = match decode_gif_animation(bytes.view_of(), 2u64, gat_budget()) {
+        .Some(a) => a
+        _ => { assert false; return }
+    }
+    assert anim.width == 2u32 && anim.height == 1u32
+    assert anim.frames.len() == 2u64
+    assert anim.frames[0u64].pixels.len() == 8u64
+    assert gat_solid(anim.frames[0u64].pixels.clone(), 255u8, 0u8, 0u8)
+    assert gat_solid(anim.frames[1u64].pixels.clone(), 0u8, 255u8, 0u8)
+}
+
+test "gif playback index deadlines and delay rule" {
+    assert gif_delay_ms(0u64) == 100u64
+    assert gif_delay_ms(10u64) == 100u64
+    assert gif_delay_ms(11u64) == 11u64
+    let anim: GifAnimation = GifAnimation {
+        frames: [GifAnimFrame { delay_ms: 100u64, pixels: [] }, GifAnimFrame { delay_ms: 200u64, pixels: [] }]
+        plays: .Some(2u64)
+        width: 1u32
+        height: 1u32
+        decoded_bytes: 0u64
+    }
+    assert gif_frame_at(anim, 0u64) == (0u64, .Some(100u64))
+    assert gif_frame_at(anim, 99u64) == (0u64, .Some(100u64))
+    assert gif_frame_at(anim, 100u64) == (1u64, .Some(300u64))
+    assert gif_frame_at(anim, 299u64) == (1u64, .Some(300u64))
+    assert gif_frame_at(anim, 300u64) == (0u64, .Some(400u64))
+    assert gif_frame_at(anim, 599u64) == (1u64, .Some(600u64))
+    assert gif_frame_at(anim, 600u64) == (1u64, .None)
+    let infinite: GifAnimation = GifAnimation { frames: anim.frames.clone(), plays: .None, width: 1u32, height: 1u32, decoded_bytes: 0u64 }
+    assert gif_frame_at(infinite, 1000000u64) == (1u64, .Some(1000200u64))
+    let still: GifAnimation = GifAnimation { frames: [GifAnimFrame { delay_ms: 100u64, pixels: [] }], plays: .Some(1u64), width: 1u32, height: 1u32, decoded_bytes: 0u64 }
+    assert gif_frame_at(still, 0u64) == (0u64, .None)
+    assert gif_frame_at(still, 1000000u64) == (0u64, .None)
+    let empty: GifAnimation = GifAnimation { frames: [], plays: .None, width: 1u32, height: 1u32, decoded_bytes: 0u64 }
+    assert gif_frame_at(empty, 100u64) == (0u64, .None)
+}

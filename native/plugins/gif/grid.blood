@@ -1,0 +1,531 @@
+namespace sigil_gif
+
+// Pure GIF grid machine: caller runs GridRequests, answers via
+// apply_page/apply_error. Search page 1 debounces 300 ms (caller clock).
+
+pub const CREDIT: str = "Powered by KLIPY"
+pub const COLUMNS: u64 = 4u64
+pub const DEBOUNCE_MS: u64 = 300u64
+pub const CONFIG_SNIPPET: str = "[plugins.gif]\napi_key = \"…\""
+pub const PAGE_MAX: u64 = 4294967295u64
+const SKIP_FETCHES: u64 = 4u64
+
+@derive(Eq)
+pub struct GridRequest {
+    pub generation: u64
+    pub query: str
+    pub page: u64
+}
+
+@derive(Eq)
+pub enum Status {
+    MissingKey
+    Loading
+    Ready
+    Failed(str)
+}
+
+@derive(Eq)
+pub enum GridAction {
+    Idle
+    Fetch(GridRequest)
+    CacheHit
+    Paste { slug: str }
+    Copy { slug: str }
+    CopyUrl { slug: str }
+}
+
+@derive(Eq)
+priv struct Pending {
+    pub generation: u64
+    pub query: str
+    pub page: u64
+    pub deadline: u64
+    pub issued: bool
+    pub attempts_left: u64
+}
+
+pub struct Grid {
+    priv query: str
+    priv has_key: bool
+    priv recent: Vec<GifItem>
+    priv results: Vec<GifItem>
+    priv seen: std.SecureMap<str, u8>
+    priv cache: QueryCache
+    priv next_page: Option<u64>
+    priv show_more: bool
+    priv failed: Option<str>
+    priv generation: u64
+    priv pending: Option<Pending>
+}
+
+priv fn trimmed_query(s: str) -> str {
+    sigil_core.launcher.Query.new(s).as_str()
+}
+
+priv fn results_title(g: Grid) -> str {
+    if g.query.is_empty() {
+        "Trending"
+    } else {
+        "Results"
+    }
+}
+
+priv fn next_after(page: u64) -> Option<u64> {
+    if page < PAGE_MAX {
+        .Some(page + 1u64)
+    } else {
+        .None
+    }
+}
+
+priv fn pending_at(generation: u64, query: str, page: u64, deadline: u64, attempts_left: u64) -> Pending {
+    Pending { generation: generation, query: query.clone(), page: page, deadline: deadline, issued: false, attempts_left: attempts_left }
+}
+
+priv fn request_of(p: Pending) -> GridRequest {
+    GridRequest { generation: p.generation, query: p.query.clone(), page: p.page }
+}
+
+// key only seeds the slug map's hash; it is not a secret.
+pub fn Grid.new(query: str, has_key: bool, now_ms: u64, key: std.crypto.SipKey) -> Grid {
+    let q: str = trimmed_query(query)
+    let pending: Option<Pending> = if has_key {
+        .Some(pending_at(1u64, q.clone(), 1u64, if q.is_empty() { now_ms } else { now_ms + DEBOUNCE_MS }, SKIP_FETCHES))
+    } else {
+        .None
+    }
+    Grid {
+        query: q
+        has_key: has_key
+        recent: []
+        results: []
+        seen: std.SecureMap.with_key(key)
+        cache: QueryCache.new()
+        next_page: .None
+        show_more: false
+        failed: .None
+        generation: 1u64
+        pending: pending
+    }
+}
+
+pub fn Grid.query(g: Grid) -> str {
+    g.query.clone()
+}
+
+pub fn Grid.generation(g: Grid) -> u64 {
+    g.generation
+}
+
+/// The pending debounce deadline in the caller's monotonic ms
+/// timebase, only while a request is pending and unissued.
+pub fn Grid.deadline_ms(g: Grid) -> Option<u64> {
+    match g.pending {
+        .Some(p) => {
+            if p.issued {
+                .None
+            } else {
+                .Some(p.deadline)
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn Grid.enabled(g: Grid) -> bool {
+    g.has_key
+}
+
+pub fn Grid.next_page(g: Grid) -> Option<u64> {
+    g.next_page
+}
+
+pub fn Grid.show_more(g: Grid) -> bool {
+    g.show_more
+}
+
+pub fn Grid.is_loading(g: Grid) -> bool {
+    g.pending.is_some()
+}
+
+pub fn Grid.pending_request(g: Grid) -> Option<GridRequest> {
+    match g.pending {
+        .Some(p) => .Some(request_of(p))
+        .None => .None
+    }
+}
+
+pub fn Grid.status(g: Grid) -> Status {
+    if !g.has_key {
+        return .MissingKey
+    }
+    match g.failed {
+        .Some(message) => .Failed(message.clone())
+        .None => {
+            if g.pending.is_some() && g.results.is_empty() && g.recent.is_empty() {
+                .Loading
+            } else {
+                .Ready
+            }
+        }
+    }
+}
+
+priv fn reset_page1(mut g: Grid, now_ms: u64) {
+    let deadline: u64 = if g.query.is_empty() { now_ms } else { now_ms + DEBOUNCE_MS }
+    g.recent = []
+    g.results = []
+    g.seen.clear()
+    g.next_page = .None
+    g.show_more = false
+    g.failed = .None
+    g.pending = .Some(pending_at(g.generation, g.query, 1u64, deadline, SKIP_FETCHES))
+}
+
+pub fn Grid.set_query(mut g: Grid, query: str, now_ms: u64) {
+    if !g.has_key {
+        return
+    }
+    let q: str = trimmed_query(query)
+    if q == g.query {
+        return
+    }
+    g.generation += 1u64
+    g.query = q
+    reset_page1(mut g, now_ms)
+}
+
+/// Restart the same query under a new generation (a reopened frame):
+/// any issued pending reply goes stale, and tick reuses the cache
+/// after the usual debounce.
+pub fn Grid.reopen(mut g: Grid, now_ms: u64) {
+    if !g.has_key {
+        return
+    }
+    g.generation += 1u64
+    reset_page1(mut g, now_ms)
+}
+
+pub fn Grid.tick(mut g: Grid, now_ms: u64, recent: Vec<GifItem>) -> GridAction {
+    let .Some(p) = g.pending.clone() else { return .Idle }
+    if p.issued || now_ms < p.deadline {
+        return .Idle
+    }
+    if p.page == 1u64 {
+        match g.cache.get(p.query) {
+            .Some(cached) => {
+                g.pending = .None
+                g.results = cached.items
+                g.seen.clear()
+                for i in 0..g.results.len() {
+                    let slug: str = g.results[i].slug.clone()
+                    g.seen.insert(slug, 1u8)
+                }
+                g.next_page = cached.next_page
+                g.show_more = cached.show_more
+                if p.query.is_empty() {
+                    dedup_recent(mut g, recent)
+                }
+                return .CacheHit
+            }
+            .None => {}
+        }
+    }
+    let pending = Pending { generation: p.generation, query: p.query, page: p.page, deadline: p.deadline, issued: true, attempts_left: p.attempts_left }
+    let request = request_of(pending)
+    g.pending = .Some(pending)
+    .Fetch(request)
+}
+
+priv fn pending_matches(g: Grid, request: GridRequest) -> bool {
+    match g.pending {
+        .Some(p) => p.issued && p.generation == request.generation && p.query == request.query && p.page == request.page
+        .None => false
+    }
+}
+
+// Append unseen slugs (first occurrence wins); returns how many landed.
+priv fn append_fresh(mut g: Grid, fresh: [GifItem]) -> u64 {
+    let added: u64 = 0u64
+    for item in fresh {
+        if !g.seen.contains_str(item.slug) {
+            g.seen.insert(item.slug.clone(), 1u8)
+            g.results.push(item.clone())
+            added += 1u64
+        }
+    }
+    added
+}
+
+priv fn dedup_recent(mut g: Grid, recent: Vec<GifItem>) {
+    g.recent = []
+    for item in recent {
+        let dup: bool = false
+        for kept in g.recent {
+            if kept.slug == item.slug {
+                dup = true
+            }
+        }
+        if !dup {
+            g.recent.push(item.clone())
+        }
+    }
+}
+
+pub fn Grid.apply_page(mut g: Grid, request: GridRequest, page: Page, recent: Vec<GifItem>) -> bool {
+    if !pending_matches(g, request) {
+        return false
+    }
+    let attempts_left: u64 = match g.pending {
+        .Some(p) => p.attempts_left
+        .None => 0u64
+    }
+    g.pending = .None
+    g.failed = .None
+    if request.page == 1u64 {
+        g.results = []
+        g.seen.clear()
+        if request.query.is_empty() {
+            dedup_recent(mut g, recent)
+        }
+    }
+    let added: u64 = append_fresh(mut g, page.items.view_of())
+    let next: Option<u64> = if page.has_next { next_after(request.page) } else { .None }
+    g.next_page = next
+    if added == 0u64 && attempts_left > 1u64 {
+        match next {
+            .Some(page_no) => {
+                g.pending = .Some(pending_at(request.generation, request.query, page_no, 0u64, attempts_left - 1u64))
+                g.show_more = false
+                return true
+            }
+            .None => {}
+        }
+    }
+    g.show_more = next.is_some() && added == 0u64
+    g.cache.put(request.query, CachedResults { items: g.results.clone(), next_page: g.next_page, show_more: g.show_more })
+    true
+}
+
+pub fn Grid.apply_error(mut g: Grid, request: GridRequest, message: str) -> bool {
+    if !pending_matches(g, request) {
+        return false
+    }
+    g.pending = .None
+    if request.page == 1u64 {
+        g.results = []
+        g.recent = []
+        g.seen.clear()
+        g.next_page = .None
+        g.show_more = false
+        g.failed = .Some(message.clone())
+    } else {
+        g.next_page = .Some(request.page)
+        g.show_more = true
+    }
+    true
+}
+
+priv fn issue_next(mut g: Grid) -> Option<GridRequest> {
+    if g.pending.is_some() {
+        return .None
+    }
+    let .Some(page) = g.next_page else { return .None }
+    g.show_more = false
+    let pending = Pending { generation: g.generation, query: g.query.clone(), page: page, deadline: 0u64, issued: true, attempts_left: SKIP_FETCHES }
+    g.pending = .Some(pending.clone())
+    .Some(request_of(pending))
+}
+
+// Row keys are "{section}/{slug}"; the slug is everything after the
+// first slash.
+priv fn split_row_key(key: str) -> Option<(str, str)> {
+    let at: Option<u64> = .None
+    for i in 0..key.len() {
+        if at.is_none() && key.byte(i) == 47 {
+            at = .Some(i)
+        }
+    }
+    let .Some(i) = at else { return .None }
+    .Some((key[0..i].clone(), key[i + 1..key.len()].clone()))
+}
+
+priv fn find_in(items: [GifItem], slug: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].slug == slug {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Grid.selected(mut g: Grid, key: str, _now_ms: u64) -> GridAction {
+    let .Some((section, slug)) = split_row_key(key) else { return .Idle }
+    if section != results_title(g) || g.results.is_empty() {
+        return .Idle
+    }
+    let .Some(index) = find_in(g.results.view_of(), slug) else { return .Idle }
+    if index / COLUMNS != (g.results.len() - 1u64) / COLUMNS {
+        return .Idle
+    }
+    match issue_next(mut g) {
+        .Some(request) => .Fetch(request)
+        .None => .Idle
+    }
+}
+
+priv fn gif_row(section: str, gif: GifItem) -> sigil_core.launcher.Item {
+    let slug: str = gif.slug
+    let row = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("gif", "$section/$slug"),
+        gif.title,
+        sigil_core.launcher.Action.new("Paste GIF", .Plugin("paste:$slug")),
+    )
+    row.subtitle = .Some(CREDIT)
+    row.icon = .Image(.Url(gif.preview.clone()))
+    for (title, prefix, shortcut) in [("Copy GIF", "copy", "cmd+enter"), ("Copy URL", "url", "cmd+shift+c")] {
+        let action = sigil_core.launcher.Action.new(title, .Plugin("$prefix:$slug"))
+        action.shortcut = .Some(shortcut.clone())
+        row.actions.add(action)
+    }
+    row
+}
+
+priv fn rows_for(section: str, items: [GifItem]) -> Vec<sigil_core.launcher.Item> {
+    let rows: Vec<sigil_core.launcher.Item> = []
+    for item in items {
+        rows.push(gif_row(section, item))
+    }
+    rows
+}
+
+priv fn message_screen(title: str, icon: str, action: sigil_core.launcher.Action) -> sigil_core.launcher.Screen {
+    let item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("gif", "message"),
+        title,
+        action,
+    )
+    item.icon = .Symbol(icon.clone())
+    .Grid {
+        columns: COLUMNS
+        sections: [sigil_core.launcher.Section { title: .Some(CREDIT), items: [item] }]
+    }
+}
+
+priv fn load_more_item() -> sigil_core.launcher.Item {
+    let more = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("gif", "more"),
+        "Load More",
+        sigil_core.launcher.Action.new("Load More", .Plugin("more")),
+    )
+    more.icon = .Symbol("gif")
+    more
+}
+
+pub fn Grid.screen(g: Grid) -> sigil_core.launcher.Screen {
+    if !g.has_key {
+        let action = sigil_core.launcher.Action.new(
+            "Copy Configuration",
+            .Effect(.Copy(sigil_core.launcher.Clip.text(CONFIG_SNIPPET))),
+        )
+        return message_screen("Add a Klipy API key", "key", action)
+    }
+    match g.failed {
+        .Some(message) => {
+            return message_screen(message, "warning", sigil_core.launcher.Action.new("Retry", .Plugin("retry")))
+        }
+        .None => {}
+    }
+    let sections: Vec<sigil_core.launcher.Section> = []
+    if g.query.is_empty() && !g.recent.is_empty() {
+        sections.push(sigil_core.launcher.Section { title: .Some("Recent"), items: rows_for("Recent", g.recent.view_of()) })
+    }
+    let title: str = results_title(g)
+    let items: Vec<sigil_core.launcher.Item> = rows_for(title, g.results.view_of())
+    if g.show_more {
+        items.push(load_more_item())
+    }
+    sections.push(sigil_core.launcher.Section { title: .Some(title), items: items })
+    .Grid { columns: COLUMNS, sections: sections }
+}
+
+pub fn Grid.detail(g: Grid, key: str) -> Option<sigil_core.launcher.Detail> {
+    let .Some((section, slug)) = split_row_key(key) else { return .None }
+    let items: [GifItem] = if section == "Recent" && g.query.is_empty() {
+        g.recent.view_of()
+    } else if section == results_title(g) {
+        g.results.view_of()
+    } else {
+        return .None
+    }
+    let .Some(index) = find_in(items, slug) else { return .None }
+    let detail = sigil_core.launcher.Detail.new(items[index].title.clone())
+    detail.image = .Some(.Url(items[index].gif.clone()))
+    detail.metadata = [sigil_core.launcher.Metadata.new("Source", CREDIT)]
+    .Some(detail)
+}
+
+/// The on-screen GIF with this slug, if any. Recent wins over results
+/// on a shared slug, as in Rust perform.
+pub fn Grid.item_by_slug(g: Grid, slug: str) -> Option<GifItem> {
+    match find_in(g.recent.view_of(), slug) {
+        .Some(index) => return .Some(g.recent[index].clone()),
+        .None => {}
+    }
+    if !g.seen.contains_str(slug) {
+        return .None
+    }
+    match find_in(g.results.view_of(), slug) {
+        .Some(index) => .Some(g.results[index].clone()),
+        .None => .None
+    }
+}
+
+priv fn slug_present(g: Grid, slug: str) -> bool {
+    g.item_by_slug(slug).is_some()
+}
+
+priv fn retry(mut g: Grid, now_ms: u64) -> GridAction {
+    g.generation += 1u64
+    g.failed = .None
+    g.next_page = .None
+    g.show_more = false
+    let deadline: u64 = if g.query.is_empty() { now_ms } else { now_ms + DEBOUNCE_MS }
+    g.pending = .Some(pending_at(g.generation, g.query, 1u64, deadline, SKIP_FETCHES))
+    if g.query.is_empty() {
+        g.tick(now_ms, [])
+    } else {
+        .Idle
+    }
+}
+
+pub fn Grid.activate(mut g: Grid, payload: str, now_ms: u64) -> GridAction {
+    if payload == "more" {
+        if !g.show_more {
+            return .Idle
+        }
+        return match issue_next(mut g) {
+            .Some(request) => .Fetch(request)
+            .None => .Idle
+        }
+    }
+    if payload == "retry" {
+        if g.failed.is_none() || !g.has_key {
+            return .Idle
+        }
+        return retry(mut g, now_ms)
+    }
+    let at: u64 = try { payload.find(":")? } catch { std.NotFound { .. } => return .Idle }
+    let op: str = payload[0..at].clone()
+    let slug: str = payload[at + 1u64..payload.len()].clone()
+    if !slug_present(g, slug) {
+        return .Idle
+    }
+    match op {
+        "paste" => .Paste { slug: slug }
+        "copy" => .Copy { slug: slug }
+        "url" => .CopyUrl { slug: slug }
+        _ => .Idle
+    }
+}

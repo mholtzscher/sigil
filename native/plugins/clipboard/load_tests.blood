@@ -1,0 +1,157 @@
+namespace sigil_clipboard
+
+// Synthetic load tests: rows written through insert_saved and direct
+// Conn inserts (for malformed rows), read back through HistoryDb.load
+// in a TempDir only.
+
+priv fn ld_exec(db: Conn, sql: str) needs { SqliteSys } fails { Error } {
+    match move Conn.exec_one(db, sql) {
+        .Ok(()) => {}
+        .Err(e) => fail e
+    }
+}
+
+test "load roundtrips saved rows in order with compact, deferred html, repaired image, serial" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-load-roundtrip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let images = std.path.join(sub, "images")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        let armor = "-----BEGIN AGE ENCRYPTED FILE-----\nabc123\n-----END AGE ENCRYPTED FILE-----\n"
+        let e1 = rec_entry("hash-text-1", .Text, sigil_core.launcher.Clip {
+            text: .Some(rec_repeat("b", 400u64))
+            html: .Some("<p>x</p>")
+        }, 100i64)
+        let id1 = match HistoryDb.insert_saved(h, e1, 10i64) {
+            .Ok(i) => i
+            .Err(e) => fail e
+        }
+        assert id1 == 1i64
+        let img_hash = rec_repeat("a", 64u64)
+        let e2 = rec_entry(img_hash.clone(), .Image, sigil_core.launcher.Clip {
+            files: ["/a/one.txt"]
+            image_png: .Some(std.bytes.of_str("PNGDATA"))
+        }, 300i64)
+        e2.width = .Some(128u32)
+        e2.height = .Some(42u32)
+        let id2 = match HistoryDb.insert_saved(h, e2, 30i64) {
+            .Ok(i) => i
+            .Err(e) => fail e
+        }
+        assert id2 == 2i64
+        let e3 = rec_entry("hash-url-3", .Url, sigil_core.launcher.Clip {
+            text: .Some(armor.clone())
+            url: .Some("https://example.com")
+        }, 200i64)
+        let id3 = match HistoryDb.insert_saved(h, e3, 20i64) {
+            .Ok(i) => i
+            .Err(e) => fail e
+        }
+        assert id3 == 3i64
+        let img_path = std.path.join(images, cat2(img_hash, ".png"))
+        std.sys.Fs.write(img_path, std.bytes.of_str("PNGDATA"))?
+        let loaded = match HistoryDb.load(h) {
+            .Ok(l) => l
+            .Err(e) => fail e
+        }
+        assert loaded.serial == 30i64
+        assert loaded.saved.len() == 3u64
+        let first = loaded.saved[0u64]
+        assert first.id == "2"
+        assert first.kind == .Image
+        assert first.hash == img_hash
+        assert mode_of(img_path)? == 384u64
+        assert first.thumbnail_path == .None
+        assert first.width == .Some(128u32)
+        assert first.height == .Some(42u32)
+        assert first.image_size == 7u64
+        assert first.clip.image_png == .None
+        assert first.clip.files == ["/a/one.txt"]
+        assert first.path == .Some(img_path)
+        let second = loaded.saved[1u64]
+        assert second.id == "3"
+        assert second.kind == .Url
+        assert second.armored
+        assert second.clip.url == .Some("https://example.com")
+        assert second.clip.text == .Some(armor.clone())
+        let third = loaded.saved[2u64]
+        assert third.id == "1"
+        assert third.kind == .Text
+        assert third.text_len == 400u64
+        assert third.text_truncated
+        assert third.deferred
+        assert third.clip.text == .Some(rec_repeat("b", 320u64))
+        assert third.clip.html == .None
+        assert third.search == rec_repeat("b", 400u64)
+    }
+}
+
+test "malformed rows are skipped and deleted only after successful load; corruption and IO abort without cleanup" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-load-malformed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let images = std.path.join(sub, "images")
+        let dbpath = std.path.join(sub, "history.sqlite3")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        let good = rec_entry("hash-good-1", .Text, sigil_core.launcher.Clip { text: .Some("good") }, 100i64)
+        let gid = match HistoryDb.insert_saved(h, good, 5i64) {
+            .Ok(i) => i
+            .Err(e) => fail e
+        }
+        assert gid == 1i64
+        let db = Conn.open(dbpath)?
+        defer Conn.close(move db)
+        ld_exec(db, "INSERT INTO history(hash,kind,text,html,url,files,image_file,source_app,created_at,last_used_at,sequence,width,height) VALUES('bogus-kind','bogus',NULL,NULL,NULL,'[]',NULL,NULL,50,50,999,NULL,NULL)")?
+        ld_exec(db, "INSERT INTO history(hash,kind,text,html,url,files,image_file,source_app,created_at,last_used_at,sequence,width,height) VALUES('short','image',NULL,NULL,NULL,'[]',NULL,NULL,60,60,998,NULL,NULL)")?
+        let missing_hash = rec_repeat("b", 64u64)
+        ld_exec(db, "INSERT INTO history(hash,kind,text,html,url,files,image_file,source_app,created_at,last_used_at,sequence,width,height) VALUES('${missing_hash}','image',NULL,NULL,NULL,'[]',NULL,NULL,70,70,997,10,10)")?
+        let big_hash = rec_repeat("c", 64u64)
+        ld_exec(db, "INSERT INTO history(hash,kind,text,html,url,files,image_file,source_app,created_at,last_used_at,sequence,width,height) VALUES('${big_hash}','image',NULL,NULL,NULL,'[]',NULL,NULL,80,80,996,10,10)")?
+        std.sys.Fs.write(std.path.join(images, cat2(big_hash, ".png")), Vec.filled(26214401u64, 1u8))?
+        assert count_history(db)? == 5i64
+        let loaded = match HistoryDb.load(h) {
+            .Ok(l) => l
+            .Err(e) => fail e
+        }
+        assert loaded.serial == 5i64
+        assert loaded.saved.len() == 1u64
+        assert loaded.saved[0u64].hash == "hash-good-1"
+        assert count_history(db)? == 1i64
+        ld_exec(db, "INSERT INTO history(hash,kind,text,html,url,files,image_file,source_app,created_at,last_used_at,sequence,width,height) VALUES('bogus-two','bogus',NULL,NULL,NULL,'[]',NULL,NULL,40,40,900,NULL,NULL)")?
+        ld_exec(db, "INSERT INTO history(hash,kind,text,html,url,files,image_file,source_app,created_at,last_used_at,sequence,width,height) VALUES('corrupt-files','text','x',NULL,NULL,'not json',NULL,NULL,90,90,901,NULL,NULL)")?
+        match HistoryDb.load(h) {
+            .Ok(_) => assert(false)
+            .Err(e) => assert e == .Sql
+        }
+        assert q_count(db, "SELECT count(*) FROM history WHERE kind='bogus'")? == 1i64
+        assert count_history(db)? == 3i64
+        ld_exec(db, "DELETE FROM history WHERE hash='corrupt-files'")?
+        let unreadable_hash = rec_repeat("d", 64u64)
+        ld_exec(db, "INSERT INTO history(hash,kind,text,html,url,files,image_file,source_app,created_at,last_used_at,sequence,width,height) VALUES('${unreadable_hash}','image',NULL,NULL,NULL,'[]',NULL,NULL,85,85,902,10,10)")?
+        let unreadable_path = std.path.join(images, cat2(unreadable_hash, ".png"))
+        let victim = std.path.join(parent, "victim2.txt")
+        std.sys.Fs.write(victim, std.bytes.of_str("keep"))?
+        std.sys.Fs.symlink(victim, unreadable_path)?
+        match HistoryDb.load(h) {
+            .Ok(_) => assert(false)
+            .Err(e) => assert e == .Refused
+        }
+        assert std.sys.Fs.read_text(victim)? == "keep"
+        assert q_count(db, "SELECT count(*) FROM history WHERE kind='bogus'")? == 1i64
+        assert count_history(db)? == 3i64
+        let big_id = insert_text(db, "hash-big-text", std.bytes.of_str(rec_repeat("a", 1048577u64)), 96i64, 950i64)?
+        assert big_id > 0i64
+        match HistoryDb.load(h) {
+            .Ok(_) => assert(false)
+            .Err(e) => assert e == .Sql
+        }
+        assert q_count(db, "SELECT count(*) FROM history WHERE kind='bogus'")? == 1i64
+        assert count_history(db)? == 4i64
+    }
+}

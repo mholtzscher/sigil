@@ -1,0 +1,490 @@
+namespace sigil
+
+// Calendar root projection tests: fake sigil_host.Calendar layer via
+// the calendar_refresh_tests setup, synthetic events through the real
+// sigil_calendar.select, and direct handle/receive driving. No real
+// calendar, clock, network, or OS launches — activations park in the
+// panel slot with opaque payloads only.
+
+priv fn calroot_hit(key: str, title: str) -> sigil_core.launcher.Hit {
+    sigil_core.launcher.Hit.new(sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("apps", key),
+        title,
+        sigil_core.launcher.Action.new("Open", .Effect(.Hud("hi"))),
+    ))
+}
+
+priv fn calroot_ranked() -> Vec<sigil_core.launcher.Hit> {
+    [calroot_hit("a", "A"), calroot_hit("b", "B")]
+}
+
+priv fn calroot_titles(p: Panel) -> Vec<str> {
+    let out: Vec<str> = []
+    for hit in p.launcher.hits() {
+        out.push(hit.item.title.clone())
+    }
+    out
+}
+
+priv fn calroot_install_pending(move s: CalendarState, host: sigil_core.launcher.Host, sink: std.sync.Sink<CalendarJob>, jobs: std.sync.Channel<CalendarJob>) -> CalendarState needs { sigil_host.Calendar } {
+    assert s.install(host.clone(), sink, 1000000u64)
+    calr_expect_job(calr_job(jobs), host.clone(), 1u64, 0u64)
+    s
+}
+
+priv fn calroot_accept_only(move s: CalendarState, host: sigil_core.launcher.Host, ticket: u64, meetings: Vec<sigil_calendar.Meeting>) -> CalendarState needs { sigil_host.Calendar } {
+    assert s.accept(CalendarReply { host: host.clone(), ticket: ticket, result: .Ok(meetings.clone()) })
+    s
+}
+
+priv fn calroot_accept_next(move s: CalendarState, host: sigil_core.launcher.Host, sink: std.sync.Sink<CalendarJob>, jobs: std.sync.Channel<CalendarJob>, ticket: u64, prev_len: u64, meetings: Vec<sigil_calendar.Meeting>) -> CalendarState needs { sigil_host.Calendar } {
+    if ticket == 1u64 {
+        assert s.install(host.clone(), sink, 1000000u64)
+    } else {
+        assert s.refresh(sink)
+    }
+    calr_expect_job(calr_job(jobs), host.clone(), ticket, prev_len)
+    assert s.accept(CalendarReply { host: host.clone(), ticket: ticket, result: .Ok(meetings.clone()) })
+    s
+}
+
+priv fn calroot_multi_previous() -> Vec<sigil_calendar.Meeting> {
+    let alpha = calr_event("evt-1", "Alpha", 1500i64, 2500i64, "https://zoom.us/j/111")
+    alpha.notes = .Some("https://meet.google.com/aaa-bbbb-ccc")
+    let nk: u64 = 1u64
+    sigil_calendar.select([alpha], 1000i64, [], mut nk)
+}
+
+priv fn calroot_two(previous: Vec<sigil_calendar.Meeting>) -> Vec<sigil_calendar.Meeting> {
+    let alpha = calr_event("evt-1", "Alpha", 1500i64, 2500i64, "https://zoom.us/j/111")
+    alpha.notes = .Some("https://meet.google.com/aaa-bbbb-ccc")
+    let beta = calr_event("evt-2", "Beta", 1200i64, 2200i64, "https://zoom.us/j/222")
+    let nk: u64 = 10u64
+    sigil_calendar.select([alpha, beta], 1000i64, previous.view_of(), mut nk)
+}
+
+priv fn calroot_beta() -> Vec<sigil_calendar.Meeting> {
+    let beta = calr_event("evt-2", "Beta", 1200i64, 2200i64, "https://zoom.us/j/222")
+    let nk: u64 = 10u64
+    sigil_calendar.select([beta], 1000i64, [], mut nk)
+}
+
+priv fn calroot_panel(move cal: CalendarState) -> Panel {
+    let p: Panel = Panel.new()
+    p.calendar = cal
+    p.calendar_now = 1000i64
+    p
+}
+
+priv fn calroot_shown(move cal: CalendarState) -> Panel {
+    let p: Panel = calroot_panel(move cal)
+    handle(mut p, .Toggle)
+    receive(mut p, p.launcher.generation(), calroot_ranked())
+    p
+}
+
+priv fn calroot_screen(move items: Vec<sigil_core.launcher.Item>) -> sigil_core.launcher.Screen {
+    .List { sections: [sigil_core.launcher.Section { items: items }] }
+}
+
+priv fn calroot_frame_host() -> Option<sigil_core.launcher.Host> {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let manifest: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new("emoji", "emoji")
+    match sigil_core.launcher.Registry.begin_start(mut reg, manifest, true) {
+        .Ok(h) => h,
+        .Err(_) => .None
+    }
+}
+
+test "calendar rows prepend on receive and reproject without duplicates" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, _replies, _reply_sink, s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        let cal: CalendarState = calroot_accept_next(move s, first.clone(), job_sink, jobs, 1u64, 0u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        let p: Panel = calroot_shown(move cal)
+        assert calroot_titles(p) == ["Alpha", "A", "B"]
+        assert p.launcher.hits()[0u64].item.id.plugin == "calendar"
+        assert p.launcher.selected_index() == .Some(0u64)
+        project_calendar(mut p)
+        project_calendar(mut p)
+        assert calroot_titles(p) == ["Alpha", "A", "B"]
+        handle(mut p, .Edit("zzz"))
+        receive(mut p, p.launcher.generation(), calroot_ranked())
+        assert calroot_titles(p) == ["A", "B"]
+        handle(mut p, .Edit("alpha"))
+        receive(mut p, p.launcher.generation(), calroot_ranked())
+        assert calroot_titles(p) == ["Alpha", "A", "B"]
+    }
+    calr_finish(move box, move jobs, move job_sink, move _replies, move _reply_sink)
+}
+
+test "late first project selects first meeting only before interaction" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, _replies, _reply_sink, s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        let pending: CalendarState = calroot_install_pending(move s, first.clone(), job_sink, jobs)
+        let p: Panel = calroot_shown(pending)
+        assert calroot_titles(p) == ["A", "B"]
+        assert p.calendar_interacted == false
+        assert p.launcher.selected_id() == .Some(sigil_core.launcher.ItemRef.new("apps", "a"))
+        p.results_scroll = .Some(42.0)
+        let cal: CalendarState = std.mem.replace(mut p.calendar, CalendarState.new())
+        p.calendar = calroot_accept_only(move cal, first.clone(), 1u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        project_calendar(mut p)
+        assert calroot_titles(p) == ["Alpha", "A", "B"]
+        assert p.launcher.selected_index() == .Some(0u64)
+        assert p.calendar_interacted
+        assert p.results_scroll == .None
+        assert p.inline_args.field_count() == 0u64
+    }
+    calr_finish(move box, move jobs, move job_sink, move _replies, move _reply_sink)
+}
+
+test "interaction before first read keeps the user selection" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, _replies, _reply_sink, s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        let pending: CalendarState = calroot_install_pending(move s, first.clone(), job_sink, jobs)
+        let p: Panel = calroot_shown(pending)
+        handle(mut p, .Down)
+        assert p.calendar_interacted
+        assert p.launcher.selected_id() == .Some(sigil_core.launcher.ItemRef.new("apps", "b"))
+        let cal: CalendarState = std.mem.replace(mut p.calendar, CalendarState.new())
+        p.calendar = calroot_accept_only(move cal, first.clone(), 1u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        project_calendar(mut p)
+        assert calroot_titles(p) == ["Alpha", "A", "B"]
+        assert p.launcher.selected_id() == .Some(sigil_core.launcher.ItemRef.new("apps", "b"))
+    }
+    calr_finish(move box, move jobs, move job_sink, move _replies, move _reply_sink)
+}
+
+test "empty first read ends the cold interval without stealing selection" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, _replies, _reply_sink, s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        let pending: CalendarState = calroot_install_pending(move s, first.clone(), job_sink, jobs)
+        let p: Panel = calroot_shown(pending)
+        assert p.launcher.select(1u64)
+        assert p.calendar_interacted == false
+        let cal: CalendarState = std.mem.replace(mut p.calendar, CalendarState.new())
+        p.calendar = calroot_accept_only(move cal, first.clone(), 1u64, [])
+        project_calendar(mut p)
+        assert p.calendar_interacted
+        assert calroot_titles(p) == ["A", "B"]
+        assert p.launcher.selected_id() == .Some(sigil_core.launcher.ItemRef.new("apps", "b"))
+        let cal2: CalendarState = std.mem.replace(mut p.calendar, CalendarState.new())
+        p.calendar = calroot_accept_next(move cal2, first.clone(), job_sink, jobs, 2u64, 0u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        project_calendar(mut p)
+        assert calroot_titles(p) == ["Alpha", "A", "B"]
+        assert p.launcher.selected_id() == .Some(sigil_core.launcher.ItemRef.new("apps", "b"))
+    }
+    calr_finish(move box, move jobs, move job_sink, move _replies, move _reply_sink)
+}
+
+test "multi destination deferred enter opens picker and picker enter launches first" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, _replies, _reply_sink, s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        let meetings: Vec<sigil_calendar.Meeting> = calroot_multi_previous()
+        assert meetings[0u64].links().len() == 2u64
+        let first_key: str = meetings[0u64].links()[0u64].key.clone()
+        let pending: CalendarState = calroot_install_pending(move s, first.clone(), job_sink, jobs)
+        let p: Panel = calroot_panel(move pending)
+        handle(mut p, .Toggle)
+        handle(mut p, .Accept)
+        assert p.pending_activation.is_none()
+        let cal: CalendarState = std.mem.replace(mut p.calendar, CalendarState.new())
+        p.calendar = calroot_accept_only(move cal, first.clone(), 1u64, meetings)
+        receive(mut p, p.launcher.generation(), calroot_ranked())
+        assert calroot_titles(p) == ["Alpha", "A", "B"]
+        assert p.launcher.menu_open()
+        assert p.launcher.selected_action_index() == .Some(0u64)
+        assert p.pending_activation.is_none()
+        handle(mut p, .Accept)
+        match p.take_activation() {
+            .Some(act) => {
+                assert act.action_index == 0u64
+                assert act.run() == .Plugin(first_key)
+            }
+            .None => assert false
+        }
+        assert p.take_activation().is_none()
+    }
+    calr_finish(move box, move jobs, move job_sink, move _replies, move _reply_sink)
+}
+
+test "single destination enter launches directly and picker pick launches chosen" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, _replies, _reply_sink, s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        let single: CalendarState = calroot_accept_next(move s, first.clone(), job_sink, jobs, 1u64, 0u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        let p: Panel = calroot_shown(move single)
+        handle(mut p, .Accept)
+        assert p.launcher.menu_open() == false
+        match p.take_activation() {
+            .Some(act) => assert act.run() == .Plugin("2")
+            .None => assert false
+        }
+        assert p.take_activation().is_none()
+        let cal: CalendarState = std.mem.replace(mut p.calendar, CalendarState.new())
+        let multi: Vec<sigil_calendar.Meeting> = calroot_multi_previous()
+        let second_key: str = multi[0u64].links()[1u64].key.clone()
+        p.calendar = calroot_accept_next(move cal, first.clone(), job_sink, jobs, 2u64, 1u64, multi)
+        project_calendar(mut p)
+        assert calroot_titles(p) == ["Alpha", "A", "B"]
+        handle(mut p, .ToggleActions)
+        assert p.launcher.menu_open()
+        handle(mut p, .PickAction(1u64))
+        match p.take_activation() {
+            .Some(act) => {
+                assert act.action_index == 1u64
+                assert act.run() == .Plugin(second_key)
+            }
+            .None => assert false
+        }
+    }
+    calr_finish(move box, move jobs, move job_sink, move _replies, move _reply_sink)
+}
+
+test "picker highlight survives reorder by payload in project and receive" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, _replies, _reply_sink, s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        let v1: Vec<sigil_calendar.Meeting> = calroot_multi_previous()
+        let alpha_key: str = v1[0u64].key.clone()
+        let second_key: str = v1[0u64].links()[1u64].key.clone()
+        let cal: CalendarState = calroot_accept_next(move s, first.clone(), job_sink, jobs, 1u64, 0u64, v1.clone())
+        let p: Panel = calroot_shown(move cal)
+        handle(mut p, .ToggleActions)
+        handle(mut p, .Down)
+        assert p.launcher.selected_action_index() == .Some(1u64)
+        let cal2: CalendarState = std.mem.replace(mut p.calendar, CalendarState.new())
+        p.calendar = calroot_accept_next(move cal2, first.clone(), job_sink, jobs, 2u64, 1u64, calroot_two(v1))
+        project_calendar(mut p)
+        assert calroot_titles(p) == ["Beta", "Alpha", "A", "B"]
+        assert p.launcher.menu_open()
+        assert p.launcher.selected_id() == .Some(sigil_core.launcher.ItemRef.new("calendar", alpha_key))
+        assert p.launcher.selected_action_index() == .Some(1u64)
+        let _req: Option<sigil_core.launcher.SearchRequest> = p.launcher.refresh()
+        receive(mut p, p.launcher.generation(), calroot_ranked())
+        assert calroot_titles(p) == ["Beta", "Alpha", "A", "B"]
+        assert p.launcher.menu_open()
+        assert p.launcher.selected_action_index() == .Some(1u64)
+        handle(mut p, .Accept)
+        match p.take_activation() {
+            .Some(act) => assert act.run() == .Plugin(second_key),
+            .None => assert false
+        }
+    }
+    calr_finish(move box, move jobs, move job_sink, move _replies, move _reply_sink)
+}
+
+test "root interactions mark calendar interacted and frame interactions do not" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let .Some(frame_host) = calroot_frame_host() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, _replies, _reply_sink, s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        let cal: CalendarState = calroot_accept_next(move s, first.clone(), job_sink, jobs, 1u64, 0u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        let p: Panel = calroot_shown(move cal)
+        p.calendar_interacted = false
+        handle(mut p, .Edit("a"))
+        assert p.calendar_interacted
+        p.calendar_interacted = false
+        handle(mut p, .Down)
+        assert p.calendar_interacted
+        receive(mut p, p.launcher.generation(), calroot_ranked())
+        p.calendar_interacted = false
+        handle(mut p, .ToggleActions)
+        assert p.calendar_interacted
+        p.calendar_interacted = false
+        handle(mut p, .Escape)
+        assert p.calendar_interacted
+        assert p.launcher.menu_open() == false
+        p.calendar_interacted = false
+        handle(mut p, .ScrollResults(120.0))
+        assert p.calendar_interacted
+        p.calendar_interacted = false
+        handle(mut p, .Shortcut("cmd+enter"))
+        assert p.calendar_interacted
+        p.calendar_interacted = false
+        handle(mut p, .Inline(.Tab))
+        assert p.calendar_interacted
+        p.calendar_interacted = false
+        handle(mut p, .Accept)
+        assert p.calendar_interacted
+        p.pending_activation = .None
+        p.calendar_interacted = false
+        handle(mut p, .Pick(1u64))
+        assert p.calendar_interacted
+        p.pending_activation = .None
+        assert p.push_view(frame_host, "Emoji", "Search", "", calroot_screen([calroot_hit("e1", "E1").item]), false)
+        p.calendar_interacted = false
+        handle(mut p, .Down)
+        assert p.calendar_interacted == false
+        handle(mut p, .Edit("x"))
+        assert p.calendar_interacted == false
+    }
+    calr_finish(move box, move jobs, move job_sink, move _replies, move _reply_sink)
+}
+
+test "streamer discards prefix while pending and receive adds none" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, _replies, _reply_sink, s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        let cal: CalendarState = calroot_accept_next(move s, first.clone(), job_sink, jobs, 1u64, 0u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        let p: Panel = calroot_shown(move cal)
+        assert calroot_titles(p) == ["Alpha", "A", "B"]
+        handle(mut p, .Edit("a"))
+        assert calroot_titles(p) == ["Alpha", "A", "B"]
+        p.set_streamer(true)
+        assert calroot_titles(p) == ["A", "B"]
+        assert p.launcher.selected_index() == .None
+        receive(mut p, p.launcher.generation(), calroot_ranked())
+        assert calroot_titles(p) == ["A", "B"]
+        p.set_streamer(false)
+        assert calroot_titles(p) == ["Alpha", "A", "B"]
+    }
+    calr_finish(move box, move jobs, move job_sink, move _replies, move _reply_sink)
+}
+
+test "pop back to root reprojects and discards on streamer while pending" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let .Some(frame_host) = calroot_frame_host() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, _replies, _reply_sink, s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        let v1: Vec<sigil_calendar.Meeting> = calroot_multi_previous()
+        let cal: CalendarState = calroot_accept_next(move s, first.clone(), job_sink, jobs, 1u64, 0u64, v1.clone())
+        let p: Panel = calroot_shown(move cal)
+        handle(mut p, .Edit("a"))
+        assert p.push_view(frame_host.clone(), "Emoji", "Search", "", calroot_screen([calroot_hit("e1", "E1").item]), false)
+        let cal2: CalendarState = std.mem.replace(mut p.calendar, CalendarState.new())
+        p.calendar = calroot_accept_next(move cal2, first.clone(), job_sink, jobs, 2u64, 1u64, calroot_two(v1))
+        project_calendar(mut p)
+        assert calroot_titles(p) == ["E1"]
+        p.set_streamer(true)
+        let back: Option<sigil_core.launcher.SearchRequest> = p.pop_view()
+        assert back.is_some()
+        assert p.depth() == 0u64
+        assert calroot_titles(p) == ["A", "B"]
+        p.set_streamer(false)
+        receive(mut p, p.launcher.generation(), calroot_ranked())
+        assert calroot_titles(p) == ["Beta", "Alpha", "A", "B"]
+        assert p.push_view(frame_host, "Emoji", "Search", "", calroot_screen([calroot_hit("e1", "E1").item]), false)
+        let back2: Option<sigil_core.launcher.SearchRequest> = p.pop_view()
+        assert back2.is_some()
+        assert calroot_titles(p) == ["Beta", "Alpha", "A", "B"]
+        assert p.push_view(frame_host.clone(), "Emoji", "Search", "", calroot_screen([calroot_hit("e1", "E1").item]), false)
+        let back3: Option<sigil_core.launcher.SearchRequest> = p.retire(frame_host)
+        assert back3.is_some()
+        assert p.depth() == 0u64
+        assert calroot_titles(p) == ["Beta", "Alpha", "A", "B"]
+    }
+    calr_finish(move box, move jobs, move job_sink, move _replies, move _reply_sink)
+}
+
+test "lost access discards prefix on project even while pending" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, _replies, _reply_sink, s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        let cal: CalendarState = calroot_accept_next(move s, first.clone(), job_sink, jobs, 1u64, 0u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        let p: Panel = calroot_shown(move cal)
+        handle(mut p, .Edit("a"))
+        let cal2: CalendarState = std.mem.replace(mut p.calendar, CalendarState.new())
+        let stopped: CalendarState = cal2
+        assert stopped.stop(first.clone())
+        p.calendar = stopped
+        assert p.calendar.access() == .Unknown
+        project_calendar(mut p)
+        assert calroot_titles(p) == ["A", "B"]
+    }
+    calr_finish(move box, move jobs, move job_sink, move _replies, move _reply_sink)
+}
+
+test "reminder action parks one opaque action" {
+    let p: Panel = Panel.new()
+    assert p.calendar_now == 0i64
+    assert p.calendar_interacted == false
+    assert p.reminder_action == .None
+    handle(mut p, .Reminder(.Page { key: "k1", target: 2u64 }))
+    assert p.reminder_action == .Some(ReminderAction.Page { key: "k1", target: 2u64 })
+    handle(mut p, .Reminder(.Join { key: "k1", choice: "d2" }))
+    assert p.reminder_action == .Some(ReminderAction.Join { key: "k1", choice: "d2" })
+    handle(mut p, .Reminder(.Dismiss("k1")))
+    assert p.reminder_action == .Some(ReminderAction.Dismiss("k1"))
+}
+
+test "pending unavailable failure discards stale prefix and keeps pending state" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, _replies, _reply_sink, s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        let cal: CalendarState = calroot_accept_next(move s, first.clone(), job_sink, jobs, 1u64, 0u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        let p: Panel = calroot_shown(move cal)
+        assert calroot_titles(p) == ["Alpha", "A", "B"]
+        handle(mut p, .Edit("a"))
+        let gen: u64 = p.launcher.generation()
+        assert p.pending.is_some()
+        let cal2: CalendarState = std.mem.replace(mut p.calendar, CalendarState.new())
+        assert cal2.refresh(job_sink)
+        calr_expect_job(calr_job(jobs), first.clone(), 2u64, 1u64)
+        assert cal2.accept(CalendarReply { host: first.clone(), ticket: 2u64, result: .Err(.Unavailable) })
+        assert cal2.access() == .Readable
+        assert cal2.meetings_view().is_empty()
+        p.calendar = cal2
+        project_calendar(mut p)
+        assert calroot_titles(p) == ["A", "B"]
+        assert p.launcher.generation() == gen
+        assert p.launcher.is_current() == false
+        assert p.pending.is_some()
+        assert p.pending_activation.is_none()
+        assert p.launcher.selected_index() == .None
+        receive(mut p, gen, calroot_ranked())
+        assert calroot_titles(p) == ["A", "B"]
+        assert p.launcher.is_current()
+        assert p.launcher.selected_id() == .Some(sigil_core.launcher.ItemRef.new("apps", "a"))
+    }
+    calr_finish(move box, move jobs, move job_sink, move _replies, move _reply_sink)
+}
+
+test "pending successful refresh removing a meeting discards it before the reply" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, _replies, _reply_sink, s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        let cal: CalendarState = calroot_accept_next(move s, first.clone(), job_sink, jobs, 1u64, 0u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        let p: Panel = calroot_shown(move cal)
+        handle(mut p, .Edit("a"))
+        let gen: u64 = p.launcher.generation()
+        let cal2: CalendarState = std.mem.replace(mut p.calendar, CalendarState.new())
+        p.calendar = calroot_accept_next(move cal2, first.clone(), job_sink, jobs, 2u64, 1u64, calroot_beta())
+        project_calendar(mut p)
+        assert calroot_titles(p) == ["A", "B"]
+        assert p.launcher.is_current() == false
+        assert p.pending_activation.is_none()
+        receive(mut p, gen, calroot_ranked())
+        assert calroot_titles(p) == ["Beta", "A", "B"]
+        assert p.launcher.selected_index() == .Some(0u64)
+    }
+    calr_finish(move box, move jobs, move job_sink, move _replies, move _reply_sink)
+}
+
+test "show before calendar install keeps the cold interval" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, _replies, _reply_sink, _s) = calr_setup(.Readable, [])
+    provide { FakeCalrCalendar(move layer_box) } {
+        let fresh: CalendarState = CalendarState.new()
+        let p: Panel = calroot_panel(move fresh)
+        handle(mut p, .Toggle)
+        assert p.calendar.host().is_none()
+        assert p.calendar_interacted == false
+        receive(mut p, p.launcher.generation(), calroot_ranked())
+        assert calroot_titles(p) == ["A", "B"]
+        assert p.calendar_interacted == false
+        let cal: CalendarState = std.mem.replace(mut p.calendar, CalendarState.new())
+        let pending: CalendarState = calroot_install_pending(move cal, first.clone(), job_sink, jobs)
+        p.calendar = calroot_accept_only(move pending, first.clone(), 1u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        project_calendar(mut p)
+        assert calroot_titles(p) == ["Alpha", "A", "B"]
+        assert p.launcher.selected_index() == .Some(0u64)
+        assert p.calendar_interacted
+    }
+    calr_finish(move box, move jobs, move job_sink, move _replies, move _reply_sink)
+}

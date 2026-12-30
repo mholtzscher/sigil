@@ -1,0 +1,263 @@
+namespace sigil_quicklinks
+
+// Pure quicklink catalog: the single source for root publishing,
+// keyword suggestions, and the Manage list, mirroring Catalog in
+// plugins/quicklinks/src/lib.rs plus Manage::rebuild in manage.rs.
+// No persistence, config-file writes, or view routing lives here;
+// callers commit externally and bump revision after a successful
+// commit, which is what makes payloaded LinkActions go stale.
+//
+// Root order is config file order, then saved links in numeric id
+// order. Manage reverses the two groups: saved first, then config.
+// Saved links are scanned via Saved.sorted_ids + Saved.get_view,
+// so a keystroke never reconstructs every saved entry.
+
+pub struct Catalog {
+    pub config: Vec<LinkSpec>
+    pub saved: Saved
+    pub revision: u64 = 0u64
+    pub config_writable: bool = false
+    pub read_error: bool = false
+}
+
+pub fn Catalog.get(c: Catalog, id: LinkId) -> Option<LinkSpec> {
+    match id {
+        .Config(i) => c.config.get_cloned(i)
+        .App(i) => c.saved.get(i)
+    }
+}
+
+// Rust str::to_lowercase: full Unicode folding (sigil_core lower_chars).
+priv fn catalog_folded(s: str) -> str {
+    let out: str = ""
+    for ch in sigil_core.launcher.lower_chars(s) {
+        out.push_char(ch)
+    }
+    out
+}
+
+// Root publishing: config links in file order, then saved links
+// in numeric id order (Catalog::publish in Rune).
+pub fn Catalog.items(c: Catalog) -> Vec<sigil_core.launcher.Item> needs { Jiff } {
+    let out: Vec<sigil_core.launcher.Item> = []
+    for i in 0..c.config.len() {
+        match c.config[i].item(.Config(i), c.revision, c.config_writable, .None, .Root) {
+            .Some(item) => out.push(item)
+            .None => {}
+        }
+    }
+    for id in c.saved.sorted_ids() {
+        let .Some(spec) = c.saved.get_view(id) else { continue }
+        match spec.item(.App(id), c.revision, c.config_writable, .None, .Root) {
+            .Some(item) => out.push(item)
+            .None => {}
+        }
+    }
+    out
+}
+
+// Byte-prefix check as in Rune suggest: length, char boundary,
+// ASCII fold-equal head, then a whitespace char at the tail.
+priv fn catalog_suggest_row(c: Catalog, spec: LinkSpec, id: LinkId, q: str) -> Option<sigil_core.launcher.Item> needs { Jiff } {
+    let prefix: str = match spec.keyword {
+        .Some(k) => k.clone()
+        .None => spec.name.clone()
+    }
+    if q.len() <= prefix.len() {
+        return .None
+    }
+    if !q.is_char_boundary(prefix.len()) {
+        return .None
+    }
+    let head: str = q[0..prefix.len()].clone()
+    if !std.text.eq_ignore_ascii_case(head, prefix) {
+        return .None
+    }
+    let d: std.text.Decoded = std.text.decode_char(q, prefix.len())
+    if !std.text.is_whitespace(d.c) {
+        return .None
+    }
+    let argument: str = sigil_core.launcher.Query.new(q[prefix.len()..q.len()].clone()).as_str()
+    let supplied: Option<str> = if argument.is_empty() { .None } else { .Some(argument) }
+    spec.item(id, c.revision, c.config_writable, supplied, .Root)
+}
+
+// Keyword suggestions (Plugin::suggest in Rune): config links in
+// file order, then saved links in numeric id order, gated on the
+// query containing whitespace at all.
+pub fn Catalog.suggest(c: Catalog, query: sigil_core.launcher.Query) -> Vec<sigil_core.launcher.Item> needs { Jiff } {
+    if query.split_keyword().is_none() {
+        return []
+    }
+    let text: str = query.as_str()
+    let out: Vec<sigil_core.launcher.Item> = []
+    for i in 0..c.config.len() {
+        match catalog_suggest_row(c, c.config[i], .Config(i), text) {
+            .Some(item) => out.push(item)
+            .None => {}
+        }
+    }
+    for id in c.saved.sorted_ids() {
+        let .Some(spec) = c.saved.get_view(id) else { continue }
+        match catalog_suggest_row(c, spec, .App(id), text) {
+            .Some(item) => out.push(item)
+            .None => {}
+        }
+    }
+    out
+}
+
+// Prepared Manage projection: built once per installed catalog
+// revision (on the UI ack that installs it, where Jiff is already
+// required), so per-keystroke filtering in live_input is pure and
+// never re-parses templates. Rows carry the built Manage item plus
+// the folded match fields (name/url/keyword from the spec itself,
+// so a broken-template row still filters on its raw url, not the
+// error subtitle its item displays).
+priv struct ManageRow {
+    priv item: sigil_core.launcher.Item
+    priv name: str
+    priv url: str
+    priv keyword: Option<str>
+}
+
+pub struct Manage {
+    priv saved: Vec<ManageRow>
+    priv config: Vec<ManageRow>
+}
+
+priv fn manage_row(spec: LinkSpec, move item: sigil_core.launcher.Item) -> ManageRow {
+    let keyword: Option<str> = match spec.keyword {
+        .Some(k) => .Some(catalog_folded(k))
+        .None => .None
+    }
+    ManageRow { item: item, name: catalog_folded(spec.name), url: catalog_folded(spec.url), keyword: keyword }
+}
+
+pub fn Catalog.prepare_manage(c: Catalog) -> Manage needs { Jiff } {
+    let saved: Vec<ManageRow> = []
+    let config: Vec<ManageRow> = []
+    for id in c.saved.sorted_ids() {
+        let .Some(spec) = c.saved.get_view(id) else { continue }
+        match spec.item(.App(id), c.revision, c.config_writable, .None, .Manage) {
+            .Some(item) => saved.push(manage_row(spec, item))
+            .None => {}
+        }
+    }
+    for i in 0..c.config.len() {
+        match c.config[i].item(.Config(i), c.revision, c.config_writable, .None, .Manage) {
+            .Some(item) => config.push(manage_row(c.config[i], item))
+            .None => {}
+        }
+    }
+    Manage { saved: saved, config: config }
+}
+
+// Manage filter (Manage::rebuild in Rune): the raw query is
+// folded, never trimmed, so " " only matches fields with a space.
+priv fn manage_row_matches(row: ManageRow, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if row.name.contains(needle) {
+        return true
+    }
+    if row.url.contains(needle) {
+        return true
+    }
+    match row.keyword.clone() {
+        .Some(k) => k.contains(needle)
+        .None => false
+    }
+}
+
+priv fn manage_items(rows: Vec<ManageRow>, needle: str) -> Vec<sigil_core.launcher.Item> {
+    let out: Vec<sigil_core.launcher.Item> = []
+    for row in rows.view_of() {
+        if manage_row_matches(row, needle) {
+            out.push(row.item.clone())
+        }
+    }
+    out
+}
+
+// The Manage list screen from the prepared projection: a Create
+// row first only when the query is blank or nothing matches, then
+// saved links in numeric id order under "Saved in Sigil", then
+// config links in file order under "config.toml"; empty sections
+// are hidden. Pure: no template parsing on this path.
+pub fn Manage.screen(m: Manage, query: str) -> sigil_core.launcher.Screen {
+    let needle: str = catalog_folded(query)
+    let saved_items: Vec<sigil_core.launcher.Item> = manage_items(m.saved, needle)
+    let config_items: Vec<sigil_core.launcher.Item> = manage_items(m.config, needle)
+    let sections: Vec<sigil_core.launcher.Section> = []
+    if needle.is_empty() || (saved_items.is_empty() && config_items.is_empty()) {
+        let create_item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new(ID, "create"), "Create Quicklink", create_action())
+        create_item.icon = .Symbol("link-plus")
+        sections.push(sigil_core.launcher.Section { title: .None, items: [create_item] })
+    }
+    if !saved_items.is_empty() {
+        sections.push(sigil_core.launcher.Section { title: .Some("Saved in Sigil"), items: saved_items })
+    }
+    if !config_items.is_empty() {
+        sections.push(sigil_core.launcher.Section { title: .Some("config.toml"), items: config_items })
+    }
+    .List { sections: sections }
+}
+
+pub fn Catalog.manage(c: Catalog, query: str) -> sigil_core.launcher.Screen needs { Jiff } {
+    c.prepare_manage().screen(query)
+}
+
+// Editor keyword check (Rune submit): an empty word is never
+// taken; otherwise any other link whose keyword folds equal
+// (ASCII) to the word blocks it.
+pub fn Catalog.keyword_taken(c: Catalog, except: Option<LinkId>, word: str) -> bool {
+    if word.is_empty() {
+        return false
+    }
+    for i in 0..c.config.len() {
+        if except == .Some(.Config(i)) {
+            continue
+        }
+        match c.config[i].keyword {
+            .Some(k) if std.text.eq_ignore_ascii_case(k, word) => return true
+            _ => {}
+        }
+    }
+    for id in c.saved.sorted_ids() {
+        if except == .Some(.App(id)) {
+            continue
+        }
+        let .Some(spec) = c.saved.get_view(id) else { continue }
+        match spec.keyword {
+            .Some(k) if std.text.eq_ignore_ascii_case(k, word) => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+// Strict action resolution (dispatch in Rune), in order: stale
+// revision, then unknown id, then writability. Only Edit and
+// Delete on a config link require a writable config; Open and
+// Duplicate stay available on read-only config links.
+pub fn Catalog.resolve(c: Catalog, action: LinkAction) -> Result<LinkSpec, str> {
+    if action.revision != c.revision {
+        return .Err("Quicklink changed")
+    }
+    let .Some(spec) = c.get(action.id) else { return .Err("Quicklink unavailable") }
+    let edits: bool = match action.op {
+        .Open(_) => false
+        .Edit => true
+        .Delete => true
+        .Duplicate => false
+    }
+    if edits && !c.config_writable {
+        match action.id {
+            .Config(_) => return .Err("Read-only quicklink")
+            .App(_) => {}
+        }
+    }
+    .Ok(spec)
+}

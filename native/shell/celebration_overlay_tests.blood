@@ -1,0 +1,231 @@
+namespace sigil
+
+// Deterministic stateful tests for celebration_overlay.blood: the
+// test plays worker (hand-built replies on the real bounded job
+// channel) and clock (now_ns arguments); no desktop, GPU or
+// threads run. Sequences assert the latest job, publication and
+// poll state after every step, including exact repetitions.
+
+priv fn celebo_no_job(jobs: std.sync.Channel<CelebrationJob>) -> bool {
+    match jobs.try_recv() {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn celebo_take_start(jobs: std.sync.Channel<CelebrationJob>) -> (Celebration, u64, u64, u64) {
+    match jobs.try_recv() {
+        .Ok(.Start { effect, width, height, root: _, elapsed_ms }) => (effect, width, height, elapsed_ms)
+        _ => {
+            assert false
+            (Celebration.new(.Confetti, 0u64), 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+priv fn celebo_take_frame(jobs: std.sync.Channel<CelebrationJob>) -> (Celebration, u64) {
+    match jobs.try_recv() {
+        .Ok(.Frame { effect, elapsed_ms }) => (effect, elapsed_ms)
+        _ => {
+            assert false
+            (Celebration.new(.Confetti, 0u64), 0u64)
+        }
+    }
+}
+
+priv fn celebo_take_stop(jobs: std.sync.Channel<CelebrationJob>) {
+    match jobs.try_recv() {
+        .Ok(.Stop) => {}
+        _ => assert false
+    }
+}
+
+priv fn celebo_reply(effect: Celebration, px: u8) -> CelebrationReply {
+    CelebrationReply { effect: effect, pixels: .Some([px]) }
+}
+
+priv fn celebo_fit_ok(width: u64, height: u64) -> bool {
+    width >= 1u64 && height >= 1u64 && width <= 4096u64 && height <= 4096u64 && width * height <= 2073600u64 && (width == 2u64 * height || width == 2u64 * height + 1u64)
+}
+
+test "celebration overlay coalesces same-clock replacement while waiting and stale or draining replies never publish" {
+    let jobs: std.sync.Channel<CelebrationJob> = std.sync.Channel.new(1u64)
+    let sink: std.sync.Sink<CelebrationJob> = jobs.sink()
+    let t0: u64 = 1000000000u64
+    let o: CelebrationOverlay = CelebrationOverlay {}
+    assert o.active.is_none() && o.image.is_none()
+    assert !CelebrationOverlay.wants_every(o, false) && !CelebrationOverlay.wants_every(o, true)
+    assert CelebrationOverlay.deadline_ns(o).is_none()
+    CelebrationOverlay.start(mut o, .Confetti, t0, ui.Rect.new(0.0, 0.0, 800.0, 600.0))
+    assert CelebrationOverlay.wants_every(o, false)
+    assert CelebrationOverlay.deadline_ns(o) == .Some(t0 + 4000000000u64)
+    CelebrationOverlay.tick(mut o, sink, "assets", t0, false)
+    let (effect, width, height, elapsed_ms) = celebo_take_start(jobs)
+    assert effect == Celebration.new(.Confetti, t0) && width == 800u64 && height == 600u64 && elapsed_ms == 0u64
+    // Same clock, same kind: the replacement effect is exactly
+    // equal to the in-flight one, yet its reply must drain.
+    CelebrationOverlay.start(mut o, .Confetti, t0, ui.Rect.new(0.0, 0.0, 800.0, 600.0))
+    CelebrationOverlay.tick(mut o, sink, "assets", t0, false)
+    assert celebo_no_job(jobs) && CelebrationOverlay.wants_every(o, false)
+    assert CelebrationOverlay.consume_reply(mut o, move celebo_reply(Celebration.new(.Confetti, t0), 1u8), t0 + 1000000u64, false).is_none()
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 1000000u64, false)
+    let (effect2, _, _, _) = celebo_take_start(jobs)
+    assert effect2 == Celebration.new(.Confetti, t0)
+    match CelebrationOverlay.consume_reply(mut o, move celebo_reply(Celebration.new(.Confetti, t0), 2u8), t0 + 2000000u64, false) {
+        .Some(px) => assert px == [2u8]
+        .None => assert false
+    }
+    // One frame at the 16ms edge, then replacement while that
+    // frame is waiting: its reply drains instead of publishing.
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 17000000u64, false)
+    let (frame_effect, frame_elapsed) = celebo_take_frame(jobs)
+    assert frame_effect == Celebration.new(.Confetti, t0) && frame_elapsed == 17u64
+    CelebrationOverlay.start(mut o, .Snow, t0 + 18000000u64, ui.Rect.new(0.0, 0.0, 800.0, 600.0))
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 18000000u64, false)
+    assert celebo_no_job(jobs)
+    assert CelebrationOverlay.consume_reply(mut o, move celebo_reply(Celebration.new(.Confetti, t0), 3u8), t0 + 19000000u64, false).is_none()
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 19000000u64, false)
+    let (effect3, _, _, _) = celebo_take_start(jobs)
+    assert effect3 == Celebration.new(.Snow, t0 + 18000000u64)
+    // A forged stale reply while Snow waits neither publishes
+    // nor disturbs the outstanding Snow job.
+    assert CelebrationOverlay.consume_reply(mut o, move celebo_reply(Celebration.new(.Confetti, t0), 4u8), t0 + 20000000u64, false).is_none()
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 20000000u64, false)
+    assert celebo_no_job(jobs)
+    match CelebrationOverlay.consume_reply(mut o, move celebo_reply(Celebration.new(.Snow, t0 + 18000000u64), 5u8), t0 + 20000000u64, false) {
+        .Some(px) => assert px == [5u8]
+        .None => assert false
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move jobs)
+}
+
+test "celebration overlay render failure and expiry each send exactly one Stop then idle with no polls" {
+    let jobs: std.sync.Channel<CelebrationJob> = std.sync.Channel.new(1u64)
+    let sink: std.sync.Sink<CelebrationJob> = jobs.sink()
+    let t0: u64 = 1000000000u64
+    let o: CelebrationOverlay = CelebrationOverlay {}
+    // Render failure on the first frame ends the effect.
+    CelebrationOverlay.start(mut o, .Spell, t0, ui.Rect.new(0.0, 0.0, 640.0, 480.0))
+    CelebrationOverlay.tick(mut o, sink, "assets", t0, false)
+    let _start1 = celebo_take_start(jobs)
+    assert CelebrationOverlay.consume_reply(mut o, CelebrationReply { effect: Celebration.new(.Spell, t0), pixels: .None }, t0 + 1000000u64, false).is_none()
+    assert o.active.is_none() && o.image.is_none() && CelebrationOverlay.deadline_ns(o).is_none()
+    assert CelebrationOverlay.wants_every(o, false)
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 1000000u64, false)
+    celebo_take_stop(jobs)
+    assert !CelebrationOverlay.wants_every(o, false) && !CelebrationOverlay.wants_every(o, true)
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 100000000u64, false)
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 200000000u64, false)
+    assert celebo_no_job(jobs) && o.active.is_none()
+    // Expiry at the exact deadline while a frame is waiting:
+    // the late frame drains, then one Stop and idle.
+    let t1: u64 = t0 + 1000000000u64
+    let deadline: u64 = t1 + 8000000000u64
+    CelebrationOverlay.start(mut o, .Fire, t1, ui.Rect.new(0.0, 0.0, 640.0, 480.0))
+    CelebrationOverlay.tick(mut o, sink, "assets", t1, false)
+    let _start2 = celebo_take_start(jobs)
+    assert CelebrationOverlay.consume_reply(mut o, move celebo_reply(Celebration.new(.Fire, t1), 7u8), t1 + 1000000u64, false).is_some()
+    CelebrationOverlay.tick(mut o, sink, "assets", t1 + 16000000u64, false)
+    let _frame = celebo_take_frame(jobs)
+    assert CelebrationOverlay.tick(mut o, sink, "assets", deadline, false)
+    assert o.active.is_none() && o.image.is_none() && CelebrationOverlay.deadline_ns(o).is_none()
+    assert celebo_no_job(jobs) && CelebrationOverlay.wants_every(o, false)
+    assert CelebrationOverlay.consume_reply(mut o, move celebo_reply(Celebration.new(.Fire, t1), 8u8), deadline, false).is_none()
+    CelebrationOverlay.tick(mut o, sink, "assets", deadline, false)
+    celebo_take_stop(jobs)
+    assert !CelebrationOverlay.wants_every(o, false) && !CelebrationOverlay.wants_every(o, true)
+    assert CelebrationOverlay.consume_reply(mut o, move celebo_reply(Celebration.new(.Fire, t1), 9u8), deadline, false).is_none()
+    CelebrationOverlay.tick(mut o, sink, "assets", deadline + 16000000u64, false)
+    CelebrationOverlay.tick(mut o, sink, "assets", deadline + 1000000000u64, false)
+    assert celebo_no_job(jobs) && o.active.is_none()
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move jobs)
+}
+
+test "celebration overlay reduced Rage holds the 9680ms representative then resumes with one frame and no backlog" {
+    let jobs: std.sync.Channel<CelebrationJob> = std.sync.Channel.new(1u64)
+    let sink: std.sync.Sink<CelebrationJob> = jobs.sink()
+    let t0: u64 = 1000000000u64
+    let o: CelebrationOverlay = CelebrationOverlay {}
+    CelebrationOverlay.start(mut o, .Rage, t0, ui.Rect.new(0.0, 0.0, 8000.0, 4000.0))
+    match o.active {
+        .Some(a) => assert celebo_fit_ok(a.width, a.height)
+        .None => assert false
+    }
+    CelebrationOverlay.tick(mut o, sink, "assets", t0, false)
+    let (effect, width, height, elapsed_ms) = celebo_take_start(jobs)
+    assert effect == Celebration.new(.Rage, t0) && elapsed_ms == 0u64
+    assert celebo_fit_ok(width, height)
+    // Issued under full motion, answered under reduced motion:
+    // not published; the next frame reissues the representative.
+    assert CelebrationOverlay.consume_reply(mut o, move celebo_reply(Celebration.new(.Rage, t0), 1u8), t0 + 1000000u64, true).is_none()
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 1000000u64, true)
+    assert celebo_no_job(jobs)
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 16000000u64, true)
+    let (rep_effect, rep_elapsed) = celebo_take_frame(jobs)
+    assert rep_effect == Celebration.new(.Rage, t0) && rep_elapsed == 9680u64
+    match CelebrationOverlay.consume_reply(mut o, move celebo_reply(Celebration.new(.Rage, t0), 2u8), t0 + 17000000u64, true) {
+        .Some(px) => assert px == [2u8]
+        .None => assert false
+    }
+    assert !CelebrationOverlay.wants_every(o, true) && CelebrationOverlay.wants_every(o, false)
+    assert CelebrationOverlay.deadline_ns(o) == .Some(t0 + 15000000000u64)
+    // Held: many would-be frame ticks across seconds queue nothing.
+    assert !CelebrationOverlay.tick(mut o, sink, "assets", t0 + 1000000000u64, true)
+    assert !CelebrationOverlay.tick(mut o, sink, "assets", t0 + 2000000000u64, true)
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 5000000000u64, true)
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 9000000000u64, true)
+    assert celebo_no_job(jobs)
+    // Resumed motion: exactly one frame at the actual elapsed
+    // time, never a catch-up burst of the skipped intervals.
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 10000000000u64, false)
+    let (live_effect, live_elapsed) = celebo_take_frame(jobs)
+    assert live_effect == Celebration.new(.Rage, t0) && live_elapsed == 10000u64
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 11000000000u64, false)
+    assert celebo_no_job(jobs)
+    match CelebrationOverlay.consume_reply(mut o, move celebo_reply(Celebration.new(.Rage, t0), 3u8), t0 + 11000000000u64, false) {
+        .Some(px) => assert px == [3u8]
+        .None => assert false
+    }
+    // The deadline wake alone ends the held/resumed effect.
+    assert CelebrationOverlay.tick(mut o, sink, "assets", t0 + 15000000000u64, true)
+    celebo_take_stop(jobs)
+    assert o.active.is_none() && !CelebrationOverlay.wants_every(o, true) && !CelebrationOverlay.wants_every(o, false)
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 15100000000u64, false)
+    assert celebo_no_job(jobs)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move jobs)
+}
+
+test "celebration overlay closed queue on Start and on Stop drops to idle with no polls" {
+    let t0: u64 = 1000000000u64
+    // Receiver gone before the Start send.
+    let jobs: std.sync.Channel<CelebrationJob> = std.sync.Channel.new(1u64)
+    let sink: std.sync.Sink<CelebrationJob> = jobs.sink()
+    std.sync.Channel.release(move jobs)
+    let o: CelebrationOverlay = CelebrationOverlay {}
+    CelebrationOverlay.start(mut o, .Snow, t0, ui.Rect.new(0.0, 0.0, 640.0, 480.0))
+    CelebrationOverlay.tick(mut o, sink, "assets", t0, false)
+    assert o.active.is_none() && o.image.is_none() && CelebrationOverlay.deadline_ns(o).is_none()
+    assert !CelebrationOverlay.wants_every(o, false) && !CelebrationOverlay.wants_every(o, true)
+    CelebrationOverlay.tick(mut o, sink, "assets", t0 + 16000000u64, false)
+    assert o.active.is_none() && !CelebrationOverlay.wants_every(o, false)
+    std.sync.Sink.release(move sink)
+    // Receiver gone while a Stop is owed after a failed start.
+    let jobs2: std.sync.Channel<CelebrationJob> = std.sync.Channel.new(1u64)
+    let sink2: std.sync.Sink<CelebrationJob> = jobs2.sink()
+    let o2: CelebrationOverlay = CelebrationOverlay {}
+    CelebrationOverlay.start(mut o2, .Spell, t0, ui.Rect.new(0.0, 0.0, 640.0, 480.0))
+    CelebrationOverlay.tick(mut o2, sink2, "assets", t0, false)
+    let _start = celebo_take_start(jobs2)
+    assert CelebrationOverlay.consume_reply(mut o2, CelebrationReply { effect: Celebration.new(.Spell, t0), pixels: .None }, t0 + 1000000u64, false).is_none()
+    assert o2.active.is_none() && CelebrationOverlay.wants_every(o2, false)
+    std.sync.Channel.release(move jobs2)
+    CelebrationOverlay.tick(mut o2, sink2, "assets", t0 + 1000000u64, false)
+    assert o2.active.is_none() && o2.image.is_none() && CelebrationOverlay.deadline_ns(o2).is_none()
+    assert !CelebrationOverlay.wants_every(o2, false) && !CelebrationOverlay.wants_every(o2, true)
+    CelebrationOverlay.tick(mut o2, sink2, "assets", t0 + 17000000u64, false)
+    assert o2.active.is_none() && !CelebrationOverlay.wants_every(o2, false)
+    std.sync.Sink.release(move sink2)
+}

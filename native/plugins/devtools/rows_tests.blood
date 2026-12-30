@@ -1,0 +1,262 @@
+namespace sigil_devtools
+
+// Projection tests against plugins/devtools/src/view.rs: synthetic
+// rows only, exact titles and masked output via the core streamer
+// projection. No shell, clipboard, or real tool input here.
+
+priv fn repeated(piece: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push(piece)
+    }
+    out
+}
+
+priv fn sections_of(p: Projection) -> Vec<sigil_core.launcher.Section> {
+    match p.screen.clone() {
+        .List { sections } => sections
+        _ => []
+    }
+}
+
+priv fn item_at(sections: Vec<sigil_core.launcher.Section>, s: u64, i: u64) -> sigil_core.launcher.Item {
+    sections[s].items[i].clone()
+}
+
+priv fn project_one(row: Row, revision: u64) -> Projection {
+    let rows: Vec<Row> = [row.clone()]
+    project(rows.view_of(), revision)
+}
+
+priv fn masked(item: sigil_core.launcher.Item) -> str {
+    sigil_core.launcher.display_title(item, true)
+}
+
+priv fn check_copy_paste(item: sigil_core.launcher.Item, value: str) {
+    assert item.actions.len() == 2u64
+    assert item.actions.primary().run == .Effect(.Copy(sigil_core.launcher.Clip.text(value)))
+    match item.actions.at(1u64) {
+        .Some(action) => {
+            assert action.title == "Paste"
+            assert action.shortcut == .Some("cmd+enter")
+            assert action.run == .Effect(.Paste(sigil_core.launcher.Clip.text(value)))
+        }
+        .None => assert false
+    }
+}
+
+priv fn markdown_of(p: Projection, key: str) -> str {
+    match p.detail(key) {
+        .Some(d) => d.markdown.clone()
+        .None => "missing"
+    }
+}
+
+test "row constructors keep the fixed label and input key apart" {
+    let plain: Row = Row.new("UTC", "2030-01-01T00:00:00Z")
+    assert plain.label == "UTC"
+    assert plain.key == .None
+    assert plain.section == .None
+    assert plain.preview == .None
+    assert plain.json == false
+    assert plain.value == "2030-01-01T00:00:00Z"
+    let json: Row = Row.json("Minified JSON", "{}")
+    assert json.json == true
+    assert json.key == .None
+    let keyed: Row = Row.keyed("Claim", "exp", "1893456000")
+    assert keyed.label == "Claim"
+    assert keyed.key == .Some("exp")
+    assert keyed.json == false
+    assert keyed.value == "1893456000"
+}
+
+test "plain inline rows show the value with the label as subtitle and stand-in" {
+    let p: Projection = project_one(Row.new("UTC", "2030-01-01T00:00:00Z"), 7u64)
+    let sections: Vec<sigil_core.launcher.Section> = sections_of(p)
+    assert sections.len() == 1u64
+    assert sections[0u64].title == .None
+    assert sections[0u64].items.len() == 1u64
+    let item: sigil_core.launcher.Item = item_at(sections, 0u64, 0u64)
+    assert item.id.plugin == "devtools"
+    assert item.id.key == "7:0"
+    assert item.title == "2030-01-01T00:00:00Z"
+    assert item.subtitle == .Some("UTC")
+    assert item.sensitive == .Some("UTC")
+    assert item.icon == .Symbol("devtools")
+    assert masked(item) == "UTC ••••••"
+    assert sigil_core.launcher.display_title(item, false) == "2030-01-01T00:00:00Z"
+    check_copy_paste(item, "2030-01-01T00:00:00Z")
+    assert markdown_of(p, "7:0") == "2030-01-01T00:00:00Z"
+    assert p.detail_language("7:0") == .None
+    assert p.detail("9:9").is_none()
+    assert p.detail_language("9:9") == .None
+}
+
+test "keyed rows flatten CR LF in the key and never leak it into the stand-in" {
+    let p: Projection = project_one(Row.keyed("Claim", "a\r\nb", "synthetic-value"), 1u64)
+    let sections: Vec<sigil_core.launcher.Section> = sections_of(p)
+    let item: sigil_core.launcher.Item = item_at(sections, 0u64, 0u64)
+    assert item.title == "a  b: synthetic-value"
+    assert item.subtitle == .None
+    assert item.sensitive == .Some("Claim")
+    assert masked(item) == "Claim ••••••"
+    assert !masked(item).contains("synthetic-value")
+    check_copy_paste(item, "synthetic-value")
+    assert markdown_of(p, item.id.key) == "synthetic-value"
+    let multi: Projection = project_one(Row.keyed("Query parameter", "q", "one\ntwo"), 1u64)
+    let sections2: Vec<sigil_core.launcher.Section> = sections_of(multi)
+    let item2: sigil_core.launcher.Item = item_at(sections2, 0u64, 0u64)
+    assert item2.title == "q"
+    assert item2.subtitle == .None
+    assert markdown_of(multi, item2.id.key) == "one\ntwo"
+    check_copy_paste(item2, "one\ntwo")
+}
+
+test "json rows keep the label title and the explicit json detail hint" {
+    let p: Projection = project_one(Row.json("Formatted JSON · 2 spaces", "{\"a\":1}"), 2u64)
+    let sections: Vec<sigil_core.launcher.Section> = sections_of(p)
+    let item: sigil_core.launcher.Item = item_at(sections, 0u64, 0u64)
+    assert item.title == "Formatted JSON · 2 spaces"
+    assert item.subtitle == .None
+    assert item.sensitive == .Some("Formatted JSON · 2 spaces")
+    assert masked(item) == "Formatted JSON · 2 spaces ••••••"
+    assert markdown_of(p, item.id.key) == "{\"a\":1}"
+    assert p.detail_language(item.id.key) == .Some("json")
+    check_copy_paste(item, "{\"a\":1}")
+}
+
+test "preview replaces the shown text but never the copied value" {
+    let dated: Row = Row.new("Expires", "1893456000")
+    dated.preview = .Some("2030-01-01 · Expires soon")
+    let p: Projection = project_one(dated, 3u64)
+    let sections: Vec<sigil_core.launcher.Section> = sections_of(p)
+    let item: sigil_core.launcher.Item = item_at(sections, 0u64, 0u64)
+    assert item.title == "2030-01-01 · Expires soon"
+    assert item.subtitle == .Some("Expires")
+    assert markdown_of(p, item.id.key) == "2030-01-01 · Expires soon"
+    check_copy_paste(item, "1893456000")
+    let blank: Row = Row.new("Standard", "actual-value")
+    blank.preview = .Some("")
+    let p2: Projection = project_one(blank, 3u64)
+    let sections2: Vec<sigil_core.launcher.Section> = sections_of(p2)
+    let item2: sigil_core.launcher.Item = item_at(sections2, 0u64, 0u64)
+    assert item2.title == "Standard"
+    assert item2.subtitle == .None
+    assert markdown_of(p2, item2.id.key) == ""
+    check_copy_paste(item2, "actual-value")
+    let p3: Projection = project_one(Row.new("Label", "one\ntwo"), 3u64)
+    let sections3: Vec<sigil_core.launcher.Section> = sections_of(p3)
+    let item3: sigil_core.launcher.Item = item_at(sections3, 0u64, 0u64)
+    assert item3.title == "Label"
+    assert item3.subtitle == .None
+    assert markdown_of(p3, item3.id.key) == "one\ntwo"
+    check_copy_paste(item3, "one\ntwo")
+}
+
+test "rows group into consecutive sections like view group" {
+    let header: Row = Row.json("Decoded header", "{}")
+    header.section = .Some("Header")
+    let field: Row = Row.keyed("Header field", "alg", "none")
+    field.section = .Some("Header")
+    let claim: Row = Row.keyed("Claim", "sub", "synthetic")
+    claim.section = .Some("Claims · signature not verified")
+    let plain: Row = Row.new("UTC", "2030-01-01T00:00:00Z")
+    let again: Row = Row.new("Local", "2030-01-01T00:00:00+00:00")
+    again.section = .Some("Header")
+    let rows: Vec<Row> = [header, field, claim, plain, again]
+    let p: Projection = project(rows.view_of(), 4u64)
+    let sections: Vec<sigil_core.launcher.Section> = sections_of(p)
+    assert sections.len() == 4u64
+    assert sections[0u64].title == .Some("Header")
+    assert sections[1u64].title == .Some("Claims · signature not verified")
+    assert sections[2u64].title == .None
+    assert sections[3u64].title == .Some("Header")
+    assert sections[0u64].items.len() == 2u64
+    assert sections[1u64].items.len() == 1u64
+    assert sections[2u64].items.len() == 1u64
+    assert sections[3u64].items.len() == 1u64
+    assert item_at(sections, 0u64, 0u64).title == "Decoded header"
+    assert item_at(sections, 0u64, 1u64).title == "alg: none"
+    assert item_at(sections, 1u64, 0u64).title == "sub: synthetic"
+}
+
+test "unicode titles and previews truncate on char boundaries while copy stays exact" {
+    let value: str = repeated("🦀", 2000u64)
+    assert value.len() == 8000u64
+    let p: Projection = project_one(Row.new("Crab", value.clone()), 5u64)
+    let sections: Vec<sigil_core.launcher.Section> = sections_of(p)
+    let item: sigil_core.launcher.Item = item_at(sections, 0u64, 0u64)
+    let want_title: str = repeated("🦀", 32u64)
+    want_title.push("…")
+    assert item.title == want_title
+    assert item.subtitle == .Some("Crab")
+    let want_detail: str = repeated("🦀", 1024u64)
+    want_detail.push("…")
+    let detail: str = markdown_of(p, item.id.key)
+    assert detail == want_detail
+    assert detail.len() == 4099u64
+    check_copy_paste(item, value)
+    let edge: str = repeated("a", 127u64)
+    edge.push("🦀")
+    let p2: Projection = project_one(Row.new("T", edge.clone()), 5u64)
+    let sections2: Vec<sigil_core.launcher.Section> = sections_of(p2)
+    let item2: sigil_core.launcher.Item = item_at(sections2, 0u64, 0u64)
+    let want2: str = repeated("a", 127u64)
+    want2.push("…")
+    assert item2.title == want2
+    assert markdown_of(p2, item2.id.key) == edge
+    check_copy_paste(item2, edge)
+}
+
+test "errors project to one Edit Input item with the Input error stand-in" {
+    let message: str = "Bad synthetic input: "
+    message.push(repeated("x", 200u64))
+    let p: Projection = project_result(.Err(message.clone()), 3u64)
+    let sections: Vec<sigil_core.launcher.Section> = sections_of(p)
+    assert sections.len() == 1u64
+    assert sections[0u64].title == .None
+    assert sections[0u64].items.len() == 1u64
+    let item: sigil_core.launcher.Item = item_at(sections, 0u64, 0u64)
+    let want_title: str = "Bad synthetic input: "
+    want_title.push(repeated("x", 107u64))
+    want_title.push("…")
+    assert item.title == want_title
+    assert item.subtitle == .None
+    assert item.sensitive == .Some("Input error")
+    assert item.icon == .Symbol("warning")
+    assert item.id.key == "3:0"
+    assert masked(item) == "Input error ••••••"
+    assert item.actions.len() == 1u64
+    assert item.actions.primary().title == "Edit Input"
+    assert item.actions.primary().run == .Effect(.EditInput)
+    assert item.actions.primary().shortcut == .None
+    assert markdown_of(p, item.id.key) == message
+    assert p.detail_language(item.id.key) == .None
+    let ok: Projection = project_result(.Ok([Row.new("UTC", "v")]), 3u64)
+    let ok_sections: Vec<sigil_core.launcher.Section> = sections_of(ok)
+    assert item_at(ok_sections, 0u64, 0u64).title == "v"
+}
+
+test "keys are fresh per revision, unique per row, and carry no input" {
+    let rows: Vec<Row> = [Row.new("A", "synthetic-secret-one"), Row.new("B", "synthetic-secret-two")]
+    let first: Projection = project(rows.view_of(), 1u64)
+    let second: Projection = project(rows.view_of(), 2u64)
+    let s1: Vec<sigil_core.launcher.Section> = sections_of(first)
+    let s2: Vec<sigil_core.launcher.Section> = sections_of(second)
+    let k10: str = item_at(s1, 0u64, 0u64).id.key.clone()
+    let k11: str = item_at(s1, 0u64, 1u64).id.key.clone()
+    let k20: str = item_at(s2, 0u64, 0u64).id.key.clone()
+    let k21: str = item_at(s2, 0u64, 1u64).id.key.clone()
+    assert k10 == "1:0"
+    assert k11 == "1:1"
+    assert k20 == "2:0"
+    assert k21 == "2:1"
+    assert !k10.contains("synthetic-secret")
+    assert !k21.contains("synthetic-secret")
+    assert first.detail(k20).is_none()
+    assert markdown_of(second, k20) == "synthetic-secret-one"
+    let empty: Vec<Row> = []
+    let p: Projection = project(empty.view_of(), 1u64)
+    assert sections_of(p).is_empty()
+    assert p.previews.len() == 0u64
+}

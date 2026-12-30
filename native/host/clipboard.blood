@@ -1,0 +1,277 @@
+namespace sigil_host
+
+// Rich clipboard write behind a narrow service with one
+// extern-backed Live layer (both platforms; on Linux the Live
+// layer converts file paths to file URIs in Blood, see
+// clip_file_uri below, and the native writer joins staged
+// URIs with CRLF). Stock 0.0.26 ui window/core.blood:
+// 707-713 is text-only (no revision, no live destination), so this
+// owns staging, commit revision, frontmost destination, and the
+// guarded paste keystroke. One synchronous main-thread staging
+// operation at a time (no public handles): write_clip validates
+// everything first, stages, and commits incrementing the
+// clipboard revision; any failure aborts and commits nothing.
+// The caller owns timing and eligibility; post_paste only
+// rechecks destination and revision at send time. Nothing here
+// restores the clipboard or reactivates an app.
+
+pub service Clipboard {
+    fn begin() -> bool;
+    fn stage_text(bytes: [u8]) -> bool;
+    fn stage_html(bytes: [u8]) -> bool;
+    fn stage_png(bytes: [u8]) -> bool;
+    fn stage_file_url(bytes: [u8]) -> bool;
+    fn stage_url(bytes: [u8]) -> bool;
+    fn stage_custom(kind: [u8], bytes: [u8]) -> bool;
+    fn commit() -> u64;
+    fn abort() -> bool;
+    fn frontmost_pid() -> i32;
+    fn change_count() -> u64;
+    fn ax_trusted(prompt: bool) -> bool;
+    fn post_cmd_v(expected_pid: i32, expected_revision: u64) -> bool;
+}
+
+/// The native binding (mac/clipboard.m on macOS, linux/clipboard.c
+/// on Linux), main thread only.
+pub extern service ClipboardNative {
+    fn begin() -> bool = "sigil_clipboard_begin"
+    fn stage_text(bytes: [u8]) -> bool = "sigil_clipboard_stage_text"
+    fn stage_html(bytes: [u8]) -> bool = "sigil_clipboard_stage_html"
+    fn stage_png(bytes: [u8]) -> bool = "sigil_clipboard_stage_png"
+    fn stage_file_url(bytes: [u8]) -> bool = "sigil_clipboard_stage_file_url"
+    fn stage_url(bytes: [u8]) -> bool = "sigil_clipboard_stage_url"
+    fn stage_custom(kind: [u8], bytes: [u8]) -> bool = "sigil_clipboard_stage_custom"
+    fn commit() -> u64 = "sigil_clipboard_commit"
+    fn abort() -> bool = "sigil_clipboard_abort"
+    fn frontmost_pid() -> i32 = "sigil_clipboard_frontmost_pid"
+    fn change_count() -> u64 = "sigil_clipboard_change_count"
+    fn ax_trusted(prompt: bool) -> bool = "sigil_clipboard_ax_trusted"
+    fn post_cmd_v(expected_pid: i32, expected_revision: u64) -> bool = "sigil_clipboard_post_cmd_v"
+}
+
+/// Linux staging conversion: absolute UTF-8 path bytes to one
+/// percent-escaped `file:///...` URI with no line terminator
+/// (the Linux native writer joins staged URIs with CRLF).
+/// Control bytes (incl. NUL/CR/LF) and invalid UTF-8 refuse.
+priv fn clip_file_uri(bytes: [u8]) -> Option<str> {
+    if bytes.is_empty() || bytes[0u64] != 47u8 {
+        return .None
+    }
+    for b in bytes {
+        if b < 32u8 || b == 127u8 {
+            return .None
+        }
+    }
+    match try std.bytes.validate_utf8(bytes) {
+        .Ok(()) => {}
+        .Err(_) => return .None
+    }
+    let uri: str = "file://"
+    let seg: u64 = 0u64
+    for i in 0..bytes.len() {
+        if bytes[i] == 47u8 {
+            std.url.encode_component_bytes(mut uri, bytes[seg..i])
+            uri.push("/")
+            seg = i + 1u64
+        }
+    }
+    std.url.encode_component_bytes(mut uri, bytes[seg..])
+    .Some(uri)
+}
+
+pub layer Clipboard.Live: Clipboard needs { ClipboardNative } {
+    fn begin() -> bool {
+        ClipboardNative.begin()
+    }
+    fn stage_text(bytes: [u8]) -> bool {
+        ClipboardNative.stage_text(bytes)
+    }
+    fn stage_html(bytes: [u8]) -> bool {
+        ClipboardNative.stage_html(bytes)
+    }
+    fn stage_png(bytes: [u8]) -> bool {
+        ClipboardNative.stage_png(bytes)
+    }
+    fn stage_file_url(bytes: [u8]) -> bool {
+        if std.os.linux() {
+            match clip_file_uri(bytes) {
+                .Some(uri) => ClipboardNative.stage_file_url(uri)
+                .None => false
+            }
+        } else {
+            ClipboardNative.stage_file_url(bytes)
+        }
+    }
+    fn stage_url(bytes: [u8]) -> bool {
+        ClipboardNative.stage_url(bytes)
+    }
+    fn stage_custom(kind: [u8], bytes: [u8]) -> bool {
+        ClipboardNative.stage_custom(kind, bytes)
+    }
+    fn commit() -> u64 {
+        ClipboardNative.commit()
+    }
+    fn abort() -> bool {
+        ClipboardNative.abort()
+    }
+    fn frontmost_pid() -> i32 {
+        ClipboardNative.frontmost_pid()
+    }
+    fn change_count() -> u64 {
+        ClipboardNative.change_count()
+    }
+    fn ax_trusted(prompt: bool) -> bool {
+        ClipboardNative.ax_trusted(prompt)
+    }
+    fn post_cmd_v(expected_pid: i32, expected_revision: u64) -> bool {
+        ClipboardNative.post_cmd_v(expected_pid, expected_revision)
+    }
+}
+
+priv fn clip_custom_kind_ok(kind: str) -> bool {
+    kind == "com.compuserve.gif" || kind == "image/gif"
+}
+
+/// Write a whole Clip in one synchronous staging operation and
+/// return the post-write revision. Everything is validated before
+/// staging begins, so invalid input never even begins. Empty
+/// plain text is valid on its own (an empty-string item) but is
+/// suppressed beside rich data. Any staging failure aborts.
+pub fn write_clip(clip: sigil_core.launcher.Clip) -> Option<u64> needs { Clipboard } {
+    let has_rich: bool = clip.html.is_some() || clip.image_png.is_some() || !clip.files.is_empty() || clip.url.is_some() || !clip.custom.is_empty()
+    match clip.html {
+        .Some(html) => {
+            if html.is_empty() {
+                return .None
+            }
+        }
+        .None => {}
+    }
+    match clip.image_png {
+        .Some(png) => {
+            if png.is_empty() {
+                return .None
+            }
+        }
+        .None => {}
+    }
+    for path in clip.files {
+        if path.is_empty() || !path.starts_with("/") {
+            return .None
+        }
+    }
+    match clip.url {
+        .Some(url) => {
+            if url.is_empty() || !url.contains("://") {
+                return .None
+            }
+        }
+        .None => {}
+    }
+    for (kind, data) in clip.custom {
+        if data.is_empty() || !clip_custom_kind_ok(kind) {
+            return .None
+        }
+    }
+    let staged_any: bool = false
+    match clip.text {
+        .Some(text) => {
+            if !(text.is_empty() && has_rich) {
+                staged_any = true
+            }
+        }
+        .None => {}
+    }
+    if clip.html.is_some() || clip.image_png.is_some() || !clip.files.is_empty() || clip.url.is_some() || !clip.custom.is_empty() {
+        staged_any = true
+    }
+    if !staged_any {
+        return .None
+    }
+    if !Clipboard.begin() {
+        return .None
+    }
+    match clip.text {
+        .Some(text) => {
+            if !(text.is_empty() && has_rich) && !Clipboard.stage_text(text) {
+                Clipboard.abort()
+                return .None
+            }
+        }
+        .None => {}
+    }
+    match clip.html {
+        .Some(html) => {
+            if !Clipboard.stage_html(html) {
+                Clipboard.abort()
+                return .None
+            }
+        }
+        .None => {}
+    }
+    match clip.image_png {
+        .Some(png) => {
+            if !Clipboard.stage_png(png.view_of()) {
+                Clipboard.abort()
+                return .None
+            }
+        }
+        .None => {}
+    }
+    for path in clip.files {
+        if !Clipboard.stage_file_url(path) {
+            Clipboard.abort()
+            return .None
+        }
+    }
+    match clip.url {
+        .Some(url) => {
+            if !Clipboard.stage_url(url) {
+                Clipboard.abort()
+                return .None
+            }
+        }
+        .None => {}
+    }
+    for (kind, data) in clip.custom {
+        if !Clipboard.stage_custom(kind, data.view_of()) {
+            Clipboard.abort()
+            return .None
+        }
+    }
+    let revision: u64 = Clipboard.commit()
+    if revision == 0u64 {
+        .None
+    } else {
+        .Some(revision)
+    }
+}
+
+/// PID of the frontmost app, excluding Sigil itself (0 = none).
+pub fn frontmost_pid() -> i32 needs { Clipboard } {
+    Clipboard.frontmost_pid()
+}
+
+/// Current clipboard change count (the write revision space).
+pub fn change_count() -> u64 needs { Clipboard } {
+    Clipboard.change_count()
+}
+
+/// Accessibility trust. Prompting happens only when the caller
+/// explicitly passes prompt=true (the explicit Paste path); every
+/// other check must pass false.
+pub fn ax_trusted(prompt: bool) -> bool needs { Clipboard } {
+    Clipboard.ax_trusted(prompt)
+}
+
+/// Post Cmd+V to the frontmost app, only when it is still the
+/// exact expected external pid, the clipboard still carries the
+/// exact expected post-write revision, and accessibility is
+/// trusted right now (checked without prompting). Any mismatch
+/// posts nothing. Callers own all timing around this call.
+pub fn post_paste(expected_pid: i32, expected_revision: u64) -> bool needs { Clipboard } {
+    if expected_pid <= 0i32 || expected_revision == 0u64 {
+        return false
+    }
+    Clipboard.post_cmd_v(expected_pid, expected_revision)
+}

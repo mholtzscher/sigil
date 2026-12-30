@@ -1,0 +1,495 @@
+namespace sigil
+
+// Synthetic session tests: real Registry + real SQLite store under a
+// marked TempDir home (Env.Test), fake CaptureCodec layer only.
+
+priv layer HsFake: sigil_clipboard.CaptureCodec {
+    fn hash(bytes: [u8]) -> Option<str> {
+        let h = 0u64
+        for b in bytes {
+            h = (h * 31u64 + b.to_u64()) % 1000000007u64
+        }
+        .Some("h${h}-${bytes.len()}")
+    }
+    fn decode_png(bytes: [u8]) -> Option<sigil_clipboard.ImageInfo> {
+        let h = ""
+        for _ in 0..63u64 {
+            h.push_char(std.text.Char(97u32))
+        }
+        let d = bytes[0u64] % 16u8
+        h.push_char(std.text.Char(48u32 + d.to_u32() + if d >= 10u8 { 39u32 } else { 0u32 }))
+        .Some(sigil_clipboard.ImageInfo { hash: h, width: 3u32, height: 2u32, thumbnail_png: std.bytes.of_str("THUMB") })
+    }
+}
+
+priv fn hs_toggle_title(snap: [sigil_core.launcher.Item]) -> str {
+    for it in snap {
+        if it.title.starts_with("Turn Clipboard Incognito") {
+            let t = it.title.clone()
+            return t
+        }
+    }
+    ""
+}
+
+priv fn hs_toggle_subtitle(snap: [sigil_core.launcher.Item]) -> Option<str> {
+    for it in snap {
+        if it.title.starts_with("Turn Clipboard Incognito") {
+            return it.subtitle.clone()
+        }
+    }
+    .None
+}
+
+priv fn hs_settings() -> sigil_clipboard.Settings {
+    sigil_clipboard.Settings { max_age_days: 30u64, max_entries: .None, ignore_apps: [] }
+}
+
+priv fn hs_mark_home(home: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+}
+
+priv fn hs_clip(move text: str) -> sigil_core.launcher.Clip {
+    sigil_core.launcher.Clip { text: .Some(text) }
+}
+
+priv fn hs_open(mut session: HistorySession, mut reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host, now: i64) -> () needs { sigil_clipboard.CaptureCodec, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.os.Libc } fails { sigil_clipboard.HistoryError } {
+    match HistorySession.open(mut session, host, now) {
+        .Ok(()) => {}
+        .Err(e) => fail e
+    }
+    let _published: bool = HistorySession.publish_toggle(session, mut reg, host)
+}
+
+test "fresh start registers inert, opens at profile, publishes toggle, then ready" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-session-start")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        hs_mark_home(home)?
+        std.sys.Env.Test.set("HOME", home)
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let started = sigil_core.launcher.Registry.begin_start(mut reg, sigil_clipboard.manifest(), false)
+        match move started {
+            .Ok(.None) => {}
+            _ => assert(false)
+        }
+        let session = HistorySession.new(hs_settings())
+        defer HistorySession.close(move session)
+        assert !session.store.is_some()
+        let replaced = sigil_core.launcher.Registry.replace(mut reg, sigil_clipboard.manifest(), true)
+        let host = match move replaced {
+            .Ok(.Some(h)) => h
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        match HistorySession.apply(mut session, mut reg, host, .Prune(1000i64)) {
+            .Ok(()) => assert(false)
+            .Err(_) => {}
+        }
+        hs_open(mut session, mut reg, host, 1000i64)?
+        assert session.store.is_some()
+        assert !sigil_core.launcher.Registry.is_ready(reg, host)
+        let ready: bool = sigil_core.launcher.Registry.ready(mut reg, host)
+        assert ready
+        let snap = sigil_core.launcher.Registry.snapshot(reg)
+        assert snap.len() == 2u64
+        assert hs_toggle_title(snap.view_of()) == "Turn Clipboard Incognito On"
+        assert hs_toggle_subtitle(snap.view_of()) == .None
+        match HistorySession.apply(mut session, mut reg, host, .Capture(hs_clip("hello-session"), 1100i64)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistorySession.store(session) {
+            .Some(s) => assert sigil_clipboard.HistoryStore.saved(s).len() == 1u64
+            .None => assert(false)
+        }
+    }
+}
+
+test "toggle persists across reopen; failed disable keeps items until commit succeeds" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-session-toggle")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        hs_mark_home(home)?
+        std.sys.Env.Test.set("HOME", home)
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let _s = sigil_core.launcher.Registry.begin_start(mut reg, sigil_clipboard.manifest(), false)
+        let host = match sigil_core.launcher.Registry.replace(mut reg, sigil_clipboard.manifest(), true) {
+            .Ok(.Some(h)) => h
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        let session = HistorySession.new(hs_settings())
+        defer HistorySession.close(move session)
+        hs_open(mut session, mut reg, host, 1000i64)?
+        let _r: bool = sigil_core.launcher.Registry.ready(mut reg, host)
+        match HistorySession.apply(mut session, mut reg, host, .Toggle(true)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        assert HistorySession.incognito(session)
+        match HistorySession.apply(mut session, mut reg, host, .Capture(hs_clip("temp-one"), 1100i64)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistorySession.store(session) {
+            .Some(s) => {
+                assert sigil_clipboard.HistoryStore.temporary(s).len() == 1u64
+                assert sigil_clipboard.HistoryStore.saved(s).len() == 0u64
+            }
+            .None => assert(false)
+        }
+        let snap = sigil_core.launcher.Registry.snapshot(reg)
+        assert hs_toggle_title(snap.view_of()) == "Turn Clipboard Incognito Off"
+        let dir = match profile_dir() {
+            .Some(d) => d
+            .None => {
+                assert(false)
+                ""
+            }
+        }
+        let dbpath = std.path.join(std.path.join(dir, "clipboard"), "history.sqlite3")
+        let db = sigil_clipboard.Conn.open(dbpath)?
+        defer sigil_clipboard.Conn.close(move db)
+        match move sigil_clipboard.Conn.exec_one(db, "CREATE TRIGGER corrupt_settings AFTER UPDATE OF incognito ON settings BEGIN UPDATE settings SET incognito=9; END") {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistorySession.apply(mut session, mut reg, host, .Toggle(false)) {
+            .Ok(()) => assert(false)
+            .Err(_) => {}
+        }
+        assert HistorySession.incognito(session)
+        match HistorySession.store(session) {
+            .Some(s) => assert sigil_clipboard.HistoryStore.temporary(s).len() == 1u64
+            .None => assert(false)
+        }
+        let snap2 = sigil_core.launcher.Registry.snapshot(reg)
+        assert hs_toggle_title(snap2.view_of()) == "Turn Clipboard Incognito Off"
+        assert hs_toggle_subtitle(snap2.view_of()) == .Some("Setting not saved")
+        match HistorySession.apply(mut session, mut reg, host, .Capture(hs_clip("temp-two"), 1200i64)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistorySession.store(session) {
+            .Some(s) => {
+                assert sigil_clipboard.HistoryStore.temporary(s).len() == 2u64
+                assert sigil_clipboard.HistoryStore.saved(s).len() == 0u64
+            }
+            .None => assert(false)
+        }
+        match move sigil_clipboard.Conn.exec_one(db, "DROP TRIGGER corrupt_settings") {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistorySession.apply(mut session, mut reg, host, .Toggle(false)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        assert !HistorySession.incognito(session)
+        match HistorySession.store(session) {
+            .Some(s) => assert sigil_clipboard.HistoryStore.temporary(s).len() == 0u64
+            .None => assert(false)
+        }
+        let session2 = HistorySession.new(hs_settings())
+        defer HistorySession.close(move session2)
+        let host2 = match sigil_core.launcher.Registry.replace(mut reg, sigil_clipboard.manifest(), true) {
+            .Ok(.Some(h)) => h
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        hs_open(mut session2, mut reg, host2, 2000i64)?
+        assert !HistorySession.incognito(session2)
+    }
+}
+
+test "stale host, lost marker, and replaced profile path refuse before touching the store" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-session-stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        hs_mark_home(home)?
+        std.sys.Env.Test.set("HOME", home)
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let _s = sigil_core.launcher.Registry.begin_start(mut reg, sigil_clipboard.manifest(), false)
+        let host = match sigil_core.launcher.Registry.replace(mut reg, sigil_clipboard.manifest(), true) {
+            .Ok(.Some(h)) => h
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        let session = HistorySession.new(hs_settings())
+        defer HistorySession.close(move session)
+        hs_open(mut session, mut reg, host, 1000i64)?
+        let _r: bool = sigil_core.launcher.Registry.ready(mut reg, host)
+        let host2 = match sigil_core.launcher.Registry.replace(mut reg, sigil_clipboard.manifest(), true) {
+            .Ok(.Some(h)) => h
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        match HistorySession.apply(mut session, mut reg, host, .Capture(hs_clip("stale"), 1100i64)) {
+            .Ok(()) => assert(false)
+            .Err(e) => assert e == .Refused
+        }
+        match HistorySession.apply(mut session, mut reg, host2, .Capture(hs_clip("stale2"), 1100i64)) {
+            .Ok(()) => assert(false)
+            .Err(e) => assert e == .Refused
+        }
+        match HistorySession.reconfigure(mut session, host2, hs_settings(), 1200i64) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let _published: bool = HistorySession.publish_toggle(session, mut reg, host2)
+        let _ready2: bool = sigil_core.launcher.Registry.ready(mut reg, host2)
+        match HistorySession.apply(mut session, mut reg, host2, .Capture(hs_clip("fresh"), 1300i64)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistorySession.store(session) {
+            .Some(s) => assert sigil_clipboard.HistoryStore.saved(s).len() == 1u64
+            .None => assert(false)
+        }
+        std.sys.Fs.remove(std.path.join(home, ".sigil-fixture"))?
+        match HistorySession.check_live(session, reg, host2) {
+            .Ok(()) => assert(false)
+            .Err(e) => assert e == .Refused
+        }
+        match HistorySession.apply(mut session, mut reg, host2, .Capture(hs_clip("nomarker"), 1400i64)) {
+            .Ok(()) => assert(false)
+            .Err(e) => assert e == .Refused
+        }
+        match HistorySession.store(session) {
+            .Some(s) => assert sigil_clipboard.HistoryStore.saved(s).len() == 1u64
+            .None => assert(false)
+        }
+        hs_mark_home(home)?
+        let dir = match profile_dir() {
+            .Some(d) => d
+            .None => {
+                assert(false)
+                ""
+            }
+        }
+        let sub = std.path.join(dir, "clipboard")
+        let victim_root = std.path.join(home, "victim-root")
+        std.sys.Fs.make_dir_all(victim_root)?
+        std.sys.Fs.remove(std.path.join(sub, "history.sqlite3"))?
+        std.sys.Fs.remove(std.path.join(sub, "images"))?
+        std.sys.Fs.remove(sub)?
+        std.sys.Fs.symlink(victim_root, sub)?
+        let session3 = HistorySession.new(hs_settings())
+        defer HistorySession.close(move session3)
+        match HistorySession.reconfigure(mut session3, host2, hs_settings(), 1500i64) {
+            .Ok(()) => assert(false)
+            .Err(_) => {}
+        }
+        assert !session3.store.is_some()
+    }
+}
+test "failed enable sticks across replacement until persistence recovers, never saving" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-session-sticky")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        hs_mark_home(home)?
+        std.sys.Env.Test.set("HOME", home)
+        let dir0 = match profile_dir() {
+            .Some(d) => d
+            .None => {
+                assert(false)
+                ""
+            }
+        }
+        let dbpath = std.path.join(std.path.join(dir0, "clipboard"), "history.sqlite3")
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let _s = sigil_core.launcher.Registry.begin_start(mut reg, sigil_clipboard.manifest(), false)
+        let host = match sigil_core.launcher.Registry.replace(mut reg, sigil_clipboard.manifest(), true) {
+            .Ok(.Some(h)) => h
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        let session = HistorySession.new(hs_settings())
+        defer HistorySession.close(move session)
+        hs_open(mut session, mut reg, host, 1000i64)?
+        let _r: bool = sigil_core.launcher.Registry.ready(mut reg, host)
+        let db = sigil_clipboard.Conn.open(dbpath)?
+        defer sigil_clipboard.Conn.close(move db)
+        match move sigil_clipboard.Conn.exec_one(db, "CREATE TRIGGER corrupt_settings AFTER UPDATE OF incognito ON settings BEGIN UPDATE settings SET incognito=9; END") {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistorySession.apply(mut session, mut reg, host, .Toggle(true)) {
+            .Ok(()) => assert(false)
+            .Err(_) => {}
+        }
+        assert HistorySession.incognito(session)
+        assert session.unsaved_private
+        let snap = sigil_core.launcher.Registry.snapshot(reg)
+        assert hs_toggle_subtitle(snap.view_of()) == .Some("Setting not saved")
+        match HistorySession.apply(mut session, mut reg, host, .Capture(hs_clip("must-not-save"), 1100i64)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistorySession.store(session) {
+            .Some(s) => {
+                assert sigil_clipboard.HistoryStore.temporary(s).len() == 1u64
+                assert sigil_clipboard.HistoryStore.saved(s).len() == 0u64
+            }
+            .None => assert(false)
+        }
+        let host2 = match sigil_core.launcher.Registry.replace(mut reg, sigil_clipboard.manifest(), true) {
+            .Ok(.Some(h)) => h
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        match HistorySession.reconfigure(mut session, host2, hs_settings(), 1200i64) {
+            .Ok(()) => assert(false)
+            .Err(_) => {}
+        }
+        assert !session.store.is_some()
+        assert session.unsaved_private
+        assert !HistorySession.publish_toggle(session, mut reg, host2)
+        assert HistorySession.apply(mut session, mut reg, host2, .Capture(hs_clip("still-not-saved"), 1300i64)).is_err()
+        // A second start attempts to restore the unsaved enable
+        // before admitting captures to the replacement.
+        assert HistorySession.reconfigure(mut session, host2, hs_settings(), 1320i64).is_err()
+        assert HistorySession.incognito(session)
+        assert session.unsaved_private
+        // Disabling the plugin is not turning incognito off.
+        // Even an unwritable flag must survive this inactive period.
+        assert HistorySession.disable(mut session).is_err()
+        assert !session.store.is_some()
+        assert session.unsaved_private
+        assert !HistorySession.publish_toggle(session, mut reg, host2)
+        assert HistorySession.reconfigure(mut session, host2, hs_settings(), 1350i64).is_err()
+        assert session.unsaved_private
+        match move sigil_clipboard.Conn.exec_one(db, "DROP TRIGGER corrupt_settings") {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistorySession.reconfigure(mut session, host2, hs_settings(), 1400i64) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        assert HistorySession.incognito(session)
+        assert !session.unsaved_private
+        let published2: bool = HistorySession.publish_toggle(session, mut reg, host2)
+        assert published2
+        let snap3 = sigil_core.launcher.Registry.snapshot(reg)
+        assert hs_toggle_subtitle(snap3.view_of()) == .None
+        let _ready2: bool = sigil_core.launcher.Registry.ready(mut reg, host2)
+        match HistorySession.apply(mut session, mut reg, host2, .Capture(hs_clip("after-recovery"), 1500i64)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistorySession.store(session) {
+            .Some(s) => {
+                assert sigil_clipboard.HistoryStore.temporary(s).len() == 1u64
+                assert sigil_clipboard.HistoryStore.saved(s).len() == 0u64
+            }
+            .None => assert(false)
+        }
+    }
+}
+
+test "failed disable retains private items; healthy close performs no flush" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-session-disable")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        hs_mark_home(home)?
+        std.sys.Env.Test.set("HOME", home)
+        let dir0 = match profile_dir() {
+            .Some(d) => d
+            .None => {
+                assert(false)
+                ""
+            }
+        }
+        let dbpath = std.path.join(std.path.join(dir0, "clipboard"), "history.sqlite3")
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let _s = sigil_core.launcher.Registry.begin_start(mut reg, sigil_clipboard.manifest(), false)
+        let host = match sigil_core.launcher.Registry.replace(mut reg, sigil_clipboard.manifest(), true) {
+            .Ok(.Some(h)) => h
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        let session = HistorySession.new(hs_settings())
+        defer HistorySession.close(move session)
+        hs_open(mut session, mut reg, host, 1000i64)?
+        let _r: bool = sigil_core.launcher.Registry.ready(mut reg, host)
+        match HistorySession.apply(mut session, mut reg, host, .Toggle(true)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistorySession.apply(mut session, mut reg, host, .Capture(hs_clip("temp-keep"), 1100i64)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let db = sigil_clipboard.Conn.open(dbpath)?
+        defer sigil_clipboard.Conn.close(move db)
+        match move sigil_clipboard.Conn.exec_one(db, "CREATE TRIGGER corrupt_settings AFTER UPDATE OF incognito ON settings BEGIN UPDATE settings SET incognito=9; END") {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistorySession.apply(mut session, mut reg, host, .Toggle(false)) {
+            .Ok(()) => assert(false)
+            .Err(_) => {}
+        }
+        assert HistorySession.incognito(session)
+        assert !session.unsaved_private
+        match HistorySession.store(session) {
+            .Some(s) => assert sigil_clipboard.HistoryStore.temporary(s).len() == 1u64
+            .None => assert(false)
+        }
+        let db2 = sigil_clipboard.Conn.open(dbpath)?
+        defer sigil_clipboard.Conn.close(move db2)
+        match move sigil_clipboard.Conn.exec_one(db2, "DROP TRIGGER corrupt_settings") {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistorySession.apply(mut session, mut reg, host, .Toggle(false)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        assert !HistorySession.incognito(session)
+        match HistorySession.store(session) {
+            .Some(s) => assert sigil_clipboard.HistoryStore.temporary(s).len() == 0u64
+            .None => assert(false)
+        }
+        match HistorySession.apply(mut session, mut reg, host, .Toggle(true)) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let db3 = sigil_clipboard.Conn.open(dbpath)?
+        defer sigil_clipboard.Conn.close(move db3)
+        match move sigil_clipboard.Conn.exec_one(db3, "CREATE TRIGGER corrupt_settings AFTER UPDATE OF incognito ON settings BEGIN UPDATE settings SET incognito=9; END") {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        assert HistorySession.incognito(session)
+        assert HistorySession.disable(mut session).is_ok()
+        assert !session.store.is_some()
+        assert !HistorySession.publish_toggle(session, mut reg, host)
+        assert HistorySession.reconfigure(mut session, host, hs_settings(), 1300i64).is_ok()
+        assert HistorySession.incognito(session)
+    }
+}

@@ -1,0 +1,125 @@
+namespace sigil
+
+priv fn gif_budget_bytes(s: Panel) -> u64 {
+    match s.gif_runtime {
+        .Some(rt) => std.u64.saturating_mul(rt.budget_mb, 1048576u64),
+        .None => 0u64
+    }
+}
+
+priv fn gif_activation_is_gif(a: sigil_core.launcher.Activation) -> bool {
+    match a.origin {
+        .Some(o) => sigil_core.launcher.Host.plugin(o) == "gif",
+        .None => false
+    }
+}
+
+// The grid owns the one issued request, including its generation.
+// A superseding Run interrupts the old fetch; its late completion
+// cannot consume the newer request or switch off its heartbeat.
+priv fn gif_dispatch_fetch(mut s: Panel, jobs: std.sync.Sink<GifJob>, move request: sigil_gif.GridRequest) -> bool {
+    let (host, customer) = match s.gif {
+        .Some(sess) => (sess.host.clone(), sess.customer_id.clone())
+        .None => return false
+    }
+    let .Some(customer_id) = customer else {
+        return s.gif_accept(GifCompletion { host: host, request: request, result: .Err("GIF customer id unavailable") })
+    }
+    let .Some(settings) = s.gif_dispatch_settings() else {
+        return s.gif_accept(GifCompletion { host: host, request: request, result: .Err("GIF search unavailable") })
+    }
+    let sent = jobs.try_send(.Run { host: host.clone(), request: request.clone(), settings: settings, customer_id: customer_id })
+    let rejected = match move sent {
+        .Ok(()) => return true
+        .Err(.Full { item }) => item
+        .Err(.Closed { item }) => item
+    }
+    match move rejected {
+        .Run { settings: failed, .. } => wipe_settings(mut failed)
+        _ => {}
+    }
+    s.gif_accept(GifCompletion { host: host, request: request, result: .Err("GIF search failed") })
+}
+
+priv fn gif_dispatch_action(mut s: Panel, jobs: std.sync.Sink<GifJob>, move action: sigil_gif.GridAction) -> bool {
+    match move action {
+        .Fetch(request) => gif_dispatch_fetch(mut s, jobs, request)
+        .CacheHit => true
+        _ => false
+    }
+}
+
+priv fn gif_ready(s: Panel) -> bool {
+    s.launcher.visible() && gif_session_matches(s) && s.gif_token_ready() && !s.gif_credential_dirty && match s.gif {
+        .Some(sess) => sess.prepare_resolved
+        .None => false
+    }
+}
+
+// Consume More and Retry here, before passing clipboard actions to
+// the disk worker. A request returned by activate is already issued.
+priv fn gif_activate(mut s: Panel, a: sigil_core.launcher.Activation, now_ms: u64, jobs: std.sync.Sink<GifJob>, disk: std.sync.Sink<WorkerRequest>) -> Option<sigil_core.launcher.Effect> {
+    if !gif_ready(s) { return .None }
+    let action = s.gif_view_action(a, now_ms)
+    match move action {
+        .Fetch(request) => {
+            let _sent = gif_dispatch_fetch(mut s, jobs, request)
+            .None
+        }
+        other => s.gif_perform(move other, disk)
+    }
+}
+
+priv fn gif_pump(mut s: Panel, jobs: std.sync.Sink<GifJob>, now_ms: u64) -> bool {
+    if s.gif_cancel_pending {
+        s.gif_cancel_pending = false
+        let _sent = jobs.try_send(.Cancel)
+    }
+    if !gif_ready(s) {
+        s.gif_last_selected = .None
+        return false
+    }
+    let _synced = s.sync_gif_detail()
+    if s.gif_fetch_in_flight() { return false }
+    let selected = s.launcher.selected_id()
+    let moved = selected != s.gif_last_selected
+    s.gif_last_selected = selected
+    let show_more: bool = match s.gif {
+        .Some(sess) => sess.grid.show_more(),
+        .None => false
+    }
+    if moved && !show_more {
+        let action = s.gif_selected(now_ms)
+        if gif_dispatch_action(mut s, jobs, move action) { return true }
+    }
+    let ticked = s.gif_tick(now_ms)
+    gif_dispatch_action(mut s, jobs, move ticked)
+}
+
+priv fn gif_drain_fetches(mut s: Panel, rx: std.sync.Channel<GifCompletion>) -> bool {
+    let changed = false
+    loop {
+        match move rx.try_recv() {
+            .Ok(done) => {
+                if s.gif_accept(move done) { changed = true }
+            }
+            .Err(_) => break ()
+        }
+    }
+    changed
+}
+
+priv fn gif_drain_downloads(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, rx: std.sync.Channel<GifDownloadDone>, disk: std.sync.Sink<WorkerRequest>) -> bool needs { ui.WindowHost, sigil_host.Clipboard } {
+    let changed = false
+    loop {
+        match move rx.try_recv() {
+            .Ok(done) => {
+                let budget = gif_budget_bytes(s)
+                let effect = s.gif_download_accept(move done, disk, budget)
+                if clipboard_feedback_effect(mut s, mut r, move effect) { changed = true }
+            }
+            .Err(_) => break ()
+        }
+    }
+    changed
+}

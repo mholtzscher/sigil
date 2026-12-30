@@ -1,0 +1,115 @@
+namespace sigil_calendar
+
+// Synthetic select tests: hand-built events only, no EventKit,
+// profile, network, or real calendar data.
+
+priv fn sel_event(id: str, title: str, start: i64, end: i64, move url: Option<str>) -> Event {
+    Event { id: id.clone(), start: start, end: end, title: title.clone(), all_day: false, cancelled: false, declined: false, url: url }
+}
+
+priv fn sel_event_loc(id: str, title: str, start: i64, end: i64, move url: Option<str>, move location: Option<str>, move notes: Option<str>) -> Event {
+    Event { id: id.clone(), start: start, end: end, title: title.clone(), all_day: false, cancelled: false, declined: false, url: url, location: location, notes: notes }
+}
+
+test "select groups sorts and mints monotonic opaque keys" {
+    let next_key: u64 = 1u64
+    let events: Vec<Event> = [
+        sel_event("evt-b", "Beta", 2000i64, 3000i64, .Some("https://meet.google.com/bbb-cccc-ddd")),
+        sel_event("evt-a", "Alpha", 1000i64, 3000i64, .Some("https://zoom.us/j/111")),
+    ]
+    let meetings: Vec<Meeting> = select(move events, 1000i64, [], mut next_key)
+    assert meetings.len() == 2u64
+    assert meetings[0u64].title == "Alpha"
+    assert meetings[0u64].key == "3"
+    assert meetings[0u64].links()[0u64].key == "4"
+    assert meetings[1u64].title == "Beta"
+    assert meetings[1u64].key == "1"
+    assert meetings[1u64].links()[0u64].key == "2"
+    assert next_key == 5u64
+    assert meetings[0u64].key.contains("evt-a") == false
+    assert meetings[0u64].links()[0u64].key.contains("zoom") == false
+}
+
+test "select dedups canonical urls and merges one occurrence" {
+    let next_key: u64 = 1u64
+    let zoom: str = "https://zoom.us/j/222"
+    let events: Vec<Event> = [
+        sel_event_loc("evt-1", "First Title", 1000i64, 2000i64, .Some(zoom.clone()), .Some(zoom.clone()), .None),
+        sel_event_loc("evt-1", "Second Title", 1000i64, 2500i64, .None, .Some("https://meet.google.com/ccc-dddd-eee"), .None),
+    ]
+    let meetings: Vec<Meeting> = select(move events, 1000i64, [], mut next_key)
+    assert meetings.len() == 1u64
+    assert meetings[0u64].title == "First Title"
+    assert meetings[0u64].end == 2000i64
+    assert meetings[0u64].links().len() == 2u64
+    assert meetings[0u64].links()[0u64].service == .Zoom
+    assert meetings[0u64].links()[1u64].service == .GoogleMeet
+}
+
+test "select ordinals number only repeated services" {
+    let next_key: u64 = 1u64
+    let events: Vec<Event> = [sel_event_loc("evt-z", "Zoomy", 1000i64, 2000i64, .Some("https://zoom.us/j/1"), .Some("https://zoom.us/j/2 https://zoom.us/j/3"), .None)]
+    let meetings: Vec<Meeting> = select(move events, 1000i64, [], mut next_key)
+    assert meetings.len() == 1u64
+    let links: Vec<MeetingLink> = meetings[0u64].links()
+    assert links.len() == 3u64
+    assert links[0u64].ordinal == .Some(1u64)
+    assert links[1u64].ordinal == .Some(2u64)
+    assert links[2u64].ordinal == .Some(3u64)
+    assert links[0u64].label() == "Zoom 1"
+    assert links[2u64].label() == "Zoom 3"
+}
+
+test "select filters cancelled declined all-day blank and linkless events" {
+    let next_key: u64 = 1u64
+    let cancelled: Event = sel_event("evt-x", "Gone", 1000i64, 2000i64, .Some("https://zoom.us/j/x"))
+    cancelled.cancelled = true
+    let declined: Event = sel_event("evt-y", "Nope", 1000i64, 2000i64, .Some("https://zoom.us/j/y"))
+    declined.declined = true
+    let allday: Event = sel_event("evt-z", "Holiday", 1000i64, 2000i64, .Some("https://zoom.us/j/z"))
+    allday.all_day = true
+    let events: Vec<Event> = [
+        cancelled,
+        declined,
+        allday,
+        sel_event("  ", "Blank Id", 1000i64, 2000i64, .Some("https://zoom.us/j/b")),
+        sel_event("evt-nolink", "Chat", 1000i64, 2000i64, .Some("just a room name")),
+        sel_event("evt-ok", "Real", 1000i64, 2000i64, .Some("https://zoom.us/j/4242")),
+    ]
+    let meetings: Vec<Meeting> = select(move events, 1000i64, [], mut next_key)
+    assert meetings.len() == 1u64
+    assert meetings[0u64].title == "Real"
+}
+
+test "select inherits keys on reorder and never reuses removed keys" {
+    let next_key: u64 = 1u64
+    let a: Event = sel_event("evt-a", "Alpha", 1000i64, 3000i64, .Some("https://zoom.us/j/111"))
+    let b: Event = sel_event("evt-b", "Beta", 2000i64, 3000i64, .Some("https://meet.google.com/bbb-cccc-ddd"))
+    let first: Vec<Meeting> = select([b.clone(), a.clone()], 1000i64, [], mut next_key)
+    let a_key: str = first[0u64].key.clone()
+    let a_dest: str = first[0u64].links()[0u64].key.clone()
+    let reversed: Vec<Meeting> = select([a.clone(), b.clone()], 1000i64, first.clone(), mut next_key)
+    assert reversed[0u64].key == a_key
+    assert reversed[0u64].links()[0u64].key == a_dest
+    assert next_key == 5u64
+    let c: Event = sel_event("evt-c", "Gamma", 1500i64, 3000i64, .Some("https://teams.microsoft.com/l/meetup-join/abc"))
+    let shrunk: Vec<Meeting> = select([c.clone(), a.clone()], 1000i64, reversed.clone(), mut next_key)
+    assert shrunk.len() == 2u64
+    assert shrunk[0u64].key == a_key
+    assert shrunk[1u64].key != a_key && shrunk[1u64].key != reversed[1u64].key
+    assert next_key == 7u64
+    let cleared: Vec<Meeting> = select([c], 1000i64, shrunk.clone(), mut next_key)
+    assert cleared.len() == 1u64
+    assert cleared[0u64].key == shrunk[1u64].key
+}
+
+test "select time boundaries and safe titles" {
+    let next_key: u64 = 1u64
+    let edge_in: Event = sel_event("evt-edge", "Edge", 2800i64, 2900i64, .Some("https://zoom.us/j/2800"))
+    let edge_out: Event = sel_event("evt-out", "Outside", 2801i64, 2900i64, .Some("https://zoom.us/j/2801"))
+    let secret: Event = sel_event("evt-secret", "Review Password: hunter2", 1000i64, 2000i64, .Some("https://zoom.us/j/9999"))
+    let meetings: Vec<Meeting> = select([edge_out, edge_in, secret], 1000i64, [], mut next_key)
+    assert meetings.len() == 2u64
+    assert meetings[0u64].title == "Untitled meeting"
+    assert meetings[1u64].title == "Edge"
+}

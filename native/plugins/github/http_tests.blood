@@ -1,0 +1,272 @@
+namespace sigil_github
+
+// Fetch tests against a fake sigil_https.Transport only: the layer
+// records the one request it was given and replies with a preset
+// raw result, so no real HTTPS, profile, or dependency install is
+// involved. Tokens and bodies are synthetic. The cases mirror the
+// Rust provider tests in plugins/github/src/provider.rs: exact wire
+// fields, status precedence before decoding, 403 header and
+// secondary rate limits, and status mapping when the body read
+// fails after headers arrived.
+
+@derive(Eq)
+priv struct HttpSeen {
+    pub calls: u64 = 0
+    pub method: u32 = 0
+    pub url: Vec<u8> = []
+    pub user_agent: Vec<u8> = []
+    pub auth_name: Vec<u8> = []
+    pub auth_value: Vec<u8> = []
+    pub payload: Vec<u8> = []
+    pub timeout_secs: u64 = 0
+    pub redirects: u32 = 0
+    pub body_limit: u64 = 0
+    pub code: i32 = 0
+    pub status: u32 = 200
+    pub rate: u32 = 0
+    pub reply_body: Vec<u8> = []
+}
+
+priv fn copy_bytes(xs: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv layer FakeHttpTransport(move box: std.sync.Shared<std.sync.Mutex<HttpSeen>>): sigil_https.Transport {
+    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> sigil_https.Raw {
+        std.sync.Shared.with_mutex<HttpSeen, sigil_https.Raw>(box, |mut s: HttpSeen| {
+            s.calls += 1
+            s.method = method
+            s.url = copy_bytes(url)
+            s.user_agent = copy_bytes(user_agent)
+            s.auth_name = copy_bytes(auth_name)
+            s.auth_value = copy_bytes(auth_value)
+            s.payload = copy_bytes(payload)
+            s.timeout_secs = timeout_secs
+            s.redirects = redirects
+            s.body_limit = body_limit
+            sigil_https.Raw { code: s.code, status: s.status, rate: s.rate, body: s.reply_body.clone() }
+        })
+    }
+}
+
+priv fn fake_http_box() -> std.sync.Shared<std.sync.Mutex<HttpSeen>> {
+    std.sync.Shared.new_mutex<HttpSeen>(HttpSeen { calls: 0 })
+}
+
+priv fn set_reply(box: std.sync.Shared<std.sync.Mutex<HttpSeen>>, code: i32, status: u32, rate: u32, body: str) {
+    set_reply_bytes(box, code, status, rate, std.bytes.of_str(body))
+}
+
+priv fn set_reply_bytes(box: std.sync.Shared<std.sync.Mutex<HttpSeen>>, code: i32, status: u32, rate: u32, move body: Vec<u8>) {
+    std.sync.Shared.with_mutex<HttpSeen, ()>(box, |mut s: HttpSeen| {
+        s.code = code
+        s.status = status
+        s.rate = rate
+        s.reply_body = body
+    })
+}
+
+priv fn http_snapshot(box: std.sync.Shared<std.sync.Mutex<HttpSeen>>) -> HttpSeen {
+    std.sync.Shared.with_mutex<HttpSeen, HttpSeen>(box, |mut s: HttpSeen| s.clone())
+}
+
+priv fn wire_text(xs: Vec<u8>) -> str {
+    match try std.text.from_utf8_slice(xs.view_of()) {
+        .Ok(text) => text
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn synthetic_token() -> std.Redacted<str> {
+    std.Redacted.new("synthetic-token-123")
+}
+
+test "fetch posts the viewer query with bearer auth and decodes the reply" {
+    let box = fake_http_box()
+    let layer_box = box.share()
+    provide { FakeHttpTransport(move layer_box) } {
+        set_reply(box, 0, 200, 0, "{\"data\":{\"viewer\":{\"login\":\"ada\"}}}")
+        let r = fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test")
+        assert r == .Ok(.Viewer("ada"))
+        let s = http_snapshot(box)
+        assert s.calls == 1
+        assert s.method == 1
+        assert s.url == std.bytes.of_str("https://api.github.com/graphql")
+        assert s.user_agent == std.bytes.of_str("sigil/9.9.9-test")
+        assert s.auth_name == std.bytes.of_str("Authorization")
+        assert s.auth_value == std.bytes.of_str("bearer synthetic-token-123")
+        assert s.payload == std.bytes.of_str(request_body(.Viewer))
+        assert s.timeout_secs == 10
+        assert s.redirects == 0
+        assert s.body_limit == 8388608
+        assert !wire_text(s.url).contains("synthetic-token-123")
+        assert !wire_text(s.payload).contains("synthetic-token-123")
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "fetch sends organization variables through request_body and decodes the page" {
+    let box = fake_http_box()
+    let layer_box = box.share()
+    provide { FakeHttpTransport(move layer_box) } {
+        let operation: Operation = .Repositories { org: .Some("acme"), after: .Some("cursor-1") }
+        set_reply(box, 0, 200, 0, "{\"data\":{\"organization\":{\"repositories\":{\"nodes\":[{\"nameWithOwner\":\"a/b\",\"url\":\"https://github.com/a/b\",\"description\":null,\"isPrivate\":false,\"isFork\":true,\"pushedAt\":\"2026-01-01T00:00:00Z\",\"isArchived\":false}],\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"next\"}}}}}")
+        let r = fetch(operation, synthetic_token(), "sigil/9.9.9-test")
+        let expected: Reply = .Repositories(RepoPage {
+            repos: [
+                Repo {
+                    name_with_owner: "a/b",
+                    url: "https://github.com/a/b",
+                    description: .None,
+                    private: false,
+                    fork: true,
+                    pushed_at: .Some("2026-01-01T00:00:00Z"),
+                },
+            ],
+            next: .Some("next"),
+        })
+        assert r == .Ok(expected)
+        let s = http_snapshot(box)
+        assert s.calls == 1
+        assert s.method == 1
+        assert s.payload == std.bytes.of_str(request_body(.Repositories { org: .Some("acme"), after: .Some("cursor-1") }))
+        assert s.auth_value == std.bytes.of_str("bearer synthetic-token-123")
+        assert !wire_text(s.payload).contains("synthetic-token-123")
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "fetch maps HTTP status before decoding the body" {
+    let box = fake_http_box()
+    let layer_box = box.share()
+    provide { FakeHttpTransport(move layer_box) } {
+        let valid: str = "{\"data\":{\"viewer\":{\"login\":\"ada\"}}}"
+        set_reply(box, 0, 401, 0, valid)
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Unauthorized)
+        set_reply(box, 0, 429, 0, valid)
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.RateLimited)
+        set_reply(box, 0, 302, 0, valid)
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Http(302u64))
+        set_reply(box, 0, 404, 0, valid)
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Http(404u64))
+        set_reply(box, 0, 500, 0, "not json")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Http(500u64))
+        set_reply(box, 0, 201, 0, valid)
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Ok(.Viewer("ada"))
+        set_reply(box, 0, 204, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Decode)
+        set_reply(box, 0, 200, 0, "not json")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Decode)
+        assert http_snapshot(box).calls == 8
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "fetch rate limits on 403 headers before inspecting the body" {
+    let box = fake_http_box()
+    let layer_box = box.share()
+    provide { FakeHttpTransport(move layer_box) } {
+        let valid: str = "{\"data\":{\"viewer\":{\"login\":\"ada\"}}}"
+        set_reply(box, 0, 403, 1, valid)
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.RateLimited)
+        set_reply(box, 0, 403, 2, valid)
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.RateLimited)
+        set_reply(box, 0, 403, 3, valid)
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.RateLimited)
+        assert http_snapshot(box).calls == 3
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "fetch rate limits a plain 403 only on a secondary-limit message" {
+    let box = fake_http_box()
+    let layer_box = box.share()
+    provide { FakeHttpTransport(move layer_box) } {
+        set_reply(box, 0, 403, 0, "{\"message\":\"You have exceeded a SECONDARY RATE LIMIT. Please wait.\"}")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.RateLimited)
+        set_reply(box, 0, 403, 0, "You have exceeded a secondary rate limit. Please wait.")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.RateLimited)
+        set_reply(box, 0, 403, 0, "{\"message\":\"Resource not accessible by integration\"}")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Http(403u64))
+        set_reply(box, 0, 403, 0, "{\"error\":\"secondary rate limit\"}")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Http(403u64))
+        set_reply(box, 0, 403, 0, "{\"message\":7}")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Http(403u64))
+        set_reply(box, 0, 403, 0, "plain forbidden")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Http(403u64))
+        set_reply_bytes(box, 0, 403, 0, [255u8])
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Http(403u64))
+        assert http_snapshot(box).calls == 7
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "fetch keeps the HTTP status when the transport body read fails" {
+    let box = fake_http_box()
+    let layer_box = box.share()
+    provide { FakeHttpTransport(move layer_box) } {
+        set_reply(box, 3, 401, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Unauthorized)
+        set_reply(box, 3, 429, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.RateLimited)
+        set_reply(box, 3, 403, 1, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.RateLimited)
+        set_reply(box, 3, 403, 2, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.RateLimited)
+        set_reply(box, 3, 403, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Network)
+        set_reply(box, 3, 302, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Http(302u64))
+        set_reply(box, 3, 500, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Http(500u64))
+        set_reply(box, 3, 200, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Network)
+        set_reply(box, 3, 0, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Network)
+        assert http_snapshot(box).calls == 9
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "fetch keeps the HTTP status when the body is oversize" {
+    let box = fake_http_box()
+    let layer_box = box.share()
+    provide { FakeHttpTransport(move layer_box) } {
+        set_reply(box, 4, 401, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Unauthorized)
+        set_reply(box, 4, 429, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.RateLimited)
+        set_reply(box, 4, 403, 2, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.RateLimited)
+        set_reply(box, 4, 403, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Decode)
+        set_reply(box, 4, 500, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Http(500u64))
+        set_reply(box, 4, 200, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Decode)
+        set_reply(box, 4, 0, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Decode)
+        assert http_snapshot(box).calls == 7
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "fetch maps invalid auth to Unauthorized and invalid requests to Network" {
+    let box = fake_http_box()
+    let layer_box = box.share()
+    provide { FakeHttpTransport(move layer_box) } {
+        set_reply(box, 2, 0, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Unauthorized)
+        set_reply(box, 1, 0, 0, "")
+        assert fetch(.Viewer, synthetic_token(), "sigil/9.9.9-test") == .Err(.Network)
+        assert http_snapshot(box).calls == 2
+    }
+    std.sync.Shared.release_mutex(move box)
+}

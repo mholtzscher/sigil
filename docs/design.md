@@ -1221,3 +1221,58 @@ Opening a destination rechecks the root view, streamer mode, active instance, ac
 destination key, and time. The shell opens the destination URL once and hides on success. Failure shows
 only "Couldn't open meeting". Sigil never logs event data or records meeting usage. See the
 [Calendar specification](../specs/calendar-quick-join.md) for link formats and occurrence identity.
+
+## Native Blood application
+
+Earlier sections govern plugin behavior, search/ranking, frecency, settings, themes,
+clipboard capture, streamer mode, and update staging; this section adds the native-only
+rules for the Blood app under `native/`.
+
+- **Stock Blood, separate workspace.** Pin stock Blood 0.0.26 and prefer stock panel
+  APIs (`set_panel_origin`, `panel_has_key_focus`, hotkey registration). Add a thin
+  native binding only for a recorded stock gap (app discovery/open, macOS paste checks);
+  no fork or other launcher's UI, with adaptations credited in `native/host/NOTICE`.
+  Unsupported capabilities fail closed with the existing HUD/error text.
+- **Platforms.** The first switch targets Apple Silicon Macs running macOS 15 or
+  later. Keep platform-specific code behind host interfaces so Linux and Windows can
+  follow. Linux x64 targets Debian 12; raising that floor needs separate approval.
+  Linux is not required for the first switch. Calendar stays macOS-only. Linux is
+  X11-native; Wayland shortcuts use the portal. A failed macOS registration leaves the
+  panel hidden and is reported. On Linux, a failed grab or unavailable portal loses only
+  the shortcut — manual launch stays available. Linux paste is copy-only.
+- **Launcher ordering, intent, and focus.** Each edit or catalog refresh takes a fresh
+  generation; stale or hidden replies drop. Edits defer actions, catalog refresh does
+  not: pending Enter/shortcut intent is consumed once on the next current reply (no hit,
+  no launch), selection is kept by `ItemRef`, and the displayed query is never rewritten.
+  On macOS, each time the launcher opens, centre it horizontally in the usable area
+  of the display under the pointer. Leave one third of the space left over after
+  subtracting the launcher's height above the panel and two thirds below. If it does
+  not fit on an axis, use the visible origin on that axis. Typing does not move the
+  panel. Showing focuses the query without activating Sigil;
+  Escape/blur hide without activation, and opening an app never forces focus back.
+- **Wrapped editors.** Visual wraps add no `\n` and do not change logical line
+  counts. Focus, edits, and copied selections refer to the original buffer. Plain
+  multiline editors keep bounded in-memory undo/redo; masked rows wrap by bullet
+  count and keep no undo history.
+- **Highlighted-action footer.** While the actions menu is open, the footer names
+  the highlighted action Enter will run, not the primary action.
+- **Recording, privacy, and paste.** Earlier frecency gates hold: sensitive hits record
+  nothing; streamer/suggested record global usage only. Clipboard incognito entries stay
+  in memory only (see clipboard section). macOS paste rechecks destination and clipboard
+  revision before Cmd+V, cancels on change, falls back to copy+HUD without Accessibility,
+  and never reactivates the old process to force focus back. IDs, TOML/JSON/SQLite
+  formats, Keychain accounts, privacy flags, and shortcuts stay compatible both ways.
+- **Signed updates.** Downloaded bytes are verified — size, SHA-256, then Ed25519 under
+  the fixed release key — before staging (see “Releases and updates”). A failed check or
+  download preserves the last offer; starting a restart takes the staged offer, so a
+  failed restart does not restore it and a fresh fetch is rescheduled instead. The manual
+  Blood macOS 15 arm64 check (docs/releasing.md) runs hosted, uploads intermediate
+  artifacts, and sends the bundle to Apple for notarization. Its final artifact is a
+  signed candidate, not a published release: never publish it to stable/dev, mark it
+  latest, or migrate a feed to it — macOS 13–14 Rune clients may install it and cannot run it.
+- **Cutover, rollback, publication.** After macOS parity across all 11 plugins, get
+  separate approval for a manual, single-owner switch. Quit Rune, back up any existing
+  profile while stopped, then start Blood. Never run both at once. Rollback quits Blood
+  and restarts the last Rune build. No publication, channel change, live-data change, or
+  migration (automatic or via a transitional updater/legacy feed) without separate
+  authorization.

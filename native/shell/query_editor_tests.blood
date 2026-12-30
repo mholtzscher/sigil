@@ -1,0 +1,198 @@
+namespace sigil
+
+priv fn ml_panel(multiline: bool) -> Panel {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = nav_host(mut reg, "emoji") else { assert false; return Panel.new() }
+    let panel: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    assert panel.push_view(host, "View", "Search", "", nav_list_screen([nav_item("emoji", "e1", "E1")]), multiline)
+    panel
+}
+
+test "shift enter inserts newline and opens editor enter inserts more" {
+    let s: Panel = ml_panel(true)
+    handle(mut s, .Edit("ab"))
+    assert s.launcher.query() == "ab"
+    assert s.query_mode() == .Bar
+    handle(mut s, .QueryEdit(.ShiftEnter))
+    assert s.launcher.query() == "ab\n"
+    assert s.query_mode() == .Editor
+    assert s.query_mask_caret == 3u64
+    handle(mut s, .QueryEdit(.Enter))
+    assert s.launcher.query() == "ab\n\n"
+    handle(mut s, .QueryEdit(.CmdEnter))
+    assert s.query_mode() == .Chip { source: .Edited }
+    let stats: (u64, u64) = chip_stats(s.launcher.query())
+    assert stats == (3u64, 4u64)
+}
+
+test "open editor toggles and escape cascades editor then pop" {
+    let s: Panel = ml_panel(true)
+    handle(mut s, .Edit("a\nb"))
+    assert s.query_mode() == .Chip { source: .Edited }
+    handle(mut s, .QueryEdit(.OpenEditor))
+    assert s.query_mode() == .Editor
+    handle(mut s, .Escape)
+    assert s.query_mode() == .Chip { source: .Edited }
+    assert s.depth() == 1u64
+    assert s.launcher.visible()
+    handle(mut s, .Escape)
+    assert s.depth() == 0u64
+}
+
+test "chip edit replaces and clear empties back to bar" {
+    let s: Panel = ml_panel(true)
+    handle(mut s, .Edit("a\nb"))
+    assert s.query_mode() == .Chip { source: .Edited }
+    handle(mut s, .QueryEdit(.ChipEdit("xy")))
+    assert s.launcher.query() == "xy"
+    assert s.query_mode() == .Bar
+    handle(mut s, .QueryEdit(.ChipEdit("zz")))
+    assert s.launcher.query() == "xy"
+    handle(mut s, .Edit("a\nb"))
+    assert s.query_mode() == .Chip { source: .Edited }
+    handle(mut s, .QueryEdit(.ChipClear))
+    assert s.launcher.query() == ""
+    assert s.query_mode() == .Bar
+}
+
+test "poll ticket applies once user edit invalidates it" {
+    let s: Panel = ml_panel(true)
+    let (fid, ticket): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid, ticket, .Some("a\nb"), .Clipboard)
+    assert s.launcher.query() == "a\nb"
+    assert s.query_mode() == .Chip { source: .Clipboard }
+    s.poll_query_editor(fid, ticket, .Some("zzz"), .Clipboard)
+    assert s.launcher.query() == "a\nb"
+    handle(mut s, .Edit("a\nbX"))
+    let (fid2, ticket2): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid2, ticket2, .Some("q"), .Clipboard)
+    assert s.launcher.query() == "q"
+    assert s.query_mode() == .Bar
+}
+
+test "poll after pop and repush rejects stale ticket" {
+    let s: Panel = ml_panel(true)
+    let (fid, ticket): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid, ticket, .Some("a\nb"), .Clipboard)
+    assert s.launcher.query() == "a\nb"
+    let back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+    assert back.is_some()
+    s.poll_query_editor(fid, ticket, .Some("stale"), .Clipboard)
+    assert s.launcher.query() == ""
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = nav_host(mut reg, "emoji") else { assert false; return }
+    assert s.push_view(host, "View", "Search", "", nav_list_screen([nav_item("emoji", "e1", "E1")]), true)
+    s.poll_query_editor(fid, ticket, .Some("stale"), .Clipboard)
+    assert s.launcher.query() == ""
+    let (fid2, ticket2): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid2, ticket2, .Some("new\nline"), .Clipboard)
+    assert s.launcher.query() == "new\nline"
+    assert s.query_mode() == .Chip { source: .Clipboard }
+}
+
+test "receive preserves chip query and mode across replies" {
+    let s: Panel = ml_panel(true)
+    let (fid, ticket): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid, ticket, .Some("a\nb"), .Clipboard)
+    handle(mut s, .Edit("a\nb!"))
+    receive(mut s, s.launcher.generation(), [nav_root_hit("x", "X")])
+    assert s.launcher.query() == "a\nb!"
+    assert s.query_mode() == .Chip { source: .Edited }
+}
+
+test "editor text is bounded only on multiline views" {
+    let s: Panel = ml_panel(true)
+    handle(mut s, .Edit("a\nb"))
+    let big = ""
+    for _i in 0..65537u64 {
+        big.push("x")
+    }
+    handle(mut s, .QueryEdit(.ChipEdit(big.clone())))
+    assert s.launcher.query() == "a\nb"
+    let plain: Panel = ml_panel(false)
+    let (fid, ticket): (u64, u64) = plain.query_editor_ticket()
+    plain.poll_query_editor(fid, ticket, .Some(big), .Clipboard)
+    assert plain.launcher.query().len() == 65537u64
+}
+
+test "root shift enter and open editor are no-ops editinput falls back to pending" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    handle(mut s, .QueryEdit(.ShiftEnter))
+    assert s.query_mode() == .Bar
+    assert s.launcher.query() == ""
+    handle(mut s, .QueryEdit(.OpenEditor))
+    assert s.query_mode() == .Bar
+    let item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("demo", "edit"),
+        "Edit",
+        sigil_core.launcher.Action.new("Edit", .Effect(.EditInput)),
+    )
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    hits.push(sigil_core.launcher.Hit.new(item))
+    receive(mut s, s.launcher.generation(), hits)
+    handle(mut s, .Accept)
+    assert s.query_mode() == .Bar
+    match s.pending_activation {
+        .Some(act) => assert act.run() == .Effect(.EditInput)
+        .None => assert false
+    }
+}
+
+test "secure multiline change inserts at scalar caret and stale plain change is rejected" {
+    let s: Panel = ml_panel(true)
+    s.set_streamer(true)
+    let fid: u64 = s.frames[0].id
+    handle(mut s, .Edit("caf\u{e9}"))
+    assert s.query_mask_caret == 4u64
+    handle(mut s, .QueryEdit(.ShiftEnter))
+    assert s.launcher.query() == "caf\u{e9}\n"
+    assert s.query_mode() == .Editor
+    let rev: u64 = s.query_rev
+    let select_mid: MaskChange = MaskChange { frame_id: fid, basis: .Some(rev), op: .Select, anchor: 2, caret: 2, text: "" }
+    handle(mut s, .QueryEdit(.Change(select_mid)))
+    assert s.query_mask_caret == 2u64
+    handle(mut s, .QueryEdit(.Enter))
+    assert s.launcher.query() == "ca\nf\u{e9}\n"
+    let plain: Panel = ml_panel(true)
+    let pfid: u64 = plain.frames[0].id
+    let direct: MaskChange = MaskChange { frame_id: pfid, basis: .Some(plain.query_rev - 1), op: .Type, anchor: 0, caret: 0, text: "x" }
+    handle(mut plain, .QueryEdit(.Change(direct)))
+    assert plain.launcher.query() == ""
+}
+
+test "protected frame chip edit applies actual query locally" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let s: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    assert s.push_view(clip, "History", "Search history", "", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), true)
+    assert s.frames[0].query_protected
+    let (fid, ticket): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid, ticket, .Some("a\nb"), .Clipboard)
+    assert s.query_mode() == .Chip { source: .Clipboard }
+    handle(mut s, .QueryEdit(.ChipEdit("secret\nx")))
+    assert s.launcher.query() == "secret\nx"
+    assert s.pending.is_none()
+    assert s.query_mode() == .Chip { source: .Pasted }
+}
+
+test "plain editor replaces backwards unicode selection and drops superseded clipboard" {
+    let s = ml_panel(true)
+    handle(mut s, .Edit("x🦀文y"))
+    let (fid, rev) = s.query_editor_ticket()
+    handle(mut s, .QueryEdit(.Change(MaskChange { frame_id: fid, basis: .Some(rev), op: .Select, anchor: 3, caret: 1 })))
+    handle(mut s, .QueryEdit(.ShiftEnter))
+    assert s.launcher.query() == "x\ny"
+    assert s.query_mask_anchor == 2
+    assert s.query_mask_caret == 2
+    s.poll_query_editor(fid, rev, .Some("stale"), .Clipboard)
+    handle(mut s, .QueryEdit(.Change(MaskChange { frame_id: fid, basis: .Some(rev), op: .Type, anchor: 2, caret: 2, text: "late" })))
+    assert s.launcher.query() == "x\ny"
+}
+
+test "opening a view with existing multiline content starts with a chip" {
+    let s = ml_panel(true)
+    let host = s.frames[0].host.clone()
+    assert s.push_view(host, "JSON", "", "a\nb", nav_list_screen([]), true)
+    assert s.query_mode() == .Chip { source: .Edited }
+}

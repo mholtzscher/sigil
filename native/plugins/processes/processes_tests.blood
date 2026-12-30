@@ -1,0 +1,124 @@
+namespace sigil_processes
+
+// Synthetic row tests: hand-built rows only, no process inspection.
+
+priv fn sample(pid: u32, name: str, executable: str, command: str, ports: Vec<u16>, memory: u64) -> Row {
+    Row { pid: pid, start: 99u64, name: name.clone(), executable: executable.clone(), command: command.clone(), ports: ports.clone(), memory: memory }
+}
+
+priv fn accessory_text(item: sigil_core.launcher.Item, index: u64) -> str {
+    match item.accessories[index].clone() {
+        .Text(s) => s
+        .Tag(s) => s
+    }
+}
+
+test "manifest is processes/Kill Process with process icon and no hotkey" {
+    let m: sigil_core.launcher.Manifest = manifest()
+    assert m.id == ID
+    assert m.id == "processes"
+    assert m.name == "Processes"
+    assert m.subscriptions.is_empty()
+    assert m.commands.len() == 1u64
+    let cmd: sigil_core.launcher.Command = m.commands[0u64].clone()
+    assert cmd.id == "kill"
+    assert cmd.title == "Kill Process"
+    assert cmd.keywords.is_empty()
+    assert cmd.icon == .Symbol("process")
+    assert cmd.default_hotkey == .None
+    let item: sigil_core.launcher.Item = m.command_item(cmd)
+    assert item.id == sigil_core.launcher.ItemRef.new("processes", "command/kill")
+    assert item.title == "Kill Process"
+    assert item.actions.primary().title == "Open"
+    assert item.actions.primary().run == .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "processes", command: "kill" }))
+}
+
+test "key is pid:start and label is name (pid)" {
+    let r: Row = sample(4242u32, "Widget", "/usr/bin/widget", "/usr/bin/widget --flag", [], 0u64)
+    assert r.key() == "4242:99"
+    assert r.label() == "Widget (4242)"
+}
+
+test "item shows executable without ports and colon ports with them" {
+    let plain: Row = sample(4242u32, "Widget", "/usr/bin/widget", "/usr/bin/widget --token hunter2", [], 2048u64)
+    let plain_item: sigil_core.launcher.Item = plain.item()
+    assert plain_item.id == sigil_core.launcher.ItemRef.new("processes", "4242:99")
+    assert plain_item.id.wire() == "processes/4242:99"
+    assert plain_item.title == "Widget"
+    assert plain_item.subtitle == .Some("/usr/bin/widget")
+    assert plain_item.icon == .Symbol("process")
+    assert plain_item.keywords.is_empty()
+    assert plain_item.accessories.len() == 2u64
+    assert plain_item.accessories[0u64] == .Tag("PID 4242")
+    let listening: Row = sample(4242u32, "Widget", "/usr/bin/widget", "/usr/bin/widget --token hunter2", [8080u16, 443u16], 2048u64)
+    let listening_item: sigil_core.launcher.Item = listening.item()
+    assert listening_item.subtitle == .Some(":8080, :443")
+    let single: Row = sample(4242u32, "Widget", "/usr/bin/widget", "widget", [80u16], 2048u64)
+    assert single.item().subtitle == .Some(":80")
+}
+
+test "memory accessory switches from KB to MB at one million bytes" {
+    let cases: Vec<(u64, str)> = [(0u64, "0 KB"), (999u64, "0 KB"), (2048u64, "2 KB"), (999999u64, "999 KB"), (1000000u64, "1 MB"), (1500000u64, "1 MB"), (2500000u64, "2 MB")]
+    for (memory, expected) in cases {
+        let r: Row = sample(7u32, "Widget", "/usr/bin/widget", "widget", [], memory)
+        let item: sigil_core.launcher.Item = r.item()
+        assert item.accessories[1u64] == .Text(expected.clone())
+        assert accessory_text(item, 1u64) == expected
+    }
+}
+
+test "item actions are Terminate, Force Kill cmd+enter, and Copy PID" {
+    let r: Row = sample(4242u32, "Widget", "/usr/bin/widget", "/usr/bin/widget --token hunter2", [], 2048u64)
+    let item: sigil_core.launcher.Item = r.item()
+    assert item.actions.len() == 3u64
+    let primary: sigil_core.launcher.Action = item.actions.primary()
+    assert primary.title == "Terminate Process"
+    assert primary.run == .Plugin("term:4242:99")
+    assert primary.shortcut == .None
+    let force: sigil_core.launcher.Action = item.actions.at(1u64).unwrap_or(primary.clone())
+    assert force.title == "Force Kill"
+    assert force.run == .Plugin("kill:4242:99")
+    assert force.shortcut == .Some("cmd+enter")
+    let copy: sigil_core.launcher.Action = item.actions.at(2u64).unwrap_or(primary.clone())
+    assert copy.title == "Copy PID"
+    assert copy.run == .Effect(.Copy(sigil_core.launcher.Clip.text("4242")))
+    assert copy.shortcut == .None
+    assert item.actions.at(3u64) == .None
+}
+
+test "raw command line stays out of the item" {
+    let command: str = "/usr/bin/widget --token hunter2"
+    let r: Row = sample(4242u32, "Widget", "/usr/bin/widget", command, [8080u16], 2048u64)
+    let item: sigil_core.launcher.Item = r.item()
+    assert !item.title.contains(command)
+    assert !item.title.contains("hunter2")
+    assert !item.id.key.contains("hunter2")
+    assert !item.id.wire().contains("hunter2")
+    match item.subtitle.clone() {
+        .Some(s) => assert !s.contains("hunter2"),
+        .None => assert false
+    }
+    for a in item.accessories.clone() {
+        match a {
+            .Text(s) => assert !s.contains("hunter2"),
+            .Tag(s) => assert !s.contains("hunter2")
+        }
+    }
+    assert r.command == command
+}
+
+test "row round trips through JSON with exact field names" {
+    let r: Row = sample(7u32, "Widget", "/usr/bin/widget", "widget --flag", [80u16, 443u16], 2048u64)
+    let text: str = std.json.encode(r.clone())
+    let decoded: Row = match try std.json.decode<Row>(text) {
+        .Ok(v) => v
+        .Err(_) => sample(0u32, "", "", "", [], 0u64)
+    }
+    assert decoded == r
+    let wire: str = "{\"pid\":7,\"start\":99,\"name\":\"Widget\",\"executable\":\"/usr/bin/widget\",\"command\":\"widget --flag\",\"ports\":[80,443],\"memory\":2048}"
+    let from_wire: Row = match try std.json.decode<Row>(wire) {
+        .Ok(v) => v
+        .Err(_) => sample(0u32, "", "", "", [], 0u64)
+    }
+    assert from_wire == r
+}

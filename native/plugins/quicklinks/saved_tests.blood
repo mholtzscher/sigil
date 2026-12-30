@@ -1,0 +1,141 @@
+namespace sigil_quicklinks
+
+// Saved store tests against the Rust links.json format in
+// plugins/quicklinks/src/lib.rs: pretty JSON, BTreeMap numeric
+// order, explicit nulls on encode, strict decode.
+
+priv fn must_decode(text: str) -> Saved {
+    match Saved.decode(text) {
+        .Some(s) => s
+        .None => Saved.new()
+    }
+}
+
+priv fn spec(name: str, url: str) -> LinkSpec {
+    LinkSpec { name: name.clone(), url: url.clone() }
+}
+
+test "new saved is empty and encodes pretty with no links" {
+    let s = Saved.new()
+    assert s.entries().is_empty()
+    assert s.get(1u64) == .None
+    assert s.encode() == "{\n  \"last_id\": 0,\n  \"links\": {}\n}"
+}
+
+test "decode sorts entries numerically and reads every link form" {
+    let s = must_decode("{\"links\":{\"10\":{\"url\":\"https://ten.test\",\"name\":\"Ten\",\"icon\":\"🔟\",\"keyword\":\"ten\"},\"2\":{\"name\":\"Two\",\"url\":\"https://two.test\"},\"1\":{\"name\":\"One\",\"url\":\"https://one.test\",\"keyword\":null,\"icon\":null}},\"last_id\":10}")
+    let rows = s.entries()
+    assert rows.len() == 3u64
+    assert rows[0u64].id == 1u64
+    assert rows[1u64].id == 2u64
+    assert rows[2u64].id == 10u64
+    assert rows[0u64].link == LinkSpec { name: "One", url: "https://one.test" }
+    assert rows[1u64].link == LinkSpec { name: "Two", url: "https://two.test" }
+    assert rows[2u64].link == LinkSpec { name: "Ten", url: "https://ten.test", keyword: .Some("ten"), icon: .Some("🔟") }
+    assert s.get(2u64) == .Some(LinkSpec { name: "Two", url: "https://two.test" })
+    assert s.get(99u64) == .None
+}
+
+test "encode is pretty, numeric order, explicit nulls, and round trips" {
+    let s = must_decode("{\"last_id\":10,\"links\":{\"10\":{\"name\":\"Ten\",\"url\":\"https://ten.test\",\"keyword\":\"ten\",\"icon\":null},\"2\":{\"name\":\"Two\",\"url\":\"https://two.test\"}}}")
+    let expected = "{\n  \"last_id\": 10,\n  \"links\": {\n    \"2\": {\n      \"name\": \"Two\",\n      \"url\": \"https://two.test\",\n      \"keyword\": null,\n      \"icon\": null\n    },\n    \"10\": {\n      \"name\": \"Ten\",\n      \"url\": \"https://ten.test\",\n      \"keyword\": \"ten\",\n      \"icon\": null\n    }\n  }\n}"
+    assert s.encode() == expected
+    assert must_decode(s.encode()).entries() == s.entries()
+}
+
+test "decode ignores unknown top level fields as Rust does" {
+    let s = must_decode("{\"last_id\":3,\"extra\":{\"deep\":[1,true,null]},\"links\":{\"3\":{\"name\":\"Three\",\"url\":\"https://three.test\"}}}")
+    assert s.get(3u64) == .Some(LinkSpec { name: "Three", url: "https://three.test" })
+}
+
+test "duplicate link id decodes last wins as Rust does" {
+    let s = must_decode("{\"last_id\":1,\"links\":{\"1\":{\"name\":\"First\",\"url\":\"https://first.test\"},\"1\":{\"name\":\"Second\",\"url\":\"https://second.test\"}}}")
+    assert s.entries().len() == 1u64
+    assert s.get(1u64) == .Some(LinkSpec { name: "Second", url: "https://second.test" })
+}
+
+test "put creates sequential ids and edits only existing ids" {
+    let s = Saved.new()
+    assert s.put(.None, spec("One", "https://one.test")) == .Ok(1u64)
+    assert s.put(.None, spec("Two", "https://two.test")) == .Ok(2u64)
+    assert s.put(.Some(1u64), spec("Uno", "https://uno.test")) == .Ok(1u64)
+    assert s.get(1u64) == .Some(LinkSpec { name: "Uno", url: "https://uno.test" })
+    assert s.entries().len() == 2u64
+    assert s.put(.Some(99u64), spec("Ghost", "https://ghost.test")) == .Err("Quicklink unavailable")
+    assert s.entries().len() == 2u64
+    assert s.get(99u64) == .None
+}
+
+test "put create uses max of last_id and highest id plus one" {
+    let lagging = must_decode("{\"last_id\":2,\"links\":{\"10\":{\"name\":\"Ten\",\"url\":\"https://ten.test\"}}}")
+    assert lagging.put(.None, spec("Next", "https://next.test")) == .Ok(11u64)
+    let ahead = must_decode("{\"last_id\":42,\"links\":{\"7\":{\"name\":\"Seven\",\"url\":\"https://seven.test\"}}}")
+    assert ahead.put(.None, spec("Next", "https://next.test")) == .Ok(43u64)
+    let zero = must_decode("{\"last_id\":0,\"links\":{\"0\":{\"name\":\"Zero\",\"url\":\"https://zero.test\"}}}")
+    assert zero.put(.None, spec("Next", "https://next.test")) == .Ok(1u64)
+}
+
+test "put create at u64 max fails without mutating" {
+    let at_max = must_decode("{\"last_id\":18446744073709551615,\"links\":{}}")
+    assert at_max.put(.None, spec("Next", "https://next.test")) == .Err("No quicklink IDs available")
+    assert at_max.entries().is_empty()
+    let keyed_max = must_decode("{\"last_id\":0,\"links\":{\"18446744073709551615\":{\"name\":\"Max\",\"url\":\"https://max.test\"}}}")
+    assert keyed_max.put(.None, spec("Next", "https://next.test")) == .Err("No quicklink IDs available")
+    assert keyed_max.entries().len() == 1u64
+    assert keyed_max.get(18446744073709551615u64) == .Some(LinkSpec { name: "Max", url: "https://max.test" })
+}
+
+test "remove deletes once, preserves last_id, and ids are not reused" {
+    let s = must_decode("{\"last_id\":10,\"links\":{\"10\":{\"name\":\"Ten\",\"url\":\"https://ten.test\"}}}")
+    assert s.remove(10u64)
+    assert !s.remove(10u64)
+    assert s.entries().is_empty()
+    assert s.encode() == "{\n  \"last_id\": 10,\n  \"links\": {}\n}"
+    assert s.put(.None, spec("Next", "https://next.test")) == .Ok(11u64)
+}
+
+test "decode rejects malformed documents whole" {
+    assert Saved.decode("").is_none()
+    assert Saved.decode("broken").is_none()
+    assert Saved.decode("[1,2]").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{}} garbage").is_none()
+    assert Saved.decode("{\"links\":{}}").is_none()
+    assert Saved.decode("{\"last_id\":1}").is_none()
+    assert Saved.decode("{\"last_id\":-1,\"links\":{}}").is_none()
+    assert Saved.decode("{\"last_id\":1.0,\"links\":{}}").is_none()
+    assert Saved.decode("{\"last_id\":\"1\",\"links\":{}}").is_none()
+    assert Saved.decode("{\"last_id\":null,\"links\":{}}").is_none()
+    assert Saved.decode("{\"last_id\":1,\"last_id\":2,\"links\":{}}").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":[]}").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":null}").is_none()
+}
+
+test "decode rejects malformed links whole" {
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"1\":\"x\"}}").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"1\":{\"url\":\"https://x.test\"}} }").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"1\":{\"name\":\"X\"}} }").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"1\":{\"name\":3,\"url\":\"https://x.test\"}} }").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"1\":{\"name\":\"X\",\"url\":\"u\",\"keyword\":3}} }").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"1\":{\"name\":\"X\",\"url\":\"u\",\"icon\":true}} }").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"1\":{\"name\":\"X\",\"url\":\"u\",\"extra\":1}} }").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"1\":{\"name\":\"X\",\"name\":\"Y\",\"url\":\"u\"}} }").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"01\":{\"name\":\"X\",\"url\":\"u\"}} }").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"+2\":{\"name\":\"X\",\"url\":\"u\"}} }").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"\":{\"name\":\"X\",\"url\":\"u\"}} }").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"1.5\":{\"name\":\"X\",\"url\":\"u\"}} }").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"18446744073709551616\":{\"name\":\"X\",\"url\":\"u\"}} }").is_none()
+}
+
+test "decode rejects unpaired surrogate escapes in values and keys" {
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"1\":{\"name\":\"\\uD800\",\"url\":\"u\"}}}").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"1\":{\"name\":\"X\",\"url\":\"\\uDC00\"}}}").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"1\":{\"name\":\"X\",\"url\":\"u\",\"keyword\":\"\\uD83D\"}}}").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"1\":{\"name\":\"X\",\"url\":\"u\",\"icon\":\"\\uD83D\\u0041\"}}}").is_none()
+    assert Saved.decode("{\"last_id\":1,\"links\":{\"1\":{\"name\":\"X\",\"url\":\"u\"}},\"extra\\uD800\":1}").is_none()
+    assert Saved.decode("{\"last_id\":1,\"extra\":\"\\uDC00\",\"links\":{}}").is_none()
+}
+
+test "decode accepts valid surrogate pairs and literal replacement chars" {
+    let s = must_decode("{\"last_id\":1,\"links\":{\"1\":{\"name\":\"\\uD83D\\uDE00\",\"url\":\"u\",\"keyword\":\"\\uFFFD\",\"icon\":\"�\"}}}")
+    assert s.get(1u64) == .Some(LinkSpec { name: "😀", url: "u", keyword: .Some("�"), icon: .Some("�") })
+}

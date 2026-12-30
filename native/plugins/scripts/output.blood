@@ -1,0 +1,252 @@
+namespace sigil_scripts
+
+// Pure output-state helpers for script runs, mirroring the
+// fullOutput Tail and the HUD/subtitle/metadata text built in
+// plugins/scripts/src/view.rs and lib.rs. Nothing here spawns a
+// process, reads a file, or sets a timer: the caller supplies
+// output chunks, statuses, and clock readings.
+
+// The last 256 KiB of combined stdout+stderr output, in chunk
+// order, exactly as the Rust Tail keeps them.
+pub const MAX_BYTES: u64 = 262144u64
+
+// Rust wakes the fullOutput view at most every 50 ms on append;
+// the caller wakes unconditionally when the run ends.
+pub const WAKE_INTERVAL_NS: u64 = 50000000u64
+
+// The script changed under the run; reported verbatim, never
+// wrapped as a generic failure.
+pub const CHANGED: str = "Script changed — run it again"
+
+priv const CWD_MISSING: str = "Working directory not found: "
+
+/// Bounded tail of combined output, Rust Tail parity: a ring of
+/// MAX_BYTES overwritten in place (each byte copied once, in one
+/// or two segments), so appends never shift the buffer. Bytes
+/// survive snapshots; only the dirty flag clears.
+pub struct Tail {
+    priv ring: std.bytes.Bytes
+    priv head: u64 = 0u64
+    priv len: u64 = 0u64
+    priv truncated: bool = false
+    priv dirty: bool = false
+    priv last_wake_ns: Option<u64> = .None
+}
+
+pub fn Tail.new() -> Tail {
+    Tail {
+        ring: std.bytes.Bytes.zeroed(MAX_BYTES)
+        head: 0u64
+        len: 0u64
+        truncated: false
+        dirty: false
+        last_wake_ns: .None
+    }
+}
+
+/// Append one chunk (stdout or stderr; order is the caller's to
+/// keep) and report whether the caller should wake the view now:
+/// the first append always wakes, later appends wake only once
+/// at least WAKE_INTERVAL_NS has elapsed on the caller-supplied
+/// monotonic clock. Appending an empty chunk still marks the
+/// tail dirty, as in Rust.
+pub fn Tail.append(mut t: Tail, chunk: [u8], now_ns: u64) -> bool {
+    let chunk_len: u64 = chunk.len()
+    let from: u64 = if chunk_len > MAX_BYTES { chunk_len - MAX_BYTES } else { 0u64 }
+    let kept: u64 = chunk_len - from
+    let total: u64 = t.len + kept
+    if total > MAX_BYTES || from > 0u64 {
+        let drop: u64 = total - MAX_BYTES
+        t.truncated = true
+        t.head = (t.head + drop) % MAX_BYTES
+        t.len -= drop
+    }
+    let write_at: u64 = (t.head + t.len) % MAX_BYTES
+    let first: u64 = if kept > MAX_BYTES - write_at { MAX_BYTES - write_at } else { kept }
+    if first > 0u64 {
+        t.ring.copy_from_slice(write_at, chunk, from, first)
+    }
+    if kept > first {
+        t.ring.copy_from_slice(0u64, chunk, from + first, kept - first)
+    }
+    t.len += kept
+    t.dirty = true
+    match t.last_wake_ns {
+        .None => {
+            t.last_wake_ns = .Some(now_ns)
+            true
+        }
+        .Some(last) => {
+            if now_ns.saturating_sub(last) >= WAKE_INTERVAL_NS {
+                t.last_wake_ns = .Some(now_ns)
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// The text to show for everything appended since the last
+/// snapshot, or None when nothing arrived. Lossy UTF-8 with the
+/// exact "…truncated\n" marker first once any bytes were dropped.
+pub fn Tail.snapshot(mut t: Tail) -> Option<str> {
+    if !t.dirty {
+        return .None
+    }
+    t.dirty = false
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.len)
+    if t.len > 0u64 {
+        let end: u64 = t.head + t.len
+        if end <= MAX_BYTES {
+            out.push_bytes(t.ring.view_range(t.head, end))
+        } else {
+            out.push_bytes(t.ring.view_range(t.head, MAX_BYTES))
+            out.push_bytes(t.ring.view_range(0u64, end - MAX_BYTES))
+        }
+    }
+    let body: str = std.text.from_utf8_lossy(out.view_of())
+    if t.truncated {
+        let text: str = "…truncated\n"
+        text.push(body)
+        .Some(text)
+    } else {
+        .Some(body)
+    }
+}
+
+/// The last line of text with non-whitespace content, trimmed,
+/// as the Rust HUD modes read stdout ("" when there is none).
+/// Trimming the whole text first drops trailing blank lines in
+/// one pass; what remains ends at the last content, so only the
+/// last line's start needs trimming.
+priv fn last_nonempty_line(text: str) -> str {
+    let end: u64 = trim_end(text, 0u64, text.len())
+    if end == 0u64 {
+        return ""
+    }
+    let start: u64 = 0u64
+    let at: u64 = end
+    while at > 0u64 {
+        at -= 1u64
+        if text.byte(at) == 10u8 {
+            start = at + 1u64
+            break
+        }
+    }
+    let line_start: u64 = trim_start(text, start)
+    if line_start >= end {
+        return ""
+    }
+    text[line_start..end].clone()
+}
+
+/// The failure text for a run status, mirroring Rust `failure`:
+/// None on exit 0, "Script failed: <code>" on a non-zero exit,
+/// the changed-script and missing-working-directory errors
+/// verbatim, and any other error wrapped the same way.
+pub fn failure(status: Result<i32, str>) -> Option<str> {
+    match status {
+        .Ok(0) => .None
+        .Ok(code) => .Some("Script failed: $code")
+        .Err(e) => {
+            if e == CHANGED || e.starts_with(CWD_MISSING) {
+                .Some(e.clone())
+            } else {
+                .Some("Script failed: $e")
+            }
+        }
+    }
+}
+
+/// The HUD effect for a silent/compact run, mirroring view.rs:
+/// exit 0 shows the last nonempty trimmed stdout line as a
+/// SensitiveHud (masked "Script finished"; nothing when empty);
+/// a nonzero exit masks its failure text as "Script failed
+/// (<code>)"; an error is a plain Hud with the failure text.
+/// Stdout is only read on exit 0.
+pub fn hud_effect(status: Result<i32, str>, stdout: [u8]) -> Option<sigil_core.launcher.Effect> {
+    match status {
+        .Ok(0) => {
+            let line: str = last_nonempty_line(std.text.from_utf8_lossy(stdout))
+            if line.is_empty() {
+                .None
+            } else {
+                .Some(.SensitiveHud { text: line, masked: "Script finished" })
+            }
+        }
+        .Ok(code) => .Some(.SensitiveHud {
+            text: "Script failed: $code"
+            masked: "Script failed ($code)"
+        })
+        .Err(_) => match failure(status) {
+            .Some(text) => .Some(.Hud(text))
+            .None => .None
+        }
+    }
+}
+
+/// The first output line an inline run collects, byte for byte
+/// the Rust rule: chunks append only while collected bytes do
+/// not yet end in '\n' and are under 8192 long (checked before
+/// each chunk, so one chunk can take the line past the cap, and
+/// a chunk's bytes past its first '\n' are dropped). Nothing
+/// after that first newline is ever collected.
+pub struct InlineLine {
+    priv bytes: Vec<u8> = []
+}
+
+pub fn InlineLine.new() -> InlineLine {
+    InlineLine { bytes: [] }
+}
+
+pub fn InlineLine.append(mut l: InlineLine, chunk: [u8]) {
+    if l.bytes.len() >= 8192u64 {
+        return
+    }
+    if l.bytes.len() > 0u64 && l.bytes[l.bytes.len() - 1u64] == 10u8 {
+        return
+    }
+    let found: u64 = std.bytes.find_byte(chunk, 0u64, chunk.len(), 10u8)
+    let end: u64 = if found < chunk.len() { found + 1u64 } else { found }
+    for i in 0..end {
+        l.bytes.push(chunk[i])
+    }
+}
+
+pub fn InlineLine.view_of(l: InlineLine) -> [u8] {
+    l.bytes.view_of()
+}
+
+/// The inline root-item subtitle for one run, mirroring lib.rs:
+/// the failure text when the run failed, otherwise the collected
+/// first line decoded lossily with trailing Unicode whitespace
+/// trimmed (leading whitespace survives). `line` is the bytes
+/// InlineLine collected, not the run's whole stdout.
+pub fn inline_subtitle(status: Result<i32, str>, line: [u8]) -> str {
+    match failure(status) {
+        .Some(text) => text
+        .None => {
+            let text: str = std.text.from_utf8_lossy(line)
+            let end: u64 = trim_end(text, 0u64, text.len())
+            text[0..end].clone()
+        }
+    }
+}
+
+/// The metadata a finished fullOutput run shows, exactly as
+/// view.rs builds it: "Exit code" is the numeric code, or the raw
+/// error text (changed/cwd errors read the same either way), and
+/// "Duration" is the elapsed nanoseconds truncated to whole
+/// milliseconds, as Rust Duration::as_millis does.
+pub fn finished_metadata(status: Result<i32, str>, duration_ns: u64) -> Vec<sigil_core.launcher.Metadata> {
+    let exit_value: str = match status {
+        .Ok(code) => "$code"
+        .Err(e) => e.clone()
+    }
+    let millis: u64 = duration_ns / 1000000u64
+    [
+        sigil_core.launcher.Metadata.new("Exit code", exit_value)
+        sigil_core.launcher.Metadata.new("Duration", "$millis ms")
+    ]
+}

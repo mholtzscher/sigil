@@ -1,0 +1,206 @@
+namespace sigil_message
+
+// Age SSH encryption over the Rust adapter in age/ (armor + ssh only;
+// no crypto in Blood). Byte slices in, caller buffers out: inputs are
+// borrowed, outputs are built in fresh buffers and wiped on failure.
+// No paths, Settings, network or UI live here; the caller supplies
+// key bytes and maps these errors to its own presentation.
+
+/// Plaintext cap (1 MiB), matching the native adapter.
+pub const MAX_PLAINTEXT_BYTES: u64 = 1048576u64
+/// Armored text cap (4 MiB), matching the native adapter.
+pub const MAX_ARMOR_BYTES: u64 = 4194304u64
+/// Public-key material cap (128 KiB), matching the native adapter.
+pub const MAX_PUBLIC_KEYS_BYTES: u64 = 131072u64
+/// Private-key bytes cap (256 KiB), matching the native adapter.
+pub const MAX_PRIVATE_KEY_BYTES: u64 = 262144u64
+/// Passphrase cap (1 MiB), matching the native adapter.
+pub const MAX_PASSPHRASE_BYTES: u64 = 1048576u64
+/// Recipient cap, matching the native adapter and the oracle crate.
+pub const MAX_KEYS: u64 = 100u64
+
+/// Why an operation failed, mirroring the Rust message crate's
+/// `DecryptError` exactly: the two passphrase outcomes stay distinct
+/// (absent vs attempted-and-wrong), everything else is a static
+/// message from the mapping table below.
+@derive(Eq)
+pub enum Error {
+    PassphraseRequired
+    WrongPassphrase
+    Failed(str)
+}
+
+/// The native adapter binding: exact `sigil_age_*` symbols from
+/// age/src/lib.rs. `mut len` receives the written length on code 0
+/// only; on any other code the output buffer is untouched (and is
+/// wiped by the wrappers below before it is dropped).
+pub shareable extern service Age {
+    fn canonicalize_public_key(key: [u8], mut out: [u8], mut len: u64) -> i32 = "sigil_age_canonicalize_public_key"
+    fn encrypt(keys: [u8], plaintext: [u8], mut out: [u8], mut len: u64) -> i32 = "sigil_age_encrypt"
+    fn preflight_armor(armor: [u8]) -> i32 = "sigil_age_preflight_armor"
+    fn verify_passphrase(key: [u8], passphrase: [u8]) -> i32 = "sigil_age_verify_passphrase"
+    fn decrypt(armor: [u8], key: [u8], has_passphrase: u32, passphrase: [u8], mut out: [u8], mut len: u64) -> i32 = "sigil_age_decrypt"
+}
+
+priv fn decrypt_error(code: i32) -> Error {
+    match code {
+        11i32 => .PassphraseRequired
+        12i32 => .WrongPassphrase
+        13i32 => .Failed("This SSH key doesn't match the encrypted text; choose the key it was encrypted to")
+        6i32 => .Failed("That doesn't look like age-encrypted text")
+        17i32 => .Failed("That encrypted text needs too much work to decrypt")
+        3i32 => .Failed("Decrypted text is larger than 1 MiB")
+        7i32 => .Failed("That file isn't a readable SSH private key")
+        9i32 => .Failed("That SSH key uses an old encrypted PEM format; convert it with ssh-keygen -o -p")
+        10i32 => .Failed("That SSH key's encryption isn't supported; save a new key with ssh-keygen")
+        8i32 => .Failed("That SSH key type isn't supported; use an RSA or Ed25519 key")
+        16i32 => .Failed("That SSH key isn't encrypted")
+        _ => .Failed("Couldn't decrypt that text; it may be corrupted")
+    }
+}
+
+priv fn public_key_error(code: i32) -> Error {
+    match code {
+        4i32 => .Failed("That SSH key type isn't supported; use an RSA or Ed25519 key")
+        _ => .Failed("That isn't a readable SSH public key")
+    }
+}
+// Validate UTF-8 while still owning the buffer, so a failure can wipe
+// it; on success the owned bytes move (no copy) into the returned string.
+priv fn bytes_to_text(move buf: Vec<u8>, move invalid: Error) -> Result<str, Error> {
+    match try std.bytes.validate_utf8(buf) {
+        .Ok(_) => {
+            let bytes = std.bytes.Bytes.from_vec(move buf)
+            match try std.bytes.Bytes.into_str(move bytes) {
+                .Ok(text) => .Ok(text)
+                .Err(_) => .Err(invalid)
+            }
+        }
+        .Err(_) => {
+            buf.zeroize()
+            .Err(invalid)
+        }
+    }
+}
+
+/// Canonical form of one supported (`ssh-rsa`/`ssh-ed25519`) public
+/// key: type and blob only, comment dropped. Fingerprinting and
+/// dedup stay with the caller.
+pub fn canonicalize_public_key(key: str) -> Result<str, Error> needs { Age } {
+    if key.len() > MAX_PUBLIC_KEYS_BYTES {
+        return .Err(.Failed("SSH public key is too large"))
+    }
+    let buf = Vec.filled<u8>(key.len(), 0u8)
+    let len: u64 = 0
+    let rc = Age.canonicalize_public_key(key, mut buf, mut len)
+    if rc != 0 || len > buf.len() {
+        buf.zeroize()
+        return .Err(public_key_error(rc))
+    }
+    buf.truncate(len)
+    bytes_to_text(move buf, .Failed("That isn't a readable SSH public key"))
+}
+
+/// Encrypt `plaintext` to every canonical key in `keys` (one
+/// supported key per line, no comments), returning armored text.
+/// Inputs are borrowed; the joined recipient bytes are the only
+/// intermediate copy and are not secret.
+pub fn encrypt(keys: [str], plaintext: str) -> Result<str, Error> needs { Age } {
+    if plaintext.len() > MAX_PLAINTEXT_BYTES {
+        return .Err(.Failed("Plaintext is larger than 1 MiB"))
+    }
+    if keys.is_empty() {
+        return .Err(.Failed("No SSH keys to encrypt to"))
+    }
+    if keys.len() > MAX_KEYS {
+        return .Err(.Failed("Too many SSH keys"))
+    }
+    let joined = std.bytes.Bytes.new()
+    for line in keys {
+        if line.trim().is_empty() || line.contains("\n") || line.contains("\r") {
+            return .Err(.Failed("That isn't a readable SSH public key"))
+        }
+        if !joined.is_empty() {
+            joined.push_byte(10u8)
+        }
+        joined.push_str(line)
+        if joined.len() > MAX_PUBLIC_KEYS_BYTES {
+            return .Err(.Failed("SSH public keys are too large"))
+        }
+    }
+    let buf = Vec.filled<u8>(MAX_ARMOR_BYTES, 0u8)
+    let len: u64 = 0
+    let rc = Age.encrypt(joined.view_of(), plaintext, mut buf, mut len)
+    if rc != 0 || len > buf.len() {
+        buf.zeroize()
+        return .Err(.Failed("Couldn't encrypt that text"))
+    }
+    buf.truncate(len)
+    bytes_to_text(move buf, .Failed("Couldn't encrypt that text"))
+}
+
+/// Parse an armor header now, before the caller reads any private
+/// key. Surrounding whitespace is trimmed by the native side.
+pub fn preflight(armor: str) -> Result<(), Error> needs { Age } {
+    if armor.len() > MAX_ARMOR_BYTES {
+        return .Err(.Failed("Encrypted text is too large"))
+    }
+    let rc = Age.preflight_armor(armor)
+    if rc == 0 {
+        .Ok(())
+    } else {
+        .Err(decrypt_error(rc))
+    }
+}
+
+/// Verify that a present `passphrase` unlocks the encrypted key in
+/// `key_bytes`, for an explicit Settings save only. Nothing is
+/// returned or stored; the passphrase is exposed only for the call.
+pub fn verify_passphrase(key_bytes: [u8], passphrase: std.Redacted<str>) -> Result<(), Error> needs { Age } {
+    if key_bytes.len() > MAX_PRIVATE_KEY_BYTES {
+        return .Err(.Failed("That SSH key file is too large"))
+    }
+    let pass: view str = std.Redacted.expose(passphrase)
+    if pass.len() > MAX_PASSPHRASE_BYTES {
+        return .Err(.Failed("Passphrase is too large"))
+    }
+    let rc = Age.verify_passphrase(key_bytes, pass)
+    if rc == 0 {
+        .Ok(())
+    } else {
+        .Err(decrypt_error(rc))
+    }
+}
+
+priv fn decrypt_with(armor: str, key_bytes: [u8], has_passphrase: u32, pass: view str) -> Result<str, Error> needs { Age } {
+    let buf = Vec.filled<u8>(MAX_PLAINTEXT_BYTES, 0u8)
+    let len: u64 = 0
+    let rc = Age.decrypt(armor, key_bytes, has_passphrase, pass, mut buf, mut len)
+    if rc != 0 || len > buf.len() {
+        buf.zeroize()
+        return .Err(decrypt_error(rc))
+    }
+    buf.truncate(len)
+    bytes_to_text(move buf, .Failed("Decrypted text isn't UTF-8 text"))
+}
+
+/// Decrypt `armor` with borrowed private-key bytes. `passphrase`:
+/// `.None` is absent (encrypted key -> `PassphraseRequired`);
+/// `.Some` is a present passphrase, empty included, and a wrong one
+/// is `WrongPassphrase`. Plaintext must be UTF-8 text.
+pub fn decrypt(armor: str, key_bytes: [u8], passphrase: Option<std.Redacted<str>>) -> Result<str, Error> needs { Age } {
+    if armor.len() > MAX_ARMOR_BYTES {
+        return .Err(.Failed("Encrypted text is too large"))
+    }
+    if key_bytes.len() > MAX_PRIVATE_KEY_BYTES {
+        return .Err(.Failed("That SSH key file is too large"))
+    }
+    if passphrase is .Some(pass) {
+        let pass: view str = std.Redacted.expose(pass)
+        if pass.len() > MAX_PASSPHRASE_BYTES {
+            return .Err(.Failed("Passphrase is too large"))
+        }
+        return decrypt_with(armor, key_bytes, 1u32, pass)
+    }
+    decrypt_with(armor, key_bytes, 0u32, "")
+}

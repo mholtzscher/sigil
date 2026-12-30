@@ -1,0 +1,144 @@
+namespace sigil_processes
+
+// Hand-built rows and live-check values only; no OS processes/signals.
+
+priv fn crow(pid: u32, start: u64, name: str, command: str) -> Row {
+    Row { pid: pid, start: start, name: name.clone(), executable: "/usr/bin/widget", command: command.clone(), ports: [], memory: 2048u64 }
+}
+
+priv fn cconfirm(pid: u32, start: u64, name: str, signal: Signal) -> Confirm {
+    Confirm { pid: pid, start: start, name: name.clone(), signal: signal }
+}
+
+priv fn sample_rows() -> Vec<Row> {
+    [crow(4242u32, 99u64, "Widget", "/usr/bin/widget --token hunter2"), crow(777u32, 12u64, "Other", "other --flag")]
+}
+
+test "confirmation matches term and kill payloads by exact Row.key" {
+    let rows: Vec<Row> = sample_rows()
+    match confirmation(rows.view_of(), "term:4242:99") {
+        .Ready(c) => {
+            assert c.pid == 4242u32
+            assert c.start == 99u64
+            assert c.name == "Widget"
+            assert c.signal == .Terminate
+            assert c.label() == "Widget (4242)"
+        }
+        .Invalid => assert false
+        .Missing => assert false
+    }
+    match confirmation(rows.view_of(), "kill:777:12") {
+        .Ready(c) => {
+            assert c.pid == 777u32
+            assert c.start == 12u64
+            assert c.name == "Other"
+            assert c.signal == .ForceKill
+        }
+        .Invalid => assert false
+        .Missing => assert false
+    }
+}
+
+test "confirmation keeps the full command line out of the confirm" {
+    let rows: Vec<Row> = sample_rows()
+    let result: Confirmation = confirmation(rows.view_of(), "kill:4242:99")
+    match result {
+        .Ready(c) => {
+            assert !c.label().contains("hunter2")
+            assert !c.title().contains("hunter2")
+            match c.screen() {
+                .Form(f) => assert !f.submit_title.contains("hunter2"),
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "malformed payloads are an invalid no-op" {
+    let rows: Vec<Row> = sample_rows()
+    for payload in ["", "term", "kill", "bogus:4242:99", "TERM:4242:99", ":4242:99", "term4242:99", "kill4242:99"] {
+        assert confirmation(rows.view_of(), payload) == .Invalid
+    }
+}
+
+test "well-formed payloads with no exact row are already exited" {
+    let rows: Vec<Row> = sample_rows()
+    for payload in ["term:9999:99", "kill:4242:100", "term:04242:99", "term:4242:99 ", "kill:garbage", "term:"] {
+        assert confirmation(rows.view_of(), payload) == .Missing
+    }
+    let empty: Vec<Row> = []
+    assert confirmation(empty.view_of(), "term:4242:99") == .Missing
+}
+
+test "title and screen are the zero-field Rust confirm form" {
+    let term: Confirm = cconfirm(4242u32, 99u64, "Widget", .Terminate)
+    assert term.title() == "Terminate Process"
+    match term.screen() {
+        .Form(f) => {
+            assert f.fields.is_empty()
+            assert f.submit_title == "Terminate Widget (4242)"
+        }
+        _ => assert false
+    }
+    let force: Confirm = cconfirm(4242u32, 99u64, "Widget", .ForceKill)
+    assert force.title() == "Force Kill"
+    match force.screen() {
+        .Form(f) => {
+            assert f.fields.is_empty()
+            assert f.submit_title == "Force Kill Widget (4242)"
+        }
+        _ => assert false
+    }
+}
+
+test "check_live accepts the exact pid and start" {
+    let c: Confirm = cconfirm(4242u32, 99u64, "Widget", .Terminate)
+    assert check_live(c, 1234u32, .Present(99u64)) == .Ok(())
+    let edge: Confirm = cconfirm(2147483647u32, 99u64, "Widget", .ForceKill)
+    assert check_live(edge, 1234u32, .Present(99u64)) == .Ok(())
+}
+
+test "check_live rejects self, zero, and pid above i32 max before the live result" {
+    let self_target: Confirm = cconfirm(1234u32, 99u64, "Widget", .Terminate)
+    assert check_live(self_target, 1234u32, .Present(99u64)) == .Err(.InvalidTarget)
+    assert check_live(self_target, 1234u32, .Denied) == .Err(.InvalidTarget)
+    let zero: Confirm = cconfirm(0u32, 99u64, "Widget", .Terminate)
+    assert check_live(zero, 1234u32, .Present(99u64)) == .Err(.InvalidTarget)
+    assert check_live(zero, 0u32, .Present(99u64)) == .Err(.InvalidTarget)
+    let wrapped: Confirm = cconfirm(2147483648u32, 99u64, "Widget", .ForceKill)
+    assert check_live(wrapped, 1234u32, .Present(99u64)) == .Err(.InvalidTarget)
+    let max_ping: Confirm = cconfirm(4294967295u32, 99u64, "Widget", .Terminate)
+    assert check_live(max_ping, 1234u32, .Missing) == .Err(.InvalidTarget)
+    assert TargetError.InvalidTarget.message(self_target) == "Invalid target"
+}
+
+test "check_live rejects pid reuse and propagates missing denied and failure" {
+    let c: Confirm = cconfirm(4242u32, 99u64, "Widget", .Terminate)
+    let reused: Result<(), TargetError> = check_live(c, 1234u32, .Present(100u64))
+    assert reused == .Err(.Reused)
+    match reused {
+        .Err(e) => assert e.message(c) == "PID 4242 was reused. No signal sent.",
+        .Ok(_) => assert false
+    }
+    assert check_live(c, 1234u32, .Missing) == .Err(.Missing)
+    assert TargetError.Missing.message(c) == "Widget (4242) already exited"
+    assert check_live(c, 1234u32, .Denied) == .Err(.Denied)
+    assert TargetError.Denied.message(c) == "Permission denied"
+    assert check_live(c, 1234u32, .Failed("lookup exploded")) == .Err(.Failed("lookup exploded"))
+    assert TargetError.Failed("lookup exploded").message(c) == "lookup exploded"
+}
+
+test "delayed feedback is one second and follows the Rust worker wording" {
+    assert FEEDBACK_DELAY_MS == 1000u64
+    let term: Confirm = cconfirm(4242u32, 99u64, "Widget", .Terminate)
+    let force: Confirm = cconfirm(4242u32, 99u64, "Widget", .ForceKill)
+    assert delayed_feedback(term, .Present(99u64)) == "Widget (4242) is still running. Try Force Kill."
+    assert delayed_feedback(force, .Present(99u64)) == "Widget (4242) is still running"
+    assert delayed_feedback(term, .Missing) == "Terminated Widget (4242)"
+    assert delayed_feedback(force, .Missing) == "Killed Widget (4242)"
+    assert delayed_feedback(term, .Present(100u64)) == "Terminated Widget (4242)"
+    assert delayed_feedback(force, .Present(100u64)) == "Killed Widget (4242)"
+    assert delayed_feedback(term, .Denied) == "Permission denied"
+    assert delayed_feedback(force, .Failed("lookup exploded")) == "lookup exploded"
+}

@@ -1,0 +1,408 @@
+namespace sigil_clipboard
+
+// Synthetic tests over snapshot/screen/resolve: Rune titles,
+// temporary/saved separation, filtering, the 200 cap after
+// filtering, icons, fixed sensitive labels, injected-clock ages,
+// and verb-only action payloads resolved by selected row key.
+
+priv fn rep_str(s: str, n: u64) -> str {
+    let out = ""
+    for i in 0..n {
+        out.push(s)
+    }
+    out
+}
+
+priv fn make_entry(id: str, hash: str, kind: EntryKind, move clip: sigil_core.launcher.Clip, search: str, used: i64) -> Entry {
+    Entry {
+        id: id.clone()
+        hash: hash.clone()
+        kind: kind
+        clip: clip
+        deferred: false
+        text_len: 0u64
+        text_truncated: false
+        armored: false
+        search: search.clone()
+        path: .None
+        thumbnail_path: .None
+        thumbnail: .None
+        image_size: 0u64
+        width: .None
+        height: .None
+        used: used
+    }
+}
+
+priv fn text_entry(id: str, search: str, used: i64) -> Entry {
+    make_entry(id, "texthash", .Text, sigil_core.launcher.Clip.text(id), search, used)
+}
+
+priv fn temp_one(move e: Entry) -> Vec<HistoryRow> {
+    snapshot([move e], [])
+}
+
+priv fn saved_one(move e: Entry) -> Vec<HistoryRow> {
+    snapshot([], [move e])
+}
+
+priv fn item_one(rows: Vec<HistoryRow>, now: i64) -> sigil_core.launcher.Item {
+    HistoryRow.item(rows[0u64], now)
+}
+
+priv fn sections_of(move s: sigil_core.launcher.Screen) -> Vec<sigil_core.launcher.Section> {
+    match move s {
+        .List { sections } => sections
+        .Grid { .. } => []
+        .Detail(_) => []
+        .Form(_) => []
+    }
+}
+
+priv fn total_items(sections: Vec<sigil_core.launcher.Section>) -> u64 {
+    let n: u64 = 0
+    for s in sections.view_of() {
+        n += s.items.len()
+    }
+    n
+}
+
+priv fn action_title(item: sigil_core.launcher.Item, index: u64) -> str {
+    match item.actions.at(index) {
+        .Some(a) => a.title.clone(),
+        .None => ""
+    }
+}
+
+priv fn action_shortcut(item: sigil_core.launcher.Item, index: u64) -> str {
+    match item.actions.at(index) {
+        .Some(a) => match a.shortcut {
+            .Some(s) => s.clone(),
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn action_payload(item: sigil_core.launcher.Item, index: u64) -> str {
+    match item.actions.at(index) {
+        .Some(a) => {
+            let run: sigil_core.launcher.Run = a.run.clone()
+            match move run {
+                .Plugin(p) => p,
+                .Effect(_) => "effect"
+            }
+        }
+        .None => ""
+    }
+}
+
+test "row titles mirror Rune by kind" {
+    let e = make_entry("1", "h1", .Text, sigil_core.launcher.Clip.text("  Hello  \nSecond line"), "hello", 10i64)
+    assert item_one(saved_one(move e), 10i64).title == "Hello"
+    let e = make_entry("2", "h2", .Text, sigil_core.launcher.Clip.text(rep_str("a", 100u64)), "a", 10i64)
+    assert item_one(saved_one(move e), 10i64).title.len() == 80u64
+    let e = make_entry("3", "h3", .Text, sigil_core.launcher.Clip.text("abc   \nxyz"), "abc", 10i64)
+    assert item_one(saved_one(move e), 10i64).title == "abc"
+    let clip = sigil_core.launcher.Clip { text: .Some("ignored"), url: .Some("https://a.test/x") }
+    let e = make_entry("4", "h4", .Url, clip, "https", 10i64)
+    assert item_one(saved_one(move e), 10i64).title == "https://a.test/x"
+    let clip = sigil_core.launcher.Clip { files: ["/a/one", "/b/Two"] }
+    let e = make_entry("5", "h5", .Files, clip, "one", 10i64)
+    assert item_one(saved_one(move e), 10i64).title == "one, Two"
+    let clip = sigil_core.launcher.Clip { files: ["/"] }
+    let e = make_entry("6", "h6", .Files, clip, "root", 10i64)
+    assert item_one(saved_one(move e), 10i64).title == "/"
+    let e = make_entry("7", "h7", .Image, sigil_core.launcher.Clip.text("caption"), "", 10i64)
+    e.width = .Some(128u32)
+    e.height = .Some(42u32)
+    assert item_one(saved_one(move e), 10i64).title == "Image (128x42)"
+    let e = make_entry("8", "h8", .Image, sigil_core.launcher.Clip.text("caption text"), "", 10i64)
+    assert item_one(temp_one(move e), 10i64).title == "caption text"
+}
+
+test "temporary row drops html and original png and bounds text and search" {
+    let clip = sigil_core.launcher.Clip {
+        text: .Some(rep_str("b", 500u64))
+        html: .Some("<p>html-secret</p>")
+    }
+    let e = make_entry("i7", "h7", .Text, clip, rep_str("a", 5000u64), 20i64)
+    let rows: Vec<HistoryRow> = temp_one(move e)
+    let item = HistoryRow.item(rows[0u64], 20i64)
+    assert item.title.len() == 80u64
+    assert !item.title.contains("html-secret")
+    assert !action_payload(item, 0u64).contains("html-secret")
+    assert !action_payload(item, 0u64).contains("bbb")
+    match item.accessories[0u64] {
+        .Tag(t) => assert t == "Incognito",
+        .Text(_) => assert(false)
+    }
+    assert total_items(sections_of(screen(rows.view_of(), rep_str("a", 4096u64), 20i64))) == 1u64
+    assert total_items(sections_of(screen(rows.view_of(), rep_str("a", 4097u64), 20i64))) == 0u64
+    let clip = sigil_core.launcher.Clip { image_png: .Some(Vec.filled(100u64, 9u8)) }
+    let e = make_entry("i8", "0000000000000001tail", .Image, clip, "", 20i64)
+    e.thumbnail = .Some([1u8, 2u8, 3u8])
+    let item = item_one(temp_one(move e), 20i64)
+    match item.icon {
+        .Image(.Bytes { id, data }) => {
+            assert id == 18446744073709551614u64
+            assert data.len() == 3u64
+            assert std.bytes.eq(data.view_of(), [1u8, 2u8, 3u8])
+        }
+        _ => assert(false)
+    }
+}
+
+test "filtering is case-insensitive substring and images match image substrings" {
+    let temporary: Vec<Entry> = [make_entry("i2", "imghash", .Image, sigil_core.launcher.Clip { image_png: .Some([1u8]) }, "", 10i64)]
+    let saved: Vec<Entry> = []
+    saved.push(text_entry("1", "hello\nsecond", 10i64))
+    let clip = sigil_core.launcher.Clip { url: .Some("https://a.test") }
+    saved.push(make_entry("3", "urlhash", .Url, clip, "https://a.test", 10i64))
+    let rows: Vec<HistoryRow> = snapshot(temporary.view_of(), saved.view_of())
+    assert total_items(sections_of(screen(rows.view_of(), "SECOND", 10i64))) == 1u64
+    assert total_items(sections_of(screen(rows.view_of(), "ell", 10i64))) == 1u64
+    assert total_items(sections_of(screen(rows.view_of(), "imag", 10i64))) == 1u64
+    assert total_items(sections_of(screen(rows.view_of(), "imagex", 10i64))) == 0u64
+    assert total_items(sections_of(screen(rows.view_of(), "TEST", 10i64))) == 1u64
+    let sections = sections_of(screen(rows.view_of(), "imag", 10i64))
+    assert sections.len() == 2u64
+    assert sections[0u64].items.len() == 1u64
+    assert total_items(sections_of(screen(rows.view_of(), "", 10i64))) == 3u64
+}
+
+test "cap applies after filtering with temporary first and stops at 200" {
+    let temporary: Vec<Entry> = []
+    for i in 0..100u64 {
+        temporary.push(make_entry("i${i}", "h${i}", .Text, sigil_core.launcher.Clip.text("temp${i}"), "hit", 10i64))
+    }
+    let saved: Vec<Entry> = []
+    for i in 0..100u64 {
+        saved.push(make_entry("${1000 + i}", "h${i}", .Text, sigil_core.launcher.Clip.text("skip${i}"), "nomatch", 10i64))
+    }
+    for i in 0..150u64 {
+        saved.push(make_entry("${2000 + i}", "h${i}", .Text, sigil_core.launcher.Clip.text("t${i}"), "hit", 10i64))
+    }
+    let rows: Vec<HistoryRow> = snapshot(temporary.view_of(), saved.view_of())
+    assert rows.len() == 350u64
+    assert HistoryRow.identity(rows[0u64]).id == "i0"
+    assert HistoryRow.identity(rows[100u64]).id == "1000"
+    let sections = sections_of(screen(rows.view_of(), "hit", 10i64))
+    assert sections.len() == 2u64
+    assert sections[0u64].items.len() == 100u64
+    assert sections[1u64].items.len() == 100u64
+    assert sections[1u64].items[0u64].title == "t0"
+    let sections = sections_of(screen(rows.view_of(), "", 10i64))
+    assert total_items(sections) == 200u64
+    assert sections[0u64].items.len() == 100u64
+    assert sections[1u64].items.len() == 100u64
+    assert sections[1u64].items[0u64].title == "skip0"
+}
+
+test "separation comes from the arrays, even for the same hash in both" {
+    let temporary: Vec<Entry> = [make_entry("77", "samehash", .Text, sigil_core.launcher.Clip.text("temp-title"), "x", 10i64)]
+    let saved: Vec<Entry> = [make_entry("1", "samehash", .Text, sigil_core.launcher.Clip.text("saved-title"), "x", 10i64)]
+    let rows: Vec<HistoryRow> = snapshot(temporary.view_of(), saved.view_of())
+    assert rows.len() == 2u64
+    let first: HistoryRef = HistoryRow.identity(rows[0u64])
+    assert first.id == "77"
+    assert first.hash == "samehash"
+    let second: HistoryRef = HistoryRow.identity(rows[1u64])
+    assert second.id == "1"
+    assert second.hash == "samehash"
+    match HistoryRef.resolve(rows.view_of(), "77") {
+        .Some(r) => assert r.id == "77" && r.hash == "samehash",
+        .None => assert(false)
+    }
+    match HistoryRef.resolve(rows.view_of(), "1") {
+        .Some(r) => assert r.id == "1" && r.hash == "samehash",
+        .None => assert(false)
+    }
+    match HistoryRef.resolve(rows.view_of(), "7") {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match HistoryRef.resolve(rows.view_of(), "") {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    let sections = sections_of(screen(rows.view_of(), "", 10i64))
+    assert sections.len() == 2u64
+    match sections[0u64].title {
+        .Some(t) => assert t == "Incognito",
+        .None => assert(false)
+    }
+    assert sections[0u64].items[0u64].title == "temp-title"
+    assert sections[0u64].items[0u64].id.key == "77"
+    match sections[0u64].items[0u64].accessories[0u64] {
+        .Tag(t) => assert t == "Incognito",
+        .Text(_) => assert(false)
+    }
+    assert sections[1u64].items[0u64].title == "saved-title"
+    let sections = sections_of(screen(rows.view_of(), "zzz", 10i64))
+    assert sections.len() == 1u64
+    assert sections[0u64].items.len() == 0u64
+    let saved_only: Vec<HistoryRow> = saved_one(text_entry("1", "x", 10i64))
+    let sections = sections_of(screen(saved_only.view_of(), "", 10i64))
+    assert sections.len() == 1u64
+    match sections[0u64].title {
+        .Some(t) => assert t == "History",
+        .None => assert(false)
+    }
+    let empty: Vec<HistoryRow> = snapshot([], [])
+    let sections = sections_of(screen(empty.view_of(), "", 10i64))
+    assert sections.len() == 1u64
+    assert sections[0u64].items.len() == 0u64
+}
+
+test "sensitive labels are fixed stand-ins and ages use the injected clock" {
+    let item = item_one(saved_one(text_entry("1", "x", 1000i64)), 1000i64)
+    match item.sensitive {
+        .Some(s) => assert s == "Text",
+        .None => assert(false)
+    }
+    let e = make_entry("2", "h", .Image, sigil_core.launcher.Clip { image_png: .Some([1u8]) }, "", 1000i64)
+    let item = item_one(saved_one(move e), 1000i64)
+    match item.sensitive {
+        .Some(s) => assert s == "Image",
+        .None => assert(false)
+    }
+    let clip = sigil_core.launcher.Clip { files: ["/a/one"] }
+    let e = make_entry("3", "h", .Files, clip, "one", 1000i64)
+    let item = item_one(saved_one(move e), 1000i64)
+    match item.sensitive {
+        .Some(s) => assert s == "Files",
+        .None => assert(false)
+    }
+    let clip = sigil_core.launcher.Clip { url: .Some("https://a.test") }
+    let e = make_entry("4", "h", .Url, clip, "https", 1000i64)
+    let item = item_one(saved_one(move e), 1000i64)
+    match item.sensitive {
+        .Some(s) => assert s == "Link",
+        .None => assert(false)
+    }
+    let rows: Vec<HistoryRow> = saved_one(text_entry("1", "x", 1000i64))
+    let ages: Vec<(i64, str)> = [
+        (1000i64, "Just now"),
+        (1059i64, "Just now"),
+        (1060i64, "1m ago"),
+        (4599i64, "59m ago"),
+        (4600i64, "1h ago"),
+        (87399i64, "23h ago"),
+        (87400i64, "1d ago"),
+        (900i64, "Just now")
+    ]
+    for (now, expected) in ages.view_of() {
+        let item = HistoryRow.item(rows[0u64], now)
+        match item.subtitle {
+            .Some(s) => assert s == expected,
+            .None => assert(false)
+        }
+    }
+}
+
+test "actions mirror Rune titles and shortcuts with verb-only payloads" {
+    let rows: Vec<HistoryRow> = saved_one(make_entry("42", "abc123", .Text, sigil_core.launcher.Clip.text("hello"), "hello", 10i64))
+    let item = HistoryRow.item(rows[0u64], 10i64)
+    assert item.id.plugin == "clipboard"
+    assert item.id.key == "42"
+    assert item.actions.len() == 5u64
+    assert action_title(item, 0u64) == "Paste"
+    assert action_shortcut(item, 0u64) == ""
+    assert action_payload(item, 0u64) == "paste"
+    assert action_title(item, 1u64) == "Copy"
+    assert action_shortcut(item, 1u64) == "cmd+enter"
+    assert action_payload(item, 1u64) == "copy"
+    assert action_title(item, 2u64) == "Encrypt for GitHub User\u{2026}"
+    assert action_shortcut(item, 2u64) == "cmd+e"
+    assert action_payload(item, 2u64) == "message"
+    assert action_title(item, 3u64) == "Delete"
+    assert action_shortcut(item, 3u64) == "ctrl+x"
+    assert action_payload(item, 3u64) == "delete"
+    assert action_title(item, 4u64) == "Delete All History"
+    assert action_shortcut(item, 4u64) == "ctrl+shift+x"
+    assert action_payload(item, 4u64) == "delete-all"
+    match HistoryRef.resolve(rows.view_of(), item.id.key) {
+        .Some(r) => assert r.id == "42" && r.hash == "abc123",
+        .None => assert(false)
+    }
+    let e = make_entry("9", "h9", .Text, sigil_core.launcher.Clip.text("armor-body"), "armor", 10i64)
+    e.armored = true
+    let item = item_one(saved_one(move e), 10i64)
+    assert action_title(item, 2u64) == "Decrypt Message"
+    assert action_payload(item, 2u64) == "message"
+    let e = make_entry("8", "h8", .Image, sigil_core.launcher.Clip { image_png: .Some([1u8]) }, "", 10i64)
+    let item = item_one(saved_one(move e), 10i64)
+    assert item.actions.len() == 4u64
+    assert action_title(item, 2u64) == "Delete"
+    let e = make_entry("7", "h7", .Text, sigil_core.launcher.Clip.text(""), "", 10i64)
+    let item = item_one(saved_one(move e), 10i64)
+    assert item.actions.len() == 4u64
+    let clip = sigil_core.launcher.Clip { url: .Some("https://a.test") }
+    let e = make_entry("6", "h6", .Url, clip, "https", 10i64)
+    let item = item_one(saved_one(move e), 10i64)
+    assert item.actions.len() == 5u64
+    assert action_title(item, 2u64) == "Encrypt for GitHub User\u{2026}"
+}
+
+test "icons use saved paths, temporary thumbnails, and kind symbols" {
+    let e = make_entry("1", "h1", .Image, sigil_core.launcher.Clip { image_png: .Some([9u8]) }, "", 10i64)
+    e.path = .Some("/data/images/h.png")
+    e.thumbnail_path = .Some("/data/thumbnails/h.png")
+    let item = item_one(saved_one(move e), 10i64)
+    match item.icon {
+        .Image(.File(p)) => assert p == "/data/thumbnails/h.png",
+        _ => assert(false)
+    }
+    let e = make_entry("2", "h2", .Image, sigil_core.launcher.Clip { image_png: .Some([9u8]) }, "", 10i64)
+    e.path = .Some("/data/images/h.png")
+    let item = item_one(saved_one(move e), 10i64)
+    match item.icon {
+        .Image(.File(p)) => assert p == "/data/images/h.png",
+        _ => assert(false)
+    }
+    let e = make_entry("i3", "not-hex-at-all!!", .Image, sigil_core.launcher.Clip { image_png: .Some([9u8]) }, "", 10i64)
+    e.thumbnail = .Some([7u8, 8u8])
+    let item = item_one(temp_one(move e), 10i64)
+    match item.icon {
+        .Symbol(s) => assert s == "clipboard",
+        _ => assert(false)
+    }
+    let clip = sigil_core.launcher.Clip { url: .Some("https://a.test") }
+    let e = make_entry("4", "h4", .Url, clip, "https", 10i64)
+    let item = item_one(saved_one(move e), 10i64)
+    match item.icon {
+        .Symbol(s) => assert s == "link",
+        _ => assert(false)
+    }
+    let item = item_one(saved_one(text_entry("5", "x", 10i64)), 10i64)
+    match item.icon {
+        .Symbol(s) => assert s == "clipboard",
+        _ => assert(false)
+    }
+}
+
+test "accessories are the incognito tag then the source app" {
+    let clip = sigil_core.launcher.Clip { text: .Some("hello"), source_app: .Some("writer") }
+    let e = make_entry("i1", "h1", .Text, clip, "hello", 10i64)
+    let item = item_one(temp_one(move e), 10i64)
+    assert item.accessories.len() == 2u64
+    match item.accessories[0u64] {
+        .Tag(t) => assert t == "Incognito",
+        .Text(_) => assert(false)
+    }
+    match item.accessories[1u64] {
+        .Text(t) => assert t == "writer",
+        .Tag(_) => assert(false)
+    }
+    let clip = sigil_core.launcher.Clip { text: .Some("hello"), source_app: .Some("writer") }
+    let e = make_entry("1", "h1", .Text, clip, "hello", 10i64)
+    let item = item_one(saved_one(move e), 10i64)
+    assert item.accessories.len() == 1u64
+    match item.accessories[0u64] {
+        .Text(t) => assert t == "writer",
+        .Tag(_) => assert(false)
+    }
+    let item = item_one(saved_one(text_entry("1", "x", 10i64)), 10i64)
+    assert item.accessories.len() == 0u64
+}

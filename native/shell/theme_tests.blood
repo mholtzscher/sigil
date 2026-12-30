@@ -1,0 +1,335 @@
+namespace sigil
+
+// Contract checks for the theme catalogue: exact slugs, representative
+// palette/surface values, and the Rust catalogue's contrast minimums
+// (text 4.5:1 on its paint, functional indicators 3:1) across all themes.
+// The upcoming Rust property will compare every value against styles.rs.
+
+priv fn luminance(rgb: u64) -> f64 {
+    let r: f64 = ((rgb >> 16) & 0xff).to_f64() / 255.0
+    let g: f64 = ((rgb >> 8) & 0xff).to_f64() / 255.0
+    let b: f64 = (rgb & 0xff).to_f64() / 255.0
+    let rl: f64 = if r <= 0.03928 { r / 12.92 } else { std.f64.pow((r + 0.055) / 1.055, 2.4) }
+    let gl: f64 = if g <= 0.03928 { g / 12.92 } else { std.f64.pow((g + 0.055) / 1.055, 2.4) }
+    let bl: f64 = if b <= 0.03928 { b / 12.92 } else { std.f64.pow((b + 0.055) / 1.055, 2.4) }
+    0.2126 * rl + 0.7152 * gl + 0.0722 * bl
+}
+
+priv fn contrast(a: u64, b: u64) -> f64 {
+    let la: f64 = luminance(a)
+    let lb: f64 = luminance(b)
+    let hi: f64 = if la > lb { la } else { lb }
+    let lo: f64 = if la > lb { lb } else { la }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+priv fn blend_channel(fg: u32, bg: u32, alpha: f64, shift: u64) -> u64 {
+    let f: f64 = ((fg.to_u64() >> shift) & 0xff).to_f64()
+    let b: f64 = ((bg.to_u64() >> shift) & 0xff).to_f64()
+    (f * alpha + b * (1.0 - alpha)).round().to_u64()
+}
+
+/// `fg` painted at `alpha` over `bg` (white hover wash, attention sweep
+/// and badge fill, as in the Rust checker).
+priv fn blend(fg: u32, bg: u32, alpha: f64) -> u64 {
+    (blend_channel(fg, bg, alpha, 16) << 16) | (blend_channel(fg, bg, alpha, 8) << 8) | blend_channel(fg, bg, alpha, 0)
+}
+
+priv fn check(fg: u32, bg: u32, min: f64) {
+    assert contrast(fg.to_u64(), bg.to_u64()) >= min
+}
+
+priv fn check_blended(fg: u32, bg: u64, min: f64) {
+    assert contrast(fg.to_u64(), bg) >= min
+}
+
+/// AA check on one actually painted pair. On failure the theme, surface
+/// role, layer and foreground role are printed before the assert, so a
+/// regression names the exact pair that dropped below 4.5:1.
+priv fn check_named(theme: str, role: str, layer: str, fg_role: str, fg: u32, bg: u64) {
+    let ratio: f64 = contrast(fg.to_u64(), bg)
+    if ratio < 4.5 {
+        dbg(theme.clone())
+        dbg(role.clone())
+        dbg(layer.clone())
+        dbg(fg_role.clone())
+        dbg(fg)
+        dbg(bg)
+        dbg(ratio)
+        assert false
+    }
+}
+
+/// Stops Rune actually paints for one surface paint: gradient stops in
+/// order, one flat colour, or empty for Preserve/Transparent (the
+/// backing shows through, as in Rune's `painted`).
+priv fn painted_stops(c: Palette, paint: Paint) -> Vec<u32> {
+    match paint {
+        .Window => [c.window]
+        .Header => [c.header]
+        .Selection => [c.selection]
+        .Surface => [c.surface]
+        .Solid(rgb) => [rgb]
+        .Linear2(_, stops) => [stops[0u64], stops[1u64]]
+        .Linear3(_, stops) => [stops[0u64], stops[1u64], stops[2u64]]
+        .Preserve => []
+        .Transparent => []
+    }
+}
+
+priv fn resolve_stops(c: Palette, paint: Paint, backing: Vec<u32>) -> Vec<u32> {
+    let stops: Vec<u32> = painted_stops(c, paint)
+    if stops.is_empty() { backing.clone() } else { stops }
+}
+
+test "slugs encode and decode exactly, unknown slugs stay unknown" {
+    assert ThemeId.decode("cut-glass") == .Some(.CutGlass)
+    assert ThemeId.decode("sigils") == .Some(.Sigils)
+    assert ThemeId.decode("miniatures") == .Some(.Miniatures)
+    assert ThemeId.decode("graphite") == .Some(.Graphite)
+    assert ThemeId.decode("occult") == .Some(.Occult)
+    assert ThemeId.decode("industrial") == .Some(.Industrial)
+    assert ThemeId.decode("risograph") == .Some(.Risograph)
+    assert ThemeId.decode("swiss") == .Some(.Swiss)
+    assert ThemeId.decode("mon") == .Some(.Mon)
+    assert ThemeId.decode("astral") == .Some(.Astral)
+    assert ThemeId.decode("origami") == .Some(.Origami)
+    assert ThemeId.decode("arcane") == .Some(.Arcane)
+    assert ThemeId.decode("classic") == .Some(.Classic)
+    assert ThemeId.CutGlass.slug() == "cut-glass"
+    assert ThemeId.Occult.slug() == "occult"
+    assert ThemeId.Swiss.slug() == "swiss"
+    assert ThemeId.Mon.slug() == "mon"
+    assert ThemeId.Arcane.slug() == "arcane"
+    assert ThemeId.Classic.slug() == "classic"
+    assert ThemeId.decode("") == .None
+    assert ThemeId.decode("Arcane") == .None
+    assert ThemeId.decode("cut_glass") == .None
+    assert ThemeId.decode("arcane-minimalism") == .None
+}
+
+test "catalogue lists all thirteen themes and defaults to Arcane" {
+    assert ThemeId.all().len() == 13
+    assert ThemeId.default() == .Arcane
+    assert ThemeId.default().slug() == "arcane"
+    assert ThemeId.default().theme().name == "Arcane Minimalism"
+    assert ThemeId.Occult.theme().name == "Occult Geometry"
+    assert ThemeId.Swiss.theme().name == "Swiss Modernist"
+    assert ThemeId.Mon.theme().name == "Japanese Mon"
+    assert ThemeId.CutGlass.theme().slug == "cut-glass"
+}
+
+test "representative palettes, radii and surfaces match the Rust catalogue" {
+    let arcane = ThemeId.Arcane.theme()
+    assert arcane.colors.window == 0x16131d
+    assert arcane.colors.accent == 0xffc05a
+    assert arcane.colors.on_accent == 0x211503
+    assert arcane.colors.selection == 0x392d43
+    assert arcane.colors.text_strong == 0xf8f3ec
+    assert arcane.colors.error_surface == 0x2a1922
+    assert arcane.colors.attention_important == 0xffc05a
+    assert arcane.window_radius == 16.0
+    assert arcane.row_radius == 9.0
+    assert arcane.key_radius == 7.0
+    match arcane.surfaces.selection {
+        .Linear2(angle, stops) => {
+            assert angle == DIAGONAL
+            assert stops[0] == 0x392d43
+            assert stops[1] == 0x2c2438
+        }
+        _ => {
+            assert false
+        }
+    }
+    let cut = ThemeId.CutGlass.theme()
+    assert cut.colors.window == 0x101621
+    assert cut.colors.divider == 0x405775
+    assert cut.colors.accent == 0x69c8ff
+    assert cut.window_radius == 18.0
+    assert cut.row_radius == 10.0
+    assert cut.key_radius == 7.0
+    match cut.surfaces.window {
+        .Linear3(angle, stops) => {
+            assert angle == VERTICAL
+            assert stops[0] == 0x19253b
+            assert stops[1] == 0x111927
+            assert stops[2] == 0x0e1521
+        }
+        _ => {
+            assert false
+        }
+    }
+    match cut.surfaces.header {
+        .Transparent => {}
+        _ => {
+            assert false
+        }
+    }
+    match cut.surfaces.icon_backing {
+        .Some(.Selection) => {}
+        _ => {
+            assert false
+        }
+    }
+    let mini = ThemeId.Miniatures.theme()
+    assert mini.colors.header == 0x3f3b38
+    match mini.surfaces.header {
+        .Linear2(angle, stops) => {
+            assert angle == VERTICAL
+            assert stops[0] == 0x3f3b38
+            assert stops[1] == 0x2c2927
+        }
+        _ => {
+            assert false
+        }
+    }
+    match mini.surfaces.keycap {
+        .Linear2(_, stops) => {
+            assert stops[0] == 0x5d5956
+            assert stops[1] == 0x3a3634
+        }
+        _ => {
+            assert false
+        }
+    }
+    let swiss = ThemeId.Swiss.theme()
+    assert swiss.colors.selection == 0xff4935
+    assert swiss.colors.accent == 0xff4935
+    assert swiss.window_radius == 0.0
+    assert swiss.key_radius == 2.0
+    match swiss.surfaces.icon_backing {
+        .Some(.Window) => {}
+        _ => {
+            assert false
+        }
+    }
+    let classic = ThemeId.Classic.theme()
+    assert classic.colors.window == 0x0e0e11
+    assert classic.colors.accent == 0xf4b740
+    match classic.surfaces.header {
+        .Preserve => {}
+        _ => {
+            assert false
+        }
+    }
+    let occult = ThemeId.Occult.theme()
+    assert occult.colors.attention_important == 0xf3c26c
+    assert occult.colors.attention_time_sensitive == 0x6fd3c9
+    assert occult.colors.error_border == 0xd98a6a
+    let industrial = ThemeId.Industrial.theme()
+    match industrial.surfaces.selection {
+        .Solid(rgb) => {
+            assert rgb == 0x434446
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
+test "every theme text meets AA contrast on its paint" {
+    for id in ThemeId.all() {
+        let c = id.theme().colors
+        let chrome: Vec<u32> = [c.window, c.sidebar, c.header, c.surface, c.popover, c.field]
+        for bg in chrome {
+            check(c.text_strong, bg, 4.5)
+            check(c.text_muted, bg, 4.5)
+        }
+        let hover_on: Vec<u32> = [c.window, c.sidebar]
+        for bg in hover_on {
+            let hover: u64 = blend(0xffffff, bg, 0.08)
+            check_blended(c.text_strong, hover, 4.5)
+            check_blended(c.text_muted, hover, 4.5)
+        }
+        let accent_on: Vec<u32> = [c.window, c.surface, c.popover, c.field]
+        for bg in accent_on {
+            check(c.accent_text, bg, 4.5)
+        }
+        check(c.placeholder, c.field, 4.5)
+        check(c.on_accent, c.accent, 4.5)
+        check(c.accent, c.field, 3.0)
+        check(c.accent, c.window, 3.0)
+        check(c.error, c.error_surface, 4.5)
+        check(c.error, c.window, 4.5)
+        check(c.error, c.surface, 4.5)
+        check(c.text_muted, c.error_surface, 4.5)
+        check(c.text_strong, c.error_surface, 4.5)
+        check(c.error_border, c.surface, 3.0)
+        check(c.on_selection, c.selection, 4.5)
+        check(c.selected_muted, c.selection, 4.5)
+        check(c.on_selection, c.popover_selection, 4.5)
+        check(c.selected_muted, c.popover_selection, 4.5)
+        check(c.text_strong, c.text_selection, 4.5)
+        let hover_sel: u64 = blend(0xffffff, c.selection, 0.08)
+        check_blended(c.on_selection, hover_sel, 4.5)
+        check_blended(c.selected_muted, hover_sel, 4.5)
+        let attentions: Vec<u32> = [c.attention_important, c.attention_time_sensitive, c.attention_critical]
+        for attention in attentions {
+            check(attention, c.window, 3.0)
+            check_blended(attention, blend(attention, c.window, 0.15), 4.5)
+            check_blended(c.text_strong, blend(attention, c.window, 0.10), 4.5)
+            check_blended(c.text_muted, blend(attention, c.window, 0.10), 4.5)
+            check_blended(c.on_selection, blend(attention, c.selection, 0.10), 4.5)
+            check_blended(c.selected_muted, blend(attention, c.selection, 0.10), 4.5)
+        }
+    }
+}
+/// Actual-paint AA, mirroring Rune's contact-sheet checker
+/// (`appearance_contact_sheet_surfaces_readable_on_actual_paint`):
+/// every foreground role on every painted stop of window, header,
+/// footer, selected row and keycap, plus the 8% hover wash and 10%
+/// attention sweeps on the interactive surfaces (window, selected).
+/// The flat palette checks above stay: gradient and Preserve paints
+/// make none of them a strict subset of these pairs.
+test "every theme meets AA on its actual painted surfaces" {
+    for id in ThemeId.all() {
+        let t: Theme = id.theme()
+        let c: Palette = t.colors
+        let window_stops: Vec<u32> = resolve_stops(c, t.surfaces.window, [c.window])
+        let normal: Vec<(str, u32)> = [("strong", c.text_strong), ("muted", c.text_muted)]
+        let header_fgs: Vec<(str, u32)> = [("strong", c.text_strong), ("muted", c.text_muted), ("placeholder", c.placeholder)]
+        let selected_fgs: Vec<(str, u32)> = [("on_selection", c.on_selection), ("selected_muted", c.selected_muted)]
+        let surfaces: Vec<(str, Paint, Vec<(str, u32)>, bool)> = [
+            ("window", t.surfaces.window, normal.clone(), true)
+            ("header", t.surfaces.header, header_fgs, false)
+            ("footer", t.surfaces.footer, normal.clone(), false)
+            ("selected", t.surfaces.selection, selected_fgs, true)
+            ("keycap", t.surfaces.keycap, [("strong", c.text_strong)], false)
+        ]
+        for (role, paint, fgs, interactive) in surfaces {
+            // Rune backs a selected row with the selection shade before
+            // painting over it, so Preserve there shows that shade; every
+            // other surface shows the window paint underneath.
+            let backing: Vec<u32> = if role == "selected" { [c.selection] } else { window_stops }
+            let stops: Vec<u32> = resolve_stops(c, paint, backing)
+            for si in 0..stops.len() {
+                let bg: u32 = stops[si]
+                for fi in 0..fgs.len() {
+                    let (fg_role, fg): (str, u32) = fgs[fi]
+                    check_named(t.slug, role, "base", fg_role, fg, bg.to_u64())
+                    if interactive {
+                        check_named(t.slug, role, "8% wash", fg_role, fg, blend(0xffffff, bg, 0.08))
+                        for (aname, tint) in [("attention_important", c.attention_important), ("attention_time_sensitive", c.attention_time_sensitive), ("attention_critical", c.attention_critical)] {
+                            check_named(t.slug, role, "10% sweep ${aname}", fg_role, fg, blend(tint, bg, 0.10))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Tag colours come from view.tag_colors, which the row styles
+/// consume; pin that production selection to AA in both states
+/// (the palette checks above cover the tokens generically, this
+/// binds the pair the pill actually paints).
+test "tag pill colours meet AA in every theme" {
+    for id in ThemeId.all() {
+        let t: Theme = id.theme()
+        for is_sel in [false, true] {
+            let pair = tag_colors(t, is_sel)
+            let state: str = if is_sel { "selected" } else { "unselected" }
+            check_named(t.slug, "tag", state, "fg", pair.fg, pair.bg.to_u64())
+        }
+    }
+}

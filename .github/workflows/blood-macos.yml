@@ -1,0 +1,151 @@
+# Hosted, manual-only (workflow_dispatch on main) signed check candidate
+# for the native Blood macOS build. The sign job submits the bundle to
+# Apple for notarization; its artifacts are intermediate
+# (macos/macos-signed) plus the final signed candidate. Nothing is
+# published: no GitHub release, tags, or feed. macOS 15+ arm64 only.
+name: Blood macOS check
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    env:
+      INPUT_CHANNEL: check
+    outputs:
+      channel: ${{ steps.plan.outputs.channel }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        run: .github/release/plan.sh
+
+  build-macos:
+    needs: plan
+    runs-on: macos-26
+    env:
+      SIGIL_VERSION: ${{ needs.plan.outputs.version }}
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Python 3.11+
+        run: python3 -c "import sys; assert sys.version_info >= (3, 11), sys.version"
+      - name: Install Blood 0.0.26 (verified, runner temp only)
+        run: |
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-macos-arm64.tar.gz" -o "$RUNNER_TEMP/blood-archive.tar.gz"
+          echo "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028  $RUNNER_TEMP/blood-archive.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood-extract"
+          tar -xzf "$RUNNER_TEMP/blood-archive.tar.gz" -C "$RUNNER_TEMP/blood-extract"
+          found=$(find "$RUNNER_TEMP/blood-extract" -type f -name blood)
+          test -x "$found"
+          dirname "$found" >> "$GITHUB_PATH"
+          "$found" --version | grep -F 'blood 0.0.26 '
+      - run: rustup toolchain install
+      - name: Fetch Blood deps (lockfile unchanged)
+        working-directory: native
+        run: |
+          blood pkg fetch
+          git -C "$GITHUB_WORKSPACE" diff --exit-code -- native/package.lock
+      - id: build
+        env:
+          CARGO_NET_OFFLINE: "false"
+        run: |
+          native/scripts/stage-macos.sh "$GITHUB_WORKSPACE/dist"
+          test "$(dist/Sigil.app/Contents/MacOS/sigil --version)" = "sigil $SIGIL_VERSION"
+          echo "digest=$(shasum -a 256 dist/SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos
+          overwrite: true
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS
+
+  sign-macos:
+    needs: [plan, build-macos]
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 60
+    environment: apple-signing
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      SIGIL_BLOOD_MACOS: "1"
+      CHANNEL: check
+      APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+    outputs:
+      digest: ${{ steps.sign.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/release/
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macos
+          path: macos
+      - id: sign
+        env:
+          EXPECTED_DIGEST: ${{ needs.build-macos.outputs.digest }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: .github/release/sign-macos.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-signed
+          overwrite: true
+          path: macos-signed/
+          if-no-files-found: error
+
+  sign-check:
+    needs: [plan, sign-macos]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+    env:
+      SIGIL_BLOOD_MACOS: "1"
+      CHANNEL: check
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/release/
+            /shell/src/update/release-key.bin
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macos-signed
+          path: macos
+      - run: .github/release/verify-artifacts.sh
+        env:
+          MACOS_DIGEST: ${{ needs.sign-macos.outputs.digest }}
+      - run: .github/release/sign.sh
+        env:
+          SIGIL_UPDATE_SIGNING_KEY: ${{ secrets.SIGIL_UPDATE_SIGNING_KEY }}
+      - run: .github/release/feed.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: blood-macos15-arm64-signed-check-candidate
+          overwrite: true
+          path: dist/
+          if-no-files-found: error

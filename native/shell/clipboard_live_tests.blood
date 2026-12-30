@@ -1,0 +1,202 @@
+namespace sigil
+
+// Clipboard executor tests over a purely synthetic Clipboard layer
+// and explicit fake time (now_ns values). No real clipboard,
+// desktop, process query, or prompt is touched.
+
+priv fn clipx_text(text: str) -> sigil_core.launcher.Clip {
+    sigil_core.launcher.Clip { text: .Some(text.clone()) }
+}
+
+priv fn clipx_ticket(s: Panel) -> Option<ClipboardPasteTicket> {
+    s.paste_ticket
+}
+
+test "paste ticket blocks on changed revision and sends once when unchanged" {
+    let (box, layer_box) = clipx_setup()
+    provide { FakeClipboardExec(move layer_box) } {
+        let s: Panel = Panel.new()
+        let item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+            sigil_core.launcher.ItemRef.new("gif", "x"),
+            "Row",
+            sigil_core.launcher.Action.new("Open", .Plugin("paste:x")),
+        )
+        s.pending_activation = .Some(sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: 0, query: "" })
+        s.clipboard_capture_target()
+        assert s.clipboard_target_pid == 4242i32
+        let result: ClipboardPasteResult = s.clipboard_paste(clipx_text("hi"), 1000u64)
+        assert result == .Posted { revision: 77u64 }
+        let .Some(ticket) = clipx_ticket(s) else { assert false; return }
+        assert ticket.pid == 4242i32
+        assert ticket.revision == 77u64
+        assert ticket.due_ns == 60001000u64
+        assert s.clipboard_paste_fire(60000999u64) == false
+        clipx_set_change(box, 78u64)
+        assert s.clipboard_paste_fire(60001000u64) == false
+        assert clipx_snapshot(box).post_calls == 0u64
+        assert clipx_ticket(s).is_none()
+        clipx_set_change(box, 77u64)
+        assert s.clipboard_paste(clipx_text("hi"), 2000u64) == .Posted { revision: 77u64 }
+        assert s.clipboard_paste_fire(60002000u64)
+        assert s.clipboard_paste_fire(60002000u64) == false
+        let seen = clipx_snapshot(box)
+        assert seen.post_calls == 1u64
+        assert seen.post_pid == 4242i32
+        assert seen.post_revision == 77u64
+        assert s.pending_activation.is_some()
+        assert s.own_clipboard_revision == 77u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "paste ticket blocks when the destination changed" {
+    let (box, layer_box) = clipx_setup()
+    provide { FakeClipboardExec(move layer_box) } {
+        let s: Panel = Panel.new()
+        s.clipboard_capture_target()
+        assert s.clipboard_paste(clipx_text("hi"), 0u64) == .Posted { revision: 77u64 }
+        clipx_set_frontmost(box, 9999i32)
+        assert s.clipboard_paste_fire(60000000u64) == false
+        assert clipx_snapshot(box).post_calls == 0u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "reopen recaptures the destination and invalidates the old ticket" {
+    let (box, layer_box) = clipx_setup()
+    provide { FakeClipboardExec(move layer_box) } {
+        let s: Panel = Panel.new()
+        s.clipboard_capture_target()
+        assert s.clipboard_paste(clipx_text("hi"), 0u64) == .Posted { revision: 77u64 }
+        clipx_set_frontmost(box, 5555i32)
+        s.clipboard_capture_target()
+        assert s.clipboard_target_pid == 5555i32
+        assert clipx_ticket(s).is_none()
+        assert s.clipboard_paste_fire(60000000u64) == false
+        assert clipx_snapshot(box).post_calls == 0u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "a newer copy supersedes a pending paste" {
+    let (box, layer_box) = clipx_setup()
+    provide { FakeClipboardExec(move layer_box) } {
+        let s: Panel = Panel.new()
+        s.clipboard_capture_target()
+        assert s.clipboard_paste(clipx_text("hi"), 0u64) == .Posted { revision: 77u64 }
+        assert s.clipboard_copy(clipx_text("newer")) == .Copied { revision: 77u64 }
+        assert clipx_ticket(s).is_none()
+        assert s.clipboard_paste_fire(60000000u64) == false
+        assert clipx_snapshot(box).post_calls == 0u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "untrusted paste copies with one prompt and missing target posts nothing" {
+    let (box, layer_box) = clipx_setup()
+    provide { FakeClipboardExec(move layer_box) } {
+        clipx_set_trusted(box, false)
+        let s: Panel = Panel.new()
+        s.clipboard_capture_target()
+        assert s.clipboard_paste(clipx_text("hi"), 0u64) == .CopiedOnly { revision: 77u64 }
+        assert s.clipboard_paste(clipx_text("hi"), 1000u64) == .CopiedOnly { revision: 77u64 }
+        assert clipx_ticket(s).is_none()
+        clipx_set_trusted(box, true)
+        let bare: Panel = Panel.new()
+        assert bare.clipboard_paste(clipx_text("hi"), 0u64) == .NoTarget { revision: 77u64 }
+        let seen = clipx_snapshot(box)
+        assert seen.prompts == [false, true, false]
+        assert seen.post_calls == 0u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "rich paste posts and empty or invalid outcomes stay distinct" {
+    let (box, layer_box) = clipx_setup()
+    provide { FakeClipboardExec(move layer_box) } {
+        let s: Panel = Panel.new()
+        s.clipboard_capture_target()
+        let bytes: Vec<u8> = std.bytes.of_str("GIF89a-bytes")
+        let gif_clip: sigil_core.launcher.Clip = sigil_core.launcher.Clip {
+            files: ["/tmp/a.gif"]
+            url: .Some("https://media.example/cat.gif")
+            custom: [("com.compuserve.gif", bytes.clone()), ("image/gif", bytes.clone())]
+        }
+        assert s.clipboard_paste(gif_clip, 0u64) == .Posted { revision: 77u64 }
+        assert s.clipboard_paste_fire(60000000u64)
+        assert s.clipboard_paste(sigil_core.launcher.Clip {}, 0u64) == .Empty
+        let bad: sigil_core.launcher.Clip = sigil_core.launcher.Clip { url: .Some("no-scheme") }
+        assert s.clipboard_paste(bad, 0u64) == .Failed
+        assert s.clipboard_copy(sigil_core.launcher.Clip {}) == .Empty
+        assert s.clipboard_copy(clipx_text("")) == .Copied { revision: 77u64 }
+        let seen = clipx_snapshot(box)
+        assert seen.staged == ["file:/tmp/a.gif", "url:https://media.example/cat.gif", "custom:com.compuserve.gif:GIF89a-bytes", "custom:image/gif:GIF89a-bytes", "text:"]
+        assert seen.post_calls == 1u64
+        assert seen.begins == 2u64
+        assert seen.commits == 2u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "paste effect hides logical panel and tickets by the runner clock" {
+    let (box, layer_box) = clipx_setup()
+    provide { FakeClipboardExec(move layer_box), ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        let s: Panel = Panel.new()
+        let _req: Option<sigil_core.launcher.SearchRequest> = s.launcher.show()
+        s.clipboard_capture_target()
+        let t0: u64 = r.now_ns()
+        clipboard_paste_effect(mut r, mut s, clipx_text("hi"))
+        let t1: u64 = r.now_ns()
+        assert s.launcher.visible() == false
+        let .Some(ticket) = clipx_ticket(s) else { assert false; return }
+        assert ticket.due_ns >= t0 + 60000000u64
+        assert ticket.due_ns <= t1 + 60000000u64
+        assert s.clipboard_paste_fire(ticket.due_ns)
+        assert clipx_snapshot(box).post_calls == 1u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "feedback Copy effect stages a rich clip once through the fake executor" {
+    let (box, layer_box) = clipx_setup()
+    provide { FakeClipboardExec(move layer_box), ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        let s: Panel = Panel.new()
+        let clip: sigil_core.launcher.Clip = sigil_core.launcher.Clip {
+            text: .Some("rich-secret")
+            html: .Some("<p>rich</p>")
+            image_png: .Some(std.bytes.of_str("FAKEPNG"))
+            files: ["/tmp/rich.gif"]
+            url: .Some("https://example.org/rich")
+            custom: [("image/gif", std.bytes.of_str("GIF89a-bytes"))]
+        }
+        assert clipboard_feedback_effect(mut s, mut r, .Some(.Copy(clip)))
+        let seen = clipx_snapshot(box)
+        assert seen.begins == 1u64
+        assert seen.commits == 1u64
+        assert seen.staged.contains("text:rich-secret")
+        assert seen.staged.contains("url:https://example.org/rich")
+        assert seen.staged.contains("file:/tmp/rich.gif")
+        assert s.hud.is_some()
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "refused paste clears the earlier ticket" {
+    let (box, layer_box) = clipx_setup()
+    provide { FakeClipboardExec(move layer_box) } {
+        let s: Panel = Panel.new()
+        s.clipboard_capture_target()
+        assert s.clipboard_paste(clipx_text("hi"), 0u64) == .Posted { revision: 77u64 }
+        assert clipx_ticket(s).is_some()
+        clipx_set_trusted(box, false)
+        assert s.clipboard_paste(clipx_text("hi"), 1000u64) == .CopiedOnly { revision: 77u64 }
+        assert clipx_ticket(s).is_none()
+        clipx_set_trusted(box, true)
+        assert s.clipboard_paste_fire(60000000u64) == false
+        assert clipx_snapshot(box).post_calls == 0u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}

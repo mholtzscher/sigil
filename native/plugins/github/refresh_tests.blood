@@ -1,0 +1,204 @@
+namespace sigil_github
+
+// Scripted-reply tests for the pure refresh machine: each test feeds
+// typed replies (or errors) and checks the operation sequence and the
+// resulting snapshot. Names and timestamps are synthetic.
+
+priv const REFRESH_TEST_TIME: u64 = 1700000000u64
+
+priv fn refresh_repo_named(name: str, move pushed_at: Option<str>) -> Repo {
+    Repo {
+        name_with_owner: name.clone()
+        url: "https://github.com/$name"
+        description: .None
+        private: false
+        fork: false
+        pushed_at: pushed_at
+    }
+}
+
+priv fn refresh_repo_page(move repos: Vec<Repo>, move next: Option<str>) -> Reply {
+    .Repositories(RepoPage { repos: repos, next: next })
+}
+
+priv fn refresh_pr_named(repo: str, number: u64, title: str) -> Pr {
+    Pr {
+        repo: repo.clone()
+        number: number
+        title: title.clone()
+        url: "https://github.com/$repo/pull/${number}"
+        branch: "branch-$number"
+        draft: false
+        checks: .Passing
+        review: .Approved
+        updated_at: "2024-01-01T00:00:00Z"
+    }
+}
+
+priv fn refresh_step_ok(mut r: Refresh, move reply: Reply) {
+    match r.accept(.Ok(reply), REFRESH_TEST_TIME) {
+        .Ok(.None) => {}
+        _ => assert false
+    }
+}
+
+priv fn refresh_step_done(mut r: Refresh, move reply: Reply, at: u64) -> Snapshot {
+    match r.accept(.Ok(reply), at) {
+        .Ok(.Some(snapshot)) => snapshot
+        _ => {
+            assert false
+            Snapshot { version: SNAPSHOT_VERSION, login: "", fetched_at: 0u64, repos: [], prs: PrGroups { review_requested: [], mine: [], assigned: [] } }
+        }
+    }
+}
+
+priv fn refresh_names_of(repos: [Repo]) -> Vec<str> {
+    let names: Vec<str> = []
+    for repo in repos {
+        names.push(repo.name_with_owner.clone())
+    }
+    names
+}
+
+test "refresh runs viewer then repositories then pull requests with no orgs" {
+    let r = Refresh.start([])
+    assert r.next() == .Some(.Viewer)
+    assert r.next() == .Some(.Viewer)
+    assert r.viewer() == .None
+    refresh_step_ok(mut r, .Viewer("octocat"))
+    assert r.viewer() == .Some("octocat")
+    assert r.next() == .Some(.Repositories { org: .None, after: .None })
+    refresh_step_ok(mut r, refresh_repo_page([refresh_repo_named("acme/widgets", .Some("2024-01-02T00:00:00Z"))], .None))
+    assert r.next() == .Some(.PullRequests)
+    let snap = refresh_step_done(mut r, .PullRequests(PrGroups { review_requested: [], mine: [], assigned: [] }), 999u64)
+    assert snap.version == SNAPSHOT_VERSION
+    assert snap.login == "octocat"
+    assert snap.fetched_at == 999u64
+    assert snap.repos.len() == 1u64
+    assert snap.repos[0u64].name_with_owner == "acme/widgets"
+}
+
+test "refresh pages with cursors and stops each source at its last page" {
+    let r = Refresh.start(["acme", "globex"])
+    refresh_step_ok(mut r, .Viewer("ada"))
+    assert r.next() == .Some(.Repositories { org: .None, after: .None })
+    refresh_step_ok(mut r, refresh_repo_page([refresh_repo_named("ada/a", .None)], .Some("v1")))
+    assert r.next() == .Some(.Repositories { org: .None, after: .Some("v1") })
+    refresh_step_ok(mut r, refresh_repo_page([refresh_repo_named("ada/b", .None)], .Some("v2")))
+    refresh_step_ok(mut r, refresh_repo_page([refresh_repo_named("ada/c", .None)], .None))
+    assert r.next() == .Some(.Repositories { org: .Some("acme"), after: .None })
+    refresh_step_ok(mut r, refresh_repo_page([refresh_repo_named("acme/a", .None)], .Some("a1")))
+    assert r.next() == .Some(.Repositories { org: .Some("acme"), after: .Some("a1") })
+    refresh_step_ok(mut r, refresh_repo_page([], .None))
+    assert r.next() == .Some(.Repositories { org: .Some("globex"), after: .None })
+    refresh_step_ok(mut r, refresh_repo_page([], .None))
+    assert r.next() == .Some(.PullRequests)
+    let snap = refresh_step_done(mut r, .PullRequests(PrGroups { review_requested: [], mine: [], assigned: [] }), REFRESH_TEST_TIME)
+    assert refresh_names_of(snap.repos) == ["ada/a", "ada/b", "ada/c", "acme/a"]
+}
+
+test "refresh caps each source at fifty pages even when a cursor remains" {
+    let r = Refresh.start(["acme"])
+    refresh_step_ok(mut r, .Viewer("ada"))
+    for i in 0..50u64 {
+        let after: Option<str> = if i == 0u64 { .None } else { .Some("cursor-${i - 1u64}") }
+        assert r.next() == .Some(.Repositories { org: .None, after: after })
+        refresh_step_ok(mut r, refresh_repo_page([], .Some("cursor-$i")))
+    }
+    assert r.next() == .Some(.Repositories { org: .Some("acme"), after: .None })
+    refresh_step_ok(mut r, refresh_repo_page([], .None))
+    assert r.next() == .Some(.PullRequests)
+}
+
+test "refresh deduplicates repositories by name keeping the first fetched" {
+    let r = Refresh.start(["acme"])
+    refresh_step_ok(mut r, .Viewer("ada"))
+    refresh_step_ok(mut r, refresh_repo_page([refresh_repo_named("acme/shared", .Some("2024-01-01T00:00:00Z")), refresh_repo_named("acme/shared", .Some("2024-06-01T00:00:00Z"))], .Some("v1")))
+    refresh_step_ok(mut r, refresh_repo_page([refresh_repo_named("ada/own", .None), refresh_repo_named("acme/shared", .Some("2025-01-01T00:00:00Z"))], .None))
+    refresh_step_ok(mut r, refresh_repo_page([refresh_repo_named("acme/shared", .Some("2026-01-01T00:00:00Z")), refresh_repo_named("acme/extra", .None)], .None))
+    let snap = refresh_step_done(mut r, .PullRequests(PrGroups { review_requested: [], mine: [], assigned: [] }), REFRESH_TEST_TIME)
+    assert snap.repos.len() == 3u64
+    assert refresh_names_of(snap.repos) == ["acme/shared", "ada/own", "acme/extra"]
+    assert snap.repos[0u64].pushed_at == .Some("2024-01-01T00:00:00Z")
+}
+
+test "refresh sorts repositories by pushed_at descending with None last and stable ties" {
+    let r = Refresh.start([])
+    refresh_step_ok(mut r, .Viewer("ada"))
+    refresh_step_ok(mut r, refresh_repo_page([
+        refresh_repo_named("ada/undated-a", .None)
+        refresh_repo_named("ada/old", .Some("2023-05-01T00:00:00Z"))
+        refresh_repo_named("ada/new-a", .Some("2024-05-01T00:00:00Z"))
+        refresh_repo_named("ada/new-b", .Some("2024-05-01T00:00:00Z"))
+        refresh_repo_named("ada/undated-b", .None)
+        refresh_repo_named("ada/mid", .Some("2024-01-01T00:00:00Z"))
+    ], .None))
+    let snap = refresh_step_done(mut r, .PullRequests(PrGroups { review_requested: [], mine: [], assigned: [] }), REFRESH_TEST_TIME)
+    assert refresh_names_of(snap.repos) == ["ada/new-a", "ada/new-b", "ada/mid", "ada/old", "ada/undated-a", "ada/undated-b"]
+}
+
+test "refresh keeps each pull request only in its first group" {
+    let r = Refresh.start([])
+    refresh_step_ok(mut r, .Viewer("ada"))
+    refresh_step_ok(mut r, refresh_repo_page([], .None))
+    let groups = PrGroups {
+        review_requested: [refresh_pr_named("acme/widgets", 42u64, "first"), refresh_pr_named("acme/widgets", 42u64, "dup in group"), refresh_pr_named("acme/other", 42u64, "same number other repo")]
+        mine: [refresh_pr_named("acme/widgets", 42u64, "dup across groups"), refresh_pr_named("acme/widgets", 7u64, "mine")]
+        assigned: [refresh_pr_named("acme/widgets", 7u64, "dup across groups"), refresh_pr_named("acme/widgets", 9u64, "assigned")]
+    }
+    let snap = refresh_step_done(mut r, .PullRequests(groups), REFRESH_TEST_TIME)
+    assert snap.prs.review_requested.len() == 2u64
+    assert snap.prs.review_requested[0u64].title == "first"
+    assert snap.prs.review_requested[1u64].title == "same number other repo"
+    assert snap.prs.mine.len() == 1u64
+    assert snap.prs.mine[0u64].number == 7u64
+    assert snap.prs.assigned.len() == 1u64
+    assert snap.prs.assigned[0u64].number == 9u64
+}
+
+test "refresh fails with the transport error and stops at any step" {
+    let r = Refresh.start(["acme"])
+    assert r.accept(.Err(.Unauthorized), REFRESH_TEST_TIME) == .Err(Error.Unauthorized)
+    assert r.next() == .None
+    let r = Refresh.start(["acme"])
+    refresh_step_ok(mut r, .Viewer("ada"))
+    assert r.accept(.Err(.OrgUnavailable("acme")), REFRESH_TEST_TIME) == .Err(Error.OrgUnavailable("acme"))
+    assert r.next() == .None
+    let r = Refresh.start([])
+    refresh_step_ok(mut r, .Viewer("ada"))
+    refresh_step_ok(mut r, refresh_repo_page([], .None))
+    assert r.accept(.Err(.RateLimited), REFRESH_TEST_TIME) == .Err(Error.RateLimited)
+    assert r.next() == .None
+}
+
+test "refresh rejects mismatched and post-terminal replies as Decode" {
+    let r = Refresh.start([])
+    assert r.accept(.Ok(refresh_repo_page([], .None)), REFRESH_TEST_TIME) == .Err(Error.Decode)
+    assert r.next() == .None
+    let r = Refresh.start([])
+    refresh_step_ok(mut r, .Viewer("ada"))
+    refresh_step_ok(mut r, refresh_repo_page([], .None))
+    let snap = refresh_step_done(mut r, .PullRequests(PrGroups { review_requested: [], mine: [], assigned: [] }), REFRESH_TEST_TIME)
+    assert snap.login == "ada"
+    assert r.accept(.Ok(.PullRequests(PrGroups { review_requested: [], mine: [], assigned: [] })), REFRESH_TEST_TIME) == .Err(Error.Decode)
+    assert r.next() == .None
+}
+test "refresh viewer is None before resolving and survives later failures" {
+    let r = Refresh.start(["acme"])
+    assert r.viewer() == .None
+    assert r.accept(.Err(.Unauthorized), REFRESH_TEST_TIME) == .Err(Error.Unauthorized)
+    assert r.viewer() == .None
+    assert r.next() == .None
+    let r = Refresh.start(["acme"])
+    refresh_step_ok(mut r, .Viewer("ada"))
+    assert r.viewer() == .Some("ada")
+    assert r.accept(.Err(.Network), REFRESH_TEST_TIME) == .Err(Error.Network)
+    assert r.viewer() == .Some("ada")
+    assert r.next() == .None
+    let r = Refresh.start([])
+    refresh_step_ok(mut r, .Viewer("ada"))
+    refresh_step_ok(mut r, refresh_repo_page([], .None))
+    assert r.accept(.Err(.RateLimited), REFRESH_TEST_TIME) == .Err(Error.RateLimited)
+    assert r.viewer() == .Some("ada")
+    assert r.next() == .None
+}

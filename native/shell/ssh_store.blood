@@ -1,0 +1,214 @@
+namespace sigil
+
+// macOS-only SSH key passphrase store for background jobs: the bound
+// record lives only in the Keychain under devtools.ssh_passphrase —
+// never in config.toml, never trimmed, never returned to callers.
+// Every operation is bound to the current session first: the marked
+// profile home and the ConfigFile handle for its profile_config_path,
+// read at the latest committed ssh_key_path (even while Dev Tools is
+// disabled). The same guard re-runs after the vault write; a stale
+// profile or changed path rolls the vault back to its exact prior
+// bytes. Healthy settings are never rewritten (reads only).
+
+pub const SSH_ACCOUNT: str = "devtools.ssh_passphrase"
+
+priv const SSH_UNAVAILABLE: str = "Keychain unavailable. Check access and try again."
+priv const SSH_ROLLBACK_FAILED: str = "Save failed and Keychain could not be restored. Check the stored passphrase."
+priv const SSH_STALE: str = "Settings changed while saving. Try again."
+priv const SSH_SESSION: str = "This save belongs to a different profile. Reopen Settings and try again."
+priv const SSH_MAC_ONLY: str = "SSH passphrase saving is available only on macOS."
+priv const SSH_NO_PROFILE: str = "SSH settings are available only in an isolated Sigil profile."
+priv const SSH_EMPTY: str = "Enter a passphrase or choose Remove."
+priv const SSH_BAD_SETTINGS: str = "Dev Tools settings are invalid. Fix them in Settings and try again."
+
+@derive(Copy, Eq)
+pub enum SshPassphraseStatus {
+    Missing
+    Stored
+}
+
+priv fn ssh_error_text(move e: sigil_message.Error) -> str {
+    match move e {
+        .Failed(message) => message
+        _ => "Couldn't verify the SSH key passphrase"
+    }
+}
+
+priv fn ssh_wipe_old(move old: Option<Vec<u8>>) {
+    match move old {
+        .Some(bytes) => bytes.zeroize()
+        .None => {}
+    }
+}
+
+/// The current session bound to `file`: marked profile home plus the
+/// latest committed ssh_key_path. Refuses unmarked profiles, handles
+/// whose canonical target is not this profile's config path, and
+/// broken Dev Tools sections — all without touching TOML or the vault.
+priv fn ssh_session_current(file: sigil_store.ConfigFile) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Env } {
+    if !session_config_current(file) {
+        return .Err(match session_home() {
+            .Some(_) => SSH_SESSION
+            .None => SSH_NO_PROFILE
+        })
+    }
+    let .Some(home) = session_home() else { return .Err(SSH_NO_PROFILE) }
+    let text: str = match try sigil_store.read_optional(sigil_store.ConfigFile.path(file)) {
+        .Ok(.Some(t)) => t
+        .Ok(.None) => ""
+        .Err(_) => return .Err("Cannot read config.toml")
+    }
+    match Config.parse(text).devtools() {
+        .Some(s) => .Ok((home, s.ssh_key_path))
+        .None => .Err(SSH_BAD_SETTINGS)
+    }
+}
+
+priv fn ssh_old_bytes() -> Result<Option<Vec<u8>>, str> needs { sigil_host.KeychainStore } {
+    match sigil_host.KeychainStore.get(std.bytes.of_str(SSH_ACCOUNT)) {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err(SSH_UNAVAILABLE)
+    }
+}
+
+priv fn ssh_rollback(move old: Option<Vec<u8>>) -> bool needs { sigil_host.KeychainStore } {
+    match move old {
+        .Some(bytes) => {
+            let restored: Result<(), sigil_host.KeychainError> = sigil_host.KeychainStore.set(std.bytes.of_str(SSH_ACCOUNT), bytes.view_of())
+            bytes.zeroize()
+            restored.is_ok()
+        }
+        .None => match sigil_host.KeychainStore.delete(std.bytes.of_str(SSH_ACCOUNT)) {
+            .Ok(()) => true
+            .Err(_) => false
+        }
+    }
+}
+
+// One vault write (set the record, or delete when `new` is None), then
+// the session guard again: a changed profile/path after the write
+// restores the exact prior bytes, with the distinct rollback error
+// when even that fails. A failed vault write itself needs no rollback.
+priv fn ssh_commit(file: sigil_store.ConfigFile, home: str, key_path: str, move old: Option<Vec<u8>>, move new: Option<Vec<u8>>) -> Result<(), str> needs { sigil_host.KeychainStore, std.sys.Fs, std.sys.Env } {
+    match move new {
+        .Some(bytes) => {
+            let written: Result<(), sigil_host.KeychainError> = sigil_host.KeychainStore.set(std.bytes.of_str(SSH_ACCOUNT), bytes.view_of())
+            bytes.zeroize()
+            match written {
+                .Ok(()) => {}
+                .Err(_) => {
+                    ssh_wipe_old(old)
+                    return .Err(SSH_UNAVAILABLE)
+                }
+            }
+        }
+        .None => match sigil_host.KeychainStore.delete(std.bytes.of_str(SSH_ACCOUNT)) {
+            .Ok(()) => {}
+            .Err(_) => {
+                ssh_wipe_old(old)
+                return .Err(SSH_UNAVAILABLE)
+            }
+        }
+    }
+    match ssh_session_current(file) {
+        .Ok((now_home, now_path)) => {
+            if now_home == home && now_path == key_path {
+                ssh_wipe_old(old)
+                .Ok(())
+            } else if ssh_rollback(old) {
+                .Err(SSH_STALE)
+            } else {
+                .Err(SSH_ROLLBACK_FAILED)
+            }
+        }
+        .Err(e) => {
+            if ssh_rollback(old) {
+                .Err(e)
+            } else {
+                .Err(SSH_ROLLBACK_FAILED)
+            }
+        }
+    }
+}
+
+/// Whether a passphrase record is stored in this session. Presence
+/// only: the stored bytes are wiped unread, never exposed.
+pub fn ssh_passphrase_status(file: sigil_store.ConfigFile) -> Result<SshPassphraseStatus, str> needs { sigil_host.KeychainStore, std.sys.Fs, std.sys.Env } {
+    if !std.os.macos() {
+        return .Err(SSH_MAC_ONLY)
+    }
+    match ssh_session_current(file) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    match sigil_host.KeychainStore.get(std.bytes.of_str(SSH_ACCOUNT)) {
+        .Ok(.Some(bytes)) => {
+            bytes.zeroize()
+            .Ok(.Stored)
+        }
+        .Ok(.None) => .Ok(.Missing)
+        .Err(_) => .Err(SSH_UNAVAILABLE)
+    }
+}
+
+/// Verify `passphrase` (exactly as typed, never trimmed) against the
+/// encrypted key at the session's committed ssh_key_path and store
+/// its bound record. Returns .Stored; TOML is never written.
+pub fn save_ssh_passphrase(file: sigil_store.ConfigFile, move passphrase: std.Redacted<str>) -> Result<SshPassphraseStatus, str> needs { sigil_host.KeychainStore, std.sys.Fs, std.sys.Env, std.os.Libc, sigil_host.DigestNative, sigil_message.Age } {
+    if !std.os.macos() {
+        wipe_credential(.Some(passphrase))
+        return .Err(SSH_MAC_ONLY)
+    }
+    if std.Redacted.expose(passphrase).is_empty() {
+        wipe_credential(.Some(passphrase))
+        return .Err(SSH_EMPTY)
+    }
+    let (home, key_path) = match ssh_session_current(file) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            wipe_credential(.Some(passphrase))
+            return .Err(e)
+        }
+    }
+    let record: std.Redacted<str> = match passphrase_record(key_path, passphrase) {
+        .Ok(r) => r
+        .Err(e) => {
+            wipe_credential(.Some(passphrase))
+            return .Err(ssh_error_text(e))
+        }
+    }
+    wipe_credential(.Some(passphrase))
+    let old: Option<Vec<u8>> = match ssh_old_bytes() {
+        .Ok(v) => v
+        .Err(e) => {
+            wipe_credential(.Some(record))
+            return .Err(e)
+        }
+    }
+    let record_bytes: Vec<u8> = std.bytes.of_str(std.Redacted.expose(record))
+    wipe_credential(.Some(record))
+    match ssh_commit(file, home, key_path, old, .Some(record_bytes)) {
+        .Ok(()) => .Ok(.Stored)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Remove the stored passphrase record in this session, with the same
+/// before/after session guard and exact-bytes rollback. Returns .Missing.
+pub fn remove_ssh_passphrase(file: sigil_store.ConfigFile) -> Result<SshPassphraseStatus, str> needs { sigil_host.KeychainStore, std.sys.Fs, std.sys.Env } {
+    if !std.os.macos() {
+        return .Err(SSH_MAC_ONLY)
+    }
+    let (home, key_path) = match ssh_session_current(file) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let old: Option<Vec<u8>> = match ssh_old_bytes() {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    match ssh_commit(file, home, key_path, old, .None) {
+        .Ok(()) => .Ok(.Missing)
+        .Err(e) => .Err(e)
+    }
+}

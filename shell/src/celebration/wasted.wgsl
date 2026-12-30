@@ -151,5 +151,5 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     let grain = wasted_hash(floor(px) + floor(t * 24.0) * vec2<f32>(31.0, 17.0)) - 0.5;
     let rgb = film.rgb / max(film.a, 0.0001) + grain * 0.056;
     let fade = 1.0 - smoothstep(5.0, 6.0, t);
-    return rune_from_srgb(vec4<f32>(clamp(rgb, 0.0, 1.0), film.a * fade));
+    return rune_from_srgb(vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), film.a * fade));
 }

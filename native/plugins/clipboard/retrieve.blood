@@ -1,0 +1,175 @@
+namespace sigil_clipboard
+
+// Exact-entry retrieval for detail/copy/paste: id + hash must match
+// a live entry in either list. Saved entries reload full text/html
+// through HistoryDb.restore and (images only) the PNG from the
+// guarded images directory; incognito entries are already full in
+// memory and are copied only here, on the explicit action.
+
+priv fn find_exact(store: HistoryStore, ref: HistoryRef) -> Option<(bool, u64)> {
+    for i in 0..store.temporary.len() {
+        let e = store.temporary[i]
+        if e.id == ref.id && e.hash == ref.hash {
+            return .Some((true, i))
+        }
+    }
+    for i in 0..store.saved.len() {
+        let e = store.saved[i]
+        if e.id == ref.id && e.hash == ref.hash {
+            return .Some((false, i))
+        }
+    }
+    .None
+}
+
+// Borrowed exact entry for future detail code: the view borrows the
+// store and is valid only while the store is not mutated.
+pub fn HistoryStore.entry(store: HistoryStore, ref: HistoryRef) -> Option<view Entry> from { store } {
+    match find_exact(store, ref) {
+        .Some((true, i)) => .Some(store.temporary[i])
+        .Some((false, i)) => .Some(store.saved[i])
+        .None => .None
+    }
+}
+
+priv fn load_image_png(db: HistoryDb, hash: str) -> Result<Vec<u8>, HistoryError> needs { std.sys.Fs } {
+    if !is_hex64(hash) {
+        return .Err(.Refused)
+    }
+    let data_dir = match img_data_dir(db) {
+        .Some(p) => p
+        .None => return .Err(.Refused)
+    }
+    let images = std.path.join(data_dir, "images")
+    let dir_ok: Result<(), HistoryError> = try { img_require_canonical_dir(images)?; .Ok(()) } catch { e => .Err(e) }
+    match move dir_ok {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    let fname = hash.clone()
+    fname.push(".png")
+    let fpath = std.path.join(images, fname)
+    let fst = match move canonical_stat(fpath) {
+        .Ok(s) => s
+        .Err(_) => return .Err(.Refused)
+    }
+    if fst.kind != std.sys.FileKind.File || fst.len > IMAGE_LIMIT {
+        return .Err(.Refused)
+    }
+    let got: Result<std.bytes.Bytes, std.sys.IoError> = try { .Ok(std.sys.Fs.read_regular_bounded_nofollow(fpath, IMAGE_LIMIT)?) } catch { e => .Err(e) }
+    let bytes: std.bytes.Bytes = match move got {
+        .Ok(b) => b
+        .Err(_) => return .Err(.Io)
+    }
+    if bytes.len() > IMAGE_LIMIT {
+        return .Err(.Refused)
+    }
+    .Ok(std.bytes.Bytes.into_vec(move bytes))
+}
+
+// Shared saved restoration: exact id+hash DB reload onto a clone of
+// the preview clip (preview payloads are small; the restored
+// text/html are the only large materialization, on this action).
+priv fn restored_saved(store: HistoryStore, entry: Entry, ref: HistoryRef) -> Result<sigil_core.launcher.Clip, HistoryError> needs { SqliteSys } {
+    let parsed: Result<i64, HistoryError> = try { .Ok(parse_id(entry.id)?) } catch { e => .Err(e) }
+    let id = match move parsed {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    HistoryDb.restore(store.db, id, ref.hash, entry.clip.clone())
+}
+
+// Full clip for copy/paste/detail reload: saved rows restore
+// text/html from the DB (hash-guarded) and images load their PNG;
+// incognito rows return their full in-memory payload as-is.
+pub fn HistoryStore.full_clip(store: HistoryStore, ref: HistoryRef) -> Result<sigil_core.launcher.Clip, HistoryError> needs { SqliteSys, std.sys.Fs } {
+    let found = match find_exact(store, ref) {
+        .Some(f) => f
+        .None => return .Err(.Sql)
+    }
+    if found.0 {
+        return .Ok(store.temporary[found.1].clip.clone())
+    }
+    let entry = store.saved[found.1]
+    let restored = match move restored_saved(store, entry, ref) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    if entry.kind == .Image {
+        let png = match load_image_png(store.db, entry.hash) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        restored.image_png = .Some(png)
+        return .Ok(restored)
+    }
+    .Ok(restored)
+}
+
+// The full message source for encrypt/decrypt actions: text when
+// nonempty, else url, verbatim (whitespace included). Text/URL
+// kinds only; never loads image bytes, never decrypts, never bumps.
+pub fn HistoryStore.message_text(store: HistoryStore, ref: HistoryRef) -> Result<str, HistoryError> needs { SqliteSys } {
+    let found = match find_exact(store, ref) {
+        .Some(f) => f
+        .None => return .Err(.Sql)
+    }
+    let entry = if found.0 { store.temporary[found.1] } else { store.saved[found.1] }
+    if entry.kind != .Text && entry.kind != .Url {
+        return .Err(.Refused)
+    }
+    if found.0 {
+        if entry.clip.text is .Some(t) {
+            if !t.is_empty() {
+                let out = t.clone()
+                return .Ok(out)
+            }
+        }
+        if entry.clip.url is .Some(u) {
+            if !u.is_empty() {
+                let out = u.clone()
+                return .Ok(out)
+            }
+        }
+        return .Err(.Sql)
+    }
+    let restored = match move restored_saved(store, entry, ref) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    match move restored.text {
+        .Some(t) => {
+            if !t.is_empty() {
+                return .Ok(t)
+            }
+        }
+        .None => {}
+    }
+    match move restored.url {
+        .Some(u) => {
+            if !u.is_empty() {
+                return .Ok(u)
+            }
+        }
+        .None => {}
+    }
+    .Err(.Sql)
+}
+// Detail projection for one selected entry. Saved truncated text
+// is restored full from the DB (exact id+hash) and handed to
+// Entry.detail as loaded; incognito entries are already full and
+// never clone their payload here beyond detail's own image copy.
+pub fn HistoryStore.detail(store: HistoryStore, ref: HistoryRef) -> Result<sigil_core.launcher.Detail, HistoryError> needs { SqliteSys } {
+    let found = match find_exact(store, ref) {
+        .Some(f) => f
+        .None => return .Err(.Sql)
+    }
+    let entry = if found.0 { store.temporary[found.1] } else { store.saved[found.1] }
+    if found.0 || !entry.text_truncated {
+        return .Ok(Entry.detail(entry, .None))
+    }
+    match move restored_saved(store, entry, ref) {
+        .Ok(restored) => .Ok(Entry.detail(entry, restored.text))
+        .Err(e) => .Err(e)
+    }
+}

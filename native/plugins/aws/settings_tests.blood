@@ -1,0 +1,190 @@
+namespace sigil_aws
+
+// Synthetic settings tests: invented values only, no environment,
+// no keychain, no network.
+
+priv fn set_err(r: Result<Settings, str>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn set_ok(move r: Result<Settings, str>) -> Settings {
+    match move r {
+        .Ok(s) => s
+        .Err(_) => Settings.default()
+    }
+}
+
+priv fn empty_values() -> Map<str, sigil_core.settings.SettingValue> {
+    Map.new<str, sigil_core.settings.SettingValue>()
+}
+
+priv fn url_err(raw: str) -> str {
+    match validate_start_url(raw) {
+        .Ok(_) => ""
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn region_err(raw: str) -> str {
+    match validate_region(raw) {
+        .Ok(_) => ""
+        .Err(e) => e.clone()
+    }
+}
+
+priv const URL_MSG: str = "Enter an HTTPS portal URL without credentials, query or fragment."
+priv const REGION_MSG: str = "Enter an AWS region such as us-east-1."
+
+test "schema has the Rust fields labels help and empty-string defaults" {
+    let schema: sigil_core.settings.SettingsSchema = settings_schema()
+    assert schema.fields.len() == 3u64
+    assert schema.fields[0u64].key == "start_url"
+    assert schema.fields[0u64].label == "Start URL"
+    assert schema.fields[0u64].help == "AWS access portal URL, such as https://example.awsapps.com/start."
+    assert schema.fields[1u64].key == "region"
+    assert schema.fields[1u64].label == "Region"
+    assert schema.fields[1u64].help == "Region hosting IAM Identity Center, such as us-east-1."
+    assert schema.fields[2u64].key == "default_console_region"
+    assert schema.fields[2u64].label == "Default console region"
+    assert schema.fields[2u64].help == "Leave blank to use the AWS console default."
+    for i in 0..3u64 {
+        match schema.fields[i].kind.clone() {
+            .Validated => {}
+            _ => assert false
+        }
+        match schema.fields[i].default.clone() {
+            .String(s) => assert s == ""
+            _ => assert false
+        }
+    }
+}
+
+test "start_url trims Unicode padding and trailing slashes and treats blank as unset" {
+    assert validate_start_url("") == .Ok(.None)
+    assert validate_start_url(" \t\u{2003}") == .Ok(.None)
+    assert validate_start_url("https://example.awsapps.com/start") == .Ok(.Some("https://example.awsapps.com/start"))
+    assert validate_start_url("\u{2003}https://example.awsapps.com/start/// ") == .Ok(.Some("https://example.awsapps.com/start"))
+    assert validate_start_url("https://org.portal.eu-west-1.app.aws/") == .Ok(.Some("https://org.portal.eu-west-1.app.aws"))
+    assert validate_start_url("https://start.us-gov-west-1.us-gov-home.awsapps.com/directory/org") == .Ok(.Some("https://start.us-gov-west-1.us-gov-home.awsapps.com/directory/org"))
+}
+
+test "start_url normalization matches the Rust url crate on boundary forms" {
+    assert validate_start_url("https://:@host/start") == .Ok(.Some("https://host/start"))
+    assert validate_start_url("https://@host/start") == .Ok(.Some("https://host/start"))
+    assert validate_start_url("https://host/path@x") == .Ok(.Some("https://host/path@x"))
+    assert validate_start_url("https://host/path:@x") == .Ok(.Some("https://host/path:@x"))
+    assert validate_start_url("https://host:0/start") == .Ok(.Some("https://host:0/start"))
+    assert validate_start_url("https://host:443/start") == .Ok(.Some("https://host/start"))
+    assert validate_start_url("https://EXAMPLE.com:443/Start") == .Ok(.Some("https://example.com/Start"))
+    assert validate_start_url("https://m\u{00fc}nchen.de/start") == .Ok(.Some("https://xn--mnchen-3ya.de/start"))
+    assert validate_start_url("https://host") == .Ok(.Some("https://host"))
+    assert url_err("https://foo:@host/start") == URL_MSG
+    assert url_err("https://:pass@host/start") == URL_MSG
+    assert url_err("https://host:99999/start") == URL_MSG
+    assert url_err("https://host:abc/start") == URL_MSG
+    assert url_err("https://host/?") == URL_MSG
+    assert url_err("https://host/#") == URL_MSG
+}
+
+test "start_url refuses non-https credentials query fragment and hostless forms" {
+    for raw in [
+        "http://example.awsapps.com/start",
+        "https://example.awsapps.com/start?x=1",
+        "https://example.awsapps.com/start?",
+        "https://example.awsapps.com/start#frag",
+        "https://example.awsapps.com/start#",
+        "https://user@example.awsapps.com/start",
+        "https://user:pw@example.awsapps.com/start",
+        "https://:pw@example.awsapps.com/start",
+        "https://",
+        "example.awsapps.com/start",
+        "ftp://example.awsapps.com/start"
+    ] {
+        assert url_err(raw) == URL_MSG
+    }
+}
+
+test "region accepts the AWS naming pattern up to 32 bytes and refuses the rest" {
+    assert validate_region("") == .Ok(.None)
+    assert validate_region(" \u{2003}") == .Ok(.None)
+    assert validate_region("us-east-1") == .Ok(.Some("us-east-1"))
+    assert validate_region(" \u{2003}us-gov-west-1 ") == .Ok(.Some("us-gov-west-1"))
+    assert validate_region("ap-south-1") == .Ok(.Some("ap-south-1"))
+    assert validate_region("eu-west-2") == .Ok(.Some("eu-west-2"))
+    let region32: str = "us-"
+    for _ in 0..27u64 {
+        region32.push("a")
+    }
+    region32.push("-1")
+    assert region32.len() == 32u64
+    assert validate_region(region32) == .Ok(.Some(region32.clone()))
+    let region33: str = "us-"
+    for _ in 0..28u64 {
+        region33.push("a")
+    }
+    region33.push("-1")
+    assert region33.len() == 33u64
+    assert region_err(region33) == REGION_MSG
+    for raw in ["us-1", "US-east-1", "us-east-x", "us--1", "usa-west-1", "us-east-", "us-east-1/", "us-abcdefghijklmnopqrstuvwxyzabc-1", "-east-1", "us_east_1"] {
+        assert region_err(raw) == REGION_MSG
+    }
+}
+
+test "from_values defaults blanks to unset and stores validated values trimmed" {
+    assert set_ok(Settings.from_values(empty_values())) == Settings.default()
+    let blanks: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    blanks.insert("start_url", .String("\u{2003}"))
+    blanks.insert("region", .String(""))
+    blanks.insert("default_console_region", .String(" "))
+    assert set_ok(Settings.from_values(blanks)) == Settings.default()
+    let values: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    values.insert("start_url", .String(" https://example.awsapps.com/start// "))
+    values.insert("region", .String("\u{2003}us-east-1 "))
+    values.insert("default_console_region", .String("us-gov-west-1"))
+    let got: Settings = set_ok(Settings.from_values(values))
+    assert got.start_url == .Some("https://example.awsapps.com/start")
+    assert got.r#region == .Some("us-east-1")
+    assert got.default_console_region == .Some("us-gov-west-1")
+}
+
+test "from_values refuses invalid values wrong types and unknown keys without echoing" {
+    let bad_url: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    bad_url.insert("start_url", .String("http://synthetic-secret.example/start"))
+    let e1: str = set_err(Settings.from_values(bad_url))
+    assert e1 == URL_MSG
+    assert !e1.contains("synthetic-secret")
+    let bad_region: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    bad_region.insert("default_console_region", .String("XX-synthetic-9"))
+    let e2: str = set_err(Settings.from_values(bad_region))
+    assert e2 == REGION_MSG
+    assert !e2.contains("synthetic")
+    let wrong_type: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    wrong_type.insert("region", .Integer(1i64))
+    assert set_err(Settings.from_values(wrong_type)) == "Wrong value type for this setting"
+    let unknown: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    unknown.insert("surprise", .String("synthetic-secret"))
+    let e3: str = set_err(Settings.from_values(unknown))
+    assert e3 == "Unknown setting"
+    assert !e3.contains("synthetic-secret")
+}
+
+test "portal needs a valid start_url and region and revalidates direct values" {
+    let full: Settings = Settings { start_url: .Some("https://example.awsapps.com/start"), r#region: .Some("us-east-1"), default_console_region: .Some("eu-west-1") }
+    assert full.portal() == .Some(PortalConfig { start_url: "https://example.awsapps.com/start", r#region: "us-east-1", default_console_region: .Some("eu-west-1") })
+    let no_console: Settings = Settings { start_url: .Some("https://example.awsapps.com/start/"), r#region: .Some("us-east-1"), default_console_region: .None }
+    assert no_console.portal() == .Some(PortalConfig { start_url: "https://example.awsapps.com/start", r#region: "us-east-1", default_console_region: .None })
+    assert Settings.default().portal() == .None
+    let blank_url: Settings = Settings { start_url: .Some(" "), r#region: .Some("us-east-1"), default_console_region: .None }
+    assert blank_url.portal() == .None
+    let no_region: Settings = Settings { start_url: .Some("https://example.awsapps.com/start"), r#region: .None, default_console_region: .None }
+    assert no_region.portal() == .None
+    let bad_url: Settings = Settings { start_url: .Some("http://example.awsapps.com/start"), r#region: .Some("us-east-1"), default_console_region: .None }
+    assert bad_url.portal() == .None
+    let bad_region: Settings = Settings { start_url: .Some("https://example.awsapps.com/start"), r#region: .Some("usa-west-1"), default_console_region: .None }
+    assert bad_region.portal() == .None
+    let bad_console: Settings = Settings { start_url: .Some("https://example.awsapps.com/start"), r#region: .Some("us-east-1"), default_console_region: .Some("us-east-") }
+    assert bad_console.portal() == .None
+}

@@ -1,0 +1,178 @@
+namespace sigil_apps
+
+priv fn sorted_paths(items: Vec<sigil_core.launcher.Item>) -> Vec<str> {
+    let paths: Vec<str> = []
+    for i in 0..items.len() {
+        paths.push(items[i].id.key.clone())
+    }
+    paths.sort()
+    paths
+}
+
+priv fn title_at(items: Vec<sigil_core.launcher.Item>, path: str) -> Option<str> {
+    for i in 0..items.len() {
+        if items[i].id.key == path {
+            return .Some(items[i].title.clone())
+        }
+    }
+    .None
+}
+
+priv fn item_at(items: Vec<sigil_core.launcher.Item>, path: str) -> Option<sigil_core.launcher.Item> {
+    for i in 0..items.len() {
+        if items[i].id.key == path {
+            return .Some(items[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn check_app_item(item: sigil_core.launcher.Item, path: str, title: str) {
+    assert item.id == sigil_core.launcher.ItemRef.new("apps", path)
+    assert item.title == title
+    assert item.subtitle == .None
+    assert item.keywords == []
+    assert item.icon == .App(path.clone())
+    assert item.actions.len() == 3u64
+    let primary = item.actions.primary()
+    assert primary.title == "Open"
+    assert primary.shortcut == .None
+    assert primary.run == .Effect(.Open(path.clone()))
+    let rest = item.actions.rest()
+    assert rest.len() == 2u64
+    assert rest[0u64].title == "Show in Finder"
+    assert rest[0u64].shortcut == .Some("cmd+enter")
+    assert rest[0u64].run == .Effect(.Reveal(path.clone()))
+    assert rest[1u64].title == "Copy Path"
+    assert rest[1u64].shortcut == .Some("cmd+shift+c")
+    assert rest[1u64].run == .Effect(.Copy(sigil_core.launcher.Clip.text(path)))
+}
+
+test "finds bundles recursively, counts explicit bundle roots, never descends into bundles" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/apps/Utilities")?
+        std.sys.Fs.make_dir_all("/apps/Foo.app/Contents/Inner.app")?
+        std.sys.Fs.make_dir_all("/apps/Utilities/Bar.app")?
+        std.sys.Fs.make_dir_all("/sys/Finder.app/Contents/Nested.app")?
+        let items = scan_roots(["/apps", "/sys/Finder.app"])
+        assert sorted_paths(items) == ["/apps/Foo.app", "/apps/Utilities/Bar.app", "/sys/Finder.app"]
+        assert title_at(items, "/apps/Foo.app") == .Some("Foo")
+        assert title_at(items, "/sys/Finder.app") == .Some("Finder")
+    }
+}
+
+test "bundle title is the folder stem and a bare .app leaf is not a bundle" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/apps/Foo Bar.app")?
+        std.sys.Fs.make_dir_all("/apps/Foo.bar.app")?
+        std.sys.Fs.make_dir_all("/apps/.app")?
+        let items = scan_roots(["/apps"])
+        assert sorted_paths(items) == ["/apps/Foo Bar.app", "/apps/Foo.bar.app"]
+        assert title_at(items, "/apps/Foo Bar.app") == .Some("Foo Bar")
+        assert title_at(items, "/apps/Foo.bar.app") == .Some("Foo.bar")
+    }
+}
+
+test "dedupes by path across overlapping roots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/apps/Utilities/Bar.app")?
+        std.sys.Fs.make_dir_all("/apps/Foo.app")?
+        let items = scan_roots(["/apps", "/apps/Utilities", "/apps"])
+        assert sorted_paths(items) == ["/apps/Foo.app", "/apps/Utilities/Bar.app"]
+    }
+}
+
+test "skips symlinked dirs and bundles and symlinked roots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/real/plain/Baz.app")?
+        std.sys.Fs.make_dir_all("/real/Real.app")?
+        std.sys.Fs.make_dir_all("/apps")?
+        std.sys.Fs.symlink("/real/plain", "/apps/LinkedDir")?
+        std.sys.Fs.symlink("/real/Real.app", "/apps/Link.app")?
+        std.sys.Fs.symlink("/nowhere", "/apps/Dangling.app")?
+        let items = scan_roots(["/apps"])
+        assert items.len() == 0
+        let via_root = scan_roots(["/apps/LinkedDir"])
+        assert via_root.len() == 0
+        let real = scan_roots(["/real"])
+        assert sorted_paths(real) == ["/real/Real.app", "/real/plain/Baz.app"]
+    }
+}
+
+test "tolerates missing, unreadable, file and file-bundle roots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/apps")?
+        std.sys.Fs.make_dir_all("/apps/Good.app")?
+        std.sys.Fs.write("/apps/NotBundle.app", [])?
+        std.sys.Fs.write("/plain-file", [])?
+        let items = scan_roots(["/missing", "/apps", "/plain-file", "/apps/NotBundle.app"])
+        assert sorted_paths(items) == ["/apps/Good.app"]
+    }
+}
+
+test "scan uses the exact macOS roots plus home Applications and not CoreServices itself" {
+    if std.os.linux() {
+        return
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/sigiltest")
+        std.sys.Fs.make_dir_all("/Applications/Utilities/B.app")?
+        std.sys.Fs.make_dir_all("/System/Applications/C.app")?
+        std.sys.Fs.make_dir_all("/System/Applications/Utilities/D.app")?
+        std.sys.Fs.make_dir_all("/System/Library/CoreServices/Applications/E.app")?
+        std.sys.Fs.make_dir_all("/System/Library/CoreServices/Finder.app")?
+        std.sys.Fs.make_dir_all("/System/Library/CoreServices/G.app")?
+        std.sys.Fs.make_dir_all("/home/sigiltest/Applications/F.app")?
+        let items = scan()
+        assert sorted_paths(items) == [
+            "/Applications/Utilities/B.app",
+            "/System/Applications/C.app",
+            "/System/Applications/Utilities/D.app",
+            "/System/Library/CoreServices/Applications/E.app",
+            "/System/Library/CoreServices/Finder.app",
+            "/home/sigiltest/Applications/F.app",
+        ]
+    }
+}
+
+test "scanned spaced bundle carries exact Open Reveal and Copy Path actions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/apps/Foo Bar.app")?
+        let items = scan_roots(["/apps"])
+        assert items.len() == 1u64
+        let found = item_at(items, "/apps/Foo Bar.app")
+        assert found.is_some()
+        let .Some(item) = found else { return }
+        check_app_item(item, "/apps/Foo Bar.app", "Foo Bar")
+    }
+}
+
+test "app_item carries exact Open Reveal and Copy Path actions for a spaced path" {
+    check_app_item(app_item("/elsewhere/My App.app", "My App"), "/elsewhere/My App.app", "My App")
+}
+
+test "scan uses the controlled XDG roots and desktop ids on Linux" {
+    if !std.os.linux() {
+        return
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/sigiltest")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg-home")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "/xdg-dirs-a:/xdg-dirs-b")
+        std.sys.Fs.make_dir_all("/xdg-home/applications")?
+        std.sys.write_text("/xdg-home/applications/Foo.desktop", "[Desktop Entry]\nType=Application\nName=Foo\n")?
+        std.sys.Fs.make_dir_all("/xdg-dirs-a/applications/sub")?
+        std.sys.write_text("/xdg-dirs-a/applications/sub/Bar.desktop", "[Desktop Entry]\nType=Application\nName=Bar\n")?
+        std.sys.Fs.make_dir_all("/usr/share/applications")?
+        std.sys.write_text("/usr/share/applications/System.desktop", "[Desktop Entry]\nType=Application\nName=System\n")?
+        std.sys.Fs.make_dir_all("/Applications/Mac.app")?
+        let items = scan()
+        assert sorted_paths(items) == ["Foo.desktop", "sub-Bar.desktop"]
+        assert title_at(items, "Foo.desktop") == .Some("Foo")
+        assert title_at(items, "sub-Bar.desktop") == .Some("Bar")
+        let found = item_at(items, "Foo.desktop")
+        assert found.is_some()
+        let .Some(foo) = found else { return }
+        assert foo.actions.primary().run == .Plugin("/xdg-home/applications/Foo.desktop")
+    }
+}

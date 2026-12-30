@@ -1,0 +1,264 @@
+namespace sigil
+
+// D3 standalone bindings: the register-first switch/reconcile logic of
+// Rune Sigil's settings desktop (shell/src/settings/desktop.rs:37-107)
+// over freshly allocated ids, behind a substitutable host service.
+// Pure bookkeeping here: no config edits, no persistent queue. A failed
+// save is reverted by the next slice calling switch again with the old
+// shortcut. Owners are Option<CommandRef>: None is the main toggle,
+// Some is a plugin command. A disabled owner (absent from the desired
+// set, or switched to None) loses its binding and never routes.
+
+// Ids at or above this are reserved for menu items, never allocated.
+pub const RESERVED_ID_LOW: u32 = 0x70000000u32
+
+// One live registration: which shortcut serves which owner, under the
+// id the host registered it with.
+@derive(Eq)
+pub struct ActiveBinding {
+    pub owner: Option<sigil_core.launcher.CommandRef>
+    pub shortcut: Shortcut
+    pub id: u32
+}
+
+// A binding the caller wants live, computed from config and manifests
+// by the caller (main first, then commands, as Rune's desired() did).
+@derive(Eq)
+pub struct DesiredBinding {
+    pub owner: Option<sigil_core.launcher.CommandRef>
+    pub shortcut: Shortcut
+}
+
+// The host that grabs and releases system-wide shortcuts. The default
+// layer below is the real one; tests provide a fake. bind takes a fresh
+// id and the registration data and reports acceptance; it must refuse
+// a conflicting live key+modifiers pair without disturbing it. unbind
+// releases only its id and reports whether it did.
+pub service BindingHost {
+    fn bind(host: u64, id: u32, registration: HotkeyRegistration) -> bool;
+    fn unbind(id: u32) -> bool;
+}
+
+// The real host: sigil_host.Hotkey (platform key codes), on the
+// main thread only (Hotkey.bind fails closed off it, and on a zero
+// host handle). Nonparametric so main can provide it at the root;
+// the window's host handle arrives per bind from Bindings.host,
+// known only after boot.
+pub layer BindingHost.Live: BindingHost needs { sigil_host.Hotkey } {
+    fn bind(host: u64, id: u32, registration: HotkeyRegistration) -> bool {
+        sigil_host.Hotkey.bind(host, ui.engine.EV_HOTKEY, id, registration.key_code, registration.cmd, registration.ctrl, registration.opt, registration.shift)
+    }
+    fn unbind(id: u32) -> bool {
+        sigil_host.Hotkey.unbind(id)
+    }
+}
+
+// Live registrations in allocation order, plus the next fresh id
+// (starting at 1, monotonic, never reused: a stale id can never route
+// to a later binding).
+pub struct Bindings {
+    pub host: u64 = 0u64
+    pub active: Vec<ActiveBinding> = []
+    pub next_id: u32 = 1u32
+}
+
+// host is the live window's host handle, stored once at construction
+// (it is not known when main provides BindingHost.Live).
+pub fn Bindings.new(host: u64) -> Bindings {
+    Bindings { host: host }
+}
+
+priv fn find_owner(active: [ActiveBinding], owner: Option<sigil_core.launcher.CommandRef>) -> Option<u64> {
+    for i in 0..active.len() {
+        if active[i].owner == owner {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn alloc_id(mut b: Bindings) -> Result<u32, str> {
+    if b.next_id == 0u32 || b.next_id >= RESERVED_ID_LOW {
+        return .Err("No binding ids left")
+    }
+    let id = b.next_id
+    b.next_id = id + 1u32
+    .Ok(id)
+}
+
+// Register-first replacement of one owner's shortcut, mirroring Rune's
+// switch: bind the new shortcut under a fresh id, then release the old
+// one. A refused bind leaves the old binding untouched. If releasing
+// the old id fails, the staged binding is released again and the old
+// binding stays. next=None disables the owner. Errors are explicit
+// strings naming the canonical shortcut that could not be applied.
+pub fn Bindings.switch(mut b: Bindings, owner: Option<sigil_core.launcher.CommandRef>, next: Option<Shortcut>) -> Result<(), str> needs { BindingHost } {
+    let old_at = find_owner(b.active.view_of(), owner)
+    let old_shortcut: Option<Shortcut> = match old_at {
+        .Some(i) => .Some(b.active[i].shortcut)
+        .None => .None
+    }
+    if old_shortcut == next {
+        return .Ok(())
+    }
+    let staged: Option<ActiveBinding> = match next {
+        .Some(s) => {
+            let id: u32 = match alloc_id(mut b) {
+                .Ok(i) => i
+                .Err(e) => return .Err(e)
+            }
+            match s.hotkey_registration() {
+                .Some(reg) => {
+                    if BindingHost.bind(b.host, id, reg) {
+                        .Some(ActiveBinding { owner: owner.clone(), shortcut: s, id: id })
+                    } else {
+                        return .Err("Could not register ${s.canonical()}")
+                    }
+                }
+                .None => return .Err(if std.os.linux() { "Could not register ${s.canonical()}: no Linux key code" } else { "Could not register ${s.canonical()}: no macOS key code" })
+            }
+        }
+        .None => .None
+    }
+    match old_at {
+        .Some(i) => {
+            let old_id = b.active[i].id
+            if !BindingHost.unbind(old_id) {
+                match staged {
+                    .Some(st) => {
+                        if !BindingHost.unbind(st.id) {
+                            return .Err("Could not unregister shortcut")
+                        }
+                    }
+                    .None => {}
+                }
+                return .Err("Could not unregister shortcut")
+            }
+        }
+        .None => {}
+    }
+    match staged {
+        .Some(st) => {
+            match old_at {
+                .Some(i) => b.active[i] = st
+                .None => b.active.push(st)
+            }
+        }
+        .None => {
+            match old_at {
+                .Some(i) => {
+                    let _gone = b.active.remove(i) ?? ActiveBinding { owner: .None, shortcut: Shortcut { key: KeyCode.Escape }, id: 0u32 }
+                }
+                .None => {}
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn shortcut_held_by_other(active: [ActiveBinding], owner: Option<sigil_core.launcher.CommandRef>, shortcut: Shortcut) -> bool {
+    for i in 0..active.len() {
+        if active[i].owner != owner && active[i].shortcut == shortcut {
+            return true
+        }
+    }
+    false
+}
+
+priv fn desired_contains(desired: [DesiredBinding], owner: Option<sigil_core.launcher.CommandRef>) -> bool {
+    for i in 0..desired.len() {
+        if desired[i].owner == owner {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_errors(errors: Vec<str>) -> str {
+    let out = ""
+    for i in 0..errors.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(errors[i].clone())
+    }
+    out
+}
+
+// Make the live set exactly the desired set, mirroring Rune's
+// reconcile: owners absent from desired are switched off first; then
+// transfers defer until the previous owner releases the shortcut, so a
+// chain resolves over several passes and a cycle never drops a working
+// registration — it fails explicitly, old bindings intact. knew
+// failures are collected and returned joined by newlines.
+pub fn Bindings.reconcile(mut b: Bindings, move desired: Vec<DesiredBinding>) -> Result<(), str> needs { BindingHost } {
+    let errors: Vec<str> = []
+    let disabled: Vec<Option<sigil_core.launcher.CommandRef>> = []
+    for i in 0..b.active.len() {
+        let owner = b.active[i].owner.clone()
+        if !desired_contains(desired.view_of(), owner) {
+            disabled.push(owner)
+        }
+    }
+    for owner in disabled {
+        match Bindings.switch(mut b, owner, .None) {
+            .Ok(_) => {}
+            .Err(e) => errors.push(e)
+        }
+    }
+    let pending: Vec<DesiredBinding> = move desired
+    while !pending.is_empty() {
+        let before = pending.len()
+        let waiting: Vec<DesiredBinding> = []
+        for want in pending.view_of() {
+            if shortcut_held_by_other(b.active.view_of(), want.owner, want.shortcut) {
+                waiting.push(DesiredBinding { owner: want.owner.clone(), shortcut: want.shortcut })
+            } else {
+                match Bindings.switch(mut b, want.owner, .Some(want.shortcut)) {
+                    .Ok(_) => {}
+                    .Err(e) => errors.push("${want.shortcut.canonical()}: $e")
+                }
+            }
+        }
+        pending = move waiting
+        if pending.len() == before {
+            for want in pending.view_of() {
+                errors.push("${want.shortcut.canonical()} is still in use by another command.")
+            }
+            break
+        }
+    }
+    if errors.is_empty() {
+        .Ok(())
+    } else {
+        .Err(join_errors(errors))
+    }
+}
+
+/// The live binding registered under id, for routing a delivered
+/// Hotkey event. None for a stale, released, or never-allocated id:
+/// only currently active bindings route.
+pub fn Bindings.binding_for_id(b: Bindings, id: u32) -> Option<ActiveBinding> {
+    for i in 0..b.active.len() {
+        if b.active[i].id == id {
+            return .Some(ActiveBinding { owner: b.active[i].owner.clone(), shortcut: b.active[i].shortcut, id: b.active[i].id })
+        }
+    }
+    .None
+}
+
+/// The active main-toggle shortcut in canonical form, when one is live.
+pub fn Bindings.main_spec(b: Bindings) -> Option<str> {
+    match find_owner(b.active.view_of(), .None) {
+        .Some(i) => .Some(b.active[i].shortcut.canonical())
+        .None => .None
+    }
+}
+
+/// Every live binding in allocation order as a borrowed view, for
+/// the renderer to bind each with v.key(ui.KeyIn.Hotkey{id}, ...)
+/// per frame without copying. Disabled owners are absent and cannot
+/// route.
+pub fn Bindings.active(b: Bindings) -> [ActiveBinding] {
+    b.active.view_of()
+}

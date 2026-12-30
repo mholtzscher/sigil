@@ -1,0 +1,308 @@
+namespace sigil_clipboard
+
+// Low-level saved-history mutations on an open HistoryDb, mirroring
+// store.rs insert/bump/remove/toggle/restore SQL exactly. The caller
+// owns image staging, sequence allocation, retention, and policy;
+// these helpers only execute fixed statements against the private
+// connection. Errors are the package HistoryError with no raw
+// diagnostics. Statements are always finalized; a finalize failure
+// surfaces when the work itself succeeded.
+
+priv fn bind_text_sql(st: Stmt, idx: u64, v: [u8]) -> () needs { SqliteSys } fails { HistoryError } {
+    try { Stmt.bind_text(st, idx, v)? } catch { _ => fail HistoryError.Sql }
+}
+
+priv fn bind_opt_text(st: Stmt, idx: u64, v: Option<str>) -> () needs { SqliteSys } fails { HistoryError } {
+    match v {
+        .Some(s) => bind_text_sql(st, idx, std.bytes.of_str(s))?
+        .None => try { Stmt.bind_null(st, idx)? } catch { _ => fail HistoryError.Sql }
+    }
+}
+
+priv fn bind_opt_int(st: Stmt, idx: u64, v: Option<u32>) -> () needs { SqliteSys } fails { HistoryError } {
+    match v {
+        .Some(n) => try { Stmt.bind_int(st, idx, n.to_i64())? } catch { _ => fail HistoryError.Sql }
+        .None => try { Stmt.bind_null(st, idx)? } catch { _ => fail HistoryError.Sql }
+    }
+}
+
+priv fn prepare_sql(db: Conn, sql: str) -> Result<Stmt, HistoryError> needs { SqliteSys } {
+    let r: Result<Stmt, Error> = try { .Ok(Conn.prepare(db, sql)?) } catch { e => .Err(e) }
+    match move r {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err(.Sql)
+    }
+}
+
+priv fn fin_or(work: Result<(), HistoryError>, fin: Result<(), Error>) -> Result<(), HistoryError> {
+    match work {
+        .Err(e) => .Err(e)
+        .Ok(()) => {
+            match fin {
+                .Ok(()) => .Ok(())
+                .Err(_) => .Err(.Sql)
+            }
+        }
+    }
+}
+
+priv fn exec_bound(db: Conn, sql: str, id: i64) -> Result<(), HistoryError> needs { SqliteSys } {
+    let st = match move prepare_sql(db, sql) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let work: Result<(), HistoryError> = try {
+        Stmt.bind_int(st, 1, id)?
+        match Stmt.step(st)? {
+            .Done => {}
+            .Row => fail Error.Step
+        }
+        .Ok(())
+    } catch { _ => .Err(.Sql) }
+    fin_or(work, Stmt.finalize(move st))
+}
+
+// Insert one saved row for a full (non-compacted) entry, mirroring
+// store.rs insert: image_file is `<hash>.png` exactly when the clip
+// carries image bytes. Returns the new rowid; the caller assigns
+// Entry.id, writes image files, then compacts. Single statement, so
+// a failure leaves no partial row.
+pub fn HistoryDb.insert_saved(db: HistoryDb, e: Entry, sequence: i64) -> Result<i64, HistoryError> needs { SqliteSys } {
+    if e.hash.is_empty() {
+        return .Err(.Sql)
+    }
+    let st = match move prepare_sql(db.conn, "INSERT INTO history(hash,kind,text,html,url,files,image_file,source_app,created_at,last_used_at,sequence,width,height) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,?11,?12)") {
+        .Ok(s) => s
+        .Err(err) => return .Err(err)
+    }
+    let image_file: Option<str> = match e.clip.image_png {
+        .Some(_) => {
+            let name = e.hash.clone()
+            name.push(".png")
+            .Some(name)
+        }
+        .None => .None
+    }
+    let work: Result<(), HistoryError> = try {
+        bind_text_sql(st, 1, std.bytes.of_str(e.hash))?
+        bind_text_sql(st, 2, std.bytes.of_str(EntryKind.as_str(e.kind)))?
+        bind_opt_text(st, 3, e.clip.text)?
+        bind_opt_text(st, 4, e.clip.html)?
+        bind_opt_text(st, 5, e.clip.url)?
+        bind_text_sql(st, 6, std.bytes.of_str(std.json.encode(e.clip.files)))?
+        bind_opt_text(st, 7, image_file)?
+        bind_opt_text(st, 8, e.clip.source_app)?
+        Stmt.bind_int(st, 9, e.used)?
+        Stmt.bind_int(st, 10, sequence)?
+        bind_opt_int(st, 11, e.width)?
+        bind_opt_int(st, 12, e.height)?
+        match Stmt.step(st)? {
+            .Done => {}
+            .Row => fail Error.Step
+        }
+        .Ok(())
+    } catch { _ => .Err(.Sql) }
+    let fin = Stmt.finalize(move st)
+    match move fin_or(work, fin) {
+        .Ok(()) => .Ok(Conn.last_insert_rowid(db.conn))
+        .Err(err) => .Err(err)
+    }
+}
+
+// Bump last_used_at/sequence for one saved row in a single
+// UPDATE ... RETURNING statement: exactly the target row must come
+// back, so a missing row fails without any update taking effect.
+pub fn HistoryDb.bump(db: HistoryDb, id: i64, used: i64, sequence: i64) -> Result<(), HistoryError> needs { SqliteSys } {
+    let st = match move prepare_sql(db.conn, "UPDATE history SET last_used_at=?,sequence=? WHERE id=? RETURNING id") {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let work: Result<(), HistoryError> = try {
+        Stmt.bind_int(st, 1, used)?
+        Stmt.bind_int(st, 2, sequence)?
+        Stmt.bind_int(st, 3, id)?
+        match Stmt.step(st)? {
+            .Row => {
+                if Stmt.column_type(st, 0)? != .Int || Stmt.column_int(st, 0)? != id {
+                    fail Error.Read
+                }
+                match Stmt.step(st)? {
+                    .Done => {}
+                    .Row => fail Error.Read
+                }
+            }
+            .Done => fail Error.Read
+        }
+        .Ok(())
+    } catch { _ => .Err(.Sql) }
+    fin_or(work, Stmt.finalize(move st))
+}
+// Delete saved rows atomically: one transaction for the whole id
+// list, rolled back on any failure. Image files are the caller's.
+pub fn HistoryDb.delete_saved(db: HistoryDb, ids: [i64]) -> Result<(), HistoryError> needs { SqliteSys } {
+    if ids.is_empty() {
+        return .Ok(())
+    }
+    match move Conn.exec_one(db.conn, "BEGIN") {
+        .Ok(()) => {}
+        .Err(_) => return .Err(.Sql)
+    }
+    for id in ids {
+        match move exec_bound(db.conn, "DELETE FROM history WHERE id=?", id) {
+            .Ok(()) => {}
+            .Err(e) => {
+                let _ = Conn.exec_one(db.conn, "ROLLBACK")
+                return .Err(e)
+            }
+        }
+    }
+    match move Conn.exec_one(db.conn, "COMMIT") {
+        .Ok(()) => .Ok(())
+        .Err(_) => {
+            let _ = Conn.exec_one(db.conn, "ROLLBACK")
+            .Err(.Sql)
+        }
+    }
+}
+
+// One transaction for the flag flip: BEGIN, UPDATE, verified
+// readback, COMMIT. Any failure (including a trigger corrupting
+// the value mid-transaction) rolls back before returning.
+priv fn toggle_inner(db: Conn, want: i64) -> Result<(), HistoryError> needs { SqliteSys } {
+    match move Conn.exec_one(db, "BEGIN") {
+        .Ok(()) => {}
+        .Err(_) => return .Err(.Sql)
+    }
+    let updated: Result<(), HistoryError> = match move prepare_sql(db, "UPDATE settings SET incognito=?") {
+        .Err(e) => .Err(e)
+        .Ok(st) => {
+            let work: Result<(), HistoryError> = try {
+                Stmt.bind_int(st, 1, want)?
+                match Stmt.step(st)? {
+                    .Done => {}
+                    .Row => fail Error.Step
+                }
+                .Ok(())
+            } catch { _ => .Err(.Sql) }
+            fin_or(work, Stmt.finalize(move st))
+        }
+    }
+    match move updated {
+        .Err(e) => {
+            let _ = Conn.exec_one(db, "ROLLBACK")
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    let verified = Conn.read_one_int(db, "SELECT incognito FROM settings")
+    match move verified {
+        .Ok(.Some(v)) => {
+            if v != want {
+                let _ = Conn.exec_one(db, "ROLLBACK")
+                return .Err(.Sql)
+            }
+        }
+        .Ok(.None) => {
+            let _ = Conn.exec_one(db, "ROLLBACK")
+            return .Err(.Sql)
+        }
+        .Err(_) => {
+            let _ = Conn.exec_one(db, "ROLLBACK")
+            return .Err(.Sql)
+        }
+    }
+    match move Conn.exec_one(db, "COMMIT") {
+        .Ok(()) => .Ok(())
+        .Err(_) => {
+            let _ = Conn.exec_one(db, "ROLLBACK")
+            .Err(.Sql)
+        }
+    }
+}
+
+// Persist the incognito flag; the cached copy changes only after
+// the transaction commits with the verified value.
+pub fn HistoryDb.set_incognito(mut db: HistoryDb, on: bool) -> Result<(), HistoryError> needs { SqliteSys } {
+    let result = toggle_inner(db.conn, if on { 1i64 } else { 0i64 })
+    match move result {
+        .Ok(()) => {
+            db.incognito = on
+            .Ok(())
+        }
+        .Err(e) => .Err(e)
+    }
+}
+// Reload full text/html into a deferred entry's clip, guarded by
+// exact id and hash. Stored html over the text cap is dropped, as
+// in store.rs restore; type mismatches fail closed.
+pub fn HistoryDb.restore(db: HistoryDb, id: i64, hash: str, move clip: sigil_core.launcher.Clip) -> Result<sigil_core.launcher.Clip, HistoryError> needs { SqliteSys } {
+    // SQLite length(TEXT) counts characters only up to the first NUL.
+    // Bound the full byte payload before copying either field.
+    let st = match move prepare_sql(db.conn, "SELECT text, html, hash, length(CAST(text AS BLOB)), length(CAST(html AS BLOB)) FROM history WHERE id=?") {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let work: Result<sigil_core.launcher.Clip, HistoryError> = try {
+        Stmt.bind_int(st, 1, id)?
+        match Stmt.step(st)? {
+            .Done => fail Error.Read
+            .Row => {
+                if Stmt.column_type(st, 2)? != .Text {
+                    fail Error.Read
+                }
+                if !std.bytes.eq(Stmt.column_bytes(st, 2)?, std.bytes.of_str(hash)) {
+                    fail Error.Read
+                }
+                match Stmt.column_type(st, 0)? {
+                    .Null => clip.text = .None
+                    .Text => {
+                        if Stmt.column_type(st, 3)? != .Int || Stmt.column_int(st, 3)? > TEXT_LIMIT.to_i64() {
+                            fail Error.Read
+                        }
+                        let bytes = Stmt.column_bytes(st, 0)?
+                        if bytes.len() > TEXT_LIMIT {
+                            fail Error.Read
+                        }
+                        clip.text = .Some(std.text.from_utf8(bytes)?)
+                    }
+                    _ => fail Error.Read
+                }
+                match Stmt.column_type(st, 1)? {
+                    .Null => clip.html = .None
+                    .Text => {
+                        if Stmt.column_type(st, 4)? != .Int {
+                            fail Error.Read
+                        }
+                        if Stmt.column_int(st, 4)? > TEXT_LIMIT.to_i64() {
+                            // Oversized html is dropped without
+                            // materializing it into Blood memory.
+                            clip.html = .None
+                        } else {
+                            let bytes = Stmt.column_bytes(st, 1)?
+                            if bytes.len() > TEXT_LIMIT {
+                                clip.html = .None
+                            } else {
+                                clip.html = .Some(std.text.from_utf8(bytes)?)
+                            }
+                        }
+                    }
+                    _ => fail Error.Read
+                }
+                match Stmt.step(st)? {
+                    .Done => .Ok(clip)
+                    .Row => fail Error.Read
+                }
+            }
+        }
+    } catch { _ => .Err(.Sql) }
+    let fin = Stmt.finalize(move st)
+    match move work {
+        .Err(e) => .Err(e)
+        .Ok(c) => {
+            match move fin {
+                .Ok(()) => .Ok(c)
+                .Err(_) => .Err(.Sql)
+            }
+        }
+    }
+}

@@ -1,0 +1,260 @@
+namespace sigil_aws
+
+// Pure projection of AWS sync state to a launcher screen, mirroring
+// plugins/aws/src/view.rs and the sync types in sync.rs/provider.rs.
+// No transport, worker, filesystem, secrets, timers, or shell work:
+// callers own the snapshot, portal config, and query. Network/decode
+// details never reach a message, so no payload can leak through a row.
+
+@derive(Eq)
+pub struct AuthProgress {
+    pub user_code: str
+    pub verification_uri_complete: str
+    pub expires_at_unix: i64
+}
+
+// Display-safe failure; never contains tokens or secrets. The Rust
+// Network(String)/Decode(String) payloads are dropped here, matching
+// the native GitHub Error, because message() never interpolates them.
+@derive(Copy, Eq)
+pub enum Error {
+    AccessDenied
+    ExpiredToken
+    Unauthorized
+    RateLimited
+    Http(u64)
+    Network
+    CacheWrite
+    Decode
+}
+
+pub fn Error.message(error: Error) -> str {
+    match error {
+        .AccessDenied => "AWS access denied"
+        .ExpiredToken => "AWS sign-in expired. Try again."
+        .Unauthorized => "Sign in to AWS again."
+        .RateLimited => "Too many AWS requests. Try again later."
+        .Http(code) => "AWS request failed (HTTP $code)"
+        .Network => "Could not connect to AWS."
+        .CacheWrite => "Couldn't save AWS cache."
+        .Decode => "Unexpected response from AWS."
+    }
+}
+
+@derive(Eq)
+pub enum SyncPhase {
+    Unconfigured
+    Idle
+    Starting
+    WaitingForBrowser(AuthProgress)
+    Fetching
+    Failed(Error)
+}
+
+@derive(Eq)
+pub struct SyncSnapshot {
+    pub phase: SyncPhase
+    pub catalog: Option<Catalog>
+}
+
+@derive(Copy)
+priv struct Scored {
+    priv idx: u64
+    priv score: i64
+}
+
+priv fn settings_action() -> sigil_core.launcher.Action {
+    sigil_core.launcher.Action.new(
+        "Open Settings",
+        .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "sigil", command: "settings" })),
+    )
+}
+
+priv fn cancel_action() -> sigil_core.launcher.Action {
+    sigil_core.launcher.Action.new("Cancel Sync", .Plugin("cancel"))
+}
+
+priv fn sync_item() -> sigil_core.launcher.Item {
+    let item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("aws", "sync"),
+        "Sync AWS Environments",
+        sigil_core.launcher.Action.new("Sync", .Plugin("sync")),
+    )
+    item.icon = .Symbol("cloud")
+    item.actions.add(settings_action())
+    item
+}
+
+priv fn warning_item(title: str) -> sigil_core.launcher.Item {
+    let item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("aws", "error"),
+        title,
+        sigil_core.launcher.Action.new("Retry Sync", .Plugin("sync")),
+    )
+    item.icon = .Symbol("warning")
+    item.actions.add(settings_action())
+    item
+}
+
+// One catalog row, shared by the root publisher and this view:
+// the Rust environment_item from sync.rs, with the copy shortcut.
+pub fn environment_item(env: Environment, portal: PortalConfig) -> sigil_core.launcher.Item {
+    let url: str = env.console_url(portal.start_url, portal.default_console_region)
+    let item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("aws", env.key()),
+        env.title(),
+        sigil_core.launcher.Action.new("Open Console", .Effect(.OpenUrl(url.clone()))),
+    )
+    item.subtitle = .Some(env.subtitle())
+    item.icon = .Symbol("cloud")
+    item.keywords.push(env.account_name.clone())
+    item.keywords.push(env.role_name.clone())
+    item.keywords.push(env.account_id.clone())
+    item.keywords.push("aws")
+    let copy = sigil_core.launcher.Action.new("Copy Console URL", .Effect(.Copy(sigil_core.launcher.Clip.text(url))))
+    copy.shortcut = .Some("cmd+shift+c")
+    item.actions.add(copy)
+    item.actions.add(sigil_core.launcher.Action.new(
+        "Copy Account ID",
+        .Effect(.Copy(sigil_core.launcher.Clip.text(env.account_id))),
+    ))
+    item.actions.add(sigil_core.launcher.Action.new(
+        "Open AWS Start Page",
+        .Effect(.OpenUrl(portal.start_url.clone())),
+    ))
+    item
+}
+
+pub fn status(snapshot: SyncSnapshot) -> Option<sigil_core.launcher.Item> {
+    let catalog_kind: u64 = match snapshot.catalog {
+        .None => 0u64
+        .Some(cat) => if cat.environments.is_empty() { 1u64 } else { 2u64 }
+    }
+    match snapshot.phase {
+        .Unconfigured => {
+            let item = sigil_core.launcher.Item.new_with(
+                sigil_core.launcher.ItemRef.new("aws", "configure"),
+                "Configure AWS start page",
+                settings_action(),
+            )
+            item.subtitle = .Some("Set start URL and IAM Identity Center region in Settings")
+            item.icon = .Symbol("key")
+            .Some(item)
+        }
+        .Starting => {
+            let item = sigil_core.launcher.Item.new_with(
+                sigil_core.launcher.ItemRef.new("aws", "progress"),
+                "Starting AWS sign-in…",
+                cancel_action(),
+            )
+            item.icon = .Symbol("cloud")
+            .Some(item)
+        }
+        .Fetching => {
+            let item = sigil_core.launcher.Item.new_with(
+                sigil_core.launcher.ItemRef.new("aws", "progress"),
+                "Syncing AWS environments…",
+                cancel_action(),
+            )
+            item.icon = .Symbol("cloud")
+            .Some(item)
+        }
+        .WaitingForBrowser(p) => {
+            let item = sigil_core.launcher.Item.new_with(
+                sigil_core.launcher.ItemRef.new("aws", "waiting"),
+                "Waiting for AWS browser sign-in — code ${p.user_code}",
+                sigil_core.launcher.Action.new("Open Browser Again", .Effect(.OpenUrl(p.verification_uri_complete.clone()))),
+            )
+            item.subtitle = .Some("Approve in your browser to finish syncing")
+            item.icon = .Symbol("cloud")
+            item.actions.add(sigil_core.launcher.Action.new(
+                "Copy Verification Code",
+                .Effect(.Copy(sigil_core.launcher.Clip.text(p.user_code))),
+            ))
+            item.actions.add(cancel_action())
+            .Some(item)
+        }
+        .Failed(err) => {
+            let message: str = err.message()
+            let title: str = if catalog_kind != 0u64 { "Couldn't sync: $message" } else { message }
+            .Some(warning_item(title))
+        }
+        .Idle => {
+            if catalog_kind == 0u64 {
+                let item = sync_item()
+                item.subtitle = .Some("Sign in with your browser to load accounts and roles")
+                return .Some(item)
+            }
+            if catalog_kind == 1u64 {
+                let item = sigil_core.launcher.Item.new_with(
+                    sigil_core.launcher.ItemRef.new("aws", "empty"),
+                    "No AWS environments found",
+                    sigil_core.launcher.Action.new("Sync Again", .Plugin("sync")),
+                )
+                item.icon = .Symbol("cloud")
+                item.actions.add(settings_action())
+                return .Some(item)
+            }
+            .None
+        }
+    }
+}
+
+priv fn score_of(query: str, text: str) -> i64 needs { sigil_core.launcher.Nucleo } {
+    sigil_core.launcher.Nucleo.score(query, text)
+}
+
+pub fn screen(snapshot: SyncSnapshot, portal: Option<PortalConfig>, query: str) -> sigil_core.launcher.Screen needs { sigil_core.launcher.Nucleo } {
+    let sections: Vec<sigil_core.launcher.Section> = []
+    match status(snapshot) {
+        .Some(item) => sections.push(sigil_core.launcher.Section { title: .None, items: [item] })
+        .None => {}
+    }
+    let .Some(portal_cfg) = portal else { return .List { sections: sections } }
+    let .Some(cat) = snapshot.catalog else { return .List { sections: sections } }
+    let normalized = sigil_core.launcher.Query.new(query)
+    let q: str = normalized.as_str()
+    let items: Vec<sigil_core.launcher.Item> = []
+    if q.is_empty() {
+        for i in 0..cat.environments.len() {
+            items.push(environment_item(cat.environments[i], portal_cfg))
+        }
+    } else {
+        let multi_word: bool = match normalized.split_keyword() {
+            .Some(_) => true
+            .None => false
+        }
+        let scored: Vec<Scored> = []
+        for i in 0..cat.environments.len() {
+            let env = cat.environments[i]
+            let best: i64 = score_of(q, env.title())
+            best = std.num.max(best, score_of(q, env.account_name))
+            best = std.num.max(best, score_of(q, env.role_name))
+            best = std.num.max(best, score_of(q, env.account_id))
+            if multi_word {
+                best = std.num.max(best, score_of(q, "${env.account_name} ${env.role_name} ${env.account_id}"))
+            }
+            if best >= 0i64 {
+                scored.push(Scored { idx: i, score: best })
+            }
+        }
+        // Best score first; the original index breaks ties, so equal
+        // scores keep catalog order (the Rust stable sort).
+        scored.sort_by({ (a: Scored, b: Scored) -> std.Ordering =>
+            if a.score != b.score { if a.score > b.score { std.Ordering.Less } else { std.Ordering.Greater } }
+            else if a.idx < b.idx { std.Ordering.Less }
+            else if a.idx > b.idx { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+        for hit in scored {
+            items.push(environment_item(cat.environments[hit.idx], portal_cfg))
+        }
+    }
+    if !items.is_empty() {
+        sections.push(sigil_core.launcher.Section { title: .Some("Environments"), items: items })
+        if q.is_empty() && snapshot.phase is .Idle {
+            sections.push(sigil_core.launcher.Section { title: .Some("Actions"), items: [sync_item()] })
+        }
+    }
+    .List { sections: sections }
+}

@@ -1,0 +1,308 @@
+namespace sigil
+
+// Controlled multiline editing over stock single-line text_fields:
+// the Form in the frame layout is the only text state. Each
+// wrapped row (form_rows over the whole text) renders as one
+// stock field inside a windowed column (at most four rows
+// around the focused row, so unbounded text never renders
+// unbounded rows); the semantic cursor stays in whole-text
+// scalar offsets (FormCursor) and every stock FieldChange is
+// converted back to a MaskChange in that space. No mirror text.
+
+/// Visible rows rendered by draw_form_multiline.
+priv const MULTILINE_WINDOW: u64 = 4u64
+
+/// Stable id of one wrapped row's field, under the form field
+/// container for (frame, index). Row indices are the shared
+/// editor_rows indices, which equal logical-line indices only
+/// when nothing wraps.
+pub fn multiline_line_id(frame_id: u64, index: u64, line: u64) -> ui.Id {
+    let _fid: u64 = frame_id
+    ui.key("panel").child("base").child("form").child("form-scroll").child("form-fields").child("field-${index}").child("field").child("line-${line}")
+}
+
+/// Secure (streamer-masked) rows use distinct identities from plain
+/// rows (see query_secure_id in view.blood).
+pub fn multiline_secure_line_id(frame_id: u64, index: u64, line: u64) -> ui.Id {
+    let _fid: u64 = frame_id
+    ui.key("panel").child("base").child("form").child("form-scroll").child("form-fields").child("field-${index}").child("field").child("line-secure-${line}")
+}
+
+priv fn ml_clamp(v: u64, max: u64) -> u64 {
+    if v > max { max } else { v }
+}
+
+priv fn ml_scalar_at_byte(line: str, byte: u64) -> u64 {
+    let at: u64 = 0u64
+    let seen: u64 = 0u64
+    while at < byte && at < line.len() {
+        let n: u64 = std.text.decode_char(line, at).len
+        if n == 0u64 || at + n > byte {
+            break
+        }
+        at += n
+        seen += 1u64
+    }
+    seen
+}
+
+priv fn ml_local_scalar(byte: u64, secure: bool, line_shown: str, line_scalars: u64) -> u64 {
+    if secure {
+        ml_clamp(byte / 3u64, line_scalars)
+    } else {
+        ml_clamp(ml_scalar_at_byte(line_shown, byte), line_scalars)
+    }
+}
+
+/// Converts one stock line-field change into a whole-text scalar
+/// MaskChange. Positions in the change are byte offsets in the
+/// shown line (bullets when secure); the result is offset by the
+/// line's scalar start in the whole text. Paste text is carried
+/// unmodified, newlines included. Undo/Redo degrade to a Select
+/// of the mapped selection (never a text restore of bullets).
+pub fn multiline_change(frame_id: u64, line_start: u64, line_shown: str, secure: bool, change: ui.FieldChange) -> Option<MaskChange> {
+    let line_scalars: u64 = scalar_count(line_shown)
+    let anchor: u64 = line_start + ml_local_scalar(change.selection.anchor, secure, line_shown, line_scalars)
+    let caret: u64 = line_start + ml_local_scalar(change.selection.caret, secure, line_shown, line_scalars)
+    let op: MaskOp = match change.operation {
+        .Select => .Select
+        .Type => .Type
+        .Commit => .Type
+        .Paste => .Type
+        .Backspace => .Backspace
+        .ForwardDelete => .ForwardDelete
+        .Cut => .Cut
+        .Undo => .Select
+        .Redo => .Select
+    }
+    let text: str = match op {
+        .Type => change.text.clone()
+        _ => ""
+    }
+    .Some(MaskChange { frame_id: frame_id, basis: change.basis, op: op, anchor: anchor, caret: caret, text: text })
+}
+
+/// Where a Select movement lands: the query editor or bar, or
+/// one form field. Selection-only changes never bump rev or epoch.
+@derive(Copy, Eq)
+pub enum EditMotionTarget {
+    Query
+    Form { index: u64, epoch: u64 }
+}
+
+/// Binds Left/Right/Home/End (plain, Shift, Option, Command and
+/// their Shift forms) on the focused row to a whole-text Select:
+/// stock movement alone updates only the field's ephemeral
+/// selection, while Enter, typing and Backspace act on the
+/// semantic anchor/caret. Steps run on the shown focused row
+/// only (bullets when secure, so plaintext never enters the
+/// step); a Grapheme step at a row edge crosses into the
+/// adjacent row when one exists, empty rows included, while
+/// Line steps stay within the row. A Word step that cannot move
+/// inside the row falls back to that Grapheme crossing, so
+/// Option+arrows never stick at a soft-wrap edge. The four step
+/// targets are computed once, not rescanned per modifier combo.
+priv fn edit_motion(mut v: ui.View<Msg>, target: EditMotionTarget, frame: u64, rev: u64, line: str, start: u64, anchor: u64, caret: u64, has_prev: bool, has_next: bool) {
+    let line_scalars: u64 = scalar_count(line)
+    let local: u64 = if caret >= start { ml_clamp(caret - start, line_scalars) } else { 0u64 }
+    let at: u64 = byte_offset(line, local)
+    let bytes = std.bytes.of_str(line)
+    let grapheme_left: u64 = if local == 0u64 && has_prev {
+        start - 1u64
+    } else {
+        start + ml_scalar_at_byte(line, ui.edit_step(bytes.view_of(), 0, line.len(), at, false, .Grapheme))
+    }
+    let grapheme_right: u64 = if local == line_scalars && has_next {
+        start + local + 1u64
+    } else {
+        start + ml_scalar_at_byte(line, ui.edit_step(bytes.view_of(), 0, line.len(), at, true, .Grapheme))
+    }
+    let word_left: u64 = start + ml_scalar_at_byte(line, ui.edit_step(bytes.view_of(), 0, line.len(), at, false, .Word))
+    let word_right: u64 = start + ml_scalar_at_byte(line, ui.edit_step(bytes.view_of(), 0, line.len(), at, true, .Word))
+    if word_left == caret && has_prev {
+        word_left = grapheme_left
+    }
+    if word_right == caret && has_next {
+        word_right = grapheme_right
+    }
+    edit_motion_keys(mut v, target, frame, rev, grapheme_left, grapheme_right, word_left, word_right, start, start + line_scalars, anchor, caret)
+}
+
+/// Binds the six Left/Right/Home/End modifier combos to Select
+/// changes for precomputed step targets. Shared by edit_motion
+/// (bar, row-local steps) and wrapped_motion (logical-line steps
+/// over wrapped rows); Line targets are the visual row bounds.
+priv fn edit_motion_keys(mut v: ui.View<Msg>, target: EditMotionTarget, frame: u64, rev: u64, grapheme_left: u64, grapheme_right: u64, word_left: u64, word_right: u64, line_left: u64, line_right: u64, anchor: u64, caret: u64) {
+    for key in [ui.KeyIn.Left, ui.KeyIn.Right, ui.KeyIn.Home, ui.KeyIn.End] {
+        for mods in [ui.Mods {}, ui.Mods { shift: true }, ui.Mods { opt: true }, ui.Mods { opt: true, shift: true }, ui.Mods { cmd: true }, ui.Mods { cmd: true, shift: true }] {
+            let .Move { unit, right, extend } = ui.edit_key(key, mods) else { continue }
+            let stepped: u64 = match unit {
+                .Grapheme => if right { grapheme_right } else { grapheme_left }
+                .Word => if right { word_right } else { word_left }
+                .Line => if right { line_right } else { line_left }
+            }
+            let next: u64 = if !extend && anchor != caret && unit is .Grapheme {
+                if right { std.num.max(anchor, caret) } else { std.num.min(anchor, caret) }
+            } else { stepped }
+            let change = MaskChange {
+                frame_id: frame, basis: .Some(rev), op: .Select,
+                anchor: if extend { anchor } else { next }, caret: next,
+            }
+            let msg: Msg = match target {
+                .Query => Msg.QueryEdit(.Change(move change)),
+                .Form { index, epoch } => Msg.Form(frame, epoch, .Change(index, move change)),
+            }
+            v.on_key(key, mods, msg)
+        }
+    }
+}
+
+/// Binds Left/Right/Home/End on the focused wrapped row, stepping
+/// on the caret's logical line so soft wraps are invisible to
+/// grapheme and word movement, while Line steps stay on the
+/// visual row. A grapheme at a logical-line edge crosses the
+/// newline scalar into the adjacent line (empty lines included);
+/// word steps stay inside the logical line. Plain stepping
+/// slices only that logical line (never the whole buffer unless
+/// the line is the buffer); secure stepping is scalar-only on
+/// bullets, so plaintext is never measured or copied here.
+pub fn wrapped_motion(mut v: ui.View<Msg>, target: EditMotionTarget, frame: u64, rev: u64, text: str, rows: [EditorRow], focused: u64, anchor: u64, caret: u64, secure: bool) {
+    if rows.is_empty() {
+        return
+    }
+    let f: u64 = if focused < rows.len() { focused } else { rows.len() - 1u64 }
+    let row: EditorRow = rows[f]
+    let first_idx: u64 = ml_row_first(rows, f)
+    let last_idx: u64 = ml_row_last(rows, f)
+    let line_start: u64 = rows[first_idx].start
+    let line_end: u64 = rows[last_idx].end
+    let line_len: u64 = if line_end > line_start { line_end - line_start } else { 0u64 }
+    let has_prev_line: bool = first_idx > 0u64
+    let has_next_line: bool = last_idx + 1u64 < rows.len()
+    let local: u64 = if caret >= line_start { ml_clamp(caret - line_start, line_len) } else { 0u64 }
+    let grapheme_left: u64 = 0u64
+    let grapheme_right: u64 = 0u64
+    let word_left: u64 = 0u64
+    let word_right: u64 = 0u64
+    if secure {
+        let total: u64 = rows[rows.len() - 1u64].end
+        grapheme_left = if caret > line_start { caret - 1u64 } else if has_prev_line { line_start - 1u64 } else { caret }
+        grapheme_right = if caret < total { caret + 1u64 } else { caret }
+        word_left = if caret > line_start { caret - 1u64 } else { caret }
+        word_right = if caret < line_end { caret + 1u64 } else { caret }
+    } else {
+        let line_text: str = text[rows[first_idx].byte_start..rows[last_idx].byte_end].clone()
+        let bytes = std.bytes.of_str(line_text)
+        let at: u64 = byte_offset(line_text, local)
+        grapheme_left = if local == 0u64 && has_prev_line {
+            line_start - 1u64
+        } else {
+            line_start + ml_scalar_at_byte(line_text, ui.edit_step(bytes.view_of(), 0, line_text.len(), at, false, .Grapheme))
+        }
+        grapheme_right = if local == line_len && has_next_line {
+            line_end + 1u64
+        } else {
+            line_start + ml_scalar_at_byte(line_text, ui.edit_step(bytes.view_of(), 0, line_text.len(), at, true, .Grapheme))
+        }
+        word_left = line_start + ml_scalar_at_byte(line_text, ui.edit_step(bytes.view_of(), 0, line_text.len(), at, false, .Word))
+        word_right = line_start + ml_scalar_at_byte(line_text, ui.edit_step(bytes.view_of(), 0, line_text.len(), at, true, .Word))
+    }
+    edit_motion_keys(mut v, target, frame, rev, grapheme_left, grapheme_right, word_left, word_right, row.start, row.end, anchor, caret)
+}
+
+priv fn ml_row_first(rows: [EditorRow], f: u64) -> u64 {
+    let first: u64 = f
+    while first > 0u64 && rows[first - 1u64].line == rows[f].line {
+        first -= 1u64
+    }
+    first
+}
+
+priv fn ml_row_last(rows: [EditorRow], f: u64) -> u64 {
+    let last: u64 = f
+    while last + 1u64 < rows.len() && rows[last + 1u64].line == rows[f].line {
+        last += 1u64
+    }
+    last
+}
+
+/// The drawn form window (first, end) around the focused row:
+/// the one geometry draw_form_multiline mounts.
+priv fn multiline_window(rows: u64, focused: u64) -> (u64, u64) {
+    let first: u64 = if focused > 0u64 { focused - 1u64 } else { 0u64 }
+    let end: u64 = first + MULTILINE_WINDOW
+    if end > rows {
+        end = rows
+    }
+    if focused >= end {
+        end = focused + 1u64
+    }
+    (first, end)
+}
+
+/// Draws one Multiline field as a bounded window of stock
+/// single-line fields, one per visible wrapped row. Only the
+/// focused row carries the semantic selection (mapped whole-text
+/// scalar offsets to row-local bytes); Enter inserts a newline
+/// through the normal form Enter path exactly once, Cmd+Enter
+/// submits, and Up/Down move to the adjacent visual row
+/// preserving the scalar column via editor_vertical. Secure
+/// mode renders bullet rows; plaintext never enters a shown row.
+pub fn draw_form_multiline(frame: Frame, index: u64, field: sigil_core.launcher.Field, secure: bool, focused: bool, theme: Theme, mut v: ui.View<Msg>) {
+    let fid: u64 = frame.id
+    let epoch: u64 = frame.form_epoch
+    let cursor: FormCursor = form_cursor(frame, index, field.value)
+    let rows: Vec<EditorRow> = form_rows(field.value, v.vp().w, secure)
+    let focused_row: u64 = editor_row_at(rows.view_of(), cursor.caret)
+    let (first, end) = multiline_window(rows.len(), focused_row)
+    let plain: ui.Mods = ui.Mods {}
+    let inner_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 0.0, border: .None, radius: 0.0, color: .Some(theme_rgb(if field.value.is_empty() && !field.placeholder.is_empty() { theme.colors.placeholder } else { theme.colors.text_strong })), caret_ink: .Some(theme_rgb(theme.colors.accent)), font: ui.Font.sized(15.0, ui.FACE_REGULAR), pad: ui.Insets.xy(13.0, 0.0) })
+    let outer_st = form_control_style(theme, field, focused, mut v)
+    v.col("field", ui.Box { style: outer_st, w: .Fill, h: .Fixed(116.0), gap: 2.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+        for n in first..end {
+            let row: EditorRow = rows[n]
+            let shown: str = editor_row_shown(field.value, row, secure)
+            let row_scalars: u64 = if row.end > row.start { row.end - row.start } else { 0u64 }
+            let tf: ui.TextField = ui.TextField { value: shown.clone(), rev: cursor.rev }
+            let is_focused_row: bool = focused && n == focused_row
+            // Every visible row of the focused field paints its clamped
+            // segment of the semantic selection (backwards included);
+            // key bindings and change expansion stay caret-row only.
+            if focused {
+                let la: u64 = if cursor.anchor >= row.start { ml_clamp(cursor.anchor - row.start, row_scalars) } else { 0u64 }
+                let lc: u64 = if cursor.caret >= row.start { ml_clamp(cursor.caret - row.start, row_scalars) } else { 0u64 }
+                tf.selection.anchor = byte_offset(shown, la)
+                tf.selection.caret = byte_offset(shown, lc)
+            }
+            let caps_anchor: u64 = cursor.anchor
+            let caps_caret: u64 = cursor.caret
+            let shown_c: str = shown.clone()
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed(24.0), font: .Some(ui.Font.sized(15.0, ui.FACE_REGULAR)), style: inner_st }
+            let line_key: str = if secure { "line-secure-${n}" } else { "line-${n}" }
+            v.text_field(line_key, if n == 0u64 && field.value.is_empty() { field.placeholder.clone() } else { "" }, tf, spec) { move change =>
+                match multiline_change(fid, row.start, shown_c.clone(), secure, change) {
+                    .Some(mc) if change.operation is .Paste => Msg.RequestPaste(.Form { index: index, epoch: epoch }, qe_expand_cross_row(move mc, is_focused_row, row.start, row.end, caps_anchor, caps_caret))
+                    .Some(mc) => Msg.Form(fid, epoch, .Change(index, qe_expand_cross_row(move mc, is_focused_row, row.start, row.end, caps_anchor, caps_caret))),
+                    .None => Msg.Poll
+                }
+            }
+            guard_secure_composing(mut v, secure)
+            v.on_key(ui.KeyIn.Tab, plain, Msg.Form(fid, epoch, .Tab))
+            v.on_key(ui.KeyIn.Tab, ui.Mods { shift: true }, Msg.Form(fid, epoch, .ShiftTab))
+            v.on_key(ui.KeyIn.Enter, plain, Msg.Form(fid, epoch, .Enter))
+            v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, Msg.Form(fid, epoch, .Submit))
+            if is_focused_row {
+                let up_target: u64 = editor_vertical(field.value, rows.view_of(), focused_row, cursor.caret, false, secure)
+                let down_target: u64 = editor_vertical(field.value, rows.view_of(), focused_row, cursor.caret, true, secure)
+                v.on_key(ui.KeyIn.Up, plain, Msg.Form(fid, epoch, .Change(index, MaskChange {
+                    frame_id: fid, basis: .Some(cursor.rev), op: .Select, anchor: up_target, caret: up_target,
+                })))
+                v.on_key(ui.KeyIn.Down, plain, Msg.Form(fid, epoch, .Change(index, MaskChange {
+                    frame_id: fid, basis: .Some(cursor.rev), op: .Select, anchor: down_target, caret: down_target,
+                })))
+                wrapped_motion(mut v, .Form { index: index, epoch: epoch }, fid, cursor.rev, field.value, rows.view_of(), focused_row, cursor.anchor, cursor.caret, secure)
+                editor_selection_keys(mut v, .Form { index: index, epoch: epoch }, fid, cursor.rev, cursor.anchor, cursor.caret, rows[rows.len() - 1u64].end, rows[n], secure)
+            }
+        }
+    }
+}

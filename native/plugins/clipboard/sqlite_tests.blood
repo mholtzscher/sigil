@@ -1,0 +1,219 @@
+namespace sigil_clipboard
+
+// Synthetic TempDir tests only: exact history v1 shape exercised through
+// the facade, with raw-byte residue checks after close. No real paths.
+
+priv fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return false
+    }
+    for i in 0..(hay.len() - needle.len() + 1u64) {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn marker_bytes() -> Vec<u8> {
+    let b = std.bytes.of_str("D7SECRET-ALPHA-9f3c7e21b48a05d6c39e77aa10bc52d8f6e0943175ab82c4d90e65f31a77b209c4e-αβγ🌍")
+    b.push(0u8)
+    let tail = std.bytes.of_str("TAIL-é🌍-0123456789abcdef")
+    for x in tail {
+        b.push(x)
+    }
+    b
+}
+
+priv fn exec_ok(db: Conn, sql: str) needs { SqliteSys } fails { Error } {
+    let st = Conn.prepare(db, sql)?
+    defer Stmt.finalize(move st)
+    match Stmt.step(st)? {
+        .Done => {}
+        .Row => {
+            match Stmt.step(st)? {
+                .Done => {}
+                .Row => fail Error.Step
+            }
+        }
+    }
+}
+
+priv fn insert_text(db: Conn, hash: str, text: Vec<u8>, used: i64, serial: i64) -> i64 needs { SqliteSys } fails { Error } {
+    let st = Conn.prepare(db, "INSERT INTO history(hash,kind,text,html,url,files,image_file,source_app,created_at,last_used_at,sequence,width,height) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,?11,?12)")?
+    defer Stmt.finalize(move st)
+    Stmt.bind_text(st, 1, std.bytes.of_str(hash))?
+    Stmt.bind_text(st, 2, std.bytes.of_str("text"))?
+    Stmt.bind_text(st, 3, text)?
+    Stmt.bind_null(st, 4)?
+    Stmt.bind_null(st, 5)?
+    Stmt.bind_text(st, 6, std.bytes.of_str("[]"))?
+    Stmt.bind_null(st, 7)?
+    Stmt.bind_null(st, 8)?
+    Stmt.bind_int(st, 9, used)?
+    Stmt.bind_int(st, 10, serial)?
+    Stmt.bind_null(st, 11)?
+    Stmt.bind_null(st, 12)?
+    match Stmt.step(st)? {
+        .Done => {}
+        .Row => fail Error.Step
+    }
+    let id = Conn.last_insert_rowid(db)
+    id
+}
+
+priv fn count_history(db: Conn) -> i64 needs { SqliteSys } fails { Error } {
+    let st = Conn.prepare(db, "SELECT count(*) FROM history")?
+    defer Stmt.finalize(move st)
+    let v = match Stmt.step(st)? {
+        .Row => Stmt.column_int(st, 0)?
+        .Done => -1i64
+    }
+    v
+}
+
+priv fn expect_open_refused(path: str) -> bool needs { SqliteSys, std.sys.Fs } {
+    let r: Result<Conn, Error> = try { .Ok(Conn.open(path)?) } catch { e => .Err(e) }
+    match move r {
+        .Err(e) => e == Error.Refused
+        .Ok(db) => {
+            let _ = Conn.close(move db)
+            false
+        }
+    }
+}
+
+test "history v1 lifecycle: secure_delete, NUL, NULL vs empty, injection, rollback, marker gone after close" {
+    provide { SqliteSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        let path = std.path.join(dir, "history.sqlite3")
+        std.sys.Fs.write(path, [])?
+        {
+        let db = Conn.open(path)?
+        defer Conn.close(move db)
+        exec_ok(db, "BEGIN")?
+        exec_ok(db, "CREATE TABLE history(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, text TEXT, html TEXT, url TEXT, files TEXT NOT NULL, image_file TEXT, source_app TEXT, created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL, sequence INTEGER NOT NULL,width INTEGER,height INTEGER)")?
+        exec_ok(db, "CREATE TABLE settings(incognito INTEGER NOT NULL)")?
+        exec_ok(db, "INSERT INTO settings VALUES(0)")?
+        exec_ok(db, "PRAGMA user_version=1")?
+        exec_ok(db, "COMMIT")?
+        let marker = marker_bytes()
+        let id1 = insert_text(db, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1", marker, 1700000000, 1)?
+        assert id1 == 1i64
+        let id2 = insert_text(db, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2", std.bytes.of_str("x'); DROP TABLE history; --"), 1700000001, 2)?
+        assert id2 == 2i64
+        let id3 = insert_text(db, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa3", [], 1700000002, 3)?
+        assert id3 == 3i64
+        let st = Conn.prepare(db, "INSERT INTO history(hash,kind,text,html,url,files,image_file,source_app,created_at,last_used_at,sequence,width,height) VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4','text',NULL,NULL,NULL,'[]',NULL,NULL,1700000003,1700000003,4,NULL,NULL)")?
+        defer Stmt.finalize(move st)
+        match Stmt.step(st)? {
+            .Done => {}
+            .Row => fail Error.Step
+        }
+        exec_ok(db, "BEGIN")?
+        let _ = insert_text(db, "ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd5", std.bytes.of_str("D7ROLLBACK-TEMP-6d3f09a18c47e052b9a41f6d8305c27e591a04d6b38f2a9710c45e86b1d203495a"), 1700000600, 5)?
+        exec_ok(db, "ROLLBACK")?
+        assert count_history(db)? == 4i64
+        let q = Conn.prepare(db, "SELECT text FROM history WHERE id=1")?
+        defer Stmt.finalize(move q)
+        match Stmt.step(q)? {
+            .Row => {
+                assert Stmt.column_type(q, 0)? == ColType.Text
+                assert std.bytes.eq(Stmt.column_bytes(q, 0)?, marker)
+            }
+            .Done => assert(false)
+        }
+        let q3 = Conn.prepare(db, "SELECT text FROM history WHERE id=3")?
+        defer Stmt.finalize(move q3)
+        match Stmt.step(q3)? {
+            .Row => {
+                assert Stmt.column_type(q3, 0)? == ColType.Text
+                assert Stmt.column_bytes(q3, 0)?.is_empty()
+            }
+            .Done => assert(false)
+        }
+        let q4 = Conn.prepare(db, "SELECT text FROM history WHERE id=4")?
+        defer Stmt.finalize(move q4)
+        match Stmt.step(q4)? {
+            .Row => assert Stmt.column_type(q4, 0)? == ColType.Null
+            .Done => assert(false)
+        }
+        let qi = Conn.prepare(db, "SELECT text FROM history WHERE id=2")?
+        defer Stmt.finalize(move qi)
+        match Stmt.step(qi)? {
+            .Row => assert std.text.from_utf8(Stmt.column_bytes(qi, 0)?)? == "x'); DROP TABLE history; --"
+            .Done => assert(false)
+        }
+        exec_ok(db, "BEGIN")?
+        let del = Conn.prepare(db, "DELETE FROM history WHERE id=?")?
+        defer Stmt.finalize(move del)
+        Stmt.bind_int(del, 1, 1)?
+        match Stmt.step(del)? {
+            .Done => {}
+            .Row => fail Error.Step
+        }
+        exec_ok(db, "COMMIT")?
+        assert count_history(db)? == 3i64
+        let ic = Conn.prepare(db, "PRAGMA integrity_check")?
+        defer Stmt.finalize(move ic)
+        match Stmt.step(ic)? {
+            .Row => assert std.text.from_utf8(Stmt.column_bytes(ic, 0)?)? == "ok"
+            .Done => assert(false)
+        }
+        let bad: Result<Stmt, Error> = try { .Ok(Conn.prepare(db, "SELEC nonsense FROM")?) } catch { e => .Err(e) }
+        match move bad {
+            .Err(e) => assert e == Error.Prepare
+            .Ok(st) => {
+                let _ = Stmt.finalize(move st)
+                assert(false)
+            }
+        }
+        let multi: Result<Stmt, Error> = try { .Ok(Conn.prepare(db, "SELECT 1; SELECT 2")?) } catch { e => .Err(e) }
+        match move multi {
+            .Err(e) => assert e == Error.Usage
+            .Ok(st) => {
+                let _ = Stmt.finalize(move st)
+                assert(false)
+            }
+        }
+        assert count_history(db)? == 3i64
+        }
+        let raw = std.sys.Fs.read(path)?
+        assert !contains_bytes(raw, std.bytes.of_str("D7SECRET-ALPHA"))
+        assert !contains_bytes(raw, std.bytes.of_str("TAIL-é"))
+        assert !contains_bytes(raw, std.bytes.of_str("D7ROLLBACK-TEMP"))
+        assert contains_bytes(raw, std.bytes.of_str("DROP TABLE history; --"))
+    }
+}
+
+test "open refuses missing, relative, non-canonical, and symlink paths; never creates" {
+    provide { SqliteSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-sqlite-refuse")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        let path = std.path.join(dir, "history.sqlite3")
+        std.sys.Fs.write(path, [])?
+        assert expect_open_refused(std.path.join(dir, "nope.sqlite3"))
+        assert !std.sys.Fs.exists(std.path.join(dir, "nope.sqlite3"))?
+        assert expect_open_refused("relative/history.sqlite3")
+        assert expect_open_refused(std.path.join(dir, "./history.sqlite3"))
+        let link = std.path.join(dir, "link.sqlite3")
+        std.sys.Fs.symlink(path, link)?
+        assert expect_open_refused(link)
+        std.sys.Fs.symlink(dir, std.path.join(dir, "alias"))?
+        assert expect_open_refused(std.path.join(std.path.join(dir, "alias"), "history.sqlite3"))
+        let db = Conn.open(path)?
+        match Conn.close(move db) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+    }
+}

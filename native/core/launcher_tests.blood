@@ -1,0 +1,940 @@
+namespace sigil_core.launcher
+
+priv fn must_request(r: Option<SearchRequest>) -> SearchRequest {
+    match r {
+        .Some(req) => req.clone()
+        .None => {
+            assert false
+            SearchRequest { generation: std.u64.MAX, query: "" }
+        }
+    }
+}
+
+priv fn app_hit(path: str, title: str) -> Hit {
+    Hit.new(Item.new(path, title))
+}
+
+priv fn other_hit(plugin: str, key: str, title: str) -> Hit {
+    Hit.new(Item.new_with(
+        ItemRef.new(plugin, key),
+        title,
+        Action.new("Show", .Effect(.Hud("hi"))),
+    ))
+}
+
+priv fn rich_hit(path: str, title: str) -> Hit {
+    let item = Item.new(path, title)
+    let reveal = Action.new("Reveal", .Effect(.Reveal(path.clone())))
+    reveal.shortcut = .Some("cmd+enter")
+    item.actions.add(reveal)
+    Hit.new(item)
+}
+
+
+priv fn two_hits() -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    hits.push(app_hit("/a.app", "A"))
+    hits.push(app_hit("/b.app", "B"))
+    hits
+}
+
+priv fn cal_hit(key: str, title: str, first: str, second: str) -> Hit {
+    let item = Item.new_with(
+        ItemRef.new("cal", key),
+        title,
+        Action.new("Open first", .Plugin(first.clone())),
+    )
+    item.actions.add(Action.new("Open second", .Plugin(second.clone())))
+    Hit.new(item)
+}
+
+priv fn cal_hit_one(key: str, title: str, only: str) -> Hit {
+    Hit.new(Item.new_with(
+        ItemRef.new("cal", key),
+        title,
+        Action.new("Open", .Plugin(only.clone())),
+    ))
+}
+
+priv fn must_hit(l: Launcher, index: u64) -> Hit {
+    match l.hit_at(index) {
+        .Some(hit) => hit
+        .None => {
+            assert false
+            app_hit("/none.app", "None")
+        }
+    }
+}
+
+priv fn big_text() -> str {
+    let s: str = "x"
+    for _ in 0..18u64 {
+        let t: str = s.clone()
+        s.push(t)
+    }
+    s
+}
+
+priv fn large_clip_hit() -> Hit {
+    let big: str = big_text()
+    let second: str = big.clone()
+    second.push("y")
+    let item = Item.new_with(
+        ItemRef.new("clipboard", "big"),
+        "Big",
+        Action.new("Paste", .Effect(.Paste(Clip.text(big)))),
+    )
+    item.actions.add(Action.new("Copy", .Effect(.Copy(Clip.text(second)))))
+    Hit.new(item)
+}
+
+test "stale reply after hide and reopen is dropped" {
+    let l = Launcher.new()
+    let first = must_request(l.show())
+    l.hide()
+    let second = must_request(l.show())
+    assert l.apply_reply(first.generation, two_hits()).is_none()
+    assert l.visible()
+    assert l.query() == ""
+    assert l.hits().len() == 0
+    assert l.selected_path() == .None
+    assert l.apply_reply(second.generation, two_hits()).is_none()
+    assert l.selected_path() == .Some("/a.app")
+}
+
+test "pending enter launches only on the latest reply and hides" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let edited = must_request(l.set_query("b"))
+    assert l.accept().is_none()
+    assert l.apply_reply(shown.generation, two_hits()).is_none()
+    match l.apply_reply(edited.generation, two_hits()) {
+        .Some(act) => {
+            assert act.hit.item.id == ItemRef.new("apps", "/a.app")
+            assert act.action_index == 0u64
+            assert act.query == "b"
+            assert act.args == []
+            assert act.run() == .Effect(.Open("/a.app"))
+        }
+        .None => assert false
+    }
+    assert l.visible()
+    assert l.selected_path() == .Some("/a.app")
+}
+
+test "repeated edit after pending enter clears the intent" {
+    let l = Launcher.new()
+    let _ = must_request(l.show())
+    let _ = must_request(l.set_query("a"))
+    assert l.accept().is_none()
+    let again = must_request(l.set_query("ab"))
+    assert l.apply_reply(again.generation, two_hits()).is_none()
+    assert l.visible()
+    assert l.selected_path() == .Some("/a.app")
+}
+
+test "refresh preserves selected identity, query edit selects first" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    l.move_down()
+    assert l.selected_path() == .Some("/b.app")
+    let refreshed = must_request(l.refresh())
+    let reordered: Vec<Hit> = []
+    reordered.push(app_hit("/b.app", "B"))
+    reordered.push(app_hit("/a.app", "A"))
+    assert l.apply_reply(refreshed.generation, reordered).is_none()
+    assert l.selected_path() == .Some("/b.app")
+    let edited = must_request(l.set_query("a"))
+    assert l.apply_reply(edited.generation, two_hits()).is_none()
+    assert l.selected_path() == .Some("/a.app")
+}
+
+test "hidden and empty accept never launch and arrows wrap" {
+    let l = Launcher.new()
+    assert l.accept().is_none()
+    l.move_down()
+    assert l.selected_path() == .None
+    let shown = must_request(l.show())
+    assert l.accept().is_none()
+    let empty: Vec<Hit> = []
+    assert l.apply_reply(shown.generation, empty).is_none()
+    assert l.accept().is_none()
+    assert l.visible()
+    let edited = must_request(l.set_query("x"))
+    l.apply_reply(edited.generation, two_hits())
+    l.move_up()
+    assert l.selected_path() == .Some("/b.app")
+    l.move_down()
+    assert l.selected_path() == .Some("/a.app")
+    match l.accept() {
+        .Some(act) => assert act.run() == .Effect(.Open("/a.app"))
+        .None => assert false
+    }
+    assert l.visible()
+    assert l.query() == "x"
+}
+
+test "refresh preserves selection by full id not key alone" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let hits: Vec<Hit> = []
+    hits.push(app_hit("same", "App"))
+    hits.push(other_hit("other", "same", "Other"))
+    l.apply_reply(shown.generation, hits)
+    l.move_down()
+    assert l.selected_id() == .Some(ItemRef.new("other", "same"))
+    assert l.selected_path() == .None
+    let refreshed = must_request(l.refresh())
+    let reordered: Vec<Hit> = []
+    reordered.push(other_hit("other", "same", "Other"))
+    reordered.push(app_hit("same", "App"))
+    assert l.apply_reply(refreshed.generation, reordered).is_none()
+    assert l.selected_id() == .Some(ItemRef.new("other", "same"))
+    assert l.selected_index() == .Some(0u64)
+}
+
+test "accept and pick return activations never a plugin payload as path" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let hits: Vec<Hit> = []
+    hits.push(other_hit("other", "same", "Other"))
+    hits.push(app_hit("/b.app", "B"))
+    l.apply_reply(shown.generation, hits)
+    match l.accept() {
+        .Some(act) => assert act.run() == .Effect(.Hud("hi"))
+        .None => assert false
+    }
+    assert l.selected_path() == .None
+    assert l.visible()
+    match l.pick(0u64) {
+        .Some(act) => assert act.run() == .Effect(.Hud("hi"))
+        .None => assert false
+    }
+    assert l.visible()
+    match l.pick(1u64) {
+        .Some(act) => assert act.run() == .Effect(.Open("/b.app"))
+        .None => assert false
+    }
+    assert l.visible()
+}
+test "actions menu toggles wraps retains only when still valid" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let hits: Vec<Hit> = []
+    hits.push(rich_hit("/a.app", "A"))
+    hits.push(app_hit("/b.app", "B"))
+    l.apply_reply(shown.generation, hits)
+    assert l.menu_open() == false
+    assert l.toggle_actions()
+    assert l.selected_action_index() == .Some(0u64)
+    l.move_down()
+    assert l.selected_action_index() == .Some(1u64)
+    l.move_down()
+    assert l.selected_action_index() == .Some(0u64)
+    l.move_up()
+    assert l.selected_action_index() == .Some(1u64)
+    match l.accept() {
+        .Some(act) => {
+            assert act.action_index == 1u64
+            assert act.run() == .Effect(.Reveal("/a.app"))
+        }
+        .None => assert false
+    }
+    let refreshed = must_request(l.refresh())
+    let reordered: Vec<Hit> = []
+    reordered.push(app_hit("/b.app", "B"))
+    reordered.push(rich_hit("/a.app", "A"))
+    assert l.apply_reply(refreshed.generation, reordered).is_none()
+    assert l.menu_open()
+    assert l.selected_action_index() == .Some(1u64)
+    assert l.selected_id() == .Some(ItemRef.new("apps", "/a.app"))
+    let shrunk = must_request(l.refresh())
+    let fewer: Vec<Hit> = []
+    fewer.push(app_hit("/a.app", "A"))
+    fewer.push(app_hit("/b.app", "B"))
+    assert l.apply_reply(shrunk.generation, fewer).is_none()
+    assert l.menu_open() == false
+    assert l.selected_action_index() == .None
+    assert l.toggle_actions()
+    assert l.close_actions()
+    assert l.close_actions() == false
+}
+
+test "shortcut runs matching action now or once on latest reply" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let hits: Vec<Hit> = []
+    hits.push(rich_hit("/a.app", "A"))
+    l.apply_reply(shown.generation, hits)
+    match l.shortcut("cmd+enter") {
+        .Some(act) => {
+            assert act.action_index == 1u64
+            assert act.run() == .Effect(.Reveal("/a.app"))
+        }
+        .None => assert false
+    }
+    assert l.shortcut("cmd+x").is_none()
+    let edited = must_request(l.set_query("a"))
+    assert l.shortcut("cmd+enter").is_none()
+    let refreshed_hits: Vec<Hit> = []
+    refreshed_hits.push(rich_hit("/a.app", "A"))
+    match l.apply_reply(edited.generation, refreshed_hits) {
+        .Some(act) => assert act.action_index == 1u64
+        .None => assert false
+    }
+    let refreshed = must_request(l.refresh())
+    let again: Vec<Hit> = []
+    again.push(rich_hit("/a.app", "A"))
+    assert l.apply_reply(refreshed.generation, again).is_none()
+}
+
+test "edit and enter supersede a pending shortcut" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let hits: Vec<Hit> = []
+    hits.push(rich_hit("/a.app", "A"))
+    l.apply_reply(shown.generation, hits)
+    let _ = must_request(l.set_query("a"))
+    assert l.shortcut("cmd+enter").is_none()
+    let edited = must_request(l.set_query("ab"))
+    let after_edit: Vec<Hit> = []
+    after_edit.push(rich_hit("/a.app", "A"))
+    assert l.apply_reply(edited.generation, after_edit).is_none()
+    let _ = must_request(l.set_query("abc"))
+    assert l.shortcut("cmd+enter").is_none()
+    assert l.accept().is_none()
+    let latest_gen = l.generation()
+    let latest: Vec<Hit> = []
+    latest.push(rich_hit("/a.app", "A"))
+    match l.apply_reply(latest_gen, latest) {
+        .Some(act) => {
+            assert act.action_index == 0u64
+            assert act.run() == .Effect(.Open("/a.app"))
+        }
+        .None => assert false
+    }
+}
+
+test "pick action needs an open menu on current results" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let hits: Vec<Hit> = []
+    hits.push(rich_hit("/a.app", "A"))
+    l.apply_reply(shown.generation, hits)
+    assert l.pick_action(1u64).is_none()
+    assert l.toggle_actions()
+    match l.pick_action(1u64) {
+        .Some(act) => assert act.action_index == 1u64
+        .None => assert false
+    }
+    let edited = must_request(l.set_query("a"))
+    let latest: Vec<Hit> = []
+    latest.push(rich_hit("/a.app", "A"))
+    l.apply_reply(edited.generation, latest)
+    assert l.menu_open() == false
+    assert l.pick_action(1u64).is_none()
+}
+test "tab defers to fresh selection and stale reply cannot steal it" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    let edited = must_request(l.set_query("a"))
+    l.focus_args()
+    assert l.focus_args_pending()
+    assert l.apply_reply(shown.generation, two_hits()).is_none()
+    assert l.focus_args_pending()
+    let pending = l.focus_args_pending()
+    assert l.apply_reply(edited.generation, two_hits()).is_none()
+    assert pending
+    assert l.focus_args_pending() == false
+    assert l.selected_id() == .Some(ItemRef.new("apps", "/a.app"))
+}
+
+test "focus args survives refresh and last input wins with enter" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    let _ = must_request(l.set_query("a"))
+    l.focus_args()
+    let refreshed = must_request(l.refresh())
+    let pending_before = l.focus_args_pending()
+    assert l.apply_reply(refreshed.generation, two_hits()).is_none()
+    assert pending_before
+    assert l.focus_args_pending() == false
+    let _ = must_request(l.set_query("b"))
+    assert l.accept().is_none()
+    l.focus_args()
+    assert l.focus_args_pending()
+    assert l.apply_reply(l.generation(), two_hits()).is_none()
+    let _ = must_request(l.set_query("ab"))
+    l.focus_args()
+    assert l.focus_args_pending()
+    assert l.accept().is_none()
+    assert l.focus_args_pending() == false
+    match l.apply_reply(l.generation(), two_hits()) {
+        .Some(act) => assert act.action_index == 0u64
+        .None => assert false
+    }
+}
+
+test "edit and hide cancel deferred focus args" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    let _ = must_request(l.set_query("a"))
+    l.focus_args()
+    assert l.focus_args_pending()
+    let _ = must_request(l.set_query("ab"))
+    assert l.focus_args_pending() == false
+    l.focus_args()
+    assert l.focus_args_pending()
+    l.hide()
+    assert l.focus_args_pending() == false
+    l.focus_args()
+    assert l.focus_args_pending() == false
+    let shown_again = must_request(l.show())
+    l.focus_args()
+    assert l.focus_args_pending()
+    assert l.apply_reply(shown_again.generation, two_hits()).is_none()
+    assert l.focus_args_pending() == false
+}
+
+test "nested views restore query hits and selection without the menu" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    let _ = must_request(l.set_query("root"))
+    l.apply_reply(l.generation(), two_hits())
+    l.move_down()
+    assert l.selected_path() == .Some("/b.app")
+    assert l.toggle_actions()
+    let gen_root: u64 = l.generation()
+    let child_hits: Vec<Hit> = []
+    child_hits.push(app_hit("/c.app", "C"))
+    let parent: ParentList = match l.enter_view("child", child_hits) {
+        .Some(p) => p
+        .None => {
+            assert false
+            ParentList { query: "", hits: [], selected: .None, was_current: false }
+        }
+    }
+    assert l.generation() > gen_root
+    assert l.query() == "child"
+    assert l.selected_path() == .Some("/c.app")
+    assert l.menu_open() == false
+    let gen_child: u64 = l.generation()
+    let grand_hits: Vec<Hit> = []
+    grand_hits.push(app_hit("/d.app", "D"))
+    grand_hits.push(app_hit("/e.app", "E"))
+    let parent2: ParentList = match l.enter_view("grandchild", grand_hits) {
+        .Some(p) => p
+        .None => {
+            assert false
+            ParentList { query: "", hits: [], selected: .None, was_current: false }
+        }
+    }
+    assert l.generation() > gen_child
+    assert l.selected_path() == .Some("/d.app")
+    l.leave_view(parent2)
+    assert l.generation() > gen_child
+    assert l.query() == "child"
+    assert l.selected_path() == .Some("/c.app")
+    assert l.is_current()
+    l.leave_view(parent)
+    assert l.query() == "root"
+    assert l.hits().len() == 2
+    assert l.selected_index() == .Some(1u64)
+    assert l.selected_path() == .Some("/b.app")
+    assert l.is_current()
+    assert l.menu_open() == false
+}
+
+test "enter view requires a shown launcher" {
+    let l = Launcher.new()
+    assert l.enter_view("child", two_hits()).is_none()
+    assert l.visible() == false
+}
+
+test "stale replies cannot route into a child or a restored parent" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    let child_hits: Vec<Hit> = []
+    child_hits.push(app_hit("/c.app", "C"))
+    let parent: ParentList = match l.enter_view("child", child_hits) {
+        .Some(p) => p
+        .None => {
+            assert false
+            ParentList { query: "", hits: [], selected: .None, was_current: false }
+        }
+    }
+    let child_gen: u64 = l.generation()
+    let refreshed: Vec<Hit> = []
+    refreshed.push(app_hit("/x.app", "X"))
+    assert l.apply_reply(shown.generation, refreshed.clone()).is_none()
+    assert l.selected_path() == .Some("/c.app")
+    let child_req = must_request(l.refresh())
+    l.leave_view(parent)
+    assert l.apply_reply(child_req.generation, refreshed.clone()).is_none()
+    assert l.apply_reply(child_gen, refreshed).is_none()
+    assert l.hits().len() == 2
+    assert l.selected_path() == .Some("/a.app")
+    assert l.is_current()
+}
+
+test "pending enter is discarded by push and by restoring a pending parent" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    l.move_down()
+    let _ = must_request(l.set_query("b"))
+    assert l.accept().is_none()
+    let child_hits: Vec<Hit> = []
+    child_hits.push(app_hit("/c.app", "C"))
+    let parent: ParentList = match l.enter_view("child", child_hits) {
+        .Some(p) => p
+        .None => {
+            assert false
+            ParentList { query: "", hits: [], selected: .None, was_current: false }
+        }
+    }
+    let child_next: Vec<Hit> = []
+    child_next.push(app_hit("/c2.app", "C2"))
+    assert l.apply_reply(l.generation(), child_next).is_none()
+    assert l.selected_path() == .Some("/c2.app")
+    l.leave_view(parent)
+    assert l.is_current() == false
+    let refreshed = must_request(l.refresh())
+    assert l.apply_reply(refreshed.generation, two_hits()).is_none()
+    assert l.selected_path() == .Some("/a.app")
+    assert l.is_current()
+}
+
+test "select gates on shown current and range and pick shares it" {
+    let l = Launcher.new()
+    assert l.select(0u64) == false
+    let shown = must_request(l.show())
+    assert l.select(0u64) == false
+    l.apply_reply(shown.generation, two_hits())
+    assert l.select(1u64)
+    assert l.selected_path() == .Some("/b.app")
+    assert l.select(2u64) == false
+    assert l.selected_path() == .Some("/b.app")
+    assert l.select(0u64)
+    match l.pick(1u64) {
+        .Some(act) => assert act.run() == .Effect(.Open("/b.app"))
+        .None => assert false
+    }
+    assert l.selected_path() == .Some("/b.app")
+    let _ = must_request(l.set_query("x"))
+    assert l.select(0u64) == false
+    assert l.pick(0u64).is_none()
+}
+
+test "update view preserves identity without a request or activation" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    let child_hits: Vec<Hit> = []
+    child_hits.push(app_hit("/c.app", "C"))
+    child_hits.push(app_hit("/d.app", "D"))
+    let parent: ParentList = match l.enter_view("child", child_hits) {
+        .Some(p) => p
+        .None => {
+            assert false
+            ParentList { query: "", hits: [], selected: .None, was_current: false }
+        }
+    }
+    assert l.select(1u64)
+    let gen_before: u64 = l.generation()
+    let reordered: Vec<Hit> = []
+    reordered.push(app_hit("/d.app", "D"))
+    reordered.push(app_hit("/c.app", "C"))
+    l.update_view("child2", reordered)
+    assert l.generation() == gen_before
+    assert l.query() == "child2"
+    assert l.selected_index() == .Some(0u64)
+    assert l.selected_path() == .Some("/d.app")
+    assert l.is_current()
+    let _ = must_request(l.set_query("q"))
+    assert l.accept().is_none()
+    let next: Vec<Hit> = []
+    next.push(app_hit("/e.app", "E"))
+    l.update_view("child3", next)
+    assert l.is_current()
+    assert l.selected_path() == .Some("/e.app")
+    l.leave_view(parent)
+    l.hide()
+    l.update_view("ignored", two_hits())
+    assert l.query() == ""
+    assert l.hits().is_empty()
+}
+
+test "replace prefix splices only leading hits and keeps query and generation" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let root = must_request(l.set_query("root"))
+    assert root.generation > shown.generation
+    let hits: Vec<Hit> = []
+    hits.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    hits.push(app_hit("/a.app", "A"))
+    hits.push(cal_hit_one("m2", "Meet 2", "dest-b"))
+    hits.push(app_hit("/b.app", "B"))
+    l.apply_reply(root.generation, hits)
+    l.move_down()
+    let gen_before: u64 = l.generation()
+    let rows: Vec<Hit> = []
+    rows.push(cal_hit_one("m9", "Meet 9", "dest-z"))
+    assert l.replace_prefix("cal", rows, false)
+    assert l.generation() == gen_before
+    assert l.query() == "root"
+    assert l.hits().len() == 4u64
+    assert must_hit(l, 0u64).item.id == ItemRef.new("cal", "m9")
+    assert must_hit(l, 1u64).item.id == ItemRef.new("apps", "/a.app")
+    assert must_hit(l, 2u64).item.id == ItemRef.new("cal", "m2")
+    assert must_hit(l, 3u64).item.id == ItemRef.new("apps", "/b.app")
+    assert l.selected_id() == .Some(ItemRef.new("apps", "/a.app"))
+    assert l.selected_index() == .Some(1u64)
+}
+
+test "replace prefix retains ordinary selection and falls back after removal" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    l.move_down()
+    let gen_before: u64 = l.generation()
+    let rows: Vec<Hit> = []
+    rows.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    rows.push(cal_hit_one("m2", "Meet 2", "dest-b"))
+    assert l.replace_prefix("cal", rows, false)
+    assert l.generation() == gen_before
+    assert l.selected_id() == .Some(ItemRef.new("apps", "/b.app"))
+    assert l.selected_index() == .Some(3u64)
+    assert l.select(1u64)
+    let fewer: Vec<Hit> = []
+    fewer.push(cal_hit_one("m3", "Meet 3", "dest-c"))
+    assert l.replace_prefix("cal", fewer, false)
+    assert l.hits().len() == 3u64
+    assert must_hit(l, 0u64).item.id == ItemRef.new("cal", "m3")
+    assert must_hit(l, 1u64).item.id == ItemRef.new("apps", "/a.app")
+    assert must_hit(l, 2u64).item.id == ItemRef.new("apps", "/b.app")
+    assert l.selected_id() == .Some(ItemRef.new("cal", "m3"))
+    assert l.selected_index() == .Some(0u64)
+}
+
+test "replace prefix cold select and select_first forces the first row" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let empty: Vec<Hit> = []
+    l.apply_reply(shown.generation, empty)
+    assert l.selected_index() == .None
+    assert l.is_current()
+    let rows: Vec<Hit> = []
+    rows.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    rows.push(cal_hit_one("m2", "Meet 2", "dest-b"))
+    assert l.replace_prefix("cal", rows, true)
+    assert l.selected_id() == .Some(ItemRef.new("cal", "m1"))
+    assert l.selected_index() == .Some(0u64)
+    let other = Launcher.new()
+    let shown2 = must_request(other.show())
+    other.apply_reply(shown2.generation, two_hits())
+    other.move_down()
+    assert other.selected_path() == .Some("/b.app")
+    let rows2: Vec<Hit> = []
+    rows2.push(cal_hit_one("m9", "Meet 9", "dest-z"))
+    assert other.replace_prefix("cal", rows2, true)
+    assert other.selected_id() == .Some(ItemRef.new("cal", "m9"))
+    assert other.selected_index() == .Some(0u64)
+    assert must_hit(other, 1u64).item.id == ItemRef.new("apps", "/a.app")
+    assert must_hit(other, 2u64).item.id == ItemRef.new("apps", "/b.app")
+}
+
+test "replace prefix keeps picker by plugin payload across reorder and closes on removal" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let hits: Vec<Hit> = []
+    hits.push(cal_hit("m1", "Meet 1", "dest-a", "dest-b"))
+    hits.push(app_hit("/a.app", "A"))
+    l.apply_reply(shown.generation, hits)
+    assert l.toggle_actions()
+    l.move_down()
+    assert l.selected_action_index() == .Some(1u64)
+    let gen_before: u64 = l.generation()
+    let rows: Vec<Hit> = []
+    rows.push(cal_hit("m1", "Meet 1", "dest-b", "dest-a"))
+    assert l.replace_prefix("cal", rows, false)
+    assert l.generation() == gen_before
+    assert l.selected_id() == .Some(ItemRef.new("cal", "m1"))
+    assert l.menu_open()
+    assert l.selected_action_index() == .Some(0u64)
+    match l.pick_action(0u64) {
+        .Some(act) => assert act.run() == .Plugin("dest-b")
+        .None => assert false
+    }
+    let gone: Vec<Hit> = []
+    gone.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    assert l.replace_prefix("cal", gone, false)
+    assert l.selected_id() == .Some(ItemRef.new("cal", "m1"))
+    assert l.menu_open() == false
+    assert l.selected_action_index() == .None
+    assert l.toggle_actions()
+    let other_rows: Vec<Hit> = []
+    other_rows.push(cal_hit_one("m2", "Meet 2", "dest-c"))
+    assert l.replace_prefix("cal", other_rows, false)
+    assert l.selected_id() == .Some(ItemRef.new("cal", "m2"))
+    assert l.menu_open() == false
+}
+
+test "prefixed reply keeps picker by payload and ordinary menus by index" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let hits: Vec<Hit> = []
+    hits.push(cal_hit("m1", "Meet 1", "dest-a", "dest-b"))
+    hits.push(app_hit("/a.app", "A"))
+    l.apply_reply(shown.generation, hits)
+    assert l.toggle_actions()
+    l.move_down()
+    assert l.selected_action_index() == .Some(1u64)
+    let refreshed = must_request(l.refresh())
+    let rows: Vec<Hit> = []
+    rows.push(cal_hit("m1", "Meet 1", "dest-b", "dest-a"))
+    rows.push(app_hit("/a.app", "A"))
+    assert l.apply_prefixed_reply(refreshed.generation, rows, "cal").is_none()
+    assert l.selected_id() == .Some(ItemRef.new("cal", "m1"))
+    assert l.menu_open()
+    assert l.selected_action_index() == .Some(0u64)
+    match l.pick_action(0u64) {
+        .Some(act) => assert act.run() == .Plugin("dest-b")
+        .None => assert false
+    }
+    let refreshed2 = must_request(l.refresh())
+    let gone: Vec<Hit> = []
+    gone.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    gone.push(app_hit("/a.app", "A"))
+    assert l.apply_prefixed_reply(refreshed2.generation, gone, "cal").is_none()
+    assert l.menu_open() == false
+    let ordinary = Launcher.new()
+    let shown_o = must_request(ordinary.show())
+    let ohits: Vec<Hit> = []
+    ohits.push(rich_hit("/a.app", "A"))
+    ohits.push(app_hit("/b.app", "B"))
+    ordinary.apply_reply(shown_o.generation, ohits)
+    assert ordinary.toggle_actions()
+    ordinary.move_down()
+    assert ordinary.selected_action_index() == .Some(1u64)
+    let orows: Vec<Hit> = []
+    orows.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    assert ordinary.replace_prefix("cal", orows, false)
+    assert ordinary.selected_id() == .Some(ItemRef.new("apps", "/a.app"))
+    assert ordinary.selected_index() == .Some(1u64)
+    assert ordinary.menu_open()
+    assert ordinary.selected_action_index() == .Some(1u64)
+    match ordinary.pick_action(1u64) {
+        .Some(act) => assert act.run() == .Effect(.Reveal("/a.app"))
+        .None => assert false
+    }
+    let refreshed_o = must_request(ordinary.refresh())
+    let reordered: Vec<Hit> = []
+    reordered.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    reordered.push(app_hit("/b.app", "B"))
+    reordered.push(rich_hit("/a.app", "A"))
+    assert ordinary.apply_prefixed_reply(refreshed_o.generation, reordered, "cal").is_none()
+    assert ordinary.selected_id() == .Some(ItemRef.new("apps", "/a.app"))
+    assert ordinary.menu_open()
+    assert ordinary.selected_action_index() == .Some(1u64)
+}
+
+test "replace prefix and prefixed reply guard hidden pending and stale replies" {
+    let hidden = Launcher.new()
+    let hrows: Vec<Hit> = []
+    hrows.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    assert hidden.replace_prefix("cal", hrows, true) == false
+    assert hidden.visible() == false
+    assert hidden.hits().is_empty()
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    l.apply_reply(shown.generation, two_hits())
+    let edited = must_request(l.set_query("x"))
+    let rows: Vec<Hit> = []
+    rows.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    assert l.replace_prefix("cal", rows.clone(), false) == false
+    assert l.generation() == edited.generation
+    assert l.query() == "x"
+    assert l.hits().len() == 2u64
+    assert must_hit(l, 0u64).item.id == ItemRef.new("apps", "/a.app")
+    assert l.accept().is_none()
+    assert l.replace_prefix("cal", rows.clone(), false) == false
+    assert l.generation() == edited.generation
+    match l.apply_reply(edited.generation, two_hits()) {
+        .Some(act) => assert act.query == "x"
+        .None => assert false
+    }
+    let edited2 = must_request(l.set_query("y"))
+    l.focus_args()
+    assert l.focus_args_pending()
+    assert l.replace_prefix("cal", rows.clone(), false) == false
+    assert l.focus_args_pending()
+    assert l.generation() == edited2.generation
+    assert l.apply_reply(edited2.generation, two_hits()).is_none()
+    assert l.focus_args_pending() == false
+    let stale = Launcher.new()
+    let shown_s = must_request(stale.show())
+    let shits: Vec<Hit> = []
+    shits.push(cal_hit("m1", "Meet 1", "dest-a", "dest-b"))
+    shits.push(app_hit("/a.app", "A"))
+    stale.apply_reply(shown_s.generation, shits)
+    assert stale.toggle_actions()
+    stale.move_down()
+    let refreshed = must_request(stale.refresh())
+    let srows: Vec<Hit> = []
+    srows.push(cal_hit("m1", "Meet 1", "dest-b", "dest-a"))
+    assert stale.apply_prefixed_reply(shown_s.generation, srows.clone(), "cal").is_none()
+    assert stale.generation() == refreshed.generation
+    assert stale.selected_id() == .Some(ItemRef.new("cal", "m1"))
+    assert stale.menu_open()
+    assert stale.selected_action_index() == .Some(1u64)
+    assert must_hit(stale, 0u64).item.id == ItemRef.new("cal", "m1")
+    stale.hide()
+    assert stale.apply_prefixed_reply(stale.generation(), srows, "cal").is_none()
+    assert stale.visible() == false
+}
+
+test "discard prefix clears pending hits without consuming pending submit" {
+    let hidden = Launcher.new()
+    assert hidden.discard_prefix("cal") == false
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let hits: Vec<Hit> = []
+    hits.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    hits.push(app_hit("/a.app", "A"))
+    hits.push(cal_hit_one("m2", "Meet 2", "dest-b"))
+    hits.push(app_hit("/b.app", "B"))
+    l.apply_reply(shown.generation, hits)
+    let edited = must_request(l.set_query("x"))
+    assert l.accept().is_none()
+    assert l.discard_prefix("cal")
+    assert l.visible()
+    assert l.is_current() == false
+    assert l.query() == "x"
+    assert l.generation() == edited.generation
+    assert l.selected_id() == .None
+    assert l.hits().len() == 3u64
+    assert must_hit(l, 0u64).item.id == ItemRef.new("apps", "/a.app")
+    assert must_hit(l, 1u64).item.id == ItemRef.new("cal", "m2")
+    assert must_hit(l, 2u64).item.id == ItemRef.new("apps", "/b.app")
+    assert l.apply_reply(shown.generation, two_hits()).is_none()
+    assert l.is_current() == false
+    match l.apply_reply(edited.generation, two_hits()) {
+        .Some(act) => {
+            assert act.query == "x"
+            assert act.hit.item.id == ItemRef.new("apps", "/a.app")
+        }
+        .None => assert false
+    }
+    assert l.is_current()
+}
+
+test "discard prefix in current drops the picker with its row" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let hits: Vec<Hit> = []
+    hits.push(cal_hit("m1", "Meet 1", "dest-a", "dest-b"))
+    hits.push(app_hit("/a.app", "A"))
+    l.apply_reply(shown.generation, hits)
+    assert l.toggle_actions()
+    l.move_down()
+    assert l.selected_action_index() == .Some(1u64)
+    let gen_before: u64 = l.generation()
+    assert l.discard_prefix("cal")
+    assert l.generation() == gen_before
+    assert l.query() == ""
+    assert l.menu_open() == false
+    assert l.selected_action_index() == .None
+    assert l.hits().len() == 1u64
+    assert l.selected_id() == .Some(ItemRef.new("apps", "/a.app"))
+    assert l.discard_prefix("cal")
+    assert l.selected_id() == .Some(ItemRef.new("apps", "/a.app"))
+}
+
+test "discard prefix preserves pending shortcut focus and surviving selection" {
+    let l = Launcher.new()
+    let shown = must_request(l.show())
+    let hits: Vec<Hit> = []
+    hits.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    hits.push(app_hit("/a.app", "A"))
+    hits.push(app_hit("/b.app", "B"))
+    l.apply_reply(shown.generation, hits)
+    l.move_down()
+    l.move_down()
+    assert l.selected_path() == .Some("/b.app")
+    let edited = must_request(l.set_query("y"))
+    assert l.discard_prefix("cal")
+    assert l.generation() == edited.generation
+    assert l.is_current() == false
+    assert l.selected_id() == .Some(ItemRef.new("apps", "/b.app"))
+    assert l.selected_index() == .Some(1u64)
+    assert l.apply_reply(edited.generation, two_hits()).is_none()
+    assert l.selected_path() == .Some("/a.app")
+    let s = Launcher.new()
+    let shown_s = must_request(s.show())
+    let shits: Vec<Hit> = []
+    shits.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    shits.push(rich_hit("/a.app", "A"))
+    s.apply_reply(shown_s.generation, shits)
+    let edited_s = must_request(s.set_query("a"))
+    assert s.shortcut("cmd+enter").is_none()
+    assert s.discard_prefix("cal")
+    assert s.generation() == edited_s.generation
+    assert s.is_current() == false
+    let fresh_s: Vec<Hit> = []
+    fresh_s.push(rich_hit("/a.app", "A"))
+    match s.apply_reply(edited_s.generation, fresh_s) {
+        .Some(act) => assert act.action_index == 1u64
+        .None => assert false
+    }
+    let f = Launcher.new()
+    let shown_f = must_request(f.show())
+    let fhits: Vec<Hit> = []
+    fhits.push(cal_hit_one("m1", "Meet 1", "dest-a"))
+    fhits.push(app_hit("/a.app", "A"))
+    f.apply_reply(shown_f.generation, fhits)
+    let edited_f = must_request(f.set_query("z"))
+    f.focus_args()
+    assert f.focus_args_pending()
+    assert f.discard_prefix("cal")
+    assert f.generation() == edited_f.generation
+    assert f.is_current() == false
+    assert f.focus_args_pending()
+    assert must_hit(f, 0u64).item.id == ItemRef.new("apps", "/a.app")
+    assert f.apply_reply(edited_f.generation, two_hits()).is_none()
+    assert f.focus_args_pending() == false
+}
+
+test "activation run view matches owned run and action for primary secondary and bad index on large clip" {
+    let big: str = big_text()
+    assert big.len() == 262144u64
+    let second: str = big.clone()
+    second.push("y")
+    let primary_run: Run = .Effect(.Paste(Clip.text(big)))
+    let secondary_run: Run = .Effect(.Copy(Clip.text(second)))
+    let act = Activation { hit: large_clip_hit(), action_index: 0u64, query: "q" }
+    assert act.run_view().to_owned() == primary_run
+    assert act.run() == primary_run
+    assert act.action().run == primary_run
+    assert act.action().title == "Paste"
+    act.action_index = 1u64
+    assert act.run_view().to_owned() == secondary_run
+    assert act.run() == secondary_run
+    assert act.action().run == secondary_run
+    assert act.action().title == "Copy"
+    act.action_index = 999u64
+    assert act.run_view().to_owned() == primary_run
+    assert act.run() == primary_run
+    assert act.action().run == primary_run
+    assert act.action().title == "Paste"
+    match act.run_view() {
+        .Effect(.Paste(clip)) => assert clip.text == .Some(big.clone())
+        _ => assert false
+    }
+}

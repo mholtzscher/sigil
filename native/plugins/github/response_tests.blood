@@ -1,0 +1,185 @@
+namespace sigil_github
+
+// Synthetic response fixtures (invented logins, names, and timestamps)
+// mirroring the Rust provider tests: valid, partial (FORBIDDEN) and
+// malformed envelopes for every operation, plus the GraphQL error
+// precedence RATE_LIMITED > OrgUnavailable > FORBIDDEN-only.
+
+priv fn ok_reply(operation: Operation, body: str) -> Reply {
+    let .Ok(reply) = decode_reply(operation, body) else { assert false }
+    reply
+}
+
+priv fn pr_node(state: str, review: str) -> str {
+    "{\"number\":42,\"title\":\"Fix\",\"url\":\"https://github.com/a/b/pull/42\",\"isDraft\":true,\"headRefName\":\"fix\",\"updatedAt\":\"2026-02-01T00:00:00Z\",\"reviewDecision\":$review,\"repository\":{\"nameWithOwner\":\"a/b\"},\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":$state}}}]}}"
+}
+
+priv fn expected_pr(checks: Checks, review: Review) -> Pr {
+    Pr {
+        repo: "a/b",
+        number: 42,
+        title: "Fix",
+        url: "https://github.com/a/b/pull/42",
+        branch: "fix",
+        draft: true,
+        checks: checks,
+        review: review,
+        updated_at: "2026-02-01T00:00:00Z",
+    }
+}
+
+priv fn prs_body(r: str, m: str, a: str) -> str {
+    "{\"data\":{\"reviewRequested\":{\"nodes\":[$r]},\"mine\":{\"nodes\":[$m]},\"assigned\":{\"nodes\":[$a]}}}"
+}
+
+test "viewer login decodes and unicode escapes survive" {
+    let reply = ok_reply(.Viewer, "{\"data\":{\"viewer\":{\"login\":\"ada\"}}}")
+    assert reply == .Viewer("ada")
+    let reply = ok_reply(.Viewer, "{\"data\":{\"viewer\":{\"login\":\"ada-\\u00e9\"}}}")
+    assert reply == .Viewer("ada-é")
+}
+
+test "viewer malformed bodies are Decode" {
+    assert decode_reply(.Viewer, "") == .Err(.Decode)
+    assert decode_reply(.Viewer, "not json") == .Err(.Decode)
+    assert decode_reply(.Viewer, "[]") == .Err(.Decode)
+    assert decode_reply(.Viewer, "{}") == .Err(.Decode)
+    assert decode_reply(.Viewer, "{\"data\":null}") == .Err(.Decode)
+    assert decode_reply(.Viewer, "{\"data\":{\"viewer\":null}}") == .Err(.Decode)
+    assert decode_reply(.Viewer, "{\"data\":{\"viewer\":{}}}") == .Err(.Decode)
+    assert decode_reply(.Viewer, "{\"data\":{\"viewer\":{\"login\":7}}}") == .Err(.Decode)
+    assert decode_reply(.Viewer, "{\"data\":{\"viewer\":{\"login\":\"ada\"}}} trailing") == .Err(.Decode)
+    assert decode_reply(.Viewer, "{\"data\":{\"viewer\":{\"login\":\"\\ud800\"}}}") == .Err(.Decode)
+}
+
+test "viewer repositories page skips null and archived nodes" {
+    let body: str = "{\"data\":{\"viewer\":{\"repositories\":{\"nodes\":[null,{\"isArchived\":true},{\"nameWithOwner\":\"a/b\",\"url\":\"https://github.com/a/b\",\"description\":null,\"isPrivate\":true,\"isFork\":false,\"pushedAt\":\"2026-01-01T00:00:00Z\",\"isArchived\":false},{\"nameWithOwner\":\"c/d\",\"url\":\"https://github.com/c/d\",\"description\":9,\"isPrivate\":false,\"isFork\":true,\"pushedAt\":true}],\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"next\"}}}}}"
+    let expected: Reply = .Repositories(RepoPage {
+        repos: [
+            Repo {
+                name_with_owner: "a/b",
+                url: "https://github.com/a/b",
+                description: .None,
+                private: true,
+                fork: false,
+                pushed_at: .Some("2026-01-01T00:00:00Z"),
+            },
+            Repo {
+                name_with_owner: "c/d",
+                url: "https://github.com/c/d",
+                description: .None,
+                private: false,
+                fork: true,
+                pushed_at: .None,
+            },
+        ],
+        next: .Some("next"),
+    })
+    assert ok_reply(.Repositories { org: .None, after: .Some("cursor") }, body) == expected
+}
+
+test "last page ignores endCursor and organization pages decode" {
+    let body: str = "{\"data\":{\"organization\":{\"repositories\":{\"nodes\":[],\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":5}}}}}"
+    let reply = ok_reply(.Repositories { org: .Some("team"), after: .Some("cursor") }, body)
+    assert reply == .Repositories(RepoPage { repos: [], next: .None })
+}
+
+test "repository page malformed parts are Decode" {
+    assert decode_reply(.Repositories { org: .None, after: .None }, "{\"data\":{\"viewer\":{}}}") == .Err(.Decode)
+    assert decode_reply(.Repositories { org: .None, after: .None }, "{\"data\":{\"viewer\":{\"repositories\":{\"pageInfo\":{\"hasNextPage\":false}}}}}") == .Err(.Decode)
+    assert decode_reply(.Repositories { org: .None, after: .None }, "{\"data\":{\"viewer\":{\"repositories\":{\"nodes\":{},\"pageInfo\":{\"hasNextPage\":false}}}}}" ) == .Err(.Decode)
+    assert decode_reply(.Repositories { org: .None, after: .None }, "{\"data\":{\"viewer\":{\"repositories\":{\"nodes\":[],\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":null}}}}}" ) == .Err(.Decode)
+    assert decode_reply(.Repositories { org: .None, after: .None }, "{\"data\":{\"viewer\":{\"repositories\":{\"nodes\":[],\"pageInfo\":{}}}}}" ) == .Err(.Decode)
+    assert decode_reply(.Repositories { org: .None, after: .None }, "{\"data\":{\"viewer\":{\"repositories\":{\"nodes\":[{\"nameWithOwner\":\"a/b\",\"url\":\"https://github.com/a/b\",\"isFork\":false}],\"pageInfo\":{\"hasNextPage\":false}}}}}" ) == .Err(.Decode)
+    assert decode_reply(.Repositories { org: .None, after: .None }, "{\"data\":{\"viewer\":{\"repositories\":{\"nodes\":[{\"nameWithOwner\":\"a/b\",\"url\":\"https://github.com/a/b\",\"isPrivate\":\"no\",\"isFork\":false}],\"pageInfo\":{\"hasNextPage\":false}}}}}" ) == .Err(.Decode)
+}
+
+test "rate limited wins over data and organization errors" {
+    let body: str = "{\"data\":{\"viewer\":{\"login\":\"ada\"}},\"errors\":[{\"type\":\"RATE_LIMITED\",\"path\":[\"viewer\",\"login\"]}]}"
+    assert decode_reply(.Viewer, body) == .Err(.RateLimited)
+    let org_body: str = "{\"data\":{\"organization\":null},\"errors\":[{\"type\":\"RATE_LIMITED\"}]}"
+    assert decode_reply(.Repositories { org: .Some("team"), after: .None }, org_body) == .Err(.RateLimited)
+    assert decode_reply(.Viewer, "{\"data\":null,\"errors\":[{\"type\":\"RATE_LIMITED\"}]}") == .Err(.RateLimited)
+}
+
+test "null organization or organization error path is OrgUnavailable" {
+    assert decode_reply(.Repositories { org: .Some("team"), after: .None }, "{\"data\":{\"organization\":null}}") == .Err(.OrgUnavailable("team"))
+    let path_body: str = "{\"data\":{\"organization\":{}},\"errors\":[{\"type\":\"FORBIDDEN\",\"path\":[\"organization\",\"repositories\"]}]}"
+    assert decode_reply(.Repositories { org: .Some("team"), after: .None }, path_body) == .Err(.OrgUnavailable("team"))
+    assert decode_reply(.Viewer, "{\"data\":{\"organization\":null}}") == .Err(.Decode)
+    let viewer_body: str = "{\"data\":{\"viewer\":{\"login\":\"ada\"}},\"errors\":[{\"type\":\"FORBIDDEN\",\"path\":[\"organization\"]}]}"
+    assert ok_reply(.Viewer, viewer_body) == .Viewer("ada")
+}
+
+test "only FORBIDDEN errors keep partial data usable" {
+    let body: str = "{\"data\":{\"viewer\":{\"repositories\":{\"nodes\":[null,{\"nameWithOwner\":\"a/b\",\"url\":\"https://github.com/a/b\",\"isPrivate\":false,\"isFork\":false}],\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"more\"}}}},\"errors\":[{\"type\":\"FORBIDDEN\",\"path\":[\"viewer\",\"repositories\",\"nodes\",0]}]}"
+    match ok_reply(.Repositories { org: .None, after: .None }, body) {
+        .Repositories(page) => {
+            assert page.repos.len() == 1
+            assert page.next == .Some("more")
+        }
+        _ => assert false
+    }
+    assert decode_reply(.Viewer, "{\"data\":{\"viewer\":{\"login\":\"ada\"}},\"errors\":[{\"type\":\"NOT_FOUND\"}]}") == .Err(.Decode)
+    assert decode_reply(.Viewer, "{\"data\":{\"viewer\":{\"login\":\"ada\"}},\"errors\":[{\"message\":\"boom\"}]}") == .Err(.Decode)
+    assert decode_reply(.Viewer, "{\"data\":{\"viewer\":{\"login\":\"ada\"}},\"errors\":null}") == .Err(.Decode)
+    assert decode_reply(.Viewer, "{\"data\":{\"viewer\":{\"login\":\"ada\"}},\"errors\":{}}") == .Err(.Decode)
+    assert decode_reply(.Viewer, "{\"data\":{\"viewer\":{\"login\":\"ada\"}},\"errors\":[]}") == .Ok(.Viewer("ada"))
+}
+
+test "pull request groups map checks and review states including nulls" {
+    let rr: str = "${pr_node("\"SUCCESS\"", "\"APPROVED\"")},${pr_node("null", "null")}"
+    let mine: str = "${pr_node("\"FAILURE\"", "\"CHANGES_REQUESTED\"")},${pr_node("\"ERROR\"", "null")}"
+    let assigned: str = "${pr_node("\"PENDING\"", "\"REVIEW_REQUIRED\"")},${pr_node("\"EXPECTED\"", "null")}"
+    let body: str = prs_body(rr, mine, assigned)
+    let expected: Reply = .PullRequests(PrGroups {
+        review_requested: [expected_pr(.Passing, .Approved), expected_pr(.None, .None)],
+        mine: [expected_pr(.Failing, .ChangesRequested), expected_pr(.Failing, .None)],
+        assigned: [expected_pr(.Pending, .Required), expected_pr(.Pending, .None)],
+    })
+    assert ok_reply(.PullRequests, body) == expected
+}
+
+test "pull request without commits or review decision has no checks or review" {
+    let bare: str = "{\"number\":1,\"title\":\"Fix\",\"url\":\"https://github.com/a/b/pull/1\",\"isDraft\":false,\"headRefName\":\"fix\",\"updatedAt\":\"2026-02-01T00:00:00Z\",\"repository\":{\"nameWithOwner\":\"a/b\"}}"
+    let body: str = prs_body("null", bare, "")
+    match ok_reply(.PullRequests, body) {
+        .PullRequests(groups) => {
+            assert groups.review_requested.is_empty()
+            assert groups.mine.len() == 1
+            assert groups.mine[0].number == 1
+            assert groups.mine[0].draft == false
+            assert groups.mine[0].checks == .None
+            assert groups.mine[0].review == .None
+        }
+        _ => assert false
+    }
+}
+
+test "pull request partial data skips nulls only for FORBIDDEN errors" {
+    let pr: str = pr_node("null", "null")
+    let forbidden: str = "{\"data\":{\"reviewRequested\":{\"nodes\":[null]},\"mine\":{\"nodes\":[null,$pr]},\"assigned\":{\"nodes\":[]}},\"errors\":[{\"type\":\"FORBIDDEN\",\"path\":[\"reviewRequested\",\"nodes\",0]}]}"
+    match ok_reply(.PullRequests, forbidden) {
+        .PullRequests(groups) => {
+            assert groups.review_requested.is_empty()
+            assert groups.mine.len() == 1
+            assert groups.mine[0].repo == "a/b"
+        }
+        _ => assert false
+    }
+    let not_found: str = "{\"data\":{\"reviewRequested\":{\"nodes\":[null]},\"mine\":{\"nodes\":[null,$pr]},\"assigned\":{\"nodes\":[]}},\"errors\":[{\"type\":\"NOT_FOUND\",\"path\":[\"mine\",\"nodes\",0]}]}"
+    assert decode_reply(.PullRequests, not_found) == .Err(.Decode)
+}
+
+test "pull request malformed parts are Decode" {
+    assert decode_reply(.PullRequests, prs_body(pr_node("\"QUEUED\"", "null"), "", "")) == .Err(.Decode)
+    assert decode_reply(.PullRequests, prs_body(pr_node("3", "null"), "", "")) == .Err(.Decode)
+    assert decode_reply(.PullRequests, prs_body(pr_node("null", "\"BOGUS\""), "", "")) == .Err(.Decode)
+    assert decode_reply(.PullRequests, prs_body(pr_node("null", "3"), "", "")) == .Err(.Decode)
+    assert decode_reply(.PullRequests, prs_body(pr_node("null", "null").replace("\"number\":42", "\"number\":-1"), "", "")) == .Err(.Decode)
+    assert decode_reply(.PullRequests, prs_body(pr_node("null", "null").replace("\"number\":42", "\"number\":1.5"), "", "")) == .Err(.Decode)
+    assert decode_reply(.PullRequests, prs_body(pr_node("null", "null").replace("\"title\":\"Fix\",", ""), "", "")) == .Err(.Decode)
+    assert decode_reply(.PullRequests, prs_body(pr_node("null", "null").replace("\"isDraft\":true", "\"isDraft\":\"yes\""), "", "")) == .Err(.Decode)
+    assert decode_reply(.PullRequests, "{\"data\":{\"reviewRequested\":{\"nodes\":[]},\"mine\":{\"nodes\":[]}}}") == .Err(.Decode)
+    assert decode_reply(.PullRequests, "{\"data\":{\"reviewRequested\":{\"nodes\":{}},\"mine\":{\"nodes\":[]},\"assigned\":{\"nodes\":[]}}}") == .Err(.Decode)
+}

@@ -1,0 +1,145 @@
+namespace sigil
+
+// Shared body geometry for integrated frames: the List+preview split
+// and the header-aware list window. The renderer (view.blood) and
+// wheel hit-testing in the live shell both consume preview_rect, so
+// the preview pane has exactly one definition.
+
+/// Width of the list pane in a List+preview split: Rune's 288pt,
+/// clamped to 55% of the padded panel width on narrow panels.
+pub fn split_list_width(width: f32) -> f32 {
+    let avail: f32 = (width - 16.0).max(0.0)
+    (avail * 0.55).min(288.0)
+}
+
+/// Preview pane rect in panel coordinates (top-left origin): right
+/// of the split list and its 1pt divider, below the 60pt header and
+/// 1pt divider, above the 42pt footer and 1pt divider, inside the
+/// 8pt results padding.
+pub fn preview_rect(width: f32, height: f32) -> ui.Rect {
+    let x: f32 = 8.0 + split_list_width(width) + 1.0
+    let w: f32 = (width - 8.0 - x).max(0.0)
+    let h: f32 = (height - 120.0).max(0.0)
+    ui.Rect.new(x, 69.0, w, h)
+}
+
+priv fn list_row_height(headers: [SectionHeader], index: u64) -> f32 {
+    if grid_header_at(headers, index).is_some() {
+        74.0
+    } else {
+        44.0
+    }
+}
+
+/// First/end hit window for a list in a panel of height points,
+/// counting 30pt section headers above their first row: grow upward
+/// from the selected row, then downward, until the accumulated
+/// height would pass the body (height minus chrome and padding).
+/// With no headers this matches rendered_range exactly.
+pub fn list_range(headers: [SectionHeader], count: u64, sel: u64, height: f32) -> (u64, u64) {
+    if count == 0u64 {
+        return (0u64, 0u64)
+    }
+    let body_h: f32 = height - 120.0
+    let first: u64 = sel
+    let used: f32 = list_row_height(headers, sel)
+    while first > 0u64 && used + list_row_height(headers, first - 1u64) <= body_h {
+        first -= 1u64
+        used += list_row_height(headers, first)
+    }
+    let end: u64 = sel + 1u64
+    while end < count && used + list_row_height(headers, end) <= body_h {
+        used += list_row_height(headers, end)
+        end += 1u64
+    }
+    (first, end)
+}
+
+/// Total header height (30pt each) for sections starting at or
+/// before `sel` and at or after `first`: the marker's row offset.
+priv fn list_header_height(headers: [SectionHeader], first: u64, sel: u64) -> f32 {
+    let n: u64 = 0u64
+    for h in headers {
+        if h.start >= first && h.start <= sel {
+            n += 1u64
+        }
+    }
+    n.to_f32() * 30.0
+}
+
+/// Whether body-preview hold hints may show: the shared preview
+/// eligibility (streamer on, selected item sensitive, a preview
+/// installed for exactly that selection) via panel_context. History
+/// is not required; standalone Detail never reaches this helper.
+priv fn preview_can_reveal(s: Panel) -> bool {
+    match panel_top(s) {
+        .Some(idx) => preview_eligible(panel_context(s, idx))
+        .None => false
+    }
+}
+
+// Results, preview demand and the selection marker must use the same
+// window. A grid row spans several hits; a list row spans one.
+priv struct RowWindow {
+    at: ui.ListAt
+    offset: f32
+    limit: f32
+}
+
+priv fn row_top(headers: [SectionHeader], rows: [GridRow], i: u64, pitch: f32) -> f32 {
+    let boundary = if rows.is_empty() { i } else if i < rows.len() { rows[i].start } else { std.u64.MAX }
+    let y = i.to_f32() * pitch
+    for h in headers {
+        if h.start >= boundary { break }
+        y += 30.0
+    }
+    y
+}
+
+priv fn row_window(headers: [SectionHeader], rows: [GridRow], count: u64, pitch: f32, room: f32, anchored: (u64, u64), scroll: Option<f32>) -> RowWindow {
+    let (first, end) = anchored
+    let limit = (row_top(headers, rows, count, pitch) - room).max(0.0)
+    let offset = row_top(headers, rows, first, pitch).min(limit)
+    let top: f32 = 0.0
+    if scroll is .Some(y) {
+        offset = std.num.clamp(y, 0.0, limit)
+        // Find the first intersecting row without walking the entire catalog.
+        first = 0
+        end = count
+        while first < end {
+            let mid = first + (end - first) / 2
+            if row_top(headers, rows, mid + 1, pitch) <= offset {
+                first = mid + 1
+            } else {
+                end = mid
+            }
+        }
+        top = row_top(headers, rows, first, pitch) - offset
+        while end < count && row_top(headers, rows, end, pitch) < offset + room {
+            end += 1
+        }
+    }
+    let at = ui.ListAt { first: first, end: end, anchor: first, top: top, sticky: .None, count: count }
+    RowWindow { at: at, offset: offset, limit: limit }
+}
+
+priv fn list_window(s: Panel, height: f32) -> RowWindow {
+    let count = s.launcher.hits_view().len()
+    let sel = s.launcher.selected_index() ?? 0
+    if s.active() is .Some(f) {
+        if f.layout is .List { headers } {
+            let anchored = list_range(headers.view_of(), count, sel, height)
+            return row_window(headers.view_of(), [], count, 44.0, (height - 120.0).max(1.0), anchored, s.results_scroll)
+        }
+    }
+    row_window([], [], count, 44.0, (height - 120.0).max(1.0), rendered_range(count, sel, height), s.results_scroll)
+}
+
+priv fn results_wheel(mut v: ui.View<Msg>, offset: f32, limit: f32) {
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        match ev.kind {
+            .Wheel { dy, .. } => ui.Reply.Send(Msg.ScrollResults(std.num.clamp(offset + dy, 0.0, limit)))
+            _ => ui.Reply.Pass
+        }
+    }
+}

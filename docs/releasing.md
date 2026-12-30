@@ -66,6 +66,16 @@ Run `gh workflow run release.yml --ref main -f channel=check` after the signing 
 
 A `check` run never runs `publish.sh`. It does not prove the stable publish guard: the exactly-one-release check, the tag and commit match, or the already-published byte comparison. Prove that guard offline with a mocked `gh` that returns different published bytes. The run must fail before any upload.
 
+### Check a signed Blood macOS build (not a release)
+
+```sh
+gh workflow run blood-macos.yml --ref main
+```
+
+Manual `workflow_dispatch` on `main` only, using the `apple-signing` environment from “Set up Apple signing before you merge the signing change” and the `release` environment; independent of Linux compat CI in `ci.yml`. The hosted run builds macOS 15 arm64, uploads intermediate `macos`/`macos-signed` artifacts, sends the bundle to Apple for notarization, Ed25519-signs it, and uploads `blood-macos15-arm64-signed-check-candidate`. That final artifact is a signed candidate, not a published release — the run publishes no GitHub release or feed and promotes nothing. Never publish it to stable/dev, mark it latest, or migrate a feed to it: macOS 13–14 Rune clients may install it and cannot run it.
+
+Gates: `SIGIL_BLOOD_MACOS=1` requires `CHANNEL=check` in `sign-macos.sh`, `verify-artifacts.sh`, `sign.sh`, and `feed.sh` (unset keeps the Rune two-target behavior). The workflow passes the Apple secrets as step environment from the start; `sign-macos.sh` writes them to private files/a temporary keychain only after the build digest and bundle inventory pass. Notarization must return `Accepted`.
+
 ### Verify a signed upgrade on a Mac
 
 Use an isolated test account and disposable data. Start with a Developer ID signed stable release. Updating from an ad-hoc build can prompt for access again, so that transition does not test whether access survives subsequent updates.

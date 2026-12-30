@@ -1,0 +1,518 @@
+namespace sigil_host
+
+// Fake Capture service tests for capture_snapshot plus direct
+// packed-buffer decoder tests: a preset revision and clip behind
+// one shared cell, so the revision recheck, size caps, concealed
+// refusal, and source/custom clearing run with no pasteboard,
+// desktop, or network access.
+
+priv struct CapSeen {
+    pub revision: u64 = 0
+    pub bundle: str = ""
+    pub clip: Option<sigil_core.launcher.Clip> = .None
+    pub reads: u64 = 0
+    pub bump_on_read: bool = false
+}
+
+priv layer FakeCapture(move box: std.sync.Shared<std.sync.Mutex<CapSeen>>): Capture {
+    fn revision() -> u64 {
+        std.sync.Shared.with_mutex<CapSeen, u64>(box, |mut s: CapSeen| s.revision)
+    }
+    fn frontmost_bundle() -> str {
+        std.sync.Shared.with_mutex<CapSeen, str>(box, |mut s: CapSeen| s.bundle.clone())
+    }
+    fn read(_revision: u64) -> Option<sigil_core.launcher.Clip> {
+        std.sync.Shared.with_mutex<CapSeen, Option<sigil_core.launcher.Clip>>(box, |mut s: CapSeen| {
+            s.reads += 1u64
+            if s.bump_on_read {
+                s.revision = 8u64
+            }
+            s.clip.clone()
+        })
+    }
+}
+
+priv fn cap_box() -> std.sync.Shared<std.sync.Mutex<CapSeen>> {
+    std.sync.Shared.new_mutex<CapSeen>(CapSeen { revision: 0, bundle: "", clip: .None, reads: 0, bump_on_read: false })
+}
+
+priv fn cap_set(box: std.sync.Shared<std.sync.Mutex<CapSeen>>, revision: u64, bundle: str, move clip: Option<sigil_core.launcher.Clip>, bump: bool) {
+    std.sync.Shared.with_mutex<CapSeen, ()>(box, |mut s: CapSeen| {
+        s.revision = revision
+        s.bundle = bundle.clone()
+        s.clip = clip
+        s.bump_on_read = bump
+    })
+}
+
+priv fn cap_reads(box: std.sync.Shared<std.sync.Mutex<CapSeen>>) -> u64 {
+    std.sync.Shared.with_mutex<CapSeen, u64>(box, |mut s: CapSeen| s.reads)
+}
+
+priv fn cap_clip(text: Option<str>, html: Option<str>, png: Option<Vec<u8>>, files: Vec<str>, url: Option<str>) -> sigil_core.launcher.Clip {
+    sigil_core.launcher.Clip {
+        text: text.clone()
+        html: html.clone()
+        image_png: png.clone()
+        files: files.clone()
+        url: url.clone()
+        custom: []
+        source_app: .None
+        concealed: false
+    }
+}
+
+priv fn cap_long_text(n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push("a")
+    }
+    out
+}
+
+test "capture_snapshot returns the exact revision clip stamped with the caller source" {
+    let box = cap_box()
+    let layer_box = box.share()
+    provide { FakeCapture(move layer_box) } {
+        let noisy: sigil_core.launcher.Clip = sigil_core.launcher.Clip {
+            source_app: .Some("com.wrong.app")
+            custom: [("com.compuserve.gif", [71u8, 73u8, 70u8])]
+            ..cap_clip(.Some("hello"), .Some("<b>hi</b>"), .Some([137u8, 80u8, 78u8, 71u8]), ["/tmp/a.txt"], .Some("https://example.invalid/page"))
+        }
+        cap_set(box, 7u64, "ignored.bundle", .Some(noisy), false)
+        let got: Option<sigil_core.launcher.Clip> = capture_snapshot(7u64, .Some("com.example.app"))
+        match got {
+            .Some(clip) => {
+                assert clip.text == .Some("hello")
+                assert clip.html == .Some("<b>hi</b>")
+                assert clip.image_png == .Some([137u8, 80u8, 78u8, 71u8])
+                assert clip.files == ["/tmp/a.txt"]
+                assert clip.url == .Some("https://example.invalid/page")
+                assert clip.source_app == .Some("com.example.app")
+                assert clip.custom.is_empty()
+                assert !clip.concealed
+            }
+            .None => assert false
+        }
+        assert cap_reads(box) == 1u64
+        assert capture_snapshot(7u64, .None).is_some()
+        match capture_snapshot(7u64, .None) {
+            .Some(clip) => assert clip.source_app.is_none()
+            .None => assert false
+        }
+        match capture_snapshot(7u64, .Some("")) {
+            .Some(clip) => assert clip.source_app.is_none()
+            .None => assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "capture_snapshot aborts on revision change, zero revision, and concealed clips" {
+    let box = cap_box()
+    let layer_box = box.share()
+    provide { FakeCapture(move layer_box) } {
+        let clip: sigil_core.launcher.Clip = cap_clip(.Some("hello"), .None, .None, [], .None)
+        cap_set(box, 7u64, "com.example.app", .Some(clip.clone()), true)
+        assert capture_snapshot(7u64, .Some("com.example.app")).is_none()
+        cap_set(box, 0u64, "com.example.app", .Some(clip.clone()), false)
+        let reads_before: u64 = cap_reads(box)
+        assert capture_snapshot(0u64, .Some("com.example.app")).is_none()
+        assert cap_reads(box) == reads_before
+        let concealed_clip: sigil_core.launcher.Clip = sigil_core.launcher.Clip { concealed: true, ..clip.clone() }
+        cap_set(box, 7u64, "com.example.app", .Some(concealed_clip), false)
+        assert capture_snapshot(7u64, .Some("com.example.app")).is_none()
+        cap_set(box, 7u64, "com.example.app", .None, false)
+        assert capture_snapshot(7u64, .Some("com.example.app")).is_none()
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "capture_snapshot aborts oversize text and PNG but drops oversize HTML alone" {
+    let box = cap_box()
+    let layer_box = box.share()
+    provide { FakeCapture(move layer_box) } {
+        let big_text: sigil_core.launcher.Clip = cap_clip(.Some(cap_long_text(1048577u64)), .None, .None, [], .None)
+        cap_set(box, 7u64, "com.example.app", .Some(big_text), false)
+        assert capture_snapshot(7u64, .Some("com.example.app")).is_none()
+        let big_png: sigil_core.launcher.Clip = cap_clip(.None, .None, .Some(Vec.filled<u8>(26214401u64, 0u8)), [], .None)
+        cap_set(box, 7u64, "com.example.app", .Some(big_png), false)
+        assert capture_snapshot(7u64, .Some("com.example.app")).is_none()
+        let big_html: sigil_core.launcher.Clip = cap_clip(.Some("x"), .Some(cap_long_text(1048577u64)), .None, [], .None)
+        cap_set(box, 7u64, "com.example.app", .Some(big_html), false)
+        match capture_snapshot(7u64, .Some("com.example.app")) {
+            .Some(out) => {
+                assert out.text == .Some("x")
+                assert out.html.is_none()
+            }
+            .None => assert false
+        }
+        let exact: sigil_core.launcher.Clip = cap_clip(.Some(cap_long_text(1048576u64)), .Some(cap_long_text(1048576u64)), .None, [], .None)
+        cap_set(box, 7u64, "com.example.app", .Some(exact), false)
+        match capture_snapshot(7u64, .Some("com.example.app")) {
+            .Some(out) => {
+                assert out.text.is_some()
+                assert out.html.is_some()
+            }
+            .None => assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+priv fn cap_pack(files: Vec<str>, text: str, html: str, png: Vec<u8>, url: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(text.len().to_u32())
+    out.push_u32_le(html.len().to_u32())
+    out.push_u32_le(png.len().to_u32())
+    out.push_u32_le(url.len().to_u32())
+    out.push_u32_le(files.len().to_u32())
+    for path in files.view_of() {
+        out.push_u32_le(path.len().to_u32())
+        out.push_bytes(std.bytes.of_str(path).view_of())
+    }
+    out.push_bytes(std.bytes.of_str(text).view_of())
+    out.push_bytes(std.bytes.of_str(html).view_of())
+    out.push_bytes(png.view_of())
+    out.push_bytes(std.bytes.of_str(url).view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "cap_parse decodes a happy packed buffer in order" {
+    let packed: Vec<u8> = cap_pack(["/tmp/a.txt", "/tmp/b.txt"], "hello", "<b>hi</b>", [137u8, 80u8, 78u8, 71u8], "https://example.invalid/page")
+    match cap_parse(packed.view_of()) {
+        .Some(clip) => {
+            assert clip.text == .Some("hello")
+            assert clip.html == .Some("<b>hi</b>")
+            assert clip.image_png == .Some([137u8, 80u8, 78u8, 71u8])
+            assert clip.files == ["/tmp/a.txt", "/tmp/b.txt"]
+            assert clip.url == .Some("https://example.invalid/page")
+            assert clip.source_app.is_none()
+            assert clip.custom.is_empty()
+            assert !clip.concealed
+        }
+        .None => assert false
+    }
+    let empty: Vec<u8> = cap_pack([], "", "", [], "")
+    match cap_parse(empty.view_of()) {
+        .Some(clip) => {
+            assert clip.text.is_none()
+            assert clip.html.is_none()
+            assert clip.image_png.is_none()
+            assert clip.files.is_empty()
+            assert clip.url.is_none()
+        }
+        .None => assert false
+    }
+}
+
+test "cap_parse rejects truncated and malformed buffers" {
+    let packed: Vec<u8> = cap_pack(["/tmp/a.txt"], "hello", "", [1u8, 2u8, 3u8], "")
+    let truncated: Vec<u8> = packed.clone()
+    truncated.truncate(truncated.len() - 1u64)
+    assert cap_parse(truncated.view_of()).is_none()
+    assert cap_parse(packed.slice(0u64, 10u64).view_of()).is_none()
+    let bad_file: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_file.push_u32_le(0u32)
+    bad_file.push_u32_le(0u32)
+    bad_file.push_u32_le(0u32)
+    bad_file.push_u32_le(0u32)
+    bad_file.push_u32_le(1u32)
+    bad_file.push_u32_le(999u32)
+    bad_file.push_bytes(std.bytes.of_str("/tmp/a.txt").view_of())
+    assert cap_parse(std.bytes.Bytes.into_vec(move bad_file).view_of()).is_none()
+    let bad_text: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_text.push_u32_le(1u32)
+    bad_text.push_u32_le(0u32)
+    bad_text.push_u32_le(0u32)
+    bad_text.push_u32_le(0u32)
+    bad_text.push_u32_le(0u32)
+    bad_text.push_byte(255u8)
+    assert cap_parse(std.bytes.Bytes.into_vec(move bad_text).view_of()).is_none()
+    let trailing: Vec<u8> = packed.clone()
+    trailing.push(0u8)
+    assert cap_parse(trailing.view_of()).is_none()
+}
+
+// Fake ExplicitText/Capture pair over one shared cell; native
+// preflight is covered by the synthetic AppKit harness.
+priv struct TextSeen {
+    pub revision: u64 = 0
+    pub text: Option<str> = .None
+    pub reads: u64 = 0
+    pub bump_on_read: bool = false
+}
+
+priv layer FakeTextCapture(move box: std.sync.Shared<std.sync.Mutex<TextSeen>>): Capture {
+    fn revision() -> u64 {
+        std.sync.Shared.with_mutex<TextSeen, u64>(box, |mut s: TextSeen| s.revision)
+    }
+    fn frontmost_bundle() -> str {
+        ""
+    }
+    fn read(_revision: u64) -> Option<sigil_core.launcher.Clip> {
+        .None
+    }
+}
+
+priv layer FakeExplicitText(move box: std.sync.Shared<std.sync.Mutex<TextSeen>>): ExplicitText {
+    fn read(_revision: u64) -> Option<str> {
+        std.sync.Shared.with_mutex<TextSeen, Option<str>>(box, |mut s: TextSeen| {
+            s.reads += 1u64
+            if s.bump_on_read {
+                s.revision = 8u64
+            }
+            s.text.clone()
+        })
+    }
+}
+
+priv fn text_box() -> std.sync.Shared<std.sync.Mutex<TextSeen>> {
+    std.sync.Shared.new_mutex<TextSeen>(TextSeen { revision: 0, text: .None, reads: 0, bump_on_read: false })
+}
+
+priv fn text_set(box: std.sync.Shared<std.sync.Mutex<TextSeen>>, revision: u64, move text: Option<str>, bump: bool) {
+    std.sync.Shared.with_mutex<TextSeen, ()>(box, |mut s: TextSeen| {
+        s.revision = revision
+        s.text = text
+        s.bump_on_read = bump
+    })
+}
+
+priv fn text_reads(box: std.sync.Shared<std.sync.Mutex<TextSeen>>) -> u64 {
+    std.sync.Shared.with_mutex<TextSeen, u64>(box, |mut s: TextSeen| s.reads)
+}
+
+test "explicit_text reads ordinary text at the exact revision" {
+    let box = text_box()
+    let capture_box = box.share()
+    let text_layer_box = box.share()
+    provide {
+        FakeTextCapture(move capture_box)
+        FakeExplicitText(move text_layer_box)
+    } {
+        text_set(box, 7u64, .Some("hello clipboard"), false)
+        assert explicit_text(7u64) == .Some("hello clipboard")
+        assert text_reads(box) == 1u64
+        text_set(box, 7u64, .Some(""), false)
+        assert explicit_text(7u64).is_none()
+        text_set(box, 7u64, .None, false)
+        assert explicit_text(7u64).is_none()
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "explicit_text refuses zero, moved, and changed-during-read revisions" {
+    let box = text_box()
+    let capture_box = box.share()
+    let text_layer_box = box.share()
+    provide {
+        FakeTextCapture(move capture_box)
+        FakeExplicitText(move text_layer_box)
+    } {
+        text_set(box, 7u64, .Some("hello"), false)
+        assert explicit_text(0u64).is_none()
+        assert text_reads(box) == 0u64
+        assert explicit_text(8u64).is_none()
+        assert text_reads(box) == 0u64
+        text_set(box, 7u64, .Some("hello"), true)
+        assert explicit_text(7u64).is_none()
+        assert text_reads(box) == 1u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "explicit_text aborts oversize text and keeps exact-cap text" {
+    let box = text_box()
+    let capture_box = box.share()
+    let text_layer_box = box.share()
+    provide {
+        FakeTextCapture(move capture_box)
+        FakeExplicitText(move text_layer_box)
+    } {
+        text_set(box, 7u64, .Some(cap_long_text(1048577u64)), false)
+        assert explicit_text(7u64).is_none()
+        text_set(box, 7u64, .Some(cap_long_text(1048576u64)), false)
+        match explicit_text(7u64) {
+            .Some(text) => assert text.len() == 1048576u64
+            .None => assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "explicit_decode (production) decodes strictly and rejects bad transfers" {
+    assert explicit_decode(5u64, move std.bytes.of_str("hello")) == .Some("hello")
+    assert explicit_decode(5u64, move std.bytes.of_str("hello world")) == .Some("hello")
+    let bad_utf8: Vec<u8> = [255u8]
+    assert explicit_decode(1u64, move bad_utf8).is_none()
+    assert explicit_decode(0u64, move std.bytes.of_str("hello")).is_none()
+    assert explicit_decode(99u64, move std.bytes.of_str("hi")).is_none()
+    // The decoder itself admits the full 4 MiB native bound;
+    // the 1 MiB normal limit lives in explicit_text (covered
+    // through the fake ExplicitText layer above).
+    let over_normal: Vec<u8> = Vec.filled<u8>(1048577u64, 97u8)
+    match explicit_decode(1048577u64, move over_normal) {
+        .Some(text) => assert text.len() == 1048577u64,
+        .None => assert false
+    }
+}
+
+test "explicit_message_text admits up to 4MiB while explicit_text keeps 1MiB" {
+    let box = text_box()
+    let capture_box = box.share()
+    let text_layer_box = box.share()
+    provide {
+        FakeTextCapture(move capture_box)
+        FakeExplicitText(move text_layer_box)
+    } {
+        text_set(box, 7u64, .Some(cap_long_text(1048577u64)), false)
+        assert explicit_text(7u64).is_none()
+        match explicit_message_text(7u64) {
+            .Some(text) => assert text.len() == 1048577u64,
+            .None => assert false
+        }
+        text_set(box, 7u64, .Some(cap_long_text(4194304u64)), false)
+        assert explicit_text(7u64).is_none()
+        match explicit_message_text(7u64) {
+            .Some(text) => assert text.len() == 4194304u64,
+            .None => assert false
+        }
+        text_set(box, 7u64, .Some(cap_long_text(4194305u64)), false)
+        assert explicit_message_text(7u64).is_none()
+        assert explicit_text(7u64).is_none()
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "explicit_message_text refuses zero, moved, changed-during-read, and empty revisions" {
+    let box = text_box()
+    let capture_box = box.share()
+    let text_layer_box = box.share()
+    provide {
+        FakeTextCapture(move capture_box)
+        FakeExplicitText(move text_layer_box)
+    } {
+        text_set(box, 7u64, .Some("armor"), false)
+        assert explicit_message_text(0u64).is_none()
+        assert text_reads(box) == 0u64
+        assert explicit_message_text(8u64).is_none()
+        assert text_reads(box) == 0u64
+        text_set(box, 7u64, .Some("armor"), true)
+        assert explicit_message_text(7u64).is_none()
+        assert text_reads(box) == 1u64
+        text_set(box, 7u64, .Some(""), false)
+        assert explicit_message_text(7u64).is_none()
+        text_set(box, 7u64, .None, false)
+        assert explicit_message_text(7u64).is_none()
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "explicit_decode enforces the 4MiB bound with no caller-chosen limit" {
+    let big: Vec<u8> = Vec.filled<u8>(2097152u64, 97u8)
+    match explicit_decode(2097152u64, move big) {
+        .Some(text) => assert text.len() == 2097152u64,
+        .None => assert false
+    }
+    let exact: Vec<u8> = Vec.filled<u8>(4194304u64, 97u8)
+    match explicit_decode(4194304u64, move exact) {
+        .Some(text) => assert text.len() == 4194304u64,
+        .None => assert false
+    }
+    let over_message: Vec<u8> = Vec.filled<u8>(4194305u64, 97u8)
+    assert explicit_decode(4194305u64, move over_message).is_none()
+    let bad_utf8: Vec<u8> = [255u8]
+    assert explicit_decode(1u64, move bad_utf8).is_none()
+    assert explicit_decode(0u64, move std.bytes.of_str("hi")).is_none()
+    assert explicit_decode(99u64, move std.bytes.of_str("hi")).is_none()
+}
+
+test "cap_uri_list converts file uris and keeps the first ordinary url" {
+    match cap_uri_list("# comment\r\n\r\nfile:///tmp/a%20b.txt\r\nfile://localhost/home/u/caf%C3%A9+x.txt\nhttps://example.invalid/p\nhttps://second.invalid/\n") {
+        .Some((files, url)) => {
+            assert files == ["/tmp/a b.txt", "/home/u/caf\u{e9}+x.txt"]
+            assert url == .Some("https://example.invalid/p")
+        }
+        .None => assert false
+    }
+    match cap_uri_list("file:///tmp/caf\u{e9}\nFILE:///tmp/UP.txt") {
+        .Some((files, url)) => {
+            assert files == ["/tmp/caf\u{e9}", "/tmp/UP.txt"]
+            assert url.is_none()
+        }
+        .None => assert false
+    }
+    match cap_uri_list("file:///tmp/a%3Fb%23c.txt") {
+        .Some((files, url)) => {
+            assert files == ["/tmp/a?b#c.txt"]
+            assert url.is_none()
+        }
+        .None => assert false
+    }
+    match cap_uri_list("https://example.invalid/only") {
+        .Some((files, url)) => {
+            assert files.is_empty()
+            assert url == .Some("https://example.invalid/only")
+        }
+        .None => assert false
+    }
+    match cap_uri_list("# only\r\n\r\n") {
+        .Some((files, url)) => {
+            assert files.is_empty()
+            assert url.is_none()
+        }
+        .None => assert false
+    }
+    match cap_uri_list("") {
+        .Some((files, url)) => {
+            assert files.is_empty()
+            assert url.is_none()
+        }
+        .None => assert false
+    }
+}
+
+test "cap_uri_list rejects malformed lists fail-closed" {
+    for bad in ["file:///tmp/%2", "file:///tmp/%zz", "file:///tmp/%", "file:///tmp/%FFx", "file:///tmp/a%00b", "file:///tmp/a%0Ab", "file://example.com/tmp/x", "file://localhost", "file:relative/x", "file:/tmp/x", "/tmp/plain", "example.com/x", "//example.com/x", "1http://x/", "http:/one-slash", "ht tp://x/", "https://ok.invalid/\nnot a url", "file:///a\rb\n", "https://ok.invalid/\nfile://badhost/x", "https://", "https:///x", "https://\nhttps://ok.invalid/", "file://badhost/x\nfile:///tmp/ok.txt", "file:///tmp/a?b.txt", "file:///tmp/a#b.txt", "file://localhost/tmp/a?b"] {
+        assert cap_uri_list(bad).is_none()
+    }
+}
+
+test "clipboard file uri round-trips through cap_uri_list" {
+    let uri: str = match clip_file_uri(std.bytes.of_str("/tmp/a b/caf\u{e9}+x")) {
+        .Some(uri) => uri
+        .None => {
+            assert false
+            ""
+        }
+    }
+    match cap_uri_list("$uri\r\n") {
+        .Some((files, url)) => {
+            assert files == ["/tmp/a b/caf\u{e9}+x"]
+            assert url.is_none()
+        }
+        .None => assert false
+    }
+}
+
+test "cap_uri_list bounds the file count at 16384" {
+    let at_cap: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..16384u64 {
+        at_cap.push_str("file:///f\n")
+    }
+    let at_text: str = std.bytes.Bytes.into_str(move at_cap)?
+    match cap_uri_list(at_text) {
+        .Some((files, url)) => {
+            assert files.len() == 16384u64
+            assert url.is_none()
+        }
+        .None => assert false
+    }
+    let over_cap: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..16385u64 {
+        over_cap.push_str("file:///f\n")
+    }
+    let over_text: str = std.bytes.Bytes.into_str(move over_cap)?
+    assert cap_uri_list(over_text).is_none()
+}

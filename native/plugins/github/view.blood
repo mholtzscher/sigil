@@ -1,0 +1,288 @@
+namespace sigil_github
+
+// Pure projection of GitHub snapshot state to a launcher screen,
+// mirroring plugins/github/src/view.rs: status row first (counting
+// toward the 200-row cap), then Recent/Repositories or the three PR
+// groups, empty sections hidden. Callers own query and recent; rows
+// borrow the snapshot instead of cloning it.
+
+priv const VIEW_LIMIT: u64 = 200u64
+
+@derive(Copy)
+priv struct Scored {
+    priv idx: u64
+    priv score: i64
+    priv rank: u64
+}
+
+priv fn remaining(used: u64) -> u64 {
+    if used >= VIEW_LIMIT { 0u64 } else { VIEW_LIMIT - used }
+}
+
+priv fn settings_action() -> sigil_core.launcher.Action {
+    sigil_core.launcher.Action.new(
+        "Open Settings",
+        .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "sigil", command: "settings" })),
+    )
+}
+
+priv fn copy_url_action(url: str) -> sigil_core.launcher.Action {
+    let action = sigil_core.launcher.Action.new("Copy URL", .Effect(.Copy(sigil_core.launcher.Clip.text(url))))
+    action.shortcut = .Some("cmd+shift+c")
+    action
+}
+
+priv fn warning_item(error: Error, title: str) -> sigil_core.launcher.Item {
+    let item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("github", "error"),
+        title,
+        sigil_core.launcher.Action.new("Retry", .Plugin("retry")),
+    )
+    item.icon = .Symbol("warning")
+    match error {
+        .OrgUnavailable(_) => item.actions.add(settings_action())
+        _ => {}
+    }
+    item
+}
+
+priv fn status_item(move item: sigil_core.launcher.Item, mut sections: Vec<sigil_core.launcher.Section>, mut used: u64) {
+    sections.push(sigil_core.launcher.Section { title: .None, items: [item] })
+    used += 1u64
+}
+
+priv fn push_section(title: str, move items: Vec<sigil_core.launcher.Item>, mut sections: Vec<sigil_core.launcher.Section>, mut used: u64) {
+    if items.is_empty() {
+        return
+    }
+    used += items.len()
+    sections.push(sigil_core.launcher.Section { title: .Some(title.clone()), items: items })
+}
+
+priv fn score_of(query: str, text: str) -> Option<i64> needs { sigil_core.launcher.Nucleo } {
+    let value: i64 = sigil_core.launcher.Nucleo.score(query, text)
+    if value >= 0i64 { .Some(value) } else { .None }
+}
+
+// The Rust collector builds a HashMap from recent, so a later duplicate
+// overwrites an earlier one; keep the last index to match.
+priv fn recent_rank(name: str, recent: [str]) -> u64 {
+    let rank: u64 = std.u64.MAX
+    for i in 0..recent.len() {
+        if recent[i] == name {
+            rank = i
+        }
+    }
+    rank
+}
+
+priv fn repo_item(repo: Repo) -> sigil_core.launcher.Item {
+    let name: str = repo.name_with_owner.clone()
+    let url: str = repo.url.clone()
+    let item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("github", repo.name_with_owner),
+        repo.name_with_owner,
+        sigil_core.launcher.Action.new("Open in Browser", .Plugin("open:$name")),
+    )
+    item.icon = .Symbol("repo")
+    item.subtitle = repo.description.clone()
+    item.actions.add(copy_url_action(repo.url))
+    item.actions.add(sigil_core.launcher.Action.new(
+        "Copy Clone Command",
+        .Effect(.Copy(sigil_core.launcher.Clip.text("git clone https://github.com/$name.git"))),
+    ))
+    for (title, path) in [("Open Pull Requests", "pulls"), ("Open Issues", "issues"), ("Open Actions", "actions")] {
+        item.actions.add(sigil_core.launcher.Action.new(title, .Effect(.OpenUrl("$url/$path"))))
+    }
+    if repo.private {
+        item.accessories.push(.Tag("Private"))
+    }
+    if repo.fork {
+        item.accessories.push(.Tag("Fork"))
+    }
+    item
+}
+
+priv fn pr_item(pr: Pr) -> sigil_core.launcher.Item {
+    let title: str = "#${pr.number} ${pr.title}"
+    let item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("github", "${pr.repo}#${pr.number}"),
+        title,
+        sigil_core.launcher.Action.new("Open in Browser", .Effect(.OpenUrl(pr.url.clone()))),
+    )
+    item.icon = .Symbol("pull-request")
+    item.subtitle = .Some("${pr.repo} · ${pr.branch}")
+    item.actions.add(copy_url_action(pr.url))
+    item.actions.add(sigil_core.launcher.Action.new("Copy Branch", .Effect(.Copy(sigil_core.launcher.Clip.text(pr.branch)))))
+    item.actions.add(sigil_core.launcher.Action.new(
+        "Copy Checkout Command",
+        .Effect(.Copy(sigil_core.launcher.Clip.text("gh pr checkout ${pr.number} -R ${pr.repo}"))),
+    ))
+    let checks: str = match pr.checks {
+        .Passing => "✓"
+        .Failing => "✗"
+        .Pending => "●"
+        .None => ""
+    }
+    let review: str = match pr.review {
+        .Approved => "Approved"
+        .ChangesRequested => "Changes requested"
+        .Required => "Review required"
+        .None => ""
+    }
+    let draft: str = if pr.draft { "Draft" } else { "" }
+    for tag in [checks, review, draft] {
+        if !tag.is_empty() {
+            item.accessories.push(.Tag(tag.clone()))
+        }
+    }
+    item
+}
+
+priv fn add_repositories(snapshot: Snapshot, recent: [str], query: str, mut sections: Vec<sigil_core.launcher.Section>, mut used: u64) needs { sigil_core.launcher.Nucleo } {
+    if query.is_empty() {
+        let opened: Vec<Scored> = []
+        for i in 0..snapshot.repos.len() {
+            let rank: u64 = recent_rank(snapshot.repos[i].name_with_owner, recent)
+            if rank != std.u64.MAX {
+                opened.push(Scored { idx: i, score: 0i64, rank: rank })
+            }
+        }
+        opened.sort_by({ (a: Scored, b: Scored) -> std.Ordering =>
+            if a.rank != b.rank { if a.rank < b.rank { std.Ordering.Less } else { std.Ordering.Greater } }
+            else if a.idx < b.idx { std.Ordering.Less }
+            else if a.idx > b.idx { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+        let limit: u64 = remaining(used)
+        let recent_items: Vec<sigil_core.launcher.Item> = []
+        for hit in opened {
+            if recent_items.len() < limit {
+                recent_items.push(repo_item(snapshot.repos[hit.idx]))
+            }
+        }
+        push_section("Recent", move recent_items, mut sections, mut used)
+        let left: u64 = remaining(used)
+        let rest: Vec<sigil_core.launcher.Item> = []
+        for i in 0..snapshot.repos.len() {
+            if rest.len() < left && recent_rank(snapshot.repos[i].name_with_owner, recent) == std.u64.MAX {
+                rest.push(repo_item(snapshot.repos[i]))
+            }
+        }
+        push_section("Repositories", move rest, mut sections, mut used)
+        return
+    }
+    let hits: Vec<Scored> = []
+    for i in 0..snapshot.repos.len() {
+        match score_of(query, snapshot.repos[i].name_with_owner) {
+            .Some(score) => hits.push(Scored { idx: i, score: score, rank: recent_rank(snapshot.repos[i].name_with_owner, recent) })
+            .None => {}
+        }
+    }
+    hits.sort_by({ (a: Scored, b: Scored) -> std.Ordering =>
+        if a.score != b.score { if a.score > b.score { std.Ordering.Less } else { std.Ordering.Greater } }
+        else if a.rank != b.rank { if a.rank < b.rank { std.Ordering.Less } else { std.Ordering.Greater } }
+        else if a.idx < b.idx { std.Ordering.Less }
+        else if a.idx > b.idx { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let limit: u64 = remaining(used)
+    let items: Vec<sigil_core.launcher.Item> = []
+    for hit in hits {
+        if items.len() < limit {
+            items.push(repo_item(snapshot.repos[hit.idx]))
+        }
+    }
+    push_section("Results", move items, mut sections, mut used)
+}
+
+priv fn add_pr_group(group: [Pr], title: str, query: str, mut sections: Vec<sigil_core.launcher.Section>, mut used: u64) needs { sigil_core.launcher.Nucleo } {
+    let left: u64 = remaining(used)
+    if left == 0u64 {
+        return
+    }
+    let items: Vec<sigil_core.launcher.Item> = []
+    if query.is_empty() {
+        for i in 0..group.len() {
+            if items.len() < left {
+                items.push(pr_item(group[i]))
+            }
+        }
+    } else {
+        let hits: Vec<Scored> = []
+        for i in 0..group.len() {
+            let number: str = "#${group[i].number}"
+            let best: i64 = sigil_core.launcher.Nucleo.score(query, number)
+            best = std.num.max(best, sigil_core.launcher.Nucleo.score(query, group[i].title))
+            best = std.num.max(best, sigil_core.launcher.Nucleo.score(query, group[i].repo))
+            best = std.num.max(best, sigil_core.launcher.Nucleo.score(query, group[i].branch))
+            if best >= 0i64 {
+                hits.push(Scored { idx: i, score: best, rank: 0u64 })
+            }
+        }
+        hits.sort_by({ (a: Scored, b: Scored) -> std.Ordering =>
+            if a.score != b.score { if a.score > b.score { std.Ordering.Less } else { std.Ordering.Greater } }
+            else if a.idx < b.idx { std.Ordering.Less }
+            else if a.idx > b.idx { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+        for hit in hits {
+            if items.len() < left {
+                items.push(pr_item(group[hit.idx]))
+            }
+        }
+    }
+    push_section(title, move items, mut sections, mut used)
+}
+
+pub fn screen(command: str, state: State, recent: [str], query: str) -> Option<sigil_core.launcher.Screen> needs { sigil_core.launcher.Nucleo } {
+    if command != "repos" && command != "prs" {
+        return .None
+    }
+    let sections: Vec<sigil_core.launcher.Section> = []
+    let used: u64 = 0u64
+    let q: str = sigil_core.launcher.Query.new(query).as_str()
+    match state {
+        .NoToken => {
+            let item = sigil_core.launcher.Item.new_with(
+                sigil_core.launcher.ItemRef.new("github", "token"),
+                "Add a GitHub token",
+                settings_action(),
+            )
+            item.icon = .Symbol("key")
+            status_item(move item, mut sections, mut used)
+        }
+        .Loading => {
+            let item = sigil_core.launcher.Item.new_with(
+                sigil_core.launcher.ItemRef.new("github", "loading"),
+                "Loading from GitHub…",
+                sigil_core.launcher.Action.new("", .Plugin("")),
+            )
+            status_item(move item, mut sections, mut used)
+        }
+        .Failed(error) => {
+            let title: str = error.message()
+            status_item(move warning_item(error, title), mut sections, mut used)
+        }
+        .Ready { snapshot, error } => {
+            match error {
+                .Some(e) => {
+                    let message: str = e.message()
+                    status_item(move warning_item(e, "Couldn't refresh: $message"), mut sections, mut used)
+                }
+                .None => {}
+            }
+            if command == "repos" {
+                add_repositories(snapshot, recent, q, mut sections, mut used)
+            } else {
+                let review: [Pr] = snapshot.prs.review_requested.view_of()
+                let mine: [Pr] = snapshot.prs.mine.view_of()
+                let assigned: [Pr] = snapshot.prs.assigned.view_of()
+                add_pr_group(review, "Review Requested", q, mut sections, mut used)
+                add_pr_group(mine, "Created by Me", q, mut sections, mut used)
+                add_pr_group(assigned, "Assigned to Me", q, mut sections, mut used)
+            }
+        }
+    }
+    .Some(.List { sections: sections })
+}

@@ -1,0 +1,493 @@
+namespace sigil
+
+priv fn driven_panel() -> Panel needs { sigil_core.launcher.Nucleo } {
+    let panel: Panel = Panel.new()
+    handle(mut panel, .Toggle)
+    match panel.pending {
+        .Some(req) => {
+            let hits: Vec<sigil_core.launcher.Hit> = []
+            hits.push(sigil_core.launcher.Hit.new(sigil_apps.app_item("/fixtures/Calendar.app", "Calendar")))
+            hits.push(sigil_core.launcher.Hit.new(sigil_apps.app_item("/fixtures/Calculator.app", "Calculator")))
+            receive(mut panel, req.generation, hits)
+        }
+        .None => {}
+    }
+    panel
+}
+
+test "load_catalog builds wire paths through app_item and refuses without marker" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/fix")
+        std.sys.Env.Test.set("SIGIL_BLOOD_DRIVER", "/tmp/sigil-driver")
+        assert load_catalog().is_none()
+        std.sys.Fs.make_dir_all("/home/fix/Applications/Foo Bar.app")?
+        std.sys.Fs.write("/home/fix/.sigil-fixture", [])?
+        let found = load_catalog()
+        assert found.is_some()
+        let .Some(catalog) = found else { return }
+        assert catalog.len() == 1u64
+        let item = catalog[0u64].clone()
+        assert item.id == sigil_core.launcher.ItemRef.new("apps", "/Applications/Foo Bar.app")
+        assert item.title == "Foo Bar"
+        assert item.icon == .App("/Applications/Foo Bar.app")
+        assert item.actions.len() == 3u64
+        let primary = item.actions.primary()
+        assert primary.title == "Open"
+        assert primary.shortcut == .None
+        assert primary.run == .Effect(.Open("/Applications/Foo Bar.app"))
+        let rest = item.actions.rest()
+        assert rest[0u64].title == "Show in Finder"
+        assert rest[0u64].shortcut == .Some("cmd+enter")
+        assert rest[0u64].run == .Effect(.Reveal("/Applications/Foo Bar.app"))
+        assert rest[1u64].title == "Copy Path"
+        assert rest[1u64].shortcut == .Some("cmd+shift+c")
+        assert rest[1u64].run == .Effect(.Copy(sigil_core.launcher.Clip.text("/Applications/Foo Bar.app")))
+    }
+}
+
+test "driver actions shortcut and pick_action events drive the shared panel" {
+    provide { sigil_core.launcher.Nucleo } {
+        let panel: Panel = driven_panel()
+        let store: Vec<sigil_core.launcher.SearchRequest> = []
+        let catalog: Vec<sigil_core.launcher.Item> = []
+        let focus = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "actions" }, 0u64)
+        assert focus == .None
+        assert panel.launcher.menu_open()
+        assert panel.launcher.selected_action_index() == .Some(0u64)
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "down" }, 0u64)
+        assert panel.launcher.selected_action_index() == .Some(1u64)
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "open" }, 0u64)
+        assert panel.launcher.visible()
+        assert panel.refocus_pending
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "pick_action", index: 2u64 }, 0u64)
+        match panel.pending_activation.clone() {
+            .Some(act) => assert act.run() == .Effect(.Copy(sigil_core.launcher.Clip.text("/fixtures/Calendar.app")))
+            .None => assert false
+        }
+        let _ = panel.take_activation()
+        assert panel.launcher.visible()
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "actions" }, 0u64)
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "shortcut", text: "cmd+enter" }, 0u64)
+        match panel.pending_activation.clone() {
+            .Some(act) => assert act.run() == .Effect(.Reveal("/fixtures/Calendar.app"))
+            .None => assert false
+        }
+        let _ = panel.take_activation()
+        assert panel.launcher.visible() == false
+    }
+}
+
+test "driver escape closes menu without focus and hides with previous_app" {
+    provide { sigil_core.launcher.Nucleo } {
+        let panel: Panel = driven_panel()
+        let store: Vec<sigil_core.launcher.SearchRequest> = []
+        let catalog: Vec<sigil_core.launcher.Item> = []
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "actions" }, 0u64)
+        assert panel.launcher.menu_open()
+        let focus = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "escape" }, 0u64)
+        assert focus == .None
+        assert panel.launcher.visible()
+        assert panel.launcher.menu_open() == false
+        let hide_focus = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "escape" }, 0u64)
+        assert hide_focus == .Some("previous_app")
+        assert panel.launcher.visible() == false
+    }
+}
+
+test "driver tick expires hud on synthetic clock and snapshot reports menu query hud" {
+    provide { sigil_core.launcher.Nucleo } {
+        let panel: Panel = driven_panel()
+        let store: Vec<sigil_core.launcher.SearchRequest> = []
+        let catalog: Vec<sigil_core.launcher.Item> = []
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "actions" }, 0u64)
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "down" }, 0u64)
+        feedback(mut panel, "Copied", true, 0u64)
+        let snap = snapshot(panel, .None, .None, .None, .None, .None)
+        assert snap.state == "current"
+        assert snap.action_index == .Some(1u64)
+        assert snap.query == ""
+        assert snap.hud == .Some("Copied")
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "tick", now_ns: 1299999999u64 }, 1299999999u64)
+        assert panel.launcher.visible()
+        assert panel.hud.is_some()
+        let _ = apply_event(mut panel, mut store, catalog.view_of(), DriverInput { event: "tick", now_ns: 1300000000u64 }, 1300000000u64)
+        assert panel.launcher.visible() == false
+        assert panel.hud.is_none()
+    }
+}
+test "driver preferences sequence edits save and reload from disk" {
+    provide { std.sys.Host, std.os.Libc } {
+        let input: DriverInput = DriverInput {
+            event: "preferences"
+            original: .Some("[appearance]\ntheme='swiss'\nicon_set='mon'\n")
+            preferences: [
+                PreferenceStepInput { edit: "theme", text: "cut-glass" }
+                PreferenceStepInput { edit: "match" }
+                PreferenceStepInput { edit: "icons", text: "classic" }
+                PreferenceStepInput { edit: "apps" }
+                PreferenceStepInput { edit: "apps" }
+                PreferenceStepInput { edit: "auto-update" }
+                PreferenceStepInput { edit: "channel", text: "dev" }
+                PreferenceStepInput { edit: "channel", text: "stable" }
+                PreferenceStepInput { edit: "reopen" }
+                PreferenceStepInput { edit: "nope" }
+                PreferenceStepInput { edit: "theme", text: "bogus-slug" }
+            ]
+        }
+        let out: PreferencesOutput = handle_preferences_event(input)
+        assert out.steps.len() == 11u64
+        let s = out.steps[0u64].clone()
+        assert s.ok
+        assert s.theme == "cut-glass"
+        assert s.icons == .Some("mon")
+        assert s.mode == .Some(384u64)
+        assert s.disk.clone().unwrap_or("").contains("cut-glass")
+        let s = out.steps[1u64].clone()
+        assert s.ok
+        assert s.icons == .None
+        assert s.theme == "cut-glass"
+        let s = out.steps[2u64].clone()
+        assert s.ok
+        assert s.icons == .Some("classic")
+        let s = out.steps[3u64].clone()
+        assert s.ok
+        assert s.apps_enabled == false
+        let s = out.steps[4u64].clone()
+        assert s.ok
+        assert s.apps_enabled == true
+        let s = out.steps[5u64].clone()
+        assert s.ok
+        assert s.check == false
+        assert s.channel == "stable"
+        let s = out.steps[6u64].clone()
+        assert s.ok
+        assert s.channel == "dev"
+        assert s.check == false
+        let s = out.steps[7u64].clone()
+        assert s.ok
+        assert s.channel == "stable"
+        assert s.check == false
+        let s = out.steps[8u64].clone()
+        assert s.ok
+        assert s.error == .None
+        assert s.theme == "cut-glass"
+        assert s.icons == .Some("classic")
+        assert s.apps_enabled == true
+        assert s.check == false
+        assert s.channel == "stable"
+        let s = out.steps[9u64].clone()
+        assert s.ok == false
+        assert s.error == .Some("Unknown edit")
+        assert s.theme == "cut-glass"
+        let s = out.steps[10u64].clone()
+        assert s.ok == false
+        assert s.error == .Some("Unknown theme")
+        assert s.theme == "cut-glass"
+    }
+}
+
+test "driver preferences failed save on invalid TOML keeps disk" {
+    provide { std.sys.Host, std.os.Libc } {
+        let original: str = "[appearance\ntheme='mon'\n"
+        let input: DriverInput = DriverInput {
+            event: "preferences"
+            original: .Some(original.clone())
+            preferences: [
+                PreferenceStepInput { edit: "theme", text: "swiss" }
+                PreferenceStepInput { edit: "reopen" }
+            ]
+        }
+        let out: PreferencesOutput = handle_preferences_event(input)
+        assert out.steps.len() == 2u64
+        let s = out.steps[0u64].clone()
+        assert s.ok == false
+        assert s.error == .Some("Invalid TOML or cannot apply setting")
+        assert s.disk == .Some(original.clone())
+        assert s.theme == "arcane"
+        let s = out.steps[1u64].clone()
+        assert s.ok
+        assert s.error == .None
+        assert s.disk == .Some(original.clone())
+        assert s.theme == "arcane"
+    }
+}
+test "driver inline sequence validates focuses and activates synthetic args" {
+    let input: DriverInput = DriverInput {
+        event: "inline"
+        inline_steps: [
+            InlineStepInput { edit: "show" }
+            InlineStepInput { edit: "reply_current", index: 0u64 }
+            InlineStepInput { edit: "edit", text: "x" }
+            InlineStepInput { edit: "reply_stale", index: 0u64 }
+            InlineStepInput { edit: "reply_current", index: 0u64 }
+            InlineStepInput { edit: "tab" }
+            InlineStepInput { edit: "accept" }
+            InlineStepInput { edit: "text", text: "x" }
+            InlineStepInput { edit: "tab" }
+            InlineStepInput { edit: "shift_tab" }
+            InlineStepInput { edit: "accept" }
+            InlineStepInput { edit: "shortcut" }
+            InlineStepInput { edit: "tab" }
+            InlineStepInput { edit: "text", text: "x" }
+            InlineStepInput { edit: "escape" }
+            InlineStepInput { edit: "hide" }
+            InlineStepInput { edit: "show" }
+            InlineStepInput { edit: "reply_current", index: 2u64 }
+            InlineStepInput { edit: "tab" }
+            InlineStepInput { edit: "text", text: "x" }
+            InlineStepInput { edit: "tab" }
+            InlineStepInput { edit: "accept" }
+            InlineStepInput { edit: "accept" }
+        ]
+    }
+    let out: InlineOutput = handle_inline_event(input)
+    assert out.steps.len() == 23u64
+    let s = out.steps[5u64].clone()
+    assert s.visible
+    assert s.focus == .Some(0u64)
+    assert s.activation == .None
+    let s = out.steps[6u64].clone()
+    assert s.visible
+    assert s.required_error
+    assert s.focus == .Some(0u64)
+    assert s.activation == .None
+    let s = out.steps[8u64].clone()
+    assert s.focus == .Some(1u64)
+    assert s.popup
+    let s = out.steps[9u64].clone()
+    assert s.focus == .Some(0u64)
+    assert s.popup == false
+    let s = out.steps[10u64].clone()
+    assert s.activation == .Some(0u64)
+    assert s.args == ["x", ""]
+    assert s.focus == .None
+    assert s.required_len == 0u64
+    let s = out.steps[11u64].clone()
+    assert s.activation == .Some(1u64)
+    assert s.args.is_empty()
+    let s = out.steps[14u64].clone()
+    assert s.visible
+    assert s.focus == .None
+    assert s.required_len == 0u64
+    let s = out.steps[15u64].clone()
+    assert s.visible == false
+    let s = out.steps[21u64].clone()
+    assert s.activation == .None
+    assert s.args.is_empty()
+    assert s.popup == false
+    assert s.focus == .Some(1u64)
+    let s = out.steps[22u64].clone()
+    assert s.activation == .Some(0u64)
+    assert s.args == ["x", "a"]
+}
+test "driver navigation push preview retire and exact host activation" {
+    let input: DriverInput = DriverInput {
+        event: "navigation"
+        navigation_steps: [
+            NavigationStepInput { edit: "seed" }
+            NavigationStepInput { edit: "streamer", index: 1u64 }
+            NavigationStepInput { edit: "push", index: 0u64 }
+            NavigationStepInput { edit: "set_preview_wrong" }
+            NavigationStepInput { edit: "set_preview" }
+            NavigationStepInput { edit: "hold", index: 0u64 }
+            NavigationStepInput { edit: "poll" }
+            NavigationStepInput { edit: "release" }
+            NavigationStepInput { edit: "hold", index: 0u64 }
+            NavigationStepInput { edit: "down" }
+            NavigationStepInput { edit: "hold", index: 0u64 }
+            NavigationStepInput { edit: "up" }
+            NavigationStepInput { edit: "set_preview" }
+            NavigationStepInput { edit: "hold", index: 0u64 }
+            NavigationStepInput { edit: "push", index: 1u64 }
+            NavigationStepInput { edit: "pop" }
+            NavigationStepInput { edit: "replace" }
+            NavigationStepInput { edit: "retire_old" }
+            NavigationStepInput { edit: "retire_old" }
+            NavigationStepInput { edit: "push", index: 2u64 }
+            NavigationStepInput { edit: "retire_old" }
+            NavigationStepInput { edit: "accept" }
+            NavigationStepInput { edit: "escape" }
+            NavigationStepInput { edit: "retire_new" }
+            NavigationStepInput { edit: "accept" }
+            NavigationStepInput { edit: "hide" }
+            NavigationStepInput { edit: "seed" }
+            NavigationStepInput { edit: "push", index: 0u64 }
+            NavigationStepInput { edit: "mask_type", text: "x", anchor: 0u64, caret: 0u64 }
+            NavigationStepInput { edit: "mask_type", text: "e\u{301}", anchor: 1u64, caret: 1u64 }
+            NavigationStepInput { edit: "mask_select", anchor: 1u64, caret: 3u64 }
+            NavigationStepInput { edit: "mask_type", text: "\u{2022}", anchor: 1u64, caret: 3u64 }
+            NavigationStepInput { edit: "mask_type", text: "x", anchor: 2u64, caret: 2u64, frame: 2u64 }
+            NavigationStepInput { edit: "push", index: 1u64 }
+            NavigationStepInput { edit: "pop" }
+            NavigationStepInput { edit: "mask_type", text: "x", anchor: 0u64, caret: 0u64, frame: 3u64 }
+            NavigationStepInput { edit: "down" }
+            NavigationStepInput { edit: "mask_type", text: "x", anchor: 1u64, caret: 1u64 }
+            NavigationStepInput { edit: "up" }
+            NavigationStepInput { edit: "hide" }
+            NavigationStepInput { edit: "seed" }
+            NavigationStepInput { edit: "push", index: 0u64 }
+            NavigationStepInput { edit: "hide" }
+            NavigationStepInput { edit: "seed" }
+            NavigationStepInput { edit: "streamer", index: 0u64 }
+            NavigationStepInput { edit: "push", index: 3u64 }
+            NavigationStepInput { edit: "form_edit", text: "abXY" }
+            NavigationStepInput { edit: "form_select", anchor: 2u64, caret: 4u64 }
+            NavigationStepInput { edit: "form_enter" }
+            NavigationStepInput { edit: "form_refresh", index: 0u64 }
+            NavigationStepInput { edit: "form_stale", text: "Q", anchor: 0u64, caret: 0u64 }
+            NavigationStepInput { edit: "form_tab" }
+            NavigationStepInput { edit: "form_enter" }
+            NavigationStepInput { edit: "form_take" }
+            NavigationStepInput { edit: "hide" }
+        ]
+    }
+    let out: NavigationOutput = handle_navigation_event(input)
+    assert out.steps.len() == 55u64
+    let s = out.steps[2u64].clone()
+    assert s.accepted
+    assert s.depth == 1u64
+    assert s.frame_host == .Some("old")
+    assert s.selected == .Some("emoji/s")
+    let s = out.steps[3u64].clone()
+    assert s.accepted == false
+    assert s.preview_installed == false
+    let s = out.steps[4u64].clone()
+    assert s.accepted
+    assert s.preview_installed
+    assert s.preview_visible == false
+    let s = out.steps[5u64].clone()
+    assert s.accepted
+    assert s.preview_visible
+    let s = out.steps[6u64].clone()
+    assert s.preview_visible
+    let s = out.steps[7u64].clone()
+    assert s.preview_visible == false
+    assert s.preview_installed
+    let s = out.steps[9u64].clone()
+    assert s.selected == .Some("emoji/p")
+    assert s.preview_installed == false
+    let s = out.steps[10u64].clone()
+    assert s.accepted == false
+    assert s.preview_visible == false
+    let s = out.steps[14u64].clone()
+    assert s.depth == 2u64
+    assert s.selected == .Some("emoji/c")
+    let s = out.steps[15u64].clone()
+    assert s.depth == 1u64
+    assert s.selected == .Some("emoji/s")
+    assert s.preview_installed
+    assert s.preview_visible == false
+    let s = out.steps[17u64].clone()
+    assert s.accepted
+    assert s.depth == 0u64
+    assert s.frame_id == .None
+    assert s.selected == .Some("apps/a")
+    let s = out.steps[18u64].clone()
+    assert s.accepted == false
+    assert s.depth == 0u64
+    let s = out.steps[19u64].clone()
+    assert s.frame_host == .Some("new")
+    assert s.selected == .Some("emoji/n")
+    let s = out.steps[20u64].clone()
+    assert s.accepted == false
+    assert s.depth == 1u64
+    assert s.frame_host == .Some("new")
+    let s = out.steps[21u64].clone()
+    assert s.activation == .Some("new")
+    let s = out.steps[22u64].clone()
+    assert s.depth == 0u64
+    assert s.visible
+    let s = out.steps[24u64].clone()
+    assert s.activation == .Some("root")
+    let s = out.steps[25u64].clone()
+    assert s.visible == false
+    assert s.depth == 0u64
+    let s = out.steps[27u64].clone()
+    assert s.accepted
+    assert s.depth == 1u64
+    assert s.protected
+    assert s.query == ""
+    assert s.caret == 0u64
+    let s = out.steps[28u64].clone()
+    assert s.accepted
+    assert s.query == "x"
+    assert s.caret == 1u64
+    let s = out.steps[29u64].clone()
+    assert s.query == "xe\u{301}"
+    assert s.caret == 3u64
+    let s = out.steps[30u64].clone()
+    assert s.anchor == 1u64
+    assert s.caret == 3u64
+    assert s.query == "xe\u{301}"
+    let s = out.steps[31u64].clone()
+    assert s.accepted
+    assert s.query == "x\u{2022}"
+    assert s.caret == 2u64
+    let s = out.steps[32u64].clone()
+    assert s.query == "x\u{2022}"
+    assert s.rev == out.steps[31u64].rev
+    let s = out.steps[33u64].clone()
+    assert s.depth == 2u64
+    assert s.selected == .Some("emoji/c")
+    let s = out.steps[34u64].clone()
+    assert s.depth == 1u64
+    assert s.selected == .Some("emoji/s")
+    assert s.query == "x\u{2022}"
+    assert s.caret == 2u64
+    let s = out.steps[35u64].clone()
+    assert s.query == "x\u{2022}"
+    assert s.rev == out.steps[34u64].rev
+    let s = out.steps[36u64].clone()
+    assert s.selected == .Some("emoji/p")
+    let s = out.steps[37u64].clone()
+    assert s.accepted
+    assert s.query == "xx\u{2022}"
+    assert s.caret == 2u64
+    let s = out.steps[38u64].clone()
+    assert s.selected == .Some("emoji/s")
+    let s = out.steps[39u64].clone()
+    assert s.visible == false
+    assert s.query == ""
+    let s = out.steps[40u64].clone()
+    assert s.visible
+    assert s.depth == 0u64
+    assert s.selected == .Some("apps/a")
+    let s = out.steps[41u64].clone()
+    assert s.depth == 1u64
+    assert s.protected
+    assert s.query == ""
+    assert s.caret == 0u64
+    let s = out.steps[42u64].clone()
+    assert s.visible == false
+    assert s.depth == 0u64
+    let s = out.steps[45u64].clone()
+    assert s.accepted
+    assert s.depth == 1u64
+    assert s.form_focus == .Some(0u64)
+    let s = out.steps[46u64].clone()
+    assert s.form_value == "abXY"
+    assert s.form_caret == 4u64
+    let s = out.steps[48u64].clone()
+    assert s.form_value == "ab\n"
+    assert s.form_caret == 3u64
+    assert s.form_focus == .Some(0u64)
+    assert s.submit_pending == false
+    let s = out.steps[49u64].clone()
+    assert s.form_epoch == out.steps[48u64].form_epoch + 1u64
+    assert s.form_value == "ab\n"
+    assert s.form_caret == 3u64
+    let s = out.steps[50u64].clone()
+    assert s.form_value == "ab\n"
+    assert s.form_focus == .Some(0u64)
+    assert s.form_epoch == out.steps[49u64].form_epoch
+    let s = out.steps[51u64].clone()
+    assert s.form_focus == .Some(1u64)
+    let s = out.steps[52u64].clone()
+    assert s.submit_pending
+    let s = out.steps[53u64].clone()
+    assert s.accepted
+    assert s.submit_pending == false
+    let s = out.steps[54u64].clone()
+    assert s.visible == false
+    assert s.depth == 0u64
+}

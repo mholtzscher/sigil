@@ -1,0 +1,321 @@
+namespace sigil_clipboard
+
+// insert_entry stages the PNG, commits via insert_saved, stages
+// the thumbnail best-effort, then compacts. The priv sweeps run
+// only after a committed delete / successful load (see below).
+
+priv fn img_data_dir(db: HistoryDb) -> Option<str> {
+    let r: Result<str, std.NotFound> = try { .Ok(std.path.parent(db.path)?) } catch { e => .Err(e) }
+    match move r {
+        .Ok(p) => .Some(p)
+        .Err(_) => .None
+    }
+}
+
+priv fn img_require_canonical_dir(dir: str) -> () needs { std.sys.Fs } fails { HistoryError } {
+    let r: Result<std.sys.Stat, Error> = canonical_stat(dir)
+    match move r {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.Dir {
+                fail HistoryError.Refused
+            }
+        }
+        .Err(_) => fail HistoryError.Refused
+    }
+}
+
+priv fn img_dir_ok(dir: str) -> bool needs { std.sys.Fs } {
+    let r: Result<(), HistoryError> = try { img_require_canonical_dir(dir)?; .Ok(()) } catch { e => .Err(e) }
+    match move r {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}
+
+priv fn img_hash_exists(conn: Conn, hash: str) -> Result<bool, HistoryError> needs { SqliteSys } {
+    let st = match move prepare_sql(conn, "SELECT 1 FROM history WHERE hash=?") {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let work: Result<bool, HistoryError> = try {
+        bind_text_sql(st, 1, std.bytes.of_str(hash))?
+        match Stmt.step(st)? {
+            .Row => .Ok(true)
+            .Done => .Ok(false)
+        }
+    } catch { _ => .Err(.Sql) }
+    let fin = Stmt.finalize(move st)
+    match move work {
+        .Err(e) => .Err(e)
+        .Ok(b) => {
+            match fin {
+                .Ok(()) => .Ok(b)
+                .Err(_) => .Err(.Sql)
+            }
+        }
+    }
+}
+
+priv fn img_write_private(path: str, bytes: [u8]) -> () needs { std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    let created: Result<std.sys.AtomicFile, HistoryError> = try { .Ok(std.sys.AtomicFile.create(path, 384u32)?) } catch { _ => .Err(.Io) }
+    let staged: std.sys.AtomicFile = match move created {
+        .Ok(s) => s
+        .Err(e) => fail e
+    }
+    let wrote: Result<(), std.sys.IoError> = try { std.sys.AtomicFile.write_all(staged, bytes)?; .Ok(()) } catch { e => .Err(e) }
+    match move wrote {
+        .Ok(()) => {}
+        .Err(_) => {
+            std.sys.AtomicFile.abort(move staged)
+            fail HistoryError.Io
+        }
+    }
+    let chmodded: Result<(), std.os.Errno> = try {
+        std.os.fchmod(std.os.BorrowedFd.raw_fd(std.sys.AtomicFile.borrow_fd(staged)), 384u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match move chmodded {
+        .Ok(()) => {}
+        .Err(_) => {
+            std.sys.AtomicFile.abort(move staged)
+            fail HistoryError.Io
+        }
+    }
+    let published: Result<(), std.sys.AtomicCommitError> = try {
+        std.sys.AtomicFile.commit_durable_staged(move staged, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match move published {
+        .Ok(()) => {}
+        .Err(std.sys.AtomicCommitError.SyncDir { .. }) => {}
+        .Err(_) => fail HistoryError.Io
+    }
+}
+
+priv fn img_remove_regular(path: str) -> () needs { std.sys.Fs } {
+    match lstat_opt(path) {
+        .Ok(.Some(st)) => {
+            if st.kind == std.sys.FileKind.File {
+                let _removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn img_insert_inner(db: HistoryDb, move e: Entry, sequence: i64) -> Entry needs { SqliteSys, std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    let is_image = e.clip.image_png is .Some(_)
+    let target = ""
+    let thumb_dir = ""
+    let thumb_target = ""
+    let data_dir = ""
+    let wrote_image = false
+    if is_image {
+        if !is_hex64(e.hash) {
+            fail HistoryError.Refused
+        }
+        data_dir = match img_data_dir(db) {
+            .Some(p) => p
+            .None => fail HistoryError.Refused
+        }
+        img_require_canonical_dir(data_dir)?
+        let images = std.path.join(data_dir, "images")
+        thumb_dir = std.path.join(data_dir, "thumbnails")
+        ensure_private_dir(images)?
+        img_require_canonical_dir(images)?
+        let name = e.hash.clone()
+        name.push(".png")
+        target = std.path.join(images, name)
+        thumb_target = std.path.join(thumb_dir, name)
+        match lstat_opt(target)? {
+            .Some(st) if st.kind != std.sys.FileKind.File => fail HistoryError.Refused
+            _ => {}
+        }
+        // Never publish another row's bytes or adopt a stale orphan.
+        if img_hash_exists(db.conn, e.hash)? {
+            fail HistoryError.Sql
+        }
+        if e.clip.image_png is .Some(bytes) {
+            img_write_private(target, bytes)?
+            wrote_image = true
+        }
+    }
+    let id = match HistoryDb.insert_saved(db, e, sequence) {
+        .Ok(i) => i
+        .Err(err) => {
+            if wrote_image {
+                img_remove_regular(target)
+            }
+            fail err
+        }
+    }
+    e.id = "${id}"
+    if is_image {
+        e.path = .Some(target)
+        e.clip.image_png = .None
+        if e.thumbnail is .Some(bytes) {
+            let staged: Result<(), HistoryError> = try {
+                ensure_private_dir(thumb_dir)?
+                img_require_canonical_dir(thumb_dir)?
+                match lstat_opt(thumb_target)? {
+                    .Some(st) => {
+                        if st.kind != std.sys.FileKind.File {
+                            fail HistoryError.Refused
+                        }
+                    }
+                    .None => {}
+                }
+                img_write_private(thumb_target, bytes)?
+                .Ok(())
+            } catch { err => .Err(err) }
+            match staged {
+                .Ok(()) => e.thumbnail_path = .Some(thumb_target.clone())
+                .Err(_) => {}
+            }
+        }
+        e.thumbnail = .None
+    }
+    Entry.compact(move e)
+}
+
+// Only pub entry point here; non-image inserts skip all dir probing.
+pub fn HistoryDb.insert_entry(db: HistoryDb, move e: Entry, sequence: i64) -> Result<Entry, HistoryError> needs { SqliteSys, std.sys.Fs, std.os.Libc } {
+    try { .Ok(img_insert_inner(db, move e, sequence)?) } catch { err => .Err(err) }
+}
+
+// After a committed delete: remove derived image+thumbnail files.
+// Paths come from the db dir + hex64 hash, never from entry.path.
+priv fn img_remove_saved_images(db: HistoryDb, entries: [Entry]) -> () needs { std.sys.Fs } {
+    let data_dir = match img_data_dir(db) {
+        .Some(p) => p
+        .None => return ()
+    }
+    let images_ok = img_dir_ok(std.path.join(data_dir, "images"))
+    let thumbs_ok = img_dir_ok(std.path.join(data_dir, "thumbnails"))
+    if !images_ok && !thumbs_ok {
+        return ()
+    }
+    for entry in entries {
+        if entry.kind != .Image || !is_hex64(entry.hash) {
+            continue
+        }
+        let name = entry.hash.clone()
+        name.push(".png")
+        if images_ok {
+            img_remove_regular(std.path.join(std.path.join(data_dir, "images"), name))
+        }
+        if thumbs_ok {
+            img_remove_regular(std.path.join(std.path.join(data_dir, "thumbnails"), name))
+        }
+    }
+}
+
+priv fn img_retained_names(conn: Conn) -> Result<Vec<str>, HistoryError> needs { SqliteSys } {
+    let st = match move prepare_sql(conn, "SELECT hash FROM history WHERE kind='image'") {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let names: Vec<str> = []
+    let work: Result<(), HistoryError> = try {
+        loop {
+            match Stmt.step(st)? {
+                .Done => break
+                .Row => {
+                    let h = col_req_text(st, 0)?
+                    if is_hex64(h) {
+                        let name = h.clone()
+                        name.push(".png")
+                        names.push(name)
+                    }
+                }
+            }
+        }
+        .Ok(())
+    } catch { _ => .Err(.Sql) }
+    let fin = Stmt.finalize(move st)
+    match move work {
+        .Err(e) => .Err(e)
+        .Ok(()) => {
+            match fin {
+                .Ok(()) => .Ok(names)
+                .Err(_) => .Err(.Sql)
+            }
+        }
+    }
+}
+
+// Only remove names produced by Rune or AtomicFile for a hash-named
+// PNG. A substring match could delete an unrelated file in this dir.
+priv fn img_staging_name(name: str) -> bool {
+    if name.ends_with(".png.tmp") {
+        return is_hex64(name[0..name.len() - 8u64])
+    }
+    if !name.starts_with(".") { return false }
+    let parts = name.split(".png.blood-tmp-")
+    if parts.len() != 2 || parts[0].len() != 65 || !parts[0].is_char_boundary(1) || !is_hex64(parts[0][1..65]) { return false }
+    let pair = parts[1].split("-")
+    if pair.len() != 2 { return false }
+    let pid: Option<u64> = try std.num.parse_u64(pair[0])
+    let nonce: Option<u64> = try std.num.parse_u64(pair[1])
+    pid.is_some() && nonce.is_some()
+}
+
+priv fn img_clean_dir(dir: str, retained: Vec<str>) -> () needs { std.sys.Fs } fails { HistoryError } {
+    img_require_canonical_dir(dir)?
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { _ => fail HistoryError.Io }
+    let failure: Option<HistoryError> = .None
+    for entry in entries {
+        if entry.kind != std.sys.FileKind.File {
+            continue
+        }
+        if entry.name.contains("/") {
+            continue
+        }
+        // AtomicFile temps: ".<leaf>.blood-tmp-<pid>-<n>"; ".png.tmp" is the legacy Rust name.
+        let remove = img_staging_name(entry.name)
+        if !remove && entry.name.ends_with(".png") {
+            let stem = entry.name[0..entry.name.len() - 4u64]
+            if is_hex64(stem) && !retained.contains(entry.name) {
+                remove = true
+            }
+        }
+        if remove {
+            let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(std.path.join(dir, entry.name))
+            match removed {
+                .Ok(()) => {}
+                .Err(_) => {
+                    if failure.is_none() {
+                        failure = .Some(.Io)
+                    }
+                }
+            }
+        }
+    }
+    match move failure {
+        .Some(e) => fail e
+        .None => {}
+    }
+}
+
+// After a successful load: sweep non-retained hex64 images + temps
+// in images (fatal on failure), then thumbnails best-effort.
+priv fn img_clean_orphan_images(db: HistoryDb) -> Result<(), HistoryError> needs { SqliteSys, std.sys.Fs } {
+    let data_dir = match img_data_dir(db) {
+        .Some(p) => p
+        .None => return .Err(.Refused)
+    }
+    let retained = match img_retained_names(db.conn) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let swept: Result<(), HistoryError> = try { img_clean_dir(std.path.join(data_dir, "images"), retained)?; .Ok(()) } catch { e => .Err(e) }
+    match move swept {
+        .Err(e) => return .Err(e)
+        .Ok(()) => {}
+    }
+    let swept: Result<(), HistoryError> = try { img_clean_dir(std.path.join(data_dir, "thumbnails"), retained)?; .Ok(()) } catch { e => .Err(e) }
+    match move swept {
+        .Ok(()) => .Ok(())
+        .Err(_) => .Ok(())
+    }
+}

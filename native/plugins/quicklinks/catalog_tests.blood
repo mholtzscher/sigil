@@ -1,0 +1,289 @@
+namespace sigil_quicklinks
+
+// Pure catalog tests against plugins/quicklinks/src/lib.rs
+// (links/publish/suggest/dispatch/keyword check) and manage.rs
+// (Manage::rebuild): root order, ASCII prefix suggestions with
+// Unicode names, Manage sections and filtering, and strict
+// revision -> id -> writability resolution. Item-building tests
+// provide Jiff alone, as in actions_tests: no clock or randomness.
+
+priv fn catalog_spec(name: str, url: str, keyword: Option<str>) -> LinkSpec {
+    LinkSpec { name: name.clone(), url: url.clone(), keyword: keyword.clone() }
+}
+
+priv fn catalog_must_saved(text: str) -> Saved {
+    match Saved.decode(text) {
+        .Some(s) => s
+        .None => Saved.new()
+    }
+}
+
+// Config in file order (Lookup, CfgStatic, Café), saved ids 10
+// then 2 in the document so numeric order differs from both
+// document and insertion order (Twin id 2 before Zulu id 10).
+priv fn catalog_fixture() -> Catalog {
+    let saved: Saved = catalog_must_saved("{\"last_id\":10,\"links\":{\"10\":{\"name\":\"Zulu\",\"url\":\"https://zulu.test/{query}\",\"keyword\":\"go\",\"icon\":null},\"2\":{\"name\":\"Twin\",\"url\":\"https://second.test/{query}\",\"keyword\":\"twin\",\"icon\":null}}}")
+    Catalog {
+        config: [
+            catalog_spec("Lookup", "https://example.org/?q={query}", .Some("go")),
+            catalog_spec("CfgStatic", "https://cfg.test/", .None),
+            catalog_spec("Café", "https://cafe.test/{query}", .None),
+        ]
+        saved: saved
+    }
+}
+
+priv fn catalog_titles(items: Vec<sigil_core.launcher.Item>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items.view_of() {
+        out.push(item.title.clone())
+    }
+    out
+}
+
+priv fn action_catalog_titles(item: sigil_core.launcher.Item) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..item.actions.len() {
+        match item.actions.at(i) {
+            .Some(a) => out.push(a.title.clone())
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn primary_action_of(item: sigil_core.launcher.Item) -> Option<LinkAction> {
+    match item.actions.primary().run.clone() {
+        .Plugin(p) => LinkAction.decode(p)
+        .Effect(_) => .None
+    }
+}
+
+priv fn catalog_manage_sections(c: Catalog, query: str) -> Vec<sigil_core.launcher.Section> needs { Jiff } {
+    match c.manage(query) {
+        .List { sections } => sections
+        _ => []
+    }
+}
+
+priv fn section_catalog_titles(sections: Vec<sigil_core.launcher.Section>) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    for section in sections.view_of() {
+        out.push(section.title.clone())
+    }
+    out
+}
+
+priv fn flat_catalog_titles(sections: Vec<sigil_core.launcher.Section>) -> Vec<str> {
+    let out: Vec<str> = []
+    for section in sections.view_of() {
+        for item in section.items.view_of() {
+            out.push(item.title.clone())
+        }
+    }
+    out
+}
+
+test "get reads config by index and saved by id, missing is none" {
+    let c: Catalog = catalog_fixture()
+    assert c.get(.Config(0u64)) == .Some(catalog_spec("Lookup", "https://example.org/?q={query}", .Some("go")))
+    assert c.get(.Config(2u64)) == .Some(catalog_spec("Café", "https://cafe.test/{query}", .None))
+    assert c.get(.Config(3u64)) == .None
+    assert c.get(.App(2u64)) == .Some(catalog_spec("Twin", "https://second.test/{query}", .Some("twin")))
+    assert c.get(.App(10u64)) == .Some(catalog_spec("Zulu", "https://zulu.test/{query}", .Some("go")))
+    assert c.get(.App(3u64)) == .None
+}
+
+test "root items are config order then numeric saved, config read only by default" {
+    provide { Jiff } {
+        let c: Catalog = catalog_fixture()
+        let items: Vec<sigil_core.launcher.Item> = c.items()
+        assert catalog_titles(items.view_of().to_vec()) == ["Lookup", "CfgStatic", "Café", "Twin", "Zulu"]
+        assert items[0u64].accessories == [.Tag("Config")]
+        assert !action_catalog_titles(items[0u64]).contains("Edit")
+        assert !action_catalog_titles(items[0u64]).contains("Delete")
+        assert action_catalog_titles(items[3u64]).contains("Edit")
+        assert action_catalog_titles(items[3u64]).contains("Delete")
+    }
+}
+
+test "suggest matches ascii keyword prefix config first and expands the argument" {
+    provide { Jiff } {
+        let c: Catalog = catalog_fixture()
+        assert c.suggest(sigil_core.launcher.Query.new("go")).is_empty()
+        assert c.suggest(sigil_core.launcher.Query.new("go ")).is_empty()
+        let hits: Vec<sigil_core.launcher.Item> = c.suggest(sigil_core.launcher.Query.new("GO abc"))
+        assert catalog_titles(hits.view_of().to_vec()) == ["Lookup", "Zulu"]
+        assert hits[0u64].subtitle == .Some("https://example.org/?q=abc")
+        let twin: Vec<sigil_core.launcher.Item> = c.suggest(sigil_core.launcher.Query.new("twin hello"))
+        assert catalog_titles(twin.view_of().to_vec()) == ["Twin"]
+        assert twin[0u64].subtitle == .Some("https://second.test/hello")
+        assert c.suggest(sigil_core.launcher.Query.new("zzz abc")).is_empty()
+        assert c.suggest(sigil_core.launcher.Query.new("CfgStatic x")).is_empty()
+    }
+}
+
+test "suggest matches a unicode name prefix by chars without ascii folding it" {
+    provide { Jiff } {
+        let c: Catalog = catalog_fixture()
+        let hits: Vec<sigil_core.launcher.Item> = c.suggest(sigil_core.launcher.Query.new("café x"))
+        assert catalog_titles(hits.view_of().to_vec()) == ["Café"]
+        assert hits[0u64].subtitle == .Some("https://cafe.test/x")
+        assert c.suggest(sigil_core.launcher.Query.new("CAFÉ x")).is_empty()
+        assert c.suggest(sigil_core.launcher.Query.new("caféx y")).is_empty()
+    }
+}
+
+test "manage lists create first on blank, saved numeric then config, and hides empty sections" {
+    provide { Jiff } {
+        let c: Catalog = catalog_fixture()
+        let sections: Vec<sigil_core.launcher.Section> = catalog_manage_sections(c, "")
+        assert section_catalog_titles(sections.view_of().to_vec()) == [.None, .Some("Saved in Sigil"), .Some("config.toml")]
+        assert flat_catalog_titles(sections.view_of().to_vec()) == ["Create Quicklink", "Twin", "Zulu", "Lookup", "CfgStatic", "Café"]
+        let create_item: sigil_core.launcher.Item = sections[0u64].items[0u64].clone()
+        assert create_item.id == sigil_core.launcher.ItemRef.new("quicklinks", "create")
+        assert create_item.icon == .Symbol("link-plus")
+        assert create_item.actions.primary() == create_action()
+        let twin: sigil_core.launcher.Item = sections[1u64].items[0u64].clone()
+        assert action_catalog_titles(twin) == ["Open", "Copy URL", "Edit", "Delete", "Duplicate", "Create Quicklink"]
+        let spaces: Vec<sigil_core.launcher.Section> = catalog_manage_sections(c, "  ")
+        assert section_catalog_titles(spaces.view_of().to_vec()) == [.None]
+        assert flat_catalog_titles(spaces.view_of().to_vec()) == ["Create Quicklink"]
+    }
+}
+
+test "manage filters by folded name url and keyword, create only on blank or no match" {
+    provide { Jiff } {
+        let c: Catalog = catalog_fixture()
+        let go: Vec<sigil_core.launcher.Section> = catalog_manage_sections(c, "GO")
+        assert section_catalog_titles(go.view_of().to_vec()) == [.Some("Saved in Sigil"), .Some("config.toml")]
+        assert flat_catalog_titles(go.view_of().to_vec()) == ["Zulu", "Lookup"]
+        let by_url: Vec<sigil_core.launcher.Section> = catalog_manage_sections(c, "SECOND.TEST")
+        assert section_catalog_titles(by_url.view_of().to_vec()) == [.Some("Saved in Sigil")]
+        assert flat_catalog_titles(by_url.view_of().to_vec()) == ["Twin"]
+        let by_keyword: Vec<sigil_core.launcher.Section> = catalog_manage_sections(c, "twin")
+        assert flat_catalog_titles(by_keyword.view_of().to_vec()) == ["Twin"]
+        let spaced: Catalog = Catalog {
+            config: [
+                catalog_spec("Plain", "https://plain.test/a b", .None),
+                catalog_spec("Has Space", "https://nospace.test/", .None),
+                catalog_spec("NoSpace", "https://plain.test/", .None),
+            ]
+            saved: Saved.new()
+        }
+        let space: Vec<sigil_core.launcher.Section> = catalog_manage_sections(spaced, " ")
+        assert section_catalog_titles(space.view_of().to_vec()) == [.Some("config.toml")]
+        assert flat_catalog_titles(space.view_of().to_vec()) == ["Plain", "Has Space"]
+        let none: Vec<sigil_core.launcher.Section> = catalog_manage_sections(c, "nowhere")
+        assert section_catalog_titles(none.view_of().to_vec()) == [.None]
+        assert flat_catalog_titles(none.view_of().to_vec()) == ["Create Quicklink"]
+    }
+}
+
+test "publishing and suggest defer dynamic templates without clock or randomness" {
+    provide { Jiff } {
+        for url in ["https://x.test/{date}", "https://x.test/{uuid}", "https://x.test/{clipboard}"] {
+            let c: Catalog = Catalog { config: [catalog_spec("Dyn", url, .None)], saved: Saved.new() }
+            let items: Vec<sigil_core.launcher.Item> = c.items()
+            assert items.len() == 1u64
+            assert primary_action_of(items[0u64].clone()) == .Some(LinkAction { revision: 0u64, id: .Config(0u64), op: .Open(.None) })
+            assert items[0u64].subtitle == .Some(url.clone())
+        }
+        let mixed: Catalog = Catalog { config: [catalog_spec("Mix", "https://x.test/{query}/{uuid}", .Some("mix"))], saved: Saved.new() }
+        let hits: Vec<sigil_core.launcher.Item> = mixed.suggest(sigil_core.launcher.Query.new("mix hello"))
+        assert hits.len() == 1u64
+        assert primary_action_of(hits[0u64].clone()) == .Some(LinkAction { revision: 0u64, id: .Config(0u64), op: .Open(.Some("hello")) })
+    }
+}
+
+test "keyword taken is ascii case insensitive and excludes only the edited link" {
+    let c: Catalog = catalog_fixture()
+    assert c.keyword_taken(.None, "go")
+    assert c.keyword_taken(.None, "GO")
+    assert c.keyword_taken(.Some(.Config(0u64)), "go")
+    assert c.keyword_taken(.None, "twin")
+    assert !c.keyword_taken(.Some(.App(2u64)), "twin")
+    assert !c.keyword_taken(.Some(.App(2u64)), "TWIN")
+    assert c.keyword_taken(.Some(.Config(1u64)), "twin")
+    assert !c.keyword_taken(.None, "")
+    assert !c.keyword_taken(.None, "free")
+}
+
+test "resolve is strict revision then id then writability" {
+    let c: Catalog = catalog_fixture()
+    let lookup: LinkSpec = catalog_spec("Lookup", "https://example.org/?q={query}", .Some("go"))
+    let twin: LinkSpec = catalog_spec("Twin", "https://second.test/{query}", .Some("twin"))
+    assert c.resolve(LinkAction { revision: 9u64, id: .App(2u64), op: .Edit }) == .Err("Quicklink changed")
+    assert c.resolve(LinkAction { revision: 9u64, id: .App(99u64), op: .Edit }) == .Err("Quicklink changed")
+    assert c.resolve(LinkAction { revision: 0u64, id: .App(99u64), op: .Edit }) == .Err("Quicklink unavailable")
+    assert c.resolve(LinkAction { revision: 0u64, id: .Config(99u64), op: .Delete }) == .Err("Quicklink unavailable")
+    assert c.resolve(LinkAction { revision: 0u64, id: .Config(0u64), op: .Edit }) == .Err("Read-only quicklink")
+    assert c.resolve(LinkAction { revision: 0u64, id: .Config(0u64), op: .Delete }) == .Err("Read-only quicklink")
+    assert c.resolve(LinkAction { revision: 0u64, id: .Config(0u64), op: .Open(.None) }) == .Ok(lookup.clone())
+    assert c.resolve(LinkAction { revision: 0u64, id: .Config(0u64), op: .Duplicate }) == .Ok(lookup)
+    assert c.resolve(LinkAction { revision: 0u64, id: .App(2u64), op: .Delete }) == .Ok(twin)
+    let writable: Catalog = catalog_fixture()
+    writable.config_writable = true
+    assert writable.resolve(LinkAction { revision: 0u64, id: .Config(0u64), op: .Edit }) == .Ok(catalog_spec("Lookup", "https://example.org/?q={query}", .Some("go")))
+}
+priv fn manage_screen_sections(m: Manage, query: str) -> Vec<sigil_core.launcher.Section> {
+    match m.screen(query) {
+        .List { sections } => sections
+        _ => []
+    }
+}
+
+test "prepared manage filters repeatedly without re-preparing and matches Catalog.manage" {
+    provide { Jiff } {
+        let c: Catalog = catalog_fixture()
+        let m: Manage = c.prepare_manage()
+        let blank: Vec<sigil_core.launcher.Section> = manage_screen_sections(m, "")
+        assert section_catalog_titles(blank.view_of().to_vec()) == [.None, .Some("Saved in Sigil"), .Some("config.toml")]
+        assert flat_catalog_titles(blank.view_of().to_vec()) == ["Create Quicklink", "Twin", "Zulu", "Lookup", "CfgStatic", "Café"]
+        assert flat_catalog_titles(manage_screen_sections(m, "GO").view_of().to_vec()) == ["Zulu", "Lookup"]
+        assert flat_catalog_titles(manage_screen_sections(m, "SECOND.TEST").view_of().to_vec()) == ["Twin"]
+        assert flat_catalog_titles(manage_screen_sections(m, "  ").view_of().to_vec()) == ["Create Quicklink"]
+        assert flat_catalog_titles(manage_screen_sections(m, "nowhere").view_of().to_vec()) == ["Create Quicklink"]
+        assert flat_catalog_titles(manage_screen_sections(m, "").view_of().to_vec()) == ["Create Quicklink", "Twin", "Zulu", "Lookup", "CfgStatic", "Café"]
+        assert section_catalog_titles(manage_screen_sections(m, "GO").view_of().to_vec()) == section_catalog_titles(catalog_manage_sections(c, "GO").view_of().to_vec())
+        assert flat_catalog_titles(manage_screen_sections(m, "twin").view_of().to_vec()) == flat_catalog_titles(catalog_manage_sections(c, "twin").view_of().to_vec())
+    }
+}
+
+test "prepared manage keeps broken-template rows filterable by raw name url and keyword" {
+    provide { Jiff } {
+        let c: Catalog = Catalog {
+            config: [
+                catalog_spec("Broken", "https://bad.test/{a}", .Some("brk")),
+                catalog_spec("Fine", "https://fine.test/", .None),
+            ]
+            saved: Saved.new()
+        }
+        let m: Manage = c.prepare_manage()
+        let blank: Vec<sigil_core.launcher.Section> = manage_screen_sections(m, "")
+        assert flat_catalog_titles(blank.view_of().to_vec()) == ["Create Quicklink", "Quicklink error: Broken", "Fine"]
+        assert flat_catalog_titles(manage_screen_sections(m, "broken").view_of().to_vec()) == ["Quicklink error: Broken"]
+        assert flat_catalog_titles(manage_screen_sections(m, "bad.test").view_of().to_vec()) == ["Quicklink error: Broken"]
+        assert flat_catalog_titles(manage_screen_sections(m, "BRK").view_of().to_vec()) == ["Quicklink error: Broken"]
+        assert flat_catalog_titles(manage_screen_sections(m, "fine.test").view_of().to_vec()) == ["Fine"]
+        assert flat_catalog_titles(manage_screen_sections(m, "nowhere").view_of().to_vec()) == ["Create Quicklink"]
+    }
+}
+
+test "prepared manage is a snapshot of its revision and rows" {
+    provide { Jiff } {
+        let c: Catalog = catalog_fixture()
+        let m1: Manage = c.prepare_manage()
+        let first: Vec<sigil_core.launcher.Section> = manage_screen_sections(m1, "")
+        assert primary_action_of(first[1u64].items[0u64].clone()) == .Some(LinkAction { revision: 0u64, id: .App(2u64), op: .Open(.None) })
+        let changed: Catalog = catalog_fixture()
+        changed.revision = 9u64
+        changed.config.push(catalog_spec("NewCfg", "https://newcfg.test/", .None))
+        let m2: Manage = changed.prepare_manage()
+        let second: Vec<sigil_core.launcher.Section> = manage_screen_sections(m2, "")
+        assert primary_action_of(second[1u64].items[0u64].clone()) == .Some(LinkAction { revision: 9u64, id: .App(2u64), op: .Open(.None) })
+        assert flat_catalog_titles(second.view_of().to_vec()).contains("NewCfg")
+        assert flat_catalog_titles(manage_screen_sections(m1, "").view_of().to_vec()) == ["Create Quicklink", "Twin", "Zulu", "Lookup", "CfgStatic", "Café"]
+        assert primary_action_of(manage_screen_sections(m1, "")[1u64].items[0u64].clone()) == .Some(LinkAction { revision: 0u64, id: .App(2u64), op: .Open(.None) })
+    }
+}

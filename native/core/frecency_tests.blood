@@ -1,0 +1,389 @@
+namespace sigil_core.launcher
+
+priv fn item(key: str) -> ItemRef {
+    ItemRef.new("p", key)
+}
+
+priv fn approx(a: f64, b: f64) -> bool {
+    let d: f64 = std.f64.abs(a - b)
+    let x: f64 = std.f64.abs(a)
+    let y: f64 = std.f64.abs(b)
+    let biggest: f64 = if x > y { x } else { y }
+    d <= 0.000000001 * (1.0 + biggest)
+}
+
+priv fn affinity(s: FrecencySnapshot, query: str, id: ItemRef) -> f64 {
+    match s.query_affinities(query).lookup(id) {
+        .Some(v) => v
+        .None => 0.0
+    }
+}
+
+priv fn pick(mut f: Frecency, id: ItemRef, query: str, times: u64, now: u64) {
+    for _ in 0..times {
+        f.record(id, .Some(query.clone()), now)
+    }
+}
+
+priv fn padded(prefix: str, i: u64) -> str {
+    if i < 10u64 {
+        "${prefix}000${i}"
+    } else if i < 100u64 {
+        "${prefix}00${i}"
+    } else if i < 1000u64 {
+        "${prefix}0${i}"
+    } else {
+        "${prefix}${i}"
+    }
+}
+
+test "empty histories read zero usage and affinity" {
+    let f: Frecency = Frecency.new()
+    let s: FrecencySnapshot = f.snapshot(1000u64)
+    assert s.usage(item("x")) == 0.0
+    assert s.query_affinities("cal").len() == 0u64
+    let bare: FrecencySnapshot = FrecencySnapshot.new()
+    assert bare.usage(item("x")) == 0.0
+    assert bare.query_affinities("cal").len() == 0u64
+}
+
+test "global usage decays over ten days and rollback ages zero" {
+    let f: Frecency = Frecency.new()
+    let a: ItemRef = item("x")
+    f.record(a, .None, 1000u64)
+    assert f.snapshot(1000u64).usage(a) == 1.0
+    assert f.snapshot(1000u64 + 864000u64).usage(a) == 0.5
+    assert f.snapshot(0u64).usage(a) == 1.0
+    assert f.snapshot(std.u64.MAX).usage(a) == 0.0
+    assert f.snapshot(1000u64).usage(item("other")) == 0.0
+}
+
+test "global usage bump decays before incrementing" {
+    let f: Frecency = Frecency.new()
+    let a: ItemRef = item("x")
+    f.record(a, .None, 1000u64)
+    f.record(a, .None, 1000u64 + 864000u64)
+    assert f.snapshot(1000u64 + 864000u64).usage(a) == 1.5
+}
+
+test "affinity is capped, decays over thirty days, and ignores global-only records" {
+    let f: Frecency = Frecency.new()
+    let a: ItemRef = item("a1")
+    pick(mut f, a, "cal", 10u64, 1000u64)
+    f.record(item("a2"), .None, 1000u64)
+    let s: FrecencySnapshot = f.snapshot(1000u64)
+    assert s.query_affinities("cal").len() == 1u64
+    assert affinity(s, "cal", a) == 8.0
+    let later: FrecencySnapshot = f.snapshot(1000u64 + 2592000u64)
+    assert affinity(later, "cal", a) == 4.0
+    let much_later: FrecencySnapshot = f.snapshot(1000u64 + 7776000u64)
+    assert affinity(much_later, "cal", a) == 1.0
+}
+
+test "affinity query boundaries count trimmed unicode characters" {
+    let a: ItemRef = item("a1")
+    let cases: Vec<(str, f64)> = [
+        ("", 0.0),
+        ("x", 0.0),
+        ("ab", 1.0),
+        (" ab ", 1.0),
+        ("aé", 1.0),
+        ("CAL", 1.0),
+        ("İ", 1.0),
+        ("ΟΣ", 1.0)
+    ]
+    for (text, want) in cases {
+        let f: Frecency = Frecency.new()
+        f.record(a, .Some(text.clone()), 1000u64)
+        let s: FrecencySnapshot = f.snapshot(1000u64)
+        assert s.usage(a) == 1.0
+        assert affinity(s, text.clone(), a) == want
+    }
+    let long_ok: Frecency = Frecency.new()
+    long_ok.record(a, .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 1000u64)
+    assert affinity(long_ok.snapshot(1000u64), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", a) == 1.0
+    let long_bad: Frecency = Frecency.new()
+    long_bad.record(a, .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 1000u64)
+    assert affinity(long_bad.snapshot(1000u64), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", a) == 0.0
+    assert long_bad.snapshot(1000u64).query_affinities("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").len() == 0u64
+}
+
+test "recording a query lookup is normalized the same way" {
+    let f: Frecency = Frecency.new()
+    let a: ItemRef = item("a1")
+    f.record(a, .Some("  CAL "), 1000u64)
+    let s: FrecencySnapshot = f.snapshot(1000u64)
+    assert affinity(s, "cal", a) == 1.0
+    assert affinity(s, " Cal ", a) == 1.0
+}
+
+test "competitor inhibition hits same and longer queries but not shorter" {
+    let f: Frecency = Frecency.new()
+    let a: ItemRef = item("a1")
+    let b: ItemRef = item("a2")
+    pick(mut f, a, "ca", 4u64, 1000u64)
+    pick(mut f, a, "calendar", 8u64, 1000u64)
+    pick(mut f, b, "cal", 1u64, 1000u64)
+    let s: FrecencySnapshot = f.snapshot(1000u64)
+    assert affinity(s, "ca", a) == 4.0
+    assert approx(affinity(s, "calendar", a), 2.8284271247461903)
+    assert affinity(s, "cal", b) == 1.0
+    pick(mut f, b, "ca", 1u64, 1000u64)
+    let after: FrecencySnapshot = f.snapshot(1000u64)
+    assert approx(affinity(after, "ca", a), 1.4142135623730951)
+}
+
+test "prefix credit is a maximum and counts characters not bytes" {
+    let f: Frecency = Frecency.new()
+    let a: ItemRef = item("a1")
+    pick(mut f, a, "calendar", 6u64, 1000u64)
+    let before: FrecencySnapshot = f.snapshot(1000u64)
+    assert affinity(before, "calendar", a) == 6.0
+    assert affinity(before, "ca", a) == 0.0
+    assert approx(affinity(before, "cal", a), 0.09375)
+    pick(mut f, a, "calx", 8u64, 1000u64)
+    pick(mut f, a, "caféx", 8u64, 1000u64)
+    let s: FrecencySnapshot = f.snapshot(1000u64)
+    assert affinity(s, "cal", a) == 2.0
+    assert affinity(s, "caf", a) == 1.0
+    assert affinity(s, "ca", a) == 0.0
+}
+
+test "corrupt and unknown-version text decode to empty history" {
+    let samples = [
+        "",
+        "{",
+        "{\"bad\":{}}",
+        "null",
+        "{\"version\":99,\"usage\":{},\"affinity\":{}}",
+        "{\"version\":99,\"usage\":{\"p/x\":{\"score\":5.0,\"at_unix_secs\":0}},\"affinity\":{}}",
+        "{\"version\":1,\"usage\":{\"p/x\":{\"score\":5.0,\"at_unix_secs\":0}},\"affinity\":{}}",
+        "{\"p/x\":{\"score\":5.0,\"at_unix_secs\":0}}"
+    ]
+    for text in samples {
+        let f: Frecency = Frecency.decode(text)
+        let s: FrecencySnapshot = f.snapshot(0u64)
+        assert s.usage(item("x")) == 0.0
+        assert s.query_affinities("cal").len() == 0u64
+    }
+}
+
+test "v2 text from the rust format decodes and round trips" {
+    let text: str = "{\"version\":2,\"usage\":{\"p/x\":{\"score\":5.0,\"at_unix_secs\":1000},\"p/bad\":{\"score\":-1.0,\"at_unix_secs\":1000},\"p/zero\":{\"score\":0.0,\"at_unix_secs\":1000}},\"affinity\":{\"CAL\":{\"p/x\":{\"score\":42.0,\"at_unix_secs\":1000}},\" cal \":{\"p/x\":{\"score\":3.0,\"at_unix_secs\":1000}},\"x\":{\"p/x\":{\"score\":7.0,\"at_unix_secs\":1000}}}}"
+    let f: Frecency = Frecency.decode(text)
+    let s: FrecencySnapshot = f.snapshot(1000u64)
+    assert s.usage(item("x")) == 5.0
+    assert s.usage(item("bad")) == 0.0
+    assert s.usage(item("zero")) == 0.0
+    assert affinity(s, "cal", item("x")) == 8.0
+    assert affinity(s, " CAL ", item("x")) == 8.0
+    assert affinity(s, "x", item("x")) == 0.0
+    let again: Frecency = Frecency.decode(f.encode())
+    let round: FrecencySnapshot = again.snapshot(1000u64)
+    assert round.usage(item("x")) == 5.0
+    assert affinity(round, "cal", item("x")) == 8.0
+    assert f.encode().contains("\"at_unix_secs\"")
+    assert f.encode().contains("\"score\"")
+}
+
+test "v1 text migrates counts to usage and saves back as v2" {
+    let text: str = "{\"p/x\":{\"count\":3,\"last_used_unix_secs\":1000},\"p/y\":{\"count\":0,\"last_used_unix_secs\":500}}"
+    let f: Frecency = Frecency.decode(text)
+    let s: FrecencySnapshot = f.snapshot(1000u64)
+    assert s.usage(item("x")) == 3.0
+    assert s.usage(item("y")) == 0.0
+    assert s.query_affinities("cal").len() == 0u64
+    let again: Frecency = Frecency.decode(f.encode())
+    let round: FrecencySnapshot = again.snapshot(1000u64)
+    assert round.usage(item("x")) == 3.0
+    assert round.usage(item("y")) == 0.0
+}
+
+test "keys with slashes and escapes survive the codec" {
+    let f: Frecency = Frecency.new()
+    let slash: ItemRef = ItemRef.new("p", "a/b")
+    let escaped: ItemRef = ItemRef.new("p", "é/\n")
+    f.record(slash, .Some("cal"), 1000u64)
+    f.record(escaped, .Some("dog"), 1000u64)
+    let again: Frecency = Frecency.decode(f.encode())
+    let s: FrecencySnapshot = again.snapshot(1000u64)
+    assert s.usage(slash) == 1.0
+    assert s.usage(escaped) == 1.0
+    assert affinity(s, "cal", slash) == 1.0
+    assert affinity(s, "dog", escaped) == 1.0
+}
+
+test "usage eviction on load keeps the lowest keys on ties" {
+    let text: str = "{\"version\":2,\"usage\":{"
+    for i in 0..1025u64 {
+        if i > 0u64 {
+            text.push(",")
+        }
+        text.push("\"")
+        text.push(padded("p/u", i))
+        text.push("\":{\"score\":1.0,\"at_unix_secs\":7}")
+    }
+    text.push("},\"affinity\":{}}")
+    let f: Frecency = Frecency.decode(text)
+    let s: FrecencySnapshot = f.snapshot(7u64)
+    assert s.usage(item("u0000")) == 1.0
+    assert s.usage(item("u1023")) == 1.0
+    assert s.usage(item("u1024")) == 0.0
+}
+
+test "affinity eviction on load keeps the lowest keys on ties" {
+    let text: str = "{\"version\":2,\"usage\":{},\"affinity\":{\"qq\":{"
+    for i in 0..2049u64 {
+        if i > 0u64 {
+            text.push(",")
+        }
+        text.push("\"")
+        text.push(padded("p/a", i))
+        text.push("\":{\"score\":1.0,\"at_unix_secs\":7}")
+    }
+    text.push("}}}")
+    let f: Frecency = Frecency.decode(text)
+    let s: FrecencySnapshot = f.snapshot(7u64)
+    let affinities: Map<ItemRef, f64> = s.query_affinities("qq")
+    assert affinities.len() == 2048u64
+    assert affinity(s, "qq", item("a2047")) == 1.0
+    assert affinity(s, "qq", item("a2048")) == 0.0
+}
+
+test "usage eviction on record bounds live history" {
+    let f: Frecency = Frecency.new()
+    for i in 0..1025u64 {
+        f.record(item(padded("u", i)), .None, 1000u64)
+    }
+    let s: FrecencySnapshot = f.snapshot(1000u64)
+    assert s.usage(item("u0000")) == 1.0
+    assert s.usage(item("u1023")) == 1.0
+    assert s.usage(item("u1024")) == 0.0
+    let again: Frecency = Frecency.decode(f.encode())
+    let round: FrecencySnapshot = again.snapshot(1000u64)
+    assert round.usage(item("u1023")) == 1.0
+    assert round.usage(item("u1024")) == 0.0
+}
+
+priv fn codes_text(codes: Vec<u32>) -> str {
+    let s: str = ""
+    for c in codes {
+        s.push_scalar(c)
+    }
+    s
+}
+
+priv fn chars_eq(got: Vec<std.text.Char>, want: Vec<u32>) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    for i in 0..got.len() {
+        let code: u32 = got[i]
+        if code != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "query trims unicode whitespace once and keeps case" {
+    let raw: str = ""
+    raw.push_scalar(160u32)
+    raw.push_scalar(8195u32)
+    raw.push("CAL")
+    raw.push_scalar(12288u32)
+    raw.push_scalar(10u32)
+    let q: Query = Query.new(raw)
+    assert q.as_str() == "CAL"
+    assert q.is_empty() == false
+    let blank: Query = Query.new(codes_text([160u32, 8195u32, 12288u32]))
+    assert blank.as_str() == ""
+    assert blank.is_empty()
+}
+
+test "query split keyword takes the first word and trimmed rest" {
+    assert Query.new("command  arg x").split_keyword() == .Some(("command", "arg x"))
+    assert Query.new("  spaced   rest ").split_keyword() == .Some(("spaced", "rest"))
+    assert Query.new("single").split_keyword() == .None
+    assert Query.new("").split_keyword() == .None
+}
+
+test "lower chars expands dotted capital i" {
+    assert chars_eq(Query.new("İ").lower_chars(), [105u32, 775u32])
+    assert chars_eq(lower_chars("İ"), [105u32, 775u32])
+    assert chars_eq(lower_chars("I"), [105u32])
+}
+
+test "final sigma skips case ignorable marks on both sides" {
+    let followed: Vec<std.text.Char> = lower_chars(codes_text([927u32, 931u32, 769u32, 913u32]))
+    assert chars_eq(followed, [959u32, 963u32, 769u32, 945u32])
+    let preceded: Vec<std.text.Char> = lower_chars(codes_text([913u32, 769u32, 931u32]))
+    assert chars_eq(preceded, [945u32, 769u32, 962u32])
+    let apostrophe: Vec<std.text.Char> = lower_chars(codes_text([927u32, 931u32, 39u32, 913u32]))
+    assert chars_eq(apostrophe, [959u32, 963u32, 39u32, 945u32])
+    assert chars_eq(lower_chars("ΟΣ"), [959u32, 962u32])
+    assert chars_eq(lower_chars("ΣΑ"), [963u32, 945u32])
+    let via_query: Vec<std.text.Char> = Query.new(codes_text([927u32, 931u32, 769u32, 913u32])).lower_chars()
+    assert chars_eq(via_query, [959u32, 963u32, 769u32, 945u32])
+}
+
+test "final sigma skips case ignorable punctuation on both sides" {
+    let points: Vec<u32> = [39u32, 46u32, 58u32, 183u32, 903u32, 1375u32, 1524u32, 8216u32, 8217u32, 8228u32, 8231u32, 65043u32, 65106u32, 65109u32, 65287u32, 65294u32, 65306u32]
+    for p in points {
+        let followed: Vec<std.text.Char> = lower_chars(codes_text([927u32, 931u32, p, 913u32]))
+        assert chars_eq(followed, [959u32, 963u32, p, 945u32])
+        let preceded: Vec<std.text.Char> = lower_chars(codes_text([913u32, p, 931u32]))
+        assert chars_eq(preceded, [945u32, p, 962u32])
+    }
+    let tear_case: Vec<std.text.Char> = lower_chars(codes_text([931u32, 931u32, 46u32, 115u32, 116u32, 114u32, 97u32, 223u32, 101u32]))
+    assert chars_eq(tear_case, [963u32, 963u32, 46u32, 115u32, 116u32, 114u32, 97u32, 223u32, 101u32])
+}
+
+test "distinct word breaks block final sigma on both sides" {
+    let breaks: Vec<u32> = [32u32, 33u32, 44u32, 45u32, 59u32, 95u32, 894u32]
+    for p in breaks {
+        let followed: Vec<std.text.Char> = lower_chars(codes_text([927u32, 931u32, p, 913u32]))
+        assert chars_eq(followed, [959u32, 962u32, p, 945u32])
+        let preceded: Vec<std.text.Char> = lower_chars(codes_text([913u32, p, 931u32]))
+        assert chars_eq(preceded, [945u32, p, 963u32])
+    }
+}
+
+test "final sigma sees sharp s dotted capital i titlecase digraph and ligatures as cased" {
+    assert chars_eq(lower_chars(codes_text([223u32, 931u32])), [223u32, 962u32])
+    assert chars_eq(lower_chars(codes_text([931u32, 223u32])), [963u32, 223u32])
+    assert chars_eq(lower_chars(codes_text([304u32, 931u32])), [105u32, 775u32, 962u32])
+    assert chars_eq(lower_chars(codes_text([931u32, 304u32])), [963u32, 105u32, 775u32])
+    assert chars_eq(lower_chars(codes_text([453u32, 931u32])), [454u32, 962u32])
+    assert chars_eq(lower_chars(codes_text([931u32, 453u32])), [963u32, 454u32])
+    assert chars_eq(lower_chars(codes_text([64256u32, 931u32])), [64256u32, 962u32])
+    assert chars_eq(lower_chars(codes_text([931u32, 64256u32])), [963u32, 64256u32])
+    assert chars_eq(lower_chars(codes_text([7936u32, 931u32])), [7936u32, 962u32])
+    assert chars_eq(lower_chars(codes_text([931u32, 7936u32])), [963u32, 7936u32])
+    let tear_case: Vec<std.text.Char> = lower_chars(codes_text([931u32, 931u32, 64257u32, 108u32, 101u32]))
+    assert chars_eq(tear_case, [963u32, 963u32, 64257u32, 108u32, 101u32])
+}
+
+test "lower chars does not trim titles" {
+    assert chars_eq(lower_chars(" Α"), [32u32, 945u32])
+    assert chars_eq(lower_chars("Σ "), [963u32, 32u32])
+}
+
+test "frecency affinity trims unicode whitespace around the query" {
+    let a: ItemRef = item("a1")
+    let raw: str = ""
+    raw.push_scalar(160u32)
+    raw.push("cal")
+    raw.push_scalar(12288u32)
+    let f: Frecency = Frecency.new()
+    f.record(a, .Some(raw.clone()), 1000u64)
+    let s: FrecencySnapshot = f.snapshot(1000u64)
+    assert affinity(s, "cal", a) == 1.0
+    assert affinity(s, raw, a) == 1.0
+    let thin_raw: str = codes_text([160u32, 120u32, 8195u32])
+    let g: Frecency = Frecency.new()
+    g.record(a, .Some(thin_raw.clone()), 1000u64)
+    let gs: FrecencySnapshot = g.snapshot(1000u64)
+    assert gs.usage(a) == 1.0
+    assert affinity(gs, thin_raw, a) == 0.0
+}

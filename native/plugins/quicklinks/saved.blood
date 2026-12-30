@@ -1,0 +1,248 @@
+namespace sigil_quicklinks
+
+// Saved-link store mirroring the Rust Saved in
+// plugins/quicklinks/src/lib.rs: {last_id, links} persisted as
+// pretty JSON in links.json with BTreeMap<u64, LinkSpec> order.
+// Pure data only: no filesystem, network, or activation. Decode
+// walks the stock std.json.Cursor so malformed input is rejected
+// whole (the caller then refuses to overwrite it, as commit does).
+
+@derive(Eq)
+pub struct SavedLink {
+    pub id: u64
+    pub link: LinkSpec
+}
+
+pub struct Saved {
+    priv last_id: u64
+    priv links: Map<str, LinkSpec>
+}
+
+@derive(std.Json)
+priv struct SavedWire {
+    pub last_id: u64
+    pub links: Map<str, LinkSpec>
+}
+
+pub fn Saved.new() -> Saved {
+    Saved { last_id: 0u64, links: Map.new() }
+}
+
+priv fn parse_id(key: str) -> Option<u64> {
+    let b: [u8] = key
+    if b.len > 1u64 && b[0u64] == 48u8 {
+        return .None
+    }
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+    }
+    let v: Option<u64> = try std.num.parse_u64(key)
+    v
+}
+
+priv fn opt_str(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if c.kind()? == std.json.Kind.Null {
+        c.as_null()?
+        return .None
+    }
+    .Some(c.as_str()?)
+}
+
+priv fn link_from(mut c: std.json.Cursor) -> Option<LinkSpec> fails { std.json.Bad } {
+    if c.kind()? == std.json.Kind.Object {
+    } else {
+        return .None
+    }
+    let name_v: Option<str> = .None
+    let url_v: Option<str> = .None
+    let keyword: Option<str> = .None
+    let icon: Option<str> = .None
+    let have_keyword: bool = false
+    let have_icon: bool = false
+    loop {
+        let .Some(field) = c.next_field()? else { break }
+        let key: str = field.key_str()?
+        if key == "name" {
+            if name_v.is_some() {
+                return .None
+            }
+            name_v = .Some(field.value.as_str()?)
+        } else if key == "url" {
+            if url_v.is_some() {
+                return .None
+            }
+            url_v = .Some(field.value.as_str()?)
+        } else if key == "keyword" {
+            if have_keyword {
+                return .None
+            }
+            have_keyword = true
+            keyword = opt_str(field.value)?
+        } else if key == "icon" {
+            if have_icon {
+                return .None
+            }
+            have_icon = true
+            icon = opt_str(field.value)?
+        } else {
+            return .None
+        }
+    }
+    let .Some(name) = name_v else { return .None }
+    let .Some(url) = url_v else { return .None }
+    .Some(LinkSpec { name: name, url: url, keyword: keyword, icon: icon })
+}
+
+priv fn links_from(mut c: std.json.Cursor) -> Option<Map<str, LinkSpec>> fails { std.json.Bad } {
+    if c.kind()? == std.json.Kind.Object {
+    } else {
+        return .None
+    }
+    let links: Map<str, LinkSpec> = Map.new()
+    loop {
+        let .Some(field) = c.next_field()? else { break }
+        let key: str = field.key_str()?
+        let .Some(id) = parse_id(key) else { return .None }
+        let .Some(spec) = link_from(mut field.value)? else { return .None }
+        links.insert("$id", move spec)
+    }
+    .Some(links)
+}
+
+priv fn saved_from(text: str) -> Option<Saved> fails { std.json.Bad } {
+    // Unpaired surrogates can only arrive as \uXXXX escapes, and the
+    // Cursor would silently replace them with U+FFFD. A document
+    // containing any escape must first pass the strict Doc parse;
+    // the Cursor walk below then applies every other check.
+    if text.contains("\\") {
+        match try std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject }) {
+            .Ok(_) => {}
+            .Err(_) => return .None
+        }
+    }
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if root.kind()? == std.json.Kind.Object {
+    } else {
+        return .None
+    }
+    let last_id: Option<u64> = .None
+    let links: Option<Map<str, LinkSpec>> = .None
+    loop {
+        let .Some(field) = root.next_field()? else { break }
+        let key: str = field.key_str()?
+        if key == "last_id" {
+            if last_id.is_some() {
+                return .None
+            }
+            last_id = .Some(field.value.as_u64()?)
+        } else if key == "links" {
+            if links.is_some() {
+                return .None
+            }
+            let .Some(m) = links_from(mut field.value)? else { return .None }
+            links = .Some(m)
+        } else {
+            field.value.skip_value()?
+        }
+    }
+    if root.at_end() {
+    } else {
+        return .None
+    }
+    let .Some(last_id) = last_id else { return .None }
+    let .Some(links) = links else { return .None }
+    .Some(Saved { last_id: last_id, links: links })
+}
+
+pub fn Saved.decode(text: str) -> Option<Saved> {
+    match try saved_from(text) {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+pub fn Saved.encode(s: Saved) -> str {
+    let links: Map<str, LinkSpec> = Map.new()
+    for e in s.entries().view_of() {
+        let key: str = "${e.id}"
+        links.insert(key, e.link.clone())
+    }
+    std.json.encode_pretty(SavedWire { last_id: s.last_id, links: move links })
+}
+
+pub fn Saved.get(s: Saved, id: u64) -> Option<LinkSpec> {
+    let key: str = "$id"
+    s.links.lookup(key)
+}
+
+pub fn Saved.entries(s: Saved) -> Vec<SavedLink> {
+    let rows: Vec<SavedLink> = []
+    for id in s.sorted_ids() {
+        let .Some(spec) = s.get_view(id) else { continue }
+        rows.push(SavedLink { id: id, link: spec.to_owned() })
+    }
+    rows
+}
+
+pub fn Saved.put(mut s: Saved, id: Option<u64>, move link: LinkSpec) -> Result<u64, str> {
+    match id {
+        .Some(want) => {
+            let key: str = "$want"
+            if s.links.lookup(key).is_none() {
+                return .Err("Quicklink unavailable")
+            }
+            s.links.insert(key, move link)
+            .Ok(want)
+        }
+        .None => {
+            let highest: u64 = 0u64
+            for key in s.links.keys_view() {
+                let .Some(k) = parse_id(key) else { continue }
+                if k > highest {
+                    highest = k
+                }
+            }
+            let base: u64 = if s.last_id > highest { s.last_id } else { highest }
+            if base == std.u64.MAX {
+                return .Err("No quicklink IDs available")
+            }
+            let next_id: u64 = base + 1u64
+            s.last_id = next_id
+            let key: str = "$next_id"
+            s.links.insert(key, move link)
+            .Ok(next_id)
+        }
+    }
+}
+
+pub fn Saved.remove(mut s: Saved, id: u64) -> bool {
+    let key: str = "$id"
+    match s.links.remove(key) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+/// Ids in numeric order, without reconstructing the links:
+/// callers that scan the store per keystroke sort only these
+/// numbers and borrow each link they actually use via get_view.
+pub fn Saved.sorted_ids(s: Saved) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for key in s.links.keys_view() {
+        let .Some(id) = parse_id(key) else { continue }
+        ids.push(id)
+    }
+    ids.sort()
+    ids
+}
+
+/// Borrowed lookup for scans: the caller must not keep the view
+/// past the Saved it came from (own it with .to_owned() to keep it).
+pub fn Saved.get_view(s: Saved, id: u64) -> Option<view LinkSpec> {
+    let key: str = "$id"
+    s.links.get_view(key)
+}

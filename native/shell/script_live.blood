@@ -1,0 +1,203 @@
+namespace sigil
+
+// Live Scripts registration: configure_scripts is the one
+// SetScripts send path (boot caller and apply_config);
+// apply_scripts_ack consumes SetScriptsDone in FIFO order and
+// enables only the final desired exact host. The worker owns
+// the registry slot; the Panel holds the ScriptRuntime from the
+// last applied ack. No gate handle lives on Panel: retirement
+// stores the old host in Panel.scripts_retired so the runner
+// clears the lane gate synchronously right after the config
+// turn (script_host_clear_if with that exact host), and the
+// ack helper sets/clears the gate it is handed directly.
+// Job/action routing is a later unit; nothing here runs scripts.
+
+// Retire before returning from a configuration turn. The runner drains
+// the exact old host from scripts_retired before scheduling more work.
+priv fn script_retire_session(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    s.scripts_root = .None
+    let old = std.mem.replace(mut s.scripts, .None)
+    if old is .Some(rt) {
+        let host = rt.session.host.clone()
+        s.scripts_retired = .Some(host.clone())
+        let (popped, refresh) = retire_on_panel(mut s, host)
+        provider_pop_focus(mut s, mut r, popped, move refresh)
+    }
+}
+
+priv fn script_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    script_retire_session(mut s, mut r)
+    s.scripts_desired = .None
+    set_prefs_error(mut s, "scripts", "Could not update the Scripts plugin")
+}
+
+// The one SetScripts send path. While a send is outstanding,
+// every later config queues behind it in FIFO order, so no
+// latest config is swallowed. Idle and unchanged (same desired
+// settings, runtime present/absent matching) sends nothing. A
+// dirs change is a restart; a disable or a replace retires the
+// exact host's frames and stamp immediately at send time.
+priv fn configure_scripts(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, cfg: Config) needs { ui.WindowHost } {
+    let want: Option<sigil_scripts.Settings> = if cfg.enabled("scripts") { cfg.scripts() } else { .None }
+    let disabling: bool = want.is_none()
+    let restart: bool = match s.scripts_desired {
+        .Some(prev) => match want {
+            .Some(w) => prev.extra_dirs != w.extra_dirs,
+            .None => false
+        }
+        .None => false
+    }
+    if s.scripts_pending == 0u64 {
+        let unchanged: bool = match want {
+            .Some(_) => s.scripts.is_some() && s.scripts_desired == want,
+            .None => s.scripts.is_none() && s.scripts_desired.is_none()
+        }
+        if unchanged {
+            return
+        }
+    }
+    let replacing: bool = s.scripts.is_some() && (disabling || restart)
+    s.scripts_desired = want
+    match sink.send(.SetScripts { enabled: !disabling, restart: restart }) {
+        .Ok(()) => {
+            s.expected_replies += 1u64
+            s.scripts_pending += 1u64
+            if replacing {
+                script_retire_session(mut s, mut r)
+            }
+        }
+        .Err(_) => {
+            script_fail_closed(mut s, mut r)
+        }
+    }
+}
+
+// Startup and PanelShown scans for the installed runtime: dirs
+// derive from the desired settings under the session home,
+// with the config dir taken once from the validated
+// profile config path's parent ("<base>/sigil"). A missing or
+// invalid profile/config scope refuses without scanning; the
+// runtime's own gate throttles and a lost sink rolls back.
+priv fn script_scan_shown(mut s: Panel, scan_sink: std.sync.Sink<ScriptLaneRequest>, now_ns: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(home) = session_home() else { return false }
+    let .Some(cfg_path) = profile_config_path() else { return false }
+    let config_dir: str = match try std.path.parent(cfg_path) {
+        .Ok(p) => p
+        .Err(_) => return false
+    }
+    let dirs: Vec<str> = match s.scripts_desired {
+        .Some(w) => w.directories(.Some(home), .Some(config_dir)),
+        .None => return false
+    }
+    let taken: Option<ScriptRuntime> = std.mem.replace(mut s.scripts, .None)
+    match move taken {
+        .Some(rt) => {
+            let started: bool = rt.start_scan_request(scan_sink, dirs, now_ns)
+            s.scripts = .Some(rt)
+            started
+        }
+        .None => false
+    }
+}
+
+// Consume one SetScriptsDone. An ack with nothing outstanding
+// is unsolicited and ignored before any count moves. Only the
+// final ack applies: it enables the gate on the exact desired
+// host and submits the startup scan (fail closed on a missing
+// profile scope or a lost scan sink). An unchanged exact host
+// preserves the installed runtime untouched; a replacement
+// retires the old host's frames first. Returns (installed,
+// settings_changed); the caller owns gate clearing for hosts
+// retired outside this helper via Panel.scripts_retired.
+priv fn apply_scripts_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>, scan_sink: std.sync.Sink<ScriptLaneRequest>, move ready: Option<sigil_core.launcher.Host>, failed: bool) -> (bool, bool) needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    if s.scripts_pending == 0u64 {
+        return (false, false)
+    }
+    reply_received(mut s)
+    s.scripts_pending -= 1u64
+    if s.scripts_pending > 0u64 {
+        return (false, false)
+    }
+    // Intermediate acknowledgments never install a generation. A
+    // configuration replay is not a PanelShown event or a fresh start.
+    if !failed && s.scripts_desired.is_none() {
+        script_retire_session(mut s, mut r)
+        script_clear_retired_gate(mut s, gate)
+        enroll_refresh(mut s)
+        return (false, false)
+    }
+    if !failed && s.scripts_desired.is_some() && session_home().is_some() {
+        if ready is .Some(host) {
+            if sigil_core.launcher.Host.plugin(host) == sigil_scripts.ID {
+                if s.scripts is .Some(rt) {
+                    if rt.session.host == host {
+                        enroll_refresh(mut s)
+                        return (true, false)
+                    }
+                }
+                script_retire_session(mut s, mut r)
+                script_clear_retired_gate(mut s, gate)
+                s.scripts = .Some(ScriptRuntime.new(host))
+                script_host_set(gate, host)
+                if script_scan_shown(mut s, scan_sink, r.now_ns()) {
+                    enroll_refresh(mut s)
+                    return (true, false)
+                }
+            }
+        }
+    }
+    script_fail_closed(mut s, mut r)
+    script_clear_retired_gate(mut s, gate)
+    enroll_refresh(mut s)
+    (false, true)
+}
+
+// Publish the installed catalog to the worker's Ready host and
+// queue the root refresh behind the publish in the same FIFO.
+// PublishScripts is silent in the worker (no reply), so no
+// expected-reply count moves.
+priv fn script_publish(mut s: Panel, sink: std.sync.Sink<WorkerRequest>) -> bool {
+    if s.scripts is .Some(rt) {
+        let host: sigil_core.launcher.Host = rt.session.host.clone()
+        let items: Vec<sigil_core.launcher.Item> = rt.session.catalog.items()
+        match sink.send(.PublishScripts { host: host, items: items }) {
+            .Ok(()) => {
+                enroll_refresh(mut s)
+                true
+            }
+            .Err(_) => false
+        }
+    } else {
+        false
+    }
+}
+
+// Drain the stored retired host and clear the lane gate only
+// while it still holds that exact host. The ack helper and the
+// runner (right after the config turn) share this one path.
+pub fn script_clear_retired_gate(mut s: Panel, gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>) -> bool {
+    let taken: Option<sigil_core.launcher.Host> = std.mem.replace(mut s.scripts_retired, .None)
+    match move taken {
+        .Some(old) => script_host_clear_if(gate, old),
+        .None => false
+    }
+}
+
+// Bind the accepted root reply's exact scripts host stamp
+// before receive/apply_reply: only an accepted reply (exact
+// generation, visible, no frames) with the installed runtime's
+// exact host and no registration pending binds; an accepted
+// reply with a missing or conflicting stamp clears the prior
+// binding, and a rejected reply leaves it untouched.
+priv fn script_bind_root(mut s: Panel, move stamp: Option<sigil_core.launcher.Host>, generation: u64) {
+    if generation != s.launcher.generation() || !s.launcher.visible() || !s.frames.is_empty() {
+        return
+    }
+    let bound: bool = false
+    if stamp is .Some(h) {
+        if s.scripts is .Some(rt) {
+            bound = s.scripts_pending == 0u64 && rt.session.host == h
+        }
+    }
+    s.scripts_root = if bound { stamp } else { .None }
+}

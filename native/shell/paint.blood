@@ -1,0 +1,264 @@
+namespace sigil
+
+// Drawing helpers for `Theme.surfaces`, for the upcoming renderer. No
+// renderer fork and no new dependencies: flat paints go through stock
+// `ui.Style.bg` (exact, and the node's own radius rounds them), while
+// angled/multi-stop linear gradients are emitted as stock canvas
+// triangles (`ui.canvas.Ctx.tri`) inside a styled canvas node.
+//
+// Geometry matches Rune's shader exactly (`linear_gradient`, CSS angle):
+// direction `(sin(angle), -cos(angle))`, `span = |dx|*w + |dy|*h`, and
+// `t = 0.5 + dot(p - center, dir) / span`, so angle PI is top-to-bottom
+// and the rect's t range is exactly [0, 1].
+//
+// Colours: Rune interpolates premultiplied sRGB-encoded stops. Stock
+// triangle inks are linear-premultiplied and the GPU interpolates those
+// linearly, so a single quad would interpolate in linear space and land
+// far from Rune mid-gradient. Instead the axis is cut into 32 bands and
+// every vertex ink is the exact sRGB-space sample at that vertex's t
+// (`ui.Color.mix_srgb`). Linear interpolation inside one band then
+// differs from Rune by <0.4 of an 8-bit step even for black-to-white
+// (the worst case; theme stops are neighbouring shades), and is exact
+// at every band edge, including Linear3's 0.5 stop. 32 bands stay well
+// under the canvas cap of 128 triangles. The stock `ui.Gradient` quad
+// is not used for theme gradients: it is axis-aligned, two-stop, and
+// interpolates linearly, so it cannot match Rune here.
+//
+// Rounded clipping: triangles draw square into the canvas box, so put
+// the canvas in a `clip_children: true` node with the theme radius —
+// `surface_style` already sets both. Canvas strokes and attached
+// triangles are clipped to that node's presented bounds with concentric
+// radii, so the gradient never escapes the rounded corner:
+//
+//     let st = v.style(surface_style(theme, paint, theme.row_radius))
+//     v.canvas_static_styled("bg", size, st) { mut c =>
+//         emit(c, theme, paint)
+//     }
+//
+// `Preserve` paints nothing (the fill underneath shows through, as in
+// Rune) and `Transparent` paints nothing either; pair both with a plain
+// or clear style, which `surface_style` already returns.
+
+/// The Rust catalogue's CSS angle convention as a unit-scaled axis:
+/// `(dx, dy, span)` with `span = |dx|*w + |dy|*h` (floored, as in Rune).
+pub fn axis(angle: f32, w: f32, h: f32) -> (f32, f32, f32) {
+    let dx: f32 = std.f32.sin(angle)
+    let dy: f32 = 0.0 - std.f32.cos(angle)
+    let span: f32 = (std.f32.abs(dx) * w + std.f32.abs(dy) * h).max(0.001)
+    (dx, dy, span)
+}
+
+/// Gradient parameter at `(x, y)` in a `w`×`h` box, unclamped: 0 at the
+/// edge the axis points away from, 1 at the edge it points to, 0.5 at
+/// the centre. Sampling clamps, so points outside the box are safe.
+pub fn project(angle: f32, w: f32, h: f32, x: f32, y: f32) -> f32 {
+    let (dx, dy, span) = axis(angle, w, h)
+    0.5 + (dx * (x - w * 0.5) + dy * (y - h * 0.5)) / span
+}
+
+priv fn rgb(rgb: u32) -> ui.Color {
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+/// Rune's stop colour at gradient parameter `t`, interpolated in sRGB
+/// space between the two stops (t clamped to [0, 1]).
+pub fn sample2(stops: [u32; 2], t: f32) -> ui.Color {
+    ui.Color.mix_srgb(rgb(stops[0u64]), rgb(stops[1u64]), t)
+}
+
+/// Rune's stop colour at gradient parameter `t` for a three-stop
+/// gradient with stops at 0, 0.5 and 1, interpolated in sRGB space.
+pub fn sample3(stops: [u32; 3], t: f32) -> ui.Color {
+    let u: f32 = ui.clamp01(t)
+    if u <= 0.5 {
+        ui.Color.mix_srgb(rgb(stops[0u64]), rgb(stops[1u64]), u * 2.0)
+    } else {
+        ui.Color.mix_srgb(rgb(stops[1u64]), rgb(stops[2u64]), (u - 0.5) * 2.0)
+    }
+}
+
+priv fn sample_paint(paint: Paint, t: f32) -> ui.Color {
+    match paint {
+        .Linear2(_, stops) => sample2(stops, t)
+        .Linear3(_, stops) => sample3(stops, t)
+        _ => ui.Color.clear()
+    }
+}
+
+// The rect's corners clipped to the iso-t band [t0, t1], by
+// Sutherland–Hodgman against the two axis lines through the centre.
+priv fn signed(p: ui.canvas.Pt, dx: f32, dy: f32, cx: f32, cy: f32) -> f32 {
+    dx * (p.x - cx) + dy * (p.y - cy)
+}
+
+priv fn clip_half(poly: Vec<ui.canvas.Pt>, dx: f32, dy: f32, cx: f32, cy: f32, bound: f32, keep_le: bool) -> Vec<ui.canvas.Pt> {
+    let out: Vec<ui.canvas.Pt> = []
+    if poly.is_empty() {
+        return out
+    }
+    let prev0: ui.canvas.Pt = poly[poly.len() - 1u64]
+    let prev_s0: f32 = signed(prev0, dx, dy, cx, cy)
+    let prev_in0: bool = if keep_le { prev_s0 <= bound } else { prev_s0 >= bound }
+    let prev: ui.canvas.Pt = prev0
+    let prev_s: f32 = prev_s0
+    let prev_in: bool = prev_in0
+    for curr in poly {
+        let curr_s: f32 = signed(curr, dx, dy, cx, cy)
+        let curr_in: bool = if keep_le { curr_s <= bound } else { curr_s >= bound }
+        if curr_in != prev_in {
+            let u: f32 = (bound - prev_s) / (curr_s - prev_s)
+            out.push(ui.canvas.Pt.new(prev.x + (curr.x - prev.x) * u, prev.y + (curr.y - prev.y) * u))
+        }
+        if curr_in {
+            out.push(curr)
+        }
+        prev = curr
+        prev_s = curr_s
+        prev_in = curr_in
+    }
+    out
+}
+
+/// The part of a `w`×`h` box lying between gradient parameters `t0` and
+/// `t1` at `angle`, as a convex polygon in box coordinates. Empty when
+/// the band misses the box or the box has no area.
+pub fn band_polygon(angle: f32, w: f32, h: f32, t0: f32, t1: f32) -> Vec<ui.canvas.Pt> {
+    let empty: Vec<ui.canvas.Pt> = []
+    if !(w > 0.0) || !(h > 0.0) || !std.f32.is_finite(angle) {
+        return empty
+    }
+    let (dx, dy, span) = axis(angle, w, h)
+    let cx: f32 = w * 0.5
+    let cy: f32 = h * 0.5
+    let rect: Vec<ui.canvas.Pt> = [
+        ui.canvas.Pt.new(0.0, 0.0)
+        ui.canvas.Pt.new(w, 0.0)
+        ui.canvas.Pt.new(w, h)
+        ui.canvas.Pt.new(0.0, h)
+    ]
+    let lo: Vec<ui.canvas.Pt> = clip_half(rect, dx, dy, cx, cy, (t0 - 0.5) * span, false)
+    clip_half(lo, dx, dy, cx, cy, (t1 - 0.5) * span, true)
+}
+
+/// Bands across the whole gradient (t=0..1); Linear3's middle stop at
+/// t=0.5 always lands on a band edge. See the file header for why.
+priv const BANDS: u64 = 32u64
+
+priv fn vertex_ink(angle: f32, w: f32, h: f32, p: ui.canvas.Pt, paint: Paint) -> ui.Color {
+    sample_paint(paint, project(angle, w, h, p.x, p.y))
+}
+
+priv fn emit_linear(mut c: ui.canvas.Ctx, x0: f32, y0: f32, w: f32, h: f32, angle: f32, paint: Paint) {
+    for i in 0u64..BANDS {
+        let t0: f32 = i.to_f32() / BANDS.to_f32()
+        let t1: f32 = (i + 1u64).to_f32() / BANDS.to_f32()
+        let poly: Vec<ui.canvas.Pt> = band_polygon(angle, w, h, t0, t1)
+        if poly.len() < 3u64 {
+            continue
+        }
+        let a: ui.canvas.Pt = poly[0u64]
+        let ink_a: ui.Color = vertex_ink(angle, w, h, a, paint)
+        for j in 1u64..(poly.len() - 1u64) {
+            let b: ui.canvas.Pt = poly[j]
+            let d: ui.canvas.Pt = poly[j + 1u64]
+            c.tri(
+                ui.canvas.Pt.new(a.x + x0, a.y + y0)
+                ui.canvas.Pt.new(b.x + x0, b.y + y0)
+                ui.canvas.Pt.new(d.x + x0, d.y + y0)
+                ink_a
+                vertex_ink(angle, w, h, b, paint)
+                vertex_ink(angle, w, h, d, paint)
+                0u32
+            )
+        }
+    }
+}
+
+/// The flat colour a paint resolves to, or `.None` when it is not flat:
+/// `Preserve` (keep what is underneath) and the linear gradients.
+/// `Transparent` resolves to clear.
+pub fn ink(theme: Theme, paint: Paint) -> Option<ui.Color> {
+    let c = theme.colors
+    match paint {
+        .Window => .Some(rgb(c.window))
+        .Header => .Some(rgb(c.header))
+        .Selection => .Some(rgb(c.selection))
+        .Surface => .Some(rgb(c.surface))
+        .Solid(v) => .Some(rgb(v))
+        .Transparent => .Some(ui.Color.clear())
+        .Preserve => .None
+        .Linear2(_, _) => .None
+        .Linear3(_, _) => .None
+    }
+}
+
+/// Stock style for one painted surface at `radius`: flat paints carry
+/// their colour in `bg`; gradients and `Preserve` carry none (gradients
+/// are drawn by `emit` into a canvas under this style). Every variant
+/// sets `clip_children` so canvas paint is clipped to the rounded
+/// bounds — see the file header.
+pub fn surface_style(theme: Theme, paint: Paint, radius: f32) -> ui.Style {
+    ui.Style {
+        bg: ink(theme, paint)
+        radius: radius
+        clip_children: true
+    }
+}
+
+/// Paint `paint` of `theme` into canvas `c` (whose bounds are the box,
+/// in canvas coordinates). Flat paints fill the box with two triangles;
+/// linear gradients emit the banded triangles described above;
+/// `Preserve`, `Transparent`, empty boxes and non-finite angles emit
+/// nothing, matching Rune dropping those gradients.
+pub fn emit(mut c: ui.canvas.Ctx, theme: Theme, paint: Paint) {
+    let w: f32 = c.bounds.w
+    let h: f32 = c.bounds.h
+    if !(w > 0.0) || !(h > 0.0) {
+        return
+    }
+    match paint {
+        .Preserve => {}
+        .Transparent => {}
+        .Linear2(angle, _) => {
+            if std.f32.is_finite(angle) {
+                emit_linear(mut c, c.bounds.x, c.bounds.y, w, h, angle, paint)
+            }
+        }
+        .Linear3(angle, _) => {
+            if std.f32.is_finite(angle) {
+                emit_linear(mut c, c.bounds.x, c.bounds.y, w, h, angle, paint)
+            }
+        }
+        _ => {
+            match ink(theme, paint) {
+                .Some(colour) => {
+                    let x0: f32 = c.bounds.x
+                    let y0: f32 = c.bounds.y
+                    c.tri_solid(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x0 + w, y0), ui.canvas.Pt.new(x0, y0 + h), colour, 0u32)
+                    c.tri_solid(ui.canvas.Pt.new(x0 + w, y0), ui.canvas.Pt.new(x0 + w, y0 + h), ui.canvas.Pt.new(x0, y0 + h), colour, 0u32)
+                }
+                .None => {}
+            }
+        }
+    }
+}
+// True when the paint is a linear gradient that needs canvas emission
+// rather than a flat style fill.
+pub fn is_linear(paint: Paint) -> bool {
+    match paint {
+        .Linear2(_, _) => true
+        .Linear3(_, _) => true
+        _ => false
+    }
+}
+
+/// Declare a canvas emitting the paint at radius over a size box: the
+/// gradient surface node. Flat paints use surface_style as a plain
+/// container style instead; callers only reach for this when
+/// is_linear holds.
+pub fn canvas_paint<Msg>(mut v: ui.View<Msg>, key: str, theme: Theme, paint: Paint, radius: f32, size: ui.Size) {
+    let st = v.style(surface_style(theme, paint, radius))
+    v.canvas_static_styled(key, size, st) { mut c =>
+        emit(mut c, theme, paint)
+    }
+}

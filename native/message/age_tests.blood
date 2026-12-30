@@ -1,0 +1,129 @@
+namespace sigil_message
+
+// Real native-engine tests against age/target/release/libsigil_age.a.
+// Keys are synthetic and generated at runtime by ssh-keygen into a
+// TempDir (never a user key file), then deleted with the directory.
+
+priv struct GenKey {
+    pub private: Vec<u8>
+    pub public: str
+}
+
+priv fn gen_key(dir: str, name: str, passphrase: str) -> Result<GenKey, Error> needs { std.sys.Process, std.sys.Fs } {
+    let path: str = std.path.join(dir, name)
+    let cmd: std.sys.Command = std.sys.command("ssh-keygen")
+    for arg in ["-q", "-t", "ed25519", "-N"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.arg(mut cmd, passphrase)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, "")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, path)
+    let output = match try std.sys.Process.run_status(cmd) {
+        .Ok(output) => output
+        .Err(_) => return .Err(.Failed("ssh-keygen unavailable"))
+    }
+    if output.status != (std.sys.Exit.Code { code: 0 }) {
+        return .Err(.Failed("ssh-keygen failed"))
+    }
+    let private = match try std.sys.Fs.read(path) {
+        .Ok(bytes) => bytes
+        .Err(_) => return .Err(.Failed("generated key unreadable"))
+    }
+    let public_bytes = match try std.sys.Fs.read(std.path.join(dir, "$name.pub")) {
+        .Ok(bytes) => bytes
+        .Err(_) => return .Err(.Failed("generated key unreadable"))
+    }
+    let public = match try std.text.from_utf8(public_bytes) {
+        .Ok(text) => text
+        .Err(_) => return .Err(.Failed("generated key unreadable"))
+    }
+    .Ok(GenKey { private: private, public: public })
+}
+
+test "round trip with unencrypted key, canonicalize and preflight" {
+    provide { Age, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("sigil-age-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let key = gen_key(dir, "id_plain", "")?
+        let commented: str = "${key.public.trim()} a comment\n"
+        let canon = canonicalize_public_key(commented)?
+        assert canon.starts_with("ssh-ed25519 ")
+        assert !canon.contains("comment")
+        let armor = encrypt([canon], "hello age")?
+        assert armor.starts_with("-----BEGIN AGE ENCRYPTED FILE-----")
+        assert preflight(armor) == .Ok(())
+        assert preflight("not armor") == .Err(.Failed("That doesn't look like age-encrypted text"))
+        assert decrypt(armor, key.private, .None) == .Ok("hello age")
+        let other = gen_key(dir, "id_other", "")?
+        assert decrypt(armor, other.private, .None) == .Err(.Failed("This SSH key doesn't match the encrypted text; choose the key it was encrypted to"))
+    }
+}
+
+test "encrypted key: verify and passphrase flag semantics" {
+    provide { Age, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("sigil-age-enc-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let key = gen_key(dir, "id_enc", "correct horse battery staple")?
+        let plain = gen_key(dir, "id_plain2", "")?
+        let canon = canonicalize_public_key(key.public)?
+        let armor = encrypt([canon], "secret text")?
+        assert verify_passphrase(key.private, std.Redacted.new("correct horse battery staple")) == .Ok(())
+        assert verify_passphrase(key.private, std.Redacted.new("wrong")) == .Err(.WrongPassphrase)
+        assert verify_passphrase(key.private, std.Redacted.new("")) == .Err(.WrongPassphrase)
+        assert verify_passphrase(plain.private, std.Redacted.new("x")) == .Err(.Failed("That SSH key isn't encrypted"))
+        assert decrypt(armor, key.private, .None) == .Err(.PassphraseRequired)
+        assert decrypt(armor, key.private, .Some(std.Redacted.new(""))) == .Err(.WrongPassphrase)
+        assert decrypt(armor, key.private, .Some(std.Redacted.new("wrong"))) == .Err(.WrongPassphrase)
+        assert decrypt(armor, key.private, .Some(std.Redacted.new("correct horse battery staple"))) == .Ok("secret text")
+    }
+}
+
+test "encrypt rejects blank, embedded-newline and excess keys" {
+    provide { Age } {
+        assert encrypt([""], "hi") == .Err(.Failed("That isn't a readable SSH public key"))
+        assert encrypt(["ssh-ed25519 AAAA", "  "], "hi") == .Err(.Failed("That isn't a readable SSH public key"))
+        assert encrypt(["ssh-ed25519 AAAA\nssh-ed25519 AAAA"], "hi") == .Err(.Failed("That isn't a readable SSH public key"))
+        let many = Vec.new<str>()
+        for _i in 0..101u64 {
+            many.push("ssh-ed25519 AAAA")
+        }
+        assert encrypt(many, "hi") == .Err(.Failed("Too many SSH keys"))
+    }
+}
+
+test "decrypt rejects non-UTF8 plaintext" {
+    provide { Age, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("sigil-age-utf8-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let key = gen_key(dir, "id_utf8", "")?
+        let canon = canonicalize_public_key(key.public)?
+        let buf = Vec.filled<u8>(4194304u64, 0u8)
+        let len: u64 = 0
+        let pt: Vec<u8> = [0xFFu8, 0u8, 0xFEu8]
+        let rc = Age.encrypt(std.bytes.of_str(canon), pt, mut buf, mut len)
+        assert rc == 0i32
+        buf.truncate(len)
+        let armor = bytes_to_text(move buf, .Failed("armor is not UTF-8"))?
+        assert decrypt(armor, key.private, .None) == .Err(.Failed("Decrypted text isn't UTF-8 text"))
+    }
+}
+
+test "caps are refused before any native call" {
+    provide { Age } {
+        let big: str = std.text.repeat("x", 1048577u64)
+        assert encrypt(["ssh-ed25519 AAAA"], big) == .Err(.Failed("Plaintext is larger than 1 MiB"))
+        let big_armor: str = std.text.repeat("x", 4194305u64)
+        assert preflight(big_armor) == .Err(.Failed("Encrypted text is too large"))
+        assert decrypt(big_armor, [0u8], .None) == .Err(.Failed("Encrypted text is too large"))
+        assert canonicalize_public_key("ssh-ed25519") == .Err(.Failed("That isn't a readable SSH public key"))
+        assert canonicalize_public_key("ssh-ecdsa-sha2-nistp256 AAAA") == .Err(.Failed("That SSH key type isn't supported; use an RSA or Ed25519 key"))
+        let big_key = Vec.filled<u8>(262145u64, 0u8)
+        assert verify_passphrase(big_key, std.Redacted.new("x")) == .Err(.Failed("That SSH key file is too large"))
+        assert decrypt("armor", big_key, .None) == .Err(.Failed("That SSH key file is too large"))
+    }
+}

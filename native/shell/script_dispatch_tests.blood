@@ -1,0 +1,474 @@
+namespace sigil
+
+// Script dispatch delivery over synthetic TempDir scripts and
+// fake channels: nothing is executed (queued jobs are drained
+// from the fake sink and dropped). Guarantees: activation and
+// confirmation admit by exact target with no fake frame left
+// on failure, stale/header-changed answers carry the CHANGED
+// HUD plus the exact reread identity, a consumed confirmation
+// cannot run twice, and accepted progress/finished actions
+// land only on their exact frame.
+
+priv fn sd_runtime(script: ScriptFile) -> ScriptRuntime {
+    let rt: ScriptRuntime = ScriptRuntime.new(man_host())
+    assert rt.session.catalog.apply([script.clone()], 1000u64)
+    rt
+}
+
+priv fn sd_hud(panel: Panel) -> str {
+    match panel.hud {
+        .Some(h) => h.message.clone(),
+        .None => "",
+    }
+}
+
+priv fn sd_detail_text(panel: Panel) -> str {
+    match panel.frames[0].layout {
+        .Detail(detail) => detail.markdown.clone(),
+        _ => "",
+    }
+}
+
+priv fn sd_completion(host: sigil_core.launcher.Host, id: u64, revision: u64, path: str, target: ScriptTarget, result: sigil_scripts.ScriptResult) -> ScriptJobCompletion {
+    ScriptJobCompletion { host: host.clone(), id: id, revision: revision, path: path.clone(), target: target, result: result.clone(), change: .Unchanged }
+}
+
+test "script dispatch activates hud manual with moved arguments and no frame" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-dispatch-hud")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = write_script(dir, "demo", "# @sigil.title T\n# @sigil.argument1 {\"type\":\"text\",\"placeholder\":\"A\"}\nbody\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let rt: ScriptRuntime = sd_runtime(script)
+        let .Some(rev) = rt.session.catalog.revision_at(path) else { assert false }
+        let panel: Panel = sv_panel()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        let (rt2, outcome) = dispatch_script_activate(rt, mut panel, job_sink, req_sink, home, "${rev}:$path", ["a b"])
+        assert outcome == .Close
+        assert rt2.session.host == man_host()
+        assert panel.depth() == 0u64
+        match jobs.try_recv() {
+            .Ok(job) => {
+                assert job.id == 1u64
+                assert job.args == ["a b"]
+                assert job.target == .Hud
+            }
+            .Err(_) => assert false,
+        }
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move req_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move reqs)
+    }
+}
+
+test "script dispatch activates view manual into a running frame" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-dispatch-view")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = write_script(dir, "demo", "# @sigil.title T\n# @sigil.mode fullOutput\nbody\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let rt: ScriptRuntime = sd_runtime(script)
+        let .Some(rev) = rt.session.catalog.revision_at(path) else { assert false }
+        let panel: Panel = sv_panel()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        let (rt2, outcome) = dispatch_script_activate(rt, mut panel, job_sink, req_sink, home, "${rev}:$path", [])
+        let fid: u64 = panel.frames[0].id
+        assert outcome == .Activated { frame: fid }
+        assert fid != 0u64
+        match panel.frames[0].script_view {
+            .Some(.Running(1u64)) => {}
+            _ => assert false,
+        }
+        match jobs.try_recv() {
+            .Ok(job) => {
+                assert job.id == 1u64
+                assert job.target == .View(fid)
+            }
+            .Err(_) => assert false,
+        }
+        let _rt3: ScriptRuntime = rt2
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move req_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move reqs)
+    }
+}
+
+test "script dispatch confirm submit runs hud once and repeats pop" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-dispatch-confirm")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = write_script(dir, "demo", "# @sigil.title T\n# @sigil.needsConfirmation true\n# @sigil.argument1 {\"type\":\"password\",\"placeholder\":\"P\"}\nbody\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let rt: ScriptRuntime = sd_runtime(script)
+        let .Some(rev) = rt.session.catalog.revision_at(path) else { assert false }
+        let panel: Panel = sv_panel()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        let (rt2, outcome) = dispatch_script_activate(rt, mut panel, job_sink, req_sink, home, "${rev}:$path", ["pw"])
+        assert outcome == .Confirmation { frame: panel.frames[0].id }
+        assert panel.depth() == 1u64
+        panel.frames[0].form_submit = true
+        let (rt3, outcome2) = dispatch_script_confirm(rt2, mut panel, job_sink, req_sink, home)
+        assert outcome2 == .Close
+        assert panel.depth() == 1u64
+        match jobs.try_recv() {
+            .Ok(job) => assert job.args == ["pw"],
+            .Err(_) => assert false,
+        }
+        let (rt4, outcome3) = dispatch_script_confirm(rt3, mut panel, job_sink, req_sink, home)
+        assert outcome3 == .Pop
+        match jobs.try_recv() {
+            .Ok(_) => assert false,
+            .Err(_) => {}
+        }
+        let _rt5: ScriptRuntime = rt4
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move req_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move reqs)
+    }
+}
+
+test "script dispatch confirm view reuses the form frame as output" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-dispatch-confirmview")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = write_script(dir, "demo", "# @sigil.title T\n# @sigil.mode fullOutput\n# @sigil.needsConfirmation true\nbody\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let rt: ScriptRuntime = sd_runtime(script)
+        let .Some(rev) = rt.session.catalog.revision_at(path) else { assert false }
+        let panel: Panel = sv_panel()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        let (rt2, outcome) = dispatch_script_activate(rt, mut panel, job_sink, req_sink, home, "${rev}:$path", [])
+        let fid: u64 = panel.frames[0].id
+        assert outcome == .Confirmation { frame: fid }
+        panel.frames[0].form_submit = true
+        let (rt3, outcome2) = dispatch_script_confirm(rt2, mut panel, job_sink, req_sink, home)
+        assert outcome2 == .Activated { frame: fid }
+        assert panel.depth() == 1u64
+        match panel.frames[0].script_view {
+            .Some(.Running(1u64)) => {}
+            _ => assert false,
+        }
+        let _rt4: ScriptRuntime = rt3
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move req_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move reqs)
+    }
+}
+
+test "script dispatch header changed asks reread and stale asks republication" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-dispatch-stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = write_script(dir, "demo", "# @sigil.title T\nbody one\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let rt: ScriptRuntime = sd_runtime(script)
+        let .Some(rev) = rt.session.catalog.revision_at(path) else { assert false }
+        let panel: Panel = sv_panel()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        let stale_rev: u64 = rev + 9u64
+        let (rt2, outcome) = dispatch_script_activate(rt, mut panel, job_sink, req_sink, home, "$stale_rev:$path", [])
+        assert outcome == .Stale
+        assert sd_hud(panel) == sigil_scripts.CHANGED
+        match try write_script(dir, "demo", "# @sigil.title T\nbody two\n", 493u32) {
+            .Ok(rp) => assert rp == path,
+            .Err(_) => assert false,
+        }
+        let (rt3, outcome2) = dispatch_script_activate(rt2, mut panel, job_sink, req_sink, home, "${rev}:$path", [])
+        assert outcome2 == .HeaderChanged { path: path.clone(), revision: rev }
+        assert sd_hud(panel) == sigil_scripts.CHANGED
+        match reqs.try_recv() {
+            .Ok(.Refresh { path: rp, revision: rr, .. }) => {
+                assert rp == path
+                assert rr == rev
+            }
+            _ => assert false,
+        }
+        match jobs.try_recv() {
+            .Ok(_) => assert false,
+            .Err(_) => {}
+        }
+        assert panel.depth() == 0u64
+        let _rt4: ScriptRuntime = rt3
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move req_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move reqs)
+    }
+}
+
+test "script dispatch view admit failure leaves no fake frame" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-dispatch-admitfail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = write_script(dir, "demo", "# @sigil.title T\n# @sigil.mode fullOutput\nbody\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let rt: ScriptRuntime = sd_runtime(script)
+        let .Some(rev) = rt.session.catalog.revision_at(path) else { assert false }
+        let panel: Panel = sv_panel()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.new(1u64)
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        let dummy: ScriptJob = ScriptJob { host: rt.session.host.clone(), id: 99u64, revision: rev, script: script.clone(), args: [], target: .Hud }
+        match job_sink.send(dummy) {
+            .Ok(()) => {}
+            .Err(_) => assert false,
+        }
+        let (rt2, outcome) = dispatch_script_activate(rt, mut panel, job_sink, req_sink, home, "${rev}:$path", [])
+        assert outcome == .Refused
+        assert panel.depth() == 0u64
+        match jobs.try_recv() {
+            .Ok(job) => assert job.id == 99u64,
+            .Err(_) => assert false,
+        }
+        match jobs.try_recv() {
+            .Ok(_) => assert false,
+            .Err(_) => {}
+        }
+        let _rt3: ScriptRuntime = rt2
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move req_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move reqs)
+    }
+}
+
+test "script dispatch delivers progress and detail finish exactly once" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-dispatch-deliver")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = write_script(dir, "demo", "# @sigil.title T\n# @sigil.mode fullOutput\nbody\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let rt: ScriptRuntime = sd_runtime(script)
+        let .Some(rev) = rt.session.catalog.revision_at(path) else { assert false }
+        let host: sigil_core.launcher.Host = rt.session.host.clone()
+        let panel: Panel = sv_panel()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        let (rt2, outcome) = dispatch_script_activate(rt, mut panel, job_sink, req_sink, home, "${rev}:$path", [])
+        let fid: u64 = panel.frames[0].id
+        assert outcome == .Activated { frame: fid }
+        let (rt3, p_outcome) = dispatch_script_apply(rt2, mut panel, .Progress { host: host.clone(), id: 1u64, frame: fid, text: "live" }, 3000u64)
+        assert p_outcome == .ProgressDelivered
+        assert sd_detail_text(panel) == "live"
+        let metadata: Vec<sigil_core.launcher.Metadata> = [sigil_core.launcher.Metadata.new("Exit code", "0")]
+        let done: ScriptJobCompletion = sd_completion(host.clone(), 1u64, rev, path.clone(), .View(fid), .Detail { text: .Some("final\n"), metadata: metadata, hud: .Some(.Hud("done")) })
+        let (rt4, f_outcome) = dispatch_script_apply(rt3, mut panel, .Completed(done.clone()), 4000u64)
+        assert f_outcome == .Finished { id: 1u64, catalog_changed: false }
+        assert sd_detail_text(panel) == "final\n"
+        match panel.frames[0].layout {
+            .Detail(detail) => assert detail.metadata.len() == 1u64,
+            _ => assert false,
+        }
+        assert sd_hud(panel) == "done"
+        let (rt5, dup_outcome) = dispatch_script_apply(rt4, mut panel, .Completed(done), 4001u64)
+        assert dup_outcome == .Ignored
+        let _rt6: ScriptRuntime = rt5
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move req_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move reqs)
+    }
+}
+
+test "script dispatch delivers hud sensitive and profile retired" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-dispatch-hudfinish")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = write_script(dir, "demo", "# @sigil.title T\nbody\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let rt: ScriptRuntime = sd_runtime(script)
+        let .Some(rev) = rt.session.catalog.revision_at(path) else { assert false }
+        let host: sigil_core.launcher.Host = rt.session.host.clone()
+        let panel: Panel = sv_panel()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        let (rt2, outcome) = dispatch_script_activate(rt, mut panel, job_sink, req_sink, home, "${rev}:$path", [])
+        assert outcome == .Close
+        let sensitive: sigil_core.launcher.Effect = .SensitiveHud { text: "out", masked: "hidden" }
+        let done: ScriptJobCompletion = sd_completion(host.clone(), 1u64, rev, path.clone(), .Hud, .Hud(.Some(sensitive)))
+        let (rt3, f_outcome) = dispatch_script_apply(rt2, mut panel, .Completed(done), 3000u64)
+        assert f_outcome == .Finished { id: 1u64, catalog_changed: false }
+        match panel.hud {
+            .Some(h) => {
+                assert h.message == "out"
+                assert h.masked_text == .Some("hidden")
+            }
+            .None => assert false,
+        }
+        let (rt4, foreign) = dispatch_script_apply(rt3, mut panel, .ProfileUnavailable(srt_foreign_host()), 4000u64)
+        assert foreign == .Ignored
+        let (_rt5, retired) = dispatch_script_apply(rt4, mut panel, .ProfileUnavailable(host), 4001u64)
+        assert retired == .ProfileRetired
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move req_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move reqs)
+    }
+}
+
+test "script dispatch stale confirmation retains the form frame" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-dispatch-staleconfirm")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = write_script(dir, "demo", "# @sigil.title T\n# @sigil.needsConfirmation true\nbody one\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let rt: ScriptRuntime = sd_runtime(script)
+        let .Some(rev) = rt.session.catalog.revision_at(path) else { assert false }
+        let panel: Panel = sv_panel()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        let (rt2, outcome) = dispatch_script_activate(rt, mut panel, job_sink, req_sink, home, "${rev}:$path", [])
+        assert outcome == .Confirmation { frame: panel.frames[0].id }
+        match try write_script(dir, "demo", "# @sigil.title T\n# @sigil.needsConfirmation true\nbody two\n", 493u32) {
+            .Ok(rp) => assert rp == path,
+            .Err(_) => assert false,
+        }
+        panel.frames[0].form_submit = true
+        let (rt3, outcome2) = dispatch_script_confirm(rt2, mut panel, job_sink, req_sink, home)
+        assert outcome2 == .HeaderChanged { path: path.clone(), revision: rev }
+        assert sd_hud(panel) == sigil_scripts.CHANGED
+        assert panel.depth() == 1u64
+        assert panel.frames[0].script_view.is_none()
+        match jobs.try_recv() {
+            .Ok(_) => assert false,
+            .Err(_) => {}
+        }
+        panel.frames[0].form_submit = true
+        let (rt4, outcome3) = dispatch_script_confirm(rt3, mut panel, job_sink, req_sink, home)
+        assert outcome3 == .Pop
+        assert panel.depth() == 1u64
+        let _rt5: ScriptRuntime = rt4
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move req_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move reqs)
+    }
+}
+
+test "script dispatch closed view still finishes with catalog change and hud" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-dispatch-closedview")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = write_script(dir, "demo", "# @sigil.title T\n# @sigil.mode fullOutput\nbody\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let rt: ScriptRuntime = sd_runtime(script)
+        let .Some(rev) = rt.session.catalog.revision_at(path) else { assert false }
+        let host: sigil_core.launcher.Host = rt.session.host.clone()
+        let panel: Panel = sv_panel()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        let (rt2, outcome) = dispatch_script_activate(rt, mut panel, job_sink, req_sink, home, "${rev}:$path", [])
+        let fid: u64 = panel.frames[0].id
+        assert outcome == .Activated { frame: fid }
+        let _popped: Option<sigil_core.launcher.SearchRequest> = panel.pop_view()
+        assert panel.depth() == 0u64
+        let fresh: ScriptFile = sched_script(path.clone(), "# @sigil.title T\n# @sigil.mode fullOutput\nbody\n", 7u8, 10u64)
+        let done: ScriptJobCompletion = ScriptJobCompletion { host: host, id: 1u64, revision: rev, path: path.clone(), target: .View(fid), result: .Detail { text: .Some("tail\n"), metadata: [], hud: .Some(.Hud("done")) }, change: .Replacement(fresh) }
+        let (rt3, f_outcome) = dispatch_script_apply(rt2, mut panel, .Completed(done), 3000u64)
+        assert f_outcome == .Finished { id: 1u64, catalog_changed: true }
+        assert sd_hud(panel) == "done"
+        let .Some(rev2) = rt3.session.catalog.revision_at(path) else { assert false }
+        assert rev2 != rev
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move req_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move reqs)
+    }
+}
+
+test "script dispatch cancelled sink refuses without frame or job" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.FsSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-dispatch-cancelledsink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = sj_marked_home(root, "home")?
+        let dir: str = std.path.join(home, "scripts")
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = write_script(dir, "demo", "# @sigil.title T\nbody\n", 493u32)?
+        let .Some(script) = read_script(path) else { assert false }
+        let rt: ScriptRuntime = sd_runtime(script)
+        let .Some(rev) = rt.session.catalog.revision_at(path) else { assert false }
+        let panel: Panel = sv_panel()
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        let reqs: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let req_sink: std.sync.Sink<ScriptLaneRequest> = reqs.sink()
+        std.sync.Sink.close(job_sink)
+        let (rt2, outcome) = dispatch_script_activate(rt, mut panel, job_sink, req_sink, home, "${rev}:$path", [])
+        assert outcome == .Refused
+        assert panel.depth() == 0u64
+        assert rt2.active() == false
+        std.sync.Sink.release(move job_sink)
+        std.sync.Sink.release(move req_sink)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move reqs)
+    }
+}

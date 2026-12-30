@@ -1,0 +1,304 @@
+namespace sigil
+
+// Wayland portal session: one candidate at a time over
+// s.bindings.active (authoritative for routing). Old ids route
+// until a grant promotes; Panel.portal is Some only at Wayland boot.
+
+pub struct PortalPending {
+    pub offer: PortalOffer
+    pub edit: Option<ShortcutEdit>
+}
+
+pub struct PortalSession {
+    pub token: Option<u64> = .None
+    pub pending: Option<PortalPending> = .None
+    pub rejected: Option<Vec<ActiveBinding>> = .None
+}
+
+pub enum PortalResult {
+    Idle
+    Installed
+    Saved(Config)
+    SavedWithoutGrant(Config)
+    Failed { key: str, message: str }
+}
+
+priv fn portal_discard(mut sess: PortalSession) needs { PortalHost } {
+    match sess.pending {
+        .Some(p) => {
+            let _done: bool = PortalHost.finish(p.offer.token, false)
+            sess.pending = .None
+        }
+        .None => {}
+    }
+}
+
+pub fn Panel.portal_busy(s: Panel) -> bool {
+    match s.portal {
+        .Some(sess) => sess.pending.is_some(),
+        .None => false
+    }
+}
+
+pub fn Panel.portal_reconcile(mut s: Panel, desired: [DesiredBinding]) -> Result<(), str> needs { PortalHost } {
+    let taken: Option<PortalSession> = std.mem.replace(mut s.portal, .None)
+    let .Some(sess) = taken else {
+        return .Err("Portal session unavailable")
+    }
+    let result: Result<(), str> = portal_reconcile_step(mut s, mut sess, desired)
+    s.portal = .Some(move sess)
+    result
+}
+
+// The edited owner may be absent on either side (clear or first bind).
+priv fn portal_desired_is_base(edit: ShortcutEdit, desired: [DesiredBinding]) -> bool {
+    let source = Shortcut.parse(edit.source)
+    let seen: bool = false
+    for d in desired {
+        if d.owner == edit.owner {
+            if source != .Some(d.shortcut) { return false }
+            seen = true
+        } else if !edit.desired.contains(d) {
+            return false
+        }
+    }
+    let before: u64 = if seen { 1u64 } else { 0u64 }
+    let after: u64 = if desired_contains(edit.desired.view_of(), edit.owner) { 1u64 } else { 0u64 }
+    seen == source.is_some() && desired.len() + after == edit.desired.len() + before
+}
+
+priv fn portal_reconcile_step(mut s: Panel, mut sess: PortalSession, desired: [DesiredBinding]) -> Result<(), str> needs { PortalHost } {
+    // Compare before pruning: pruning first would make a native
+    // set with extra grabs look installed and never be replaced.
+    let native_matches: bool = matches_set(s.bindings.active.view_of(), desired)
+    let kept: Vec<ActiveBinding> = []
+    for a in s.bindings.active.view_of() {
+        if desired_contains(desired, a.owner) {
+            kept.push(ActiveBinding { owner: a.owner.clone(), shortcut: a.shortcut, id: a.id })
+        }
+    }
+    s.bindings.active = kept
+    match sess.pending {
+        .Some(p) => {
+            if matches_set(p.offer.bindings.view_of(), desired) {
+                return .Ok(())
+            }
+            match p.edit {
+                .Some(e) => {
+                    if portal_desired_is_base(e, desired) {
+                        return .Ok(())
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if native_matches {
+        portal_discard(mut sess)
+        return .Ok(())
+    }
+    portal_discard(mut sess)
+    match sess.rejected {
+        .Some(rej) => {
+            if matches_set(rej.view_of(), desired) {
+                return .Ok(())
+            }
+        }
+        .None => {}
+    }
+    match Bindings.portal_offer(mut s.bindings, desired) {
+        .Ok(offer) => {
+            sess.pending = .Some(PortalPending { offer: offer, edit: .None })
+            .Ok(())
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn Panel.portal_edit(mut s: Panel, file: sigil_store.ConfigFile, key: str, spec: str) -> Result<Option<Config>, str> needs { PortalHost, std.sys.Fs, std.os.Libc } {
+    let taken: Option<PortalSession> = std.mem.replace(mut s.portal, .None)
+    let .Some(sess) = taken else {
+        return .Err("Portal session unavailable")
+    }
+    let result: Result<Option<Config>, str> = portal_edit_step(mut s, mut sess, file, key, spec)
+    s.portal = .Some(move sess)
+    result
+}
+
+// Commit now and drop any candidate; the caller adjusts routing.
+priv fn portal_commit_now(mut sess: PortalSession, file: sigil_store.ConfigFile, edit: ShortcutEdit) -> Result<Config, str> needs { PortalHost, std.sys.Fs, std.os.Libc } {
+    match commit_shortcut(file, edit) {
+        .Ok(cfg) => {
+            portal_discard(mut sess)
+            .Ok(cfg)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn portal_edit_step(mut s: Panel, mut sess: PortalSession, file: sigil_store.ConfigFile, key: str, spec: str) -> Result<Option<Config>, str> needs { PortalHost, std.sys.Fs, std.os.Libc } {
+    match sess.pending {
+        .Some(p) => {
+            if p.edit.is_some() {
+                return .Err("A shortcut change is already waiting")
+            }
+        }
+        .None => {}
+    }
+    let edit: ShortcutEdit = match plan_shortcut(file, key, spec) {
+        .Ok(e) => e
+        .Err(e) => return .Err(e)
+    }
+    if edit.disabled || (sess.token.is_some() && matches_set(s.bindings.active.view_of(), edit.desired.view_of())) {
+        return match portal_commit_now(mut sess, file, edit) {
+            .Ok(cfg) => {
+                if edit.disabled {
+                    s.bindings.active = s.bindings.active.filter { a => a.owner != edit.owner }
+                }
+                .Ok(.Some(cfg))
+            }
+            .Err(e) => .Err(e)
+        }
+    }
+    portal_discard(mut sess)
+    match Bindings.portal_offer(mut s.bindings, edit.desired.view_of()) {
+        .Ok(offer) => {
+            sess.pending = .Some(PortalPending { offer: offer, edit: .Some(edit) })
+            .Ok(.None)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn Panel.portal_cancel_edit(mut s: Panel) needs { PortalHost } {
+    let taken: Option<PortalSession> = std.mem.replace(mut s.portal, .None)
+    let .Some(sess) = taken else {
+        return
+    }
+    match sess.pending {
+        .Some(p) => {
+            if p.edit.is_some() {
+                portal_discard(mut sess)
+            }
+        }
+        .None => {}
+    }
+    s.portal = .Some(move sess)
+}
+
+pub fn Panel.portal_poll(mut s: Panel, file: Option<sigil_store.ConfigFile>) -> PortalResult needs { PortalHost, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let taken: Option<PortalSession> = std.mem.replace(mut s.portal, .None)
+    let .Some(sess) = taken else {
+        return .Idle
+    }
+    let result: PortalResult = portal_poll_step(mut s, mut sess, file)
+    s.portal = .Some(move sess)
+    result
+}
+
+priv fn portal_pending_key(sess: PortalSession) -> str {
+    match sess.pending {
+        .Some(p) => match p.edit {
+            .Some(e) => e.key.clone(),
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn portal_poll_step(mut s: Panel, mut sess: PortalSession, file: Option<sigil_store.ConfigFile>) -> PortalResult needs { PortalHost, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    // Live token first, even with a candidate pending: a lost
+    // session clears routing now; the candidate is retained.
+    match sess.token {
+        .Some(live) => match PortalHost.poll(live) {
+            .Refused(message) => {
+                sess.token = .None
+                sess.rejected = .None
+                s.bindings.active = []
+                return .Failed { key: portal_pending_key(sess), message: message }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    let taken_pending: Option<PortalPending> = std.mem.replace(mut sess.pending, .None)
+    match move taken_pending {
+        .Some(p) => {
+            let PortalPending { offer, edit } = move p
+            let token: u64 = offer.token
+            let polled: PortalStatus = PortalHost.poll(token)
+            return match polled {
+                .Pending => {
+                    sess.pending = .Some(PortalPending { offer: offer, edit: edit })
+                    .Idle
+                }
+                .Refused(message) => {
+                    let _done: bool = PortalHost.finish(token, false)
+                    match move edit {
+                        .Some(e) => .Failed { key: e.key, message: message },
+                        .None => {
+                            sess.rejected = .Some(offer.bindings)
+                            .Failed { key: "", message: message }
+                        }
+                    }
+                }
+                .Granted => portal_grant(mut s, mut sess, file, move offer, edit),
+            }
+        }
+        .None => {}
+    }
+    .Idle
+}
+
+// Promote a granted candidate; on refusal the bindings come back
+// so the caller can suppress re-offering the same failed set.
+priv fn portal_try_promote(mut s: Panel, mut sess: PortalSession, move offer: PortalOffer) -> Result<(), Vec<ActiveBinding>> needs { PortalHost } {
+    let token: u64 = offer.token
+    if !PortalHost.finish(token, true) {
+        return .Err(offer.bindings)
+    }
+    s.bindings.active = offer.bindings
+    sess.token = .Some(token)
+    sess.rejected = .None
+    .Ok(())
+}
+
+priv fn portal_grant(mut s: Panel, mut sess: PortalSession, file: Option<sigil_store.ConfigFile>, move offer: PortalOffer, edit: Option<ShortcutEdit>) -> PortalResult needs { PortalHost, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    match edit {
+        .None => match portal_try_promote(mut s, mut sess, move offer) {
+            .Ok(()) => .Installed,
+            .Err(bindings) => {
+                sess.rejected = .Some(bindings)
+                .Failed { key: "", message: "Portal grant lost before install" }
+            }
+        }
+        .Some(e) => {
+            let key: str = e.key.clone()
+            let gate_ok: bool = match file {
+                .Some(f) => s.preferences.is_some() && session_config_current(f),
+                .None => false
+            }
+            if !gate_ok {
+                let _done: bool = PortalHost.finish(offer.token, false)
+                return .Failed { key: key, message: SHORTCUT_STALE }
+            }
+            let .Some(f) = file else {
+                return .Failed { key: key, message: SHORTCUT_STALE }
+            }
+            match commit_shortcut(f, e) {
+                .Err(message) => {
+                    let _done: bool = PortalHost.finish(offer.token, false)
+                    .Failed { key: key, message: message }
+                }
+                .Ok(cfg) => match portal_try_promote(mut s, mut sess, move offer) {
+                    .Ok(()) => .Saved(cfg),
+                    .Err(bindings) => {
+                        sess.rejected = .Some(bindings)
+                        .SavedWithoutGrant(cfg)
+                    }
+                }
+            }
+        }
+    }
+}

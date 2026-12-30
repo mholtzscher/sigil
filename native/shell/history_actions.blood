@@ -1,0 +1,118 @@
+namespace sigil
+
+// Worker-side typed history commands over one HistorySession.
+// The outer WorkerRequest carries host/frame/generation; this
+// layer only maps action -> result, guarded by the session's
+// exact-host + live-profile check before any read or mutation.
+
+pub enum HistoryAction {
+    Snapshot
+    Toggle
+    Detail(sigil_clipboard.HistoryRef)
+    Copy(sigil_clipboard.HistoryRef)
+    Paste(sigil_clipboard.HistoryRef)
+    Delete(sigil_clipboard.HistoryRef)
+    Clear
+    Message(sigil_clipboard.HistoryRef)
+}
+
+pub enum HistoryResult {
+    Rows(Vec<sigil_clipboard.HistoryRow>)
+    Toggled(bool)
+    Detail { reference: sigil_clipboard.HistoryRef, detail: sigil_core.launcher.Detail }
+    Copy(sigil_core.launcher.Clip)
+    Paste(sigil_core.launcher.Clip)
+    Message(str)
+    Failed(sigil_clipboard.HistoryError)
+}
+
+priv fn snapshot_rows(session: HistorySession) -> Vec<sigil_clipboard.HistoryRow> {
+    match HistorySession.store(session) {
+        .Some(s) => sigil_clipboard.snapshot(sigil_clipboard.HistoryStore.temporary(s), sigil_clipboard.HistoryStore.saved(s))
+        .None => []
+    }
+}
+
+priv fn exact(session: HistorySession, ref: sigil_clipboard.HistoryRef) -> bool {
+    match HistorySession.store(session) {
+        .Some(s) => sigil_clipboard.HistoryStore.entry(s, ref).is_some()
+        .None => false
+    }
+}
+
+priv fn copy_or_paste(mut session: HistorySession, mut reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host, move ref: sigil_clipboard.HistoryRef, now: i64, paste: bool) -> HistoryResult needs { sigil_clipboard.CaptureCodec, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let clip = match HistorySession.store(session) {
+        .Some(s) => match move sigil_clipboard.HistoryStore.full_clip(s, ref) {
+            .Ok(c) => c
+            .Err(e) => return .Failed(e)
+        }
+        .None => return .Failed(.Refused)
+    }
+    match HistorySession.apply(mut session, mut reg, host, .Bump(ref.id, now)) {
+        .Ok(()) => {
+            if paste {
+                .Paste(clip)
+            } else {
+                .Copy(clip)
+            }
+        }
+        .Err(e) => .Failed(e)
+    }
+}
+
+pub fn history_action(mut session: HistorySession, mut reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host, action: HistoryAction, now: i64) -> HistoryResult needs { sigil_clipboard.CaptureCodec, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    match HistorySession.check_live(session, reg, host) {
+        .Ok(()) => {}
+        .Err(e) => return .Failed(e)
+    }
+    match action {
+        .Snapshot => {
+            match HistorySession.apply(mut session, mut reg, host, .Prune(now)) {
+                .Ok(()) => .Rows(snapshot_rows(session))
+                .Err(e) => .Failed(e)
+            }
+        }
+        .Toggle => {
+            let target = !HistorySession.incognito(session)
+            match HistorySession.apply(mut session, mut reg, host, .Toggle(target)) {
+                .Ok(()) => .Toggled(HistorySession.incognito(session))
+                .Err(e) => .Failed(e)
+            }
+        }
+        .Detail(ref) => {
+            match HistorySession.store(session) {
+                .Some(s) => match move sigil_clipboard.HistoryStore.detail(s, ref) {
+                    .Ok(d) => .Detail { reference: ref.clone(), detail: d }
+                    .Err(e) => .Failed(e)
+                }
+                .None => .Failed(.Refused)
+            }
+        }
+        .Copy(ref) => copy_or_paste(mut session, mut reg, host, ref.clone(), now, false),
+        .Paste(ref) => copy_or_paste(mut session, mut reg, host, ref.clone(), now, true),
+        .Delete(ref) => {
+            if !exact(session, ref) {
+                return .Failed(.Sql)
+            }
+            match HistorySession.apply(mut session, mut reg, host, .Delete(ref.id.clone())) {
+                .Ok(()) => .Rows(snapshot_rows(session))
+                .Err(e) => .Failed(e)
+            }
+        }
+        .Clear => {
+            match HistorySession.apply(mut session, mut reg, host, .Clear) {
+                .Ok(()) => .Rows(snapshot_rows(session))
+                .Err(e) => .Failed(e)
+            }
+        }
+        .Message(ref) => {
+            match HistorySession.store(session) {
+                .Some(s) => match move sigil_clipboard.HistoryStore.message_text(s, ref) {
+                    .Ok(t) => .Message(t)
+                    .Err(e) => .Failed(e)
+                }
+                .None => .Failed(.Refused)
+            }
+        }
+    }
+}

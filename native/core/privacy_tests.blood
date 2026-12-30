@@ -1,0 +1,111 @@
+namespace sigil_core.launcher
+
+priv fn hit_with(plugin: str, key: str, run: Run) -> Hit {
+    Hit.new(Item.new_with(
+        ItemRef.new(plugin, key),
+        "Title",
+        Action.new("Open", run),
+    ))
+}
+
+priv fn sensitive_hit() -> Hit {
+    Hit.new(Item {
+        id: ItemRef.new("passwords", "main")
+        title: "Bank Login"
+        sensitive: .Some("Password")
+        icon: .File("secret.png")
+        actions: Actions.new(Action.new("Copy", .Effect(.Hud("copied"))))
+    })
+}
+
+priv fn repeated(n: u64) -> str {
+    let s = ""
+    for i in 0..n {
+        s.push("a")
+    }
+    s
+}
+
+test "ordinary root activation forwards the query verbatim" {
+    let hit = hit_with("emoji", "smile", .Effect(.Hud("hi")))
+    assert recording(hit, .Effect(.Hud("hi")), .Some("  FiLeS "), false) == .Affinity("  FiLeS ")
+}
+
+test "short empty and long queries forward verbatim for the frecency layer" {
+    let hit = hit_with("emoji", "smile", .Effect(.Hud("hi")))
+    assert recording(hit, .Effect(.Hud("hi")), .Some(""), false) == .Affinity("")
+    assert recording(hit, .Effect(.Hud("hi")), .Some("a"), false) == .Affinity("a")
+    assert recording(hit, .Effect(.Hud("hi")), .Some(repeated(33u64)), false) == .Affinity(repeated(33u64))
+}
+
+test "stack-open signal, streamer and suggested degrade without leaking query" {
+    let hit = hit_with("emoji", "smile", .Effect(.Hud("hi")))
+    assert recording(hit, .Effect(.Hud("hi")), .None, false) == .Skip
+    assert recording(hit, .Effect(.Hud("hi")), .Some("files"), true) == .Global
+    let suggested = Hit {
+        item: Item.new_with(
+            ItemRef.new("emoji", "smile"),
+            "Smile",
+            Action.new("Copy", .Effect(.Hud("hi"))),
+        )
+        stratum: .Suggested
+    }
+    assert recording(suggested, .Effect(.Hud("hi")), .Some("files"), false) == .Global
+}
+
+test "sensitive hits record nothing" {
+    assert recording(sensitive_hit(), .Effect(.Hud("copied")), .Some("bank"), false) == .Skip
+    assert recording(sensitive_hit(), .Effect(.Hud("copied")), .Some("bank"), true) == .Skip
+}
+
+test "calendar identity records nothing for any chosen action" {
+    let effect_hit = hit_with("calendar", "meet", .Effect(.OpenUrl("https://example.invalid")))
+    assert recording(effect_hit, .Effect(.OpenUrl("https://example.invalid")), .Some("meet"), false) == .Skip
+    let plugin_hit = hit_with("calendar", "meet", .Plugin("dest"))
+    assert recording(plugin_hit, .Plugin("other"), .Some("meet"), false) == .Skip
+}
+
+test "sigil reserved payloads record nothing but its other actions do" {
+    assert recording(hit_with("sigil", "quit", .Plugin("\0sigil/quit")), .Plugin("\0sigil/quit"), .Some("quit"), false) == .Skip
+    assert recording(hit_with("sigil", "update", .Plugin("\0sigil/update/check")), .Plugin("\0sigil/update/check"), .Some("upd"), false) == .Skip
+    assert recording(hit_with("sigil", "update", .Plugin("\0sigil/update/restart")), .Plugin("\0sigil/update/restart"), .Some("upd"), false) == .Skip
+    assert recording(hit_with("sigil", "login", .Plugin("\0sigil/login")), .Plugin("\0sigil/login"), .Some("log"), false) == .Skip
+    assert recording(hit_with("sigil", "custom", .Plugin("hello")), .Plugin("hello"), .Some("files"), false) == .Affinity("files")
+    assert recording(hit_with("other", "quit", .Plugin("\0sigil/quit")), .Plugin("\0sigil/quit"), .Some("files"), false) == .Affinity("files")
+    assert recording(hit_with("sigil", "streamer", .Effect(.ToggleStreamerMode)), .Effect(.ToggleStreamerMode), .Some("streamer"), false) == .Affinity("streamer")
+    assert recording(hit_with("sigil", "streamer", .Effect(.ToggleStreamerMode)), .Effect(.ToggleStreamerMode), .Some("streamer"), true) == .Global
+}
+
+test "chosen secondary action decides reserved exclusion not primary" {
+    let item = Item.new_with(
+        ItemRef.new("sigil", "quit"),
+        "Title",
+        Action.new("Open", .Effect(.Hud("hi"))),
+    )
+    item.actions.add(Action.new("Quit", .Plugin("\0sigil/quit")))
+    let hit = Hit.new(item)
+    assert recording(hit, .Plugin("\0sigil/quit"), .Some("quit"), false) == .Skip
+    assert recording(hit, .Effect(.Hud("hi")), .Some("files"), false) == .Affinity("files")
+}
+
+test "shell config errors record nothing only under the shell plugin" {
+    assert recording(hit_with("shell", "config/0", .Effect(.Hud("err"))), .Effect(.Hud("err")), .Some("cfg"), false) == .Skip
+    assert recording(hit_with("shell", "quit", .Effect(.Hud("hi"))), .Effect(.Hud("hi")), .Some("files"), false) == .Affinity("files")
+    assert recording(hit_with("other", "config/0", .Effect(.Hud("hi"))), .Effect(.Hud("hi")), .Some("files"), false) == .Affinity("files")
+}
+
+test "streamer masks sensitive title and icon only" {
+    let hit = sensitive_hit()
+    assert display_title(hit.item, false) == "Bank Login"
+    assert display_title(hit.item, true) == "Password ••••••"
+    assert display_icon(hit.item, false) == .File("secret.png")
+    assert display_icon(hit.item, true) == .Symbol("private")
+    let plain = Item.new("/a.app", "A")
+    assert display_title(plain, true) == "A"
+    assert display_icon(plain, true) == .App("/a.app")
+}
+
+test "sensitive hud shows masked text only under streamer mode" {
+    assert display_sensitive_hud("Copied Password", "Copied •••", false) == "Copied Password"
+    assert display_sensitive_hud("Copied Password", "Copied •••", true) == "Copied •••"
+}

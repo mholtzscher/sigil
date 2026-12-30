@@ -1,0 +1,305 @@
+namespace sigil_aws
+
+// Fake-transport step tests: a preset sigil_https.Transport records
+// each request and replies synthetically, and the clock is the
+// literal `now` passed to each step. No network, sleeps, or real
+// credentials; every step must make at most one provider call.
+
+@derive(Eq)
+priv struct SySeen {
+    pub calls: u64 = 0
+    pub method: u32 = 0
+    pub url: Vec<u8> = []
+    pub payload: Vec<u8> = []
+    pub code: i32 = 0
+    pub status: u32 = 200
+    pub reply_body: Vec<u8> = []
+}
+
+priv fn sy_copy_bytes(xs: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv layer FakeSyTransport(move box: std.sync.Shared<std.sync.Mutex<SySeen>>): sigil_https.Transport {
+    fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> sigil_https.Raw {
+        std.sync.Shared.with_mutex<SySeen, sigil_https.Raw>(box, |mut s: SySeen| {
+            s.calls += 1
+            s.method = method
+            s.url = sy_copy_bytes(url)
+            s.payload = sy_copy_bytes(payload)
+            sigil_https.Raw { code: s.code, status: s.status, rate: 0, body: s.reply_body.clone() }
+        })
+    }
+}
+
+priv fn sy_box() -> std.sync.Shared<std.sync.Mutex<SySeen>> {
+    std.sync.Shared.new_mutex<SySeen>(SySeen { calls: 0 })
+}
+
+priv fn sy_set(box: std.sync.Shared<std.sync.Mutex<SySeen>>, code: i32, status: u32, body: str) {
+    std.sync.Shared.with_mutex<SySeen, ()>(box, |mut s: SySeen| {
+        s.code = code
+        s.status = status
+        s.reply_body = std.bytes.of_str(body)
+    })
+}
+
+priv fn sy_calls(box: std.sync.Shared<std.sync.Mutex<SySeen>>) -> u64 {
+    std.sync.Shared.with_mutex<SySeen, u64>(box, |mut s: SySeen| s.calls)
+}
+
+priv fn sy_url(box: std.sync.Shared<std.sync.Mutex<SySeen>>) -> str {
+    let seen = std.sync.Shared.with_mutex<SySeen, SySeen>(box, |mut s: SySeen| s.clone())
+    match try std.text.from_utf8_slice(seen.url.view_of()) {
+        .Ok(text) => text
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv const SY_UA: str = "sigil-sync-test/0"
+
+priv fn sy_portal() -> PortalConfig {
+    PortalConfig { start_url: "https://example.awsapps.com/start", r#region: "us-east-1", default_console_region: .None }
+}
+
+priv fn sy_begin() -> Sync {
+    Sync.begin(7u64, sy_portal(), SY_UA, std.crypto.SipKey.from_bytes([7u8; 16]))
+}
+
+priv fn sy_expect_continue(move out: Step, delay: u64) -> Option<SyncPhase> {
+    match move out {
+        .Continue { phase, delay_secs } => {
+            assert delay_secs == delay
+            phase.clone()
+        }
+        _ => {
+            assert false
+            .None
+        }
+    }
+}
+
+priv fn sy_expect_failed(out: Step, want: Error) {
+    match out {
+        .Failed(error) => assert error == want
+        _ => assert false
+    }
+}
+
+priv fn sy_expect_done(move out: Step) -> Catalog {
+    match move out {
+        .Done(catalog) => catalog
+        _ => {
+            assert false
+            Catalog { version: 1u32, start_url: "", r#region: "", synced_at_unix: 0i64, environments: [] }
+        }
+    }
+}
+
+priv fn sy_register_reply(box: std.sync.Shared<std.sync.Mutex<SySeen>>) {
+    sy_set(box, 0, 200, "{\"clientId\":\"cid\",\"clientSecret\":\"sec\"}")
+}
+
+priv fn sy_device_reply(box: std.sync.Shared<std.sync.Mutex<SySeen>>, expires: u64, interval: u64) {
+    sy_set(box, 0, 200, "{\"deviceCode\":\"dcode\",\"userCode\":\"CODE1\",\"verificationUri\":\"https://example.org/v\",\"verificationUriComplete\":\"https://example.org/v?c=CODE1\",\"expiresIn\":$expires,\"interval\":$interval}")
+}
+
+// Register then authorize; returns the state poised at the first poll
+// plus the authorize step outcome (the browser-open transition).
+priv fn sy_to_poll(box: std.sync.Shared<std.sync.Mutex<SySeen>>, expires: u64, interval: u64) -> (Sync, Step) needs { sigil_https.Transport, std.sys.Clock } {
+    sy_register_reply(box)
+    let s0 = sy_begin()
+    let (s1, _) = s0.step()
+    sy_device_reply(box, expires, interval)
+    s1.step()
+}
+
+priv fn sy_to_accounts(box: std.sync.Shared<std.sync.Mutex<SySeen>>) -> Sync needs { sigil_https.Transport, std.sys.Clock } {
+    let (s1, _) = sy_to_poll(box, 600u64, 2u64)
+    sy_set(box, 0, 200, "{\"accessToken\":\"tok-1\"}")
+    let (s2, _) = s1.step()
+    s2
+}
+
+test "happy path steps one call at a time to a built catalog" {
+    let box = sy_box()
+    let layer_box = box.share()
+    provide { FakeSyTransport(move layer_box), std.sys.Clock.Test } {
+        let s0 = sy_begin()
+        assert s0.id() == 7u64
+        sy_register_reply(box)
+        let (s1, o1) = s0.step()
+        assert sy_expect_continue(move o1, 0u64) == .None
+        assert sy_calls(box) == 1u64
+        sy_device_reply(box, 600u64, 2u64)
+        let (s2, o2) = s1.step()
+        let phase2 = sy_expect_continue(move o2, 2u64)
+        match phase2 {
+            .Some(.WaitingForBrowser(progress)) => {
+                assert progress.user_code == "CODE1"
+                assert progress.verification_uri_complete == "https://example.org/v?c=CODE1"
+                assert progress.expires_at_unix == 600i64
+            }
+            _ => assert false
+        }
+        assert sy_calls(box) == 2u64
+        sy_set(box, 0, 400, "{\"error\":\"authorization_pending\"}")
+        std.sys.Clock.Test.advance(std.time.seconds(2i64))
+        let (s3, o3) = s2.step()
+        assert sy_expect_continue(move o3, 2u64) == .None
+        assert sy_calls(box) == 3u64
+        sy_set(box, 0, 400, "{\"error\":\"slow_down\"}")
+        std.sys.Clock.Test.advance(std.time.seconds(2i64))
+        let (s4, o4) = s3.step()
+        assert sy_expect_continue(move o4, 7u64) == .None
+        assert sy_calls(box) == 4u64
+        sy_set(box, 0, 200, "{\"accessToken\":\"tok-1\"}")
+        std.sys.Clock.Test.advance(std.time.seconds(7i64))
+        let (s5, o5) = s4.step()
+        assert sy_expect_continue(move o5, 0u64) == .Some(.Fetching)
+        assert sy_calls(box) == 5u64
+        sy_set(box, 0, 200, "{\"accountList\":[{\"accountId\":\"111\",\"accountName\":\"Prod\",\"emailAddress\":\"\"},{\"accountId\":\"222\",\"accountName\":\"Dev\",\"emailAddress\":\"\"}],\"nextToken\":\"t1\"}")
+        let (s6, o6) = s5.step()
+        assert sy_expect_continue(move o6, 0u64) == .None
+        assert sy_calls(box) == 6u64
+        sy_set(box, 0, 200, "{\"accountList\":[{\"accountId\":\"111\",\"accountName\":\"Prod\",\"emailAddress\":\"\"},{\"accountId\":\"333\",\"accountName\":\"Stage\",\"emailAddress\":\"\"}]}")
+        let (s7, o7) = s6.step()
+        assert sy_expect_continue(move o7, 0u64) == .None
+        assert sy_calls(box) == 7u64
+        sy_set(box, 0, 200, "{\"roleList\":[{\"roleName\":\"Admin\"},{\"roleName\":\"ReadOnly\"},{\"roleName\":\"Admin\"}]}")
+        let (s8, o8) = s7.step()
+        assert sy_expect_continue(move o8, 0u64) == .None
+        assert sy_url(box).contains("account_id=111")
+        assert sy_calls(box) == 8u64
+        sy_set(box, 0, 200, "{\"roleList\":[{\"roleName\":\"PowerUser\"}]}")
+        let (s9, o9) = s8.step()
+        assert sy_expect_continue(move o9, 0u64) == .None
+        assert sy_url(box).contains("account_id=222")
+        assert sy_calls(box) == 9u64
+        sy_set(box, 0, 200, "{\"roleList\":[]}")
+        std.sys.Clock.Test.advance(std.time.seconds(9i64))
+        let (s10, o10) = s9.step()
+        let catalog = sy_expect_done(move o10)
+        assert sy_calls(box) == 10u64
+        assert sy_url(box).contains("account_id=333")
+        assert catalog.version == 1u32
+        assert catalog.start_url == "https://example.awsapps.com/start"
+        assert catalog.r#region == "us-east-1"
+        assert catalog.synced_at_unix == 20i64
+        assert catalog.environments == [
+            Environment { account_id: "222", account_name: "Dev", email_address: "", role_name: "PowerUser", multi_role: false }
+            Environment { account_id: "111", account_name: "Prod", email_address: "", role_name: "Admin", multi_role: true }
+            Environment { account_id: "111", account_name: "Prod", email_address: "", role_name: "ReadOnly", multi_role: true }
+        ]
+        let (_, o11) = s10.step()
+        sy_expect_failed(o11, .Decode)
+        assert sy_calls(box) == 10u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "expiry caps ttl clamps interval and checks the deadline exactly" {
+    let box = sy_box()
+    let layer_box = box.share()
+    provide { FakeSyTransport(move layer_box), std.sys.Clock.Test } {
+        let (sz, oz) = sy_to_poll(box, 0u64, 2u64)
+        sy_expect_failed(oz, .ExpiredToken)
+        assert sy_calls(box) == 2u64
+        let (s1, _) = sy_to_poll(box, 30u64, 10u64)
+        sy_set(box, 0, 200, "{\"accessToken\":\"tok-1\"}")
+        std.sys.Clock.Test.advance(std.time.seconds(30i64))
+        let (_, od) = s1.step()
+        sy_expect_failed(od, .ExpiredToken)
+        assert sy_calls(box) == 4u64
+        std.sys.Clock.Test.reset()
+        let (s2, _) = sy_to_poll(box, 30u64, 10u64)
+        sy_set(box, 0, 400, "{\"error\":\"authorization_pending\"}")
+        std.sys.Clock.Test.advance(std.time.seconds(24i64))
+        let (_, or) = s2.step()
+        sy_expect_failed(or, .ExpiredToken)
+        assert sy_calls(box) == 7u64
+        std.sys.Clock.Test.reset()
+        let (_, oc) = sy_to_poll(box, 10000u64, 0u64)
+        let clamp_phase = sy_expect_continue(move oc, 1u64)
+        match clamp_phase {
+            .Some(.WaitingForBrowser(progress)) => assert progress.expires_at_unix == 600i64
+            _ => assert false
+        }
+        std.sys.Clock.Test.reset()
+        let (_, oc2) = sy_to_poll(box, 10000u64, 9999u64)
+        let _ = sy_expect_continue(move oc2, 600u64)
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "paging retries 429 twice with backoff then fails" {
+    let box = sy_box()
+    let layer_box = box.share()
+    provide { FakeSyTransport(move layer_box), std.sys.Clock.Test } {
+        let s1 = sy_to_accounts(box)
+        sy_set(box, 0, 429, "{}")
+        let (s2, o1) = s1.step()
+        assert sy_expect_continue(move o1, 1u64) == .None
+        sy_set(box, 0, 429, "{}")
+        let (s3, o2) = s2.step()
+        assert sy_expect_continue(move o2, 1u64) == .None
+        sy_set(box, 0, 200, "{\"accountList\":[{\"accountId\":\"111\",\"accountName\":\"Prod\",\"emailAddress\":\"\"}]}")
+        let (s4, o3) = s3.step()
+        assert sy_expect_continue(move o3, 0u64) == .None
+        sy_set(box, 0, 200, "{\"roleList\":[{\"roleName\":\"Admin\"}]}")
+        let (_, o4) = s4.step()
+        let catalog = sy_expect_done(move o4)
+        assert catalog.environments.len() == 1u64
+        let t1 = sy_to_accounts(box)
+        sy_set(box, 0, 429, "{}")
+        let (t2, _) = t1.step()
+        sy_set(box, 0, 429, "{}")
+        let (t3, _) = t2.step()
+        sy_set(box, 0, 429, "{}")
+        let (_, ot) = t3.step()
+        sy_expect_failed(ot, .RateLimited)
+        let (p1, _) = sy_to_poll(box, 600u64, 2u64)
+        sy_set(box, 0, 429, "{}")
+        let (_, op) = p1.step()
+        sy_expect_failed(op, .RateLimited)
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "repeated page token and the 50 page limit fail decode" {
+    let box = sy_box()
+    let layer_box = box.share()
+    provide { FakeSyTransport(move layer_box), std.sys.Clock.Test } {
+        let s1 = sy_to_accounts(box)
+        sy_set(box, 0, 200, "{\"accountList\":[],\"nextToken\":\"t1\"}")
+        let (s2, o1) = s1.step()
+        assert sy_expect_continue(move o1, 0u64) == .None
+        sy_set(box, 0, 200, "{\"accountList\":[],\"nextToken\":\"t1\"}")
+        let (_, o2) = s2.step()
+        sy_expect_failed(o2, .Decode)
+        assert sy_calls(box) == 5u64
+        let acc = sy_to_accounts(box)
+        let last = sy_drive_account_pages(mut acc, box)
+        sy_expect_failed(last, .Decode)
+        assert sy_calls(box) == 5u64 + 3u64 + 50u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+priv fn sy_drive_account_pages(mut s: Sync, box: std.sync.Shared<std.sync.Mutex<SySeen>>) -> Step needs { sigil_https.Transport, std.sys.Clock } {
+    let last: Step = .Failed(.Decode)
+    for i in 0..50u64 {
+        sy_set(box, 0, 200, "{\"accountList\":[],\"nextToken\":\"tok$i\"}")
+        let (s2, o) = s.step()
+        s = s2
+        last = o
+    }
+    last
+}

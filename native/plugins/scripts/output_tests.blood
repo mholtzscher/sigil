@@ -1,0 +1,166 @@
+namespace sigil_scripts
+
+// Synthetic tests for output state and run-result text: every
+// chunk and status is built here, so nothing runs a script,
+// reads a file, or touches a clock.
+
+priv fn raw(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+test "tail keeps chunk order, dirty state, and split utf8 bytes" {
+    let t: Tail = Tail.new()
+    assert t.snapshot() == .None
+    assert t.append(raw("he"), 0u64)
+    assert t.append([195u8], 1u64) == false
+    // Half of "é" (0xC3 0xA9) is lossy replacement text now, but
+    // the byte stays buffered for the next snapshot.
+    assert t.snapshot() == .Some("he�")
+    assert t.snapshot() == .None
+    assert t.append([169u8], 2u64) == false
+    assert t.snapshot() == .Some("heé")
+    assert t.append(raw("!\nbye"), 3u64) == false
+    assert t.snapshot() == .Some("heé!\nbye")
+}
+
+test "tail wakes first, then only every 50 ms" {
+    let t: Tail = Tail.new()
+    assert t.append(raw("a"), 0u64)
+    assert t.append(raw("b"), 49999999u64) == false
+    assert t.append(raw("c"), 50000000u64)
+    assert t.append(raw("d"), 99999999u64) == false
+    assert t.append(raw("e"), 100000000u64)
+    assert t.snapshot() == .Some("abcde")
+    assert t.snapshot() == .None
+}
+
+test "tail snapshot is dirty for an empty first chunk, like rust" {
+    let t: Tail = Tail.new()
+    assert t.append([], 0u64)
+    assert t.snapshot() == .Some("")
+    assert t.snapshot() == .None
+}
+
+test "tail keeps the last 256 kib across the cap and utf8 split" {
+    let t: Tail = Tail.new()
+    let head: Vec<u8> = Vec.filled(262143u64, 97u8)
+    assert t.append(head, 0u64)
+    assert t.append([195u8], 1u64) == false
+    let .Some(first) = t.snapshot() else { assert false }
+    // 262143 retained bytes, with the lone 0xC3 shown as 3-byte U+FFFD.
+    assert first.len() == 262146u64
+    assert first.byte(262143u64) == 239u8
+    assert first.ends_with("�")
+    // The second byte completes "é" and pushes the oldest 'a' out.
+    assert t.append([169u8], 2u64) == false
+    let .Some(second) = t.snapshot() else { assert false }
+    assert second.starts_with("…truncated\n")
+    assert second.len() == 262157u64
+    assert second.byte(13u64) == 97u8
+    assert second.ends_with("é")
+    // One oversized first chunk on a fresh tail keeps only its
+    // last 256 KiB, still wakes, and carries the marker.
+    let fresh: Tail = Tail.new()
+    let big: Vec<u8> = Vec.filled(262146u64, 98u8)
+    assert fresh.append(big, 3u64)
+    let .Some(third) = fresh.snapshot() else { assert false }
+    assert third.starts_with("…truncated\n")
+    assert third.len() == 262157u64
+    assert third.byte(13u64) == 98u8
+    assert third.byte(262156u64) == 98u8
+}
+
+test "hud shows the last nonempty unicode-trimmed line, masked" {
+    let got: Option<sigil_core.launcher.Effect> = hud_effect(.Ok(0i32), raw("first\n hello world \n\n"))
+    match got {
+        .Some(.SensitiveHud { text, masked }) => {
+            assert text == "hello world"
+            assert masked == "Script finished"
+        }
+        _ => assert false
+    }
+    // Nbsp/em-space padding trims like Rust, and CR goes with it.
+    let padded: Option<sigil_core.launcher.Effect> = hud_effect(.Ok(0i32), raw("\n second line \r\n"))
+    match padded {
+        .Some(.SensitiveHud { text, masked }) => {
+            assert text == "second line"
+            assert masked == "Script finished"
+        }
+        _ => assert false
+    }
+    assert hud_effect(.Ok(0i32), raw("")) == .None
+    assert hud_effect(.Ok(0i32), raw("  \n\t\n")) == .None
+    assert hud_effect(.Ok(0i32), raw("  \n")) == .None
+}
+
+test "hud masks nonzero exits and wraps errors per rust failure" {
+    let failed: Option<sigil_core.launcher.Effect> = hud_effect(.Ok(3i32), raw("stdout line\n"))
+    match failed {
+        .Some(.SensitiveHud { text, masked }) => {
+            assert text == "Script failed: 3"
+            assert masked == "Script failed (3)"
+        }
+        _ => assert false
+    }
+    let negative: Option<sigil_core.launcher.Effect> = hud_effect(.Ok(-1i32), raw(""))
+    match negative {
+        .Some(.SensitiveHud { text, masked }) => {
+            assert text == "Script failed: -1"
+            assert masked == "Script failed (-1)"
+        }
+        _ => assert false
+    }
+    assert hud_effect(.Err("boom"), raw("ignored\n")) == .Some(.Hud("Script failed: boom"))
+    assert hud_effect(.Err(CHANGED.clone()), raw("ignored\n")) == .Some(.Hud(CHANGED.clone()))
+    assert hud_effect(.Err("Working directory not found: /nope"), raw("")) == .Some(.Hud("Working directory not found: /nope"))
+    assert hud_effect(.Err("Working directory not found:/nope"), raw("")) == .Some(.Hud("Script failed: Working directory not found:/nope"))
+    assert failure(.Ok(0i32)) == .None
+    assert failure(.Ok(7i32)) == .Some("Script failed: 7")
+    assert failure(.Err("boom")) == .Some("Script failed: boom")
+}
+
+test "inline subtitle is the failure text or the trim-ended first line" {
+    assert inline_subtitle(.Ok(0i32), raw("  keep leading  \t\n")) == "  keep leading"
+    assert inline_subtitle(.Ok(0i32), raw("line  \n")) == "line"
+    assert inline_subtitle(.Ok(0i32), raw("")) == ""
+    assert inline_subtitle(.Ok(2i32), raw("x\n")) == "Script failed: 2"
+    assert inline_subtitle(.Err(CHANGED.clone()), raw("x\n")) == CHANGED.clone()
+    assert inline_subtitle(.Err("Working directory not found: /nope"), raw("x\n")) == "Working directory not found: /nope"
+    assert inline_subtitle(.Err("boom"), raw("x\n")) == "Script failed: boom"
+}
+
+test "inline line collects to the first newline and stops at the cap" {
+    let l: InlineLine = InlineLine.new()
+    l.append(raw("ab"))
+    l.append(raw("c\nignored after newline"))
+    l.append(raw("more"))
+    assert inline_subtitle(.Ok(0i32), l.view_of()) == "abc"
+    let capped: InlineLine = InlineLine.new()
+    capped.append(Vec.filled(8192u64, 97u8))
+    capped.append(raw("\n"))
+    assert capped.view_of().len() == 8192u64
+    let past: InlineLine = InlineLine.new()
+    past.append(Vec.filled(8193u64, 98u8))
+    past.append(raw("c\n"))
+    assert past.view_of().len() == 8193u64
+    assert inline_subtitle(.Ok(0i32), past.view_of()).len() == 8193u64
+}
+
+test "finished metadata carries the exact exit code and duration text" {
+    assert finished_metadata(.Ok(0i32), 1999999u64) == [
+        sigil_core.launcher.Metadata.new("Exit code", "0")
+        sigil_core.launcher.Metadata.new("Duration", "1 ms")
+    ]
+    assert finished_metadata(.Ok(3i32), 50000000u64) == [
+        sigil_core.launcher.Metadata.new("Exit code", "3")
+        sigil_core.launcher.Metadata.new("Duration", "50 ms")
+    ]
+    assert finished_metadata(.Err("boom"), 0u64) == [
+        sigil_core.launcher.Metadata.new("Exit code", "boom")
+        sigil_core.launcher.Metadata.new("Duration", "0 ms")
+    ]
+    assert finished_metadata(.Err(CHANGED.clone()), 123456789u64) == [
+        sigil_core.launcher.Metadata.new("Exit code", CHANGED.clone())
+        sigil_core.launcher.Metadata.new("Duration", "123 ms")
+    ]
+}

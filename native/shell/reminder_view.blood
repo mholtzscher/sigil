@@ -1,0 +1,185 @@
+namespace sigil
+
+// Reminder popup card (Rune shell/src/popup.rs card(), 424x120):
+// borrowed Reminders card_view + MeetingIcons cache + Panel theme,
+// stock ui only. The caller supplies the local clock/meridiem strings
+// and owns icon loading, popup lifecycle and applying the emitted
+// Msg.Reminder actions; presses carry opaque keys only, never a URL
+// or event data. Busy disables Dismiss/Join/tiles (no handler bound);
+// pagers stay position-enabled exactly as Rune, and the Reminders
+// lifecycle refuses paging while busy.
+
+priv fn reminder_short_label(link: sigil_calendar.MeetingLink) -> str {
+    let base: str = match link.service {
+        .GoogleMeet => "Meet"
+        .SlackHuddle => "Slack"
+        .Teams => "Teams"
+        .Zoom => "Zoom"
+    }
+    match link.ordinal {
+        .Some(n) => "$base $n"
+        .None => base
+    }
+}
+
+priv fn reminder_press_style(fill: ui.Color, hover: ui.Color, radius: f32, border_c: ui.Color, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(fill), hover_bg: .Some(hover), pressed_bg: .Some(hover), border_w: 1.0, border: .Some(border_c), radius: radius })
+}
+
+priv fn reminder_icon(s: Panel, service: sigil_calendar.Service, size: f32, key: str, mut v: ui.View<Msg>) {
+    match s.reminder_icons.get(service) {
+        .Some(id) => v.image(key, ui.Size { w: size, h: size }, id)
+        .None => v.rect(key, ui.Box { w: .Fixed(size), h: .Fixed(size) })
+    }
+}
+
+// Chevron as two filled canvas triangles (notch at centre), in the
+// 16pt box Rune's 24-view chevron icons occupy.
+priv fn reminder_chevron(right: bool, color: ui.Color, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let key: str = if right { "chevron-right" } else { "chevron-left" }
+    v.canvas_static_styled(key, ui.Size { w: 16.0, h: 16.0 }, st) { mut c =>
+        let x0: f32 = c.bounds.x
+        let y0: f32 = c.bounds.y
+        if right {
+            c.tri_solid(ui.canvas.Pt.new(x0 + 5.0, y0), ui.canvas.Pt.new(x0 + 11.0, y0 + 8.0), ui.canvas.Pt.new(x0 + 8.0, y0 + 8.0), color, 0u32)
+            c.tri_solid(ui.canvas.Pt.new(x0 + 11.0, y0 + 8.0), ui.canvas.Pt.new(x0 + 5.0, y0 + 16.0), ui.canvas.Pt.new(x0 + 8.0, y0 + 8.0), color, 0u32)
+        } else {
+            c.tri_solid(ui.canvas.Pt.new(x0 + 11.0, y0), ui.canvas.Pt.new(x0 + 5.0, y0 + 8.0), ui.canvas.Pt.new(x0 + 8.0, y0 + 8.0), color, 0u32)
+            c.tri_solid(ui.canvas.Pt.new(x0 + 5.0, y0 + 8.0), ui.canvas.Pt.new(x0 + 11.0, y0 + 16.0), ui.canvas.Pt.new(x0 + 8.0, y0 + 8.0), color, 0u32)
+        }
+    }
+}
+
+priv fn reminder_pager(key: str, right: bool, enabled: bool, target: u64, card_key: str, fill: ui.Color, fg: ui.Color, radius: f32, border_c: ui.Color, mut v: ui.View<Msg>) {
+    let st = reminder_press_style(fill, fill, radius, border_c, mut v)
+    v.col(key, ui.Box { style: st, w: .Fixed(24.0), h: .Fixed(54.0), align: .Center, justify: .Center }) { mut v =>
+        if enabled {
+            v.on_click(Msg.Reminder(.Page { key: card_key.clone(), target: target }))
+        }
+        reminder_chevron(right, fg, mut v)
+    }
+}
+
+priv fn draw_reminder(s: Panel, clock: str, meridiem: str, mut v: ui.View<Msg>) {
+    let .Some(card) = s.reminders.card_view() else { return }
+    let theme: Theme = s.theme.theme()
+    let c = theme.colors
+    let busy: bool = card.phase == .Busy
+    let failed: bool = card.phase == .Failed
+    let total: u64 = card.links.len()
+    let pages: u64 = if total == 0u64 { 0u64 } else { (total + 2u64) / 3u64 }
+    let last_page: u64 = pages.saturating_sub(1u64)
+    let page: u64 = if card.page <= last_page { card.page } else { last_page }
+    let paged: bool = pages > 1u64
+    let start: u64 = page * 3u64
+    let end: u64 = if start + 3u64 <= total { start + 3u64 } else { total }
+    let visible: u64 = end - start
+    let soft: ui.Color = theme_rgb(if busy { c.popover_selection } else { c.popover })
+    let hover_c: ui.Color = theme_rgb(c.text_selection)
+    let foreground: ui.Color = theme_rgb(if busy { c.selected_muted } else { c.text_strong })
+    let border_c: ui.Color = theme_rgb(c.border)
+    let tile_fill: ui.Color = soft
+    let tile_hover: ui.Color = if busy { soft } else { hover_c }
+    let content_w: f32 = v.vp().w - 114.0 - 1.0 - 15.0 - 14.0
+    let title_font: ui.Font = ui.Font.sized(19.0, ui.FACE_SEMIBOLD)
+    let service_font: ui.Font = ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+    let tile_font: ui.Font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    let card_st = v.style(ui.Style { bg: .Some(theme_rgb(c.surface)), border_w: 1.0, border: .Some(ui.Color.from_rgb(c.accent, 0.55)), radius: theme.window_radius })
+    let clock_st = v.style(ui.Style.plain().with_color(theme_rgb(c.accent_text)).with_font(ui.Font.sized(34.0, ui.FACE_SEMIBOLD)))
+    let ampm_st = v.style(ui.Style.plain().with_color(theme_rgb(c.accent_text)).with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)))
+    let page_st = v.style(ui.Style.plain().with_color(theme_rgb(c.text_muted)).with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)))
+    let failed_st = v.style(ui.Style.plain().with_color(theme_rgb(c.error)).with_font(ui.Font.sized(11.5, ui.FACE_SEMIBOLD)))
+    let divider_st = v.style(ui.Style { bg: .Some(theme_rgb(c.divider)) })
+    let title_st = v.style(ui.Style.plain().with_color(theme_rgb(c.text_strong)).with_font(title_font))
+    let dismiss_st = reminder_press_style(soft, tile_hover, theme.row_radius, border_c, mut v)
+    let dismiss_fg_st = v.style(ui.Style.plain().with_color(foreground).with_font(ui.Font.sized(13.5, ui.FACE_MEDIUM)))
+    let single_st = v.style(ui.Style { bg: .Some(theme_rgb(c.popover)), border_w: 1.0, border: .Some(border_c), radius: theme.row_radius })
+    let service_st = v.style(ui.Style.plain().with_color(theme_rgb(c.text_strong)).with_font(service_font))
+    let join_fill: ui.Color = if busy { soft } else { theme_rgb(c.accent) }
+    let join_st = reminder_press_style(join_fill, join_fill, theme.row_radius, border_c, mut v)
+    let join_fg_st = v.style(ui.Style.plain().with_color(if busy { foreground } else { theme_rgb(c.on_accent) }).with_font(ui.Font.sized(13.5, ui.FACE_SEMIBOLD)))
+    let tile_st = reminder_press_style(tile_fill, tile_hover, theme.row_radius, border_c, mut v)
+    let tile_fg_st = v.style(ui.Style.plain().with_color(foreground).with_font(tile_font))
+    let time_pad_top: f32 = if failed && paged { 6.0 } else { 20.0 }
+    v.row("reminder-card", ui.Box { style: card_st, w: .Fill, h: .Fill }) { mut v =>
+        v.col("reminder-time", ui.Box { w: .Fixed(114.0), h: .Fill, gap: 2.0, align: .Center, pad: ui.Insets { left: 0.0, top: time_pad_top, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.text("reminder-clock", clock, clock_st)
+            v.text("reminder-ampm", meridiem, ampm_st)
+            if paged {
+                v.text("reminder-page", "${page + 1u64} / $pages", page_st)
+            }
+            if failed {
+                v.text("reminder-failed", "Couldn't open", failed_st)
+                v.label_styled("meeting", failed_st)
+            }
+        }
+        v.col("reminder-divider", ui.Box { w: .Fixed(1.0), h: .Fill, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+            v.rect("divider-line", ui.Box { style: divider_st, w: .Fixed(1.0), h: .Fill })
+        }
+        v.rect("reminder-spacer", ui.Box { w: .Fixed(15.0), h: .Fill })
+        v.col("reminder-content", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets { left: 0.0, top: 14.0, right: 14.0, bottom: 14.0 } }) { mut v =>
+            v.row("reminder-header", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+                let shown_title: str = fit_row_text(card.title.clone(), std.num.max(content_w - 88.0, 0.0), title_font, mut v)
+                v.text_box("reminder-title", shown_title, .Fill, .Fixed(32.0), title_st)
+                v.col("reminder-dismiss", ui.Box { style: dismiss_st, w: .Fixed(80.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
+                    if !busy {
+                        v.on_click(Msg.Reminder(.Dismiss(card.key.clone())))
+                    }
+                    v.label_styled("Dismiss", dismiss_fg_st)
+                }
+            }
+            if total == 1u64 {
+                let link = card.links[0u64]
+                v.col("reminder-single-wrap", ui.Box { w: .Fill, h: .Fixed(54.0), pad: ui.Insets { left: 0.0, top: 5.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("reminder-single", ui.Box { style: single_st, w: .Fill, h: .Fixed(49.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                    reminder_icon(s, link.service, 23.0, "icon", mut v)
+                    let shown_label: str = fit_row_text(link.label(), std.num.max(content_w - 165.0, 0.0), service_font, mut v)
+                    v.text_box("reminder-service", shown_label, .Fill, .Fixed(49.0), service_st)
+                    v.col("reminder-join", ui.Box { style: join_st, w: .Fixed(90.0), h: .Fixed(33.0), align: .Center, justify: .Center }) { mut v =>
+                        if !busy {
+                            v.on_click(Msg.Reminder(.Join { key: card.key.clone(), choice: link.key.clone() }))
+                        }
+                        if busy {
+                            v.label_styled("Opening\u{2026}", join_fg_st)
+                        } else {
+                            v.label_styled("Join", join_fg_st)
+                        }
+                    }
+                }
+                }
+            } else {
+                let tile_w: f32 = if paged { 69.0 } else { (280.0 - (visible.to_f32() - 1.0) * 8.0) / visible.to_f32() }
+                v.row("reminder-links", ui.Box { w: .Fill, h: .Fixed(54.0), gap: if paged { 6.0 } else { 8.0 }, align: .Center }) { mut v =>
+                    if paged {
+                        let prev_on: bool = page > 0u64
+                        let prev_fill: ui.Color = theme_rgb(if prev_on { c.popover_selection } else { c.popover })
+                        let prev_fg: ui.Color = theme_rgb(if prev_on { c.on_selection } else { c.text_muted })
+                        reminder_pager("reminder-prev-page", false, prev_on, page.saturating_sub(1u64), card.key.clone(), prev_fill, prev_fg, theme.row_radius, border_c, mut v)
+                    }
+                    for gi in start..end {
+                        let link = card.links[gi]
+                        v.col("reminder-join-${gi}", ui.Box { style: tile_st, w: .Fixed(tile_w), h: .Fixed(54.0), gap: 5.0, align: .Center, justify: .Center }) { mut v =>
+                            if !busy {
+                                v.on_click(Msg.Reminder(.Join { key: card.key.clone(), choice: link.key.clone() }))
+                            }
+                            reminder_icon(s, link.service, 21.0, "icon", mut v)
+                            let shown: str = fit_row_text(reminder_short_label(link), std.num.max(tile_w - 16.0, 0.0), tile_font, mut v)
+                            v.label_styled(shown, tile_fg_st)
+                        }
+                    }
+                    if paged && visible < 3u64 {
+                        v.rect("reminder-links-spacer", ui.Box { w: .Fill, h: .Fixed(54.0) })
+                    }
+                    if paged {
+                        let next_on: bool = page + 1u64 < pages
+                        let next_target: u64 = if page + 1u64 <= last_page { page + 1u64 } else { last_page }
+                        let next_fill: ui.Color = theme_rgb(if next_on { c.popover_selection } else { c.popover })
+                        let next_fg: ui.Color = theme_rgb(if next_on { c.on_selection } else { c.text_muted })
+                        reminder_pager("reminder-next-page", true, next_on, next_target, card.key.clone(), next_fill, next_fg, theme.row_radius, border_c, mut v)
+                    }
+                }
+            }
+        }
+    }
+}

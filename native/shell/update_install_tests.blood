@@ -1,0 +1,441 @@
+namespace sigil
+
+// install_update tests over marked TempDir homes and SystemFs:
+// synthetic trees only, fake Process layer for self_path/plutil
+// (no real process runs except the guarded macOS ditto/exchange
+// test), real file mutations confined to the temp roots.
+
+priv struct UiSeen {
+    pub program: str = ""
+    pub args: Vec<str> = []
+    pub stdout: str = ""
+    pub code: u8 = 0u8
+    pub self_path: str = ""
+}
+
+priv layer UiFakeProcess(move box: std.sync.Shared<std.sync.Mutex<UiSeen>>): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let script: (str, u8) = std.sync.Shared.with_mutex<UiSeen, (str, u8)>(box, |mut s: UiSeen| {
+            s.program = cmd.program.clone()
+            s.args = cmd.args.clone()
+            (s.stdout.clone(), s.code)
+        })
+        let stdout: str = script.0
+        for a in cmd.args.view_of() {
+            if a == "CFBundleIdentifier" {
+                stdout = "com.mholtzscher.sigil\n"
+            } else if a == "CFBundleExecutable" {
+                stdout = "sigil\n"
+            } else if a == "CFBundleShortVersionString" {
+                stdout = "9.9.9\n"
+            }
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: script.1 }, stdout: stdout, stderr: "" }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        let p: str = std.sync.Shared.with_mutex<UiSeen, str>(box, |mut s: UiSeen| s.self_path.clone())
+        if p.is_empty() {
+            fail std.sys.io(std.sys.IoKind.NotFound, "")
+        }
+        p
+    }
+
+    fn pid() -> u32 {
+        1
+    }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() {
+        ()
+    }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+priv fn ui_box() -> (std.sync.Shared<std.sync.Mutex<UiSeen>>, std.sync.Shared<std.sync.Mutex<UiSeen>>) {
+    let box: std.sync.Shared<std.sync.Mutex<UiSeen>> = std.sync.Shared.new_mutex<UiSeen>(UiSeen {})
+    let layer_box: std.sync.Shared<std.sync.Mutex<UiSeen>> = box.share()
+    (move box, move layer_box)
+}
+
+priv fn ui_set(box: std.sync.Shared<std.sync.Mutex<UiSeen>>, stdout: str, code: u8, self_path: str) {
+    std.sync.Shared.with_mutex<UiSeen, ()>(box, |mut s: UiSeen| {
+        s.stdout = stdout.clone()
+        s.code = code
+        s.self_path = self_path.clone()
+        s.program = ""
+        s.args = []
+    })
+}
+
+priv fn ui_write(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.path.parent(path) {
+        .Ok(parent) => std.sys.Fs.make_dir_all(parent)?,
+        .Err(_) => {}
+    }
+    std.sys.write_text(path, text)?
+}
+
+priv fn ui_chmod(path: str, mode: u32) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let r: Result<(), std.sys.IoError> = try std.sys.set_file_mode(fd, mode)
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+priv fn ui_receipt(root: str) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(dir) = profile_dir() else { return }
+    let text: str = "{\"schema\":1,\"method\":\"script\",\"root\":\"$root\"}\n"
+    ui_write(std.path.join(dir, "install.json"), text)?
+}
+
+priv fn ui_linux_tree(home: str, root_name: str, version: str, payload: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root: str = std.path.join(home, root_name)
+    let dir: str = std.path.join(std.path.join(root, "versions"), version)
+    let exe: str = std.path.join(dir, "sigil")
+    ui_write(exe.clone(), payload)?
+    std.sys.Fs.symlink(dir.clone(), std.path.join(root, "current"))?
+    (root, exe)
+}
+
+priv fn ui_current_exe(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve(std.path.join(std.path.join(root, "current"), "sigil"))?
+}
+
+test "linux install switches current, returns canonical root, prunes unprotected" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-update-install-linux")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let (root, exe_old) = ui_linux_tree(home, "install-root", "0.2.0", "old")?
+        let older: str = std.path.join(std.path.join(std.path.join(root, "versions"), "0.1.0"), "sigil")
+        ui_write(older.clone(), "older")?
+        ui_receipt(root.clone())?
+        let owner: str = std.path.join(home, "owner")
+        ui_write(owner.clone(), "x")?
+        let staged: str = std.path.join(home, "staged-bin")
+        ui_write(staged.clone(), "new-payload")?
+        ui_chmod(staged.clone(), 493u32)?
+        let (box, layer_box) = ui_box()
+        defer std.sync.Shared.release_mutex(move box)
+        ui_set(box, "", 0u8, exe_old.clone())
+        provide { UiFakeProcess(move layer_box) } {
+            let canon: str = std.sys.Fs.resolve(root.clone())?
+            let got: Result<str, str> = install_linux(canon.clone(), staged.clone(), "0.3.0", owner.clone())
+            assert got == .Ok(canon.clone())
+            assert ui_current_exe(root.clone())? == std.path.join(std.path.join(canon.clone(), "versions/0.3.0"), "sigil")
+            assert std.sys.Fs.read_text(ui_current_exe(root.clone())?)? == "new-payload"
+            assert std.sys.Fs.exists(std.path.join(std.path.join(root.clone(), "versions/0.2.0"), "sigil"))? == true
+            assert std.sys.Fs.exists(std.path.join(std.path.join(root.clone(), "versions/0.1.0"), "sigil"))? == false
+        }
+    }
+}
+
+test "linux install failures preserve current and install nothing" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-update-install-preserve")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let (root, exe_old) = ui_linux_tree(home, "install-root", "0.2.0", "old")?
+        ui_receipt(root.clone())?
+        let owner: str = std.path.join(home, "owner")
+        ui_write(owner.clone(), "x")?
+        let canon: str = std.sys.Fs.resolve(root.clone())?
+        let before: str = ui_current_exe(root.clone())?
+        // Missing staged payload.
+        let (box, layer_box) = ui_box()
+        defer std.sync.Shared.release_mutex(move box)
+        ui_set(box, "", 0u8, exe_old.clone())
+        provide { UiFakeProcess(move layer_box) } {
+            let got: Result<str, str> = install_linux(canon.clone(), std.path.join(home, "missing"), "0.3.0", owner.clone())
+            assert got.is_err()
+            assert ui_current_exe(root.clone())? == before
+            assert std.sys.Fs.exists(std.path.join(std.path.join(root.clone(), "versions/0.3.0"), "sigil"))? == false
+        }
+        // Recheck failure: self_path points at another tree.
+        let (_root2, exe_other) = ui_linux_tree(home, "other-root", "0.2.0", "other")?
+        let staged: str = std.path.join(home, "staged-bin")
+        ui_write(staged.clone(), "new-payload")?
+        ui_chmod(staged.clone(), 493u32)?
+        let (box2, layer_box2) = ui_box()
+        defer std.sync.Shared.release_mutex(move box2)
+        ui_set(box2, "", 0u8, exe_other.clone())
+        provide { UiFakeProcess(move layer_box2) } {
+            let got: Result<str, str> = install_linux(canon.clone(), staged.clone(), "0.4.0", owner.clone())
+            assert got.is_err()
+            assert ui_current_exe(root.clone())? == before
+            assert std.sys.Fs.exists(std.path.join(std.path.join(root.clone(), "versions/0.4.0"), "sigil"))? == false
+        }
+    }
+}
+
+test "prune protects new current previous and running dirs" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-update-install-prune")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let root: str = std.path.join(home, "install-root")
+        let names: Vec<str> = ["0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0"]
+        for name in names.view_of() {
+            ui_write(std.path.join(std.path.join(std.path.join(root, "versions"), name), "sigil"), "x")?
+        }
+        ui_write(std.path.join(root.clone(), "versions/not-semver/sigil"), "x")?
+        std.sys.Fs.symlink(std.path.join(std.path.join(root.clone(), "versions"), "0.4.0"), std.path.join(root.clone(), "current"))?
+        let canon: str = std.sys.Fs.resolve(root.clone())?
+        let vdir: str = std.path.join(canon.clone(), "versions")
+        install_prune_versions(canon.clone(), std.path.join(vdir.clone(), "0.5.0"), .Some(std.path.join(vdir.clone(), "0.2.0")), .Some(std.path.join(vdir.clone(), "0.3.0")))
+        assert std.sys.Fs.exists(std.path.join(std.path.join(vdir.clone(), "0.1.0"), "sigil"))? == false
+        assert std.sys.Fs.exists(std.path.join(std.path.join(vdir.clone(), "0.2.0"), "sigil"))? == true
+        assert std.sys.Fs.exists(std.path.join(std.path.join(vdir.clone(), "0.3.0"), "sigil"))? == true
+        assert std.sys.Fs.exists(std.path.join(std.path.join(vdir.clone(), "0.4.0"), "sigil"))? == true
+        assert std.sys.Fs.exists(std.path.join(std.path.join(vdir.clone(), "0.5.0"), "sigil"))? == true
+        assert std.sys.Fs.exists(std.path.join(std.path.join(vdir.clone(), "not-semver"), "sigil"))? == true
+    }
+}
+
+test "install_update rejects bad version and bad staged shapes without mutation" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-update-install-validate")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let (root, exe_old) = ui_linux_tree(home, "install-root", "0.2.0", "old")?
+        ui_receipt(root.clone())?
+        let before: str = ui_current_exe(root.clone())?
+        let (box, layer_box) = ui_box()
+        defer std.sync.Shared.release_mutex(move box)
+        ui_set(box, "", 0u8, exe_old.clone())
+        provide { UiFakeProcess(move layer_box) } {
+            assert install_update("latest", exe_old.clone()).is_err()
+            assert install_update("0.3.0", exe_old.clone()).is_err()
+            assert install_update("0.3.0", std.path.join(home, "missing")).is_err()
+            assert ui_current_exe(root.clone())? == before
+        }
+    }
+}
+
+test "macos exchange swaps bundle contents via real ditto" {
+    let exchanged: bool = false
+    if std.os.macos() {
+        provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+            let td = std.r#test.TempDir.with_prefix("sigil-update-install-macos")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let home: str = std.r#test.TempDir.path(td)
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+            let root: str = std.path.join(home, "Sigil.app")
+            ui_write(std.path.join(std.path.join(std.path.join(root.clone(), "Contents"), "MacOS"), "sigil"), "old-bundle")?
+            let staged: str = std.path.join(home, "staged/Sigil.app")
+            ui_write(std.path.join(std.path.join(std.path.join(staged.clone(), "Contents"), "MacOS"), "sigil"), "new-bundle")?
+            let parent: str = std.path.join(home, "apps")
+            std.sys.Fs.make_dir_all(parent.clone())?
+            let installed: str = std.path.join(parent.clone(), "Sigil.app")
+            ui_write(std.path.join(std.path.join(std.path.join(installed.clone(), "Contents"), "MacOS"), "sigil"), "previous")?
+            assert install_macos_exchange(parent.clone(), installed.clone(), staged.clone()) == .Ok(installed.clone())
+            assert std.sys.Fs.read_text(std.path.join(std.path.join(std.path.join(installed.clone(), "Contents"), "MacOS"), "sigil"))? == "new-bundle"
+            exchanged = true
+        }
+    }
+    assert exchanged || !std.os.macos()
+}
+test "linux install rejects symlinked versions dir and preserves current" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-update-install-links")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let (root, exe_old) = ui_linux_tree(home, "install-root", "0.2.0", "old")?
+        ui_receipt(root.clone())?
+        let owner: str = std.path.join(home, "owner")
+        ui_write(owner.clone(), "x")?
+        let canon: str = std.sys.Fs.resolve(root.clone())?
+        // Replace versions/ with a symlink to a real dir elsewhere.
+        let real_versions: str = std.path.join(home, "real-versions")
+        std.sys.Fs.make_dir_all(std.path.join(real_versions.clone(), "0.2.0"))?
+        ui_write(std.path.join(std.path.join(real_versions.clone(), "0.2.0"), "sigil"), "old")?
+        std.sys.Fs.remove_tree(std.path.join(root.clone(), "versions"))?
+        std.sys.Fs.symlink(real_versions.clone(), std.path.join(root.clone(), "versions"))?
+        let before: str = ui_current_exe(root.clone())?
+        let staged: str = std.path.join(home, "staged-bin")
+        ui_write(staged.clone(), "new-payload")?
+        ui_chmod(staged.clone(), 493u32)?
+        let (box, layer_box) = ui_box()
+        defer std.sync.Shared.release_mutex(move box)
+        ui_set(box, "", 0u8, exe_old.clone())
+        provide { UiFakeProcess(move layer_box) } {
+            let got: Result<str, str> = install_linux(canon.clone(), staged.clone(), "0.3.0", owner.clone())
+            assert got.is_err()
+            assert ui_current_exe(root.clone())? == before
+        }
+    }
+}
+
+test "linux install preserves unrelated sentinel temp file in version dir" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-update-install-sentinel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let (root, exe_old) = ui_linux_tree(home, "install-root", "0.2.0", "old")?
+        ui_receipt(root.clone())?
+        let owner: str = std.path.join(home, "owner")
+        ui_write(owner.clone(), "x")?
+        let sentinel: str = std.path.join(std.path.join(root.clone(), "versions/0.3.0"), ".sigil-update-tmp")
+        ui_write(sentinel.clone(), "keep")?
+        let staged: str = std.path.join(home, "staged-bin")
+        ui_write(staged.clone(), "new-payload")?
+        ui_chmod(staged.clone(), 493u32)?
+        let (box, layer_box) = ui_box()
+        defer std.sync.Shared.release_mutex(move box)
+        ui_set(box, "", 0u8, exe_old.clone())
+        provide { UiFakeProcess(move layer_box) } {
+            let canon: str = std.sys.Fs.resolve(root.clone())?
+            let got: Result<str, str> = install_linux(canon.clone(), staged.clone(), "0.3.0", owner.clone())
+            assert got == .Ok(canon.clone())
+            assert std.sys.Fs.read_text(sentinel.clone())? == "keep"
+        }
+    }
+}
+priv fn ui_mac_staged(home: str, unique: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(cache) = profile_cache_dir() else { return "" }
+    let app: str = std.path.join(std.path.join(std.path.join(cache.clone(), "updates"), unique.clone()), "Sigil.app")
+    ui_write(std.path.join(std.path.join(std.path.join(app.clone(), "Contents"), "MacOS"), "sigil"), "exe")?
+    ui_chmod(std.path.join(std.path.join(std.path.join(app.clone(), "Contents"), "MacOS"), "sigil"), 493u32)?
+    ui_write(std.path.join(std.path.join(app.clone(), "Contents"), "Info.plist"), "<plist/>")?
+    app
+}
+
+test "staged canon rejects linked updates unique and leaf components" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-update-install-shape")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let .Some(cache) = profile_cache_dir() else { return }
+        let updates: str = std.path.join(cache.clone(), "updates")
+        let good: str = ui_mac_staged(home, "u-good")?
+        let got: Result<str, str> = install_staged_canon(good.clone(), updates.clone(), "Sigil.app")
+        assert got.is_ok()
+        // Leaf symlink to a real app in another unique dir.
+        let real2: str = ui_mac_staged(home, "u-real")?
+        let linkdir: str = std.path.join(updates.clone(), "u-link")
+        std.sys.Fs.make_dir_all(linkdir.clone())?
+        std.sys.Fs.symlink(real2.clone(), std.path.join(linkdir.clone(), "Sigil.app"))?
+        assert install_staged_canon(std.path.join(linkdir.clone(), "Sigil.app"), updates.clone(), "Sigil.app").is_err()
+        // Unique-dir symlink.
+        let realu: str = std.path.join(updates.clone(), "u-target")
+        std.sys.Fs.make_dir_all(realu.clone())?
+        let app2: str = std.path.join(realu.clone(), "Sigil.app")
+        ui_write(std.path.join(std.path.join(std.path.join(app2.clone(), "Contents"), "MacOS"), "sigil"), "exe")?
+        std.sys.Fs.symlink(realu.clone(), std.path.join(updates.clone(), "u-alias"))?
+        assert install_staged_canon(std.path.join(std.path.join(updates.clone(), "u-alias"), "Sigil.app"), updates.clone(), "Sigil.app").is_err()
+    }
+}
+
+test "payload valid rejects symlink exe on both platforms" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-update-install-payload")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let exe: str = std.path.join(home, "sigil")
+        ui_write(exe.clone(), "x")?
+        ui_chmod(exe.clone(), 493u32)?
+        std.sys.Fs.make_dir_all(std.path.join(home, "linkdir"))?
+        let link: str = std.path.join(std.path.join(home, "linkdir"), "sigil")
+        std.sys.Fs.symlink(exe.clone(), link.clone())?
+        let (box, layer_box) = ui_box()
+        defer std.sync.Shared.release_mutex(move box)
+        ui_set(box, "", 0u8, "")
+        provide { UiFakeProcess(move layer_box) } {
+            assert update_payload_valid(exe.clone(), "9.9.9", "linux-x64") == true
+            assert update_payload_valid(link.clone(), "9.9.9", "linux-x64") == false
+            let app: str = ui_mac_staged(home, "u-payload")?
+            assert update_payload_valid(app.clone(), "9.9.9", "macos-arm64") == true
+            let exe_path: str = std.path.join(std.path.join(std.path.join(app.clone(), "Contents"), "MacOS"), "sigil")
+            let real_exe: str = std.path.join(home, "real-exe")
+            ui_write(real_exe.clone(), "exe")?
+            ui_chmod(real_exe.clone(), 493u32)?
+            std.sys.Fs.remove(exe_path.clone())?
+            std.sys.Fs.symlink(real_exe.clone(), exe_path.clone())?
+            assert update_payload_valid(app.clone(), "9.9.9", "macos-arm64") == false
+            // Nested linked components must also be rejected.
+            let app_macos: str = ui_mac_staged(home, "u-nested-macos")?
+            let ext_macos: str = std.path.join(home, "ext-mac/MacOS")
+            ui_write(std.path.join(ext_macos.clone(), "sigil"), "exe")?
+            ui_chmod(std.path.join(ext_macos.clone(), "sigil"), 493u32)?
+            std.sys.Fs.remove_tree(std.path.join(std.path.join(app_macos.clone(), "Contents"), "MacOS"))?
+            std.sys.Fs.symlink(ext_macos.clone(), std.path.join(std.path.join(app_macos.clone(), "Contents"), "MacOS"))?
+            assert update_payload_valid(app_macos.clone(), "9.9.9", "macos-arm64") == false
+            let app_contents: str = ui_mac_staged(home, "u-nested-contents")?
+            let ext_contents: str = std.path.join(home, "ext-contents")
+            ui_write(std.path.join(std.path.join(ext_contents.clone(), "MacOS"), "sigil"), "exe")?
+            ui_chmod(std.path.join(std.path.join(ext_contents.clone(), "MacOS"), "sigil"), 493u32)?
+            ui_write(std.path.join(ext_contents.clone(), "Info.plist"), "<plist/>")?
+            std.sys.Fs.remove_tree(std.path.join(app_contents.clone(), "Contents"))?
+            std.sys.Fs.symlink(ext_contents.clone(), std.path.join(app_contents.clone(), "Contents"))?
+            assert update_payload_valid(app_contents.clone(), "9.9.9", "macos-arm64") == false
+            let app_plist: str = ui_mac_staged(home, "u-nested-plist")?
+            let real_plist: str = std.path.join(home, "real-info.plist")
+            ui_write(real_plist.clone(), "<plist/>")?
+            let plist_path: str = std.path.join(std.path.join(app_plist.clone(), "Contents"), "Info.plist")
+            std.sys.Fs.remove(plist_path.clone())?
+            std.sys.Fs.symlink(real_plist.clone(), plist_path.clone())?
+            assert update_payload_valid(app_plist.clone(), "9.9.9", "macos-arm64") == false
+        }
+    }
+}
+
+test "install temp dir is exclusive 0700 and never reuses existing paths" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-update-tempdir")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        let parent: str = std.path.join(home, "parent")
+        std.sys.Fs.make_dir_all(parent.clone())?
+        let pid: i32 = (std.os.current_pid() & 2147483647u32).to_i32()
+        let first: str = std.os.temp_name(parent, "label", pid, 0u64)
+        ui_write(std.path.join(first.clone(), "sentinel"), "keep")?
+        let .Some(created) = install_temp_dir(parent, "label") else { assert false; return }
+        assert created != first
+        assert std.sys.Fs.read_text(std.path.join(first.clone(), "sentinel"))? == "keep"
+        let st = std.sys.Fs.lstat(created)?
+        assert st.kind is std.sys.FileKind.Dir
+        assert st.mode & 511u16 == 448u16
+        let victim: str = std.path.join(home, "victim")
+        ui_write(std.path.join(victim.clone(), "sentinel"), "keep2")?
+        let linked: str = std.os.temp_name(parent, "label", pid, 2u64)
+        std.sys.Fs.symlink(victim.clone(), linked.clone())?
+        let .Some(created2) = install_temp_dir(parent, "label") else { assert false; return }
+        assert created2 != linked
+        assert std.sys.Fs.read_text(std.path.join(victim.clone(), "sentinel"))? == "keep2"
+        let st2 = std.sys.Fs.lstat(created2)?
+        assert st2.kind is std.sys.FileKind.Dir
+        assert install_temp_dir(parent, "../evil").is_none()
+        assert install_temp_dir(parent, "a/b").is_none()
+        assert install_temp_dir(parent, "").is_none()
+        assert install_temp_dir(parent, "..").is_none()
+    }
+}

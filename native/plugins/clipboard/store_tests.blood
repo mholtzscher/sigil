@@ -1,0 +1,292 @@
+namespace sigil_clipboard
+
+// Synthetic store tests through HistoryStore with a fake CaptureCodec
+// layer: hash is a content digest fake, decode returns fixed info
+// whose hash derives from the PNG length. TempDir only.
+
+priv layer StFake: CaptureCodec {
+    fn hash(bytes: [u8]) -> Option<str> {
+        let h = 0u64
+        for b in bytes {
+            h = (h * 31u64 + b.to_u64()) % 1000000007u64
+        }
+        .Some("h${h}-${bytes.len()}")
+    }
+    fn decode_png(bytes: [u8]) -> Option<ImageInfo> {
+        let h = repeat("a", 63u64)
+        let d = bytes[0u64] % 16u8
+        h.push_char(std.text.Char(48u32 + d.to_u32() + if d >= 10u8 { 39u32 } else { 0u32 }))
+        .Some(ImageInfo { hash: h, width: 3u32, height: 2u32, thumbnail_png: std.bytes.of_str("THUMB") })
+    }
+}
+
+priv fn st_settings(age_days: u64, max_entries: Option<u64>) -> Settings {
+    Settings { max_age_days: age_days, max_entries: max_entries, ignore_apps: [] }
+}
+
+priv fn st_open(parent: str, sub: str, settings: Settings, now: i64) -> HistoryStore needs { SqliteSys, std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    match HistoryStore.open(parent, sub, settings, now) {
+        .Ok(s) => s
+        .Err(e) => fail e
+    }
+}
+
+priv fn st_apply(mut store: HistoryStore, move job: Job, settings: Settings) -> () needs { CaptureCodec, SqliteSys, std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    match HistoryStore.update(mut store, move job, settings) {
+        .Ok(()) => {}
+        .Err(e) => fail e
+    }
+}
+
+priv fn st_clip(move text: str) -> sigil_core.launcher.Clip {
+    sigil_core.launcher.Clip { text: .Some(text) }
+}
+
+test "saved capture dedups by hash into bump, previews compact, reopen preserves serial" {
+    provide { StFake, SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-store-saved")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let settings = st_settings(30u64, .None)
+        let store = st_open(parent, sub, settings, 1000i64)?
+        defer HistoryStore.close(move store)
+        st_apply(mut store, .Capture(st_clip(repeat("a", 400u64)), 1000i64), settings)?
+        assert HistoryStore.saved(store).len() == 1u64
+        assert HistoryStore.saved(store)[0u64].text_len == 400u64
+        assert HistoryStore.saved(store)[0u64].text_truncated
+        assert HistoryStore.saved(store)[0u64].clip.text == .Some(repeat("a", 320u64))
+        assert HistoryStore.serial(store) == 1i64
+        st_apply(mut store, .Capture(st_clip(repeat("a", 400u64)), 2000i64), settings)?
+        assert HistoryStore.saved(store).len() == 1u64
+        assert HistoryStore.saved(store)[0u64].used == 2000i64
+        assert HistoryStore.serial(store) == 2i64
+        st_apply(mut store, .Capture(st_clip("second"), 1500i64), settings)?
+        assert HistoryStore.saved(store).len() == 2u64
+        assert HistoryStore.saved(store)[0u64].used == 2000i64
+        assert HistoryStore.serial(store) == 3i64
+        let reopened = st_open(parent, sub, settings, 3000i64)?
+        defer HistoryStore.close(move reopened)
+        assert HistoryStore.serial(reopened) == 3i64
+        assert HistoryStore.saved(reopened).len() == 2u64
+        assert HistoryStore.saved(reopened)[0u64].used == 2000i64
+    }
+}
+
+test "incognito captures stay full in memory only, never touch saved duplicates, and toggle off discards" {
+    provide { StFake, SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-store-incognito")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let settings = st_settings(30u64, .None)
+        let store = st_open(parent, sub, settings, 1000i64)?
+        defer HistoryStore.close(move store)
+        st_apply(mut store, .Capture(st_clip("shared-text"), 1000i64), settings)?
+        assert HistoryStore.saved(store).len() == 1u64
+        let saved_used = HistoryStore.saved(store)[0u64].used
+        st_apply(mut store, .Toggle(true), settings)?
+        assert HistoryStore.incognito(store)
+        st_apply(mut store, .Capture(st_clip(repeat("z", 400u64)), 1100i64), settings)?
+        assert HistoryStore.temporary(store).len() == 1u64
+        assert HistoryStore.temporary(store)[0u64].clip.text == .Some(repeat("z", 400u64))
+        assert HistoryStore.temporary(store)[0u64].id == "i3"
+        st_apply(mut store, .Capture(st_clip("shared-text"), 1200i64), settings)?
+        assert HistoryStore.temporary(store).len() == 2u64
+        assert HistoryStore.saved(store).len() == 1u64
+        assert HistoryStore.saved(store)[0u64].used == saved_used
+        st_apply(mut store, .Capture(st_clip(repeat("z", 400u64)), 1300i64), settings)?
+        assert HistoryStore.temporary(store).len() == 2u64
+        assert HistoryStore.temporary(store)[0u64].used == 1300i64
+        st_apply(mut store, .Bump("1", 1400i64), settings)?
+        assert HistoryStore.saved(store)[0u64].used == saved_used
+        st_apply(mut store, .Toggle(false), settings)?
+        assert !HistoryStore.incognito(store)
+        assert HistoryStore.temporary(store).len() == 0u64
+        assert HistoryStore.saved(store).len() == 1u64
+        let reopened = st_open(parent, sub, settings, 2000i64)?
+        defer HistoryStore.close(move reopened)
+        assert !HistoryStore.incognito(reopened)
+        assert HistoryStore.saved(reopened).len() == 1u64
+    }
+}
+
+test "failed toggle-on persistence stays incognito in memory and never saves" {
+    provide { StFake, SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-store-togglefail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let dbpath = std.path.join(sub, "history.sqlite3")
+        let settings = st_settings(30u64, .None)
+        let store = st_open(parent, sub, settings, 1000i64)?
+        defer HistoryStore.close(move store)
+        let db = Conn.open(dbpath)?
+        defer Conn.close(move db)
+        match move Conn.exec_one(db, "CREATE TRIGGER corrupt_settings AFTER UPDATE OF incognito ON settings BEGIN UPDATE settings SET incognito=9; END") {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let toggled: Result<(), HistoryError> = HistoryStore.update(mut store, .Toggle(true), settings)
+        match move toggled {
+            .Ok(()) => assert(false)
+            .Err(_) => {}
+        }
+        assert HistoryStore.incognito(store)
+        st_apply(mut store, .Capture(st_clip("must-not-save"), 1100i64), settings)?
+        assert HistoryStore.temporary(store).len() == 1u64
+        assert HistoryStore.saved(store).len() == 0u64
+    }
+}
+
+test "prune honors inclusive age, zero-unlimited count, and incognito image budget" {
+    provide { StFake, SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-store-prune")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let settings = st_settings(1u64, .Some(0u64))
+        let dbpath = std.path.join(sub, "history.sqlite3")
+        let s0 = st_open(parent, sub, settings, 2000i64)?
+        match HistoryStore.close(move s0) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let dbn = Conn.open(dbpath)?
+        defer Conn.close(move dbn)
+        ld_exec(dbn, "INSERT INTO history(hash,kind,text,html,url,files,image_file,source_app,created_at,last_used_at,sequence,width,height) VALUES('neg-row','text','neg',NULL,NULL,'[]',NULL,NULL,-90000,-90000,77,NULL,NULL)")?
+        let s1 = st_open(parent, sub, settings, 2000i64)?
+        assert HistoryStore.saved(s1).len() == 0u64
+        match HistoryStore.close(move s1) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let store = st_open(parent, sub, settings, 1000i64)?
+        defer HistoryStore.close(move store)
+        st_apply(mut store, .Capture(st_clip("old"), 1000i64), settings)?
+        st_apply(mut store, .Capture(st_clip("newer"), 2000i64), settings)?
+        st_apply(mut store, .Prune(87400i64), settings)?
+        assert HistoryStore.saved(store).len() == 2u64
+        st_apply(mut store, .Prune(87401i64), settings)?
+        assert HistoryStore.saved(store).len() == 1u64
+        assert HistoryStore.saved(store)[0u64].clip.text == .Some("newer")
+        let counted = st_settings(30u64, .Some(2u64))
+        st_apply(mut store, .Capture(st_clip("third"), 3000i64), counted)?
+        st_apply(mut store, .Capture(st_clip("fourth"), 4000i64), counted)?
+        assert HistoryStore.saved(store).len() == 2u64
+        let unlimited = st_settings(30u64, .None)
+        st_apply(mut store, .Toggle(true), unlimited)?
+        for i in 1..7i64 {
+            let img = sigil_core.launcher.Clip { image_png: .Some(Vec.filled(23068672u64, i.to_u8())) }
+            st_apply(mut store, .Capture(img, 5000i64 + i * 100i64), unlimited)?
+        }
+        st_apply(mut store, .Capture(st_clip("temp-text"), 5700i64), unlimited)?
+        assert HistoryStore.temporary(store).len() == 6u64
+        assert HistoryStore.temporary(store)[0u64].clip.text == .Some("temp-text")
+        assert HistoryStore.temporary(store)[5u64].hash == cat2(repeat("a", 63u64), "2")
+    }
+}
+
+test "delete and clear remove saved rows and their image and thumbnail files" {
+    provide { StFake, SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-store-delete")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let images = std.path.join(sub, "images")
+        let thumbs = std.path.join(sub, "thumbnails")
+        let settings = st_settings(30u64, .None)
+        let store = st_open(parent, sub, settings, 1000i64)?
+        defer HistoryStore.close(move store)
+        let img = sigil_core.launcher.Clip { image_png: .Some(std.bytes.of_str("FAKEPNG")) }
+        st_apply(mut store, .Capture(img, 1000i64), settings)?
+        assert HistoryStore.saved(store).len() == 1u64
+        let hash = HistoryStore.saved(store)[0u64].hash.clone()
+        let img_path = std.path.join(images, cat2(hash, ".png"))
+        let thumb_path = std.path.join(thumbs, cat2(hash, ".png"))
+        assert std.sys.Fs.exists(img_path)?
+        assert std.sys.Fs.exists(thumb_path)?
+        st_apply(mut store, .Delete("1"), settings)?
+        assert HistoryStore.saved(store).len() == 0u64
+        assert !std.sys.Fs.exists(img_path)?
+        assert !std.sys.Fs.exists(thumb_path)?
+        st_apply(mut store, .Capture(st_clip("again"), 1100i64), settings)?
+        st_apply(mut store, .Toggle(true), settings)?
+        st_apply(mut store, .Capture(st_clip("temp"), 1200i64), settings)?
+        assert HistoryStore.temporary(store).len() == 1u64
+        st_apply(mut store, .Clear, settings)?
+        assert HistoryStore.saved(store).len() == 0u64
+        assert HistoryStore.temporary(store).len() == 0u64
+        let reopened = st_open(parent, sub, settings, 2000i64)?
+        defer HistoryStore.close(move reopened)
+        assert HistoryStore.saved(reopened).len() == 0u64
+    }
+}
+test "failed disable keeps incognito and temporary items until commit succeeds" {
+    provide { StFake, SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-store-disablefail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let dbpath = std.path.join(sub, "history.sqlite3")
+        let settings = st_settings(30u64, .None)
+        let store = st_open(parent, sub, settings, 1000i64)?
+        defer HistoryStore.close(move store)
+        st_apply(mut store, .Toggle(true), settings)?
+        st_apply(mut store, .Capture(st_clip("temp-one"), 1100i64), settings)?
+        assert HistoryStore.temporary(store).len() == 1u64
+        let db = Conn.open(dbpath)?
+        defer Conn.close(move db)
+        match move Conn.exec_one(db, "CREATE TRIGGER corrupt_settings AFTER UPDATE OF incognito ON settings BEGIN UPDATE settings SET incognito=9; END") {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistoryStore.update(mut store, .Toggle(false), settings) {
+            .Ok(()) => assert(false)
+            .Err(_) => {}
+        }
+        assert HistoryStore.incognito(store)
+        assert HistoryStore.temporary(store).len() == 1u64
+        st_apply(mut store, .Capture(st_clip("temp-two"), 1200i64), settings)?
+        assert HistoryStore.temporary(store).len() == 2u64
+        assert HistoryStore.saved(store).len() == 0u64
+        let db2 = Conn.open(dbpath)?
+        defer Conn.close(move db2)
+        match move Conn.exec_one(db2, "DROP TRIGGER corrupt_settings") {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        st_apply(mut store, .Toggle(false), settings)?
+        assert !HistoryStore.incognito(store)
+        assert HistoryStore.temporary(store).len() == 0u64
+    }
+}
+
+test "serial at i64 max refuses updates before mutation" {
+    provide { StFake, SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-store-serialmax")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let dbpath = std.path.join(sub, "history.sqlite3")
+        let settings = st_settings(30u64, .None)
+        let s0 = st_open(parent, sub, settings, 1000i64)?
+        match HistoryStore.close(move s0) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let db = Conn.open(dbpath)?
+        defer Conn.close(move db)
+        ld_exec(db, "INSERT INTO history(hash,kind,text,html,url,files,image_file,source_app,created_at,last_used_at,sequence,width,height) VALUES('max-row','text','x',NULL,NULL,'[]',NULL,NULL,1000,1000,9223372036854775807,NULL,NULL)")?
+        let store = st_open(parent, sub, settings, 1000i64)?
+        defer HistoryStore.close(move store)
+        assert HistoryStore.serial(store) == 9223372036854775807i64
+        assert HistoryStore.saved(store).len() == 1u64
+        match HistoryStore.update(mut store, .Capture(st_clip("nope"), 2000i64), settings) {
+            .Ok(()) => assert(false)
+            .Err(e) => assert e == .Sql
+        }
+        assert HistoryStore.saved(store).len() == 1u64
+        assert HistoryStore.serial(store) == 9223372036854775807i64
+    }
+}

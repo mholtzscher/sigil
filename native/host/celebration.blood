@@ -1,0 +1,93 @@
+namespace sigil_host
+
+// Stock Blood 0.0.26 cannot run custom WGSL on Linux or register
+// a Metal pipeline from Blood, so the timed celebration shaders
+// run behind this narrow native binding (mac/celebration.m on
+// macOS, linux/celebration.c on Linux). The caller owns frame
+// timing, presentation and fallback policy; this file only owns
+// the opaque native handle and the RGBA8 frame bytes (row-major,
+// straight alpha, width * height * 4 bytes).
+
+/// The native celebration binding, shareable for fork injection:
+/// all mutable state lives natively behind the opaque u64 handle
+/// (0 is never a valid handle), each handle has exactly one
+/// linear FrameRenderer owner, and distinct handles are
+/// independent, so one worker may render while the main thread
+/// opens or closes another renderer. create compiles the WGSL
+/// source (1..65536 bytes) for the frame size and returns a
+/// handle, or 0 on refusal. render writes the RGBA8 frame for
+/// elapsed_ms into out (exactly width * height * 4 bytes) and
+/// returns false on failure. release frees the handle; it is
+/// called only by FrameRenderer.close, never with 0.
+pub shareable extern service CelebrationNative {
+    fn create(source: [u8], width: u64, height: u64) -> u64 = "sigil_fx_create"
+    fn render(handle: u64, elapsed_ms: u64, mut out: [u8]) -> bool = "sigil_fx_render"
+    fn release(handle: u64) = "sigil_fx_release"
+}
+
+priv const FRAME_SOURCE_MAX: u64 = 65536u64
+priv const FRAME_DIM_MAX: u64 = 4096u64
+priv const FRAME_PIXELS_MAX: u64 = 2073600u64
+priv const FRAME_BYTES_PER_PIXEL: u64 = 4u64
+
+/// One compiled celebration renderer. Linear: the private native
+/// handle is released exactly once, by close, and the value must
+/// be consumed by close rather than dropped.
+pub linear struct FrameRenderer {
+    priv handle: u64
+    priv width: u64
+    priv height: u64
+}
+
+// Source 1..65536 bytes, each dimension 1..4096 and at most
+// 2073600 pixels in total. The per-dimension bound runs first,
+// so the pixel product (at most 4096 * 4096) cannot overflow.
+priv fn frame_bounds_ok(source_len: u64, width: u64, height: u64) -> bool {
+    if source_len < 1u64 || source_len > FRAME_SOURCE_MAX {
+        return false
+    }
+    if width < 1u64 || width > FRAME_DIM_MAX {
+        return false
+    }
+    if height < 1u64 || height > FRAME_DIM_MAX {
+        return false
+    }
+    width * height <= FRAME_PIXELS_MAX
+}
+
+/// Compile source for a width x height frame. Returns .None,
+/// without calling the native side, when the source or size is
+/// out of bounds, and .None when the native side refuses (0).
+pub fn FrameRenderer.open(source: [u8], width: u64, height: u64) -> Option<FrameRenderer> needs { CelebrationNative } {
+    if !frame_bounds_ok(source.len(), width, height) {
+        return .None
+    }
+    let handle: u64 = CelebrationNative.create(source, width, height)
+    if handle == 0u64 {
+        return .None
+    }
+    .Some(FrameRenderer { handle: handle, width: width, height: height })
+}
+
+/// Render the RGBA8 straight-alpha frame at elapsed_ms:
+/// width * height * 4 bytes, row-major. .None when the native
+/// side fails; the renderer stays usable either way.
+pub fn FrameRenderer.render(renderer: FrameRenderer, elapsed_ms: u64) -> Option<Vec<u8>> needs { CelebrationNative } {
+    if renderer.handle == 0u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.filled<u8>(renderer.width * renderer.height * FRAME_BYTES_PER_PIXEL, 0u8)
+    if !CelebrationNative.render(renderer.handle, elapsed_ms, mut out) {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Release the native renderer. The one close for this handle;
+/// a handle of 0 (never produced by open) releases nothing.
+pub fn FrameRenderer.close(move renderer: FrameRenderer) needs { CelebrationNative } {
+    let FrameRenderer { handle, width: _, height: _ } = move renderer
+    if handle != 0u64 {
+        CelebrationNative.release(handle)
+    }
+}

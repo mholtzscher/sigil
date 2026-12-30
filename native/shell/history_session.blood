@@ -1,0 +1,233 @@
+namespace sigil
+
+// Worker-owned clipboard session: one optional linear HistoryStore
+// held as a single local by the registry worker loop. The session
+// starts disabled (no store); the worker registers the inert
+// clipboard manifest, then opens the store at the canonical profile
+// clipboard dir, publishes the incognito toggle, and readies the
+// host only after that open succeeds. Every apply re-checks the
+// exact host and the live profile path before delegating.
+//
+// Privacy intent is sticky: `unsaved_private` is set only when the
+// in-memory flag is private but persistence failed (failed enable).
+// It survives reconfigure retries until a toggle finally persists,
+// so captures can never silently save to disk in between.
+
+pub linear struct HistorySession {
+    priv store: Option<sigil_clipboard.HistoryStore>
+    priv host: Option<sigil_core.launcher.Host>
+    priv settings: sigil_clipboard.Settings
+    priv dir: str
+    priv subdir: str
+    priv unsaved_private: bool
+}
+
+pub fn HistorySession.new(move settings: sigil_clipboard.Settings) -> HistorySession {
+    HistorySession { store: .None, host: .None, settings: settings, dir: "", subdir: "", unsaved_private: false }
+}
+
+priv fn toggle_item(incognito: bool, not_saved: bool) -> sigil_core.launcher.Item {
+    let title: str = if incognito { "Turn Clipboard Incognito Off" } else { "Turn Clipboard Incognito On" }
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("clipboard", "incognito"),
+        title,
+        sigil_core.launcher.Action.new(title, .Plugin("toggle-incognito")),
+    )
+    item.icon = .Symbol("clipboard-off")
+    item.keywords = ["clipboard", "incognito", "private"]
+    if not_saved {
+        item.subtitle = .Some("Setting not saved")
+    }
+    item
+}
+
+// Publish the toggle row for the current in-memory state, with the
+// not-saved subtitle while unsaved private intent is sticky.
+// Refuses missing, stale, or wrong hosts (publish is allowed in
+// Starting, before ready, for the exact session host only).
+pub fn HistorySession.publish_toggle(session: HistorySession, mut reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host) -> bool {
+    match session.host {
+        .Some(h) => {
+            if h != host {
+                return false
+            }
+        }
+        .None => return false
+    }
+    if !sigil_core.launcher.Registry.is_active(reg, host) {
+        return false
+    }
+    sigil_core.launcher.Registry.publish(mut reg, host, [toggle_item(HistorySession.incognito(session), session.unsaved_private)])
+}
+
+priv fn profile_subdir() -> Result<(str, str), sigil_clipboard.HistoryError> needs { std.sys.Fs, std.sys.Env } {
+    let dir = match profile_dir() {
+        .Some(d) => d
+        .None => return .Err(.Refused)
+    }
+    if !ensure_profile_dir(dir) {
+        return .Err(.Refused)
+    }
+    .Ok((dir.clone(), std.path.join(dir, "clipboard")))
+}
+
+priv fn profile_live(dir: str, subdir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    match profile_dir() {
+        .Some(d) => {
+            if d != dir {
+                return false
+            }
+        }
+        .None => return false
+    }
+    match sigil_clipboard.canonical_stat(subdir) {
+        .Ok(st) => st.kind == std.sys.FileKind.Dir
+        .Err(_) => false
+    }
+}
+
+// The one exact-host + live-profile guard shared by apply and by
+// upcoming read-only worker requests (detail/full-clip/message).
+pub fn HistorySession.check_live(session: HistorySession, reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host) -> Result<(), sigil_clipboard.HistoryError> needs { std.sys.Fs, std.sys.Env } {
+    match session.host {
+        .Some(h) => {
+            if h != host {
+                return .Err(.Refused)
+            }
+        }
+        .None => return .Err(.Refused)
+    }
+    if !sigil_core.launcher.Registry.is_ready(reg, host) {
+        return .Err(.Refused)
+    }
+    if session.store.is_none() {
+        return .Err(.Refused)
+    }
+    if !profile_live(session.dir, session.subdir) {
+        return .Err(.Refused)
+    }
+    .Ok(())
+}
+
+// An unsaved enable survives plugin replacement, including an interval
+// when the plugin is disabled. Restore it before the host becomes Ready.
+pub fn HistorySession.open(mut session: HistorySession, host: sigil_core.launcher.Host, now: i64) -> Result<(), sigil_clipboard.HistoryError> needs { sigil_clipboard.CaptureCodec, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if session.store.is_some() || sigil_core.launcher.Host.plugin(host) != "clipboard" {
+        return .Err(.Refused)
+    }
+    let (dir, subdir) = match move profile_subdir() {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let store = match move sigil_clipboard.HistoryStore.open(dir, subdir, session.settings, now) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let restored: Result<(), sigil_clipboard.HistoryError> = .Ok(())
+    if session.unsaved_private && !store.incognito() {
+        restored = sigil_clipboard.HistoryStore.update(mut store, .Toggle(true), session.settings)
+    }
+    session.unsaved_private = restored.is_err()
+    session.host = .Some(host.clone())
+    session.dir = dir
+    session.subdir = subdir
+    match move std.mem.replace(mut session.store, .Some(store)) {
+        .None => restored
+        .Some(old) => sigil_clipboard.HistoryStore.close(move old)
+    }
+}
+
+// Stopping the plugin is not a request to turn incognito off. Close
+// the database and discard temporary entries even when the retry fails.
+pub fn HistorySession.disable(mut session: HistorySession) -> Result<(), sigil_clipboard.HistoryError> needs { sigil_clipboard.CaptureCodec, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    session.host = .None
+    match move std.mem.replace(mut session.store, .None) {
+        .None => .Ok(())
+        .Some(store) => {
+            let flushed: Result<(), sigil_clipboard.HistoryError> = .Ok(())
+            if session.unsaved_private {
+                flushed = if profile_live(session.dir, session.subdir) {
+                    sigil_clipboard.HistoryStore.update(mut store, .Toggle(true), session.settings)
+                } else {
+                    .Err(.Refused)
+                }
+                session.unsaved_private = flushed.is_err()
+            }
+            match move sigil_clipboard.HistoryStore.close(move store) {
+                .Ok(()) => flushed
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+}
+
+pub fn HistorySession.reconfigure(mut session: HistorySession, host: sigil_core.launcher.Host, move settings: sigil_clipboard.Settings, now: i64) -> Result<(), sigil_clipboard.HistoryError> needs { sigil_clipboard.CaptureCodec, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    match move session.disable() {
+        .Err(e) => return .Err(e)
+        .Ok(()) => {}
+    }
+    session.settings = settings
+    session.open(host, now)
+}
+
+// Delegate one typed store job for the exact host, guarded by the
+// shared live check. Toggle jobs publish the toggle row after the
+// job (with the not-saved subtitle while sticky or on failure).
+pub fn HistorySession.apply(mut session: HistorySession, mut reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host, move job: sigil_clipboard.Job) -> Result<(), sigil_clipboard.HistoryError> needs { sigil_clipboard.CaptureCodec, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let toggle_on: Option<bool> = match job {
+        .Toggle(on) => .Some(on)
+        _ => .None
+    }
+    match move HistorySession.check_live(session, reg, host) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    let HistorySession { store, host: shost, settings, dir, subdir, unsaved_private } = move session
+    let (new_store, result): (Option<sigil_clipboard.HistoryStore>, Result<(), sigil_clipboard.HistoryError>) = match move store {
+        .Some(s) => {
+            let r = sigil_clipboard.HistoryStore.update(mut s, move job, settings)
+            (.Some(s), r)
+        }
+        .None => (.None, .Err(.Refused))
+    }
+    let bit_after: bool = match toggle_on {
+        .Some(true) => result.is_err(),
+        .Some(false) => {
+            if result.is_ok() {
+                false
+            } else {
+                unsaved_private
+            }
+        }
+        .None => unsaved_private
+    }
+    session = HistorySession { store: new_store, host: shost, settings: settings, dir: dir, subdir: subdir, unsaved_private: bit_after }
+    if toggle_on.is_some() {
+        let not_saved = result.is_err() || bit_after
+        let _published: bool = sigil_core.launcher.Registry.publish(mut reg, host, [toggle_item(HistorySession.incognito(session), not_saved)])
+    }
+    result
+}
+
+pub fn HistorySession.store(session: HistorySession) -> Option<view sigil_clipboard.HistoryStore> from { session } {
+    match session.store {
+        .Some(s) => .Some(s)
+        .None => .None
+    }
+}
+
+pub fn HistorySession.incognito(session: HistorySession) -> bool {
+    match session.store {
+        .Some(s) => sigil_clipboard.HistoryStore.incognito(s),
+        .None => false
+    }
+}
+
+pub fn HistorySession.close(move session: HistorySession) -> Result<(), sigil_clipboard.HistoryError> needs { sigil_clipboard.CaptureCodec, sigil_clipboard.SqliteSys, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let result = session.disable()
+    let HistorySession { store, .. } = move session
+    match move store {
+        .None => result
+        .Some(s) => sigil_clipboard.HistoryStore.close(move s)
+    }
+}

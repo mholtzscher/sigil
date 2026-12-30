@@ -1,0 +1,379 @@
+namespace sigil_calendar
+
+// Meeting-link discovery and title privacy, mirroring
+// plugins/calendar/src/lib.rs `call`, `safe_title`, and the
+// linkify span handling in `select`. Pure text work: no URL is
+// fetched, parsed destinations are returned in canonical form.
+
+priv fn link_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if !(b >= 48u8 && b <= 57u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn link_label(s: str) -> bool {
+    if s.is_empty() || s.starts_with("-") || s.ends_with("-") {
+        return false
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let alnum: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !(alnum || b == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn call_link(raw: str) -> Option<(Service, str)> {
+    if raw.contains("\\") {
+        return .None
+    }
+    let at: u64 = match try raw.find("://") {
+        .Ok(i) => i
+        .Err(_) => return .None
+    }
+    let scheme: str = raw[0u64..at]
+    if !std.text.eq_ignore_ascii_case(scheme, "https") {
+        return .None
+    }
+    let rest: str = raw[at + 3u64..raw.len()]
+    let auth_end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority: str = rest[0u64..auth_end]
+    if authority.is_empty() || authority.contains("@") {
+        return .None
+    }
+    let url: std.url.Url = match try std.url.parse(raw) {
+        .Ok(u) => u
+        .Err(_) => return .None
+    }
+    if url.port.is_some() || !url.userinfo.is_empty() {
+        return .None
+    }
+    let host: str = url.host
+    if host.is_empty() {
+        return .None
+    }
+    let parts: Vec<str> = []
+    if url.path.starts_with("/") {
+        let rest_path: str = url.path[1u64..url.path.len()].clone()
+        for seg in rest_path.split("/") {
+            parts.push(seg.clone())
+        }
+    } else if !url.path.is_empty() {
+        parts.push(url.path.clone())
+    }
+    let service: Option<Service> = call_service(host, parts.view_of())
+    match service {
+        .Some(svc) => .Some((svc, url.text.clone()))
+        .None => .None
+    }
+}
+
+priv fn call_service(host: str, parts: [str]) -> Option<Service> {
+    if host == "app.slack.com" && parts.len() == 3u64 && parts[0u64] == "huddle" && !parts[1u64].is_empty() && !parts[2u64].is_empty() {
+        return .Some(.SlackHuddle)
+    }
+    if parts.len() == 2u64 && parts[0u64] == "huddle" && !parts[1u64].is_empty() && host != "app.slack.com" {
+        match try host.strip_suffix(".slack.com") {
+            .Ok(sub) => {
+                if link_label(sub) {
+                    return .Some(.SlackHuddle)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    if host == "meet.google.com" && parts.len() == 1u64 && parts[0u64].len() == 12u64 {
+        let code: str = parts[0u64]
+        let ok: bool = true
+        for i in 0..12u64 {
+            let b: u8 = code.byte(i)
+            if i == 3u64 || i == 8u64 {
+                if b != 45u8 {
+                    ok = false
+                }
+            } else if !((b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)) {
+                ok = false
+            }
+        }
+        if ok {
+            return .Some(.GoogleMeet)
+        }
+    }
+    if host == "teams.microsoft.com" || host == "teams.live.com" {
+        if parts.len() == 2u64 && parts[0u64] == "meet" && link_digits(parts[1u64]) {
+            return .Some(.Teams)
+        }
+        if parts.len() >= 3u64 && parts[0u64] == "l" && parts[1u64] == "meetup-join" && !parts[2u64].is_empty() {
+            return .Some(.Teams)
+        }
+    }
+    let zoom_host: bool = host == "zoom.us" || match try host.strip_suffix(".zoom.us") {
+        .Ok(sub) => {
+            let all: bool = true
+            for part in sub.split(".") {
+                if !link_label(part) {
+                    all = false
+                }
+            }
+            all
+        }
+        .Err(_) => false
+    }
+    if zoom_host {
+        if parts.len() == 2u64 && (parts[0u64] == "j" || parts[0u64] == "s") && link_digits(parts[1u64]) {
+            return .Some(.Zoom)
+        }
+        if parts.len() == 3u64 && parts[0u64] == "wc" && parts[1u64] == "join" && link_digits(parts[2u64]) {
+            return .Some(.Zoom)
+        }
+        if parts.len() == 2u64 && parts[0u64] == "my" && !parts[1u64].is_empty() {
+            return .Some(.Zoom)
+        }
+    }
+    .None
+}
+
+priv fn link_has_ws(s: str) -> bool {
+    for c in s.chars() {
+        if std.text.is_whitespace(c) {
+            return true
+        }
+    }
+    false
+}
+
+
+
+
+priv fn link_prev_char(text: str, at: u64) -> Option<std.text.Char> {
+    if at == 0u64 {
+        return .None
+    }
+    let boundary: u64 = text.floor_char_boundary(at - 1u64)
+    .Some(std.text.decode_char(text, boundary).c)
+}
+
+priv fn link_span_end(text: str, start: u64) -> u64 {
+    let end: u64 = start
+    while end < text.len() {
+        let d: std.text.Decoded = std.text.decode_char(text, end)
+        if std.text.is_whitespace(d.c) || d.c == std.text.Char(60) || d.c == std.text.Char(34) || d.c == std.text.Char(39) {
+            break
+        }
+        end += d.len
+    }
+    loop {
+        if end <= start {
+            break
+        }
+        let last: u8 = text.byte(end - 1u64)
+        if last == 46u8 || last == 44u8 || last == 59u8 || last == 33u8 || last == 63u8 {
+            end -= 1u64
+            continue
+        }
+        if last == 41u8 || last == 93u8 || last == 125u8 {
+            let open_b: u8 = if last == 41u8 { 40u8 } else if last == 93u8 { 91u8 } else { 123u8 }
+            let opens: u64 = 0u64
+            let closes: u64 = 0u64
+            for i in start..end {
+                let b: u8 = text.byte(i)
+                if b == open_b {
+                    opens += 1u64
+                } else if b == last {
+                    closes += 1u64
+                }
+            }
+            if closes > opens {
+                end -= 1u64
+                continue
+            }
+        }
+        break
+    }
+    end
+}
+
+priv fn link_bounded_end(text: str, start: u64, prev: std.text.Char) -> Option<u64> {
+    let delim: u8 = if prev == std.text.Char(60) {
+        62u8
+    } else {
+        prev.to_u64().to_u8()
+    }
+    let i: u64 = start
+    while i < text.len() {
+        if text.byte(i) == delim {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// Raw candidate spans in discovery order, applying the explicit
+// <…>/quote boundary precedence of Rust `select`; prose spans use
+// linkify-style termination and trailing-punctuation trimming.
+priv fn link_raws(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0u64
+    while at + 2u64 < text.len() {
+        if text.byte(at) == 58u8 && text.byte(at + 1u64) == 47u8 && text.byte(at + 2u64) == 47u8 {
+            let start: u64 = at
+            while start > 0u64 {
+                let b: u8 = text.byte(start - 1u64)
+                let scheme_char: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8
+                if !scheme_char {
+                    break
+                }
+                start -= 1u64
+            }
+            if start < at {
+                let span_end: u64 = link_span_end(text, start)
+                let bounded: Option<u64> = .None
+                match link_prev_char(text, start) {
+                    .Some(prev) => {
+                        if prev == std.text.Char(60) || prev == std.text.Char(34) || prev == std.text.Char(39) {
+                            bounded = link_bounded_end(text, start, prev)
+                        }
+                    }
+                    .None => {
+                        bounded = .Some(text.len())
+                    }
+                }
+                let raw: str = match bounded {
+                    .Some(bend) => {
+                        let candidate: str = text[start..bend]
+                        if link_has_ws(candidate) {
+                            text[start..span_end].clone()
+                        } else {
+                            candidate.clone()
+                        }
+                    }
+                    .None => text[start..span_end].clone()
+                }
+                out.push(raw)
+                at = if span_end > start { span_end } else { at + 3u64 }
+                continue
+            }
+        }
+        at += 1u64
+    }
+    out
+}
+
+priv fn call_links(text: str) -> Vec<(Service, str)> {
+    let out: Vec<(Service, str)> = []
+    for raw in link_raws(text) {
+        match call_link(raw) {
+            .Some(pair) => out.push(pair)
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn domain_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8
+}
+
+priv fn bare_run_is_domain(run: str) -> bool {
+    let count: u64 = 0u64
+    let ok: bool = true
+    let tld: str = ""
+    for lab in run.split(".") {
+        count += 1u64
+        if !link_label(lab) {
+            ok = false
+        }
+        tld = lab
+    }
+    if count < 2u64 || !ok || tld.len() < 2u64 {
+        return false
+    }
+    for i in 0..tld.len() {
+        let b: u8 = tld.byte(i)
+        if !((b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)) {
+            return false
+        }
+    }
+    true
+}
+
+// Schemeless linkify-style detection: maximal [A-Za-z0-9.-] runs
+// (so ports, leading punctuation, and embedded-after-colon forms
+// still expose their domain run) whose labels form a domain.
+priv fn title_has_bare_link(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len() {
+        if domain_byte(text.byte(i)) {
+            let start: u64 = i
+            while i < text.len() && domain_byte(text.byte(i)) {
+                i += 1u64
+            }
+            if bare_run_is_domain(text[start..i].clone()) {
+                return true
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn title_trim_start(s: str) -> str {
+    let at: u64 = 0u64
+    while at < s.len() {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(d.c) {
+            break
+        }
+        at += d.len
+    }
+    s[at..s.len()].clone()
+}
+
+priv fn safe_title(title: str) -> str {
+    let trimmed: str = sigil_core.launcher.Query.new(title).as_str()
+    if trimmed.is_empty() || !link_raws(trimmed).is_empty() || title_has_bare_link(trimmed) {
+        return "Untitled meeting"
+    }
+    let lower: str = std.text.ascii_lower_str(trimmed)
+    for label in ["password", "passcode", "pwd"] {
+        let at: u64 = 0u64
+        loop {
+            let found: Option<u64> = match try lower.find_from(label, at) {
+                .Ok(i) => .Some(i)
+                .Err(_) => .None
+            }
+            let .Some(i) = found else { break }
+            let before_ok: bool = match link_prev_char(lower, i) {
+                .Some(c) => std.text.is_alphanumeric(c)
+                .None => false
+            }
+            if !before_ok {
+                let rest: str = lower[i + label.len()..lower.len()]
+                let value: str = title_trim_start(rest)
+                if value.starts_with(":") || value.starts_with("=") || value.starts_with("\u{ff1a}") || (rest.len() != value.len() && !value.is_empty()) {
+                    return "Untitled meeting"
+                }
+            }
+            at = i + label.len()
+        }
+    }
+    trimmed
+}

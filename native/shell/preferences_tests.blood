@@ -1,0 +1,222 @@
+namespace sigil
+
+// Pure Preferences transitions: navigation, recorder capture through
+// the real Config.check_shortcut, appearance preview/commit, and the
+// typed edit intents. No persistence or effects happen here.
+
+priv fn fixture_manifests() -> Vec<sigil_core.launcher.Manifest> {
+    let p: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new("p", "Test")
+    sigil_core.launcher.Manifest.add_command(mut p, sigil_core.launcher.Command { id: "one", title: "One", default_hotkey: .Some("ctrl+b") })
+    sigil_core.launcher.Manifest.add_command(mut p, sigil_core.launcher.Command.view("two", "Two"))
+    let out: Vec<sigil_core.launcher.Manifest> = []
+    out.push(p)
+    out
+}
+
+priv fn fixture_config() -> Config {
+    Config.parse("hotkey = 'ctrl+g'\n[hotkeys]\n'p.two' = 'ctrl+d'\n")
+}
+
+priv fn open_prefs() -> Preferences {
+    Preferences.new(fixture_config(), fixture_manifests(), "", SystemToggles {})
+}
+
+priv fn key_msg(ch: u32, mods: ui.Mods) -> SettingsMsg {
+    .Key { key: ui.KeyIn.Char { ch: ch }, mods: mods }
+}
+
+test "open state: General page, nothing recording, config snapshot kept" {
+    let p = open_prefs()
+    assert p.page == .General
+    assert p.selected == 0u64
+    assert p.recording == .None
+    assert p.error == .None
+    assert p.config.hotkey == "ctrl+g"
+    assert p.preview_appearance() == Appearance.default()
+    let q: Preferences = Preferences.new(fixture_config(), fixture_manifests(), "", SystemToggles { streamer: true, login: true })
+    assert q.streamer && q.login
+}
+
+test "navigation clamps per page and resets on page change" {
+    let p = open_prefs()
+    for _i in 0..5u64 {
+        let _ = Preferences.handle(mut p, .Down)
+    }
+    assert p.selected == 2u64
+    let _ = Preferences.handle(mut p, .Up)
+    assert p.selected == 1u64
+    assert Preferences.handle(mut p, .Page(.Hotkeys)) == .None
+    assert p.selected == 0u64
+    let _ = Preferences.handle(mut p, .Down)
+    let _ = Preferences.handle(mut p, .Down)
+    assert p.selected == 1u64
+    assert Preferences.handle(mut p, .Page(.Plugin("p"))) == .None
+    let _ = Preferences.handle(mut p, .Down)
+    assert p.selected == 0u64
+}
+
+test "recorder: main happy path emits shortcut intent with canonical spec" {
+    let p = open_prefs()
+    assert Preferences.handle(mut p, .Activate) == .None
+    assert p.recording == .Some("hotkey")
+    let intent = Preferences.handle(mut p, key_msg('k', ui.Mods { cmd: true }))
+    assert intent == .Some(EditIntent.Shortcut { key: "hotkey", spec: "super+k" })
+    assert p.recording == .None
+    assert p.error == .None
+    assert p.config.hotkey == "ctrl+g"
+}
+
+test "recorder: bare key is refused inline with the modifier message" {
+    let p = open_prefs()
+    let _ = Preferences.handle(mut p, .BeginRecord { key: "hotkey" })
+    assert Preferences.handle(mut p, key_msg('z', ui.Mods {})) == .None
+    assert p.recording == .None
+    match p.error.clone() {
+        .Some(e) => {
+            assert e.key == "hotkey"
+            assert e.message == "Include a modifier key or choose a function key"
+        }
+        .None => assert false
+    }
+}
+
+test "recorder: Escape cancels, main Backspace ignored, command Backspace clears" {
+    let p = open_prefs()
+    let _ = Preferences.handle(mut p, .BeginRecord { key: "hotkey" })
+    assert Preferences.handle(mut p, .Key { key: ui.KeyIn.Backspace, mods: ui.Mods {} }) == .None
+    assert p.recording == .Some("hotkey")
+    assert Preferences.handle(mut p, .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }) == .None
+    assert p.recording == .None
+    assert p.error == .None
+    let _ = Preferences.handle(mut p, .BeginRecord { key: "p.one" })
+    let intent = Preferences.handle(mut p, .Key { key: ui.KeyIn.Backspace, mods: ui.Mods {} })
+    assert intent == .Some(EditIntent.Shortcut { key: "p.one", spec: "" })
+    assert p.recording == .None
+}
+
+test "recorder: conflict with the main shortcut surfaces a field error, no intent" {
+    let p = open_prefs()
+    let _ = Preferences.handle(mut p, .BeginRecord { key: "p.one" })
+    assert Preferences.handle(mut p, key_msg('g', ui.Mods { ctrl: true })) == .None
+    assert p.recording == .None
+    match p.error.clone() {
+        .Some(e) => {
+            assert e.key == "p.one"
+            assert e.message == "Already used by Show Sigil. Choose another shortcut."
+        }
+        .None => assert false
+    }
+    let _ = Preferences.handle(mut p, .BeginRecord { key: "p.one" })
+    assert p.error == .None
+}
+
+test "hotkeys page Activate begins recording the selected command" {
+    let p = open_prefs()
+    let _ = Preferences.handle(mut p, .Page(.Hotkeys))
+    assert Preferences.handle(mut p, .Activate) == .None
+    assert p.recording == .Some("p.one")
+    let intent = Preferences.handle(mut p, key_msg('n', ui.Mods { cmd: true }))
+    assert intent == .Some(EditIntent.Shortcut { key: "p.one", spec: "super+n" })
+}
+
+test "appearance preview never saves; commit, match and reset emit intents" {
+    let p = open_prefs()
+    assert Preferences.handle(mut p, .PreviewTheme(.Mon)) == .None
+    assert p.config.appearance.theme == .Arcane
+    assert p.preview_appearance().theme == .Mon
+    assert p.preview_appearance().icon_set == .None
+    let intent = Preferences.handle(mut p, .CommitPreview)
+    assert intent == .Some(EditIntent.Appearance(AppearanceEdit.Theme(.Mon)))
+    assert p.appearance_saving == .Some(AppearanceEdit.Theme(.Mon))
+    assert p.preview == .None
+    assert p.config.appearance.theme == .Arcane
+    assert Preferences.handle(mut p, .MatchAppearance) == .None
+    // Simulate the FIFO save completing between commits.
+    finish_appearance_save(mut p)
+    let _ = Preferences.handle(mut p, .PreviewIcons(.Some(.Classic)))
+    assert p.preview_appearance().icon_set == .Some(.Classic)
+    assert Preferences.handle(mut p, .CommitPreview) == .Some(EditIntent.Appearance(AppearanceEdit.Icons(.Some(.Classic))))
+    finish_appearance_save(mut p)
+    assert Preferences.handle(mut p, .MatchAppearance) == .Some(EditIntent.Appearance(AppearanceEdit.Icons(.None)))
+    finish_appearance_save(mut p)
+    assert Preferences.handle(mut p, .ResetAppearance) == .Some(EditIntent.Appearance(AppearanceEdit.Reset))
+    assert Preferences.handle(mut p, .CommitPreview) == .None
+}
+
+test "toggles and updates emit intents once, on explicit action only" {
+    let p = open_prefs()
+    assert Preferences.handle(mut p, .ToggleStreamer) == .Some(EditIntent.Streamer { enabled: true })
+    assert p.streamer
+    assert Preferences.handle(mut p, .ToggleStreamer) == .Some(EditIntent.Streamer { enabled: false })
+    assert Preferences.handle(mut p, .ToggleLogin) == .Some(EditIntent.Login { enabled: true })
+    assert Preferences.handle(mut p, .SetChannel { channel: "dev" }) == .Some(EditIntent.UpdatesChannel { channel: "dev" })
+    assert Preferences.handle(mut p, .SetChannel { channel: "nightly" }) == .None
+    assert Preferences.handle(mut p, .SetChannel { channel: "stable" }) == .None
+    assert Preferences.handle(mut p, .CheckUpdates) == .Some(EditIntent.CheckUpdates)
+    assert p.config.updates.channel == "stable"
+}
+
+test "plugin enable intent flips saved state; sigil stays enabled" {
+    let p = open_prefs()
+    assert Preferences.handle(mut p, .TogglePlugin { plugin: "p" }) == .Some(EditIntent.PluginEnable { plugin: "p", enabled: false })
+    assert Preferences.handle(mut p, .TogglePlugin { plugin: "calendar" }) == .Some(EditIntent.PluginEnable { plugin: "calendar", enabled: true })
+    assert Preferences.handle(mut p, .TogglePlugin { plugin: "sigil" }) == .None
+    assert Preferences.handle(mut p, .TogglePlugin { plugin: "" }) == .None
+}
+
+test "general Activate rows: recorder, streamer, login" {
+    let p = open_prefs()
+    let _ = Preferences.handle(mut p, .Down)
+    assert Preferences.handle(mut p, .Activate) == .Some(EditIntent.Streamer { enabled: true })
+    let _ = Preferences.handle(mut p, .Down)
+    assert Preferences.handle(mut p, .Activate) == .Some(EditIntent.Login { enabled: true })
+}
+
+test "shortcut glyphs render macOS keycaps and fall back to raw text" {
+    assert shortcut_glyphs("ctrl+alt+shift+super+k") == "⌃⌥⇧⌘K"
+    assert shortcut_glyphs("cmd+enter") == "⌘↩"
+    assert shortcut_glyphs("alt+space") == "⌥Space"
+    assert shortcut_glyphs("ctrl+/") == "⌃/"
+    assert shortcut_glyphs("ctrl+shift+c") == "⌃⇧C"
+    assert shortcut_glyphs("broken-key") == "broken-key"
+    assert shortcut_glyphs("") == ""
+}
+
+test "command rows hide disabled owners; conflicts still see them" {
+    let config = Config.parse("hotkey = 'ctrl+g'\n[plugins.emoji]\nenabled = false\n")
+    let m: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new("emoji", "Emoji")
+    sigil_core.launcher.Manifest.add_command(mut m, sigil_core.launcher.Command { id: "one", title: "One", default_hotkey: .Some("ctrl+b") })
+    sigil_core.launcher.Manifest.add_command(mut m, sigil_core.launcher.Command.view("two", "Two"))
+    let manifests: Vec<sigil_core.launcher.Manifest> = [m]
+    let p: Preferences = Preferences.new(config, manifests, "", SystemToggles {})
+    assert Preferences.command_rows(p).is_empty()
+    assert !p.config.enabled("emoji")
+    let _ = Preferences.handle(mut p, .Page(.Hotkeys))
+    let _ = Preferences.handle(mut p, .Down)
+    assert p.selected == 0u64
+    assert Preferences.handle(mut p, .Activate) == .None
+    assert p.recording == .None
+    let _ = Preferences.handle(mut p, .BeginRecord { key: "emoji.two" })
+    assert Preferences.handle(mut p, key_msg('b', ui.Mods { ctrl: true })) == .None
+    match p.error.clone() {
+        .Some(e) => assert e.message == "Already used by One. Choose another shortcut."
+        .None => assert false
+    }
+}
+
+test "preview is single-focus: icons commit never carries a stale theme" {
+    let p = open_prefs()
+    let _ = Preferences.handle(mut p, .Page(.Appearance))
+    let _ = Preferences.handle(mut p, .PreviewTheme(.Mon))
+    assert p.preview_appearance().theme == .Mon
+    let _ = Preferences.handle(mut p, .PreviewIcons(.Some(.Classic)))
+    assert p.preview_appearance().theme == .Arcane
+    assert p.preview_appearance().icon_set == .Some(.Classic)
+    assert Preferences.handle(mut p, .Activate) == .Some(EditIntent.Appearance(AppearanceEdit.Icons(.Some(.Classic))))
+    assert p.appearance_saving == .Some(AppearanceEdit.Icons(.Some(.Classic)))
+    assert p.preview == .None
+    finish_appearance_save(mut p)
+    let _ = Preferences.handle(mut p, .PreviewIcons(.Some(.Classic)))
+    assert Preferences.handle(mut p, .ChooseAppearance(AppearanceEdit.Theme(.Swiss))) == .Some(EditIntent.Appearance(AppearanceEdit.Theme(.Swiss)))
+    assert p.preview == .None
+}

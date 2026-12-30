@@ -1,0 +1,146 @@
+namespace sigil
+
+// Pure inline-refresh scheduling for one script host, mirroring the
+// Rust Scripts refresh/inline loop without running anything: the
+// UI owns one ScriptSession per exact Host (created when the host
+// is Ready), gates scans to one at a time and at most one per 30 s
+// after the last finish, and arms inline timers on catalog entries.
+// Timer state lives on the catalog entry itself; a session entry
+// is keyed only by (path, revision), never by host.
+
+const SCRIPT_SCAN_INTERVAL_NS: u64 = 30000000000u64
+const SCRIPT_NS_PER_SEC: u64 = 1000000000u64
+
+pub struct ScriptSession {
+    pub host: sigil_core.launcher.Host
+    pub catalog: ScriptCatalog
+    scanning: bool
+    last_finish_ns: Option<u64>
+}
+
+pub fn ScriptSession.new(move host: sigil_core.launcher.Host) -> ScriptSession {
+    ScriptSession { host: host, catalog: ScriptCatalog.new(), scanning: false, last_finish_ns: .None }
+}
+
+// Startup and PanelShown gate, mirroring Rust refresh(): refuse
+// while a scan is running, and refuse unless more than the 30 s
+// interval elapsed since the last finish (exactly 30 s is still
+// inside the window). The first scan after creation always runs.
+pub fn ScriptSession.start_scan(mut s: ScriptSession, now_ns: u64) -> bool {
+    if s.scanning {
+        return false
+    }
+    match s.last_finish_ns {
+        .Some(last) => {
+            if std.u64.saturating_sub(now_ns, last) <= SCRIPT_SCAN_INTERVAL_NS {
+                return false
+            }
+        }
+        .None => {}
+    }
+    s.scanning = true
+    true
+}
+
+// Record a finished scan and apply its sorted files: unchanged
+// entries keep their deadlines and any running job; newly claimed
+// inline entries are armed due immediately at `now_ns`. Rejected
+// unless a scan is running. Returns whether the published items
+// changed (including removals), for the caller's republication.
+pub fn ScriptSession.finish_scan(mut s: ScriptSession, move files: Vec<ScriptFile>, now_ns: u64) -> bool {
+    if !s.scanning {
+        return false
+    }
+    s.scanning = false
+    s.last_finish_ns = .Some(now_ns)
+    s.catalog.apply(files, now_ns)
+}
+
+// Roll back a started scan whose request could not be queued:
+// scanning clears without recording a finish, so the next
+// start_scan retries from the same gate as before the attempt.
+pub fn ScriptSession.cancel_scan(mut s: ScriptSession) -> bool {
+    if !s.scanning {
+        return false
+    }
+    s.scanning = false
+    true
+}
+
+// The earliest armed deadline and its entry index, in path order
+// on ties. The single scheduling search behind due/claim_due.
+priv fn earliest_armed(s: ScriptSession) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    let index: u64 = 0u64
+    for entry in s.catalog.entries.view_of() {
+        match entry.timer {
+            .Armed(deadline) => match best {
+                .None => best = .Some((index, deadline))
+                .Some((_at, current)) => {
+                    if deadline < current {
+                        best = .Some((index, deadline))
+                    }
+                }
+            }
+            _ => {}
+        }
+        index += 1u64
+    }
+    best
+}
+
+pub fn ScriptSession.due(s: ScriptSession) -> Option<u64> {
+    match earliest_armed(s) {
+        .Some((_at, deadline)) => .Some(deadline)
+        .None => .None
+    }
+}
+
+// Claim the earliest armed entry when it is due: it becomes the
+// single running job for its revision, so it cannot be claimed
+// again until finish_inline reschedules it.
+pub fn ScriptSession.claim_due(mut s: ScriptSession, now_ns: u64) -> Option<(ScriptFile, u64)> {
+    let .Some((at, deadline)) = earliest_armed(s) else { return .None }
+    if deadline > now_ns {
+        return .None
+    }
+    s.catalog.entries[at].timer = .Running
+    .Some((s.catalog.entries[at].script.clone(), s.catalog.entries[at].revision))
+}
+
+// Roll back a claimed running entry whose job could not be
+// queued, rearming it at the given deadline so the timer is
+// never wedged in Running by a full or closed job sink.
+pub fn ScriptSession.unclaim_running(mut s: ScriptSession, path: str, revision: u64, due_ns: u64) -> bool {
+    let .Some(at) = entry_index(s.catalog, path) else { return false }
+    if s.catalog.entries[at].revision != revision || s.catalog.entries[at].timer != .Running {
+        return false
+    }
+    s.catalog.entries[at].timer = .Armed(due_ns)
+    true
+}
+
+// Complete a running inline job: only the exact (path, revision)
+// currently running may finish — an Armed entry has no finished
+// job to write from. Records the first output line as the
+// published subtitle and rearms relative to completion.
+pub fn ScriptSession.finish_inline(mut s: ScriptSession, path: str, revision: u64, subtitle: str, now_ns: u64) -> bool {
+    let .Some(at) = entry_index(s.catalog, path) else { return false }
+    if s.catalog.entries[at].revision != revision || s.catalog.entries[at].timer != .Running {
+        return false
+    }
+    s.catalog.entries[at].subtitle = .Some(subtitle.clone())
+    let wait_ns: u64 = std.u64.saturating_mul(s.catalog.entries[at].script.header.refresh_secs, SCRIPT_NS_PER_SEC)
+    s.catalog.entries[at].timer = .Armed(std.u64.saturating_add(now_ns, wait_ns))
+    true
+}
+
+// Manual one-file refresh guarded by the exact current revision:
+// a stale caller cannot replace or remove the entry, and a real
+// replacement retires the old timer (and running job) with it.
+pub fn ScriptSession.replace_file(mut s: ScriptSession, path: str, revision: u64, move fresh: Option<ScriptFile>) -> bool {
+    if !s.catalog.matches(path, revision) {
+        return false
+    }
+    s.catalog.refresh_one(path, fresh)
+}

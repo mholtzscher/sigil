@@ -1,0 +1,212 @@
+namespace sigil_store
+
+// Real-Fs tests in a synthetic TempDir only: save ordering, failure and
+// retry, the recording privacy gate, on-disk compatibility, and snapshot
+// cache invalidation.
+
+priv fn hist_mode_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    (st.mode & 4095u16).to_u64()
+}
+
+priv fn hist_item(key: str) -> sigil_core.launcher.ItemRef {
+    sigil_core.launcher.ItemRef.new("p", key)
+}
+
+priv fn usage_of(snap: std.sync.Shared<sigil_core.launcher.FrecencySnapshot>, id: sigil_core.launcher.ItemRef) -> f64 {
+    std.sync.Shared.with(snap) { s => sigil_core.launcher.FrecencySnapshot.usage(s, id.clone()) }
+}
+
+priv fn affinity_of(snap: std.sync.Shared<sigil_core.launcher.FrecencySnapshot>, q: str, id: sigil_core.launcher.ItemRef) -> f64 {
+    std.sync.Shared.with(snap) { s =>
+        let affinities: Map<sigil_core.launcher.ItemRef, f64> = sigil_core.launcher.FrecencySnapshot.query_affinities(s, q.clone())
+        match affinities.lookup(id.clone()) {
+            .Some(v) => v
+            .None => 0.0
+        }
+    }
+}
+
+priv fn drop_pending(move p: Option<PendingSave>) {
+    match move p {
+        .Some(save) => PendingSave.release(move save)
+        .None => {}
+    }
+}
+
+test "newer save wins regardless of worker order: superseded write skips" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-order")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "frecency.json")
+        let now: u64 = 1000000u64
+        let h: History = History.load(path)
+        defer History.release(move h)
+        let old: Option<PendingSave> = History.record(mut h, hist_item("a"), sigil_core.launcher.Recording.Global, now)
+        let new: Option<PendingSave> = History.record(mut h, hist_item("b"), sigil_core.launcher.Recording.Global, now)
+        match move new {
+            .Some(new_save) => match move old {
+                .Some(old_save) => {
+                    let r_new: Result<(), Error> = try PendingSave.write(move new_save)
+                    let r_old: Result<(), Error> = try PendingSave.write(move old_save)
+                    match r_new {
+                        .Err(e) => fail e
+                        .Ok(()) => {}
+                    }
+                    match r_old {
+                        .Err(e) => fail e
+                        .Ok(()) => {}
+                    }
+                    let fresh: History = History.load(path)
+                    defer History.release(move fresh)
+                    let snap: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut fresh, now)
+                    defer std.sync.Shared.release(move snap)
+                    assert usage_of(snap, hist_item("a")) == 1.0
+                    assert usage_of(snap, hist_item("b")) == 1.0
+                    assert hist_mode_of(path)? == 384u64
+                }
+                .None => {
+                    PendingSave.release(move new_save)
+                    fail Error.Malformed
+                }
+            }
+            .None => {
+                drop_pending(move old)
+                fail Error.Malformed
+            }
+        }
+    }
+}
+test "failed save commits nothing and a fresh pending save retries cleanly" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-retry")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let blocker: str = std.path.join(dir, "blocker")
+        std.sys.Fs.write(blocker, std.bytes.of_str("file\n"))?
+        let path: str = std.path.join(blocker, "frecency.json")
+        let now: u64 = 1000000u64
+        let h: History = History.load(path)
+        defer History.release(move h)
+        let first: Option<PendingSave> = History.record(mut h, hist_item("a"), sigil_core.launcher.Recording.Global, now)
+        let .Some(first_save) = first else { fail Error.Malformed }
+        assert (try PendingSave.write(move first_save)).is_err()
+        std.sys.Fs.remove(blocker)?
+        let retry: PendingSave = History.pending_save(mut h)
+        PendingSave.write(move retry)?
+        let fresh: History = History.load(path)
+        defer History.release(move fresh)
+        let snap: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut fresh, now)
+        defer std.sync.Shared.release(move snap)
+        assert usage_of(snap, hist_item("a")) == 1.0
+        assert hist_mode_of(path)? == 384u64
+    }
+}
+
+test "privacy gate: Skip records nothing, Global retains no query, Affinity is gated by the core" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-privacy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "frecency.json")
+        let now: u64 = 2000000u64
+        let h: History = History.load(path)
+        defer History.release(move h)
+        let skipped: Option<PendingSave> = History.record(mut h, hist_item("s"), sigil_core.launcher.Recording.Skip, now)
+        assert skipped.is_none()
+        drop_pending(move skipped)
+        let snap0: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut h, now)
+        defer std.sync.Shared.release(move snap0)
+        assert usage_of(snap0, hist_item("s")) == 0.0
+        let global: Option<PendingSave> = History.record(mut h, hist_item("g"), sigil_core.launcher.Recording.Global, now)
+        assert global.is_some()
+        drop_pending(move global)
+        let snap1: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut h, now)
+        defer std.sync.Shared.release(move snap1)
+        assert usage_of(snap1, hist_item("g")) == 1.0
+        assert affinity_of(snap1, "secretquery", hist_item("g")) == 0.0
+        let affinity: Option<PendingSave> = History.record(mut h, hist_item("g"), sigil_core.launcher.Recording.Affinity("qq"), now)
+        assert affinity.is_some()
+        drop_pending(move affinity)
+        let snap2: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut h, now)
+        defer std.sync.Shared.release(move snap2)
+        assert affinity_of(snap2, "qq", hist_item("g")) == 1.0
+        let short: Option<PendingSave> = History.record(mut h, hist_item("t"), sigil_core.launcher.Recording.Affinity("q"), now)
+        assert short.is_some()
+        drop_pending(move short)
+        let snap3: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut h, now)
+        defer std.sync.Shared.release(move snap3)
+        assert usage_of(snap3, hist_item("t")) == 1.0
+        assert affinity_of(snap3, "q", hist_item("t")) == 0.0
+    }
+}
+
+test "compatibility: v1 migrates, corrupt and missing load empty, v2 round-trips at 0600" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-compat")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let now: u64 = 1000u64
+        let legacy_path: str = std.path.join(dir, "legacy.json")
+        std.sys.Fs.write(legacy_path, std.bytes.of_str("{\"p/x\":{\"count\":3,\"last_used_unix_secs\":1000}}"))?
+        let legacy: History = History.load(legacy_path)
+        defer History.release(move legacy)
+        let snap: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut legacy, now)
+        defer std.sync.Shared.release(move snap)
+        assert usage_of(snap, hist_item("x")) == 3.0
+        let corrupt_path: str = std.path.join(dir, "corrupt.json")
+        std.sys.Fs.write(corrupt_path, std.bytes.of_str("not json{{{"))?
+        let corrupt: History = History.load(corrupt_path)
+        defer History.release(move corrupt)
+        let snap2: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut corrupt, now)
+        defer std.sync.Shared.release(move snap2)
+        assert usage_of(snap2, hist_item("x")) == 0.0
+        let path: str = std.path.join(dir, "frecency.json")
+        let h: History = History.load(path)
+        defer History.release(move h)
+        let pending: Option<PendingSave> = History.record(mut h, hist_item("y"), sigil_core.launcher.Recording.Affinity("qq"), now)
+        let .Some(save) = pending else { fail Error.Malformed }
+        PendingSave.write(move save)?
+        assert hist_mode_of(path)? == 384u64
+        let fresh: History = History.load(path)
+        defer History.release(move fresh)
+        let snap3: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut fresh, now)
+        defer std.sync.Shared.release(move snap3)
+        assert usage_of(snap3, hist_item("y")) == 1.0
+        assert affinity_of(snap3, "qq", hist_item("y")) == 1.0
+    }
+}
+
+test "snapshot cache reuses within the minute and is invalidated by recording" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-history-cache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "frecency.json")
+        let now: u64 = 999960u64
+        let h: History = History.load(path)
+        defer History.release(move h)
+        let p1: Option<PendingSave> = History.record(mut h, hist_item("a"), sigil_core.launcher.Recording.Global, now)
+        assert p1.is_some()
+        drop_pending(move p1)
+        let s1: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut h, now)
+        defer std.sync.Shared.release(move s1)
+        assert usage_of(s1, hist_item("a")) == 1.0
+        let s2: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut h, now + 59u64)
+        defer std.sync.Shared.release(move s2)
+        assert usage_of(s2, hist_item("a")) == 1.0
+        let s3: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut h, now + 60u64)
+        defer std.sync.Shared.release(move s3)
+        assert usage_of(s3, hist_item("a")) < 1.0
+        let s4: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut h, now)
+        defer std.sync.Shared.release(move s4)
+        assert usage_of(s4, hist_item("a")) == 1.0
+        let p2: Option<PendingSave> = History.record(mut h, hist_item("a"), sigil_core.launcher.Recording.Global, now)
+        assert p2.is_some()
+        drop_pending(move p2)
+        let s5: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = History.snapshot_shared(mut h, now)
+        defer std.sync.Shared.release(move s5)
+        assert usage_of(s5, hist_item("a")) == 2.0
+    }
+}

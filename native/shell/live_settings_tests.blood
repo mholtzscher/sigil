@@ -1,0 +1,2436 @@
+namespace sigil
+
+// Headless live-runner Settings lifecycle over MemFs + Env.Test (no
+// real profile), a fake BindingHost, and a buffered worker channel.
+// The only real Desktop calls reachable are pure reads and no-item
+// refusals. Gated-reload phases write only inside the synthetic
+// MemFs home carrying the .sigil-fixture marker.
+
+priv fn write_text_file(path: str, text: str) needs { std.sys.Fs } {
+    match try std.path.parent(path) {
+        .Ok(parent) => {
+            let _made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent)
+        }
+        .Err(_) => {}
+    }
+    let _written: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, std.bytes.of_str(text))
+}
+
+priv fn next_request(requests: std.sync.Channel<WorkerRequest>) -> Option<WorkerRequest> {
+    match requests.try_recv() {
+        .Ok(req) => .Some(move req)
+        .Err(_) => .None
+    }
+}
+
+// Test-only convenience: the pre-session drain shape, with no
+// session ConfigFile. Open/Close/Paste/CopyQuery behave as before;
+// config edits refuse rather than re-opening per edit.
+priv fn drain_desktop_requests(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, login: LoginState) -> (bool, bool, bool, LoginState) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Stdio, BindingHost, ui.WindowHost, sigil_host.Desktop, sigil_core.launcher.Nucleo, PortalHost } {
+    let no_file: Option<sigil_store.ConfigFile> = .None
+    let out = drain_desktop_requests_with_file(mut s, mut r, sink, login, no_file)
+    release_session_config(move no_file)
+    out
+}
+
+// Drain under a fresh successful FakeClipboardExec so production
+// drain callers need no Clipboard provide of their own; chip tests
+// that need success/failure control call the _with_config form
+// directly under their own layer.
+priv fn drain_desktop_requests_with_file(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, login: LoginState, file: Option<sigil_store.ConfigFile>) -> (bool, bool, bool, LoginState) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Stdio, BindingHost, ui.WindowHost, sigil_host.Desktop, sigil_core.launcher.Nucleo, PortalHost } {
+    let (box, layer_box) = clipx_setup()
+    let out: (bool, bool, bool, LoginState) = (false, false, false, login)
+    provide { FakeClipboardExec(move layer_box) } {
+        out = drain_desktop_requests_with_config(mut s, mut r, sink, login, file)
+    }
+    std.sync.Shared.release_mutex(move box)
+    out
+}
+
+
+priv fn requests_empty(requests: std.sync.Channel<WorkerRequest>) -> bool {
+    match requests.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => true
+        _ => false
+    }
+}
+
+priv fn registration_of(spec: str) -> HotkeyRegistration {
+    match Shortcut.parse(spec) {
+        .Some(s) => match s.hotkey_registration() {
+            .Some(reg) => reg
+            .None => HotkeyRegistration { key_code: 0u32, cmd: false, ctrl: false, opt: false, shift: false }
+        }
+        .None => HotkeyRegistration { key_code: 0u32, cmd: false, ctrl: false, opt: false, shift: false }
+    }
+}
+
+priv fn preset_live(state: std.sync.Shared<std.sync.Mutex<FakeState>>, id: u32, reg: HotkeyRegistration) {
+    std.sync.Shared.with_mutex<FakeState, ()>(state, |mut f: FakeState| {
+        f.live.insert(id, reg)
+    })
+}
+
+test "headless settings open, Cmd+W close, and reopen" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        assert r.is_open(.Launcher)
+        assert !r.is_open(.Settings)
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next0
+        assert panel.preferences is .Some(_)
+        assert !panel.launcher.visible()
+        r.wake_now()
+        let _c1: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        assert r.is_open(.Settings)
+        assert r.is_open(.Launcher)
+
+        assert r.send(mut panel, .Settings, .CloseSettings, live_on)
+        let (_lc1, _sc1, _q1, login_next1) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next1
+        assert panel.preferences is .None
+        r.wake_now()
+        let _c2: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        assert !r.is_open(.Settings)
+        assert r.is_open(.Launcher)
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc2, _sc2, _q2, login_next2) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next2
+        assert panel.preferences is .Some(_)
+        r.wake_now()
+        let _c3: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        assert r.is_open(.Settings)
+        assert !panel.launcher.visible()
+
+        assert r.send(mut panel, .Settings, .Settings(.ToggleStreamer), live_on)
+        assert panel.desktop_requests.len() == 1u64
+        let streamer_on: bool = if panel.preferences is .Some(p) { p.streamer } else { false }
+        assert streamer_on
+
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "gated external reload on reopen and reconcile failure reaches Settings" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        write_text_file("/synthetic-home/.sigil-fixture", "")
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'alt+space'\n[plugins.aws]\nenabled=false\n")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        panel.bindings.active.push(ActiveBinding { owner: .None, shortcut: Shortcut { key: KeyCode.Space, opt: true }, id: 1u32 })
+        panel.bindings.next_id = 2u32
+        preset_live(state, 1u32, registration_of("alt+space"))
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+
+        // Reload with the already-live main shortcut still invalidates.
+        panel.desktop_requests.push(.OpenSettings)
+        let (lc0, _sc0, _q0, login_next0) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next0
+        assert lc0
+        assert panel.expected_replies == 8u64
+        match next_request(requests) {
+            .Some(.SetApps { enabled: apps_on }) => assert apps_on
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetProvider { provider: .Github,  enabled: github_on, restart: github_restart }) => { assert github_on; assert !github_restart }
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetEmoji { tone: .Some(.Default), assets: emoji_assets }) => assert emoji_assets == ""
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetProcesses { enabled: processes_on }) => assert processes_on
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(ql_links) }) => assert ql_links.is_empty(),
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetScripts { enabled: scr_on, restart: scr_rst }) => assert scr_on && !scr_rst,
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetDevtools { settings: .Some(_) }) => {}
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetHistory { settings: .Some(_) }) => {}
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        assert panel.devtools_pending == 1u64
+        assert panel.emoji_pending == 1u64
+        assert panel.process_pending == 1u64
+        assert panel.quicklinks_pending == 1u64
+        assert panel.scripts_pending == 1u64
+        assert panel.bindings.main_spec() == .Some("alt+space")
+
+        // External edit, close, reopen: reload picks it up.
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'ctrl+space'\n[appearance]\ntheme = 'swiss'\n")
+        panel.desktop_requests.push(.CloseSettings)
+        let (_lc1, _sc1, _q1, login_next1) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next1
+        panel.desktop_requests.push(.OpenSettings)
+        let (lc2, _sc2, _q2, login_next2) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next2
+        assert lc2
+        assert panel.bindings.main_spec() == .Some("ctrl+space")
+        assert panel.theme == .Swiss
+        let reloaded_hotkey: str = if panel.preferences is .Some(p) { p.config.hotkey.clone() } else { "" }
+        assert reloaded_hotkey == "ctrl+space"
+
+        // Refused replacement: old binding intact, error in Settings.
+        set_refuse(state, .Some(registration_of("alt+space")))
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'alt+space'\n")
+        panel.desktop_requests.push(.CloseSettings)
+        let (_lc3, _sc3, _q3, login_next3) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next3
+        panel.desktop_requests.push(.OpenSettings)
+        let (lc4, _sc4, _q4, _login_next4) = drain_desktop_requests(mut panel, mut r, sink, login)
+        assert lc4
+        assert panel.bindings.main_spec() == .Some("ctrl+space")
+        let has_error: bool = if panel.preferences is .Some(p) { p.error is .Some(_) } else { false }
+        assert has_error
+
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "sigil/settings OpenCommand activation queues OpenSettings" {
+    let panel: Panel = Panel.new()
+    let settings_run: sigil_core.launcher.Run = .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "sigil", command: "settings" }))
+    assert queue_settings_open(mut panel, settings_run)
+    assert panel.desktop_requests.len() == 1u64
+    assert panel.desktop_requests[0] == .OpenSettings
+
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("sigil", "settings"),
+        "Settings",
+        sigil_core.launcher.Action.new("Settings", .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "sigil", command: "settings" }))),
+    )
+    let act: sigil_core.launcher.Activation = sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: 0u64, query: "" }
+    let panel2: Panel = Panel.new()
+    assert queue_settings_open(mut panel2, act.run())
+    assert panel2.desktop_requests.len() == 1u64
+    assert panel2.desktop_requests[0] == .OpenSettings
+
+    let panel3: Panel = Panel.new()
+    assert !queue_settings_open(mut panel3, .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "apps", command: "settings" })))
+    assert !queue_settings_open(mut panel3, .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "sigil", command: "quit" })))
+    assert !queue_settings_open(mut panel3, .Effect(.Open("/tmp/x")))
+    assert panel3.desktop_requests.len() == 0u64
+}
+test "second open reloads in place retaining page and last-good bindings" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        write_text_file("/synthetic-home/.sigil-fixture", "")
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'alt+space'\n[plugins.aws]\nenabled=false\n")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next0
+        r.wake_now()
+        let _c1: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        assert r.is_open(.Settings)
+        assert panel.bindings.main_spec() == .Some("alt+space")
+
+        let taken: Option<Preferences> = std.mem.replace(mut panel.preferences, .None)
+        match move taken {
+            .Some(p) => {
+                p.page = .Hotkeys
+                p.recording = .Some("hotkey")
+                p.preview = .Some(.Theme(.Swiss))
+                p.error = .Some(FieldError { key: "hotkey", message: "stale" })
+                panel.preferences = .Some(p)
+            }
+            .None => {}
+        }
+
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'ctrl+space'\n[appearance]\ntheme = 'swiss'\n")
+        panel.desktop_requests.push(.OpenSettings)
+        let (lc1, _sc1, _q1, login_next1) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next1
+        assert lc1
+        assert !panel.launcher.visible()
+        let on_hotkeys: bool = if panel.preferences is .Some(p) { p.page is .Hotkeys } else { false }
+        assert on_hotkeys
+        let cleared: bool = if panel.preferences is .Some(p) { p.recording is .None && p.preview is .None && p.error is .None } else { false }
+        assert cleared
+        let reloaded_hotkey: str = if panel.preferences is .Some(p) { p.config.hotkey.clone() } else { "" }
+        assert reloaded_hotkey == "ctrl+space"
+        assert panel.bindings.main_spec() == .Some("ctrl+space")
+        assert panel.theme == .Swiss
+        r.wake_now()
+        let _c2: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        assert r.is_open(.Settings)
+
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'ctrl+space'\n[appearance]\ntheme = 'bogus'\n")
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc2, _sc2, _q2, _login_next2) = drain_desktop_requests(mut panel, mut r, sink, login)
+        assert panel.bindings.main_spec() == .Some("ctrl+space")
+        let still_hotkeys: bool = if panel.preferences is .Some(p) { p.page is .Hotkeys } else { false }
+        assert still_hotkeys
+
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+test "live_on focuses on tab but not ordinary edits or escape-hide" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), arg_hits())
+    let tab_cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    live_on(mut s, .Inline(.Tab), mut tab_cmds)
+    assert s.inline_args.focus() == .Arg(0u64)
+    assert tab_cmds.len() >= 1u64
+    let edit_cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    live_on(mut s, .Inline(.Edit(0u64, "z")), mut edit_cmds)
+    assert edit_cmds.len() == 0u64
+    let esc_cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    live_on(mut s, .Escape, mut esc_cmds)
+    assert s.launcher.visible()
+    assert esc_cmds.len() >= 1u64
+    let esc2_cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    live_on(mut s, .Escape, mut esc2_cmds)
+    assert !s.launcher.visible()
+    assert esc2_cmds.len() == 0u64
+}
+
+test "ordinary poll does not steal pending reopen" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    s.refocus_pending = true
+    let tick_cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    live_on(mut s, .Poll, mut tick_cmds)
+    assert tick_cmds.len() == 0u64
+    assert s.refocus_pending
+}
+
+test "failed accept focuses error pill and backspace steps back" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    let hits: Vec<sigil_core.launcher.Hit> = []
+    hits.push(sigil_core.launcher.Hit.new(arg_item("/a.app", "A", "Name", false)))
+    receive(mut s, s.launcher.generation(), hits)
+    assert s.inline_args.focus() == .Query
+    let accept_cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    live_on(mut s, .Accept, mut accept_cmds)
+    assert s.inline_args.focus() == .Arg(0u64)
+    assert s.inline_args.error(0u64)
+    assert s.pending_activation.is_none()
+    assert accept_cmds.len() >= 1u64
+    let back_cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    live_on(mut s, .Inline(.Backspace), mut back_cmds)
+    assert s.inline_args.focus() == .Query
+    assert back_cmds.len() >= 1u64
+}
+
+test "deferred tab refocuses through receive and send" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let s: Panel = Panel.new()
+        handle(mut s, .Toggle)
+        r.wake_now()
+        let _c: bool = r.next(mut s, live_shell, live_draw, live_on)
+        receive(mut s, s.launcher.generation(), arg_hits())
+        handle(mut s, .Edit("x"))
+        let latest: u64 = s.launcher.generation()
+        handle(mut s, .Inline(.Tab))
+        assert s.launcher.focus_args_pending()
+        assert s.inline_args.focus() == .Query
+        let before: InlineFocus = s.inline_args.focus()
+        let before_id: ui.Id = launcher_focus_id(s)
+        receive(mut s, latest, arg_hits())
+        assert s.inline_args.focus() == .Arg(0u64)
+        assert refocus_after_receive(mut s, mut r, before, before_id)
+        assert !s.refocus_pending
+    }
+}
+test "root activation records but view activation never does" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = nav_host(mut reg, "emoji") else { assert false; return }
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    receive(mut s, s.launcher.generation(), [nav_root_hit("a", "A")])
+    handle(mut s, .Edit("x"))
+    receive(mut s, s.launcher.generation(), [nav_root_hit("a", "A")])
+    handle(mut s, .Accept)
+    let .Some(act) = s.take_activation() else { assert false; return }
+    assert act.origin.is_none()
+    assert record_activation(act, false).is_some()
+
+    let s2: Panel = Panel.new()
+    handle(mut s2, .Toggle)
+    receive(mut s2, s2.launcher.generation(), [nav_root_hit("a", "A")])
+    let open_item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("emoji", "v1"),
+        "V",
+        sigil_core.launcher.Action.new("Open", .Effect(.Open("/synthetic.app"))),
+    )
+    assert s2.push_view(host, "Emoji", "Search", "vq", nav_list_screen([open_item]), false)
+    handle(mut s2, .Accept)
+    let .Some(vact) = s2.take_activation() else { assert false; return }
+    assert vact.origin.is_some()
+    assert record_activation(vact, false).is_none()
+    assert vact.run() == .Effect(.Open("/synthetic.app"))
+}
+
+test "reserved root payloads never route from a view origin" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = nav_host(mut reg, "emoji") else { assert false; return }
+    let quit_item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("sigil", "quit"),
+        "Quit Sigil",
+        sigil_core.launcher.Action.new("Quit", .Plugin("\0sigil/quit")),
+    )
+    let root_act: sigil_core.launcher.Activation = sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(quit_item), action_index: 0u64, query: "" }
+    let view_act: sigil_core.launcher.Activation = sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(quit_item), action_index: 0u64, query: "", origin: .Some(host) }
+    assert root_reserved(root_act, "\0sigil/quit")
+    assert root_reserved(root_act, "\0sigil/login")
+    assert !root_reserved(view_act, "\0sigil/quit")
+    assert !root_reserved(view_act, "\0sigil/login")
+    assert root_reserved(root_act, "\0sigil/update/check")
+    assert root_reserved(root_act, "\0sigil/update/restart")
+    assert !root_reserved(view_act, "\0sigil/update/check")
+    assert !root_reserved(view_act, "\0sigil/update/restart")
+    let apps_item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("apps", "quit"),
+        "Quit Sigil",
+        sigil_core.launcher.Action.new("Quit", .Plugin("\0sigil/quit")),
+    )
+    let apps_act: sigil_core.launcher.Activation = sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(apps_item), action_index: 0u64, query: "" }
+    assert !root_reserved(apps_act, "\0sigil/quit")
+    assert !root_reserved(apps_act, "\0sigil/update/check")
+    assert !root_reserved(apps_act, "\0sigil/update/restart")
+}
+
+test "refresh enrolls at root only and streamer flips view protection" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = nav_host(mut reg, "emoji") else { assert false; return }
+    let root_panel: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    enroll_refresh(mut root_panel)
+    assert root_panel.pending.is_some()
+
+    let s: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    assert s.push_view(host, "Emoji", "Search", "secret", nav_list_screen([nav_sensitive_item("emoji", "s", "S")]), false)
+    assert !s.frames[0].query_protected
+    enroll_refresh(mut s)
+    assert s.pending.is_none()
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    apply_streamer(mut s, sink, true)
+    assert s.streamer
+    assert s.frames[0].query_protected
+    assert s.pending.is_none()
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+test "live_shell attention declares no immediate wakeup" {
+    provide { sigil_core.launcher.Nucleo } {
+        let shown: Panel = shown_panel(3u64, .Some(1u64), false)
+        assert animate_attention(shown)
+        let sh: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+        live_shell(shown, mut sh)
+        assert !(sh.wakeup() is .Now)
+        let hidden: Panel = shown_panel(3u64, .Some(1u64), false)
+        handle(mut hidden, .Escape)
+        assert !animate_attention(hidden)
+        let sh2: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+        live_shell(hidden, mut sh2)
+        assert !(sh2.wakeup() is .Now)
+    }
+}
+test "live_shell declares paced attention timer only while animating" {
+    provide { sigil_core.launcher.Nucleo } {
+        let shown: Panel = shown_panel(3u64, .Some(1u64), false)
+        assert animate_attention(shown)
+        let sh: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+        live_shell(shown, mut sh)
+        assert !(sh.wakeup() is .Now)
+        assert sh.everies.len() == 1u64
+        assert sh.everies[0].interval_ns == 16_000_000u64
+
+        let reduced: Panel = shown_panel(3u64, .Some(1u64), true)
+        assert !animate_attention(reduced)
+        let sh2: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+        live_shell(reduced, mut sh2)
+        assert sh2.everies.is_empty()
+        assert !(sh2.wakeup() is .Now)
+
+        let hidden: Panel = shown_panel(3u64, .Some(1u64), false)
+        handle(mut hidden, .Escape)
+        assert !animate_attention(hidden)
+        let sh3: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+        live_shell(hidden, mut sh3)
+        assert sh3.everies.is_empty()
+        assert !(sh3.wakeup() is .Now)
+    }
+}
+test "preview eligibility follows fixture scenes and menu state" {
+    provide { sigil_core.launcher.Nucleo } {
+        let clip: Panel = fixture_panel("clipboard-text-streamer")
+        assert preview_eligible_now(clip)
+        handle(mut clip, .ToggleActions)
+        assert !preview_eligible_now(clip)
+        let msg: Panel = fixture_panel("message-result")
+        assert !preview_eligible_now(msg)
+        msg.set_streamer(true)
+        assert preview_eligible_now(msg)
+        handle(mut msg, .Escape)
+        assert !preview_eligible_now(msg)
+    }
+}
+
+test "finish turn arms, preserves, releases, and re-arms from frame hold" {
+    provide { sigil_core.launcher.Nucleo } {
+        let s: Panel = fixture_panel("clipboard-text-streamer")
+        assert preview_eligible_now(s)
+        let before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(s))
+        assert finish_preview_turn(mut s, before, 1u32)
+        assert s.frames[0].hold.is_some()
+        let before2: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(s))
+        assert !finish_preview_turn(mut s, before2, 0u32)
+        assert s.frames[0].hold.is_some()
+        handle(mut s, .Edit("z"))
+        assert s.frames[0].hold.is_none()
+        let before3: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(s))
+        assert finish_preview_turn(mut s, before3, 1u32)
+        assert s.frames[0].hold.is_some()
+        let before4: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(s))
+        assert finish_preview_turn(mut s, before4, 2u32)
+        assert s.frames[0].hold.is_none()
+        let before5: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(s))
+        assert !finish_preview_turn(mut s, before5, 0u32)
+        assert s.frames[0].hold.is_none()
+    }
+}
+
+test "stale press and missing begin never reveal or keep a hold" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = nav_host(mut reg, "emoji") else { assert false; return }
+    let s: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    s.set_streamer(true)
+    assert s.push_view(host, "Emoji", "Search", "", nav_list_screen([nav_sensitive_item("emoji", "e1", "E1"), nav_sensitive_item("emoji", "e2", "E2")]), false)
+    let detail: sigil_core.launcher.Detail = sigil_core.launcher.Detail { markdown: "secret", metadata: [], image: .None }
+    let .Some(first) = s.launcher.selected_id() else { assert false; return }
+    let first_id: sigil_core.launcher.ItemRef = first.clone()
+    assert s.set_preview(s.next_frame_id, first, detail.clone())
+    assert preview_eligible_now(s)
+    let before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(s))
+    assert finish_preview_turn(mut s, before, 1u32)
+    assert s.frames[0].hold.is_some()
+    assert s.launcher.select(1u64)
+    let stale_before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some((s.frames[0].id, .Some(first_id)))
+    assert finish_preview_turn(mut s, stale_before, 1u32)
+    assert s.frames[0].hold.is_none()
+    assert finish_preview_turn(mut s, stale_before, 1u32) == false
+    assert s.frames[0].hold.is_none()
+
+    let menu_panel: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    menu_panel.set_streamer(true)
+    assert menu_panel.push_view(host, "Emoji", "Search", "", nav_list_screen([nav_sensitive_item("emoji", "e1", "E1")]), false)
+    let .Some(mfirst) = menu_panel.launcher.selected_id() else { assert false; return }
+    assert menu_panel.set_preview(menu_panel.next_frame_id, mfirst, detail.clone())
+    handle(mut menu_panel, .ToggleActions)
+    assert !preview_eligible_now(menu_panel)
+    let menu_before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(menu_panel))
+    assert !finish_preview_turn(mut menu_panel, menu_before, 1u32)
+    assert menu_panel.frames[0].hold.is_none()
+
+    let begun: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    begun.set_streamer(true)
+    assert begun.push_view(host, "Emoji", "Search", "", nav_list_screen([nav_sensitive_item("emoji", "e1", "E1")]), false)
+    let .Some(bfirst) = begun.launcher.selected_id() else { assert false; return }
+    assert begun.set_preview(begun.next_frame_id, bfirst, detail)
+    let bbefore: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = .Some(preview_identity(begun))
+    assert finish_preview_turn(mut begun, bbefore, 1u32)
+    assert begun.frames[0].hold.is_some()
+    assert finish_preview_turn(mut begun, .None, 0u32)
+    assert begun.frames[0].hold.is_none()
+}
+test "retire pops descendants, restores root, and is idempotent" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(emoji) = nav_host(mut reg, "emoji") else { assert false; return }
+    let .Some(apps) = nav_host(mut reg, "apps") else { assert false; return }
+    let .Some(other) = nav_host(mut reg, "quicklinks") else { assert false; return }
+    let s: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    assert s.push_view(emoji, "Emoji", "Search", "", nav_list_screen([nav_item("emoji", "e1", "E1")]), false)
+    assert s.push_view(apps, "Apps", "Search", "", nav_list_screen([nav_item("apps", "a1", "A1")]), false)
+    assert s.depth() == 2u64
+
+    let (popped0, refresh0) = retire_on_panel(mut s, other)
+    assert !popped0
+    assert refresh0 is .None
+    assert s.depth() == 2u64
+
+    let (popped1, refresh1) = retire_on_panel(mut s, apps)
+    assert popped1
+    assert refresh1 is .None
+    assert s.depth() == 1u64
+
+    let (popped2, refresh2) = retire_on_panel(mut s, apps)
+    assert !popped2
+    assert refresh2 is .None
+    assert s.depth() == 1u64
+
+    let (popped3, refresh3) = retire_on_panel(mut s, emoji)
+    assert popped3
+    assert refresh3.is_some()
+    assert s.depth() == 0u64
+
+    let (popped4, refresh4) = retire_on_panel(mut s, emoji)
+    assert !popped4
+    assert refresh4 is .None
+    assert s.depth() == 0u64
+}
+
+test "retire cancels only pending activations from popped hosts" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(emoji) = nav_host(mut reg, "emoji") else { assert false; return }
+    let .Some(apps) = nav_host(mut reg, "apps") else { assert false; return }
+    let s: Panel = nav_shown(false, [nav_root_hit("a", "A")])
+    assert s.push_view(emoji, "Emoji", "Search", "", nav_list_screen([nav_item("emoji", "e1", "E1")]), false)
+    assert s.push_view(apps, "Apps", "Search", "", nav_list_screen([nav_item("apps", "a1", "A1")]), false)
+    let item: sigil_core.launcher.Item = nav_item("apps", "a1", "A1")
+    s.pending_activation = .Some(sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: 0u64, query: "", origin: .Some(apps.clone()) })
+    let (popped, _refresh) = retire_on_panel(mut s, apps)
+    assert popped
+    assert s.pending_activation.is_none()
+
+    let eitem: sigil_core.launcher.Item = nav_item("emoji", "e1", "E1")
+    s.pending_activation = .Some(sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(eitem), action_index: 0u64, query: "", origin: .Some(emoji.clone()) })
+    let (popped2, _refresh2) = retire_on_panel(mut s, apps)
+    assert !popped2
+    assert s.pending_activation.is_some()
+    let (popped3, _refresh3) = retire_on_panel(mut s, emoji)
+    assert popped3
+    assert s.pending_activation.is_none()
+}
+
+test "expected replies saturate at zero" {
+    let s: Panel = Panel.new()
+    assert s.expected_replies == 0u64
+    reply_received(mut s)
+    assert s.expected_replies == 0u64
+    s.expected_replies = 2u64
+    reply_received(mut s)
+    assert s.expected_replies == 1u64
+    reply_received(mut s)
+    assert s.expected_replies == 0u64
+    reply_received(mut s)
+    assert s.expected_replies == 0u64
+}
+test "retire cancels dismissed activation from retired host only" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = nav_host(mut reg, "emoji") else { assert false; return }
+    let s: Panel = Panel.new()
+    let item: sigil_core.launcher.Item = nav_item("emoji", "e1", "E1")
+    s.pending_activation = .Some(sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: 0u64, query: "", origin: .Some(host.clone()) })
+    let (popped, refresh) = retire_on_panel(mut s, host)
+    assert !popped
+    assert refresh is .None
+    assert s.pending_activation.is_none()
+
+    let root_item: sigil_core.launcher.Item = nav_item("apps", "a", "A")
+    s.pending_activation = .Some(sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(root_item), action_index: 0u64, query: "" })
+    let (popped2, refresh2) = retire_on_panel(mut s, host)
+    assert !popped2
+    assert refresh2 is .None
+    assert s.pending_activation.is_some()
+}
+
+test "apps failure lands in Settings error" {
+    let s: Panel = Panel.new()
+    s.preferences = .Some(Preferences.new(Config.default(), [], "", SystemToggles {}))
+    note_apps_failed(mut s)
+    let key: str = if s.preferences is .Some(p) {
+        match p.error.clone() {
+            .Some(e) => e.key.clone()
+            .None => ""
+        }
+    } else {
+        ""
+    }
+    assert key == "apps"
+}
+priv struct FakeProcessState {
+    pub program: str = ""
+    pub args: Vec<str> = []
+}
+
+priv layer FakeProcess(state: std.sync.Shared<std.sync.Mutex<FakeProcessState>>): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let bad: bool = false
+        for a in cmd.args.view_of() {
+            if a.contains("bad") {
+                bad = true
+            }
+        }
+        std.sync.Shared.with_mutex<FakeProcessState, ()>(state, |mut r: FakeProcessState| {
+            r.program = cmd.program.clone()
+            r.args = cmd.args.clone()
+        })
+        let code: u8 = if bad { 1 } else { 0 }
+        std.sys.Output { status: std.sys.Exit.Code { code }, stdout: "", stderr: "" }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 {
+        1
+    }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() {}
+
+    fn exit(code: u8) {
+        let _ = code
+    }
+}
+
+priv fn fake_process() -> std.sync.Shared<std.sync.Mutex<FakeProcessState>> {
+    std.sync.Shared.new_mutex<FakeProcessState>(FakeProcessState {})
+}
+
+priv fn fake_process_seen(state: std.sync.Shared<std.sync.Mutex<FakeProcessState>>) -> (str, Vec<str>) {
+    std.sync.Shared.with_mutex<FakeProcessState, (str, Vec<str>)>(state, |mut r: FakeProcessState| (r.program.clone(), r.args.clone()))
+}
+
+test "sensitive hud masks on draw across streamer flips" {
+    let s: Panel = Panel.new()
+    handle(mut s, .Toggle)
+    hud_sensitive(mut s, "secret", "••••••", 1000u64)
+    let plain: str = if s.hud is .Some(h) { hud_display(s, h) } else { "" }
+    assert plain == "secret"
+    s.set_streamer(true)
+    let masked: str = if s.hud is .Some(h) { hud_display(s, h) } else { "" }
+    assert masked == "••••••"
+    s.set_streamer(false)
+    let plain2: str = if s.hud is .Some(h) { hud_display(s, h) } else { "" }
+    assert plain2 == "secret"
+    hud_sensitive(mut s, "secret2", "", 2000u64)
+    s.set_streamer(true)
+    let empty_masked: str = if s.hud is .Some(h) { hud_display(s, h) } else { "missing" }
+    assert empty_masked == ""
+    s.set_streamer(false)
+    let plain3: str = if s.hud is .Some(h) { hud_display(s, h) } else { "" }
+    assert plain3 == "secret2"
+}
+
+test "open url effect hides and runs open through fake process" {
+    let state = fake_process()
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo, FakeProcess(state), std.sys.SystemStdio } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let s: Panel = Panel.new()
+        handle(mut s, .Toggle)
+        r.wake_now()
+        let _c: bool = r.next(mut s, live_shell, live_draw, live_on)
+        open_url_activation(mut s, mut r, "https://example.com/x")
+        let (program, args) = fake_process_seen(state)
+        assert program == "/usr/bin/open"
+        assert args == ["--", "https://example.com/x"]
+        assert s.error is .None
+        open_url_activation(mut s, mut r, "https://bad.example/")
+        assert s.error.is_some()
+        close_activation(mut s, mut r)
+        assert !s.launcher.visible()
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn count_error(c: Config, message: str) -> u64 {
+    let n: u64 = 0u64
+    for e in c.errors {
+        if e == message {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "boot config validation rejects unknown and sigil once, siblings kept" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.os.Libc } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        write_text_file("/synthetic-home/.sigil-fixture", "")
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey=123\n[plugins.future]\nfoo=true\n[plugins.sigil]\nenabled=false\n[plugins.github]\ntoken='fallback'\n[plugins.calendar]\nenabled=true\n")
+        let c: Config = load_boot_config()
+        assert count_error(c, "Unknown plugin: [plugins.future]") == 1u64
+        assert count_error(c, "Unknown plugin: [plugins.sigil]") == 1u64
+        assert count_error(c, "Unknown plugin: [plugins.github]") == 0u64
+        assert count_error(c, "Invalid main hotkey") == 1u64
+        assert c.plugin_ids.len() == 0u64
+        match c.sections.lookup("github") {
+            .Some(v) => assert v.get_str("token") == .Some("fallback")
+            .None => assert false
+        }
+        if std.os.macos() {
+            assert count_error(c, "Unknown plugin: [plugins.calendar]") == 0u64
+            assert c.enabled("calendar")
+        }
+        c.validate_plugins()
+        assert count_error(c, "Unknown plugin: [plugins.future]") == 1u64
+        assert count_error(c, "Unknown plugin: [plugins.sigil]") == 1u64
+    }
+}
+
+test "reopen validation lands once per load and blocks apply" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        write_text_file("/synthetic-home/.sigil-fixture", "")
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey='alt+space'\n[plugins.future]\nfoo=true\n[plugins.sigil]\nenabled=false\n[plugins.github]\ntoken='fallback'\n")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        panel.bindings.active.push(ActiveBinding { owner: .None, shortcut: Shortcut { key: KeyCode.Space, opt: true }, id: 1u32 })
+        panel.bindings.next_id = 2u32
+        preset_live(state, 1u32, registration_of("alt+space"))
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests(mut panel, mut r, sink, login)
+        login = login_next0
+        assert panel.preferences is .Some(_)
+        let prefs0: Preferences = match panel.preferences.clone() {
+            .Some(p) => p
+            .None => {
+                assert false
+                Preferences.new(Config.default(), shell_manifests(), "", SystemToggles {})
+            }
+        }
+        assert count_error(prefs0.config, "Unknown plugin: [plugins.future]") == 1u64
+        assert count_error(prefs0.config, "Unknown plugin: [plugins.sigil]") == 1u64
+        assert count_error(prefs0.config, "Unknown plugin: [plugins.github]") == 0u64
+        assert panel.bindings.main_spec() == .Some("alt+space")
+        assert calls(state).is_empty()
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc1, _sc1, _q1, _login_next1) = drain_desktop_requests(mut panel, mut r, sink, login)
+        let prefs1: Preferences = match panel.preferences.clone() {
+            .Some(p) => p
+            .None => {
+                assert false
+                Preferences.new(Config.default(), shell_manifests(), "", SystemToggles {})
+            }
+        }
+        assert count_error(prefs1.config, "Unknown plugin: [plugins.future]") == 1u64
+        assert count_error(prefs1.config, "Unknown plugin: [plugins.sigil]") == 1u64
+
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "chip cut tickets a CopyQuery and a failed write preserves the query" {
+    let state = fake()
+    let (clip_box, clip_layer) = clipx_setup()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, FakeClipboardExec(move clip_layer) } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = ml_panel(true)
+        let (fid, ticket): (u64, u64) = panel.query_editor_ticket()
+        panel.poll_query_editor(fid, ticket, .Some("a\nb"), .Clipboard)
+        assert panel.query_mode() == .Chip { source: .Clipboard }
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        let ticket: u64 = panel.query_rev
+        handle(mut panel, .QueryEdit(.ChipCut))
+        assert panel.pending_activation.is_none()
+        assert panel.launcher.query() == "a\nb"
+        assert panel.desktop_requests.len() == 1u64
+        match panel.desktop_requests[0u64] {
+            .CopyQuery { frame, rev, cut } => {
+                assert frame == fid
+                assert rev == ticket
+                assert cut
+            }
+            _ => assert false
+        }
+        // commit_revision 0 refuses the write: query preserved, no revision adopted.
+        let _refused: bool = std.sync.Shared.with_mutex<ClipboardExecSeen, bool>(clip_box, |mut seen: ClipboardExecSeen| { seen.commit_revision = 0u64; true })
+        let no_file: Option<sigil_store.ConfigFile> = .None
+        let (_lc, _sc, _q, _login) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, no_file)
+        release_session_config(move no_file)
+        assert panel.launcher.query() == "a\nb"
+        assert panel.launcher.visible()
+        match panel.hud {
+            .Some(h) => assert h.message == "Clipboard write failed"
+            .None => assert false
+        }
+        assert clipx_snapshot(clip_box).staged == ["text:a\nb"]
+        assert clipx_snapshot(clip_box).commits == 1u64
+        assert panel.own_clipboard_revision == 0u64
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move clip_box)
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "stale and masked chip copy tickets never copy" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    let s: Panel = nav_shown(true, [nav_root_hit("a", "A")])
+    assert s.push_view(clip, "History", "Search history", "", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), true)
+    assert s.frames[0].query_protected
+    let (fid, ticket): (u64, u64) = s.query_editor_ticket()
+    s.poll_query_editor(fid, ticket, .Some("secret\nline2"), .Clipboard)
+    handle(mut s, .QueryEdit(.ChipCut))
+    assert s.desktop_requests.is_empty()
+    assert s.launcher.query() == "secret\nline2"
+
+    let state = fake()
+    let (clip_box, clip_layer) = clipx_setup()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, FakeClipboardExec(move clip_layer) } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = ml_panel(true)
+        let (fid2, ticket2): (u64, u64) = panel.query_editor_ticket()
+        panel.poll_query_editor(fid2, ticket2, .Some("a\nb"), .Clipboard)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        panel.desktop_requests.push(.CopyQuery { frame: fid2, rev: ticket2 + 99u64, cut: true })
+        let no_file: Option<sigil_store.ConfigFile> = .None
+        let (_lc, _sc, _q, _login) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, no_file)
+        release_session_config(move no_file)
+        assert panel.launcher.query() == "a\nb"
+        assert panel.hud.is_none()
+        assert panel.launcher.visible()
+        assert clipx_snapshot(clip_box).staged.is_empty()
+        assert clipx_snapshot(clip_box).commits == 0u64
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move clip_box)
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "successful chip writes never arm dismissal and only cut clears the query" {
+    let s = ml_panel(true)
+    handle(mut s, .Edit("x\ny"))
+    finish_chip_write(mut s, false, true, 10)
+    assert s.launcher.query() == "x\ny"
+    assert expire_hud(mut s, 2_000_000_000)
+    assert s.launcher.visible()
+    finish_chip_write(mut s, true, true, 3_000_000_000)
+    assert s.launcher.query().is_empty()
+    assert s.query_mode() == .Bar
+    assert expire_hud(mut s, 5_000_000_000)
+    assert s.launcher.visible()
+}
+
+test "rapid GitHub enable then disable before ack cannot resurrect the session" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let .Some(host) = nav_host(mut reg, "github") else { assert false; return }
+        let replaced: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.replace(mut reg, sigil_github.manifest(), true) {
+            .Ok(h) => h
+            .Err(_) => .None
+        }
+        let .Some(host2) = replaced else { assert false; return }
+
+        // Boot-pending shape: enable sent, no session yet, then a
+        // disable lands before the first ack. The pending leg
+        // forces the disable send, and the superseded enable ack
+        // must not resurrect the session.
+        request_provider(mut panel, mut r, sink, .Github, true)
+        assert panel.expected_replies == 1u64
+        assert panel.github_pending == 1u64
+        request_provider(mut panel, mut r, sink, .Github, false)
+        assert panel.expected_replies == 2u64
+        assert panel.github_pending == 2u64
+        let changed1: bool = apply_provider_ack(mut panel, mut r, sink, .Github, .Some(host2.clone()), false)
+        assert !changed1
+        assert panel.expected_replies == 1u64
+        assert panel.github_pending == 1u64
+        assert panel.github.is_none()
+        let changed2: bool = apply_provider_ack(mut panel, mut r, sink, .Github, .None, false)
+        assert !changed2
+        assert panel.expected_replies == 0u64
+        assert panel.github_pending == 0u64
+        assert panel.github.is_none()
+        match next_request(requests) {
+            .Some(.SetProvider { provider: .Github,  enabled: on1 }) => assert on1
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetProvider { provider: .Github,  enabled: on2 }) => assert !on2
+            _ => assert false
+        }
+        assert requests_empty(requests)
+
+        // Live-session shape: a disable clears the session and pops
+        // its frame immediately (root refresh preserved); a rapid
+        // re-enable is forced by the pending leg, and its ack
+        // applies only as the last receipt with the exact new host.
+        let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+        panel.github = .Some(GitHubSession { host: host.clone() })
+        assert open_github(mut panel, "repos", "")
+        assert panel.frames.len() == 1u64
+        request_provider(mut panel, mut r, sink, .Github, true)
+        assert panel.expected_replies == 0u64
+        assert panel.github_pending == 0u64
+        assert requests_empty(requests)
+        request_provider(mut panel, mut r, sink, .Github, false)
+        assert panel.expected_replies == 1u64
+        assert panel.github_pending == 1u64
+        assert panel.github.is_none()
+        assert panel.frames.is_empty()
+        assert panel.pending.is_some()
+        request_provider(mut panel, mut r, sink, .Github, true)
+        assert panel.expected_replies == 2u64
+        assert panel.github_pending == 2u64
+        let changed3: bool = apply_provider_ack(mut panel, mut r, sink, .Github, .None, false)
+        assert !changed3
+        assert panel.expected_replies == 1u64
+        assert panel.github_pending == 1u64
+        assert panel.github.is_none()
+        assert panel.pending.is_some()
+        let changed4: bool = apply_provider_ack(mut panel, mut r, sink, .Github, .Some(host2.clone()), false)
+        assert !changed4
+        assert panel.expected_replies == 0u64
+        assert panel.github_pending == 0u64
+        match panel.github {
+            .Some(sess) => assert sess.host == host2
+            .None => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetProvider { provider: .Github,  enabled: on3 }) => assert !on3
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetProvider { provider: .Github,  enabled: on4 }) => assert on4
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn gl_snapshot(login: str, fetched_at: u64) -> sigil_github.Snapshot {
+    sigil_github.Snapshot {
+        version: 1u32
+        login: login.clone()
+        fetched_at: fetched_at
+        repos: [sigil_github.Repo {
+            name_with_owner: "acme/widgets"
+            url: "https://github.com/acme/widgets"
+            description: .None
+            private: false
+            fork: false
+            pushed_at: .None
+        }]
+        prs: sigil_github.PrGroups { review_requested: [], mine: [], assigned: [] }
+    }
+}
+
+test "github loaded receipt updates only the exact session host" {
+    provide { sigil_core.launcher.Nucleo } {
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let .Some(host) = nav_host(mut reg, "github") else { assert false; return }
+        let replaced: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.replace(mut reg, sigil_github.manifest(), true) {
+            .Ok(h) => h
+            .Err(_) => .None
+        }
+        let .Some(host2) = replaced else { assert false; return }
+        let panel: Panel = Panel.new()
+        let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+        panel.github = .Some(GitHubSession { host: host.clone() })
+        assert open_github(mut panel, "repos", "")
+        let snap: sigil_github.Snapshot = gl_snapshot("ada", 1700000000u64)
+        assert apply_github_loaded(mut panel, host.clone(), .Some(snap.clone()), ["acme/widgets"])
+        match panel.github {
+            .Some(sess) => {
+                assert sess.host == host
+                assert sess.state == .Ready { snapshot: snap.clone(), error: .None }
+                assert sess.recent == ["acme/widgets"]
+            }
+            .None => assert false
+        }
+        assert panel.frames.len() == 1u64
+        assert !apply_github_loaded(mut panel, host2.clone(), .Some(gl_snapshot("mallory", 1700000999u64)), ["stale/name"])
+        match panel.github {
+            .Some(sess) => {
+                assert sess.state == .Ready { snapshot: snap.clone(), error: .None }
+                assert sess.recent == ["acme/widgets"]
+            }
+            .None => assert false
+        }
+        assert apply_github_loaded(mut panel, host.clone(), .None, [])
+        match panel.github {
+            .Some(sess) => {
+                assert sess.state == .Loading
+                assert sess.recent.is_empty()
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "github boot token then settings credential change restarts worker without resurrecting stale receipts" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let .Some(host_a) = nav_host(mut reg, "github") else { assert false; return }
+        let host_b: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.replace(mut reg, sigil_github.manifest(), true) {
+            .Ok(h) => h
+            .Err(_) => .None
+        }
+        let .Some(host_b) = host_b else { assert false; return }
+        let host_c: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.replace(mut reg, sigil_github.manifest(), true) {
+            .Ok(h) => h
+            .Err(_) => .None
+        }
+        let .Some(host_c) = host_c else { assert false; return }
+
+        // Boot (live-owner order): configure, then request enable.
+        let cfg_a: Config = Config.parse("hotkey='alt+space'\n[plugins.github]\ntoken=' token-a '\norgs=['acme']\nrefresh_minutes=5\n[plugins.aws]\nenabled=false\n")
+        assert github_configure(mut panel, cfg_a, .None)
+        match panel.github_sync {
+            .Some(sync) => {
+                assert std.Redacted.expose(sync.token) == "token-a"
+                assert sync.orgs == ["acme"]
+                assert sync.interval_ns == 300_000_000_000u64
+            }
+            .None => assert false
+        }
+        request_provider(mut panel, mut r, sink, .Github, true)
+        assert panel.expected_replies == 1u64
+        assert panel.github_pending == 1u64
+        match next_request(requests) {
+            .Some(.SetProvider { provider: .Github,  enabled: on, restart: rst }) => { assert on; assert !rst }
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        let boot_changed: bool = apply_provider_ack(mut panel, mut r, sink, .Github, .Some(host_a.clone()), false)
+        assert !boot_changed
+        assert panel.expected_replies == 0u64
+        assert panel.github_pending == 0u64
+        match panel.github {
+            .Some(sess) => assert sess.host == host_a
+            .None => assert false
+        }
+        let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+        assert open_github(mut panel, "repos", "")
+
+        // Reapplying the same config sends no GitHub request at all
+        // (only the always-sent SetApps and the first counted
+        // SetEmoji, SetProcesses, SetQuicklinks and SetScripts),
+        // and keeps
+        // the session.
+        apply_config(mut panel, mut r, sink, cfg_a)
+        match next_request(requests) {
+            .Some(.SetApps { enabled: apps_on }) => assert apps_on
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetEmoji { tone: .Some(.Default), assets: emoji_assets }) => assert emoji_assets == ""
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetProcesses { enabled: processes_on }) => assert processes_on
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(ql_links) }) => assert ql_links.is_empty(),
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetScripts { enabled: scr_on, restart: scr_rst }) => assert scr_on && !scr_rst,
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetDevtools { settings: .Some(_) }) => {}
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetHistory { settings: .Some(_) }) => {}
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        assert panel.expected_replies == 7u64
+        assert panel.devtools_pending == 1u64
+        assert panel.emoji_pending == 1u64
+        assert panel.process_pending == 1u64
+        assert panel.quicklinks_pending == 1u64
+        assert panel.scripts_pending == 1u64
+        assert panel.github_pending == 0u64
+        assert panel.frames.len() == 1u64
+        match panel.github {
+            .Some(sess) => assert sess.host == host_a
+            .None => assert false
+        }
+
+        // Credential change while open: restart send, old session
+        // retired at once, frame popped, root refresh queued.
+        let cfg_b: Config = Config.parse("hotkey='alt+space'\n[plugins.github]\ntoken='token-b'\norgs=['acme']\nrefresh_minutes=5\n[plugins.aws]\nenabled=false\n")
+        apply_config(mut panel, mut r, sink, cfg_b)
+        match next_request(requests) {
+            .Some(.SetApps { enabled: apps_on2 }) => assert apps_on2
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetProvider { provider: .Github,  enabled: on2, restart: rst2 }) => { assert on2; assert rst2 }
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(ql_links_b) }) => assert ql_links_b.is_empty(),
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetScripts { enabled: scr_on_b, restart: scr_rst_b }) => assert scr_on_b && !scr_rst_b,
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        assert panel.expected_replies == 11u64
+        assert panel.github_pending == 1u64
+        assert panel.quicklinks_pending == 2u64
+        assert panel.scripts_pending == 2u64
+        assert panel.github.is_none()
+        assert panel.frames.is_empty()
+        assert panel.pending.is_some()
+        match panel.github_sync {
+            .Some(sync) => assert std.Redacted.expose(sync.token) == "token-b"
+            .None => assert false
+        }
+
+        // A second change before the ack forces one more restart;
+        // the superseded receipt must not resurrect a session.
+        let cfg_c: Config = Config.parse("hotkey='alt+space'\n[plugins.github]\ntoken='token-c'\norgs=['acme']\nrefresh_minutes=5\n[plugins.aws]\nenabled=false\n")
+        apply_config(mut panel, mut r, sink, cfg_c)
+        match next_request(requests) {
+            .Some(.SetApps { enabled: apps_on3 }) => assert apps_on3
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetProvider { provider: .Github,  enabled: on3, restart: rst3 }) => { assert on3; assert rst3 }
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(ql_links_c) }) => assert ql_links_c.is_empty(),
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetScripts { enabled: scr_on_c, restart: scr_rst_c }) => assert scr_on_c && !scr_rst_c,
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        assert panel.expected_replies == 15u64
+        assert panel.github_pending == 2u64
+        assert panel.quicklinks_pending == 3u64
+        assert panel.scripts_pending == 3u64
+        assert panel.github.is_none()
+        let stale_changed: bool = apply_provider_ack(mut panel, mut r, sink, .Github, .Some(host_b.clone()), false)
+        assert !stale_changed
+        assert panel.github_pending == 1u64
+        assert panel.github.is_none()
+        let last_changed: bool = apply_provider_ack(mut panel, mut r, sink, .Github, .Some(host_c.clone()), false)
+        assert !last_changed
+        assert panel.github_pending == 0u64
+        assert panel.expected_replies == 13u64
+        assert panel.quicklinks_pending == 3u64
+        assert panel.scripts_pending == 3u64
+        match panel.github {
+            .Some(sess) => assert sess.host == host_c
+            .None => assert false
+        }
+        match panel.github_sync {
+            .Some(sync) => assert std.Redacted.expose(sync.token) == "token-c"
+            .None => assert false
+        }
+        assert !apply_github_loaded(mut panel, host_a.clone(), .Some(gl_snapshot("ada", 1700000000u64)), ["stale/name"])
+        match panel.github {
+            .Some(sess) => {
+                assert sess.host == host_c
+                assert sess.state == .NoToken
+                assert sess.recent.is_empty()
+            }
+            .None => assert false
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "github disable tokenless re-enable and send or ack failures fail closed" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let .Some(host_a) = nav_host(mut reg, "github") else { assert false; return }
+        let host_b: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.replace(mut reg, sigil_github.manifest(), true) {
+            .Ok(h) => h
+            .Err(_) => .None
+        }
+        let .Some(host_b) = host_b else { assert false; return }
+
+        let cfg_token: Config = Config.parse("hotkey='alt+space'\n[plugins.github]\ntoken='token-a'\nrefresh_minutes=5\n")
+        assert github_configure(mut panel, cfg_token, .None)
+        request_provider(mut panel, mut r, sink, .Github, true)
+        match next_request(requests) {
+            .Some(.SetProvider { provider: .Github,  enabled: on, restart: rst }) => { assert on; assert !rst }
+            _ => assert false
+        }
+        let _ch0: bool = apply_provider_ack(mut panel, mut r, sink, .Github, .Some(host_a.clone()), false)
+        assert panel.github.is_some()
+        assert panel.github_pending == 0u64
+
+        // Disable: runtime dropped, session retired at send time.
+        let cfg_off: Config = Config.parse("hotkey='alt+space'\n[plugins.github]\nenabled=false\ntoken='token-a'\nrefresh_minutes=5\n[plugins.aws]\nenabled=false\n")
+        apply_config(mut panel, mut r, sink, cfg_off)
+        match next_request(requests) {
+            .Some(.SetApps { enabled: apps_on }) => assert apps_on
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetProvider { provider: .Github,  enabled: on2, restart: rst2 }) => { assert !on2; assert !rst2 }
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetEmoji { tone: .Some(.Default), assets: emoji_assets2 }) => assert emoji_assets2 == ""
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetProcesses { enabled: processes_on2 }) => assert processes_on2
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(ql_links_off) }) => assert ql_links_off.is_empty(),
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetScripts { enabled: scr_on_off, restart: scr_rst_off }) => assert scr_on_off && !scr_rst_off,
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetDevtools { settings: .Some(_) }) => {}
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetHistory { settings: .Some(_) }) => {}
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        assert panel.emoji_pending == 1u64
+        assert panel.process_pending == 1u64
+        assert panel.quicklinks_pending == 1u64
+        assert panel.scripts_pending == 1u64
+        assert panel.github_sync.is_none()
+        assert panel.github.is_none()
+        assert panel.github_pending == 1u64
+        let _ch1: bool = apply_provider_ack(mut panel, mut r, sink, .Github, .None, false)
+        assert panel.github_pending == 0u64
+        assert panel.github.is_none()
+
+        // Tokenless re-enable: command stays enabled (session
+        // installed), but no runtime and no fetch poll.
+        let cfg_tokenless: Config = Config.parse("hotkey='alt+space'\n[plugins.github]\nrefresh_minutes=5\n[plugins.aws]\nenabled=false\n")
+        apply_config(mut panel, mut r, sink, cfg_tokenless)
+        match next_request(requests) {
+            .Some(.SetApps { enabled: apps_on2 }) => assert apps_on2
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetProvider { provider: .Github,  enabled: on3, restart: rst3 }) => { assert on3; assert !rst3 }
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(ql_links_tok) }) => assert ql_links_tok.is_empty(),
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetScripts { enabled: scr_on_tok, restart: scr_rst_tok }) => assert scr_on_tok && !scr_rst_tok,
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        assert panel.quicklinks_pending == 2u64
+        assert panel.scripts_pending == 2u64
+        let _ch2: bool = apply_provider_ack(mut panel, mut r, sink, .Github, .Some(host_b.clone()), false)
+        match panel.github {
+            .Some(sess) => {
+                assert sess.host == host_b
+                assert sess.state == .NoToken
+            }
+            .None => assert false
+        }
+        assert panel.github_sync.is_none()
+        assert panel.github_pending == 0u64
+
+        // Ack failure on a restart receipt fails closed: fetch
+        // cancelled, runtime dropped, no session rows left.
+        let cfg_token_b: Config = Config.parse("hotkey='alt+space'\n[plugins.github]\ntoken='token-b'\nrefresh_minutes=5\n[plugins.aws]\nenabled=false\n")
+        apply_config(mut panel, mut r, sink, cfg_token_b)
+        match next_request(requests) {
+            .Some(.SetApps { enabled: apps_on3 }) => assert apps_on3
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetProvider { provider: .Github,  enabled: on4, restart: rst4 }) => { assert on4; assert rst4 }
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetQuicklinks { links: .Some(ql_links_b2) }) => assert ql_links_b2.is_empty(),
+            _ => assert false
+        }
+        match next_request(requests) {
+            .Some(.SetScripts { enabled: scr_on_b2, restart: scr_rst_b2 }) => assert scr_on_b2 && !scr_rst_b2,
+            _ => assert false
+        }
+        assert requests_empty(requests)
+        assert panel.quicklinks_pending == 3u64
+        assert panel.scripts_pending == 3u64
+        assert panel.github_pending == 1u64
+        assert github_transition(mut panel, .NeedLoad, .Fetching)
+        let changed_fail: bool = apply_provider_ack(mut panel, mut r, sink, .Github, .Some(host_a.clone()), true)
+        assert changed_fail
+        assert panel.github_sync.is_none()
+        assert panel.github_cancel_pending
+        assert panel.github.is_none()
+        assert panel.github_pending == 0u64
+
+        // Send failure fails closed the same way, with no counts.
+        assert github_configure(mut panel, cfg_token, .None)
+        panel.github = .Some(GitHubSession { host: host_a.clone() })
+        assert github_transition(mut panel, .NeedLoad, .Fetching)
+        let dead_requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let dead_sink: std.sync.Sink<WorkerRequest> = dead_requests.sink()
+        std.sync.Channel.release(move dead_requests)
+        let expected_before: u64 = panel.expected_replies
+        request_provider(mut panel, mut r, dead_sink, .Github, false)
+        assert panel.expected_replies == expected_before
+        assert panel.github_pending == 0u64
+        assert panel.github_sync.is_none()
+        assert panel.github_cancel_pending
+        assert panel.github.is_none()
+        std.sync.Sink.release(move dead_sink)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+test "session ConfigFile edits borrow the once-opened file and re-read latest disk" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        let td = std.r#test.TempDir.with_prefix("sigil-session-config")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        let real: str = std.path.join(home, "real.toml")
+        let link: str = std.path.join(home, ".config/sigil/config.toml")
+        write_text_file(std.path.join(home, ".sigil-fixture"), "")
+        write_text_file(real, "hotkey = 'alt+space'\n[plugins.github]\nenabled = true\n")
+        write_text_file(std.path.join(home, ".config/sigil/placeholder"), "")
+        let _linked: Result<(), std.sys.IoError> = try std.sys.Fs.symlink(real, link)
+        let session: Option<sigil_store.ConfigFile> = session_config_file()
+        defer release_session_config(move session)
+        assert session.is_some()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        login = login_next0
+        assert panel.bindings.main_spec() == .Some("alt+space")
+
+        panel.desktop_requests.push(.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false }))
+        let (lc1, _sc1, _q1, login_next1) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        login = login_next1
+        assert lc1
+        let edit_failed: bool = if panel.preferences is .Some(p) { p.error is .Some(_) } else { true }
+        assert !edit_failed
+        assert Config.load_from(real).enabled("github") == false
+
+        // An external edit between turns is re-read by the same file.
+        write_text_file(real, "# ext\nhotkey = 'alt+space'\n[plugins.github]\nenabled = true\ntoken = 'y'\n")
+        panel.desktop_requests.push(.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false }))
+        let (_lc2, _sc2, _q2, _login_next2) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        let disk: str = ""
+        try { disk = std.sys.Fs.read_text(real)? } catch {
+            std.sys.IoError { .. } => disk = "unreadable"
+            std.Malformed { .. } => disk = "unreadable"
+        }
+        assert disk.contains("# ext")
+        assert disk.contains("token = 'y'")
+        assert Config.load_from(real).enabled("github") == false
+
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+
+test "retargeted or dangling profile symlink refuses stale session writes and reloads" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        write_text_file("/synthetic-home/.sigil-fixture", "")
+        write_text_file("/synthetic-home/a.toml", "hotkey = 'alt+space'\n[plugins.github]\nenabled = true\n")
+        write_text_file("/synthetic-home/b.toml", "hotkey = 'ctrl+space'\n[plugins.github]\nenabled = true\ntoken = 'b'\n")
+        write_text_file("/synthetic-home/.config/sigil/placeholder", "")
+        let _linked: Result<(), std.sys.IoError> = try std.sys.Fs.symlink("/synthetic-home/a.toml", "/synthetic-home/.config/sigil/config.toml")
+        let session: Option<sigil_store.ConfigFile> = session_config_file()
+        defer release_session_config(move session)
+        assert session.is_some()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        login = login_next0
+        assert panel.bindings.main_spec() == .Some("alt+space")
+        panel.desktop_requests.push(.CloseSettings)
+        let (_lc1, _sc1, _q1, login_next1) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        login = login_next1
+
+        // Retarget the profile symlink: reload must not apply B.
+        let _unlinked: Result<(), std.sys.IoError> = try std.sys.Fs.remove("/synthetic-home/.config/sigil/config.toml")
+        let _linked_b: Result<(), std.sys.IoError> = try std.sys.Fs.symlink("/synthetic-home/b.toml", "/synthetic-home/.config/sigil/config.toml")
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc2, _sc2, _q2, login_next2) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        login = login_next2
+        assert panel.bindings.main_spec() == .Some("alt+space")
+        let reload_refused: bool = if panel.preferences is .Some(p) { p.error is .Some(_) } else { false }
+        assert reload_refused
+
+        // Stale writes refuse: neither target changes.
+        panel.desktop_requests.push(.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false }))
+        let (_lc3, _sc3, _q3, login_next3) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        login = login_next3
+        assert Config.load_from("/synthetic-home/a.toml").enabled("github")
+        assert Config.load_from("/synthetic-home/b.toml").enabled("github")
+
+        // Dangling is likewise nonfatal and refuses.
+        let _unlinked2: Result<(), std.sys.IoError> = try std.sys.Fs.remove("/synthetic-home/.config/sigil/config.toml")
+        let _linked_gone: Result<(), std.sys.IoError> = try std.sys.Fs.symlink("/synthetic-home/gone.toml", "/synthetic-home/.config/sigil/config.toml")
+        panel.desktop_requests.push(.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false }))
+        let (_lc4, _sc4, _q4, _login_next4) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        assert Config.load_from("/synthetic-home/a.toml").enabled("github")
+        assert Config.load_from("/synthetic-home/b.toml").enabled("github")
+
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "marker removed after session open reads defaults and never applies" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        write_text_file("/synthetic-home/.sigil-fixture", "")
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'alt+space'\n[appearance]\ntheme = 'swiss'\n")
+        let session: Option<sigil_store.ConfigFile> = session_config_file()
+        defer release_session_config(move session)
+        assert session.is_some()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        login = login_next0
+        assert panel.bindings.main_spec() == .Some("alt+space")
+        assert panel.theme == .Swiss
+        panel.desktop_requests.push(.CloseSettings)
+        let (_lc1, _sc1, _q1, login_next1) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        login = login_next1
+
+        let _gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove("/synthetic-home/.sigil-fixture")
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'ctrl+space'\n[appearance]\ntheme = 'swiss'\n")
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc2, _sc2, _q2, login_next2) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        login = login_next2
+        let stale_error: bool = if panel.preferences is .Some(p) { p.error is .Some(_) } else { false }
+        assert stale_error
+        let shown_theme: Appearance = if panel.preferences is .Some(p) { p.config.appearance } else { Appearance.default() }
+        assert shown_theme.theme == .Arcane
+        let shown_hotkey: str = if panel.preferences is .Some(p) { p.config.hotkey.clone() } else { "" }
+        assert shown_hotkey == "alt+space"
+        assert panel.bindings.main_spec() == .Some("alt+space")
+        assert panel.theme == .Swiss
+
+        panel.desktop_requests.push(.Edit(EditIntent.PluginEnable { plugin: "github", enabled: false }))
+        let (_lc3, _sc3, _q3, _login_next3) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        assert Config.load_from("/synthetic-home/.config/sigil/config.toml").hotkey == "ctrl+space"
+
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "chip copy and cut through drain write the owned revision and only cut clears" {
+    let state = fake()
+    let (clip_box, clip_layer) = clipx_setup()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, FakeClipboardExec(move clip_layer) } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = ml_panel(true)
+        let (fid, ticket): (u64, u64) = panel.query_editor_ticket()
+        panel.poll_query_editor(fid, ticket, .Some("a\nb"), .Clipboard)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        handle(mut panel, .QueryEdit(.ChipCopy))
+        let no_file: Option<sigil_store.ConfigFile> = .None
+        let (_lc, _sc, _q, _login) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, no_file)
+        assert panel.launcher.query() == "a\nb"
+        assert panel.own_clipboard_revision == 77u64
+        assert clipx_snapshot(clip_box).staged == ["text:a\nb"]
+        assert clipx_snapshot(clip_box).commits == 1u64
+        handle(mut panel, .QueryEdit(.ChipCut))
+        let (_lc2, _sc2, _q2, _login2) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, no_file)
+        release_session_config(move no_file)
+        assert panel.launcher.query() == ""
+        assert panel.query_mode() == .Bar
+        assert clipx_snapshot(clip_box).commits == 2u64
+        assert panel.own_clipboard_revision == 77u64
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move clip_box)
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "open_settings disarms capture on malformed disabled and stale reloads without enabling" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        write_text_file("/synthetic-home/.sigil-fixture", "")
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey = 'alt+space'\n")
+        let session: Option<sigil_store.ConfigFile> = session_config_file()
+        defer release_session_config(move session)
+        assert session.is_some()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+
+        // Malformed clipboard section: reload is unsuccessful, so
+        // no reconciliation runs, yet the synthesized Watching
+        // baseline is discarded.
+        panel.capture_watch = .Watching(5u64)
+        panel.capture_next_ns = 777u64
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "[plugins.clipboard]\nmax_entries='many'\n")
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc0, _sc0, _q0, login_next0) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        login = login_next0
+        assert panel.capture_watch == .Off
+        assert panel.capture_next_ns == 0u64
+        assert capture_deadline(panel).is_none()
+        panel.desktop_requests.push(.CloseSettings)
+        let (_lc1, _sc1, _q1, login_next1) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        login = login_next1
+
+        // Clipboard became disabled (with an unrelated hotkey
+        // error keeping the reload unsuccessful): still disarmed.
+        panel.capture_watch = .Watching(6u64)
+        panel.capture_next_ns = 888u64
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey=123\n[plugins.clipboard]\nenabled=false\n")
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc2, _sc2, _q2, login_next2) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        login = login_next2
+        assert panel.capture_watch == .Off
+        assert panel.capture_next_ns == 0u64
+        assert capture_deadline(panel).is_none()
+        panel.desktop_requests.push(.CloseSettings)
+        let (_lc3, _sc3, _q3, login_next3) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        login = login_next3
+
+        // Session marker vanished: stale reload disarms too.
+        panel.capture_watch = .Watching(7u64)
+        panel.capture_next_ns = 999u64
+        let _gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove("/synthetic-home/.sigil-fixture")
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc4, _sc4, _q4, login_next4) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        login = login_next4
+        assert panel.capture_watch == .Off
+        assert panel.capture_next_ns == 0u64
+        assert capture_deadline(panel).is_none()
+        panel.desktop_requests.push(.CloseSettings)
+        let (_lc5, _sc5, _q5, login_next5) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        login = login_next5
+
+        // Unsuccessful reload never enables capture.
+        write_text_file("/synthetic-home/.sigil-fixture", "")
+        write_text_file("/synthetic-home/.config/sigil/config.toml", "hotkey=123\n")
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc6, _sc6, _q6, _login_next6) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        assert panel.capture_watch == .Off
+        assert panel.capture_next_ns == 0u64
+        assert capture_deadline(panel).is_none()
+        let reload_refused: bool = if panel.preferences is .Some(p) { !p.config.errors.is_empty() } else { false }
+        assert reload_refused
+
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn qlm_host(plugin: str) -> Option<sigil_core.launcher.Host> {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let manifest: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new(plugin, plugin)
+    match sigil_core.launcher.Registry.begin_start(mut reg, manifest, true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn qlm_spec(name: str, url: str, keyword: str) -> sigil_quicklinks.LinkSpec {
+    sigil_quicklinks.LinkSpec { name: name.clone(), url: url.clone(), keyword: .Some(keyword.clone()), icon: .None }
+}
+
+priv fn qlm_install(mut s: Panel, move host: sigil_core.launcher.Host, move config: Vec<sigil_quicklinks.LinkSpec>) needs { sigil_quicklinks.Jiff } {
+    let session = QuicklinksSession { host: host, catalog: sigil_quicklinks.Catalog { config: config, saved: sigil_quicklinks.Saved.new(), revision: 5u64, config_writable: true, read_error: false } }
+    s.quicklinks = .Some(prepare_quicklinks(move session))
+}
+
+priv fn qlm_panel(cfg: Config) -> Panel {
+    let s: Panel = Panel.new()
+    let p: Preferences = Preferences.new(cfg, shell_manifests(), "", SystemToggles {})
+    p.page = .Plugin("quicklinks")
+    p.recording = .Some("hotkey")
+    p.selected = 3u64
+    s.preferences = .Some(p)
+    s
+}
+
+priv fn qlm_prefs_intact(s: Panel) -> bool {
+    if s.preferences is .Some(p) {
+        return p.recording == .Some("hotkey") && p.selected == 3u64 && (p.page is .Plugin("quicklinks"))
+    }
+    false
+}
+
+priv fn qlm_error_key(s: Panel) -> str {
+    if s.preferences is .Some(p) {
+        match p.error.clone() {
+            .Some(e) => e.key.clone()
+            .None => ""
+        }
+    } else {
+        ""
+    }
+}
+
+priv fn qlm_has(s: Panel, title: str) -> bool {
+    for hit in s.launcher.hits() {
+        if hit.item.title == title {
+            return true
+        }
+    }
+    false
+}
+
+test "quicklinks Manage intent closes settings and opens fresh manage through the drain" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_quicklinks.Jiff } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let .Some(host) = qlm_host("quicklinks") else { assert false; return }
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        let panel: Panel = qlm_panel(Config.parse("[plugins.quicklinks]\nlinks=[]\n"))
+        qlm_install(mut panel, host, [qlm_spec("Docs", "https://docs.test/{query}", "docs")])
+        panel.quicklinks_desired = true
+        panel.desktop_requests.push(.Edit(EditIntent.ManageQuicklinks))
+        let (lc, sc, _quit, _login) = drain_desktop_requests(mut panel, mut r, sink, login)
+        assert lc && sc
+        assert panel.preferences.is_none()
+        assert panel.launcher.visible()
+        assert panel.place_pending
+        assert panel.pending.is_none()
+        assert panel.depth() == 1u64
+        assert qlm_has(panel, "Docs")
+        assert panel.action_generation == 1u64
+        assert requests_empty(requests)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "quicklinks Manage intent refuses without destroying settings when not ready" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_quicklinks.Jiff } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let .Some(host) = qlm_host("quicklinks") else { assert false; return }
+        let .Some(foreign) = qlm_host("emoji") else { assert false; return }
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        let cases: Vec<u64> = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64]
+        for case in cases.view_of() {
+            let panel: Panel = match case {
+                3u64 => qlm_panel(Config.parse("[plugins.quicklinks]\nenabled=false\nlinks=[]\n")),
+                4u64 => qlm_panel(Config.parse("[plugins.quicklinks]\nlinks = [{ name = 1 }]\n")),
+                _ => qlm_panel(Config.parse("[plugins.quicklinks]\nlinks=[]\n"))
+            }
+            match case {
+                1u64 => {
+                    qlm_install(mut panel, host.clone(), [qlm_spec("Docs", "https://docs.test/{query}", "docs")])
+                    panel.quicklinks_desired = true
+                    panel.quicklinks_pending = 1u64
+                }
+                2u64 => {
+                    qlm_install(mut panel, host.clone(), [qlm_spec("Docs", "https://docs.test/{query}", "docs")])
+                }
+                6u64 => {
+                    qlm_install(mut panel, foreign.clone(), [qlm_spec("Docs", "https://docs.test/{query}", "docs")])
+                    panel.quicklinks_desired = true
+                }
+                5u64 => {
+                    let taken: Option<Preferences> = std.mem.replace(mut panel.preferences, .None)
+                    match move taken {
+                        .Some(p) => {
+                            p.page = .General
+                            panel.preferences = .Some(p)
+                        }
+                        .None => {}
+                    }
+                    qlm_install(mut panel, host.clone(), [qlm_spec("Docs", "https://docs.test/{query}", "docs")])
+                    panel.quicklinks_desired = true
+                }
+                _ => {
+                    qlm_install(mut panel, host.clone(), [qlm_spec("Docs", "https://docs.test/{query}", "docs")])
+                    panel.quicklinks_desired = true
+                }
+            }
+            if case == 0u64 {
+                panel.quicklinks = .None
+            }
+            panel.desktop_requests.push(.Edit(EditIntent.ManageQuicklinks))
+            let (lc, _sc, _quit, _login) = drain_desktop_requests(mut panel, mut r, sink, login)
+            assert !lc
+            assert panel.launcher.visible() == false
+            assert panel.depth() == 0u64
+            assert panel.action_generation == 0u64
+            assert qlm_prefs_intact(panel) || case == 5u64
+            if case == 5u64 {
+                if panel.preferences is .Some(p) {
+                    assert p.page is .General && p.recording == .Some("hotkey")
+                } else {
+                    assert false
+                }
+            }
+            assert requests_empty(requests)
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "quicklinks RevealConfig intent reveals only the current session path and refuses stale or missing sessions" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    let proc_state = fake_process()
+    defer std.sync.Shared.release_mutex(move proc_state)
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeProcess(proc_state), std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        let td = std.r#test.TempDir.with_prefix("sigil-ql-reveal")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        let real: str = std.path.join(home, "real.toml")
+        let other: str = std.path.join(home, "other.toml")
+        let link: str = std.path.join(home, ".config/sigil/config.toml")
+        let broken_text: str = "[plugins.quicklinks]\nlinks = [{ name = 1 }]\n"
+        write_text_file(std.path.join(home, ".sigil-fixture"), "")
+        write_text_file(real, broken_text)
+        write_text_file(other, "hotkey = 'ctrl+space'\n")
+        write_text_file(std.path.join(home, ".config/sigil/placeholder"), "")
+        let _linked: Result<(), std.sys.IoError> = try std.sys.Fs.symlink(real, link)
+        let session: Option<sigil_store.ConfigFile> = session_config_file()
+        defer release_session_config(move session)
+        assert session.is_some()
+        let expected: str = ""
+        if session is .Some(f) {
+            expected = sigil_store.ConfigFile.path(f)
+        }
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        let healthy_panel: Panel = qlm_panel(Config.parse("[plugins.quicklinks]\nlinks=[]\n"))
+        healthy_panel.desktop_requests.push(.Edit(EditIntent.RevealConfig))
+        let (_hlc, _hsc, _hq, _hlogin) = drain_desktop_requests_with_file(mut healthy_panel, mut r, sink, login, session)
+        let (prog0, _args0) = fake_process_seen(proc_state)
+        assert prog0 == ""
+        assert qlm_prefs_intact(healthy_panel)
+        assert qlm_error_key(healthy_panel) == ""
+        let panel: Panel = qlm_panel(Config.parse(broken_text))
+        panel.desktop_requests.push(.Edit(EditIntent.RevealConfig))
+        let (_lc, _sc, _quit, _login) = drain_desktop_requests_with_file(mut panel, mut r, sink, login, session)
+        let (program, args) = fake_process_seen(proc_state)
+        assert program == "/usr/bin/open"
+        assert args == ["-R", "--", expected.clone()]
+        assert qlm_prefs_intact(panel)
+        assert panel.launcher.visible() == false
+        assert panel.action_generation == 0u64
+        assert requests_empty(requests)
+        let no_file: Panel = qlm_panel(Config.parse(broken_text))
+        no_file.desktop_requests.push(.Edit(EditIntent.RevealConfig))
+        let (_nlc, nsc, _nq, _nlogin) = drain_desktop_requests(mut no_file, mut r, sink, login)
+        assert nsc
+        assert qlm_error_key(no_file) == "quicklinks"
+        assert qlm_prefs_intact(no_file)
+        let (_removed): Result<(), std.sys.IoError> = try std.sys.Fs.remove(link)
+        let _relinked: Result<(), std.sys.IoError> = try std.sys.Fs.symlink(other, link)
+        let stale: Panel = qlm_panel(Config.parse(broken_text))
+        stale.desktop_requests.push(.Edit(EditIntent.RevealConfig))
+        let (_slc, ssc, _sq, _slogin) = drain_desktop_requests_with_file(mut stale, mut r, sink, login, session)
+        assert ssc
+        assert qlm_error_key(stale) == "quicklinks"
+        assert qlm_prefs_intact(stale)
+        let (program2, args2) = fake_process_seen(proc_state)
+        assert program2 == "/usr/bin/open"
+        assert args2 == ["-R", "--", expected]
+        assert requests_empty(requests)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+priv fn qlm_install_read_error(mut s: Panel, move host: sigil_core.launcher.Host, move config: Vec<sigil_quicklinks.LinkSpec>) needs { sigil_quicklinks.Jiff } {
+    let session = QuicklinksSession { host: host, catalog: sigil_quicklinks.Catalog { config: config, saved: sigil_quicklinks.Saved.new(), revision: 5u64, config_writable: true, read_error: true } }
+    s.quicklinks = .Some(prepare_quicklinks(move session))
+}
+
+test "quicklinks Manage still opens config links when the saved store failed to read" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_quicklinks.Jiff } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let .Some(host) = qlm_host("quicklinks") else { assert false; return }
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        let panel: Panel = qlm_panel(Config.parse("[plugins.quicklinks]\nlinks=[]\n"))
+        qlm_install_read_error(mut panel, host, [qlm_spec("Docs", "https://docs.test/{query}", "docs")])
+        panel.quicklinks_desired = true
+        panel.desktop_requests.push(.Edit(EditIntent.ManageQuicklinks))
+        let (lc, sc, _quit, _login) = drain_desktop_requests(mut panel, mut r, sink, login)
+        assert lc && sc
+        assert panel.preferences.is_none()
+        assert panel.launcher.visible()
+        assert panel.depth() == 1u64
+        assert qlm_has(panel, "Docs")
+        assert panel.action_generation == 1u64
+        assert requests_empty(requests)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn devtools_commands(manifests: [sigil_core.launcher.Manifest]) -> Vec<str> {
+    let ids: Vec<str> = []
+    for m in manifests {
+        if m.id == "devtools" {
+            for c in m.commands.view_of() {
+                ids.push(c.id.clone())
+            }
+        }
+    }
+    ids
+}
+
+test "devtools manifests flow into open Preferences and refresh on apply_config" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let cfg_on = Config.parse("[plugins.devtools]\n")
+        panel.preferences = .Some(Preferences.new(cfg_on, shell_manifests_for(cfg_on), "", SystemToggles {}))
+        if panel.preferences is .Some(p) {
+            assert devtools_commands(p.manifests.view_of()) == ["jwt", "timestamp", "url", "json", "base64", "case", "message"]
+        } else {
+            assert false
+        }
+        let off = Config.parse("[plugins.devtools]\nenabled=false\njwt=false\n")
+        assert !off.enabled("devtools")
+        apply_config(mut panel, mut r, sink, off)
+        if panel.preferences is .Some(p) {
+            assert devtools_commands(p.manifests.view_of()) == ["timestamp", "url", "json", "base64", "case", "message"]
+        } else {
+            assert false
+        }
+        assert panel.devtools_desired.is_none()
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+        std.sync.Shared.release_mutex(move state)
+    }
+}
+
+test "history capture arms only on ready ack through apply_config and survives unrelated errors" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let .Some((host, host2)) = hx_hosts() else { assert false; return }
+        apply_config(mut panel, mut r, sink, Config.parse("[plugins.clipboard]\n"))
+        match panel.capture_watch {
+            .Off => {}
+            _ => assert false
+        }
+        assert panel.history_pending == 1u64
+        assert panel.history_desired.is_some()
+        let saw_history: bool = false
+        let draining: bool = true
+        while draining {
+            match requests.try_recv() {
+                .Ok(.SetHistory { settings: .Some(_) }) => saw_history = true,
+                .Ok(_) => {}
+                .Err(_) => draining = false
+            }
+        }
+        assert saw_history
+        let ack: (bool, bool) = apply_history_ack(mut panel, mut r, .Some(host.clone()), false)
+        assert ack.0
+        match panel.capture_watch {
+            .Priming => {}
+            _ => assert false
+        }
+        panel.capture_watch = .Watching(7u64)
+        apply_config(mut panel, mut r, sink, Config.parse("[plugins.clipboard]\n[plugins.github]\ntoken=5\n"))
+        match panel.capture_watch {
+            .Watching(7u64) => {}
+            _ => assert false
+        }
+        assert panel.history_host == .Some(host.clone())
+        assert panel.history_pending == 0u64
+        apply_config(mut panel, mut r, sink, Config.parse("[plugins.clipboard]\nmax_entries=5\n"))
+        match panel.capture_watch {
+            .Off => {}
+            _ => assert false
+        }
+        assert panel.history_host.is_none()
+        assert panel.history_pending == 1u64
+        let ack2: (bool, bool) = apply_history_ack(mut panel, mut r, .Some(host2.clone()), false)
+        assert ack2.0
+        match panel.capture_watch {
+            .Priming => {}
+            _ => assert false
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+        std.sync.Shared.release_mutex(move state)
+    }
+}
+
+// Inert PortalHost for per-key-path tests (portal is None, so
+// no method is ever called); real transactions use
+// FakeSessionPortal from portal_session_tests.
+
+
+priv fn pf_mark(box: std.sync.Shared<std.sync.Mutex<SessionPortalSeen>>, token: u64, status: u64) {
+    let _done: () = std.sync.Shared.with_mutex<SessionPortalSeen, ()>(box, |mut s: SessionPortalSeen| {
+        s.statuses.insert(token, status)
+    })
+}
+
+test "portal shortcut edit pending, saved without grant applies and warns, refusal rows" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    let (box, layer_box) = sp_setup()
+    defer std.sync.Shared.release_mutex(move box)
+    let (clip_box, clip_layer) = clipx_setup()
+    defer std.sync.Shared.release_mutex(move clip_box)
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, FakeSessionPortal(move layer_box), FakeClipboardExec(move clip_layer) } {
+        let td = std.r#test.TempDir.with_prefix("sigil-portal-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (panel, file, cfg_path) = sp_setup_panel(td, "hotkey = 'alt+space'\n[hotkeys]\n'clipboard.history'='cmd+alt+v'\n")?
+        defer sigil_store.ConfigFile.release(move file)
+        let session: Option<sigil_store.ConfigFile> = .Some(file.share())
+        defer release_session_config(move session)
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        panel.desktop_requests.push(.OpenSettings)
+        let (_lc0, _sc0, _q0, _ln0) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        assert panel.bindings.main_spec() == .Some("alt+space")
+        let tok1: u64 = 100u64 + sp_requests(box)
+        pf_mark(box, tok1, 0u64)
+        panel.desktop_requests.push(.Edit(EditIntent.Shortcut { key: "hotkey", spec: "ctrl+space" }))
+        let (_lc1, _sc1, _q1, _ln1) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        let pending: bool = match panel.portal {
+            .Some(sess) => sess.pending.is_some()
+            .None => false
+        }
+        assert pending
+        assert Config.load_from(cfg_path).hotkey == "alt+space"
+        pf_mark(box, tok1, 1u64)
+        sp_set_finish_ok(box, false)
+        let (_lc2, _sc2, _q2, _ln2) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        assert Config.load_from(cfg_path).hotkey == "ctrl+space"
+        let saved_hotkey: str = if panel.preferences is .Some(p) { p.config.hotkey.clone() } else { "" }
+        assert saved_hotkey == "ctrl+space"
+        assert panel.bindings.main_spec() == .Some("alt+space")
+        match panel.hud {
+            .Some(h) => assert h.message == "Global shortcut unavailable"
+            .None => assert false
+        }
+        let tok2: u64 = 100u64 + sp_requests(box)
+        sp_refuse(box, tok2)
+        panel.desktop_requests.push(.Edit(EditIntent.Shortcut { key: "hotkey", spec: "ctrl+alt+space" }))
+        let (_lc3, _sc3, _q3, _ln3) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        let (_lc4, _sc4, _q4, _ln4) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        assert Config.load_from(cfg_path).hotkey == "ctrl+space"
+        match panel.preferences {
+            .Some(p) => match p.error {
+                .Some(e) => {
+                    assert e.key == "hotkey"
+                    assert e.message == "portal denied"
+                }
+                .None => assert false
+            }
+            .None => assert false
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+
+test "portal startup refusal without a key shows transient unavailable feedback" {
+    let state = fake()
+    defer std.sync.Shared.release_mutex(move state)
+    let (box, layer_box) = sp_setup()
+    defer std.sync.Shared.release_mutex(move box)
+    let (clip_box, clip_layer) = clipx_setup()
+    defer std.sync.Shared.release_mutex(move clip_box)
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, FakeSessionPortal(move layer_box), FakeClipboardExec(move clip_layer) } {
+        let td = std.r#test.TempDir.with_prefix("sigil-portal-launch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (panel, file, cfg_path) = sp_setup_panel(td, "hotkey = 'alt+space'\n[hotkeys]\n'clipboard.history'='ctrl+c'\n")?
+        defer sigil_store.ConfigFile.release(move file)
+        let session: Option<sigil_store.ConfigFile> = .Some(file.share())
+        defer release_session_config(move session)
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        let tok: u64 = 100u64 + sp_requests(box)
+        sp_refuse(box, tok)
+        apply_config(mut panel, mut r, sink, Config.load_from(cfg_path))
+        let (launcher_changed, _sc, _quit, _ln) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, session)
+        assert launcher_changed
+        match panel.hud {
+            .Some(h) => assert h.message == "Global shortcut unavailable"
+            .None => assert false
+        }
+        match panel.preferences {
+            .Some(p) => match p.error {
+                .Some(e) => {
+                    assert e.key == "hotkeys"
+                    assert e.message == "portal denied"
+                }
+                .None => assert false
+            }
+            .None => assert false
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+}
+
+test "appearance edit drained without a session refuses and clears pending" {
+    let state = fake()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        let p: Preferences = Preferences.new(Config.default(), shell_manifests(), "", SystemToggles {})
+        let intent: Option<EditIntent> = Preferences.handle(mut p, .ChooseAppearance(AppearanceEdit.Theme(.Mon)))
+        assert p.appearance_saving == .Some(AppearanceEdit.Theme(.Mon))
+        panel.preferences = .Some(p)
+        match move intent {
+            .Some(i) => panel.desktop_requests.push(.Edit(i))
+            .None => assert false
+        }
+        let (_lc, _sc, _quit, _login) = drain_desktop_requests(mut panel, mut r, sink, login)
+        match panel.preferences {
+            .Some(p2) => {
+                assert p2.appearance_saving == .None
+                assert p2.error == .Some(FieldError { key: "settings", message: "Settings save unavailable" })
+            }
+            .None => assert false
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+priv fn ec_panel(text: str, anchor: u64, caret: u64) -> Panel {
+    let s: Panel = ml_panel(true)
+    handle(mut s, .Edit(text.clone()))
+    handle(mut s, .QueryEdit(.OpenEditor))
+    let (fid, rev): (u64, u64) = s.query_editor_ticket()
+    handle(mut s, .QueryEdit(.Change(MaskChange {
+        frame_id: fid, basis: .Some(rev), op: .Select, anchor: anchor, caret: caret,
+    })))
+    s
+}
+
+priv fn ec_ticket(s: Panel, anchor: u64, caret: u64, op: MaskOp) -> MaskChange {
+    let (fid, rev): (u64, u64) = s.query_editor_ticket()
+    MaskChange { frame_id: fid, basis: .Some(rev), op: op, anchor: anchor, caret: caret }
+}
+
+priv fn ec_form(anchor: u64, caret: u64) -> (Panel, PasteTarget, MaskChange) {
+    let panel: Panel = ml_form_panel("abcd\nefgh")
+    let fid: u64 = panel.frames[0].id
+    let epoch: u64 = panel.frames[0].form_epoch
+    let rev: u64 = panel.frames[0].form_cursors[0].rev
+    handle(mut panel, .Form(fid, epoch, .Change(0u64, MaskChange {
+        frame_id: fid, basis: .Some(rev), op: .Select, anchor: anchor, caret: caret,
+    })))
+    let rev2: u64 = panel.frames[0].form_cursors[0].rev
+    (panel, .Form { index: 0u64, epoch: epoch }, MaskChange {
+        frame_id: fid, basis: .Some(rev2), op: .Select, anchor: anchor, caret: caret,
+    })
+}
+
+test "editor copy queue drain writes cross-newline substring, direct resolve covers form stale and failed writes" {
+    let state = fake()
+    let (clip_box, clip_layer) = clipx_setup()
+    provide { sigil_host.ShortcutPortal, PortalHost.Live, ui.WindowHost, sigil_core.launcher.Nucleo, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, std.sys.SystemProcess, std.sys.SystemStdio, BindingHost.Fake(state), sigil_host.Desktop, FakeClipboardExec(move clip_layer) } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let login: LoginState = .Disabled
+        let no_file: Option<sigil_store.ConfigFile> = .None
+        // Real queue->drain cross-row query: selection end crosses the
+        // newline, clipboard gets "cd\ne", cut deletes exactly that range.
+        let panel: Panel = ec_panel("abcd\nefgh", 2u64, 6u64)
+        r.wake_now()
+        let _c0: bool = r.next(mut panel, live_shell, live_draw, live_on)
+        handle(mut panel, .RequestEditorCopy(.Query, ec_ticket(panel, 2u64, 6u64, .Select), false))
+        assert panel.desktop_requests.len() == 1u64
+        match panel.desktop_requests[0u64].clone() {
+            .EditorCopy { target, edit, cut } => assert target == .Query && !cut && edit.anchor == 2u64 && edit.caret == 6u64 && edit.text.is_empty(),
+            _ => assert false
+        }
+        let (_lc, _sc, _q, _login) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, no_file)
+        assert panel.desktop_requests.is_empty()
+        assert clipx_snapshot(clip_box).staged == ["text:cd\ne"]
+        assert panel.launcher.query() == "abcd\nefgh"
+        handle(mut panel, .RequestEditorCopy(.Query, ec_ticket(panel, 2u64, 6u64, .Cut), true))
+        let (_lc2, _sc2, _q2, _login2) = drain_desktop_requests_with_config(mut panel, mut r, sink, login, no_file)
+        assert clipx_snapshot(clip_box).staged == ["text:cd\ne", "text:cd\ne"]
+        assert panel.launcher.query() == "abfgh"
+        assert panel.query_mask_anchor == 2u64 && panel.query_mask_caret == 2u64
+
+        // Form success: copy leaves the value, cut removes the same range.
+        let (form_panel, form_target, form_edit) = ec_form(2u64, 6u64)
+        let panel2: Panel = form_panel
+        let cut_edit = form_edit.clone()
+        cut_edit.op = .Cut
+        assert resolve_editor_copy(mut panel2, form_target, form_edit, false)
+        assert form_value_of(panel2, 0u64) == "abcd\nefgh"
+        assert resolve_editor_copy(mut panel2, form_target, cut_edit, true)
+        assert form_value_of(panel2, 0u64) == "abfgh"
+
+        // Rejected tickets write nothing and change nothing.
+        let staged_before: Vec<str> = clipx_snapshot(clip_box).staged.clone()
+        let commits_before: u64 = clipx_snapshot(clip_box).commits
+        let stale_panel: Panel = ec_panel("abcd\nefgh", 2u64, 6u64)
+        let stale_edit: MaskChange = ec_ticket(stale_panel, 2u64, 6u64, .Cut)
+        stale_edit.basis = .None
+        assert !resolve_editor_copy(mut stale_panel, .Query, stale_edit, true)
+        let moved_panel: Panel = ec_panel("abcd\nefgh", 2u64, 6u64)
+        assert !resolve_editor_copy(mut moved_panel, .Query, ec_ticket(moved_panel, 0u64, 2u64, .Cut), true)
+        let menu_panel: Panel = ec_panel("abcd\nefgh", 2u64, 6u64)
+        handle(mut menu_panel, .ToggleActions)
+        assert menu_panel.launcher.menu_open()
+        assert !resolve_editor_copy(mut menu_panel, .Query, ec_ticket(menu_panel, 2u64, 6u64, .Cut), true)
+        let bar_panel: Panel = ec_panel("abcdef", 1u64, 5u64)
+        handle(mut bar_panel, .QueryEdit(.CmdEnter))
+        assert bar_panel.query_mode() == .Bar
+        assert !resolve_editor_copy(mut bar_panel, .Query, ec_ticket(bar_panel, 1u64, 5u64, .Cut), true)
+        let prot_panel: Panel = ec_panel("secret\ntext", 0u64, 11u64)
+        prot_panel.set_streamer(true)
+        assert !resolve_editor_copy(mut prot_panel, .Query, ec_ticket(prot_panel, 0u64, 11u64, .Cut), true)
+        assert prot_panel.launcher.query() == "secret\ntext"
+        let (form_prot, form_prot_target, form_prot_edit) = ec_form(2u64, 6u64)
+        let panel3: Panel = form_prot
+        panel3.set_streamer(true)
+        let prot_cut = form_prot_edit.clone()
+        prot_cut.op = .Cut
+        prot_cut.basis = .Some(panel3.frames[0].form_cursors[0].rev)
+        let prot_target: PasteTarget = .Form { index: 0u64, epoch: panel3.frames[0].form_epoch }
+        assert !resolve_editor_copy(mut panel3, prot_target, prot_cut, true)
+        assert form_value_of(panel3, 0u64) == "abcd\nefgh"
+        assert clipx_snapshot(clip_box).staged == staged_before
+        assert clipx_snapshot(clip_box).commits == commits_before
+
+        // Failed clipboard write: text is attempted, cut does not land.
+        let fail_panel: Panel = ec_panel("abcd\nefgh", 2u64, 6u64)
+        let _refused: bool = std.sync.Shared.with_mutex<ClipboardExecSeen, bool>(clip_box, |mut seen: ClipboardExecSeen| { seen.commit_revision = 0u64; true })
+        assert resolve_editor_copy(mut fail_panel, .Query, ec_ticket(fail_panel, 2u64, 6u64, .Cut), true)
+        assert fail_panel.launcher.query() == "abcd\nefgh"
+        assert clipx_snapshot(clip_box).staged.len() == staged_before.len() + 1u64
+        match fail_panel.hud {
+            .Some(h) => assert h.message == "Clipboard write failed"
+            .None => assert false
+        }
+        release_session_config(move no_file)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move requests)
+    }
+    std.sync.Shared.release_mutex(move clip_box)
+    std.sync.Shared.release_mutex(move state)
+}

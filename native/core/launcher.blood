@@ -1,0 +1,668 @@
+namespace sigil_core.launcher
+
+// D1 shared launcher state: searchable hits are owned values, so a reply
+// never dangles into a catalog that a later refresh may replace.
+
+@derive(Copy, Eq)
+pub enum Stratum {
+    Typo
+    Normal
+    Latched
+    Suggested
+}
+
+pub struct Hit {
+    pub item: Item
+    pub stratum: Stratum = .Normal
+    pub score: i64 = 0
+}
+
+pub fn Hit.new(item: Item) -> Hit {
+    Hit { item: item.clone() }
+}
+
+pub struct SearchRequest {
+    pub generation: u64
+    pub query: str
+}
+
+/// One chosen action on one hit, with the query that produced it.
+/// The shell executes the chosen run and decides dismissal; a Plugin
+/// payload here is never a path.
+pub struct Activation {
+    pub hit: Hit
+    pub action_index: u64
+    pub query: str
+    pub args: Vec<str> = []
+    pub origin: Option<Host> = .None
+    pub frame: u64 = 0u64
+}
+
+pub fn Activation.action(a: Activation) -> Action {
+    a.hit.item.actions.chosen_view(a.action_index).to_owned()
+}
+
+pub fn Activation.run_view(a: Activation) -> view Run from { a } {
+    a.hit.item.actions.chosen_view(a.action_index).run
+}
+
+pub fn Activation.run(a: Activation) -> Run {
+    a.run_view().to_owned()
+}
+
+@derive(Eq)
+priv enum SearchState {
+    Current
+    Edited
+    Submit
+    Shortcut(str)
+    FocusArgs
+}
+
+pub struct Launcher {
+    priv visible: bool
+    priv query: str
+    priv hits: Vec<Hit>
+    priv selected: Option<u64>
+    priv generation: u64
+    priv state: SearchState
+    priv menu_open: bool
+    priv action_index: u64
+}
+
+/// Saved parent list state for one pushed view: the query, hits and
+/// selection to restore on leave, plus whether they were current.
+/// Opaque and move-only; shell code carries it uninspected.
+pub struct ParentList {
+    priv query: str
+    priv hits: Vec<Hit>
+    priv selected: Option<u64>
+    priv was_current: bool
+}
+
+pub fn Launcher.new() -> Launcher {
+    Launcher {
+        visible: false
+        query: ""
+        hits: []
+        selected: .None
+        generation: 0
+        state: .Current
+        menu_open: false
+        action_index: 0
+    }
+}
+
+priv fn Launcher.next_request(mut l: Launcher) -> SearchRequest {
+    l.generation += 1
+    SearchRequest { generation: l.generation, query: l.query.clone() }
+}
+
+priv fn Launcher.hide_now(mut l: Launcher) {
+    l.visible = false
+    l.query = ""
+    l.hits = []
+    l.selected = .None
+    l.state = .Current
+    l.menu_open = false
+    l.action_index = 0
+    l.generation += 1
+}
+
+pub fn Launcher.visible(l: Launcher) -> bool {
+    l.visible
+}
+
+pub fn Launcher.query(l: Launcher) -> str {
+    l.query.clone()
+}
+
+pub fn Launcher.hits(l: Launcher) -> Vec<Hit> {
+    l.hits.clone()
+}
+
+pub fn Launcher.hits_view(l: Launcher) -> [Hit] {
+    l.hits.view_of()
+}
+
+pub fn Launcher.generation(l: Launcher) -> u64 {
+    l.generation
+}
+
+pub fn Launcher.selected_index(l: Launcher) -> Option<u64> {
+    l.selected
+}
+
+priv fn open_app_path(item: Item) -> Option<str> {
+    if item.id.plugin != "apps" {
+        return .None
+    }
+    let action = item.actions.primary()
+    let run = action.run.clone()
+    match move run {
+        .Effect(effect) => match move effect {
+            .Open(path) => .Some(path)
+            .EditInput => .None
+            .OpenUrl(_) => .None
+            .Reveal(_) => .None
+            .Copy(_) => .None
+            .Paste(_) => .None
+            .OpenCommand(_) => .None
+            .Hud(_) => .None
+            .SensitiveHud { .. } => .None
+            .Close => .None
+            .Pop => .None
+            .ToggleStreamerMode => .None
+        }
+        .Plugin(_) => .None
+    }
+}
+
+pub fn Launcher.selected_path(l: Launcher) -> Option<str> {
+    let .Some(i) = l.selected else { return .None }
+    if i >= l.hits.len() {
+        return .None
+    }
+    open_app_path(l.hits[i].item)
+}
+
+pub fn Launcher.hit_at(l: Launcher, index: u64) -> Option<Hit> {
+    if index >= l.hits.len() {
+        return .None
+    }
+    .Some(l.hits[index].clone())
+}
+
+pub fn Launcher.selected_item(l: Launcher) -> Option<Item> {
+    let .Some(i) = l.selected else { return .None }
+    match l.hit_at(i) {
+        .Some(hit) => .Some(hit.item)
+        .None => .None
+    }
+}
+
+pub fn Launcher.selected_id(l: Launcher) -> Option<ItemRef> {
+    let .Some(i) = l.selected else { return .None }
+    if i >= l.hits.len() {
+        return .None
+    }
+    .Some(l.hits[i].item.id.clone())
+}
+
+pub fn Launcher.is_current(l: Launcher) -> bool {
+    l.visible && l.state is .Current
+}
+
+pub fn Launcher.show(mut l: Launcher) -> Option<SearchRequest> {
+    if l.visible {
+        return .None
+    }
+    l.visible = true
+    l.query = ""
+    l.hits = []
+    l.selected = .None
+    l.state = .Edited
+    l.menu_open = false
+    l.action_index = 0
+    .Some(l.next_request())
+}
+
+pub fn Launcher.hide(mut l: Launcher) {
+    if l.visible {
+        l.hide_now()
+    }
+}
+
+pub fn Launcher.toggle(mut l: Launcher) -> Option<SearchRequest> {
+    if l.visible {
+        l.hide_now()
+        .None
+    } else {
+        l.show()
+    }
+}
+
+pub fn Launcher.set_query(mut l: Launcher, query: str) -> Option<SearchRequest> {
+    if !l.visible {
+        return .None
+    }
+    l.query = query.clone()
+    // Any edit supersedes deferred Enter/shortcut intent and closes the
+    // actions menu: pending intent never survives it.
+    l.state = .Edited
+    l.menu_open = false
+    l.action_index = 0
+    .Some(l.next_request())
+}
+
+/// Immediate view-local query change: no root job, no deferred
+/// intent, hits untouched, selection model stays Current so menu
+/// and arrow navigation keep working until the view refreshes.
+pub fn Launcher.set_view_query(mut l: Launcher, query: str) {
+    if !l.visible {
+        return
+    }
+    l.query = query.clone()
+    l.state = .Current
+    l.menu_open = false
+    l.action_index = 0
+}
+
+pub fn Launcher.refresh(mut l: Launcher) -> Option<SearchRequest> {
+    if !l.visible {
+        return .None
+    }
+    // State is unchanged, so a Current reply keeps the selected identity
+    // and a Submit reply still consumes the deferred Enter, once.
+    .Some(l.next_request())
+}
+
+pub fn Launcher.move_up(mut l: Launcher) {
+    if !l.visible || l.hits.is_empty() || !(l.state is .Current) {
+        return
+    }
+    let .Some(i) = l.selected else { return }
+    if l.menu_open {
+        let n: u64 = l.hits[i].item.actions.len()
+        l.action_index = (l.action_index + n - 1) % n
+        return
+    }
+    l.selected = .Some((i + l.hits.len() - 1) % l.hits.len())
+}
+
+pub fn Launcher.move_down(mut l: Launcher) {
+    if !l.visible || l.hits.is_empty() || !(l.state is .Current) {
+        return
+    }
+    let .Some(i) = l.selected else { return }
+    if l.menu_open {
+        let n: u64 = l.hits[i].item.actions.len()
+        l.action_index = (l.action_index + 1) % n
+        return
+    }
+    l.selected = .Some((i + 1) % l.hits.len())
+}
+
+priv fn make_activation(l: Launcher, row: u64, action_index: u64) -> Activation {
+    Activation { hit: l.hits[row].clone(), action_index: action_index, query: l.query.clone() }
+}
+
+pub fn Launcher.menu_open(l: Launcher) -> bool {
+    l.menu_open
+}
+
+pub fn Launcher.selected_action_index(l: Launcher) -> Option<u64> {
+    if l.menu_open { .Some(l.action_index) } else { .None }
+}
+
+pub fn Launcher.toggle_actions(mut l: Launcher) -> bool {
+    if !l.visible || !(l.state is .Current) {
+        return l.menu_open
+    }
+    let .Some(i) = l.selected else {
+        l.menu_open = false
+        l.action_index = 0
+        return false
+    }
+    if i >= l.hits.len() {
+        l.menu_open = false
+        l.action_index = 0
+        return false
+    }
+    if l.menu_open {
+        l.menu_open = false
+        l.action_index = 0
+        return false
+    }
+    l.menu_open = true
+    l.action_index = 0
+    true
+}
+
+pub fn Launcher.close_actions(mut l: Launcher) -> bool {
+    let was: bool = l.menu_open
+    l.menu_open = false
+    l.action_index = 0
+    was
+}
+
+pub fn Launcher.accept(mut l: Launcher) -> Option<Activation> {
+    if !l.visible {
+        return .None
+    }
+    if l.state is .Current {
+        let .Some(i) = l.selected else { return .None }
+        if i >= l.hits.len() {
+            return .None
+        }
+        let action_index: u64 = 0
+        if l.menu_open && l.action_index < l.hits[i].item.actions.len() {
+            action_index = l.action_index
+        }
+        return .Some(make_activation(l, i, action_index))
+    }
+    l.state = .Submit
+    .None
+}
+
+pub fn Launcher.select(mut l: Launcher, index: u64) -> bool {
+    if !l.visible || !(l.state is .Current) || index >= l.hits.len() {
+        return false
+    }
+    l.selected = .Some(index)
+    true
+}
+
+pub fn Launcher.pick(mut l: Launcher, index: u64) -> Option<Activation> {
+    if !l.select(index) {
+        return .None
+    }
+    .Some(make_activation(l, index, 0))
+}
+
+pub fn Launcher.pick_action(l: Launcher, index: u64) -> Option<Activation> {
+    if !l.visible || !(l.state is .Current) || !l.menu_open {
+        return .None
+    }
+    let .Some(i) = l.selected else { return .None }
+    if i >= l.hits.len() || index >= l.hits[i].item.actions.len() {
+        return .None
+    }
+    .Some(make_activation(l, i, index))
+}
+
+/// Canonical shortcut string (for example "cmd+enter"). When current,
+/// runs the matching action of the selected hit now; otherwise the
+/// shortcut pends against the latest reply, superseded by any edit,
+/// hide or Enter.
+pub fn Launcher.shortcut(mut l: Launcher, shortcut: str) -> Option<Activation> {
+    if !l.visible {
+        return .None
+    }
+    if l.state is .Current {
+        let .Some(i) = l.selected else { return .None }
+        if i >= l.hits.len() {
+            return .None
+        }
+        let n: u64 = l.hits[i].item.actions.len()
+        for a in 0..n {
+            let action = l.hits[i].item.actions.at(a)
+            match move action {
+                .Some(act) => {
+                    let sc: Option<str> = act.shortcut.clone()
+                    match move sc {
+                        .Some(s) => {
+                            if s == shortcut {
+                                return .Some(make_activation(l, i, a))
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        return .None
+    }
+    l.state = .Shortcut(shortcut.clone())
+    .None
+}
+
+/// Defer a Tab to the first argument of the fresh selection: arms
+/// FocusArgs only while shown and non-current (when current the
+/// shell focuses immediately). Last input wins over Enter/shortcut;
+/// edit, hide and Enter supersede it. No extra flag beyond the state.
+pub fn Launcher.focus_args(mut l: Launcher) {
+    if !l.visible || l.state is .Current {
+        return
+    }
+    l.state = .FocusArgs
+}
+
+/// Read immediately before consuming a current-generation reply:
+/// true means focus the first argument of the fresh selection after
+/// apply_reply. The shell checks visibility and generation itself.
+pub fn Launcher.focus_args_pending(l: Launcher) -> bool {
+    l.state is .FocusArgs
+}
+
+pub fn Launcher.apply_reply(mut l: Launcher, generation: u64, move hits: Vec<Hit>) -> Option<Activation> {
+    l.apply_reply_keyed(generation, hits, .Full)
+}
+
+/// Catalog reply whose rows may begin with hits for `plugin`: apply_reply
+/// plus payload-keyed menu restore for that plugin's rows; other menus
+/// keep the index rule.
+pub fn Launcher.apply_prefixed_reply(mut l: Launcher, generation: u64, move hits: Vec<Hit>, plugin: str) -> Option<Activation> {
+    l.apply_reply_keyed(generation, hits, .Keyed(plugin.clone()))
+}
+
+/// Splices `rows` over the leading hits for `plugin`, keeping the rest in
+/// order. Shown-and-current only (else false, unchanged): no generation
+/// bump or pending intent. Selection/menu rules as in apply_prefixed_reply;
+/// `select_first` forces row 0 instead of the retained selection.
+pub fn Launcher.replace_prefix(mut l: Launcher, plugin: str, move rows: Vec<Hit>, select_first: bool) -> bool {
+    if !l.visible || !(l.state is .Current) {
+        return false
+    }
+    let _ignored: Option<Activation> = l.apply_reply_keyed(l.generation, rows, .Prefix { plugin: plugin.clone(), select_first: select_first })
+    true
+}
+
+/// Removes the consecutive leading hits for `plugin` only,
+/// preserving visibility, query, generation and any pending
+/// state. While Current this is replace_prefix with no rows;
+/// while pending a surviving selection shifts down, and a
+/// removed selection (with any picker) is cleared. True when
+/// shown; false only when hidden.
+pub fn Launcher.discard_prefix(mut l: Launcher, plugin: str) -> bool {
+    if !l.visible {
+        return false
+    }
+    let prefix_len: u64 = leading_prefix_len(l.hits, plugin)
+    if prefix_len == 0 {
+        return true
+    }
+    if l.state is .Current {
+        return l.replace_prefix(plugin, [], false)
+    }
+    l.hits.drop_front(prefix_len)
+    match l.selected {
+        .Some(i) if i >= prefix_len => {
+            l.selected = .Some(i - prefix_len)
+        }
+        _ => {
+            l.selected = .None
+            l.menu_open = false
+            l.action_index = 0
+        }
+    }
+    true
+}
+
+priv enum Incoming {
+    Full
+    Keyed(str)
+    Prefix { plugin: str, select_first: bool }
+}
+
+/// Number of consecutive leading hits belonging to `plugin`.
+priv fn leading_prefix_len(hits: Vec<Hit>, plugin: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..hits.len() {
+        if hits[i].item.id.plugin != plugin {
+            break
+        }
+        n += 1
+    }
+    n
+}
+
+/// Highlighted Plugin payload in the open menu for `keyed` rows; None otherwise.
+priv fn highlighted_payload(l: Launcher, keyed: Option<str>) -> Option<str> {
+    let .Some(plugin) = keyed else { return .None }
+    let .Some(row) = l.selected else { return .None }
+    if !(l.state is .Current) || !l.menu_open || row >= l.hits.len() || l.hits[row].item.id.plugin != plugin {
+        return .None
+    }
+    let .Some(action) = l.hits[row].item.actions.at(l.action_index) else { return .None }
+    match action.run {
+        .Plugin(payload) => .Some(payload)
+        .Effect(_) => .None
+    }
+}
+
+/// Index to reopen a menu on: the action carrying `payload` if keyed
+/// (None when it is gone), else the previous index if it still exists.
+priv fn restored_action(actions: Actions, payload: Option<str>, old_action: u64) -> Option<u64> {
+    match payload {
+        .Some(want) => {
+            for a in 0..actions.len() {
+                let .Some(act) = actions.at(a) else { continue }
+                match act.run {
+                    .Plugin(got) if got == want => return .Some(a)
+                    _ => {}
+                }
+            }
+            .None
+        }
+        .None => if old_action < actions.len() { .Some(old_action) } else { .None }
+    }
+}
+
+/// The one reply path: capture old state once, splice a Prefix over
+/// the leading hits, then install with the usual pending rules.
+priv fn Launcher.apply_reply_keyed(mut l: Launcher, generation: u64, move hits: Vec<Hit>, move incoming: Incoming) -> Option<Activation> {
+    if !l.visible || generation != l.generation {
+        return .None
+    }
+    let preserve = l.state is .Current
+    let pending_submit = l.state is .Submit
+    let pending_shortcut: Option<str> = match l.state {
+        .Current => .None
+        .Edited => .None
+        .Submit => .None
+        .Shortcut(s) => .Some(s.clone())
+        .FocusArgs => .None
+    }
+    let was_menu: bool = l.menu_open
+    let old_action: u64 = l.action_index
+    let old_id: Option<ItemRef> = if preserve { l.selected_id() } else { .None }
+    // `prefix` names the spliced plugin and is meaningful only when splice.
+    let (keyed, splice, force_first, prefix): (Option<str>, bool, bool, str) = match move incoming {
+        .Full => (.None, false, false, "")
+        .Keyed(plugin) => (.Some(plugin.clone()), false, false, plugin)
+        .Prefix { plugin, select_first } => (.Some(plugin.clone()), true, select_first, plugin)
+    }
+    let payload: Option<str> = highlighted_payload(l, keyed)
+    if splice {
+        let prefix_len: u64 = leading_prefix_len(l.hits, prefix)
+        let old: Vec<Hit> = std.mem.take(mut l.hits)
+        old.drop_front(prefix_len)
+        hits.append_move(move old)
+    }
+    l.hits = hits
+    let found: Option<u64> = .None
+    if preserve {
+        match move old_id {
+            .Some(id) => {
+                for i in 0..l.hits.len() {
+                    if found.is_none() && l.hits[i].item.id == id {
+                        found = .Some(i)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let retained: Option<u64> = found
+    if (force_first || found.is_none()) && !l.hits.is_empty() {
+        found = .Some(0)
+    }
+    l.selected = found
+    l.state = .Current
+    l.menu_open = false
+    l.action_index = 0
+    // Reopen only on the retained row itself; a forced first row elsewhere closes it.
+    if preserve && was_menu && found == retained {
+        if found is .Some(row) {
+            if restored_action(l.hits[row].item.actions, payload, old_action) is .Some(a) {
+                l.menu_open = true
+                l.action_index = a
+            }
+        }
+    }
+    if pending_submit {
+        let .Some(i) = l.selected else { return .None }
+        if i >= l.hits.len() {
+            return .None
+        }
+        return .Some(make_activation(l, i, 0))
+    }
+    match move pending_shortcut {
+        .Some(s) => l.shortcut(s)
+        .None => .None
+    }
+}
+
+/// Pushes a child view list: moves the current query, hits and
+/// selection into the returned ParentList, cancels any pending
+/// intent and menu, invalidates the generation so stale parent
+/// replies cannot route into the child, and installs the child's
+/// query and hits as the current selection model (first hit
+/// selected). Shown only; hidden returns None and installs nothing.
+pub fn Launcher.enter_view(mut l: Launcher, query: str, move hits: Vec<Hit>) -> Option<ParentList> {
+    if !l.visible {
+        return .None
+    }
+    let parent: ParentList = ParentList {
+        query: std.mem.take(mut l.query)
+        hits: std.mem.take(mut l.hits)
+        selected: std.mem.take(mut l.selected)
+        was_current: l.state is .Current
+    }
+    l.query = query.clone()
+    l.hits = hits
+    l.selected = if l.hits.is_empty() { .None } else { .Some(0) }
+    l.state = .Current
+    l.menu_open = false
+    l.action_index = 0
+    l.generation += 1
+    .Some(parent)
+}
+
+/// Restores a saved ParentList while shown: no menu or intents come
+/// back with it, and the generation increments monotonically so
+/// stale child (or pre-push parent) replies cannot route into the
+/// restored list. A parent that was not current restores Edited;
+/// the shell then requests a refresh for it.
+pub fn Launcher.leave_view(mut l: Launcher, move parent: ParentList) {
+    if !l.visible {
+        return
+    }
+    match move parent {
+        ParentList { query, hits, selected, was_current } => {
+            l.query = query
+            l.hits = hits
+            l.selected = selected
+            l.state = if was_current { .Current } else { .Edited }
+        }
+    }
+    l.menu_open = false
+    l.action_index = 0
+    l.generation += 1
+}
+
+/// Immediate synchronous replace of a child list from its screen:
+/// same identity-preserving selection as apply_reply on the current
+/// generation, but no worker request and no activation effect.
+pub fn Launcher.update_view(mut l: Launcher, query: str, move hits: Vec<Hit>) {
+    if !l.visible {
+        return
+    }
+    l.query = query.clone()
+    if !(l.state is .Current) {
+        l.state = .Current
+    }
+    let _ignored: Option<Activation> = l.apply_reply(l.generation, hits)
+}

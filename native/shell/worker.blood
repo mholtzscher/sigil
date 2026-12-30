@@ -1,0 +1,931 @@
+namespace sigil
+
+@derive(Copy, Eq)
+pub enum ProviderId { Github, Aws, Gif }
+
+priv enum WorkerRequest {
+    Search { generation: u64, query: str, on_show: bool }
+    Record { id: sigil_core.launcher.ItemRef, policy: sigil_core.launcher.Recording }
+    SetStreamer { on: bool }
+    SetUpdates { enabled: bool, offer: Option<UpdateOffer> }
+    SetApps { enabled: bool }
+    SetProvider { provider: ProviderId, enabled: bool, restart: bool }
+    SetCalendar { enabled: bool }
+    SetProcesses { enabled: bool }
+    Processes { host: sigil_core.launcher.Host, job: ProcessJob }
+    SetQuicklinks { links: Option<Vec<sigil_quicklinks.LinkSpec>> }
+    QuicklinksCommit { host: sigil_core.launcher.Host, revision: u64, frame: u64, change: LinkMutation }
+    QuicklinksRead { host: sigil_core.launcher.Host, revision: u64, generation: u64, clipboard_revision: u64 }
+    SetScripts { enabled: bool, restart: bool }
+    PublishScripts { host: sigil_core.launcher.Host, items: Vec<sigil_core.launcher.Item> }
+    SetDevtools { settings: Option<sigil_devtools.Settings> }
+    SetHistory { settings: Option<sigil_clipboard.Settings> }
+    History { host: sigil_core.launcher.Host, frame: u64, generation: u64, action: HistoryAction }
+    DevtoolsRead { host: sigil_core.launcher.Host, frame: u64, ticket: u64, clipboard_revision: u64 }
+    MessageRead { ticket: MessageTicket, clipboard_revision: u64 }
+    SetEmoji { tone: Option<sigil_emoji.SkinTone>, assets: str }
+    PanelShown
+    GithubLoad { host: sigil_core.launcher.Host }
+    GithubCache { host: sigil_core.launcher.Host, action: sigil_github.CacheAction, state: sigil_github.State }
+    GithubRecent { host: sigil_core.launcher.Host, names: Vec<str> }
+    EmojiRecent { host: sigil_core.launcher.Host, names: Vec<str> }
+    AwsLoad { host: sigil_core.launcher.Host, portal: sigil_aws.PortalConfig }
+    AwsCommit { host: sigil_core.launcher.Host, portal: sigil_aws.PortalConfig, id: u64, catalog: sigil_aws.Catalog }
+    GifDisk { host: sigil_core.launcher.Host, job: GifDiskJob }
+    SetLogin { state: LoginState }
+    ClipboardChanged { revision: u64, source: Option<str> }
+    Stop
+}
+
+priv enum WorkerReply {
+    Results { generation: u64, hits: Vec<sigil_core.launcher.Hit>, refresh_pending: bool, apps: Option<sigil_core.launcher.Host>, quicklinks: Option<(sigil_core.launcher.Host, u64)>, scripts: Option<sigil_core.launcher.Host>, devtools: Option<sigil_core.launcher.Host>, history: Option<sigil_core.launcher.Host> }
+    CatalogChanged
+    SetAppsDone { retired: Option<sigil_core.launcher.Host>, failed: bool }
+    SetProviderDone { provider: ProviderId, ready: Option<sigil_core.launcher.Host>, failed: bool }
+    SetCalendarDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
+    SetProcessesDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
+    ProcessesDone { host: sigil_core.launcher.Host, result: ProcessResult }
+    SetQuicklinksDone { session: Option<QuicklinksSession>, failed: bool }
+    QuicklinksCommitDone { host: sigil_core.launcher.Host, frame: u64, result: Result<sigil_quicklinks.Catalog, str> }
+    QuicklinksReadDone { host: sigil_core.launcher.Host, generation: u64, text: Option<str> }
+    SetScriptsDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
+    SetDevtoolsDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
+    SetHistoryDone { ready: Option<sigil_core.launcher.Host>, failed: bool }
+    HistoryDone { host: sigil_core.launcher.Host, frame: u64, generation: u64, action: HistoryAction, result: HistoryResult }
+    DevtoolsReadDone { host: sigil_core.launcher.Host, frame: u64, ticket: u64, text: Option<str> }
+    SetEmojiDone { session: Option<EmojiSession>, failed: bool }
+    PanelShownDone { recipients: Vec<sigil_core.launcher.Host> }
+    GithubLoaded { host: sigil_core.launcher.Host, snapshot: Option<sigil_github.Snapshot>, recent: Vec<str> }
+    AwsCatalog { host: sigil_core.launcher.Host, id: Option<u64>, catalog: Option<sigil_aws.Catalog> }
+    GifDiskDone { host: sigil_core.launcher.Host, result: GifDiskResult }
+}
+
+
+pub enum GifDiskJob {
+    Prepare { budget: u64, candidate: Option<str> }
+    Record { item: sigil_gif.GifItem }
+    Lookup { item: sigil_gif.GifItem, id: u64 }
+    Store { item: sigil_gif.GifItem, id: u64, bytes: Vec<u8>, budget: u64 }
+}
+
+@derive(Eq)
+pub enum GifDiskResult {
+    Prepared { recent: Vec<sigil_gif.GifItem>, customer_id: Option<str> }
+    Recorded { recent: Vec<sigil_gif.GifItem> }
+    Clip { id: u64, clip: sigil_core.launcher.Clip, recent: Vec<sigil_gif.GifItem> }
+    Miss { id: u64 }
+    Failed { id: u64 }
+    Stale
+}
+
+priv const RESCAN_NS: u64 = 60_000_000_000u64
+
+priv fn rescan_due(scanned_at: u64, now: u64, on_show: bool) -> bool {
+    on_show && now >= scanned_at && now - scanned_at > RESCAN_NS
+}
+
+/// Wall-clock seconds for frecency timestamps. Clock.now stays the
+/// monotonic clock for the rescan window; history must use wall time.
+priv fn wall_secs() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { 0u64 } else { (ns / 1000000000).to_u64() }
+}
+
+/// Applies one Record to the owned history and writes its save
+/// serially, returning the history and whether that write failed.
+/// Policy arrives already decided, so Skip is a no-op here too.
+priv fn worker_record(move hist: Option<sigil_store.History>, id: sigil_core.launcher.ItemRef, policy: sigil_core.launcher.Recording, now: u64) -> (Option<sigil_store.History>, bool) needs { std.sys.Fs, std.os.Libc } {
+    match move hist {
+        .Some(h) => {
+            let failed: bool = false
+            match sigil_store.History.record(mut h, id, policy, now) {
+                .Some(save) => {
+                    match try sigil_store.PendingSave.write(move save) {
+                        .Ok(()) => { failed = false }
+                        .Err(_) => { failed = true }
+                    }
+                }
+                .None => {}
+            }
+            (.Some(move h), failed)
+        }
+        .None => (.None, false)
+    }
+}
+
+/// Publishes one plugin catalog into the borrowed registry. A
+/// missing host (disabled or failed start) publishes nothing.
+priv fn worker_publish(mut reg: sigil_core.launcher.Registry, host: Option<sigil_core.launcher.Host>, move items: Vec<sigil_core.launcher.Item>) {
+    match host {
+        .Some(h) => {
+            let _ok: bool = sigil_core.launcher.Registry.publish(mut reg, h, move items)
+        }
+        .None => {}
+    }
+}
+
+pub fn ProviderId.id(provider: ProviderId) -> str {
+    match provider {
+        .Github => "github"
+        .Aws => "aws"
+        .Gif => "gif"
+    }
+}
+
+priv fn ProviderId.manifest(provider: ProviderId) -> sigil_core.launcher.Manifest {
+    match provider {
+        .Github => sigil_github.manifest()
+        .Aws => sigil_aws.manifest()
+        .Gif => sigil_gif.manifest()
+    }
+}
+
+priv fn ProviderId.suggest(provider: ProviderId, query: sigil_core.launcher.Query) -> Vec<sigil_core.launcher.Item> {
+    match provider {
+        .Github => sigil_github.suggest(query)
+        .Aws => sigil_aws.suggest(query)
+        .Gif => sigil_gif.suggest(query)
+    }
+}
+
+// One manifest toggle in the single Registry, which solely owns
+// every registration: returns the exact Ready host (or None) and
+// failed. A changed enabled bit (or a forced restart) replaces
+// and readies; no change preserves the registration; a refused
+// replacement leaves it untouched, so the old host stands.
+priv fn manifest_toggle(mut reg: sigil_core.launcher.Registry, manifest: sigil_core.launcher.Manifest, enabled: bool, restart: bool) -> (Option<sigil_core.launcher.Host>, bool) {
+    let id: str = manifest.id.clone()
+    let current: Option<sigil_core.launcher.Host> = sigil_core.launcher.Registry.ready_host(reg, id)
+    let force: bool = enabled && restart && current.is_some()
+    if !force && enabled == current.is_some() {
+        return (current, false)
+    }
+    match sigil_core.launcher.Registry.replace(mut reg, manifest, enabled) {
+        .Ok(new_host) => {
+            let is_ready: bool = match new_host {
+                .Some(h) => sigil_core.launcher.Registry.ready(mut reg, h),
+                .None => true
+            }
+            (sigil_core.launcher.Registry.ready_host(reg, id), !is_ready)
+        }
+        .Err(_) => (sigil_core.launcher.Registry.ready_host(reg, id), true)
+    }
+}
+
+priv fn provider_toggle(mut reg: sigil_core.launcher.Registry, provider: ProviderId, enabled: bool, restart: bool) -> (Option<sigil_core.launcher.Host>, bool) {
+    manifest_toggle(mut reg, provider.manifest(), enabled, restart)
+}
+
+/// Exact provider gate: the host must belong to this provider
+/// and still be Ready in the Registry; a retired or
+/// still-Starting token touches nothing.
+priv fn provider_current(reg: sigil_core.launcher.Registry, provider: ProviderId, host: sigil_core.launcher.Host) -> bool {
+    sigil_core.launcher.Host.plugin(host) == provider.id() && sigil_core.launcher.Registry.is_ready(reg, host)
+}
+
+priv fn aws_publish(mut reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host, catalog: sigil_aws.Catalog, portal: sigil_aws.PortalConfig) -> bool {
+    let items: Vec<sigil_core.launcher.Item> = []
+    for i in 0..catalog.environments.len() {
+        items.push(sigil_aws.environment_item(catalog.environments[i], portal))
+    }
+    sigil_core.launcher.Registry.publish(mut reg, host, move items)
+}
+
+priv fn apps_manifest() -> sigil_core.launcher.Manifest {
+    sigil_core.launcher.Manifest.new("apps", "Apps")
+}
+
+/// Ranks against the borrowed catalog snapshot with the owned
+/// history borrowed through Shared.with (never cloned); without
+/// history the empty-history search runs over the same catalog.
+/// The caller refreshes the catalog only on Registry.version change,
+/// so no snapshot clone happens per keypress.
+priv fn rank_with_hist(move hist: Option<sigil_store.History>, catalog: [sigil_core.launcher.Item], suggestions: [sigil_core.launcher.Item], query: str, now: u64) -> (Option<sigil_store.History>, Vec<sigil_core.launcher.Hit>) needs { sigil_core.launcher.Nucleo } {
+    match move hist {
+        .Some(h) => {
+            let snap: std.sync.Shared<sigil_core.launcher.FrecencySnapshot> = sigil_store.History.snapshot_shared(mut h, now)
+            let ranked: Vec<sigil_core.launcher.Hit> = std.sync.Shared.with(snap) { s => sigil_core.launcher.rank(catalog, suggestions, query, s, 100u64) }
+            std.sync.Shared.release(move snap)
+            (.Some(move h), ranked)
+        }
+        .None => {
+            let hits: Vec<sigil_core.launcher.Hit> = sigil_core.launcher.rank(catalog, suggestions, query, sigil_core.launcher.FrecencySnapshot.new(), 100u64)
+            (.None, hits)
+        }
+    }
+}
+
+
+// One GIF disk job on the worker thread, gated on the exact current
+// host before any disk access: a stale host is one Stale ack and no
+// disk touch. Successful clip creation records Recent and returns
+// the latest list with the clip; a failed store records nothing.
+priv fn gif_disk_result(reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host, move job: GifDiskJob) -> GifDiskResult needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if !provider_current(reg, .Gif, host) {
+        return .Stale
+    }
+    match move job {
+        .Prepare { budget, candidate } => {
+            match gif_files() {
+                .Some(files) => {
+                    let _ok: bool = files.enforce_budget(budget)
+                    let customer_id: Option<str> = match candidate {
+                        .Some(candidate) => files.ensure_customer_id(candidate),
+                        .None => files.load_customer_id(),
+                    }
+                    .Prepared { recent: files.load_recent(), customer_id: customer_id }
+                }
+                .None => .Prepared { recent: [], customer_id: .None }
+            }
+        }
+        .Record { item } => {
+            match gif_files() {
+                .Some(files) => {
+                    let _ok: bool = files.record_recent(item)
+                    .Recorded { recent: files.load_recent() }
+                }
+                .None => .Recorded { recent: [] }
+            }
+        }
+        .Lookup { item, id } => {
+            match gif_files() {
+                .Some(files) => {
+                    match files.cached_clip(item) {
+                        .Some(clip) => {
+                            let _ok: bool = files.record_recent(item)
+                            .Clip { id: id, clip: clip, recent: files.load_recent() }
+                        }
+                        .None => .Miss { id: id }
+                    }
+                }
+                .None => .Miss { id: id }
+            }
+        }
+        .Store { item, id, bytes, budget } => {
+            match gif_files() {
+                .Some(files) => {
+                    match files.store_gif(item, move bytes, budget) {
+                        .Some(clip) => {
+                            let _ok: bool = files.record_recent(item)
+                            .Clip { id: id, clip: clip, recent: files.load_recent() }
+                        }
+                        .None => .Failed { id: id }
+                    }
+                }
+                .None => .Failed { id: id }
+            }
+        }
+    }
+}
+
+priv fn quicklinks_clipboard_text(revision: u64) -> Option<str> needs { sigil_host.Capture, sigil_host.ExplicitText } {
+    sigil_host.explicit_text(revision)
+}
+
+priv fn message_clipboard_text(revision: u64) -> Option<str> needs { sigil_host.Capture, sigil_host.ExplicitText } {
+    sigil_host.explicit_message_text(revision)
+}
+
+priv fn emoji_suggestions(reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host, cat: Option<sigil_emoji.Catalog>, query: sigil_core.launcher.Query) -> Vec<sigil_core.launcher.Item> {
+    match cat {
+        .Some(c) => sigil_core.launcher.Registry.accept_suggestions(reg, host, c.suggest(query)),
+        .None => []
+    }
+}
+
+priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>, apps_enabled: bool, move file: Option<sigil_store.ConfigFile>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_core.launcher.Nucleo, sigil_host.Capture, ProcessAccess, sigil_host.ExplicitText, sigil_quicklinks.Jiff, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+    provide { ClipboardCodec.Live } {
+    // Quicklinks session share for config commits (None when the
+    // caller has no usable session file); released after the
+    // loop exits below.
+    let quicklinks_file: Option<sigil_store.ConfigFile> = move file
+    let streamer: bool = read_streamer()
+    let scanned_at: u64 = std.sys.Clock.now()
+    // The single Registry owner lives here: apps (only when enabled,
+    // so a disabled plugin is never scanned) and the sigil slot with
+    // the Settings command plus toggle, login and quit items. The
+    // login row starts Unsupported; the integrator delivers the real
+    // state with SetLogin (the worker never calls the desktop).
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let sigil_host: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, shell_manifest(), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+    let apps_host: Option<sigil_core.launcher.Host> = match sigil_core.launcher.Registry.begin_start(mut reg, apps_manifest(), apps_enabled) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+    // All provider slots registered inert in the single
+    // Registry, which solely owns their hosts from here on.
+    let providers: Vec<ProviderId> = [.Github, .Aws, .Gif]
+    for i in 0..providers.len() {
+        let _started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, providers[i].manifest(), false)
+    }
+    // Calendar's inert slot exists only on macOS; off-macOS no
+    // registration is made and the live runner never sends
+    // SetCalendar, so a toggle there only ever acks failed.
+    if std.os.macos() {
+        let _cal_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_calendar.manifest(), false)
+    }
+    // Emoji's inert slot, readied only by a successful SetEmoji load.
+    let _emoji_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_emoji.manifest(), false)
+    // Processes' inert slot: enabled only by SetProcesses, so no
+    // process access runs until its exact Ready host exists.
+    let _processes_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_processes.manifest(), false)
+    // Quicklinks' inert slot: enabled only by a successful
+    // SetQuicklinks session install.
+    let _quicklinks_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_quicklinks.manifest(), false)
+    // Scripts' inert slot: enabled only by SetScripts; the
+    // caller publishes catalogs later over PublishScripts.
+    let _scripts_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_scripts.manifest(), false)
+    // DevTools' inert slot: enabled only by SetDevtools, which
+    // replaces it with the configured manifest and publishes
+    // the UUID items on the exact new host in the same turn.
+    let _devtools_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_devtools.manifest(sigil_devtools.Settings.default()), false)
+    // Clipboard history's inert slot: enabled only by SetHistory,
+    // which replaces it after a successful store open.
+    let _history_started: Result<Option<sigil_core.launcher.Host>, sigil_core.launcher.RegistryError> = sigil_core.launcher.Registry.begin_start(mut reg, sigil_clipboard.manifest(), false)
+    let login_state: LoginState = .Unsupported
+    let updates_enabled: bool = false
+    let updates_offer: Option<SigilUpdateOffer> = .None
+    worker_publish(mut reg, sigil_host, sigil_items(streamer, login_state, updates_enabled, updates_offer))
+    match sigil_host {
+        .Some(h) => {
+            let _ready: bool = sigil_core.launcher.Registry.ready(mut reg, h)
+        }
+        .None => {}
+    }
+    if apps_host.is_some() {
+        worker_publish(mut reg, apps_host, sigil_apps.scan())
+        match apps_host {
+            .Some(h) => {
+                let _ready: bool = sigil_core.launcher.Registry.ready(mut reg, h)
+            }
+            .None => {}
+        }
+    }
+    // Emoji worker state: the indexed catalog (the Registry's
+    // Ready host gates it) and the latest unsaved recent snapshot.
+    let quicklinks_session: Option<QuicklinksSession> = .None
+    let emoji_cat: Option<sigil_emoji.Catalog> = .None
+    let emoji_pending_recent: Option<Vec<str>> = .None
+    let catalog: Vec<sigil_core.launcher.Item> = []
+    let cached_version: u64 = u64.MAX
+    // The single History owner also lives here, on the worker thread:
+    // the UI thread only sends Record verdicts, never raw queries for
+    // Skip/Global, snapshots, or saves. None disables history.
+    let hist: Option<sigil_store.History> = match profile_dir() {
+        .Some(dir) => {
+            if ensure_profile_dir(dir) {
+                .Some(sigil_store.History.load(std.path.join(dir, "frecency.json")))
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    // The single HistoryStore session lives here on the worker
+    // thread; disabled until SetHistory opens it. Closed after
+    // the loop below on every shutdown path.
+    let history_session: HistorySession = HistorySession.new(sigil_clipboard.Settings.default())
+    let save_failed: bool = false
+    let done: bool = false
+    while !done {
+        let req: WorkerRequest = try { rx.recv()? } catch { std.sync.ChannelClosed {} => WorkerRequest.Stop }
+        match move req {
+            .Stop => {
+                done = true
+            }
+            .Record { id, policy } => {
+                // Serial here: record and its write finish before the
+                // next Search is read, so ordering is channel order.
+                let rec_stepped: (Option<sigil_store.History>, bool) = worker_record(move hist, id, policy, wall_secs())
+                hist = rec_stepped.0
+                save_failed = rec_stepped.1
+            }
+            .ClipboardChanged { revision, source } => {
+                // Silent in FIFO order, never acked; the helper
+                // guards the exact Ready host before any read.
+                history_on_clip_change(mut history_session, mut reg, revision, source, wall_secs().to_i64())
+            }
+            .SetStreamer { on } => {
+                // Republish the sigil slot with the flipped toggle.
+                // No reply: the UI refreshes through the same FIFO,
+                // so an explicit change never steals a search count.
+                streamer = on
+                worker_publish(mut reg, sigil_host, sigil_items(on, login_state, updates_enabled, updates_offer))
+            }
+            .SetUpdates { enabled, offer } => {
+                // Silent in FIFO order like SetStreamer, never acked:
+                // retain only display data (the staged path stays in
+                // the coordinator) and republish the sigil slot.
+                updates_enabled = enabled
+                updates_offer = match move offer {
+                    .Some(o) => .Some(SigilUpdateOffer.from_offer(move o))
+                    .None => .None
+                }
+                worker_publish(mut reg, sigil_host, sigil_items(streamer, login_state, updates_enabled, updates_offer))
+            }
+            .SetApps { enabled } => {
+                // Exactly one ack per request: retired carries the
+                // old exact Host only when a live registration was
+                // actually replaced; failed distinguishes a refused
+                // replacement from a no-change. SetLogin/SetStreamer
+                // stay silent.
+                let (retired, failed): (Option<sigil_core.launcher.Host>, bool) = if enabled == apps_host.is_some() {
+                    (.None, false)
+                } else {
+                    let old_host: Option<sigil_core.launcher.Host> = move apps_host
+                    match sigil_core.launcher.Registry.replace(mut reg, apps_manifest(), enabled) {
+                        .Ok(new_host) => {
+                            apps_host = new_host
+                            if enabled {
+                                worker_publish(mut reg, apps_host, sigil_apps.scan())
+                                match apps_host {
+                                    .Some(h) => {
+                                        let _ready: bool = sigil_core.launcher.Registry.ready(mut reg, h)
+                                    }
+                                    .None => {}
+                                }
+                                scanned_at = std.sys.Clock.now()
+                            }
+                            (old_host, false)
+                        }
+                        .Err(_) => {
+                            apps_host = old_host
+                            (.None, true)
+                        }
+                    }
+                }
+                if reply.send(.SetAppsDone { retired: retired, failed: failed }).is_err() {
+                    done = true
+                }
+            }
+            .SetProvider { provider, enabled, restart } => {
+                // Exactly one ack per request, for no-op, restart
+                // and failure alike: ready carries that provider's
+                // current exact Ready host, or None when disabled
+                // (a non-Ready host is never sent).
+                let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = provider_toggle(mut reg, provider, enabled, restart)
+                if reply.send(.SetProviderDone { provider: provider, ready: ready, failed: failed }).is_err() {
+                    done = true
+                }
+            }
+            .SetCalendar { enabled } => {
+                // Exactly one ack per request, for no-op and
+                // failure alike: ready carries Calendar's current
+                // exact Ready host, or None when disabled. This
+                // serial worker never touches Calendar access or
+                // events; reads run in calendar_loop.
+                let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = manifest_toggle(mut reg, sigil_calendar.manifest(), enabled, false)
+                if reply.send(.SetCalendarDone { ready: ready, failed: failed }).is_err() {
+                    done = true
+                }
+            }
+            .SetProcesses { enabled } => {
+                // Exactly one ack per request, for no-op and
+                // failure alike: ready carries Processes' current
+                // exact Ready host, or None when disabled. The
+                // toggle itself touches no process access.
+                let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = manifest_toggle(mut reg, sigil_processes.manifest(), enabled, false)
+                if reply.send(.SetProcessesDone { ready: ready, failed: failed }).is_err() {
+                    done = true
+                }
+            }
+            .Processes { host, job } => {
+                // Serialized with every other request; always one
+                // ack: process_job_result gates on the exact Ready
+                // processes host before any access, so a stale or
+                // foreign host is one Stale ack and no service call.
+                let result: ProcessResult = process_job_result(reg, host, job)
+                if reply.send(.ProcessesDone { host: host, result: result }).is_err() {
+                    done = true
+                }
+            }
+            .SetQuicklinks { links } => {
+                // Exactly one ack per request: set_quicklinks owns
+                // install/preserve/disable (true on success,
+                // including disable); the session copy rides only
+                // on success, a refused replacement keeps the
+                // worker session and acks failed with None.
+                let ok: bool = set_quicklinks(mut reg, mut quicklinks_session, quicklinks_file, move links)
+                let session: Option<QuicklinksSession> = if ok {
+                    match quicklinks_session {
+                        .Some(s) => .Some(s.clone())
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                if reply.send(.SetQuicklinksDone { session: session, failed: !ok }).is_err() {
+                    done = true
+                }
+            }
+            .QuicklinksCommit { host, revision, frame, change } => {
+                // Always one ack: commit_quicklink gates on the
+                // exact session host + revision before any write;
+                // the catalog copy rides only on success.
+                let result: Result<sigil_quicklinks.Catalog, str> = match commit_quicklink(mut reg, mut quicklinks_session, quicklinks_file, host, revision, change) {
+                    .Ok(()) => match quicklinks_session {
+                        .Some(s) => .Ok(s.catalog.clone())
+                        .None => .Err(QUICKLINKS_STALE)
+                    }
+                    .Err(e) => .Err(e)
+                }
+                if reply.send(.QuicklinksCommitDone { host: host, frame: frame, result: result }).is_err() {
+                    done = true
+                }
+            }
+            .QuicklinksRead { host, revision, generation, clipboard_revision } => {
+                // One ack always, in FIFO order. Only the exact
+                // Ready host carrying the current session at this
+                // revision may read; a stale host or revision is
+                // one None reply and no clipboard access at all.
+                // explicit_text itself rechecks the sampled
+                // clipboard revision before and after reading.
+                let ready: bool = match sigil_core.launcher.Registry.ready_host(reg, sigil_quicklinks.ID) {
+                    .Some(current) => current == host,
+                    .None => false
+                }
+                let current: bool = match quicklinks_session {
+                    .Some(s) => ready && s.host == host && s.catalog.revision == revision,
+                    .None => false
+                }
+                let text: Option<str> = if current {
+                    quicklinks_clipboard_text(clipboard_revision)
+                } else {
+                    .None
+                }
+                match reply.send(.QuicklinksReadDone { host: host, generation: generation, text: text }) {
+                    .Ok(()) => {}
+                    .Err(std.sync.SendError.Full { item }) => qo_wipe_reply(move item)
+                    .Err(std.sync.SendError.Closed { item }) => qo_wipe_reply(move item)
+                }
+            }
+            .SetScripts { enabled, restart } => {
+                // Exactly one ack per request, for no-op, restart
+                // and failure alike: ready carries Scripts'
+                // current exact Ready host, or None when disabled
+                // (a non-Ready host is never sent). The toggle
+                // itself scans nothing and publishes nothing.
+                let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = manifest_toggle(mut reg, sigil_scripts.manifest(), enabled, restart)
+                if reply.send(.SetScriptsDone { ready: ready, failed: failed }).is_err() {
+                    done = true
+                }
+            }
+            .PublishScripts { host, items } => {
+                // Silent in FIFO order, like Record: publish only
+                // when the exact Ready Scripts host matches, so a
+                // stale or retired host can never overwrite the
+                // current catalog. The caller enqueues its search
+                // refresh after this publish in the same FIFO.
+                match sigil_core.launcher.Registry.ready_host(reg, sigil_scripts.ID) {
+                    .Some(current) => {
+                        if current == host {
+                            let _published: bool = sigil_core.launcher.Registry.publish(mut reg, host, move items)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .SetHistory { settings } => {
+                // Exactly one ack per request. history_set replaces
+                // the registration, reconfigures the session store,
+                // publishes the toggle, and readies only on success;
+                // failure neutralizes the registration disabled.
+                let ready_failed: (Option<sigil_core.launcher.Host>, bool) = history_set(mut history_session, mut reg, move settings, wall_secs().to_i64())
+                if reply.send(.SetHistoryDone { ready: ready_failed.0, failed: ready_failed.1 }).is_err() {
+                    done = true
+                }
+            }
+            .History { host, frame, generation, action } => {
+                // Exactly one ack per call, FIFO ordered. The
+                // session guard inside history_action refuses
+                // stale hosts before any read or mutation.
+                let result: HistoryResult = history_action(mut history_session, mut reg, host, action, wall_secs().to_i64())
+                match reply.send(.HistoryDone { host: host, frame: frame, generation: generation, action: action, result: result }) {
+                    .Ok(()) => {}
+                    .Err(std.sync.SendError.Full { item }) => {
+                        qo_wipe_reply(move item)
+                        done = true
+                    }
+                    .Err(std.sync.SendError.Closed { item }) => {
+                        qo_wipe_reply(move item)
+                        done = true
+                    }
+                }
+            }
+            .SetDevtools { settings } => {
+                // Exactly one ack per request, for no-op,
+                // restart, and failure alike: ready carries
+                // DevTools' current exact Ready host, or None
+                // when disabled. A settings change replaces
+                // (restart) and publishes the UUID items on
+                // the exact new host in this same turn.
+                let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = match settings {
+                    .Some(s) => {
+                        let toggled: (Option<sigil_core.launcher.Host>, bool) = manifest_toggle(mut reg, sigil_devtools.manifest(s), true, true)
+                        match toggled {
+                            (.Some(h), false) => {
+                                let _published: bool = sigil_core.launcher.Registry.publish(mut reg, h, sigil_devtools.items(s))
+                            }
+                            _ => {}
+                        }
+                        toggled
+                    }
+                    .None => manifest_toggle(mut reg, sigil_devtools.manifest(sigil_devtools.Settings.default()), false, false)
+                }
+                if reply.send(.SetDevtoolsDone { ready: ready, failed: failed }).is_err() {
+                    done = true
+                }
+            }
+            .MessageRead { ticket, clipboard_revision } => {
+                // One ack always, replying on the DevtoolsReadDone
+                // fields derived from the ticket alone. Only the
+                // exact Ready DevTools host carrying the enabled
+                // message command, in a session home, may read;
+                // any mismatch is one None reply and no clipboard
+                // access at all. explicit_message_text applies
+                // the 4 MiB armored bound (never the 1 MiB reads).
+                let host: sigil_core.launcher.Host = ticket.host.clone()
+                let ready: bool = sigil_core.launcher.Host.plugin(host) == sigil_devtools.ID && sigil_core.launcher.Registry.command_routable(reg, host, sigil_devtools.Tool.id(.Message)) && session_home().is_some()
+                let text: Option<str> = if ready {
+                    message_clipboard_text(clipboard_revision)
+                } else {
+                    .None
+                }
+                match reply.send(.DevtoolsReadDone { host: host, frame: ticket.frame, ticket: ticket.revision, text: text }) {
+                    .Ok(()) => {}
+                    .Err(std.sync.SendError.Full { item }) => qo_wipe_reply(move item)
+                    .Err(std.sync.SendError.Closed { item }) => qo_wipe_reply(move item)
+                }
+            }
+            .DevtoolsRead { host, frame, ticket, clipboard_revision } => {
+                // One ack always, in FIFO order. Only the exact
+                // Ready DevTools host may read; a stale host is
+                // one None reply and no clipboard access at all.
+                // explicit_text itself rechecks the sampled
+                // clipboard revision before and after reading.
+                let ready: bool = match sigil_core.launcher.Registry.ready_host(reg, sigil_devtools.ID) {
+                    .Some(current) => current == host,
+                    .None => false
+                }
+                let text: Option<str> = if ready {
+                    quicklinks_clipboard_text(clipboard_revision)
+                } else {
+                    .None
+                }
+                match reply.send(.DevtoolsReadDone { host: host, frame: frame, ticket: ticket, text: text }) {
+                    .Ok(()) => {}
+                    .Err(std.sync.SendError.Full { item }) => qo_wipe_reply(move item)
+                    .Err(std.sync.SendError.Closed { item }) => qo_wipe_reply(move item)
+                }
+            }
+            .SetEmoji { tone, assets } => {
+                // Retry the pending recent snapshot once, before replacing.
+                let pending: Option<Vec<str>> = std.mem.replace(mut emoji_pending_recent, .None)
+                match move pending {
+                    .Some(names) => {
+                        if !save_emoji_recent(names) {
+                            emoji_pending_recent = .Some(move names)
+                        }
+                    }
+                    .None => {}
+                }
+                let desired: bool = tone.is_some()
+                let loaded: Option<sigil_emoji.Catalog> = match tone {
+                    .Some(t) => emoji_catalog(assets, t),
+                    .None => .None
+                }
+                let enabled: bool = loaded.is_some()
+                let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = manifest_toggle(mut reg, sigil_emoji.manifest(), enabled, enabled)
+                let session: Option<EmojiSession> = match move loaded {
+                    .Some(cat) => {
+                        match move ready {
+                            .Some(h) => {
+                                if failed {
+                                    emoji_cat = .None
+                                    .None
+                                } else {
+                                    let recent: Vec<str> = emoji_recent(cat)
+                                    let ui_copy: sigil_emoji.Catalog = cat.clone()
+                                    emoji_cat = .Some(move cat)
+                                    .Some(EmojiSession { host: h, catalog: ui_copy, recent: recent })
+                                }
+                            }
+                            .None => {
+                                emoji_cat = .None
+                                .None
+                            }
+                        }
+                    }
+                    .None => {
+                        emoji_cat = .None
+                        .None
+                    }
+                }
+                let failed: bool = failed || (desired && session.is_none())
+                if reply.send(.SetEmojiDone { session: session, failed: failed }).is_err() {
+                    done = true
+                }
+            }
+            .EmojiRecent { host, names } => {
+                // Silent; only the exact Ready host saves. A failed save
+                // keeps the latest snapshot for the retry at replacement or stop.
+                let current: bool = match sigil_core.launcher.Registry.ready_host(reg, sigil_emoji.ID) {
+                    .Some(h) => h == host,
+                    .None => false
+                }
+                if current {
+                    if save_emoji_recent(names) {
+                        emoji_pending_recent = .None
+                    } else {
+                        emoji_pending_recent = .Some(move names)
+                    }
+                }
+            }
+            .PanelShown => {
+                // The real dispatch, in FIFO order: Ready
+                // subscribers are the recipients, Starting ones
+                // queue the event inside the Registry. Exactly
+                // one counted ack per show request.
+                let recipients: Vec<sigil_core.launcher.Host> = sigil_core.launcher.Registry.dispatch(mut reg, .PanelShown)
+                history_on_panel_shown(mut history_session, mut reg, wall_secs().to_i64())
+                if reply.send(.PanelShownDone { recipients: recipients }).is_err() {
+                    done = true
+                }
+            }
+            .GithubLoad { host } => {
+                // Serialized with every other request; always one
+                // reply, even for a stale host or a missing cache
+                // (then None/[]), so the caller can drop it by host.
+                let (snapshot, recent): (Option<sigil_github.Snapshot>, Vec<str>) = if provider_current(reg, .Github, host) {
+                    match github_files() {
+                        .Some(files) => (files.load_catalog(), files.load_recent()),
+                        .None => (.None, [])
+                    }
+                } else {
+                    (.None, [])
+                }
+                if reply.send(.GithubLoaded { host: host, snapshot: snapshot, recent: recent }).is_err() {
+                    done = true
+                }
+            }
+            .GithubCache { host, action, state } => {
+                // Silent, and Keep never touches the disk at all.
+                if action != .Keep && provider_current(reg, .Github, host) {
+                    match github_files() {
+                        .Some(files) => {
+                            let _ok: bool = files.apply(action, state)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .GithubRecent { host, names } => {
+                if provider_current(reg, .Github, host) {
+                    match github_files() {
+                        .Some(files) => {
+                            let _ok: bool = files.save_recent(names)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .AwsLoad { host, portal } => {
+                // Startup load: compatible cache only, published
+                // like a sync. Always exactly one ack (id None);
+                // a miss signals no CatalogChanged.
+                let loaded: Option<sigil_aws.Catalog> = if provider_current(reg, .Aws, host) { load_aws_catalog(portal) } else { .None }
+                let ack_catalog: Option<sigil_aws.Catalog> = match move loaded {
+                    .Some(cat) => {
+                        let _pub: bool = aws_publish(mut reg, host, cat, portal)
+                        .Some(cat)
+                    }
+                    .None => .None
+                }
+                if reply.send(.AwsCatalog { host: host, id: .None, catalog: ack_catalog }).is_err() {
+                    done = true
+                }
+            }
+            .AwsCommit { host, portal, id, catalog } => {
+                // The UI owns id and cancellation checks before
+                // handing off; FIFO order is the linearization, so
+                // the worker keeps no shadow sync state. Save
+                // before publish: any failure preserves the
+                // existing disk and registry catalog.
+                let committed: Option<sigil_aws.Catalog> = if provider_current(reg, .Aws, host) && save_aws_catalog(catalog, portal) {
+                    let _pub: bool = aws_publish(mut reg, host, catalog, portal)
+                    .Some(move catalog)
+                } else {
+                    .None
+                }
+                if reply.send(.AwsCatalog { host: host, id: .Some(id), catalog: committed }).is_err() {
+                    done = true
+                }
+            }
+            .GifDisk { host, job } => {
+                let result: GifDiskResult = gif_disk_result(reg, host, job)
+                if reply.send(.GifDiskDone { host: host, result: result }).is_err() {
+                    done = true
+                }
+            }
+            .SetLogin { state } => {
+                // Same single republish path as a streamer flip, so
+                // the toggle and login rows always move together.
+                if state != login_state {
+                    login_state = state
+                    worker_publish(mut reg, sigil_host, sigil_items(streamer, state, updates_enabled, updates_offer))
+                }
+            }
+            .Search { generation, query, on_show } => {
+                // Answer from the current catalog first. Only a show whose
+                // scan is more than 60s old then rescans and signals
+                // CatalogChanged, so the UI can refresh its displayed query.
+                // A disabled apps plugin is never scanned or rescanned.
+                let due: bool = apps_host.is_some() && rescan_due(scanned_at, std.sys.Clock.now(), on_show)
+                let version: u64 = sigil_core.launcher.Registry.version(reg)
+                if version != cached_version {
+                    catalog = sigil_core.launcher.Registry.snapshot(reg)
+                    cached_version = version
+                }
+                // One parsed Query, combined suggestions from every
+                // Ready provider, ranked once below; disabled
+                // providers have no Ready host and are skipped.
+                let parsed_query: sigil_core.launcher.Query = sigil_core.launcher.Query.new(query)
+                let provider_suggestions: Vec<sigil_core.launcher.Item> = []
+                for i in 0..providers.len() {
+                    let provider: ProviderId = providers[i]
+                    match sigil_core.launcher.Registry.ready_host(reg, provider.id()) {
+                        .Some(h) => {
+                            let accepted: Vec<sigil_core.launcher.Item> = sigil_core.launcher.Registry.accept_suggestions(reg, h, provider.suggest(parsed_query))
+                            provider_suggestions.append_move(move accepted)
+                        }
+                        .None => {}
+                    }
+                }
+                match sigil_core.launcher.Registry.ready_host(reg, sigil_emoji.ID) {
+                    .Some(h) => {
+                        let accepted: Vec<sigil_core.launcher.Item> = emoji_suggestions(reg, h, emoji_cat, parsed_query)
+                        provider_suggestions.append_move(move accepted)
+                    }
+                    .None => {}
+                }
+                let quicklinks_accepted: Vec<sigil_core.launcher.Item> = quicklinks_suggestions(reg, quicklinks_session, parsed_query)
+                provider_suggestions.append_move(move quicklinks_accepted)
+                let stepped3: (Option<sigil_store.History>, Vec<sigil_core.launcher.Hit>) = rank_with_hist(move hist, catalog.view_of(), provider_suggestions.view_of(), query, wall_secs())
+                hist = stepped3.0
+                let hits: Vec<sigil_core.launcher.Hit> = stepped3.1
+                // Pin a staged restart exactly once at the front for
+                // empty (incl. whitespace-only) queries; typed
+                // queries rank it normally. The calendar prefix is
+                // applied above these hits by the launcher.
+                if parsed_query.is_empty() && updates_enabled {
+                    match updates_offer {
+                        .Some(.Staged { version }) => hits = pin_restart_update(move hits, version),
+                        _ => {}
+                    }
+                }
+                let quicklinks_id: Option<(sigil_core.launcher.Host, u64)> = match quicklinks_session {
+                    .Some(s) => if sigil_core.launcher.Registry.is_ready(reg, s.host) {
+                        .Some((s.host.clone(), s.catalog.revision))
+                    } else {
+                        .None
+                    }
+                    .None => .None
+                }
+                if reply.send(.Results { generation: generation, hits: move hits, refresh_pending: due, apps: sigil_core.launcher.Registry.ready_host(reg, "apps"), quicklinks: quicklinks_id, scripts: sigil_core.launcher.Registry.ready_host(reg, sigil_scripts.ID), devtools: sigil_core.launcher.Registry.ready_host(reg, sigil_devtools.ID), history: sigil_core.launcher.Registry.ready_host(reg, "clipboard") }).is_err() {
+                    done = true
+                }
+                if due && !done {
+                    worker_publish(mut reg, apps_host, sigil_apps.scan())
+                    scanned_at = std.sys.Clock.now()
+                    if reply.send(.CatalogChanged).is_err() {
+                        done = true
+                    }
+                }
+            }
+        }
+    }
+    release_session_config(move quicklinks_file)
+    let _history_closed: Result<(), sigil_clipboard.HistoryError> = HistorySession.close(move history_session)
+    match move emoji_pending_recent {
+        .Some(names) => {
+            let _saved: bool = save_emoji_recent(names)
+        }
+        .None => {}
+    }
+    // Flush once, only when the last write failed; FIFO order means
+    // every queued Record was already applied and written above.
+    match move hist {
+        .Some(h) => {
+            if save_failed {
+                let retry: sigil_store.PendingSave = sigil_store.History.pending_save(mut h)
+                let _flushed: Result<(), sigil_store.Error> = try sigil_store.PendingSave.write(move retry)
+            }
+            sigil_store.History.release(move h)
+        }
+        .None => {}
+    }
+    }
+}

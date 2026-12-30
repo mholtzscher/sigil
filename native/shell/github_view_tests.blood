@@ -1,0 +1,505 @@
+namespace sigil
+
+// Synthetic GitHub view tests: a real Registry-minted GitHub host
+// bound into the Panel projection, driven through open_github and
+// refresh_github only. No network, keychain, or worker involved.
+// The Nucleo scorer is provided at each test root, as required for
+// the roots-only extern service.
+
+priv fn ghv_host(mut reg: sigil_core.launcher.Registry, manifest: sigil_core.launcher.Manifest) -> Option<sigil_core.launcher.Host> {
+    match sigil_core.launcher.Registry.begin_start(mut reg, manifest, true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn ghv_replace_host(mut reg: sigil_core.launcher.Registry) -> Option<sigil_core.launcher.Host> {
+    match sigil_core.launcher.Registry.replace(mut reg, sigil_github.manifest(), true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn ghv_shown(move host: sigil_core.launcher.Host, move state: sigil_github.State, move recent: Vec<str>) -> Panel {
+    let s: Panel = Panel.new()
+    let _req: Option<sigil_core.launcher.SearchRequest> = s.launcher.show()
+    s.github = .Some(GitHubSession { host: move host, state: move state, recent: move recent })
+    s
+}
+
+priv fn ghv_titles(s: Panel) -> Vec<str> {
+    let out: Vec<str> = []
+    for hit in s.launcher.hits() {
+        out.push(hit.item.title.clone())
+    }
+    out
+}
+
+priv fn ghv_repo(name: str) -> sigil_github.Repo {
+    sigil_github.Repo {
+        name_with_owner: name.clone()
+        url: "https://github.com/$name"
+        description: .None
+        private: false
+        fork: false
+        pushed_at: .None
+    }
+}
+
+priv fn ghv_pr(repo: str, number: u64, title: str, branch: str) -> sigil_github.Pr {
+    sigil_github.Pr {
+        repo: repo.clone()
+        number: number
+        title: title.clone()
+        url: "https://github.com/$repo/pull/${number}"
+        branch: branch.clone()
+        draft: false
+        checks: .Passing
+        review: .Approved
+        updated_at: ""
+    }
+}
+
+priv fn ghv_state(repos: Vec<sigil_github.Repo>, review: Vec<sigil_github.Pr>, mine: Vec<sigil_github.Pr>, assigned: Vec<sigil_github.Pr>) -> sigil_github.State {
+    .Ready {
+        snapshot: sigil_github.Snapshot {
+            version: 1u32
+            login: "tester"
+            fetched_at: 0u64
+            repos: repos.clone()
+            prs: sigil_github.PrGroups { review_requested: review.clone(), mine: mine.clone(), assigned: assigned.clone() }
+        }
+        error: .None
+    }
+}
+
+priv fn ghv_repos_state(repos: Vec<sigil_github.Repo>) -> sigil_github.State {
+    ghv_state(repos, [], [], [])
+}
+
+priv fn ghv_row(key: str, title: str) -> sigil_core.launcher.Item {
+    sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("github", key),
+        title,
+        sigil_core.launcher.Action.new("Open", .Effect(.Hud("hi"))),
+    )
+}
+
+priv fn ghv_list_screen(move items: Vec<sigil_core.launcher.Item>) -> sigil_core.launcher.Screen {
+    .List { sections: [sigil_core.launcher.Section { items: items }] }
+}
+
+test "github open binds manifest titles search placeholder and the settings row" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let s: Panel = ghv_shown(host.clone(), .NoToken, [])
+    provide { sigil_core.launcher.Nucleo } {
+        assert open_github(mut s, "repos", "")
+        assert s.depth() == 1u64
+        assert s.frames[0].title == "Search Repositories"
+        assert s.frames[0].placeholder == "Search"
+        assert s.frames[0].github_command == .Some("repos")
+        assert ghv_titles(s) == ["Add a GitHub token"]
+        assert s.pending.is_none()
+        match s.launcher.selected_item() {
+            .Some(item) => assert item.actions.primary().run == .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "sigil", command: "settings" }))
+            .None => assert false
+        }
+        let back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert back.is_some()
+        assert open_github(mut s, "prs", "")
+        assert s.frames[0].title == "Pull Requests"
+        assert s.frames[0].placeholder == "Search"
+        assert s.frames[0].github_command == .Some("prs")
+        assert ghv_titles(s) == ["Add a GitHub token"]
+    }
+}
+
+test "github open rejects hidden unknown command wrong plugin and missing session" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let .Some(emoji) = ghv_host(mut reg, sigil_core.launcher.Manifest.new("emoji", "emoji")) else { assert false; return }
+    let hidden: Panel = Panel.new()
+    hidden.github = .Some(GitHubSession { host: host.clone(), state: .NoToken })
+    let bare: Panel = Panel.new()
+    let _req: Option<sigil_core.launcher.SearchRequest> = bare.launcher.show()
+    let wrong: Panel = ghv_shown(emoji.clone(), .NoToken, [])
+    let s: Panel = ghv_shown(host.clone(), .NoToken, [])
+    provide { sigil_core.launcher.Nucleo } {
+        assert !open_github(mut hidden, "repos", "")
+        assert hidden.depth() == 0u64
+        assert !open_github(mut bare, "repos", "")
+        assert bare.depth() == 0u64
+        assert !open_github(mut wrong, "repos", "")
+        assert wrong.depth() == 0u64
+        assert !open_github(mut s, "issues", "")
+        assert !open_github(mut s, "", "")
+        assert s.depth() == 0u64
+        assert s.pending.is_none()
+    }
+}
+
+test "github ready repos refresh follows the launcher query and prs filter on open" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let repos_state: sigil_github.State = ghv_repos_state([ghv_repo("acme/widgets"), ghv_repo("acme/gadget"), ghv_repo("other/thing")])
+    let s: Panel = ghv_shown(host.clone(), move repos_state, ["acme/gadget"])
+    let prs_state: sigil_github.State = ghv_state([], [
+        ghv_pr("beta/gadget", 9u64, "Render the widget pipeline", "long-fix")
+        ghv_pr("acme/widgets", 2u64, "Fix", "fix-it")
+    ], [
+        ghv_pr("acme/widgets", 7u64, "Tidy docs", "docs")
+    ], [])
+    provide { sigil_core.launcher.Nucleo } {
+        assert open_github(mut s, "repos", "")
+        assert ghv_titles(s) == ["acme/gadget", "acme/widgets", "other/thing"]
+        handle(mut s, .Edit("wid"))
+        assert s.launcher.query() == "wid"
+        assert ghv_titles(s) == ["acme/gadget", "acme/widgets", "other/thing"]
+        assert refresh_github(mut s)
+        assert ghv_titles(s) == ["acme/widgets"]
+        assert s.launcher.query() == "wid"
+        assert s.pending.is_none()
+        let back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert back.is_some()
+        s.github = .Some(GitHubSession { host: host.clone(), state: move prs_state })
+        assert open_github(mut s, "prs", "fix")
+        assert ghv_titles(s) == ["#2 Fix", "#9 Render the widget pipeline"]
+        assert s.launcher.query() == "fix"
+    }
+}
+
+test "github refresh preserves selection by id query and mask caret across a reorder" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let state: sigil_github.State = ghv_repos_state([ghv_repo("acme/alpha"), ghv_repo("acme/beta"), ghv_repo("acme/gamma")])
+    let s: Panel = ghv_shown(host.clone(), move state, [])
+    let reordered: sigil_github.State = ghv_repos_state([ghv_repo("acme/gamma"), ghv_repo("acme/beta"), ghv_repo("acme/alpha")])
+    provide { sigil_core.launcher.Nucleo } {
+        assert open_github(mut s, "repos", "acme")
+        let selected_before: Option<sigil_core.launcher.ItemRef> = s.launcher.selected_id()
+        assert selected_before == .Some(sigil_core.launcher.ItemRef.new("github", "acme/alpha"))
+        s.query_mask_anchor = 1u64
+        s.query_mask_caret = 2u64
+        s.github = .Some(GitHubSession { host: host.clone(), state: move reordered })
+        assert refresh_github(mut s)
+        assert s.launcher.selected_id() == selected_before
+        assert s.launcher.selected_index() == .Some(2u64)
+        assert s.launcher.query() == "acme"
+        assert s.query_mask_anchor == 1u64
+        assert s.query_mask_caret == 2u64
+        assert s.pending.is_none()
+    }
+}
+
+test "github refresh rejects stale host child top and unbound fixture frames" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let .Some(new_host) = ghv_replace_host(mut reg) else { assert false; return }
+    let state: sigil_github.State = ghv_repos_state([ghv_repo("acme/alpha"), ghv_repo("acme/beta")])
+    let s: Panel = ghv_shown(host.clone(), move state, [])
+    let stale_state: sigil_github.State = ghv_repos_state([ghv_repo("acme/alpha"), ghv_repo("acme/beta")])
+    let bound_state: sigil_github.State = ghv_repos_state([ghv_repo("acme/alpha"), ghv_repo("acme/beta")])
+    provide { sigil_core.launcher.Nucleo } {
+        assert open_github(mut s, "repos", "")
+        assert ghv_titles(s) == ["acme/alpha", "acme/beta"]
+        s.github = .Some(GitHubSession { host: new_host.clone(), state: move stale_state })
+        assert !refresh_github(mut s)
+        assert ghv_titles(s) == ["acme/alpha", "acme/beta"]
+        assert s.frames[0].github_command == .Some("repos")
+        s.github = .Some(GitHubSession { host: host.clone(), state: move bound_state })
+        assert refresh_github(mut s)
+        assert s.push_view(host, "Child", "Search", "", ghv_list_screen([ghv_row("child", "ChildRow")]), false)
+        assert s.depth() == 2u64
+        assert !refresh_github(mut s)
+        assert ghv_titles(s) == ["ChildRow"]
+        let back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert back.is_none()
+        assert refresh_github(mut s)
+        assert ghv_titles(s) == ["acme/alpha", "acme/beta"]
+        let root_back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert root_back.is_some()
+        assert s.push_view(host, "Fixture", "Search", "", ghv_list_screen([ghv_row("fixture", "FixtureRow")]), false)
+        assert s.frames[0].github_command == .None
+        assert !refresh_github(mut s)
+        assert ghv_titles(s) == ["FixtureRow"]
+    }
+}
+
+priv fn ghv_activation(item: sigil_core.launcher.Item, query: str) -> sigil_core.launcher.Activation {
+    sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: 0, query: query.clone() }
+}
+
+priv fn ghv_command_item(command: str) -> sigil_core.launcher.Item {
+    let m: sigil_core.launcher.Manifest = sigil_github.manifest()
+    for c in m.commands.view_of() {
+        if c.id == command {
+            return sigil_core.launcher.Manifest.command_item(m, c)
+        }
+    }
+    ghv_row("missing", "Missing")
+}
+
+priv fn ghv_suggest_item(query: str) -> sigil_core.launcher.Item {
+    let items: Vec<sigil_core.launcher.Item> = sigil_github.suggest(sigil_core.launcher.Query.new(query))
+    items[0u64].clone()
+}
+
+priv fn ghv_root_item(plugin: str, key: str, run: sigil_core.launcher.Run) -> sigil_core.launcher.Item {
+    sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new(plugin, key),
+        "Row",
+        sigil_core.launcher.Action.new("Open", run),
+    )
+}
+
+test "github_root opens the NoToken command row to the settings row" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let s: Panel = ghv_shown(host.clone(), .NoToken, [])
+    let prs_panel: Panel = ghv_shown(host.clone(), .NoToken, [])
+    provide { sigil_core.launcher.Nucleo } {
+        assert github_root(mut s, ghv_activation(ghv_command_item("repos"), "github"))
+        assert s.depth() == 1u64
+        assert s.frames[0].github_command == .Some("repos")
+        assert ghv_titles(s) == ["Add a GitHub token"]
+        assert s.pending.is_none()
+        assert s.github_pending == 0u64
+        match s.launcher.selected_item() {
+            .Some(item) => assert item.actions.primary().run == .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "sigil", command: "settings" }))
+            .None => assert false
+        }
+        // Once only: the same root activation cannot open twice.
+        assert !github_root(mut s, ghv_activation(ghv_command_item("repos"), "github"))
+        assert s.depth() == 1u64
+        assert github_root(mut prs_panel, ghv_activation(ghv_command_item("prs"), "github"))
+        assert prs_panel.frames[0].title == "Pull Requests"
+        assert prs_panel.frames[0].github_command == .Some("prs")
+    }
+}
+
+test "github_root suggest row opens with the payload query" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let repos_state: sigil_github.State = ghv_repos_state([ghv_repo("acme/widgets"), ghv_repo("acme/gadget"), ghv_repo("other/thing")])
+    let s: Panel = ghv_shown(host.clone(), move repos_state, [])
+    let prs_state: sigil_github.State = ghv_state([], [
+        ghv_pr("beta/gadget", 9u64, "Render the widget pipeline", "long-fix")
+        ghv_pr("acme/widgets", 2u64, "Fix", "fix-it")
+    ], [], [])
+    let prs_panel: Panel = ghv_shown(host.clone(), move prs_state, [])
+    provide { sigil_core.launcher.Nucleo } {
+        assert github_root(mut s, ghv_activation(ghv_suggest_item("gh wid"), "gh wid"))
+        assert s.launcher.query() == "wid"
+        assert ghv_titles(s) == ["acme/widgets"]
+        assert s.frames[0].github_command == .Some("repos")
+        assert s.pending.is_none()
+        assert github_root(mut prs_panel, ghv_activation(ghv_suggest_item("gh pr fix"), "gh pr fix"))
+        assert prs_panel.launcher.query() == "fix"
+        assert ghv_titles(prs_panel) == ["#2 Fix", "#9 Render the widget pipeline"]
+        assert prs_panel.frames[0].github_command == .Some("prs")
+    }
+}
+
+test "github_root rejects malformed foreign and non-root activations" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let state: sigil_github.State = ghv_repos_state([ghv_repo("acme/alpha")])
+    let s: Panel = ghv_shown(host.clone(), move state, [])
+    let hidden: Panel = Panel.new()
+    hidden.github = .Some(GitHubSession { host: host.clone(), state: .NoToken })
+    let inside: Panel = ghv_shown(host.clone(), .NoToken, [])
+    provide { sigil_core.launcher.Nucleo } {
+        let valid: sigil_core.launcher.Activation = ghv_activation(ghv_command_item("repos"), "github")
+        let cases: Vec<sigil_core.launcher.Activation> = [
+            ghv_activation(ghv_root_item("emoji", "command/repos", .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "github", command: "repos" }))), "github")
+            ghv_activation(ghv_root_item("github", "command/repos", .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "github", command: "prs" }))), "github")
+            ghv_activation(ghv_root_item("github", "command/issues", .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "github", command: "issues" }))), "github")
+            ghv_activation(ghv_root_item("github", "suggest", .Plugin("bogus:x")), "gh x")
+            ghv_activation(ghv_root_item("github", "suggest", .Plugin("repos")), "gh")
+            ghv_activation(ghv_root_item("github", "suggest", .Plugin("repos:")), "gh")
+            ghv_activation(ghv_root_item("github", "suggest", .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "github", command: "repos" }))), "gh")
+            ghv_activation(ghv_row("acme/alpha", "acme/alpha"), "")
+        ]
+        for case in cases.view_of() {
+            assert !github_root(mut s, case)
+            assert s.depth() == 0u64
+        }
+        let by_origin: sigil_core.launcher.Activation = valid.clone()
+        by_origin.origin = .Some(host.clone())
+        assert !github_root(mut s, by_origin)
+        let by_frame: sigil_core.launcher.Activation = valid.clone()
+        by_frame.frame = 7u64
+        assert !github_root(mut s, by_frame)
+        assert !github_root(mut hidden, valid)
+        assert s.depth() == 0u64
+        assert s.pending.is_none()
+        assert open_github(mut inside, "repos", "")
+        assert !github_root(mut inside, valid)
+        assert inside.depth() == 1u64
+        assert ghv_titles(inside) == ["Add a GitHub token"]
+    }
+}
+
+priv fn ghv_recent(s: Panel) -> Vec<str> {
+    let out: Vec<str> = []
+    match s.github {
+        .Some(sess) => {
+            for name in sess.recent.view_of() {
+                out.push(name.clone())
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn ghv_accept_take(mut s: Panel) -> Option<sigil_core.launcher.Activation> {
+    handle(mut s, .Accept)
+    s.take_activation()
+}
+
+priv fn ghv_warn_state(repos: Vec<sigil_github.Repo>) -> sigil_github.State {
+    .Ready {
+        snapshot: sigil_github.Snapshot {
+            version: 1u32
+            login: "tester"
+            fetched_at: 0u64
+            repos: repos.clone()
+            prs: sigil_github.PrGroups { review_requested: [], mine: [], assigned: [] }
+        }
+        error: .Some(sigil_github.Error.Network)
+    }
+}
+
+test "github_action opens via activate and moves the repo to the front of recent" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let state: sigil_github.State = ghv_repos_state([ghv_repo("acme/alpha"), ghv_repo("acme/beta"), ghv_repo("acme/gamma")])
+    let s: Panel = ghv_shown(host.clone(), move state, ["acme/beta", "acme/gamma"])
+    provide { sigil_core.launcher.Nucleo } {
+        assert open_github(mut s, "repos", "")
+        handle(mut s, .Edit("alp"))
+        assert refresh_github(mut s)
+        assert ghv_titles(s) == ["acme/alpha"]
+        let .Some(act) = ghv_accept_take(mut s) else { assert false; return }
+        assert act.run() == .Plugin("open:acme/alpha")
+        assert act.origin == .Some(host.clone())
+        assert act.frame == s.frames[0].id
+        assert github_action(mut s, act) == .Some(.Open("https://github.com/acme/alpha"))
+        assert ghv_recent(s) == ["acme/alpha", "acme/beta", "acme/gamma"]
+        assert s.depth() == 1u64
+        assert s.pending_activation.is_none()
+        let back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert back.is_some()
+        assert open_github(mut s, "repos", "")
+        let .Some(act2) = ghv_accept_take(mut s) else { assert false; return }
+        assert act2.run() == .Plugin("open:acme/alpha")
+        assert github_action(mut s, act2) == .Some(.Open("https://github.com/acme/alpha"))
+        assert ghv_recent(s) == ["acme/alpha", "acme/beta", "acme/gamma"]
+    }
+}
+
+test "github_action retries real Failed and Ready-error rows but not stale ones" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let .Some(new_host) = ghv_replace_host(mut reg) else { assert false; return }
+    let failed_panel: Panel = ghv_shown(host.clone(), .Failed(sigil_github.Error.Network), ["acme/alpha"])
+    let warn_panel: Panel = ghv_shown(host.clone(), ghv_warn_state([ghv_repo("acme/alpha")]), [])
+    provide { sigil_core.launcher.Nucleo } {
+        assert open_github(mut failed_panel, "prs", "")
+        let .Some(act) = ghv_accept_take(mut failed_panel) else { assert false; return }
+        assert act.run() == .Plugin("retry")
+        assert act.hit.item.id.key == "error"
+        assert github_action(mut failed_panel, act) == .Some(.Retry)
+        assert ghv_recent(failed_panel) == ["acme/alpha"]
+        failed_panel.github = .Some(GitHubSession { host: new_host.clone(), state: .Failed(sigil_github.Error.Network), recent: ["acme/alpha"] })
+        assert github_action(mut failed_panel, act).is_none()
+        failed_panel.github = .Some(GitHubSession { host: host.clone(), state: ghv_repos_state([ghv_repo("acme/alpha")]), recent: ["acme/alpha"] })
+        assert github_action(mut failed_panel, act).is_none()
+        assert open_github(mut warn_panel, "repos", "")
+        let .Some(wact) = ghv_accept_take(mut warn_panel) else { assert false; return }
+        assert wact.run() == .Plugin("retry")
+        assert github_action(mut warn_panel, wact) == .Some(.Retry)
+    }
+}
+
+test "github_action rejects forged stale wrong-frame and prs-bound open activations" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let .Some(new_host) = ghv_replace_host(mut reg) else { assert false; return }
+    let state: sigil_github.State = ghv_repos_state([ghv_repo("acme/alpha"), ghv_repo("acme/beta")])
+    let s: Panel = ghv_shown(host.clone(), move state, ["acme/beta"])
+    let prs_panel: Panel = ghv_shown(host.clone(), ghv_repos_state([ghv_repo("acme/alpha"), ghv_repo("acme/beta")]), [])
+    provide { sigil_core.launcher.Nucleo } {
+        assert open_github(mut s, "repos", "")
+        handle(mut s, .Edit("alp"))
+        assert refresh_github(mut s)
+        let .Some(act) = ghv_accept_take(mut s) else { assert false; return }
+        assert act.run() == .Plugin("open:acme/alpha")
+        let by_retry_run: sigil_core.launcher.Activation = act.clone()
+        by_retry_run.hit.item.id.key = "error"
+        by_retry_run.hit.item.actions = sigil_core.launcher.Actions.new(sigil_core.launcher.Action.new("Retry", .Plugin("retry")))
+        assert github_action(mut s, by_retry_run).is_none()
+        let by_beta_run: sigil_core.launcher.Activation = act.clone()
+        by_beta_run.hit.item.actions = sigil_core.launcher.Actions.new(sigil_core.launcher.Action.new("Open in Browser", .Plugin("open:acme/beta")))
+        assert github_action(mut s, by_beta_run).is_none()
+        let by_key: sigil_core.launcher.Activation = act.clone()
+        by_key.hit.item.id.key = "acme/beta"
+        assert github_action(mut s, by_key).is_none()
+        let by_plugin: sigil_core.launcher.Activation = act.clone()
+        by_plugin.hit.item.id.plugin = "emoji"
+        assert github_action(mut s, by_plugin).is_none()
+        let by_origin: sigil_core.launcher.Activation = act.clone()
+        by_origin.origin = .None
+        assert github_action(mut s, by_origin).is_none()
+        let by_wrong_origin: sigil_core.launcher.Activation = act.clone()
+        by_wrong_origin.origin = .Some(new_host.clone())
+        assert github_action(mut s, by_wrong_origin).is_none()
+        let by_frame: sigil_core.launcher.Activation = act.clone()
+        by_frame.frame = act.frame + 7u64
+        assert github_action(mut s, by_frame).is_none()
+        assert ghv_recent(s) == ["acme/beta"]
+        let by_bogus_command: sigil_core.launcher.Activation = act.clone()
+        by_bogus_command.hit.item.id.key = "error"
+        by_bogus_command.hit.item.actions = sigil_core.launcher.Actions.new(sigil_core.launcher.Action.new("Retry", .Plugin("retry")))
+        s.github = .Some(GitHubSession { host: host.clone(), state: .Failed(sigil_github.Error.Network), recent: ["acme/beta"] })
+        s.frames[0].github_command = .Some("bogus")
+        assert github_action(mut s, by_bogus_command).is_none()
+        s.frames[0].github_command = .Some("repos")
+        assert github_action(mut s, by_bogus_command) == .Some(.Retry)
+        s.github = .Some(GitHubSession { host: new_host.clone(), state: ghv_repos_state([ghv_repo("acme/alpha"), ghv_repo("acme/beta")]), recent: ["acme/beta"] })
+        assert github_action(mut s, act).is_none()
+        s.github = .Some(GitHubSession { host: host.clone(), state: ghv_repos_state([ghv_repo("acme/alpha"), ghv_repo("acme/beta")]), recent: ["acme/beta"] })
+        assert s.push_view(host, "Child", "Search", "", ghv_list_screen([ghv_row("acme/alpha", "acme/alpha")]), false)
+        assert s.depth() == 2u64
+        assert github_action(mut s, act).is_none()
+        let back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert back.is_none()
+        assert open_github(mut prs_panel, "prs", "")
+        assert github_action(mut prs_panel, act).is_none()
+        assert ghv_recent(s) == ["acme/beta"]
+        assert github_action(mut s, act) == .Some(.Open("https://github.com/acme/alpha"))
+        assert ghv_recent(s) == ["acme/alpha", "acme/beta"]
+        s.launcher.hide()
+        assert github_action(mut s, act).is_none()
+    }
+}
+
+test "github_action rejects NoToken and Loading rows" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let nt: Panel = ghv_shown(host.clone(), .NoToken, [])
+    let loading: Panel = ghv_shown(host.clone(), .Loading, [])
+    provide { sigil_core.launcher.Nucleo } {
+        assert open_github(mut nt, "repos", "")
+        let .Some(act) = ghv_accept_take(mut nt) else { assert false; return }
+        assert act.run() == .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "sigil", command: "settings" }))
+        assert github_action(mut nt, act).is_none()
+        assert ghv_recent(nt).is_empty()
+        assert open_github(mut loading, "prs", "")
+        let .Some(lact) = ghv_accept_take(mut loading) else { assert false; return }
+        assert lact.run() == .Plugin("")
+        assert github_action(mut loading, lact).is_none()
+    }
+}

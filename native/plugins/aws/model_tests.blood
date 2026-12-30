@@ -1,0 +1,109 @@
+namespace sigil_aws
+
+// Synthetic model tests: invented accounts and roles only.
+
+priv fn mk_account(id: str, name: str, email: str) -> Account {
+    Account { account_id: id.clone(), account_name: name.clone(), email_address: email.clone() }
+}
+
+priv fn mk_env(id: str, name: str, email: str, role: str, multi: bool) -> Environment {
+    Environment { account_id: id.clone(), account_name: name.clone(), email_address: email.clone(), role_name: role.clone(), multi_role: multi }
+}
+
+priv fn sample_catalog() -> Catalog {
+    Catalog {
+        version: 1u32
+        start_url: "https://example.awsapps.com/start"
+        r#region: "us-east-1"
+        synced_at_unix: 1700000000i64
+        environments: [mk_env("000000000000", "Production", "a@example.org", "Admin", true)]
+    }
+}
+
+priv fn rust_catalog_json() -> str {
+    """
+    {"version":1,"start_url":"https://example.awsapps.com/start","region":"us-east-1","synced_at_unix":1700000000,"environments":[{"account_id":"000000000000","account_name":"Production","email_address":"a@example.org","role_name":"Admin","multi_role":true}]}
+    """
+}
+
+test "repeated accounts merge roles case-sensitively and keep the first account" {
+    let input: Vec<(Account, Vec<str>)> = [
+        (mk_account("9", "First", "first@example.org"), ["Read", "Read", "Write"]),
+        (mk_account("9", "Second", "second@example.org"), ["Write", "Admin", "admin"])
+    ]
+    let got: Vec<Environment> = build_environments(input)
+    assert got == [
+        mk_env("9", "First", "first@example.org", "Admin", true),
+        mk_env("9", "First", "first@example.org", "admin", true),
+        mk_env("9", "First", "first@example.org", "Read", true),
+        mk_env("9", "First", "first@example.org", "Write", true)
+    ]
+    assert build_environments([]) == []
+    let no_roles: Vec<(Account, Vec<str>)> = [(mk_account("1", "Solo", "s@example.org"), [])]
+    assert build_environments(no_roles) == []
+}
+
+test "sort is by lowercased name, account_id, lowercased role, then role" {
+    let input: Vec<(Account, Vec<str>)> = [
+        (mk_account("2", "Zoo", "z@example.org"), ["Read"]),
+        (mk_account("0", "alpha", "a@example.org"), ["admin", "Admin"]),
+        (mk_account("1", "Alpha", "b@example.org"), ["Read"])
+    ]
+    let got: Vec<Environment> = build_environments(input)
+    assert got == [
+        mk_env("0", "alpha", "a@example.org", "Admin", true),
+        mk_env("0", "alpha", "a@example.org", "admin", true),
+        mk_env("1", "Alpha", "b@example.org", "Read", false),
+        mk_env("2", "Zoo", "z@example.org", "Read", false)
+    ]
+    let reversed: Vec<(Account, Vec<str>)> = [input[2u64].clone(), input[1u64].clone(), input[0u64].clone()]
+    assert build_environments(reversed) == got
+}
+
+test "key title and subtitle match the single and multi role shapes" {
+    let single: Environment = mk_env("000000000000", "Production", "", "Admin", false)
+    assert single.key() == "env/000000000000/Admin"
+    assert single.title() == "Production"
+    assert single.subtitle() == "Admin · 000000000000"
+    let multi: Environment = mk_env("000000000000", "Production", "", "Admin", true)
+    assert multi.key() == "env/000000000000/Admin"
+    assert multi.title() == "Production (Admin)"
+    assert multi.subtitle() == "000000000000"
+}
+
+test "console_url percent-encodes tricky components and picks the destination host" {
+    let env: Environment = mk_env("1+2&3", "Test", "", "a+b/c=d e&f#g?h%\u{96ea}\u{00e9}!*'()~.-_", false)
+    assert env.console_url("https://example.awsapps.com/start", .None) == "https://example.awsapps.com/start/#/console?account_id=1%2B2%263&role_name=a%2Bb%2Fc%3Dd%20e%26f%23g%3Fh%25%E9%9B%AA%C3%A9%21%2A%27%28%29~.-_"
+    let plain: Environment = mk_env("000000000000", "Production", "", "Role0", false)
+    assert plain.console_url("https://example.awsapps.com/start", .Some("us-east-1")) == "https://example.awsapps.com/start/#/console?account_id=000000000000&role_name=Role0&destination=https%3A%2F%2Fus-east-1.console.aws.amazon.com%2Fconsole%2Fhome%3Fregion%3Dus-east-1"
+    assert plain.console_url("https://example.awsapps.com/start", .Some("cn-north-1")) == "https://example.awsapps.com/start/#/console?account_id=000000000000&role_name=Role0&destination=https%3A%2F%2Fcn-north-1.console.amazonaws.cn%2Fconsole%2Fhome%3Fregion%3Dcn-north-1"
+    assert plain.console_url("https://example.awsapps.com/start", .Some("us-gov-west-1")) == "https://example.awsapps.com/start/#/console?account_id=000000000000&role_name=Role0&destination=https%3A%2F%2Fus-gov-west-1.console.amazonaws-us-gov.com%2Fconsole%2Fhome%3Fregion%3Dus-gov-west-1"
+}
+
+test "catalog v1 JSON round trips and rejects other versions and bad shapes" {
+    let .Some(got) = decode_catalog(rust_catalog_json()) else { assert false }
+    assert got == sample_catalog()
+    assert CATALOG_VERSION == 1u32
+    let text: str = encode_catalog(sample_catalog())
+    assert text.contains("\"version\":1")
+    assert text.contains("\"synced_at_unix\":1700000000")
+    assert text.contains("\"multi_role\":true")
+    assert decode_catalog(text) == .Some(sample_catalog())
+    assert decode_catalog(rust_catalog_json().replace("\"version\":1", "\"version\":2")) == .None
+    assert decode_catalog(rust_catalog_json().replace("\"region\":", "\"zone\":")) == .None
+    assert decode_catalog(rust_catalog_json().replace("\"multi_role\":true", "\"multi_role\":\"true\"")) == .None
+    assert decode_catalog("") == .None
+    assert decode_catalog("{}") == .None
+    assert decode_catalog("not json") == .None
+}
+
+test "catalog compatibility needs version start_url and region to match the portal" {
+    let portal: PortalConfig = PortalConfig { start_url: "https://example.awsapps.com/start", r#region: "us-east-1", default_console_region: .None }
+    assert sample_catalog().is_compatible(portal)
+    let wrong_url: Catalog = Catalog { start_url: "https://other.awsapps.com/start", ..sample_catalog() }
+    assert !wrong_url.is_compatible(portal)
+    let wrong_region: Catalog = Catalog { r#region: "eu-west-1", ..sample_catalog() }
+    assert !wrong_region.is_compatible(portal)
+    let wrong_version: Catalog = Catalog { version: 2u32, ..sample_catalog() }
+    assert !wrong_version.is_compatible(portal)
+}

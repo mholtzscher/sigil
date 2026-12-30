@@ -1,0 +1,94 @@
+namespace sigil_github
+
+// Native request rendering for the GitHub GraphQL API, mirroring
+// plugins/github/src/provider.rs. This module only builds the JSON
+// request body (query document plus variables); transport, the token,
+// and headers stay with the caller. Org and cursor values travel in
+// variables, never interpolated into the document.
+
+@derive(Eq)
+pub enum Operation {
+    Viewer
+    Repositories { org: Option<str>, after: Option<str> }
+    PullRequests
+}
+
+@derive(Eq)
+pub struct RepoPage {
+    pub repos: Vec<Repo>
+    pub next: Option<str>
+}
+
+@derive(Eq)
+pub enum Reply {
+    Viewer(str)
+    Repositories(RepoPage)
+    PullRequests(PrGroups)
+}
+
+priv const REPOS_FRAGMENT: str = """
+fragment Repos on RepositoryConnection {
+  nodes { nameWithOwner url description isPrivate isFork pushedAt isArchived }
+  pageInfo { hasNextPage endCursor }
+}
+"""
+
+priv const VIEWER_QUERY: str = "query { viewer { login } }"
+
+priv const VIEWER_REPOS_QUERY: str = """
+query($$after: String) {
+  viewer {
+    repositories(first: 100, after: $$after, isArchived: false,
+      affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],
+      ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],
+      orderBy: {field: PUSHED_AT, direction: DESC}) { ...Repos }
+  }
+}
+"""
+
+priv const ORG_REPOS_QUERY: str = """
+query($$org: String!, $$after: String) {
+  organization(login: $$org) {
+    repositories(first: 100, after: $$after, isArchived: false,
+      orderBy: {field: PUSHED_AT, direction: DESC}) { ...Repos }
+  }
+}
+"""
+
+priv const PULL_REQUESTS_QUERY: str = """
+query {
+  reviewRequested: search(type: ISSUE, first: 50, query: "is:pr is:open archived:false review-requested:@me") { ...Results }
+  mine: search(type: ISSUE, first: 50, query: "is:pr is:open archived:false author:@me") { ...Results }
+  assigned: search(type: ISSUE, first: 50, query: "is:pr is:open archived:false assignee:@me") { ...Results }
+}
+fragment Results on SearchResultItemConnection {
+  nodes {
+    ... on PullRequest {
+      number title url isDraft headRefName updatedAt reviewDecision
+      repository { nameWithOwner }
+      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+    }
+  }
+}
+"""
+
+priv fn body(query: str, variables: str) -> str {
+    "{\"query\":${std.json.encode(query)},\"variables\":$variables}"
+}
+
+pub fn request_body(operation: Operation) -> str {
+    match operation {
+        .Viewer => body(VIEWER_QUERY, "{}")
+        .PullRequests => body(PULL_REQUESTS_QUERY, "{}")
+        .Repositories { org, after } => match org {
+            .Some(name) => body(
+                "${ORG_REPOS_QUERY}$REPOS_FRAGMENT",
+                "{\"org\":${std.json.encode(name)},\"after\":${std.json.encode(after)}}",
+            )
+            .None => body(
+                "${VIEWER_REPOS_QUERY}$REPOS_FRAGMENT",
+                "{\"after\":${std.json.encode(after)}}",
+            )
+        }
+    }
+}

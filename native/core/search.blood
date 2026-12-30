@@ -1,0 +1,198 @@
+namespace sigil_core.launcher
+
+// Root ranking, mirroring core/src/search.rs exactly: suggestions first
+// (winning ItemRef duplicates), sensitive items history-blind, nucleo
+// title/keyword matches with frecency and affinity boosts, typo-swap then
+// typo-OSA1 rescue. Scores stay on the nucleo scale; all adds saturate.
+
+priv const MAX_RESULTS: u64 = 100u64
+priv const AFFINITY_LATCH_THRESHOLD: f64 = 1.85
+priv const MAX_TYPO_RESULTS: u64 = 2u64
+
+priv struct Ranked {
+    priv suggested: bool
+    priv idx: u64
+    priv id: ItemRef
+    priv title: str
+    priv title_chars: u64
+    priv stratum: Stratum
+    priv score: i64
+    priv usage: f64
+}
+
+priv fn frecency_boost(usage: f64) -> i64 {
+    if !(usage > 0.001) { return 0i64 }
+    let v: f64 = (12.0 * std.f64.log2(1.0 + usage)).round()
+    if !(v > 0.0) { 0i64 } else if v >= 48.0 { 48i64 } else { v.to_i64() }
+}
+
+priv fn affinity_boost(effective: f64) -> i64 {
+    if !(effective > 0.01) { return 0i64 }
+    let v: f64 = (36.0 * std.f64.log2(1.0 + effective)).round()
+    if !(v > 0.0) { 0i64 } else if v >= 60.0 { 60i64 } else { v.to_i64() }
+}
+
+priv fn boosted_score(base: i64, usage: f64, affinity: f64) -> i64 {
+    std.i64.saturating_add(std.i64.saturating_add(base, frecency_boost(usage)), affinity_boost(affinity))
+}
+
+// (usage * 1000).round() with Rust `as i64` saturation; NaN casts to 0.
+priv fn usage_score(usage: f64) -> i64 {
+    let v: f64 = (usage * 1000.0).round()
+    if v != v { 0i64 } else if v >= 9223372036854775808.0 { i64.MAX } else if v <= -9223372036854775808.0 { i64.MIN } else { v.to_i64() }
+}
+
+priv fn stratum_rank(s: Stratum) -> i64 {
+    match s {
+        .Typo => 0i64
+        .Normal => 1i64
+        .Latched => 2i64
+        .Suggested => 3i64
+    }
+}
+
+priv fn nucleo_scored(query: str, text: str) -> Option<i64> needs { Nucleo } {
+    let v: i64 = Nucleo.score(query, text)
+    if v >= 0i64 { .Some(v) } else { .None }
+}
+
+priv fn max_score(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => .Some(if x >= y { x } else { y })
+            .None => .Some(x)
+        }
+        .None => b
+    }
+}
+
+priv fn make_ranked(item: Item, suggested: bool, idx: u64, stratum: Stratum, score: i64, usage: f64) -> Ranked {
+    Ranked {
+        suggested: suggested
+        idx: idx
+        id: item.id.clone()
+        title: item.title.clone()
+        title_chars: std.text.char_count(item.title)
+        stratum: stratum
+        score: score
+        usage: usage
+    }
+}
+
+// One borrowed candidate -> its final Ranked form (OSA candidates already
+// carry .Typo and their frecency-only score), or None when it drops out.
+priv fn rank_one(item: Item, suggested: bool, idx: u64, q: str, empty: bool, typo: TypoQuery, usage: f64, affinity: f64) -> Option<Ranked> needs { Nucleo } {
+    if empty {
+        return .Some(make_ranked(item, suggested, idx, .Normal, usage_score(usage), usage))
+    }
+    let matched: Option<i64> = nucleo_scored(q, item.title)
+    let kw_best: Option<i64> = .None
+    for k in 0..item.keywords.len() {
+        match nucleo_scored(q, item.keywords[k]) {
+            .Some(s) => { kw_best = max_score(kw_best, .Some(s / 2i64)) }
+            .None => {}
+        }
+    }
+    let matched: Option<i64> = max_score(matched, kw_best)
+    if suggested {
+        let base: i64 = match matched {
+            .Some(v) => v
+            .None => 0i64
+        }
+        return .Some(make_ranked(item, true, idx, .Suggested, std.i64.saturating_add(base, frecency_boost(usage)), usage))
+    }
+    match matched {
+        .Some(base) => {
+            let stratum: Stratum = if affinity >= AFFINITY_LATCH_THRESHOLD { .Latched } else { .Normal }
+            .Some(make_ranked(item, false, idx, stratum, boosted_score(base, usage, affinity), usage))
+        }
+        .None => match TypoQuery.classify(typo, item.title) {
+            .Swap(base) => .Some(make_ranked(item, false, idx, .Normal, boosted_score(base, usage, affinity), usage))
+            .Osa => .Some(make_ranked(item, false, idx, .Typo, frecency_boost(usage), usage))
+            .Miss => .None
+        }
+    }
+}
+
+priv fn rank_slice(items: [Item], suggested: bool, q: str, empty: bool, typo: TypoQuery, affinities: Map<ItemRef, f64>, history: FrecencySnapshot, mut seen: Set<ItemRef>, mut hits: Vec<Ranked>, mut osa: Vec<Ranked>) needs { Nucleo } {
+    for idx in 0..items.len() {
+        let item: Item = items[idx]
+        if seen.contains(item.id) {
+            continue
+        }
+        let usage: f64 = if item.sensitive.is_some() { 0.0 } else { history.usage(item.id) }
+        let affinity: f64 = if item.sensitive.is_some() {
+            0.0
+        } else {
+            match affinities.lookup(item.id) {
+                .Some(v) => v
+                .None => 0.0
+            }
+        }
+        seen.insert(item.id.clone())
+        match move rank_one(item, suggested, idx, q, empty, typo, usage, affinity) {
+            .Some(ranked) => {
+                if ranked.stratum is .Typo {
+                    if hits.is_empty() {
+                        osa.push(ranked)
+                    }
+                } else {
+                    hits.push(ranked)
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn alpha_order(a: Ranked, b: Ranked) -> std.Ordering {
+    if a.title != b.title { if a.title < b.title { std.Ordering.Less } else { std.Ordering.Greater } }
+    else if a.id.plugin != b.id.plugin { if a.id.plugin < b.id.plugin { std.Ordering.Less } else { std.Ordering.Greater } }
+    else if a.id.key != b.id.key { if a.id.key < b.id.key { std.Ordering.Less } else { std.Ordering.Greater } }
+    else { std.Ordering.Equal }
+}
+
+pub fn rank(catalog: [Item], suggestions: [Item], query: str, history: FrecencySnapshot, limit: u64) -> Vec<Hit> needs { Nucleo } {
+    if limit == 0u64 { return [] }
+    let parsed = Query.new(query)
+    let q: str = parsed.as_str()
+    let empty: bool = parsed.is_empty()
+    let affinities: Map<ItemRef, f64> = if empty { Map.new() } else { history.query_affinities(q) }
+    let typo = TypoQuery.new(q)
+    let seen: Set<ItemRef> = Set.new()
+    let hits: Vec<Ranked> = []
+    let osa: Vec<Ranked> = []
+    rank_slice(suggestions, true, q, empty, typo, affinities, history, mut seen, mut hits, mut osa)
+    rank_slice(catalog, false, q, empty, typo, affinities, history, mut seen, mut hits, mut osa)
+    let typo_only: bool = !empty && hits.is_empty()
+    if typo_only {
+        hits = osa
+    }
+    if empty {
+        hits.sort_by({ (a: Ranked, b: Ranked) -> std.Ordering =>
+            if a.usage != b.usage { if a.usage > b.usage { std.Ordering.Less } else { std.Ordering.Greater } }
+            else { alpha_order(a, b) }
+        })
+    } else {
+        hits.sort_by({ (a: Ranked, b: Ranked) -> std.Ordering =>
+            if stratum_rank(a.stratum) != stratum_rank(b.stratum) { if stratum_rank(a.stratum) > stratum_rank(b.stratum) { std.Ordering.Less } else { std.Ordering.Greater } }
+            else if a.score != b.score { if a.score > b.score { std.Ordering.Less } else { std.Ordering.Greater } }
+            else if a.title_chars != b.title_chars { if a.title_chars < b.title_chars { std.Ordering.Less } else { std.Ordering.Greater } }
+            else { alpha_order(a, b) }
+        })
+    }
+    let cap: u64 = if typo_only { std.num.min(limit, MAX_TYPO_RESULTS) } else { limit }
+    let count: u64 = std.num.min(hits.len(), cap)
+    let out: Vec<Hit> = []
+    for i in 0..count {
+        let items: [Item] = if hits[i].suggested { suggestions } else { catalog }
+        out.push(Hit { item: items[hits[i].idx].clone(), stratum: hits[i].stratum, score: hits[i].score })
+    }
+    out
+}
+
+// D1 entry point: no suggestions or history, capped at 100. Roots calling
+// rank/search provide the pure Nucleo scorer (provide is roots-only).
+pub fn search(catalog: [Item], query: str) -> Vec<Hit> needs { Nucleo } {
+    rank(catalog, [], query, FrecencySnapshot.new(), MAX_RESULTS)
+}

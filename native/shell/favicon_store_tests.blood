@@ -1,0 +1,313 @@
+namespace sigil
+
+// favicon_store tests: production resolve_favicon over a marked
+// temp home with a fake Transport (no network) and Clock.Test.
+
+priv struct FavSeen {
+    pub calls: Vec<(u32, str, u64)> = []
+    pub mode: u64 = 0u64
+    pub advance_secs: u64 = 0u64
+}
+
+priv fn favs_png() -> Vec<u8> {
+    image.png_encode(image.Image { w: 2u32, h: 1u32, pixels: [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8] }) ?? []
+}
+
+priv fn fav_raw(status: u32, move body: Vec<u8>) -> sigil_https.Raw {
+    sigil_https.Raw { code: 0, status: status, rate: 0u32, body: body }
+}
+
+priv layer FavFakeTransport(move box: std.sync.Shared<std.sync.Mutex<FavSeen>>): sigil_https.Transport needs { std.sys.Clock.TestControl } {
+    fn request(method: u32, url: [u8], _user_agent: [u8], _auth_name: [u8], _auth_value: [u8], _payload: [u8], timeout_ms: u64, _redirects: u32, _body_limit: u64) -> sigil_https.Raw {
+        let text: str = std.text.from_utf8_lossy(url)
+        let script: (u64, u64) = std.sync.Shared.with_mutex<FavSeen, (u64, u64)>(box, |mut s: FavSeen| {
+            s.calls.push((method, text.clone(), timeout_ms))
+            (s.mode, s.advance_secs)
+        })
+        if script.1 > 0u64 {
+            std.sys.Clock.TestControl.advance(std.time.seconds(script.1.to_i64()))
+        }
+        let html: Vec<u8> = std.bytes.of_str("<head><link rel=icon href=\"https://other.example/x.png\"><link rel=icon href=\"/logo.png\"></head>")
+        match script.0 {
+            1u64 => {
+                if text.ends_with("/favicon.ico") {
+                    return sigil_https.Raw { code: 3, status: 0u32, rate: 0u32, body: [] }
+                }
+                if text.ends_with("/") {
+                    return fav_raw(200u32, html)
+                }
+                if text.ends_with("/logo.png") {
+                    return fav_raw(200u32, favs_png())
+                }
+                fav_raw(404u32, [])
+            }
+            2u64 => sigil_https.Raw { code: 3, status: 0u32, rate: 0u32, body: [] },
+            3u64 => {
+                if text.ends_with("/favicon.ico") {
+                    return sigil_https.Raw { code: 4, status: 200u32, rate: 0u32, body: [] }
+                }
+                if text.ends_with("/") {
+                    return fav_raw(200u32, html)
+                }
+                if text.ends_with("/logo.png") {
+                    return fav_raw(200u32, favs_png())
+                }
+                fav_raw(404u32, [])
+            }
+            _ => {
+                if text.ends_with("/favicon.ico") {
+                    return fav_raw(200u32, favs_png())
+                }
+                if text.ends_with("/") {
+                    return fav_raw(200u32, html)
+                }
+                if text.ends_with("/logo.png") {
+                    return fav_raw(200u32, favs_png())
+                }
+                fav_raw(404u32, [])
+            }
+        }
+    }
+}
+
+priv fn fav_setup() -> (std.sync.Shared<std.sync.Mutex<FavSeen>>, std.sync.Shared<std.sync.Mutex<FavSeen>>) {
+    let box: std.sync.Shared<std.sync.Mutex<FavSeen>> = std.sync.Shared.new_mutex<FavSeen>(FavSeen {})
+    let layer_box: std.sync.Shared<std.sync.Mutex<FavSeen>> = box.share()
+    (move box, move layer_box)
+}
+
+priv fn fav_set(box: std.sync.Shared<std.sync.Mutex<FavSeen>>, mode: u64, advance_secs: u64) {
+    std.sync.Shared.with_mutex<FavSeen, ()>(box, |mut s: FavSeen| {
+        s.mode = mode
+        s.advance_secs = advance_secs
+        s.calls.clear()
+    })
+}
+
+priv fn fav_calls(box: std.sync.Shared<std.sync.Mutex<FavSeen>>) -> Vec<(u32, str, u64)> {
+    std.sync.Shared.with_mutex<FavSeen, Vec<(u32, str, u64)>>(box, |mut s: FavSeen| s.calls.clone())
+}
+
+priv fn fav_advance_to_real(path: str) -> () needs { std.sys.Fs, std.sys.Clock.TestControl } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    let secs: i64 = st.modified.ns / 1000000000i64 + 2i64
+    std.sys.Clock.TestControl.advance(std.time.seconds(secs))
+}
+
+priv fn fav_home_setup() -> () needs { std.sys.Fs, std.sys.Env, std.sys.Clock.TestControl } fails { std.sys.IoError } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => h
+        .None => ""
+    }
+    std.sys.Fs.write(std.path.join(home, ".sigil-fixture"), std.bytes.of_str(""))?
+    fav_advance_to_real(std.path.join(home, ".sigil-fixture"))?
+}
+
+priv fn fav_cache_file(origin_host: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    match profile_cache_dir() {
+        .Some(c) => std.path.join(std.path.join(c, "favicons"), origin_host)
+        .None => ""
+    }
+}
+
+test "cold resolve fetches direct icon, warm hit serves cache with no fetch" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-favicon-store-cold")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        let (box, layer_box) = fav_setup()
+        defer std.sync.Shared.release_mutex(move box)
+        provide { FavFakeTransport(move layer_box) } {
+            fav_home_setup()?
+            let entry: FaviconResolved = resolve_favicon("https://docs.example")
+            assert entry.image.is_some()
+            assert entry.ttl_ms == 2592000000u64
+            let calls: Vec<(u32, str, u64)> = fav_calls(box)
+            assert calls.len() == 1u64
+            assert calls[0u64].0 == 3u32
+            assert calls[0u64].1 == "https://docs.example/favicon.ico"
+            assert calls[0u64].2 == 5000u64
+            let cache_file: str = fav_cache_file("docs.example.icon")
+            assert prof_mode_of(cache_file)? == 384u64
+            assert std.sys.Fs.read(cache_file)? == favs_png()
+            fav_set(box, 2u64, 0u64)
+            let warm: FaviconResolved = resolve_favicon("https://docs.example")
+            assert warm.image.is_some()
+            assert warm.ttl_ms > 2592000000u64 - 120000u64 && warm.ttl_ms <= 2592000000u64
+            assert fav_calls(box).is_empty()
+        }
+    }
+}
+
+test "negative cache serves failures for a day without refetching" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-favicon-store-negative")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        let (box, layer_box) = fav_setup()
+        defer std.sync.Shared.release_mutex(move box)
+        provide { FavFakeTransport(move layer_box) } {
+            fav_home_setup()?
+            fav_set(box, 2u64, 0u64)
+            let entry: FaviconResolved = resolve_favicon("https://empty.example")
+            assert entry.image.is_none()
+            assert entry.ttl_ms == 86400000u64
+            let cache_file: str = fav_cache_file("empty.example.icon")
+            assert std.sys.Fs.read(cache_file)?.is_empty()
+            fav_set(box, 0u64, 0u64)
+            let again: FaviconResolved = resolve_favicon("https://empty.example")
+            assert again.image.is_none()
+            assert again.ttl_ms <= 86400000u64 && again.ttl_ms > 86400000u64 - 120000u64
+            assert fav_calls(box).is_empty()
+        }
+    }
+}
+
+test "html fallback and oversize icon fall through to link suffixes" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-favicon-store-html")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        let (box, layer_box) = fav_setup()
+        defer std.sync.Shared.release_mutex(move box)
+        provide { FavFakeTransport(move layer_box) } {
+            fav_home_setup()?
+            fav_set(box, 1u64, 0u64)
+            let entry: FaviconResolved = resolve_favicon("https://docs.example")
+            assert entry.image.is_some()
+            let calls: Vec<(u32, str, u64)> = fav_calls(box)
+            assert calls.len() == 3u64
+            assert calls[0u64].1 == "https://docs.example/favicon.ico"
+            assert calls[1u64].0 == 4u32 && calls[1u64].1 == "https://docs.example/"
+            assert calls[2u64].1 == "https://docs.example/logo.png"
+            assert std.sys.Fs.read(fav_cache_file("docs.example.icon"))? == favs_png()
+            fav_set(box, 3u64, 0u64)
+            let over: FaviconResolved = resolve_favicon("https://over.example")
+            assert over.image.is_some()
+            assert fav_calls(box).len() == 3u64
+        }
+    }
+}
+
+test "corrupt cache refetches and the total deadline stops later fetches" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-favicon-store-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        let (box, layer_box) = fav_setup()
+        defer std.sync.Shared.release_mutex(move box)
+        provide { FavFakeTransport(move layer_box) } {
+            fav_home_setup()?
+            let cache_file: str = fav_cache_file("docs.example.icon")
+            std.sys.Fs.make_dir_all(std.path.join(home, "Library/Caches/sigil/favicons"))?
+            std.sys.Fs.write(cache_file, std.bytes.of_str("junk"))?
+            let entry: FaviconResolved = resolve_favicon("https://docs.example")
+            assert entry.image.is_some()
+            assert std.sys.Fs.read(cache_file)? == favs_png()
+            fav_set(box, 1u64, 6u64)
+            let timed: FaviconResolved = resolve_favicon("https://budget.example")
+            assert timed.image.is_none()
+            assert timed.ttl_ms == 86400000u64
+            let calls: Vec<(u32, str, u64)> = fav_calls(box)
+            assert calls.len() == 1u64
+            assert calls[0u64].1 == "https://budget.example/favicon.ico"
+            assert calls[0u64].2 == 5000u64
+        }
+    }
+}
+
+test "malformed origins and unmarked homes fail closed without fetching" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-favicon-store-gate")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        let (box, layer_box) = fav_setup()
+        defer std.sync.Shared.release_mutex(move box)
+        provide { FavFakeTransport(move layer_box) } {
+            fav_advance_to_real(home)?
+            let bad: FaviconResolved = resolve_favicon("https://user@docs.example")
+            assert bad.image.is_none() && bad.ttl_ms == 0u64
+            let noncanon: FaviconResolved = resolve_favicon("http://docs.example")
+            assert noncanon.image.is_none() && noncanon.ttl_ms == 0u64
+            assert fav_calls(box).is_empty()
+            std.sys.Env.Test.set("HOME", "/unmarked-home-x")
+            let unmarked: FaviconResolved = resolve_favicon("https://docs.example")
+            assert unmarked.image.is_none() && unmarked.ttl_ms == 0u64
+            assert fav_calls(box).is_empty()
+        }
+    }
+}
+
+test "symlinked cache file is never read or overwritten" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-favicon-store-symlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        let (box, layer_box) = fav_setup()
+        defer std.sync.Shared.release_mutex(move box)
+        provide { FavFakeTransport(move layer_box) } {
+            fav_home_setup()?
+            let dir: str = fav_cache_file("docs.example.icon")
+            let favdir: str = std.path.join(std.path.join(std.path.join(std.path.join(home, "Library"), "Caches"), "sigil"), "favicons")
+            std.sys.Fs.make_dir_all(favdir)?
+            let target: str = std.path.join(home, "sentinel.bin")
+            std.sys.Fs.write(target, std.bytes.of_str("sentinel"))?
+            std.sys.Fs.symlink(target, dir)?
+            let entry: FaviconResolved = resolve_favicon("https://docs.example")
+            assert entry.image.is_some()
+            assert std.sys.Fs.read(target)? == std.bytes.of_str("sentinel")
+            assert fav_calls(box).len() == 1u64
+        }
+    }
+}
+test "short and unicode origins fail closed without trapping" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-favicon-store-short")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        let (box, layer_box) = fav_setup()
+        defer std.sync.Shared.release_mutex(move box)
+        provide { FavFakeTransport(move layer_box) } {
+            fav_home_setup()?
+            let short: FaviconResolved = resolve_favicon("x")
+            assert short.image.is_none() && short.ttl_ms == 0u64
+            let unicode: FaviconResolved = resolve_favicon("https:/☕")
+            assert unicode.image.is_none() && unicode.ttl_ms == 0u64
+            let empty: FaviconResolved = resolve_favicon("")
+            assert empty.image.is_none() && empty.ttl_ms == 0u64
+            assert fav_calls(box).is_empty()
+        }
+    }
+}
+
+test "symlinked favicons dir refuses before any fetch" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-favicon-store-dirlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("HOME", home)
+        let (box, layer_box) = fav_setup()
+        defer std.sync.Shared.release_mutex(move box)
+        provide { FavFakeTransport(move layer_box) } {
+            fav_home_setup()?
+            let cache_root: str = match profile_cache_dir() {
+                .Some(c) => c
+                .None => ""
+            }
+            std.sys.Fs.make_dir_all(cache_root)?
+            let victim: str = std.path.join(home, "victim-dir")
+            std.sys.Fs.make_dir_all(victim)?
+            std.sys.Fs.symlink(victim, std.path.join(cache_root, "favicons"))?
+            let entry: FaviconResolved = resolve_favicon("https://docs.example")
+            assert entry.image.is_none() && entry.ttl_ms == 0u64
+            assert fav_calls(box).is_empty()
+        }
+    }
+}

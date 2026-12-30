@@ -1,0 +1,223 @@
+namespace sigil
+
+// Detail body renderer for both the standalone Detail screen and the
+// Clipboard History side-panel preview, mirroring Rune's
+// detail_pane/history_preview (shell/src/view.rs). Consumes only the
+// projected DetailView (preview.blood), so masked payloads never
+// reach draw. History keeps fixed preview bounds at any window
+// size: the outer card fills the space above the metadata reserve
+// and the body scrolls inside it, so short, long, and masked
+// content share one card and metadata rect. Images are not carried
+// by the projection and are not decoded here (a future cache owns
+// them); markdown renders as wrapped plain text.
+
+priv const DETAIL_PAD: f32 = 22.0
+priv const META_GAP: f32 = 12.0
+priv const META_ROW_H: f32 = 20.0
+priv const META_KEY_W: f32 = 96.0
+priv const META_VALUE_MIN_W: f32 = 96.0
+priv const META_VALUE_FLOOR_W: f32 = 24.0
+
+// Total metadata block height for four rows: divider + 4 rows +
+// the 4 column gaps between them + bottom padding, so the reserve
+// never clips a row (Rune's min_h formula, padding included).
+priv fn detail_meta_reserve(bottom_pad: f32) -> f32 {
+    1.0 + 4.0 * META_ROW_H + 4.0 * META_GAP + bottom_pad
+}
+
+priv fn draw_detail_image(image: PreviewImage, avail_w: f32, avail_h: f32, mut v: ui.View<Msg>) {
+    let (fw, fh) = preview_fit(image.w, image.h, avail_w, avail_h)
+    if fw > 0.0 {
+        v.row("preview-image-row", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+            v.image("preview-image", ui.Size { w: fw, h: fh }, image.id)
+        }
+    }
+}
+
+priv fn draw_detail_image_fill(image: PreviewImage, avail_w: f32, avail_h: f32, mut v: ui.View<Msg>) {
+    let (fw, fh) = preview_fit(image.w, image.h, avail_w, avail_h)
+    if fw > 0.0 && avail_h > 0.0 {
+        v.col("preview-image-fill", ui.Box { w: .Fill, h: .Fixed(avail_h), align: .Center, justify: .Center }) { mut v =>
+            v.image("preview-image", ui.Size { w: fw, h: fh }, image.id)
+        }
+    }
+}
+
+priv fn fit_meta_text(text: str, max_w: f32, font: ui.Font, mut v: ui.View<Msg>) -> str {
+    let limit: f32 = max_w - 4.0
+    if max_w <= 0.0 || v.measure_text(text, font) <= limit {
+        return text.clone()
+    }
+    let end: u64 = text.len()
+    while end > 0u64 {
+        let cut: u64 = text.floor_char_boundary(end - 1u64)
+        let cand: str = text[0..cut].clone()
+        cand.push("\u{2026}")
+        if v.measure_text(cand.clone(), font) <= limit {
+            return cand
+        }
+        end = cut
+    }
+    let lone: str = ""
+    lone.push("\u{2026}")
+    lone
+}
+
+priv fn draw_detail(theme: Theme, detail: DetailView, history: bool, can_reveal: bool, image: Option<PreviewImage>, pane_w: f32, pane_h: f32, mut v: ui.View<Msg>) {
+    let c = theme.colors
+    let window_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.window, 1.0)), clip_children: true })
+    let divider_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.divider, 1.0)) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(c.surface, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(c.border, 1.0))
+        radius: theme.row_radius + 4.0
+        clip_children: true
+    })
+    let glyph_ring_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(c.accent, 0.1))
+        radius: 24.0
+        clip_children: true
+    })
+    let clip_st = v.style(ui.Style { clip_children: true })
+    // Compact card for short/narrow viewports (integrated side
+    // panel at 540x390 has far less card height than a full-size
+    // window): tighter pads/gaps, smaller hidden text, no glyph
+    // ring, narrower metadata keys. Layout stays fixed-reserve.
+    let vp = v.vp()
+    let compact: bool = vp.h < 480.0 || vp.w < 620.0
+    let side_pad: f32 = if compact { 10.0 } else { DETAIL_PAD }
+    let card_pad: f32 = if compact { 10.0 } else { 16.0 }
+    let meta_bottom: f32 = if compact { 10.0 } else { DETAIL_PAD }
+    let meta_side: f32 = if compact { 8.0 } else { DETAIL_PAD }
+    let pane_w_eff: f32 = if pane_w > 0.0 { pane_w } else { vp.w }
+    let meta_font: ui.Font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    // Metadata is outside the scroll body, so a cropped label is
+    // permanent: compact panes widen the key column to the widest
+    // measured label instead of ellipsizing it, values wrap in what
+    // remains. History keeps its fixed column; normal widths fixed.
+    let key_w: f32 = if history {
+        if compact { 64.0 } else { META_KEY_W }
+    } else if compact {
+        let inner_w: f32 = pane_w_eff - meta_side * 2.0 - 12.0
+        let val_cap: f32 = std.num.max(inner_w - META_VALUE_MIN_W, 0.0)
+        let widest_key: f32 = 0.0
+        for i in 0..detail.metadata.len() {
+            widest_key = std.num.max(widest_key, v.measure_text(detail.metadata[i].key.clone(), meta_font))
+        }
+        let key_cap: f32 = std.num.max(inner_w - META_VALUE_FLOOR_W, 0.0)
+        std.num.min(std.num.max(val_cap, widest_key), std.num.min(META_KEY_W, key_cap))
+    } else {
+        META_KEY_W
+    }
+    let body_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.text_strong, 1.0)).with_font(ui.Font.sized(15.0, ui.FACE_REGULAR)))
+    let body_center_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.text_strong, 1.0)).with_font(ui.Font.aligned(if compact { 13.0 } else { 15.0 }, ui.FACE_REGULAR, ui.TextAlign.Center)))
+    let hint_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.accent_text, 1.0)).with_font(ui.Font.aligned(if compact { 13.0 } else { 15.0 }, ui.FACE_REGULAR, ui.TextAlign.Center)))
+    let others_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.text_muted, 1.0)).with_font(ui.Font.aligned(if compact { 12.0 } else { 13.0 }, ui.FACE_REGULAR, ui.TextAlign.Center)))
+    let glyph_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.accent_text, 1.0)).with_font(ui.Font.aligned(20.0, ui.FACE_REGULAR, ui.TextAlign.Center)))
+    let meta_key_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.text_muted, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+    let meta_val_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(c.text_strong, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+    let img_avail_w: f32 = if history { pane_w_eff - side_pad * 2.0 - card_pad * 2.0 } else { pane_w_eff - DETAIL_PAD * 2.0 }
+    let meta_val_w: f32 = pane_w_eff - meta_side * 2.0 - key_w - 12.0
+    let pane_h_eff: f32 = if pane_h > 0.0 { pane_h } else { vp.h }
+    let img_avail_h: f32 = pane_h_eff - (side_pad + meta_bottom) - card_pad * 2.0 - detail_meta_reserve(meta_bottom)
+    let show_image: bool = image.is_some() && !detail.hidden
+
+    v.col("detail", ui.Box { style: window_st, w: .Fill, h: .Fill }) { mut v =>
+        if history {
+            v.col("history-wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: side_pad, top: side_pad, right: side_pad, bottom: if compact { 8.0 } else { 12.0 } } }) { mut v =>
+                v.col("history-card", ui.Box { style: card_st, w: .Fill, h: .Fill, pad: ui.Insets.all(card_pad) }) { mut v =>
+                    v.scroll("detail-body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        if detail.hidden {
+                            v.col("hidden-body", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: if compact { 4.0 } else { 8.0 } }) { mut v =>
+                                if !compact {
+                                    v.col("glyph-ring", ui.Box { style: glyph_ring_st, w: .Fixed(48.0), h: .Fixed(48.0), align: .Center, justify: .Center }) { mut v =>
+                                        v.text("glyph", "⊘", glyph_st)
+                                    }
+                                }
+                                v.text("body", detail.markdown.clone(), body_center_st)
+                                if can_reveal {
+                                    v.text("reveal-hint", "Hold Option to reveal", hint_st)
+                                    v.text("others-hint", "Others can see it on screen.", others_st)
+                                }
+                            }
+                        } else {
+                            v.col("body-col", ui.Box { w: .Fill }) { mut v =>
+                                if show_image {
+                                    match image {
+                                        .Some(pimg) => {
+                                            if detail.markdown.is_empty() && img_avail_h > 0.0 {
+                                                draw_detail_image_fill(pimg, img_avail_w, img_avail_h, mut v)
+                                            } else {
+                                                draw_detail_image(pimg, img_avail_w, 0.0, mut v)
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                                if !(show_image && detail.markdown.is_empty()) {
+                                    draw_detail_text(theme, detail, img_avail_w, body_st, mut v)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            v.scroll("detail-body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("body-pad", ui.Box { w: .Fill, gap: 16.0, pad: ui.Insets { left: DETAIL_PAD, top: DETAIL_PAD, right: DETAIL_PAD, bottom: DETAIL_PAD } }) { mut v =>
+                    if show_image {
+                        match image {
+                            .Some(pimg) => draw_detail_image(pimg, img_avail_w, 0.0, mut v)
+                            .None => {}
+                        }
+                    }
+                    if !detail.markdown.is_empty() {
+                        draw_detail_text(theme, detail, img_avail_w, body_st, mut v)
+                    }
+                    if detail.hidden && can_reveal {
+                        v.text("reveal-hint", "Hold Option to reveal", hint_st)
+                        v.text("others-hint", "Others can see it on screen.", others_st)
+                    }
+                }
+            }
+        }
+        if !detail.metadata.is_empty() || history {
+            // Non-history panes keep a META_GAP between the scroll
+            // viewport and the divider so a body line clipped at the
+            // viewport bottom is not struck through by the divider
+            // itself. History separates card and divider already.
+            v.col("metadata", ui.Box { w: .Fill, gap: META_GAP, min_h: if history { detail_meta_reserve(meta_bottom) } else { 0.0 }, pad: ui.Insets { left: meta_side, top: if history { 0.0 } else { META_GAP }, right: meta_side, bottom: meta_bottom } }) { mut v =>
+                v.rect("divider", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
+                for i in 0..detail.metadata.len() {
+                    v.row_ix(i, ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
+                        v.col("key-clip", ui.Box { style: clip_st, w: .Fixed(key_w), h: .Fixed(META_ROW_H) }) { mut v =>
+                            // fit_meta_text deducts a 4pt inset; compact passes
+                            // key_w + 4 so the fit limit is the column itself
+                            // (no double padding) and labels measuring within
+                            // the column stay whole.
+                            let key_text: str = if history {
+                                fit_meta_text(detail.metadata[i].key.clone(), key_w, meta_font, mut v)
+                            } else if compact {
+                                fit_meta_text(detail.metadata[i].key.clone(), key_w + 4.0, meta_font, mut v)
+                            } else {
+                                detail.metadata[i].key.clone()
+                            }
+                            v.text("key", key_text, meta_key_st)
+                        }
+                        if history {
+                            v.col("value-clip", ui.Box { style: clip_st, w: .Fill, h: .Fixed(META_ROW_H) }) { mut v =>
+                                let val_text: str = fit_meta_text(detail.metadata[i].value.clone(), meta_val_w, ui.Font.sized(13.0, ui.FACE_REGULAR), mut v)
+                                v.text("value", val_text, meta_val_st)
+                            }
+                        } else {
+                            v.col("value", ui.Box { w: .Fill }) { mut v =>
+                                v.text("value", detail.metadata[i].value.clone(), meta_val_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

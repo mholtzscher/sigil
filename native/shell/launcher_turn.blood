@@ -1,0 +1,174 @@
+namespace sigil
+
+// One launcher turn over the public ui.app.TurnPump steps. The
+// driver owns a single PointerHint from pre-poll capture to the
+// end-of-turn sync (returned as changed): before each routed
+// message a changed click selection whose stamp is untouched is
+// adopted, and the hint is recaptured before end_on_any so a
+// click routed by ending that dispatch is not the baseline.
+// Stock lifecycle otherwise, with abort cleanup on unclean exit.
+
+priv fn turn_begin_shell(mut r: ui.app.Runner<WinId, Msg>, s: Panel) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    r.sh.clear()
+    live_shell(s, mut r.sh)
+    r.reconcile_windows()
+    r.begin_pre_shell()
+}
+
+priv fn turn_change_probe(mut r: ui.app.Runner<WinId, Msg>, s: Panel, slot: u64, info: ui.WindowInfo) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    r.sh.begin_change_probe(r.slot_id(slot), info)
+    live_shell(s, mut r.sh)
+    r.finish_shell_change(slot, info)
+}
+
+/// Dispatch one routed message: adopt a changed click selection
+/// first (the stamp guard leaves message-owned edits intact),
+/// dispatch, recapture the hint, then end the dispatch.
+priv fn turn_dispatch_on(mut r: ui.app.Runner<WinId, Msg>, mut s: Panel, slot: Option<u64>, move msg: Msg, mut hint: Option<PointerHint>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost, sigil_core.launcher.Nucleo, sigil_devtools.Chrono, std.sys.Clock, PortalHost } {
+    let rev_before: u64 = s.query_rev
+    let sel_before: Option<sigil_core.launcher.ItemRef> = s.launcher.selected_id()
+    match hint {
+        .Some(h) => {
+            let _synced: bool = pointer_sync_runner(mut s, mut r, h)
+        }
+        .None => {}
+    }
+    let sink: ui.Cmds<Msg> = r.begin_on_any(slot)
+    // A queued portal press can beat the post-turn portal_poll retiring a lost token, so only a still-Granted live token routes it.
+    let portal_live: bool = match msg {
+        .Global(id) if id > 0u32 && id < RESERVED_ID_LOW => match s.portal {
+            .Some(sess) => match sess.token { .Some(token) => PortalHost.poll(token) is .Granted, .None => false }
+            .None => true
+        }
+        _ => true
+    }
+    if portal_live {
+        live_input(mut s, move msg, mut sink)
+    }
+    let _gif_synced: bool = turn_gif_after_input(mut s, rev_before, sel_before, r.now_ns() / 1000000u64)
+    let _devtools_synced: bool = turn_devtools_after_input(mut s, rev_before, sel_before)
+    let _history_synced: bool = turn_history_after_input(mut s, rev_before)
+    if hint.is_some() {
+        hint = .Some(pointer_capture_runner(s, mut r))
+    }
+    r.end_on_any(slot, move sink)
+}
+
+// Post-input GIF sync, mirroring the GitHub/AWS refresh inside
+// live_input: a routed query edit pushes the launcher query into
+// the grid synchronously (before the next routed message), and a
+// selection-only move resyncs the detail preview without a
+// re-render. Tick/issue stays with the live pump.
+priv fn turn_gif_after_input(mut s: Panel, rev_before: u64, sel_before: Option<sigil_core.launcher.ItemRef>, now_ms: u64) -> bool {
+    if s.query_rev != rev_before {
+        return refresh_gif(mut s, now_ms)
+    }
+    if s.launcher.selected_id() != sel_before {
+        return s.sync_gif_detail()
+    }
+    false
+}
+
+// Post-input Dev Tools sync, mirroring the GIF hook above: a
+// routed query edit refreshes the top live tool synchronously
+// before the next routed message (so a batched Accept in the
+// same batch already sees the new rows), and a selection-only
+// move resyncs its exact preview. The shared snapshot is
+// taken before pointer adoption above, so adoption-only
+// changes (pointer_sync bar/editor) are caught by both hooks.
+// Non-devtools tops are untouched.
+priv fn turn_devtools_after_input(mut s: Panel, rev_before: u64, sel_before: Option<sigil_core.launcher.ItemRef>) -> bool needs { sigil_devtools.Chrono, std.sys.Clock } {
+    if devtools_top(s).is_none() {
+        return false
+    }
+    if s.query_rev != rev_before {
+        return refresh_devtools(mut s)
+    }
+    if s.launcher.selected_id() != sel_before {
+        return sync_devtools_preview(mut s)
+    }
+    false
+}
+
+// Post-input Clipboard History sync, alongside the Dev Tools
+// hook: a routed query edit (pointer-adoption changes included,
+// via the shared pre-adoption snapshot) re-screens the top
+// history frame synchronously before the next routed message,
+// so a batched Accept targets the newly filtered row. The wall
+// clock is read only on that path - never for unrelated edits
+// or frames. Preview detail scheduling stays with the live
+// pump, not here.
+priv fn turn_history_after_input(mut s: Panel, rev_before: u64) -> bool needs { std.sys.Clock } {
+    if s.query_rev == rev_before {
+        return false
+    }
+    if history_top(s).is_none() {
+        return false
+    }
+    refresh_history(mut s, wall_secs().to_i64())
+}
+
+priv fn launcher_turn(mut r: ui.app.Runner<WinId, Msg>, mut s: Panel) -> (bool, bool) needs { ui.WindowHost, sigil_core.launcher.Nucleo, sigil_devtools.Chrono, std.sys.Clock, PortalHost } {
+    if r.should_exit() { return (false, false) }
+    let clean: bool = false
+    defer { if !clean { r.abort_turn() } }
+    let shell_retries: u8 = 0u8
+    let hint: Option<PointerHint> = .None
+    let cont: bool = true
+    let pump: ui.app.TurnPump<Msg> = turn_begin_shell(mut r, s)
+    loop {
+        match move pump {
+            .Done => {
+                if r.is_post_route() { break }
+                if r.should_exit() { cont = false; break }
+                if r.take_shell_dirty() {
+                    if shell_retries < 4u8 {
+                        shell_retries += 1u8
+                        pump = turn_begin_shell(mut r, s)
+                        continue
+                    }
+                    r.wake_now()
+                }
+                if r.take_shell_then_step() {
+                    let sp: ui.app.TurnPump<Msg> = r.begin_step()
+                    if !(sp is .Done) {
+                        pump = move sp
+                        continue
+                    }
+                }
+                if r.check_quit_after_step() { cont = false; break }
+                if r.open_count() == 0u64 { r.sample_clock() }
+                let qp: ui.app.TurnPump<Msg> = r.maybe_queue_quit()
+                if !(qp is .Done) {
+                    pump = move qp
+                    continue
+                }
+                r.reconcile_wakes()
+                r.begin_post_route()
+                hint = .Some(pointer_capture_runner(s, mut r))
+                pump = r.poll_and_begin_route()
+            }
+            .Draw { slot } => {
+                let wid: WinId = r.slot_id(slot)
+                let leased: Option<ui.app.WindowSlot<WinId, Msg>> = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(slot, move lw)
+                    live_draw(wid, s, mut lw.session.scene.draft)
+                }
+                pump = r.after_draw()
+            }
+            .On { slot, msg } => {
+                pump = turn_dispatch_on(mut r, mut s, slot, move msg, mut hint)
+            }
+            .ShellChange { slot, info } => {
+                pump = turn_change_probe(mut r, s, slot, info)
+            }
+        }
+    }
+    let changed: bool = match hint {
+        .Some(h) => pointer_sync_runner(mut s, mut r, h)
+        .None => false
+    }
+    clean = true
+    (cont && !r.should_exit(), changed)
+}

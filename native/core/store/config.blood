@@ -1,0 +1,172 @@
+namespace sigil_store
+
+// Serialized, format-preserving edits of the shared config.toml (the Blood
+// counterpart of core/src/config_file.rs). One ConfigFile owns one canonical
+// path behind a Shared<Mutex<str>>; every edit re-reads the latest document
+// under that lock, validates it with the stock toml CST checker, hands the
+// whole original text to the caller's transform, re-validates the result,
+// normalizes newline style and the terminal-newline policy of the original
+// (a newly created file always ends with a newline), then publishes through
+// replace_config, which re-checks for external changes and preserves Unix
+// permission bits exactly (0600 for a new file). Errors never carry document
+// source text. Typed SettingValue -> TOML operations live with the settings
+// writer; this file only moves text safely.
+
+pub enum ConfigError {
+    Io { error: std.sys.IoError }
+    Parse
+    InvalidOutput
+    Refused { message: str }
+    Changed
+}
+
+pub struct ConfigFile {
+    priv inner: std.sync.Shared<std.sync.Mutex<str>>
+}
+
+priv fn map_error(move e: Error) -> ConfigError {
+    match move e {
+        Error.Io { error } => ConfigError.Io { error }
+        Error.Changed => ConfigError.Changed
+        Error.Malformed => ConfigError.Parse
+    }
+}
+
+priv fn check_ok(text: str, move invalid: ConfigError) -> () fails { ConfigError } {
+    try { toml.check(text)? } catch {
+        toml.Error { .. } => fail invalid
+    }
+}
+
+/// Pure primitive: apply a stock toml edit-op list to text. An unparseable
+/// input fails Parse; any other op failure (missing path, conflict) fails
+/// Refused with a fixed message, never document source.
+pub fn apply_ops(text: str, ops: [toml.EditOp]) -> str fails { ConfigError } {
+    try { toml.edit(text, ops)? } catch {
+        toml.EditError.Parse { .. } => fail ConfigError.Parse
+        toml.EditError.NotFound { .. } | toml.EditError.Conflict { .. } => fail ConfigError.Refused { message: "toml edit failed" }
+    }
+}
+
+/// Every trailing CR/LF character goes: a transform that adds trailing
+/// blank lines to an unterminated file must not gain a terminator (the
+/// Rust truncate in config_file.rs).
+priv fn strip_trailing_newlines(s: str) -> str {
+    let cut: u64 = loop (n: u64 = s.len()) {
+        if n == 0u64 {
+            break 0u64
+        }
+        let b: u8 = s.byte(n - 1u64)
+        if b == 10u8 || b == 13u8 {
+            continue(n - 1u64)
+        }
+        break n
+    }
+    s[0..cut].clone()
+}
+
+/// The newline style of the first line, the terminal-newline policy of the
+/// original (present in the original if it was there; a missing file always
+/// gains one), applied to the edited text.
+priv fn normalize(original: Option<str>, edited: str) -> str {
+    let crlf: bool = match original {
+        .Some(t) => {
+            let nl: u64 = try { t.find("\n")? } catch {
+                std.NotFound { .. } => std.u64.MAX
+            }
+            if nl == std.u64.MAX {
+                false
+            } else {
+                t[0..nl].ends_with("\r")
+            }
+        }
+        .None => false
+    }
+    let terminated: bool = match original {
+        .Some(t) => t.ends_with("\n")
+        .None => true
+    }
+    let sep: str = if crlf { "\r\n" } else { "\n" }
+    let out: str = std.text.join(edited.lines(), sep)
+    if terminated {
+        out.push(sep)
+        return out
+    }
+    strip_trailing_newlines(out)
+}
+
+priv fn read_latest(path: str) -> (Option<str>, str) needs { std.sys.Fs } fails { ConfigError } {
+    let original: Option<str> = try { read_optional(path)? } catch {
+        e => fail map_error(e)
+    }
+    let text: str = match original {
+        .Some(t) => t.clone()
+        .None => ""
+    }
+    check_ok(text, move ConfigError.Parse)?
+    (original, text)
+}
+
+priv fn finish(path: str, original: Option<str>, edited: str) -> () needs { std.sys.Fs, std.os.Libc } fails { ConfigError } {
+    let output: str = normalize(original, edited)
+    check_ok(output, move ConfigError.InvalidOutput)?
+    try { replace_config(path, original, output)? } catch {
+        e => fail map_error(e)
+    }
+}
+
+priv fn run_edit(path: str, transform: str -> Result<str, ConfigError>) -> () needs { std.sys.Fs, std.os.Libc } fails { ConfigError } {
+    let (original, text): (Option<str>, str) = read_latest(path)?
+    let edited: str = match transform(text) {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    finish(path, original, edited)?
+    ()
+}
+
+priv fn run_edit_ops(path: str, ops: [toml.EditOp]) -> () needs { std.sys.Fs, std.os.Libc } fails { ConfigError } {
+    let (original, text): (Option<str>, str) = read_latest(path)?
+    let edited: str = apply_ops(text, ops)?
+    finish(path, original, edited)?
+    ()
+}
+
+/// Opens the editor for path: the canonical target (see config_path; a
+/// dangling symlink is refused, never redirected) is held behind the shared
+/// lock that serializes every edit from this profile. Share the handle with
+/// ConfigFile.share and release each handle with ConfigFile.release.
+pub fn ConfigFile.open(path: str) -> ConfigFile needs { std.sys.Fs } fails { ConfigError } {
+    let canonical: str = try { config_path(path)? } catch {
+        e => fail map_error(e)
+    }
+    ConfigFile { inner: std.sync.Shared.new_mutex(canonical) }
+}
+
+pub fn ConfigFile.share(f: ConfigFile) -> ConfigFile {
+    ConfigFile { inner: f.inner.share() }
+}
+
+pub fn ConfigFile.release(move f: ConfigFile) {
+    std.sync.Shared.release_mutex(move f.inner)
+}
+
+pub fn ConfigFile.path(f: ConfigFile) -> str {
+    std.sync.Shared.with_mutex(f.inner) { mut p => p.clone() }
+}
+
+/// One serialized edit: under the lock, re-read the latest document, check
+/// it parses, apply transform to the whole original text (an Err fails
+/// Refused with the caller's message and writes nothing), check the result
+/// parses, restore the original newline style and terminal-newline policy,
+/// and publish atomically. A byte-identical result writes nothing but still
+/// reports Changed if the file moved meanwhile. The transform must not
+/// recursively edit the same ConfigFile.
+pub fn ConfigFile.edit(f: ConfigFile, transform: str -> Result<str, ConfigError>) -> () needs { std.sys.Fs, std.os.Libc } fails { ConfigError } {
+    std.sync.Shared.with_mutex(f.inner) { mut path => run_edit(path, transform)? }
+}
+
+/// One serialized edit applying a stock toml op list to the latest document.
+pub fn ConfigFile.edit_ops(f: ConfigFile, ops: [toml.EditOp]) -> () needs { std.sys.Fs, std.os.Libc } fails { ConfigError } {
+    std.sync.Shared.with_mutex(f.inner) { mut path => run_edit_ops(path, ops)? }
+}

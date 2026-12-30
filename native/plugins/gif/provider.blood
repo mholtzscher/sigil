@@ -1,0 +1,247 @@
+namespace sigil_gif
+
+// Klipy provider mirroring plugins/gif/src/provider.rs. The API key
+// travels in the request URL path as in Rust and is never copied into
+// an error or log; callers pass the resolved key in Settings.
+
+/// Largest declared GIF variant accepted for copy/paste (25 MiB).
+pub const LIMIT: u64 = 26214400u64
+
+/// 4 MiB, the Rust provider's search/trending body limit.
+const PAGE_LIMIT: u64 = 4194304u64
+
+const TIMEOUT_SECS: u64 = 10u64
+
+// ureq 3.5.2 default; safe here only because no auth header is sent.
+const MAX_REDIRECTS: u32 = 10u32
+
+/// The one display-safe failure for every Klipy request problem,
+/// with the HTTP status appended when the server answered one.
+pub const ERROR: str = "Klipy request failed"
+
+/// One result with the preferred media URLs already selected.
+@derive(std.Json, Eq)
+pub struct GifItem {
+    pub slug: str
+    pub title: str
+    pub preview: str
+    pub gif: str
+}
+
+/// One page of up to 24 results.
+@derive(Eq)
+pub struct Page {
+    pub items: Vec<GifItem>
+    pub has_next: bool
+}
+
+// encode_component leaves RFC 3986 unreserved '-._~' literal; replace
+// exactly those four so only [0-9A-Za-z] survive, as in Rust.
+priv fn encode(s: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, s)
+    out.replace("-", "%2D").replace(".", "%2E").replace("_", "%5F").replace("~", "%7E")
+}
+
+priv fn request_url(settings: Settings, query: Option<str>, page: u64, customer_id: str) -> Result<str, str> {
+    let .Some(key) = settings.api_key else { return .Err(ERROR) }
+    if sigil_core.launcher.Query.new(key).as_str().is_empty() {
+        return .Err(ERROR)
+    }
+    let endpoint: str = if query.is_some() { "search" } else { "trending" }
+    let url: str = "https://api.klipy.com/api/v1/${encode(key)}/gifs/$endpoint?page=$page&per_page=24&customer_id=${encode(customer_id)}"
+    match settings.locale {
+        .Some(locale) => url.push("&locale=${encode(locale)}")
+        .None => {}
+    }
+    match query {
+        .Some(q) => url.push("&q=${encode(q)}&content_filter=${settings.content_filter.as_str()}")
+        .None => {}
+    }
+    .Ok(url)
+}
+
+@derive(Eq)
+priv struct Variant {
+    pub size: u64
+    pub url: str
+}
+
+// https URL only; undeclared/non-u64 size reads as u64::MAX.
+priv fn variant(item: std.json.DocNode, size: str, format: str) -> Option<Variant> {
+    let .Some(file) = item.get("file").and_then({ move f => f.get(size) }).and_then({ move s => s.get(format) }) else { return .None }
+    let .Some(url) = file.get("url").and_then({ move u => u.as_str() }) else { return .None }
+    if !url.starts_with("https://") {
+        return .None
+    }
+    let declared: u64 = match file.get("size").and_then({ move n => n.as_u64() }) {
+        .Some(n) => n
+        .None => std.u64.MAX
+    }
+    .Some(Variant { size: declared, url: url })
+}
+
+// First hd/md/sm/xs gif within LIMIT; a non-hd undeclared size also
+// qualifies, exactly as in Rust.
+priv fn gif_variant(item: std.json.DocNode) -> Option<Variant> {
+    for size in ["hd", "md", "sm", "xs"] {
+        match variant(item, size, "gif") {
+            .Some(found) => {
+                if (size != "hd" && found.size == std.u64.MAX) || found.size <= LIMIT {
+                    return .Some(found)
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+// Smallest xs/sm gif/webp variant, first winning ties, else the gif.
+priv fn preview_variant(item: std.json.DocNode, gif_url: str) -> str {
+    let best: Option<Variant> = .None
+    for size in ["xs", "sm"] {
+        for format in ["gif", "webp"] {
+            match variant(item, size, format) {
+                .Some(found) => {
+                    match best {
+                        .Some(current) => {
+                            if found.size < current.size {
+                                best = .Some(found)
+                            }
+                        }
+                        .None => best = .Some(found)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    match best {
+        .Some(found) => found.url
+        .None => gif_url.clone()
+    }
+}
+
+priv fn gif_item(item: std.json.DocNode) -> Option<GifItem> {
+    let .Some(slug) = item.get("slug").and_then({ move n => n.as_str() }) else { return .None }
+    if slug.is_empty() {
+        return .None
+    }
+    let .Some(gif) = gif_variant(item) else { return .None }
+    let title: Option<str> = item.get("title").and_then({ move n => n.as_str() })
+    let heading: str = match title {
+        .Some(t) => {
+            if t.is_empty() {
+                slug.clone()
+            } else {
+                t
+            }
+        }
+        .None => slug.clone()
+    }
+    .Some(GifItem {
+        slug: slug,
+        title: heading,
+        preview: preview_variant(item, gif.url),
+        gif: gif.url,
+    })
+}
+
+/// Parse one Klipy page body; malformed shapes are the plain ERROR,
+/// unusable items are skipped, has_next defaults to false.
+pub fn parse_page(body: [u8]) -> Result<Page, str> {
+    let doc: std.json.Doc = match try std.json.Doc.parse_bytes_with(body, std.json.ParseOptions { surrogates: .Reject }) {
+        .Ok(d) => d
+        .Err(_) => return .Err(ERROR)
+    }
+    let root: std.json.DocNode = doc.root()
+    let .Some(data) = root.get("data") else { return .Err(ERROR) }
+    let .Some(rows) = data.get("data") else { return .Err(ERROR) }
+    if rows.kind() != .Array {
+        return .Err(ERROR)
+    }
+    let has_next: bool = match data.get("has_next").and_then({ move n => n.as_bool() }) {
+        .Some(b) => b
+        .None => false
+    }
+    let items: Vec<GifItem> = []
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        match gif_item(row) {
+            .Some(item) => items.push(item)
+            .None => {}
+        }
+    }
+    .Ok(Page { items: items, has_next: has_next })
+}
+
+priv fn status_error(status: u32) -> str {
+    "Klipy request failed ($status)"
+}
+
+// ureq raised StatusCode on non-2xx before any body read.
+priv fn body_or_error(move response: sigil_https.Response) -> Result<Vec<u8>, str> {
+    if response.status >= 200u32 && response.status <= 299u32 {
+        .Ok(response.body)
+    } else {
+        .Err(status_error(response.status))
+    }
+}
+
+// After headers, a >= 400 status still wins; otherwise plain ERROR.
+priv fn transport_error(error: sigil_https.Error) -> str {
+    match error {
+        .Transport { status, rate: _ } => {
+            if status >= 400u32 {
+                status_error(status)
+            } else {
+                ERROR.clone()
+            }
+        }
+        .Oversize { status, rate: _ } => {
+            if status >= 400u32 {
+                status_error(status)
+            } else {
+                ERROR.clone()
+            }
+        }
+        .InvalidRequest => ERROR.clone()
+        .InvalidAuth => ERROR.clone()
+    }
+}
+
+priv fn get_body(url: str, user_agent: str, limit: u64) -> Result<Vec<u8>, str> needs { sigil_https.Transport } {
+    let capped: u64 = if limit > LIMIT { LIMIT } else { limit }
+    match sigil_https.get(url, user_agent, .None, TIMEOUT_SECS, MAX_REDIRECTS, capped) {
+        .Ok(response) => body_or_error(move response)
+        .Err(e) => .Err(transport_error(e))
+    }
+}
+
+priv fn fetch_page(settings: Settings, query: Option<str>, page: u64, customer_id: str, user_agent: str) -> Result<Page, str> needs { sigil_https.Transport } {
+    let url: str = match request_url(settings, query, page, customer_id) {
+        .Ok(u) => u
+        .Err(e) => return .Err(e)
+    }
+    let body: Vec<u8> = match get_body(url, user_agent, PAGE_LIMIT) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    parse_page(body.view_of())
+}
+
+/// Search Klipy GIFs for one page (pages start at one, per_page 24).
+pub fn search(settings: Settings, query: str, page: u64, customer_id: str, user_agent: str) -> Result<Page, str> needs { sigil_https.Transport } {
+    fetch_page(settings, .Some(query.clone()), page, customer_id, user_agent)
+}
+
+/// Trending Klipy GIFs for one page (pages start at one, per_page 24).
+pub fn trending(settings: Settings, page: u64, customer_id: str, user_agent: str) -> Result<Page, str> needs { sigil_https.Transport } {
+    fetch_page(settings, .None, page, customer_id, user_agent)
+}
+
+/// Download encoded media up to limit bytes (capped at LIMIT).
+pub fn fetch(url: str, limit: u64, user_agent: str) -> Result<Vec<u8>, str> needs { sigil_https.Transport } {
+    get_body(url, user_agent, limit)
+}

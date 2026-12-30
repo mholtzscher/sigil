@@ -1,0 +1,207 @@
+namespace sigil_devtools
+
+// JWT tests against plugins/devtools/src/inspect.rs under a
+// fixed epoch clock: synthetic tokens only, signature never
+// verified, exact errors, raw lexeme copies, fixed labels.
+
+priv fn jwt_b64(text: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+priv fn jwt_token(header: str, claims: str, signature: str) -> str {
+    let out: str = jwt_b64(header)
+    out.push(".")
+    out.push(jwt_b64(claims))
+    out.push(".")
+    out.push(signature)
+    out
+}
+
+priv fn jwt_raw_token(header_part: str, claims_part: str, signature: str) -> str {
+    let out: str = header_part.clone()
+    out.push(".")
+    out.push(claims_part)
+    out.push(".")
+    out.push(signature)
+    out
+}
+
+priv fn jwt_ok(move r: Result<Vec<Row>, str>) -> Vec<Row> {
+    match move r {
+        .Ok(rows) => rows
+        .Err(_) => []
+    }
+}
+
+priv fn jwt_err(move r: Result<Vec<Row>, str>) -> str {
+    match move r {
+        .Ok(_) => ""
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn jwt_numbered_object(count: u64, dup_first: bool) -> str {
+    let out: str = "{"
+    for i in 0..count {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("\"k")
+        std.text.push_u64(mut out, i)
+        out.push("\":")
+        std.text.push_u64(mut out, i)
+    }
+    if dup_first {
+        out.push(",\"k0\":99")
+    }
+    out.push("}")
+    out
+}
+
+test "valid token rows carry sections sorted fields and raw copies" {
+    provide { Chrono, std.sys.Clock.Fixed } {
+        let header: str = "{\"alg\":\"none\",\"typ\":\"JWT\"}"
+        let claims: str = "{\"sub\":\"123\",\"exp\":1893456000,\"iat\":0,\"admin\":true,\"nested\":{\"x\":1},\"arr\":[1, 2]}"
+        for signature in ["", "c2ln"] {
+            let rows: Vec<Row> = jwt_ok(jwt_rows(jwt_token(header, claims, signature)))
+            assert accepts_jwt(jwt_token(header, claims, signature))
+            assert rows.len() == 10u64
+            assert rows[0u64].label == "Decoded header"
+            assert rows[0u64].section == .Some("Header")
+            assert rows[0u64].json == true
+            assert rows[0u64].value == header
+            assert rows[0u64].key.is_none()
+            assert rows[1u64].label == "Header field"
+            assert rows[1u64].key == .Some("alg")
+            assert rows[1u64].value == "none"
+            assert rows[1u64].json == false
+            assert rows[1u64].preview.is_none()
+            assert rows[2u64].key == .Some("typ")
+            assert rows[2u64].value == "JWT"
+            assert rows[3u64].label == "Decoded claims"
+            assert rows[3u64].section == .Some("Claims · signature not verified")
+            assert rows[3u64].json == true
+            assert rows[3u64].value == claims
+            assert rows[4u64].label == "Claim"
+            assert rows[4u64].key == .Some("admin")
+            assert rows[4u64].value == "true"
+            assert rows[4u64].json == false
+            assert rows[5u64].key == .Some("arr")
+            assert rows[5u64].value == "[1, 2]"
+            assert rows[5u64].json == true
+            assert rows[6u64].key == .Some("exp")
+            assert rows[6u64].value == "1893456000"
+            assert rows[6u64].preview == claim_date("exp", "1893456000", std.time.Timestamp { ns: 0i64 })
+            assert rows[7u64].key == .Some("iat")
+            assert rows[7u64].preview == .Some("1970-01-01T00:00:00Z")
+            assert rows[8u64].key == .Some("nested")
+            assert rows[8u64].value == "{\"x\":1}"
+            assert rows[8u64].json == true
+            assert rows[9u64].key == .Some("sub")
+            assert rows[9u64].value == "123"
+            assert rows[9u64].preview.is_none()
+        }
+    }
+}
+
+test "duplicate decoded keys keep the last value" {
+    provide { Chrono, std.sys.Clock.Fixed } {
+        let rows: Vec<Row> = jwt_ok(jwt_rows(jwt_token("{}", "{\"a\":1,\"b\":2,\"a\":3}", "")))
+        assert rows.len() == 4u64
+        assert rows[2u64].key == .Some("a")
+        assert rows[2u64].value == "3"
+        assert rows[3u64].key == .Some("b")
+        assert rows[3u64].value == "2"
+        let escaped: Vec<Row> = jwt_ok(jwt_rows(jwt_token("{}", "{\"\\u0061\":1,\"a\":2}", "")))
+        assert escaped.len() == 3u64
+        assert escaped[2u64].key == .Some("a")
+        assert escaped[2u64].value == "2"
+    }
+}
+
+test "sixty four unique fields pass and sixty five fail with the exact error" {
+    provide { Chrono, std.sys.Clock.Fixed } {
+        let ok64: Vec<Row> = jwt_ok(jwt_rows(jwt_token("{}", jwt_numbered_object(64u64, false), "")))
+        assert ok64.len() == 66u64
+        assert jwt_err(jwt_rows(jwt_token("{}", jwt_numbered_object(65u64, false), ""))) == "Use at most 64 fields per JWT object"
+        let dup: Vec<Row> = jwt_ok(jwt_rows(jwt_token("{}", jwt_numbered_object(64u64, true), "")))
+        assert dup.len() == 66u64
+        assert dup[2u64].key == .Some("k0")
+        assert dup[2u64].value == "99"
+    }
+}
+
+test "malformed tokens fail with the exact Rune errors" {
+    provide { Chrono, std.sys.Clock.Fixed } {
+        assert jwt_err(jwt_rows("abc")) == "Enter a JWT with header.claims.signature"
+        assert jwt_err(jwt_rows("a.b")) == "Enter a JWT with header.claims.signature"
+        assert jwt_err(jwt_rows("e30.e30.e30.e30")) == "Enter a JWT with header.claims.signature"
+        let good_header: str = jwt_b64("{}")
+        let good_claims: str = jwt_b64("{}")
+        assert jwt_err(jwt_rows(jwt_raw_token(good_header, good_claims, "!!"))) == "Expected a base64url signature"
+        assert jwt_err(jwt_rows(jwt_raw_token(good_header, good_claims, "AB"))) == "Expected a base64url signature"
+        assert jwt_err(jwt_rows(jwt_raw_token(good_header, good_claims, "YQ=="))) == "Expected a base64url signature"
+        assert jwt_err(jwt_rows(jwt_token("{}", "{}", "!!"))) == "Expected a base64url signature"
+        assert jwt_err(jwt_rows(jwt_raw_token("!!", good_claims, ""))) == "Expected base64url JWT header and claims"
+        assert jwt_err(jwt_rows(jwt_raw_token(good_header, "!!", ""))) == "Expected base64url JWT header and claims"
+        assert jwt_err(jwt_rows(jwt_raw_token("_w", good_claims, ""))) == "Expected base64url JWT header and claims"
+        assert jwt_err(jwt_rows(jwt_token("[]", "{}", ""))) == "JWT header and claims must be JSON objects"
+        assert jwt_err(jwt_rows(jwt_token("\"x\"", "{}", ""))) == "JWT header and claims must be JSON objects"
+        assert jwt_err(jwt_rows(jwt_token("{x", "{}", ""))) == "JWT header and claims must be JSON objects"
+        assert jwt_err(jwt_rows(jwt_token("{}", "[1]", ""))) == "JWT header and claims must be JSON objects"
+        assert jwt_err(jwt_rows(jwt_raw_token("", good_claims, ""))) == "JWT header and claims must be JSON objects"
+        assert jwt_err(jwt_rows(jwt_token("{}", "{} x", ""))) == "JWT header and claims must be JSON objects"
+        assert jwt_err(jwt_rows(jwt_token("{}", "{\"\\uD800\":1}", ""))) == "JWT header and claims must be JSON objects"
+        assert accepts_jwt("a.b") == false
+        assert accepts_jwt(jwt_token("[]", "{}", "")) == false
+    }
+}
+
+test "string values decode unless surrogates are unpaired and whitespace stays raw" {
+    provide { Chrono, std.sys.Clock.Fixed } {
+        let claims: str = "{ \"note\" : \"\\uD800\" , \"ws\" : [1,  2] }"
+        let rows: Vec<Row> = jwt_ok(jwt_rows(jwt_token("{}", claims, "")))
+        assert rows.len() == 4u64
+        assert rows[1u64].value == claims
+        assert rows[2u64].key == .Some("note")
+        assert rows[2u64].value == "\"\\uD800\""
+        assert rows[3u64].key == .Some("ws")
+        assert rows[3u64].value == "[1,  2]"
+    }
+}
+
+test "projected rows mask with fixed labels and errors echo nothing" {
+    provide { Chrono, std.sys.Clock.Fixed } {
+        let token: str = jwt_token("{}", "{\"sub\":\"s3cr3t-value\"}", "")
+        let proj: sigil_devtools.Projection = project_result(jwt_rows(token), 0u64)
+        let sections: Vec<sigil_core.launcher.Section> = match proj.screen.clone() {
+            .List { sections } => sections
+            _ => []
+        }
+        assert sections.len() == 2u64
+        assert sections[0u64].title == .Some("Header")
+        assert sections[1u64].title == .Some("Claims · signature not verified")
+        let claim_item: sigil_core.launcher.Item = sections[1u64].items[1u64].clone()
+        assert claim_item.sensitive == .Some("Claim")
+        let masked: str = sigil_core.launcher.display_title(claim_item, true)
+        assert masked == "Claim ••••••"
+        assert !masked.contains("s3cr3t")
+        let bad_token: str = jwt_raw_token(jwt_b64("{}"), "CANARY!!", "")
+        let bad_proj: sigil_devtools.Projection = project_result(jwt_rows(bad_token), 0u64)
+        let bad_sections: Vec<sigil_core.launcher.Section> = match bad_proj.screen.clone() {
+            .List { sections } => sections
+            _ => []
+        }
+        assert bad_sections.len() == 1u64
+        let err_item: sigil_core.launcher.Item = bad_sections[0u64].items[0u64].clone()
+        assert err_item.sensitive == .Some("Input error")
+        assert err_item.title == "Expected base64url JWT header and claims"
+        assert !err_item.title.contains("CANARY")
+        assert err_item.actions.primary().run == .Effect(.EditInput)
+        match bad_proj.detail(err_item.id.key) {
+            .Some(d) => assert !d.markdown.contains("CANARY")
+            .None => assert false
+        }
+    }
+}

@@ -1,0 +1,219 @@
+namespace sigil_aws
+
+// Synthetic boundary tests for commands.blood and view.blood against
+// the Rust contract: invented accounts, roles, codes, and URLs only.
+// Nothing touches the network, disk, keychain, or a real clock.
+
+priv fn view_env(id: str, name: str, role: str, multi: bool) -> Environment {
+    Environment { account_id: id.clone(), account_name: name.clone(), email_address: "", role_name: role.clone(), multi_role: multi }
+}
+
+priv fn some_portal() -> PortalConfig {
+    PortalConfig { start_url: "https://example.awsapps.com/start", r#region: "us-east-1", default_console_region: .None }
+}
+
+priv fn some_catalog(envs: Vec<Environment>) -> Catalog {
+    Catalog { version: 1u32, start_url: "https://example.awsapps.com/start", r#region: "us-east-1", synced_at_unix: 1i64, environments: envs.clone() }
+}
+
+priv fn sample_envs() -> Vec<Environment> {
+    [
+        view_env("111111111111", "Production", "ReadOnly", true)
+        view_env("111111111111", "Production", "Admin", true)
+        view_env("222222222222", "Staging", "PowerUser", false)
+    ]
+}
+
+priv fn snap(phase: SyncPhase, catalog: Option<Catalog>) -> SyncSnapshot {
+    SyncSnapshot { phase: phase.clone(), catalog: catalog.clone() }
+}
+
+priv fn sections_of(move screen: sigil_core.launcher.Screen) -> Vec<sigil_core.launcher.Section> {
+    match move screen {
+        .List { sections } => sections
+        _ => []
+    }
+}
+
+priv fn keys_of(sections: [sigil_core.launcher.Section]) -> Vec<str> {
+    let keys: Vec<str> = []
+    for section in sections {
+        for item in section.items {
+            keys.push(item.id.key.clone())
+        }
+    }
+    keys
+}
+
+priv fn action_titles(item: sigil_core.launcher.Item) -> Vec<str> {
+    let titles: Vec<str> = []
+    for i in 0..item.actions.len() {
+        match item.actions.at(i) {
+            .Some(action) => titles.push(action.title.clone())
+            .None => {}
+        }
+    }
+    titles
+}
+
+priv fn pushed(payload: str) -> sigil_core.launcher.ViewRequest {
+    match perform(payload) {
+        .Push(route) => route
+        .Done(_) => assert false
+    }
+}
+
+test "manifest suggest and perform carry the exact Rust payloads" {
+    let m: sigil_core.launcher.Manifest = manifest()
+    assert m.id == "aws"
+    assert m.name == "AWS"
+    assert m.subscriptions.len() == 0u64
+    assert m.commands.len() == 2u64
+    assert m.commands[0u64].id == "environments"
+    assert m.commands[0u64].title == "AWS Environments"
+    assert m.commands[0u64].keywords == ["aws", "sso", "console", "cloud"]
+    assert m.commands[0u64].icon == .Symbol("cloud")
+    assert m.commands[1u64].id == "sync"
+    assert m.commands[1u64].title == "Sync AWS Environments"
+    assert m.commands[1u64].keywords == ["aws", "sso", "sync", "login", "refresh"]
+    assert m.commands[1u64].icon == .Symbol("cloud")
+    let items: Vec<sigil_core.launcher.Item> = suggest(sigil_core.launcher.Query.new("aws staging power"))
+    assert items.len() == 1u64
+    let item: sigil_core.launcher.Item = items[0u64].clone()
+    assert item.id == sigil_core.launcher.ItemRef.new("aws", "suggest/aws")
+    assert item.title == "Search AWS environments for staging power"
+    assert item.icon == .Symbol("cloud")
+    assert item.actions.primary().title == "Search AWS Environments"
+    assert item.actions.primary().run == .Plugin("open:staging power")
+    assert suggest(sigil_core.launcher.Query.new("AWS  x")).len() == 1u64
+    for text in ["", "aws", "aws ", "sso x", "awsx y", "x aws y"] {
+        assert suggest(sigil_core.launcher.Query.new(text)).is_empty()
+    }
+    let route: sigil_core.launcher.ViewRequest = pushed("open:staging power: x ")
+    assert route == sigil_core.launcher.ViewRequest { plugin: "aws", command: "environments", query: .Some("staging power: x "), payload: .None }
+    assert pushed("open:").query == .Some("")
+    let done: sigil_core.launcher.Outcome = .Done([])
+    for payload in ["", "open", "environments:x", "OPEN:x", "openx:y", "sync", "cancel"] {
+        assert perform(payload) == done
+    }
+}
+
+test "error messages are the safe Rust strings and never carry detail" {
+    assert Error.AccessDenied.message() == "AWS access denied"
+    assert Error.ExpiredToken.message() == "AWS sign-in expired. Try again."
+    assert Error.Unauthorized.message() == "Sign in to AWS again."
+    assert Error.RateLimited.message() == "Too many AWS requests. Try again later."
+    assert Error.Http(503u64).message() == "AWS request failed (HTTP 503)"
+    assert Error.Network.message() == "Could not connect to AWS."
+    assert Error.CacheWrite.message() == "Couldn't save AWS cache."
+    assert Error.Decode.message() == "Unexpected response from AWS."
+}
+
+test "environment_item carries exact URL actions keywords and copy shortcut" {
+    let portal: PortalConfig = PortalConfig { start_url: "https://example.awsapps.com/start", r#region: "us-east-1", default_console_region: .Some("eu-west-1") }
+    let item: sigil_core.launcher.Item = environment_item(view_env("000000000000", "Production", "Admin", true), portal)
+    let url: str = "https://example.awsapps.com/start/#/console?account_id=000000000000&role_name=Admin&destination=https%3A%2F%2Feu-west-1.console.aws.amazon.com%2Fconsole%2Fhome%3Fregion%3Deu-west-1"
+    assert item.id == sigil_core.launcher.ItemRef.new("aws", "env/000000000000/Admin")
+    assert item.title == "Production (Admin)"
+    assert item.subtitle == .Some("000000000000")
+    assert item.icon == .Symbol("cloud")
+    assert item.keywords == ["Production", "Admin", "000000000000", "aws"]
+    assert action_titles(item) == ["Open Console", "Copy Console URL", "Copy Account ID", "Open AWS Start Page"]
+    assert item.actions.primary().run == .Effect(.OpenUrl(url.clone()))
+    match item.actions.at(1u64) {
+        .Some(copy) => {
+            assert copy.shortcut == .Some("cmd+shift+c")
+            assert copy.run == .Effect(.Copy(sigil_core.launcher.Clip.text(url)))
+        }
+        .None => assert false
+    }
+    match item.actions.at(2u64) {
+        .Some(copy) => assert copy.run == .Effect(.Copy(sigil_core.launcher.Clip.text("000000000000")))
+        .None => assert false
+    }
+    match item.actions.at(3u64) {
+        .Some(start) => assert start.run == .Effect(.OpenUrl("https://example.awsapps.com/start"))
+        .None => assert false
+    }
+    let single: sigil_core.launcher.Item = environment_item(view_env("9", "Solo", "Read", false), some_portal())
+    assert single.title == "Solo"
+    assert single.subtitle == .Some("Read · 9")
+    assert single.actions.primary().run == .Effect(.OpenUrl("https://example.awsapps.com/start/#/console?account_id=9&role_name=Read"))
+}
+
+test "status rows cover every synthetic phase" {
+    provide { sigil_core.launcher.Nucleo } {
+        let unconfigured = sections_of(screen(snap(.Unconfigured, .None), .None, ""))
+        assert unconfigured.len() == 1u64
+        assert unconfigured[0u64].title == .None
+        let row = unconfigured[0u64].items[0u64].clone()
+        assert row.id.key == "configure"
+        assert row.title == "Configure AWS start page"
+        assert row.subtitle == .Some("Set start URL and IAM Identity Center region in Settings")
+        assert row.icon == .Symbol("key")
+        assert row.actions.primary().run == .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "sigil", command: "settings" }))
+        for (phase, title) in [(SyncPhase.Starting, "Starting AWS sign-in…"), (.Fetching, "Syncing AWS environments…")] {
+            let rows = sections_of(screen(snap(phase, .None), .Some(some_portal()), ""))
+            assert rows[0u64].items[0u64].title == title
+            assert rows[0u64].items[0u64].id.key == "progress"
+            assert rows[0u64].items[0u64].actions.primary().run == .Plugin("cancel")
+        }
+        let waiting = SyncPhase.WaitingForBrowser(AuthProgress { user_code: "ABCD", verification_uri_complete: "https://example.org/verify?code=ABCD", expires_at_unix: 99i64 })
+        let rows = sections_of(screen(snap(waiting, .None), .Some(some_portal()), ""))
+        let wrow = rows[0u64].items[0u64].clone()
+        assert wrow.id.key == "waiting"
+        assert wrow.title == "Waiting for AWS browser sign-in — code ABCD"
+        assert wrow.subtitle == .Some("Approve in your browser to finish syncing")
+        assert action_titles(wrow) == ["Open Browser Again", "Copy Verification Code", "Cancel Sync"]
+        assert wrow.actions.primary().run == .Effect(.OpenUrl("https://example.org/verify?code=ABCD"))
+        match wrow.actions.at(1u64) {
+            .Some(copy) => assert copy.run == .Effect(.Copy(sigil_core.launcher.Clip.text("ABCD")))
+            .None => assert false
+        }
+        let idle_none = sections_of(screen(snap(.Idle, .None), .Some(some_portal()), ""))
+        assert idle_none[0u64].items[0u64].title == "Sync AWS Environments"
+        assert idle_none[0u64].items[0u64].subtitle == .Some("Sign in with your browser to load accounts and roles")
+        assert action_titles(idle_none[0u64].items[0u64].clone()) == ["Sync", "Open Settings"]
+        assert idle_none[0u64].items[0u64].actions.primary().run == .Plugin("sync")
+        let idle_empty = sections_of(screen(snap(.Idle, .Some(some_catalog([]))), .Some(some_portal()), ""))
+        assert idle_empty.len() == 1u64
+        assert idle_empty[0u64].items[0u64].title == "No AWS environments found"
+        assert idle_empty[0u64].items[0u64].actions.primary().run == .Plugin("sync")
+        let failed = sections_of(screen(snap(.Failed(.AccessDenied), .None), .Some(some_portal()), ""))
+        assert failed[0u64].items[0u64].title == "AWS access denied"
+        assert action_titles(failed[0u64].items[0u64].clone()) == ["Retry Sync", "Open Settings"]
+    }
+}
+
+test "screen keeps cached rows under a failed sync and filters by best field" {
+    provide { sigil_core.launcher.Nucleo } {
+        let catalog: Catalog = some_catalog(sample_envs())
+        let failed = sections_of(screen(snap(.Failed(.Unauthorized), .Some(catalog.clone())), .Some(some_portal()), ""))
+        assert failed.len() == 2u64
+        assert failed[0u64].items[0u64].title == "Couldn't sync: Sign in to AWS again."
+        assert failed[0u64].items[0u64].icon == .Symbol("warning")
+        assert failed[1u64].title == .Some("Environments")
+        assert keys_of(failed.view_of()) == ["error", "env/111111111111/ReadOnly", "env/111111111111/Admin", "env/222222222222/PowerUser"]
+        let idle = sections_of(screen(snap(.Idle, .Some(catalog.clone())), .Some(some_portal()), ""))
+        assert idle.len() == 2u64
+        assert idle[0u64].title == .Some("Environments")
+        assert idle[1u64].title == .Some("Actions")
+        assert idle[1u64].items[0u64].title == "Sync AWS Environments"
+        assert idle[1u64].items[0u64].actions.primary().run == .Plugin("sync")
+        let by_name = sections_of(screen(snap(.Idle, .Some(catalog.clone())), .Some(some_portal()), "Production"))
+        assert by_name.len() == 1u64
+        assert keys_of(by_name.view_of()) == ["env/111111111111/ReadOnly", "env/111111111111/Admin"]
+        let by_role = sections_of(screen(snap(.Idle, .Some(catalog.clone())), .Some(some_portal()), "  PowerUser "))
+        assert by_role.len() == 1u64
+        assert keys_of(by_role.view_of()) == ["env/222222222222/PowerUser"]
+        let by_id = sections_of(screen(snap(.Idle, .Some(catalog.clone())), .Some(some_portal()), "2222"))
+        assert keys_of(by_id.view_of()) == ["env/222222222222/PowerUser"]
+        let cross = sections_of(screen(snap(.Idle, .Some(catalog.clone())), .Some(some_portal()), "staging power"))
+        assert cross.len() == 1u64
+        assert keys_of(cross.view_of()) == ["env/222222222222/PowerUser"]
+        let none = sections_of(screen(snap(.Idle, .Some(catalog.clone())), .Some(some_portal()), "xyzzy"))
+        assert none.len() == 0u64
+        let no_portal = sections_of(screen(snap(.Idle, .Some(catalog.clone())), .None, ""))
+        assert no_portal.len() == 0u64
+    }
+}

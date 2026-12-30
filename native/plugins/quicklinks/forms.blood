@@ -1,0 +1,201 @@
+namespace sigil_quicklinks
+
+// Pure quicklink forms mirroring the Rune Editor/Arguments/
+// Confirm views. The core Form on the shell frame is the only
+// owner of values and errors: builders return a Form, validators
+// take it as a mut borrow so errors land back in that same Form.
+// No storage, catalog, clipboard, clock or randomness: callers
+// supply the catalog/grapheme answers, and URL validation uses
+// fixed sample inputs.
+
+/// 2023-11-14 22:13:20 UTC in nanoseconds, as in expand_tests.
+priv const SAMPLE_WALL_NS: i64 = 1700000000000000000i64
+
+priv fn sample_uuid() -> std.Uuid {
+    match try std.Uuid.parse("123e4567-e89b-42d3-a456-426614174000") {
+        .Ok(u) => u
+        .Err(_) => std.Uuid.nil()
+    }
+}
+
+// Query.new already trims Unicode whitespace.
+priv fn form_trimmed(text: str) -> str {
+    sigil_core.launcher.Query.new(text).as_str()
+}
+
+priv fn has_whitespace(text: str) -> bool {
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            return true
+        }
+    }
+    false
+}
+
+/// Editor form. show_target adds the trailing "Save to"
+/// dropdown (the caller decides create-plus-config-writable).
+pub fn editor_form(link: Option<LinkSpec>, show_target: bool) -> sigil_core.launcher.Form {
+    let (name_value, url_value, keyword_value, icon_value): (str, str, str, str) = match link {
+        .Some(l) => (l.name.clone(), l.url.clone(), l.keyword.clone() ?? "", l.icon.clone() ?? "")
+        .None => ("", "", "", "")
+    }
+    let fields: Vec<sigil_core.launcher.Field> = [
+        sigil_core.launcher.Field { id: "name", label: "Name", value: name_value },
+        sigil_core.launcher.Field { id: "url", label: "URL", value: url_value, placeholder: "https://example.com/search?q={query}" },
+        sigil_core.launcher.Field { id: "keyword", label: "Keyword (optional)", value: keyword_value },
+        sigil_core.launcher.Field { id: "icon", label: "Icon (optional)", value: icon_value },
+    ]
+    if show_target {
+        fields.push(sigil_core.launcher.Field { id: "target", label: "Save to", value: "sigil", kind: .Dropdown([("sigil", "Sigil"), ("config", "config.toml")]) })
+    }
+    sigil_core.launcher.Form { fields: fields, submit_title: "Save" }
+}
+
+pub fn delete_form(name: str) -> sigil_core.launcher.Form {
+    sigil_core.launcher.Form { fields: [], submit_title: "Delete “${name}”" }
+}
+
+/// One field per distinct argument (query gets id/label
+/// query/Query, others positional argument<i> ids), prefilled
+/// with defaults; supplied text overrides the first field. The
+/// caller decides whether one supplied argument expands
+/// immediately instead of showing this form.
+pub fn Template.argument_form(t: Template, supplied: Option<str>) -> sigil_core.launcher.Form {
+    let fields: Vec<sigil_core.launcher.Field> = []
+    let i: u64 = 0u64
+    while i < t.arguments.len() {
+        match t.arguments.get_cloned(i) {
+            .Some((arg_name, default)) => {
+                let field: sigil_core.launcher.Field = if arg_name == "query" {
+                    sigil_core.launcher.Field { id: "query", label: "Query", value: default }
+                } else {
+                    sigil_core.launcher.Field { id: "argument${i}", label: arg_name, value: default }
+                }
+                fields.push(field)
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    match supplied {
+        .Some(text) => {
+            if !fields.is_empty() {
+                fields[0u64].value = text.clone()
+            }
+        }
+        .None => {}
+    }
+    sigil_core.launcher.Form { fields: fields, submit_title: "Open" }
+}
+
+/// Raw values in field order; Unicode-blank fields get
+/// "Enter <label>", valid fields are cleared.
+pub fn argument_values(mut form: sigil_core.launcher.Form) -> Option<Vec<str>> {
+    let values: Vec<str> = []
+    let valid: bool = true
+    let i: u64 = 0u64
+    while i < form.fields.len() {
+        let raw: str = form.fields[i].value.clone()
+        let label: str = form.fields[i].label.clone()
+        if form_trimmed(raw).is_empty() {
+            form.fields[i].error = .Some("Enter ${label}")
+            valid = false
+        } else {
+            form.fields[i].error = .None
+        }
+        values.push(raw)
+        i += 1u64
+    }
+    if valid {
+        .Some(values)
+    } else {
+        .None
+    }
+}
+
+// Rune's URL check: Template.parse (its error verbatim), expand
+// a sample with "example" arguments/clipboard, then parse it —
+// http/https pass, otherwise the sample's "://" scheme must
+// match the parsed scheme. Fixed instant/UUID, never live state.
+priv fn url_error(text: str) -> Option<str> needs { Jiff } {
+    match Template.parse(text) {
+        .Err(e) => .Some(e)
+        .Ok(t) => {
+            let args: Vec<str> = []
+            let i: u64 = 0u64
+            while i < t.arguments.len() {
+                args.push("example")
+                i += 1u64
+            }
+            match Template.expand_at(t, args.view_of(), "example", SAMPLE_WALL_NS, sample_uuid()) {
+                .Some(sample) => if scheme_ok(sample) {
+                    .None
+                } else {
+                    .Some("Enter a valid URL with a scheme")
+                }
+                .None => .Some("Enter a valid URL with a scheme")
+            }
+        }
+    }
+}
+
+priv fn scheme_ok(sample: str) -> bool {
+    let url: std.url.Url = match try std.url.parse(sample) {
+        .Ok(u) => u
+        .Err(_) => return false
+    }
+    if url.scheme == "http" || url.scheme == "https" {
+        return true
+    }
+    match try sample.find("://") {
+        .Ok(i) => std.text.eq_ignore_ascii_case(sample[0u64..i], url.scheme),
+        .Err(_) => false
+    }
+}
+
+/// Title/URL/icon are trimmed, the keyword is not. All field
+/// errors are set at once. keyword_taken(raw) reports use by
+/// another link; one_grapheme reports a non-empty icon is
+/// exactly one extended grapheme cluster.
+pub fn editor_value(mut form: sigil_core.launcher.Form, keyword_taken: str -> bool, one_grapheme: str -> bool) -> Option<LinkSpec> needs { Jiff } {
+    // Shape is editor_form's: name, url, keyword, icon, then
+    // the optional target. Guard instead of trapping.
+    if form.fields.len() < 4u64 {
+        return .None
+    }
+    if form.fields[0u64].id != "name" || form.fields[1u64].id != "url" || form.fields[2u64].id != "keyword" || form.fields[3u64].id != "icon" {
+        return .None
+    }
+    let title: str = form_trimmed(form.fields[0u64].value)
+    let url_text: str = form_trimmed(form.fields[1u64].value)
+    let word: str = form.fields[2u64].value.clone()
+    let emoji: str = form_trimmed(form.fields[3u64].value)
+    let name_error: Option<str> = if title.is_empty() { .Some("Enter a name") } else { .None }
+    let url_field_error: Option<str> = url_error(url_text)
+    let keyword_error: Option<str> = if has_whitespace(word) {
+        .Some("Use a single word")
+    } else if !word.is_empty() && keyword_taken(word) {
+        .Some("Keyword already in use")
+    } else {
+        .None
+    }
+    let icon_error: Option<str> = if !emoji.is_empty() && !one_grapheme(emoji) {
+        .Some("Enter one emoji")
+    } else {
+        .None
+    }
+    let failed: bool = name_error.is_some() || url_field_error.is_some() || keyword_error.is_some() || icon_error.is_some()
+    form.fields[0u64].error = name_error
+    form.fields[1u64].error = url_field_error
+    form.fields[2u64].error = keyword_error
+    form.fields[3u64].error = icon_error
+    if failed {
+        return .None
+    }
+    .Some(LinkSpec {
+        name: title
+        url: url_text
+        keyword: if word.is_empty() { .None } else { .Some(word) }
+        icon: if emoji.is_empty() { .None } else { .Some(emoji) }
+    })
+}

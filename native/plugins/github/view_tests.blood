@@ -1,0 +1,242 @@
+namespace sigil_github
+
+// Small synthetic boundary tests for the pure view projection.
+
+priv fn some_repo(name: str, description: Option<str>, private: bool, fork: bool) -> Repo {
+    Repo {
+        name_with_owner: name.clone()
+        url: "https://github.com/$name"
+        description: description.clone()
+        private: private
+        fork: fork
+        pushed_at: .None
+    }
+}
+
+priv fn some_pr(repo: str, number: u64, title: str, branch: str, draft: bool, checks: Checks, review: Review) -> Pr {
+    Pr {
+        repo: repo.clone()
+        number: number
+        title: title.clone()
+        url: "https://github.com/$repo/pull/${number}"
+        branch: branch.clone()
+        draft: draft
+        checks: checks
+        review: review
+        updated_at: ""
+    }
+}
+
+priv fn some_snapshot(repos: Vec<Repo>, review: Vec<Pr>, mine: Vec<Pr>, assigned: Vec<Pr>) -> Snapshot {
+    Snapshot {
+        version: 1u32
+        login: "tester"
+        fetched_at: 0u64
+        repos: repos.clone()
+        prs: PrGroups { review_requested: review.clone(), mine: mine.clone(), assigned: assigned.clone() }
+    }
+}
+
+priv fn sections_of(move screen: Option<sigil_core.launcher.Screen>) -> Vec<sigil_core.launcher.Section> {
+    match move screen {
+        .Some(.List { sections }) => sections
+        _ => []
+    }
+}
+
+priv fn total_rows(sections: [sigil_core.launcher.Section]) -> u64 {
+    let total: u64 = 0u64
+    for section in sections {
+        total += section.items.len()
+    }
+    total
+}
+
+priv fn keys_of(sections: [sigil_core.launcher.Section]) -> Vec<str> {
+    let keys: Vec<str> = []
+    for section in sections {
+        for item in section.items {
+            keys.push(item.id.key.clone())
+        }
+    }
+    keys
+}
+
+priv fn action_titles(item: sigil_core.launcher.Item) -> Vec<str> {
+    let titles: Vec<str> = []
+    for i in 0..item.actions.len() {
+        match item.actions.at(i) {
+            .Some(action) => titles.push(action.title.clone())
+            .None => {}
+        }
+    }
+    titles
+}
+
+test "empty ready snapshot hides every section and unknown commands are none" {
+    provide { sigil_core.launcher.Nucleo } {
+        let state: State = .Ready { snapshot: some_snapshot([], [], [], []), error: .None }
+        assert sections_of(screen("repos", state, [], "")).len() == 0u64
+        assert sections_of(screen("prs", state, [], "fix")).len() == 0u64
+        assert screen("issues", state, [], "").is_none()
+    }
+}
+
+test "no token shows the single settings row in both views" {
+    provide { sigil_core.launcher.Nucleo } {
+        for command in ["repos", "prs"] {
+            let sections = sections_of(screen(command, .NoToken, [], "anything"))
+            assert sections.len() == 1u64
+            assert sections[0u64].title == .None
+            assert sections[0u64].items.len() == 1u64
+            let item = sections[0u64].items[0u64].clone()
+            assert item.id == sigil_core.launcher.ItemRef.new("github", "token")
+            assert item.title == "Add a GitHub token"
+            assert item.icon == .Symbol("key")
+            assert item.actions.len() == 1u64
+            assert item.actions.primary().title == "Open Settings"
+            assert item.actions.primary().run == .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "sigil", command: "settings" }))
+        }
+    }
+}
+
+test "loading and org failure rows carry their exact payloads" {
+    provide { sigil_core.launcher.Nucleo } {
+        let loading = sections_of(screen("repos", .Loading, [], ""))
+        assert loading[0u64].items[0u64].id.key == "loading"
+        assert loading[0u64].items[0u64].title == "Loading from GitHub…"
+        assert loading[0u64].items[0u64].actions.primary().title == ""
+        assert loading[0u64].items[0u64].actions.primary().run == .Plugin("")
+        let failed = sections_of(screen("prs", .Failed(.OrgUnavailable("acme")), [], ""))
+        let item = failed[0u64].items[0u64].clone()
+        assert item.id.key == "error"
+        assert item.title == "Can't read organization acme"
+        assert item.icon == .Symbol("warning")
+        assert action_titles(item) == ["Retry", "Open Settings"]
+        assert item.actions.primary().run == .Plugin("retry")
+        match item.actions.at(1u64) {
+            .Some(second) => assert second.run == .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: "sigil", command: "settings" }))
+            .None => assert false
+        }
+    }
+}
+
+test "repositories split recent from rest and rank filtered ties by recency" {
+    provide { sigil_core.launcher.Nucleo } {
+        let state: State = .Ready {
+            snapshot: some_snapshot([
+                some_repo("acme/aaaa", .Some("First"), false, false)
+                some_repo("acme/bbbb", .None, true, true)
+                some_repo("other/cccc", .Some("Other"), false, false)
+            ], [], [], []),
+            error: .None
+        }
+        let plain = sections_of(screen("repos", state, ["acme/bbbb", "gone/old"], ""))
+        assert plain.len() == 2u64
+        assert plain[0u64].title == .Some("Recent")
+        assert plain[1u64].title == .Some("Repositories")
+        assert keys_of(plain.view_of()) == ["acme/bbbb", "acme/aaaa", "other/cccc"]
+        let row = plain[0u64].items[0u64].clone()
+        assert row.title == "acme/bbbb"
+        assert row.subtitle == .None
+        assert row.icon == .Symbol("repo")
+        assert row.accessories == [.Tag("Private"), .Tag("Fork")]
+        assert row.actions.primary().title == "Open in Browser"
+        assert row.actions.primary().run == .Plugin("open:acme/bbbb")
+        assert action_titles(row) == ["Open in Browser", "Copy URL", "Copy Clone Command", "Open Pull Requests", "Open Issues", "Open Actions"]
+        match row.actions.at(1u64) {
+            .Some(copy) => {
+                assert copy.shortcut == .Some("cmd+shift+c")
+                assert copy.run == .Effect(.Copy(sigil_core.launcher.Clip.text("https://github.com/acme/bbbb")))
+            }
+            .None => assert false
+        }
+        match row.actions.at(2u64) {
+            .Some(clone) => assert clone.run == .Effect(.Copy(sigil_core.launcher.Clip.text("git clone https://github.com/acme/bbbb.git")))
+            .None => assert false
+        }
+        match row.actions.at(5u64) {
+            .Some(actions) => assert actions.run == .Effect(.OpenUrl("https://github.com/acme/bbbb/actions"))
+            .None => assert false
+        }
+        let filtered = sections_of(screen("repos", state, ["acme/bbbb", "acme/aaaa"], " acme "))
+        assert filtered.len() == 1u64
+        assert filtered[0u64].title == .Some("Results")
+        assert keys_of(filtered.view_of()) == ["acme/bbbb", "acme/aaaa"]
+        assert filtered[0u64].items[0u64].subtitle == .None
+        let other = plain[1u64].items[1u64].clone()
+        assert other.subtitle == .Some("Other")
+    }
+}
+
+test "pull requests keep group order, hide empty groups and rank filtered rows" {
+    provide { sigil_core.launcher.Nucleo } {
+        let state: State = .Ready {
+            snapshot: some_snapshot([], [
+                some_pr("beta/gadget", 9u64, "Render the widget pipeline", "long-fix", false, .Failing, .ChangesRequested)
+                some_pr("acme/widgets", 2u64, "Fix", "fix-it", true, .Pending, .None)
+            ], [
+                some_pr("acme/widgets", 7u64, "Tidy docs", "docs", false, .Passing, .Approved)
+            ], []),
+            error: .None
+        }
+        let plain = sections_of(screen("prs", state, [], ""))
+        assert plain.len() == 2u64
+        assert plain[0u64].title == .Some("Review Requested")
+        assert plain[1u64].title == .Some("Created by Me")
+        assert keys_of(plain.view_of()) == ["beta/gadget#9", "acme/widgets#2", "acme/widgets#7"]
+        let row = plain[0u64].items[1u64].clone()
+        assert row.title == "#2 Fix"
+        assert row.subtitle == .Some("acme/widgets · fix-it")
+        assert row.icon == .Symbol("pull-request")
+        assert row.accessories == [.Tag("●"), .Tag("Draft")]
+        assert row.actions.primary().run == .Effect(.OpenUrl("https://github.com/acme/widgets/pull/2"))
+        assert action_titles(row) == ["Open in Browser", "Copy URL", "Copy Branch", "Copy Checkout Command"]
+        match row.actions.at(3u64) {
+            .Some(checkout) => assert checkout.run == .Effect(.Copy(sigil_core.launcher.Clip.text("gh pr checkout 2 -R acme/widgets")))
+            .None => assert false
+        }
+        let filtered = sections_of(screen("prs", state, [], "fix"))
+        assert filtered.len() == 1u64
+        assert filtered[0u64].title == .Some("Review Requested")
+        assert keys_of(filtered.view_of()) == ["acme/widgets#2", "beta/gadget#9"]
+        let by_number = sections_of(screen("prs", state, [], "#7"))
+        assert by_number.len() == 1u64
+        assert by_number[0u64].title == .Some("Created by Me")
+        assert keys_of(by_number.view_of()) == ["acme/widgets#7"]
+    }
+}
+
+test "the 200 row cap includes the warning and spans pr groups" {
+    provide { sigil_core.launcher.Nucleo } {
+        let repos: Vec<Repo> = []
+        for i in 0..205u64 {
+            repos.push(some_repo("org/app${i}", .None, false, false))
+        }
+        let warned: State = .Ready { snapshot: some_snapshot(repos, [], [], []), error: .Some(.Network) }
+        let sections = sections_of(screen("repos", warned, [], ""))
+        assert total_rows(sections.view_of()) == 200u64
+        assert sections.len() == 2u64
+        assert sections[0u64].title == .None
+        assert sections[0u64].items[0u64].title == "Couldn't refresh: Can't reach GitHub"
+        assert sections[1u64].title == .Some("Repositories")
+        assert sections[1u64].items.len() == 199u64
+        assert sections[1u64].items[198u64].id.key == "org/app198"
+        let review: Vec<Pr> = []
+        for i in 1..151u64 {
+            review.push(some_pr("org/app", i, "T${i}", "b${i}", false, .None, .None))
+        }
+        let mine: Vec<Pr> = []
+        for i in 201..301u64 {
+            mine.push(some_pr("org/app", i, "T${i}", "b${i}", false, .None, .None))
+        }
+        let assigned: Vec<Pr> = [some_pr("org/app", 999u64, "Late", "late", false, .None, .None)]
+        let prs: State = .Ready { snapshot: some_snapshot([], review, mine, assigned), error: .None }
+        let group_sections = sections_of(screen("prs", prs, [], ""))
+        assert total_rows(group_sections.view_of()) == 200u64
+        assert group_sections.len() == 2u64
+        assert group_sections[0u64].items.len() == 150u64
+        assert group_sections[1u64].title == .Some("Created by Me")
+        assert group_sections[1u64].items.len() == 50u64
+    }
+}

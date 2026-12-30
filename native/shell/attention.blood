@@ -1,0 +1,226 @@
+namespace sigil
+
+// Row attention, ported from Rune's `view/attention.rs`: a feathered
+// diagonal sweep behind the row content plus a stationary label badge
+// beside the accessories. The sweep is repainted from the frame clock
+// (`ui.Time` at `View.canvas`, absolute `v.now_ns`) on a synced 2 s
+// cycle, so every visible row moves in lockstep with no timers here;
+// `Drift.Slide` only windows strokes (hard edges, no phase offset), so
+// it cannot express this filled, feathered band.
+
+/// Peak alpha of the sweep and of the static tint.
+priv const PEAK_ALPHA: f32 = 0.10
+/// Badge fill alpha; badge text uses the full theme colour.
+priv const BADGE_ALPHA: f32 = 0.15
+/// Sweep period in nanoseconds.
+priv const SWEEP_PERIOD_NS: u64 = 2_000_000_000u64
+/// Half-width of the band's support in axis coordinates.
+priv const SWEEP_HALF_SUPPORT: f32 = 0.28
+/// Feather bands across the support; 32 keeps the smoothstep steps
+/// near one 8-bit level while staying well under the 128-triangle cap.
+priv const SWEEP_BANDS: u64 = 32u64
+
+/// The theme colour for an attention level.
+priv fn attention_rgb(theme: Theme, level: sigil_core.launcher.Attention) -> u32 {
+    match level {
+        .Important => theme.colors.attention_important
+        .TimeSensitive => theme.colors.attention_time_sensitive
+        .Critical => theme.colors.attention_critical
+    }
+}
+
+/// The compact badge label for an attention level.
+priv fn attention_label(level: sigil_core.launcher.Attention) -> str {
+    match level {
+        .Important => "Important"
+        .TimeSensitive => "Time-sensitive"
+        .Critical => "Critical"
+    }
+}
+
+/// Band centre in axis coordinates at `t_ns`: Rune's
+/// `-0.30 + 1.60 * fract(t / 2s + 0.5)`, centred at t=0, fully off the
+/// row at both cycle ends (support is centre ±0.28).
+priv fn sweep_center(t_ns: u64) -> f32 {
+    let shifted: u64 = (t_ns % SWEEP_PERIOD_NS + SWEEP_PERIOD_NS / 2u64) % SWEEP_PERIOD_NS
+    let frac: f32 = shifted.to_f32() / SWEEP_PERIOD_NS.to_f32()
+    0.0 - 0.30 + 1.60 * frac
+}
+
+/// Smoothstep feather: 1 at the band centre, 0 at and past ±0.28.
+priv fn sweep_fall(coord: f32, center: f32) -> f32 {
+    let d: f32 = (coord - center).abs()
+    if d >= SWEEP_HALF_SUPPORT {
+        return 0.0
+    }
+    let t: f32 = d / SWEEP_HALF_SUPPORT
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// Sweep alpha at an axis coordinate. Reduced/hidden (`animate` false)
+/// is the static tint at the same 0.10 peak everywhere.
+priv fn sweep_alpha(coord: f32, t_ns: u64, animate: bool) -> f32 {
+    if !animate {
+        return PEAK_ALPHA
+    }
+    PEAK_ALPHA * sweep_fall(coord, sweep_center(t_ns))
+}
+
+/// Rune's axis coordinate: 0.5 at the centre, running 0..1 across the
+/// rect along normalize(1.0, 0.18).
+priv fn sweep_coord(x: f32, y: f32, w: f32, h: f32) -> f32 {
+    let ax: f32 = 0.98420
+    let ay: f32 = 0.17716
+    let extent: f32 = (ax * w + ay * h).max(1.0)
+    0.5 + ((x - w * 0.5) * ax + (y - h * 0.5) * ay) / extent
+}
+
+priv fn clip_into(mut out: Vec<ui.canvas.Pt>, poly: [ui.canvas.Pt], w: f32, h: f32, bound: f32, keep_le: bool) {
+    if poly.is_empty() {
+        return
+    }
+    let prev0: ui.canvas.Pt = poly[poly.len() - 1u64]
+    let prev_c: f32 = sweep_coord(prev0.x, prev0.y, w, h)
+    let prev_in: bool = if keep_le { prev_c <= bound } else { prev_c >= bound }
+    let prev: ui.canvas.Pt = prev0
+    let prev_v: f32 = prev_c
+    let prev_side: bool = prev_in
+    for curr in poly {
+        let curr_c: f32 = sweep_coord(curr.x, curr.y, w, h)
+        let curr_in: bool = if keep_le { curr_c <= bound } else { curr_c >= bound }
+        if curr_in != prev_side {
+            let span: f32 = curr_c - prev_v
+            let u: f32 = if span == 0.0 { 0.0 } else { (bound - prev_v) / span }
+            out.push(ui.canvas.Pt.new(prev.x + (curr.x - prev.x) * u, prev.y + (curr.y - prev.y) * u))
+        }
+        if curr_in {
+            out.push(curr)
+        }
+        prev = curr
+        prev_v = curr_c
+        prev_side = curr_in
+    }
+}
+
+priv fn emit_sweep(mut c: ui.canvas.Ctx, rgb: u32, t_ns: u64, w: f32, h: f32) {
+    if !(w > 0.0) || !(h > 0.0) {
+        return
+    }
+    let center: f32 = sweep_center(t_ns)
+    let lo: f32 = (center - SWEEP_HALF_SUPPORT).max(0.0)
+    let hi: f32 = (center + SWEEP_HALF_SUPPORT).min(1.0)
+    if hi <= lo {
+        return
+    }
+    let rect: [ui.canvas.Pt; 4] = [
+        ui.canvas.Pt.new(0.0, 0.0)
+        ui.canvas.Pt.new(w, 0.0)
+        ui.canvas.Pt.new(w, h)
+        ui.canvas.Pt.new(0.0, h)
+    ]
+    // Two scratch polygons reused across bands: clipping allocates
+    // nothing per band after this pair is warmed.
+    let buf_a: Vec<ui.canvas.Pt> = Vec.with_capacity(8u64)
+    let buf_b: Vec<ui.canvas.Pt> = Vec.with_capacity(8u64)
+    for i in 0..SWEEP_BANDS {
+        let a: f32 = lo + (hi - lo) * i.to_f32() / SWEEP_BANDS.to_f32()
+        let b: f32 = lo + (hi - lo) * (i.to_f32() + 1.0) / SWEEP_BANDS.to_f32()
+        let alpha: f32 = PEAK_ALPHA * sweep_fall((a + b) * 0.5, center)
+        if alpha <= 0.0 {
+            continue
+        }
+        let ink: ui.Color = ui.Color.from_rgb(rgb, alpha)
+        buf_a.clear()
+        clip_into(mut buf_a, rect, w, h, b, true)
+        buf_b.clear()
+        clip_into(mut buf_b, buf_a.view_of(), w, h, a, false)
+        if buf_b.len() < 3u64 {
+            continue
+        }
+        for k in 1u64..buf_b.len() - 1u64 {
+            c.tri_solid(buf_b[0u64], buf_b[k], buf_b[k + 1u64], ink, 0u32)
+        }
+    }
+}
+
+/// Compact stationary label badge in the attention colour, shown
+/// alongside accessories. On a selected row it sits on an opaque
+/// window-coloured backing so its text stays readable over any fill.
+priv fn attention_badge<Msg>(theme: Theme, level: sigil_core.launcher.Attention, selected: bool, mut v: ui.View<Msg>) {
+    let rgb: u32 = attention_rgb(theme, level)
+    let tint: ui.Color = ui.Color.from_rgb(rgb, 1.0)
+    let fill: ui.Color = if selected {
+        ui.Color.from_rgb(theme.colors.window, 1.0)
+    } else {
+        ui.Color.from_rgb(rgb, BADGE_ALPHA)
+    }
+    let radius: f32 = if theme.key_radius > 1.0 { theme.key_radius - 1.0 } else { 0.0 }
+    let badge_st = v.style(ui.Style {
+        bg: .Some(fill)
+        radius: radius
+        color: .Some(tint)
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    })
+    v.row("attention-badge", ui.Box { style: badge_st, w: .Hug, h: .Hug, align: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+        v.text("attention-label", attention_label(level), badge_st)
+    }
+}
+
+/// Full-row attention wash for the row's stack, clipped to the rounded
+/// row corners. Animated: the feathered band at `v.now_ns`. Static
+/// (reduced motion or hidden panel): a flat tint at the 0.10 peak.
+priv fn attention_overlay<Msg>(theme: Theme, level: sigil_core.launcher.Attention, animate: bool, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let rgb: u32 = attention_rgb(theme, level)
+    if animate {
+        let st = v.style(ui.Style { radius: theme.row_radius, clip_children: true })
+        v.canvas_styled("attention-sweep", ui.Size { w: w, h: h }, st, { mut c, t =>
+            emit_sweep(mut c, rgb, t.ns, w, h)
+        })
+        return
+    }
+    // Same canvas path as the sweep, so the static tint composites in
+    // the same space Rune's fill and shader share.
+    let st = v.style(ui.Style { radius: theme.row_radius, clip_children: true })
+    let ink: ui.Color = ui.Color.from_rgb(rgb, PEAK_ALPHA)
+    v.canvas_static_styled("attention-tint", ui.Size { w: w, h: h }, st) { mut c =>
+        c.tri_solid(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(w, 0.0), ui.canvas.Pt.new(0.0, h), ink, 0u32)
+        c.tri_solid(ui.canvas.Pt.new(w, 0.0), ui.canvas.Pt.new(w, h), ui.canvas.Pt.new(0.0, h), ink, 0u32)
+    }
+}
+
+/// The rendered row window [first, end) for count hits with sel
+/// selected in a panel height points tall: whole 44pt rows in the
+/// results viewport (height minus 60 header + 1 divider + 42 footer
+/// + 1 divider + 16 results pad), scrolled only enough to keep the
+/// selection visible. Shared by the renderer and animate_attention.
+priv fn rendered_range(count: u64, sel: u64, height: f32) -> (u64, u64) {
+    let rows_h: f32 = height - 120.0
+    let visible: u64 = if rows_h < 44.0 { 1u64 } else { (rows_h / 44.0).to_u64() }
+    let max_first: u64 = if count > visible { count - visible } else { 0u64 }
+    let want_first: u64 = if sel >= visible { sel - visible + 1u64 } else { 0u64 }
+    let first: u64 = if want_first > max_first { max_first } else { want_first }
+    let end: u64 = if first + visible > count { count } else { first + visible }
+    (first, end)
+}
+
+/// Whether the animated sweep should run: panel visible, motion
+/// allowed, and an attention row inside the rendered slice. The slice
+/// replicates the renderer's first/end window at the live panel's
+/// fixed height; offscreen or below-slice rows never animate.
+priv fn animate_attention(s: Panel) -> bool {
+    if !s.launcher.visible() || s.reduced_motion || s.error.is_some() {
+        return false
+    }
+    let hits = s.launcher.hits_view()
+    let count: u64 = hits.len()
+    if count == 0u64 {
+        return false
+    }
+    let at = list_window(s, PANEL_H).at
+    for i in at.first..at.end {
+        if hits[i].item.attention.is_some() {
+            return true
+        }
+    }
+    false
+}

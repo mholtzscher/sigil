@@ -1,0 +1,224 @@
+namespace sigil
+
+// Real script worker lanes (no panel or live state here): one
+// serial scan/re-read lane, and one execution loop function the
+// owner forks twice over a shared job channel. Both lanes
+// publish typed events on one shared bounded sink. A single
+// Shared<Mutex<Option<Host>>> gate is the cancellation token:
+// the owner resets it to .None or replaces it on retire, and
+// every lane compares the exact host before, during, and after
+// its work — retired work never runs and never publishes.
+// Every job first resolves session_home() on the worker and
+// requires .Some (marked home in synthetic builds, real HOME
+// in release); the trusted .None scope is never used as a
+// fallthrough on live lanes. A missing scope clears the
+// gate (only if it still holds that exact host) before the
+// ProfileUnavailable event is sent, so no new work can start
+// in the retired profile even if the marker quickly
+// reappears. Shutdown is the owner's: close the job/scan sinks
+// and the event sink, then join the forked loops; each loop
+// exits when its receive channel closes.
+
+pub enum ScriptLaneRequest {
+    Scan { host: sigil_core.launcher.Host, dirs: Vec<str> }
+    Refresh { host: sigil_core.launcher.Host, path: str, revision: u64 }
+}
+
+pub enum ScriptEvent {
+    Scan { host: sigil_core.launcher.Host, scripts: Vec<ScriptFile> }
+    Replacement { host: sigil_core.launcher.Host, path: str, revision: u64, script: Option<ScriptFile> }
+    Progress { host: sigil_core.launcher.Host, id: u64, frame: u64, text: str }
+    Completed(ScriptJobCompletion)
+    ProfileUnavailable(sigil_core.launcher.Host)
+}
+
+pub fn script_host_gate(move initial: Option<sigil_core.launcher.Host>) -> std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>> {
+    std.sync.Shared.new_mutex<Option<sigil_core.launcher.Host>>(move initial)
+}
+
+pub fn script_host_set(gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>, host: sigil_core.launcher.Host) {
+    std.sync.Shared.with_mutex<Option<sigil_core.launcher.Host>, ()>(gate, |mut cur: Option<sigil_core.launcher.Host>| {
+        cur = .Some(host.clone())
+    })
+}
+
+// Atomically clear the gate only while it still holds exactly
+// this host; returns whether it cleared. A lane whose profile
+// scope vanished uses this before publishing
+// ProfileUnavailable, and an owner retiring a host uses it so
+// a replacement already installed is never clobbered.
+pub fn script_host_clear_if(gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>, expected: sigil_core.launcher.Host) -> bool {
+    let want: sigil_core.launcher.Host = expected.clone()
+    std.sync.Shared.with_mutex<Option<sigil_core.launcher.Host>, bool>(gate, |mut cur: Option<sigil_core.launcher.Host>| match cur {
+        .Some(h) => {
+            if h.clone() == want {
+                cur = .None
+                true
+            } else {
+                false
+            }
+        }
+        .None => false,
+    })
+}
+
+priv fn scr_host_is(gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>, expected: sigil_core.launcher.Host) -> bool {
+    let want: sigil_core.launcher.Host = expected.clone()
+    std.sync.Shared.with_mutex<Option<sigil_core.launcher.Host>, bool>(gate, |mut cur: Option<sigil_core.launcher.Host>| match cur {
+        .Some(h) => h.clone() == want,
+        .None => false,
+    })
+}
+
+priv fn scr_wipe_args(mut job: ScriptJob) {
+    for value in mut job.args {
+        std.text.zeroize(mut value)
+    }
+    job.args.clear()
+}
+
+// Wipe every job still buffered, running none of them. The
+// shutdown caller closes the job and event sinks before
+// joining, so jobs left behind by a loop that is exiting
+// must not leak their secret arguments to a plain drop.
+priv fn scr_drain_jobs(rx: std.sync.Channel<ScriptJob>) {
+    loop {
+        match rx.try_recv() {
+            .Ok(job) => scr_wipe_args(mut job),
+            .Err(_) => break (),
+        }
+    }
+}
+
+priv fn scr_send(out: std.sync.Sink<ScriptEvent>, move event: ScriptEvent) -> bool {
+    match out.send(event) {
+        .Ok(()) => true,
+        .Err(std.sync.SendError.Full { item: _item }) => false,
+        .Err(std.sync.SendError.Closed { item: _item }) => false,
+    }
+}
+
+priv fn script_scan_loop(rx: std.sync.Channel<ScriptLaneRequest>, out: std.sync.Sink<ScriptEvent>, gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>) needs { std.sys.Fs, std.sys.FsSys, std.os.Libc, sigil_host.DigestNative, std.sys.Env } {
+    loop {
+        match try rx.recv() {
+            .Err(_) => break (),
+            .Ok(req) => {
+                if rx.is_closed() {
+                    break ()
+                }
+                match req {
+                    .Scan { host, dirs } => {
+                        if !scr_host_is(gate, host) {
+                            continue
+                        }
+                        match session_home() {
+                            .None => {
+                                script_host_clear_if(gate, host)
+                                if !scr_send(out, .ProfileUnavailable(host)) {
+                                    break ()
+                                }
+                            }
+                            .Some(home) => {
+                                let gate2: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>> = gate.share()
+                                let expected: sigil_core.launcher.Host = host.clone()
+                                let found: Option<Vec<ScriptFile>> = discover_scripts(.Some(home), dirs.view_of(), || !scr_host_is(gate2, expected.clone()))
+                                std.sync.Shared.release_mutex(move gate2)
+                                if scr_host_is(gate, host) {
+                                    match found {
+                                        .Some(scripts) => {
+                                            if !scr_send(out, .Scan { host: host, scripts: scripts }) {
+                                                break ()
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Refresh { host, path, revision } => {
+                        if !scr_host_is(gate, host) {
+                            continue
+                        }
+                        match session_home() {
+                            .None => {
+                                script_host_clear_if(gate, host)
+                                if !scr_send(out, .ProfileUnavailable(host)) {
+                                    break ()
+                                }
+                            }
+                            .Some(home) => {
+                                let fresh: Option<ScriptFile> = if script_path_allowed(.Some(home.clone()), path) {
+                                    read_script(path)
+                                } else {
+                                    .None
+                                }
+                                if scr_host_is(gate, host) {
+                                    if !scr_send(out, .Replacement { host: host, path: path, revision: revision, script: fresh }) {
+                                        break ()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn script_exec_loop(rx: std.sync.Channel<ScriptJob>, out: std.sync.Sink<ScriptEvent>, gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>) needs { std.sys.Fs, std.sys.FsSys, std.os.Libc, sigil_host.DigestNative, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env } {
+    loop {
+        match try rx.recv() {
+            .Err(_) => break (),
+            .Ok(job) => {
+                if rx.is_closed() {
+                    scr_wipe_args(mut job)
+                    scr_drain_jobs(rx)
+                    break ()
+                }
+                if !scr_host_is(gate, job.host) {
+                    scr_wipe_args(mut job)
+                    continue
+                }
+                match session_home() {
+                    .None => {
+                        let failed_host: sigil_core.launcher.Host = job.host.clone()
+                        script_host_clear_if(gate, failed_host)
+                        scr_wipe_args(mut job)
+                        if !scr_send(out, .ProfileUnavailable(failed_host)) {
+                            scr_drain_jobs(rx)
+                            break ()
+                        }
+                    }
+                    .Some(home) => {
+                        let gate2: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>> = gate.share()
+                        let expected: sigil_core.launcher.Host = job.host.clone()
+                        let jhost: sigil_core.launcher.Host = job.host.clone()
+                        let jid: u64 = job.id
+                        let jtarget: ScriptTarget = job.target
+                        let out2: std.sync.Sink<ScriptEvent> = out.share()
+                        let completion: ScriptJobCompletion = execute_script_job(move job, .Some(home), || !scr_host_is(gate2, expected.clone()), { text =>
+                            match jtarget {
+                                .View(frame) => match out2.try_send(.Progress { host: jhost.clone(), id: jid, frame: frame, text: text.clone() }) {
+                                    .Ok(()) => true,
+                                    .Err(std.sync.SendError.Full { item: _item }) => false,
+                                    .Err(std.sync.SendError.Closed { item: _item }) => false,
+                                },
+                                _ => false,
+                            }
+                        })
+                        std.sync.Shared.release_mutex(move gate2)
+                        std.sync.Sink.release(move out2)
+                        if scr_host_is(gate, completion.host) {
+                            if !scr_send(out, .Completed(completion)) {
+                                scr_drain_jobs(rx)
+                                break ()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

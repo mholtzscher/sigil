@@ -1,0 +1,173 @@
+namespace sigil_gif
+
+// GIF settings, mirroring plugins/gif/src/lib.rs: the typed
+// sigil_core.settings schema (api_key / content_filter / locale /
+// cache_max_mb) plus validated construction from typed SettingValue
+// entries. This module does no TOML parsing, reads no environment or
+// keychain, and holds no credentials of its own: callers supply the
+// config values as SettingValue (e.g. via sigil_store.from_toml_value
+// over the plugin section preserved in shell Config.sections), any
+// keychain secret in explicitly to api_key_value, and the synthetic
+// KLIPY_API_KEY fallback explicitly as env_key. Errors come from
+// sigil_core.settings.validate, which never echoes a value, so a
+// rejected key cannot leak into a message.
+
+/// Keychain account for the Klipy API key, as in the Rust schema.
+pub const API_KEY_ACCOUNT: str = "gif.api_key"
+
+/// Klipy search filtering level.
+@derive(Copy, Eq)
+pub enum ContentFilter {
+    Off
+    Low
+    Medium
+    High
+}
+
+pub fn ContentFilter.as_str(filter: ContentFilter) -> str {
+    match filter {
+        .Off => "off"
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+    }
+}
+
+@derive(Eq)
+pub struct Settings {
+    pub api_key: Option<str>
+    pub content_filter: ContentFilter
+    pub locale: Option<str>
+    pub cache_max_mb: u64
+}
+
+pub fn Settings.default() -> Settings {
+    Settings { api_key: .None, content_filter: .Medium, locale: .None, cache_max_mb: 200u64 }
+}
+
+pub fn settings_schema() -> sigil_core.settings.SettingsSchema {
+    let fields: Vec<sigil_core.settings.SettingField> = []
+    fields.push(sigil_core.settings.SettingField {
+        key: "api_key"
+        label: "Klipy API key"
+        help: "Store the key in the OS keychain, or leave it empty to use your config or KLIPY_API_KEY."
+        kind: .Secret { account: "gif.api_key" }
+        default: .String("")
+    })
+    fields.push(sigil_core.settings.SettingField {
+        key: "content_filter"
+        label: "Content filter"
+        help: "Choose how strictly Klipy filters search results."
+        kind: .Choice([("off", "Off"), ("low", "Low"), ("medium", "Medium"), ("high", "High")])
+        default: .String("medium")
+    })
+    fields.push(sigil_core.settings.SettingField {
+        key: "locale"
+        label: "Locale"
+        help: "Enter a two-letter code such as US or leave empty for Klipy’s default."
+        kind: .Validated
+        default: .String("")
+    })
+    fields.push(sigil_core.settings.SettingField {
+        key: "cache_max_mb"
+        label: "GIF cache size (MiB)"
+        help: "Limit disk space for downloaded GIFs. GIFs larger than this limit cannot be copied or pasted."
+        kind: .Number { min: 0.0, max: 9223372036854775807.0, integer: true }
+        default: .Integer(200i64)
+    })
+    sigil_core.settings.SettingsSchema { fields: fields }
+}
+
+// Rust check_locale: empty, or exactly two ASCII letters.
+pub fn check_locale(_key: str, code: str) -> Result<(), str> {
+    let two_letters: bool = code.len() == 2u64 && std.text.is_ascii_alpha(code.byte(0u64)) && std.text.is_ascii_alpha(code.byte(1u64))
+    if code.is_empty() || two_letters {
+        .Ok(())
+    } else {
+        .Err("Enter two ASCII letters for the locale or leave it empty.")
+    }
+}
+
+// Rust str::trim (Unicode White_Space at both ends), via the shared
+// Query trim rather than Blood's ASCII-only str.trim().
+priv fn trimmed(s: str) -> str {
+    sigil_core.launcher.Query.new(s).as_str()
+}
+
+priv fn blank(s: str) -> bool {
+    trimmed(s).is_empty()
+}
+
+/// Build Settings from typed setting values keyed by schema field.
+///
+/// Every supplied entry is first checked with
+/// sigil_core.settings.validate against settings_schema() (unknown keys
+/// and wrong types fail there, without echoing the value, and the
+/// locale check runs there too), then read as the Rust deserializer
+/// did: an empty api_key or locale string means None (values are kept
+/// verbatim otherwise, never trimmed), cache_max_mb is the validated
+/// non-negative integer. Missing entries fall back to the defaults.
+pub fn Settings.from_values(values: Map<str, sigil_core.settings.SettingValue>) -> Result<Settings, str> {
+    let schema: sigil_core.settings.SettingsSchema = settings_schema()
+    let out: Settings = Settings.default()
+    for key in values.keys_view() {
+        let .Some(value) = values.get_view(key) else { continue }
+        match sigil_core.settings.validate(schema, key, value, check_locale) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+        // Validation has already rejected unknown keys and wrong types,
+        // so the fallback arm (and its generic, value-free message) is
+        // unreachable; stored strings are cloned only because they are kept.
+        match (key, value) {
+            ("api_key", .String(s)) => out.api_key = if s.is_empty() { .None } else { .Some(s.clone()) }
+            ("content_filter", .String(s)) => out.content_filter = match s {
+                "off" => .Off
+                "low" => .Low
+                "high" => .High
+                _ => .Medium
+            }
+            ("locale", .String(s)) => out.locale = if s.is_empty() { .None } else { .Some(s.clone()) }
+            ("cache_max_mb", .Integer(n)) => out.cache_max_mb = n.to_u64()
+            _ => return .Err("Wrong value type for this setting")
+        }
+    }
+    .Ok(out)
+}
+
+/// The key to use, with every input explicit: a non-blank keychain
+/// secret wins (trimmed); otherwise the config api_key verbatim when
+/// it is not blank, exactly as Rust Settings::resolve_key kept it;
+/// otherwise env_key (the KLIPY_API_KEY fallback, supplied by the
+/// caller) verbatim when not blank. Blank or missing on every side
+/// means no key, matching the Rust plugin's disabled state. The key
+/// is never placed in an error or log here.
+pub fn Settings.api_key_value(s: Settings, keychain_key: Option<str>, env_key: Option<str>) -> Option<str> {
+    match keychain_key {
+        .Some(k) => {
+            let keychain: str = trimmed(k)
+            if !keychain.is_empty() {
+                return .Some(keychain)
+            }
+        }
+        .None => {}
+    }
+    match s.api_key {
+        .Some(k) => {
+            if !blank(k) {
+                return .Some(k.clone())
+            }
+        }
+        .None => {}
+    }
+    match env_key {
+        .Some(k) => {
+            if blank(k) {
+                .None
+            } else {
+                .Some(k.clone())
+            }
+        }
+        .None => .None
+    }
+}

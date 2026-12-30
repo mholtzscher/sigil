@@ -1,0 +1,163 @@
+namespace sigil
+
+// Real worker_loop roundtrip over a marked TempDir HOME: provider
+// enable captures the exact host, GIF disk jobs run gated on it,
+// and retirement makes the old host stale with no disk touch.
+// Synthetic items and bytes only.
+
+priv fn gifw_item(slug: str) -> sigil_gif.GifItem {
+    sigil_gif.GifItem {
+        slug: slug.clone()
+        title: "Title $slug"
+        preview: "https://preview.example/$slug"
+        gif: "https://media.example/$slug.gif"
+    }
+}
+
+priv fn gifw_slugs(items: Vec<sigil_gif.GifItem>) -> Vec<str> {
+    let slugs: Vec<str> = []
+    for item in items {
+        slugs.push(item.slug.clone())
+    }
+    slugs
+}
+
+priv fn gifw_recv(replies: std.sync.Channel<WorkerReply>) -> Option<WorkerReply> {
+    match try replies.recv() {
+        .Ok(reply) => .Some(move reply)
+        .Err(_) => .None
+    }
+}
+
+priv fn gifw_no_extra(replies: std.sync.Channel<WorkerReply>) -> bool {
+    match replies.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => true
+        _ => false
+    }
+}
+
+// Send one GifDisk request and take its single ack, asserting the
+// ack carries the exact host it was addressed to.
+priv fn gifw_disk(sink: std.sync.Sink<WorkerRequest>, replies: std.sync.Channel<WorkerReply>, move host: sigil_core.launcher.Host, move job: GifDiskJob) -> GifDiskResult {
+    let want: sigil_core.launcher.Host = host.clone()
+    let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = sink.send(.GifDisk { host: host, job: job })
+    match gifw_recv(replies) {
+        .Some(.GifDiskDone { host: h, result: r }) => {
+            assert h == want
+            r
+        }
+        _ => assert false
+    }
+}
+
+priv fn gifw_provider(sink: std.sync.Sink<WorkerRequest>, replies: std.sync.Channel<WorkerReply>, enabled: bool) -> Option<sigil_core.launcher.Host> {
+    let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = sink.send(.SetProvider { provider: .Gif, enabled: enabled, restart: false })
+    match gifw_recv(replies) {
+        .Some(.SetProviderDone { provider: .Gif, ready, failed: false }) => ready,
+        _ => assert false
+    }
+}
+
+test "gif worker disk roundtrip over a marked TempDir with exact host retirement" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-gif-worker")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, false) }
+            let .Some(gif_host) = gifw_provider(request_sink, replies, true) else { assert false }
+            let candidate: str = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+            match gifw_disk(request_sink, replies, gif_host.clone(), .Prepare { budget: 1000000u64, candidate: .Some(candidate.clone()) }) {
+                .Prepared { recent, customer_id } => {
+                    assert recent.is_empty()
+                    assert customer_id == .Some(candidate.clone())
+                }
+                _ => assert false
+            }
+            let cat: sigil_gif.GifItem = gifw_item("cat")
+            let bytes: Vec<u8> = std.bytes.of_str("GIF89a-cat-bytes")
+            let cat_path: str = ""
+            match move gifw_disk(request_sink, replies, gif_host.clone(), .Store { item: cat.clone(), id: 7u64, bytes: bytes.clone(), budget: 1000000u64 }) {
+                .Clip { id, clip, recent } => {
+                    assert id == 7u64
+                    assert gifw_slugs(recent) == ["cat"]
+                    assert clip.files.len() == 1u64
+                    assert clip.files[0u64].contains(home)
+                    assert clip.files[0u64].ends_with(gif_cache_file_name("cat"))
+                    cat_path = clip.files[0u64].clone()
+                    assert clip.custom.len() == 2u64
+                    assert clip.custom[0u64].0 == "com.compuserve.gif"
+                    assert clip.custom[0u64].1 == bytes
+                    assert clip.custom[1u64].0 == "image/gif"
+                    assert clip.url == .Some(cat.gif.clone())
+                }
+                _ => assert false
+            }
+            match move gifw_disk(request_sink, replies, gif_host.clone(), .Lookup { item: cat.clone(), id: 7u64 }) {
+                .Clip { id, clip, recent } => {
+                    assert id == 7u64
+                    assert clip.files == [cat_path.clone()]
+                    assert gifw_slugs(recent) == ["cat"]
+                }
+                _ => assert false
+            }
+            match gifw_disk(request_sink, replies, gif_host.clone(), .Lookup { item: gifw_item("dog"), id: 8u64 }) {
+                .Miss { id } => assert id == 8u64
+                _ => assert false
+            }
+            match gifw_disk(request_sink, replies, gif_host.clone(), .Record { item: gifw_item("dog") }) {
+                .Recorded { recent } => assert gifw_slugs(recent) == ["dog", "cat"]
+                _ => assert false
+            }
+            match move gifw_disk(request_sink, replies, gif_host.clone(), .Lookup { item: cat.clone(), id: 9u64 }) {
+                .Clip { id, clip: _c, recent } => {
+                    assert id == 9u64
+                    assert gifw_slugs(recent) == ["cat", "dog"]
+                }
+                _ => assert false
+            }
+            match gifw_disk(request_sink, replies, gif_host.clone(), .Store { item: gifw_item("bad"), id: 99u64, bytes: std.bytes.of_str("x"), budget: 0u64 }) {
+                .Failed { id } => assert id == 99u64
+                _ => assert false
+            }
+            match gifw_disk(request_sink, replies, gif_host.clone(), .Prepare { budget: 1000000u64, candidate: .None }) {
+                .Prepared { recent, customer_id } => {
+                    assert gifw_slugs(recent) == ["cat", "dog"]
+                    assert customer_id == .Some(candidate.clone())
+                }
+                _ => assert false
+            }
+            assert gifw_no_extra(replies)
+            assert gifw_provider(request_sink, replies, false).is_none()
+            match gifw_disk(request_sink, replies, gif_host.clone(), .Record { item: gifw_item("stale") }) {
+                .Stale => {}
+                _ => assert false
+            }
+            let .Some(new_host) = gifw_provider(request_sink, replies, true) else { assert false }
+            assert new_host != gif_host
+            match gifw_disk(request_sink, replies, new_host.clone(), .Prepare { budget: 1000000u64, candidate: .None }) {
+                .Prepared { recent, customer_id } => {
+                    assert gifw_slugs(recent) == ["cat", "dog"]
+                    assert customer_id == .Some(candidate.clone())
+                }
+                _ => assert false
+            }
+            assert gifw_no_extra(replies)
+            let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(std.path.join(home, ".sigil-fixture"))
+            assert removed.is_ok()
+            assert gifw_disk(request_sink, replies, new_host.clone(), .Store { item: cat.clone(), id: 101u64, bytes: bytes.clone(), budget: 1000000u64 }) == .Failed { id: 101u64 }
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}

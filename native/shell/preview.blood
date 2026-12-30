@@ -1,0 +1,149 @@
+namespace sigil
+
+// Hold-to-preview for sensitive details, mirroring Rune's
+// preview_key/cancel_preview_reveal (shell/src/streamer.rs) and
+// CachedDetail::mask (shell/src/navigation.rs) as pure values:
+// no OS input glue here, the platform writer maps physical events
+// onto PreviewInput and owns the stored Option<PreviewHold>.
+
+/// One active reveal, bound to the frame and item it was armed for.
+@derive(Eq)
+pub struct PreviewHold {
+    pub frame: u64
+    pub item: sigil_core.launcher.ItemRef
+}
+
+/// Everything eligibility depends on, sampled by the caller for the
+/// active view at each input. preview_ready means the active frame
+/// has a hidden preview for the current selection.
+pub struct PreviewContext {
+    pub streamer: bool = false
+    pub frame: u64 = 0u64
+    pub selected: Option<sigil_core.launcher.ItemRef> = .None
+    pub sensitive: bool = false
+    pub preview_ready: bool = false
+}
+
+/// Typed physical inputs. OptionDown.alone means Option was the only
+/// modifier held; repeat marks autorepeat. Left and right Option are
+/// the same input (the platform writer normalizes them).
+@derive(Copy)
+pub enum PreviewInput {
+    OptionDown { alone: bool, repeat: bool }
+    OptionUp
+    OtherModifierDown
+    OtherKey
+    FocusLost
+    PointerPress
+    Wheel { inside: bool }
+    PassiveMove
+    ContextChanged
+}
+
+// Only a modifier transition can arm. Other keys report the actual
+// Alt state; focus loss and IME preedit leave it unknown.
+@derive(Copy, Eq)
+pub enum PreviewSnapshot {
+    Mods(ui.Mods)
+    Observed(bool)
+    Reset
+}
+
+priv fn preview_eligible(ctx: PreviewContext) -> bool {
+    ctx.streamer && ctx.sensitive && ctx.preview_ready && ctx.selected.is_some()
+}
+
+priv fn preview_matches(held: PreviewHold, ctx: PreviewContext) -> bool {
+    preview_eligible(ctx) && held.frame == ctx.frame && ctx.selected == .Some(held.item.clone())
+}
+
+/// Whether a stored hold currently reveals: still eligible and still
+/// bound to this frame and item. Fail closed on any drift.
+pub fn preview_active(held: Option<PreviewHold>, ctx: PreviewContext) -> bool {
+    match held {
+        .Some(h) => preview_matches(h, ctx)
+        .None => false
+    }
+}
+
+/// One transition. Arming needs a fresh, non-repeat Option press
+/// with Option alone while eligible; any modifier event, release,
+/// other key, focus loss, any pointer press, or wheel
+/// outside the preview, or eligibility or
+/// identity drift cancels. Passive movement and inside wheel
+/// keep the hold. Nothing rearms except a fresh press.
+pub fn preview_step(move held: Option<PreviewHold>, move input: PreviewInput, ctx: PreviewContext) -> Option<PreviewHold> {
+    let live: Option<PreviewHold> = match move held {
+        .Some(h) => {
+            if preview_matches(h, ctx) {
+                .Some(move h)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    match move input {
+        .OptionDown { alone, repeat } => {
+            match live {
+                .Some(_) => .None
+                .None => {
+                    let .Some(item) = ctx.selected.clone() else { return .None }
+                    if alone && !repeat && preview_eligible(ctx) {
+                        .Some(PreviewHold { frame: ctx.frame, item: item })
+                    } else {
+                        .None
+                    }
+                }
+            }
+        }
+        .OptionUp => .None
+        .OtherModifierDown => .None
+        .OtherKey => .None
+        .FocusLost => .None
+        .PointerPress => .None
+        .Wheel { inside } => {
+            if inside {
+                live
+            } else {
+                .None
+            }
+        }
+        .PassiveMove => live
+        .ContextChanged => live
+    }
+}
+
+/// Borrowed display projection of a Detail. The image is never
+/// carried here, so Bytes payloads are never cloned per paint: the
+/// renderer uses the original detail.image only when not hidden.
+/// When hidden, markdown is the fixed placeholder and sensitive
+/// metadata values are masked in place (keys, order, and the
+/// sensitive flags retained; public rows unchanged).
+pub struct DetailView {
+    pub format: DetailFormat = .Plain
+    pub hidden: bool
+    pub markdown: str
+    pub metadata: Vec<sigil_core.launcher.Metadata>
+}
+
+@derive(Copy, Eq)
+pub enum DetailFormat { Plain, Json }
+
+@derive(Copy)
+pub struct DetailMask {
+    pub streamer: bool = false
+    pub revealed: bool = false
+}
+
+pub fn detail_view(detail: sigil_core.launcher.Detail, mask: DetailMask) -> DetailView {
+    let hidden: bool = mask.streamer && !mask.revealed
+    let markdown: str = if hidden { "Hidden in streamer mode" } else { detail.markdown.clone() }
+    let metadata: Vec<sigil_core.launcher.Metadata> = []
+    for row in detail.metadata.view_of() {
+        let value: str = if hidden && row.sensitive { "••••••" } else { row.value.clone() }
+        let masked: sigil_core.launcher.Metadata = sigil_core.launcher.Metadata { key: row.key.clone(), value: value, sensitive: row.sensitive }
+        metadata.push(masked)
+    }
+    DetailView { hidden: hidden, markdown: markdown, metadata: metadata }
+}

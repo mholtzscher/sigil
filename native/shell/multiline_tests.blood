@@ -1,0 +1,424 @@
+namespace sigil
+
+// Controlled multiline editor over the real form harness: stock
+// per-line fields, semantic FormCursor, no mirror text.
+
+priv fn ml_form_panel(value: str) -> Panel {
+    let field: sigil_core.launcher.Field = sigil_core.launcher.Field.multiline("body", "Body")
+    field.value = value.clone()
+    let form: sigil_core.launcher.Form = sigil_core.launcher.Form { fields: [field], submit_title: "Go" }
+    form_screen_panel("Title", move form)
+}
+
+priv fn ml_caret_of(s: Panel) -> u64 {
+    match s.active() {
+        .Some(f) => f.form_cursors[0].caret,
+        .None => 0u64
+    }
+}
+
+test "multiline typing enter and backspace join through the real draw" {
+    let (w, s, sh) = form_open(720.0, 560.0, ml_form_panel("hi"))
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    let fid: u64 = form_frame_id(s)
+    assert w.focused() == multiline_line_id(fid, 0u64, 0u64)
+    type_char(mut w, mut s, mut sh, '!')
+    assert form_value_of(s, 0u64) == "hi!"
+    assert ml_caret_of(s) == 3u64
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+    assert form_value_of(s, 0u64) == "hi!\n"
+    assert ml_caret_of(s) == 4u64
+    assert w.focused() == multiline_line_id(fid, 0u64, 1u64)
+    type_char(mut w, mut s, mut sh, 'x')
+    assert form_value_of(s, 0u64) == "hi!\nx"
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Left })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Backspace })
+    assert form_value_of(s, 0u64) == "hi!x"
+    assert ml_caret_of(s) == 3u64
+}
+
+test "multiline Up Down preserve column and focus follows beyond the window" {
+    let value: str = ""
+    for i in 0..30u64 {
+        if i > 0u64 {
+            value.push("\n")
+        }
+        value.push("l")
+        value.push_u64(i)
+    }
+    let (w, s, sh) = form_open(720.0, 560.0, ml_form_panel(value))
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    let fid: u64 = form_frame_id(s)
+    assert w.focused() == multiline_line_id(fid, 0u64, 29u64)
+    assert w.rect_of(multiline_line_id(fid, 0u64, 0u64)).is_none()
+    assert w.rect_of(multiline_line_id(fid, 0u64, 10u64)).is_none()
+    assert w.rect_of(multiline_line_id(fid, 0u64, 29u64)).is_some()
+    assert ml_caret_of(s) == scalar_count(value)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Up })
+    assert w.focused() == multiline_line_id(fid, 0u64, 28u64)
+    assert ml_caret_of(s) == scalar_count(value) - 4u64
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == multiline_line_id(fid, 0u64, 29u64)
+    assert ml_caret_of(s) == scalar_count(value)
+}
+
+test "multiline plain Enter inserts once and Cmd+Enter submits" {
+    let (w, s, sh) = form_open(720.0, 560.0, ml_form_panel("hi"))
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+    assert form_value_of(s, 0u64) == "hi\n"
+    assert !s.take_form_submit(form_frame_id(s))
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods { cmd: true } })
+    assert s.take_form_submit(form_frame_id(s))
+}
+
+test "clicking a multiline line focuses its field and line" {
+    let (w, s, sh) = form_open(720.0, 560.0, ml_form_panel("one\ntwo\nthree"))
+    let fid: u64 = form_frame_id(s)
+    click_rect(mut w, mut s, mut sh, multiline_line_id(fid, 0u64, 1u64))
+    assert form_focus_of(s) == .Some(0u64)
+    assert w.focused() == multiline_line_id(fid, 0u64, 1u64)
+    type_char(mut w, mut s, mut sh, '!')
+    assert form_value_of(s, 0u64) == "one\ntwo!\nthree"
+}
+
+test "secure multiline typing and Unicode commits stay plaintext-free in the field" {
+    let panel: Panel = ml_form_panel("")
+    panel.streamer = true
+    let (w, s, sh) = form_open(720.0, 560.0, panel)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    let fid: u64 = form_frame_id(s)
+    assert w.focused() == multiline_secure_line_id(fid, 0u64, 0u64)
+    type_char(mut w, mut s, mut sh, 'a')
+    send(mut w, mut s, mut sh, ui.Input.Commit { text: "\u{e9}" })
+    assert form_value_of(s, 0u64) == "a\u{e9}"
+    assert ml_caret_of(s) == 2u64
+    assert w.rect_of(multiline_secure_line_id(fid, 0u64, 0u64)).is_some()
+}
+
+test "multiline paste conversion keeps original newlines" {
+    let tf: ui.TextField = ui.TextField {}
+    let sel = tf.selection
+    sel.anchor = 2u64
+    sel.caret = 2u64
+    let change: ui.FieldChange = ui.FieldChange { operation: .Paste, selection: sel, text: "x\ny\nz", time_ns: 0u64, basis: .Some(3u64) }
+    match multiline_change(9u64, 0u64, "ab", false, change) {
+        .Some(mc) => {
+            assert mc.op == .Type
+            assert mc.text == "x\ny\nz"
+            let applied: MaskApply = apply_mask_change("ab", mc)
+            assert applied.text == "abx\ny\nz"
+            assert applied.caret == 7u64
+        }
+        .None => assert false
+    }
+}
+
+test "multiline scene copy paste round-trips the focused line" {
+    let (w, s, sh) = form_open(720.0, 560.0, ml_form_panel("ab"))
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.End })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'v' }, mods: ui.Mods { cmd: true } })
+    // Supply the same last-mile clipboard read as the live window,
+    // using only this synthetic Scene's clipboard, never the OS.
+    let .Some(.Paste(target, edit)) = s.desktop_requests.get_cloned(0) else { assert false; return }
+    assert paste_text(mut s, target, move edit, w.clipboard)
+    assert form_value_of(s, 0u64) == "abab"
+}
+
+test "selection spanning a newline maps saturating and stays on the caret line" {
+    let panel: Panel = ml_form_panel("one\ntwo\nthree")
+    panel.frames[0].form_cursors[0].anchor = 1u64
+    panel.frames[0].form_cursors[0].caret = 9u64
+    let (w, s, sh) = form_open(720.0, 560.0, panel)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    let fid: u64 = form_frame_id(s)
+    assert w.focused() == multiline_line_id(fid, 0u64, 2u64)
+    assert form_value_of(s, 0u64) == "one\ntwo\nthree"
+    assert w.rect_of(multiline_line_id(fid, 0u64, 2u64)).is_some()
+}
+
+test "validation dropdown is wheel-reachable at 540x390 without tabbing" {
+    let version: sigil_core.launcher.Field = form_text("version", "Release version", "")
+    version.error = .Some("Enter a release version before deploying.")
+    let token: sigil_core.launcher.Field = sigil_core.launcher.Field.password("token", "Access token")
+    let dd: sigil_core.launcher.Field = sigil_core.launcher.Field.dropdown("region", "Deployment region", [("eu", "Europe - Frankfurt"), ("us", "US - Oregon")])
+    dd.value = "eu"
+    let form: sigil_core.launcher.Form = sigil_core.launcher.Form { fields: [version, token, dd], submit_title: "Deploy" }
+    let (w, s, sh) = form_open(540.0, 390.0, form_screen_panel("Deploy release", move form))
+    assert form_focus_of(s) == .Some(0u64)
+    assert w.rect_of(form_field_id(2u64)).is_some()
+    send(mut w, mut s, mut sh, ui.Input.Wheel { x: 270.0, y: 200.0, dy: 160.0 })
+    let dd_rect: ui.Rect = must_rect(w, form_field_id(2u64))
+    assert dd_rect.y + dd_rect.h <= 348.6
+    assert form_focus_of(s) == .Some(0u64)
+    send(mut w, mut s, mut sh, ui.Input.Wheel { x: 270.0, y: 200.0, dy: -10000.0 })
+    let top_rect: ui.Rect = must_rect(w, form_field_id(0u64))
+    assert top_rect.y >= 61.0
+}
+
+test "keyboard reveal does not jump when the next field is already visible" {
+    let fields: Vec<sigil_core.launcher.Field> = []
+    for i in 0..6u64 {
+        fields.push(form_text("f", "Field", ""))
+    }
+    let form: sigil_core.launcher.Form = sigil_core.launcher.Form { fields: fields, submit_title: "Go" }
+    let (w, s, sh) = form_open(540.0, 390.0, form_screen_panel("Title", move form))
+    let before: ui.Rect = must_rect(w, form_field_id(0u64))
+    handle(mut s, .Form(form_frame_id(s), s.frames[0].form_epoch, .Tab))
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert form_focus_of(s) == .Some(1u64)
+    let after: ui.Rect = must_rect(w, form_field_id(0u64))
+    assert after.y == before.y
+}
+
+test "wheel after keyboard reveal moves from the shown offset" {
+    let fields: Vec<sigil_core.launcher.Field> = []
+    for i in 0..6u64 {
+        fields.push(form_text("f", "Field", ""))
+    }
+    let form: sigil_core.launcher.Form = sigil_core.launcher.Form { fields: fields, submit_title: "Go" }
+    let (w, s, sh) = form_open(540.0, 390.0, form_screen_panel("Title", move form))
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    for _k in 0..5u64 {
+        send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Tab })
+    }
+    assert form_focus_of(s) == .Some(5u64)
+    assert w.focused() == form_field_id(5u64)
+    let shown: ui.Rect = must_rect(w, form_field_id(5u64))
+    assert shown.y + shown.h <= 348.6
+    assert shown.y >= 61.0
+    send(mut w, mut s, mut sh, ui.Input.Wheel { x: 270.0, y: 200.0, dy: -1.0 })
+    let after: ui.Rect = must_rect(w, form_field_id(5u64))
+    assert after.y == shown.y + 1.0
+    assert w.focused() == form_field_id(5u64)
+}
+
+test "multiline selection moves while its field is scrolled into view" {
+    let fields: Vec<sigil_core.launcher.Field> = []
+    for i in 0..4u64 {
+        fields.push(form_text("f", "Field", ""))
+    }
+    let msg: sigil_core.launcher.Field = sigil_core.launcher.Field.multiline("body", "Body")
+    msg.value = "one\ntwo"
+    fields.push(msg)
+    let form: sigil_core.launcher.Form = sigil_core.launcher.Form { fields: fields, submit_title: "Go" }
+    let (w, s, sh) = form_open(540.0, 390.0, form_screen_panel("Title", move form))
+    let fid: u64 = form_frame_id(s)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    for _k in 0..4u64 {
+        send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Tab })
+    }
+    assert form_focus_of(s) == .Some(4u64)
+    assert w.focused() == multiline_line_id(fid, 4u64, 1u64)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Up })
+    assert s.frames[0].form_cursors[4].caret == 3u64
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert s.frames[0].form_cursors[4].caret == 7u64
+    assert w.focused() == multiline_line_id(fid, 4u64, 1u64)
+    assert form_value_of(s, 4u64) == "one\ntwo"
+}
+
+priv fn ml_message_panel(value: str) -> Panel {
+    let field: sigil_core.launcher.Field = sigil_core.launcher.Field.multiline("message", "Encrypted message")
+    field.placeholder = "Paste the encrypted message\u{2026}"
+    field.value = value.clone()
+    let form: sigil_core.launcher.Form = sigil_core.launcher.Form { fields: [field], submit_title: "Decrypt Message" }
+    form_screen_panel("Decrypt Message", move form)
+}
+
+priv fn ml_decl_all(w: ui.Scene<Msg>) -> str {
+    std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+}
+
+test "multiline placeholder paints only when the whole value is empty" {
+    let (w, s, sh) = form_open(720.0, 560.0, ml_message_panel(""))
+    let fid: u64 = form_frame_id(s)
+    assert ml_decl_all(w).contains("Paste the encrypted message\u{2026}")
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == multiline_line_id(fid, 0u64, 0u64)
+    let panel: Panel = ml_message_panel("")
+    panel.streamer = true
+    let (w2, s2, sh2) = form_open(720.0, 560.0, panel)
+    let fid2: u64 = form_frame_id(s2)
+    assert ml_decl_all(w2).contains("Paste the encrypted message\u{2026}")
+    send(mut w2, mut s2, mut sh2, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w2.focused() == multiline_secure_line_id(fid2, 0u64, 0u64)
+    let (w3, s3, sh3) = form_open(720.0, 560.0, ml_message_panel("\nsecond"))
+    let fid3: u64 = form_frame_id(s3)
+    assert w3.rect_of(multiline_line_id(fid3, 0u64, 0u64)).is_some()
+    assert !ml_decl_all(w3).contains("Paste the encrypted message\u{2026}")
+    assert ml_decl_all(w3).contains("second")
+    let panel4: Panel = ml_message_panel("\nsecond")
+    panel4.streamer = true
+    let (w4, s4, sh4) = form_open(720.0, 560.0, panel4)
+    let fid4: u64 = form_frame_id(s4)
+    assert w4.rect_of(multiline_secure_line_id(fid4, 0u64, 0u64)).is_some()
+    assert !ml_decl_all(w4).contains("Paste the encrypted message\u{2026}")
+    assert !ml_decl_all(w4).contains("second")
+}
+
+priv fn ml_repeated(unit: str, n: u64) -> str {
+    let s: str = ""
+    for _i in 0..n { s.push(unit) }
+    s
+}
+
+priv fn ml_preset(value: str, anchor: u64, caret: u64) -> Panel {
+    let panel: Panel = ml_form_panel(value)
+    panel.frames[0].form_cursors[0].anchor = anchor
+    panel.frames[0].form_cursors[0].caret = caret
+    panel
+}
+
+priv fn ml_press(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, key: ui.KeyIn) {
+    send(mut w, mut s, mut sh, ui.Input.Key { key: key, mods: ui.Mods {} })
+}
+
+priv fn ml_press_mods(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, key: ui.KeyIn, mods: ui.Mods) {
+    send(mut w, mut s, mut sh, ui.Input.Key { key: key, mods: mods })
+}
+
+test "soft-wrap window, vertical and grapheme/word boundary steps" {
+    let mixed: str = "ab\n"
+    mixed.push(ml_repeated("a", 50u64))
+    mixed.push("\ncd")
+    let (w, s, sh) = form_open(720.0, 560.0, ml_form_panel(mixed))
+    ml_press(mut w, mut s, mut sh, ui.KeyIn.Down)
+    let fid: u64 = form_frame_id(s)
+    assert w.focused() == multiline_line_id(fid, 0u64, 3u64)
+    assert ml_caret_of(s) == 56u64
+    assert w.rect_of(multiline_line_id(fid, 0u64, 1u64)).is_none()
+    assert w.rect_of(multiline_line_id(fid, 0u64, 2u64)).is_some()
+    ml_press(mut w, mut s, mut sh, ui.KeyIn.Up)
+    assert ml_caret_of(s) == 47u64
+    assert w.focused() == multiline_line_id(fid, 0u64, 2u64)
+    ml_press(mut w, mut s, mut sh, ui.KeyIn.Down)
+    assert ml_caret_of(s) == 56u64
+    assert form_value_of(s, 0u64) == mixed
+    let cluster: str = ml_repeated("a", 41u64)
+    cluster.push("e\u{301}")
+    cluster.push(ml_repeated("b", 10u64))
+    let (w2, s2, sh2) = form_open(720.0, 560.0, ml_preset(cluster, 43u64, 43u64))
+    ml_press(mut w2, mut s2, mut sh2, ui.KeyIn.Down)
+    let fid2: u64 = form_frame_id(s2)
+    assert w2.focused() == multiline_line_id(fid2, 0u64, 1u64)
+    ml_press(mut w2, mut s2, mut sh2, ui.KeyIn.Left)
+    assert ml_caret_of(s2) == 41u64
+    assert w2.focused() == multiline_line_id(fid2, 0u64, 0u64)
+    ml_press(mut w2, mut s2, mut sh2, ui.KeyIn.Right)
+    assert ml_caret_of(s2) == 43u64
+    assert w2.focused() == multiline_line_id(fid2, 0u64, 1u64)
+    assert form_value_of(s2, 0u64) == cluster
+    let words: str = ""
+    for _i in 0..30u64 { words.push("word ") }
+    let (w3, s3, sh3) = form_open(720.0, 560.0, ml_preset(words, 42u64, 42u64))
+    ml_press(mut w3, mut s3, mut sh3, ui.KeyIn.Down)
+    let fid3: u64 = form_frame_id(s3)
+    assert w3.focused() == multiline_line_id(fid3, 0u64, 1u64)
+    ml_press_mods(mut w3, mut s3, mut sh3, ui.KeyIn.Left, ui.Mods { opt: true })
+    assert ml_caret_of(s3) == 40u64
+    ml_press_mods(mut w3, mut s3, mut sh3, ui.KeyIn.Right, ui.Mods { opt: true })
+    assert ml_caret_of(s3) == 44u64
+    assert w3.focused() == multiline_line_id(fid3, 0u64, 1u64)
+    ml_press(mut w3, mut s3, mut sh3, ui.KeyIn.End)
+    assert ml_caret_of(s3) == 80u64
+    ml_press_mods(mut w3, mut s3, mut sh3, ui.KeyIn.Left, ui.Mods { cmd: true })
+    assert ml_caret_of(s3) == 80u64
+    assert form_value_of(s3, 0u64) == words
+}
+
+test "cross-row selection edits, boundary backspace and Cmd+A replacement" {
+    let (w, s, sh) = form_open(720.0, 560.0, ml_preset(ml_repeated("a", 100u64), 80u64, 83u64))
+    ml_press(mut w, mut s, mut sh, ui.KeyIn.Down)
+    assert w.focused() == multiline_line_id(form_frame_id(s), 0u64, 1u64)
+    type_char(mut w, mut s, mut sh, '!')
+    let in_row: str = ml_repeated("a", 80u64)
+    in_row.push("!")
+    in_row.push(ml_repeated("a", 17u64))
+    assert form_value_of(s, 0u64) == in_row
+    assert ml_caret_of(s) == 81u64
+    let (w2, s2, sh2) = form_open(720.0, 560.0, ml_preset(ml_repeated("a", 100u64), 40u64, 84u64))
+    ml_press(mut w2, mut s2, mut sh2, ui.KeyIn.Down)
+    assert w2.focused() == multiline_line_id(form_frame_id(s2), 0u64, 2u64)
+    type_char(mut w2, mut s2, mut sh2, '!')
+    let crossing: str = ml_repeated("a", 40u64)
+    crossing.push("!")
+    crossing.push(ml_repeated("a", 16u64))
+    assert form_value_of(s2, 0u64) == crossing
+    assert ml_caret_of(s2) == 41u64
+    let (w3, s3, sh3) = form_open(720.0, 560.0, ml_preset(ml_repeated("a", 100u64), 42u64, 42u64))
+    ml_press(mut w3, mut s3, mut sh3, ui.KeyIn.Down)
+    ml_press(mut w3, mut s3, mut sh3, ui.KeyIn.Backspace)
+    assert form_value_of(s3, 0u64) == ml_repeated("a", 99u64)
+    assert ml_caret_of(s3) == 41u64
+    assert w3.focused() == multiline_line_id(form_frame_id(s3), 0u64, 0u64)
+    let (w4, s4, sh4) = form_open(720.0, 560.0, ml_preset(ml_repeated("a", 100u64), 10u64, 10u64))
+    ml_press(mut w4, mut s4, mut sh4, ui.KeyIn.Down)
+    ml_press_mods(mut w4, mut s4, mut sh4, ui.KeyIn.Char { ch: 'a' }, ui.Mods { cmd: true })
+    assert s4.frames[0].form_cursors[0].anchor == 0u64
+    assert ml_caret_of(s4) == 100u64
+    match w4.eph.selection {
+        .Some(sel) => {
+            assert sel.field == multiline_line_id(form_frame_id(s4), 0u64, 2u64)
+            assert sel.anchor.to_u64() == 0u64
+            assert sel.head.to_u64() == 16u64
+        }
+        .None => assert false
+    }
+    type_char(mut w4, mut s4, mut sh4, 'x')
+    assert form_value_of(s4, 0u64) == "x"
+    assert ml_caret_of(s4) == 1u64
+}
+
+test "word steps stay inside the logical line at hard breaks and grapheme crosses" {
+    let value: str = ml_repeated("a", 50u64)
+    value.push("\n")
+    value.push(ml_repeated("b", 10u64))
+    let (w, s, sh) = form_open(720.0, 560.0, ml_preset(value, 50u64, 50u64))
+    ml_press(mut w, mut s, mut sh, ui.KeyIn.Down)
+    let fid: u64 = form_frame_id(s)
+    assert w.focused() == multiline_line_id(fid, 0u64, 1u64)
+    ml_press_mods(mut w, mut s, mut sh, ui.KeyIn.Right, ui.Mods { opt: true })
+    assert ml_caret_of(s) == 50u64
+    ml_press(mut w, mut s, mut sh, ui.KeyIn.Right)
+    assert ml_caret_of(s) == 51u64
+    assert w.focused() == multiline_line_id(fid, 0u64, 2u64)
+    ml_press_mods(mut w, mut s, mut sh, ui.KeyIn.Left, ui.Mods { opt: true })
+    assert ml_caret_of(s) == 51u64
+    ml_press(mut w, mut s, mut sh, ui.KeyIn.Left)
+    assert ml_caret_of(s) == 50u64
+    assert w.focused() == multiline_line_id(fid, 0u64, 1u64)
+    assert form_value_of(s, 0u64) == value
+}
+
+test "secure rows show bullets only and grapheme/vertical steps use scalars" {
+    let value: str = ml_repeated("a", 50u64)
+    let panel: Panel = ml_preset(value, 42u64, 42u64)
+    panel.streamer = true
+    let (w, s, sh) = form_open(720.0, 560.0, panel)
+    ml_press(mut w, mut s, mut sh, ui.KeyIn.Down)
+    let fid: u64 = form_frame_id(s)
+    assert w.focused() == multiline_secure_line_id(fid, 0u64, 1u64)
+    assert w.rect_of(multiline_line_id(fid, 0u64, 1u64)).is_none()
+    assert ml_decl_all(w).contains("\u{2022}")
+    assert !ml_decl_all(w).contains("aaaaaaaa")
+    ml_press(mut w, mut s, mut sh, ui.KeyIn.Left)
+    assert ml_caret_of(s) == 41u64
+    assert w.focused() == multiline_secure_line_id(fid, 0u64, 0u64)
+    ml_press(mut w, mut s, mut sh, ui.KeyIn.Right)
+    assert ml_caret_of(s) == 42u64
+    ml_press_mods(mut w, mut s, mut sh, ui.KeyIn.Right, ui.Mods { opt: true })
+    assert ml_caret_of(s) == 43u64
+    ml_press(mut w, mut s, mut sh, ui.KeyIn.End)
+    assert ml_caret_of(s) == 50u64
+    ml_press(mut w, mut s, mut sh, ui.KeyIn.Up)
+    assert ml_caret_of(s) == 8u64
+    assert w.focused() == multiline_secure_line_id(fid, 0u64, 0u64)
+    ml_press(mut w, mut s, mut sh, ui.KeyIn.Down)
+    assert ml_caret_of(s) == 50u64
+    assert form_value_of(s, 0u64) == value
+}

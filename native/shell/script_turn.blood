@@ -1,0 +1,263 @@
+namespace sigil
+
+// Live-turn script wiring helpers: inline deadlines, lane-event
+// draining, confirmation submits, and manual activation dispatch.
+// The runtime moves out of the Panel for each dispatch call and
+// is always restored immediately after, whatever the outcome.
+// Caller obligations from ScriptDispatchOutcome are consumed
+// here: publish on CatalogChanged / Finished-changed / Stale,
+// close on Close, pop on repeat-submit Pop, focus on a pushed
+// frame, and fail-closed retirement plus a FIFO disable on
+// profile loss (lane event, activation, or confirmation).
+
+priv fn script_turn_wipe_args(mut act: sigil_core.launcher.Activation) {
+    for value in mut act.args {
+        std.text.zeroize(mut value)
+    }
+    act.args.clear()
+}
+
+// Marker-loss fail-closed path shared by lane ProfileRetired
+// events (exact-host only, via the runtime), manual activation,
+// and confirmation: retire the exact runtime now (frames and
+// stamp go with it, old host stored for the gate drain), then
+// queue the narrow FIFO disable so the worker Registry drops
+// its Ready host — a later enable must register fresh instead
+// of reinstalling the same stale catalog generation. The
+// disable counts pending/expected only on a successful send,
+// and the root refresh queues behind it in the same FIFO.
+priv fn script_turn_profile_lost(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, worker_sink: std.sync.Sink<WorkerRequest>) -> bool needs { ui.WindowHost } {
+    script_fail_closed(mut s, mut r)
+    match worker_sink.send(.SetScripts { enabled: false, restart: false }) {
+        .Ok(()) => {
+            s.expected_replies += 1u64
+            s.scripts_pending += 1u64
+            enroll_refresh(mut s)
+            true
+        }
+        .Err(_) => {
+            enroll_refresh(mut s)
+            false
+        }
+    }
+}
+
+// Earliest armed inline deadline for the scheduler, and whether
+// any script work is active enough to justify the 25ms poll.
+priv fn script_due_at(s: Panel) -> Option<u64> {
+    if s.scripts is .Some(rt) {
+        rt.due()
+    } else {
+        .None
+    }
+}
+
+priv fn script_active(s: Panel) -> bool {
+    if s.scripts is .Some(rt) {
+        rt.active()
+    } else {
+        false
+    }
+}
+
+// Claim one due inline job into the job lane, if any is due.
+priv fn script_turn_due(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, job_sink: std.sync.Sink<ScriptJob>) -> bool needs { ui.WindowHost } {
+    let taken: Option<ScriptRuntime> = std.mem.replace(mut s.scripts, .None)
+    match move taken {
+        .Some(rt) => {
+            let admitted: Option<u64> = rt.admit_due_auto(job_sink, r.now_ns())
+            s.scripts = .Some(rt)
+            admitted.is_some()
+        }
+        .None => false
+    }
+}
+
+// PanelShown scan for the exact runtime host when it is among
+// the reply recipients; matched before Calendar consumes them.
+priv fn script_turn_shown(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, scan_sink: std.sync.Sink<ScriptLaneRequest>, recipients: [sigil_core.launcher.Host]) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    if s.scripts is .Some(rt) {
+        let host: sigil_core.launcher.Host = rt.session.host
+        for h in recipients {
+            if h == host {
+                return script_scan_shown(mut s, scan_sink, r.now_ns())
+            }
+        }
+    }
+    false
+}
+
+// Drain every queued lane event in order. Events with no
+// installed runtime drop silently; the runtime is restored
+// after each dispatch before its obligations run.
+priv fn script_turn_events(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>, worker_sink: std.sync.Sink<WorkerRequest>, events: std.sync.Channel<ScriptEvent>) -> bool needs { ui.WindowHost } {
+    let changed: bool = false
+    let draining: bool = true
+    while draining {
+        match events.try_recv() {
+            .Err(_) => {
+                draining = false
+            }
+            .Ok(event) => {
+                let taken: Option<ScriptRuntime> = std.mem.replace(mut s.scripts, .None)
+                match move taken {
+                    .Some(rt) => {
+                        let (rt2, outcome) = dispatch_script_apply(rt, mut s, move event, r.now_ns())
+                        s.scripts = .Some(rt2)
+                        match outcome {
+                            .CatalogChanged => {
+                                let _published: bool = script_publish(mut s, worker_sink)
+                                changed = true
+                            }
+                            .Finished { id: _fid, catalog_changed: cc } => {
+                                if cc {
+                                    let _published: bool = script_publish(mut s, worker_sink)
+                                }
+                                changed = true
+                            }
+                            .ProfileRetired => {
+                                let _lost: bool = script_turn_profile_lost(mut s, mut r, worker_sink)
+                                let _cleared: bool = script_clear_retired_gate(mut s, gate)
+                                changed = true
+                            }
+                            .ProgressDelivered => {
+                                changed = true
+                            }
+                            _ => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    changed
+}
+
+// Consume one armed confirmation submit on the exact top form
+// frame. A repeat submit on an already-consumed script form
+// pops that frame; a Close closes the activation; Stale and
+// HeaderChanged republish the catalog (the reread itself was
+// already requested by dispatch). Missing profile scope fails
+// closed: the submit is taken, the manual wiped, nothing runs.
+priv fn script_turn_confirm(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, worker_sink: std.sync.Sink<WorkerRequest>, job_sink: std.sync.Sink<ScriptJob>, scan_sink: std.sync.Sink<ScriptLaneRequest>) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let .Some(idx) = panel_top(s) else { return false }
+    if !s.frames[idx].form_submit {
+        return false
+    }
+    let armed: bool = s.frames[idx].script_view is .Some(.Confirm(_))
+    let consumed_form: bool = s.frames[idx].script_view.is_none() && sigil_core.launcher.Host.plugin(s.frames[idx].host) == sigil_scripts.ID && (s.frames[idx].layout is .Form(_))
+    if !armed && !consumed_form {
+        return false
+    }
+    let top_id: u64 = s.frames[idx].id
+    let .Some(home) = session_home() else {
+        let _taken: bool = s.take_form_submit(top_id)
+        wipe_frame_script(mut s.frames[idx])
+        let _lost: bool = script_turn_profile_lost(mut s, mut r, worker_sink)
+        feedback(mut s, "Script failed: cancelled", false, std.perf.now_ns())
+        return true
+    }
+    let taken: Option<ScriptRuntime> = std.mem.replace(mut s.scripts, .None)
+    match move taken {
+        .Some(rt) => {
+            let (rt2, outcome) = dispatch_script_confirm(rt, mut s, job_sink, scan_sink, home)
+            s.scripts = .Some(rt2)
+            match outcome {
+                .Pop => {
+                    let (popped, refresh) = pop_originating(mut s, top_id)
+                    if popped {
+                        if s.pending.is_none() {
+                            s.pending = refresh
+                        }
+                        let _foc: bool = r.send(mut s, .Launcher, .Poll, focus_only)
+                    }
+                }
+                .Close => close_activation(mut s, mut r)
+                .Activated { frame: _f } => {
+                    let _foc: bool = r.send(mut s, .Launcher, .Poll, focus_only)
+                }
+                .Confirmation { frame: _f } => {
+                    let _foc: bool = r.send(mut s, .Launcher, .Poll, focus_only)
+                }
+                .Stale => {
+                    let _published: bool = script_publish(mut s, worker_sink)
+                }
+                .HeaderChanged { path: _p, revision: _r } => {
+                    let _published: bool = script_publish(mut s, worker_sink)
+                }
+                _ => {}
+            }
+            true
+        }
+        .None => false
+    }
+}
+
+// Manual activation dispatch for one taken scripts activation.
+// The exact-generation guard re-checks the stamped activation
+// against the installed runtime (bound root stamp, exact framed
+// host) before anything runs; refusals wipe the moved arguments
+// untouched. Prepared arguments move into dispatch exactly
+// once — never cloned — and the runtime is restored after.
+priv fn script_turn_activation(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, worker_sink: std.sync.Sink<WorkerRequest>, job_sink: std.sync.Sink<ScriptJob>, scan_sink: std.sync.Sink<ScriptLaneRequest>, move act: sigil_core.launcher.Activation) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if act.hit.item.id.plugin != sigil_scripts.ID {
+        return false
+    }
+    if !scripts_activation_ok(s, act) {
+        script_turn_wipe_args(mut act)
+        return true
+    }
+    let .Plugin(payload) = act.run() else { return false }
+    let .Some(home) = session_home() else {
+        script_turn_wipe_args(mut act)
+        let _lost: bool = script_turn_profile_lost(mut s, mut r, worker_sink)
+        feedback(mut s, "Script failed: cancelled", false, std.perf.now_ns())
+        return true
+    }
+    let taken: Option<ScriptRuntime> = std.mem.replace(mut s.scripts, .None)
+    match move taken {
+        .Some(rt) => {
+            let (rt2, outcome) = dispatch_script_activate(rt, mut s, job_sink, scan_sink, home, payload, move act.args)
+            s.scripts = .Some(rt2)
+            match outcome {
+                .Close => close_activation(mut s, mut r)
+                .Activated { frame: _f } => {
+                    let _foc: bool = r.send(mut s, .Launcher, .Poll, focus_only)
+                }
+                .Confirmation { frame: _f } => {
+                    let _foc: bool = r.send(mut s, .Launcher, .Poll, focus_only)
+                }
+                .Stale => {
+                    let _published: bool = script_publish(mut s, worker_sink)
+                }
+                .HeaderChanged { path: _p, revision: _r } => {
+                    let _published: bool = script_publish(mut s, worker_sink)
+                }
+                _ => {}
+            }
+            true
+        }
+        .None => {
+            script_turn_wipe_args(mut act)
+            true
+        }
+    }
+}
+
+// Shutdown lane teardown, in the only safe order: clear the
+// exact gate first (current runtime host, then any stored
+// retired host), then close the scan/job sinks and the events
+// channel BEFORE any join — a lane blocked in scr_send on a
+// full bounded events channel must fail that send and exit,
+// never deadlock against a join. The caller joins the forks
+// next, then drains and releases the channels.
+pub fn script_shutdown_lanes(mut s: Panel, gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>, scan_sink: std.sync.Sink<ScriptLaneRequest>, job_sink: std.sync.Sink<ScriptJob>, events: std.sync.Channel<ScriptEvent>) {
+    if s.scripts is .Some(rt) {
+        let _cleared_now: bool = script_host_clear_if(gate, rt.session.host)
+    }
+    let _cleared_retired: bool = script_clear_retired_gate(mut s, gate)
+    std.sync.Sink.close(scan_sink)
+    std.sync.Sink.close(job_sink)
+    events.close()
+}

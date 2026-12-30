@@ -1,0 +1,337 @@
+namespace sigil_clipboard
+
+// Synthetic TempDir tests for saved-history SQL mutations through
+// HistoryDb: full-entry insert/restore, bump, atomic delete with
+// rollback, incognito toggle, files JSON and image naming.
+
+priv fn rec_repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push(s)
+    }
+    out
+}
+
+priv fn rec_entry(move hash: str, kind: EntryKind, move clip: sigil_core.launcher.Clip, used: i64) -> Entry {
+    Entry {
+        id: ""
+        hash: hash
+        kind: kind
+        clip: clip
+        deferred: false
+        text_len: 0u64
+        text_truncated: false
+        armored: false
+        search: ""
+        path: .None
+        thumbnail_path: .None
+        thumbnail: .None
+        image_size: 0u64
+        width: .None
+        height: .None
+        used: used
+    }
+}
+
+priv fn rec_open(parent: str, sub: str) -> HistoryDb needs { SqliteSys, std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    match HistoryDb.open(parent, sub) {
+        .Ok(h) => h
+        .Err(e) => fail e
+    }
+}
+
+priv fn rec_text(h: HistoryDb, id: i64, hash: str) -> Option<str> needs { SqliteSys } {
+    match HistoryDb.restore(h, id, hash, sigil_core.launcher.Clip {}) {
+        .Ok(c) => c.text
+        .Err(_) => .None
+    }
+}
+
+priv fn rec_close(move h: HistoryDb) -> () needs { SqliteSys } fails { HistoryError } {
+    match HistoryDb.close(move h) {
+        .Ok(()) => {}
+        .Err(e) => fail e
+    }
+}
+
+priv fn rec_count(db: Conn) -> i64 needs { SqliteSys } fails { Error } {
+    let st = Conn.prepare(db, "SELECT count(*) FROM history")?
+    defer Stmt.finalize(move st)
+    match Stmt.step(st)? {
+        .Row => Stmt.column_int(st, 0)?
+        .Done => -1i64
+    }
+}
+
+priv fn rec_used_seq(db: Conn, id: i64) -> (i64, i64) needs { SqliteSys } fails { Error } {
+    let st = Conn.prepare(db, "SELECT last_used_at, sequence FROM history WHERE id=?")?
+    defer Stmt.finalize(move st)
+    Stmt.bind_int(st, 1, id)?
+    match Stmt.step(st)? {
+        .Row => (Stmt.column_int(st, 0)?, Stmt.column_int(st, 1)?)
+        .Done => (-1i64, -1i64)
+    }
+}
+
+priv fn rec_files_image(db: Conn, id: i64) -> (Option<str>, Option<str>) needs { SqliteSys } fails { Error, std.Malformed } {
+    let st = Conn.prepare(db, "SELECT files, image_file FROM history WHERE id=?")?
+    defer Stmt.finalize(move st)
+    Stmt.bind_int(st, 1, id)?
+    match Stmt.step(st)? {
+        .Row => {
+            let f: Option<str> = match Stmt.column_type(st, 0)? {
+                .Text => .Some(std.text.from_utf8(Stmt.column_bytes(st, 0)?)?)
+                .Null => .None
+                _ => fail Error.Read
+            }
+            let im: Option<str> = match Stmt.column_type(st, 1)? {
+                .Text => .Some(std.text.from_utf8(Stmt.column_bytes(st, 1)?)?)
+                .Null => .None
+                _ => fail Error.Read
+            }
+            (f, im)
+        }
+        .Done => (.None, .None)
+    }
+}
+
+test "insert saves full large unicode and nul text plus html; restore guards id and hash; reopen preserves" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-records-full")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        let text_bytes = std.bytes.of_str(rec_repeat("a", 5000u64))
+        text_bytes.push(0u8)
+        for b in std.bytes.of_str("é🌍tail") {
+            text_bytes.push(b)
+        }
+        let full_text = std.text.from_utf8(text_bytes)?
+        let full_html = "<p>"
+        full_html.push(rec_repeat("é", 100u64))
+        full_html.push("</p>")
+        let e = rec_entry("hash-full-1", .Text, sigil_core.launcher.Clip { text: .Some(full_text.clone()), html: .Some(full_html.clone()) }, 1700000000i64)
+        let id = match HistoryDb.insert_saved(h, e, 41i64) {
+            .Ok(i) => i
+            .Err(e) => fail e
+        }
+        assert id == 1i64
+        let restored = match HistoryDb.restore(h, id, "hash-full-1", sigil_core.launcher.Clip {}) {
+            .Ok(c) => c
+            .Err(e) => fail e
+        }
+        assert restored.text == .Some(full_text.clone())
+        assert restored.html == .Some(full_html.clone())
+        assert rec_text(h, id, "hash-full-1") == .Some(full_text.clone())
+        assert rec_text(h, 999i64, "hash-full-1") == .None
+        match HistoryDb.restore(h, id, "wrong-hash", sigil_core.launcher.Clip {}) {
+            .Ok(_) => assert(false)
+            .Err(_) => {}
+        }
+        match HistoryDb.restore(h, 999i64, "hash-full-1", sigil_core.launcher.Clip {}) {
+            .Ok(_) => assert(false)
+            .Err(_) => {}
+        }
+        match HistoryDb.insert_saved(h, rec_entry("hash-full-1", .Text, sigil_core.launcher.Clip { text: .Some("dup") }, 1700000001i64), 42i64) {
+            .Ok(_) => assert(false)
+            .Err(_) => {}
+        }
+        let h2 = rec_open(parent, sub)?
+        defer HistoryDb.close(move h2)
+        match HistoryDb.restore(h2, id, "hash-full-1", sigil_core.launcher.Clip {}) {
+            .Ok(c) => assert c.text == .Some(full_text)
+            .Err(e) => fail e
+        }
+    }
+}
+
+test "bump updates used and sequence and refuses missing rows" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-records-bump")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let dbpath = std.path.join(sub, "history.sqlite3")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        let e = rec_entry("hash-bump-1", .Text, sigil_core.launcher.Clip { text: .Some("keep") }, 1700001000i64)
+        let id = match HistoryDb.insert_saved(h, e, 41i64) {
+            .Ok(i) => i
+            .Err(e) => fail e
+        }
+        match HistoryDb.bump(h, id, 1700002000i64, 42i64) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let db = Conn.open(dbpath)?
+        defer Conn.close(move db)
+        let (used, seq) = rec_used_seq(db, id)?
+        assert used == 1700002000i64
+        assert seq == 42i64
+        assert rec_count(db)? == 1i64
+        match HistoryDb.bump(h, 999i64, 1700003000i64, 43i64) {
+            .Ok(()) => assert(false)
+            .Err(_) => {}
+        }
+        assert rec_count(db)? == 1i64
+    }
+}
+
+test "delete is atomic: trigger abort rolls back the whole batch" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-records-delete")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let dbpath = std.path.join(sub, "history.sqlite3")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        for i in 1..4i64 {
+            let e = rec_entry("hash-del-${i}", .Text, sigil_core.launcher.Clip { text: .Some("row") }, 1700000000i64 + i)
+            match HistoryDb.insert_saved(h, e, i) {
+                .Ok(_) => {}
+                .Err(e) => fail e
+            }
+        }
+        match HistoryDb.delete_saved(h, []) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistoryDb.delete_saved(h, [1i64, 2i64]) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        assert rec_text(h, 1i64, "hash-del-1") == .None
+        assert rec_text(h, 3i64, "hash-del-3") == .Some("row")
+        let db = Conn.open(dbpath)?
+        defer Conn.close(move db)
+        match move Conn.exec_one(db, "CREATE TRIGGER deny_del BEFORE DELETE ON history WHEN OLD.id=3 BEGIN SELECT RAISE(ABORT, 'x'); END") {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let e4 = rec_entry("hash-del-4", .Text, sigil_core.launcher.Clip { text: .Some("row4") }, 1700000010i64)
+        let id4 = match HistoryDb.insert_saved(h, e4, 4i64) {
+            .Ok(i) => i
+            .Err(e) => fail e
+        }
+        match HistoryDb.delete_saved(h, [id4, 3i64]) {
+            .Ok(()) => assert(false)
+            .Err(_) => {}
+        }
+        assert rec_text(h, id4, "hash-del-4") == .Some("row4")
+        assert rec_text(h, 3i64, "hash-del-3") == .Some("row")
+    }
+}
+
+test "incognito toggle persists, updates cache, and survives reopen" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-records-toggle")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        assert !HistoryDb.incognito(h)
+        match HistoryDb.set_incognito(mut h, true) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        assert HistoryDb.incognito(h)
+        let h2 = rec_open(parent, sub)?
+        defer HistoryDb.close(move h2)
+        assert HistoryDb.incognito(h2)
+        match HistoryDb.set_incognito(mut h2, false) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        assert !HistoryDb.incognito(h2)
+    }
+}
+
+test "files json escaping and image filename follow Rust shapes" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-records-files")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let dbpath = std.path.join(sub, "history.sqlite3")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        let e = rec_entry("imghash1", .Image, sigil_core.launcher.Clip {
+            files: ["/a/one.txt", "/a/we\"ird\\.txt"]
+            image_png: .Some(std.bytes.of_str("FAKEPNG"))
+        }, 1700000000i64)
+        e.width = .Some(128u32)
+        e.height = .Some(42u32)
+        let id = match HistoryDb.insert_saved(h, e, 7i64) {
+            .Ok(i) => i
+            .Err(e) => fail e
+        }
+        let e2 = rec_entry("texthash2", .Text, sigil_core.launcher.Clip { text: .Some("plain") }, 1700000001i64)
+        let id2 = match HistoryDb.insert_saved(h, e2, 8i64) {
+            .Ok(i) => i
+            .Err(e) => fail e
+        }
+        let db = Conn.open(dbpath)?
+        defer Conn.close(move db)
+        let (files, image_file) = rec_files_image(db, id)?
+        assert files == .Some("[\"/a/one.txt\",\"/a/we\\\"ird\\\\.txt\"]")
+        assert image_file == .Some("imghash1.png")
+        let (w, ht) = rec_used_seq(db, id)?
+        assert w == 1700000000i64
+        assert ht == 7i64
+        let (_, im2) = rec_files_image(db, id2)?
+        assert im2 == .None
+    }
+}
+test "restore drops oversized html while keeping text" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-records-bightml")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        let e = rec_entry("hash-bightml", .Text, sigil_core.launcher.Clip { text: .Some("small"), html: .Some(rec_repeat("h", 1048577u64)) }, 1700000000i64)
+        let id = match HistoryDb.insert_saved(h, e, 3i64) {
+            .Ok(i) => i
+            .Err(e) => fail e
+        }
+        match HistoryDb.restore(h, id, "hash-bightml", sigil_core.launcher.Clip {}) {
+            .Ok(c) => {
+                assert c.text == .Some("small")
+                assert c.html == .None
+            }
+            .Err(e) => fail e
+        }
+    }
+}
+
+test "toggle rolls back when a trigger corrupts the value mid-transaction" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-records-toggle-tx")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let dbpath = std.path.join(sub, "history.sqlite3")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        assert !HistoryDb.incognito(h)
+        let db = Conn.open(dbpath)?
+        defer Conn.close(move db)
+        match move Conn.exec_one(db, "CREATE TRIGGER corrupt_settings AFTER UPDATE OF incognito ON settings BEGIN UPDATE settings SET incognito=9; END") {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        match HistoryDb.set_incognito(mut h, true) {
+            .Ok(()) => assert(false)
+            .Err(_) => {}
+        }
+        assert !HistoryDb.incognito(h)
+        let h2 = rec_open(parent, sub)?
+        defer HistoryDb.close(move h2)
+        assert !HistoryDb.incognito(h2)
+    }
+}

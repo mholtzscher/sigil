@@ -1,0 +1,302 @@
+namespace sigil_host
+
+// macOS 15+ EventKit read access behind a narrow service: stock
+// Blood 0.0.26 exposes no EventKit API, hence the scoped FFI
+// adapter in mac/calendar.m. Shared Event, Access and Failure
+// values come from sigil_calendar; this file only adds the host
+// service, the request state, and the private JSON wire decode.
+// Nothing here logs event data or OS error text.
+//
+// Permission reads never prompt. A prompt happens only through
+// the explicit request path, and only while access is Unknown
+// or WriteOnly. Requesting is asynchronous: request starts (or
+// reports) a request, poll is a non-blocking check the caller
+// drives from its own heartbeat, and cancel abandons a pending
+// token so a late completion is ignored. Main-process shutdown
+// does not wait on a permission prompt: abandon the token with
+// cancel (or simply stop polling) and exit; no call here blocks
+// indefinitely on EventKit.
+//
+// Event reads recheck access both here and in mac/calendar.m
+// (serialized on one store behind one lock) and fail closed
+// with a sanitized Failure: OS errors are never surfaced.
+
+pub const CALENDAR_MAX_EVENTS: u64 = 1000u64
+pub const CALENDAR_MAX_JSON_BYTES: u64 = 4194304u64
+pub const CALENDAR_MAX_ID_BYTES: u64 = 1024u64
+pub const CALENDAR_MAX_TITLE_BYTES: u64 = 4096u64
+pub const CALENDAR_MAX_TEXT_BYTES: u64 = 8192u64
+pub const CALENDAR_MAX_SPAN_SECS: i64 = 31622400i64
+
+/// State of one explicit access request. A token is handed out
+/// only while the prompt is pending; polling with a cancelled
+/// or finished token fails with Unavailable.
+@derive(Copy, Eq)
+pub enum CalendarRequest {
+    Pending(u64)
+    Done(sigil_calendar.Access)
+}
+
+/// EventKit access for this process. Tests fake this service;
+/// production provides Calendar.Live. events rechecks access
+/// and never prompts.
+pub service Calendar {
+    fn access() -> sigil_calendar.Access;
+    fn request() -> Result<CalendarRequest, sigil_calendar.Failure>;
+    fn poll(token: u64) -> Result<CalendarRequest, sigil_calendar.Failure>;
+    fn cancel(token: u64) -> bool;
+    fn events(from: i64, until: i64) -> Result<Vec<sigil_calendar.Event>, sigil_calendar.Failure>;
+}
+
+/// The native macOS binding (mac/calendar.m), shareable for fork
+/// injection: every mutable C global (the one EKEventStore, the
+/// pending token/done flag, the token counter) is touched only
+/// under the C NSRecursiveLock -- the store is created lazily
+/// under it, and the completion block captures its token by
+/// value and locks before setting done -- so a serial worker may
+/// run events while the main thread runs access, request, poll
+/// and cancel against the same store. access is the deliberate
+/// exception: a lock-free class-method status read that touches
+/// no store and never prompts, so main-thread status checks
+/// never wait behind a worker read. request_begin, poll and
+/// cancel do take the lock and serialize behind at most one
+/// in-flight events read; the prompt path is entered only while
+/// access is not Readable, when the worker short-circuits
+/// without a native read, so that wait stays bounded by one
+/// read in the designed flow. Codes: access is
+/// 0 Unknown, 1 Restricted, 2 Denied, 3 Readable (full), 4
+/// WriteOnly, 5 Unsupported. request_begin returns an access
+/// code when already decided (token 0, no prompt), -2 with a
+/// fresh token when a prompt is pending, -1 unavailable.
+/// request_poll returns -2 pending or an access code when the
+/// completion has landed (access re-read at that point), -1 for
+/// a stale/cancelled token or error. events returns the JSON
+/// byte length, -2 when the buffer is too small, -1 otherwise.
+/// Calendar.Live always passes a CALENDAR_MAX_JSON_BYTES
+/// buffer, so a read is exactly one native call.
+pub shareable extern service CalendarNative {
+    fn access() -> i64 = "sigil_calendar_access"
+    fn request_begin(mut token: u64) -> i64 = "sigil_calendar_request_begin"
+    fn request_poll(token: u64) -> i64 = "sigil_calendar_request_poll"
+    fn request_cancel(token: u64) -> bool = "sigil_calendar_request_cancel"
+    fn events(from: i64, until: i64, mut out: [u8]) -> i64 = "sigil_calendar_events"
+}
+
+// Pure mapping of one native code. Every other value is the
+// fail-closed Unsupported access.
+priv fn access_from_code(code: i64) -> sigil_calendar.Access {
+    if code == 0i64 {
+        return .Unknown
+    }
+    if code == 1i64 {
+        return .Restricted
+    }
+    if code == 2i64 {
+        return .Denied
+    }
+    if code == 3i64 {
+        return .Readable
+    }
+    if code == 4i64 {
+        return .WriteOnly
+    }
+    .Unsupported
+}
+
+priv fn should_request(a: sigil_calendar.Access) -> bool {
+    a == .Unknown || a == .WriteOnly
+}
+
+priv fn request_from_code(code: i64, token: u64) -> Result<CalendarRequest, sigil_calendar.Failure> {
+    if code == -2i64 {
+        if token == 0u64 {
+            return .Err(.Unavailable)
+        }
+        return .Ok(.Pending(token))
+    }
+    if code >= 0i64 && code <= 5i64 {
+        return .Ok(.Done(access_from_code(code)))
+    }
+    .Err(.Unavailable)
+}
+
+priv fn poll_from_code(code: i64, token: u64) -> Result<CalendarRequest, sigil_calendar.Failure> {
+    if token == 0u64 {
+        return .Err(.Unavailable)
+    }
+    if code == -2i64 {
+        return .Ok(.Pending(token))
+    }
+    if code >= 0i64 && code <= 5i64 {
+        return .Ok(.Done(access_from_code(code)))
+    }
+    .Err(.Unavailable)
+}
+
+// Bounded read window: an ordered span of at most 366 days with
+// both ends inside year 0..9999 unix seconds, so the span check
+// itself cannot overflow.
+priv fn range_ok(from: i64, until: i64) -> bool {
+    if from >= until {
+        return false
+    }
+    if from < -62167219200i64 || until > 253402300799i64 {
+        return false
+    }
+    until - from <= CALENDAR_MAX_SPAN_SECS
+}
+
+priv fn events_ok(events: Vec<sigil_calendar.Event>) -> bool {
+    if events.len() > CALENDAR_MAX_EVENTS {
+        return false
+    }
+    for e in events.view_of() {
+        if e.id.is_empty() || e.id.len() > CALENDAR_MAX_ID_BYTES {
+            return false
+        }
+        if e.title.len() > CALENDAR_MAX_TITLE_BYTES {
+            return false
+        }
+        match e.url {
+            .Some(u) => {
+                if u.len() > CALENDAR_MAX_TEXT_BYTES {
+                    return false
+                }
+            }
+            .None => {}
+        }
+        match e.location {
+            .Some(u) => {
+                if u.len() > CALENDAR_MAX_TEXT_BYTES {
+                    return false
+                }
+            }
+            .None => {}
+        }
+        match e.notes {
+            .Some(u) => {
+                if u.len() > CALENDAR_MAX_TEXT_BYTES {
+                    return false
+                }
+            }
+            .None => {}
+        }
+    }
+    true
+}
+
+// Private typed wire decode: mac/calendar.m emits one JSON array
+// of sigil_calendar.Event objects. Any malformed, oversize or
+// out-of-bound payload fails the whole read closed.
+priv fn decode_events(text: str) -> Result<Vec<sigil_calendar.Event>, sigil_calendar.Failure> {
+    if text.len() > CALENDAR_MAX_JSON_BYTES {
+        return .Err(.Unavailable)
+    }
+    match try std.json.decode<Vec<sigil_calendar.Event>>(text) {
+        .Ok(events) => {
+            if events_ok(events) {
+                .Ok(move events)
+            } else {
+                .Err(.Unavailable)
+            }
+        }
+        .Err(_) => .Err(.Unavailable),
+    }
+}
+
+pub layer Calendar.Live: Calendar needs { CalendarNative } {
+    fn access() -> sigil_calendar.Access {
+        access_from_code(CalendarNative.access())
+    }
+    fn request() -> Result<CalendarRequest, sigil_calendar.Failure> {
+        let a: sigil_calendar.Access = access_from_code(CalendarNative.access())
+        if !should_request(a) {
+            return .Ok(.Done(a))
+        }
+        let token: u64 = 0u64
+        let code: i64 = CalendarNative.request_begin(mut token)
+        request_from_code(code, token)
+    }
+    fn poll(token: u64) -> Result<CalendarRequest, sigil_calendar.Failure> {
+        if token == 0u64 {
+            return .Err(.Unavailable)
+        }
+        poll_from_code(CalendarNative.request_poll(token), token)
+    }
+    fn cancel(token: u64) -> bool {
+        if token == 0u64 {
+            return false
+        }
+        CalendarNative.request_cancel(token)
+    }
+    fn events(from: i64, until: i64) -> Result<Vec<sigil_calendar.Event>, sigil_calendar.Failure> {
+        if !range_ok(from, until) {
+            return .Err(.Unavailable)
+        }
+        // One maximum-size scratch allocation and one native
+        // call per read: this runs on an occasional serialized
+        // worker, and re-issuing the OS read to grow a small
+        // buffer would repeat the expensive query up to nine
+        // times. With a full-size buffer the native -2 result
+        // cannot occur; if it somehow does, fail closed.
+        let buf: Vec<u8> = Vec.filled<u8>(CALENDAR_MAX_JSON_BYTES, 0u8)
+        let code: i64 = CalendarNative.events(from, until, mut buf)
+        if code < 0i64 {
+            let a: sigil_calendar.Access = access_from_code(CalendarNative.access())
+            if a == .Readable {
+                return .Err(.Unavailable)
+            }
+            return .Err(.Access(a))
+        }
+        let len: u64 = code.to_u64()
+        if len > buf.len() {
+            return .Err(.Unavailable)
+        }
+        buf.truncate(len)
+        match try std.text.from_utf8_slice(buf.view_of()) {
+            .Ok(text) => decode_events(text),
+            .Err(_) => .Err(.Unavailable),
+        }
+    }
+}
+
+/// Explicit request path for a caller that has decided to ask
+/// (for example the Settings enable action). Returns Done at
+/// once without prompting unless access is Unknown or
+/// WriteOnly; Pending(token) means the prompt is up
+/// and the caller drives poll_request to completion. Call
+/// cancel_request on hide, stop or shutdown to abandon it; poll
+/// never blocks, so shutdown never waits on the prompt.
+pub fn request_access() -> Result<CalendarRequest, sigil_calendar.Failure> needs { Calendar } {
+    let a: sigil_calendar.Access = Calendar.access()
+    if should_request(a) {
+        Calendar.request()
+    } else {
+        .Ok(.Done(a))
+    }
+}
+
+/// Non-blocking check on a pending token from request_access.
+pub fn poll_request(token: u64) -> Result<CalendarRequest, sigil_calendar.Failure> needs { Calendar } {
+    Calendar.poll(token)
+}
+
+/// Abandon a pending token. After this, poll fails closed and
+/// the late EventKit completion (if any) is ignored.
+pub fn cancel_request(token: u64) -> bool needs { Calendar } {
+    Calendar.cancel(token)
+}
+
+/// Read events in [from, until) without ever prompting. Access
+/// is rechecked here and again inside the serialized native
+/// read; anything but Readable fails with Failure.Access.
+pub fn read_events(from: i64, until: i64) -> Result<Vec<sigil_calendar.Event>, sigil_calendar.Failure> needs { Calendar } {
+    let a: sigil_calendar.Access = Calendar.access()
+    if a != .Readable {
+        return .Err(.Access(a))
+    }
+    if !range_ok(from, until) {
+        return .Err(.Unavailable)
+    }
+    Calendar.events(from, until)
+}

@@ -1,0 +1,130 @@
+namespace sigil_github
+
+// Pure catalog-cache transitions for the GitHub plugin, mirroring the
+// enqueue worker and record_open in plugins/github/src/sync.rs. These
+// operations decide what the cache should become and return the action
+// the caller applies to catalog.json (Save writes the snapshot, Remove
+// deletes the file, Keep leaves it untouched); no filesystem, timer,
+// or single-flight state lives here. The caller gates refreshes with
+// refresh_due and runs at most one at a time.
+
+priv const RECENT_LIMIT: u64 = 50u64
+
+/// What a completed refresh means for the on-disk catalog cache.
+@derive(Copy, Eq)
+pub enum CacheAction {
+    Keep
+    Save
+    Remove
+}
+
+/// Apply a finished refresh to the state and report the cache action.
+///
+/// With no token the state never changes and nothing is written. A
+/// success replaces any previous snapshot and asks the caller to Save
+/// it. Unauthorized, or a failure after authenticating a different
+/// login than the cached snapshot's, discards the snapshot:
+/// the state becomes Failed and the caller Removes the cache. Any
+/// other failure keeps the previous snapshot with the error attached
+/// as a warning, or becomes Failed when there is no snapshot.
+pub fn State.complete(mut state: State, viewer: Option<str>, move result: Result<Snapshot, Error>) -> CacheAction {
+    if state is .NoToken {
+        return .Keep
+    }
+    match move result {
+        .Ok(snapshot) => {
+            state = .Ready { snapshot: snapshot, error: .None }
+            .Save
+        }
+        .Err(e) => {
+            let other_login: bool = match state {
+                .Ready { snapshot, .. } => match viewer {
+                    .Some(login) => login != snapshot.login
+                    .None => false
+                }
+                _ => false
+            }
+            if e is .Unauthorized || other_login {
+                state = .Failed(e)
+                return .Remove
+            }
+            let old: State = std.mem.replace(mut state, .Loading)
+            match move old {
+                .Ready { snapshot, .. } => {
+                    state = .Ready { snapshot: snapshot, error: .Some(e) }
+                }
+                _ => {
+                    state = .Failed(e)
+                }
+            }
+            .Keep
+        }
+    }
+}
+
+/// Whether a refresh should run at the given time. A zero max_age
+/// forces a refresh in every state except NoToken, which never
+/// refreshes. Otherwise a Ready snapshot is due only once its age
+/// exceeds max_age (an age exactly equal to max_age is still fresh,
+/// and a snapshot fetch time in the future saturates to age zero);
+/// Loading and Failed are always due. Running at most one refresh
+/// at a time is the caller's job.
+pub fn State.refresh_due(s: State, now: u64, max_age: u64) -> bool {
+    if s is .NoToken {
+        return false
+    }
+    if max_age == 0u64 {
+        return true
+    }
+    match s {
+        .Ready { snapshot, .. } => std.u64.saturating_sub(now, snapshot.fetched_at) > max_age
+        _ => true
+    }
+}
+
+/// Decode a recent.json payload: a standard JSON array of names,
+/// truncated to the newest 50. Anything malformed (not JSON, not an
+/// array, or not all strings) decodes to an empty list.
+pub fn decode_recent(text: str) -> Vec<str> {
+    let names: Vec<str> = match try std.json.decode<Vec<str>>(text) {
+        .Ok(names) => names
+        .Err(_) => []
+    }
+    if names.len() > RECENT_LIMIT {
+        names.slice(0u64, RECENT_LIMIT)
+    } else {
+        names
+    }
+}
+
+/// Open a repository by its exact owner/name from the Ready snapshot,
+/// returning its URL and moving the name to the front of recent
+/// (duplicates removed, capped at 50). A name that is not an exact
+/// member of the snapshot, or any non-Ready state, is a no-op:
+/// None is returned and recent is left unchanged.
+pub fn State.open_repo(s: State, mut recent: Vec<str>, name: str) -> Option<str> {
+    let found: Option<str> = match s {
+        .Ready { snapshot, .. } => {
+            let url: Option<str> = .None
+            for i in 0..snapshot.repos.len() {
+                if url.is_none() && snapshot.repos[i].name_with_owner == name {
+                    url = .Some(snapshot.repos[i].url.clone())
+                }
+            }
+            url
+        }
+        _ => .None
+    }
+    let .Some(url) = found else { return .None }
+    let updated: Vec<str> = [name.clone()]
+    for i in 0..recent.len() {
+        if updated.len() < RECENT_LIMIT && recent[i] != name {
+            updated.push(recent[i].clone())
+        }
+    }
+    recent.clear()
+    for item in move updated {
+        recent.push(item)
+    }
+    .Some(url)
+}

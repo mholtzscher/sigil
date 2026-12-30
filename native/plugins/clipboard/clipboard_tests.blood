@@ -1,0 +1,130 @@
+namespace sigil_clipboard
+
+// Synthetic settings/manifest tests: invented bundle IDs and values
+// only. No storage, clipboard, keychain, or config file is touched.
+
+priv fn err_of(r: Result<Settings, str>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn ok_of(move r: Result<Settings, str>) -> Settings {
+    match move r {
+        .Ok(s) => s
+        .Err(_) => Settings.default()
+    }
+}
+
+priv fn empty_values() -> Map<str, sigil_core.settings.SettingValue> {
+    Map.new<str, sigil_core.settings.SettingValue>()
+}
+
+priv fn one(key: str, value: sigil_core.settings.SettingValue) -> Map<str, sigil_core.settings.SettingValue> {
+    let values: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    values.insert(key.clone(), value.clone())
+    values
+}
+
+priv const RANGE_MSG: str = "Enter a value between 0 and 4294967295"
+
+test "manifest is clipboard with clipboard then panel-shown and the history command" {
+    let m: sigil_core.launcher.Manifest = manifest()
+    assert ID == "clipboard"
+    assert m.id == "clipboard"
+    assert m.name == "Clipboard"
+    assert m.subscriptions == [.Clipboard, .PanelShown]
+    assert m.commands.len() == 1u64
+    let c: sigil_core.launcher.Command = m.commands[0u64].clone()
+    assert c.id == "history"
+    assert c.title == "Clipboard History"
+    assert c.keywords.len() == 0u64
+    assert c.icon == .Symbol("clipboard")
+    assert c.default_hotkey == .Some("cmd+alt+v")
+}
+
+test "schema has the Rust fields labels help kinds and defaults in order" {
+    let schema: sigil_core.settings.SettingsSchema = settings_schema()
+    assert schema.fields.len() == 3u64
+    assert schema.fields[0u64].key == "max_age_days"
+    assert schema.fields[0u64].label == "Maximum age (days)"
+    assert schema.fields[0u64].help == "Remove entries after this many days since their last use."
+    assert schema.fields[1u64].key == "max_entries"
+    assert schema.fields[1u64].label == "Maximum entries"
+    assert schema.fields[1u64].help == "Keep the newest entries in each history. Set to 0 for no count limit."
+    assert schema.fields[2u64].key == "ignore_apps"
+    assert schema.fields[2u64].label == "Ignored apps"
+    assert schema.fields[2u64].help == "Skip copies from apps whose bundle IDs exactly match this list."
+    for i in 0..2u64 {
+        match schema.fields[i].kind.clone() {
+            .Number { min, max, integer } => {
+                assert min == 0.0
+                assert max == 4294967295.0
+                assert integer == true
+            }
+            _ => assert false
+        }
+    }
+    match schema.fields[0u64].default.clone() {
+        .Integer(n) => assert n == 30i64
+        _ => assert false
+    }
+    match schema.fields[1u64].default.clone() {
+        .Integer(n) => assert n == 0i64
+        _ => assert false
+    }
+    match schema.fields[2u64].kind.clone() {
+        .List => {}
+        _ => assert false
+    }
+    match schema.fields[2u64].default.clone() {
+        .List(items) => assert items.len() == 0u64
+        _ => assert false
+    }
+}
+
+test "from_values defaults missing entries and maps zero entries to unlimited" {
+    assert Settings.default() == Settings { max_age_days: 30u64, max_entries: .None, ignore_apps: [] }
+    assert ok_of(Settings.from_values(empty_values())) == Settings.default()
+    assert ok_of(Settings.from_values(one("max_entries", .Integer(0i64)))).max_entries == .None
+    let values: Map<str, sigil_core.settings.SettingValue> = empty_values()
+    values.insert("max_age_days", .Integer(7i64))
+    values.insert("max_entries", .Integer(42i64))
+    values.insert("ignore_apps", .List(["org.example.App"]))
+    let got: Settings = ok_of(Settings.from_values(values))
+    assert got.max_age_days == 7u64
+    assert got.max_entries == .Some(42u64)
+    assert got.ignore_apps == ["org.example.App"]
+    assert ok_of(Settings.from_values(one("max_age_days", .Integer(0i64)))).max_age_days == 0u64
+    assert ok_of(Settings.from_values(one("max_age_days", .Integer(4294967295i64)))).max_age_days == 4294967295u64
+    assert ok_of(Settings.from_values(one("max_entries", .Integer(4294967295i64)))).max_entries == .Some(4294967295u64)
+}
+
+test "from_values refuses out-of-range wrong-typed and unknown values without echoing" {
+    assert err_of(Settings.from_values(one("max_age_days", .Integer(-1i64)))) == RANGE_MSG
+    assert err_of(Settings.from_values(one("max_age_days", .Integer(4294967296i64)))) == RANGE_MSG
+    assert err_of(Settings.from_values(one("max_entries", .Integer(-42i64)))) == RANGE_MSG
+    assert err_of(Settings.from_values(one("max_entries", .Integer(4294967296i64)))) == RANGE_MSG
+    assert err_of(Settings.from_values(one("max_age_days", .Float(7.0)))) == "Expected an integer"
+    assert err_of(Settings.from_values(one("max_age_days", .String("7")))) == "Expected an integer"
+    assert err_of(Settings.from_values(one("ignore_apps", .String("org.example.App")))) == "Wrong value type for this setting"
+    let e: str = err_of(Settings.from_values(one("surprise", .String("synthetic-secret"))))
+    assert e == "Unknown setting"
+    assert !e.contains("synthetic-secret")
+}
+
+test "ignore_apps is verbatim and filters only on an exact case-sensitive match" {
+    let values: Map<str, sigil_core.settings.SettingValue> = one("ignore_apps", .List([" org.example.App ", "org.example.App", "org.example.App", "ORG.EXAMPLE.APP"]))
+    let got: Settings = ok_of(Settings.from_values(values))
+    assert got.ignore_apps == [" org.example.App ", "org.example.App", "org.example.App", "ORG.EXAMPLE.APP"]
+    assert got.ignores_app(.Some("org.example.App"))
+    assert got.ignores_app(.Some(" org.example.App "))
+    assert got.ignores_app(.Some("ORG.EXAMPLE.APP"))
+    assert !got.ignores_app(.Some("org.example.app"))
+    assert !got.ignores_app(.Some("org.example.Ap"))
+    assert !got.ignores_app(.Some("org.example.App.Extra"))
+    assert !got.ignores_app(.Some(""))
+    assert !got.ignores_app(.None)
+    assert !Settings.default().ignores_app(.Some("org.example.App"))
+}

@@ -1,0 +1,183 @@
+namespace sigil_github
+
+// Decode a GraphQL response body into a Reply; HTTP status and headers
+// are the caller's concern. Payload decoders return Option and the
+// boundary maps None to Decode, so absent and explicit null read alike.
+
+priv fn str_of(node: Option<std.json.DocNode>) -> Option<str> {
+    node.and_then({ move n => n.as_str() })
+}
+
+priv fn bool_of(node: Option<std.json.DocNode>) -> Option<bool> {
+    node.and_then({ move n => n.as_bool() })
+}
+
+priv fn u64_of(node: Option<std.json.DocNode>) -> Option<u64> {
+    node.and_then({ move n => n.as_u64() })
+}
+
+priv fn str_at(node: Option<std.json.DocNode>, key: str) -> Option<str> {
+    node.and_then({ move n => str_of(n.get(key)) })
+}
+
+priv fn bool_at(node: Option<std.json.DocNode>, key: str) -> Option<bool> {
+    node.and_then({ move n => bool_of(n.get(key)) })
+}
+
+priv fn absent_or_null(node: Option<std.json.DocNode>) -> bool {
+    match node {
+        .Some(n) => n.is_null()
+        .None => true
+    }
+}
+
+priv fn decode_page(connection: Option<std.json.DocNode>) -> Option<RepoPage> {
+    let .Some(conn) = connection else { return .None }
+    let info: Option<std.json.DocNode> = conn.get("pageInfo")
+    let .Some(has_next) = bool_at(info, "hasNextPage") else { return .None }
+    let next: Option<str> = if has_next {
+        let .Some(cursor) = str_at(info, "endCursor") else { return .None }
+        .Some(cursor)
+    } else {
+        .None
+    }
+    let .Some(nodes) = conn.get("nodes") else { return .None }
+    if nodes.kind() != .Array { return .None }
+    let repos: Vec<Repo> = []
+    let it = nodes.elems()
+    while it.next(nodes) is .Some(node) {
+        if node.is_null() || bool_of(node.get("isArchived")) == .Some(true) { continue }
+        let .Some(name) = str_of(node.get("nameWithOwner")) else { return .None }
+        let .Some(url) = str_of(node.get("url")) else { return .None }
+        let .Some(private_flag) = bool_of(node.get("isPrivate")) else { return .None }
+        let .Some(fork) = bool_of(node.get("isFork")) else { return .None }
+        repos.push(Repo {
+            name_with_owner: name,
+            url: url,
+            description: str_of(node.get("description")),
+            private: private_flag,
+            fork: fork,
+            pushed_at: str_of(node.get("pushedAt")),
+        })
+    }
+    .Some(RepoPage { repos: repos, next: next })
+}
+
+priv fn checks_of(node: std.json.DocNode) -> Option<Checks> {
+    let state: Option<std.json.DocNode> = node.get("commits").and_then({ move c => c.get("nodes") }).and_then({ move ns => ns.at(0) }).and_then({ move f => f.get("commit") }).and_then({ move r => r.get("statusCheckRollup") }).and_then({ move r => r.get("state") })
+    let text: Option<str> = str_of(state)
+    if text == .Some("SUCCESS") { return .Some(.Passing) }
+    if text == .Some("FAILURE") || text == .Some("ERROR") { return .Some(.Failing) }
+    if text == .Some("PENDING") || text == .Some("EXPECTED") { return .Some(.Pending) }
+    if absent_or_null(state) { return .Some(.None) }
+    .None
+}
+
+priv fn review_of(node: std.json.DocNode) -> Option<Review> {
+    let decision: Option<std.json.DocNode> = node.get("reviewDecision")
+    let text: Option<str> = str_of(decision)
+    if text == .Some("APPROVED") { return .Some(.Approved) }
+    if text == .Some("CHANGES_REQUESTED") { return .Some(.ChangesRequested) }
+    if text == .Some("REVIEW_REQUIRED") { return .Some(.Required) }
+    if absent_or_null(decision) { return .Some(.None) }
+    .None
+}
+
+priv fn pull_request(node: std.json.DocNode) -> Option<Pr> {
+    let .Some(checks) = checks_of(node) else { return .None }
+    let .Some(review) = review_of(node) else { return .None }
+    let .Some(repo) = str_of(node.get("repository").and_then({ move r => r.get("nameWithOwner") })) else { return .None }
+    let .Some(number) = u64_of(node.get("number")) else { return .None }
+    let .Some(title) = str_of(node.get("title")) else { return .None }
+    let .Some(url) = str_of(node.get("url")) else { return .None }
+    let .Some(branch) = str_of(node.get("headRefName")) else { return .None }
+    let .Some(draft) = bool_of(node.get("isDraft")) else { return .None }
+    let .Some(updated_at) = str_of(node.get("updatedAt")) else { return .None }
+    .Some(Pr {
+        repo: repo,
+        number: number,
+        title: title,
+        url: url,
+        branch: branch,
+        draft: draft,
+        checks: checks,
+        review: review,
+        updated_at: updated_at,
+    })
+}
+
+priv fn pr_group(connection: Option<std.json.DocNode>) -> Option<Vec<Pr>> {
+    let .Some(conn) = connection else { return .None }
+    let .Some(nodes) = conn.get("nodes") else { return .None }
+    if nodes.kind() != .Array { return .None }
+    let prs: Vec<Pr> = []
+    let it = nodes.elems()
+    while it.next(nodes) is .Some(node) {
+        if node.is_null() { continue }
+        let .Some(pr) = pull_request(node) else { return .None }
+        prs.push(pr)
+    }
+    .Some(prs)
+}
+
+pub fn decode_reply(operation: Operation, body: str) -> Result<Reply, Error> {
+    let doc: std.json.Doc = match try std.json.Doc.parse_with(body, std.json.ParseOptions { surrogates: .Reject }) {
+        .Ok(d) => d
+        .Err(_) => return .Err(.Decode)
+    }
+    let root: std.json.DocNode = doc.root()
+    let rate_limited: bool = false
+    let org_error: bool = false
+    let all_forbidden: bool = true
+    match root.get("errors") {
+        .Some(errors) => {
+            if errors.kind() != .Array { return .Err(.Decode) }
+            let it = errors.elems()
+            while it.next(errors) is .Some(error) {
+                let kind: Option<str> = str_of(error.get("type"))
+                if kind == .Some("RATE_LIMITED") { rate_limited = true }
+                if kind != .Some("FORBIDDEN") { all_forbidden = false }
+                if str_of(error.get("path").and_then({ move p => p.at(0) })) == .Some("organization") { org_error = true }
+            }
+        }
+        .None => {}
+    }
+    if rate_limited { return .Err(.RateLimited) }
+    let data: Option<std.json.DocNode> = root.get("data")
+    match operation {
+        .Repositories { org: .Some(name), after: _ } => {
+            let org_null: bool = match data.and_then({ move d => d.get("organization") }) {
+                .Some(o) => o.is_null()
+                .None => false
+            }
+            if org_null || org_error { return .Err(.OrgUnavailable(name.clone())) }
+        }
+        _ => {}
+    }
+    if absent_or_null(data) || !all_forbidden { return .Err(.Decode) }
+    let .Some(data_node) = data else { return .Err(.Decode) }
+    let reply: Option<Reply> = match operation {
+        .Viewer => str_of(data_node.get("viewer").and_then({ move v => v.get("login") })).map({ move login => .Viewer(login) })
+        .Repositories { org, after: _ } => {
+            let connection: Option<std.json.DocNode> = match org {
+                .Some(_) => data_node.get("organization").and_then({ move o => o.get("repositories") })
+                .None => data_node.get("viewer").and_then({ move v => v.get("repositories") })
+            }
+            decode_page(connection).map({ move page => .Repositories(page) })
+        }
+        .PullRequests => {
+            let .Some(review_requested) = pr_group(data_node.get("reviewRequested")) else { return .Err(.Decode) }
+            let .Some(mine) = pr_group(data_node.get("mine")) else { return .Err(.Decode) }
+            let .Some(assigned) = pr_group(data_node.get("assigned")) else { return .Err(.Decode) }
+            .Some(.PullRequests(PrGroups {
+                review_requested: review_requested,
+                mine: mine,
+                assigned: assigned,
+            }))
+        }
+    }
+    match reply {
+        .Some(r) => .Ok(r)
+        .None => .Err(.Decode)
+    }
+}

@@ -1,0 +1,162 @@
+namespace sigil_processes
+
+// Synthetic seam tests, plus one native test that only hits the
+// Rust pre-probe guards (pid 0, zero cap): no process inspection.
+
+priv const GENERIC: str = "Processes unavailable"
+
+priv fn ok_rows(bytes: [u8], n: i64) -> Vec<Row> {
+    match rows_result(bytes, n) {
+        .Ok(rows) => rows,
+        .Err(_) => []
+    }
+}
+
+priv fn err_text(bytes: [u8], n: i64) -> str {
+    match rows_result(bytes, n) {
+        .Ok(_) => "ok"
+        .Err(e) => e
+    }
+}
+
+priv fn wire(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+test "native probe guards reject pid 0 and an empty rows buffer" {
+    provide { Probe } {
+        assert live_check(0u32) == .Missing
+        let empty: Vec<u8> = []
+        assert Probe.rows(mut empty) == -1i64
+    }
+}
+
+test "rows_result decodes the exact native wire rows" {
+    let text: str = "[{\"pid\":4242,\"start\":1700000000,\"name\":\"worker\",\"executable\":\"/usr/bin/worker\",\"command\":\"worker --flag value\",\"ports\":[8080,443],\"memory\":65536},{\"pid\":7,\"start\":0,\"name\":\"quo\\\"te\\\\back\\nline\",\"executable\":\"\",\"command\":\"tab\\tchar\",\"ports\":[],\"memory\":0}]"
+    let rows: Vec<Row> = ok_rows(wire(text).view_of(), text.len().to_i64())
+    assert rows.len() == 2u64
+    let first: Row = rows[0u64].clone()
+    assert first.pid == 4242u32
+    assert first.start == 1700000000u64
+    assert first.name == "worker"
+    assert first.executable == "/usr/bin/worker"
+    assert first.command == "worker --flag value"
+    assert first.ports == [8080u16, 443u16]
+    assert first.memory == 65536u64
+    assert first.key() == "4242:1700000000"
+    let second: Row = rows[1u64].clone()
+    assert second.name == "quo\"te\\back\nline"
+    assert second.command == "tab\tchar"
+    assert second.ports.is_empty()
+}
+
+test "rows_result decodes an empty native array and unicode names" {
+    assert ok_rows(wire("[]").view_of(), 2i64).is_empty()
+    let text: str = "[{\"pid\":9,\"start\":3,\"name\":\"café ☕\",\"executable\":\"/bin/café\",\"command\":\"café\",\"ports\":[],\"memory\":1}]"
+    let rows: Vec<Row> = ok_rows(wire(text).view_of(), text.len().to_i64())
+    assert rows.len() == 1u64
+    assert rows[0u64].name == "café ☕"
+}
+
+test "rows_result decodes only bytes 0..n and ignores the rest of the buffer" {
+    let with_tail: Vec<u8> = wire("[]hunter2-canary{\"pid\":1")
+    assert ok_rows(with_tail.view_of(), 2i64).is_empty()
+    let padded: Vec<u8> = wire("[{\"pid\":1,\"start\":2,\"name\":\"w\",\"executable\":\"w\",\"command\":\"w\",\"ports\":[],\"memory\":0}]\u{0}\u{0}")
+    assert err_text(padded.view_of(), padded.len().to_i64()) == GENERIC
+}
+
+test "rows_result rejects negative, zero, and over-length counts generically" {
+    let bytes: Vec<u8> = wire("[]")
+    assert err_text(bytes.view_of(), -1i64) == GENERIC
+    assert err_text(bytes.view_of(), -3i64) == GENERIC
+    assert err_text(bytes.view_of(), std.i64.MIN) == GENERIC
+    assert err_text(bytes.view_of(), 0i64) == GENERIC
+    assert err_text(bytes.view_of(), 3i64) == GENERIC
+    assert err_text(bytes.view_of(), std.i64.MAX) == GENERIC
+    assert err_text(bytes.view_of(), 1i64) == GENERIC
+}
+
+test "rows_result rejects a count over the 16 MiB bound even when it fits the buffer" {
+    let big = Vec.filled<u8>(MAX_ROWS_BYTES + 1u64, 32u8)
+    big[0u64] = 91u8
+    big[1u64] = 93u8
+    assert err_text(big.view_of(), (MAX_ROWS_BYTES + 1u64).to_i64()) == GENERIC
+}
+
+test "rows_result rejects malformed JSON with the generic error and no command disclosure" {
+    let malformed: Vec<str> = [
+        "",
+        "[{]",
+        "not json",
+        "{}",
+        "[1,2]",
+        "[] []",
+        "[{\"pid\":1,\"start\":2,\"name\":\"w\",\"executable\":\"w\",\"command\":\"w --canary hunter2\",\"ports\":[],\"memory\":0}",
+        "[{\"pid\":1,\"start\":2,\"name\":\"w\"}]",
+    ]
+    for text in malformed {
+        let bytes: Vec<u8> = wire(text)
+        let e: str = err_text(bytes.view_of(), text.len().to_i64())
+        assert e == GENERIC
+        assert !e.contains("hunter2")
+        assert !e.contains("canary")
+    }
+}
+
+test "rows_result rejects out-of-range and wrongly typed fields" {
+    let bad: Vec<str> = [
+        "[{\"pid\":-1,\"start\":2,\"name\":\"w\",\"executable\":\"w\",\"command\":\"w\",\"ports\":[],\"memory\":0}]",
+        "[{\"pid\":4294967296,\"start\":2,\"name\":\"w\",\"executable\":\"w\",\"command\":\"w\",\"ports\":[],\"memory\":0}]",
+        "[{\"pid\":\"1\",\"start\":2,\"name\":\"w\",\"executable\":\"w\",\"command\":\"w\",\"ports\":[],\"memory\":0}]",
+        "[{\"pid\":1,\"start\":-2,\"name\":\"w\",\"executable\":\"w\",\"command\":\"w\",\"ports\":[],\"memory\":0}]",
+        "[{\"pid\":1,\"start\":2,\"name\":\"w\",\"executable\":\"w\",\"command\":\"w\",\"ports\":[65536],\"memory\":0}]",
+        "[{\"pid\":1,\"start\":2,\"name\":\"w\",\"executable\":\"w\",\"command\":\"w\",\"ports\":[-80],\"memory\":0}]",
+        "[{\"pid\":1,\"start\":2,\"name\":\"w\",\"executable\":\"w\",\"command\":\"w\",\"ports\":[],\"memory\":-1}]",
+    ]
+    for text in bad {
+        let bytes: Vec<u8> = wire(text)
+        assert err_text(bytes.view_of(), text.len().to_i64()) == GENERIC
+    }
+}
+
+test "rows_result rejects invalid UTF-8 inside and outside strings" {
+    let text: str = "[{\"pid\":1,\"start\":2,\"name\":\"X\",\"executable\":\"w\",\"command\":\"w\",\"ports\":[],\"memory\":0}]"
+    let inside: Vec<u8> = wire(text)
+    for i in 0..inside.len() {
+        if inside[i] == 88u8 {
+            inside[i] = 255u8
+        }
+    }
+    assert err_text(inside.view_of(), text.len().to_i64()) == GENERIC
+    let outside: Vec<u8> = [91u8, 255u8, 93u8]
+    assert err_text(outside.view_of(), 3i64) == GENERIC
+}
+
+test "rows_result rejects a truncated count inside a valid payload" {
+    let text: str = "[{\"pid\":1,\"start\":2,\"name\":\"w\",\"executable\":\"w\",\"command\":\"w\",\"ports\":[],\"memory\":0}]"
+    let bytes: Vec<u8> = wire(text)
+    assert err_text(bytes.view_of(), text.len().to_i64() - 1i64) == GENERIC
+    assert ok_rows(bytes.view_of(), text.len().to_i64()).len() == 1u64
+}
+
+test "live_from_code maps fake identities and native codes exactly" {
+    assert live_from_code(0i64) == .Present(0u64)
+    assert live_from_code(99i64) == .Present(99u64)
+    assert live_from_code(1700000000i64) == .Present(1700000000u64)
+    assert live_from_code(4294967296i64) == .Present(4294967296u64)
+    assert live_from_code(-2i64) == .Denied
+    assert live_from_code(-3i64) == .Missing
+    assert live_from_code(-1i64) == .Failed(GENERIC)
+    assert live_from_code(-4i64) == .Failed(GENERIC)
+    assert live_from_code(-100i64) == .Failed(GENERIC)
+    assert live_from_code(std.i64.MIN) == .Failed(GENERIC)
+}
+
+test "fake live identity drives confirm reuse checks without any probe" {
+    let c: Confirm = Confirm { pid: 4242u32, start: 99u64, name: "Widget", signal: .Terminate }
+    assert check_live(c, 1234u32, live_from_code(99i64)) == .Ok(())
+    assert check_live(c, 1234u32, live_from_code(100i64)) == .Err(.Reused)
+    assert check_live(c, 1234u32, live_from_code(-3i64)) == .Err(.Missing)
+    assert check_live(c, 1234u32, live_from_code(-2i64)) == .Err(.Denied)
+    assert check_live(c, 1234u32, live_from_code(-1i64)) == .Err(.Failed(GENERIC))
+}

@@ -1,0 +1,168 @@
+namespace sigil_aws
+
+// AWS catalog model, mirroring plugins/aws/src/model.rs: the typed
+// Catalog v1 cache shape (field names and version match the Rust serde
+// wire format exactly), environment grouping/sorting, and console URL
+// construction. Pure data only: no HTTP, filesystem, or credentials.
+
+pub const CATALOG_VERSION: u32 = 1u32
+
+@derive(std.Json, Eq)
+pub struct Account {
+    pub account_id: str
+    pub account_name: str
+    pub email_address: str
+}
+
+@derive(std.Json, Eq)
+pub struct Environment {
+    pub account_id: str
+    pub account_name: str
+    pub email_address: str
+    pub role_name: str
+    pub multi_role: bool
+}
+
+@derive(std.Json, Eq)
+pub struct Catalog {
+    pub version: u32
+    pub start_url: str
+    pub r#region: str
+    pub synced_at_unix: i64
+    pub environments: Vec<Environment>
+}
+
+// Percent-encode one URL component: std.url.encode_component leaves
+// exactly A-Za-z0-9 and - . _ ~ unescaped, matching the Rust
+// NON_ALPHANUMERIC set minus those four, over UTF-8 bytes.
+priv fn encode(value: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, value)
+    out
+}
+
+// Rust str::to_lowercase: full Unicode lowercase (sigil_core.launcher
+// lower_chars), rebuilt as text for use as a sort key only.
+priv fn lower_key(s: str) -> str {
+    let out: str = ""
+    for c in sigil_core.launcher.lower_chars(s) {
+        out.push_char(c)
+    }
+    out
+}
+
+priv struct Row {
+    env: Environment
+    name_key: str
+    role_key: str
+}
+
+priv fn cmp_str(a: str, b: str) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+// First account per id wins name/email; roles are the case-sensitive
+// union across repeats. The sort key is a total order, so input
+// order cannot change the result.
+pub fn build_environments(accounts: Vec<(Account, Vec<str>)>) -> Vec<Environment> {
+    let firsts: Vec<Account> = []
+    let seen_ids: Set<str> = Set.new<str>()
+    for pair in accounts.view_of() {
+        if seen_ids.insert(pair.0.account_id.clone()) {
+            firsts.push(pair.0.clone())
+        }
+    }
+    let rows: Vec<Row> = []
+    for account in firsts.view_of() {
+        let seen_roles: Set<str> = Set.new<str>()
+        let roles: Vec<str> = []
+        for pair in accounts.view_of() {
+            if pair.0.account_id == account.account_id {
+                for role in pair.1.view_of() {
+                    if seen_roles.insert(role.clone()) {
+                        roles.push(role.clone())
+                    }
+                }
+            }
+        }
+        let multi_role: bool = roles.len() > 1u64
+        for role in roles.view_of() {
+            rows.push(Row {
+                env: Environment {
+                    account_id: account.account_id.clone()
+                    account_name: account.account_name.clone()
+                    email_address: account.email_address.clone()
+                    role_name: role.clone()
+                    multi_role: multi_role
+                }
+                name_key: lower_key(account.account_name)
+                role_key: lower_key(role)
+            })
+        }
+    }
+    rows.sort_by({ (a: Row, b: Row) -> std.Ordering =>
+        if a.name_key != b.name_key { cmp_str(a.name_key, b.name_key) }
+        else if a.env.account_id != b.env.account_id { cmp_str(a.env.account_id, b.env.account_id) }
+        else if a.role_key != b.role_key { cmp_str(a.role_key, b.role_key) }
+        else if a.env.role_name != b.env.role_name { cmp_str(a.env.role_name, b.env.role_name) }
+        else { std.Ordering.Equal }
+    })
+    let out: Vec<Environment> = []
+    for row in rows.view_of() {
+        out.push(row.env.clone())
+    }
+    out
+}
+
+pub fn Environment.key(env: Environment) -> str {
+    "env/${env.account_id}/${env.role_name}"
+}
+
+pub fn Environment.title(env: Environment) -> str {
+    if env.multi_role { "${env.account_name} (${env.role_name})" } else { env.account_name.clone() }
+}
+
+pub fn Environment.subtitle(env: Environment) -> str {
+    if env.multi_role { env.account_id.clone() } else { "${env.role_name} · ${env.account_id}" }
+}
+
+pub fn Environment.console_url(env: Environment, start_url: str, default_console_region: Option<str>) -> str {
+    let out: str = "${start_url}/#/console?account_id=${encode(env.account_id)}&role_name=${encode(env.role_name)}"
+    match default_console_region {
+        .Some(reg) => {
+            let host: str = if reg.starts_with("us-gov-") {
+                "console.amazonaws-us-gov.com"
+            } else if reg.starts_with("cn-") {
+                "console.amazonaws.cn"
+            } else {
+                "console.aws.amazon.com"
+            }
+            out.push("&destination=")
+            out.push(encode("https://$reg.$host/console/home?region=$reg"))
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn decode_catalog(text: str) -> Option<Catalog> {
+    match try std.json.decode<Catalog>(text) {
+        .Ok(catalog) => {
+            if catalog.version == CATALOG_VERSION {
+                return .Some(catalog)
+            }
+            .None
+        }
+        .Err(_) => .None
+    }
+}
+
+pub fn encode_catalog(catalog: Catalog) -> str {
+    std.json.encode(catalog)
+}
+
+// The startup gate from the Rust sync: a cached catalog is published
+// only when its version, start URL, and region all match the portal.
+pub fn Catalog.is_compatible(catalog: Catalog, portal: PortalConfig) -> bool {
+    catalog.version == CATALOG_VERSION && catalog.start_url == portal.start_url && catalog.r#region == portal.r#region
+}

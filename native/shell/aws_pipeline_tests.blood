@@ -1,0 +1,170 @@
+namespace sigil
+
+// One joined AWS pipeline proof: the real worker_loop and the real
+// aws_fetch_loop over a scripted fake Transport, a synthetic
+// TempDir profile home, and the panel session/receipt gates. One
+// approval URI is surfaced exactly once, the catalog is persisted
+// by the worker, applied through apply_aws_receipt with a
+// non-hiding success HUD, and searchable in the worker root and
+// the bound panel view. No network, OS browser, or sleeps: the
+// scripted transport answers immediately (the fetch task's own
+// inter-step channel wait is the only real timeout, at the Sync
+// minimum interval).
+
+test "aws pipeline persists and resolves the catalog with one approval and an orderly shutdown" {
+    let .Some((fallback_host, _second)) = aws_hosts() else { assert false; return }
+    provide { ui.WindowHost, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-aws-pipeline")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let box = aws_fake(aws_bodies(), 0u64, .None)
+        let layer_box = box.share()
+        let (aws_jobs, aws_job_sink, inject_sink, aws_out, aws_out_sink) = aws_channels()
+        provide { FakeAwsTransport(move layer_box, inject_sink) } {
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        let portal: sigil_aws.PortalConfig = aws_portal()
+        let panel: Panel = Panel.new()
+        let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        gh_next(mut r, mut panel)
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, false) }
+            let fetch_worker = fork { aws_fetch_loop(aws_jobs, aws_out_sink) }
+            let cfg: Config = Config.parse("[plugins.aws]\nstart_url='https://example.awsapps.com/start'\nregion='us-east-1'\n")
+            configure_aws(mut panel, mut r, request_sink, cfg)
+            assert panel.aws_portal == .Some(portal.clone())
+            assert panel.aws_pending == 1u64
+            let host: sigil_core.launcher.Host = match ghw_p_ack(replies) {
+                (.Aws, .Some(h), false) => h
+                _ => { assert false; fallback_host.clone() }
+            }
+            let _ack: bool = apply_provider_ack(mut panel, mut r, request_sink, .Aws, .Some(host.clone()), false)
+            match panel.aws {
+                .Some(sess) => {
+                    assert sess.host == host
+                    assert sess.portal == .Some(portal.clone())
+                }
+                .None => assert false
+            }
+            match gaw_ack(replies) {
+                .Some((h, id, catalog)) => {
+                    assert h == host
+                    assert id.is_none()
+                    assert catalog.is_none()
+                    reply_received(mut panel)
+                    assert !apply_aws_receipt(mut panel, h, id, catalog, 1000u64)
+                }
+                _ => assert false
+            }
+            assert panel.hud.is_none()
+            assert open_aws(mut panel, "sync", "")
+            assert aws_pump(mut panel, aws_job_sink)
+            assert panel.aws_job.is_none()
+            let opens: u64 = 0u64
+            let c1: AwsCompletion = match move aws_recv(aws_out) {
+                .Some(c) => c
+                .None => {
+                    assert false
+                    AwsCompletion { host: host.clone(), id: 0u64, event: .Progress(.Fetching) }
+                }
+            }
+            assert c1.host == host
+            assert c1.id == 1u64
+            let (handled_w, uri_w) = aws_finish(mut panel, request_sink, move c1)
+            assert handled_w
+            assert !panel.launcher.visible()
+            assert panel.frames.is_empty()
+            assert aws_running(panel)
+            match uri_w {
+                .Some(url) => {
+                    assert url == "https://example.org/v?c=CODE1"
+                    opens += 1u64
+                }
+                .None => assert false
+            }
+            let _reopened = panel.launcher.show()
+            assert open_aws(mut panel, "environments", "")
+            let c2: AwsCompletion = match move aws_recv(aws_out) {
+                .Some(c) => c
+                .None => {
+                    assert false
+                    AwsCompletion { host: host.clone(), id: 0u64, event: .Progress(.Fetching) }
+                }
+            }
+            assert c2.host == host
+            assert c2.id == 1u64
+            let (handled_f, uri_f) = aws_finish(mut panel, request_sink, move c2)
+            assert handled_f
+            assert uri_f.is_none()
+            match panel.aws {
+                .Some(sess) => assert sess.snapshot.phase == .Fetching
+                .None => assert false
+            }
+            let c3: AwsCompletion = match move aws_recv(aws_out) {
+                .Some(c) => c
+                .None => {
+                    assert false
+                    AwsCompletion { host: host.clone(), id: 0u64, event: .Progress(.Fetching) }
+                }
+            }
+            assert c3.host == host
+            assert c3.id == 1u64
+            let (handled_d, uri_d) = aws_finish(mut panel, request_sink, move c3)
+            assert handled_d
+            assert uri_d.is_none()
+            match gaw_ack(replies) {
+                .Some((h, id, catalog)) => {
+                    assert h == host
+                    assert id == .Some(1u64)
+                    assert catalog.is_some()
+                    reply_received(mut panel)
+                    assert apply_aws_receipt(mut panel, h, id, catalog, 5000u64)
+                }
+                _ => assert false
+            }
+            assert opens == 1u64
+            match panel.hud {
+                .Some(hud) => {
+                    assert hud.message == "Synced 1 AWS environment"
+                    assert !hud.hide
+                }
+                .None => assert false
+            }
+            let catalog_path: str = match aws_catalog_path() {
+                .Some((_, path)) => path.clone()
+                _ => { assert false; "" }
+            }
+            match sigil_aws.decode_catalog(ghw_read_or_empty(catalog_path)) {
+                .Some(saved) => {
+                    assert saved.environments == [sigil_aws.Environment { account_id: "111", account_name: "Prod", email_address: "", role_name: "Admin", multi_role: false }]
+                    assert saved.start_url == portal.start_url
+                    assert saved.r#region == portal.r#region
+                }
+                .None => assert false
+            }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 9u64, query: "Prod", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.contains("Prod")
+            assert refresh_aws(mut panel)
+            assert aws_view_has_title(panel, "Prod")
+            let _stop_fetch: std.Result<(), std.sync.SendError<AwsJob>> = aws_job_sink.send(.Stop)
+            std.tasks.Task.join_ok(move fetch_worker)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+        }
+        aws_close_channels(move aws_jobs, aws_job_sink, aws_out, aws_out_sink)
+        std.sync.Sink.release(move request_sink)
+        std.sync.Channel.release(move requests)
+        std.sync.Sink.release(move reply_sink)
+        std.sync.Channel.release(move replies)
+        std.sync.Sink.release(move inject_sink)
+        std.sync.Shared.release_mutex(move box)
+        }
+    }
+}

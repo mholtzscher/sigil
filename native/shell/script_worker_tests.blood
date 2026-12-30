@@ -1,0 +1,106 @@
+namespace sigil
+
+// Synthetic Scripts FIFO tests over the real registry_loop via
+// worker_loop: inert slot, toggle/restart, gated publish, and
+// PanelShown delivery. Nothing scans scripts or runs processes.
+
+priv fn sw_item(path: str, title: str) -> sigil_core.launcher.Item {
+    sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new(sigil_scripts.ID, path), title, sigil_core.launcher.Action.new("Open", .Effect(.Hud(title.clone()))))
+}
+
+priv fn sw_ack(replies: std.sync.Channel<WorkerReply>) -> Option<(Option<sigil_core.launcher.Host>, bool)> {
+    match worker_recv(replies) {
+        .Some(.SetScriptsDone { ready, failed }) => .Some((ready, failed)),
+        _ => .None
+    }
+}
+
+priv fn sw_search(request_sink: std.sync.Sink<WorkerRequest>, replies: std.sync.Channel<WorkerReply>, generation: u64, query: str) -> (Vec<str>, Option<sigil_core.launcher.Host>) {
+    pw_send(request_sink, .Search { generation: generation, query: query.clone(), on_show: false })
+    match worker_recv(replies) {
+        .Some(.Results { generation: gen, hits, scripts, .. }) => {
+            assert gen == generation
+            let titles: Vec<str> = []
+            for i in 0..hits.len() {
+                titles.push(hits[i].item.title.clone())
+            }
+            (titles, scripts)
+        }
+        _ => {
+            assert false
+            ([], .None)
+        }
+    }
+}
+
+priv fn sw_shown(replies: std.sync.Channel<WorkerReply>) -> Vec<sigil_core.launcher.Host> {
+    match worker_recv(replies) {
+        .Some(.PanelShownDone { recipients }) => recipients,
+        _ => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn sw_has_scripts(recipients: [sigil_core.launcher.Host]) -> bool {
+    for host in recipients {
+        if sigil_core.launcher.Host.plugin(host) == sigil_scripts.ID {
+            return true
+        }
+    }
+    false
+}
+
+test "scripts toggle publish search panelshown and restart gating" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let (requests, request_sink, replies, reply_sink) = pw_channels()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, false) }
+            pw_send(request_sink, .PanelShown)
+            assert !sw_has_scripts(sw_shown(replies).view_of())
+            pw_send(request_sink, .SetScripts { enabled: true, restart: false })
+            let ack1 = sw_ack(replies)
+            let .Some((ready1, failed1)) = ack1 else { assert false; return }
+            assert !failed1
+            let .Some(host1) = ready1 else { assert false; return }
+            assert sigil_core.launcher.Host.plugin(host1) == sigil_scripts.ID
+            pw_send(request_sink, .PublishScripts { host: host1.clone(), items: [sw_item("zscript", "Zscript")] })
+            let (titles1, scripts1) = sw_search(request_sink, replies, 1u64, "zscript")
+            assert qlw_has(titles1.clone(), "Zscript")
+            assert scripts1 == .Some(host1.clone())
+            pw_send(request_sink, .PanelShown)
+            let shown1: Vec<sigil_core.launcher.Host> = sw_shown(replies)
+            assert sw_has_scripts(shown1.view_of())
+            pw_send(request_sink, .SetScripts { enabled: true, restart: true })
+            let ack2 = sw_ack(replies)
+            let .Some((ready2, failed2)) = ack2 else { assert false; return }
+            assert !failed2
+            let .Some(host2) = ready2 else { assert false; return }
+            assert host2 != host1
+            pw_send(request_sink, .PublishScripts { host: host1.clone(), items: [sw_item("oldscript", "Oldscript")] })
+            let (titles2, scripts2) = sw_search(request_sink, replies, 2u64, "oldscript")
+            assert titles2.is_empty()
+            assert scripts2 == .Some(host2.clone())
+            pw_send(request_sink, .PublishScripts { host: host2.clone(), items: [sw_item("newscript", "Newscript")] })
+            let (titles3, scripts3) = sw_search(request_sink, replies, 3u64, "newscript")
+            assert titles3 == ["Newscript"]
+            assert scripts3 == .Some(host2.clone())
+            pw_send(request_sink, .SetScripts { enabled: false, restart: false })
+            let ack3 = sw_ack(replies)
+            let .Some((ready3, failed3)) = ack3 else { assert false; return }
+            assert ready3.is_none()
+            assert !failed3
+            let (titles4, scripts4) = sw_search(request_sink, replies, 4u64, "newscript")
+            assert titles4.is_empty()
+            assert scripts4.is_none()
+            pw_send(request_sink, .PanelShown)
+            assert !sw_has_scripts(sw_shown(replies).view_of())
+            assert worker_no_extra(replies)
+            pw_send(request_sink, .Stop)
+            std.tasks.Task.join_ok(move worker)
+            pw_close(move request_sink, move requests, move reply_sink, move replies)
+        }
+    }
+}

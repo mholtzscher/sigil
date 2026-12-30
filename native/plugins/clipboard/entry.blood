@@ -1,0 +1,323 @@
+namespace sigil_clipboard
+
+// Capture normalization mirroring store.rs Entry::capture plus the
+// lib.rs gate. capture() returns the FULL entry (html/text intact
+// for persistence or incognito use); Entry.compact() makes the
+// preview sketch and is called only after a saved insert or on load.
+
+pub service CaptureCodec {
+    fn hash(bytes: [u8]) -> Option<str>;
+    fn decode_png(bytes: [u8]) -> Option<ImageInfo>;
+}
+
+pub const TEXT_LIMIT: u64 = 1048576u64
+pub const IMAGE_LIMIT: u64 = 26214400u64
+pub const SEARCH_LIMIT: u64 = 4096u64
+pub const PREVIEW_LIMIT: u64 = 320u64
+
+@derive(Copy, Eq, Show)
+pub enum EntryKind {
+    Text
+    Image
+    Files
+    Url
+}
+
+pub fn EntryKind.as_str(k: EntryKind) -> str {
+    match k {
+        .Text => "text"
+        .Image => "image"
+        .Files => "files"
+        .Url => "url"
+    }
+}
+
+pub struct ImageInfo {
+    pub hash: str
+    pub width: u32
+    pub height: u32
+    pub thumbnail_png: Vec<u8>
+}
+
+// `id` stays empty and `path`/`thumbnail_path` stay `.None` until
+// the store inserts the row and writes image files.
+pub struct Entry {
+    pub id: str
+    pub hash: str
+    pub kind: EntryKind
+    pub clip: sigil_core.launcher.Clip
+    pub deferred: bool
+    pub text_len: u64
+    pub text_truncated: bool
+    pub armored: bool
+    pub search: str
+    pub path: Option<str>
+    pub thumbnail_path: Option<str>
+    pub thumbnail: Option<Vec<u8>>
+    pub image_size: u64
+    pub width: Option<u32>
+    pub height: Option<u32>
+    pub used: i64
+}
+
+priv fn append_field(move text: str, field: str) -> (str, bool) {
+    if !text.is_empty() {
+        text.push("\n")
+    }
+    let remaining = SEARCH_LIMIT - text.len()
+    let take = field.floor_char_boundary(remaining)
+    text.push(field[0..take])
+    (text, field.len() >= remaining)
+}
+
+priv fn finish_search(text: str) -> str {
+    let lowered = sigil_core.launcher.lower_chars(text)
+    let lower = ""
+    for c in lowered.view_of() {
+        lower.push_char(c)
+    }
+    lower[0..lower.floor_char_boundary(SEARCH_LIMIT)].clone()
+}
+
+// Rust search_text: url, file basenames, text; 4 KiB budget per
+// field at char boundaries, then full lowercase (core lower_chars,
+// incl. dotted-I expansion) and retruncate.
+priv fn search_text(clip: sigil_core.launcher.Clip) -> str {
+    let text = ""
+    if clip.url is .Some(url) {
+        let (next, stop) = append_field(move text, url)
+        text = next
+        if stop {
+            return finish_search(text)
+        }
+    }
+    for f in clip.files.view_of() {
+        let name = match std.path.file_name_view(f) {
+            .Some(n) => n
+            .None => continue
+        }
+        let (next, stop) = append_field(move text, name)
+        text = next
+        if stop {
+            return finish_search(text)
+        }
+    }
+    if clip.text is .Some(t) {
+        let (next, _) = append_field(move text, t)
+        text = next
+    }
+    finish_search(text)
+}
+
+// sigil_message::is_armored: complete BEGIN/END markers with a body.
+// Allocation-free scan (trimmed first/last line equality plus a
+// non-blank middle line), so classifying a 4 MiB paste never
+// splits it into a line vector; header rejection exits early.
+pub fn is_armored(text: str) -> bool {
+    let trimmed: view str = text.trim()
+    if !trimmed.starts_with("-----BEGIN AGE ENCRYPTED FILE-----") {
+        return false
+    }
+    let bytes: [u8] = trimmed
+    let count: u64 = bytes.len()
+    let first_nl: u64 = 0u64
+    while first_nl < count && bytes[first_nl] != 10u8 {
+        first_nl += 1u64
+    }
+    if first_nl >= count {
+        return false
+    }
+    if trimmed[0..first_nl].trim() != "-----BEGIN AGE ENCRYPTED FILE-----" {
+        return false
+    }
+    let last_nl: u64 = count
+    let scan: u64 = count
+    while scan > first_nl + 1u64 {
+        if bytes[scan - 1u64] == 10u8 {
+            last_nl = scan - 1u64
+            break
+        }
+        scan -= 1u64
+    }
+    if last_nl == count {
+        return false
+    }
+    if trimmed[last_nl + 1u64..].trim() != "-----END AGE ENCRYPTED FILE-----" {
+        return false
+    }
+    let start: u64 = first_nl + 1u64
+    while start < last_nl {
+        let end: u64 = start
+        while end < last_nl && bytes[end] != 10u8 {
+            end += 1u64
+        }
+        if !trimmed[start..end].trim().is_empty() {
+            return true
+        }
+        start = end + 1u64
+    }
+    false
+}
+
+priv fn classify_armored(kind: EntryKind, clip: sigil_core.launcher.Clip) -> bool {
+    if kind != .Text && kind != .Url {
+        return false
+    }
+    if clip.text is .Some(t) {
+        if !t.is_empty() {
+            return is_armored(t)
+        }
+    }
+    if clip.url is .Some(u) {
+        if !u.is_empty() {
+            return is_armored(u)
+        }
+    }
+    false
+}
+
+// Only the saved index is compact. Incognito keeps its full clip.
+pub fn Entry.compact(move e: Entry) -> Entry {
+    e.deferred = e.clip.html.is_some()
+    e.clip.html = .None
+    if e.clip.text is .Some(t) {
+        if t.len() > PREVIEW_LIMIT {
+            // Skip Unicode whitespace without allocating a scalar
+            // vector for the entire (potentially 1 MiB) capture.
+            let start: u64 = 0
+            while start < t.len() {
+                let d = std.text.decode_char(t, start)
+                if !std.text.is_whitespace(d.c) {
+                    break
+                }
+                start += d.len
+            }
+            let end = t.floor_char_boundary(start + PREVIEW_LIMIT)
+            e.clip.text = .Some(t[start..end].clone())
+            e.text_truncated = true
+            e.deferred = true
+        }
+    }
+    e
+}
+/// Normalize one change into a full entry, or `.None` when the Rust
+/// gate rejects it (concealed, ignored source, text/image over the
+/// caps, empty, or codec failure). Oversized HTML is dropped and
+/// custom payloads cleared (lib.rs). Hash/decode run through the
+/// CaptureCodec service; any failure fails closed. The clip keeps
+/// its full text and html -- see Entry.compact.
+pub fn capture(
+    move clip: sigil_core.launcher.Clip,
+    settings: Settings,
+    now: i64,
+) -> Option<Entry> needs { CaptureCodec } {
+    if clip.concealed {
+        return .None
+    }
+    if Settings.ignores_app(settings, clip.source_app) {
+        return .None
+    }
+    if clip.text is .Some(t) {
+        if t.len() > TEXT_LIMIT {
+            return .None
+        }
+    }
+    if clip.image_png is .Some(b) {
+        if b.len() > IMAGE_LIMIT {
+            return .None
+        }
+    }
+    if clip.html is .Some(h) {
+        if h.len() > TEXT_LIMIT {
+            clip.html = .None
+        }
+    }
+    clip.custom = []
+
+    let kind: EntryKind = .Text
+    let hash = ""
+    let thumbnail: Option<Vec<u8>> = .None
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    if clip.image_png is .Some(png) {
+        match CaptureCodec.decode_png(png) {
+            .Some(info) => {
+                let ImageInfo { hash: ih, width: iw, height: ih2, thumbnail_png } = move info
+                kind = .Image
+                hash = ih
+                width = .Some(iw)
+                height = .Some(ih2)
+                thumbnail = .Some(thumbnail_png)
+            }
+            .None => return .None
+        }
+    } else if !clip.files.is_empty() {
+        kind = .Files
+        let preimage: std.bytes.Bytes = std.bytes.Bytes.new()
+        preimage.push_byte(0xffu8)
+        preimage.push_str("files\0")
+        for f in clip.files.view_of() {
+            preimage.push_str(f)
+            preimage.push_byte(0u8)
+        }
+        hash = match CaptureCodec.hash(preimage.view_of()) {
+            .Some(h) => h
+            .None => return .None
+        }
+    } else if clip.url is .Some(url) {
+        if !url.is_empty() {
+            kind = .Url
+            let preimage: std.bytes.Bytes = std.bytes.Bytes.new()
+            preimage.push_byte(0xffu8)
+            preimage.push_str("url\0")
+            preimage.push_str(url)
+            hash = match CaptureCodec.hash(preimage.view_of()) {
+                .Some(h) => h
+                .None => return .None
+            }
+        }
+    }
+    if kind == .Text {
+        match clip.text {
+            .Some(t) => {
+                if t.is_empty() {
+                    return .None
+                }
+                hash = match CaptureCodec.hash(std.bytes.of_str(t)) {
+                    .Some(h) => h
+                    .None => return .None
+                }
+            }
+            .None => return .None
+        }
+    }
+
+    let armored = classify_armored(kind, clip)
+    let search = search_text(clip)
+    let text_len = match clip.text {
+        .Some(t) => t.len()
+        .None => 0u64
+    }
+    let image_size = match clip.image_png {
+        .Some(b) => b.len()
+        .None => 0u64
+    }
+    .Some(Entry {
+        id: ""
+        hash: hash
+        kind: kind
+        clip: clip
+        deferred: false
+        text_len: text_len
+        text_truncated: false
+        armored: armored
+        search: search
+        path: .None
+        thumbnail_path: .None
+        thumbnail: thumbnail
+        image_size: image_size
+        width: width
+        height: height
+        used: now
+    })
+}

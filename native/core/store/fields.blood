@@ -1,0 +1,139 @@
+namespace sigil_store
+
+// Pure mapping between sigil_core settings values and stock toml.Value, plus
+// comment-preserving application of one validated, non-secret setting to
+// original TOML text via the stock toml CST editor. No TOML is parsed here
+// by hand: path quoting, string encoding, and the edit itself are toml's.
+
+/// The exact toml.Value for a setting value: Integer stays Int, Float stays
+/// Float (1.0 is never an Int), Bool stays Bool, and a string list becomes
+/// an array of Str in order.
+pub fn to_toml_value(move value: sigil_core.settings.SettingValue) -> toml.Value {
+    match value {
+        .String(s) => .Str(s)
+        .Integer(n) => .Int(n)
+        .Float(x) => .Float(x)
+        .Bool(b) => .Bool(b)
+        .List(items) => {
+            let out: Vec<toml.Value> = []
+            for item in items {
+                out.push(.Str(item.clone()))
+            }
+            .Array(out)
+        }
+    }
+}
+
+/// The setting value for a toml.Value, or None for anything a setting cannot
+/// hold: a table, a date-time, or an array with a non-string element. Int
+/// and Float stay distinct, so 1 parses back as Integer and 1.0 as Float.
+pub fn from_toml_value(move value: toml.Value) -> Option<sigil_core.settings.SettingValue> {
+    match value {
+        .Str(s) => .Some(.String(s))
+        .Int(n) => .Some(.Integer(n))
+        .Float(x) => .Some(.Float(x))
+        .Bool(b) => .Some(.Bool(b))
+        .Array(items) => {
+            let out: Vec<str> = []
+            for item in items {
+                match move item.clone() {
+                    .Str(s) => out.push(s)
+                    _ => return .None
+                }
+            }
+            .Some(.List(out))
+        }
+        _ => .None
+    }
+}
+
+// The TOML literal for a toml.Value built by to_toml_value. Strings and
+// string lists go through toml.format_toml_string (basic-string escapes);
+// floats go through toml.encode_json, whose shortest round-trip decimal
+// keeps 1.0 and -0.0 floating-point and exponent forms valid TOML floats.
+priv fn raw_value(value: toml.Value) -> Result<str, str> {
+    match value {
+        .Str(s) => .Ok(toml.format_toml_string(s))
+        .Int(n) => .Ok("$n")
+        .Float(x) => {
+            if x.is_finite() {
+                .Ok(toml.encode_json(.Float(x), false))
+            } else {
+                .Err("Expected a finite number")
+            }
+        }
+        .Bool(b) => .Ok(if b { "true" } else { "false" })
+        .Array(items) => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0u64 {
+                    out.push(", ")
+                }
+                match items[i].clone() {
+                    .Str(s) => out.push(toml.format_toml_string(s))
+                    _ => return .Err("Wrong value type for this setting")
+                }
+            }
+            out.push("]")
+            .Ok(out)
+        }
+        _ => .Err("Wrong value type for this setting")
+    }
+}
+
+// The dotted edit path for section components plus the key, every segment
+// quoted as one literal key by stock toml quoting: a component or key
+// containing a dot (or anything non-bare) stays a single key.
+priv fn dotted_path(section: [str], key: str) -> Result<str, str> {
+    let parts: Vec<str> = []
+    for i in 0..section.len() {
+        parts.push(section[i].clone())
+    }
+    parts.push(key.clone())
+    let out = std.bytes.Bytes.new()
+    toml.write_toml_key_path(mut out, parts)
+    match try out.to_str() {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err("Invalid TOML or cannot apply setting")
+    }
+}
+
+priv fn is_secret(schema: sigil_core.settings.SettingsSchema, key: str) -> bool {
+    for field in schema.fields {
+        if field.key == key {
+            match field.kind {
+                .Secret { .. } => return true
+                _ => return false
+            }
+        }
+    }
+    false
+}
+
+/// Apply one setting to original TOML text and return the edited text:
+/// validate first (its error, which never echoes the value), then refuse a
+/// Secret field before any TOML value is constructed, then set the key at
+/// the section path with the stock CST editor so comments, key quoting, and
+/// untouched entries survive byte-for-byte. An empty section applies at the
+/// root. Removals and repair of invalid sections are the caller's policy.
+pub fn apply_setting(text: str, section: [str], schema: sigil_core.settings.SettingsSchema, key: str, value: sigil_core.settings.SettingValue, check: (str, str) -> Result<(), str>) -> Result<str, str> {
+    match sigil_core.settings.validate(schema, key, value, check) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    if is_secret(schema, key) {
+        return .Err("Secrets are not written to config.toml")
+    }
+    let raw: str = match raw_value(to_toml_value(value.clone())) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let path: str = match dotted_path(section, key) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    match try toml.set_value(text, path, raw) {
+        .Ok(edited) => .Ok(edited)
+        .Err(_) => .Err("Invalid TOML or cannot apply setting")
+    }
+}

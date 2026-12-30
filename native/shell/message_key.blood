@@ -1,0 +1,287 @@
+namespace sigil
+
+// SSH key acquisition for age messages (the shell host seam): path
+// rules, bounded single-descriptor loading and the passphrase record
+// mirror message/src/crypto.rs exactly. Crypto itself stays in
+// sigil_message; digesting stays in sigil_host.DigestNative. No
+// settings, network or UI here, and the stored passphrase is reached
+// only through the replaceable StoredPassphrase service below (the
+// ordinary CredentialAccount/Vault seam is deliberately not widened:
+// the SSH account exists only in the keychain allowlist).
+
+/// Where a matching stored passphrase record comes from: one record
+/// text (`hexsha256 + "\n" + passphrase`), redacted, never returned
+/// to callers of this module's decrypt entry point.
+pub service StoredPassphrase {
+    fn get() -> Option<std.Redacted<str>>;
+}
+
+/// Production source: the `devtools.ssh_passphrase` keychain account
+/// (macOS only per design), via the fakeable host keychain store.
+/// Missing, denied or malformed values all read as absent, which the
+/// decrypt flow turns into `PassphraseRequired` (ask again).
+pub layer StoredPassphrase.Keychain: StoredPassphrase needs { sigil_host.KeychainStore } {
+    fn get() -> Option<std.Redacted<str>> {
+        match sigil_host.KeychainStore.get(std.bytes.of_str("devtools.ssh_passphrase")) {
+            .Ok(.Some(bytes)) => {
+                let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes.view_of())
+                bytes.zeroize()
+                match move text {
+                    .Ok(t) => .Some(std.Redacted.new(t))
+                    .Err(_) => .None
+                }
+            }
+            _ => .None
+        }
+    }
+}
+
+priv struct LoadedKey {
+    pub bytes: Vec<u8>
+    pub hex: str
+}
+
+priv fn key_failed(move message: str) -> sigil_message.Error {
+    .Failed(message)
+}
+
+// Key paths resolve against the session home (session_home(): the
+// marked fixture home in dev builds, the real HOME in release).
+// Dev keeps the original synthetic boundary exactly: `~//` refuses,
+// the cleaned target must be inside the home (within_dir), and
+// every existing component below home is lstat-checked (symlinks
+// and non-directory parents refused). Release instead mirrors
+// Rune's expand_tilde + read_key_bytes: a `~//` rest is absolute
+// (as Rust's Path::join does), absolute paths are accepted
+// anywhere, and symlinks are followed at load time with the
+// descriptor checks in load_key as the execution-time fence.
+// Relative paths never resolve in either build, and without a
+// session home every path refuses.
+priv fn resolve_key_path(path: str) -> Result<str, sigil_message.Error> needs { std.sys.Fs, std.sys.Env } {
+    if path.is_empty() {
+        return .Err(key_failed("Choose an SSH key file"))
+    }
+    if path.starts_with("~") && path != "~" && !path.starts_with("~/") {
+        return .Err(key_failed("Paths like ~user aren't supported; use ~/... or a full path"))
+    }
+    if !RELEASE_BUILD && path.starts_with("~//") {
+        return .Err(key_failed("That SSH key path isn't a file"))
+    }
+    let tilde: bool = path == "~" || path.starts_with("~/")
+    let home: str = match session_home() {
+        .Some(home) => home
+        .None => return .Err(key_failed(if tilde { "Couldn't find your home directory to expand that path" } else { "That SSH key path isn't a file" }))
+    }
+    let joined: str = if path == "~" {
+        home.clone()
+    } else if path.starts_with("~/") {
+        let rel: view str = path[2..]
+        let rel_owned: str = rel.to_owned()
+        if rel_owned.starts_with("/") { rel_owned } else { std.path.join(home, rel_owned) }
+    } else if path.starts_with("/") {
+        path.clone()
+    } else {
+        return .Err(key_failed("That SSH key path isn't a file"))
+    }
+    let clean: str = match clean_abs(joined) {
+        .Some(clean) => clean
+        .None => return .Err(key_failed("That SSH key path isn't a file"))
+    }
+    if RELEASE_BUILD {
+        return .Ok(clean)
+    }
+    if !within_dir(home, clean) {
+        return .Err(key_failed("That SSH key path isn't a file"))
+    }
+    let prefixes: Vec<str> = match relative_prefixes(home, clean) {
+        .Some(prefixes) => prefixes
+        .None => return .Err(key_failed("That SSH key path isn't a file"))
+    }
+    let count: u64 = prefixes.len()
+    for i in 0..count {
+        match try std.sys.Fs.lstat(prefixes[i]) {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    return .Err(key_failed("That SSH key path isn't a file"))
+                }
+                if i + 1u64 < count && st.kind != std.sys.FileKind.Dir {
+                    return .Err(key_failed("That SSH key path isn't a file"))
+                }
+            }
+            .Err(_) => return .Ok(clean)
+        }
+    }
+    .Ok(clean)
+}
+
+priv fn read_failed(kind: std.sys.IoKind) -> sigil_message.Error {
+    if kind == std.sys.IoKind.NotFound {
+        key_failed("SSH key file not found; check the path and try again")
+    } else {
+        key_failed("Couldn't read the SSH key file; check the path and try again")
+    }
+}
+
+// Resolve release symlinks before opening. Refuse special files even
+// as link targets, then check the opened descriptor again in case of
+// replacement. Callers wipe the returned bytes after use.
+priv fn load_key(path: str) -> Result<LoadedKey, sigil_message.Error> needs { std.sys.Fs, std.sys.Env, std.os.Libc, sigil_host.DigestNative } {
+    let resolved = match resolve_key_path(path) {
+        .Ok(value) => value
+        .Err(e) => return .Err(e)
+    }
+    if RELEASE_BUILD {
+        match try std.sys.Fs.resolve(resolved) {
+            .Ok(target) => resolved = target
+            .Err(e) => return .Err(read_failed(e.kind))
+        }
+    }
+    match try std.sys.Fs.lstat(resolved) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File {
+                return .Err(key_failed("That SSH key path isn't a file"))
+            }
+        }
+        .Err(e) => return .Err(read_failed(e.kind))
+    }
+    let fd: std.os.Fd = match try std.sys.Fs.open(resolved, std.sys.OpenHow.ReadNonBlockNoFollow) {
+        .Ok(fd) => fd
+        .Err(e) => return .Err(read_failed(e.kind))
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat: std.sys.Stat = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(stat) => stat
+        .Err(e) => return .Err(read_failed(e.kind))
+    }
+    if stat.kind != std.sys.FileKind.File {
+        return .Err(key_failed("That SSH key path isn't a file"))
+    }
+    if stat.len > sigil_message.MAX_PRIVATE_KEY_BYTES {
+        return .Err(key_failed("That SSH key file is too large"))
+    }
+    // Bounded once at the cap: pushes below the cap never grow
+    // the allocation, so secret bytes are never copied by a realloc.
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(sigil_message.MAX_PRIVATE_KEY_BYTES)
+    loop {
+        let chunk: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+        let count: u64 = match try fd.borrow().read(mut chunk) {
+            .Ok(count) => count
+            .Err(_) => {
+                bytes.zeroize()
+                chunk.zeroize()
+                return .Err(key_failed("Couldn't read the SSH key file; check the path and try again"))
+            }
+        }
+        if count == 0u64 {
+            break
+        }
+        if bytes.len() + count > sigil_message.MAX_PRIVATE_KEY_BYTES {
+            bytes.zeroize()
+            chunk.zeroize()
+            return .Err(key_failed("That SSH key file is too large"))
+        }
+        for i in 0..count {
+            bytes.push(chunk[i])
+        }
+        chunk.zeroize()
+    }
+    // Digest over the exact bytes read (never a second read of the
+    // file, which could bind a changed key).
+    let digest: Vec<u8> = match sigil_host.sha256_bytes(bytes) {
+        .Some(digest) => digest
+        .None => {
+            bytes.zeroize()
+            return .Err(key_failed("Couldn't read the SSH key file; check the path and try again"))
+        }
+    }
+    let hex: str = std.enc.hex_str(digest)
+    .Ok(LoadedKey { bytes: bytes, hex: hex })
+}
+
+/// For an explicit Settings save only: verify `passphrase` unlocks
+/// the encrypted key at `path`, then return the opaque record
+/// `hexsha256(exact key bytes) + "\n" + passphrase` (passphrase
+/// untrimmed, exactly as typed) for the caller to store in the
+/// keychain. The record itself is redacted; no key material is in it.
+pub fn passphrase_record(path: str, passphrase: std.Redacted<str>) -> Result<std.Redacted<str>, sigil_message.Error> needs { std.sys.Fs, std.sys.Env, std.os.Libc, sigil_host.DigestNative, sigil_message.Age } {
+    let loaded = match load_key(path) {
+        .Ok(loaded) => loaded
+        .Err(e) => return .Err(e)
+    }
+    let LoadedKey { bytes, hex } = loaded
+    let verified = sigil_message.verify_passphrase(bytes, passphrase)
+    bytes.zeroize()
+    match verified {
+        .Ok(_) => {
+            let record = std.bytes.Bytes.new()
+            record.push_str(hex)
+            record.push_byte(10u8)
+            record.push_str(std.Redacted.expose(passphrase))
+            match try std.bytes.Bytes.into_str(move record) {
+                .Ok(text) => .Ok(std.Redacted.new(text))
+                .Err(_) => .Err(key_failed("That passphrase doesn't unlock this SSH key"))
+            }
+        }
+        .Err(.WrongPassphrase) => .Err(key_failed("That passphrase doesn't unlock this SSH key"))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn decrypt_stored(armor: str, key_bytes: [u8], hex: str) -> Result<str, sigil_message.Error> needs { sigil_message.Age, StoredPassphrase } {
+    let .Some(record) = StoredPassphrase.get() else { return .Err(.PassphraseRequired) }
+    let raw = std.Redacted.into_inner(move record)
+    // Only the first newline delimits the digest. Keep the passphrase
+    // intact, including any further CRs and newlines, and wipe both owners.
+    let offset = if raw.starts_with("${hex}\n") { hex.len() + 1u64 }
+        else if raw.starts_with("${hex}\r\n") { hex.len() + 2u64 }
+        else {
+            std.text.zeroize(mut raw)
+            return .Err(.PassphraseRequired)
+        }
+    let suffix: str = raw[offset..raw.len()].clone()
+    let pass: Option<std.Redacted<str>> = .Some(std.Redacted.new(move suffix))
+    std.text.zeroize(mut raw)
+    let result = sigil_message.decrypt(armor, key_bytes, pass)
+    wipe_credential(move pass)
+    match move result {
+        .Err(.WrongPassphrase) => .Err(.PassphraseRequired)
+        other => other
+    }
+}
+
+priv fn decrypt_loaded(armor: str, key_bytes: [u8], hex: str, passphrase: Option<std.Redacted<str>>) -> Result<str, sigil_message.Error> needs { sigil_message.Age, StoredPassphrase } {
+    if passphrase.is_some() {
+        return sigil_message.decrypt(armor, key_bytes, passphrase)
+    }
+    let attempted = sigil_message.decrypt(armor, key_bytes, .None)
+    if attempted.is_ok() {
+        return attempted
+    }
+    match move attempted {
+        .Err(.PassphraseRequired) => decrypt_stored(armor, key_bytes, hex)
+        .Err(e) => .Err(e.clone())
+        .Ok(_) => .Err(key_failed("Couldn't decrypt that text; it may be corrupted"))
+    }
+}
+
+/// Explicit decrypt of `armor` using the key at `key_path`. The
+/// armor header is preflighted before the key file is touched. A
+/// typed `passphrase` (even empty) is used directly and the stored
+/// record is never consulted; absent, only a record whose digest
+/// line matches this exact key file is tried, and a missing, stale
+/// or wrong stored passphrase becomes `PassphraseRequired`. The
+/// record and passphrase never leave this function.
+pub fn decrypt_message(armor: str, key_path: str, passphrase: Option<std.Redacted<str>>) -> Result<str, sigil_message.Error> needs { std.sys.Fs, std.sys.Env, std.os.Libc, sigil_host.DigestNative, sigil_message.Age, StoredPassphrase } {
+    match sigil_message.preflight(armor) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let loaded = match load_key(key_path) {
+        .Ok(loaded) => loaded
+        .Err(e) => return .Err(e)
+    }
+    let LoadedKey { bytes, hex } = loaded
+    let result = decrypt_loaded(armor, bytes, hex, passphrase)
+    bytes.zeroize()
+    result
+}

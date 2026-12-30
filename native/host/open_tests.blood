@@ -1,0 +1,328 @@
+namespace sigil_host
+
+// A Process layer that records the command open_app built, so tests assert
+// the observable program and argv instead of trusting a mock's success.
+// any argv containing "/bad/" exits 1 and any containing "iofail" fails to spawn.
+
+priv struct Recorded {
+    pub program: str
+    pub args: Vec<str>
+}
+
+priv layer CapturingProcess(move box: std.sync.Shared<std.sync.Mutex<Recorded>>): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let bad: bool = false
+        let iofail: bool = false
+        for entry in cmd.args.view_of() {
+            if entry.contains("/bad/") {
+                bad = true
+            }
+            if entry.contains("iofail") {
+                iofail = true
+            }
+        }
+        std.sync.Shared.with_mutex<Recorded, ()>(box, |mut r: Recorded| {
+            r.program = cmd.program.clone()
+            r.args = cmd.args.clone()
+        })
+        if iofail {
+            fail std.sys.io(std.sys.IoKind.NotFound, cmd.program)
+        }
+        let code: u8 = if bad { 1 } else { 0 }
+        std.sys.Output { status: std.sys.Exit.Code { code }, stdout: "", stderr: "" }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 {
+        1
+    }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() {
+        ()
+    }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+priv fn record_box() -> std.sync.Shared<std.sync.Mutex<Recorded>> {
+    std.sync.Shared.new_mutex<Recorded>(Recorded { program: "", args: [] })
+}
+
+priv fn snapshot(box: std.sync.Shared<std.sync.Mutex<Recorded>>) -> (str, Vec<str>) {
+    std.sync.Shared.with_mutex<Recorded, (str, Vec<str>)>(box, |mut r: Recorded| (r.program.clone(), r.args.clone()))
+}
+
+test "open_app runs /usr/bin/open with the path as its only argv" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert open_app("/Applications/Foo Bar.app")
+        let (program, args) = snapshot(box)
+        assert program == "/usr/bin/open"
+        assert args == ["/Applications/Foo Bar.app"]
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "open_app passes shell metacharacters through as one argv entry" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert open_app("/tmp/Foo'; rm -rf ~.app")
+        let (program, args) = snapshot(box)
+        assert program == "/usr/bin/open"
+        assert args == ["/tmp/Foo'; rm -rf ~.app"]
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "open_app reports a nonzero exit and a spawn failure as false" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert open_app("/bad/Bad.app") == false
+        assert open_app("/bad/iofail.app") == false
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "open_app refuses an empty path without running anything" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert open_app("") == false
+        let (program, args) = snapshot(box)
+        assert program == ""
+        assert args.len() == 0
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "reveal_path runs /usr/bin/open -R -- with the path as its last argv" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert reveal_path("/Applications/Foo Bar.app")
+        let (program, args) = snapshot(box)
+        assert program == "/usr/bin/open"
+        assert args == ["-R", "--", "/Applications/Foo Bar.app"]
+        assert reveal_path("/tmp/Foo'; rm -rf ~.app")
+        let (program2, args2) = snapshot(box)
+        assert program2 == "/usr/bin/open"
+        assert args2 == ["-R", "--", "/tmp/Foo'; rm -rf ~.app"]
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "reveal_path reports a nonzero exit and a spawn failure as false" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert reveal_path("/bad/Bad.app") == false
+        let (program, args) = snapshot(box)
+        assert program == "/usr/bin/open"
+        assert args == ["-R", "--", "/bad/Bad.app"]
+        assert reveal_path("/bad/iofail.app") == false
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "reveal_path refuses empty and option-leading paths without running anything" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert reveal_path("") == false
+        assert reveal_path("--help") == false
+        assert reveal_path("-R") == false
+        let (program, args) = snapshot(box)
+        assert program == ""
+        assert args.len() == 0
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "open_url runs /usr/bin/open with -- and the unmodified url as its only argv" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert open_url("https://example.com/a?x=1&y=2")
+        let (program, args) = snapshot(box)
+        assert program == "/usr/bin/open"
+        assert args == ["--", "https://example.com/a?x=1&y=2"]
+        assert open_url("spotify:track:123")
+        let (_program2, args2) = snapshot(box)
+        assert args2 == ["--", "spotify:track:123"]
+        assert open_url("vscode://file/home/user/x.ts")
+        let (_program3, args3) = snapshot(box)
+        assert args3 == ["--", "vscode://file/home/user/x.ts"]
+        assert open_url("mailto:someone@example.com")
+        let (_program4, args4) = snapshot(box)
+        assert args4 == ["--", "mailto:someone@example.com"]
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "open_url passes query metacharacters through as one argv entry" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert open_url("https://example.com/'; rm -rf ~?a=1&b=$(whoami)")
+        let (program, args) = snapshot(box)
+        assert program == "/usr/bin/open"
+        assert args == ["--", "https://example.com/'; rm -rf ~?a=1&b=$(whoami)"]
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "open_url refuses empty option-leading schemeless and NUL urls without running" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert open_url("") == false
+        assert open_url("-https://example.com") == false
+        assert open_url("--open") == false
+        assert open_url("example.com/no-scheme") == false
+        assert open_url("/just/a/path") == false
+        assert open_url(":no-scheme") == false
+        assert open_url("https:") == false
+        assert open_url("ht\0tp://example.com") == false
+        assert open_url("https://example.com/\0") == false
+        let (program, args) = snapshot(box)
+        assert program == ""
+        assert args.len() == 0
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "open_url reports a nonzero exit and a spawn failure as false" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert open_url("https://example.com/bad/Bad.app") == false
+        assert open_url("https://iofail.example/") == false
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "open_app and reveal_path refuse option-leading and NUL targets without running" {
+    let box = record_box()
+    let layer_box = box.share()
+    provide { CapturingProcess(move layer_box) } {
+        assert open_app("-Some.app") == false
+        assert open_app("/tmp/a\0b.app") == false
+        assert reveal_path("/tmp/a\0b.app") == false
+        let (program, args) = snapshot(box)
+        assert program == ""
+        assert args.len() == 0
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+// MeetingOpener proofs over a synthetic layer only. The extern
+// MeetingOpenerNative service is never provided here and
+// MeetingOpener.Live is never installed, so no test reaches a
+// real NSWorkspace, desktop, or network call: the URL gate is
+// checked directly as a pure function, and the service shape is
+// checked through a recording fake. The Blood-to-C ABI and the
+// NSWorkspace call itself are proven by the disposable stub
+// harness sibling (Foundation-only NSWorkspace stub), never by
+// opening a real meeting link from a test.
+
+@derive(Eq)
+priv struct MeetingSeen {
+    pub calls: u64 = 0
+    pub urls: Vec<str> = []
+    pub result: bool = true
+}
+
+priv layer FakeMeetingOpener(move box: std.sync.Shared<std.sync.Mutex<MeetingSeen>>): MeetingOpener {
+    fn open(url: str) -> bool {
+        std.sync.Shared.with_mutex<MeetingSeen, bool>(box, |mut s: MeetingSeen| {
+            s.calls += 1u64
+            s.urls.push(url.clone())
+            s.result
+        })
+    }
+}
+
+priv fn meeting_box() -> std.sync.Shared<std.sync.Mutex<MeetingSeen>> {
+    std.sync.Shared.new_mutex<MeetingSeen>(MeetingSeen { calls: 0 })
+}
+
+priv fn meeting_snapshot(box: std.sync.Shared<std.sync.Mutex<MeetingSeen>>) -> MeetingSeen {
+    std.sync.Shared.with_mutex<MeetingSeen, MeetingSeen>(box, |mut s: MeetingSeen| s.clone())
+}
+
+priv fn meeting_repeated(n: u64) -> str {
+    let s: str = ""
+    for i in 0..n {
+        s.push("a")
+    }
+    s
+}
+
+test "meeting_url_ok accepts absolute https meeting urls" {
+    assert meeting_url_ok("https://zoom.us/j/123456789?pwd=abc%2Fdef")
+    assert meeting_url_ok("https://meet.google.com/abc-defg-hij")
+    assert meeting_url_ok("https://teams.microsoft.com/l/meetup-join/19%3ameeting%5fabc")
+    assert meeting_url_ok("https://app.slack.com/huddle/T1/C1#frag")
+    assert meeting_url_ok("HTTPS://zoom.us/my/team%20room")
+    assert meeting_url_ok("https://zoom.us/j/1?x=${meeting_repeated(MEETING_URL_MAX_BYTES - 22u64)}")
+}
+
+test "meeting_url_ok rejects non-https userinfo schemeless and hostless urls" {
+    assert !meeting_url_ok("")
+    assert !meeting_url_ok("http://zoom.us/j/1")
+    assert !meeting_url_ok("ftp://zoom.us/j/1")
+    assert !meeting_url_ok("mailto:someone@example.com")
+    assert !meeting_url_ok("https://user@zoom.us/j/1")
+    assert !meeting_url_ok("https://user:pass@zoom.us/j/1")
+    assert !meeting_url_ok("//zoom.us/j/1")
+    assert !meeting_url_ok("zoom.us/j/1")
+    assert !meeting_url_ok("https://")
+    assert !meeting_url_ok("https:///j/1")
+    assert !meeting_url_ok("https:j/1")
+}
+
+test "meeting_url_ok rejects NUL control space backslash and oversize urls" {
+    assert !meeting_url_ok("https://zoom.us/j/\0")
+    assert !meeting_url_ok("https://zoom.us/j/1\n")
+    assert !meeting_url_ok("https://zoom.us/j 1")
+    assert !meeting_url_ok("https://zoom.us\\j\\1")
+    assert !meeting_url_ok("https://zoom.us/j/1?${meeting_repeated(MEETING_URL_MAX_BYTES - 20u64 + 1u64)}")
+}
+
+test "MeetingOpener reports only the bare bool from its layer" {
+    let box = meeting_box()
+    let layer_box = box.share()
+    provide { FakeMeetingOpener(move layer_box) } {
+        assert MeetingOpener.open("https://zoom.us/j/1?pwd=x")
+        let s: MeetingSeen = meeting_snapshot(box)
+        assert s.calls == 1u64
+        assert s.urls == ["https://zoom.us/j/1?pwd=x"]
+    }
+    std.sync.Shared.release_mutex(move box)
+    let box2 = meeting_box()
+    let layer_box2 = box2.share()
+    provide { FakeMeetingOpener(move layer_box2) } {
+        std.sync.Shared.with_mutex<MeetingSeen, ()>(box2, |mut s: MeetingSeen| {
+            s.result = false
+        })
+        assert MeetingOpener.open("https://zoom.us/j/1") == false
+        let s2: MeetingSeen = meeting_snapshot(box2)
+        assert s2.calls == 1u64
+    }
+    std.sync.Shared.release_mutex(move box2)
+}

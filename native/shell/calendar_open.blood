@@ -1,0 +1,98 @@
+namespace sigil
+
+// Meeting opening by opaque keys only; the URL crosses solely
+// into the meeting-only opener. Runner hides on root success
+// and re-evaluates reminders around reminder actions.
+
+priv const CALENDAR_OPEN_FAILURE: str = "Couldn't open meeting"
+
+priv fn calendar_open_fail(mut s: Panel) {
+    feedback(mut s, CALENDAR_OPEN_FAILURE, false, std.perf.now_ns())
+}
+
+priv fn calendar_installed(s: Panel) -> bool {
+    match s.calendar.host() {
+        .Some(host) => sigil_core.launcher.Host.plugin(host) == sigil_calendar.ID,
+        .None => false
+    }
+}
+
+// Exact latest occurrence + eligible destination; access already rechecked.
+priv fn calendar_resolve_dest(s: Panel, occurrence_key: str, destination_key: str, now: i64) -> Option<(str, sigil_calendar.MeetingIdentity, i64)> {
+    let meetings: [sigil_calendar.Meeting] = s.calendar.meetings_view()
+    for i in 0..meetings.len() {
+        if meetings[i].key == occurrence_key {
+            match meetings[i].destination(destination_key, now) {
+                .Some(url) => return .Some((url, meetings[i].identity(), meetings[i].start)),
+                .None => return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn calendar_try_open_root(mut s: Panel, a: sigil_core.launcher.Activation, now: i64) -> bool needs { sigil_host.Calendar, sigil_host.MeetingOpener } {
+    if !s.launcher.visible() || !s.frames.is_empty() || a.origin.is_some() || a.frame != 0u64 || !s.launcher.is_current() || s.streamer {
+        return false
+    }
+    if a.hit.item.id.plugin != sigil_calendar.ID || a.action_index >= a.hit.item.actions.len() {
+        return false
+    }
+    let payload: str = match a.run() {
+        .Plugin(payload) => payload,
+        .Effect(_) => return false
+    }
+    if !calendar_installed(s) {
+        return false
+    }
+    if !s.calendar.recheck_access() {
+        project_calendar(mut s)
+        return false
+    }
+    let .Some((url, identity, start)) = calendar_resolve_dest(s, a.hit.item.id.key, payload, now) else {
+        return false
+    }
+    let token: u64 = s.reminders.track_join(move identity, start)
+    let opened: bool = sigil_host.MeetingOpener.open(url)
+    let _finished: bool = s.reminders.finish_join(token, opened)
+    opened
+}
+
+priv fn calendar_open_root(mut s: Panel, a: sigil_core.launcher.Activation, now: i64) -> bool needs { sigil_host.Calendar, sigil_host.MeetingOpener } {
+    if calendar_try_open_root(mut s, a, now) {
+        hide_panel(mut s)
+        return true
+    }
+    calendar_open_fail(mut s)
+    false
+}
+
+priv fn calendar_reminder_action(mut s: Panel, move action: ReminderAction, now: i64) -> bool needs { sigil_host.Calendar, sigil_host.MeetingOpener } {
+    if s.launcher.visible() || s.streamer || !calendar_installed(s) {
+        return false
+    }
+    if !s.calendar.recheck_access() {
+        project_calendar(mut s)
+        return false
+    }
+    match move action {
+        .Page { key, target } => s.reminders.set_page(key, target),
+        .Dismiss(key) => s.reminders.dismiss(key),
+        .Join { key, choice } => {
+            let .Some(token) = s.reminders.begin_join(key, choice) else {
+                return false
+            }
+            match calendar_resolve_dest(s, key, choice, now) {
+                .Some((url, _identity, _start)) => {
+                    let opened: bool = sigil_host.MeetingOpener.open(url)
+                    let _finished: bool = s.reminders.finish_join(token, opened)
+                    opened
+                }
+                .None => {
+                    let _finished: bool = s.reminders.finish_join(token, false)
+                    false
+                }
+            }
+        }
+    }
+}

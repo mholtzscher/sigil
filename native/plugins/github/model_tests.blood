@@ -1,0 +1,119 @@
+namespace sigil_github
+
+// Synthetic Rust-shaped v1 catalog.json (owner/repo names are invented).
+priv fn rust_json() -> str {
+    """
+    {"version":1,"login":"octocat","fetched_at":1700000000,"repos":[{"name_with_owner":"acme/widgets","url":"https://github.com/acme/widgets","description":"Widgets","private":true,"fork":false,"pushed_at":"2024-01-02T03:04:05Z"},{"name_with_owner":"acme/forked","url":"https://github.com/acme/forked","description":null,"private":false,"fork":true,"pushed_at":null}],"prs":{"review_requested":[{"repo":"acme/widgets","number":42,"title":"Fix widget","url":"https://github.com/acme/widgets/pull/42","branch":"fix-widget","draft":false,"checks":"Passing","review":"Approved","updated_at":"2024-01-02T03:04:05Z"}],"mine":[{"repo":"acme/widgets","number":7,"title":"Draft idea","url":"https://github.com/acme/widgets/pull/7","branch":"idea","draft":true,"checks":"Pending","review":"None","updated_at":"2024-01-01T00:00:00Z"}],"assigned":[]}}
+    """
+}
+
+priv fn sample_snapshot() -> Snapshot {
+    let repo: Repo = Repo {
+        name_with_owner: "acme/widgets"
+        url: "https://github.com/acme/widgets"
+        description: .Some("Widgets")
+        private: true
+        fork: false
+        pushed_at: .Some("2024-01-02T03:04:05Z")
+    }
+    let bare: Repo = Repo {
+        name_with_owner: "acme/forked"
+        url: "https://github.com/acme/forked"
+        description: .None
+        private: false
+        fork: true
+        pushed_at: .None
+    }
+    let asked: Pr = Pr {
+        repo: "acme/widgets"
+        number: 42u64
+        title: "Fix widget"
+        url: "https://github.com/acme/widgets/pull/42"
+        branch: "fix-widget"
+        draft: false
+        checks: .Passing
+        review: .Approved
+        updated_at: "2024-01-02T03:04:05Z"
+    }
+    let mine: Pr = Pr {
+        repo: "acme/widgets"
+        number: 7u64
+        title: "Draft idea"
+        url: "https://github.com/acme/widgets/pull/7"
+        branch: "idea"
+        draft: true
+        checks: .Pending
+        review: .None
+        updated_at: "2024-01-01T00:00:00Z"
+    }
+    let repos: Vec<Repo> = [repo, bare]
+    let prs: PrGroups = PrGroups { review_requested: [asked], mine: [mine], assigned: [] }
+    Snapshot { version: 1u32, login: "octocat", fetched_at: 1700000000u64, repos: repos, prs: prs }
+}
+
+test "decode_snapshot reads the Rust v1 wire shape exactly" {
+    let .Some(s) = decode_snapshot(rust_json()) else { assert false }
+    assert s == sample_snapshot()
+    assert s.repos[0u64].description == .Some("Widgets")
+    assert s.repos[1u64].description == .None
+    assert s.repos[1u64].private == false
+    assert s.repos[1u64].fork == true
+    assert s.prs.mine[0u64].review == .None
+    assert s.prs.assigned.len() == 0u64
+}
+
+test "encode_snapshot writes Rust-compatible names, nulls, and enum strings" {
+    let text: str = encode_snapshot(sample_snapshot())
+    assert text.contains("\"name_with_owner\":\"acme/widgets\"")
+    assert text.contains("\"description\":null")
+    assert text.contains("\"pushed_at\":null")
+    assert text.contains("\"checks\":\"Passing\"")
+    assert text.contains("\"review\":\"Approved\"")
+    assert text.contains("\"checks\":\"Pending\"")
+    assert text.contains("\"review\":\"None\"")
+    assert text.contains("\"version\":1")
+    assert decode_snapshot(text) == .Some(sample_snapshot())
+}
+
+test "decode_snapshot rejects other versions and incomplete or malformed data" {
+    let v2: str = rust_json().replace("\"version\":1", "\"version\":2")
+    assert decode_snapshot(v2) == .None
+    let no_prs: str = rust_json().replace("\"prs\":", "\"pulls\":")
+    assert decode_snapshot(no_prs) == .None
+    let bad_enum: str = rust_json().replace("\"Passing\"", "\"Green\"")
+    assert decode_snapshot(bad_enum) == .None
+    let wrong_type: str = rust_json().replace("\"number\":42", "\"number\":\"42\"")
+    assert decode_snapshot(wrong_type) == .None
+    assert decode_snapshot("") == .None
+    assert decode_snapshot("{}") == .None
+    assert decode_snapshot("not json") == .None
+}
+
+test "error messages match the Rust display strings" {
+    assert Error.Unauthorized.message() == "GitHub rejected the token"
+    assert Error.OrgUnavailable("acme").message() == "Can't read organization acme"
+    assert Error.RateLimited.message() == "GitHub rate limit reached"
+    assert Error.Http(503u64).message() == "GitHub request failed (503)"
+    assert Error.Network.message() == "Can't reach GitHub"
+    assert Error.Decode.message() == "Unexpected response from GitHub"
+}
+
+test "state carries each variant with its Rust payload" {
+    let ready: State = .Ready { snapshot: sample_snapshot(), error: .None }
+    match ready {
+        .NoToken => assert false
+        .Loading => assert false
+        .Failed(_) => assert false
+        .Ready { error, .. } => assert error == .None
+    }
+    let stale: State = .Ready { snapshot: sample_snapshot(), error: .Some(.Network) }
+    match stale {
+        .Ready { error, .. } => assert error == .Some(Error.Network)
+        _ => assert false
+    }
+    let failed: State = .Failed(Error.Http(500u64))
+    match failed {
+        .Failed(e) => assert e.message() == "GitHub request failed (500)"
+        _ => assert false
+    }
+}

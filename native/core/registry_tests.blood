@@ -1,0 +1,262 @@
+namespace sigil_core.launcher
+
+priv fn must_host(r: Result<Option<Host>, RegistryError>) -> Host {
+    match r {
+        .Ok(.Some(h)) => h.clone()
+        .Ok(.None) => {
+            assert false
+            Host { plugin: "", generation: 0 }
+        }
+        .Err(_) => {
+            assert false
+            Host { plugin: "", generation: 0 }
+        }
+    }
+}
+
+priv fn emoji_manifest() -> Manifest {
+    let m = Manifest.new("emoji", "Emoji")
+    m.add_command(Command.view("picker", "Emoji Picker"))
+    m.add_subscription(.PanelShown)
+    m
+}
+
+priv fn own_item(plugin: str, key: str, title: str) -> Item {
+    Item.new_with(
+        ItemRef.new(plugin, key),
+        title,
+        Action.new("Open", .Plugin(key.clone())),
+    )
+}
+
+priv fn snapshot_ids(r: Registry) -> Vec<ItemRef> {
+    let ids: Vec<ItemRef> = []
+    for it in r.snapshot() {
+        ids.push(it.id.clone())
+    }
+    ids
+}
+
+priv fn host_plugins(hosts: Vec<Host>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in hosts {
+        out.push(h.plugin())
+    }
+    out
+}
+
+test "duplicate plugin and duplicate command are rejected intact" {
+    let r = Registry.new()
+    let h = must_host(r.begin_start(emoji_manifest(), true))
+    r.publish(h, [own_item("emoji", "smile", "Smile")])
+    r.ready(h)
+    assert r.begin_start(emoji_manifest(), true) == .Err(.DuplicatePlugin)
+    assert r.is_active(h)
+    assert r.snapshot().len() == 2u64
+    let dup = Manifest.new("dup", "Dup")
+    dup.add_command(Command.view("x", "X"))
+    dup.add_command(Command.view("x", "X Again"))
+    assert r.begin_start(dup, true) == .Err(.DuplicateCommand)
+    assert r.version() == 2u64
+}
+
+test "startup publish is stored but nothing routes until ready" {
+    let r = Registry.new()
+    let h = must_host(r.begin_start(emoji_manifest(), true))
+    assert r.publish(h, [own_item("emoji", "smile", "Smile")])
+    assert r.is_active(h)
+    assert r.is_ready(h) == false
+    assert r.snapshot().len() == 0u64
+    assert r.command_routable(h, "picker") == false
+    assert r.action_routable(h, ItemRef.new("emoji", "smile")) == false
+    assert r.subscribers(.PanelShown).len() == 0u64
+    assert r.accept_suggestions(h, [own_item("emoji", "wink", "Wink")]).len() == 0u64
+    assert r.ready(h)
+    assert snapshot_ids(r) == [
+        ItemRef.new("emoji", "command/picker"),
+        ItemRef.new("emoji", "smile"),
+    ]
+    assert r.command_routable(h, "picker")
+    assert r.action_routable(h, ItemRef.new("emoji", "smile"))
+    assert r.action_routable(h, ItemRef.new("emoji", "command/picker"))
+    assert r.subscribers(.PanelShown) == ["emoji"]
+    assert r.accept_suggestions(h, [own_item("emoji", "wink", "Wink")]).len() == 1u64
+}
+
+test "ready without commands after startup publish bumps version" {
+    let r = Registry.new()
+    let m = Manifest.new("bare", "Bare")
+    let h = must_host(r.begin_start(m, true))
+    r.publish(h, [own_item("bare", "k", "K")])
+    let v = r.version()
+    assert r.snapshot().len() == 0u64
+    assert r.ready(h)
+    assert r.version() == v + 1u64
+    assert r.snapshot().len() == 1u64
+    assert r.snapshot()[0u64].id == ItemRef.new("bare", "k")
+}
+
+test "routing needs the live host of the owning plugin" {
+    let r = Registry.new()
+    let old = must_host(r.begin_start(emoji_manifest(), true))
+    r.ready(old)
+    let newer = must_host(r.replace(emoji_manifest(), true))
+    r.ready(newer)
+    assert r.command_routable(old, "picker") == false
+    assert r.command_routable(newer, "picker")
+    assert r.action_routable(old, ItemRef.new("emoji", "smile")) == false
+    assert r.action_routable(newer, ItemRef.new("emoji", "smile"))
+    assert r.action_routable(newer, ItemRef.new("emoji", "suggested"))
+
+    assert r.action_routable(newer, ItemRef.new("emoji", "command/ghost")) == false
+    assert r.action_routable(newer, ItemRef.new("other", "smile")) == false
+    assert r.command_routable(newer, "ghost") == false
+}
+
+test "same id replacement retires the old host completely" {
+    let r = Registry.new()
+    let old = must_host(r.begin_start(emoji_manifest(), true))
+    r.publish(old, [own_item("emoji", "smile", "Smile")])
+    r.ready(old)
+    let next = Manifest.new("emoji", "Emoji Reloaded")
+    next.add_command(Command.view("search", "Emoji Search"))
+    let newer = must_host(r.replace(next, true))
+    assert r.is_active(old) == false
+    assert r.ready(old) == false
+    assert r.publish(old, [own_item("emoji", "late", "Late")]) == false
+    assert r.snapshot().len() == 0u64
+    assert r.ready(newer)
+    r.publish(newer, [own_item("emoji", "wink", "Wink")])
+    assert snapshot_ids(r) == [
+        ItemRef.new("emoji", "command/search"),
+        ItemRef.new("emoji", "wink"),
+    ]
+    assert r.command_routable(newer, "picker") == false
+    assert r.command_routable(newer, "search")
+}
+
+test "replace of unknown plugin is rejected" {
+    let r = Registry.new()
+    assert r.replace(emoji_manifest(), true) == .Err(.UnknownPlugin)
+    assert r.version() == 0u64
+}
+
+test "dispatch queues for starting drains in order drops on replace" {
+    let r = Registry.new()
+    let alpha_m = Manifest.new("alpha", "Alpha")
+    alpha_m.add_subscription(.PanelShown)
+    let alpha = must_host(r.begin_start(alpha_m, true))
+    let beta_m = Manifest.new("beta", "Beta")
+    beta_m.add_subscription(.PanelShown)
+    beta_m.add_subscription(.Clipboard)
+    let beta = must_host(r.begin_start(beta_m, true))
+    r.ready(beta)
+    let gamma_m = Manifest.new("gamma", "Gamma")
+    gamma_m.add_subscription(.Clipboard)
+    let gamma = must_host(r.begin_start(gamma_m, true))
+    r.ready(gamma)
+    assert host_plugins(r.dispatch(.PanelShown)) == ["beta"]
+    assert host_plugins(r.dispatch(.PanelShown)) == ["beta"]
+    assert host_plugins(r.dispatch(.ClipboardChanged(Clip.text("x")))) == ["beta", "gamma"]
+    assert !r.ready(alpha)
+    assert r.drain(alpha) == [.PanelShown, .PanelShown]
+    assert r.drain(alpha).len() == 0u64
+    assert r.drain(beta).len() == 0u64
+    assert host_plugins(r.dispatch(.PanelShown)) == ["beta"]
+    let alpha2 = must_host(r.replace(alpha_m, true))
+    assert r.drain(alpha).len() == 0u64
+    assert r.drain(alpha2).len() == 0u64
+    r.ready(alpha2)
+    assert host_plugins(r.dispatch(.PanelShown)) == ["alpha", "beta"]
+    assert r.drain(alpha2).len() == 0u64
+}
+
+test "publish and suggestions drop reserved and spoofed items" {
+    let r = Registry.new()
+    let h = must_host(r.begin_start(emoji_manifest(), true))
+    r.ready(h)
+    let items: Vec<Item> = []
+    items.push(own_item("emoji", "smile", "Smile"))
+    items.push(Item.new("/other.app", "Other"))
+    items.push(own_item("emoji", "command/evil", "Evil"))
+    items.push(own_item("emoji", "smile", "Smile Again"))
+    assert r.publish(h, items)
+    assert snapshot_ids(r) == [
+        ItemRef.new("emoji", "command/picker"),
+        ItemRef.new("emoji", "smile"),
+    ]
+    assert r.snapshot()[1u64].title == "Smile"
+    let batch: Vec<Item> = []
+    batch.push(Item.new("/other.app", "Other"))
+    batch.push(own_item("emoji", "command/evil", "Evil"))
+    batch.push(own_item("emoji", "wink", "Wink"))
+    let kept = r.accept_suggestions(h, batch)
+    assert kept.len() == 1u64
+    assert kept[0u64].id == ItemRef.new("emoji", "wink")
+}
+
+test "disabled stays registered inert and replaceable in order" {
+    let r = Registry.new()
+    let alpha_m = Manifest.new("alpha", "Alpha")
+    alpha_m.add_command(Command.view("open", "Open"))
+    alpha_m.add_subscription(.PanelShown)
+    let alpha = must_host(r.begin_start(alpha_m, true))
+    r.ready(alpha)
+    let mid_m = Manifest.new("mid", "Mid")
+    mid_m.add_command(Command.view("go", "Go"))
+    mid_m.add_subscription(.PanelShown)
+    let v = r.version()
+    assert r.begin_start(mid_m, false) == .Ok(.None)
+    assert r.version() == v
+    assert r.begin_start(mid_m, false) == .Err(.DuplicatePlugin)
+    let beta_m = Manifest.new("beta", "Beta")
+    beta_m.add_subscription(.PanelShown)
+    let beta = must_host(r.begin_start(beta_m, true))
+    r.ready(beta)
+    assert r.subscribers(.PanelShown) == ["alpha", "beta"]
+    assert host_plugins(r.dispatch(.PanelShown)) == ["alpha", "beta"]
+    let mid = must_host(r.replace(mid_m, true))
+    assert r.is_ready(mid) == false
+    r.ready(mid)
+    assert r.subscribers(.PanelShown) == ["alpha", "mid", "beta"]
+    assert r.command_routable(mid, "go")
+    assert r.replace(mid_m, false) == .Ok(.None)
+    assert r.is_active(mid) == false
+    assert r.subscribers(.PanelShown) == ["alpha", "beta"]
+    assert r.command_routable(mid, "go") == false
+}
+
+test "stop retires host publish ready and routes" {
+    let r = Registry.new()
+    let h = must_host(r.begin_start(emoji_manifest(), true))
+    r.publish(h, [own_item("emoji", "smile", "Smile")])
+    r.ready(h)
+    assert r.snapshot().len() == 2u64
+    assert r.stop(h)
+    assert r.stop(h) == false
+    assert r.is_active(h) == false
+    assert r.ready(h) == false
+    assert r.publish(h, [own_item("emoji", "late", "Late")]) == false
+    assert r.snapshot().len() == 0u64
+    assert r.subscribers(.PanelShown).len() == 0u64
+    assert r.command_routable(h, "picker") == false
+}
+
+test "ready_host retrieves only the current ready generation" {
+    let r = Registry.new()
+    assert r.ready_host("emoji") == .None
+    assert r.begin_start(emoji_manifest(), false) == .Ok(.None)
+    assert r.ready_host("emoji") == .None
+    let first = must_host(r.replace(emoji_manifest(), true))
+    assert r.ready_host("emoji") == .None
+    assert r.ready(first)
+    assert r.ready_host("emoji") == .Some(first.clone())
+    let second = must_host(r.replace(emoji_manifest(), true))
+    assert r.ready_host("emoji") == .None
+    assert r.is_ready(first) == false
+    assert r.ready(second)
+    assert r.ready_host("emoji") == .Some(second.clone())
+    assert r.ready_host("emoji") != .Some(first)
+    assert r.replace(emoji_manifest(), false) == .Ok(.None)
+    assert r.ready_host("emoji") == .None
+}

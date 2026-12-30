@@ -1,0 +1,316 @@
+namespace sigil_devtools
+
+// Base64 and case rows, mirroring plugins/devtools/src/text.rs:
+// heck 0.5 word rules for case, strict RFC 4648 engines for base64.
+// Pure: no I/O.
+
+// ---- Base64 ----
+
+// Decoded text is clean when no char is a control other than tab,
+// LF, or CR (Rust char::is_control: Cc, i.e. U+0000-001F, U+007F-009F).
+priv fn is_clean(text: str) -> bool {
+    let at: u64 = 0u64
+    while at < text.len() {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        let cp: u32 = d.c
+        let control: bool = cp < 32u32 || (cp >= 127u32 && cp <= 159u32)
+        if control && cp != 9u32 && cp != 10u32 && cp != 13u32 {
+            return false
+        }
+        at += d.len
+    }
+    true
+}
+
+// First strict engine (Rust order) decoding to clean nonempty UTF-8.
+// std.enc strict mode enforces each alphabet padding rules and
+// zero unused trailing bits.
+priv fn decoded(trimmed: str) -> Option<str> {
+    if trimmed.is_empty() {
+        return .None
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(trimmed)
+    for alphabet in [std.enc.Base64.Standard, std.enc.Base64.StandardNoPad, std.enc.Base64.Url, std.enc.Base64.UrlNoPad] {
+        match try std.enc.base64_decode_vec(bytes.view_of(), alphabet) {
+            .Ok(raw) => {
+                match try std.text.from_utf8(raw) {
+                    .Ok(text) => {
+                        if is_clean(text) {
+                            return .Some(text)
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+/// Clipboard filter: at least four trimmed chars decoding to clean,
+/// nonempty UTF-8, as in Operation::accepts_clipboard for Base64.
+pub fn accepts_base64(input: str) -> bool {
+    let trimmed: str = input.trim()
+    trimmed.len() >= 4u64 && decoded(trimmed).is_some()
+}
+
+/// Decoded text first (when the trimmed input strict-decodes to clean
+/// UTF-8), then the four encodings of the verbatim input, whitespace
+/// included, in Rust engine order.
+pub fn base64_rows(input: str) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    match decoded(input.trim()) {
+        .Some(text) => rows.push(Row.new("Decoded text", text))
+        .None => {}
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(input)
+    rows.push(Row.new("Standard", std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)))
+    rows.push(Row.new("Standard (unpadded)", std.enc.base64_str(bytes.view_of(), std.enc.Base64.StandardNoPad)))
+    rows.push(Row.new("URL-safe", std.enc.base64_str(bytes.view_of(), std.enc.Base64.Url)))
+    rows.push(Row.new("URL-safe (unpadded)", std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad)))
+    rows
+}
+
+// ---- Case (heck 0.5) ----
+
+// Full uppercase expansions live in sigil_core.launcher.upper_expansion,
+// shared with final-sigma casing. std.text.upper_char is only simple.
+
+// Full uppercase of one char: expansion table, else simple mapping.
+priv fn push_upper(move out: str, c: std.text.Char) -> str {
+    match sigil_core.launcher.upper_expansion(c) {
+        .Some(expansion) => out.push(expansion)
+        .None => out.push_char(std.text.upper_char(c))
+    }
+    out
+}
+
+// heck mode tracking by derived case, inferred from Blood simple
+// mappings: lowercase when lower is identity and (simple upper
+// moves or a full expansion exists, e.g. ß); uppercase when simple
+// upper is identity and lower moves. Titlecase (Lt) letters are
+// NEITHER in Rust (char::is_lowercase/is_uppercase both false for
+// U+01C5, U+01C8, Greek U+1F88.. etc.), so they are excluded by
+// table below and leave the mode unchanged, as heck sees them.
+// Unsupported: Other_Lowercase/Other_Uppercase chars with identity
+// simple mappings (e.g. modifier letters U+02B0) read as uncased.
+priv fn lower_cased(c: std.text.Char) -> bool {
+    std.text.lower_char(c) == c && (std.text.upper_char(c) != c || sigil_core.launcher.upper_expansion(c).is_some())
+}
+
+// Unicode Lt (titlecase) letters: digraphs and Greek title letters.
+priv fn is_titlecase(cp: u32) -> bool {
+    cp == 0x1c5u32 || cp == 0x1c8u32 || cp == 0x1cbu32 || cp == 0x1f2u32
+        || cp == 0x1fbcu32 || cp == 0x1fccu32 || cp == 0x1ffcu32
+        || (cp >= 0x1f88u32 && cp <= 0x1f8fu32)
+        || (cp >= 0x1f98u32 && cp <= 0x1f9fu32)
+        || (cp >= 0x1fa8u32 && cp <= 0x1fafu32)
+}
+
+priv fn upper_cased(c: std.text.Char) -> bool {
+    let cp: u32 = c
+    if is_titlecase(cp) {
+        return false
+    }
+    std.text.upper_char(c) == c && std.text.lower_char(c) != c
+}
+
+// heck lowercase(word): full lowercase per char (U+0130 expands to
+// i + combining dot), except a final capital sigma in the slice
+// becomes final sigma.
+priv fn lower_word(word: str) -> str {
+    let out: str = ""
+    let at: u64 = 0u64
+    while at < word.len() {
+        let d: std.text.Decoded = std.text.decode_char(word, at)
+        let cp: u32 = d.c
+        if cp == 304u32 {
+            out.push("i")
+            out.push_scalar(0x307u32)
+        } else if cp == 931u32 && at + d.len == word.len() {
+            out.push_scalar(0x3c2u32)
+        } else {
+            out.push_char(std.text.lower_char(d.c))
+        }
+        at += d.len
+    }
+    out
+}
+
+priv fn upper_word(word: str) -> str {
+    let out: str = ""
+    let at: u64 = 0u64
+    while at < word.len() {
+        let d: std.text.Decoded = std.text.decode_char(word, at)
+        out = push_upper(move out, d.c)
+        at += d.len
+    }
+    out
+}
+
+// heck capitalize(word): first char full uppercase, rest as lower_word.
+priv fn capitalized(word: str) -> str {
+    if word.is_empty() {
+        return ""
+    }
+    let d: std.text.Decoded = std.text.decode_char(word, 0u64)
+    let out: str = push_upper("", d.c)
+    out.push(lower_word(word[d.len..word.len()]))
+    out
+}
+
+@derive(Copy, Eq)
+priv enum WordMode {
+    Boundary
+    Lowercase
+    Uppercase
+}
+
+priv struct CaseForms {
+    pub camel: str = ""
+    pub pascal: str = ""
+    pub snake: str = ""
+    pub screaming: str = ""
+    pub kebab: str = ""
+    pub title: str = ""
+    pub started: bool = false
+}
+
+// Append one segmented word in every heck form; separators appear
+// only between words (heck boundary).
+priv fn emit_word(move forms: CaseForms, word: str) -> CaseForms {
+    let lower: str = lower_word(word)
+    let upper: str = upper_word(word)
+    let cap: str = capitalized(word)
+    if forms.started {
+        forms.snake.push("_")
+        forms.screaming.push("_")
+        forms.kebab.push("-")
+        forms.title.push(" ")
+        forms.camel.push(cap)
+    } else {
+        forms.camel.push(lower)
+    }
+    forms.pascal.push(cap)
+    forms.snake.push(lower)
+    forms.screaming.push(upper)
+    forms.kebab.push(lower)
+    forms.title.push(cap)
+    forms.started = true
+    forms
+}
+
+// Single segmentation pass over the input (heck transform): emit
+// each alphanumeric slice at separators and at case boundaries.
+priv fn case_forms(input: str) -> CaseForms {
+    let forms: CaseForms = CaseForms {}
+    let start: Option<u64> = .None
+    let mode: WordMode = .Boundary
+    let at: u64 = 0u64
+    while at < input.len() {
+        let d: std.text.Decoded = std.text.decode_char(input, at)
+        let c: std.text.Char = d.c
+        let next_at: u64 = at + d.len
+        if !std.text.is_alphanumeric(c) {
+            match start {
+                .Some(s) => {
+                    forms = emit_word(move forms, input[s..at])
+                    start = .None
+                }
+                .None => {}
+            }
+            mode = .Boundary
+        } else {
+            if start.is_none() {
+                start = .Some(at)
+                mode = .Boundary
+            }
+            if next_at < input.len() {
+                let nd: std.text.Decoded = std.text.decode_char(input, next_at)
+                let n: std.text.Char = nd.c
+                if std.text.is_alphanumeric(n) {
+                    let next_mode: WordMode = if lower_cased(c) { .Lowercase } else if upper_cased(c) { .Uppercase } else { mode }
+                    if next_mode == .Lowercase && upper_cased(n) {
+                        match start {
+                            .Some(s) => {
+                                forms = emit_word(move forms, input[s..next_at])
+                                start = .Some(next_at)
+                            }
+                            .None => {}
+                        }
+                        mode = .Boundary
+                    } else if mode == .Uppercase && upper_cased(c) && lower_cased(n) {
+                        match start {
+                            .Some(s) => {
+                                forms = emit_word(move forms, input[s..at])
+                                start = .Some(at)
+                            }
+                            .None => {}
+                        }
+                        mode = .Boundary
+                    } else {
+                        mode = next_mode
+                    }
+                }
+            }
+        }
+        at = next_at
+    }
+    match start {
+        .Some(s) => forms = emit_word(move forms, input[s..input.len()])
+        .None => {}
+    }
+    forms
+}
+
+/// Clipboard filter: at most 100 bytes, one line, containing a letter.
+pub fn accepts_case(input: str) -> bool {
+    if input.len() > 100u64 || input.contains("\r") || input.contains("\n") {
+        return false
+    }
+    let at: u64 = 0u64
+    while at < input.len() {
+        let d: std.text.Decoded = std.text.decode_char(input, at)
+        if std.text.is_alphabetic(d.c) {
+            return true
+        }
+        at += d.len
+    }
+    false
+}
+
+priv fn push_row(move rows: Vec<Row>, label: str, value: str) -> Vec<Row> {
+    if !value.is_empty() {
+        rows.push(Row.new(label, value.clone()))
+    }
+    rows
+}
+
+// Rust str::to_lowercase via the shared core helper: U+0130 expands
+// and capital sigma takes contextual final form.
+priv fn lower_row(input: str) -> str {
+    let chars: Vec<std.text.Char> = sigil_core.launcher.lower_chars(input)
+    let out: str = ""
+    for i in 0..chars.len() {
+        out.push_char(chars[i])
+    }
+    out
+}
+
+/// The eight heck rows in Rust order, empty values dropped. The
+/// lowercase row is the shared full lowercase; UPPERCASE is the
+/// full per-char uppercase (with expansions).
+pub fn case_rows(input: str) -> Vec<Row> {
+    let forms: CaseForms = case_forms(input)
+    let rows: Vec<Row> = []
+    rows = push_row(move rows, "camelCase", forms.camel)
+    rows = push_row(move rows, "PascalCase", forms.pascal)
+    rows = push_row(move rows, "snake_case", forms.snake)
+    rows = push_row(move rows, "SCREAMING_SNAKE_CASE", forms.screaming)
+    rows = push_row(move rows, "kebab-case", forms.kebab)
+    rows = push_row(move rows, "Title Case", forms.title)
+    rows = push_row(move rows, "lowercase", lower_row(input))
+    rows = push_row(move rows, "UPPERCASE", upper_word(input))
+    rows
+}

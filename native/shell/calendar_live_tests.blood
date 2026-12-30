@@ -1,0 +1,308 @@
+namespace sigil
+
+// Live-turn Calendar runner tests: the real calendar_turn /
+// calendar_apply_shown reconciler over Panel data, the calr fake
+// sigil_host.Calendar layer and manual job/reply channels only.
+// No EventKit, no calendar_loop fork, no prompts beyond the fake
+// token, no sleeps and no real calendar data.
+
+priv fn cal_live_req(requests: std.sync.Channel<WorkerRequest>) -> Option<WorkerRequest> {
+    match try requests.recv() {
+        .Ok(req) => .Some(move req)
+        .Err(_) => .None
+    }
+}
+
+priv fn cal_live_expect_set_calendar(requests: std.sync.Channel<WorkerRequest>, enabled: bool) {
+    match cal_live_req(requests) {
+        .Some(.SetCalendar { enabled: sent }) => assert sent == enabled,
+        _ => assert false,
+    }
+}
+
+priv fn cal_live_expect_cancel(jobs: std.sync.Channel<CalendarJob>) {
+    match calr_job(jobs) {
+        .Some(.Cancel) => {}
+        _ => assert false,
+    }
+}
+
+priv fn cal_live_prompt_token(s: Panel) -> u64 {
+    match s.calendar.prompt() {
+        .Pending(token) => token,
+        _ => 0u64,
+    }
+}
+
+priv fn cal_live_feed(reply_sink: std.sync.Sink<CalendarReply>, host: sigil_core.launcher.Host, ticket: u64, move meetings: Vec<sigil_calendar.Meeting>) {
+    let _sent: std.Result<(), std.sync.SendError<CalendarReply>> = reply_sink.send(CalendarReply { host: host.clone(), ticket: ticket, result: .Ok(move meetings) })
+}
+
+test "calendar explicit enable prompts once after ack and grants into a fresh read" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, _state) = calr_setup(.Unknown, [])
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let panel: Panel = Panel.new()
+    provide { FakeCalrCalendar(move layer_box) } {
+        calendar_desire(mut panel, true, .Some(30u64))
+        panel.calendar_opt_in = true
+        let _t1 = calendar_turn(mut panel, request_sink, job_sink, replies, 1000000u64)
+        cal_live_expect_set_calendar(requests, true)
+        assert panel.calendar_pending == 1u64
+        assert panel.calendar_known
+        assert panel.expected_replies == 1u64
+        assert calr_snapshot(box).calls_request == 0u64
+        calendar_note_ack(mut panel, .Some(first.clone()), false)
+        assert panel.expected_replies == 0u64
+        calr_set_prompt(box, 7u64, .None, .None)
+        let _t2 = calendar_turn(mut panel, request_sink, job_sink, replies, 1000000u64)
+        calr_expect_job(calr_job(jobs), first, 1u64, 0u64)
+        assert !panel.calendar_opt_in
+        assert cal_live_prompt_token(panel) == 7u64
+        assert calr_snapshot(box).calls_request == 1u64
+        let _t3 = calendar_turn(mut panel, request_sink, job_sink, replies, 2000000u64)
+        assert cal_live_prompt_token(panel) == 7u64
+        assert calr_snapshot(box).calls_poll >= 1u64
+        calr_set_access(box, .Readable)
+        calr_set_poll_done(box)
+        let _t4 = calendar_turn(mut panel, request_sink, job_sink, replies, 3000000u64)
+        calr_expect_job(calr_job(jobs), first, 2u64, 0u64)
+        assert cal_live_prompt_token(panel) == 0u64
+        cal_live_feed(reply_sink, first, 2u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        let _t5 = calendar_turn(mut panel, request_sink, job_sink, replies, 4000000u64)
+        assert panel.calendar.access() == .Readable
+        assert panel.calendar.meetings_view().len() == 1u64
+        assert panel.calendar.meetings_view()[0u64].title == "Alpha"
+        assert calr_snapshot(box).calls_request == 1u64
+        cal_live_feed(reply_sink, first, 2u64, calr_meetings("Beta", "https://zoom.us/j/222"))
+        let _t6 = calendar_turn(mut panel, request_sink, job_sink, replies, 5000000u64)
+        assert panel.calendar.meetings_view()[0u64].title == "Alpha"
+    }
+    std.sync.Sink.release(move request_sink)
+    std.sync.Channel.release(move requests)
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
+}
+
+test "calendar external pre-enable never prompts and show acts only for the exact recipient" {
+    let .Some((first, second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, _state) = calr_setup(.Readable, [])
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let panel: Panel = Panel.new()
+    provide { FakeCalrCalendar(move layer_box) } {
+        calendar_desire(mut panel, true, .Some(60u64))
+        let _t1 = calendar_turn(mut panel, request_sink, job_sink, replies, 1000000u64)
+        cal_live_expect_set_calendar(requests, true)
+        calendar_note_ack(mut panel, .Some(first.clone()), false)
+        let _t2 = calendar_turn(mut panel, request_sink, job_sink, replies, 1000000u64)
+        calr_expect_job(calr_job(jobs), first, 1u64, 0u64)
+        assert calr_snapshot(box).calls_request == 0u64
+        cal_live_feed(reply_sink, first, 1u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        let _t3 = calendar_turn(mut panel, request_sink, job_sink, replies, 2000000u64)
+        assert panel.calendar.meetings_view().len() == 1u64
+        let access_calls: u64 = calr_snapshot(box).calls_access
+        let (wrong_changed, _wrong_settings) = calendar_apply_shown(mut panel, [second.clone()], job_sink)
+        assert !wrong_changed
+        assert calr_snapshot(box).calls_access == access_calls
+        assert calr_no_job(jobs)
+        let (_shown_changed, _shown_settings) = calendar_apply_shown(mut panel, [first.clone()], job_sink)
+        calr_expect_job(calr_job(jobs), first, 2u64, 1u64)
+        assert calr_snapshot(box).calls_request == 0u64
+        cal_live_feed(reply_sink, first, 2u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        let _t4 = calendar_turn(mut panel, request_sink, job_sink, replies, 3000000u64)
+        calr_set_access(box, .Denied)
+        let (lost_changed, _lost_settings) = calendar_apply_shown(mut panel, [first.clone()], job_sink)
+        assert lost_changed
+        assert panel.calendar.access() == .Denied
+        assert panel.calendar.meetings_view().is_empty()
+        assert calr_no_job(jobs)
+        assert calr_snapshot(box).calls_request == 0u64
+    }
+    std.sync.Sink.release(move request_sink)
+    std.sync.Channel.release(move requests)
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
+}
+
+test "calendar disable cancels the prompt and reads, and a superseded ack never resurrects" {
+    let .Some((first, second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, _state) = calr_setup(.Unknown, [])
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let panel: Panel = Panel.new()
+    provide { FakeCalrCalendar(move layer_box) } {
+        calr_set_prompt(box, 9u64, .None, .None)
+        calendar_desire(mut panel, true, .Some(60u64))
+        panel.calendar_opt_in = true
+        let _t1 = calendar_turn(mut panel, request_sink, job_sink, replies, 1000000u64)
+        cal_live_expect_set_calendar(requests, true)
+        calendar_note_ack(mut panel, .Some(first.clone()), false)
+        let _t2 = calendar_turn(mut panel, request_sink, job_sink, replies, 1000000u64)
+        calr_expect_job(calr_job(jobs), first, 1u64, 0u64)
+        assert cal_live_prompt_token(panel) == 9u64
+        calendar_desire(mut panel, false, .Some(60u64))
+        assert !panel.calendar_opt_in
+        let _t3 = calendar_turn(mut panel, request_sink, job_sink, replies, 2000000u64)
+        assert panel.calendar.host().is_none()
+        assert calr_snapshot(box).calls_cancel >= 1u64
+        assert calr_snapshot(box).last_cancel_token == 9u64
+        cal_live_expect_cancel(jobs)
+        cal_live_expect_set_calendar(requests, false)
+        assert panel.calendar_pending == 1u64
+        calendar_desire(mut panel, true, .Some(60u64))
+        panel.calendar_opt_in = true
+        let _t4 = calendar_turn(mut panel, request_sink, job_sink, replies, 3000000u64)
+        cal_live_expect_set_calendar(requests, true)
+        assert panel.calendar_pending == 2u64
+        assert calr_snapshot(box).calls_request == 1u64
+        calendar_note_ack(mut panel, .None, false)
+        assert panel.calendar_pending == 1u64
+        assert panel.calendar_ack.is_none()
+        assert panel.calendar.host().is_none()
+        calendar_note_ack(mut panel, .Some(second.clone()), false)
+        assert panel.calendar_pending == 0u64
+        calr_set_prompt(box, 11u64, .None, .None)
+        let _t5 = calendar_turn(mut panel, request_sink, job_sink, replies, 4000000u64)
+        calr_expect_job(calr_job(jobs), second, 2u64, 0u64)
+        assert cal_live_prompt_token(panel) == 11u64
+        assert calr_snapshot(box).calls_request == 2u64
+        cal_live_feed(reply_sink, first, 1u64, calr_meetings("Stale", "https://zoom.us/j/999"))
+        let _t6 = calendar_turn(mut panel, request_sink, job_sink, replies, 5000000u64)
+        assert panel.calendar.host() == .Some(second.clone())
+        assert panel.calendar.meetings_view().is_empty()
+    }
+    std.sync.Sink.release(move request_sink)
+    std.sync.Channel.release(move requests)
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
+}
+
+test "calendar hidden tick fires at due and lost access clears through the reply" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, _state) = calr_setup(.Readable, [])
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let panel: Panel = Panel.new()
+    provide { FakeCalrCalendar(move layer_box) } {
+        calendar_desire(mut panel, true, .Some(60u64))
+        let _t1 = calendar_turn(mut panel, request_sink, job_sink, replies, 1000000u64)
+        cal_live_expect_set_calendar(requests, true)
+        calendar_note_ack(mut panel, .Some(first.clone()), false)
+        let _t2 = calendar_turn(mut panel, request_sink, job_sink, replies, 1000000u64)
+        calr_expect_job(calr_job(jobs), first, 1u64, 0u64)
+        assert panel.calendar.due_ns() == .Some(60001000000u64)
+        cal_live_feed(reply_sink, first, 1u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        let _t3 = calendar_turn(mut panel, request_sink, job_sink, replies, 2000000u64)
+        assert panel.calendar.meetings_view().len() == 1u64
+        panel.preferences = .Some(Preferences.new(Config.default(), shell_manifests(), "", SystemToggles { streamer: false, login: false }))
+        let (_idle_changed, _idle_settings) = calendar_turn(mut panel, request_sink, job_sink, replies, 60000999999u64)
+        assert calr_no_job(jobs)
+        let (_due_changed, _due_settings) = calendar_turn(mut panel, request_sink, job_sink, replies, 60001000000u64)
+        calr_expect_job(calr_job(jobs), first, 2u64, 1u64)
+        assert panel.calendar.due_ns() == .Some(120001000000u64)
+        calr_set_access(box, .Denied)
+        cal_live_feed(reply_sink, first, 2u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        let _t4 = calendar_turn(mut panel, request_sink, job_sink, replies, 60002000000u64)
+        assert panel.calendar.meetings_view().is_empty()
+        assert panel.calendar.access() == .Denied
+        let taken_prefs: Option<Preferences> = std.mem.replace(mut panel.preferences, .None)
+        match move taken_prefs {
+            .Some(p) => assert p.calendar_access == .Denied,
+            .None => assert false,
+        }
+        assert calr_snapshot(box).calls_request == 0u64
+    }
+    std.sync.Sink.release(move request_sink)
+    std.sync.Channel.release(move requests)
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
+}
+
+test "calendar accepted same-count renamed refresh still reports changed" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, _state) = calr_setup(.Readable, [])
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let panel: Panel = Panel.new()
+    provide { FakeCalrCalendar(move layer_box) } {
+        calendar_desire(mut panel, true, .Some(60u64))
+        let _t1 = calendar_turn(mut panel, request_sink, job_sink, replies, 1000000u64)
+        cal_live_expect_set_calendar(requests, true)
+        calendar_note_ack(mut panel, .Some(first.clone()), false)
+        let _t2 = calendar_turn(mut panel, request_sink, job_sink, replies, 1000000u64)
+        calr_expect_job(calr_job(jobs), first, 1u64, 0u64)
+        cal_live_feed(reply_sink, first, 1u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        let _t3 = calendar_turn(mut panel, request_sink, job_sink, replies, 2000000u64)
+        assert panel.calendar.meetings_view()[0u64].title == "Alpha"
+        let _shown = calendar_apply_shown(mut panel, [first.clone()], job_sink)
+        calr_expect_job(calr_job(jobs), first, 2u64, 1u64)
+        cal_live_feed(reply_sink, first, 2u64, calr_meetings("Beta", "https://zoom.us/j/222"))
+        let (changed, _settings) = calendar_turn(mut panel, request_sink, job_sink, replies, 3000000u64)
+        assert changed
+        assert panel.calendar.meetings_view().len() == 1u64
+        assert panel.calendar.meetings_view()[0u64].title == "Beta"
+    }
+    std.sync.Sink.release(move request_sink)
+    std.sync.Channel.release(move requests)
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
+}
+
+test "calendar disabled turn rejects a staged enable before install or provider access" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, _state) = calr_setup(.Readable, [])
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let panel: Panel = Panel.new()
+    provide { FakeCalrCalendar(move layer_box) } {
+        calendar_desire(mut panel, true, .Some(60u64))
+        panel.calendar_opt_in = true
+        let _t1 = calendar_turn(mut panel, request_sink, job_sink, replies, 1000000u64)
+        cal_live_expect_set_calendar(requests, true)
+        calendar_note_ack(mut panel, .Some(first.clone()), false)
+        assert panel.calendar_ack.is_some()
+        calendar_desire(mut panel, false, .Some(60u64))
+        cal_live_feed(reply_sink, first, 1u64, calr_meetings("Stale", "https://zoom.us/j/999"))
+        let before = calr_snapshot(box)
+        let _t2 = calendar_turn(mut panel, request_sink, job_sink, replies, 2000000u64)
+        assert panel.calendar.host().is_none()
+        assert panel.calendar_ack.is_none()
+        assert calr_no_job(jobs)
+        let after = calr_snapshot(box)
+        assert after.calls_access == before.calls_access
+        assert after.calls_events == before.calls_events
+        assert after.calls_request == before.calls_request
+        cal_live_expect_set_calendar(requests, false)
+    }
+    std.sync.Sink.release(move request_sink)
+    std.sync.Channel.release(move requests)
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
+}
+
+test "calendar tick on a closed job sink projects the cleared snapshot" {
+    let .Some((first, _second)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, _state) = calr_setup(.Readable, [])
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let panel: Panel = Panel.new()
+    provide { FakeCalrCalendar(move layer_box) } {
+        calendar_desire(mut panel, true, .Some(60u64))
+        let _t1 = calendar_turn(mut panel, request_sink, job_sink, replies, 1000000u64)
+        cal_live_expect_set_calendar(requests, true)
+        calendar_note_ack(mut panel, .Some(first.clone()), false)
+        let _t2 = calendar_turn(mut panel, request_sink, job_sink, replies, 1000000u64)
+        calr_expect_job(calr_job(jobs), first, 1u64, 0u64)
+        cal_live_feed(reply_sink, first, 1u64, calr_meetings("Alpha", "https://zoom.us/j/111"))
+        let _t3 = calendar_turn(mut panel, request_sink, job_sink, replies, 2000000u64)
+        assert panel.calendar.meetings_view().len() == 1u64
+        std.sync.Channel.release(move jobs)
+        let (changed, _settings) = calendar_turn(mut panel, request_sink, job_sink, replies, 60001000000u64)
+        assert changed
+        assert panel.calendar.meetings_view().is_empty()
+        assert panel.calendar.access() == .Unknown
+        assert panel.calendar.due_ns() == .Some(120001000000u64)
+    }
+    std.sync.Sink.release(move request_sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Sink.release(move job_sink)
+    std.sync.Sink.release(move reply_sink)
+    std.sync.Channel.release(move replies)
+    std.sync.Shared.release_mutex(move box)
+}

@@ -1,0 +1,332 @@
+namespace sigil
+
+test "mask text is one bullet per scalar including empty" {
+    assert mask_text(0u64) == ""
+    assert mask_text(3u64) == "\u{2022}\u{2022}\u{2022}"
+    assert scalar_count("caf\u{e9}") == 4u64
+    assert scalar_count("") == 0u64
+}
+
+test "apply mask change maps scalar offsets for insert delete replace" {
+    let ins: MaskChange = MaskChange { frame_id: 7u64, basis: .Some(0u64), op: .Type, anchor: 3, caret: 3, text: "X" }
+    let applied: MaskApply = apply_mask_change("caf\u{e9}", ins)
+    assert applied.text == "cafX\u{e9}"
+    assert applied.caret == 4u64
+    assert applied.changed
+    let back: MaskChange = MaskChange { frame_id: 7u64, basis: .Some(1u64), op: .Backspace, anchor: 4, caret: 4 }
+    let after_back: MaskApply = apply_mask_change(applied.text, back)
+    assert after_back.text == "caf\u{e9}"
+    assert after_back.caret == 3u64
+    let fwd: MaskChange = MaskChange { frame_id: 7u64, basis: .None, op: .ForwardDelete, anchor: 0, caret: 0 }
+    assert apply_mask_change("caf\u{e9}", fwd).text == "af\u{e9}"
+    let cut: MaskChange = MaskChange { frame_id: 7u64, basis: .None, op: .Cut, anchor: 1, caret: 3 }
+    let after_cut: MaskApply = apply_mask_change("caf\u{e9}", cut)
+    assert after_cut.text == "c\u{e9}"
+    assert after_cut.caret == 1u64
+    let replace_all: MaskChange = MaskChange { frame_id: 7u64, basis: .None, op: .Type, anchor: 0, caret: 4, text: "z" }
+    assert apply_mask_change("caf\u{e9}", replace_all).text == "z"
+    let bullet: MaskChange = MaskChange { frame_id: 7u64, basis: .None, op: .Type, anchor: 4, caret: 4, text: "\u{2022}" }
+    assert apply_mask_change("caf\u{e9}", bullet).text == "caf\u{e9}\u{2022}"
+    let clamped: MaskChange = MaskChange { frame_id: 7u64, basis: .None, op: .Type, anchor: 99, caret: 99, text: "!" }
+    assert apply_mask_change("ab", clamped).text == "ab!"
+    let empty_back: MaskChange = MaskChange { frame_id: 7u64, basis: .None, op: .Backspace, anchor: 0, caret: 0 }
+    let noop: MaskApply = apply_mask_change("", empty_back)
+    assert noop.text == ""
+    assert noop.changed == false
+    let sel: MaskChange = MaskChange { frame_id: 7u64, basis: .None, op: .Select, anchor: 1, caret: 3 }
+    let selected: MaskApply = apply_mask_change("caf\u{e9}", sel)
+    assert selected.text == "caf\u{e9}"
+    assert selected.changed == false
+    assert selected.anchor == 1u64
+    assert selected.caret == 3u64
+}
+
+test "mask change conversion maps byte offsets and drops undo" {
+    let probe: ui.TextField = ui.TextField {}
+    let change: ui.FieldChange = ui.FieldChange { operation: .Type, selection: probe.selection, text: "\u{e9}", basis: .Some(3u64) }
+    change.selection.anchor = 6u64
+    change.selection.caret = 6u64
+    match mask_change_from(change, "\u{2022}\u{2022}\u{2022}", 9u64) {
+        .Some(mc) => {
+            assert mc.frame_id == 9u64
+            assert mc.basis == .Some(3u64)
+            assert mc.anchor == 2u64
+            assert mc.caret == 2u64
+            assert mc.text == "\u{e9}"
+        }
+        .None => assert false
+    }
+    let undo: ui.FieldChange = ui.FieldChange { operation: .Undo, selection: probe.selection }
+    assert mask_change_from(undo, "\u{2022}\u{2022}\u{2022}", 9u64).is_none()
+}
+
+test "empty forward delete is not a change and stale mask offsets clamp" {
+    let fwd: MaskChange = MaskChange { frame_id: 1u64, basis: .None, op: .ForwardDelete, anchor: 0, caret: 0 }
+    let applied: MaskApply = apply_mask_change("", fwd)
+    assert applied.text == ""
+    assert applied.changed == false
+    let probe: ui.TextField = ui.TextField {}
+    let change: ui.FieldChange = ui.FieldChange { operation: .Type, selection: probe.selection, text: "x", basis: .Some(0u64) }
+    change.selection.anchor = 999u64
+    change.selection.caret = 5u64
+    match mask_change_from(change, mask_text(2u64), 1u64) {
+        .Some(mc) => {
+            assert mc.anchor == 2u64
+            assert mc.caret == 1u64
+        }
+        .None => assert false
+    }
+}
+
+priv fn ime_shown(w: ui.Scene<Msg>) -> str {
+    std.text.from_utf8_lossy(w.slab.shown.field_text.view_of())
+}
+
+priv fn ime_preedit(w: ui.Scene<Msg>) -> str {
+    std.text.from_utf8_lossy(w.eph.preedit_text())
+}
+
+priv fn send_preedit(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, text: str, caret: u32) {
+    send(mut w, mut s, mut sh, ui.Input.Preedit { text: text.clone(), cursor_start: caret, cursor_end: caret })
+}
+
+priv fn send_commit(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, text: str) {
+    send(mut w, mut s, mut sh, ui.Input.Commit { text: text.clone() })
+}
+
+test "IME preedit never paints on the protected query and its commit still lands" {
+    let (w, s, sh) = open()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Hotkey { id: 1u32 } })
+    receive(mut s, s.launcher.generation(), fake_hits())
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    s.streamer = true
+    assert s.push_view(clip, "History", "Search history", "", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), false)
+    assert s.frames[0].query_protected
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_secure_id()
+    send_preedit(mut w, mut s, mut sh, "nihon", 5u32)
+    assert ime_preedit(w) == ""
+    assert !ime_shown(w).contains("nihon")
+    send_commit(mut w, mut s, mut sh, "JP-now")
+    assert s.launcher.query() == "JP-now"
+    assert !ime_shown(w).contains("nihon")
+}
+
+test "IME preedit never paints on the inline password pill and its commit still lands" {
+    let (w, s, sh) = open()
+    show_pills(mut w, mut s, mut sh, pw_hits())
+    click_rect(mut w, mut s, mut sh, inline_secure_field_id(0u64))
+    assert s.inline_args.focus() == .Arg(0u64)
+    assert w.focused() == inline_secure_field_id(0u64)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'd' } })
+    assert s.inline_args.value(0u64) == .Some("d")
+    send_preedit(mut w, mut s, mut sh, "imepw", 5u32)
+    assert ime_preedit(w) == ""
+    assert !ime_shown(w).contains("imepw")
+    send_commit(mut w, mut s, mut sh, "Z")
+    assert s.inline_args.value(0u64) == .Some("dZ")
+}
+
+test "IME preedit never paints on a form password, plain neighbour still composes" {
+    let pw: sigil_core.launcher.Field = sigil_core.launcher.Field.password("pw", "Password")
+    pw.value = "x"
+    let form: sigil_core.launcher.Form = sigil_core.launcher.Form {
+        fields: [form_text("name", "Name", ""), pw]
+        submit_title: "Go"
+    }
+    let (w, s, sh) = form_open(720.0, 560.0, form_screen_panel("Title", move form))
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Tab })
+    assert w.focused() == form_secure_field_id(1u64)
+    send_preedit(mut w, mut s, mut sh, "imeform", 7u32)
+    assert ime_preedit(w) == ""
+    assert !ime_shown(w).contains("imeform")
+    send_commit(mut w, mut s, mut sh, "Z")
+    assert form_value_of(s, 1u64) == "xZ"
+    // Stale-id guard: the plain neighbour composes and paints normally.
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Tab })
+    assert w.focused() == form_field_id(0u64)
+    send_preedit(mut w, mut s, mut sh, "ni", 2u32)
+    assert ime_preedit(w) == "ni"
+    assert ime_shown(w).contains("ni")
+    send_commit(mut w, mut s, mut sh, "NK")
+    assert form_value_of(s, 0u64) == "NK"
+}
+
+test "IME preedit never paints on streamer multiline lines and its commit still lands" {
+    let ml: sigil_core.launcher.Field = sigil_core.launcher.Field.multiline("bio", "Bio")
+    ml.value = "ab\ncd"
+    let form: sigil_core.launcher.Form = sigil_core.launcher.Form {
+        fields: [ml]
+        submit_title: "Go"
+    }
+    let p: Panel = form_screen_panel("Title", move form)
+    p.streamer = true
+    let (w, s, sh) = form_open(720.0, 560.0, p)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    send_preedit(mut w, mut s, mut sh, "imeml", 5u32)
+    assert ime_preedit(w) == ""
+    assert !ime_shown(w).contains("imeml")
+    send_commit(mut w, mut s, mut sh, "Q")
+    assert form_value_of(s, 0u64) == "ab\ncdQ"
+}
+
+test "plain query composition still paints and commits" {
+    let (w, s, sh) = open_shown()
+    assert w.focused() == query_id()
+    send_preedit(mut w, mut s, mut sh, "ni", 2u32)
+    assert ime_preedit(w) == "ni"
+    assert ime_shown(w).contains("ni")
+    send_commit(mut w, mut s, mut sh, "NK")
+    assert s.launcher.query() == "NK"
+    assert ime_preedit(w) == ""
+}
+
+test "plain to protected flip clears preedit on the next empty composition" {
+    let (w, s, sh) = open_shown()
+    send_preedit(mut w, mut s, mut sh, "oldsecret", 9u32)
+    assert ime_shown(w).contains("oldsecret")
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    s.streamer = true
+    assert s.push_view(clip, "History", "Search history", "", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), false)
+    assert s.frames[0].query_protected
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_secure_id()
+    send_preedit(mut w, mut s, mut sh, "", 0u32)
+    assert ime_preedit(w) == ""
+    assert !ime_shown(w).contains("oldsecret")
+    send_commit(mut w, mut s, mut sh, "ok")
+    assert s.launcher.query() == "ok"
+}
+
+
+
+test "same-frame streamer flip cannot paint the plain preedit and typing continues" {
+    let (w, s, sh) = open()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Hotkey { id: 1u32 } })
+    receive(mut s, s.launcher.generation(), fake_hits())
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(clip) = nav_host(mut reg, "clipboard") else { assert false; return }
+    assert s.push_view(clip, "History", "Search history", "", nav_list_screen([nav_sensitive_item("clipboard", "h", "Entry")]), false)
+    assert !s.frames[0].query_protected
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_id()
+    send_preedit(mut w, mut s, mut sh, "oldsecret", 9u32)
+    assert ime_shown(w).contains("oldsecret")
+    // Same-frame flip: protection recomputes, the secure twin mounts and
+    // keyboard focus is re-requested onto it (no click).
+    s.set_streamer(true)
+    assert s.frames[0].query_protected
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_secure_id()
+    assert !ime_shown(w).contains("oldsecret")
+    send_commit(mut w, mut s, mut sh, "ok")
+    assert s.launcher.query() == "ok"
+    // Pointer still focuses and types on the secure twin.
+    click_rect(mut w, mut s, mut sh, query_secure_id())
+    assert w.focused() == query_secure_id()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: '!' } })
+    assert s.launcher.query() == "ok!"
+    // Flip back: plain identity, composition paints and commits again.
+    s.set_streamer(false)
+    assert !s.frames[0].query_protected
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert w.focused() == query_id()
+    send_preedit(mut w, mut s, mut sh, "ni", 2u32)
+    assert ime_shown(w).contains("ni")
+    send_commit(mut w, mut s, mut sh, "NK")
+    assert s.launcher.query().contains("NK")
+}
+
+// Linux Alt-hold wiring on the real protected query field:
+// stock EV_MODS dispatch through the real draw, with the secure
+// composing guard folded into the same masked handler. On
+// unwired hosts only the non-consumption assertions run.
+
+priv fn sf_panel() -> (ui.Scene<Msg>, Panel, ui.FakeShell) {
+    let s = pv_panel()
+    assert s.frames[0].query_protected
+    let w: ui.Scene<Msg> = ui.Scene.open<Msg>(64u64, 720.0, 560.0)
+    w.prefer(.Instant)
+    let sh: ui.FakeShell = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    click_rect(mut w, mut s, mut sh, query_secure_id())
+    assert w.focused() == query_secure_id()
+    (move w, move s, move sh)
+}
+
+priv fn sf_mods(mut w: ui.Scene<Msg>, mut s: Panel, mut sh: ui.FakeShell, bits: u32) {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_MODS, mods: bits, a: 0, b: 0, t_ns: 0u64 }
+    let _d: bool = ui.engine.dispatch_host_event_with(ev, mut w, mut s, draw, on_msg)
+    if s.place_pending {
+        s.place_pending = false
+    }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+test "Alt Mods arms and preserves on the protected query; typing and composing cancel" {
+    let (w, s, sh) = sf_panel()
+    if std.os.linux() {
+        sf_mods(mut w, mut s, mut sh, 0u32)
+        sf_mods(mut w, mut s, mut sh, 4u32)
+        assert pv_held(s)
+        match s.preview_view() {
+            .Some(v) => assert v.markdown == "secret body"
+            .None => assert false
+        }
+        sf_mods(mut w, mut s, mut sh, 4u32)
+        assert pv_held(s)
+        send(mut w, mut s, mut sh, ui.Input.Wheel { x: 650.0, y: 300.0, dy: 120.0 })
+        assert pv_held(s)
+        send(mut w, mut s, mut sh, ui.Input.Wheel { x: 100.0, y: 300.0, dy: 120.0 })
+        assert !pv_held(s)
+        sf_mods(mut w, mut s, mut sh, 0u32)
+        sf_mods(mut w, mut s, mut sh, 4u32)
+        assert pv_held(s)
+        send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'x' } })
+        assert s.launcher.query() == "x"
+        assert !pv_held(s)
+        sf_mods(mut w, mut s, mut sh, 0u32)
+        sf_mods(mut w, mut s, mut sh, 4u32)
+        assert pv_held(s)
+        send_preedit(mut w, mut s, mut sh, "sekret", 6u32)
+        assert ime_preedit(w) == ""
+        assert !pv_held(s)
+        send_commit(mut w, mut s, mut sh, "JP")
+        assert s.launcher.query().contains("JP")
+        // Composing cancelled the hold but supplied no release.
+        sf_mods(mut w, mut s, mut sh, 4u32)
+        assert !pv_held(s)
+        sf_mods(mut w, mut s, mut sh, 0u32)
+        sf_mods(mut w, mut s, mut sh, 4u32)
+        assert pv_held(s)
+        send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.F { n: 5u8 }, mods: ui.Mods { opt: true } })
+        assert !pv_held(s)
+        sf_mods(mut w, mut s, mut sh, 4u32)
+        assert !pv_held(s)
+        sf_mods(mut w, mut s, mut sh, 0u32)
+        sf_mods(mut w, mut s, mut sh, 4u32)
+        assert pv_held(s)
+        send(mut w, mut s, mut sh, ui.Input.Focus { id: ui.Id.none() })
+        assert !pv_held(s)
+    }
+}
+
+test "query typing navigation and accept are not consumed by observation" {
+    let (w, s, sh) = sf_panel()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+    assert s.launcher.selected_index() == .Some(1u64)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Up })
+    assert s.launcher.selected_index() == .Some(0u64)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+    assert s.take_activation().is_some()
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' } })
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'b' } })
+    assert s.launcher.query() == "ab"
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Space })
+    assert s.launcher.query() == "ab "
+    send(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.F { n: 5u8 } })
+    assert s.launcher.query() == "ab "
+}

@@ -1,0 +1,412 @@
+namespace sigil
+
+// Real worker GitHub lifecycle over the synthetic MemFs helpers:
+// SetProvider(Github) enable/no-op/disable/re-enable acks carry the exact
+// Ready host, root search gains only the manifest commands plus
+// ephemeral gh suggestions, and a disabled plugin stays silent.
+// No network, keychain, or transport is involved. Replies are
+// read through worker_describe, whose generation/change flags
+// fail loudly on any unexpected reply instead of reading as empty.
+
+priv fn ghw_ack(replies: std.sync.Channel<WorkerReply>) -> Option<(Option<sigil_core.launcher.Host>, bool)> {
+    match worker_recv(replies) {
+        .Some(.SetProviderDone { provider, ready, failed }) => {
+            assert provider == .Github
+            .Some((ready, failed))
+        }
+        _ => .None
+    }
+}
+
+test "worker GitHub enable noop disable and re-enable carry exact ready hosts" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            // Disabled at registration: no commands, no suggestions.
+            let _s0: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "github", on_show: false })
+            let d0 = worker_describe(worker_recv(replies))
+            assert d0.0 == 1u64
+            assert d0.1.is_empty()
+            assert !d0.2
+            assert !d0.3
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "gh widgets", on_show: false })
+            let d1 = worker_describe(worker_recv(replies))
+            assert d1.0 == 2u64
+            assert d1.1.is_empty()
+            assert !d1.3
+            let _c0: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Github,  enabled: false, restart: false })
+            assert ghw_ack(replies) == .Some((.None, false))
+            assert worker_no_extra(replies)
+            // Enable: one ack with the exact Ready host.
+            let _c1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Github,  enabled: true, restart: false })
+            let first_host: Option<sigil_core.launcher.Host> = match ghw_ack(replies) {
+                .Some((.Some(h), false)) => {
+                    assert sigil_core.launcher.Host.plugin(h) == "github"
+                    .Some(h)
+                }
+                _ => {
+                    assert false
+                    .None
+                }
+            }
+            let .Some(first) = first_host else { assert false; return }
+            // No-change enable preserves the exact same host.
+            let _c2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Github,  enabled: true, restart: false })
+            match ghw_ack(replies) {
+                .Some((.Some(h), false)) => assert h == first
+                _ => assert false
+            }
+            // Root gains only the manifest commands (keyword github)
+            // plus the ephemeral gh suggestion, on both spellings.
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 3u64, query: "github", on_show: false })
+            let d2 = worker_describe(worker_recv(replies))
+            assert d2.0 == 3u64
+            assert !d2.3
+            assert d2.1.contains("Search Repositories")
+            assert d2.1.contains("Pull Requests")
+            let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 4u64, query: "gh widgets", on_show: false })
+            let d3 = worker_describe(worker_recv(replies))
+            assert d3.0 == 4u64
+            assert !d3.3
+            assert d3.1 == ["Search GitHub repositories for “widgets”"]
+            let _s4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 5u64, query: "gh pr widgets", on_show: false })
+            let d4 = worker_describe(worker_recv(replies))
+            assert d4.0 == 5u64
+            assert !d4.3
+            assert d4.1.len() == 1u64
+            assert d4.1[0u64].contains("pull requests")
+            assert worker_no_extra(replies)
+            // Disable: ack ready is None; commands and suggestions vanish.
+            let _c3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Github,  enabled: false, restart: false })
+            assert ghw_ack(replies) == .Some((.None, false))
+            let _s5: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 6u64, query: "github", on_show: false })
+            let d5 = worker_describe(worker_recv(replies))
+            assert d5.0 == 6u64
+            assert d5.1.is_empty()
+            assert !d5.3
+            let _s6: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 7u64, query: "gh widgets", on_show: false })
+            let d6 = worker_describe(worker_recv(replies))
+            assert d6.0 == 7u64
+            assert d6.1.is_empty()
+            assert !d6.3
+            // Re-enable mints a new exact host, not the retired one.
+            let _c4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Github,  enabled: true, restart: false })
+            match ghw_ack(replies) {
+                .Some((.Some(h), false)) => assert h != first
+                _ => assert false
+            }
+            let _s7: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 8u64, query: "github", on_show: false })
+            let d7 = worker_describe(worker_recv(replies))
+            assert d7.0 == 8u64
+            assert !d7.3
+            assert d7.1.contains("Search Repositories")
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+test "worker GitHub suggestion merges through the history ranking path" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        std.sys.Fs.make_dir_all(fixture_data_dir("/synthetic"))?
+        std.sys.write_text("/synthetic/.sigil-fixture", "")?
+        fixture_use_home("/synthetic")
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, true) }
+            let _c1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Github,  enabled: true, restart: false })
+            match ghw_ack(replies) {
+                .Some((.Some(h), false)) => assert sigil_core.launcher.Host.plugin(h) == "github"
+                _ => assert false
+            }
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "gh widgets", on_show: false })
+            let d1 = worker_describe(worker_recv(replies))
+            assert d1.0 == 1u64
+            assert !d1.3
+            assert d1.1 == ["Search GitHub repositories for “widgets”"]
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "github", on_show: false })
+            let d2 = worker_describe(worker_recv(replies))
+            assert d2.0 == 2u64
+            assert !d2.3
+            assert d2.1.contains("Search Repositories")
+            assert d2.1.contains("Pull Requests")
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+priv fn ghw_loaded(replies: std.sync.Channel<WorkerReply>) -> Option<(sigil_core.launcher.Host, Option<sigil_github.Snapshot>, Vec<str>)> {
+    match worker_recv(replies) {
+        .Some(.GithubLoaded { host, snapshot, recent }) => .Some((host, snapshot, recent))
+        _ => .None
+    }
+}
+
+priv fn ghw_read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    match try sigil_store.read_optional(path) {
+        .Ok(.Some(text)) => text
+        .Ok(.None) => ""
+        .Err(_) => ""
+    }
+}
+
+priv fn ghw_found(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(found) => found
+        .Err(_) => true
+    }
+}
+
+priv fn ghw_snapshot(login: str, fetched_at: u64) -> sigil_github.Snapshot {
+    sigil_github.Snapshot {
+        version: 1u32
+        login: login.clone()
+        fetched_at: fetched_at
+        repos: [sigil_github.Repo {
+            name_with_owner: "acme/widgets"
+            url: "https://github.com/acme/widgets"
+            description: .Some("Widgets")
+            private: false
+            fork: false
+            pushed_at: .None
+        }]
+        prs: sigil_github.PrGroups { review_requested: [], mine: [], assigned: [] }
+    }
+}
+
+test "worker GitHub disk ops are FIFO exact-host only across restart and disable" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        let td = std.r#test.TempDir.with_prefix("sigil-github-worker-disk")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        fixture_use_home(home)
+        let .Some(files) = github_files() else { assert false; return }
+        let catalog_path: str = files.catalog.clone()
+        let recent_path: str = files.recent.clone()
+        let spare_reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+        let spare: sigil_core.launcher.Host = match sigil_core.launcher.Registry.begin_start(mut spare_reg, sigil_github.manifest(), true) {
+            .Ok(.Some(h)) => h
+            _ => {
+                assert false
+                return
+            }
+        }
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, false) }
+            let _c1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Github,  enabled: true, restart: false })
+            let first: sigil_core.launcher.Host = match ghw_ack(replies) {
+                .Some((.Some(h), false)) => h
+                _ => {
+                    assert false
+                    spare.clone()
+                }
+            }
+            let snap1: sigil_github.Snapshot = ghw_snapshot("ada", 1700000000u64)
+            let _w1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.GithubCache { host: first.clone(), action: .Save, state: .Ready { snapshot: snap1.clone(), error: .None } })
+            let _w2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.GithubRecent { host: first.clone(), names: ["acme/widgets"] })
+            let _l1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.GithubLoad { host: first.clone() })
+            match ghw_loaded(replies) {
+                .Some((h, snapshot, recent)) => {
+                    assert h == first
+                    assert snapshot == .Some(snap1.clone())
+                    assert recent == ["acme/widgets"]
+                }
+                _ => assert false
+            }
+            assert worker_no_extra(replies)
+            assert sigil_github.decode_snapshot(ghw_read_or_empty(catalog_path)) == .Some(snap1.clone())
+            assert ghw_read_or_empty(recent_path).contains("acme/widgets")
+            // Restart while already enabled replaces the host exactly.
+            let _c2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Github,  enabled: true, restart: true })
+            let second: sigil_core.launcher.Host = match ghw_ack(replies) {
+                .Some((.Some(h), false)) => {
+                    assert h != first
+                    h
+                }
+                _ => {
+                    assert false
+                    spare.clone()
+                }
+            }
+            // Stale writes under the retired host never touch disk.
+            let _w3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.GithubCache { host: first.clone(), action: .Save, state: .Ready { snapshot: ghw_snapshot("mallory", 1700000999u64), error: .None } })
+            let _w4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.GithubRecent { host: first.clone(), names: ["stale/name"] })
+            let _l2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.GithubLoad { host: second.clone() })
+            match ghw_loaded(replies) {
+                .Some((h, snapshot, recent)) => {
+                    assert h == second
+                    assert snapshot == .Some(snap1.clone())
+                    assert recent == ["acme/widgets"]
+                }
+                _ => assert false
+            }
+            assert worker_no_extra(replies)
+            assert sigil_github.decode_snapshot(ghw_read_or_empty(catalog_path)) == .Some(snap1.clone())
+            // A stale load still replies exactly once, with nothing.
+            let _l3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.GithubLoad { host: first.clone() })
+            match ghw_loaded(replies) {
+                .Some((h, snapshot, recent)) => {
+                    assert h == first
+                    assert snapshot.is_none()
+                    assert recent.is_empty()
+                }
+                _ => assert false
+            }
+            assert worker_no_extra(replies)
+            // Remove under the current host, then Keep writes nothing.
+            let _w5: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.GithubCache { host: second.clone(), action: .Remove, state: .Failed(.Unauthorized) })
+            let _l4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.GithubLoad { host: second.clone() })
+            match ghw_loaded(replies) {
+                .Some((h, snapshot, recent)) => {
+                    assert h == second
+                    assert snapshot.is_none()
+                    assert recent == ["acme/widgets"]
+                }
+                _ => assert false
+            }
+            assert !ghw_found(catalog_path)
+            let _w6: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.GithubCache { host: second.clone(), action: .Keep, state: .Ready { snapshot: snap1.clone(), error: .None } })
+            let _l5: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.GithubLoad { host: second.clone() })
+            match ghw_loaded(replies) {
+                .Some((h, snapshot, recent)) => {
+                    assert h == second
+                    assert snapshot.is_none()
+                    assert recent == ["acme/widgets"]
+                }
+                _ => assert false
+            }
+            assert !ghw_found(catalog_path)
+            assert worker_no_extra(replies)
+            // Save again, then disable: later ops are stale and silent.
+            let _w7: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.GithubCache { host: second.clone(), action: .Save, state: .Ready { snapshot: snap1.clone(), error: .None } })
+            let _c3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Github,  enabled: false, restart: false })
+            assert ghw_ack(replies) == .Some((.None, false))
+            let _w8: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.GithubCache { host: second.clone(), action: .Save, state: .Ready { snapshot: ghw_snapshot("mallory", 1700000999u64), error: .None } })
+            let _l6: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.GithubLoad { host: second.clone() })
+            match ghw_loaded(replies) {
+                .Some((h, snapshot, recent)) => {
+                    assert h == second
+                    assert snapshot.is_none()
+                    assert recent.is_empty()
+                }
+                _ => assert false
+            }
+            assert sigil_github.decode_snapshot(ghw_read_or_empty(catalog_path)) == .Some(snap1.clone())
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+priv fn ghw_p_ack(replies: std.sync.Channel<WorkerReply>) -> (ProviderId, Option<sigil_core.launcher.Host>, bool) {
+    match worker_recv(replies) {
+        .Some(.SetProviderDone { provider, ready, failed }) => (provider, ready, failed)
+        _ => { assert false; (.Github, .None, true) }
+    }
+}
+
+test "worker providers enable restart and disable independently" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff, sigil_clipboard.SqliteSys, sigil_host.DigestNative } {
+        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+        scope {
+            let worker = fork { worker_loop(requests, reply_sink, false) }
+            let _e1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Github, enabled: true, restart: false })
+            let (pgh, gh_ready, fgh) = ghw_p_ack(replies)
+            let _e2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Aws, enabled: true, restart: false })
+            let (paw, aw_ready, faw) = ghw_p_ack(replies)
+            let _e3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Gif, enabled: true, restart: false })
+            let (pgf, gf_ready, fgf) = ghw_p_ack(replies)
+            assert pgh == .Github && !fgh
+            assert paw == .Aws && !faw
+            assert pgf == .Gif && !fgf
+            let gh: sigil_core.launcher.Host = match gh_ready { .Some(h) => h, _ => { assert false; return } }
+            let ah: sigil_core.launcher.Host = match aw_ready { .Some(h) => h, _ => { assert false; return } }
+            let fh: sigil_core.launcher.Host = match gf_ready { .Some(h) => h, _ => { assert false; return } }
+            assert sigil_core.launcher.Host.plugin(gh) == "github"
+            assert sigil_core.launcher.Host.plugin(ah) == "aws"
+            assert sigil_core.launcher.Host.plugin(fh) == "gif"
+            assert gh != ah && ah != fh && gh != fh
+            // No-op enable preserves each exact host, one ack each.
+            let _n1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Github, enabled: true, restart: false })
+            assert ghw_p_ack(replies) == (.Github, .Some(gh.clone()), false)
+            let _n2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Aws, enabled: true, restart: false })
+            assert ghw_p_ack(replies) == (.Aws, .Some(ah.clone()), false)
+            let _n3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Gif, enabled: true, restart: false })
+            assert ghw_p_ack(replies) == (.Gif, .Some(fh.clone()), false)
+            // Commands and suggestions of all three coexist.
+            let _s1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 1u64, query: "github", on_show: false })
+            let t1 = worker_describe(worker_recv(replies))
+            assert t1.1.contains("Search Repositories") && t1.1.contains("Pull Requests")
+            let _s2: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 2u64, query: "aws", on_show: false })
+            let t2 = worker_describe(worker_recv(replies))
+            assert t2.1.contains("AWS Environments")
+            let _s3: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 3u64, query: "gif", on_show: false })
+            let t3 = worker_describe(worker_recv(replies))
+            assert t3.1.contains("Search GIFs")
+            let _s4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 4u64, query: "gh widgets", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.contains("Search GitHub repositories for “widgets”")
+            let _s5: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 5u64, query: "aws widgets", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.contains("Search AWS environments for widgets")
+            let _s6: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 6u64, query: "gif widgets", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.contains("Search GIFs for “widgets”")
+            // Restart Aws only: new exact host, others untouched.
+            let _r1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Aws, enabled: true, restart: true })
+            let (prw, aw2_ready, frw) = ghw_p_ack(replies)
+            assert prw == .Aws && !frw
+            let ah2: sigil_core.launcher.Host = match aw2_ready { .Some(h) => h, _ => { assert false; return } }
+            assert ah2 != ah
+            assert sigil_core.launcher.Host.plugin(ah2) == "aws"
+            let _n4: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Github, enabled: true, restart: false })
+            assert ghw_p_ack(replies) == (.Github, .Some(gh.clone()), false)
+            let _n5: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Gif, enabled: true, restart: false })
+            assert ghw_p_ack(replies) == (.Gif, .Some(fh.clone()), false)
+            // Disable Gif only: its suggestion vanishes, others stay.
+            let _d1: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetProvider { provider: .Gif, enabled: false, restart: false })
+            assert ghw_p_ack(replies) == (.Gif, .None, false)
+            let _s7: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 7u64, query: "gif widgets", on_show: false })
+            assert !worker_describe(worker_recv(replies)).1.contains("Search GIFs for “widgets”")
+            let _s8: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 8u64, query: "gh widgets", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.contains("Search GitHub repositories for “widgets”")
+            let _s9: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Search { generation: 9u64, query: "aws widgets", on_show: false })
+            assert worker_describe(worker_recv(replies)).1.contains("Search AWS environments for widgets")
+            assert worker_no_extra(replies)
+            let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move request_sink)
+            std.sync.Channel.release(move requests)
+            std.sync.Sink.release(move reply_sink)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}

@@ -1,0 +1,128 @@
+namespace sigil_calendar
+
+// Event-to-meeting selection, mirroring plugins/calendar/src/lib.rs
+// select: group accepted call links by (id, start) occurrence,
+// dedup canonical URLs, number repeated services, and sort by
+// (start, title, id). Opaque keys come from the caller-owned
+// monotonic counter (or are inherited from the previous snapshot
+// by occurrence identity / destination URL), never from event
+// ids or URLs. Grouping and lookups are linear scans over the
+// eligible events only -- no hash maps over untrusted input.
+
+priv fn sel_fresh(mut next_key: u64) -> str {
+    let key: str = "${next_key}"
+    next_key = next_key.saturating_add(1u64)
+    key
+}
+
+priv fn sel_prev_key(previous: [Meeting], id: str, start: i64) -> Option<str> {
+    for m in previous {
+        if m.id == id && m.start == start {
+            return .Some(m.key.clone())
+        }
+    }
+    .None
+}
+
+priv fn sel_prev_dest_key(previous: [Meeting], id: str, start: i64, url: str) -> Option<str> {
+    for m in previous {
+        if m.id != id || m.start != start {
+            continue
+        }
+        for d in m.destinations.view_of() {
+            if d.url == url {
+                return .Some(d.key.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn sel_group_index(groups: [Meeting], id: str, start: i64) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].id == id && groups[i].start == start {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn select(move events: Vec<Event>, now: i64, previous: [Meeting], mut next_key: u64) -> Vec<Meeting> {
+    let groups: Vec<Meeting> = []
+    for e in move events {
+        if e.id.trim().is_empty() || e.cancelled || e.declined || e.all_day || !eligible(e.start, e.end, now) {
+            continue
+        }
+        let eid: str = e.id.clone()
+        let links_all: Vec<(Service, str)> = []
+        for source in [e.url.clone(), e.location.clone(), e.notes.clone()] {
+            let .Some(raw) = source else { continue }
+            let text: str = sigil_core.launcher.Query.new(raw).as_str()
+            if text.is_empty() {
+                continue
+            }
+            let found: Vec<(Service, str)> = call_links(text)
+            for pair in move found {
+                links_all.push(move pair)
+            }
+        }
+        if links_all.is_empty() {
+            continue
+        }
+        let index: u64 = match sel_group_index(groups.view_of(), eid, e.start) {
+            .Some(i) => i,
+            .None => {
+                let key: str = match sel_prev_key(previous, eid, e.start) {
+                    .Some(k) => k,
+                    .None => sel_fresh(mut next_key),
+                }
+                groups.push(Meeting { key: key, title: safe_title(e.title), start: e.start, end: e.end, destinations: [], id: eid.clone() })
+                groups.len() - 1u64
+            }
+        }
+        for (service, url) in links_all {
+            let dup: bool = false
+            for d in groups[index].destinations.view_of() {
+                if d.url == url {
+                    dup = true
+                }
+            }
+            if dup {
+                continue
+            }
+            let dkey: str = match sel_prev_dest_key(previous, eid, e.start, url) {
+                .Some(k) => k,
+                .None => sel_fresh(mut next_key),
+            }
+            groups[index].destinations.push(Destination { key: dkey, service: service, ordinal: .None, url: url.clone() })
+        }
+    }
+    for gi in 0..groups.len() {
+        let counts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+        let firsts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+        for i in 0..groups[gi].destinations.len() {
+            let si: u64 = match groups[gi].destinations[i].service {
+                .SlackHuddle => 0u64,
+                .GoogleMeet => 1u64,
+                .Teams => 2u64,
+                .Zoom => 3u64,
+            }
+            counts[si] += 1u64
+            if counts[si] == 1u64 {
+                firsts[si] = i
+            }
+            if counts[si] > 1u64 {
+                groups[gi].destinations[firsts[si]].ordinal = .Some(1u64)
+                groups[gi].destinations[i].ordinal = .Some(counts[si])
+            }
+        }
+    }
+    groups.sort_by({ (a: Meeting, b: Meeting) -> std.Ordering =>
+        if a.start != b.start { if a.start < b.start { std.Ordering.Less } else { std.Ordering.Greater } }
+        else if a.title != b.title { if a.title < b.title { std.Ordering.Less } else { std.Ordering.Greater } }
+        else if a.id < b.id { std.Ordering.Less }
+        else if a.id > b.id { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    groups
+}

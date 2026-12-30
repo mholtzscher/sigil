@@ -1,0 +1,96 @@
+namespace sigil_calendar
+
+// Synthetic calendar row tests: hand-built meetings only, no
+// EventKit, profile, network, or real data.
+
+priv fn row_dest(key: str, service: Service, ordinal: Option<u64>, url: str) -> Destination {
+    Destination { key: key.clone(), service: service, ordinal: ordinal, url: url.clone() }
+}
+
+priv fn row_meeting(key: str, title: str, start: i64, end: i64, move destinations: Vec<Destination>) -> Meeting {
+    Meeting { key: key.clone(), title: title.clone(), start: start, end: end, destinations: destinations, id: "evt-$key" }
+}
+
+test "eligible window boundaries" {
+    assert eligible(1000i64, 2000i64, 1000i64)
+    assert eligible(2800i64, 2900i64, 1000i64)
+    assert !eligible(2801i64, 2900i64, 1000i64)
+    assert !eligible(0i64, 1000i64, 1000i64)
+    assert !eligible(1000i64, 1000i64, 500i64)
+    assert !eligible(1000i64, 900i64, 500i64)
+    assert eligible(0i64, 2000i64, 1000i64)
+}
+
+test "destination resolves exact key only inside the window" {
+    let m: Meeting = row_meeting("row-1", "Design Review", 1000i64, 2000i64, [row_dest("d1", .Zoom, .None, "https://zoom.us/j/1")])
+    assert m.destination("d1", 1000i64) == .Some("https://zoom.us/j/1")
+    assert m.destination("d1", 1999i64) == .Some("https://zoom.us/j/1")
+    assert m.destination("d1", 2000i64) == .None
+    assert m.destination("d1", 0i64) == .Some("https://zoom.us/j/1")
+    assert m.destination("other", 1000i64) == .None
+    let later: Meeting = row_meeting("row-2", "Later", 5000i64, 6000i64, [row_dest("d1", .Zoom, .None, "https://zoom.us/j/1")])
+    assert m.destination("d1", 1000i64).is_some()
+    assert later.destination("d1", 1000i64) == .None
+}
+
+test "rows build one hit per meeting preserving actions and privacy" {
+    let ongoing: Meeting = row_meeting("row-a", "Design Review", 900i64, 2000i64, [row_dest("da", .Zoom, .None, "https://zoom.us/j/a")])
+    let upcoming: Meeting = row_meeting("row-b", "Quarterly Planning", 1120i64, 2000i64, [
+        row_dest("db1", .Zoom, .None, "https://zoom.us/j/b1"),
+        row_dest("db2", .GoogleMeet, .None, "https://meet.google.com/b2"),
+    ])
+    let past: Meeting = row_meeting("row-c", "Old Thing", 0i64, 500i64, [row_dest("dc", .Teams, .None, "https://teams.example/c")])
+    let hits: Vec<sigil_core.launcher.Hit> = rows([ongoing, upcoming, past], sigil_core.launcher.Query.new(""), 1000i64)
+    assert hits.len() == 2u64
+    let first: sigil_core.launcher.Item = hits[0u64].item.clone()
+    assert first.id.key == "row-a"
+    assert first.id.plugin == "calendar"
+    assert first.title == "Design Review"
+    assert first.subtitle == .Some("Now · Zoom")
+    assert first.sensitive == .Some("Meeting")
+    assert first.attention.is_none()
+    assert first.actions.len() == 1u64
+    assert first.actions.primary().title == "Join"
+    assert first.actions.primary().run == .Plugin("da")
+    match first.subtitle.clone() {
+        .Some(s) => assert s.contains("http") == false,
+        .None => assert false,
+    }
+    assert first.title.contains("http") == false
+    let second: sigil_core.launcher.Item = hits[1u64].item.clone()
+    assert second.subtitle == .Some("In 2 min · 2 join options")
+    assert second.actions.len() == 2u64
+    assert second.actions.at(0u64).unwrap_or(second.actions.primary()).title == "Zoom"
+    assert second.actions.at(1u64).unwrap_or(second.actions.primary()).title == "Google Meet"
+    assert second.actions.at(1u64).unwrap_or(second.actions.primary()).run == .Plugin("db2")
+    assert second.attention == .Some(.TimeSensitive)
+}
+
+test "rows query filters by title or provider only" {
+    let m: Meeting = row_meeting("row-q", "Design Review", 900i64, 2000i64, [row_dest("dq", .Zoom, .None, "https://zoom.us/j/q")])
+    let meetings: Vec<Meeting> = [m.clone()]
+    assert rows(meetings.clone(), sigil_core.launcher.Query.new("IGN rev"), 1000i64).len() == 1u64
+    assert rows(meetings.clone(), sigil_core.launcher.Query.new("ZOOM"), 1000i64).len() == 1u64
+    assert rows(meetings, sigil_core.launcher.Query.new("private"), 1000i64).is_empty()
+}
+
+test "rows attention window is one to three hundred seconds" {
+    let base: Meeting = row_meeting("row-t", "Timing", 1300i64, 4000i64, [row_dest("dt", .Zoom, .None, "https://zoom.us/j/t")])
+    let at300: Vec<sigil_core.launcher.Hit> = rows([base.clone()], sigil_core.launcher.Query.new(""), 1000i64)
+    assert at300[0u64].item.attention == .Some(.TimeSensitive)
+    let at301: Vec<sigil_core.launcher.Hit> = rows([base.clone()], sigil_core.launcher.Query.new(""), 999i64)
+    assert at301[0u64].item.attention.is_none()
+    let ongoing: Vec<sigil_core.launcher.Hit> = rows([base], sigil_core.launcher.Query.new(""), 1300i64)
+    assert ongoing[0u64].item.attention.is_none()
+}
+
+test "rows at time extremes do not trap" {
+    let near_max: Meeting = row_meeting("row-max", "Late", 9223372036854775700i64, 9223372036854775800i64, [row_dest("dm", .Zoom, .None, "https://zoom.us/j/m")])
+    let hits_max: Vec<sigil_core.launcher.Hit> = rows([near_max], sigil_core.launcher.Query.new(""), 9223372036854775650i64)
+    assert hits_max.len() == 1u64
+    assert hits_max[0u64].item.attention == .Some(.TimeSensitive)
+    let near_min: Meeting = row_meeting("row-min", "Early", -9223372036854775700i64, -9223372036854775600i64, [row_dest("dn", .Zoom, .None, "https://zoom.us/j/n")])
+    let hits_min: Vec<sigil_core.launcher.Hit> = rows([near_min], sigil_core.launcher.Query.new(""), -9223372036854775650i64)
+    assert hits_min.len() == 1u64
+    assert hits_min[0u64].item.subtitle == .Some("Now · Zoom")
+}

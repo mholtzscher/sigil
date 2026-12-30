@@ -1,0 +1,325 @@
+namespace sigil
+
+// Behavioral sequences for the pure update coordinator: synthetic
+// events only, absolute monotonic times passed in, no IO.
+
+priv fn upd_settings(channel: str, check: bool) -> UpdateSettings {
+    UpdateSettings { channel: channel.clone(), check: check }
+}
+
+priv fn first_check(actions: Vec<UpdateAction>) -> Option<UpdateCheck> {
+    for a in actions.view_of() {
+        match a {
+            .Check(c) => return .Some(UpdateCheck { id: c.id, channel: c.channel.clone(), etag: match c.etag { .Some(t) => .Some(t.clone()), .None => .None }, pending: match c.pending { .Some(p) => .Some(p.clone()), .None => .None } })
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn messages_of(actions: Vec<UpdateAction>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in actions.view_of() {
+        match a {
+            .Message(m) => out.push(m.clone())
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn has_catalog(actions: Vec<UpdateAction>) -> bool {
+    for a in actions.view_of() {
+        if a is .CatalogChanged {
+            return true
+        }
+    }
+    false
+}
+
+priv fn staged(version: str, path: str) -> UpdateOffer {
+    UpdateOffer.Staged { version: version.clone(), staged: path.clone() }
+}
+
+priv fn staged_updates() -> Updates {
+    let u: Updates = Updates.new(true, upd_settings("stable", true), 0u64)
+    let _started: Vec<UpdateAction> = u.request_manual()
+    let _done: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.New(staged("1.2.3", "stage-a"))) }, 0u64)
+    u
+}
+
+test "first deadline fires once and a current reply caches its etag" {
+    let u: Updates = Updates.new(true, upd_settings("stable", true), 1000u64)
+    assert u.enabled()
+    assert u.offer() == .None
+    assert !u.busy()
+    assert u.deadline() == .Some(11000u64)
+    assert u.request_due(10999u64).len() == 0u64
+    assert u.deadline() == .Some(11000u64)
+    let started: Vec<UpdateAction> = u.request_due(11000u64)
+    assert first_check(started.view_of().to_vec()) == .Some(UpdateCheck { id: 1u64, channel: "stable", etag: .None, pending: .None })
+    assert u.busy()
+    assert u.deadline() == .None
+    assert u.request_due(999999u64).len() == 0u64
+    let done: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.Current(.Some("tag"))) }, 20000u64)
+    assert has_catalog(done.view_of().to_vec())
+    assert messages_of(done.view_of().to_vec()).is_empty()
+    assert u.offer() == .None
+    assert !u.busy()
+    assert u.deadline() == .Some(3620000u64)
+    let next: Vec<UpdateAction> = u.request_manual()
+    assert first_check(next.view_of().to_vec()) == .Some(UpdateCheck { id: 2u64, channel: "stable", etag: .Some("tag"), pending: .None })
+}
+
+test "silent retries double from one minute to an hour and reset on success" {
+    let u: Updates = Updates.new(true, upd_settings("stable", true), 0u64)
+    let id: u64 = 0u64
+    for delay_secs in [60u64, 120u64, 240u64, 480u64, 960u64, 1920u64, 3600u64, 3600u64] {
+        id += 1u64
+        let started: Vec<UpdateAction> = u.request_manual()
+        assert first_check(started.view_of().to_vec()).is_some()
+        let done: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: id, result: .Err("offline") }, 5000u64)
+        assert messages_of(done.view_of().to_vec()) == ["Update failed: offline"]
+        assert !u.busy()
+        assert u.deadline() == .Some(5000u64 + delay_secs * 1000u64)
+    }
+    let _started: Vec<UpdateAction> = u.request_manual()
+    id += 1u64
+    let _done: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: id, result: .Ok(UpdateOutcome.Current(.None)) }, 5000u64)
+    assert u.deadline() == .Some(5000u64 + 3600000u64)
+    let _started2: Vec<UpdateAction> = u.request_manual()
+    id += 1u64
+    let _done2: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: id, result: .Err("offline") }, 5000u64)
+    assert u.deadline() == .Some(5000u64 + 60000u64)
+    let dev: Updates = Updates.new(true, upd_settings("dev", true), 0u64)
+    let _dev_started: Vec<UpdateAction> = dev.request_manual()
+    let _dev_done: Vec<UpdateAction> = dev.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.Current(.None)) }, 1000u64)
+    assert dev.deadline() == .Some(601000u64)
+}
+
+test "download progress and staged completion message once; unchanged keeps the offer" {
+    let u: Updates = Updates.new(true, upd_settings("stable", true), 0u64)
+    let _started: Vec<UpdateAction> = u.request_manual()
+    let progress: Vec<UpdateAction> = u.on_event(UpdateEvent.Downloading { id: 1u64, version: "1.2.3" }, 100u64)
+    assert messages_of(progress.view_of().to_vec()) == ["Downloading Sigil v1.2.3…"]
+    assert u.busy()
+    let done: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.New(staged("1.2.3", "stage-a"))) }, 200u64)
+    assert has_catalog(done.view_of().to_vec())
+    assert messages_of(done.view_of().to_vec()) == ["Sigil v1.2.3 is ready — restart to update"]
+    assert u.offer() == .Some(staged("1.2.3", "stage-a"))
+    assert u.deadline() == .Some(200u64 + 3600000u64)
+    let again: Vec<UpdateAction> = u.request_manual()
+    assert first_check(again.view_of().to_vec()) == .Some(UpdateCheck { id: 2u64, channel: "stable", etag: .None, pending: .Some("1.2.3") })
+    let unchanged: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 2u64, result: .Ok(UpdateOutcome.Unchanged) }, 300u64)
+    assert messages_of(unchanged.view_of().to_vec()) == ["Sigil v1.2.3 is ready — restart to update"]
+    assert u.offer() == .Some(staged("1.2.3", "stage-a"))
+}
+
+test "failure preserves the last good offer" {
+    let u: Updates = staged_updates()
+    let _started: Vec<UpdateAction> = u.request_manual()
+    let done: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 2u64, result: .Err("offline") }, 5000u64)
+    assert messages_of(done.view_of().to_vec()) == ["Update failed: offline"]
+    assert u.offer() == .Some(staged("1.2.3", "stage-a"))
+    assert !u.busy()
+    assert u.deadline() == .Some(65000u64)
+}
+
+test "superseded completion is discarded and releases the deferred check" {
+    let u: Updates = Updates.new(true, upd_settings("stable", true), 0u64)
+    let _s1: Vec<UpdateAction> = u.request_manual()
+    let _d1: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.Current(.Some("tag"))) }, 0u64)
+    let _s2: Vec<UpdateAction> = u.request_manual()
+    let switched: Vec<UpdateAction> = u.apply_settings(upd_settings("dev", true), 100u64)
+    assert has_catalog(switched.view_of().to_vec())
+    assert u.offer() == .None
+    assert u.deadline() == .Some(10100u64)
+    assert u.busy()
+    assert u.request_manual().len() == 0u64
+    let stale_progress: Vec<UpdateAction> = u.on_event(UpdateEvent.Downloading { id: 2u64, version: "9.9.9" }, 150u64)
+    assert stale_progress.len() == 0u64
+    let released: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 2u64, result: .Ok(UpdateOutcome.New(staged("9.9.9", "superseded"))) }, 200u64)
+    assert first_check(released.view_of().to_vec()) == .Some(UpdateCheck { id: 4u64, channel: "dev", etag: .None, pending: .None })
+    assert u.offer() == .None
+    assert u.busy()
+    let _d3: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 4u64, result: .Ok(UpdateOutcome.Current(.None)) }, 300u64)
+    assert u.deadline() == .Some(300u64 + 600000u64)
+}
+
+test "manual during a check or download coalesces without a second job" {
+    let u: Updates = Updates.new(true, upd_settings("stable", true), 0u64)
+    let _auto: Vec<UpdateAction> = u.request_due(10000u64)
+    assert u.request_manual().len() == 0u64
+    let progress: Vec<UpdateAction> = u.on_event(UpdateEvent.Downloading { id: 1u64, version: "1.2.3" }, 100u64)
+    assert messages_of(progress.view_of().to_vec()) == ["Downloading Sigil v1.2.3…"]
+    let done: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.Current(.None)) }, 200u64)
+    assert messages_of(done.view_of().to_vec()) == ["Sigil v${BUILD_VERSION} is up to date"]
+    let v: Updates = Updates.new(true, upd_settings("stable", true), 0u64)
+    let _auto2: Vec<UpdateAction> = v.request_due(10000u64)
+    let silent_progress: Vec<UpdateAction> = v.on_event(UpdateEvent.Downloading { id: 1u64, version: "1.2.3" }, 100u64)
+    assert silent_progress.len() == 0u64
+    let during: Vec<UpdateAction> = v.request_manual()
+    assert first_check(during.view_of().to_vec()).is_none()
+    assert messages_of(during.view_of().to_vec()) == ["Downloading Sigil v1.2.3…"]
+    let failed: Vec<UpdateAction> = v.on_event(UpdateEvent.Done { id: 1u64, result: .Err("offline") }, 200u64)
+    assert messages_of(failed.view_of().to_vec()) == ["Update failed: offline"]
+}
+
+test "disabled never checks; manual survives check=false and toggles reschedule" {
+    let off: Updates = Updates.new(false, upd_settings("stable", true), 0u64)
+    assert off.deadline() == .None
+    assert off.request_manual().len() == 0u64
+    assert off.request_due(1000000000u64).len() == 0u64
+    assert !off.busy()
+    let u: Updates = Updates.new(true, upd_settings("stable", false), 0u64)
+    assert u.deadline() == .None
+    assert u.request_due(1000000000u64).len() == 0u64
+    let _started: Vec<UpdateAction> = u.request_manual()
+    let done: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.Current(.None)) }, 1000u64)
+    assert messages_of(done.view_of().to_vec()) == ["Sigil v${BUILD_VERSION} is up to date"]
+    assert u.deadline() == .None
+    let _toggled: Vec<UpdateAction> = u.apply_settings(upd_settings("stable", true), 2000u64)
+    assert u.deadline() == .Some(12000u64)
+    let _same: Vec<UpdateAction> = u.apply_settings(upd_settings("stable", true), 3000u64)
+    assert u.deadline() == .Some(12000u64)
+    let _untoggled: Vec<UpdateAction> = u.apply_settings(upd_settings("stable", false), 4000u64)
+    assert u.deadline() == .None
+    let _started2: Vec<UpdateAction> = u.request_manual()
+    let _enabled_midflight: Vec<UpdateAction> = u.apply_settings(upd_settings("stable", true), 5000u64)
+    assert u.deadline() == .Some(15000u64)
+    let _done2: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 2u64, result: .Ok(UpdateOutcome.Current(.None)) }, 6000u64)
+    assert u.deadline() == .Some(15000u64)
+}
+
+test "disabling cancels a deferred automatic check behind a stale flight" {
+    let u: Updates = Updates.new(true, upd_settings("stable", true), 0u64)
+    let _started: Vec<UpdateAction> = u.request_manual()
+    let _switched: Vec<UpdateAction> = u.apply_settings(upd_settings("dev", true), 100u64)
+    assert u.request_due(10100u64).len() == 0u64
+    assert u.busy()
+    let _disabled: Vec<UpdateAction> = u.apply_settings(upd_settings("dev", false), 200u64)
+    assert u.deadline() == .None
+    let stale_done: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.Current(.None)) }, 300u64)
+    assert stale_done.len() == 0u64
+    assert !u.busy()
+    let manual: Vec<UpdateAction> = u.request_manual()
+    assert first_check(manual.view_of().to_vec()) == .Some(UpdateCheck { id: 3u64, channel: "dev", etag: .None, pending: .None })
+}
+
+test "restart hands off the staged offer once; failure reschedules a fresh fetch" {
+    let u: Updates = staged_updates()
+    let restarted: Vec<UpdateAction> = u.restart()
+    assert restarted.len() == 2u64
+    assert restarted[0u64] is .CatalogChanged
+    match restarted[1u64] {
+        .Restart { version, staged } => {
+            assert version == "1.2.3"
+            assert staged == "stage-a"
+        }
+        _ => assert false
+    }
+    assert u.offer() == .None
+    assert u.busy()
+    assert u.deadline() == .None
+    assert u.restart().len() == 0u64
+    assert u.request_manual().len() == 0u64
+    assert u.request_due(1000000000u64).len() == 0u64
+    let failed: Vec<UpdateAction> = u.on_event(UpdateEvent.Restarted(.Err("nope")), 1000u64)
+    assert messages_of(failed.view_of().to_vec()) == ["Update failed: nope"]
+    assert u.offer() == .None
+    assert !u.busy()
+    assert u.deadline() == .Some(11000u64)
+    assert u.take_for_quit() == .None
+    let refetch: Vec<UpdateAction> = u.request_manual()
+    assert first_check(refetch.view_of().to_vec()) == .Some(UpdateCheck { id: 3u64, channel: "stable", etag: .None, pending: .None })
+}
+
+test "restart success quits; quit takes a staged offer exactly once" {
+    let u: Updates = staged_updates()
+    let _restarted: Vec<UpdateAction> = u.restart()
+    let quit: Vec<UpdateAction> = u.on_event(UpdateEvent.Restarted(.Ok(())), 1000u64)
+    assert quit.len() == 1u64
+    assert quit[0u64] is .Quit
+    assert u.take_for_quit() == .None
+    let v: Updates = staged_updates()
+    assert v.take_for_quit() == .Some(staged("1.2.3", "stage-a"))
+    assert v.offer() == .None
+    assert v.take_for_quit() == .None
+    let w: Updates = Updates.new(true, upd_settings("stable", true), 0u64)
+    let _started: Vec<UpdateAction> = w.request_manual()
+    let available: Vec<UpdateAction> = w.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.New(UpdateOffer.Available { version: "1.2.3", notes_url: "https://example.com/notes", published_at: "2026-12-19" })) }, 100u64)
+    assert messages_of(available.view_of().to_vec()) == ["Download Sigil v1.2.3"]
+    assert w.restart().len() == 0u64
+    assert w.offer() == .Some(UpdateOffer.Available { version: "1.2.3", notes_url: "https://example.com/notes", published_at: "2026-12-19" })
+    assert w.take_for_quit() == .None
+    assert w.offer() == .None
+}
+
+test "duplicate completion without a matching flight is ignored" {
+    let u: Updates = staged_updates()
+    let _started: Vec<UpdateAction> = u.request_manual()
+    let _done: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 2u64, result: .Ok(UpdateOutcome.New(staged("1.2.4", "stage-b"))) }, 100u64)
+    assert u.offer() == .Some(staged("1.2.4", "stage-b"))
+    let dup: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 2u64, result: .Ok(UpdateOutcome.Current(.None)) }, 200u64)
+    assert dup.len() == 0u64
+    assert u.offer() == .Some(staged("1.2.4", "stage-b"))
+    assert u.deadline() == .Some(100u64 + 3600000u64)
+}
+
+test "late download progress without a matching flight is ignored" {
+    let v: Updates = Updates.new(true, upd_settings("stable", true), 0u64)
+    let _started: Vec<UpdateAction> = v.request_manual()
+    let _done: Vec<UpdateAction> = v.on_event(UpdateEvent.Done { id: 1u64, result: .Ok(UpdateOutcome.Current(.None)) }, 100u64)
+    let late: Vec<UpdateAction> = v.on_event(UpdateEvent.Downloading { id: 1u64, version: "9.9.9" }, 200u64)
+    assert late.len() == 0u64
+    let next: Vec<UpdateAction> = v.request_manual()
+    assert first_check(next.view_of().to_vec()) == .Some(UpdateCheck { id: 2u64, channel: "stable", etag: .None, pending: .None })
+}
+
+test "restarted without a pending restart is ignored" {
+    let w: Updates = Updates.new(true, upd_settings("stable", true), 0u64)
+    assert w.on_event(UpdateEvent.Restarted(.Ok(())), 100u64).len() == 0u64
+    assert w.on_event(UpdateEvent.Restarted(.Err("nope")), 100u64).len() == 0u64
+    assert w.deadline() == .Some(10000u64)
+    let x: Updates = staged_updates()
+    assert x.on_event(UpdateEvent.Restarted(.Ok(())), 100u64).len() == 0u64
+    assert x.offer() == .Some(staged("1.2.3", "stage-a"))
+}
+
+test "restart supersedes the flight and drops its stale completion" {
+    let u: Updates = staged_updates()
+    let _started: Vec<UpdateAction> = u.request_manual()
+    assert u.busy()
+    let restarted: Vec<UpdateAction> = u.restart()
+    assert restarted.len() == 2u64
+    assert u.busy()
+    assert u.offer().is_none()
+    let stale: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 2u64, result: .Ok(UpdateOutcome.Current(.None)) }, 100u64)
+    assert stale.len() == 0u64
+    assert u.busy()
+    let failed: Vec<UpdateAction> = u.on_event(UpdateEvent.Restarted(.Err("nope")), 1000u64)
+    assert messages_of(failed.view_of().to_vec()) == ["Update failed: nope"]
+    assert !u.busy()
+    assert u.deadline() == .Some(11000u64)
+    let refetch: Vec<UpdateAction> = u.request_manual()
+    assert first_check(refetch.view_of().to_vec()) == .Some(UpdateCheck { id: 4u64, channel: "stable", etag: .None, pending: .None })
+}
+
+test "failed restart before the stale done defers a manual check until it drains" {
+    let u: Updates = staged_updates()
+    let _started: Vec<UpdateAction> = u.request_manual()
+    let restarted: Vec<UpdateAction> = u.restart()
+    assert restarted.len() == 2u64
+    assert u.busy()
+    let failed: Vec<UpdateAction> = u.on_event(UpdateEvent.Restarted(.Err("nope")), 1000u64)
+    assert messages_of(failed.view_of().to_vec()) == ["Update failed: nope"]
+    assert u.busy()
+    assert u.deadline() == .Some(11000u64)
+    assert u.request_manual().len() == 0u64
+    assert u.busy()
+    let released: Vec<UpdateAction> = u.on_event(UpdateEvent.Done { id: 2u64, result: .Ok(UpdateOutcome.Current(.None)) }, 2000u64)
+    assert released.len() == 1u64
+    assert first_check(released.view_of().to_vec()) == .Some(UpdateCheck { id: 4u64, channel: "stable", etag: .None, pending: .None })
+    assert u.busy()
+    assert u.offer().is_none()
+}

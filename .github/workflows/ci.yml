@@ -40,3 +40,216 @@ jobs:
       - run: mbx check -p sigil
       - run: mbx clippy -p sigil --all-targets -- -D warnings
       - run: mbx test -p sigil update
+
+  blood:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            archive: blood-0.0.26-macos-arm64.tar.gz
+            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+          - os: ubuntu-24.04
+            archive: blood-0.0.26-linux-x86_64.tar.gz
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Python 3.11+
+        run: python3 -c "import sys; assert sys.version_info >= (3, 11), sys.version"
+      - if: runner.os == 'Linux'
+        name: Apt dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers \
+            libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev libxcb-keysyms1-dev \
+            libx11-dev libxkbfile-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev \
+            libdbus-1-dev libglib2.0-dev libsqlite3-dev pkg-config
+      - name: Install Blood 0.0.26 (verified, runner temp only)
+        run: |
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.26/${{ matrix.archive }}" -o "$RUNNER_TEMP/blood-archive.tar.gz"
+          echo "${{ matrix.sha256 }}  $RUNNER_TEMP/blood-archive.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood-extract"
+          tar -xzf "$RUNNER_TEMP/blood-archive.tar.gz" -C "$RUNNER_TEMP/blood-extract"
+          found=$(find "$RUNNER_TEMP/blood-extract" -type f -name blood)
+          test -x "$found"
+          dirname "$found" >> "$GITHUB_PATH"
+          "$found" --version | grep -F 'blood 0.0.26 '
+      - run: rustup toolchain install
+      - name: Build native libraries (prepare-build.sh, no release identity)
+        run: |
+          . native/scripts/prepare-build.sh
+          CARGO_NET_OFFLINE=false build_native_libs "$GITHUB_WORKSPACE/native" "$RUNNER_TEMP/blood-target"
+      - name: Generate stock icons beside the driver output
+        run: |
+          env -u RUSTUP_TOOLCHAIN CARGO_TARGET_DIR="$RUNNER_TEMP/blood-target" cargo build --locked --release --manifest-path native/icons/Cargo.toml
+          mkdir -p "$RUNNER_TEMP/assets"
+          "$RUNNER_TEMP/blood-target/release/sigil-icons" "$RUNNER_TEMP/assets"
+          cp -R "$GITHUB_WORKSPACE/shell/assets/fixtures" "$RUNNER_TEMP/assets/fixtures"
+      - name: Native Rust crate tests (locked)
+        run: |
+          crates="core/nucleo host/digest https/ureq message/age plugins/devtools/chrono plugins/processes/sysinfo plugins/quicklinks/jiff"
+          if [ "$(uname -s)" = "Linux" ]; then crates="$crates host/linux/keyring"; fi
+          if [ "$(uname -s)" = "Darwin" ]; then export MACOSX_DEPLOYMENT_TARGET=15.0; fi
+          for crate in $crates; do
+            env -u RUSTUP_TOOLCHAIN CARGO_TARGET_DIR="$RUNNER_TEMP/blood-target" CARGO_NET_OFFLINE=false cargo test --locked --manifest-path "native/$crate/Cargo.toml"
+          done
+      - name: Fetch Blood deps (lockfile unchanged)
+        working-directory: native
+        run: |
+          blood pkg fetch
+          git -C "$GITHUB_WORKSPACE" diff --exit-code -- native/package.lock
+      - name: Check and lint (frozen)
+        working-directory: native
+        run: |
+          blood --frozen check
+          blood --frozen lint
+      - name: Build native binaries (frozen, release)
+        working-directory: native
+        run: |
+          blood build --frozen --release sigil.main -o "$RUNNER_TEMP/sigil"
+          blood build --frozen --release sigil.driver.main -o "$RUNNER_TEMP/sigil-driver"
+      - name: Native Blood tests
+        working-directory: native
+        run: blood test --frozen --engine native --all-reaching --timeout 60
+      - if: runner.os == 'macOS'
+        name: Headless fixture scenes (synthetic HOME, runner temp only)
+        run: |
+          home=$(mktemp -d "$RUNNER_TEMP/sigil-fixture-home.XXXXXX")
+          : > "$home/.sigil-fixture"
+          HOME="$home" "$RUNNER_TEMP/sigil" --scene fixture --size 720x560 --snap "$RUNNER_TEMP/launcher-fixture.png"
+          HOME="$home" "$RUNNER_TEMP/sigil" --settings-fixture --scene general --size 850x680 --snap "$RUNNER_TEMP/settings-general.png"
+          HOME="$home" "$RUNNER_TEMP/sigil" --scene celebration-fire --size 720x560 --snap "$RUNNER_TEMP/celebration-fire.png"
+          check_png() {
+            dims=$(sips -g pixelWidth -g pixelHeight "$RUNNER_TEMP/$1" | awk '/pixelWidth/{w=$2} /pixelHeight/{h=$2} END{print w "x" h}')
+            if [ "$dims" != "$2" ]; then echo "smoke: $1 is $dims, want $2" >&2; exit 1; fi
+            echo "smoke: $1 $dims"
+          }
+          check_png launcher-fixture.png 1440x1120
+          check_png settings-general.png 1700x1360
+          check_png celebration-fire.png 1440x1120
+      - if: runner.os == 'macOS'
+        name: Stage macOS app (ad-hoc, runner temp only)
+        env:
+          CARGO_NET_OFFLINE: "false"
+        run: |
+          native/scripts/stage-macos.sh "$RUNNER_TEMP/sigil-stage"
+          archive=$(basename "$RUNNER_TEMP"/sigil-stage/sigil-*-macos-arm64.zip)
+          version=${archive#sigil-}
+          version=${version%-macos-arm64.zip}
+          home=$(mktemp -d "$RUNNER_TEMP/sigil-stage-home.XXXXXX")
+          : > "$home/.sigil-fixture"
+          actual=$(HOME="$home" "$RUNNER_TEMP/sigil-stage/Sigil.app/Contents/MacOS/sigil" --version)
+          [ "$actual" = "sigil $version" ]
+          codesign --verify --deep --strict "$RUNNER_TEMP/sigil-stage/Sigil.app"
+          guard=$(mktemp -d "$RUNNER_TEMP/sigil-stage-guard.XXXXXX")
+          sign_macos="$PWD/.github/release/sign-macos.sh"
+          run_sign() {
+            mkdir -p "$guard/$1/macos" "$guard/$1/home" "$guard/$1/tmp"
+            cp "$4/$archive" "$4/SHA256SUMS" "$guard/$1/macos/"
+            : > "$guard/$1/github-output"
+            if (cd "$guard/$1" && env -i PATH="$PATH" HOME="$guard/$1/home" TMPDIR="$guard/$1/tmp/" VERSION="$version" EXPECTED_DIGEST="$(shasum -a 256 "$guard/$1/macos/SHA256SUMS" | cut -d' ' -f1)" APPLE_TEAM_ID=TESTTEAM00 GITHUB_OUTPUT="$guard/$1/github-output" SIGIL_BLOOD_MACOS=1 CHANNEL="$2" "$sign_macos") > "$guard/$1/out" 2>&1; then
+              echo "sign guard $1: unexpectedly succeeded" >&2; exit 1
+            fi
+            grep -Fx "$3" "$guard/$1/out" >/dev/null || { cat "$guard/$1/out" >&2; exit 1; }
+          }
+          run_sign check-creds check 'Missing APPLE_CERTIFICATE_P12' "$RUNNER_TEMP/sigil-stage"
+          for channel in stable dev; do
+            run_sign "$channel" "$channel" 'SIGIL_BLOOD_MACOS=1 requires CHANNEL=check' "$RUNNER_TEMP/sigil-stage"
+          done
+          mkdir -p "$guard/bad-stage"
+          cp -R "$RUNNER_TEMP/sigil-stage/Sigil.app" "$guard/bad-stage/"
+          printf 'fixture\n' > "$guard/bad-stage/Sigil.app/Contents/Resources/extra-fixture.txt"
+          (cd "$guard/bad-stage" && ditto -c -k --keepParent Sigil.app "$archive" && shasum -a 256 "$archive" > SHA256SUMS)
+          run_sign bad-layout check 'Bundle layout mismatch' "$guard/bad-stage"
+          rm "$guard/bad-stage/Sigil.app/Contents/Resources/extra-fixture.txt"
+          printf 'fixture\n' > "$guard/notice-fixture.txt"
+          ditto -c -k "$guard/notice-fixture.txt" "$guard/bad-stage/Sigil.app/Contents/Resources/NOTICE"
+          (cd "$guard/bad-stage" && ditto -c -k --keepParent Sigil.app "$archive" && shasum -a 256 "$archive" > SHA256SUMS)
+          run_sign bad-notice check 'Bundle contains a Mach-O or archive file other than Contents/MacOS/sigil: Contents/Resources/NOTICE' "$guard/bad-stage"
+      - name: Install tear (Blood driver runs)
+        run: tear --version 2>/dev/null | grep -qx 'tear 0.4.0' || env -u RUSTUP_TOOLCHAIN cargo install --locked --force --git https://github.com/anomalyco/tear --tag v0.4.0 tear-cli
+      - name: Blood driver model (cargo test/build + 200 tear runs)
+        env:
+          SIGIL_BLOOD_DRIVER: ${{ runner.temp }}/sigil-driver
+        run: |
+          env -u RUSTUP_TOOLCHAIN cargo test --locked -p sigil-model --features native-blood blood_driver
+          env -u RUSTUP_TOOLCHAIN cargo build --locked -p sigil-model --features native-blood
+          env -u RUSTUP_TOOLCHAIN TEAR_DET=1 tear test --host "$PWD/target/debug/sigil-model" --test blood-driver --runs 200
+
+  blood-stage-linux:
+    runs-on: ubuntu-24.04
+    container: debian:12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y git curl ca-certificates pkg-config build-essential python3 binutils file clang-19 \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan1 mesa-vulkan-drivers \
+            libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev libxcb-keysyms1-dev \
+            libx11-dev libxkbfile-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev \
+            libdbus-1-dev libglib2.0-dev libsqlite3-dev xvfb xauth fonts-dejavu-core imagemagick
+          python3 -c "import sys; assert sys.version_info >= (3, 11), sys.version"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: |
+          curl -fsSL https://sh.rustup.rs -o /tmp/rustup.sh
+          sh /tmp/rustup.sh -y --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: rustup toolchain install
+      - name: Install Blood 0.0.26 (verified, runner temp only)
+        run: |
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/blood-archive.tar.gz"
+          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $RUNNER_TEMP/blood-archive.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood-extract"
+          tar -xzf "$RUNNER_TEMP/blood-archive.tar.gz" -C "$RUNNER_TEMP/blood-extract"
+          found=$(find "$RUNNER_TEMP/blood-extract" -type f -name blood)
+          test -x "$found"
+          dirname "$found" >> "$GITHUB_PATH"
+          "$found" --version | grep -F 'blood 0.0.26 '
+      - name: Fetch wgpu-native zip (verified, runner temp only)
+        run: |
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip" -o "$RUNNER_TEMP/wgpu-linux-x86_64-release.zip"
+          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  $RUNNER_TEMP/wgpu-linux-x86_64-release.zip" | sha256sum -c -
+      - name: Fetch Blood deps (lockfile unchanged)
+        working-directory: native
+        run: |
+          blood pkg fetch
+          git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" diff --exit-code -- native/package.lock
+      - name: Stage Linux archive against Debian 12 (runner temp only)
+        env:
+          CARGO_NET_OFFLINE: "false"
+          WGPU_CC: clang-19
+          BLOOD_CC: clang-19
+          WGPU_ZIP: ${{ runner.temp }}/wgpu-linux-x86_64-release.zip
+        run: |
+          blood --version | grep -F 'blood 0.0.26 '
+          clang-19 --version | head -1
+          native/scripts/stage-linux.sh "$RUNNER_TEMP/sigil-stage-linux"
+          ls -l "$RUNNER_TEMP/sigil-stage-linux"
+          (cd "$RUNNER_TEMP/sigil-stage-linux" && sha256sum -c SHA256SUMS)
+      - name: Headless fixture smoke (extracted staged sigil, xvfb, synthetic HOME)
+        run: |
+          mkdir -p "$RUNNER_TEMP/sigil-linux-smoke"
+          tar -xzf "$RUNNER_TEMP"/sigil-stage-linux/sigil-*-linux-x64.tar.gz -C "$RUNNER_TEMP/sigil-linux-smoke"
+          test -x "$RUNNER_TEMP/sigil-linux-smoke/sigil"
+          home=$(mktemp -d "$RUNNER_TEMP/sigil-linux-home.XXXXXX")
+          : > "$home/.sigil-fixture"
+          xvfb-run -a -s "-screen 0 1280x1024x24" env HOME="$home" "$RUNNER_TEMP/sigil-linux-smoke/sigil" --scene fixture --size 720x560 --snap "$RUNNER_TEMP/launcher-fixture.png"
+          xvfb-run -a -s "-screen 0 1280x1024x24" env HOME="$home" "$RUNNER_TEMP/sigil-linux-smoke/sigil" --settings-fixture --scene general --size 850x680 --snap "$RUNNER_TEMP/settings-general.png"
+          xvfb-run -a -s "-screen 0 1280x1024x24" env HOME="$home" "$RUNNER_TEMP/sigil-linux-smoke/sigil" --scene celebration-fire --size 720x560 --snap "$RUNNER_TEMP/celebration-fire.png"
+          check_png() {
+            info=$(identify -format '%wx%h %k' "$RUNNER_TEMP/$1")
+            dims=${info% *}
+            colors=${info##* }
+            if [ "$dims" != "$2" ] || [ "$colors" -le 16 ]; then echo "smoke: $1 is $info, want $2 with colors > 16" >&2; exit 1; fi
+            echo "smoke: $1 $info"
+          }
+          check_png launcher-fixture.png 1440x1120
+          check_png settings-general.png 1700x1360
+          check_png celebration-fire.png 1440x1120

@@ -1,0 +1,476 @@
+namespace sigil
+
+// Live Scripts registration tests: fake worker/scan channels and
+// marked MemFs profiles only. No scripts run, no real profile.
+
+priv fn scrx_hosts() -> Option<(sigil_core.launcher.Host, sigil_core.launcher.Host)> {
+    test_host_pair(sigil_scripts.manifest())
+}
+
+priv fn scrx_host_plugin(plugin: str) -> Option<sigil_core.launcher.Host> {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let manifest: sigil_core.launcher.Manifest = sigil_core.launcher.Manifest.new(plugin, plugin)
+    match sigil_core.launcher.Registry.begin_start(mut reg, manifest, true) {
+        .Ok(h) => h
+        .Err(_) => .None
+    }
+}
+
+priv fn scrx_mark_home() needs { std.sys.Fs } {
+    let _made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all("/synthetic-home")
+    let _wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write("/synthetic-home/.sigil-fixture", std.bytes.of_str(""))
+}
+
+priv fn scrx_next_request(requests: std.sync.Channel<WorkerRequest>) -> Option<WorkerRequest> {
+    match try requests.recv() {
+        .Ok(req) => .Some(move req)
+        .Err(_) => .None
+    }
+}
+
+priv fn scrx_no_request(requests: std.sync.Channel<WorkerRequest>) -> bool {
+    match requests.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => true
+        _ => false
+    }
+}
+
+priv fn scrx_gate_host(gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>) -> Option<sigil_core.launcher.Host> {
+    std.sync.Shared.with_mutex<Option<sigil_core.launcher.Host>, Option<sigil_core.launcher.Host>>(gate, |mut cur: Option<sigil_core.launcher.Host>| cur.clone())
+}
+
+priv fn scrx_cfg(dirs: str) -> Config {
+    Config.parse("[plugins.scripts]\nextra_dirs=['$dirs']\n")
+}
+
+priv fn scrx_hit(key: str, title: str, run: sigil_core.launcher.Run) -> sigil_core.launcher.Hit {
+    sigil_core.launcher.Hit.new(sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new(sigil_scripts.ID, key), title, sigil_core.launcher.Action.new("Run", run)))
+}
+
+priv fn scrx_shown(move hits: Vec<sigil_core.launcher.Hit>) -> Panel {
+    let s: Panel = Panel.new()
+    let _req: Option<sigil_core.launcher.SearchRequest> = s.launcher.show()
+    let gen: u64 = s.launcher.generation()
+    let _act: Option<sigil_core.launcher.Activation> = s.launcher.apply_reply(gen, move hits)
+    s
+}
+
+test "scripts boot configure ack installs exact host enables gate and submits startup scan" {
+    let .Some((host, _second)) = scrx_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let scans: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+    let scan_sink: std.sync.Sink<ScriptLaneRequest> = scans.sink()
+    let gate = script_host_gate(.None)
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        scrx_mark_home()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        configure_scripts(mut panel, mut r, sink, scrx_cfg("/a"))
+        assert panel.scripts_desired == .Some(sigil_scripts.Settings { extra_dirs: ["/a"] })
+        assert panel.scripts_pending == 1u64
+        assert panel.expected_replies == 1u64
+        match scrx_next_request(requests) {
+            .Some(.SetScripts { enabled: on, restart: rst }) => assert on && !rst,
+            _ => assert false
+        }
+        let (installed, settings_changed) = apply_scripts_ack(mut panel, mut r, gate, scan_sink, .Some(host.clone()), false)
+        assert installed
+        assert !settings_changed
+        assert panel.scripts_pending == 0u64
+        match panel.scripts {
+            .Some(rt) => assert rt.session.host == host,
+            .None => assert false
+        }
+        assert scrx_gate_host(gate) == .Some(host.clone())
+        match try scans.recv() {
+            .Ok(.Scan { host: scan_host, dirs }) => {
+                assert scan_host == host
+                assert dirs == ["/synthetic-home/.config/sigil/scripts", "/a"]
+            }
+            _ => assert false
+        }
+        configure_scripts(mut panel, mut r, sink, scrx_cfg("/a"))
+        assert panel.scripts_pending == 0u64
+        assert scrx_no_request(requests)
+        handle(mut panel, .Toggle)
+        panel.pending = .None
+        assert script_publish(mut panel, sink)
+        assert panel.expected_replies == 0u64
+        assert panel.pending.is_some()
+        match scrx_next_request(requests) {
+            .Some(.PublishScripts { host: pub_host, items }) => {
+                assert pub_host == host
+                assert items.is_empty()
+            }
+            _ => assert false
+        }
+    }
+    std.sync.Sink.release(move scan_sink)
+    std.sync.Channel.release(move scans)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move gate)
+}
+
+test "scripts configure queues every config behind pending in FIFO order" {
+    let .Some((host, _second)) = scrx_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let scans: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+    let scan_sink: std.sync.Sink<ScriptLaneRequest> = scans.sink()
+    let gate = script_host_gate(.None)
+    let cfg_off: Config = Config.parse("[plugins.scripts]\nenabled=false\n")
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        scrx_mark_home()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        configure_scripts(mut panel, mut r, sink, scrx_cfg("/a"))
+        match scrx_next_request(requests) {
+            .Some(.SetScripts { enabled: on, restart: rst }) => assert on && !rst,
+            _ => assert false
+        }
+        configure_scripts(mut panel, mut r, sink, scrx_cfg("/b"))
+        match scrx_next_request(requests) {
+            .Some(.SetScripts { enabled: on, restart: rst }) => assert on && rst,
+            _ => assert false
+        }
+        configure_scripts(mut panel, mut r, sink, scrx_cfg("/a"))
+        match scrx_next_request(requests) {
+            .Some(.SetScripts { enabled: on, restart: rst }) => assert on && rst,
+            _ => assert false
+        }
+        configure_scripts(mut panel, mut r, sink, cfg_off)
+        assert panel.scripts_desired.is_none()
+        match scrx_next_request(requests) {
+            .Some(.SetScripts { enabled: on, restart: rst }) => assert !on && !rst,
+            _ => assert false
+        }
+        configure_scripts(mut panel, mut r, sink, scrx_cfg("/a"))
+        assert panel.scripts_desired == .Some(sigil_scripts.Settings { extra_dirs: ["/a"] })
+        assert panel.scripts_pending == 5u64
+        match scrx_next_request(requests) {
+            .Some(.SetScripts { enabled: on, restart: rst }) => assert on && !rst,
+            _ => assert false
+        }
+        assert scrx_no_request(requests)
+        let (i1, _x1) = apply_scripts_ack(mut panel, mut r, gate, scan_sink, .Some(host.clone()), false)
+        assert !i1 && panel.scripts.is_none() && panel.scripts_pending == 4u64
+        let (i2, _x2) = apply_scripts_ack(mut panel, mut r, gate, scan_sink, .Some(host.clone()), false)
+        assert !i2 && panel.scripts.is_none() && panel.scripts_pending == 3u64
+        let (i3, _x3) = apply_scripts_ack(mut panel, mut r, gate, scan_sink, .Some(host.clone()), false)
+        assert !i3 && panel.scripts.is_none() && panel.scripts_pending == 2u64
+        let (i4, _x4) = apply_scripts_ack(mut panel, mut r, gate, scan_sink, .None, false)
+        assert !i4 && panel.scripts.is_none() && panel.scripts_pending == 1u64
+        let (i5, _x5) = apply_scripts_ack(mut panel, mut r, gate, scan_sink, .Some(host.clone()), false)
+        assert i5
+        assert panel.scripts_pending == 0u64
+        match panel.scripts {
+            .Some(rt) => assert rt.session.host == host,
+            .None => assert false
+        }
+        match try scans.recv() {
+            .Ok(.Scan { host: scan_host, dirs }) => {
+                assert scan_host == host
+                assert dirs == ["/synthetic-home/.config/sigil/scripts", "/a"]
+            }
+            _ => assert false
+        }
+    }
+    std.sync.Sink.release(move scan_sink)
+    std.sync.Channel.release(move scans)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move gate)
+}
+
+test "scripts replace and disable retire exact host at configure and store it for the runner gate clear" {
+    let .Some((host_a, host_b)) = scrx_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let scans: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+    let scan_sink: std.sync.Sink<ScriptLaneRequest> = scans.sink()
+    let gate = script_host_gate(.None)
+    let cfg_off: Config = Config.parse("[plugins.scripts]\nenabled=false\n")
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        scrx_mark_home()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        configure_scripts(mut panel, mut r, sink, scrx_cfg("/a"))
+        match scrx_next_request(requests) {
+            .Some(.SetScripts { enabled: on, restart: rst }) => assert on && !rst,
+            _ => assert false
+        }
+        let (i0, _x0) = apply_scripts_ack(mut panel, mut r, gate, scan_sink, .Some(host_a.clone()), false)
+        assert i0
+        match try scans.recv() {
+            .Ok(.Scan { .. }) => {}
+            _ => assert false
+        }
+        handle(mut panel, .Toggle)
+        panel.scripts_root = .Some(host_a.clone())
+        assert panel.push_view(host_a, "Scripts", "", "", .List { sections: [] }, false)
+        assert panel.depth() == 1u64
+        configure_scripts(mut panel, mut r, sink, scrx_cfg("/b"))
+        match scrx_next_request(requests) {
+            .Some(.SetScripts { enabled: on, restart: rst }) => assert on && rst,
+            _ => assert false
+        }
+        assert panel.scripts.is_none()
+        assert panel.scripts_retired == .Some(host_a.clone())
+        assert panel.scripts_root.is_none()
+        assert panel.depth() == 0u64
+        let taken: Option<sigil_core.launcher.Host> = std.mem.replace(mut panel.scripts_retired, .None)
+        match move taken {
+            .Some(old) => assert script_host_clear_if(gate, old),
+            .None => assert false
+        }
+        assert scrx_gate_host(gate).is_none()
+        let (i1, _x1) = apply_scripts_ack(mut panel, mut r, gate, scan_sink, .Some(host_b.clone()), false)
+        assert i1
+        assert scrx_gate_host(gate) == .Some(host_b.clone())
+        match try scans.recv() {
+            .Ok(.Scan { dirs, .. }) => assert dirs == ["/synthetic-home/.config/sigil/scripts", "/b"],
+            _ => assert false
+        }
+        assert panel.push_view(host_b, "Scripts", "", "", .List { sections: [] }, false)
+        configure_scripts(mut panel, mut r, sink, cfg_off)
+        match scrx_next_request(requests) {
+            .Some(.SetScripts { enabled: on, restart: rst }) => assert !on && !rst,
+            _ => assert false
+        }
+        assert panel.scripts.is_none()
+        assert panel.scripts_retired == .Some(host_b)
+        assert panel.depth() == 0u64
+        let taken2: Option<sigil_core.launcher.Host> = std.mem.replace(mut panel.scripts_retired, .None)
+        match move taken2 {
+            .Some(old) => assert script_host_clear_if(gate, old),
+            .None => assert false
+        }
+        assert scrx_gate_host(gate).is_none()
+        let (i2, _x2) = apply_scripts_ack(mut panel, mut r, gate, scan_sink, .None, false)
+        assert !i2
+        assert panel.scripts.is_none()
+    }
+    std.sync.Sink.release(move scan_sink)
+    std.sync.Channel.release(move scans)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move gate)
+}
+
+test "scripts ack fails closed on missing scope scan loss failure and ignores unsolicited acks" {
+    let .Some((host, _second)) = scrx_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let scans: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+    let scan_sink: std.sync.Sink<ScriptLaneRequest> = scans.sink()
+    let gate = script_host_gate(.None)
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let unmarked: Panel = Panel.new()
+        configure_scripts(mut unmarked, mut r, sink, scrx_cfg("/a"))
+        match scrx_next_request(requests) {
+            .Some(.SetScripts { enabled: on, restart: rst }) => assert on && !rst,
+            _ => assert false
+        }
+        let (u1, u_settings) = apply_scripts_ack(mut unmarked, mut r, gate, scan_sink, .Some(host.clone()), false)
+        assert !u1 && u_settings
+        assert unmarked.scripts.is_none()
+        assert unmarked.scripts_desired.is_none()
+        assert scrx_gate_host(gate).is_none()
+        scrx_mark_home()
+        let dead_scans: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+        let dead_sink: std.sync.Sink<ScriptLaneRequest> = dead_scans.sink()
+        std.sync.Channel.release(move dead_scans)
+        let lossy: Panel = Panel.new()
+        configure_scripts(mut lossy, mut r, sink, scrx_cfg("/a"))
+        match scrx_next_request(requests) {
+            .Some(.SetScripts { enabled: on, restart: rst }) => assert on && !rst,
+            _ => assert false
+        }
+        let (l1, l_settings) = apply_scripts_ack(mut lossy, mut r, gate, dead_sink, .Some(host.clone()), false)
+        assert !l1 && l_settings
+        assert lossy.scripts.is_none()
+        assert lossy.scripts_desired.is_none()
+        assert scrx_gate_host(gate).is_none()
+        std.sync.Sink.release(move dead_sink)
+        let unsolicited: Panel = Panel.new()
+        unsolicited.expected_replies = 2u64
+        unsolicited.scripts_desired = .Some(sigil_scripts.Settings.default())
+        let (n1, n_settings) = apply_scripts_ack(mut unsolicited, mut r, gate, scan_sink, .Some(host.clone()), false)
+        assert !n1 && !n_settings
+        assert unsolicited.expected_replies == 2u64
+        assert unsolicited.scripts.is_none()
+        assert unsolicited.scripts_desired.is_some()
+        let failed: Panel = Panel.new()
+        configure_scripts(mut failed, mut r, sink, scrx_cfg("/a"))
+        match scrx_next_request(requests) {
+            .Some(.SetScripts { enabled: on, restart: rst }) => assert on && !rst,
+            _ => assert false
+        }
+        let (f1, f_settings) = apply_scripts_ack(mut failed, mut r, gate, scan_sink, .None, true)
+        assert !f1 && f_settings
+        assert failed.scripts.is_none()
+        assert failed.scripts_desired.is_none()
+        assert failed.scripts_pending == 0u64
+    }
+    std.sync.Sink.release(move scan_sink)
+    std.sync.Channel.release(move scans)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move gate)
+}
+
+test "scripts root binding clears on accepted missing stamp and activation gate requires exact bound host" {
+    let .Some(host) = scrx_host_plugin("scripts") else { assert false; return }
+    let hits: Vec<sigil_core.launcher.Hit> = [scrx_hit("/synthetic-home/scripts/demo", "Demo", .Effect(.OpenUrl("https://example.test")))]
+    let panel: Panel = scrx_shown(hits)
+    panel.scripts = .Some(ScriptRuntime.new(host))
+    panel.scripts_desired = .Some(sigil_scripts.Settings.default())
+    let gen0: u64 = panel.action_generation
+    let act = sigil_core.launcher.Activation { hit: scrx_hit("/synthetic-home/scripts/demo", "Demo", .Effect(.OpenUrl("https://example.test"))), action_index: 0u64, query: "" }
+    submit_activation(mut panel, act.clone())
+    assert panel.pending_activation.is_none()
+    assert panel.action_generation == gen0
+    assert panel.launcher.visible()
+    script_bind_root(mut panel, .Some(host.clone()), panel.launcher.generation())
+    assert panel.scripts_root == .Some(host.clone())
+    script_bind_root(mut panel, .Some(host.clone()), panel.launcher.generation() + 99u64)
+    assert panel.scripts_root == .Some(host.clone())
+    script_bind_root(mut panel, .None, panel.launcher.generation())
+    assert panel.scripts_root.is_none()
+    submit_activation(mut panel, act.clone())
+    assert panel.pending_activation.is_none()
+    assert panel.action_generation == gen0
+    assert panel.launcher.visible()
+    script_bind_root(mut panel, .Some(host.clone()), panel.launcher.generation())
+    assert panel.scripts_root == .Some(host.clone())
+    submit_activation(mut panel, act)
+    assert panel.action_generation == gen0 + 1
+    match panel.pending_activation.clone() {
+        .Some(a) => assert a.run() == .Effect(.OpenUrl("https://example.test")),
+        .None => assert false
+    }
+    let detached: Panel = scrx_shown([scrx_hit("/synthetic-home/scripts/demo", "Demo", .Effect(.OpenUrl("https://example.test")))])
+    detached.scripts_root = .Some(host.clone())
+    let act2 = sigil_core.launcher.Activation { hit: scrx_hit("/synthetic-home/scripts/demo", "Demo", .Effect(.OpenUrl("https://example.test"))), action_index: 0u64, query: "" }
+    submit_activation(mut detached, act2)
+    assert detached.pending_activation.is_none()
+    assert detached.action_generation == 0u64
+    assert detached.launcher.visible()
+}
+test "scripts same-host ack preserves the runtime without resurrecting a cleared gate" {
+    let .Some((host, _second)) = scrx_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let scans: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+    let scan_sink: std.sync.Sink<ScriptLaneRequest> = scans.sink()
+    let gate = script_host_gate(.None)
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/synthetic-home")
+        scrx_mark_home()
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        configure_scripts(mut panel, mut r, sink, scrx_cfg("/a"))
+        match scrx_next_request(requests) {
+            .Some(.SetScripts { enabled: on, restart: rst }) => assert on && !rst,
+            _ => assert false
+        }
+        let (i1, _x1) = apply_scripts_ack(mut panel, mut r, gate, scan_sink, .Some(host.clone()), false)
+        assert i1
+        match try scans.recv() {
+            .Ok(.Scan { .. }) => {}
+            _ => assert false
+        }
+        assert scrx_gate_host(gate) == .Some(host.clone())
+        assert script_host_clear_if(gate, host)
+        assert scrx_gate_host(gate).is_none()
+        panel.scripts_pending = 1u64
+        let (i2, _x2) = apply_scripts_ack(mut panel, mut r, gate, scan_sink, .Some(host.clone()), false)
+        assert i2
+        assert panel.scripts.is_some()
+        assert scrx_gate_host(gate).is_none()
+        assert panel.scripts_retired.is_none()
+    }
+    std.sync.Sink.release(move scan_sink)
+    std.sync.Channel.release(move scans)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move gate)
+}
+// One boot admission against the current HOME/XDG scope:
+// configure, ack the exact host, and report the queued scan
+// dirs (None when no scan was queued).
+priv fn scrx_xdg_scan(host: sigil_core.launcher.Host) -> (bool, Option<Vec<str>>) needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let scans: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.unbounded()
+    let scan_sink: std.sync.Sink<ScriptLaneRequest> = scans.sink()
+    let gate = script_host_gate(.None)
+    let r = ui.app.Runner.open_headless<WinId, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    let panel: Panel = Panel.new()
+    configure_scripts(mut panel, mut r, sink, scrx_cfg("/extra"))
+    let _req: Option<WorkerRequest> = scrx_next_request(requests)
+    let (installed, _changed) = apply_scripts_ack(mut panel, mut r, gate, scan_sink, .Some(host.clone()), false)
+    let dirs: Option<Vec<str>> = match scans.try_recv() {
+        .Ok(.Scan { dirs, .. }) => .Some(dirs)
+        _ => .None
+    }
+    std.sync.Sink.release(move scan_sink)
+    std.sync.Channel.release(move scans)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move gate)
+    (installed, move dirs)
+}
+
+test "startup scan queues the validated config scripts dir and refuses outside scope" {
+    let .Some((host, _second)) = scrx_hosts() else { assert false; return }
+    let linux: bool = std.os.linux()
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-script-xdg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let home: str = std.path.join(root, "home")
+        let _made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(home)
+        let _wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write(std.path.join(home, ".sigil-fixture"), std.bytes.of_str(""))
+        let xdg: str = std.path.join(home, "xdg")
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg)
+        let base: str = if linux { xdg } else { std.path.join(home, ".config") }
+        let (installed, dirs) = scrx_xdg_scan(host)
+        assert installed
+        assert dirs == .Some([std.path.join(std.path.join(base, "sigil"), "scripts"), "/extra"])
+        match try std.sys.Fs.exists(std.path.join(xdg, "sigil")) {
+            .Ok(exists) => assert exists == false
+            .Err(_) => assert false
+        }
+        match try std.sys.Fs.exists(std.path.join(std.path.join(home, ".config"), "sigil")) {
+            .Ok(exists) => assert exists == false
+            .Err(_) => assert false
+        }
+        let outside: str = std.path.join(root, "outside")
+        let _made2: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(outside)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", outside)
+        let (installed2, dirs2) = scrx_xdg_scan(host)
+        assert installed2 == !linux
+        assert dirs2.is_none() == linux
+    }
+}

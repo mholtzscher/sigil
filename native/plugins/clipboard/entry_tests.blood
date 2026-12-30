@@ -1,0 +1,372 @@
+namespace sigil_clipboard
+
+// Synthetic capture tests: fake CaptureCodec layers assert the exact
+// hash preimages / PNG bytes they receive (or fail if called).
+
+priv layer FakeNever: CaptureCodec {
+    fn hash(_bytes: [u8]) -> Option<str> {
+        assert(false)
+        .None
+    }
+    fn decode_png(_bytes: [u8]) -> Option<ImageInfo> {
+        assert(false)
+        .None
+    }
+}
+
+priv layer FakeHello: CaptureCodec {
+    fn hash(bytes: [u8]) -> Option<str> {
+        assert std.bytes.eq(bytes, std.bytes.of_str("hello-text"))
+        .Some("texthash")
+    }
+    fn decode_png(_bytes: [u8]) -> Option<ImageInfo> {
+        assert(false)
+        .None
+    }
+}
+
+priv layer FakeFiles: CaptureCodec {
+    fn hash(bytes: [u8]) -> Option<str> {
+        let expected: std.bytes.Bytes = std.bytes.Bytes.new()
+        expected.push_byte(0xffu8)
+        expected.push_str("files\0/a/one.txt\0/b/two.bin\0")
+        assert std.bytes.eq(bytes, expected.view_of())
+        .Some("fileshash")
+    }
+    fn decode_png(_bytes: [u8]) -> Option<ImageInfo> {
+        assert(false)
+        .None
+    }
+}
+
+priv layer FakeUrl: CaptureCodec {
+    fn hash(bytes: [u8]) -> Option<str> {
+        let expected: std.bytes.Bytes = std.bytes.Bytes.new()
+        expected.push_byte(0xffu8)
+        expected.push_str("url\0https://example.com")
+        assert std.bytes.eq(bytes, expected.view_of())
+        .Some("urlhash")
+    }
+    fn decode_png(_bytes: [u8]) -> Option<ImageInfo> {
+        assert(false)
+        .None
+    }
+}
+
+priv layer FakeImage: CaptureCodec {
+    fn hash(_bytes: [u8]) -> Option<str> {
+        assert(false)
+        .None
+    }
+    fn decode_png(bytes: [u8]) -> Option<ImageInfo> {
+        assert std.bytes.eq(bytes, std.bytes.of_str("FAKEPNG"))
+        .Some(ImageInfo { hash: "imghash", width: 128u32, height: 42u32, thumbnail_png: std.bytes.of_str("THUMB") })
+    }
+}
+
+priv layer FakeAny: CaptureCodec {
+    fn hash(_bytes: [u8]) -> Option<str> {
+        .Some("texthash")
+    }
+    fn decode_png(_bytes: [u8]) -> Option<ImageInfo> {
+        .Some(ImageInfo { hash: "imghash", width: 1u32, height: 1u32, thumbnail_png: [] })
+    }
+}
+
+priv layer FakeHashNone: CaptureCodec {
+    fn hash(_bytes: [u8]) -> Option<str> {
+        .None
+    }
+    fn decode_png(_bytes: [u8]) -> Option<ImageInfo> {
+        assert(false)
+        .None
+    }
+}
+
+priv layer FakeDecodeNone: CaptureCodec {
+    fn hash(_bytes: [u8]) -> Option<str> {
+        assert(false)
+        .None
+    }
+    fn decode_png(_bytes: [u8]) -> Option<ImageInfo> {
+        .None
+    }
+}
+
+priv fn repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push(s)
+    }
+    out
+}
+
+priv fn cat2(a: str, b: str) -> str {
+    let s = a.clone()
+    s.push(b)
+    s
+}
+
+priv fn is_none_entry(move r: Option<Entry>) -> bool {
+    match move r {
+        .None => true
+        .Some(_) => false
+    }
+}
+
+priv fn settings_with(move ignore: Vec<str>) -> Settings {
+    Settings { max_age_days: 30u64, max_entries: .None, ignore_apps: ignore }
+}
+
+test "gates reject concealed, ignored, and empty; plain text accepted full" {
+    provide { FakeNever } {
+        let clip = sigil_core.launcher.Clip { text: .Some("hello-text"), concealed: true }
+        assert is_none_entry(capture(move clip, settings_with([]), 7i64))
+        let clip = sigil_core.launcher.Clip { text: .Some("hello-text"), source_app: .Some("com.bad") }
+        assert is_none_entry(capture(move clip, settings_with(["com.bad"]), 7i64))
+        assert is_none_entry(capture(sigil_core.launcher.Clip {}, settings_with([]), 7i64))
+        let clip = sigil_core.launcher.Clip { text: .Some(""), url: .Some("") }
+        assert is_none_entry(capture(move clip, settings_with([]), 7i64))
+    }
+    provide { FakeHello } {
+        let clip = sigil_core.launcher.Clip { text: .Some("hello-text") }
+        match capture(move clip, settings_with([]), 1700000000i64) {
+            .Some(entry) => {
+                assert entry.kind == .Text
+                assert EntryKind.as_str(entry.kind) == "text"
+                assert entry.hash == "texthash"
+                assert entry.id == ""
+                assert entry.path == .None
+                assert entry.thumbnail_path == .None
+                assert entry.text_len == 10u64
+                assert !entry.text_truncated
+                assert !entry.deferred
+                assert !entry.armored
+                assert entry.search == "hello-text"
+                assert entry.image_size == 0u64
+                assert entry.used == 1700000000i64
+                assert entry.clip.text == .Some("hello-text")
+            }
+            .None => assert(false)
+        }
+    }
+}
+
+test "precedence files over url over text and image over all, exact preimages" {
+    provide { FakeFiles } {
+        let clip = sigil_core.launcher.Clip {
+            text: .Some("Hello-Text")
+            url: .Some("https://EXAMPLE.com")
+            files: ["/a/one.txt", "/b/two.bin"]
+        }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => {
+                assert entry.kind == .Files
+                assert entry.hash == "fileshash"
+                assert entry.search == "https://example.com\none.txt\ntwo.bin\nhello-text"
+            }
+            .None => assert(false)
+        }
+    }
+    provide { FakeUrl } {
+        let clip = sigil_core.launcher.Clip {
+            text: .Some("Hello-Text")
+            url: .Some("https://example.com")
+        }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => {
+                assert entry.kind == .Url
+                assert entry.hash == "urlhash"
+            }
+            .None => assert(false)
+        }
+    }
+    provide { FakeImage } {
+        let clip = sigil_core.launcher.Clip {
+            text: .Some("Hello-Text")
+            url: .Some("https://example.com")
+            files: ["/a/one.txt"]
+            image_png: .Some(std.bytes.of_str("FAKEPNG"))
+        }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => {
+                assert entry.kind == .Image
+                assert entry.hash == "imghash"
+                assert entry.width == .Some(128u32)
+                assert entry.height == .Some(42u32)
+                assert entry.thumbnail == .Some(std.bytes.of_str("THUMB"))
+                assert entry.image_size == 7u64
+            }
+            .None => assert(false)
+        }
+    }
+    provide { FakeDecodeNone } {
+        let clip = sigil_core.launcher.Clip { image_png: .Some(std.bytes.of_str("FAKEPNG")) }
+        assert is_none_entry(capture(move clip, settings_with([]), 1i64))
+    }
+    provide { FakeHashNone } {
+        let clip = sigil_core.launcher.Clip { text: .Some("hello-text") }
+        assert is_none_entry(capture(move clip, settings_with([]), 1i64))
+    }
+}
+
+test "size caps reject over-limit and accept the exact limits" {
+    provide { FakeNever } {
+        let clip = sigil_core.launcher.Clip { text: .Some(repeat("a", 1048577u64)) }
+        assert is_none_entry(capture(move clip, settings_with([]), 1i64))
+        let clip = sigil_core.launcher.Clip { image_png: .Some(Vec.filled(26214401u64, 0u8)) }
+        assert is_none_entry(capture(move clip, settings_with([]), 1i64))
+    }
+    provide { FakeAny } {
+        let clip = sigil_core.launcher.Clip { text: .Some(repeat("a", 1048576u64)) }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => assert entry.text_len == 1048576u64
+            .None => assert(false)
+        }
+        let clip = sigil_core.launcher.Clip { image_png: .Some(Vec.filled(26214400u64, 0u8)) }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => assert entry.image_size == 26214400u64
+            .None => assert(false)
+        }
+    }
+}
+
+test "full text and html survive capture until explicit compact; custom cleared" {
+    provide { FakeAny } {
+        let clip = sigil_core.launcher.Clip {
+            text: .Some(repeat("b", 400u64))
+            html: .Some("<p>hi</p>")
+            custom: [("k", std.bytes.of_str("secret"))]
+        }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => {
+                assert entry.clip.text == .Some(repeat("b", 400u64))
+                assert entry.clip.html == .Some("<p>hi</p>")
+                assert entry.clip.custom.len() == 0u64
+                assert !entry.deferred
+                assert !entry.text_truncated
+                let sketched = Entry.compact(move entry)
+                assert sketched.clip.html == .None
+                assert sketched.deferred
+                assert sketched.text_truncated
+                assert sketched.clip.text == .Some(repeat("b", 320u64))
+                assert sketched.text_len == 400u64
+            }
+            .None => assert(false)
+        }
+        let clip = sigil_core.launcher.Clip {
+            text: .Some("hello-text")
+            html: .Some(repeat("h", 1048577u64))
+        }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => {
+                assert entry.clip.html == .None
+                assert !entry.deferred
+                let sketched = Entry.compact(move entry)
+                assert !sketched.deferred
+            }
+            .None => assert(false)
+        }
+    }
+}
+
+test "preview trims unicode whitespace then truncates at 320 bytes on a boundary" {
+    provide { FakeAny } {
+        let clip = sigil_core.launcher.Clip { text: .Some(cat2("  \n  ", repeat("b", 400u64))) }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => {
+                assert entry.text_len == 405u64
+                let sketched = Entry.compact(move entry)
+                assert sketched.clip.text == .Some(repeat("b", 320u64))
+            }
+            .None => assert(false)
+        }
+        let nbsp = ""
+        nbsp.push_char(std.text.Char(160))
+        let clip = sigil_core.launcher.Clip { text: .Some(cat2(nbsp, repeat("b", 400u64))) }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => {
+                let sketched = Entry.compact(move entry)
+                assert sketched.clip.text == .Some(repeat("b", 320u64))
+            }
+            .None => assert(false)
+        }
+        let clip = sigil_core.launcher.Clip { text: .Some(cat2(repeat("a", 319u64), "ézz")) }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => {
+                let sketched = Entry.compact(move entry)
+                assert sketched.clip.text == .Some(repeat("a", 319u64))
+            }
+            .None => assert(false)
+        }
+    }
+}
+
+test "search truncates at 4096 bytes after full lowercase incl dotted I" {
+    provide { FakeAny } {
+        let clip = sigil_core.launcher.Clip { text: .Some(cat2(repeat("a", 4094u64), "ézz")) }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => {
+                assert entry.search.len() == 4096u64
+                assert entry.search.ends_with("é")
+            }
+            .None => assert(false)
+        }
+        let clip = sigil_core.launcher.Clip { text: .Some(cat2(repeat("a", 4095u64), "ézz")) }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => {
+                assert entry.search.len() == 4095u64
+                assert !entry.search.ends_with("é")
+            }
+            .None => assert(false)
+        }
+        let clip = sigil_core.launcher.Clip { text: .Some("ÄÖÜ İSTANBUL") }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => assert entry.search == "äöü i̇stanbul"
+            .None => assert(false)
+        }
+    }
+}
+
+test "armor requires complete markers with a body and applies by kind" {
+    provide { FakeAny } {
+        let armor = "-----BEGIN AGE ENCRYPTED FILE-----\nabc123\n-----END AGE ENCRYPTED FILE-----\n"
+        let clip = sigil_core.launcher.Clip { text: .Some(armor.clone()) }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => assert entry.armored
+            .None => assert(false)
+        }
+        let clip = sigil_core.launcher.Clip { text: .Some(cat2("junk\n", armor)) }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => assert !entry.armored
+            .None => assert(false)
+        }
+        let clip = sigil_core.launcher.Clip { text: .Some("-----BEGIN AGE ENCRYPTED FILE-----\n-----END AGE ENCRYPTED FILE-----") }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => assert !entry.armored
+            .None => assert(false)
+        }
+        let clip = sigil_core.launcher.Clip { text: .Some(armor.clone()), url: .Some("https://example.com") }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => {
+                assert entry.kind == .Url
+                assert entry.armored
+            }
+            .None => assert(false)
+        }
+    }
+    provide { FakeImage } {
+        let armor = "-----BEGIN AGE ENCRYPTED FILE-----\nabc123\n-----END AGE ENCRYPTED FILE-----\n"
+        let clip = sigil_core.launcher.Clip {
+            text: .Some(armor)
+            image_png: .Some(std.bytes.of_str("FAKEPNG"))
+        }
+        match capture(move clip, settings_with([]), 1i64) {
+            .Some(entry) => {
+                assert entry.kind == .Image
+                assert !entry.armored
+            }
+            .None => assert(false)
+        }
+    }
+}

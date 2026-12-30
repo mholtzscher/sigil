@@ -1,0 +1,299 @@
+namespace sigil_quicklinks
+
+// Template parsing for quicklink URLs, mirroring
+// plugins/quicklinks/src/template.rs Template::parse / slot
+// exactly: brace scanning, Unicode White_Space trims, JSON-string
+// settings values, named-argument order and de-duplication, the
+// raw filter, and the suffix error strings. Expansion, favicons,
+// workers, and storage live elsewhere.
+
+priv enum Source {
+    Argument(u64)
+    Clipboard
+    Date(str)
+    Uuid
+}
+
+priv enum Part {
+    Text(str)
+    Slot { source: Source, raw: bool }
+}
+
+pub struct Template {
+    priv parts: Vec<Part>
+    pub arguments: Vec<(str, str)>
+    pub dynamic: bool
+    pub clipboard: bool
+}
+
+pub fn Template.parse(text: str) -> Result<Template, str> needs { Jiff } {
+    let result: Template = Template { parts: [], arguments: [], dynamic: false, clipboard: false }
+    let at: u64 = 0u64
+    while at < text.len() {
+        let found: Option<u64> = find_brace(text, at)
+        let .Some(i) = found else { break }
+        if i > at {
+            result.parts.push(.Text(text[at..i].clone()))
+        }
+        if text.byte(i) == 125u8 {
+            return .Err(suffix_message("Unexpected } in ", text, i))
+        }
+        let body: u64 = trim_start_at(text, i + 1u64)
+        let parsed: Option<(Source, bool, u64)> = parse_slot(text, body, mut result)
+        match parsed {
+            .Some((source, raw, rest)) => {
+                match move source {
+                    .Argument(index) => {
+                        result.parts.push(.Slot { source: .Argument(index), raw: raw })
+                    }
+                    .Clipboard => {
+                        result.dynamic = true
+                        result.clipboard = true
+                        result.parts.push(.Slot { source: .Clipboard, raw: raw })
+                    }
+                    .Date(fmt) => {
+                        result.dynamic = true
+                        result.parts.push(.Slot { source: .Date(fmt), raw: raw })
+                    }
+                    .Uuid => {
+                        result.dynamic = true
+                        result.parts.push(.Slot { source: .Uuid, raw: raw })
+                    }
+                }
+                at = rest
+            }
+            .None => {
+                let has_close: bool = match try text.find_from("}", i) {
+                    .Ok(_) => true
+                    .Err(_) => false
+                }
+                if has_close {
+                    return .Err(suffix_message("Invalid placeholder ", text, i))
+                }
+                return .Err(suffix_message("Unclosed placeholder ", text, i))
+            }
+        }
+    }
+    if at < text.len() {
+        result.parts.push(.Text(text[at..text.len()].clone()))
+    }
+    .Ok(result)
+}
+
+priv fn parse_slot(text: str, body: u64, mut result: Template) -> Option<(Source, bool, u64)> needs { Jiff } {
+    let end: u64 = loop (pos: u64 = body) {
+        if pos >= text.len() {
+            break pos
+        }
+        let d: std.text.Decoded = std.text.decode_char(text, pos)
+        if std.text.is_whitespace(d.c) || d.c == std.text.Char(124) || d.c == std.text.Char(125) {
+            break pos
+        }
+        continue(pos + d.len)
+    }
+    let kind: str = text[body..end].clone()
+    let rest: u64 = end
+    let name: Option<str> = .None
+    let default: Option<str> = .None
+    let format: Option<str> = .None
+    let raw: bool = false
+    let done: bool = false
+    while !done {
+        let tail: u64 = trim_start_at(text, rest)
+        if tail < text.len() && text.byte(tail) == 125u8 {
+            rest = tail + 1u64
+            done = true
+        } else if tail < text.len() && text.byte(tail) == 124u8 {
+            let after_pipe: u64 = trim_start_at(text, tail + 1u64)
+            if !text[after_pipe..text.len()].starts_with("raw") {
+                return .None
+            }
+            let after_raw: u64 = trim_start_at(text, after_pipe + 3u64)
+            if after_raw >= text.len() || text.byte(after_raw) != 125u8 {
+                return .None
+            }
+            rest = after_raw + 1u64
+            raw = true
+            done = true
+        } else if tail == rest {
+            return .None
+        } else {
+            let eq_found: Option<u64> = match try text.find_from("=", tail) {
+                .Ok(pos) => .Some(pos)
+                .Err(_) => .None
+            }
+            let .Some(eq) = eq_found else { return .None }
+            let key_end: u64 = trim_end_at(text, tail, eq)
+            let key: str = text[tail..key_end].clone()
+            let dest: u64 = if kind == "argument" && key == "name" {
+                1u64
+            } else if kind == "argument" && key == "default" {
+                2u64
+            } else if (kind == "date" || kind == "time" || kind == "datetime") && key == "format" {
+                3u64
+            } else {
+                0u64
+            }
+            if dest == 0u64 {
+                return .None
+            }
+            let value_start: u64 = trim_start_at(text, eq + 1u64)
+            let parsed: Option<(str, u64)> = json_string_at(text, value_start)
+            let .Some((value, json_end)) = parsed else { return .None }
+            if dest == 1u64 {
+                if name.is_some() {
+                    return .None
+                }
+                name = .Some(value)
+            } else if dest == 2u64 {
+                if default.is_some() {
+                    return .None
+                }
+                default = .Some(value)
+            } else {
+                if format.is_some() {
+                    return .None
+                }
+                format = .Some(value)
+            }
+            rest = json_end
+        }
+    }
+    if kind == "query" || kind == "argument" {
+        let arg_name: str = if kind == "query" {
+            "query"
+        } else {
+            match name {
+                .Some(n) => n
+                .None => return .None
+            }
+        }
+        if trim_start_at(arg_name, 0u64) == arg_name.len() {
+            return .None
+        }
+        let found: Option<u64> = .None
+        let scan: u64 = 0u64
+        while scan < result.arguments.len() {
+            let pair: Option<(str, str)> = result.arguments.get_cloned(scan)
+            match pair {
+                .Some((existing, _)) => {
+                    if existing == arg_name {
+                        found = .Some(scan)
+                        break
+                    }
+                }
+                .None => {}
+            }
+            scan += 1u64
+        }
+        let index: u64 = match found {
+            .Some(idx) => idx
+            .None => {
+                let default_value: str = match default {
+                    .Some(d) => d
+                    .None => ""
+                }
+                result.arguments.push((arg_name, default_value))
+                result.arguments.len() - 1u64
+            }
+        }
+        return .Some((.Argument(index), raw, rest))
+    }
+    if kind == "clipboard" {
+        return .Some((.Clipboard, raw, rest))
+    }
+    if kind == "uuid" {
+        return .Some((.Uuid, raw, rest))
+    }
+    if kind == "date" || kind == "time" || kind == "datetime" {
+        let fmt: str = match format {
+            .Some(f) => f
+            .None => if kind == "date" {
+                "%Y-%m-%d"
+            } else if kind == "time" {
+                "%H:%M"
+            } else {
+                "%Y-%m-%d %H:%M"
+            }
+        }
+        if format_time(fmt, 0i64, false).is_none() {
+            return .None
+        }
+        return .Some((.Date(fmt), raw, rest))
+    }
+    .None
+}
+
+priv fn suffix_message(prefix: str, text: str, from: u64) -> str {
+    "${prefix}${text[from..text.len()]}"
+}
+
+priv fn find_brace(text: str, from: u64) -> Option<u64> {
+    let at: u64 = from
+    while at < text.len() {
+        let b: u8 = text.byte(at)
+        if b == 123u8 || b == 125u8 {
+            return .Some(at)
+        }
+        at += 1u64
+    }
+    .None
+}
+
+// Rune trims Unicode White_Space; the stock trim views are
+// ASCII-only, so these offsets walk scalars with decode_char.
+priv fn trim_start_at(text: str, from: u64) -> u64 {
+    let at: u64 = from
+    while at < text.len() {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        if !std.text.is_whitespace(d.c) {
+            break
+        }
+        at += d.len
+    }
+    at
+}
+
+priv fn trim_end_at(text: str, from: u64, to: u64) -> u64 {
+    let at: u64 = from
+    let last_end: u64 = from
+    while at < to {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        at += d.len
+        if !std.text.is_whitespace(d.c) {
+            last_end = at
+        }
+    }
+    last_end
+}
+
+// One serde_json string value at the given offset. A tiny scan
+// finds the closing quote (skipping the byte after each backslash);
+// strict std.json decoding with surrogates rejected then performs
+// all actual decoding and validation, matching serde_json.
+// Returns the decoded value and the offset just past the quote.
+priv fn json_string_at(text: str, at: u64) -> Option<(str, u64)> {
+    if at >= text.len() || text.byte(at) != 34u8 {
+        return .None
+    }
+    let pos: u64 = at + 1u64
+    let end_found: Option<u64> = .None
+    while pos < text.len() && end_found.is_none() {
+        let b: u8 = text.byte(pos)
+        if b == 92u8 {
+            pos += 2u64
+        } else if b == 34u8 {
+            end_found = .Some(pos + 1u64)
+        } else {
+            pos += 1u64
+        }
+    }
+    let .Some(end) = end_found else { return .None }
+    match try std.json.Doc.parse_bytes_with(text[at..end], std.json.ParseOptions { surrogates: .Reject }) {
+        .Ok(doc) => match doc.root().as_str() {
+            .Some(value) => .Some((value, end))
+            .None => .None
+        }
+        .Err(_) => .None
+    }
+}

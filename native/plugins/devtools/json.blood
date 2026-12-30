@@ -1,0 +1,339 @@
+namespace sigil_devtools
+
+// JSON tool rows, mirroring plugins/devtools/src/json.rs. Stock
+// std.json.Pull does all token scanning and RFC 8259 validation
+// (raw lexemes, duplicates, escapes, and unpaired-surrogate
+// acceptance included); this file owns only the 64-level cap,
+// the 256 KiB spacing accounting, rendering, and row selection.
+
+priv const ROW_LIMIT: u64 = 256u64 * 1024u64
+priv const DEPTH_LIMIT: u64 = 64u64
+priv const DEPTH_ERROR: str = "JSON nesting exceeds 64 levels"
+
+@derive(Copy)
+priv struct Spacing {
+    fixed: u64
+    indents: u64
+}
+
+priv struct Entry {
+    sort_key: str
+    raw_key: str
+    child: Node
+}
+
+priv enum Node {
+    Scalar(str)
+    Array(Vec<Node>)
+    Object(Vec<Entry>)
+}
+
+// True when a raw string body holds a \u escape that is not a
+// complete surrogate pair. Rune's string decoder rejects those
+// (raw lexemes still validate), so key sorting and unstringify
+// fall back to the raw text exactly when this fires.
+priv fn has_unpaired_surrogate(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 92u8 && i + 1u64 < raw.len() && raw[i + 1u64] == 117u8 && i + 5u64 < raw.len() {
+            match std.json.decode_hex4(raw, i + 2u64) {
+                .Some(v) => {
+                    if v >= 55296u32 && v <= 56319u32 {
+                        let paired: bool = false
+                        if i + 11u64 < raw.len() && raw[i + 6u64] == 92u8 && raw[i + 7u64] == 117u8 {
+                            match std.json.decode_hex4(raw, i + 8u64) {
+                                .Some(v2) => paired = v2 >= 56320u32 && v2 <= 57343u32
+                                .None => {}
+                            }
+                        }
+                        if paired {
+                            i += 12u64
+                        } else {
+                            return true
+                        }
+                    } else if v >= 56320u32 && v <= 57343u32 {
+                        return true
+                    } else {
+                        i += 6u64
+                    }
+                }
+                .None => i += 2u64
+            }
+        } else if raw[i] == 92u8 && i + 1u64 < raw.len() {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn parse_value(input: str, src: [u8], mut p: std.json.Pull, depth: u64, mut spacing: Spacing) -> Result<Node, str> {
+    let kind: std.json.Kind = match try p.peek_kind() {
+        .Ok(k) => k
+        .Err(b) => return .Err(b.format_in(src))
+    }
+    match kind {
+        .Array => {
+            if depth == DEPTH_LIMIT {
+                return .Err(DEPTH_ERROR)
+            }
+            match try p.enter_array() {
+                .Ok(()) => {}
+                .Err(b) => return .Err(b.format_in(src))
+            }
+            let items: Vec<Node> = []
+            let done: bool = false
+            while !done {
+                match try p.next_elem_kind() {
+                    .Ok(.None) => done = true
+                    .Ok(.Some(_)) => {
+                        match parse_value(input, src, mut p, depth + 1u64, mut spacing) {
+                            .Ok(child) => items.push(child)
+                            .Err(e) => return .Err(e)
+                        }
+                    }
+                    .Err(b) => return .Err(b.format_in(src))
+                }
+            }
+            let count: u64 = items.len()
+            if count > 0u64 {
+                spacing.fixed += count + 1u64
+                spacing.indents += count * (depth + 1u64) + depth
+            }
+            .Ok(.Array(items))
+        }
+        .Object => {
+            if depth == DEPTH_LIMIT {
+                return .Err(DEPTH_ERROR)
+            }
+            match try p.enter_object() {
+                .Ok(()) => {}
+                .Err(b) => return .Err(b.format_in(src))
+            }
+            let entries: Vec<Entry> = []
+            let done: bool = false
+            while !done {
+                match try p.next_field_key() {
+                    .Ok(.None) => done = true
+                    .Ok(.Some(raw)) => {
+                        let body: str = match try std.text.from_utf8(raw.to_vec()) {
+                            .Ok(s) => s
+                            .Err(_) => return .Err(std.json.Bad { at: p.offset(), expected: "a string", found: .Other }.format_in(src))
+                        }
+                        let raw_key: str = "\""
+                        raw_key.push(body)
+                        raw_key.push("\"")
+                        let sort_key: str = if has_unpaired_surrogate(raw) {
+                            raw_key.clone()
+                        } else {
+                            match try std.json.key_str(raw) {
+                                .Ok(s) => s
+                                .Err(_) => raw_key.clone()
+                            }
+                        }
+                        match parse_value(input, src, mut p, depth + 1u64, mut spacing) {
+                            .Ok(child) => entries.push(Entry { sort_key: sort_key, raw_key: raw_key, child: child })
+                            .Err(e) => return .Err(e)
+                        }
+                    }
+                    .Err(b) => return .Err(b.format_in(src))
+                }
+            }
+            let count: u64 = entries.len()
+            if count > 0u64 {
+                spacing.fixed += count + 1u64 + count
+                spacing.indents += count * (depth + 1u64) + depth
+            }
+            .Ok(.Object(entries))
+        }
+        _ => {
+            let start: u64 = p.offset()
+            match try p.read_raw() {
+                .Ok(_) => {}
+                .Err(b) => return .Err(b.format_in(src))
+            }
+            let end: u64 = p.offset()
+            .Ok(.Scalar(input[start..end].clone()))
+        }
+    }
+}
+
+priv fn newline(mut out: str, indent: str, level: u64) {
+    if !indent.is_empty() {
+        out.push("\n")
+        for _ in 0..level {
+            out.push(indent)
+        }
+    }
+}
+
+priv fn write_member(mut out: str, indent: str, level: u64, entry: Entry, sorted: bool) {
+    newline(mut out, indent, level + 1u64)
+    out.push(entry.raw_key)
+    if indent.is_empty() {
+        out.push(":")
+    } else {
+        out.push(": ")
+    }
+    write_node(entry.child, mut out, indent, level + 1u64, sorted)
+}
+
+priv fn write_node(node: Node, mut out: str, indent: str, level: u64, sorted: bool) {
+    match node {
+        .Scalar(text) => out.push(text)
+        .Array(items) => {
+            out.push("[")
+            let first: bool = true
+            for i in 0..items.len() {
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                newline(mut out, indent, level + 1u64)
+                write_node(items[i], mut out, indent, level + 1u64, sorted)
+            }
+            if !first {
+                newline(mut out, indent, level)
+            }
+            out.push("]")
+        }
+        .Object(entries) => {
+            out.push("{")
+            let first: bool = true
+            if sorted {
+                let order: Vec<u64> = []
+                for i in 0..entries.len() {
+                    order.push(i)
+                }
+                order.sort_by({ (a: u64, b: u64) -> std.Ordering => std.Ord.cmp(entries[a].sort_key, entries[b].sort_key) })
+                for oi in 0..order.len() {
+                    if !first {
+                        out.push(",")
+                    }
+                    first = false
+                    write_member(mut out, indent, level, entries[order[oi]], sorted)
+                }
+            } else {
+                for i in 0..entries.len() {
+                    if !first {
+                        out.push(",")
+                    }
+                    first = false
+                    write_member(mut out, indent, level, entries[i], sorted)
+                }
+            }
+            if !first {
+                newline(mut out, indent, level)
+            }
+            out.push("}")
+        }
+    }
+}
+
+priv fn render(node: Node, indent: str, sorted: bool) -> str {
+    let out: str = ""
+    write_node(node, mut out, indent, 0u64, sorted)
+    out
+}
+
+// Decoded string scalar text, or None when Rune's string decoder
+// would reject it (unpaired surrogate escapes); those inputs get
+// no Unstringified row, only the raw Minified lexeme.
+priv fn decoded_string(lexeme: str) -> Option<str> {
+    let bytes: Vec<u8> = std.bytes.of_str(lexeme)
+    if has_unpaired_surrogate(bytes.view_of()) {
+        return .None
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    match try c.as_str() {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn is_valid_document(text: str) -> bool {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    if (try c.skip_value()).is_err() {
+        return false
+    }
+    c.at_end()
+}
+
+/// Rows for one live JSON input, mirroring run() in
+/// plugins/devtools/src/json.rs. Scalars yield Minified JSON
+/// (preceded by Unstringified text for string inputs); containers
+/// yield the formatted/minified/sorted/stringified alternatives
+/// that fit the 256 KiB row cap, decided from spacing counts
+/// before any oversized rendering is allocated.
+pub fn json_rows(input: str) -> Result<Vec<Row>, str> {
+    let bytes: Vec<u8> = std.bytes.of_str(input)
+    let src: [u8] = bytes.view_of()
+    let p: std.json.Pull = std.json.Pull.new(src)
+    let root_kind: std.json.Kind = match try p.next_doc() {
+        .Ok(.Some(k)) => k
+        .Ok(.None) => return .Err(std.json.Bad { at: 0u64, expected: "value", found: .End }.format_in(src))
+        .Err(b) => return .Err(b.format_in(src))
+    }
+    let spacing: Spacing = Spacing { fixed: 0u64, indents: 0u64 }
+    let tree: Node = match parse_value(input, src, mut p, 0u64, mut spacing) {
+        .Ok(node) => node
+        .Err(e) => return .Err(e)
+    }
+    if !p.at_end() {
+        return .Err(std.json.Bad { at: p.offset(), expected: "end of input", found: .Other }.format_in(src))
+    }
+    match root_kind {
+        .Array | .Object => {
+            let compact: str = render(tree, "", false)
+            let base: u64 = compact.len() + spacing.fixed
+            let two: bool = base + 2u64 * spacing.indents <= ROW_LIMIT
+            let four: bool = base + 4u64 * spacing.indents <= ROW_LIMIT
+            let tabs: bool = base + spacing.indents <= ROW_LIMIT
+            let rows: Vec<Row> = []
+            if two {
+                rows.push(Row.json("Formatted JSON · 2 spaces", render(tree, "  ", false)))
+            }
+            let quoted: str = std.json.encode<str>(compact)
+            rows.push(Row.json("Minified JSON", move compact))
+            if four {
+                rows.push(Row.json("Formatted JSON · 4 spaces", render(tree, "    ", false)))
+            }
+            if tabs {
+                rows.push(Row.json("Formatted JSON · tabs", render(tree, "\t", false)))
+            }
+            if two {
+                let sorted: str = render(tree, "  ", true)
+                if sorted != rows[0].value {
+                    rows.push(Row.json("Sorted keys", sorted))
+                }
+            }
+            rows.push(Row.json("Stringified JSON", quoted))
+            .Ok(rows)
+        }
+        _ => {
+            match move tree {
+                .Scalar(lexeme) => {
+                    let rows: Vec<Row> = []
+                    if lexeme.starts_with("\"") {
+                        match decoded_string(lexeme) {
+                            .Some(text) => {
+                                let valid: bool = is_valid_document(text)
+                                let row: Row = Row.new("Unstringified text", move text)
+                                if valid {
+                                    row.json = true
+                                }
+                                rows.push(row)
+                            }
+                            .None => {}
+                        }
+                    }
+                    rows.push(Row.json("Minified JSON", lexeme))
+                    .Ok(rows)
+                }
+                _ => .Err("Invalid JSON")
+            }
+        }
+    }
+}

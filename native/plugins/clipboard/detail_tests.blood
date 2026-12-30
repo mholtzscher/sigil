@@ -1,0 +1,248 @@
+namespace sigil_clipboard
+
+// Synthetic detail tests: Rune markdown suppression rules for
+// image file paths, pending truncated text, the 8 KiB preview
+// cap, public metadata plus the sensitive Filename row, and the
+// saved-file versus in-memory image sources. Entries are
+// literals built with the shared view test helpers.
+
+priv fn meta_value(d: sigil_core.launcher.Detail, key: str) -> str {
+    for m in d.metadata.view_of() {
+        if m.key == key {
+            return m.value.clone()
+        }
+    }
+    ""
+}
+
+priv fn meta_sensitive(d: sigil_core.launcher.Detail, key: str) -> bool {
+    for m in d.metadata.view_of() {
+        if m.key == key {
+            return m.sensitive
+        }
+    }
+    false
+}
+
+test "text detail carries markdown and public metadata" {
+    let clip = sigil_core.launcher.Clip { text: .Some("hello\nworld"), source_app: .Some("writer") }
+    let e = make_entry("1", "h1", .Text, clip, "hello", 10i64)
+    e.text_len = 11u64
+    let d = Entry.detail(e, .None)
+    assert d.markdown == "hello\nworld"
+    match d.image {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    assert d.metadata.len() == 3u64
+    assert meta_value(d, "Source") == "writer"
+    assert !meta_sensitive(d, "Source")
+    assert meta_value(d, "Type") == "text"
+    assert meta_value(d, "Size") == "11 bytes"
+    assert meta_value(d, "Filename") == ""
+}
+
+test "missing compact text differs from empty and loaded distinguishes pending" {
+    let clip = sigil_core.launcher.Clip { url: .Some("https://a.test") }
+    let e = make_entry("1", "h1", .Url, clip, "https", 10i64)
+    e.text_len = 999u64
+    let d = Entry.detail(e, .None)
+    assert d.markdown == "https://a.test"
+    assert meta_value(d, "Size") == "14 bytes"
+    let clip = sigil_core.launcher.Clip { text: .Some(""), url: .Some("https://a.test") }
+    let e = make_entry("2", "h2", .Text, clip, "", 10i64)
+    e.text_len = 7u64
+    let d = Entry.detail(e, .None)
+    assert d.markdown == ""
+    assert meta_value(d, "Size") == "7 bytes"
+    let e = make_entry("3", "h3", .Text, sigil_core.launcher.Clip.text("compact"), "compact", 10i64)
+    e.text_len = 100u64
+    e.text_truncated = true
+    assert Entry.detail(e, .None).markdown == "compact\u{2026}"
+    assert Entry.detail(e, .Some("")).markdown == ""
+    assert Entry.detail(e, .Some("full loaded")).markdown == "full loaded"
+    let e = make_entry("4", "h4", .Text, sigil_core.launcher.Clip.text("compact"), "compact", 10i64)
+    assert Entry.detail(e, .Some("loaded full")).markdown == "loaded full"
+}
+
+test "files entries keep the full path preview and get no Filename row" {
+    let clip = sigil_core.launcher.Clip { files: ["/a/one.txt", "/b/two.bin"] }
+    let e = make_entry("1", "h1", .Files, clip, "one", 10i64)
+    let d = Entry.detail(e, .None)
+    assert d.markdown == "/a/one.txt\n/b/two.bin"
+    assert d.metadata.len() == 3u64
+    assert meta_value(d, "Source") == "Unknown"
+    assert meta_value(d, "Type") == "files"
+    assert meta_value(d, "Size") == "2 files"
+    let clip = sigil_core.launcher.Clip { text: .Some("notes"), files: ["/a/one.txt"] }
+    let e = make_entry("2", "h2", .Files, clip, "one", 10i64)
+    assert Entry.detail(e, .None).markdown == "notes"
+}
+
+test "saved image strips duplicate path text and exposes basenames only" {
+    let joined = "/pics/cat.png\n/pics/dog.jpg"
+    let clip = sigil_core.launcher.Clip { files: ["/pics/cat.png", "/pics/dog.jpg"], text: .Some(joined) }
+    let e = make_entry("1", "h1", .Image, clip, "cat", 10i64)
+    e.path = .Some("/data/images/h.png")
+    e.thumbnail_path = .Some("/data/thumbnails/h.png")
+    e.image_size = 12345u64
+    let d = Entry.detail(e, .None)
+    assert d.markdown == ""
+    match d.image {
+        .Some(.File(p)) => assert p == "/data/images/h.png",
+        _ => assert(false)
+    }
+    assert d.metadata.len() == 4u64
+    assert meta_value(d, "Source") == "Unknown"
+    assert meta_value(d, "Type") == "image"
+    assert meta_value(d, "Size") == "12345 bytes"
+    assert meta_value(d, "Filename") == "cat.png, dog.jpg"
+    assert meta_sensitive(d, "Filename")
+    assert !meta_value(d, "Filename").contains("/")
+    let clip = sigil_core.launcher.Clip { files: ["/pics/cat.png", "/pics/dog.jpg"], text: .Some("/pics/cat.png\n/pics/dog.jpg\r\n\r\n") }
+    let e = make_entry("2", "h2", .Image, clip, "cat", 10i64)
+    assert Entry.detail(e, .None).markdown == ""
+    let clip = sigil_core.launcher.Clip { files: ["/pics/cat.png", "/pics/dog.jpg"], text: .Some("/pics/cat.png\n/pics/dog.jpg \n") }
+    let e = make_entry("3", "h3", .Image, clip, "cat", 10i64)
+    assert Entry.detail(e, .None).markdown == "/pics/cat.png\n/pics/dog.jpg \n"
+    assert Entry.detail(e, .Some("/pics/cat.png\n/pics/dog.jpg\n")).markdown == ""
+    assert Entry.detail(e, .Some("/pics/cat.png\n/pics/dog.jpg caption")).markdown == "/pics/cat.png\n/pics/dog.jpg caption"
+    let clip = sigil_core.launcher.Clip {
+        files: ["/pics/cat.png", "/pics/dog.jpg"]
+        text: .Some("/pics/cat.png\n/pics/dog.jpg")
+        url: .Some("https://a.test/snap")
+    }
+    let e = make_entry("4", "h4", .Image, clip, "cat", 10i64)
+    assert Entry.detail(e, .None).markdown == "https://a.test/snap"
+    let clip = sigil_core.launcher.Clip {
+        files: ["/pics/cat.png", "/pics/dog.jpg"]
+        text: .Some("/pics/cat.png\n/pics/dog.jpg")
+        url: .Some("/pics/cat.png\n/pics/dog.jpg")
+    }
+    let e = make_entry("5", "h5", .Image, clip, "cat", 10i64)
+    assert Entry.detail(e, .None).markdown == ""
+    let clip = sigil_core.launcher.Clip { files: ["/"], text: .Some("caption") }
+    let e = make_entry("6", "h6", .Image, clip, "", 10i64)
+    let d = Entry.detail(e, .None)
+    assert d.metadata.len() == 3u64
+    assert meta_value(d, "Filename") == ""
+}
+
+test "pending truncated image text never exposes the path prefix" {
+    let clip = sigil_core.launcher.Clip { files: ["/very/long/path/to/photo.png"], text: .Some("/very/long/path/to/ph") }
+    let e = make_entry("1", "imghash", .Image, clip, "photo", 10i64)
+    e.text_truncated = true
+    e.path = .Some("/data/images/h.png")
+    let d = Entry.detail(e, .None)
+    assert d.markdown == ""
+    assert !d.markdown.contains("/very")
+    assert !d.markdown.contains("\u{2026}")
+    assert meta_value(d, "Filename") == "photo.png"
+    assert Entry.detail(e, .Some("/very/long/path/to/photo.png")).markdown == ""
+    assert Entry.detail(e, .Some("/very/long/path/to/photo.png\r\n\r")).markdown == ""
+    let clip = sigil_core.launcher.Clip {
+        files: ["/very/long/path/to/photo.png"]
+        text: .Some("/very/long/path/to/ph")
+        url: .Some("https://a.test/pic")
+    }
+    let e = make_entry("2", "imghash", .Image, clip, "photo", 10i64)
+    e.text_truncated = true
+    assert Entry.detail(e, .None).markdown == "https://a.test/pic"
+    assert Entry.detail(e, .Some("/very/long/path/to/photography notes")).markdown == "/very/long/path/to/photography notes"
+    assert Entry.detail(e, .Some("/very/long/path/to/photo.png")).markdown == "https://a.test/pic"
+    assert Entry.detail(e, .Some("/very/long/path/to/photo.png\r\n")).markdown == "https://a.test/pic"
+}
+
+test "image files-only fallback is suppressed but genuine captions survive" {
+    let clip = sigil_core.launcher.Clip { files: ["/pics/cat.png"] }
+    let e = make_entry("1", "h1", .Image, clip, "cat", 10i64)
+    let d = Entry.detail(e, .None)
+    assert d.markdown == ""
+    assert !d.markdown.contains("/pics")
+    assert !d.markdown.contains("\u{2026}")
+    let clip = sigil_core.launcher.Clip { files: ["/pics/cat.png"], url: .Some("/pics/cat.png") }
+    let e = make_entry("2", "h2", .Image, clip, "cat", 10i64)
+    assert Entry.detail(e, .None).markdown == ""
+    let clip = sigil_core.launcher.Clip { files: ["/pics/cat.png"], url: .Some("https://a.test") }
+    let e = make_entry("3", "h3", .Image, clip, "cat", 10i64)
+    assert Entry.detail(e, .None).markdown == "https://a.test"
+    let clip = sigil_core.launcher.Clip { files: ["/pics/cat.png"], text: .Some("a holiday snap") }
+    let e = make_entry("4", "h4", .Image, clip, "cat", 10i64)
+    let d = Entry.detail(e, .None)
+    assert d.markdown == "a holiday snap"
+    assert meta_value(d, "Filename") == "cat.png"
+    let e = make_entry("5", "h5", .Image, sigil_core.launcher.Clip.text("/some/path/like.txt"), "", 10i64)
+    assert Entry.detail(e, .None).markdown == "/some/path/like.txt"
+    let clip = sigil_core.launcher.Clip { files: ["/pics/cat.png"] }
+    let e = make_entry("6", "h6", .Image, clip, "cat", 10i64)
+    assert Entry.detail(e, .Some("real caption")).markdown == "real caption"
+}
+
+test "preview caps at 8KiB on a char boundary with an ellipsis" {
+    let e = make_entry("1", "h1", .Text, sigil_core.launcher.Clip.text(rep_str("a", 9000u64)), "a", 10i64)
+    let d = Entry.detail(e, .None)
+    let expected = rep_str("a", 8192u64)
+    expected.push("\u{2026}")
+    assert d.markdown == expected
+    assert d.markdown.len() == 8195u64
+    let text = rep_str("a", 8191u64)
+    text.push("\u{00e9}")
+    text.push(rep_str("b", 100u64))
+    let e = make_entry("2", "h2", .Text, sigil_core.launcher.Clip.text(text), "a", 10i64)
+    let d = Entry.detail(e, .None)
+    let expected = rep_str("a", 8191u64)
+    expected.push("\u{2026}")
+    assert d.markdown == expected
+    assert d.markdown.len() == 8194u64
+    assert !d.markdown.contains("\u{00e9}")
+    let e = make_entry("3", "h3", .Text, sigil_core.launcher.Clip.text(rep_str("a", 8192u64)), "a", 10i64)
+    let d = Entry.detail(e, .None)
+    assert d.markdown.len() == 8192u64
+    assert !d.markdown.ends_with("\u{2026}")
+    let long_path = "/"
+    long_path.push(rep_str("b", 9000u64))
+    let clip = sigil_core.launcher.Clip { files: [long_path.clone()] }
+    let e = make_entry("4", "h4", .Files, clip, "b", 10i64)
+    let d = Entry.detail(e, .None)
+    assert d.markdown.len() == 8195u64
+    assert d.markdown.ends_with("\u{2026}")
+    assert d.markdown.starts_with("/")
+}
+
+test "image source uses the saved file or temporary bytes keyed by plain hash id" {
+    let e = make_entry("1", "zz", .Image, sigil_core.launcher.Clip { image_png: .Some([9u8]) }, "", 10i64)
+    e.path = .Some("/data/images/h.png")
+    e.thumbnail_path = .Some("/data/thumbnails/h.png")
+    let d = Entry.detail(e, .None)
+    match d.image {
+        .Some(.File(p)) => assert p == "/data/images/h.png",
+        _ => assert(false)
+    }
+    let e = make_entry("i2", "0000000000000001tail", .Image, sigil_core.launcher.Clip { image_png: .Some([9u8, 9u8, 9u8, 9u8]) }, "", 10i64)
+    e.thumbnail = .Some([1u8, 2u8])
+    let d = Entry.detail(e, .None)
+    match d.image {
+        .Some(.Bytes { id, data }) => {
+            assert id == 1u64
+            assert data.len() == 4u64
+            assert std.bytes.eq(data.view_of(), [9u8, 9u8, 9u8, 9u8])
+        }
+        _ => assert(false)
+    }
+    let e = make_entry("i3", "not-hex-at-all!!", .Image, sigil_core.launcher.Clip { image_png: .Some([9u8]) }, "", 10i64)
+    match Entry.detail(e, .None).image {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    let e = make_entry("i4", "0000000000000001tail", .Image, sigil_core.launcher.Clip { text: .Some("thumb only") }, "", 10i64)
+    e.thumbnail = .Some([1u8, 2u8])
+    match Entry.detail(e, .None).image {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    let e = make_entry("i5", "abc", .Image, sigil_core.launcher.Clip { image_png: .Some([9u8]) }, "", 10i64)
+    match Entry.detail(e, .None).image {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+}

@@ -1,0 +1,131 @@
+namespace sigil_devtools
+
+// URL rows and the clipboard filter, mirroring inspect_url and
+// the InspectUrl case of accepts_clipboard in
+// plugins/devtools/src/inspect.rs and lib.rs. Pure: parsing is
+// stock std.url (WHATWG, like the Rust url crate), never a fetch.
+// The input is not trimmed first, matching the Rust run(): parse
+// itself strips leading/trailing C0 controls and space and drops
+// tab/LF/CR, and the percent rows below encode the verbatim
+// input, edge spaces included.
+//
+// Query parameters use one narrow form decoder mirroring the
+// Rust form_urlencoded parser (stock std.url.next_param is
+// strict and would drop malformed fields Rust keeps): segments
+// split on &, empty ones skipped, key and value split once at
+// the first =, + reads as a space, only valid %XX pairs decode,
+// and the bytes are read lossily. The Percent decoded row below
+// stays strict and separate.
+
+priv const FIELD_LIMIT: u64 = 64u64
+
+// One form component, lossily decoded as above.
+priv fn form_lossy(s: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let at: u64 = 0u64
+    while at < raw.len() {
+        let b: u8 = raw[at]
+        if b == 43u8 {
+            out.push(32u8)
+            at += 1u64
+        } else if b == 37u8 && at + 2u64 < raw.len() {
+            match (std.enc.hex_nibble(raw[at + 1u64]), std.enc.hex_nibble(raw[at + 2u64])) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push(hi * 16u8 + lo)
+                    at += 3u64
+                }
+                _ => {
+                    out.push(b)
+                    at += 1u64
+                }
+            }
+        } else {
+            out.push(b)
+            at += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// The Rust decode(): strict %XX hex, other bytes verbatim, and
+// the result must be valid UTF-8. decode_segment is exactly that
+// (+ stays +); Malformed means no Percent decoded row.
+priv fn strict_decoded(input: str) -> Option<str> {
+    let out: str = ""
+    match try std.url.decode_segment(input, mut out) {
+        .Ok(_) => .Some(out)
+        .Err(_) => .None
+    }
+}
+
+/// Rows for input in Rust order: Scheme, Host and Port when the
+/// URL has them (Host excludes credentials; a default or empty
+/// port has no row), Path, Query with at most 64 decoded
+/// parameters (repeated and empty keys kept, + read as a space),
+/// Fragment, then Percent encoded for the verbatim input and
+/// Percent decoded when it strictly decodes. Unparseable input
+/// still gets the percent rows, as in Rust.
+pub fn url_rows(input: str) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    match try std.url.parse(input) {
+        .Ok(u) => {
+            rows.push(Row.new("Scheme", u.scheme.clone()))
+            if !u.host.is_empty() {
+                rows.push(Row.new("Host", u.host.clone()))
+            }
+            match u.port {
+                .Some(port) => {
+                    let port_text: str = ""
+                    std.text.push_u64(mut port_text, port.to_u64())
+                    rows.push(Row.new("Port", port_text))
+                }
+                .None => {}
+            }
+            rows.push(Row.new("Path", u.path.clone()))
+            match u.query.clone() {
+                .Some(query) => {
+                    rows.push(Row.new("Query", query.clone()))
+                    let taken: u64 = 0u64
+                    for segment in query.split("&") {
+                        if taken >= FIELD_LIMIT {
+                            break
+                        }
+                        if !segment.is_empty() {
+                            match try segment.find("=") {
+                                .Ok(eq) => rows.push(Row.keyed("Query parameter", form_lossy(segment[0..eq]), form_lossy(segment[eq + 1u64..segment.len()])))
+                                .Err(_) => rows.push(Row.keyed("Query parameter", form_lossy(segment), ""))
+                            }
+                            taken += 1u64
+                        }
+                    }
+                }
+                .None => {}
+            }
+            match u.fragment.clone() {
+                .Some(fragment) => rows.push(Row.new("Fragment", fragment))
+                .None => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    let encoded: str = ""
+    std.url.encode_component(mut encoded, input)
+    rows.push(Row.new("Percent encoded", encoded))
+    if input.contains("%") {
+        match strict_decoded(input) {
+            .Some(decoded) => rows.push(Row.new("Percent decoded", decoded))
+            .None => {}
+        }
+    }
+    rows
+}
+
+/// Clipboard filter: the input parses and has a host (an empty
+/// host, as in file:///etc/hosts, is no host, as in Rust).
+pub fn accepts_url(input: str) -> bool {
+    match try std.url.parse(input) {
+        .Ok(u) => !u.host.is_empty()
+        .Err(_) => false
+    }
+}

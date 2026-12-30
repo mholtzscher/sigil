@@ -1,0 +1,195 @@
+namespace sigil
+
+// GIF fixture scenes: the Rune gif-* names sit between
+// github-actions and the aws scenes, and each scene renders
+// through the production GifSession/Grid with an accepted
+// synthetic Pets page. Preview seeding decodes the in-memory
+// synthetic GIF and put_animation-uploads it for the visible
+// gif_demand keys. No network, disk profile, clipboard, or
+// desktop is touched; preview URLs are invented .invalid names.
+
+priv fn gif_fixture_index(names: [str], want: str) -> u64 {
+    for i in 0..names.len() {
+        if names[i] == want {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+test "gif fixture scenes are listed in Rune order before the aws scenes" {
+    let names: Vec<str> = scene_list()
+    let grid_at: u64 = gif_fixture_index(names.view_of(), "gif-grid")
+    assert grid_at != std.u64.MAX
+    assert gif_fixture_index(names.view_of(), "gif-error") == grid_at + 1u64
+    assert gif_fixture_index(names.view_of(), "gif-nokey") == grid_at + 2u64
+    assert names[gif_fixture_index(names.view_of(), "aws-error") + 1u64] == "gif-grid"
+    for scene in ["gif-grid", "gif-error", "gif-nokey"] {
+        assert scene_known(scene)
+    }
+    assert !scene_known("gif-bogus")
+    let args: Vec<str> = ["--scene", "gif-grid", "--snap", "/tmp/gif-grid.png"]
+    match parse_args(args.view_of()) {
+        .Snap(scene, _, _, _) => assert scene == "gif-grid"
+        _ => assert false
+    }
+}
+
+test "gif-grid scene accepts the synthetic Pets page and selection" {
+    provide { sigil_core.launcher.Nucleo } {
+        let panel: Panel = fixture_panel("gif-grid")
+        let titles: Vec<str> = aws_view_titles(panel)
+        assert titles.len() == 16u64
+        assert titles[0u64] == "Happy cat"
+        assert titles[1u64] == "Hello bear"
+        assert titles[7u64] == "Purple bear"
+        assert titles[8u64] == "Happy cat"
+        assert titles[15u64] == "Purple bear"
+        match panel.gif {
+            .Some(sess) => {
+                match sess.grid.screen() {
+                    .Grid { columns, sections } => {
+                        assert columns == 4u64
+                        assert sections.len() == 1u64
+                        assert sections[0u64].title == .Some("Trending")
+                        assert sections[0u64].items.len() == 16u64
+                    }
+                    _ => assert false
+                }
+            }
+            .None => assert false
+        }
+        assert panel.gif_selected(0u64) == .Idle
+    }
+}
+
+test "gif-error scene shows the Klipy failure and demands no previews" {
+    provide { sigil_core.launcher.Nucleo } {
+        let panel: Panel = fixture_panel("gif-error")
+        assert aws_view_titles(panel) == ["Klipy request failed (429)"]
+        assert panel.gif_demand(720.0, 560.0).is_empty()
+    }
+}
+
+test "gif-nokey scene shows the api key prompt and demands no previews" {
+    provide { sigil_core.launcher.Nucleo } {
+        let panel: Panel = fixture_panel("gif-nokey")
+        assert aws_view_titles(panel) == ["Add a Klipy API key"]
+        assert panel.gif_demand(720.0, 560.0).is_empty()
+        assert panel.gif_tick(0u64) == .Idle
+    }
+}
+
+test "gif fixture demand seeds distinct full and thumb keys with animation frames" {
+    provide { sigil_core.launcher.Nucleo, ui.WindowHost, std.sys.MemFs } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh: ui.Window = ui.Window.open(720.0, 560.0, "sigil gif fixture", .Dark, .Headless {})
+        defer sh.close()
+        if !sh.is_open() { return }
+        match decode_gif_animation(gat_two(.Some(1u32), 5u32, 0u32).view_of(), 1024u64, gat_budget()) {
+            .Some(anim) => {
+                assert anim.frames.len() == 2u64
+                assert anim.width == 2u32 && anim.height == 1u32
+            }
+            .None => assert false
+        }
+        std.sys.Fs.make_dir_all("/fixtures/fixtures")?
+        for i in 0..8u64 {
+            std.sys.Fs.write("/fixtures/fixtures/pet$i.gif", gat_two(.Some(1u32), 5u32 + i.to_u32(), 0u32))?
+        }
+        let no_root: Panel = fixture_panel("gif-grid")
+        match gif_fixture_seed_previews(mut no_root, mut sh, 720.0, 560.0, "gif-grid", .None) {
+            .Err(msg) => assert msg.contains("unavailable")
+            .Ok(_) => assert false
+        }
+        let missing_root: Panel = fixture_panel("gif-grid")
+        match gif_fixture_seed_previews(mut missing_root, mut sh, 720.0, 560.0, "gif-grid", .Some("/missing")) {
+            .Err(msg) => assert msg.contains("unavailable")
+            .Ok(_) => assert false
+        }
+        std.sys.Fs.write("/fixtures/fixtures/pet0.gif", std.bytes.of_str("not a gif"))?
+        let corrupt: Panel = fixture_panel("gif-grid")
+        match gif_fixture_seed_previews(mut corrupt, mut sh, 720.0, 560.0, "gif-grid", .Some("/fixtures")) {
+            .Err(msg) => assert msg.contains("cannot decode")
+            .Ok(_) => assert false
+        }
+        std.sys.Fs.write("/fixtures/fixtures/pet0.gif", gat_two(.Some(1u32), 5u32, 0u32))?
+        let panel: Panel = fixture_panel("gif-grid")
+        match panel.gif {
+            .Some(sess) => {
+                match sess.grid.detail("Trending/pet-0") {
+                    .Some(detail) => install_fixture_preview(mut panel, detail)
+                    .None => assert false
+                }
+            }
+            .None => assert false
+        }
+        let demand: Vec<PreviewKey> = panel.gif_demand(720.0, 560.0)
+        assert demand.len() >= 3u64
+        match demand[0u64] {
+            .Remote { url, edge } => {
+                assert edge == 600u64
+                assert url == "https://fixture.invalid/large/0"
+            }
+            _ => assert false
+        }
+        let fulls: u64 = 0u64
+        let thumbs: u64 = 0u64
+        for key in demand.view_of() {
+            match key {
+                .Remote { edge, .. } => {
+                    if edge == 600u64 {
+                        fulls += 1u64
+                    } else if edge == 160u64 {
+                        thumbs += 1u64
+                    }
+                }
+                _ => assert false
+            }
+        }
+        assert fulls == 1u64
+        assert thumbs >= 2u64
+        for i in 0..demand.len() {
+            for j in i + 1u64..demand.len() {
+                assert demand[i] != demand[j]
+            }
+        }
+        let seeded: Result<u64, str> = gif_fixture_seed_previews(mut panel, mut sh, 720.0, 560.0, "gif-grid", .Some("/fixtures"))
+        assert seeded == .Ok(demand.len())
+        for key in demand.view_of() {
+            assert panel.previews.has(preview_key_clone(key))
+        }
+        let animated: bool = false
+        let pet0_delay: bool = false
+        let pet3_delay: bool = false
+        for entry in panel.previews.entries.view_of() {
+            match entry.playback {
+                .Some(pb) => {
+                    if pb.anim.frames.len() == 2u64 {
+                        animated = true
+                    }
+                    match entry.key {
+                        .Remote { url, edge } => {
+                            if url == "https://fixture.invalid/small/0" && edge == 160u64 && pb.anim.frames[0u64].delay_ms == 50u64 {
+                                pet0_delay = true
+                            }
+                            if url == "https://fixture.invalid/small/3" && edge == 160u64 && pb.anim.frames[0u64].delay_ms == 80u64 {
+                                pet3_delay = true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        assert animated
+        assert pet0_delay
+        assert pet3_delay
+        assert panel.gif_detail_image().is_some()
+        let entries_before: u64 = panel.previews.entries.len()
+        assert gif_fixture_seed_previews(mut panel, mut sh, 720.0, 560.0, "gif-grid", .Some("/fixtures")) == .Ok(demand.len())
+        assert panel.previews.entries.len() == entries_before
+        assert gif_fixture_seed_previews(mut panel, mut sh, 720.0, 560.0, "fixture", .Some("/fixtures")) == .Ok(0u64)
+    }
+}

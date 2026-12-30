@@ -1,0 +1,231 @@
+namespace sigil_github
+
+// Boundary tests for the pure catalog transitions in catalog.blood.
+// Owner/repo names and logins are synthetic, in the same shape as the
+// fixtures in model_tests.blood.
+
+priv fn catalog_repo(name: str, url: str) -> Repo {
+    Repo {
+        name_with_owner: name.clone()
+        url: url.clone()
+        description: .None
+        private: false
+        fork: false
+        pushed_at: .None
+    }
+}
+
+priv fn catalog_snapshot(login: str, fetched_at: u64, move repos: Vec<Repo>) -> Snapshot {
+    Snapshot {
+        version: 1u32
+        login: login.clone()
+        fetched_at: fetched_at
+        repos: repos
+        prs: PrGroups { review_requested: [], mine: [], assigned: [] }
+    }
+}
+
+priv fn catalog_ready(login: str, fetched_at: u64, move repos: Vec<Repo>) -> State {
+    .Ready { snapshot: catalog_snapshot(login, fetched_at, repos), error: .None }
+}
+
+test "complete success replaces ready state with snapshot and saves" {
+    let fresh = catalog_snapshot("ada", 200u64, [catalog_repo("ada/new", "https://github.com/ada/new")])
+    let state: State = .Ready {
+        snapshot: catalog_snapshot("octocat", 100u64, [catalog_repo("acme/widgets", "https://github.com/acme/widgets")])
+        error: .Some(Error.Network)
+    }
+    assert state.complete(.Some("ada"), .Ok(fresh)) == CacheAction.Save
+    assert state == catalog_ready("ada", 200u64, [catalog_repo("ada/new", "https://github.com/ada/new")])
+    let loading: State = .Loading
+    assert loading.complete(.Some("ada"), .Ok(catalog_snapshot("ada", 300u64, []))) == CacheAction.Save
+    assert loading == catalog_ready("ada", 300u64, [])
+}
+
+test "complete never changes or writes the no-token state" {
+    let state: State = .NoToken
+    assert state.complete(.Some("ada"), .Ok(catalog_snapshot("ada", 200u64, []))) == CacheAction.Keep
+    assert state == State.NoToken
+    assert state.complete(.None, .Err(Error.Unauthorized)) == CacheAction.Keep
+    assert state == State.NoToken
+    assert state.complete(.Some("ada"), .Err(Error.Network)) == CacheAction.Keep
+    assert state == State.NoToken
+}
+
+test "complete other failure keeps the old snapshot with the new warning" {
+    let old = catalog_snapshot("octocat", 100u64, [catalog_repo("acme/widgets", "https://github.com/acme/widgets")])
+    let state: State = .Ready { snapshot: old.clone(), error: .Some(Error.RateLimited) }
+    assert state.complete(.Some("octocat"), .Err(Error.Network)) == CacheAction.Keep
+    assert state == State.Ready { snapshot: old.clone(), error: .Some(Error.Network) }
+    assert state.complete(.None, .Err(Error.Decode)) == CacheAction.Keep
+    assert state == State.Ready { snapshot: old, error: .Some(Error.Decode) }
+}
+
+test "complete other failure without a snapshot becomes failed and keeps cache" {
+    let loading: State = .Loading
+    assert loading.complete(.Some("ada"), .Err(Error.Network)) == CacheAction.Keep
+    assert loading == State.Failed(Error.Network)
+    let failed: State = .Failed(Error.Http(500u64))
+    assert failed.complete(.None, .Err(Error.RateLimited)) == CacheAction.Keep
+    assert failed == State.Failed(Error.RateLimited)
+}
+
+test "complete unauthorized discards the snapshot and removes the cache" {
+    let state = catalog_ready("octocat", 100u64, [catalog_repo("acme/widgets", "https://github.com/acme/widgets")])
+    assert state.complete(.Some("octocat"), .Err(Error.Unauthorized)) == CacheAction.Remove
+    assert state == State.Failed(Error.Unauthorized)
+    let loading: State = .Loading
+    assert loading.complete(.None, .Err(Error.Unauthorized)) == CacheAction.Remove
+    assert loading == State.Failed(Error.Unauthorized)
+}
+
+test "complete failure from a different login discards only a ready snapshot" {
+    let state = catalog_ready("octocat", 100u64, [catalog_repo("acme/widgets", "https://github.com/acme/widgets")])
+    assert state.complete(.Some("ada"), .Err(Error.Network)) == CacheAction.Remove
+    assert state == State.Failed(Error.Network)
+    let warned: State = .Ready {
+        snapshot: catalog_snapshot("octocat", 100u64, [])
+        error: .Some(Error.RateLimited)
+    }
+    assert warned.complete(.Some("ada"), .Err(Error.Decode)) == CacheAction.Remove
+    assert warned == State.Failed(Error.Decode)
+    let loading: State = .Loading
+    assert loading.complete(.Some("ada"), .Err(Error.Network)) == CacheAction.Keep
+    assert loading == State.Failed(Error.Network)
+}
+
+test "refresh_due obeys the age boundary and saturates future fetch times" {
+    let ready = catalog_ready("octocat", 100u64, [])
+    assert ready.refresh_due(100u64, 60u64) == false
+    assert ready.refresh_due(159u64, 60u64) == false
+    assert ready.refresh_due(160u64, 60u64) == false
+    assert ready.refresh_due(161u64, 60u64) == true
+    assert ready.refresh_due(50u64, 60u64) == false
+    assert ready.refresh_due(0u64, 60u64) == false
+    let future = catalog_ready("octocat", std.u64.MAX, [])
+    assert future.refresh_due(0u64, 60u64) == false
+    assert future.refresh_due(std.u64.MAX, 60u64) == false
+    assert future.refresh_due(std.u64.MAX, 0u64) == true
+    assert ready.refresh_due(std.u64.MAX, 60u64) == true
+    let epoch = catalog_ready("octocat", 0u64, [])
+    assert epoch.refresh_due(std.u64.MAX, std.u64.MAX) == false
+    assert epoch.refresh_due(std.u64.MAX, 60u64) == true
+}
+
+test "refresh_due zero max age forces except no token and bare states are due" {
+    assert catalog_ready("octocat", 100u64, []).refresh_due(100u64, 0u64) == true
+    assert State.Loading.refresh_due(100u64, 0u64) == true
+    assert State.Loading.refresh_due(100u64, 60u64) == true
+    assert State.Failed(Error.Network).refresh_due(100u64, 0u64) == true
+    assert State.Failed(Error.Network).refresh_due(100u64, 60u64) == true
+    assert State.NoToken.refresh_due(100u64, 0u64) == false
+    assert State.NoToken.refresh_due(100u64, 60u64) == false
+    assert State.NoToken.refresh_due(std.u64.MAX, 0u64) == false
+}
+
+test "decode_recent reads a standard json array in order" {
+    assert decode_recent("[\"acme/widgets\", \"ada/new\"]") == ["acme/widgets", "ada/new"]
+    assert decode_recent("[]") == Vec<str>.new()
+    assert decode_recent("  [ \"a/b\" ]\n") == ["a/b"]
+    assert decode_recent("[\"a/b\", \"a/b\"]") == ["a/b", "a/b"]
+}
+
+test "decode_recent truncates to fifty names" {
+    let text: str = "["
+    for i in 0..55u64 {
+        if i > 0u64 {
+            text.push(",")
+        }
+        text.push("\"org/repo$i\"")
+    }
+    text.push("]")
+    let names = decode_recent(text)
+    assert names.len() == 50u64
+    assert names[0u64] == "org/repo0"
+    assert names[49u64] == "org/repo49"
+    let exact: str = "["
+    for i in 0..50u64 {
+        if i > 0u64 {
+            exact.push(",")
+        }
+        exact.push("\"org/repo$i\"")
+    }
+    exact.push("]")
+    assert decode_recent(exact).len() == 50u64
+}
+
+test "decode_recent malformed payloads decode to empty" {
+    assert decode_recent("") == Vec<str>.new()
+    assert decode_recent("not json") == Vec<str>.new()
+    assert decode_recent("{}") == Vec<str>.new()
+    assert decode_recent("null") == Vec<str>.new()
+    assert decode_recent("\"acme/widgets\"") == Vec<str>.new()
+    assert decode_recent("[\"acme/widgets\", 42]") == Vec<str>.new()
+    assert decode_recent("[null]") == Vec<str>.new()
+    assert decode_recent("[\"acme/widgets\"") == Vec<str>.new()
+    assert decode_recent("[\"acme/widgets\",]") == Vec<str>.new()
+}
+
+test "open_repo returns the exact ready member url and moves it to the front" {
+    let state = catalog_ready("octocat", 100u64, [
+        catalog_repo("acme/widgets", "https://github.com/acme/widgets")
+        catalog_repo("acme/forked", "https://github.com/acme/forked")
+    ])
+    let recent: Vec<str> = ["acme/forked", "acme/widgets", "acme/widgets", "gone/old"]
+    assert state.open_repo(mut recent, "acme/widgets") == .Some("https://github.com/acme/widgets")
+    assert recent == ["acme/widgets", "acme/forked", "gone/old"]
+    assert state.open_repo(mut recent, "acme/forked") == .Some("https://github.com/acme/forked")
+    assert recent == ["acme/forked", "acme/widgets", "gone/old"]
+}
+
+test "open_repo still opens a ready snapshot carrying a refresh warning" {
+    let state: State = .Ready {
+        snapshot: catalog_snapshot("octocat", 100u64, [catalog_repo("acme/widgets", "https://github.com/acme/widgets")])
+        error: .Some(Error.Network)
+    }
+    let recent: Vec<str> = []
+    assert state.open_repo(mut recent, "acme/widgets") == .Some("https://github.com/acme/widgets")
+    assert recent == ["acme/widgets"]
+}
+
+test "open_repo caps the recent list at fifty when moving a name to the front" {
+    let state = catalog_ready("octocat", 100u64, [catalog_repo("org/target", "https://github.com/org/target")])
+    let recent: Vec<str> = []
+    for i in 0..50u64 {
+        recent.push("org/repo$i")
+    }
+    assert state.open_repo(mut recent, "org/target") == .Some("https://github.com/org/target")
+    assert recent.len() == 50u64
+    assert recent[0u64] == "org/target"
+    assert recent[1u64] == "org/repo0"
+    assert recent[49u64] == "org/repo48"
+}
+
+test "open_repo unknown or stale names and non-ready states are no-ops" {
+    let ready = catalog_ready("octocat", 100u64, [catalog_repo("acme/widgets", "https://github.com/acme/widgets")])
+    let recent: Vec<str> = ["gone/old"]
+    assert ready.open_repo(mut recent, "gone/old") == .None
+    assert recent == ["gone/old"]
+    assert ready.open_repo(mut recent, "ACME/Widgets") == .None
+    assert recent == ["gone/old"]
+    assert ready.open_repo(mut recent, "acme/widgets2") == .None
+    assert recent == ["gone/old"]
+    let loading: State = .Loading
+    assert loading.open_repo(mut recent, "acme/widgets") == .None
+    assert recent == ["gone/old"]
+    let failed: State = .Failed(Error.Network)
+    assert failed.open_repo(mut recent, "acme/widgets") == .None
+    assert recent == ["gone/old"]
+    assert State.NoToken.open_repo(mut recent, "acme/widgets") == .None
+    assert recent == ["gone/old"]
+}
+
+test "open_repo returns the first url when a snapshot repeats a name" {
+    let state = catalog_ready("octocat", 100u64, [
+        catalog_repo("acme/widgets", "https://github.com/acme/widgets")
+        catalog_repo("acme/widgets", "https://example.invalid/duplicate")
+    ])
+    let recent: Vec<str> = []
+    assert state.open_repo(mut recent, "acme/widgets") == .Some("https://github.com/acme/widgets")
+    assert recent == ["acme/widgets"]
+}

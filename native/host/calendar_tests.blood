@@ -1,0 +1,333 @@
+namespace sigil_host
+
+// Fake/synthetic proofs only. The extern CalendarNative
+// service is never provided here and Calendar.Live is never
+// installed, so no test makes an EventKit, authorization-status,
+// calendar, desktop or network call of any kind: pure code
+// mapping and JSON decode are checked directly, and
+// request/read policy is checked through a scripted Calendar
+// layer that records calls. (Blood refuses layers over extern
+// services; the Blood-to-C ABI is proven by the disposable
+// stub harness sibling instead.)
+
+@derive(Eq)
+priv struct CalSeen {
+    pub calls_access: u64 = 0
+    pub calls_request: u64 = 0
+    pub calls_poll: u64 = 0
+    pub calls_cancel: u64 = 0
+    pub calls_events: u64 = 0
+    pub access: sigil_calendar.Access = .Unknown
+    pub request_token: u64 = 7
+    pub poll_done: bool = false
+    pub last_poll_token: u64 = 0
+    pub last_cancel_token: u64 = 0
+    pub last_from: i64 = 0
+    pub last_until: i64 = 0
+    pub events: Vec<sigil_calendar.Event> = []
+    pub events_fail_access: Option<sigil_calendar.Access> = .None
+}
+
+priv layer FakeCalendar(move box: std.sync.Shared<std.sync.Mutex<CalSeen>>): Calendar {
+    fn access() -> sigil_calendar.Access {
+        std.sync.Shared.with_mutex<CalSeen, sigil_calendar.Access>(box, |mut s: CalSeen| {
+            s.calls_access += 1
+            s.access
+        })
+    }
+    fn request() -> Result<CalendarRequest, sigil_calendar.Failure> {
+        std.sync.Shared.with_mutex<CalSeen, Result<CalendarRequest, sigil_calendar.Failure>>(box, |mut s: CalSeen| {
+            s.calls_request += 1
+            if s.request_token == 0u64 {
+                .Err(.Unavailable)
+            } else {
+                .Ok(.Pending(s.request_token))
+            }
+        })
+    }
+    fn poll(token: u64) -> Result<CalendarRequest, sigil_calendar.Failure> {
+        std.sync.Shared.with_mutex<CalSeen, Result<CalendarRequest, sigil_calendar.Failure>>(box, |mut s: CalSeen| {
+            s.calls_poll += 1
+            s.last_poll_token = token
+            if token == 0u64 {
+                .Err(.Unavailable)
+            } else if s.poll_done {
+                .Ok(.Done(s.access))
+            } else {
+                .Ok(.Pending(token))
+            }
+        })
+    }
+    fn cancel(token: u64) -> bool {
+        std.sync.Shared.with_mutex<CalSeen, bool>(box, |mut s: CalSeen| {
+            s.calls_cancel += 1
+            s.last_cancel_token = token
+            token != 0u64
+        })
+    }
+    fn events(from: i64, until: i64) -> Result<Vec<sigil_calendar.Event>, sigil_calendar.Failure> {
+        std.sync.Shared.with_mutex<CalSeen, Result<Vec<sigil_calendar.Event>, sigil_calendar.Failure>>(box, |mut s: CalSeen| {
+            s.calls_events += 1
+            s.last_from = from
+            s.last_until = until
+            match s.events_fail_access {
+                .Some(a) => .Err(.Access(a)),
+                .None => .Ok(s.events.clone()),
+            }
+        })
+    }
+}
+
+priv fn cal_box() -> std.sync.Shared<std.sync.Mutex<CalSeen>> {
+    std.sync.Shared.new_mutex<CalSeen>(CalSeen { calls_access: 0 })
+}
+
+priv fn cal_snapshot(box: std.sync.Shared<std.sync.Mutex<CalSeen>>) -> CalSeen {
+    std.sync.Shared.with_mutex<CalSeen, CalSeen>(box, |mut s: CalSeen| s.clone())
+}
+
+priv fn set_access(box: std.sync.Shared<std.sync.Mutex<CalSeen>>, a: sigil_calendar.Access) {
+    std.sync.Shared.with_mutex<CalSeen, ()>(box, |mut s: CalSeen| {
+        s.access = a
+    })
+}
+
+priv fn set_poll_done(box: std.sync.Shared<std.sync.Mutex<CalSeen>>) {
+    std.sync.Shared.with_mutex<CalSeen, ()>(box, |mut s: CalSeen| {
+        s.poll_done = true
+    })
+}
+
+priv fn set_events(box: std.sync.Shared<std.sync.Mutex<CalSeen>>, move events: Vec<sigil_calendar.Event>) {
+    std.sync.Shared.with_mutex<CalSeen, ()>(box, |mut s: CalSeen| {
+        s.events = events
+    })
+}
+
+priv fn sample_event() -> sigil_calendar.Event {
+    sigil_calendar.Event {
+        id: "evt-1"
+        start: 100i64
+        end: 200i64
+        title: "Standup"
+        all_day: true
+        cancelled: true
+        declined: true
+        url: .Some("https://example.invalid/join")
+        location: .Some("Room 1")
+        notes: .Some("bring notes")
+    }
+}
+
+priv fn repeated(n: u64) -> str {
+    let s: str = ""
+    for i in 0..n {
+        s.push("a")
+    }
+    s
+}
+
+test "native access codes map totally and fail closed" {
+    assert access_from_code(0i64) == .Unknown
+    assert access_from_code(1i64) == .Restricted
+    assert access_from_code(2i64) == .Denied
+    assert access_from_code(3i64) == .Readable
+    assert access_from_code(4i64) == .WriteOnly
+    assert access_from_code(5i64) == .Unsupported
+    assert access_from_code(-1i64) == .Unsupported
+    assert access_from_code(-2i64) == .Unsupported
+    assert access_from_code(6i64) == .Unsupported
+    assert access_from_code(99i64) == .Unsupported
+    assert should_request(.Unknown)
+    assert should_request(.WriteOnly)
+    assert !should_request(.Readable)
+    assert !should_request(.Denied)
+    assert !should_request(.Restricted)
+    assert !should_request(.Unsupported)
+}
+
+test "request and poll codes keep pending state and never invent a token" {
+    assert request_from_code(-2i64, 7u64) == .Ok(.Pending(7u64))
+    assert request_from_code(-2i64, 0u64) == .Err(.Unavailable)
+    assert request_from_code(3i64, 0u64) == .Ok(.Done(.Readable))
+    assert request_from_code(0i64, 0u64) == .Ok(.Done(.Unknown))
+    assert request_from_code(-1i64, 7u64) == .Err(.Unavailable)
+    assert request_from_code(99i64, 7u64) == .Err(.Unavailable)
+    assert poll_from_code(-2i64, 7u64) == .Ok(.Pending(7u64))
+    assert poll_from_code(2i64, 7u64) == .Ok(.Done(.Denied))
+    assert poll_from_code(-2i64, 0u64) == .Err(.Unavailable)
+    assert poll_from_code(3i64, 0u64) == .Err(.Unavailable)
+    assert poll_from_code(-1i64, 7u64) == .Err(.Unavailable)
+}
+
+test "read window bounds are ordered, capped and overflow-safe" {
+    assert range_ok(100i64, 200i64)
+    assert range_ok(0i64, CALENDAR_MAX_SPAN_SECS)
+    assert !range_ok(0i64, CALENDAR_MAX_SPAN_SECS + 1i64)
+    assert !range_ok(200i64, 200i64)
+    assert !range_ok(201i64, 200i64)
+    assert !range_ok(-62167219201i64, 0i64)
+    assert !range_ok(0i64, 253402300800i64)
+    assert range_ok(253402300799i64 - CALENDAR_MAX_SPAN_SECS, 253402300799i64)
+}
+
+test "event bounds reject empty ids, oversize text and too many events" {
+    let e: sigil_calendar.Event = sample_event()
+    assert events_ok([e.clone()])
+    let no_id: sigil_calendar.Event = sigil_calendar.Event {
+        id: ""
+        start: e.start
+        end: e.end
+        title: e.title.clone()
+        all_day: e.all_day
+        cancelled: e.cancelled
+        declined: e.declined
+        url: .None
+        location: .None
+        notes: .None
+    }
+    assert !events_ok([no_id])
+    let long_title: sigil_calendar.Event = sigil_calendar.Event {
+        id: "evt-2"
+        start: e.start
+        end: e.end
+        title: repeated(CALENDAR_MAX_TITLE_BYTES + 1u64)
+        all_day: false
+        cancelled: false
+        declined: false
+        url: .None
+        location: .None
+        notes: .None
+    }
+    assert !events_ok([long_title])
+    let long_notes: sigil_calendar.Event = sigil_calendar.Event {
+        id: "evt-3"
+        start: e.start
+        end: e.end
+        title: "T"
+        all_day: false
+        cancelled: false
+        declined: false
+        url: .None
+        location: .None
+        notes: .Some(repeated(CALENDAR_MAX_TEXT_BYTES + 1u64))
+    }
+    assert !events_ok([long_notes])
+    let many: Vec<sigil_calendar.Event> = []
+    for i in 0..(CALENDAR_MAX_EVENTS + 1u64) {
+        many.push(e.clone())
+    }
+    assert !events_ok(many)
+    let exact: Vec<sigil_calendar.Event> = []
+    for i in 0..CALENDAR_MAX_EVENTS {
+        exact.push(e.clone())
+    }
+    assert events_ok(exact)
+}
+
+test "synthetic wire JSON decodes to owned events with every flag" {
+    let text: str = "[{\"id\":\"evt-9\",\"start\":100,\"end\":200,\"title\":\"Demo\",\"all_day\":true,\"cancelled\":true,\"declined\":true,\"url\":\"https://example.invalid/x\",\"location\":null,\"notes\":null}]"
+    let r = decode_events(text)
+    assert r.is_ok()
+    let events: Vec<sigil_calendar.Event> = match r {
+        .Ok(ev) => ev,
+        .Err(_) => [],
+    }
+    assert events.len() == 1u64
+    assert events[0u64].id == "evt-9"
+    assert events[0u64].start == 100i64
+    assert events[0u64].end == 200i64
+    assert events[0u64].title == "Demo"
+    assert events[0u64].all_day
+    assert events[0u64].cancelled
+    assert events[0u64].declined
+    assert events[0u64].url == .Some("https://example.invalid/x")
+    assert events[0u64].location == .None
+    assert events[0u64].notes == .None
+    assert decode_events("[]") == .Ok([])
+    assert decode_events("not json") == .Err(.Unavailable)
+    assert decode_events("[{\"id\":1}]") == .Err(.Unavailable)
+}
+
+test "reads never prompt and never call events unless readable" {
+    let blocked: Vec<sigil_calendar.Access> = [.Unknown, .Denied, .Restricted, .WriteOnly, .Unsupported]
+    for a in blocked.view_of() {
+        let box = cal_box()
+        let layer_box = box.share()
+        provide { FakeCalendar(move layer_box) } {
+            set_access(box, a)
+            assert read_events(100i64, 200i64) == .Err(.Access(a))
+            let s: CalSeen = cal_snapshot(box)
+            assert s.calls_events == 0u64
+            assert s.calls_request == 0u64
+            assert s.calls_poll == 0u64
+            assert s.calls_cancel == 0u64
+        }
+        std.sync.Shared.release_mutex(move box)
+    }
+}
+
+test "readable reads call events once and invalid windows call none" {
+    let box = cal_box()
+    let layer_box = box.share()
+    provide { FakeCalendar(move layer_box) } {
+        set_access(box, .Readable)
+        set_events(box, [sample_event()])
+        let r = read_events(100i64, 200i64)
+        assert r.is_ok()
+        let s: CalSeen = cal_snapshot(box)
+        assert s.calls_events == 1u64
+        assert s.calls_request == 0u64
+        assert s.last_from == 100i64
+        assert s.last_until == 200i64
+        assert read_events(200i64, 100i64) == .Err(.Unavailable)
+        assert read_events(0i64, CALENDAR_MAX_SPAN_SECS + 1i64) == .Err(.Unavailable)
+        assert cal_snapshot(box).calls_events == 1u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "explicit request prompts only from Unknown or WriteOnly" {
+    let decided: Vec<sigil_calendar.Access> = [.Readable, .Denied, .Restricted, .Unsupported]
+    for a in decided.view_of() {
+        let box = cal_box()
+        let layer_box = box.share()
+        provide { FakeCalendar(move layer_box) } {
+            set_access(box, a)
+            assert request_access() == .Ok(.Done(a))
+            assert cal_snapshot(box).calls_request == 0u64
+        }
+        std.sync.Shared.release_mutex(move box)
+    }
+    let promptable: Vec<sigil_calendar.Access> = [.Unknown, .WriteOnly]
+    for a in promptable.view_of() {
+        let box = cal_box()
+        let layer_box = box.share()
+        provide { FakeCalendar(move layer_box) } {
+            set_access(box, a)
+            assert request_access() == .Ok(.Pending(7u64))
+            assert cal_snapshot(box).calls_request == 1u64
+        }
+        std.sync.Shared.release_mutex(move box)
+    }
+}
+
+test "poll is pending until done and cancel abandons the token" {
+    let box = cal_box()
+    let layer_box = box.share()
+    provide { FakeCalendar(move layer_box) } {
+        set_access(box, .Denied)
+        assert poll_request(7u64) == .Ok(.Pending(7u64))
+        set_poll_done(box)
+        assert poll_request(7u64) == .Ok(.Done(.Denied))
+        assert cancel_request(7u64)
+        assert !cancel_request(0u64)
+        let s: CalSeen = cal_snapshot(box)
+        assert s.calls_poll == 2u64
+        assert s.calls_cancel == 2u64
+        assert s.last_poll_token == 7u64
+        assert s.last_cancel_token == 0u64
+        assert poll_request(0u64) == .Err(.Unavailable)
+    }
+    std.sync.Shared.release_mutex(move box)
+}

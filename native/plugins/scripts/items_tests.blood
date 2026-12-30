@@ -1,0 +1,120 @@
+namespace sigil_scripts
+
+// Synthetic tests for catalog items and argument preparation:
+// headers are parsed from literals or built directly, and every
+// path is a string, so nothing touches disk.
+
+priv fn script_header(text: str) -> Header {
+    let .Ok(header) = Header.parse(text) else { assert false }
+    header
+}
+
+priv fn sample_header() -> Header {
+    script_header("# @sigil.title Hello\n# @sigil.packageName Tools\n# @sigil.description Desc\n# @sigil.icon 🔥\n# @sigil.argument1 {\"type\":\"text\",\"placeholder\":\"Name\",\"optional\":true,\"percentEncoded\":true}\n# @sigil.argument2 {\"type\":\"password\"}\n# @sigil.argument3 {\"type\":\"dropdown\",\"data\":[{\"title\":\"Red\",\"value\":\"r\"},{\"title\":\"Blue\",\"value\":\"b\"}]}\n")
+}
+
+priv fn bare_header(icon: Option<str>, package: Option<str>, description: Option<str>) -> Header {
+    Header {
+        title: "T"
+        mode: .Compact
+        package: package.clone()
+        description: description.clone()
+        icon: icon.clone()
+    }
+}
+
+test "item carries id, subtitle, arguments, icon, and actions" {
+    let item: sigil_core.launcher.Item = sample_header().item("/tmp/scripts/hello", 7u64)
+    assert item.id == sigil_core.launcher.ItemRef.new("scripts", "/tmp/scripts/hello")
+    assert item.title == "Hello"
+    assert item.subtitle == .Some("Tools")
+    assert item.sensitive == .None
+    assert item.icon == .Emoji("🔥")
+    assert item.arguments.len() == 3u64
+    assert item.arguments[0u64] == sigil_core.launcher.Argument { placeholder: "Name", optional: true, kind: .Text }
+    assert item.arguments[1u64] == sigil_core.launcher.Argument { placeholder: "Argument 2", optional: false, kind: .Password }
+    assert item.arguments[2u64] == sigil_core.launcher.Argument { placeholder: "Argument 3", optional: false, kind: .Dropdown([("r", "Red"), ("b", "Blue")]) }
+    let primary: sigil_core.launcher.Action = item.actions.primary()
+    assert primary.title == "Run"
+    assert primary.shortcut == .None
+    assert primary.run == .Plugin("7:/tmp/scripts/hello")
+    assert item.actions.len() == 3u64
+    let .Some(reveal): Option<sigil_core.launcher.Action> = item.actions.at(1u64) else { assert false }
+    assert reveal.title == "Show Script in Finder"
+    assert reveal.shortcut == .Some("cmd+enter")
+    assert reveal.run == .Effect(.Reveal("/tmp/scripts/hello"))
+    let .Some(copy_path): Option<sigil_core.launcher.Action> = item.actions.at(2u64) else { assert false }
+    assert copy_path.title == "Copy Path"
+    assert copy_path.shortcut == .Some("cmd+shift+c")
+    assert copy_path.run == .Effect(.Copy(sigil_core.launcher.Clip.text("/tmp/scripts/hello")))
+}
+
+test "subtitle falls back to description and icon follows the rust rule" {
+    let path: str = "/tmp/scripts/hello"
+    assert bare_header(.None, .None, .Some("Desc")).item(path, 1u64).subtitle == .Some("Desc")
+    assert bare_header(.None, .Some("Pkg"), .Some("Desc")).item(path, 1u64).subtitle == .Some("Pkg")
+    assert bare_header(.None, .None, .None).item(path, 1u64).subtitle == .None
+    assert bare_header(.None, .None, .None).item(path, 1u64).icon == .Symbol("terminal")
+    assert bare_header(.Some("🔥"), .None, .None).item(path, 1u64).icon == .Emoji("🔥")
+    assert bare_header(.Some("🚀.png"), .None, .None).item(path, 1u64).icon == .Image(.File("/tmp/scripts/🚀.png"))
+    assert bare_header(.Some("icons/test.png"), .None, .None).item(path, 1u64).icon == .Image(.File("/tmp/scripts/icons/test.png"))
+    assert bare_header(.Some("plain"), .None, .None).item(path, 1u64).icon == .Image(.File("/tmp/scripts/plain"))
+    assert bare_header(.Some("/abs/icon.png"), .None, .None).item(path, 1u64).icon == .Image(.File("/abs/icon.png"))
+    assert bare_header(.Some("icons/test.png"), .None, .None).item("hello", 1u64).icon == .Image(.File("icons/test.png"))
+}
+
+test "parse_run splits at the first colon and rejects false revisions" {
+    assert parse_run("7:/tmp/a:b") == .Some((7u64, "/tmp/a:b"))
+    assert parse_run("0:x") == .Some((0u64, "x"))
+    assert parse_run("007:x") == .Some((7u64, "x"))
+    assert parse_run("+7:x") == .Some((7u64, "x"))
+    assert parse_run("12:") == .Some((12u64, ""))
+    let header: Header = sample_header()
+    let primary: sigil_core.launcher.Action = header.item("/tmp/a:b", 42u64).actions.primary()
+    let payload: str = match primary.run {
+        .Plugin(p) => p
+        .Effect(_) => ""
+    }
+    assert parse_run(payload) == .Some((42u64, "/tmp/a:b"))
+    for bad in ["", "abc", "abc:/x", ":/x", "12x:/x", "-1:/x", " 1:/x", "1 :/x", "18446744073709551616:/x"] {
+        assert parse_run(bad) == .None
+    }
+}
+
+test "prepare_args encodes percent arguments and passes others through" {
+    let header: Header = sample_header()
+    assert header.prepare_args(["a b&c", "s3cret", "r"]) == .Ok(["a%20b%26c", "s3cret", "r"])
+    assert header.prepare_args(["", "pw", "b"]) == .Ok(["", "pw", "b"])
+    assert header.prepare_args(["%é-._~!'()*", "pä55 word", "b"]) == .Ok(["%25%C3%A9-._~%21%27%28%29%2A", "pä55 word", "b"])
+    assert header.prepare_args([" ", "pw", "r"]) == .Ok(["%20", "pw", "r"])
+}
+
+test "prepare_args rejects mismatches, required empties, and foreign dropdown values" {
+    let header: Header = sample_header()
+    assert header.prepare_args(["only one"]) == .Err("Invalid script arguments")
+    assert header.prepare_args(["a", "pw", "r", "extra"]) == .Err("Invalid script arguments")
+    assert header.prepare_args(["ok", "", "r"]) == .Err("Invalid script arguments")
+    for bad_dropdown in ["x", "R", "Red", "r ", " r"] {
+        assert header.prepare_args(["ok", "pw", bad_dropdown.clone()]) == .Err("Invalid script arguments")
+    }
+    let optional_dropdown: Header = script_header("# @sigil.title T\n# @sigil.argument1 {\"type\":\"dropdown\",\"optional\":true,\"data\":[{\"title\":\"Space\",\"value\":\" \"}]}\n")
+    assert optional_dropdown.prepare_args([""]) == .Ok([""])
+    assert optional_dropdown.prepare_args([" "]) == .Ok([" "])
+    assert optional_dropdown.prepare_args(["x"]) == .Err("Invalid script arguments")
+}
+
+test "prepare_args keeps whitespace-only text values" {
+    let header: Header = script_header("# @sigil.title T\n# @sigil.argument1 {\"type\":\"text\"}\n")
+    assert header.prepare_args(["   "]) == .Ok(["   "])
+}
+
+test "confirm screen is the zero-field Run form" {
+    let header: Header = script_header("# @sigil.title T\n# @sigil.needsConfirmation true\n")
+    match header.confirm_screen() {
+        .Form(form) => {
+            assert form.fields.is_empty()
+            assert form.submit_title == "Run"
+        }
+        _ => assert false
+    }
+}

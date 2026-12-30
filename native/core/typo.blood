@@ -1,0 +1,179 @@
+namespace sigil_core.launcher
+
+// Typo recovery for a pre-trimmed, single-term query, mirroring
+// core/src/typo.rs. Query and titles are lowered with the shared
+// lower_chars from query.blood; titles stay untrimmed. Swap is
+// checked before OSA1.
+
+priv const TYPO_SWAP_MIN_CHARS: u64 = 5u64
+priv const TYPO_OSA1_MIN_CHARS: u64 = 4u64
+
+priv struct TypoQuery {
+    priv chars: Vec<std.text.Char>
+    priv single_term: bool
+    priv len: u64
+}
+
+@derive(Copy, Eq)
+priv enum TypoHit {
+    Miss
+    Swap(i64)
+    Osa
+}
+
+pub fn TypoQuery.new(query: str) -> TypoQuery {
+    let chars: Vec<std.text.Char> = lower_chars(query)
+    let single_term: bool = !chars.is_empty()
+    for c in chars.view_of() {
+        if std.text.is_whitespace(c) {
+            single_term = false
+        }
+    }
+    TypoQuery { chars: chars, single_term: single_term, len: chars.len() }
+}
+
+pub fn TypoQuery.classify(q: TypoQuery, title: str) -> TypoHit {
+    if !q.single_term {
+        return .Miss
+    }
+    let title_chars: Vec<std.text.Char> = lower_chars(title)
+    if typo_swap(q.chars.view_of(), title_chars.view_of()) {
+        let score: i64 = 0i64
+        for _i in 0..q.len {
+            score += 12i64
+        }
+        return .Swap(score)
+    }
+    if q.len >= TYPO_OSA1_MIN_CHARS && typo_osa1(q.chars.view_of(), title_chars.view_of()) {
+        return .Osa
+    }
+    .Miss
+}
+
+priv fn typo_swap(query: [std.text.Char], title: [std.text.Char]) -> bool {
+    if query.len() < TYPO_SWAP_MIN_CHARS {
+        return false
+    }
+    if title.len() < query.len() {
+        return false
+    }
+    let mismatch: Option<u64> = .None
+    for i in 0..query.len() {
+        if mismatch.is_none() && query[i] != title[i] {
+            mismatch = .Some(i)
+        }
+    }
+    let .Some(i) = mismatch else { return false }
+    if i + 1u64 >= query.len() {
+        return false
+    }
+    if title[i] != query[i + 1u64] || title[i + 1u64] != query[i] {
+        return false
+    }
+    let mut_ok: bool = true
+    for j in i + 2u64..query.len() {
+        if query[j] != title[j] {
+            mut_ok = false
+        }
+    }
+    mut_ok
+}
+
+priv fn typo_osa1(query: [std.text.Char], title: [std.text.Char]) -> bool {
+    if query.len() < TYPO_OSA1_MIN_CHARS {
+        return false
+    }
+    if typo_osa1_against_prefixes(query, title, 0u64, title.len()) {
+        return true
+    }
+    let word_start: u64 = 0u64
+    let in_word: bool = false
+    for i in 0..title.len() {
+        if std.text.is_alphanumeric(title[i]) {
+            if !in_word {
+                word_start = i
+                in_word = true
+            }
+        } else if in_word {
+            if i - word_start >= TYPO_OSA1_MIN_CHARS && typo_osa1_against_prefixes(query, title, word_start, i) {
+                return true
+            }
+            in_word = false
+        }
+    }
+    in_word && title.len() - word_start >= TYPO_OSA1_MIN_CHARS && typo_osa1_against_prefixes(query, title, word_start, title.len())
+}
+
+priv fn typo_osa1_against_prefixes(query: [std.text.Char], text: [std.text.Char], start: u64, end: u64) -> bool {
+    let text_len: u64 = end - start
+    let min_len: u64 = if query.len() > 0u64 { query.len() - 1u64 } else { 0u64 }
+    let max_len: u64 = if query.len() + 1u64 < text_len { query.len() + 1u64 } else { text_len }
+    if min_len > max_len {
+        return false
+    }
+    for len in min_len..max_len + 1u64 {
+        if typo_osa_distance_le_1(query, text, start, start + len) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn typo_osa_distance_le_1(query: [std.text.Char], text: [std.text.Char], start: u64, end: u64) -> bool {
+    let qlen: u64 = query.len()
+    let blen: u64 = end - start
+    let diff: u64 = if qlen > blen { qlen - blen } else { blen - qlen }
+    if diff > 1u64 {
+        return false
+    }
+    if qlen == blen {
+        let first: Option<u64> = .None
+        let second: Option<u64> = .None
+        for i in 0..qlen {
+            if query[i] != text[start + i] {
+                if first.is_none() {
+                    first = .Some(i)
+                } else if second.is_none() {
+                    second = .Some(i)
+                } else {
+                    return false
+                }
+            }
+        }
+        match first {
+            .None => true
+            .Some(i) => match second {
+                .None => true
+                .Some(j) => j == i + 1u64 && query[i] == text[start + j] && query[j] == text[start + i]
+            }
+        }
+    } else if qlen > blen {
+        typo_osa_one_deletion(query, 0u64, qlen, text, start, end)
+    } else {
+        typo_osa_one_deletion(text, start, end, query, 0u64, qlen)
+    }
+}
+
+// True iff dropping one char from longer[lstart..lend] can yield shorter.
+// The single deletion must be at the first mismatch (or past the end).
+priv fn typo_osa_one_deletion(longer: [std.text.Char], lstart: u64, lend: u64, shorter: [std.text.Char], sstart: u64, send: u64) -> bool {
+    let first: Option<u64> = .None
+    let shared: u64 = send - sstart
+    for i in 0..shared {
+        if first.is_none() && longer[lstart + i] != shorter[sstart + i] {
+            first = .Some(i)
+        }
+    }
+    match first {
+        .None => true
+        .Some(i) => {
+            let ok: bool = true
+            for j in i..shared {
+                if longer[lstart + j + 1u64] != shorter[sstart + j] {
+                    ok = false
+                }
+            }
+            ok && lend - lstart == shared + 1u64
+        }
+    }
+}

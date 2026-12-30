@@ -1,0 +1,314 @@
+namespace sigil_clipboard
+
+// Single-owner history store mirroring store.rs: saved previews are
+// compacted entries, incognito captures stay full in memory only.
+// One linear HistoryDb connection, newest-first lists, monotonic
+// serial. Image staging/sweeps reuse the images.blood helpers.
+
+pub linear struct HistoryStore {
+    priv db: HistoryDb
+    priv saved: Vec<Entry>
+    priv temporary: Vec<Entry>
+    priv serial: i64
+    priv private: bool
+}
+
+pub enum Job {
+    Prune(i64)
+    Toggle(bool)
+    Capture(sigil_core.launcher.Clip, i64)
+    Bump(str, i64)
+    Delete(str)
+    Clear
+}
+
+const IMAGE_BUDGET: u64 = 134217728u64
+
+priv fn find_by_hash(entries: [Entry], hash: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].hash == hash {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_by_id(entries: [Entry], id: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Newest first; a newcomer lands ahead of equal timestamps.
+priv fn place_in(mut entries: Vec<Entry>, move entry: Entry) -> () fails { HistoryError } {
+    let found: Option<u64> = .None
+    for i in 0..entries.len() {
+        if entries[i].used <= entry.used {
+            found = .Some(i)
+            break
+        }
+    }
+    let at = match move found {
+        .Some(i) => i
+        .None => entries.len()
+    }
+    try { entries.insert(at, move entry)? } catch { _ => fail HistoryError.Sql }
+}
+
+priv fn parse_id(id: str) -> i64 fails { HistoryError } {
+    try { std.num.parse_i64(id)? } catch { _ => fail HistoryError.Sql }
+}
+
+priv fn bump_at(mut store: HistoryStore, in_temp: bool, idx: u64, now: i64) -> () needs { SqliteSys } fails { HistoryError } {
+    if in_temp {
+        if now < store.temporary[idx].used {
+            return ()
+        }
+        let entry: Entry = try { store.temporary.remove(idx)? } catch { _ => fail HistoryError.Sql }
+        entry.used = now
+        place_in(mut store.temporary, move entry)?
+    } else {
+        if now < store.saved[idx].used {
+            return ()
+        }
+        let id = parse_id(store.saved[idx].id)?
+        match move HistoryDb.bump(store.db, id, now, store.serial) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        let entry: Entry = try { store.saved.remove(idx)? } catch { _ => fail HistoryError.Sql }
+        entry.used = now
+        place_in(mut store.saved, move entry)?
+    }
+}
+
+priv fn remove_range(mut store: HistoryStore, lo: u64, hi: u64) -> () needs { SqliteSys, std.sys.Fs } fails { HistoryError } {
+    if lo == hi {
+        return ()
+    }
+    let ids: Vec<i64> = []
+    for i in lo..hi {
+        ids.push(parse_id(store.saved[i].id)?)
+    }
+    match move HistoryDb.delete_saved(store.db, ids) {
+        .Ok(()) => {}
+        .Err(e) => fail e
+    }
+    let removed: Vec<Entry> = []
+    let i = hi
+    while i > lo {
+        i -= 1u64
+        removed.push(try { store.saved.remove(i)? } catch { _ => fail HistoryError.Sql })
+    }
+    img_remove_saved_images(store.db, removed.view_of())
+}
+
+priv fn count_prefix(entries: [Entry], cutoff: i64) -> u64 {
+    let n = 0u64
+    for e in entries {
+        if e.used >= cutoff {
+            n += 1u64
+        } else {
+            break
+        }
+    }
+    n
+}
+
+priv fn prune(mut store: HistoryStore, settings: Settings, now: i64) -> () needs { SqliteSys, std.sys.Fs } fails { HistoryError } {
+    if settings.max_age_days > 4294967295u64 {
+        fail HistoryError.Sql
+    }
+    let age = settings.max_age_days.to_i64() * 86400i64
+    let cutoff = now.saturating_sub(age)
+    let limit: u64 = match settings.max_entries {
+        .Some(n) => {
+            if n == 0u64 {
+                std.u64.MAX
+            } else {
+                n
+            }
+        }
+        .None => std.u64.MAX
+    }
+    let keep_t = std.num.min(count_prefix(store.temporary.view_of(), cutoff), limit)
+    store.temporary.truncate(keep_t)
+    let drop: Vec<u64> = []
+    let bytes = 0u64
+    for i in 0..store.temporary.len() {
+        if store.temporary[i].clip.image_png is .Some(b) {
+            bytes += b.len()
+            if bytes > IMAGE_BUDGET {
+                drop.push(i)
+            }
+        }
+    }
+    let d = drop.len()
+    while d > 0u64 {
+        d -= 1u64
+        let _: Entry = try { store.temporary.remove(drop[d])? } catch { _ => fail HistoryError.Sql }
+    }
+    let keep_s = std.num.min(count_prefix(store.saved.view_of(), cutoff), limit)
+    remove_range(mut store, keep_s, store.saved.len())?
+}
+
+priv fn apply(mut store: HistoryStore, move job: Job, settings: Settings) -> () needs { CaptureCodec, SqliteSys, std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    if store.serial == std.i64.MAX {
+        fail HistoryError.Sql
+    }
+    store.serial += 1i64
+    match move job {
+        .Prune(now) => prune(mut store, settings, now)?
+        .Toggle(on) => {
+            if on {
+                // Fail-closed enable (Rust order): memory goes
+                // private first, so a persistence failure never
+                // silently saves captures meant to stay in memory.
+                store.private = true
+                match move HistoryDb.set_incognito(mut store.db, true) {
+                    .Ok(()) => {}
+                    .Err(e) => fail e
+                }
+            } else {
+                // Commit-first disable: temporary items and the
+                // cached flag change only after the DB confirms,
+                // so a failed disable keeps both and never resumes
+                // saving while the DB still says incognito.
+                match move HistoryDb.set_incognito(mut store.db, false) {
+                    .Ok(()) => {
+                        store.private = false
+                        store.temporary.clear()
+                    }
+                    .Err(e) => fail e
+                }
+            }
+        }
+        .Capture(clip, now) => {
+            match capture(move clip, settings, now) {
+                .None => {}
+                .Some(entry) => {
+                    let in_temp = store.private
+                    let found = if in_temp {
+                        find_by_hash(store.temporary.view_of(), entry.hash)
+                    } else {
+                        find_by_hash(store.saved.view_of(), entry.hash)
+                    }
+                    match move found {
+                        .Some(idx) => bump_at(mut store, in_temp, idx, now)?
+                        .None => {
+                            if in_temp {
+                                entry.id = "i${store.serial}"
+                                place_in(mut store.temporary, move entry)?
+                            } else {
+                                let inserted = HistoryDb.insert_entry(store.db, move entry, store.serial)?
+                                place_in(mut store.saved, move inserted)?
+                            }
+                        }
+                    }
+                    prune(mut store, settings, now)?
+                }
+            }
+        }
+        .Bump(id, now) => {
+            let in_temp = store.private
+            let found = if in_temp {
+                find_by_id(store.temporary.view_of(), id)
+            } else {
+                find_by_id(store.saved.view_of(), id)
+            }
+            match move found {
+                .Some(idx) => bump_at(mut store, in_temp, idx, now)?
+                .None => {}
+            }
+        }
+        .Delete(id) => {
+            let i = store.temporary.len()
+            while i > 0u64 {
+                i -= 1u64
+                if store.temporary[i].id == id {
+                    let _: Entry = try { store.temporary.remove(i)? } catch { _ => fail HistoryError.Sql }
+                }
+            }
+            match find_by_id(store.saved.view_of(), id) {
+                .Some(idx) => remove_range(mut store, idx, idx + 1u64)?
+                .None => {}
+            }
+        }
+        .Clear => {
+            store.temporary.clear()
+            let n = store.saved.len()
+            remove_range(mut store, 0u64, n)?
+        }
+    }
+}
+
+priv fn store_open_inner(parent: str, subdir: str, settings: Settings, now: i64) -> HistoryStore needs { SqliteSys, std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    let db = match HistoryDb.open(parent, subdir) {
+        .Ok(d) => d
+        .Err(e) => fail e
+    }
+    let private_flag = HistoryDb.incognito(db)
+    let loaded = match HistoryDb.load(db) {
+        .Ok(l) => l
+        .Err(e) => {
+            let _ = HistoryDb.close(move db)
+            fail e
+        }
+    }
+    let store = HistoryStore {
+        db: db
+        saved: loaded.saved
+        temporary: []
+        serial: loaded.serial
+        private: private_flag
+    }
+    match move img_clean_orphan_images(store.db) {
+        .Ok(()) => {}
+        .Err(e) => {
+            let _ = HistoryStore.close(move store)
+            fail e
+        }
+    }
+    let pruned: Result<(), HistoryError> = try { prune(mut store, settings, now)?; .Ok(()) } catch { e => .Err(e) }
+    match move pruned {
+        .Ok(()) => {}
+        .Err(e) => {
+            let _ = HistoryStore.close(move store)
+            fail e
+        }
+    }
+    store
+}
+
+pub fn HistoryStore.open(parent: str, subdir: str, settings: Settings, now: i64) -> Result<HistoryStore, HistoryError> needs { SqliteSys, std.sys.Fs, std.os.Libc } {
+    try { .Ok(store_open_inner(parent, subdir, settings, now)?) } catch { e => .Err(e) }
+}
+
+pub fn HistoryStore.update(mut store: HistoryStore, move job: Job, settings: Settings) -> Result<(), HistoryError> needs { CaptureCodec, SqliteSys, std.sys.Fs, std.os.Libc } {
+    let r: Result<(), HistoryError> = try { apply(mut store, move job, settings)?; .Ok(()) } catch { e => .Err(e) }
+    r
+}
+
+pub fn HistoryStore.close(move store: HistoryStore) -> Result<(), HistoryError> needs { SqliteSys } {
+    let HistoryStore { db, saved: _, temporary: _, serial: _, private: _ } = move store
+    HistoryDb.close(move db)
+}
+
+pub fn HistoryStore.saved(store: HistoryStore) -> [Entry] {
+    store.saved.view_of()
+}
+
+pub fn HistoryStore.temporary(store: HistoryStore) -> [Entry] {
+    store.temporary.view_of()
+}
+
+pub fn HistoryStore.incognito(store: HistoryStore) -> bool {
+    store.private
+}
+
+pub fn HistoryStore.serial(store: HistoryStore) -> i64 {
+    store.serial
+}

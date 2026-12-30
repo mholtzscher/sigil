@@ -1,0 +1,169 @@
+namespace sigil
+
+// Change or delete one config.toml quicklink by index, mirroring
+// update_link() in plugins/quicklinks/src/config.rs. Pure transform
+// for the locked sigil_store.ConfigFile.edit callback: re-reads the
+// accepted Config parse and refuses stale unless the entry at
+// `index` still carries old name+url, then applies stock toml CST
+// ops at plugins.quicklinks.links[index] (inline array or AoT
+// alike). Like Rust set(), only fields whose value actually
+// changed against the latest parsed entry are rewritten, so
+// quoted/escaped spellings of unchanged values, neighbors,
+// spacing and comments survive byte-for-byte. Cleared optionals
+// are deleted; next=None deletes the link.
+
+priv fn qle_base(index: u64) -> str {
+    let base: str = "plugins.quicklinks.links["
+    base.push_u64(index)
+    base.push("]")
+    base
+}
+
+priv fn qle_field(base: str, field: str) -> str {
+    let path: str = base.clone()
+    path.push(".")
+    path.push(field)
+    path
+}
+
+// One optional field, Rust-style: set only when the new value
+// differs from the latest parsed one, delete when cleared from a
+// present value, and no op at all when it stays absent.
+priv fn qle_optional_op(mut ops: Vec<toml.EditOp>, base: str, field: str, current: Option<str>, next: Option<str>) {
+    match next.clone() {
+        .Some(v) => {
+            if current != next {
+                ops.push(toml.EditOp.Set { path: qle_field(base, field), raw_value: toml.format_toml_string(v), as_string: false })
+            }
+        }
+        .None => {
+            if current.is_some() {
+                ops.push(toml.EditOp.Del { path: qle_field(base, field), if_exists: true })
+            }
+        }
+    }
+}
+
+// The leading comment block of the links AoT element at `index`
+// (stock CST spans as literal source bytes), whether a blank line
+// preceded it, and the document EOL; empty block when the element
+// is not an AoT entry or carries no leading comment.
+priv fn qle_aot_comment(text: str, index: u64) -> (str, bool, str) {
+    let doc: toml.CstDoc = match try toml.parse_cst_bytes_with(std.bytes.of_str(text), toml.Spec.V1_1) {
+        .Ok(d) => d
+        .Err(_) => return ("", false, "\n")
+    }
+    let eol: str = if doc.crlf { "\r\n" } else { "\n" }
+    let seen: u64 = 0u64
+    for section in doc.sections {
+        if !ql_match3(section.addr, [], true) {
+            continue
+        }
+        if seen != index {
+            seen += 1u64
+            continue
+        }
+        let .Some(first) = section.leading_comments.get_cloned(0u64) else { return ("", false, eol.clone()) }
+        let .Some(last) = section.leading_comments.get_cloned(section.leading_comments.len() - 1u64) else { return ("", false, eol.clone()) }
+        let block: str = text[first.line_span.start..last.line_span.end].clone()
+        let dbl: str = eol.clone()
+        dbl.push(eol)
+        let blank: bool = first.line_span.start >= dbl.len() && text[0..first.line_span.start].ends_with(dbl)
+        return (block, blank, eol.clone())
+    }
+    ("", false, eol)
+}
+
+// Re-insert a deleted AoT element's leading comments where Rust
+// puts them: before the successor links header, else before the
+// next section, else at end of file.
+priv fn qle_restore_aot_comment(edited: str, index: u64, block: str, blank_before: bool, eol: str) -> str {
+    let doc: toml.CstDoc = match try toml.parse_cst_bytes_with(std.bytes.of_str(edited), toml.Spec.V1_1) {
+        .Ok(d) => d
+        .Err(_) => return edited.clone()
+    }
+    let insert_at: u64 = std.u64.MAX
+    let seen_links: bool = false
+    let ordinal: u64 = 0u64
+    for section in doc.sections {
+        if ql_match3(section.addr, [], true) {
+            seen_links = true
+            if ordinal == index && insert_at == std.u64.MAX {
+                insert_at = section.header_line_span.start
+            }
+            ordinal += 1u64
+            continue
+        }
+        if seen_links && insert_at == std.u64.MAX {
+            insert_at = section.header_line_span.start
+        }
+    }
+    if insert_at != std.u64.MAX {
+        let out: str = edited[0..insert_at].clone()
+        out.push(block)
+        out.push(edited[insert_at..edited.len()].clone())
+        return out
+    }
+    let out: str = edited.clone()
+    if !out.is_empty() && !out.ends_with("\n") {
+        out.push(eol)
+    }
+    if blank_before && !out.is_empty() {
+        let dbl: str = eol.clone()
+        dbl.push(eol)
+        if !out.ends_with(dbl) {
+            out.push(eol)
+        }
+    }
+    out.push(block)
+    out
+}
+
+priv fn change_quicklink(text: str, index: u64, old: sigil_quicklinks.LinkSpec, next: Option<sigil_quicklinks.LinkSpec>) -> str fails { sigil_store.ConfigError } {
+    let parseable: bool = match try toml.check(text) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+    if !parseable {
+        fail sigil_store.ConfigError.Parse
+    }
+    let loaded: Vec<sigil_quicklinks.LinkSpec> = match Config.parse(text).quicklinks() {
+        .Some(ls) => ls
+        .None => fail ql_stale()
+    }
+    let current: sigil_quicklinks.LinkSpec = match loaded.get_cloned(index) {
+        .Some(c) => c
+        .None => fail ql_stale()
+    }
+    if current.name != old.name || current.url != old.url {
+        fail ql_stale()
+    }
+    let base: str = qle_base(index)
+    let (comment_block, blank_before, eol): (str, bool, str) = if next.is_none() { qle_aot_comment(text, index) } else { ("", false, "\n") }
+    let ops: Vec<toml.EditOp> = []
+    match next.clone() {
+        .Some(link) => {
+            if link.name != current.name {
+                ops.push(toml.EditOp.Set { path: qle_field(base, "name"), raw_value: toml.format_toml_string(link.name), as_string: false })
+            }
+            if link.url != current.url {
+                ops.push(toml.EditOp.Set { path: qle_field(base, "url"), raw_value: toml.format_toml_string(link.url), as_string: false })
+            }
+            qle_optional_op(mut ops, base, "keyword", current.keyword, link.keyword)
+            qle_optional_op(mut ops, base, "icon", current.icon, link.icon)
+        }
+        .None => ops.push(toml.EditOp.Del { path: base.clone(), if_exists: false })
+    }
+    match try sigil_store.apply_ops(text, ops.view_of()) {
+        .Ok(s) => {
+            let edited: str = s.clone()
+            if comment_block.is_empty() {
+                edited
+            } else {
+                ql_checked(qle_restore_aot_comment(edited, index, comment_block, blank_before, eol))?
+            }
+        }
+        .Err(sigil_store.ConfigError.Parse) => fail sigil_store.ConfigError.Parse
+        .Err(_) => fail ql_stale()
+    }
+}

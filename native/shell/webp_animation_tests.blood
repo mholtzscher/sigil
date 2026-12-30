@@ -1,0 +1,288 @@
+namespace sigil
+
+// Synthetic animated WebP fixtures: still VP8L payloads come from
+// the stock image.webp_encode, then are wrapped in hand-built
+// VP8X/ANIM/ANMF containers. Tiny solid-color frames only.
+
+priv fn wat_payload(img: image.Image) -> Vec<u8> {
+    let encoded: Vec<u8> = match try image.webp_encode(img) {
+        .Ok(b) => b
+        .Err(_) => { assert false; return [] }
+    }
+    let len: u64 = encoded[16u64].to_u64() | (encoded[17u64].to_u64() << 8u64) | (encoded[18u64].to_u64() << 16u64) | (encoded[19u64].to_u64() << 24u64)
+    encoded.slice(20u64, 20u64 + len)
+}
+
+priv fn wat_chunk(tag: [u8; 4], payload: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(tag)
+    out.push(payload.len().to_u32().to_u8())
+    out.push((payload.len() >> 8u64).to_u8())
+    out.push((payload.len() >> 16u64).to_u8())
+    out.push((payload.len() >> 24u64).to_u8())
+    out.push_bytes(payload.view_of())
+    if payload.len() % 2u64 == 1u64 { out.push(0u8) }
+    out
+}
+
+priv fn wat_anmf(x: u64, y: u64, w: u64, h: u64, duration_ms: u64, flags: u8, bits: Vec<u8>) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    for shift in [0u64, 8u64, 16u64] { payload.push(((x / 2u64) >> shift).to_u8()) }
+    for shift in [0u64, 8u64, 16u64] { payload.push(((y / 2u64) >> shift).to_u8()) }
+    for shift in [0u64, 8u64, 16u64] { payload.push(((w - 1u64) >> shift).to_u8()) }
+    for shift in [0u64, 8u64, 16u64] { payload.push(((h - 1u64) >> shift).to_u8()) }
+    payload.push(duration_ms.to_u8())
+    payload.push((duration_ms >> 8u64).to_u8())
+    payload.push((duration_ms >> 16u64).to_u8())
+    payload.push(flags)
+    payload.push_bytes(wat_chunk([86u8, 80u8, 56u8, 76u8], bits).view_of())
+    wat_chunk([65u8, 78u8, 77u8, 70u8], payload)
+}
+
+priv fn wat_file(cw: u64, ch: u64, bg_bgra: [u8; 4], loop_count: u64, frames: Vec<u8>) -> Vec<u8> {
+    let vp8x: Vec<u8> = [0x12u8, 0u8, 0u8, 0u8]
+    for shift in [0u64, 8u64, 16u64] { vp8x.push(((cw - 1u64) >> shift).to_u8()) }
+    for shift in [0u64, 8u64, 16u64] { vp8x.push(((ch - 1u64) >> shift).to_u8()) }
+    let anim: Vec<u8> = [bg_bgra[0u64], bg_bgra[1u64], bg_bgra[2u64], bg_bgra[3u64], loop_count.to_u8(), (loop_count >> 8u64).to_u8()]
+    let chunks: Vec<u8> = []
+    chunks.push_bytes(wat_chunk([86u8, 80u8, 56u8, 88u8], vp8x).view_of())
+    chunks.push_bytes(wat_chunk([65u8, 78u8, 73u8, 77u8], anim).view_of())
+    chunks.push_bytes(frames.view_of())
+    let out: Vec<u8> = []
+    out.push_bytes(b"RIFF")
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push_bytes(b"WEBP")
+    out.push_bytes(chunks.view_of())
+    out.put_u32_le(4u64, (out.len() - 8u64).to_u32())
+    out
+}
+
+priv fn wat_img(w: u64, move px: Vec<u8>) -> image.Image {
+    image.Image { w: w.to_u32(), h: (px.len() / w / 4u64).to_u32(), pixels: px }
+}
+
+priv fn wat_budget() -> GifAnimBudget {
+    GifAnimBudget { max_encoded_bytes: 1000000u64, max_pixels: 4096u64, max_frames: 64u64, max_scaled_bytes: 1000000u64 }
+}
+
+test "webp animation decodes two frames delays and plays" {
+    let red: Vec<u8> = wat_payload(wat_img(2u64, [255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8]))
+    let green: Vec<u8> = wat_payload(wat_img(2u64, [0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8]))
+    let frames: Vec<u8> = []
+    frames.push_bytes(wat_anmf(0u64, 0u64, 2u64, 1u64, 50u64, 0u8, red).view_of())
+    frames.push_bytes(wat_anmf(0u64, 0u64, 2u64, 1u64, 0u64, 0u8, green).view_of())
+    let bytes: Vec<u8> = wat_file(2u64, 1u64, [0u8, 0u8, 0u8, 0u8], 2u64, frames)
+    let anim: GifAnimation = match decode_webp_animation(bytes.view_of(), 1024u64, wat_budget()) {
+        .Some(a) => a
+        _ => { assert false; return }
+    }
+    assert anim.frames.len() == 2u64
+    assert anim.frames[0u64].delay_ms == 50u64
+    assert anim.frames[1u64].delay_ms == 100u64
+    assert anim.plays == .Some(2u64)
+    assert anim.width == 2u32 && anim.height == 1u32
+    assert anim.decoded_bytes == 16u64
+    assert anim.frames[0u64].pixels == [255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8]
+    assert anim.frames[1u64].pixels == [0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8]
+}
+
+test "webp animation blend disposal and loop forever" {
+    let red: Vec<u8> = wat_payload(wat_img(2u64, [255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8]))
+    let green1: Vec<u8> = wat_payload(wat_img(2u64, [0u8, 255u8, 0u8, 128u8, 0u8, 255u8, 0u8, 128u8]))
+    let frames: Vec<u8> = []
+    frames.push_bytes(wat_anmf(0u64, 0u64, 2u64, 1u64, 40u64, 1u8, red).view_of())
+    frames.push_bytes(wat_anmf(0u64, 0u64, 2u64, 1u64, 40u64, 0u8, green1).view_of())
+    let bytes: Vec<u8> = wat_file(2u64, 1u64, [255u8, 0u8, 0u8, 255u8], 0u64, frames)
+    let anim: GifAnimation = match decode_webp_animation(bytes.view_of(), 1024u64, wat_budget()) {
+        .Some(a) => a
+        _ => { assert false; return }
+    }
+    assert anim.plays.is_none()
+    assert anim.frames.len() == 2u64
+    let f2: Vec<u8> = anim.frames[1u64].pixels.clone()
+    assert f2 == [0u8, 128u8, 127u8, 255u8, 0u8, 128u8, 127u8, 255u8]
+}
+
+test "webp animation malformed and truncated inputs fail closed" {
+    let red: Vec<u8> = wat_payload(wat_img(1u64, [255u8, 0u8, 0u8, 255u8]))
+    let frames: Vec<u8> = wat_anmf(0u64, 0u64, 1u64, 1u64, 50u64, 0u8, red)
+    let bytes: Vec<u8> = wat_file(1u64, 1u64, [0u8, 0u8, 0u8, 0u8], 1u64, frames)
+    let cut: Vec<u8> = bytes.slice(0u64, bytes.len() - 3u64)
+    assert decode_webp_animation(cut.view_of(), 1024u64, wat_budget()).is_none()
+    let bad_magic: Vec<u8> = bytes.clone()
+    bad_magic[0u64] = 0u8
+    assert decode_webp_animation(bad_magic.view_of(), 1024u64, wat_budget()).is_none()
+    let reserved: Vec<u8> = []
+    reserved.push_bytes(wat_anmf(0u64, 0u64, 1u64, 1u64, 50u64, 4u8, wat_payload(wat_img(1u64, [255u8, 0u8, 0u8, 255u8]))).view_of())
+    let reserved_file: Vec<u8> = wat_file(1u64, 1u64, [0u8, 0u8, 0u8, 0u8], 1u64, reserved)
+    assert decode_webp_animation(reserved_file.view_of(), 1024u64, wat_budget()).is_none()
+    let oob: Vec<u8> = wat_anmf(4u64, 0u64, 1u64, 1u64, 50u64, 0u8, wat_payload(wat_img(1u64, [255u8, 0u8, 0u8, 255u8])))
+    let oob_file: Vec<u8> = wat_file(1u64, 1u64, [0u8, 0u8, 0u8, 0u8], 1u64, oob)
+    assert decode_webp_animation(oob_file.view_of(), 1024u64, wat_budget()).is_none()
+    assert decode_webp_animation([], 1024u64, wat_budget()).is_none()
+}
+
+test "webp animation caps exhaust to first frame still" {
+    let red: Vec<u8> = wat_payload(wat_img(2u64, [255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8]))
+    let green: Vec<u8> = wat_payload(wat_img(2u64, [0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8]))
+    let frames: Vec<u8> = []
+    frames.push_bytes(wat_anmf(0u64, 0u64, 2u64, 1u64, 50u64, 0u8, red).view_of())
+    frames.push_bytes(wat_anmf(0u64, 0u64, 2u64, 1u64, 50u64, 0u8, green).view_of())
+    let bytes: Vec<u8> = wat_file(2u64, 1u64, [0u8, 0u8, 0u8, 0u8], 3u64, frames)
+    let by_frames: GifAnimBudget = GifAnimBudget { max_encoded_bytes: 1000000u64, max_pixels: 4096u64, max_frames: 1u64, max_scaled_bytes: 1000000u64 }
+    match decode_webp_animation(bytes.view_of(), 1024u64, by_frames) {
+        .Some(a) => {
+            assert a.frames.len() == 1u64
+            assert a.plays == .Some(1u64)
+            assert a.frames[0u64].pixels == [255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8]
+        }
+        _ => assert false
+    }
+    let by_bytes: GifAnimBudget = GifAnimBudget { max_encoded_bytes: 1000000u64, max_pixels: 4096u64, max_frames: 64u64, max_scaled_bytes: 8u64 }
+    match decode_webp_animation(bytes.view_of(), 1024u64, by_bytes) {
+        .Some(a) => assert a.frames.len() == 1u64
+        _ => assert false
+    }
+    let too_small: GifAnimBudget = GifAnimBudget { max_encoded_bytes: 1000000u64, max_pixels: 4096u64, max_frames: 64u64, max_scaled_bytes: 4u64 }
+    assert decode_webp_animation(bytes.view_of(), 1024u64, too_small).is_none()
+    let encoded: GifAnimBudget = GifAnimBudget { max_encoded_bytes: 8u64, max_pixels: 4096u64, max_frames: 64u64, max_scaled_bytes: 1000000u64 }
+    assert decode_webp_animation(bytes.view_of(), 1024u64, encoded).is_none()
+    let pixels: GifAnimBudget = GifAnimBudget { max_encoded_bytes: 1000000u64, max_pixels: 1u64, max_frames: 64u64, max_scaled_bytes: 1000000u64 }
+    assert decode_webp_animation(bytes.view_of(), 1024u64, pixels).is_none()
+}
+
+test "webp animation scaling follows the preview target" {
+    let red: Vec<u8> = wat_payload(wat_img(4u64, [255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8]))
+    let frames: Vec<u8> = wat_anmf(0u64, 0u64, 4u64, 1u64, 10u64, 0u8, red)
+    let bytes: Vec<u8> = wat_file(4u64, 1u64, [0u8, 0u8, 0u8, 0u8], 1u64, frames)
+    let anim: GifAnimation = match decode_webp_animation(bytes.view_of(), 2u64, wat_budget()) {
+        .Some(a) => a
+        _ => { assert false; return }
+    }
+    assert anim.width == 2u32 && anim.height == 1u32
+    assert anim.frames[0u64].pixels.len() == 8u64
+    assert anim.frames[0u64].delay_ms == 100u64
+}
+
+
+test "webp hostile inner dimensions and short lengths fail closed" {
+    let small: Vec<u8> = wat_payload(wat_img(1u64, [255u8, 0u8, 0u8, 255u8]))
+    let frames_small: Vec<u8> = wat_anmf(0u64, 0u64, 2u64, 1u64, 50u64, 0u8, small)
+    let file_small: Vec<u8> = wat_file(2u64, 1u64, [0u8, 0u8, 0u8, 0u8], 1u64, frames_small)
+    assert decode_webp_animation(file_small.view_of(), 1024u64, wat_budget()).is_none()
+    let big: Vec<u8> = wat_payload(wat_img(4u64, [255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8]))
+    let frames_big: Vec<u8> = wat_anmf(0u64, 0u64, 2u64, 1u64, 50u64, 0u8, big)
+    let file_big: Vec<u8> = wat_file(2u64, 1u64, [0u8, 0u8, 0u8, 0u8], 1u64, frames_big)
+    assert decode_webp_animation(file_big.view_of(), 1024u64, wat_budget()).is_none()
+    // Inflated ANMF chunk length runs past the RIFF end.
+    let inflated: Vec<u8> = file_small.clone()
+    inflated[48u64] = 0xf0u8
+    inflated[49u64] = 0xffu8
+    inflated[50u64] = 0xffu8
+    inflated[51u64] = 0xffu8
+    assert decode_webp_animation(inflated.view_of(), 1024u64, wat_budget()).is_none()
+    // Inflated inner VP8L length runs past the ANMF frame end.
+    let red: Vec<u8> = wat_payload(wat_img(2u64, [255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8]))
+    let frames_ok: Vec<u8> = wat_anmf(0u64, 0u64, 2u64, 1u64, 50u64, 0u8, red)
+    let file_ok: Vec<u8> = wat_file(2u64, 1u64, [0u8, 0u8, 0u8, 0u8], 1u64, frames_ok)
+    assert decode_webp_animation(file_ok.view_of(), 1024u64, wat_budget()).is_some()
+    let child_bad: Vec<u8> = file_ok.clone()
+    child_bad[72u64] = 0xf0u8
+    child_bad[73u64] = 0xffu8
+    child_bad[74u64] = 0xffu8
+    child_bad[75u64] = 0xffu8
+    assert decode_webp_animation(child_bad.view_of(), 1024u64, wat_budget()).is_none()
+    // Empty bitstream child.
+    let empty_frames: Vec<u8> = wat_anmf(0u64, 0u64, 2u64, 1u64, 50u64, 0u8, [])
+    let empty_file: Vec<u8> = wat_file(2u64, 1u64, [0u8, 0u8, 0u8, 0u8], 1u64, empty_frames)
+    assert decode_webp_animation(empty_file.view_of(), 1024u64, wat_budget()).is_none()
+    // More frames than the cap exhaust to the first still, no trap.
+    let many: Vec<u8> = frames_ok.clone()
+    many.push_bytes(wat_anmf(0u64, 0u64, 2u64, 1u64, 50u64, 0u8, red).view_of())
+    many.push_bytes(wat_anmf(0u64, 0u64, 2u64, 1u64, 50u64, 0u8, red).view_of())
+    let many_file: Vec<u8> = wat_file(2u64, 1u64, [0u8, 0u8, 0u8, 0u8], 1u64, many)
+    let capped: GifAnimBudget = GifAnimBudget { max_encoded_bytes: 1000000u64, max_pixels: 4096u64, max_frames: 2u64, max_scaled_bytes: 1000000u64 }
+    match decode_webp_animation(many_file.view_of(), 1024u64, capped) {
+        .Some(a) => assert a.frames.len() == 1u64 && a.plays == .Some(1u64)
+        _ => assert false
+    }
+}
+
+priv fn wat_anmf_alph(w: u64, h: u64, duration_ms: u64, alpha: Vec<u8>, bits: Vec<u8>) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    for shift in [0u64, 8u64, 16u64] { payload.push((0u64 >> shift).to_u8()) }
+    for shift in [0u64, 8u64, 16u64] { payload.push((0u64 >> shift).to_u8()) }
+    for shift in [0u64, 8u64, 16u64] { payload.push(((w - 1u64) >> shift).to_u8()) }
+    for shift in [0u64, 8u64, 16u64] { payload.push(((h - 1u64) >> shift).to_u8()) }
+    payload.push(duration_ms.to_u8())
+    payload.push((duration_ms >> 8u64).to_u8())
+    payload.push((duration_ms >> 16u64).to_u8())
+    payload.push(0u8)
+    payload.push_bytes(wat_chunk([65u8, 76u8, 80u8, 72u8], alpha).view_of())
+    payload.push_bytes(wat_chunk([86u8, 80u8, 56u8, 32u8], bits).view_of())
+    wat_chunk([65u8, 78u8, 77u8, 70u8], payload)
+}
+
+// Lossy VP8+ALPH payloads generated offline by ffmpeg libwebp from
+// a synthetic 2x1 RGBA image (red opaque, green alpha 128); only
+// alpha is exact under lossy coding, RGB is checked by tolerance.
+test "webp animation lossy alph frame decodes through still wrap" {
+    let alpha: Vec<u8> = [0x00u8, 0xffu8, 0x80u8]
+    let bits: Vec<u8> = [0x70u8, 0x02u8, 0x00u8, 0x9du8, 0x01u8, 0x2au8, 0x02u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x80u8, 0x08u8, 0x25u8, 0xa0u8, 0x02u8, 0x74u8, 0xbau8, 0x01u8, 0xf8u8, 0x01u8, 0xfau8, 0x00u8, 0x03u8, 0x32u8, 0xacu8, 0x46u8, 0x60u8, 0x00u8, 0xe2u8, 0x7fu8, 0xfdu8, 0x2eu8, 0xb7u8, 0xffu8, 0x9bu8, 0x8fu8, 0xffu8, 0xb0u8, 0x7du8, 0xa9u8, 0xbfu8, 0xfbu8, 0x5du8, 0x8bu8, 0x80u8, 0xdcu8, 0x0fu8, 0xfeu8, 0xd7u8, 0x6bu8, 0xffu8, 0xdcu8, 0x78u8, 0xa2u8, 0x91u8, 0xa4u8, 0xcfu8, 0xfbu8, 0x8au8, 0x00u8, 0x00u8]
+    let frames: Vec<u8> = wat_anmf_alph(2u64, 1u64, 50u64, alpha, bits)
+    let bytes: Vec<u8> = wat_file(2u64, 1u64, [0u8, 0u8, 0u8, 0u8], 1u64, frames)
+    let anim: GifAnimation = match decode_webp_animation(bytes.view_of(), 1024u64, wat_budget()) {
+        .Some(a) => a
+        _ => { assert false; return }
+    }
+    assert anim.frames.len() == 1u64
+    let px: Vec<u8> = anim.frames[0u64].pixels.clone()
+    assert px.len() == 8u64
+    assert px[3u64] == 255u8 && px[7u64] == 128u8
+    assert px[0u64] > px[1u64] && px[0u64] > px[2u64]
+}
+
+test "webp animation every truncated prefix fails closed without trapping" {
+    let red: Vec<u8> = wat_payload(wat_img(1u64, [255u8, 0u8, 0u8, 255u8]))
+    let frames: Vec<u8> = wat_anmf(0u64, 0u64, 1u64, 1u64, 50u64, 0u8, red)
+    let bytes: Vec<u8> = wat_file(1u64, 1u64, [0u8, 0u8, 0u8, 0u8], 1u64, frames)
+    assert decode_webp_animation(bytes.view_of(), 1024u64, wat_budget()).is_some()
+    for n in 12u64..bytes.len() {
+        let cut: Vec<u8> = bytes.slice(0u64, n)
+        cut.put_u32_le(4u64, (n - 8u64).to_u32())
+        assert decode_webp_animation(cut.view_of(), 1024u64, wat_budget()).is_none()
+    }
+}
+
+test "webp animation vp8x animation bit and reserved flags are enforced" {
+    let red: Vec<u8> = wat_payload(wat_img(1u64, [255u8, 0u8, 0u8, 255u8]))
+    let frames: Vec<u8> = wat_anmf(0u64, 0u64, 1u64, 1u64, 50u64, 0u8, red)
+    let bytes: Vec<u8> = wat_file(1u64, 1u64, [0u8, 0u8, 0u8, 0u8], 1u64, frames)
+    assert decode_webp_animation(bytes.view_of(), 1024u64, wat_budget()).is_some()
+    let no_anim: Vec<u8> = bytes.clone()
+    no_anim[20u64] = 0x10u8
+    assert decode_webp_animation(no_anim.view_of(), 1024u64, wat_budget()).is_none()
+    let reserved_flag: Vec<u8> = bytes.clone()
+    reserved_flag[20u64] = 0x92u8
+    assert decode_webp_animation(reserved_flag.view_of(), 1024u64, wat_budget()).is_none()
+    let reserved_byte: Vec<u8> = bytes.clone()
+    reserved_byte[21u64] = 1u8
+    assert decode_webp_animation(reserved_byte.view_of(), 1024u64, wat_budget()).is_none()
+}
+
+test "webp animation white alpha one over white stays white" {
+    let white: Vec<u8> = wat_payload(wat_img(1u64, [255u8, 255u8, 255u8, 1u8]))
+    let frames: Vec<u8> = []
+    frames.push_bytes(wat_anmf(0u64, 0u64, 1u64, 1u64, 50u64, 0u8, white).view_of())
+    frames.push_bytes(wat_anmf(0u64, 0u64, 1u64, 1u64, 50u64, 0u8, white).view_of())
+    let bytes: Vec<u8> = wat_file(1u64, 1u64, [0u8, 0u8, 0u8, 0u8], 1u64, frames)
+    let anim: GifAnimation = match decode_webp_animation(bytes.view_of(), 1024u64, wat_budget()) {
+        .Some(a) => a
+        _ => { assert false; return }
+    }
+    assert anim.frames.len() == 2u64
+    assert anim.frames[1u64].pixels == [255u8, 255u8, 255u8, 1u8]
+}
