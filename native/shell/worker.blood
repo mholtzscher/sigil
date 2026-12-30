@@ -14,6 +14,7 @@ priv enum WorkerRequest {
     Processes { host: sigil_core.launcher.Host, job: ProcessJob }
     SetQuicklinks { links: Option<Vec<sigil_quicklinks.LinkSpec>> }
     QuicklinksCommit { host: sigil_core.launcher.Host, revision: u64, frame: u64, change: LinkMutation }
+    QuicklinksRead { host: sigil_core.launcher.Host, revision: u64, generation: u64, clipboard_revision: u64 }
     SetEmoji { tone: Option<sigil_emoji.SkinTone>, assets: str }
     PanelShown
     GithubLoad { host: sigil_core.launcher.Host }
@@ -38,6 +39,7 @@ priv enum WorkerReply {
     ProcessesDone { host: sigil_core.launcher.Host, result: ProcessResult }
     SetQuicklinksDone { session: Option<QuicklinksSession>, failed: bool }
     QuicklinksCommitDone { host: sigil_core.launcher.Host, frame: u64, result: Result<sigil_quicklinks.Catalog, str> }
+    QuicklinksReadDone { host: sigil_core.launcher.Host, generation: u64, text: Option<str> }
     SetEmojiDone { session: Option<EmojiSession>, failed: bool }
     PanelShownDone { recipients: Vec<sigil_core.launcher.Host> }
     GithubLoaded { host: sigil_core.launcher.Host, snapshot: Option<sigil_github.Snapshot>, recent: Vec<str> }
@@ -263,6 +265,10 @@ priv fn gif_disk_result(reg: sigil_core.launcher.Registry, host: sigil_core.laun
     }
 }
 
+priv fn quicklinks_clipboard_text(revision: u64) -> Option<str> needs { sigil_host.Capture, sigil_host.ExplicitText } {
+    sigil_host.explicit_text(revision)
+}
+
 priv fn emoji_suggestions(reg: sigil_core.launcher.Registry, host: sigil_core.launcher.Host, cat: Option<sigil_emoji.Catalog>, query: sigil_core.launcher.Query) -> Vec<sigil_core.launcher.Item> {
     match cat {
         .Some(c) => sigil_core.launcher.Registry.accept_suggestions(reg, host, c.suggest(query)),
@@ -270,7 +276,7 @@ priv fn emoji_suggestions(reg: sigil_core.launcher.Registry, host: sigil_core.la
     }
 }
 
-priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>, apps_enabled: bool, move file: Option<sigil_store.ConfigFile>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_core.launcher.Nucleo, sigil_host.Capture, ProcessAccess, sigil_quicklinks.Jiff } {
+priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>, apps_enabled: bool, move file: Option<sigil_store.ConfigFile>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_core.launcher.Nucleo, sigil_host.Capture, ProcessAccess, sigil_host.ExplicitText, sigil_quicklinks.Jiff } {
     // Quicklinks session share for config commits (None when the
     // caller has no usable session file); released after the
     // loop exits below.
@@ -507,6 +513,32 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                     .Err(_) => {
                         done = true
                     }
+                }
+            }
+            .QuicklinksRead { host, revision, generation, clipboard_revision } => {
+                // One ack always, in FIFO order. Only the exact
+                // Ready host carrying the current session at this
+                // revision may read; a stale host or revision is
+                // one None reply and no clipboard access at all.
+                // explicit_text itself rechecks the sampled
+                // clipboard revision before and after reading.
+                let ready: bool = match sigil_core.launcher.Registry.ready_host(reg, sigil_quicklinks.ID) {
+                    .Some(current) => current == host,
+                    .None => false
+                }
+                let current: bool = match quicklinks_session {
+                    .Some(s) => ready && s.host == host && s.catalog.revision == revision,
+                    .None => false
+                }
+                let text: Option<str> = if current {
+                    quicklinks_clipboard_text(clipboard_revision)
+                } else {
+                    .None
+                }
+                match reply.send(.QuicklinksReadDone { host: host, generation: generation, text: text }) {
+                    .Ok(()) => {}
+                    .Err(std.sync.SendError.Full { item }) => qo_wipe_reply(move item)
+                    .Err(std.sync.SendError.Closed { item }) => qo_wipe_reply(move item)
                 }
             }
             .SetEmoji { tone, assets } => {

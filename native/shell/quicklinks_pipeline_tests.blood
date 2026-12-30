@@ -185,7 +185,7 @@ test "quicklinks pipeline stale host and after-disable commits are rejected" {
 // by the test, mirroring the live fork), then runs the registry
 // loop with it directly.
 priv fn qlp_loop_file(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>, handoff: std.sync.Channel<Option<sigil_store.ConfigFile>>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff } {
-    provide { NoCapture, NoProcesses } {
+    provide { NoCapture, NoProcesses, NoExplicitText } {
         let initial: Option<sigil_store.ConfigFile> = try { handoff.recv()? } catch { std.sync.ChannelClosed {} => .None }
         registry_loop(rx, reply, false, move initial)
     }
@@ -280,5 +280,163 @@ test "quicklinks pipeline real config append and queued stale set reloads latest
         }
         std.sync.Sink.release(move handoff_sink)
         std.sync.Channel.close_drain(move handoff, { move item => release_session_config(move item) })
+    }
+}
+
+// Recording fake Capture/ExplicitText pair over one shared cell
+// for the clipboard-read test: revision and text are steered by
+// the test, and an advance-on-read flag simulates the clipboard
+// changing while the explicit read is in flight.
+@derive(Eq)
+priv struct QlpClipSeen {
+    pub revision: u64 = 777u64
+    pub text: Option<str> = .None
+    pub advance_on_read: bool = false
+    pub capture_calls: u64 = 0u64
+    pub explicit_calls: u64 = 0u64
+    pub explicit_revisions: Vec<u64> = []
+}
+
+priv layer FakeQlpCapture(move box: std.sync.Shared<std.sync.Mutex<QlpClipSeen>>): sigil_host.Capture {
+    fn revision() -> u64 {
+        std.sync.Shared.with_mutex<QlpClipSeen, u64>(box, |mut s: QlpClipSeen| {
+            s.capture_calls += 1u64
+            s.revision
+        })
+    }
+    fn frontmost_bundle() -> str {
+        ""
+    }
+    fn read(_revision: u64) -> Option<sigil_core.launcher.Clip> {
+        .None
+    }
+}
+
+priv layer FakeQlpExplicit(move box: std.sync.Shared<std.sync.Mutex<QlpClipSeen>>): sigil_host.ExplicitText {
+    fn read(revision: u64) -> Option<str> {
+        std.sync.Shared.with_mutex<QlpClipSeen, Option<str>>(box, |mut s: QlpClipSeen| {
+            s.explicit_calls += 1u64
+            s.explicit_revisions.push(revision)
+            if s.advance_on_read {
+                s.revision += 1u64
+            }
+            s.text.clone()
+        })
+    }
+}
+
+priv fn qlp_clip_setup(revision: u64, text: Option<str>) -> (std.sync.Shared<std.sync.Mutex<QlpClipSeen>>, std.sync.Shared<std.sync.Mutex<QlpClipSeen>>, std.sync.Shared<std.sync.Mutex<QlpClipSeen>>) {
+    let box: std.sync.Shared<std.sync.Mutex<QlpClipSeen>> = std.sync.Shared.new_mutex<QlpClipSeen>(QlpClipSeen { revision: revision, text: text.clone() })
+    let cap_box = box.share()
+    let exp_box = box.share()
+    (move box, move cap_box, move exp_box)
+}
+
+priv fn qlp_clip_seen(box: std.sync.Shared<std.sync.Mutex<QlpClipSeen>>) -> QlpClipSeen {
+    std.sync.Shared.with_mutex<QlpClipSeen, QlpClipSeen>(box, |mut s: QlpClipSeen| s.clone())
+}
+
+priv fn qlp_set_clip_revision(box: std.sync.Shared<std.sync.Mutex<QlpClipSeen>>, revision: u64) {
+    std.sync.Shared.with_mutex<QlpClipSeen, ()>(box, |mut s: QlpClipSeen| {
+        s.revision = revision
+    })
+}
+
+priv fn qlp_set_advance(box: std.sync.Shared<std.sync.Mutex<QlpClipSeen>>, on: bool) {
+    std.sync.Shared.with_mutex<QlpClipSeen, ()>(box, |mut s: QlpClipSeen| {
+        s.advance_on_read = on
+    })
+}
+
+priv fn qlp_loop_clip(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<WorkerReply>, move cap_box: std.sync.Shared<std.sync.Mutex<QlpClipSeen>>, move exp_box: std.sync.Shared<std.sync.Mutex<QlpClipSeen>>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff } {
+    provide { FakeQlpCapture(move cap_box), FakeQlpExplicit(move exp_box), NoProcesses } {
+        registry_loop(rx, reply, false, .None)
+    }
+}
+
+priv fn qlp_read_done(replies: std.sync.Channel<WorkerReply>) -> Option<(sigil_core.launcher.Host, u64, Option<str>)> {
+    match worker_recv(replies) {
+        .Some(.QuicklinksReadDone { host, generation, text }) => .Some((host, generation, text)),
+        _ => .None
+    }
+}
+
+test "quicklinks pipeline read gates stale host revision and changed clipboard" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, sigil_core.launcher.Nucleo, sigil_quicklinks.Jiff } {
+        let td = std.r#test.TempDir.with_prefix("sigil-qlp-read")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let (box, cap_box, exp_box) = qlp_clip_setup(777u64, .Some("hello clipboard"))
+        let (requests, request_sink, replies, reply_sink) = pw_channels()
+        scope {
+            let worker = fork { qlp_loop_clip(requests, reply_sink, cap_box.share(), exp_box.share()) }
+            pw_send(request_sink, .SetQuicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) })
+            let ack1 = qlp_ack(replies)
+            let .Some((session1, failed1)) = ack1 else { assert false; return }
+            assert !failed1
+            let .Some(active1) = session1 else { assert false; return }
+            let host1: sigil_core.launcher.Host = active1.host.clone()
+            pw_send(request_sink, .QuicklinksRead { host: host1.clone(), revision: 0u64, generation: 5u64, clipboard_revision: 777u64 })
+            let read1 = qlp_read_done(replies)
+            let .Some((read_host1, read_gen1, read_text1)) = read1 else { assert false; return }
+            assert read_host1 == host1.clone()
+            assert read_gen1 == 5u64
+            assert read_text1 == .Some("hello clipboard")
+            let seen1: QlpClipSeen = qlp_clip_seen(box)
+            assert seen1.explicit_calls == 1u64
+            assert seen1.explicit_revisions == [777u64]
+            pw_send(request_sink, .QuicklinksRead { host: host1.clone(), revision: 99u64, generation: 6u64, clipboard_revision: 777u64 })
+            let read2 = qlp_read_done(replies)
+            let .Some((_, read_gen2, read_text2)) = read2 else { assert false; return }
+            assert read_gen2 == 6u64
+            assert read_text2.is_none()
+            let seen2: QlpClipSeen = qlp_clip_seen(box)
+            assert seen2.explicit_calls == seen1.explicit_calls
+            assert seen2.capture_calls == seen1.capture_calls
+            pw_send(request_sink, .SetQuicklinks { links: .None })
+            let ack2 = qlp_ack(replies)
+            let .Some((session2, failed2)) = ack2 else { assert false; return }
+            assert session2.is_none()
+            assert !failed2
+            pw_send(request_sink, .SetQuicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) })
+            let ack3 = qlp_ack(replies)
+            let .Some((session3, failed3)) = ack3 else { assert false; return }
+            assert !failed3
+            let .Some(active3) = session3 else { assert false; return }
+            let host2: sigil_core.launcher.Host = active3.host.clone()
+            assert host2 != host1
+            pw_send(request_sink, .QuicklinksRead { host: host1.clone(), revision: 0u64, generation: 7u64, clipboard_revision: 777u64 })
+            let read3 = qlp_read_done(replies)
+            let .Some((_, _, read_text3)) = read3 else { assert false; return }
+            assert read_text3.is_none()
+            let seen3: QlpClipSeen = qlp_clip_seen(box)
+            assert seen3.explicit_calls == seen1.explicit_calls
+            assert seen3.capture_calls == seen1.capture_calls
+            qlp_set_clip_revision(box, 778u64)
+            pw_send(request_sink, .QuicklinksRead { host: host2.clone(), revision: 0u64, generation: 8u64, clipboard_revision: 777u64 })
+            let read4 = qlp_read_done(replies)
+            let .Some((_, _, read_text4)) = read4 else { assert false; return }
+            assert read_text4.is_none()
+            let seen4: QlpClipSeen = qlp_clip_seen(box)
+            assert seen4.explicit_calls == seen1.explicit_calls
+            qlp_set_clip_revision(box, 777u64)
+            qlp_set_advance(box, true)
+            pw_send(request_sink, .QuicklinksRead { host: host2.clone(), revision: 0u64, generation: 9u64, clipboard_revision: 777u64 })
+            let read5 = qlp_read_done(replies)
+            let .Some((_, _, read_text5)) = read5 else { assert false; return }
+            assert read_text5.is_none()
+            let seen5: QlpClipSeen = qlp_clip_seen(box)
+            assert seen5.explicit_calls == seen1.explicit_calls + 1u64
+            assert seen5.explicit_revisions == [777u64, 777u64]
+            assert worker_no_extra(replies)
+            pw_send(request_sink, .Stop)
+            std.tasks.Task.join_ok(move worker)
+            pw_close(move request_sink, move requests, move reply_sink, move replies)
+        }
+        std.sync.Shared.release_mutex(move cap_box)
+        std.sync.Shared.release_mutex(move exp_box)
+        std.sync.Shared.release_mutex(move box)
     }
 }
