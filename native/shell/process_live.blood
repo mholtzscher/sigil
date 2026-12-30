@@ -1,0 +1,198 @@
+namespace sigil
+
+// Live Processes registration and jobs: configure_processes is the
+// one SetProcesses send path, apply_processes_ack consumes its acks
+// FIFO, and process_postturn claims scans, queues confirmed
+// signals, and fires due rechecks. Jobs ride the registry FIFO;
+// replies are counted in expected_replies like every other ack.
+
+priv const PROCESS_RECHECK_NS: u64 = 1000000000u64
+
+// Deadlines append in non-decreasing due order (the runner clock
+// is monotonic and the offset is fixed), so the front is earliest.
+priv fn process_recheck_due(s: Panel) -> Option<u64> {
+    let items: [ProcessRecheck] = s.process_rechecks.view_of()
+    if items.len() == 0u64 {
+        .None
+    } else {
+        .Some(items[0].due_ns)
+    }
+}
+
+// Retire the installed host's frames and recheck deadlines. The
+// deferred hotkey ticket is the caller's to drop or keep.
+priv fn process_retire_host(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move old: sigil_core.launcher.Host) needs { ui.WindowHost } {
+    s.process_rechecks.clear()
+    let (popped, refresh) = retire_on_panel(mut s, old)
+    provider_pop_focus(mut s, mut r, popped, move refresh)
+}
+
+priv fn process_retire(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    let _dropped: bool = drop_provider_global(mut s, .Processes)
+    let old: Option<sigil_core.launcher.Host> = std.mem.replace(mut s.process_host, .None)
+    match move old {
+        .Some(h) => process_retire_host(mut s, mut r, h)
+        .None => s.process_rechecks.clear()
+    }
+}
+
+// Fail closed: no host, no frames, no rechecks, desired reset so a
+// later configure retries and a queued ack cannot resurrect it.
+priv fn process_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    process_retire(mut s, mut r)
+    s.process_desired = false
+    set_prefs_error(mut s, "processes", "Could not update the Processes plugin")
+}
+
+// The one SetProcesses send path (boot and apply_config). Skips
+// when the desired bit is already outstanding or installed; a
+// disable retires the installed host immediately, before its ack.
+priv fn configure_processes(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, cfg: Config) needs { ui.WindowHost } {
+    let enabled: bool = cfg.enabled("processes")
+    let installed: bool = s.process_host.is_some()
+    if s.process_desired == enabled && (s.process_pending > 0u64 || installed == enabled) {
+        return
+    }
+    s.process_desired = enabled
+    if !enabled {
+        process_retire(mut s, mut r)
+    }
+    match sink.send(.SetProcesses { enabled: enabled }) {
+        .Ok(()) => {
+            s.expected_replies += 1u64
+            s.process_pending += 1u64
+        }
+        .Err(_) => process_fail_closed(mut s, mut r)
+    }
+}
+
+// Consume one SetProcessesDone: superseded acks drop while another
+// is outstanding; only the final ack installs (while still
+// desired), fails closed, or clears. Returns (installed,
+// settings_changed); the caller replays the hotkey ticket.
+priv fn apply_processes_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move ready: Option<sigil_core.launcher.Host>, failed: bool) -> (bool, bool) needs { ui.WindowHost } {
+    reply_received(mut s)
+    if s.process_pending > 0u64 {
+        s.process_pending -= 1u64
+    }
+    if s.process_pending > 0u64 {
+        return (false, false)
+    }
+    if failed {
+        process_fail_closed(mut s, mut r)
+        enroll_refresh(mut s)
+        return (false, true)
+    }
+    match move ready {
+        .Some(h) => {
+            if !s.process_desired {
+                let _dropped: bool = drop_provider_global(mut s, .Processes)
+                enroll_refresh(mut s)
+                return (false, false)
+            }
+            let old: Option<sigil_core.launcher.Host> = s.process_host.clone()
+            match move old {
+                .Some(oh) => if oh != h {
+                    s.process_host = .None
+                    process_retire_host(mut s, mut r, oh)
+                }
+                .None => {}
+            }
+            s.process_host = .Some(h)
+            enroll_refresh(mut s)
+            (true, false)
+        }
+        .None => {
+            let _dropped: bool = drop_provider_global(mut s, .Processes)
+            let old: Option<sigil_core.launcher.Host> = std.mem.replace(mut s.process_host, .None)
+            match move old {
+                .Some(oh) => process_retire_host(mut s, mut r, oh)
+                .None => {}
+            }
+            enroll_refresh(mut s)
+            (false, false)
+        }
+    }
+}
+
+// Consume one ProcessesDone. Stale hosts are counted and ignored;
+// Rows apply through the exact-frame path, Sent schedules its own
+// recheck one second out, Feedback is a non-hiding HUD.
+priv fn process_apply_done(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, host: sigil_core.launcher.Host, move result: ProcessResult) -> bool needs { ui.WindowHost, sigil_core.launcher.Nucleo } {
+    reply_received(mut s)
+    let current: bool = match s.process_host {
+        .Some(h) => h == host,
+        .None => false
+    }
+    if !current {
+        return false
+    }
+    match move result {
+        .Rows { frame, rows } => apply_process_scan(mut s, host, frame, move rows)
+        .Sent(c) => {
+            s.process_rechecks.push(ProcessRecheck { due_ns: std.u64.saturating_add(r.now_ns(), PROCESS_RECHECK_NS), confirm: c })
+            true
+        }
+        .Feedback(message) => {
+            feedback(mut s, message, false, std.perf.now_ns())
+            true
+        }
+        .Stale => false
+    }
+}
+
+// Per-turn processes work: a confirmed form queues its Signal and
+// closes at once, a New picker claims its one Scan, and due
+// rechecks fire. Anything not due sends nothing and polls nothing.
+priv fn process_postturn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>) -> bool needs { ui.WindowHost, sigil_core.launcher.Nucleo } {
+    let changed: bool = false
+    match take_process_confirm(mut s) {
+        .Some((host, c)) => {
+            match sink.send(.Processes { host: host, job: .Signal(c) }) {
+                .Ok(()) => s.expected_replies += 1u64
+                .Err(_) => feedback(mut s, "Could not signal the process", false, std.perf.now_ns())
+            }
+            close_activation(mut s, mut r)
+            changed = true
+        }
+        .None => {}
+    }
+    match claim_process_scan(mut s) {
+        .Some((host, frame)) => {
+            match sink.send(.Processes { host: host.clone(), job: .Scan { frame: frame } }) {
+                .Ok(()) => s.expected_replies += 1u64
+                // A scan that never started must not strand the
+                // frame in Loading: land the safe Failed view.
+                .Err(_) => {
+                    let _failed: bool = apply_process_scan(mut s, host, frame, .Err("Could not scan processes"))
+                }
+            }
+            changed = true
+        }
+        .None => {}
+    }
+    let now: u64 = r.now_ns()
+    // Consume each due deadline once, even if the receiver closed.
+    if s.process_rechecks.len() > 0u64 && s.process_rechecks[0].due_ns <= now {
+        let taken: Vec<ProcessRecheck> = std.mem.take(mut s.process_rechecks)
+        let remaining: Vec<ProcessRecheck> = []
+        for item in move taken {
+            if item.due_ns <= now {
+                match s.process_host.clone() {
+                    .Some(host) => {
+                        match sink.send(.Processes { host: host, job: .Recheck(item.confirm.clone()) }) {
+                            .Ok(()) => s.expected_replies += 1u64
+                            .Err(_) => feedback(mut s, "Could not recheck the process", false, std.perf.now_ns())
+                        }
+                        changed = true
+                    }
+                    .None => {}
+                }
+            } else {
+                remaining.push(item)
+            }
+        }
+        s.process_rechecks = remaining
+    }
+    changed
+}

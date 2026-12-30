@@ -96,6 +96,12 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     if gif_ready(s) && s.gif_deadline_ms() is .Some(ms) {
         sh.at("gif", std.u64.saturating_mul(ms, 1000000u64), Msg.Poll)
     }
+    // Signal rechecks: one keyed one-shot at the earliest pending
+    // deadline, so several quick submissions each keep their own.
+    match process_recheck_due(s) {
+        .Some(due) => sh.at("processes", due, Msg.Poll)
+        .None => {}
+    }
     if animate_attention(s) {
         sh.every("attention", std.time.millis(16i64), Msg.Poll)
     }
@@ -279,7 +285,7 @@ priv fn hide_host(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
 }
 
 priv fn shell_manifests() -> Vec<sigil_core.launcher.Manifest> {
-    let out: Vec<sigil_core.launcher.Manifest> = [shell_manifest(), apps_manifest(), sigil_github.manifest(), sigil_aws.manifest(), sigil_gif.manifest(), sigil_emoji.manifest()]
+    let out: Vec<sigil_core.launcher.Manifest> = [shell_manifest(), apps_manifest(), sigil_github.manifest(), sigil_aws.manifest(), sigil_gif.manifest(), sigil_emoji.manifest(), sigil_processes.manifest()]
     if std.os.macos() {
         out.push(sigil_calendar.manifest())
     }
@@ -679,6 +685,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
         gif_reconcile(mut panel, mut r, request_sink, config)
         configure_aws(mut panel, mut r, request_sink, config)
         configure_emoji(mut panel, mut r, request_sink, config)
+        configure_processes(mut panel, mut r, request_sink, config)
 
         let cont: bool = true
         let preview_area: ui.Rect = preview_rect(PANEL_W, PANEL_H)
@@ -859,11 +866,19 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                             .SetCalendarDone { ready, failed } => {
                                 calendar_note_ack(mut panel, move ready, failed)
                             }
-                            .SetProcessesDone { .. } => {
-                                reply_received(mut panel)
+                            .SetProcessesDone { ready, failed } => {
+                                let (processes_installed, processes_settings) = apply_processes_ack(mut panel, mut r, move ready, failed)
+                                if processes_settings {
+                                    settings_changed = true
+                                }
+                                if processes_installed {
+                                    let _processes_replayed: bool = replay_provider_global(mut panel, mut r, .Processes)
+                                }
                             }
-                            .ProcessesDone { .. } => {
-                                reply_received(mut panel)
+                            .ProcessesDone { host, result } => {
+                                if process_apply_done(mut panel, mut r, host, move result) {
+                                    changed = true
+                                }
                             }
                             .SetEmojiDone { session, failed } => {
                                 let (emoji_installed, emoji_settings) = apply_emoji_ack(mut panel, mut r, move session, failed)
@@ -1022,7 +1037,7 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     match chosen {
                         .Plugin(_) | .Effect(.OpenCommand(_)) => {
                             if !(chosen is .Plugin(_) && a.hit.item.id.plugin == sigil_calendar.ID) {
-                                provider_open = github_root(mut panel, a) || aws_root(mut panel, a) || gif_root(mut panel, a, gif_now_ms) || emoji_root(mut panel, a)
+                                provider_open = github_root(mut panel, a) || aws_root(mut panel, a) || gif_root(mut panel, a, gif_now_ms) || emoji_root(mut panel, a) || process_root(mut panel, a)
                             }
                         }
                         _ => {}
@@ -1104,6 +1119,8 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                                 if calendar_open_root(mut panel, a, wall_secs().to_i64()) {
                                     hide_host(mut r)
                                 }
+                            } else if a.origin.is_some() && a.hit.item.id.plugin == sigil_processes.ID {
+                                let _handled: bool = process_action(mut panel, a)
                             } else if a.origin.is_some() {
                                 if !aws_view_action(mut panel, a) {
                                     if gif_activation_is_gif(a) {
@@ -1167,6 +1184,13 @@ priv fn run_live(update_relaunch: bool) -> u8 needs { ui.WindowHost, BindingHost
                     }
                 }
                 .None => {}
+            }
+
+            // Processes postturn: claim the one scan for a fresh
+            // picker, queue a confirmed signal and close at once,
+            // and fire due rechecks. Idle turns send nothing.
+            if process_postturn(mut panel, mut r, request_sink) {
+                changed = true
             }
 
             // Credential editor dispatch (session-gated) plus the

@@ -1,0 +1,367 @@
+namespace sigil
+
+// Live Processes tests: fake worker channel and Registry-minted
+// hosts only. No scan, signal, or OS process access happens here.
+
+priv fn propl_no_request(requests: std.sync.Channel<WorkerRequest>) -> bool {
+    match requests.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => true
+        _ => false
+    }
+}
+
+priv fn propl_confirm(pid: u32, signal: sigil_processes.Signal) -> sigil_processes.Confirm {
+    sigil_processes.Confirm { pid: pid, start: 99u64, name: "Widget", signal: signal }
+}
+
+test "boot configure defers the hotkey press and the final ack replays it once" {
+    let .Some((host, _second)) = procv_hosts() else { assert false; return }
+    let manifests: Vec<sigil_core.launcher.Manifest> = shell_manifests()
+    let kill_found: bool = false
+    for m in manifests.view_of() {
+        if m.id == "processes" {
+            assert m.commands.len() == 1u64
+            assert m.commands[0].id == "kill"
+            assert m.commands[0].title == "Kill Process"
+            kill_found = true
+        }
+    }
+    assert kill_found
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        gh_bind(mut panel, 41u32, "processes", "kill")
+        configure_processes(mut panel, mut r, sink, Config.default())
+        assert panel.process_desired
+        assert panel.process_pending == 1u64
+        assert panel.expected_replies == 1u64
+        match next_request(requests) {
+            .Some(.SetProcesses { enabled: on }) => assert on
+            _ => assert false
+        }
+        gh_next(mut r, mut panel)
+        assert gh_send(mut r, mut panel, .Global(41u32))
+        assert !panel.launcher.visible()
+        assert panel.frames.is_empty()
+        match panel.provider_global_pending {
+            .Some(ticket) => assert ticket.provider == .Processes && ticket.id == 41u32
+            .None => assert false
+        }
+        // Same-desired reconfigure while pending sends nothing and
+        // keeps the ticket.
+        configure_processes(mut panel, mut r, sink, Config.default())
+        assert panel.process_pending == 1u64
+        assert panel.provider_global_pending.is_some()
+        assert propl_no_request(requests)
+        let (installed, settings_changed) = apply_processes_ack(mut panel, mut r, .Some(host.clone()), false)
+        assert installed
+        assert !settings_changed
+        assert panel.process_host == .Some(host.clone())
+        assert panel.provider_global_pending.is_some()
+        assert replay_provider_global(mut panel, mut r, .Processes)
+        assert panel.launcher.visible()
+        assert panel.depth() == 1u64
+        assert panel.frames[0].title == "Kill Process"
+        assert panel.frames[0].process_view is .Some(.New)
+        assert panel.provider_global_pending.is_none()
+        assert !replay_provider_global(mut panel, mut r, .Processes)
+        assert panel.depth() == 1u64
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "failed, disabled, and send-failed acks never install or replay" {
+    let .Some((host, _second)) = procv_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let cfg_off: Config = Config.parse("[plugins.processes]\nenabled=false\n")
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        // Failed final ack: fail closed, press dropped.
+        let failed: Panel = Panel.new()
+        gh_bind(mut failed, 41u32, "processes", "kill")
+        configure_processes(mut failed, mut r, sink, Config.default())
+        match next_request(requests) {
+            .Some(.SetProcesses { enabled: on }) => assert on
+            _ => assert false
+        }
+        gh_next(mut r, mut failed)
+        assert gh_send(mut r, mut failed, .Global(41u32))
+        assert failed.provider_global_pending.is_some()
+        let (f_installed, f_settings) = apply_processes_ack(mut failed, mut r, .None, true)
+        assert !f_installed
+        assert f_settings
+        assert failed.process_host.is_none()
+        assert !failed.process_desired
+        assert failed.provider_global_pending.is_none()
+        assert !replay_provider_global(mut failed, mut r, .Processes)
+        assert failed.frames.is_empty()
+        // Disable before the ack: press drops at configure time,
+        // the superseded enable ack installs nothing.
+        let disabled: Panel = Panel.new()
+        gh_bind(mut disabled, 41u32, "processes", "kill")
+        configure_processes(mut disabled, mut r, sink, Config.default())
+        match next_request(requests) {
+            .Some(.SetProcesses { enabled: on2 }) => assert on2
+            _ => assert false
+        }
+        gh_next(mut r, mut disabled)
+        assert gh_send(mut r, mut disabled, .Global(41u32))
+        configure_processes(mut disabled, mut r, sink, cfg_off)
+        assert disabled.provider_global_pending.is_none()
+        assert disabled.process_pending == 2u64
+        match next_request(requests) {
+            .Some(.SetProcesses { enabled: off }) => assert !off
+            _ => assert false
+        }
+        let (d1, _ds1) = apply_processes_ack(mut disabled, mut r, .Some(host.clone()), false)
+        assert !d1
+        assert disabled.process_host.is_none()
+        assert disabled.process_pending == 1u64
+        let (d2, _ds2) = apply_processes_ack(mut disabled, mut r, .None, false)
+        assert !d2
+        assert disabled.process_pending == 0u64
+        assert !replay_provider_global(mut disabled, mut r, .Processes)
+        assert disabled.frames.is_empty()
+        // Send failure after the press: fail closed, queued ack
+        // cannot resurrect the host.
+        let send_failed: Panel = Panel.new()
+        gh_bind(mut send_failed, 41u32, "processes", "kill")
+        configure_processes(mut send_failed, mut r, sink, Config.default())
+        match next_request(requests) {
+            .Some(.SetProcesses { enabled: on3 }) => assert on3
+            _ => assert false
+        }
+        gh_next(mut r, mut send_failed)
+        assert gh_send(mut r, mut send_failed, .Global(41u32))
+        let dead_requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let dead_sink: std.sync.Sink<WorkerRequest> = dead_requests.sink()
+        std.sync.Channel.release(move dead_requests)
+        configure_processes(mut send_failed, mut r, dead_sink, cfg_off)
+        assert send_failed.provider_global_pending.is_none()
+        assert !send_failed.process_desired
+        assert send_failed.process_pending == 1u64
+        let (s1, _ss1) = apply_processes_ack(mut send_failed, mut r, .Some(host.clone()), false)
+        assert !s1
+        assert send_failed.process_host.is_none()
+        assert !replay_provider_global(mut send_failed, mut r, .Processes)
+        std.sync.Sink.release(move dead_sink)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "disable retires the open picker and rechecks at once and stale dones only count" {
+    let .Some((host, _second)) = procv_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let cfg_off: Config = Config.parse("[plugins.processes]\nenabled=false\n")
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = procv_panel(host.clone())
+        panel.process_desired = true
+        assert open_processes(mut panel)
+        panel.process_rechecks.push(ProcessRecheck { due_ns: 1u64, confirm: propl_confirm(4242u32, .Terminate) })
+        configure_processes(mut panel, mut r, sink, cfg_off)
+        match next_request(requests) {
+            .Some(.SetProcesses { enabled: off }) => assert !off
+            _ => assert false
+        }
+        assert panel.depth() == 0u64
+        assert panel.process_host.is_none()
+        assert panel.process_rechecks.is_empty()
+        assert panel.process_pending == 1u64
+        assert panel.expected_replies == 1u64
+        // Stale job replies for the retired host count, never act.
+        assert !process_apply_done(mut panel, mut r, host, .Sent(propl_confirm(4242u32, .Terminate)))
+        assert panel.process_rechecks.is_empty()
+        assert panel.expected_replies == 0u64
+        assert !process_apply_done(mut panel, mut r, host, .Rows { frame: 1u64, rows: .Ok(procv_rows()) })
+        assert panel.hud.is_none()
+        let (_done, _settings) = apply_processes_ack(mut panel, mut r, .None, false)
+        assert panel.process_pending == 0u64
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "picker claim, synchronous refilter, cancel, and one confirmed signal through postturn" {
+    let .Some((host, _second)) = procv_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = procv_panel(host.clone())
+        panel.process_desired = true
+        gh_next(mut r, mut panel)
+        assert open_processes(mut panel)
+        let frame_id: u64 = panel.frames[0].id
+        assert process_postturn(mut panel, mut r, sink)
+        match next_request(requests) {
+            .Some(.Processes { host: h, job: .Scan { frame } }) => {
+                assert h == host
+                assert frame == frame_id
+            }
+            _ => assert false
+        }
+        assert panel.expected_replies == 1u64
+        assert !process_postturn(mut panel, mut r, sink)
+        assert propl_no_request(requests)
+        assert process_apply_done(mut panel, mut r, host, .Rows { frame: frame_id, rows: .Ok(procv_rows()) })
+        assert panel.launcher.hits().len() == 2u64
+        // Query edits re-filter synchronously through live_input.
+        assert gh_send(mut r, mut panel, .Edit("widg"))
+        assert panel.launcher.hits().len() == 1u64
+        assert panel.launcher.hits()[0].item.title == "Widget"
+        assert gh_send(mut r, mut panel, .Edit(""))
+        assert panel.launcher.hits().len() == 2u64
+        // Confirm, then cancel: nothing is queued.
+        assert gh_send(mut r, mut panel, .Accept)
+        let .Some(act) = panel.take_activation() else { assert false; return }
+        assert act.run() == .Plugin("term:4242:99")
+        assert process_action(mut panel, act)
+        assert panel.depth() == 2u64
+        let _cancel: Option<sigil_core.launcher.SearchRequest> = panel.pop_view()
+        assert panel.depth() == 1u64
+        assert !process_postturn(mut panel, mut r, sink)
+        assert propl_no_request(requests)
+        // Confirm again and submit: exactly one Signal, panel closed.
+        assert gh_send(mut r, mut panel, .Accept)
+        let .Some(act2) = panel.take_activation() else { assert false; return }
+        assert process_action(mut panel, act2)
+        assert panel.depth() == 2u64
+        assert gh_send(mut r, mut panel, .Form(panel.frames[1].id, panel.frames[1].form_epoch, .Submit))
+        assert process_postturn(mut panel, mut r, sink)
+        match next_request(requests) {
+            .Some(.Processes { host: h2, job: .Signal(c) }) => {
+                assert h2 == host
+                assert c.pid == 4242u32
+                assert c.start == 99u64
+                assert c.name == "Widget"
+                assert c.signal == .Terminate
+            }
+            _ => assert false
+        }
+        assert !panel.launcher.visible()
+        assert panel.frames.is_empty()
+        assert !process_postturn(mut panel, mut r, sink)
+        assert propl_no_request(requests)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "each sent signal schedules its own recheck and only due ones fire" {
+    let .Some((host, _second)) = procv_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        let _req: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
+        panel.process_host = .Some(host.clone())
+        panel.process_desired = true
+        panel.expected_replies = 2u64
+        let before: u64 = r.now_ns()
+        assert process_apply_done(mut panel, mut r, host, .Sent(propl_confirm(4242u32, .Terminate)))
+        let after: u64 = r.now_ns()
+        assert panel.process_rechecks.len() == 1u64
+        let due1: u64 = panel.process_rechecks[0].due_ns
+        assert due1 >= before + 1000000000u64
+        assert due1 <= after + 1000000000u64
+        assert process_recheck_due(panel) == .Some(due1)
+        assert process_apply_done(mut panel, mut r, host, .Sent(propl_confirm(4242u32, .ForceKill)))
+        assert panel.process_rechecks.len() == 2u64
+        assert panel.expected_replies == 0u64
+        // Not due yet: postturn sends nothing.
+        assert !process_postturn(mut panel, mut r, sink)
+        assert propl_no_request(requests)
+        // Force the first due: only it fires, as one Recheck job.
+        panel.process_rechecks[0].due_ns = 0u64
+        assert process_postturn(mut panel, mut r, sink)
+        match next_request(requests) {
+            .Some(.Processes { host: h, job: .Recheck(c) }) => {
+                assert h == host
+                assert c.signal == .Terminate
+            }
+            _ => assert false
+        }
+        assert panel.process_rechecks.len() == 1u64
+        assert !process_postturn(mut panel, mut r, sink)
+        assert propl_no_request(requests)
+        // Recheck feedback is a non-hiding HUD; Stale only counts.
+        panel.expected_replies = 2u64
+        assert process_apply_done(mut panel, mut r, host, .Feedback("Terminated Widget (4242)"))
+        match panel.hud.clone() {
+            .Some(hud) => {
+                assert hud.message == "Terminated Widget (4242)"
+                assert !hud.hide
+            }
+            .None => assert false
+        }
+        assert !process_apply_done(mut panel, mut r, host, .Stale)
+        assert panel.expected_replies == 0u64
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
+
+test "closed sink fails the scan view and never reschedules an expired recheck" {
+    let .Some((host, _second)) = procv_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { ui.WindowHost, sigil_core.launcher.Nucleo } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let dead_requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+        let dead_sink: std.sync.Sink<WorkerRequest> = dead_requests.sink()
+        std.sync.Channel.release(move dead_requests)
+        // Scan dispatch fails: the same frame lands Failed, counts
+        // nothing, and never retries the scan from Loading.
+        let panel: Panel = procv_panel(host.clone())
+        panel.process_desired = true
+        assert open_processes(mut panel)
+        assert process_postturn(mut panel, mut r, dead_sink)
+        assert panel.frames[0].process_view is .Some(.Failed)
+        assert panel.launcher.hits().is_empty()
+        assert panel.expected_replies == 0u64
+        assert !process_postturn(mut panel, mut r, sink)
+        assert propl_no_request(requests)
+        // A closed receiver cannot recover. Leaving a due timer armed
+        // would wake the idle launcher and show the same error forever.
+        let due_panel: Panel = Panel.new()
+        let _req: Option<sigil_core.launcher.SearchRequest> = due_panel.launcher.show()
+        due_panel.process_host = .Some(host.clone())
+        due_panel.process_desired = true
+        due_panel.process_rechecks.push(ProcessRecheck { due_ns: 0u64, confirm: propl_confirm(4242u32, .Terminate) })
+        assert process_postturn(mut due_panel, mut r, dead_sink)
+        assert process_recheck_due(due_panel).is_none()
+        assert due_panel.expected_replies == 0u64
+        match due_panel.hud.clone() {
+            .Some(hud) => {
+                assert hud.message == "Could not recheck the process"
+                assert !hud.hide
+            }
+            .None => assert false
+        }
+        assert !process_postturn(mut due_panel, mut r, dead_sink)
+        assert due_panel.expected_replies == 0u64
+        std.sync.Sink.release(move dead_sink)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
