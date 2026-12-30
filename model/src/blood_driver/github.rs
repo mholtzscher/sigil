@@ -293,3 +293,104 @@ fn blood_github_driver_snapshot_and_routes() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+#[derive(Debug, Deserialize)]
+struct RefreshOut {
+    requests: Vec<String>,
+    snapshot: Option<String>,
+    error: Option<String>,
+    viewer: Option<String>,
+    cache: String,
+}
+const FETCHED: u64 = 1_700_000_099;
+fn refresh_node(
+    name: &str,
+    pushed: &str,
+    desc: Option<&str>,
+    private: bool,
+    fork: bool,
+    archived: bool,
+) -> serde_json::Value {
+    serde_json::json!({"nameWithOwner": name, "url": format!("https://github.com/{name}"), "description": desc, "isPrivate": private, "isFork": fork, "pushedAt": pushed, "isArchived": archived})
+}
+fn refresh_page(
+    nodes: Vec<serde_json::Value>,
+    has_next: bool,
+    cursor: Option<&str>,
+    org: bool,
+) -> String {
+    let conn = serde_json::json!({"nodes": nodes, "pageInfo": {"hasNextPage": has_next, "endCursor": cursor}});
+    serde_json::to_string(&serde_json::json!({"data": {(if org { "organization" } else { "viewer" }): {"repositories": conn}}})).expect("page json")
+}
+fn refresh_pr_node(name: &str, number: u64) -> serde_json::Value {
+    serde_json::json!({"number": number, "title": "Work", "url": format!("https://github.com/{name}/pull/{number}"), "isDraft": false, "headRefName": "work", "updatedAt": "2026-01-02T00:00:00Z", "reviewDecision": "APPROVED", "repository": {"nameWithOwner": name}, "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]}})
+}
+fn refresh_descriptor(body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).expect("request body parses");
+    let (q, after) = (
+        v["query"].as_str().expect("query"),
+        v["variables"]["after"].as_str().unwrap_or("-"),
+    );
+    if q.contains("reviewRequested") {
+        "prs".into()
+    } else if let Some(org) = v["variables"]["org"].as_str() {
+        format!("org {org}:{after}")
+    } else if q.contains("viewer { login }") {
+        "viewer".into()
+    } else {
+        format!("owner:{after}")
+    }
+}
+#[tear_pbt::test]
+fn blood_github_refresh_drives_real_machine() {
+    property((gens::tuple((gens::usize_range(0..=1usize), gens::usize_range(0..=2usize), gens::bool(), gens::usize_range(0..=4usize))), gens::tuple((gens::bool(), gens::bool(), gens::bool()))),
+        |_cx, ((login_pick, prev_pick, org_pick, fail), (alpha_private, beta_fork, dup_fork))| {
+            let login = ["ada", "octocat"][login_pick];
+            let has_org = org_pick || fail == 3;
+            let orgs: Vec<&str> = if has_org { vec!["acme"] } else { vec![] };
+            let prev_snapshot: Option<Snapshot> = if prev_pick == 2 { None } else {
+                let who = if prev_pick == 1 { "other" } else { login };
+                Some(Snapshot { version: 1, login: who.to_string(), fetched_at: 1_700_000_000, repos: vec![repo(NAMES[0], Some("prev"), false, false, Some("2025-01-01T00:00:00Z"))], prs: PrGroups { review_requested: vec![], mine: vec![], assigned: vec![] } })
+            };
+            let previous = prev_snapshot.as_ref().map(|s| serde_json::to_string(s).expect("prev json")).unwrap_or_default();
+            let viewer_reply = if fail == 1 { "not json".to_string() } else { serde_json::json!({"data": {"viewer": {"login": login}}}).to_string() };
+            let owner1 = refresh_page(vec![refresh_node(NAMES[0], "2026-01-01T00:00:00Z", Some("first"), alpha_private, false, false), refresh_node("acme/old", "2026-04-01T00:00:00Z", None, false, false, true)], true, Some("v1"), false);
+            let owner2 = if fail == 2 { "{}".to_string() } else { refresh_page(vec![refresh_node(NAMES[1], "2026-03-01T00:00:00Z", None, false, beta_fork, false), refresh_node(NAMES[0], "2026-12-01T00:00:00Z", Some("dup"), false, dup_fork, false)], false, None, false) };
+            let mut replies = vec![viewer_reply, owner1, owner2];
+            if has_org {
+                replies.push(if fail == 3 { "{\"data\":{\"organization\":null}}".to_string() } else { refresh_page(vec![refresh_node(NAMES[2], "2026-02-01T00:00:00Z", None, false, false, false)], true, Some("o1"), true) });
+                if fail != 3 { replies.push(refresh_page(vec![], false, None, true)); }
+            }
+            if fail != 1 && fail != 2 && fail != 3 {
+                replies.push(if fail == 4 { "{\"data\":{\"reviewRequested\":{\"nodes\":[]},\"mine\":{\"nodes\":[]}}}".to_string() } else { serde_json::json!({"data": {"reviewRequested": {"nodes": [refresh_pr_node(NAMES[0], 2)]}, "mine": {"nodes": [refresh_pr_node(NAMES[0], 2), refresh_pr_node(NAMES[0], 7)]}, "assigned": {"nodes": [refresh_pr_node(NAMES[0], 7), refresh_pr_node(NAMES[1], 5)]}}}).to_string() });
+            }
+            let authenticated: Option<&str> = if fail == 1 { None } else { Some(login) };
+            let want_cache = if fail == 0 { "Save" } else if let (Some(who), Some(prev)) = (authenticated, &prev_snapshot) { if who != prev.login { "Remove" } else { "Keep" } } else { "Keep" };
+            let want_error: Option<&str> = match fail { 0 => None, 3 => Some("OrgUnavailable(acme)"), _ => Some("Decode") };
+            let mut want_reqs: Vec<String> = vec!["viewer".into()];
+            if fail != 1 { want_reqs.extend(["owner:-".to_string(), "owner:v1".to_string()]); }
+            if has_org && fail != 1 && fail != 2 { want_reqs.push("org acme:-".into()); if fail != 3 { want_reqs.push("org acme:o1".into()); } }
+            if fail == 0 || fail == 4 { want_reqs.push("prs".into()); }
+            let mut d = Driver::open().expect("open driver");
+            let out: RefreshOut = d.request(serde_json::json!({"event": "github-refresh", "orgs": orgs, "replies": replies, "previous": previous, "fetched_at": FETCHED})).expect("github-refresh driver request");
+            assert_eq!(out.requests.iter().map(|b| refresh_descriptor(b)).collect::<Vec<_>>(), want_reqs, "real request sequence with cursors/org");
+            assert_eq!((out.viewer.as_deref(), out.error.as_deref(), out.cache.as_str()), (authenticated, want_error, want_cache), "viewer/error/cache action");
+            if fail == 0 {
+                let snap: Snapshot = serde_json::from_str(out.snapshot.as_deref().expect("published snapshot")).expect("published parses");
+                assert_eq!((snap.version, snap.login.as_str(), snap.fetched_at), (1, login, FETCHED), "published identity");
+                let want_names: Vec<&str> = if has_org { vec![NAMES[1], NAMES[2], NAMES[0]] } else { vec![NAMES[1], NAMES[0]] };
+                assert_eq!(snap.repos.iter().map(|r| r.name_with_owner.as_str()).collect::<Vec<_>>(), want_names, "deduped sorted repos, archived hidden");
+                let alpha = snap.repos.iter().find(|r| r.name_with_owner == NAMES[0]).expect("alpha");
+                assert_eq!((alpha.private, alpha.fork, alpha.description.as_deref(), alpha.pushed_at.as_deref()), (alpha_private, false, Some("first"), Some("2026-01-01T00:00:00Z")), "first alpha occurrence wins over later dup");
+                assert_eq!(snap.repos.iter().find(|r| r.name_with_owner == NAMES[1]).expect("beta").fork, beta_fork, "beta fork flag");
+                let keys = |g: &[Pr]| g.iter().map(|p| format!("{}#{}", p.repo, p.number)).collect::<Vec<_>>();
+                assert_eq!((keys(&snap.prs.review_requested), keys(&snap.prs.mine), keys(&snap.prs.assigned)), (vec!["acme/alpha#2".to_string()], vec!["acme/alpha#7".to_string()], vec!["acme/beta#5".to_string()]), "PR first-group merge");
+            } else if want_cache == "Remove" || prev_snapshot.is_none() {
+                assert_eq!(out.snapshot, None, "no publication on remove or without previous");
+            } else {
+                let kept: Snapshot = serde_json::from_str(out.snapshot.as_deref().expect("retained")).expect("retained parses");
+                assert_eq!(Some(kept), prev_snapshot, "previous retained, no partial publication");
+            }
+        })
+    .runs(40).slow_case_ms(Some(10_000)).total_generation_timeout_ms(Some(120_000)).check();
+}
