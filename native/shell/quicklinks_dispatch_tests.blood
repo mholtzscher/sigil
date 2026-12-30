@@ -1,0 +1,396 @@
+namespace sigil
+
+// Synthetic dispatch tests: recording fake Capture (revision
+// only) and a fake worker channel; replies fed back by hand in
+// any order. No URL is opened and no history recorded.
+
+@derive(Copy, Eq)
+priv struct QdClipSeen {
+    pub revision: u64 = 777u64
+    pub revision_calls: u64 = 0u64
+}
+
+priv layer FakeQdCapture(move box: std.sync.Shared<std.sync.Mutex<QdClipSeen>>): sigil_host.Capture {
+    fn revision() -> u64 {
+        std.sync.Shared.with_mutex<QdClipSeen, u64>(box, |mut s: QdClipSeen| {
+            s.revision_calls += 1u64
+            s.revision
+        })
+    }
+    fn frontmost_bundle() -> str {
+        ""
+    }
+    fn read(_revision: u64) -> Option<sigil_core.launcher.Clip> {
+        .None
+    }
+}
+
+priv fn qd_clip_setup() -> (std.sync.Shared<std.sync.Mutex<QdClipSeen>>, std.sync.Shared<std.sync.Mutex<QdClipSeen>>) {
+    let box: std.sync.Shared<std.sync.Mutex<QdClipSeen>> = std.sync.Shared.new_mutex<QdClipSeen>(QdClipSeen {})
+    let layer_box = box.share()
+    (move box, move layer_box)
+}
+
+priv fn qd_clip_calls(box: std.sync.Shared<std.sync.Mutex<QdClipSeen>>) -> u64 {
+    let s: QdClipSeen = std.sync.Shared.with_mutex<QdClipSeen, QdClipSeen>(box, |mut x: QdClipSeen| x)
+    s.revision_calls
+}
+
+priv fn qd_root_act(command: str, key: str) -> sigil_core.launcher.Activation {
+    let item: sigil_core.launcher.Item = sigil_core.launcher.Item.new_with(sigil_core.launcher.ItemRef.new(sigil_quicklinks.ID, key), "Row", sigil_core.launcher.Action.new("Open", .Effect(.OpenCommand(sigil_core.launcher.CommandRef { plugin: sigil_quicklinks.ID, command: command.clone() }))))
+    sigil_core.launcher.Activation { hit: sigil_core.launcher.Hit.new(item), action_index: 0u64, query: "", origin: .None, frame: 0u64 }
+}
+
+priv fn qd_no_request(requests: std.sync.Channel<WorkerRequest>) -> bool {
+    match requests.try_recv() {
+        .Err(std.sync.TryRecvError.Empty) => true
+        _ => false
+    }
+}
+
+priv fn qd_next_read(requests: std.sync.Channel<WorkerRequest>) -> Option<(sigil_core.launcher.Host, u64, u64, u64)> {
+    match requests.try_recv() {
+        .Ok(.QuicklinksRead { host, revision, generation, clipboard_revision }) => .Some((host, revision, generation, clipboard_revision))
+        _ => .None
+    }
+}
+
+priv fn qd_next_commit(requests: std.sync.Channel<WorkerRequest>) -> Option<(sigil_core.launcher.Host, u64, u64, LinkMutation)> {
+    match requests.try_recv() {
+        .Ok(.QuicklinksCommit { host, revision, frame, change }) => .Some((host, revision, frame, change))
+        _ => .None
+    }
+}
+
+priv fn qd_dead_sink() -> std.sync.Sink<WorkerRequest> {
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    std.sync.Channel.release(move requests)
+    sink
+}
+
+priv fn qd_bump_revision(mut s: Panel, revision: u64) {
+    let taken: Option<QuicklinksUi> = std.mem.replace(mut s.quicklinks, .None)
+    match move taken {
+        .Some(ui) => {
+            ui.session.catalog.revision = revision
+            s.quicklinks = .Some(ui)
+        }
+        .None => {}
+    }
+}
+
+test "quicklink_root opens create and manage and rejects pending, bogus, and mismatched keys" {
+    provide { sigil_quicklinks.Jiff } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let s: Panel = qlv_panel()
+        qi_install(mut s, host.clone(), qi_catalog([], []))
+        assert quicklink_root(mut s, qd_root_act("create", "command/create"))
+        assert s.depth() == 1u64
+        match s.frames[qlv_top(s)].quicklink {
+            .Some(.Editor { revision, id, origin }) => assert revision == 5u64 && id.is_none() && origin == sigil_quicklinks.Origin.Root
+            _ => assert false
+        }
+        let _back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert quicklink_root(mut s, qd_root_act("manage", "command/manage"))
+        assert s.frames[qlv_top(s)].title == "Manage Quicklinks"
+        let _back2: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        s.quicklinks_pending = 1u64
+        assert !quicklink_root(mut s, qd_root_act("manage", "command/manage"))
+        assert s.depth() == 0u64
+        s.quicklinks_pending = 0u64
+        assert !quicklink_root(mut s, qd_root_act("bogus", "command/bogus"))
+        assert !quicklink_root(mut s, qd_root_act("create", "command/manage"))
+        assert s.depth() == 0u64
+        let hidden: Panel = Panel.new()
+        qi_install(mut hidden, host.clone(), qi_catalog([], []))
+        assert !quicklink_root(mut hidden, qd_root_act("manage", "command/manage"))
+    }
+}
+
+test "plugin direct open returns URL, sends nothing, and discards a prior clipboard pending" {
+    let (clip_box, cap_box) = qd_clip_setup()
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { FakeQdCapture(move cap_box), sigil_quicklinks.Jiff, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let s: Panel = qlv_panel()
+        qi_install(mut s, host.clone(), qi_catalog([qlv_spec("Docs", "https://x.test/{query}"), qlv_spec("Clip", "https://x.test/{query}/{clipboard}")], []))
+        let pending: QuicklinkPending = QuicklinkPending {}
+        assert quicklink_plugin_action(mut s, mut pending, qlv_forged(sigil_quicklinks.LinkId.Config(0u64), .Edit, "config:0"), sink).is_none()
+        assert s.depth() == 1u64 && s.expected_replies == 0u64 && qd_no_request(requests)
+        let _back: Option<sigil_core.launcher.SearchRequest> = s.pop_view()
+        assert quicklink_plugin_action(mut s, mut pending, qlv_forged(sigil_quicklinks.LinkId.Config(1u64), .Open(.Some("a b")), "config:1"), sink).is_none()
+        assert s.expected_replies == 1u64 && pending.read.is_some()
+        assert qd_next_read(requests).is_some()
+        assert quicklink_plugin_action(mut s, mut pending, qlv_forged(sigil_quicklinks.LinkId.Config(0u64), .Open(.Some("a b")), "config:0"), sink) == .Some("https://x.test/a%20b")
+        assert pending.read.is_none()
+        assert s.expected_replies == 1u64 && qd_no_request(requests)
+        assert qd_clip_calls(clip_box) == 1u64
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move clip_box)
+}
+
+test "plugin clipboard open sends one stamped read, supersedes, and finishes exactly once in any order" {
+    let (clip_box, cap_box) = qd_clip_setup()
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { FakeQdCapture(move cap_box), sigil_quicklinks.Jiff, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let s: Panel = qlv_panel()
+        qi_install(mut s, host.clone(), qi_catalog([qlv_spec("Clip", "https://x.test/{query}/{clipboard}")], []))
+        let pending: QuicklinkPending = QuicklinkPending {}
+        let gen0: u64 = s.action_generation
+        assert quicklink_plugin_action(mut s, mut pending, qlv_forged(sigil_quicklinks.LinkId.Config(0u64), .Open(.Some("a b")), "config:0"), sink).is_none()
+        assert s.expected_replies == 1u64
+        let .Some((rhost, rrev, rgen, rclip)) = qd_next_read(requests) else { assert false; return }
+        assert rhost == host && rrev == 5u64 && rgen == gen0 && rclip == 777u64
+        match pending.read {
+            .Some(r) => assert r.generation == gen0
+            .None => assert false
+        }
+        assert qd_clip_calls(clip_box) == 1u64
+        // Ordinary stale reply: text wiped, newer pending untouched.
+        assert finish_quicklink_reply(mut s, mut pending, host, gen0 + 9u64, .Some("old")).is_none()
+        match pending.read {
+            .Some(r) => assert r.generation == gen0
+            .None => assert false
+        }
+        s.action_generation += 1u64
+        assert quicklink_plugin_action(mut s, mut pending, qlv_forged(sigil_quicklinks.LinkId.Config(0u64), .Open(.Some("c d")), "config:0"), sink).is_none()
+        assert s.expected_replies == 2u64
+        let .Some((_h2, _r2, rgen2, _c2)) = qd_next_read(requests) else { assert false; return }
+        assert rgen2 == gen0 + 1u64
+        assert finish_quicklink_reply(mut s, mut pending, host, gen0, .Some("stale")).is_none()
+        match pending.read {
+            .Some(r) => assert r.generation == gen0 + 1u64
+            .None => assert false
+        }
+        assert finish_quicklink_reply(mut s, mut pending, host, gen0 + 1u64, .Some("clip text")) == .Some("https://x.test/c%20d/clip%20text")
+        assert pending.read.is_none()
+        assert finish_quicklink_reply(mut s, mut pending, host, gen0 + 1u64, .Some("again")).is_none()
+        assert qd_no_request(requests)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move clip_box)
+}
+
+test "finish reply while registration is pending discards the read instead of expanding" {
+    let (_clip_box, cap_box) = qd_clip_setup()
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { FakeQdCapture(move cap_box), sigil_quicklinks.Jiff, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let s: Panel = qlv_panel()
+        qi_install(mut s, host.clone(), qi_catalog([qlv_spec("Clip", "https://x.test/{query}/{clipboard}")], []))
+        let pending: QuicklinkPending = QuicklinkPending {}
+        let gen: u64 = s.action_generation
+        assert quicklink_plugin_action(mut s, mut pending, qlv_forged(sigil_quicklinks.LinkId.Config(0u64), .Open(.Some("a b")), "config:0"), sink).is_none()
+        assert pending.read.is_some()
+        s.quicklinks_pending = 1u64
+        assert finish_quicklink_reply(mut s, mut pending, host, gen, .Some("clip")).is_none()
+        assert pending.read.is_none()
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move _clip_box)
+}
+
+test "finish reply denies a moved catalog revision and a retired session" {
+    let (_clip_box, cap_box) = qd_clip_setup()
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { FakeQdCapture(move cap_box), sigil_quicklinks.Jiff, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let s: Panel = qlv_panel()
+        qi_install(mut s, host.clone(), qi_catalog([qlv_spec("Clip", "https://x.test/{query}/{clipboard}")], []))
+        let pending: QuicklinkPending = QuicklinkPending {}
+        let gen: u64 = s.action_generation
+        assert quicklink_plugin_action(mut s, mut pending, qlv_forged(sigil_quicklinks.LinkId.Config(0u64), .Open(.Some("a b")), "config:0"), sink).is_none()
+        qd_bump_revision(mut s, 99u64)
+        assert finish_quicklink_reply(mut s, mut pending, host, gen, .Some("clip")).is_none()
+        assert pending.read.is_none()
+        qd_bump_revision(mut s, 5u64)
+        assert quicklink_plugin_action(mut s, mut pending, qlv_forged(sigil_quicklinks.LinkId.Config(0u64), .Open(.Some("a b")), "config:0"), sink).is_none()
+        assert pending.read.is_some()
+        s.quicklinks = .None
+        assert finish_quicklink_reply(mut s, mut pending, host, gen, .Some("clip")).is_none()
+        assert pending.read.is_none()
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move _clip_box)
+}
+
+test "failed read send retains nothing, pending registration rejects input, and discard retires the read" {
+    let (_clip_box, cap_box) = qd_clip_setup()
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { FakeQdCapture(move cap_box), sigil_quicklinks.Jiff, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let s: Panel = qlv_panel()
+        qi_install(mut s, host.clone(), qi_catalog([qlv_spec("Clip", "https://x.test/{query}/{clipboard}")], []))
+        let pending: QuicklinkPending = QuicklinkPending {}
+        assert quicklink_plugin_action(mut s, mut pending, qlv_forged(sigil_quicklinks.LinkId.Config(0u64), .Open(.Some("a b")), "config:0"), sink).is_none()
+        assert s.expected_replies == 1u64 && pending.read.is_some()
+        assert qd_next_read(requests).is_some()
+        s.quicklinks_pending = 1u64
+        assert quicklink_plugin_action(mut s, mut pending, qlv_forged(sigil_quicklinks.LinkId.Config(0u64), .Open(.Some("z z")), "config:0"), sink).is_none()
+        assert s.expected_replies == 1u64 && qd_no_request(requests) && pending.read.is_some()
+        s.quicklinks_pending = 0u64
+        let dead_sink: std.sync.Sink<WorkerRequest> = qd_dead_sink()
+        assert quicklink_plugin_action(mut s, mut pending, qlv_forged(sigil_quicklinks.LinkId.Config(0u64), .Open(.Some("c d")), "config:0"), dead_sink).is_none()
+        assert s.expected_replies == 1u64 && pending.read.is_none()
+        std.sync.Sink.release(move dead_sink)
+        let gen: u64 = s.action_generation
+        assert quicklink_plugin_action(mut s, mut pending, qlv_forged(sigil_quicklinks.LinkId.Config(0u64), .Open(.Some("e f")), "config:0"), sink).is_none()
+        assert pending.read.is_some()
+        discard_quicklink_pending(mut pending)
+        assert pending.read.is_none()
+        assert finish_quicklink_reply(mut s, mut pending, host, gen, .Some("late")).is_none()
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move _clip_box)
+}
+
+test "submit Open routes direct and clipboard like a Plugin open, once per arming" {
+    let (clip_box, cap_box) = qd_clip_setup()
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { FakeQdCapture(move cap_box), sigil_quicklinks.Jiff, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let .Some(tmpl) = qls_template("https://x.test/{query}/{clipboard}") else { assert false; return }
+        let s: Panel = qlv_panel()
+        qi_install(mut s, host.clone(), qi_catalog([], []))
+        let pending: QuicklinkPending = QuicklinkPending {}
+        let form: sigil_core.launcher.Form = tmpl.argument_form(.None)
+        form.fields[0u64].value = "a b"
+        assert qlv_push(mut s, host, "Clip", "", .Form(move form), .Arguments { revision: 5u64, template: tmpl })
+        assert quicklink_submit_turn(mut s, mut pending, sink).is_none()
+        assert s.expected_replies == 0u64
+        qls_submit(mut s)
+        let gen: u64 = s.action_generation
+        assert quicklink_submit_turn(mut s, mut pending, sink).is_none()
+        assert s.expected_replies == 1u64
+        let .Some((rhost, rrev, rgen, rclip)) = qd_next_read(requests) else { assert false; return }
+        // take_form_submit advances the action generation: stamped gen + 1.
+        assert rhost == host && rrev == 5u64 && rgen == gen + 1u64 && rclip == 777u64
+        assert finish_quicklink_reply(mut s, mut pending, host, rgen, .Some("clip")) == .Some("https://x.test/a%20b/clip")
+        assert quicklink_submit_turn(mut s, mut pending, sink).is_none()
+        assert s.expected_replies == 1u64 && qd_no_request(requests)
+        let .Some(tmpl2) = qls_template("https://x.test/{query}") else { assert false; return }
+        let s2: Panel = qlv_panel()
+        qi_install(mut s2, host.clone(), qi_catalog([], []))
+        let pending2: QuicklinkPending = QuicklinkPending {}
+        let form2: sigil_core.launcher.Form = tmpl2.argument_form(.None)
+        form2.fields[0u64].value = "x y"
+        assert qlv_push(mut s2, host, "Direct", "", .Form(move form2), .Arguments { revision: 5u64, template: tmpl2 })
+        qls_submit(mut s2)
+        assert quicklink_submit_turn(mut s2, mut pending2, sink) == .Some("https://x.test/x%20y")
+        assert s2.expected_replies == 0u64 && pending2.read.is_none()
+        assert qd_clip_calls(clip_box) == 1u64
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move clip_box)
+}
+
+test "submit Commit sends once, stamps the save, guards duplicates, and takes by host and frame" {
+    let (_clip_box, cap_box) = qd_clip_setup()
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { FakeQdCapture(move cap_box), sigil_quicklinks.Jiff, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let s: Panel = qlv_panel()
+        qi_install(mut s, host.clone(), qi_catalog([], []))
+        let pending: QuicklinkPending = QuicklinkPending {}
+        assert qlv_push(mut s, host, "Create Quicklink", "", .Form(qls_editor_form("Docs", "https://docs.test/{query}", "docs", "", true)), .Editor { revision: 5u64, id: .None, origin: .Root })
+        let fid: u64 = s.frames[qlv_top(s)].id
+        let gen: u64 = s.action_generation
+        qls_submit(mut s)
+        assert quicklink_submit_turn(mut s, mut pending, sink).is_none()
+        assert s.expected_replies == 1u64
+        let .Some((chost, crev, cframe, change)) = qd_next_commit(requests) else { assert false; return }
+        assert chost == host && crev == 5u64 && cframe == fid
+        match change {
+            .CreateSaved(spec) => assert spec.name == "Docs" && spec.url == "https://docs.test/{query}" && spec.keyword == .Some("docs")
+            _ => assert false
+        }
+        match pending.save {
+            .Some(save) => assert save.host == host && save.frame == fid && save.origin == sigil_quicklinks.Origin.Root && !save.deleted && save.generation == gen + 1u64
+            .None => assert false
+        }
+        qls_submit(mut s)
+        assert quicklink_submit_turn(mut s, mut pending, sink).is_none()
+        assert qlv_hud_msg(s) == "Saving quicklink"
+        assert s.expected_replies == 1u64 && qd_no_request(requests)
+        assert take_quicklink_save(mut pending, host, fid + 1u64).is_none()
+        match pending.save {
+            .Some(save) => assert save.frame == fid
+            .None => assert false
+        }
+        assert take_quicklink_save(mut pending, host, fid).is_some()
+        assert pending.save.is_none()
+        assert take_quicklink_save(mut pending, host, fid).is_none()
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move _clip_box)
+}
+
+test "submit Commit delete stamps deleted, registration pending consumes the arming, and a failed send HUDs" {
+    let (_clip_box, cap_box) = qd_clip_setup()
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    provide { FakeQdCapture(move cap_box), sigil_quicklinks.Jiff, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Some(host) = qi_host() else { assert false; return }
+        let s: Panel = qlv_panel()
+        qi_install(mut s, host.clone(), qi_catalog([qlv_spec("Docs", "https://docs.test")], []))
+        let pending: QuicklinkPending = QuicklinkPending {}
+        assert qlv_push(mut s, host, "Delete Quicklink", "", .Form(sigil_quicklinks.delete_form("Docs")), .Delete { revision: 5u64, id: sigil_quicklinks.LinkId.Config(0u64) })
+        qls_submit(mut s)
+        assert quicklink_submit_turn(mut s, mut pending, sink).is_none()
+        assert s.expected_replies == 1u64
+        let .Some((_h, _r, _f, change)) = qd_next_commit(requests) else { assert false; return }
+        match change {
+            .Existing { id, next } => assert id == sigil_quicklinks.LinkId.Config(0u64) && next.is_none()
+            _ => assert false
+        }
+        match pending.save {
+            .Some(save) => assert save.deleted && save.origin == sigil_quicklinks.Origin.Manage
+            .None => assert false
+        }
+        let s2: Panel = qlv_panel()
+        qi_install(mut s2, host.clone(), qi_catalog([], []))
+        let pending2: QuicklinkPending = QuicklinkPending {}
+        assert qlv_push(mut s2, host, "Create Quicklink", "", .Form(qls_editor_form("New", "https://new.test", "", "", true)), .Editor { revision: 5u64, id: .None, origin: .Root })
+        s2.quicklinks_pending = 1u64
+        qls_submit(mut s2)
+        assert quicklink_submit_turn(mut s2, mut pending2, sink).is_none()
+        assert s2.expected_replies == 0u64 && pending2.save.is_none()
+        s2.quicklinks_pending = 0u64
+        assert quicklink_submit_turn(mut s2, mut pending2, sink).is_none()
+        assert s2.expected_replies == 0u64 && qd_no_request(requests)
+        qls_submit(mut s2)
+        assert quicklink_submit_turn(mut s2, mut pending2, sink).is_none()
+        assert s2.expected_replies == 1u64
+        assert qd_next_commit(requests).is_some()
+        let s3: Panel = qlv_panel()
+        qi_install(mut s3, host.clone(), qi_catalog([], []))
+        let pending3: QuicklinkPending = QuicklinkPending {}
+        assert qlv_push(mut s3, host, "Create Quicklink", "", .Form(qls_editor_form("New", "https://new.test", "", "", true)), .Editor { revision: 5u64, id: .None, origin: .Root })
+        let dead_sink: std.sync.Sink<WorkerRequest> = qd_dead_sink()
+        qls_submit(mut s3)
+        assert quicklink_submit_turn(mut s3, mut pending3, dead_sink).is_none()
+        assert s3.expected_replies == 0u64 && pending3.save.is_none()
+        assert qlv_hud_msg(s3) == "Could not save quicklink"
+        std.sync.Sink.release(move dead_sink)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex(move _clip_box)
+}
