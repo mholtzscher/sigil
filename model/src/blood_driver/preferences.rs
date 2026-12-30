@@ -474,3 +474,345 @@ fn blood_driver_preferences_github_fields() {
     .total_generation_timeout_ms(Some(120_000))
     .check();
 }
+
+#[derive(Debug, Deserialize)]
+struct CredentialStepOut {
+    mode: String,
+    account: String,
+    page: String,
+    masked_len: u64,
+    pending_kind: String,
+    pending_account: String,
+    held: bool,
+    took: bool,
+    change_ok: bool,
+    change_kind: String,
+    eligible_save: bool,
+    stored_github: bool,
+    stored_gif: bool,
+    streamer: bool,
+    error: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CredentialsOut {
+    steps: Vec<CredentialStepOut>,
+}
+
+// Generated instruction sequences through the real credential
+// editor: each step is checked against the previous reported
+// public state. Witness blocks (save take, reveal delivery,
+// stale check) are inserted at generated positions.
+#[tear_pbt::test]
+fn blood_credentials_driver_sequences() {
+    let sequence = gens::tuple((
+        gens::vec(gens::usize_range(0..=24usize), 3..=8usize),
+        gens::usize_range(0..=8usize),
+        gens::usize_range(0..=8usize),
+        gens::usize_range(0..=8usize),
+    ));
+    property(sequence, |_cx, (ops, at1, at2, at3)| {
+        // Witness blocks stay intact between random segments cut
+        // at generated points; each block re-establishes its page
+        // and status first, so surrounding ops cannot break it.
+        let mut cuts = [at1, at2, at3].map(|c| c % (ops.len() + 1));
+        cuts.sort_unstable();
+        let w1: [(usize, u8); 6] = [(16, 0), (21, 0), (0, 0), (4, 0), (5, 0), (13, 1)];
+        let w2: [(usize, u8); 7] = [(16, 0), (21, 0), (20, 0), (6, 0), (7, 0), (12, 0), (15, 2)];
+        let w3: [(usize, u8); 7] = [(16, 0), (0, 0), (2, 0), (5, 0), (12, 0), (2, 0), (14, 3)];
+        let mut steps: Vec<(usize, u8)> = Vec::new();
+        let push_seg = |seg: &[usize], out: &mut Vec<(usize, u8)>| {
+            for &op in seg {
+                out.push((op, 0u8));
+            }
+        };
+        push_seg(&ops[..cuts[0]], &mut steps);
+        steps.extend(w1);
+        push_seg(&ops[cuts[0]..cuts[1]], &mut steps);
+        steps.extend(w2);
+        push_seg(&ops[cuts[1]..cuts[2]], &mut steps);
+        steps.extend(w3);
+        push_seg(&ops[cuts[2]..], &mut steps);
+        let sent: Vec<serde_json::Value> = steps
+            .iter()
+            .map(|&(op, _)| serde_json::json!({"op": op}))
+            .collect();
+        let mut d = Driver::open().expect("open driver");
+        let out: CredentialsOut = d
+            .request(serde_json::json!({"event": "credentials", "steps": sent}))
+            .expect("credentials request");
+        assert_eq!(out.steps.len(), steps.len());
+        let (mut pm, mut pa, mut pp, mut pml, mut ppk, mut ppa) =
+            ("idle", "", "github", 0u64, "", "");
+        let (mut psg, mut psf, mut pst, mut pes) = (false, false, false, false);
+        let (mut held_kind, mut held_acct) = ("", "");
+        for ((op, tag), r) in steps.iter().zip(&out.steps) {
+            assert!(
+                ["idle", "editing", "reveal-pending", "revealed"].contains(&r.mode.as_str()),
+                "known mode"
+            );
+            assert!(
+                ["", "github", "gif"].contains(&r.account.as_str()),
+                "known account"
+            );
+            assert!(
+                ["", "save", "remove", "reveal"].contains(&r.pending_kind.as_str()),
+                "known ticket kind"
+            );
+            assert!(
+                r.account.is_empty() || r.page == r.account,
+                "editor account only on its page"
+            );
+            assert!(
+                r.mode == "editing" || r.masked_len == 0,
+                "masked length only while editing"
+            );
+            assert_eq!(
+                r.change_ok,
+                r.change_kind == "set" || r.change_kind == "remove",
+                "change kind matches eligibility"
+            );
+            assert!(
+                r.pending_kind != "reveal" || r.mode == "reveal-pending",
+                "reveal ticket only while pending"
+            );
+            assert!(
+                !r.eligible_save || r.mode == "editing",
+                "save eligibility only while editing"
+            );
+            let stored = |acct: &str| if acct == "github" { psg } else { psf };
+            match *op {
+                0 | 1 => {
+                    let acct = if *op == 0 { "github" } else { "gif" };
+                    if pm == "editing" && pa == acct {
+                        assert_eq!(
+                            (r.mode.as_str(), r.masked_len),
+                            ("editing", pml),
+                            "duplicate begin keeps draft"
+                        );
+                    } else if pp == acct {
+                        assert_eq!(
+                            (r.mode.as_str(), r.account.as_str(), r.masked_len),
+                            ("editing", acct, 0),
+                            "begin on its page edits empty"
+                        );
+                    } else {
+                        assert_eq!(
+                            (r.mode.as_str(), r.account.as_str(), r.masked_len),
+                            (pm, pa, pml),
+                            "begin refused off-page"
+                        );
+                    }
+                }
+                2..=4 => {
+                    let added = [15u64, 3, 32][*op - 2];
+                    assert_eq!(r.mode.as_str(), pm, "typing never changes mode");
+                    if pm == "editing" {
+                        assert_eq!(r.masked_len, pml + added, "typing appends to the draft");
+                    } else {
+                        assert_eq!(r.masked_len, pml, "typing outside editing is refused");
+                    }
+                }
+                5 => {
+                    if pm == "editing" && ppk.is_empty() && pes {
+                        assert_eq!(
+                            (r.pending_kind.as_str(), r.pending_account.as_str()),
+                            ("save", pa),
+                            "eligible save queues a save ticket"
+                        );
+                    } else {
+                        assert_eq!(
+                            r.pending_kind.as_str(),
+                            ppk,
+                            "ineligible save queues nothing"
+                        );
+                        if pm == "editing" && ppk.is_empty() && !pes {
+                            assert!(r.error, "blank save attempt reports an error");
+                        }
+                    }
+                    assert_eq!(r.mode.as_str(), pm, "save never changes mode");
+                }
+                6 => {
+                    assert_eq!(
+                        (r.mode.as_str(), r.pending_kind.as_str()),
+                        ("idle", ""),
+                        "cancel idles and drops tickets"
+                    );
+                    assert_eq!(r.account.as_str(), "", "cancel clears the editor account");
+                }
+                7 | 8 => {
+                    let acct = ["github", "gif"][*op - 7];
+                    let eligible =
+                        pp == acct && ppk.is_empty() && pm == "idle" && stored(acct) && !pst;
+                    if eligible {
+                        assert_eq!(
+                            (
+                                r.mode.as_str(),
+                                r.pending_kind.as_str(),
+                                r.pending_account.as_str()
+                            ),
+                            ("reveal-pending", "reveal", acct),
+                            "eligible reveal queues a reveal ticket"
+                        );
+                    } else {
+                        assert_eq!(
+                            (r.mode.as_str(), r.pending_kind.as_str()),
+                            (pm, ppk),
+                            "ineligible reveal changes nothing"
+                        );
+                    }
+                }
+                9 => {
+                    if pm == "revealed" || pm == "reveal-pending" {
+                        assert_eq!(r.mode.as_str(), "idle", "hide conceals revealed or pending");
+                    } else {
+                        assert_eq!(r.mode.as_str(), pm, "hide outside reveal keeps mode");
+                    }
+                    if ppk == "reveal" {
+                        assert_eq!(r.pending_kind.as_str(), "", "hide drops the reveal ticket");
+                    } else {
+                        assert_eq!(r.pending_kind.as_str(), ppk, "hide keeps other tickets");
+                    }
+                }
+                10 | 11 => {
+                    let acct = ["github", "gif"][*op - 10];
+                    let eligible = pp == acct && ppk.is_empty() && pm != "editing" && stored(acct);
+                    if eligible {
+                        assert_eq!(
+                            (
+                                r.mode.as_str(),
+                                r.pending_kind.as_str(),
+                                r.pending_account.as_str()
+                            ),
+                            ("idle", "remove", acct),
+                            "eligible remove queues a remove ticket and conceals"
+                        );
+                    } else {
+                        assert_eq!(
+                            (r.mode.as_str(), r.pending_kind.as_str()),
+                            (pm, ppk),
+                            "ineligible remove changes nothing"
+                        );
+                    }
+                }
+                12 => {
+                    assert_eq!(r.held, !ppk.is_empty(), "capture peeks the pending ticket");
+                    assert_eq!(
+                        r.pending_kind.as_str(),
+                        ppk,
+                        "capture leaves the ticket queued"
+                    );
+                }
+                13 => {
+                    assert_eq!(r.took, !ppk.is_empty(), "take succeeds only with a ticket");
+                    if r.took {
+                        assert_eq!(r.pending_kind.as_str(), "", "take empties the queue");
+                    } else {
+                        assert_eq!(r.pending_kind.as_str(), ppk, "empty take leaves the queue");
+                    }
+                    assert_eq!(r.mode.as_str(), pm, "take never changes mode");
+                    if *tag == 1 {
+                        assert!(
+                            r.change_ok && r.change_kind == "set",
+                            "witness: fresh save ticket drains as set"
+                        );
+                    }
+                    if r.change_kind == "set" {
+                        assert_eq!(r.mode.as_str(), "editing", "a set change only from editing");
+                    }
+                    if r.change_kind == "remove" {
+                        assert!(stored(ppa), "remove change only while stored");
+                    }
+                }
+                14 => {
+                    if *tag == 3 {
+                        assert!(
+                            !r.change_ok && r.change_kind.is_empty(),
+                            "witness: overtaken save ticket refused"
+                        );
+                    }
+                    if held_kind == "reveal" {
+                        assert!(!r.change_ok, "reveal tickets carry no change payload");
+                    }
+                    assert_eq!(r.pending_kind.as_str(), ppk, "check leaves the queue");
+                }
+                15 => {
+                    let accept = held_kind == "reveal" && pm == "reveal-pending" && pa == held_acct;
+                    if accept {
+                        assert_eq!(
+                            r.mode.as_str(),
+                            "revealed",
+                            "current reveal reply is revealed"
+                        );
+                    } else {
+                        assert_eq!(r.mode.as_str(), pm, "late reveal reply is not revealed");
+                    }
+                    if *tag == 2 {
+                        assert_eq!(
+                            r.mode.as_str(),
+                            "revealed",
+                            "witness: held reveal delivered"
+                        );
+                    }
+                }
+                16..=18 => {
+                    let want_page = ["github", "gif", "general"][*op - 16];
+                    assert_eq!(r.page.as_str(), want_page, "page op lands on its page");
+                    assert_eq!(
+                        (r.mode.as_str(), r.pending_kind.as_str(), r.account.as_str()),
+                        ("idle", "", ""),
+                        "page leave closes the editor and drops tickets"
+                    );
+                }
+                19 => {
+                    assert!(r.streamer, "streamer turns on");
+                    if pm == "revealed" || pm == "reveal-pending" {
+                        assert_eq!(r.mode.as_str(), "idle", "streamer conceals reveal state");
+                    } else {
+                        assert_eq!(r.mode.as_str(), pm, "streamer keeps editing draft mode");
+                    }
+                    if ppk == "reveal" {
+                        assert_eq!(
+                            r.pending_kind.as_str(),
+                            "",
+                            "streamer drops the reveal ticket"
+                        );
+                    }
+                }
+                20 => {
+                    assert!(!r.streamer, "streamer turns off");
+                    assert_eq!(r.mode.as_str(), pm, "streamer off changes no mode");
+                }
+                21 => assert!(r.stored_github, "github marked stored"),
+                22 => assert!(r.stored_gif, "gif marked stored"),
+                23 => assert!(!r.stored_github, "github marked missing"),
+                _ => assert!(!r.stored_gif, "gif marked missing"),
+            }
+            match *op {
+                12 => {
+                    held_kind = if ppk.is_empty() { "" } else { ppk };
+                    held_acct = if ppk.is_empty() { "" } else { ppa };
+                }
+                13 if r.took => {
+                    held_kind = ppk;
+                    held_acct = ppa;
+                }
+                _ => {}
+            }
+            pm = &r.mode;
+            pa = &r.account;
+            pp = &r.page;
+            pml = r.masked_len;
+            ppk = &r.pending_kind;
+            ppa = &r.pending_account;
+            psg = r.stored_github;
+            psf = r.stored_gif;
+            pst = r.streamer;
+            pes = r.eligible_save;
+        }
+    })
+    .runs(48)
+    .slow_case_ms(Some(10_000))
+    .total_generation_timeout_ms(Some(120_000))
+    .check();
+}
