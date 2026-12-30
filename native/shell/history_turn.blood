@@ -42,18 +42,8 @@ priv fn history_mark_captured(mut s: Panel) {
         return
     }
     for i in 0..s.frames.len() {
-        let taken: Option<HistoryView> = std.mem.replace(mut s.frames[i].history_view, .None)
-        match move taken {
-            .Some(view) => {
-                view.snapshot_state = match view.snapshot_state {
-                    .Idle => .Due
-                    .Due => .Due
-                    .Waiting => .WaitingDirty
-                    .WaitingDirty => .WaitingDirty
-                }
-                s.frames[i].history_view = .Some(move view)
-            }
-            .None => {}
+        if s.frames[i].history_view.is_some() {
+            history_mark_frame_dirty(mut s, i)
         }
     }
 }
@@ -175,5 +165,209 @@ pub fn history_dispatch(mut s: Panel, sink: std.sync.Sink<WorkerRequest>, a: sig
             false
         }
         other => history_send(mut s, sink, installed.clone(), frame, move other)
+    }
+}
+
+priv fn history_unavailable() -> sigil_core.launcher.Effect {
+    .Hud("Clipboard history is unavailable")
+}
+
+priv fn history_top_exact(s: Panel, host: sigil_core.launcher.Host, frame: u64) -> Option<u64> {
+    let .Some(idx) = history_top(s) else { return .None }
+    if s.frames[idx].id == frame && s.frames[idx].host == host {
+        return .Some(idx)
+    }
+    .None
+}
+
+priv fn history_mark_frame_dirty(mut s: Panel, idx: u64) {
+    let next: HistorySnapshotState = match history_snapshot_state(s, idx) {
+        .Idle => .Due
+        .Due => .Due
+        .Waiting => .WaitingDirty
+        .WaitingDirty => .WaitingDirty
+    }
+    history_set_snapshot_state(mut s, idx, next)
+}
+
+priv fn history_frame_exists(s: Panel, host: sigil_core.launcher.Host, frame: u64) -> bool {
+    for i in 0..s.frames.len() {
+        if s.frames[i].id == frame && s.frames[i].host == host && s.frames[i].history_view.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn history_apply_rows_result(mut s: Panel, host: sigil_core.launcher.Host, frame: u64, move rows: Vec<sigil_clipboard.HistoryRow>, now: i64) -> Option<sigil_core.launcher.Effect> {
+    match history_top_exact(s, host, frame) {
+        .Some(_) => {
+            let _applied: bool = apply_history_rows(mut s, host, frame, move rows, now)
+            .None
+        }
+        .None => {
+            for i in 0..s.frames.len() {
+                if s.frames[i].id == frame && s.frames[i].host == host && s.frames[i].history_view.is_some() {
+                    history_mark_frame_dirty(mut s, i)
+                }
+            }
+            wipe_history_result(.Rows(rows))
+            .None
+        }
+    }
+}
+
+priv fn history_finish_clip(mut s: Panel, host: sigil_core.launcher.Host, frame: u64, generation: u64, move result: HistoryResult, paste: bool) -> Option<sigil_core.launcher.Effect> {
+    let top_ok: bool = false
+    if s.launcher.visible() {
+        match panel_top(s) {
+            .Some(i) => {
+                top_ok = s.frames[i].id == frame && s.frames[i].host == host
+            }
+            .None => {}
+        }
+    }
+    let clip: sigil_core.launcher.Clip = match move result {
+        .Copy(c) => {
+            if paste {
+                wipe_clip(move c)
+                return .None
+            }
+            c
+        }
+        .Paste(c) => {
+            if !paste {
+                wipe_clip(move c)
+                return .None
+            }
+            c
+        }
+        .Failed(_) => {
+            if top_ok {
+                return .Some(history_unavailable())
+            }
+            return .None
+        }
+        other => {
+            wipe_history_result(move other)
+            return .None
+        }
+    }
+    let effect: sigil_core.launcher.Effect = if paste { .Paste(clip) } else { .Copy(clip) }
+    if top_ok && accepts_deferred(s, generation, frame, effect) {
+        return .Some(move effect)
+    }
+    match move effect {
+        .Copy(c) => wipe_clip(move c)
+        .Paste(c) => wipe_clip(move c)
+        _ => {}
+    }
+    .None
+}
+
+priv fn history_finish_rows(mut s: Panel, host: sigil_core.launcher.Host, frame: u64, move result: HistoryResult, now: i64) -> Option<sigil_core.launcher.Effect> {
+    match move result {
+        .Rows(rows) => history_apply_rows_result(mut s, host, frame, move rows, now),
+        .Failed(_) => if history_frame_exists(s, host, frame) { .Some(history_unavailable()) } else { .None },
+        other => {
+            wipe_history_result(move other)
+            .None
+        }
+    }
+}
+
+/// Single completion entry for one HistoryDone reply. The caller
+/// accounts reply_received once and executes any returned effect
+/// itself; finish touches no runner state. Requires the bound
+/// installed host (history_pending settled, history_host exact);
+/// stale completions are wiped and dropped. Snapshot completion
+/// is recorded only for an actual Snapshot (before rows apply);
+/// Rows apply through the one common path at the exact top.
+pub fn history_finish(mut s: Panel, sink: std.sync.Sink<MessageJob>, configured_path: Option<str>, host: sigil_core.launcher.Host, frame: u64, generation: u64, move action: HistoryAction, move result: HistoryResult, now: i64) -> Option<sigil_core.launcher.Effect> {
+    let bound: bool = s.history_pending == 0u64 && s.history_host == .Some(host.clone())
+    if !bound {
+        wipe_history_result(move result)
+        return .None
+    }
+    match move action {
+        .Snapshot => {
+            let matched: bool = history_snapshot_finished(mut s, host, frame)
+            match move result {
+                .Rows(rows) => history_apply_rows_result(mut s, host, frame, move rows, now),
+                .Failed(_) => if matched { .Some(history_unavailable()) } else { .None },
+                other => {
+                    wipe_history_result(move other)
+                    .None
+                }
+            }
+        }
+        .Toggle => {
+            if frame != 0u64 {
+                wipe_history_result(move result)
+                return .None
+            }
+            match move result {
+                .Toggled(on) => {
+                    enroll_refresh(mut s)
+                    .Some(.Hud(if on { "Clipboard Incognito on" } else { "Clipboard Incognito off" }))
+                }
+                .Failed(_) => {
+                    enroll_refresh(mut s)
+                    .Some(.Hud("Clipboard Incognito setting not saved"))
+                }
+                other => {
+                    wipe_history_result(move other)
+                    .None
+                }
+            }
+        }
+        .Detail(ref) => {
+            match move result {
+                .Detail { reference, detail } => {
+                    if history_ref_eq(reference, ref) {
+                        let _installed: bool = apply_history_detail(mut s, host, frame, ref, move detail)
+                    } else {
+                        wipe_history_result(.Detail { reference: reference, detail: detail })
+                    }
+                    .None
+                }
+                .Failed(_) => if history_top_exact(s, host, frame).is_some() { .Some(history_unavailable()) } else { .None },
+                other => {
+                    wipe_history_result(move other)
+                    .None
+                }
+            }
+        }
+        .Copy(_) => history_finish_clip(mut s, host, frame, generation, move result, false),
+        .Paste(_) => history_finish_clip(mut s, host, frame, generation, move result, true),
+        .Delete(_) => history_finish_rows(mut s, host, frame, move result, now),
+        .Clear => history_finish_rows(mut s, host, frame, move result, now),
+        .Message(_) => {
+            let text: Option<str> = match move result {
+                .Message(t) => .Some(t),
+                .Failed(_) => .None,
+                other => {
+                    wipe_history_result(move other)
+                    return .None
+                }
+            }
+            let top_ok: bool = match panel_top(s) {
+                .Some(i) => s.frames[i].id == frame && s.frames[i].host == host
+                .None => false
+            }
+            match top_ok {
+                true => {
+                    let _applied: bool = s.apply_message_history(sink, move text, configured_path.clone())
+                    .None
+                }
+                false => {
+                    match move text {
+                        .Some(t) => qo_wipe_text(.Some(t))
+                        .None => {}
+                    }
+                    .None
+                }
+            }
+        }
     }
 }
