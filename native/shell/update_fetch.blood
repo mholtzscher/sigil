@@ -1,0 +1,100 @@
+namespace sigil
+
+// Update check worker mirroring Rune shell/src/update/app.rs
+// check(): one sequential job at a time over the jobs channel,
+// exactly one Done per admitted job, and a Downloading progress
+// event only just before an eligible artifact download. The
+// loop exits when the jobs channel closes. It holds no app
+// state: eligibility is the receipt-backed self-update root,
+// pending precedence comes from the job, and staging is the
+// compiled stage layer. No restart code lives here.
+
+priv const UPDATE_STABLE_URL: str = "https://github.com/mholtzscher/sigil/releases/latest/download/stable.json"
+priv const UPDATE_DEV_URL: str = "https://github.com/mholtzscher/sigil/releases/download/dev/dev.json"
+
+priv fn update_current_target() -> Option<str> {
+    if std.os.macos() {
+        .Some("macos-arm64")
+    } else if std.os.linux() {
+        .Some("linux-x64")
+    } else {
+        .None
+    }
+}
+
+priv fn update_fetch_error(e: sigil_https.Error, artifact: bool) -> str {
+    match e {
+        .InvalidRequest => "Couldn't reach GitHub: invalid request"
+        .InvalidAuth => "Couldn't reach GitHub: authentication failed"
+        .Transport { status, .. } => {
+            if status == 0u32 {
+                "Couldn't reach GitHub: transport failed"
+            } else if artifact {
+                "GitHub returned an unexpected response to the download"
+            } else {
+                "GitHub returned an unexpected response to the update check"
+            }
+        }
+        .Oversize { .. } => "Couldn't reach GitHub: response too large"
+    }
+}
+
+priv fn update_fetch_run(id: u64, channel: str, etag: Option<str>, pending: Option<str>, events: std.sync.Sink<UpdateEvent>) -> Result<UpdateOutcome, str> needs { sigil_https.UpdateTransport, sigil_host.DigestNative, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let url: str = if channel == "dev" { UPDATE_DEV_URL } else { UPDATE_STABLE_URL }
+    let resp: sigil_https.FeedResponse = match sigil_https.update_feed(url, etag, BUILD_VERSION) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(update_fetch_error(e, false)),
+    }
+    match move resp {
+        .Missing => .Ok(.Current(.None)),
+        .NotModified => .Ok(.Unchanged),
+        .Body { body, etag: tag } => {
+            let key: str = match update_current_target() {
+                .Some(k) => k,
+                .None => return .Err("This platform does not support updates"),
+            }
+            let rel: UpdateRelease = match try select_update(body.view_of(), channel, BUILD_VERSION, key) {
+                .Ok(.Some(r)) => r,
+                .Ok(.None) => return .Ok(.Current(tag)),
+                .Err(_) => return .Err("invalid Sigil feed"),
+            }
+            if self_update_root().is_none() {
+                return .Ok(.New(.Available { version: rel.version.clone(), notes_url: rel.notes_url.clone(), published_at: rel.published_at.clone() }))
+            }
+            let skip: bool = match pending {
+                .Some(p) => match try semver.Version.parse(p) {
+                    .Ok(pv) => match try semver.Version.parse(rel.version) {
+                        .Ok(rv) => !(semver.Version.cmp_precedence(rv, pv) == std.Ordering.Greater),
+                        .Err(_) => false,
+                    },
+                    .Err(_) => false,
+                },
+                .None => false,
+            }
+            if skip {
+                return .Ok(.Unchanged)
+            }
+            let _sent_progress: Result<(), std.sync.SendError<UpdateEvent>> = events.send(.Downloading { id: id, version: rel.version.clone() })
+            let artifact: Vec<u8> = match sigil_https.download_artifact(rel.target.url, rel.target.size, BUILD_VERSION) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(update_fetch_error(e, true)),
+            }
+            match stage_update(artifact.view_of(), key, rel) {
+                .Ok(staged) => .Ok(.New(.Staged { version: rel.version.clone(), staged: staged })),
+                .Err(e) => .Err(e),
+            }
+        }
+    }
+}
+
+priv fn update_fetch_loop(jobs: std.sync.Channel<UpdateCheck>, events: std.sync.Sink<UpdateEvent>) needs { sigil_https.UpdateTransport, sigil_host.DigestNative, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    loop {
+        let .Ok(job) = try jobs.recv() else { break }
+        let id: u64 = job.id
+        let result: Result<UpdateOutcome, str> = update_fetch_run(id, job.channel, job.etag, job.pending, events)
+        match events.send(.Done { id: id, result: result }) {
+            .Ok(_) => {}
+            .Err(_) => break
+        }
+    }
+}
