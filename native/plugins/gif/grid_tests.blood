@@ -1,0 +1,426 @@
+namespace sigil_gif
+
+// Grid and commands tests with synthetic GifItems only: every case
+// drives the pure state machine with a caller clock and answers its
+// issued GridRequests by hand. No network, disk, or decoding.
+
+priv fn test_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0u8; 16])
+}
+
+priv fn grid_gif(slug: str, title: str) -> GifItem {
+    GifItem { slug: slug.clone(), title: title.clone(), preview: "https://p/$slug", gif: "https://g/$slug" }
+}
+
+priv fn grid_one(slug: str) -> GifItem {
+    grid_gif(slug, "Title $slug")
+}
+
+priv fn pg(move items: Vec<GifItem>, has_next: bool) -> Page {
+    Page { items: items, has_next: has_next }
+}
+
+priv fn fetch_of(move action: GridAction) -> GridRequest {
+    match move action {
+        .Fetch(request) => request
+        _ => assert false
+    }
+}
+
+priv fn sections_of(g: Grid) -> Vec<sigil_core.launcher.Section> {
+    match move g.screen() {
+        .Grid { sections } => sections
+        _ => []
+    }
+}
+
+priv fn keys_of(section: sigil_core.launcher.Section) -> Vec<str> {
+    let keys: Vec<str> = []
+    for item in section.items {
+        keys.push(item.id.key.clone())
+    }
+    keys
+}
+
+priv fn titles_of(section: sigil_core.launcher.Section) -> Vec<str> {
+    let titles: Vec<str> = []
+    for item in section.items {
+        titles.push(item.title.clone())
+    }
+    titles
+}
+
+// An empty-query grid with page 1 already issued.
+priv fn trending_open() -> (Grid, GridRequest) {
+    let g = Grid.new("", true, 0u64, test_key())
+    let request = fetch_of(g.tick(0u64))
+    (g, request)
+}
+
+// A search grid with page 1 issued at its debounce deadline.
+priv fn search_open(query: str) -> (Grid, GridRequest) {
+    let g = Grid.new(query, true, 1000u64, test_key())
+    let request = fetch_of(g.tick(1300u64))
+    (g, request)
+}
+
+test "manifest suggest perform mirror the Rust gif plugin" {
+    let m: sigil_core.launcher.Manifest = manifest()
+    assert m.id == "gif"
+    assert m.name == "GIFs"
+    assert m.commands.len() == 1u64
+    assert m.commands[0u64].id == "search"
+    assert m.commands[0u64].title == "Search GIFs"
+    assert m.commands[0u64].keywords.is_empty()
+    assert m.commands[0u64].icon == .Symbol("gif")
+    assert m.commands[0u64].default_hotkey == .None
+    let items: Vec<sigil_core.launcher.Item> = suggest(sigil_core.launcher.Query.new("GIF cats and dogs"))
+    assert items.len() == 1u64
+    assert items[0u64].id == sigil_core.launcher.ItemRef.new("gif", "suggest")
+    assert items[0u64].title == "Search GIFs for “cats and dogs”"
+    assert items[0u64].icon == .Symbol("gif")
+    assert items[0u64].actions.primary().run == .Plugin("cats and dogs")
+    match perform("cats") {
+        .Push(route) => {
+            assert route.plugin == "gif"
+            assert route.command == "search"
+            assert route.query == .Some("cats")
+            assert route.payload == .None
+        }
+        .Done(_) => assert false
+    }
+    assert suggest(sigil_core.launcher.Query.new("gif")).is_empty()
+    assert suggest(sigil_core.launcher.Query.new("gif   ")).is_empty()
+    assert suggest(sigil_core.launcher.Query.new("gifs cats")).is_empty()
+    assert suggest(sigil_core.launcher.Query.new("cats")).is_empty()
+}
+
+test "empty query issues trending at once and shows Recent then Trending with credit" {
+    let (g, request) = trending_open()
+    assert request == GridRequest { generation: 1u64, query: "", page: 1u64 }
+    assert g.status() == .Loading
+    assert g.apply_page(request, pg([grid_one("same"), grid_one("trend")], false), [grid_gif("same", "Recent title"), grid_one("old")])
+    assert g.status() == .Ready
+    let sections = sections_of(g)
+    assert sections.len() == 2u64
+    assert sections[0u64].title == .Some("Recent")
+    assert sections[1u64].title == .Some("Trending")
+    assert keys_of(sections[0u64].clone()) == ["Recent/same", "Recent/old"]
+    assert keys_of(sections[1u64].clone()) == ["Trending/same", "Trending/trend"]
+    assert sections[1u64].items[0u64].subtitle == .Some("Powered by KLIPY")
+    assert sections[0u64].items[1u64].subtitle == .Some(CREDIT.clone())
+}
+
+test "search debounces 300 ms from the caller clock and shows one Results section" {
+    let g = Grid.new("  cats  ", true, 1000u64, test_key())
+    assert g.query() == "cats"
+    assert g.tick(1299u64) == .Idle
+    assert g.status() == .Loading
+    let request = fetch_of(g.tick(1300u64))
+    assert g.tick(1300u64) == .Idle
+    assert g.apply_page(request, pg([grid_one("cat")], false), [grid_one("ignored")])
+    let sections = sections_of(g)
+    assert sections.len() == 1u64
+    assert sections[0u64].title == .Some("Results")
+    assert keys_of(sections[0u64].clone()) == ["Results/cat"]
+}
+
+test "stale page and error from a switched query are dropped" {
+    let (g, cats) = search_open("cats")
+    g.set_query("dogs", 2000u64)
+    assert g.query() == "dogs"
+    assert g.status() == .Loading
+    let dogs = fetch_of(g.tick(2300u64))
+    assert g.apply_page(cats.clone(), pg([grid_one("cat")], false), []) == false
+    assert g.apply_error(cats, "Klipy request failed (429)") == false
+    assert g.status() == .Loading
+    assert sections_of(g)[0u64].items.is_empty()
+    assert g.apply_page(dogs, pg([grid_one("dog")], false), [])
+    assert titles_of(sections_of(g)[0u64].clone()) == ["Title dog"]
+}
+
+test "query switch back collides in text but not generation" {
+    let (g, first) = search_open("cats")
+    g.set_query("dogs", 2000u64)
+    let dogs = fetch_of(g.tick(2300u64))
+    g.set_query("cats", 3000u64)
+    let second = fetch_of(g.tick(3300u64))
+    assert first.query == second.query
+    assert first.generation != second.generation
+    assert g.apply_page(dogs, pg([grid_one("dog")], false), []) == false
+    assert g.apply_page(first, pg([grid_one("stale")], false), []) == false
+    assert g.apply_page(second, pg([grid_one("fresh")], false), [])
+    assert g.apply_page(second, pg([grid_one("twice")], false), []) == false
+    assert titles_of(sections_of(g)[0u64].clone()) == ["Title fresh"]
+}
+
+test "same trimmed query keeps the pending request alive" {
+    let (g, request) = search_open("cats")
+    g.set_query("  cats\t", 5000u64)
+    assert g.generation() == 1u64
+    assert g.apply_page(request, pg([grid_one("cat")], false), [])
+}
+
+test "clearing the query fetches trending on the next tick without debounce" {
+    let (g, _) = search_open("cats")
+    g.set_query("", 9000u64)
+    let request = fetch_of(g.tick(9000u64))
+    assert request.query == ""
+    assert request.page == 1u64
+}
+
+test "pagination dedupes by slug within and across pages" {
+    let (g, request) = trending_open()
+    assert g.apply_page(request, pg([grid_one("a"), grid_one("a"), grid_one("b")], true), [])
+    assert g.next_page() == .Some(2u64)
+    let second = fetch_of(g.selected("Trending/b", 100u64))
+    assert second.page == 2u64
+    assert g.apply_page(second, pg([grid_one("b"), grid_one("c")], false), [grid_one("late-recent")])
+    assert g.next_page() == .None
+    let sections = sections_of(g)
+    assert sections.len() == 1u64
+    assert keys_of(sections[0u64].clone()) == ["Trending/a", "Trending/b", "Trending/c"]
+    assert g.selected("Trending/c", 200u64) == .Idle
+}
+
+test "last row triggers the next page, earlier rows and Recent rows do not" {
+    let (g, request) = trending_open()
+    let items: Vec<GifItem> = [grid_one("i0"), grid_one("i1"), grid_one("i2"), grid_one("i3"), grid_one("i4")]
+    assert g.apply_page(request, pg(items, true), [grid_one("r0")])
+    assert g.selected("Recent/r0", 100u64) == .Idle
+    assert g.selected("Trending/i0", 100u64) == .Idle
+    assert g.selected("Trending/i3", 100u64) == .Idle
+    let next = fetch_of(g.selected("Trending/i4", 100u64))
+    assert next.page == 2u64
+    assert g.selected("Trending/i4", 100u64) == .Idle
+}
+
+test "four no-growth fetches exhaust the skip chain into Load More" {
+    let (g, request) = trending_open()
+    assert g.apply_page(request, pg([grid_one("a")], true), [grid_one("r")])
+    let second = fetch_of(g.selected("Trending/a", 100u64))
+    assert second.page == 2u64
+    assert g.apply_page(second, pg([grid_one("a")], true), [])
+    assert g.show_more() == false
+    assert fetch_of(g.tick(0u64)).page == 3u64
+    let .Some(third) = g.pending_request() else { assert false }
+    assert g.apply_page(third, pg([grid_one("a")], true), [])
+    assert fetch_of(g.tick(0u64)).page == 4u64
+    let .Some(fourth) = g.pending_request() else { assert false }
+    assert g.apply_page(fourth, pg([grid_one("a")], true), [])
+    assert fetch_of(g.tick(0u64)).page == 5u64
+    let .Some(fifth) = g.pending_request() else { assert false }
+    assert g.apply_page(fifth, pg([grid_one("a")], true), [])
+    assert g.show_more()
+    assert g.next_page() == .Some(6u64)
+    assert g.tick(0u64) == .Idle
+    assert g.pending_request().is_none()
+    let sections = sections_of(g)
+    assert sections.len() == 2u64
+    assert titles_of(sections[1u64].clone()) == ["Title a", "Load More"]
+    assert sections[1u64].items[1u64].id == sigil_core.launcher.ItemRef.new("gif", "more")
+    assert sections[1u64].items[1u64].actions.primary().run == .Plugin("more")
+    assert g.activate("more", 200u64) == .Fetch(GridRequest { generation: 1u64, query: "", page: 6u64 })
+    assert g.show_more() == false
+    let .Some(sixth) = g.pending_request() else { assert false }
+    assert g.apply_page(sixth, pg([grid_one("a")], true), [])
+    assert fetch_of(g.tick(0u64)).page == 7u64
+}
+
+test "growth mid-skip ends the chain with no Load More" {
+    let (g, request) = trending_open()
+    assert g.apply_page(request, pg([grid_one("a")], true), [])
+    let second = fetch_of(g.selected("Trending/a", 100u64))
+    assert g.apply_page(second, pg([grid_one("a")], true), [])
+    let third = fetch_of(g.tick(0u64))
+    assert third.page == 3u64
+    assert g.apply_page(second, pg([grid_one("late")], false), []) == false
+    assert g.apply_page(third, pg([grid_one("b")], true), [])
+    assert g.show_more() == false
+    assert g.next_page() == .Some(4u64)
+    assert g.pending_request().is_none()
+    assert titles_of(sections_of(g)[0u64].clone()) == ["Title a", "Title b"]
+}
+
+test "error mid-skip keeps Recent and rows and retries the exact page" {
+    let (g, request) = trending_open()
+    assert g.apply_page(request, pg([grid_one("a")], true), [grid_one("r")])
+    let second = fetch_of(g.selected("Trending/a", 100u64))
+    assert g.apply_page(second, pg([grid_one("a")], true), [])
+    let third = fetch_of(g.tick(0u64))
+    assert g.apply_error(third, "Klipy request failed")
+    assert g.next_page() == .Some(3u64)
+    assert g.show_more()
+    assert g.status() == .Ready
+    let sections = sections_of(g)
+    assert sections.len() == 2u64
+    assert titles_of(sections[0u64].clone()) == ["Title r"]
+    assert titles_of(sections[1u64].clone()) == ["Title a", "Load More"]
+    let retry = fetch_of(g.activate("more", 100u64))
+    assert retry.page == 3u64
+    assert g.apply_page(retry, pg([grid_one("b")], false), [])
+    let after = sections_of(g)
+    assert titles_of(after[0u64].clone()) == ["Title r"]
+    assert titles_of(after[1u64].clone()) == ["Title a", "Title b"]
+}
+
+test "stale replies are dropped while a skip is pending" {
+    let (g, request) = trending_open()
+    assert g.apply_page(request, pg([grid_one("a")], true), [])
+    let second = fetch_of(g.selected("Trending/a", 100u64))
+    assert g.apply_page(second, pg([grid_one("a")], true), [])
+    let third = fetch_of(g.tick(0u64))
+    g.set_query("dogs", 5000u64)
+    let dogs = fetch_of(g.tick(5300u64))
+    assert g.apply_page(third, pg([grid_one("stale")], false), []) == false
+    assert g.apply_error(third, "Klipy request failed") == false
+    assert g.apply_page(second, pg([grid_one("stale2")], false), []) == false
+    assert g.status() == .Loading
+    assert g.apply_page(dogs, pg([grid_one("dog")], false), [])
+    assert titles_of(sections_of(g)[0u64].clone()) == ["Title dog"]
+}
+
+test "first-page Recent survives an immediate skip" {
+    let (g, request) = trending_open()
+    assert g.apply_page(request, pg([], true), [grid_one("r")])
+    let second = fetch_of(g.tick(0u64))
+    assert second.page == 2u64
+    let sections = sections_of(g)
+    assert sections.len() == 2u64
+    assert titles_of(sections[0u64].clone()) == ["Title r"]
+    assert sections[1u64].items.is_empty()
+    assert g.apply_page(second, pg([grid_one("a")], false), [])
+    let after = sections_of(g)
+    assert titles_of(after[0u64].clone()) == ["Title r"]
+    assert titles_of(after[1u64].clone()) == ["Title a"]
+}
+
+test "a duplicate page at PAGE_MAX does not wrap or schedule a skip" {
+    let (g, request) = trending_open()
+    assert g.apply_page(request, pg([grid_one("a")], true), [])
+    g.next_page = .Some(4294967295u64)
+    let last = fetch_of(g.selected("Trending/a", 100u64))
+    assert last.page == 4294967295u64
+    assert g.apply_page(last, pg([grid_one("a")], true), [])
+    assert g.next_page() == .None
+    assert g.show_more() == false
+    assert g.pending_request().is_none()
+    assert g.tick(0u64) == .Idle
+}
+test "missing key shows the credited config action and never fetches" {
+    let g = Grid.new("cats", false, 0u64, test_key())
+    assert g.status() == .MissingKey
+    assert g.tick(10000u64) == .Idle
+    g.set_query("dogs", 10000u64)
+    assert g.query() == "cats"
+    let sections = sections_of(g)
+    assert sections.len() == 1u64
+    assert sections[0u64].title == .Some("Powered by KLIPY")
+    let item = sections[0u64].items[0u64].clone()
+    assert item.title == "Add a Klipy API key"
+    assert item.icon == .Symbol("key")
+    assert item.actions.primary().title == "Copy Configuration"
+    assert item.actions.primary().run == .Effect(.Copy(sigil_core.launcher.Clip.text("[plugins.gif]\napi_key = \"…\"")))
+    assert g.activate("url:x", 0u64) == .Idle
+    assert g.activate("retry", 0u64) == .Idle
+    assert g.detail("message").is_none()
+}
+
+test "first page error shows credited Retry and retry issues a fresh generation" {
+    let (g, request) = trending_open()
+    assert g.apply_error(request.clone(), "Klipy request failed (429)")
+    assert g.status() == .Failed("Klipy request failed (429)")
+    let sections = sections_of(g)
+    assert sections[0u64].title == .Some("Powered by KLIPY")
+    let item = sections[0u64].items[0u64].clone()
+    assert item.title == "Klipy request failed (429)"
+    assert item.icon == .Symbol("warning")
+    assert item.actions.primary().title == "Retry"
+    assert item.actions.primary().run == .Plugin("retry")
+    let fresh = fetch_of(g.activate("retry", 5000u64))
+    assert fresh.generation == 2u64
+    assert fresh.page == 1u64
+    assert g.apply_page(request, pg([grid_one("stale")], false), []) == false
+    assert g.apply_page(fresh, pg([grid_one("ok")], false), [])
+    assert g.status() == .Ready
+}
+
+test "later page error keeps rows, restores the page, and offers Load More" {
+    let (g, request) = trending_open()
+    assert g.apply_page(request, pg([grid_one("a"), grid_one("b")], true), [grid_one("r")])
+    let second = fetch_of(g.selected("Trending/b", 100u64))
+    assert g.apply_error(second, "Klipy request failed")
+    assert g.status() == .Ready
+    assert g.next_page() == .Some(2u64)
+    assert g.show_more()
+    let sections = sections_of(g)
+    assert sections.len() == 2u64
+    assert titles_of(sections[1u64].clone()) == ["Title a", "Title b", "Load More"]
+    let again = fetch_of(g.activate("more", 200u64))
+    assert again.page == 2u64
+}
+
+test "row actions carry distinct paste copy and url intents with shortcuts" {
+    let (g, request) = search_open("cats")
+    assert g.apply_page(request, pg([grid_one("cat")], false), [])
+    let item = sections_of(g)[0u64].items[0u64].clone()
+    assert item.actions.len() == 3u64
+    assert item.actions.primary().title == "Paste GIF"
+    assert item.actions.primary().run == .Plugin("paste:cat")
+    assert item.actions.primary().shortcut == .None
+    let .Some(copy) = item.actions.at(1u64) else { assert false }
+    assert copy.title == "Copy GIF"
+    assert copy.run == .Plugin("copy:cat")
+    assert copy.shortcut == .Some("cmd+enter")
+    let .Some(url) = item.actions.at(2u64) else { assert false }
+    assert url.title == "Copy URL"
+    assert url.run == .Plugin("url:cat")
+    assert url.shortcut == .Some("cmd+shift+c")
+    assert g.activate("paste:cat", 0u64) == .Paste { slug: "cat" }
+    assert g.activate("copy:cat", 0u64) == .Copy { slug: "cat" }
+    assert g.activate("url:cat", 0u64) == .CopyUrl { slug: "cat" }
+    assert g.activate("paste:missing", 0u64) == .Idle
+    assert g.activate("open:cat", 0u64) == .Idle
+    assert g.activate("paste", 0u64) == .Idle
+    assert g.activate("retry", 0u64) == .Idle
+    assert g.activate("more", 0u64) == .Idle
+}
+
+test "detail reads the same entry as the screen, section key included" {
+    let (g, request) = trending_open()
+    assert g.apply_page(request, pg([grid_gif("same", "Trending title")], false), [grid_gif("same", "Recent title")])
+    let .Some(recent) = g.detail("Recent/same") else { assert false }
+    assert recent.markdown == "Recent title"
+    assert recent.image == .None
+    assert recent.metadata == [sigil_core.launcher.Metadata.new("Source", "Powered by KLIPY")]
+    let .Some(trending) = g.detail("Trending/same") else { assert false }
+    assert trending.markdown == "Trending title"
+    assert g.detail("Trending/missing").is_none()
+    assert g.detail("same").is_none()
+}
+
+test "empty pages still show their credited section and nothing else" {
+    let (g, request) = trending_open()
+    assert g.apply_page(request, pg([], false), [])
+    let sections = sections_of(g)
+    assert sections.len() == 1u64
+    assert sections[0u64].title == .Some("Trending")
+    assert sections[0u64].items.is_empty()
+    assert g.show_more() == false
+    let (s, sreq) = search_open("zzzz")
+    assert s.apply_page(sreq, pg([], false), [])
+    let found = sections_of(s)
+    assert found.len() == 1u64
+    assert found[0u64].title == .Some("Results")
+    assert found[0u64].items.is_empty()
+}
+
+test "search retry waits out the debounce again" {
+    let (g, request) = search_open("cats")
+    assert g.apply_error(request, "Klipy request failed")
+    assert g.activate("retry", 5000u64) == .Idle
+    assert g.tick(5299u64) == .Idle
+    let fresh = fetch_of(g.tick(5300u64))
+    assert fresh.generation == 2u64
+    assert fresh.query == "cats"
+}
