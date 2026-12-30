@@ -1,0 +1,84 @@
+namespace sigil
+
+// Confirmed process actions behind one fakeable service, mirroring
+// Confirm::submit and Row::signal in plugins/processes/src/view.rs
+// and scan.rs. No worker, dispatch, timer, or poll loop here: the
+// caller owns any delayed-feedback timer and calls
+// process_feedback when it fires.
+
+priv service ProcessAccess {
+    fn read_rows() -> Result<Vec<sigil_processes.Row>, str>;
+    fn current(pid: u32) -> sigil_processes.LiveCheck;
+    fn own_pid() -> u32;
+    fn send(pid: u32, signal: sigil_processes.Signal) -> Result<(), sigil_processes.TargetError>;
+}
+
+// The real OS layer. Tests never provide it: they substitute a
+// synthetic fake recording every request. read_rows is the accepted
+// scan, with Linux ports filled in and rows ordered; current is the
+// accepted live_check probe; own_pid and send wrap std.sys.Process.
+priv layer ProcessAccess.Live: ProcessAccess needs { sigil_processes.Probe, std.sys.Process, std.sys.Fs } {
+    fn read_rows() -> Result<Vec<sigil_processes.Row>, str> {
+        match sigil_processes.scan() {
+            .Err(e) => .Err(e)
+            .Ok(rows) => {
+                let kept: Vec<sigil_processes.Row> = rows
+                linux_process_ports(mut kept)
+                sigil_processes.order_rows(mut kept)
+                .Ok(kept)
+            }
+        }
+    }
+    fn current(pid: u32) -> sigil_processes.LiveCheck {
+        sigil_processes.live_check(pid)
+    }
+    fn own_pid() -> u32 {
+        std.sys.Process.pid()
+    }
+    fn send(pid: u32, signal: sigil_processes.Signal) -> Result<(), sigil_processes.TargetError> {
+        if pid == 0u32 || pid > 2147483647u32 || pid == std.sys.Process.pid() {
+            return .Err(.InvalidTarget)
+        }
+        let sig: i32 = match signal {
+            .Terminate => std.os.SIGTERM
+            .ForceKill => std.sys.SIGKILL
+        }
+        match try std.sys.Process.kill(pid.to_u64(), sig) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(if e.code == std.os.EPERM {
+                .Denied
+            } else if e.code == std.os.ESRCH {
+                .Missing
+            } else {
+                .Failed(e.message())
+            })
+        }
+    }
+}
+
+// Refuse a zero, out-of-i32-range, or self target before any target
+// lookup (own_pid only recognises self; it never looks the target
+// up). Then verify the exact live identity and, on success, invoke
+// the single signal directly: no other service work in between.
+priv fn signal_confirmed(c: sigil_processes.Confirm) -> Result<(), str> needs { ProcessAccess } {
+    if c.pid == 0u32 || c.pid > 2147483647u32 {
+        return .Err(sigil_processes.TargetError.InvalidTarget.message(c))
+    }
+    let self_pid: u32 = ProcessAccess.own_pid()
+    if c.pid == self_pid {
+        return .Err(sigil_processes.TargetError.InvalidTarget.message(c))
+    }
+    match sigil_processes.check_live(c, self_pid, ProcessAccess.current(c.pid)) {
+        .Err(e) => .Err(e.message(c))
+        .Ok(_) => match ProcessAccess.send(c.pid, c.signal) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(e.message(c))
+        }
+    }
+}
+
+// Recheck via the service for the caller's delayed feedback: the
+// accepted wording follows the live identity seen only now.
+priv fn process_feedback(c: sigil_processes.Confirm) -> str needs { ProcessAccess } {
+    sigil_processes.delayed_feedback(c, ProcessAccess.current(c.pid))
+}
