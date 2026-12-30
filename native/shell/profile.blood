@@ -19,6 +19,12 @@ namespace sigil
 // instead of falling back); empty or relative overrides fall back to
 // the default under HOME. macOS layout is unchanged. Inspection
 // never creates anything.
+//
+// Release builds (compile-time RELEASE_BUILD only, never a
+// runtime env switch) may instead use any absolute clean HOME
+// and absolute XDG data/config/cache bases outside HOME; walks
+// then anchor at each distinct configured base. The strict
+// marker gate above stays for synthetic builds and the driver.
 
 priv const PROFILE_DIR_MODE: u32 = 448u32
 priv const PROFILE_PARENT_MODE: u32 = 493u32
@@ -61,38 +67,86 @@ priv fn within_dir(base: str, path: str) -> bool {
     clean.starts_with(prefix)
 }
 
+// The driver requires a marker even if compiled in a release tree.
 priv fn profile_home() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let raw: str = match std.sys.Env.var("HOME") {
-        .Some(h) => h
-        .None => return .None
-    }
-    let home: str = match clean_abs(raw) {
-        .Some(h) => h
-        .None => return .None
-    }
+    let .Some(raw) = std.sys.Env.var("HOME") else { return .None }
+    let .Some(home) = clean_abs(raw) else { return .None }
     let marked: bool = try { std.sys.Fs.exists(std.path.join(home, ".sigil-fixture"))? } catch { std.sys.IoError { .. } => false }
     if marked { .Some(home) } else { .None }
 }
 
-priv fn xdg_base(home: str, var_name: str, fallback: str) -> Option<str> needs { std.sys.Env } {
-    match std.sys.Env.var(var_name) {
-        .Some(v) => {
-            if v.is_empty() || !v.starts_with("/") {
-                return .Some(fallback.clone())
-            }
-            match clean_abs(v) {
-                .Some(c) => {
-                    if within_dir(home, c) {
-                        .Some(c)
-                    } else {
-                        .None
-                    }
-                }
-                .None => .Some(fallback.clone())
-            }
-        }
-        .None => .Some(fallback.clone())
+/// Only an isolated release build can open an unmarked home.
+pub fn session_home() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if !RELEASE_BUILD {
+        return profile_home()
     }
+    let .Some(raw) = std.sys.Env.var("HOME") else { return .None }
+    clean_abs(raw)
+}
+
+// An absolute XDG override is honored inside the gated home in
+// synthetic builds. Release builds may anchor at the configured
+// base itself, wherever it lives (each of data/config/cache keeps
+// its own base); chain and escape walks then anchor there instead
+// of HOME. Empty or relative values still fall back under HOME.
+priv fn xdg_base(home: str, var_name: str, fallback: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(var_name) else { return .Some(fallback.clone()) }
+    if v.is_empty() || !v.starts_with("/") {
+        return .Some(fallback.clone())
+    }
+    let .Some(c) = clean_abs(v) else { return .Some(fallback.clone()) }
+    if RELEASE_BUILD {
+        if c == "/" {
+            .None
+        } else {
+            .Some(c)
+        }
+    } else if within_dir(home, c) {
+        .Some(c)
+    } else {
+        .None
+    }
+}
+
+// The anchor a chain walk starts from: the gated home, or the
+// distinct configured base itself when a release build honors an
+// XDG root outside home. Ancestors at/above the anchor are never
+// inspected, exactly as home ancestors never were.
+priv fn profile_anchor(home: str, base: str) -> str {
+    if RELEASE_BUILD && !within_dir(home, base) {
+        base.clone()
+    } else {
+        home.clone()
+    }
+}
+
+priv fn profile_env_base(var_name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(var_name) else { return .None }
+    if v.is_empty() || !v.starts_with("/") {
+        return .None
+    }
+    let .Some(c) = clean_abs(v) else { return .None }
+    if c == "/" {
+        .None
+    } else {
+        .Some(c)
+    }
+}
+
+// The known anchor for an outside-HOME release target: the actual
+// configured XDG base whose sigil subtree contains the target.
+// Arbitrary external paths have no anchor and are refused.
+priv fn profile_external_anchor(target: str) -> Option<str> needs { std.sys.Env } {
+    if !RELEASE_BUILD {
+        return .None
+    }
+    for var_name in ["XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"] {
+        let .Some(base) = profile_env_base(var_name) else { continue }
+        if within_dir(std.path.join(base, "sigil"), target) {
+            return .Some(base)
+        }
+    }
+    .None
 }
 
 // The components of target below home as prefixes, top-down.
@@ -149,34 +203,28 @@ priv fn chain_state(home: str, target: str) -> CacheState needs { std.sys.Fs } {
 }
 
 priv fn data_dir_for(home: str, linux: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let dir: str = if linux {
+    let (dir, anchor): (str, str) = if linux {
         let fallback: str = std.path.join(std.path.join(home, ".local"), "share")
-        let base: str = match xdg_base(home, "XDG_DATA_HOME", fallback) {
-            .Some(b) => b
-            .None => return .None
-        }
-        std.path.join(base, "sigil")
+        let .Some(base) = xdg_base(home, "XDG_DATA_HOME", fallback) else { return .None }
+        (std.path.join(base, "sigil"), profile_anchor(home, base))
     } else {
-        std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "sigil")
+        (std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "sigil"), home.clone())
     }
-    match chain_state(home, dir) {
+    match chain_state(anchor, dir) {
         .Blocked => .None
         _ => .Some(dir)
     }
 }
 
 priv fn cache_dir_for(home: str, linux: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let dir: str = if linux {
+    let (dir, anchor): (str, str) = if linux {
         let fallback: str = std.path.join(home, ".cache")
-        let base: str = match xdg_base(home, "XDG_CACHE_HOME", fallback) {
-            .Some(b) => b
-            .None => return .None
-        }
-        std.path.join(base, "sigil")
+        let .Some(base) = xdg_base(home, "XDG_CACHE_HOME", fallback) else { return .None }
+        (std.path.join(base, "sigil"), profile_anchor(home, base))
     } else {
-        std.path.join(std.path.join(std.path.join(home, "Library"), "Caches"), "sigil")
+        (std.path.join(std.path.join(std.path.join(home, "Library"), "Caches"), "sigil"), home.clone())
     }
-    match chain_state(home, dir) {
+    match chain_state(anchor, dir) {
         .Blocked => .None
         _ => .Some(dir)
     }
@@ -184,19 +232,13 @@ priv fn cache_dir_for(home: str, linux: bool) -> Option<str> needs { std.sys.Fs,
 
 /// The shell data dir inside the gated home.
 pub fn profile_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let home: str = match profile_home() {
-        .Some(h) => h
-        .None => return .None
-    }
+    let .Some(home) = session_home() else { return .None }
     data_dir_for(home, std.os.linux())
 }
 
 /// The shell cache dir inside the gated home.
 pub fn profile_cache_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let home: str = match profile_home() {
-        .Some(h) => h
-        .None => return .None
-    }
+    let .Some(home) = session_home() else { return .None }
     cache_dir_for(home, std.os.linux())
 }
 
@@ -213,17 +255,23 @@ pub enum CacheState {
 // cache path outside the marked home. A same-user writer swapping
 // a component after this check is outside the trust boundary;
 // callers serialize their own calls.
-priv fn cache_state_for(home: str, cache: str) -> CacheState needs { std.sys.Fs } {
-    chain_state(home, cache)
+priv fn cache_state_for(home: str, cache: str) -> CacheState needs { std.sys.Fs, std.sys.Env } {
+    if within_dir(home, cache) {
+        return chain_state(home, cache)
+    }
+    if !RELEASE_BUILD {
+        return .Blocked
+    }
+    match profile_external_anchor(cache) {
+        .Some(anchor) => chain_state(anchor, cache)
+        .None => .Blocked
+    }
 }
 
 /// State of the cache components under the marked home. Blocked
 /// when there is no marked home.
 pub fn cache_state(cache: str) -> CacheState needs { std.sys.Fs, std.sys.Env } {
-    let home: str = match profile_home() {
-        .Some(h) => h
-        .None => return .Blocked
-    }
+    let .Some(home) = session_home() else { return .Blocked }
     cache_state_for(home, cache)
 }
 
@@ -251,12 +299,19 @@ priv fn within_either(home: str, canonical: str) -> bool needs { std.sys.Fs } {
 // symlink to an existing target inside home is supported, a
 // dangling symlink is left for ConfigFile to refuse, and an escape
 // to an existing or missing outside target rejects.
-priv fn config_escapes(home: str, candidate: str) -> bool needs { std.sys.Fs } {
-    let parent: str = match try std.path.parent(candidate) {
-        .Ok(p) => p
-        .Err(_) => return false
+priv fn config_escapes(home: str, candidate: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(parent) = parent_of(candidate) else { return false }
+    let anchor: str = if within_dir(home, parent) {
+        home.clone()
+    } else if RELEASE_BUILD {
+        match profile_external_anchor(parent) {
+            .Some(a) => a
+            .None => return true
+        }
+    } else {
+        return true
     }
-    let prefixes: Vec<str> = match relative_prefixes(home, parent) {
+    let prefixes: Vec<str> = match relative_prefixes(anchor, parent) {
         .Some(p) => p
         .None => return true
     }
@@ -267,7 +322,7 @@ priv fn config_escapes(home: str, candidate: str) -> bool needs { std.sys.Fs } {
                 } else if st.kind is .Symlink {
                     match try std.sys.Fs.resolve(prefix) {
                         .Ok(resolved) => {
-                            if !within_either(home, resolved.clone()) {
+                            if !within_either(anchor, resolved.clone()) {
                                 return true
                             }
                             match try std.sys.Fs.lstat(resolved) {
@@ -293,10 +348,10 @@ priv fn config_escapes(home: str, candidate: str) -> bool needs { std.sys.Fs } {
         .Ok(st) => {
             if st.kind is .Symlink {
                 match try sigil_store.config_path(candidate) {
-                    .Ok(canonical) => !within_either(home, canonical),
+                    .Ok(canonical) => !within_either(anchor, canonical),
                     .Err(_) => {
                         match try std.sys.Fs.resolve(candidate) {
-                            .Ok(resolved) => !within_either(home, resolved),
+                            .Ok(resolved) => !within_either(anchor, resolved),
                             .Err(_) => false
                         }
                     }
@@ -312,10 +367,7 @@ priv fn config_escapes(home: str, candidate: str) -> bool needs { std.sys.Fs } {
 priv fn config_path_for(home: str, linux: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let candidate: str = if linux {
         let fallback: str = std.path.join(home, ".config")
-        let base: str = match xdg_base(home, "XDG_CONFIG_HOME", fallback) {
-            .Some(b) => b
-            .None => return .None
-        }
+        let .Some(base) = xdg_base(home, "XDG_CONFIG_HOME", fallback) else { return .None }
         std.path.join(std.path.join(base, "sigil"), "config.toml")
     } else {
         std.path.join(std.path.join(std.path.join(home, ".config"), "sigil"), "config.toml")
@@ -330,10 +382,7 @@ priv fn config_path_for(home: str, linux: bool) -> Option<str> needs { std.sys.F
 /// config.toml, with a valid absolute XDG_CONFIG_HOME inside the
 /// marked home overriding the base on Linux.
 pub fn profile_config_path() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let home: str = match profile_home() {
-        .Some(h) => h
-        .None => return .None
-    }
+    let .Some(home) = session_home() else { return .None }
     config_path_for(home, std.os.linux())
 }
 
@@ -360,8 +409,25 @@ priv fn tighten_dir(prefix: str) -> bool needs { std.sys.Fs } {
 // any component exists as a non-directory, including a symlink, or
 // when dir is not under home. Parents are created 0755 and never
 // chmodded.
-priv fn ensure_for(home: str, dir: str) -> bool needs { std.sys.Fs } {
-    let prefixes: Vec<str> = match relative_prefixes(home, dir) {
+// Release builds may ensure dirs under an external XDG sigil
+// subtree; the walk anchors at that configured base, so nested
+// plugin dirs are checked from the base and globals are never
+// created or chmodded above the final directory chain.
+priv fn ensure_for(home: str, dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if within_dir(home, dir) {
+        return ensure_for_anchor(home, dir)
+    }
+    if !RELEASE_BUILD {
+        return false
+    }
+    match profile_external_anchor(dir) {
+        .Some(a) => ensure_for_anchor(a, dir)
+        .None => false
+    }
+}
+
+priv fn ensure_for_anchor(anchor: str, dir: str) -> bool needs { std.sys.Fs } {
+    let prefixes: Vec<str> = match relative_prefixes(anchor, dir) {
         .Some(p) => p
         .None => return false
     }
@@ -408,10 +474,7 @@ priv fn ensure_for(home: str, dir: str) -> bool needs { std.sys.Fs } {
 /// with no marked home, the dir outside it, or any blocked
 /// component.
 pub fn ensure_profile_dir(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let home: str = match profile_home() {
-        .Some(h) => h
-        .None => return false
-    }
+    let .Some(home) = session_home() else { return false }
     ensure_for(home, dir)
 }
 
@@ -443,10 +506,7 @@ priv fn streamer_for_home(home: str, linux: bool) -> bool needs { std.sys.Fs, st
 /// missing flag (or missing profile dir) reads as off. Outside the
 /// gate there is no profile, so this is false and touches nothing.
 pub fn read_streamer() -> bool needs { std.sys.Fs, std.sys.Env } {
-    let home: str = match profile_home() {
-        .Some(h) => h
-        .None => return false
-    }
+    let .Some(home) = session_home() else { return false }
     streamer_for_home(home, std.os.linux())
 }
 

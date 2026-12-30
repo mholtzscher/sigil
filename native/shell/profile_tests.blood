@@ -376,3 +376,173 @@ test "persist_streamer on a read-only existing profile dir never grants owner wr
         assert !read_streamer()
     }
 }
+
+
+test "release identity session home follows the compile-time build kind" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/release-home")
+        if RELEASE_BUILD {
+            assert session_home() == .Some("/release-home")
+        } else {
+            assert session_home().is_none()
+            assert profile_home().is_none()
+        }
+        std.sys.Env.Test.set("HOME", "relative/home")
+        assert session_home().is_none()
+        std.sys.Env.Test.set("HOME", "/release-home")
+        mark_home("/release-home")?
+        assert session_home() == .Some("/release-home")
+    }
+}
+
+test "release XDG bases outside home anchor chains at the configured base" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Test } {
+        mark_home("/synthetic")?
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/outside/data")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/outside/cache")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/outside/cfg")
+        if RELEASE_BUILD {
+            assert cache_state_for("/synthetic", "/outside/cache/sigil") is .Missing
+        } else {
+            assert cache_state_for("/synthetic", "/outside/cache/sigil") is .Blocked
+        }
+        std.sys.Fs.make_dir_all("/outside/cache/sigil")?
+        if RELEASE_BUILD {
+            assert xdg_base("/synthetic", "XDG_DATA_HOME", "/synthetic/.local/share") == .Some("/outside/data")
+            assert data_dir_for("/synthetic", true) == .Some("/outside/data/sigil")
+            assert cache_dir_for("/synthetic", true) == .Some("/outside/cache/sigil")
+            assert config_path_for("/synthetic", true) == .Some("/outside/cfg/sigil/config.toml")
+            assert cache_state_for("/synthetic", "/outside/cache/sigil") is .Clear
+        } else {
+            assert xdg_base("/synthetic", "XDG_DATA_HOME", "/synthetic/.local/share").is_none()
+            assert data_dir_for("/synthetic", true).is_none()
+            assert cache_state_for("/synthetic", "/outside/cache/sigil") is .Blocked
+        }
+        std.sys.Fs.make_dir_all("/outside/real")?
+        std.sys.Fs.make_dir_all("/outside/data")?
+        std.sys.Fs.symlink("/outside/real", "/outside/data/sigil")?
+        assert data_dir_for("/synthetic", true).is_none()
+        std.sys.Fs.make_dir_all("/outside/cfg/real-sigil")?
+        std.sys.write_text("/outside/cfg/real-sigil/config.toml", "hotkey = 'alt+space'")?
+        std.sys.Fs.symlink("/outside/cfg/real-sigil", "/outside/cfg/sigil")?
+        if RELEASE_BUILD {
+            assert config_path_for("/synthetic", true) == .Some("/outside/cfg/sigil/config.toml")
+        } else {
+            assert config_path_for("/synthetic", true).is_none()
+        }
+        std.sys.Fs.remove("/outside/cfg/sigil")?
+        std.sys.Fs.make_dir_all("/outside/elsewhere/sigil")?
+        std.sys.Fs.symlink("/outside/elsewhere/sigil", "/outside/cfg/sigil")?
+        assert config_path_for("/synthetic", true).is_none()
+    }
+}
+
+test "release ensure under external base creates only dirs inside its sigil subtree" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-profile-release-home")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let td2 = std.r#test.TempDir.with_prefix("sigil-profile-release-base")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let base: str = std.r#test.TempDir.path(td2)
+        std.sys.Env.Test.set("XDG_DATA_HOME", base)
+        let dir: str = std.path.join(base, "sigil")
+        if RELEASE_BUILD {
+            let base_mode: u64 = prof_mode_of(base)?
+            assert ensure_for(home, dir)
+            assert prof_mode_of(dir)? == 448u64
+            assert prof_mode_of(base)? == base_mode
+            assert ensure_for(home, dir)
+            let gifs: str = std.path.join(dir, "gifs")
+            assert ensure_for(home, gifs)
+            assert prof_mode_of(gifs)? == 448u64
+            let evil: str = std.path.join(base, "evil")
+            assert !ensure_for(home, evil)
+            match try std.sys.Fs.exists(evil) {
+                .Ok(made) => assert !made
+                .Err(_) => {}
+            }
+            let other: str = std.path.join(base, "other")
+            assert !ensure_for(home, other)
+            match try std.sys.Fs.exists(other) {
+                .Ok(made) => assert !made
+                .Err(_) => {}
+            }
+            let linkdir: str = std.path.join(dir, "linkdir")
+            std.sys.Fs.symlink(gifs, linkdir)?
+            assert !ensure_for(home, std.path.join(linkdir, "sub"))
+            match try std.sys.Fs.exists(std.path.join(gifs, "sub")) {
+                .Ok(made) => assert !made
+                .Err(_) => {}
+            }
+            let missing_base: str = std.path.join(base, "missing-base")
+            std.sys.Env.Test.set("XDG_DATA_HOME", missing_base)
+            let mdir: str = std.path.join(missing_base, "sigil")
+            assert data_dir_for(home, true) == .Some(mdir.clone())
+            assert !ensure_for(home, mdir)
+            match try std.sys.Fs.exists(missing_base) {
+                .Ok(made) => assert !made
+                .Err(_) => {}
+            }
+        } else {
+            assert !ensure_for(home, dir)
+            match try std.sys.Fs.exists(dir) {
+                .Ok(made) => assert !made
+                .Err(_) => {}
+            }
+        }
+    }
+}
+
+test "release receipt and update roots may sit outside home under canonical rechecks" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-profile-release-rec")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(home, ".sigil-fixture"), "")?
+        std.sys.Env.Test.set("HOME", home)
+        let text: str = "{\"schema\":1,\"method\":\"script\",\"root\":\"/Applications/Sigil.app\"}\n"
+        match try receipt_root_of(text, home) {
+            .Ok(v) => {
+                if RELEASE_BUILD {
+                    assert v == .Some("/Applications/Sigil.app")
+                } else {
+                    assert v.is_none()
+                }
+            }
+            .Err(_) => assert false
+        }
+        let td2 = std.r#test.TempDir.with_prefix("sigil-profile-release-out")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let outside: str = std.r#test.TempDir.path(td2)
+        let (root, exe) = upd_linux_tree(outside, "install-root", "1.2.3")?
+        let owner: str = std.path.join(outside, "owner")
+        upd_write(owner, "x")?
+        let canon: str = std.sys.Fs.resolve(root)?
+        if RELEASE_BUILD {
+            assert update_linux_root(root, exe, owner) == .Some(canon.clone())
+        } else {
+            assert update_linux_root(root, exe, owner).is_none()
+        }
+        let (box, layer_box) = upd_box()
+        defer std.sync.Shared.release_mutex(move box)
+        provide { UpdFakeProcess(move layer_box) } {
+            let (mroot, mexe) = upd_mac_tree(outside, "Sigil.app")?
+            upd_set(box, "com.mholtzscher.sigil\n", 0u8, "")
+            let mcanon: str = std.sys.Fs.resolve(mroot)?
+            if RELEASE_BUILD {
+                assert update_macos_root(mroot, mexe) == .Some(mcanon.clone())
+            } else {
+                assert update_macos_root(mroot, mexe).is_none()
+            }
+            if RELEASE_BUILD {
+                assert update_plist_matches(mroot, "CFBundleIdentifier", "com.mholtzscher.sigil")
+            } else {
+                assert !update_plist_matches(mroot, "CFBundleIdentifier", "com.mholtzscher.sigil")
+            }
+        }
+    }
+}
