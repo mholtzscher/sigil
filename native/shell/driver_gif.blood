@@ -2,8 +2,12 @@ namespace sigil
 
 // Test-only GIF panel route: generated instruction codes drive the
 // real Panel GIF projection (open_gif, launcher-query refresh,
-// gif_tick, gif_accept) over one session Grid with an injected
-// driver clock. Fetches are answered driver-side with fixed
+// gif_tick, gif_accept) over one session Grid installed by the
+// real gif_reconcile + apply_provider_ack startup from a synthetic
+// keyed/keyless config: the ack applies only when the enabled
+// SetProvider request was actually queued, else no session is
+// installed (counted sink, no network/disk/real credentials).
+// Fetches are answered driver-side with fixed
 // synthetic pages, or failed with a fixed synthetic message, even
 // for requests issued before a query change or reopen. Output is
 // public request facts plus synthetic visible titles only: no
@@ -99,7 +103,7 @@ priv fn gif_panel_snapshot(panel: Panel, now_ms: u64, issued_count: u64, issued_
     }
 }
 
-pub fn handle_gif_panel_event(line: str) -> str {
+pub fn handle_gif_panel_event(line: str) -> str needs { ui.WindowHost, sigil_core.launcher.Nucleo } {
     match try std.json.decode<GifPanelRequest>(line) {
         .Err(_) => std.json.encode(GifPanelOutput {})
         .Ok(req) => {
@@ -112,8 +116,27 @@ pub fn handle_gif_panel_event(line: str) -> str {
                 return std.json.encode(GifPanelOutput {})
             }
             let panel: Panel = Panel.new()
+            panel.gif_sip_key = .Some(std.crypto.SipKey.from_bytes([0u8; 16]))
+            let cfg: Config = if req.has_key {
+                Config.parse("[plugins.gif]\napi_key = 'synthetic-key'\n")
+            } else {
+                Config.parse("[plugins.gif]\n")
+            }
+            let r = ui.app.Runner.open_headless<WinId, Msg>()
+            defer r.close()
+            r.set_quit_policy(.Explicit)
+            let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+            let sink: std.sync.Sink<WorkerRequest> = requests.sink()
+            gif_reconcile(mut panel, mut r, sink, cfg)
+            match requests.try_recv() {
+                .Ok(.SetProvider { provider: sent, enabled: true, .. }) => {
+                    let _acked: bool = apply_provider_ack(mut panel, mut r, sink, sent, .Some(host.clone()), false)
+                }
+                _ => {}
+            }
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move requests)
             let _shown: Option<sigil_core.launcher.SearchRequest> = panel.launcher.show()
-            panel.gif = .Some(GifSession.new(host.clone(), std.crypto.SipKey.from_bytes([0u8; 16]), req.has_key, 0u64, ""))
             let now_ms: u64 = 0u64
             let issued_count: u64 = 0u64
             let issued: Option<sigil_gif.GridRequest> = .None
