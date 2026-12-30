@@ -12,11 +12,21 @@ namespace sigil_host
 // HTML is dropped alone. No custom representations are captured,
 // and any source/custom a read returns is discarded in favour of
 // the caller's sampled source. There is no watcher here yet.
+//
+// ExplicitText (Quicklinks {clipboard}) is the caller-requested
+// text-only path: own copied text allowed, sensitive items
+// refused, no non-text payloads fetched, transfer buffer wiped.
 
 pub service Capture {
     fn revision() -> u64;
     fn frontmost_bundle() -> str;
     fn read(revision: u64) -> Option<sigil_core.launcher.Clip>;
+}
+
+/// Explicit text-only read at an exact revision: own copied
+/// text allowed; sensitive items refused before any fetch.
+pub service ExplicitText {
+    fn read(revision: u64) -> Option<str>;
 }
 
 /// The native macOS binding (mac/capture.m), shareable for fork
@@ -32,6 +42,7 @@ pub shareable extern service CaptureNative {
     fn revision() -> u64 = "sigil_clipboard_change_count";
     fn frontmost_bundle(mut buf: [u8]) -> u64 = "sigil_capture_frontmost_bundle";
     fn read(expected: u64, mut buf: [u8]) -> u64 = "sigil_capture_read";
+    fn read_text(expected: u64, mut buf: [u8]) -> u64 = "sigil_capture_text";
 }
 
 priv const CAP_TEXT_MAX: u64 = 1048576u64
@@ -158,6 +169,59 @@ pub layer Capture.Live: Capture needs { CaptureNative } {
         buf.truncate(written)
         cap_parse(buf.view_of())
     }
+}
+
+// Strict UTF-8 decode of one transfer; buffer wiped on exit.
+priv fn explicit_text_from_raw(written: u64, move buf: Vec<u8>) -> Option<str> {
+    defer buf.zeroize()
+    if written == 0u64 || written > CAP_TEXT_MAX || written > buf.len() {
+        return .None
+    }
+    match try std.text.from_utf8_slice(buf[0..written]) {
+        .Ok(text) => .Some(text.clone())
+        .Err(_) => .None
+    }
+}
+
+pub layer ExplicitText.Live: ExplicitText needs { CaptureNative } {
+    fn read(revision: u64) -> Option<str> {
+        let buf = Vec.filled<u8>(CAP_INITIAL_BUF, 0u8)
+        let written: u64 = CaptureNative.read_text(revision, mut buf)
+        let out: Option<str> = .None
+        if written > buf.len() {
+            buf.zeroize()
+            if written > CAP_TEXT_MAX {
+                return .None
+            }
+            let exact = Vec.filled<u8>(written, 0u8)
+            let retry: u64 = CaptureNative.read_text(revision, mut exact)
+            if retry != written {
+                exact.zeroize()
+                return .None
+            }
+            out = explicit_text_from_raw(retry, move exact)
+        } else {
+            out = explicit_text_from_raw(written, move buf)
+        }
+        out
+    }
+}
+
+/// One explicit read at an exact revision (1 MiB bound; empty
+/// reads as None). A revision change after the read wipes text.
+pub fn explicit_text(revision: u64) -> Option<str> needs { Capture, ExplicitText } {
+    if revision == 0u64 || Capture.revision() != revision {
+        return .None
+    }
+    let .Some(text) = ExplicitText.read(revision) else { return .None }
+    if Capture.revision() != revision {
+        std.text.zeroize(mut text)
+        return .None
+    }
+    if text.len() > CAP_TEXT_MAX || text.is_empty() {
+        return .None
+    }
+    .Some(text)
 }
 
 /// One exact-revision snapshot for a revision and source bundle

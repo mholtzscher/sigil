@@ -233,3 +233,121 @@ test "cap_parse rejects truncated and malformed buffers" {
     trailing.push(0u8)
     assert cap_parse(trailing.view_of()).is_none()
 }
+
+// Fake ExplicitText/Capture pair over one shared cell; native
+// preflight is covered by the synthetic AppKit harness.
+priv struct TextSeen {
+    pub revision: u64 = 0
+    pub text: Option<str> = .None
+    pub reads: u64 = 0
+    pub bump_on_read: bool = false
+}
+
+priv layer FakeTextCapture(move box: std.sync.Shared<std.sync.Mutex<TextSeen>>): Capture {
+    fn revision() -> u64 {
+        std.sync.Shared.with_mutex<TextSeen, u64>(box, |mut s: TextSeen| s.revision)
+    }
+    fn frontmost_bundle() -> str {
+        ""
+    }
+    fn read(_revision: u64) -> Option<sigil_core.launcher.Clip> {
+        .None
+    }
+}
+
+priv layer FakeExplicitText(move box: std.sync.Shared<std.sync.Mutex<TextSeen>>): ExplicitText {
+    fn read(_revision: u64) -> Option<str> {
+        std.sync.Shared.with_mutex<TextSeen, Option<str>>(box, |mut s: TextSeen| {
+            s.reads += 1u64
+            if s.bump_on_read {
+                s.revision = 8u64
+            }
+            s.text.clone()
+        })
+    }
+}
+
+priv fn text_box() -> std.sync.Shared<std.sync.Mutex<TextSeen>> {
+    std.sync.Shared.new_mutex<TextSeen>(TextSeen { revision: 0, text: .None, reads: 0, bump_on_read: false })
+}
+
+priv fn text_set(box: std.sync.Shared<std.sync.Mutex<TextSeen>>, revision: u64, move text: Option<str>, bump: bool) {
+    std.sync.Shared.with_mutex<TextSeen, ()>(box, |mut s: TextSeen| {
+        s.revision = revision
+        s.text = text
+        s.bump_on_read = bump
+    })
+}
+
+priv fn text_reads(box: std.sync.Shared<std.sync.Mutex<TextSeen>>) -> u64 {
+    std.sync.Shared.with_mutex<TextSeen, u64>(box, |mut s: TextSeen| s.reads)
+}
+
+test "explicit_text reads ordinary text at the exact revision" {
+    let box = text_box()
+    let capture_box = box.share()
+    let text_layer_box = box.share()
+    provide {
+        FakeTextCapture(move capture_box)
+        FakeExplicitText(move text_layer_box)
+    } {
+        text_set(box, 7u64, .Some("hello clipboard"), false)
+        assert explicit_text(7u64) == .Some("hello clipboard")
+        assert text_reads(box) == 1u64
+        text_set(box, 7u64, .Some(""), false)
+        assert explicit_text(7u64).is_none()
+        text_set(box, 7u64, .None, false)
+        assert explicit_text(7u64).is_none()
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "explicit_text refuses zero, moved, and changed-during-read revisions" {
+    let box = text_box()
+    let capture_box = box.share()
+    let text_layer_box = box.share()
+    provide {
+        FakeTextCapture(move capture_box)
+        FakeExplicitText(move text_layer_box)
+    } {
+        text_set(box, 7u64, .Some("hello"), false)
+        assert explicit_text(0u64).is_none()
+        assert text_reads(box) == 0u64
+        assert explicit_text(8u64).is_none()
+        assert text_reads(box) == 0u64
+        text_set(box, 7u64, .Some("hello"), true)
+        assert explicit_text(7u64).is_none()
+        assert text_reads(box) == 1u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "explicit_text aborts oversize text and keeps exact-cap text" {
+    let box = text_box()
+    let capture_box = box.share()
+    let text_layer_box = box.share()
+    provide {
+        FakeTextCapture(move capture_box)
+        FakeExplicitText(move text_layer_box)
+    } {
+        text_set(box, 7u64, .Some(cap_long_text(1048577u64)), false)
+        assert explicit_text(7u64).is_none()
+        text_set(box, 7u64, .Some(cap_long_text(1048576u64)), false)
+        match explicit_text(7u64) {
+            .Some(text) => assert text.len() == 1048576u64
+            .None => assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "explicit_text_from_raw decodes strictly and rejects bad transfers" {
+    assert explicit_text_from_raw(5u64, move std.bytes.of_str("hello")) == .Some("hello")
+    assert explicit_text_from_raw(5u64, move std.bytes.of_str("hello world")) == .Some("hello")
+    let bad_utf8: Vec<u8> = [255u8]
+    assert explicit_text_from_raw(1u64, move bad_utf8).is_none()
+    assert explicit_text_from_raw(0u64, move std.bytes.of_str("hello")).is_none()
+    assert explicit_text_from_raw(99u64, move std.bytes.of_str("hi")).is_none()
+    let over: Vec<u8> = Vec.filled<u8>(1048577u64, 97u8)
+    assert explicit_text_from_raw(1048577u64, move over).is_none()
+}
