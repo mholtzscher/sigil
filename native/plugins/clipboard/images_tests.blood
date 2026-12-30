@@ -1,0 +1,422 @@
+namespace sigil_clipboard
+
+// Synthetic TempDir tests for insert_entry staging + priv sweeps.
+
+priv fn img_t_hex(c: str) -> str {
+    rec_repeat(c, 64u64)
+}
+
+priv fn img_t_png_name(hash: str) -> str {
+    let n = hash.clone()
+    n.push(".png")
+    n
+}
+
+priv fn img_t_tmp_name(hash: str) -> str {
+    let n = hash.clone()
+    n.push(".png.tmp")
+    n
+}
+
+priv fn img_t_entry(hash: str, png: str, thumb: str, used: i64) -> Entry {
+    let e = rec_entry(hash.clone(), .Image, sigil_core.launcher.Clip {
+        text: .Some(rec_repeat("b", 400u64))
+        html: .Some("<p>full-html</p>")
+        image_png: .Some(std.bytes.of_str(png))
+    }, used)
+    e.width = .Some(128u32)
+    e.height = .Some(42u32)
+    e.image_size = png.len()
+    e.thumbnail = .Some(std.bytes.of_str(thumb))
+    e
+}
+
+priv fn img_t_kind(path: str) -> std.sys.FileKind needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.lstat(path)?
+    st.kind
+}
+
+priv fn img_t_has_temp(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? {
+        return false
+    }
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.contains("blood-tmp") || entry.name.ends_with(".png.tmp") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn img_t_chmod(path: str, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    let set: Result<(), std.sys.IoError> = try { std.sys.set_file_mode(fd, mode)?; .Ok(()) } catch { e => .Err(e) }
+    std.sys.Fs.close_quiet(move fd)
+    match move set {
+        .Ok(()) => {}
+        .Err(e) => fail e
+    }
+}
+
+priv fn img_t_exec(db: Conn, sql: str) needs { SqliteSys } fails { Error } {
+    match move Conn.exec_one(db, sql) {
+        .Ok(()) => {}
+        .Err(e) => fail e
+    }
+}
+
+priv fn img_t_insert_image(h: HistoryDb, hash: str, png: str, thumb: str, seq: i64) -> Entry needs { SqliteSys, std.sys.Fs, std.os.Libc } fails { HistoryError } {
+    match HistoryDb.insert_entry(h, move img_t_entry(hash, png, thumb, 1700000000i64), seq) {
+        .Ok(e) => e
+        .Err(e) => fail e
+    }
+}
+
+test "insert_entry stages image and thumbnail privately, commits full row, then compacts" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-images-ok")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let images = std.path.join(sub, "images")
+        let thumbs = std.path.join(sub, "thumbnails")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        let hash = img_t_hex("a")
+        let e = img_t_insert_image(h, hash, "FAKEPNGDATA", "THUMBDATA", 41i64)?
+        let img_path = std.path.join(images, img_t_png_name(hash))
+        let thumb_path = std.path.join(thumbs, img_t_png_name(hash))
+        assert e.id == "1"
+        assert e.path == .Some(img_path.clone())
+        assert e.thumbnail_path == .Some(thumb_path.clone())
+        assert e.clip.image_png == .None
+        assert e.thumbnail == .None
+        assert e.clip.html == .None
+        assert e.deferred
+        assert e.text_truncated
+        assert e.clip.text == .Some(rec_repeat("b", 320u64))
+        assert std.sys.Fs.read(img_path)? == std.bytes.of_str("FAKEPNGDATA")
+        assert std.sys.Fs.read(thumb_path)? == std.bytes.of_str("THUMBDATA")
+        assert mode_of(img_path)? == 384u64
+        assert mode_of(thumb_path)? == 384u64
+        assert mode_of(images)? == 448u64
+        assert mode_of(thumbs)? == 448u64
+        assert !img_t_has_temp(images)?
+        assert !img_t_has_temp(thumbs)?
+        let restored = match HistoryDb.restore(h, 1i64, hash, sigil_core.launcher.Clip {}) {
+            .Ok(c) => c
+            .Err(e2) => fail e2
+        }
+        assert restored.text == .Some(rec_repeat("b", 400u64))
+        assert restored.html == .Some("<p>full-html</p>")
+        let te = rec_entry("hash-text-img", .Text, sigil_core.launcher.Clip {
+            text: .Some("hello")
+            html: .Some("<b>x</b>")
+        }, 1700000001i64)
+        let t = match HistoryDb.insert_entry(h, move te, 42i64) {
+            .Ok(v) => v
+            .Err(e2) => fail e2
+        }
+        assert t.id == "2"
+        assert t.path == .None
+        assert t.thumbnail_path == .None
+        assert t.clip.html == .None
+        assert t.clip.text == .Some("hello")
+        assert std.sys.Fs.list(images)?.len() == 1u64
+    }
+}
+
+test "duplicate insert_entry attempt never replaces or removes existing row files" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-images-dup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let images = std.path.join(sub, "images")
+        let thumbs = std.path.join(sub, "thumbnails")
+        let dbpath = std.path.join(sub, "history.sqlite3")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        let hash = img_t_hex("a")
+        let first = img_t_insert_image(h, hash, "ORIGINAL", "TORIGINAL", 1i64)?
+        assert first.id == "1"
+        let img_path = std.path.join(images, img_t_png_name(hash))
+        let thumb_path = std.path.join(thumbs, img_t_png_name(hash))
+        match HistoryDb.insert_entry(h, move img_t_entry(hash, "REPLACED!", "TREPLACED", 1700000002i64), 2i64) {
+            .Ok(_) => assert(false)
+            .Err(e) => assert e == .Sql
+        }
+        assert std.sys.Fs.read(img_path)? == std.bytes.of_str("ORIGINAL")
+        assert std.sys.Fs.read(thumb_path)? == std.bytes.of_str("TORIGINAL")
+        assert mode_of(img_path)? == 384u64
+        assert !img_t_has_temp(images)?
+        assert !img_t_has_temp(thumbs)?
+        let db = Conn.open(dbpath)?
+        defer Conn.close(move db)
+        assert count_history(db)? == 1i64
+    }
+}
+
+test "failed SQL rolls back only the file this call published" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-images-sqlfail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let images = std.path.join(sub, "images")
+        let thumbs = std.path.join(sub, "thumbnails")
+        let dbpath = std.path.join(sub, "history.sqlite3")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        let hash = img_t_hex("e")
+        let db = Conn.open(dbpath)?
+        defer Conn.close(move db)
+        img_t_exec(db, "CREATE TRIGGER deny_img BEFORE INSERT ON history WHEN NEW.hash='${hash}' BEGIN SELECT RAISE(ABORT, 'x'); END")?
+        match HistoryDb.insert_entry(h, move img_t_entry(hash, "NEWPNG", "NEWTHUMB", 1700000000i64), 1i64) {
+            .Ok(_) => assert(false)
+            .Err(e) => assert e == .Sql
+        }
+        assert !std.sys.Fs.exists(std.path.join(images, img_t_png_name(hash)))?
+        assert !std.sys.Fs.exists(std.path.join(thumbs, img_t_png_name(hash)))?
+        assert !img_t_has_temp(images)?
+        assert count_history(db)? == 0i64
+        let stale = img_t_hex("a")
+        let old = std.path.join(images, img_t_png_name(stale))
+        std.sys.Fs.write(old, std.bytes.of_str("unrelated"))?
+        let _saved = img_t_insert_image(h, stale, "fresh", "thumb", 2i64)?
+        assert std.sys.Fs.read_text(old)? == "fresh"
+    }
+}
+
+test "insert_entry refuses symlink targets and non-hex image hashes without touching victims" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-images-symlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let images = std.path.join(sub, "images")
+        let dbpath = std.path.join(sub, "history.sqlite3")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        let victim = std.path.join(parent, "victim.txt")
+        std.sys.Fs.write(victim, std.bytes.of_str("keep-me"))?
+        let hash = img_t_hex("a")
+        let link_path = std.path.join(images, img_t_png_name(hash))
+        std.sys.Fs.symlink(victim, link_path)?
+        match HistoryDb.insert_entry(h, move img_t_entry(hash, "NEWPNG", "NEWTHUMB", 1700000000i64), 1i64) {
+            .Ok(_) => assert(false)
+            .Err(e) => assert e == .Refused
+        }
+        assert std.sys.Fs.read_text(victim)? == "keep-me"
+        assert img_t_kind(link_path)? == std.sys.FileKind.Symlink
+        match HistoryDb.insert_entry(h, move img_t_entry("short", "NEWPNG", "NEWTHUMB", 1700000000i64), 2i64) {
+            .Ok(_) => assert(false)
+            .Err(e) => assert e == .Refused
+        }
+        let tail = rec_repeat("a", 61u64)
+        let traversal = "../${tail}"
+        match HistoryDb.insert_entry(h, move img_t_entry(traversal, "NEWPNG", "NEWTHUMB", 1700000000i64), 3i64) {
+            .Ok(_) => assert(false)
+            .Err(e) => assert e == .Refused
+        }
+        let db = Conn.open(dbpath)?
+        defer Conn.close(move db)
+        assert count_history(db)? == 0i64
+        assert std.sys.Fs.read_text(victim)? == "keep-me"
+    }
+}
+
+test "thumbnail failure is best-effort and never fails a committed image insert" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-images-thumbfail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let images = std.path.join(sub, "images")
+        let thumbs = std.path.join(sub, "thumbnails")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        let victimdir = std.path.join(parent, "victimdir")
+        std.sys.Fs.create_dir_mode(victimdir, 448u32)?
+        std.sys.Fs.symlink(victimdir, thumbs)?
+        let hash = img_t_hex("a")
+        let e = img_t_insert_image(h, hash, "PNGONE", "THUMBONE", 1i64)?
+        assert e.thumbnail_path == .None
+        assert e.path == .Some(std.path.join(images, img_t_png_name(hash)))
+        assert std.sys.Fs.read(std.path.join(images, img_t_png_name(hash)))? == std.bytes.of_str("PNGONE")
+        assert std.sys.Fs.list(victimdir)?.len() == 0u64
+        std.sys.Fs.remove(thumbs)?
+        std.sys.Fs.create_dir_mode(thumbs, 448u32)?
+        let hash2 = img_t_hex("b")
+        std.sys.Fs.create_dir_mode(std.path.join(thumbs, img_t_png_name(hash2)), 448u32)?
+        let e2 = img_t_insert_image(h, hash2, "PNGTWO", "THUMBTWO", 2i64)?
+        assert e2.thumbnail_path == .None
+        assert img_t_kind(std.path.join(thumbs, img_t_png_name(hash2)))? == std.sys.FileKind.Dir
+        assert std.sys.Fs.read(std.path.join(images, img_t_png_name(hash2)))? == std.bytes.of_str("PNGTWO")
+    }
+}
+
+test "remove_saved_images after committed delete removes only derived regular files" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-images-remove")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let images = std.path.join(sub, "images")
+        let thumbs = std.path.join(sub, "thumbnails")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        let hash_a = img_t_hex("a")
+        let hash_b = img_t_hex("b")
+        let ea = img_t_insert_image(h, hash_a, "PNGA", "THUMBA", 1i64)?
+        let eb = img_t_insert_image(h, hash_b, "PNGB", "THUMBB", 2i64)?
+        let victim = std.path.join(parent, "victim.txt")
+        std.sys.Fs.write(victim, std.bytes.of_str("keep-me"))?
+        std.sys.Fs.write(std.path.join(sub, "sibling.png"), std.bytes.of_str("sibling"))?
+        std.sys.Fs.symlink(victim, std.path.join(images, "link.png"))?
+        match HistoryDb.delete_saved(h, [1i64]) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        assert eb.id == "2"
+        let saved: Vec<Entry> = []
+        saved.push(move ea)
+        saved.push(rec_entry("../victim", .Text, sigil_core.launcher.Clip { text: .Some("x") }, 1700000000i64))
+        img_remove_saved_images(h, saved.view_of())
+        assert !std.sys.Fs.exists(std.path.join(images, img_t_png_name(hash_a)))?
+        assert !std.sys.Fs.exists(std.path.join(thumbs, img_t_png_name(hash_a)))?
+        assert std.sys.Fs.read(std.path.join(images, img_t_png_name(hash_b)))? == std.bytes.of_str("PNGB")
+        assert std.sys.Fs.read(std.path.join(thumbs, img_t_png_name(hash_b)))? == std.bytes.of_str("THUMBB")
+        assert std.sys.Fs.read_text(victim)? == "keep-me"
+        assert std.sys.Fs.read_text(std.path.join(sub, "sibling.png"))? == "sibling"
+        assert img_t_kind(std.path.join(images, "link.png"))? == std.sys.FileKind.Symlink
+    }
+}
+
+test "clean_orphan_images removes only orphan hex images and temps inside guarded dirs" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-images-orphan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let images = std.path.join(sub, "images")
+        let thumbs = std.path.join(sub, "thumbnails")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        let hash_a = img_t_hex("a")
+        let kept = img_t_insert_image(h, hash_a, "PNGKEPT", "THUMBKEPT", 1i64)?
+        assert kept.id == "1"
+        let victim = std.path.join(parent, "victim.txt")
+        std.sys.Fs.write(victim, std.bytes.of_str("keep-me"))?
+        std.sys.Fs.write(std.path.join(images, img_t_png_name(img_t_hex("b"))), std.bytes.of_str("orphan"))?
+        std.sys.Fs.write(std.path.join(images, img_t_tmp_name(img_t_hex("e"))), std.bytes.of_str("tmp"))?
+        let stage = ".${hash_a}.png.blood-tmp-1-2"
+        std.sys.Fs.write(std.path.join(images, stage), std.bytes.of_str("tmp"))?
+        std.sys.Fs.write(std.path.join(images, "my-blood-tmp-notes"), std.bytes.of_str("keep"))?
+        std.sys.Fs.write(std.path.join(images, "other.png.tmp"), std.bytes.of_str("keep"))?
+        std.sys.Fs.write(std.path.join(thumbs, img_t_png_name(img_t_hex("d"))), std.bytes.of_str("orphan-thumb"))?
+        std.sys.Fs.write(std.path.join(images, "keep.png"), std.bytes.of_str("keep"))?
+        std.sys.Fs.create_dir_mode(std.path.join(images, img_t_png_name(img_t_hex("f"))), 448u32)?
+        std.sys.Fs.symlink(victim, std.path.join(images, img_t_png_name(img_t_hex("c"))))?
+        std.sys.Fs.write(std.path.join(sub, "sibling.png"), std.bytes.of_str("sibling"))?
+        match img_clean_orphan_images(h) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        assert !std.sys.Fs.exists(std.path.join(images, img_t_png_name(img_t_hex("b"))))?
+        assert !std.sys.Fs.exists(std.path.join(images, img_t_tmp_name(img_t_hex("e"))))?
+        assert !std.sys.Fs.exists(std.path.join(images, stage))?
+        assert std.sys.Fs.read_text(std.path.join(images, "my-blood-tmp-notes"))? == "keep"
+        assert std.sys.Fs.read_text(std.path.join(images, "other.png.tmp"))? == "keep"
+        assert !std.sys.Fs.exists(std.path.join(thumbs, img_t_png_name(img_t_hex("d"))))?
+        assert std.sys.Fs.read(std.path.join(images, img_t_png_name(hash_a)))? == std.bytes.of_str("PNGKEPT")
+        assert std.sys.Fs.read(std.path.join(thumbs, img_t_png_name(hash_a)))? == std.bytes.of_str("THUMBKEPT")
+        assert std.sys.Fs.read_text(std.path.join(images, "keep.png"))? == "keep"
+        assert img_t_kind(std.path.join(images, img_t_png_name(img_t_hex("f"))))? == std.sys.FileKind.Dir
+        assert img_t_kind(std.path.join(images, img_t_png_name(img_t_hex("c"))))? == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_text(victim)? == "keep-me"
+        assert std.sys.Fs.read_text(std.path.join(sub, "sibling.png"))? == "sibling"
+    }
+}
+
+test "symlinked images dir is never traversed by remove or orphan cleanup" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-images-linkdir")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let images = std.path.join(sub, "images")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        let hash = img_t_hex("a")
+        let e = img_t_insert_image(h, hash, "PNGDATA", "THUMBDATA", 1i64)?
+        let victimdir = std.path.join(parent, "victimdir")
+        std.sys.Fs.create_dir_mode(victimdir, 448u32)?
+        std.sys.Fs.write(std.path.join(victimdir, img_t_png_name(hash)), std.bytes.of_str("victim-bytes"))?
+        std.sys.Fs.remove(std.path.join(images, img_t_png_name(hash)))?
+        std.sys.Fs.remove(images)?
+        std.sys.Fs.symlink(victimdir, images)?
+        let saved: Vec<Entry> = []
+        saved.push(move e)
+        img_remove_saved_images(h, saved.view_of())
+        assert std.sys.Fs.read_text(std.path.join(victimdir, img_t_png_name(hash)))? == "victim-bytes"
+        match img_clean_orphan_images(h) {
+            .Ok(()) => assert(false)
+            .Err(e2) => assert e2 == .Refused
+        }
+        assert std.sys.Fs.read_text(std.path.join(victimdir, img_t_png_name(hash)))? == "victim-bytes"
+        assert img_t_kind(images)? == std.sys.FileKind.Symlink
+    }
+}
+
+test "non-image inserts skip image dir probing; non-image rows do not retain orphan images" {
+    provide { SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sigil-clipboard-images-nonimage")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let parent = std.r#test.TempDir.path(td)
+        let sub = std.path.join(parent, "clipboard")
+        let images = std.path.join(sub, "images")
+        let h = rec_open(parent, sub)?
+        defer HistoryDb.close(move h)
+        let victimdir = std.path.join(parent, "victimdir")
+        std.sys.Fs.create_dir_mode(victimdir, 448u32)?
+        std.sys.Fs.write(std.path.join(victimdir, "victim.txt"), std.bytes.of_str("keep-me"))?
+        std.sys.Fs.remove(images)?
+        std.sys.Fs.symlink(victimdir, images)?
+        let hex_hash = img_t_hex("a")
+        match HistoryDb.insert_entry(h, move rec_entry(hex_hash.clone(), .Text, sigil_core.launcher.Clip { text: .Some("t") }, 1700000000i64), 1i64) {
+            .Ok(_) => {}
+            .Err(e) => fail e
+        }
+        match HistoryDb.insert_entry(h, move rec_entry("hash-files-ni", .Files, sigil_core.launcher.Clip { files: ["/a/one.txt"] }, 1700000001i64), 2i64) {
+            .Ok(_) => {}
+            .Err(e) => fail e
+        }
+        match HistoryDb.insert_entry(h, move rec_entry("hash-url-ni", .Url, sigil_core.launcher.Clip { url: .Some("https://example.com") }, 1700000002i64), 3i64) {
+            .Ok(_) => {}
+            .Err(e) => fail e
+        }
+        assert std.sys.Fs.list(victimdir)?.len() == 1u64
+        match HistoryDb.insert_entry(h, move img_t_entry(hex_hash, "NEWPNG", "NEWTHUMB", 1700000003i64), 9i64) {
+            .Ok(_) => assert(false)
+            .Err(e) => assert e == .Refused
+        }
+        assert std.sys.Fs.list(victimdir)?.len() == 1u64
+        std.sys.Fs.remove(images)?
+        std.sys.Fs.create_dir_mode(images, 448u32)?
+        std.sys.Fs.write(std.path.join(images, img_t_png_name(hex_hash)), std.bytes.of_str("orphan"))?
+        match img_clean_orphan_images(h) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+        assert !std.sys.Fs.exists(std.path.join(images, img_t_png_name(hex_hash)))?
+        assert !std.sys.Fs.exists(std.path.join(sub, "thumbnails"))?
+        img_t_chmod(images, 0u32)?
+        let te = rec_entry("hash-after-chmod", .Text, sigil_core.launcher.Clip { text: .Some("ok") }, 1700000004i64)
+        match HistoryDb.insert_entry(h, move te, 10i64) {
+            .Ok(_) => {}
+            .Err(e) => fail e
+        }
+        assert mode_of(images)? == 0u64
+    }
+}
