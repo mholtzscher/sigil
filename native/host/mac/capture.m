@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #define SIGIL_CAPTURE_TEXT_MAX 1048576ULL
+#define SIGIL_CAPTURE_EXPLICIT_TEXT_MAX 4194304ULL
 #define SIGIL_CAPTURE_HTML_MAX 1048576ULL
 #define SIGIL_CAPTURE_PNG_MAX 26214400ULL
 #define SIGIL_CAPTURE_TOTAL_MAX 33554432ULL
@@ -228,9 +229,12 @@ uint64_t sigil_capture_read(uint64_t expected_revision, uint8_t *buf, uint64_t c
 // Explicit text-only read: own writes allowed, sensitive types
 // on any item abort before payloads, main item's string only,
 // converted straight into the caller's buffer (the caller wipes
-// it, including on the post-check mismatch return). Returns the
-// exact byte length (copying nothing when cap is too small) or
-// 0 on abort; empty text reads as abort.
+// it, including on the post-check mismatch return). Admits up
+// to the 4 MiB explicit cap (the passive read_items above keeps
+// the 1 MiB capture cap); the Blood boundary enforces 1 MiB or
+// 4 MiB per caller. Returns the exact byte length (copying
+// nothing when cap is too small) or 0 on abort; empty text
+// reads as abort.
 uint64_t sigil_capture_text_items(NSArray<NSPasteboardItem *> *items, uint64_t expected_revision,
                                   SigilCaptureChangeCountFn change_count,
                                   uint8_t *buf, uint64_t cap) {
@@ -242,7 +246,7 @@ uint64_t sigil_capture_text_items(NSArray<NSPasteboardItem *> *items, uint64_t e
         NSString *text = [main_item stringForType:NSPasteboardTypeString];
         if (!text) return 0;
         NSUInteger byte_count = [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-        if (byte_count == 0 || byte_count > SIGIL_CAPTURE_TEXT_MAX) return 0;
+        if (byte_count == 0 || byte_count > SIGIL_CAPTURE_EXPLICIT_TEXT_MAX) return 0;
         uint64_t written = (uint64_t)byte_count;
         if (!buf || written > cap) return written;
         NSUInteger used = 0;

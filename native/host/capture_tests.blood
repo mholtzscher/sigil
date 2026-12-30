@@ -341,13 +341,89 @@ test "explicit_text aborts oversize text and keeps exact-cap text" {
     std.sync.Shared.release_mutex(move box)
 }
 
-test "explicit_text_from_raw decodes strictly and rejects bad transfers" {
-    assert explicit_text_from_raw(5u64, move std.bytes.of_str("hello")) == .Some("hello")
-    assert explicit_text_from_raw(5u64, move std.bytes.of_str("hello world")) == .Some("hello")
+test "explicit_decode (production) decodes strictly and rejects bad transfers" {
+    assert explicit_decode(5u64, move std.bytes.of_str("hello")) == .Some("hello")
+    assert explicit_decode(5u64, move std.bytes.of_str("hello world")) == .Some("hello")
     let bad_utf8: Vec<u8> = [255u8]
-    assert explicit_text_from_raw(1u64, move bad_utf8).is_none()
-    assert explicit_text_from_raw(0u64, move std.bytes.of_str("hello")).is_none()
-    assert explicit_text_from_raw(99u64, move std.bytes.of_str("hi")).is_none()
-    let over: Vec<u8> = Vec.filled<u8>(1048577u64, 97u8)
-    assert explicit_text_from_raw(1048577u64, move over).is_none()
+    assert explicit_decode(1u64, move bad_utf8).is_none()
+    assert explicit_decode(0u64, move std.bytes.of_str("hello")).is_none()
+    assert explicit_decode(99u64, move std.bytes.of_str("hi")).is_none()
+    // The decoder itself admits the full 4 MiB native bound;
+    // the 1 MiB normal limit lives in explicit_text (covered
+    // through the fake ExplicitText layer above).
+    let over_normal: Vec<u8> = Vec.filled<u8>(1048577u64, 97u8)
+    match explicit_decode(1048577u64, move over_normal) {
+        .Some(text) => assert text.len() == 1048577u64,
+        .None => assert false
+    }
+}
+
+test "explicit_message_text admits up to 4MiB while explicit_text keeps 1MiB" {
+    let box = text_box()
+    let capture_box = box.share()
+    let text_layer_box = box.share()
+    provide {
+        FakeTextCapture(move capture_box)
+        FakeExplicitText(move text_layer_box)
+    } {
+        text_set(box, 7u64, .Some(cap_long_text(1048577u64)), false)
+        assert explicit_text(7u64).is_none()
+        match explicit_message_text(7u64) {
+            .Some(text) => assert text.len() == 1048577u64,
+            .None => assert false
+        }
+        text_set(box, 7u64, .Some(cap_long_text(4194304u64)), false)
+        assert explicit_text(7u64).is_none()
+        match explicit_message_text(7u64) {
+            .Some(text) => assert text.len() == 4194304u64,
+            .None => assert false
+        }
+        text_set(box, 7u64, .Some(cap_long_text(4194305u64)), false)
+        assert explicit_message_text(7u64).is_none()
+        assert explicit_text(7u64).is_none()
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "explicit_message_text refuses zero, moved, changed-during-read, and empty revisions" {
+    let box = text_box()
+    let capture_box = box.share()
+    let text_layer_box = box.share()
+    provide {
+        FakeTextCapture(move capture_box)
+        FakeExplicitText(move text_layer_box)
+    } {
+        text_set(box, 7u64, .Some("armor"), false)
+        assert explicit_message_text(0u64).is_none()
+        assert text_reads(box) == 0u64
+        assert explicit_message_text(8u64).is_none()
+        assert text_reads(box) == 0u64
+        text_set(box, 7u64, .Some("armor"), true)
+        assert explicit_message_text(7u64).is_none()
+        assert text_reads(box) == 1u64
+        text_set(box, 7u64, .Some(""), false)
+        assert explicit_message_text(7u64).is_none()
+        text_set(box, 7u64, .None, false)
+        assert explicit_message_text(7u64).is_none()
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "explicit_decode enforces the 4MiB bound with no caller-chosen limit" {
+    let big: Vec<u8> = Vec.filled<u8>(2097152u64, 97u8)
+    match explicit_decode(2097152u64, move big) {
+        .Some(text) => assert text.len() == 2097152u64,
+        .None => assert false
+    }
+    let exact: Vec<u8> = Vec.filled<u8>(4194304u64, 97u8)
+    match explicit_decode(4194304u64, move exact) {
+        .Some(text) => assert text.len() == 4194304u64,
+        .None => assert false
+    }
+    let over_message: Vec<u8> = Vec.filled<u8>(4194305u64, 97u8)
+    assert explicit_decode(4194305u64, move over_message).is_none()
+    let bad_utf8: Vec<u8> = [255u8]
+    assert explicit_decode(1u64, move bad_utf8).is_none()
+    assert explicit_decode(0u64, move std.bytes.of_str("hi")).is_none()
+    assert explicit_decode(99u64, move std.bytes.of_str("hi")).is_none()
 }

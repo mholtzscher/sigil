@@ -13,9 +13,12 @@ namespace sigil_host
 // and any source/custom a read returns is discarded in favour of
 // the caller's sampled source. There is no watcher here yet.
 //
-// ExplicitText (Quicklinks {clipboard}) is the caller-requested
-// text-only path: own copied text allowed, sensitive items
-// refused, no non-text payloads fetched, transfer buffer wiped.
+// ExplicitText (Quicklinks {clipboard}, explicit message) is
+// the caller-requested text-only path: own copied text allowed,
+// sensitive items refused, no non-text payloads fetched. The
+// native read admits up to 4 MiB; the Blood boundary enforces
+// 1 MiB for explicit_text and 4 MiB for explicit_message_text
+// (armored age text), wiping every discarded buffer and text.
 
 pub service Capture {
     fn revision() -> u64;
@@ -46,6 +49,7 @@ pub shareable extern service CaptureNative {
 }
 
 priv const CAP_TEXT_MAX: u64 = 1048576u64
+priv const CAP_MESSAGE_TEXT_MAX: u64 = 4194304u64
 priv const CAP_HTML_MAX: u64 = 1048576u64
 priv const CAP_PNG_MAX: u64 = 26214400u64
 priv const CAP_TOTAL_MAX: u64 = 33554432u64
@@ -171,10 +175,12 @@ pub layer Capture.Live: Capture needs { CaptureNative } {
     }
 }
 
-// Strict UTF-8 decode of one transfer; buffer wiped on exit.
-priv fn explicit_text_from_raw(written: u64, move buf: Vec<u8>) -> Option<str> {
+// Strict UTF-8 decode of one transfer, bounded by the 4 MiB
+// native explicit cap; buffer wiped on exit. The 1 MiB normal
+// limit is enforced by explicit_text at the Blood boundary.
+priv fn explicit_decode(written: u64, move buf: Vec<u8>) -> Option<str> {
     defer buf.zeroize()
-    if written == 0u64 || written > CAP_TEXT_MAX || written > buf.len() {
+    if written == 0u64 || written > CAP_MESSAGE_TEXT_MAX || written > buf.len() {
         return .None
     }
     match try std.text.from_utf8_slice(buf[0..written]) {
@@ -190,7 +196,7 @@ pub layer ExplicitText.Live: ExplicitText needs { CaptureNative } {
         let out: Option<str> = .None
         if written > buf.len() {
             buf.zeroize()
-            if written > CAP_TEXT_MAX {
+            if written > CAP_MESSAGE_TEXT_MAX {
                 return .None
             }
             let exact = Vec.filled<u8>(written, 0u8)
@@ -199,17 +205,15 @@ pub layer ExplicitText.Live: ExplicitText needs { CaptureNative } {
                 exact.zeroize()
                 return .None
             }
-            out = explicit_text_from_raw(retry, move exact)
+            out = explicit_decode(retry, move exact)
         } else {
-            out = explicit_text_from_raw(written, move buf)
+            out = explicit_decode(written, move buf)
         }
         out
     }
 }
 
-/// One explicit read at an exact revision (1 MiB bound; empty
-/// reads as None). A revision change after the read wipes text.
-pub fn explicit_text(revision: u64) -> Option<str> needs { Capture, ExplicitText } {
+priv fn explicit_text_bounded(revision: u64, max: u64) -> Option<str> needs { Capture, ExplicitText } {
     if revision == 0u64 || Capture.revision() != revision {
         return .None
     }
@@ -218,10 +222,25 @@ pub fn explicit_text(revision: u64) -> Option<str> needs { Capture, ExplicitText
         std.text.zeroize(mut text)
         return .None
     }
-    if text.len() > CAP_TEXT_MAX || text.is_empty() {
+    if text.len() > max || text.is_empty() {
+        std.text.zeroize(mut text)
         return .None
     }
     .Some(text)
+}
+
+/// One explicit read at an exact revision (1 MiB bound; empty
+/// reads as None). A revision change after the read wipes text.
+pub fn explicit_text(revision: u64) -> Option<str> needs { Capture, ExplicitText } {
+    explicit_text_bounded(revision, CAP_TEXT_MAX)
+}
+
+/// Explicit message read at an exact revision (4 MiB bound for
+/// armored age text; own writes allowed, sensitive items
+/// refused by the native read). Empty reads as None; discarded
+/// text is wiped.
+pub fn explicit_message_text(revision: u64) -> Option<str> needs { Capture, ExplicitText } {
+    explicit_text_bounded(revision, CAP_MESSAGE_TEXT_MAX)
 }
 
 /// One exact-revision snapshot for a revision and source bundle
