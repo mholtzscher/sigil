@@ -1,6 +1,6 @@
 # Plugins
 
-Back to [Design contract](../design.md). For retained Linux plugin behavior (Apps XDG scanning, Calendar, GIF copy-only, Processes procfs), see [linux.md](linux.md).
+Back to [Docs](../README.md). To wire a new built-in plugin, see [adding-a-plugin.md](../guides/adding-a-plugin.md). For retained Linux plugin behavior, see [linux.md](linux.md).
 
 ## Plugin overview
 
@@ -138,14 +138,3 @@ Exposed via Dev Tools (`message`) and Clipboard History, backed by `sigil_messag
   - `list`: parses JSON items into a list view (invalid JSON shows parse error + raw output).
 - **Revalidation & privacy**: Manual runs revalidate file, header, and content fingerprint at activation, confirmation, and right before spawn; a change cancels the run, republishes, and shows `"Script changed — run it again"`. Inline timers revalidate before each run and stop if changed or requiring confirmation. Root item also offers *Show Script in Finder* and *Copy Path*. Any HUD containing script output uses `SensitiveHud`.
 
----
-
-## Adding a plugin
-
-Built-in plugins use compile-time metadata and explicit typed dispatch.
-
-1. Put the model, manifest, optional settings schema, and tests in `plugins/<name>/model/`. Add the package to `workspace.blood` and root `package.blood`, granting only the capabilities it uses.
-2. Register it in `plugins/dispatch/registration.blood` (`registration(id)` and `registrations()` in worker slot order, using the manifest ID). Set `settings_order` for a sidebar page, `switch_only` for enabled-only sections, and `default_enabled: false` for opt-in plugins. Keep manifest/schema factories free of I/O.
-3. For catalogs using built-in effects (e.g. Copy), add a typed request in `worker_protocol.blood`, send it from `configure_sessions` in `config.blood` at startup/reconfiguration, and route it in `worker.blood` to `plugins/<name>/runtime/` (`namespace runtime`). Call `manifest_toggle` and `worker_publish` with the ready host (see the Apps enable → search → Copy Path → disable test in `app/worker_tests.blood`).
-4. Add state, hotkey routing, custom activation, and reply handlers in `plugins/dispatch/` only as needed. Keep host/generation checks in the adapter; register native service groups in `services.blood`; wire dedicated concurrent workers in `app/live.blood`. Plugins using existing views/effects need no `shell/` changes.
-5. Test beside the implementation, register synthetic scenes in `app/fixtures/` for new screens (keeping plugin setup in the adapter), and run workspace checks.

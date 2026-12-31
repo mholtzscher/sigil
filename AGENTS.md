@@ -1,6 +1,6 @@
 # Agent instructions
 
-`docs/design.md` is the design contract. Read the sections for the area you change before writing code.
+`docs/README.md` indexes the design contract (`docs/design/`) and contributor guides (`docs/guides/`). Read the relevant `docs/design/` spec before writing code.
 
 ## Codebase layout
 
@@ -22,17 +22,18 @@ mise run sigil:test     # native smoke/unit suite
 mise run sigil:ci       # full PR suite (prepare, check, build, test)
 ```
 
-Do **not** run the full seeded gate (`mise run sigil:test-seeded`) locally — it is reserved for the nightly CI runner. For seeded property/model tests you add or modify, run only targeted `-k` commands (see `docs/testing.md`).
+Do **not** run the full seeded gate (`mise run sigil:test-seeded`) locally — it is reserved for the nightly CI runner. For seeded property/model tests you add or modify, run only targeted `-k` commands (see `docs/guides/testing.md`).
 
 To verify macOS packaging locally, run `mise run sigil:stage-macos "$OUT/mac"` (ad-hoc signing only; `$OUT/mac` must be an absolute, new path outside the worktree). When running ad-hoc `blood` commands directly, use `mise exec -- blood --frozen ...` after `mise run sigil:prepare-native`.
 
 ## Safety boundaries
 
 - **Synthetic, offline tests only**: tests and fixture scenes must use a synthetic `HOME` containing an empty `.sigil-fixture` marker and never touch the network, real keychain, real processes, or real clipboard.
-- **No live app or installs**: never launch, install, notarize, or publish Sigil, and never take desktop/live captures without explicit user authorization (see `docs/ui-screenshots.md` for the scoped live-test exception).
+- **No live app or installs**: never launch, install, notarize, or publish Sigil, and never take desktop/live captures without explicit user authorization (see `docs/guides/ui-screenshots.md` for the scoped live-test exception).
 
 ## Task-specific guides
 
-- **Testing**: write plain `*_tests.blood` examples plus native Blood seeded property/model tests for behavior changes — read `docs/testing.md` for conventions, flags, and failure-proof checks.
-- **UI changes**: attach before/after fixture screenshots to the PR — read `docs/ui-screenshots.md`.
-- **Releases**: read `docs/releasing.md`.
+- **Testing**: write plain `*_tests.blood` examples plus native Blood seeded property/model tests for behavior changes — read `docs/guides/testing.md`.
+- **UI changes**: attach before/after fixture screenshots to the PR — read `docs/guides/ui-screenshots.md`.
+- **New plugins**: read `docs/guides/adding-a-plugin.md`.
+- **Releases**: read `docs/guides/releasing.md`.

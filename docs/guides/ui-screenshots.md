@@ -1,18 +1,20 @@
 # UI screenshots for PRs
 
+Back to [Docs](../README.md).
+
 A UI change is anything that changes what a window draws: views, layout, text, styles, or icons. Show every changed screen in the PR description — before and after for existing screens, after-only for new screens.
 
-Fixture scenes are required for public PR evidence: every capture runs with a synthetic `HOME` containing an empty `.sigil-fixture` marker, and headless scenes stay synthetic-only per [design.md](design.md).
+Fixture scenes are required for public PR evidence: every capture runs with a synthetic `HOME` containing an empty `.sigil-fixture` marker, and headless scenes stay synthetic-only per [shell-and-settings.md](../design/shell-and-settings.md).
 
 ## Fixture capture workflow
 
-1. **Add missing scenes** to:
-   - `scene_list()` / `scene_known()` in `app/fixtures/fixture.blood` for launcher scenes (shared setup in `app/fixtures/`, plugin-specific setup in `plugins/<name>/runtime/`).
-   - `settings_scene_list()` / `settings_scene_known()` in `app/fixtures/settings_fixture.blood` for Settings scenes.
+1. **Add missing scenes**:
+   - Launcher scenes: `scene_list()` / `scene_known()` in `app/fixtures/fixture.blood` (shared setup in `app/fixtures/`, plugin-specific setup in `plugins/<name>/runtime/`).
+   - Settings scenes: `settings_scene_list()` / `settings_scene_known()` in `app/fixtures/settings_fixture.blood`.
 
 2. **Prepare a base-branch worktree** (for existing screens):
-   - Find the comparison branch (`gh pr view --json baseRefName -q .baseRefName` for an existing PR, otherwise the PR's target branch).
-   - Create a scratch worktree outside the repo, e.g. `git worktree add "${TMPDIR:-/tmp}/sigil-base" <comparison-branch>`, and copy any new scene entry and its fixture setup into it.
+   - Find the comparison branch (`gh pr view --json baseRefName -q .baseRefName` for an existing PR, otherwise the target branch).
+   - Add a scratch worktree outside the repo (`git worktree add "${TMPDIR:-/tmp}/sigil-base" <comparison-branch>`) and copy any new scene entry and fixture setup into it.
 
 3. **Build and capture in each worktree** (`WHEN` = `before` for base, `after` for PR). Save every PNG outside both worktrees; never commit screenshots.
 
@@ -32,7 +34,7 @@ Fixture scenes are required for public PR evidence: every capture runs with a sy
    HOME="$home" "$OUT/sigil" --settings-fixture --scene NAME --snap "$shots/settings-NAME-WHEN.png"
    ```
 
-   The asset copy is required: a bare executable resolves its asset root to `$OUT/assets` next to the binary, so `generated/*` lands directly in `$OUT/assets/` with `fixtures/` beside it.
+   The asset copy is required because a bare executable resolves its asset root to `$OUT/assets` next to the binary.
 
 4. **Check narrow layouts** with `--size WxH` whenever text can wrap or overflow. Never capture Settings below 760pt wide (the fixture parser rejects it).
 
@@ -52,8 +54,8 @@ Fixture scenes are required for public PR evidence: every capture runs with a sy
 
 ## Live-app manual test exception
 
-Launching the live app or taking live captures is forbidden without explicit user authorization. When the user explicitly authorizes a scoped manual test for that session:
+Launching the live app or taking live captures is forbidden without explicit user authorization. When explicitly authorized for a scoped manual test in that session:
 - Capture only the app window (never the desktop or unrelated windows).
-- Keep all live media local and outside the worktree; never commit it, and share or publish it only if the user separately approves that specific media after review.
-- Frame and inspect captures to avoid exposing unrelated content, credentials, clipboard history, or personal records beyond what the authorized test requires.
+- Keep all live media local and outside the worktree; never commit it, and share or publish it only after separate user review and approval.
+- Frame and inspect captures to avoid exposing unrelated content, credentials, clipboard history, or personal records beyond what the test requires.
 - Unit and seeded tests still run offline in synthetic homes only; live-test authorization does not authorize installs, destructive actions, or external writes.

@@ -1,6 +1,6 @@
 # Linux (paused)
 
-Back to [Design contract](../design.md).
+Back to [Docs](../README.md).
 
 Linux support, CI, and packaging are currently **paused**. The rules below describe the retained Linux code for future work.
 

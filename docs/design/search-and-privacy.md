@@ -1,6 +1,6 @@
 # Search, frecency, privacy, and dates
 
-Back to [Design contract](../design.md).
+Back to [Docs](../README.md).
 
 ## Search
 

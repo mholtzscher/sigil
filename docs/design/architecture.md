@@ -1,27 +1,12 @@
-# Sigil design contract
+# Architecture and core contract
 
-Sigil is a keyboard-driven launcher written in Blood. This document and the topic specs under [`docs/design/`](design/) are the behavioral contract for writers; deviations need approval.
-
-## Document map
-
-Read the spec for the area you change before writing code:
-
-| Area | Spec |
-| --- | --- |
-| Architecture, package boundaries, core types | This file (`docs/design.md`) |
-| Search, frecency, privacy / streamer mode, dates | [`docs/design/search-and-privacy.md`](design/search-and-privacy.md) |
-| Shell panel, views, Settings, secrets, themes, icons | [`docs/design/shell-and-settings.md`](design/shell-and-settings.md) |
-| All 11 plugins, encrypted messages, adding a plugin | [`docs/design/plugins.md`](design/plugins.md) |
-| HTTPS / TLS 1.3, update verification, auto-updates | [`docs/design/network-and-updates.md`](design/network-and-updates.md) |
-| Retained (paused) Linux behavior | [`docs/design/linux.md`](design/linux.md) |
-
-Related guides: [testing.md](testing.md), [ui-screenshots.md](ui-screenshots.md), [releasing.md](releasing.md).
+Back to [Docs](../README.md).
 
 ## Product and platforms
 
 - **Built-in plugins (11):** Apps, AWS Environments, Calendar, Clipboard History, Dev Tools, Emoji, GIF Search, GitHub, Processes, Quicklinks, and Scripts. The shell also provides built-in items (Quit Sigil, streamer mode, Settings, updates, launch at login, and celebrations).
 - **Supported platform:** macOS 15 or newer on Apple Silicon.
-- **Linux (paused):** Linux support, CI, and packaging are paused; retained Linux behavior is documented in [`docs/design/linux.md`](design/linux.md).
+- **Linux (paused):** Linux support, CI, and packaging are paused; retained Linux behavior is documented in [linux.md](linux.md).
 
 ## Layout and boundaries
 

@@ -128,7 +128,7 @@ mise run sigil:test
 mise run sigil:build
 ```
 
-Or run the full PR check suite in one command with `mise run sigil:ci`. To stage a local candidate, run `mise run sigil:stage-macos "$(mktemp -d)/mac"`. See [Releasing](docs/releasing.md).
+Or run the full PR check suite in one command with `mise run sigil:ci`. To stage a local candidate, run `mise run sigil:stage-macos "$(mktemp -d)/mac"`. See [Documentation](docs/README.md) and [Releasing](docs/guides/releasing.md).
 
 ### Updating assets
 

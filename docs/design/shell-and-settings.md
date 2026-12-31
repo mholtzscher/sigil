@@ -1,6 +1,6 @@
 # Shell, Settings, themes, and icons
 
-Back to [Design contract](../design.md). For retained Linux shell/keychain behavior, see [linux.md](linux.md).
+Back to [Docs](../README.md). For retained Linux shell/keychain behavior, see [linux.md](linux.md).
 
 ## Shell behaviour
 
