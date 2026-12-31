@@ -1,0 +1,72 @@
+namespace runtime
+
+// Remember accepted signals, not the contents of the queue under test.
+// 16 actions per seed; run with --seeds 0:200.
+test "processes live recheck model interleaves sent, stale, expiry and host changes" (seed: u64, mut t: std.Tape) {
+    let .Some((first, second)) = procv_hosts() else { assert false; return }
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink = requests.sink()
+    let closed: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let dead_sink = closed.sink()
+    std.sync.Channel.release(move closed)
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel = procv_panel(first.clone())
+        panel.plugins.processes.desired = true
+        let current = first.clone()
+        let pending: Vec<sigil_processes.Confirm> = []
+        for step in 0..16 {
+            let other = if current == first { second.clone() } else { first.clone() }
+            match t.pick(7) {
+                0 | 1 => {
+                    let signal: sigil_processes.Signal = if t.pick(2) == 0 { .Terminate } else { .ForceKill }
+                    let c = propl_confirm(100u32 + step.to_u32(), signal)
+                    assert process_apply_done(mut panel, mut r, current, .Sent(c.clone()))
+                    pending.push(c)
+                }
+                2 => {
+                    let late = propl_confirm(777u32, .Terminate)
+                    assert !process_apply_done(mut panel, mut r, other, .Sent(late))
+                }
+                3 | 4 => {
+                    let failed = t.pick(3) == 0
+                    let before = panel.expected_replies
+                    if failed {
+                        assert process_fire_due_rechecks(mut panel, dead_sink, std.u64.MAX) == !pending.is_empty()
+                        assert panel.expected_replies == before
+                    } else {
+                        assert process_fire_due_rechecks(mut panel, sink, std.u64.MAX) == !pending.is_empty()
+                        assert panel.expected_replies == before + pending.len()
+                        for c in pending {
+                            let .Some(.Processes { host, job: .Recheck(sent) }) = next_request(requests) else { assert false; continue }
+                            assert host == current && sent == c
+                        }
+                    }
+                    pending.clear()
+                    assert !process_fire_due_rechecks(mut panel, sink, std.u64.MAX)
+                }
+                action => {
+                    if action == 6 {
+                        process_retire(mut panel, mut r)
+                        assert panel.plugins.processes.host.is_none()
+                        assert process_recheck_due(panel).is_none()
+                        assert !process_fire_due_rechecks(mut panel, sink, std.u64.MAX)
+                    }
+                    let (installed, _) = apply_processes_ack(mut panel, mut r, .Some(other.clone()), false)
+                    assert installed
+                    current = other
+                    pending.clear()
+                }
+            }
+            assert panel.plugins.processes.host == .Some(current.clone())
+            assert panel.plugins.processes.rechecks.len() == pending.len()
+            assert process_recheck_due(panel).is_none() == pending.is_empty()
+            assert propl_no_request(requests)
+        }
+    }
+    std.sync.Sink.release(move dead_sink)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move requests)
+}
