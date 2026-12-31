@@ -2,20 +2,18 @@
 
 Sigil is a keyboard-driven app launcher for Apple Silicon Macs running macOS 15 or newer. Linux support is paused.
 
-## What differs in this Blood build
+## What changed in the Blood port
 
-These differences from the last published release are intentional in the Blood build:
+The Blood port changed a few behaviors:
 
 - **Search:** Switchblade scores text, so results can reorder. A literal substring still matches anywhere, but a fuzzy match may miss past byte 64 of a name or when the term exceeds 32 bytes.
 - **HTTPS:** TLS 1.3 only. TLS 1.2-only providers, favicons, and update servers fail to connect, with no fallback.
 - **Dates:** The timestamp converter and date previews use Blood's standard time functions. Dates outside roughly 1677–2262 are unavailable, `2016-12-31T23:59:60Z` becomes `2017-01-01T00:00:00Z`, and fractional seconds can lose trailing zeros.
 - **Quicklinks:** Default date and time templates still work. Custom formats support only `%Y %y %m %d %e %H %M %S %N %a %A %b %B %F %T %%` plus `%z` and `%:z`. An unsupported directive such as `%Z` or `%V` shows a validation error and leaves the saved template unchanged.
 
-No automatic publication comes from this tree. Existing installs and live feeds stay untouched.
-
 ## Install
 
-The script below installs the last published release. It does not install a Blood build from this tree, and this tree publishes no release or feed. To run the Blood app, build it from source below.
+The script below installs the [latest Stable release](https://github.com/mholtzscher/sigil/releases/latest). To run code that hasn't shipped yet, [build from source](#building-from-source).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mholtzscher/sigil/main/install.sh | sh
@@ -33,7 +31,7 @@ If you quit Sigil, open it from Finder or Spotlight. While it is running, use it
 
 ## Updating
 
-This tree publishes nothing, so a locally built Blood app creates no release and updates no feed. Existing installs and live feeds are untouched by this change.
+Pushes to `main` publish [Dev](https://github.com/mholtzscher/sigil/releases/tag/dev) after the release checks pass. A release-please merge publishes both Dev and a Stable build from the new version tag. Local builds do not publish anything.
 
 Script installs check the selected channel (Stable by default) and verify update signatures. Select **Restart to Update Sigil** or quit to install a downloaded update. Other release builds offer a download link. Debug builds skip update checks.
 

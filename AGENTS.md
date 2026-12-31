@@ -25,7 +25,7 @@ blood build --frozen --release sigil.driver.main -o "$OUT/sigil-driver"
 blood test --frozen --engine native --all-reaching --timeout 60
 ```
 
-`$OUT` must be an empty absolute directory outside the worktree. CI runs these on macOS. The manual release workflow also runs `scripts/stage-macos.sh "$OUT/mac"` (ad-hoc signing checks only — never install, notarize, publish, or launch the staged app in checks).
+`$OUT` must be an empty absolute directory outside the worktree. CI runs these on macOS. To check packaging locally, run `scripts/stage-macos.sh "$OUT/mac"` (ad-hoc signing only — never install, notarize, publish, or launch the staged app in checks).
 
 ## Test with seeded properties and models
 
@@ -39,7 +39,7 @@ Write plain `test` blocks in `*_tests.blood` for single examples and boundaries.
 - Fake only external services, through Blood test layers: `std.sys.MemFs` or `std.r#test.TempDir` for files, `std.sys.Clock.Test`/`Env.Test` for time and config, `std.sys.Stdio.Capture` for output. Tests run offline in synthetic homes only: never touch the network, the real keychain, real processes, or the real clipboard. Driver and fixture paths require a marked synthetic `HOME` (an empty `.sigil-fixture` file); the driver refuses any other home.
 - The current suites use native seeded/tape tests. Add `pkg/verify` drivers (`verify.property`, `verify.spec`, ...) only when a failure mode warrants them and the dependency is already authorized in the manifests; check `blood map --sig 'verify.*'` for exact signatures instead of guessing.
 
-Run the seeded gate from the checkout root (the aggregate CI runs; it extracts seeded names per file, runs properties at 1,000 seeds and `*_model_tests.blood` at 200, and fails on a zero-pick):
+Run the seeded gate from the checkout root (nightly CI runs it; it extracts seeded names per file, runs properties at 1,000 seeds and `*_model_tests.blood` at 200, and fails on a zero-pick):
 
 ```sh
 scripts/test-seeded.sh
