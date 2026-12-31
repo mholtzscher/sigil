@@ -19,9 +19,10 @@ mise run prepare        # verify assets, build Go age archive, fetch Blood packa
 mise run check          # blood --frozen check + lint
 mise run build          # release binaries built into a temp dir outside the worktree
 mise run test           # native smoke/unit suite
-mise run test-seeded    # seeded property and model gate
 mise run ci             # full PR suite (prepare, check, build, test)
 ```
+
+Do **not** run the full seeded gate (`mise run test-seeded`) locally — it is reserved for the nightly CI runner. For seeded property/model tests you add or modify, run only targeted `-k` commands (see `docs/testing.md`).
 
 To verify macOS packaging locally, run `mise run stage-macos "$OUT/mac"` (ad-hoc signing only; `$OUT/mac` must be an absolute, new path outside the worktree). When running ad-hoc `blood` commands directly, use `mise exec -- blood --frozen ...` after `mise run prepare-native`.
 

@@ -14,17 +14,13 @@ Write plain `test` blocks in `*_tests.blood` for single examples and boundaries.
 
 ## Running seeded tests
 
-Run the full seeded gate from the repo root (also run by nightly CI; properties run at 1,000 seeds, `*_model_tests.blood` at 200, and zero-pick fails):
+> **Do not run the full `mise run test-seeded` gate locally.** It runs every property across the workspace at 1,000 seeds and every model at 200 seeds, and is reserved for the nightly CI runner (`.github/workflows/nightly.yml`).
+
+Instead, run targeted seeded tests from the repo root for the specific properties or models you add or touch, with an explicit seed budget and no engine override:
 
 ```sh
-mise run test-seeded
-```
-
-For targeted iteration, run one test from the repo root with an explicit seed budget and no engine override:
-
-```sh
-blood test --frozen -k 'driver state model holds' --seeds 0:200 --timeout 'driver state model holds over generated sequences=120'
-blood test --frozen -k 'NAME' --seeds 0:1000 --timeout 'FULL TEST NAME=120'
+mise exec -- blood test --frozen -k 'driver state model holds' --seeds 0:200 --timeout 'driver state model holds over generated sequences=120'
+mise exec -- blood test --frozen -k 'NAME' --seeds 0:1000 --timeout 'FULL TEST NAME=120'
 ```
 
 Notes on Blood test flags:
