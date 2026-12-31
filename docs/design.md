@@ -256,7 +256,7 @@ Built-in plugins use compile-time metadata and explicit typed dispatch. Registra
 
 ## Verification and credentials
 
-- Update downloads verify in order: exact size, SHA-256, then a strict detached Ed25519 signature over the unchanged `sigil.update.v1` payload under the fixed public key. Sigil hashes a borrowed regular file from offset zero, so the caller's cursor never changes, and it rejects a size change mid-hash. A failed check never stages a download. `DigestNative` exposes only hashing and verification. No signing, key embedding, or update policy lives in the binding.
+- Update downloads verify in order: exact size, SHA-256, then a strict detached Ed25519 signature over the unchanged `sigil.update.v1` payload under the fixed public key. Sigil hashes a borrowed regular file from offset zero, so the caller's cursor never changes, and it rejects a size change mid-hash. A failed check never stages a download. The host does the hashing and verification with Blood 0.0.28 `std.crypto` (`sha256_file` and `sha256_bytes` for SHA-256, and strict `verify_ed25519` for Ed25519). No signing, key embedding, or update policy lives in those host functions.
 - Processes and the Keychain sit behind the host services described above. Tests fake these services. Tests never touch the network, the real Keychain, or a real user's processes.
 - Tests use synthetic fixtures and synthetic homes only. A skipped test or a zero-trial run is not a pass. Planted faults run only in disposable copies and replay from the minimized counterexample.
 

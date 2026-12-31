@@ -54,7 +54,7 @@ SOFTWARE.
 
 ## Blood 0.0.28
 
-Stock Blood toolchain 0.0.28 (workspace.blood). package.lock pins the following packages from https://github.com/anomalyco/blood.git, every entry at commit c3b7430d145ebedb7248e0b92a86780d14c8c211 (the v0.0.28 tag commit): abi, color, gpu, html, http, image, motion, schedule, semver, syntax, tls, tls.awslc, tls.io, toml, ui (blake3 7cda25d0f2e611193ac7998adc1b53ac2fc0fe71621ee56f2705c575b18e3605), ui.app, ui.authority, ui.desktop, ui.doc, ui.handoff, ui.render_plan and ui.tokens. The error-scope, checked-encoder and async-wait patterns in pkg/ui/linux/wgpu_linux.c (Blood 0.0.26 package, as recorded in host/linux/celebration.c) are adapted in that file. Blood is licensed under the MIT License, Copyright (c) 2026 Anomaly; the text is reproduced in the Switchblade entry above and shared with it and with rune-wgsl below; it also covers the http and tls.awslc entries in the lockfile list above.
+Stock Blood toolchain 0.0.28 (workspace.blood). package.lock pins the following packages from https://github.com/anomalyco/blood.git, every entry at commit c3b7430d145ebedb7248e0b92a86780d14c8c211 (the v0.0.28 tag commit): abi, color, gpu, html, http, image, motion, schedule, semver, syntax, tls, tls.awslc, tls.io, toml, ui (blake3 7cda25d0f2e611193ac7998adc1b53ac2fc0fe71621ee56f2705c575b18e3605), ui.app, ui.authority, ui.desktop, ui.doc, ui.handoff, ui.render_plan and ui.tokens. The error-scope, checked-encoder and async-wait patterns in pkg/ui/linux/wgpu_linux.c (Blood 0.0.26 package, as recorded in host/linux/celebration.c) are adapted in that file. Blood is licensed under the MIT License, Copyright (c) 2026 Anomaly; the text is reproduced in the Switchblade entry above and shared with it and with rune-wgsl below; it also covers the http and tls.awslc entries in the lockfile list above. The host's SHA-256 hashing and Ed25519 verification use the `std.crypto` module in stock Blood 0.0.28, under the same MIT license.
 
 ## AWS-LC (via Blood tls.awslc)
 
@@ -460,26 +460,6 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-## libsodium 1.0.20
-
-Pinned static build used by host/digest.c (streaming SHA-256 and strict detached Ed25519 verification), prepared by scripts/prepare-sodium.sh: libsodium 1.0.20 (1.0.20-RELEASE) from https://github.com/jedisct1/libsodium/releases/download/1.0.20-RELEASE/libsodium-1.0.20.tar.gz, sha256 ebb65ef6ca439333c2bb41a0c1990587288da07f6c7fd07cb3a18cc18d30ce19, built static into the generated host/sodium/ tree (its .sigil-sodium-pin marker records source:1.0.20 with that sha256). On Debian hosts with libsodium-dev installed the script may instead copy the distribution static library; the pin above is the canonical source build. libsodium is ISC-licensed; the upstream text follows.
-
-ISC License
-
-Copyright (c) 2013-2024 Frank Denis
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted, provided that the above
-copyright notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
-WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
-ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ## libsecret (Linux)
 

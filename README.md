@@ -117,7 +117,7 @@ refresh_minutes = 30
 
 ## Building from source
 
-Install [mise](https://mise.jdx.dev/) and Clang 16 or newer. Run `mise install --locked` in the checkout to install the same Blood 0.0.28 and Go 1.27.3 toolchains as CI. The build uses CGO for the age binding and builds libsodium 1.0.20 into `host/sodium/`.
+Install [mise](https://mise.jdx.dev/) and Clang 16 or newer. Run `mise install --locked` in the checkout to install the same Blood 0.0.28 and Go 1.27.3 toolchains as CI. The build uses CGO for the age binding. The host uses Blood 0.0.28 `std.crypto` for SHA-256 and Ed25519 verification, so preparation builds no separate crypto library.
 
 From the repository root, start a Bash shell with the project tools on `PATH` and build into an empty temporary directory:
 

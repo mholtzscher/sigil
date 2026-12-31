@@ -6,7 +6,7 @@
 
 Use `mise install --locked` and `mise exec -- bash` for the pinned Blood and Go toolchains. The workspace is `workspace.blood`, pinned to stock Blood 0.0.28. Require `blood --version` to report 0.0.28 (`$BLOOD_BIN` may name the binary; Clang 16+ is required). Run Blood commands from the repo root with `--frozen` so the lockfile cannot drift. CI (.github/workflows/ci.yml) is the source of truth.
 
-Prepare the pinned native dependencies from the repo root first (verifies assets, builds the pinned libsodium and the fresh Go age archive; `prepare_build` in the same script does this in an isolated copy for `scripts/stage-macos.sh`). Source `prepare-build.sh` in Bash: the default zsh fails because the script uses `BASH_SOURCE` and version splitting.
+Prepare the pinned native dependencies from the repo root first (verifies assets and builds the fresh Go age archive; `prepare_build` in the same script does this in an isolated copy for `scripts/stage-macos.sh`). Source `prepare-build.sh` in Bash: the default zsh fails because the script uses `BASH_SOURCE` and version splitting.
 
 ```bash
 . scripts/prepare-build.sh

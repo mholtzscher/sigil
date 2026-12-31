@@ -1,49 +1,78 @@
 namespace sigil_host
 
-// SHA-256 of a borrowed file descriptor, via libsodium in
-// digest.c (pinned by scripts/prepare-sodium.sh; no
-// Blood-language crypto). The descriptor stays
-// owned by the caller: `Fd.borrow().raw_fd()` lends only the number,
-// and the native side hashes from offset 0 with `pread`, so neither
-// the caller's read offset nor an already-buffered header changes
-// what is hashed, and the path is never reopened.
+// SHA-256 and Ed25519 verification via stock Blood std.crypto.
+// The descriptor stays owned by the caller: bytes are read from
+// offset 0 with BorrowedFd.pread (which retries EINTR), so
+// neither the caller's read offset nor an already-buffered
+// header changes what is hashed, and the path is never reopened.
 
-pub shareable extern service DigestNative {
-    fn sha256_fd(fd: i32, expected_len: u64, mut out: [u8]) -> i64 = "sigil_sha256_fd"
-    fn sha256_bytes(bytes: [u8], mut out: [u8]) -> i64 = "sigil_sha256_bytes"
-    // Strict Ed25519 verification only (libsodium detached
-    // verification, as in the shell updater): true iff the
-    // 64-byte signature verifies the
-    // message under the 32-byte public key. Wrong lengths and any
-    // cryptographic failure are false; an empty message is valid.
-    // No signing, key embedding, or policy lives here or natively.
-    fn verify_ed25519(key: [u8], message: [u8], signature: [u8]) -> bool = "sigil_verify_ed25519"
+priv const DIGEST_CHUNK: u64 = 8192u64
+
+// True only when fd is a regular file of exactly expected_len
+// bytes (a failed or negative-size stat refuses).
+priv fn regular_file_len(fd: std.os.BorrowedFd, expected_len: u64) -> bool needs { std.os.Libc } {
+    let .Ok(st) = try fd.fstat() else { return false }
+    if std.sys.stat_size(st) < 0i64 {
+        return false
+    }
+    let meta: std.sys.Stat = std.sys.stat_meta(st)
+    meta.kind == .File && meta.len == expected_len
 }
 
-// The digest of exactly `expected_len` bytes from offset 0, or `.None`
-// when the descriptor is not a regular file of that size, the read
-// fails or the size changes mid-hash, or the native side reports
-// anything but the 32-byte success count.
-pub fn sha256_file(fd: std.os.Fd, expected_len: u64) -> Option<Vec<u8>> needs { DigestNative } {
+// The digest of exactly expected_len bytes from offset 0, or
+// .None when the descriptor is not a regular file of that
+// size, the read fails or returns end of file early, or the
+// size changes mid-hash. Chunking is capped at DIGEST_CHUNK.
+pub fn sha256_file(fd: std.os.Fd, expected_len: u64) -> Option<Vec<u8>> needs { std.os.Libc } {
     let borrowed: std.os.BorrowedFd = fd.borrow()
-    let raw: i32 = borrowed.raw_fd()
-    let buf: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
-    if DigestNative.sha256_fd(raw, expected_len, mut buf) == 32i64 {
-        .Some(move buf)
-    } else {
-        .None
+    if !regular_file_len(borrowed, expected_len) {
+        return .None
     }
+    let state: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let buf: Vec<u8> = Vec.filled<u8>(DIGEST_CHUNK, 0u8)
+    let offset: u64 = 0u64
+    while offset < expected_len {
+        let remaining: u64 = expected_len - offset
+        let want: u64 = if remaining < DIGEST_CHUNK { remaining } else { DIGEST_CHUNK }
+        let n: u64 = match try borrowed.pread(mut buf[0..want], offset) {
+            .Ok(count) => count,
+            .Err(_) => return .None,
+        }
+        if n == 0u64 {
+            return .None
+        }
+        state.update(buf[0..n])
+        offset += n
+    }
+    if !regular_file_len(borrowed, expected_len) {
+        return .None
+    }
+    let digest: [u8; 32] = state.finish()
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_bytes(digest)
+    .Some(move out)
 }
 
-// The digest of exactly `bytes` as borrowed -- no owned copy of
-// the input is made -- or `.None` when the native side reports
-// anything but the 32-byte success count. Empty input hashes as
-// the empty string, and interior NUL bytes are data.
-pub fn sha256_bytes(bytes: [u8]) -> Option<Vec<u8>> needs { DigestNative } {
-    let buf: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
-    if DigestNative.sha256_bytes(bytes, mut buf) == 32i64 {
-        .Some(move buf)
-    } else {
-        .None
+// The digest of exactly bytes as borrowed -- no owned copy of
+// the input is made. Empty input hashes as the empty string,
+// and interior NUL bytes are data.
+pub fn sha256_bytes(bytes: [u8]) -> Vec<u8> {
+    std.crypto.sha256(bytes).to_vec()
+}
+
+// Strict Ed25519 verification only: true iff the 64-byte
+// signature verifies the message under the 32-byte public key
+// (std.crypto.ed25519_verify_bytes enforces canonical
+// encodings, S < L, and a prime-order key). Wrong lengths are
+// false; an empty message is valid. No signing, key embedding,
+// or policy lives here.
+pub fn verify_ed25519(key: [u8], message: [u8], signature: [u8]) -> bool {
+    if key.len() != 32u64 || signature.len() != 64u64 {
+        return false
     }
+    let fixed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        fixed[i] = key[i]
+    }
+    std.crypto.ed25519_verify_bytes(fixed, message, signature) == .Valid
 }
