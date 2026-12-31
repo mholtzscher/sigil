@@ -29,10 +29,7 @@ static int64_t copy_out(const char *text, unsigned char *out, uint64_t cap) {
 }
 
 static int own_bsdinfo(uint32_t pid, struct proc_bsdinfo *info) {
-    if (proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, info, sizeof(*info)) != (int)sizeof(*info)) {
-        return 0;
-    }
-    return 1;
+    return pid != 0 && proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, info, sizeof(*info)) == (int)sizeof(*info);
 }
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
@@ -52,29 +49,12 @@ int64_t sigil_process_pids(unsigned char *out, uint64_t cap) {
     return bytes;
 }
 
-int64_t sigil_process_platform(void) { return 0; }
 int64_t sigil_process_own_pid(void) { return (int64_t)getpid(); }
 int64_t sigil_process_own_uid(void) { return (int64_t)getuid(); }
 
 int64_t sigil_process_page_size(void) {
     long ps = sysconf(_SC_PAGESIZE);
     return ps > 0 ? (int64_t)ps : 4096;
-}
-
-int64_t sigil_process_uid_of(uint32_t pid) {
-    struct proc_bsdinfo info;
-    if (!own_bsdinfo(pid, &info)) {
-        return -1;
-    }
-    return (int64_t)info.pbi_uid;
-}
-
-int64_t sigil_process_alive(uint32_t pid) {
-    struct proc_bsdinfo info;
-    if (!own_bsdinfo(pid, &info)) {
-        return 0;
-    }
-    return info.pbi_status == SZOMB ? 0 : 1;
 }
 
 int64_t sigil_process_start(uint32_t pid) {
@@ -91,7 +71,12 @@ int64_t sigil_process_start(uint32_t pid) {
     if (info.pbi_uid != getuid()) {
         return -2;
     }
-    return (int64_t)info.pbi_start_tvsec;
+    uint64_t secs = (uint64_t)info.pbi_start_tvsec;
+    uint64_t usecs = (uint64_t)info.pbi_start_tvusec;
+    if (usecs >= 1000000ULL || secs > ((uint64_t)INT64_MAX - usecs) / 1000000ULL) {
+        return -1;
+    }
+    return (int64_t)(secs * 1000000ULL + usecs);
 }
 
 int64_t sigil_process_memory(uint32_t pid) {
@@ -139,6 +124,9 @@ int64_t sigil_process_cmd(uint32_t pid, unsigned char *out, uint64_t cap) {
     if (info.pbi_uid != getuid()) {
         return -2;
     }
+    if (out == NULL || cap == 0) {
+        return -1;
+    }
     int mib[3] = { CTL_KERN, KERN_PROCARGS2, (int)pid };
     size_t size = 0;
     if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0 || size < sizeof(int)) {
@@ -148,29 +136,48 @@ int64_t sigil_process_cmd(uint32_t pid, unsigned char *out, uint64_t cap) {
     if (buf == NULL) {
         return -1;
     }
-    if (sysctl(mib, 3, buf, &size, NULL, 0) != 0) {
+    if (sysctl(mib, 3, buf, &size, NULL, 0) != 0 || size < sizeof(int)) {
         free(buf);
         return -1;
     }
     int argc = 0;
     memcpy(&argc, buf, sizeof(int));
-    char *p = buf + sizeof(int);
-    char *end = buf + size;
-    int64_t written = 0;
-    for (int i = 0; i < argc && p < end; i++) {
-        size_t len = strlen(p);
-        if (i > 0 && written < (int64_t)cap) {
-            if (written < (int64_t)cap) {
-                out[written++] = ' ';
-            }
+    if (argc <= 0) {
+        free(buf);
+        return 0;
+    }
+    const char *p = buf + sizeof(int);
+    const char *end = buf + size;
+    const char *nul = (const char *)memchr(p, '\0', (size_t)(end - p));
+    if (nul == NULL) {
+        free(buf);
+        return -1;
+    }
+    const char *args = nul + 1;
+    while (args < end && *args == '\0') {
+        args++;
+    }
+    const char *args_end = args;
+    for (int i = 0; i < argc; i++) {
+        if (args_end >= end) {
+            free(buf);
+            return -1;
         }
-        for (size_t j = 0; j < len && written < (int64_t)cap; j++) {
-            out[written++] = (unsigned char)p[j];
+        const char *term = (const char *)memchr(args_end, '\0', (size_t)(end - args_end));
+        if (term == NULL) {
+            free(buf);
+            return -1;
         }
-        p += len + 1;
+        args_end = term + 1;
+    }
+    uint64_t text_len = (uint64_t)(args_end - args - 1);
+    uint64_t take = text_len < cap ? text_len : cap;
+    for (uint64_t i = 0; i < take; i++) {
+        unsigned char c = (unsigned char)args[i];
+        out[i] = c == 0 ? (unsigned char)' ' : c;
     }
     free(buf);
-    return written;
+    return (int64_t)take;
 }
 
 static int64_t append_text(const char *text, unsigned char *out, uint64_t cap, int64_t written) {
