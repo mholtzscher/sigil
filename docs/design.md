@@ -12,7 +12,7 @@ Sigil is a keyboard-driven launcher written in Blood. This file is the contract 
 
 ## Layout and boundaries
 
-- The workspace is `workspace.blood`, pinned to stock Blood 0.0.28.
+- The workspace is `workspace.blood`, which declares the stock Blood toolchain; `mise.toml` pins that toolchain, and `package.lock` records the Blood package revisions.
 - `core` (`sigil_core`) holds the data types, registry, search, frecency, settings schema, and privacy policy. It has no user-interface dependency.
 - `core/store` (`sigil_store`) holds config, history, streamer persistence, and atomic private writes.
 - `shell` (`sigil`) owns the two program entry points, window drawing and headless rendering. It depends on the runtime and shared services. It has no plugin package dependencies and cannot read private instance or frame storage.
@@ -256,7 +256,7 @@ Built-in plugins use compile-time metadata and explicit typed dispatch. Registra
 
 ## Verification and credentials
 
-- Update downloads verify in order: exact size, SHA-256, then a strict detached Ed25519 signature over the unchanged `sigil.update.v1` payload under the fixed public key. Sigil hashes a borrowed regular file from offset zero, so the caller's cursor never changes, and it rejects a size change mid-hash. A failed check never stages a download. The host does the hashing and verification with Blood 0.0.28 `std.crypto` (`sha256_file` and `sha256_bytes` for SHA-256, and strict `verify_ed25519` for Ed25519). No signing, key embedding, or update policy lives in those host functions.
+- Update downloads verify in order: exact size, SHA-256, then a strict detached Ed25519 signature over the unchanged `sigil.update.v1` payload under the fixed public key. Sigil hashes a borrowed regular file from offset zero, so the caller's cursor never changes, and it rejects a size change mid-hash. A failed check never stages a download. The host does the hashing and verification with Blood's `std.crypto` (`sha256_file` and `sha256_bytes` for SHA-256, and strict `verify_ed25519` for Ed25519). No signing, key embedding, or update policy lives in those host functions.
 - Processes and the Keychain sit behind the host services described above. Tests fake these services. Tests never touch the network, the real Keychain, or a real user's processes.
 - Tests use synthetic fixtures and synthetic homes only. A skipped test or a zero-trial run is not a pass. Planted faults run only in disposable copies and replay from the minimized counterexample.
 
