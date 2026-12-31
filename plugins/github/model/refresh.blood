@@ -1,17 +1,14 @@
 namespace sigil_github
 
-// Pure sequential refresh state machine, mirroring Sync.fetch in
-// plugins/github/src/sync.rs. The caller performs each Operation the
-// machine hands out (request_body plus transport stay with the caller)
-// and feeds the typed Result<Reply, Error> back to accept. No cache,
-// scheduler, stop flag, or transport lives here: abandoning the Refresh
-// is cancellation, and accept's fetched_at argument is what a completed
-// snapshot records (the caller passes the current time on the
-// completing step, as fetch reads now() only while building it).
+// Pure sequential refresh state machine. The caller renders each
+// Operation, handles transport, and feeds Result<Reply, Error> back to
+// accept. No cache, scheduler, stop flag, or transport lives here, so
+// abandoning the Refresh is cancellation. The caller passes the current
+// time as fetched_at on the completing step; only the completed
+// snapshot records it.
 //
-// On failure the caller reads viewer() to decide cache discard, as
-// the enqueue worker in sync.rs compares the fetched login against a
-// cached snapshot after a failed refresh.
+// After failure the caller reads viewer() to decide cache discard by
+// comparing the fetched login with a cached snapshot's login.
 
 priv const MAX_PAGES_PER_SOURCE: u64 = 50u64
 
@@ -40,8 +37,8 @@ pub struct Refresh {
     priv seen: Set<str>
 }
 
-/// Start a refresh for the configured organizations, fetched viewer
-/// first and then each organization in order, as in fetch.
+/// Start a refresh for the configured organizations: viewer first,
+/// then each organization in order.
 pub fn Refresh.start(move orgs: Vec<str>) -> Refresh {
     Refresh {
         stage: .Viewer
@@ -57,8 +54,8 @@ pub fn Refresh.start(move orgs: Vec<str>) -> Refresh {
 
 /// The viewer's login once the viewer request has resolved, retained
 /// after later failures so the caller can compare it with a cached
-/// snapshot's login (the discard rule in sync.rs). None before the
-/// viewer resolves, including when the viewer request itself fails.
+/// snapshot's login for cache discard. None before the viewer resolves,
+/// including when the viewer request itself fails.
 pub fn Refresh.viewer(r: Refresh) -> Option<str> {
     r.login.clone()
 }
@@ -82,14 +79,8 @@ pub fn Refresh.next(r: Refresh) -> Option<Operation> {
     }
 }
 
-priv fn Refresh.fail(mut r: Refresh, move e: Error) -> Result<Option<Snapshot>, Error> {
-    r.stage = .Done
-    .Err(e)
-}
-
-// Newest push first, matching Rust's b.pushed_at.cmp(a.pushed_at) on
-// Option<String>: Some values sort descending, None sorts last, and
-// Vec.sort_by is stable so equal timestamps keep fetch order.
+// Newest push first: Some values sort descending, None sorts last, and
+// Vec.sort_by is stable so equal timestamps keep input order.
 priv fn pushed_desc(a: Repo, b: Repo) -> std.Ordering {
     match (a.pushed_at, b.pushed_at) {
         (.Some(x), .Some(y)) => {
@@ -104,8 +95,8 @@ priv fn pushed_desc(a: Repo, b: Repo) -> std.Ordering {
 }
 
 // Keep the first occurrence of each (repo, number) pair, in order:
-// groups are filtered review-requested, then mine, then assigned, so
-// a pair stays only in its first group, as in fetch.
+// groups are checked review-requested, then mine, then assigned, so a
+// pair stays only in its first group.
 priv fn dedup_group(move group: Vec<Pr>, mut seen: Set<PrKey>) -> Vec<Pr> {
     let out: Vec<Pr> = []
     for pr in move group {
@@ -122,73 +113,53 @@ priv fn dedup_group(move group: Vec<Pr>, mut seen: Set<PrKey>) -> Vec<Pr> {
 /// pull-request reply completes it, and Err(error) when it fails: the
 /// transport error verbatim, or Decode for a reply that does not match
 /// the pending operation or that arrives after completion/failure.
-/// Any failure stops the refresh, as fetch propagates with ?.
+/// Any failure stops the refresh.
 pub fn Refresh.accept(mut r: Refresh, move reply: Result<Reply, Error>, fetched_at: u64) -> Result<Option<Snapshot>, Error> {
     let stage: Stage = std.mem.replace(mut r.stage, .Done)
-    match move stage {
-        .Done => .Err(Error.Decode)
-        .Viewer => match move reply {
-            .Err(e) => r.fail(move e)
-            .Ok(rep) => match move rep {
-                .Viewer(login) => {
-                    r.login = .Some(login)
-                    r.stage = .Repositories
-                    .Ok(.None)
-                }
-                _ => r.fail(.Decode)
-            }
+    match (stage, move reply) {
+        (.Done, _) => .Err(Error.Decode),
+        (_, .Err(e)) => .Err(e),
+        (.Viewer, .Ok(.Viewer(login))) => {
+            r.login = .Some(login)
+            r.stage = .Repositories
+            .Ok(.None)
         }
-        .Repositories => match move reply {
-            .Err(e) => r.fail(move e)
-            .Ok(rep) => match move rep {
-                .Repositories(page) => {
-                    r.stage = .Repositories
-                    for repo in move page.repos {
-                        if r.seen.insert(repo.name_with_owner.clone()) {
-                            r.repos.push(repo)
-                        }
-                    }
-                    r.pages += 1u64
-                    r.after = page.next
-                    if r.after.is_none() || r.pages >= MAX_PAGES_PER_SOURCE {
-                        r.source += 1u64
-                        r.after = .None
-                        r.pages = 0u64
-                        if r.source > r.orgs.len() {
-                            r.repos.sort_by(pushed_desc)
-                            r.stage = .PullRequests
-                        }
-                    }
-                    .Ok(.None)
+        (.Repositories, .Ok(.Repositories(page))) => {
+            r.stage = .Repositories
+            for repo in move page.repos {
+                if r.seen.insert(repo.name_with_owner.clone()) {
+                    r.repos.push(repo)
                 }
-                _ => r.fail(.Decode)
             }
-        }
-        .PullRequests => match move reply {
-            .Err(e) => r.fail(move e)
-            .Ok(rep) => match move rep {
-                .PullRequests(groups) => {
-                    let seen: Set<PrKey> = Set.new<PrKey>()
-                    let prs: PrGroups = PrGroups {
-                        review_requested: dedup_group(groups.review_requested, mut seen)
-                        mine: dedup_group(groups.mine, mut seen)
-                        assigned: dedup_group(groups.assigned, mut seen)
-                    }
-                    let login: str = match move std.mem.take(mut r.login) {
-                        .Some(login) => login
-                        .None => ""
-                    }
-                    r.stage = .Done
-                    .Ok(.Some(Snapshot {
-                        version: SNAPSHOT_VERSION
-                        login: login
-                        fetched_at: fetched_at
-                        repos: std.mem.take(mut r.repos)
-                        prs: prs
-                    }))
+            r.pages += 1u64
+            r.after = page.next
+            if r.after.is_none() || r.pages >= MAX_PAGES_PER_SOURCE {
+                r.source += 1u64
+                r.after = .None
+                r.pages = 0u64
+                if r.source > r.orgs.len() {
+                    r.repos.sort_by(pushed_desc)
+                    r.stage = .PullRequests
                 }
-                _ => r.fail(.Decode)
             }
+            .Ok(.None)
         }
+        (.PullRequests, .Ok(.PullRequests(groups))) => {
+            let seen: Set<PrKey> = Set.new<PrKey>()
+            let prs: PrGroups = PrGroups {
+                review_requested: dedup_group(groups.review_requested, mut seen)
+                mine: dedup_group(groups.mine, mut seen)
+                assigned: dedup_group(groups.assigned, mut seen)
+            }
+            let .Some(login) = std.mem.take(mut r.login) else { return .Err(Error.Decode) }
+            .Ok(.Some(Snapshot {
+                version: SNAPSHOT_VERSION
+                login: login
+                fetched_at: fetched_at
+                repos: std.mem.take(mut r.repos)
+                prs: prs
+            }))
+        }
+        _ => .Err(Error.Decode),
     }
 }
