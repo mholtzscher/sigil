@@ -68,13 +68,13 @@ Back to [Docs](../README.md). For retained Linux shell/keychain behavior, see [l
 ### Themes and appearance
 - **Contrast requirements**: All text (including secondary text and filled accent controls) must have at least **4.5:1** contrast, including on hover and with attention overlays. Indicators require at least **3:1**.
 - **Blood theme specifics**: Selected rows and popover items use `#0A0A0A` on `#D94A5E` (4.80:1); filled accent controls use white on `#DC1F3A` (4.88:1). Uses monospaced result metadata and a red header droplet (header decorations appear only in an empty, wide root search with no arguments). A small dark droplet sits before the icon on a selected Blood result and active Settings sidebar item. The active hotkey recorder uses the shared selected colours. The search field stays usable at narrow sizes and decorations never cover query text, arguments, or focus.
-- **Saved appearance (`[appearance]`)**: Optional `theme` and `icon_set` strings using the same 14 IDs: `blood`, `arcane`, `astral`, `classic`, `cut-glass`, `graphite`, `industrial`, `miniatures`, `mon`, `occult`, `origami`, `risograph`, `sigils`, and `swiss`.
+- **Saved appearance (`[appearance]`)**: Optional `theme` and `icon_set` strings sharing the same registered IDs (`blood`, `arcane`, `astral`, `classic`, `cut-glass`, `graphite`, `industrial`, `miniatures`, `mon`, `occult`, `origami`, `risograph`, `sigils`, and `swiss`).
   - `blood` is the default, listed first in the theme gallery and right after *Match theme* in the icon list.
   - Upgrades preserve explicitly saved values. *Reset appearance* restores Blood with matching icons.
   - An absent icon override follows the theme; an explicit override stays pinned even when it matches the current theme.
   - Invalid values warn and fall back to defaults without discarding a valid sibling.
   - Applying saved appearance updates all windows immediately without restarting plugins, clearing the query, or resetting overlay lifetimes. A failed write keeps the previous saved choice active.
-- **Celebrations**: Built-in `sigil` plugin provides eight celebration effects, each with its own command and hotkey.
+- **Celebrations**: Built-in `sigil` plugin provides celebration effects, each with its own command and hotkey.
 
 ### Icons and favicons
 - **Symbols & icons**: `Symbol` names map to prebuilt RGBA icons in the effective set (28 pt slot; Classic uses coloured tiles with 18 pt glyphs; unknown names fall back to letters). Every command and non-content item sets a `Symbol` icon (no built-in item uses `Icon.None`). App, file, themed, and image loads are asynchronous with a fallback while loading and never block the UI thread.

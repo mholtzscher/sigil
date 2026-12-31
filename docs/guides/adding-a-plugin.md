@@ -12,7 +12,7 @@ Built-in plugins use compile-time metadata and explicit typed dispatch. Registra
 3. **Wire catalog & worker requests** (for catalogs using built-in effects such as Copy):
    - Add a typed request in `worker_protocol.blood` and send it from `configure_sessions` in `config.blood` at startup and on reconfiguration.
    - Route it in `worker.blood` to an adapter in `plugins/<name>/runtime/` under `namespace runtime`.
-   - Call `manifest_toggle` to enable or retire the slot and `worker_publish` with the ready host on success (see the Apps enable → search → Copy Path → disable test in `app/worker_tests.blood`).
+   - Call `manifest_toggle` to enable or retire the slot and `worker_publish` with the ready host on success (see `app/worker_tests.blood` for an end-to-end example).
 4. **Add custom dispatch only as needed**:
    - Wire state, hotkey routing, custom activation, and reply handlers in `plugins/dispatch/`.
    - Keep host and generation checks in the adapter; register native service groups in `services.blood`; wire dedicated concurrent workers in `app/live.blood`.

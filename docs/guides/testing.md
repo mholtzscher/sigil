@@ -26,7 +26,7 @@ Write plain `test` blocks in `*_tests.blood` for single examples and boundaries.
 
 ### Blood test flag rules
 - `--seeds START:COUNT` sweeps `COUNT` seeds from `START` (without it, a seeded test runs only seeds 0–7).
-- With `--seed`, `--seeds`, `--fuzz`, `--replay`, or `--trace`, bare `--timeout SEC` is refused — pass `--timeout 'FULL TEST NAME=SEC'` (the full test name, not a `-k` substring; `.mise/tasks/sigil/test-seeded` uses 120s, or 300s for clipboard properties). Bare `--timeout SEC` is only for unseeded runs.
+- With `--seed`, `--seeds`, `--fuzz`, `--replay`, or `--trace`, bare `--timeout SEC` is refused — pass `--timeout 'FULL TEST NAME=SEC'` (the full test name, not a `-k` substring; see `.mise/tasks/sigil/test-seeded` for current per-suite timeouts). Bare `--timeout SEC` is only for unseeded runs.
 - A skipped test, a zero-trial run, or exit 2 (no match for `-k`) is not a pass.
 
 ## Proving a property or model can fail

@@ -4,7 +4,7 @@ Back to [Docs](../README.md).
 
 ## Product and platforms
 
-- **Built-in plugins (11):** Apps, AWS Environments, Calendar, Clipboard History, Dev Tools, Emoji, GIF Search, GitHub, Processes, Quicklinks, and Scripts. The shell also provides built-in items (Quit Sigil, streamer mode, Settings, updates, launch at login, and celebrations).
+- **Built-in plugins:** See the plugin catalog in [plugins.md](plugins.md). The shell also provides built-in items (Quit Sigil, streamer mode, Settings, updates, launch at login, and celebrations).
 - **Supported platform:** macOS 15 or newer on Apple Silicon.
 - **Linux (paused):** Linux support, CI, and packaging are paused; retained Linux behavior is documented in [linux.md](linux.md).
 
