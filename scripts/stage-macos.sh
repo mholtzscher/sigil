@@ -76,8 +76,6 @@ done
 install -m 644 "$work/src/assets/icon/sigil.png" "$bundle/Contents/Resources/assets/sigil.png"
 install -m 644 "$work/src/assets/meeting/LICENSE" "$bundle/Contents/Resources/assets/meeting/LICENSE"
 install -m 644 "$work/src/assets/lucide/LICENSE" "$bundle/Contents/Resources/assets/lucide/LICENSE"
-install -m 644 "$repo/host/NOTICE" "$bundle/Contents/Resources/NOTICE"
-install -m 644 "$repo/THIRD_PARTY_NOTICES.md" "$bundle/Contents/Resources/THIRD_PARTY_NOTICES.md"
 
 codesign --force --deep --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"

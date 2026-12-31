@@ -19,7 +19,7 @@ Sigil is a keyboard-driven launcher written in Blood. This file is the contract 
 - The root package (`runtime`) compiles `app/`, `plugins/dispatch/` and the `plugins/<name>/runtime/` adapters together. `app/` owns the application loop, worker lifetimes, effect execution, window state, hotkeys, config and Settings. The shell supplies the draw callback. Only tests in the runtime depend on the shell, to exercise real rendering.
 - `host` (`sigil_host`) holds narrow C and Objective-C bindings for platform calls. `https` (`sigil_https`) holds the provider-facing transport contract and its live layer. `message` (`sigil_message`) holds encrypted-text operations over a pinned reference age library. It is not a plugin: it registers no commands, publishes no items, and owns no catalog slot.
 - Each plugin lives in `plugins/<name>/`. Its `model/` is a separate Blood package returning data, never drawn elements. Its `runtime/` owns the live adapter, including plugin-specific jobs, settings decoding, input handlers and synthetic fixture builders. A plugin writes only its own catalog slot. The core registry merges catalogs at search time.
-- Keep platform and library calls behind host services. Add a thin native binding only for a capability that stock Blood lacks. Record the reason in `host/NOTICE`. Unsupported capabilities fail closed with the existing HUD or error text.
+- Keep platform and library calls behind host services. Add a thin native binding only for a capability that stock Blood lacks. Unsupported capabilities fail closed with the existing HUD or error text.
 - The shell consumes prebuilt asset data under `assets`. The app does not regenerate artwork on every build.
 
 ## Core data contract
@@ -43,7 +43,7 @@ The core ranking types are `Query`, `Hit { item, stratum, score }`, and `Stratum
 
 ## Search
 
-- Text matching is `pub fn match_score(query: str, text: str) -> Option<i64>` in `core/matcher.blood`. It returns `.None` for a miss, `.Some(0)` for a blank query, and a positive score otherwise. The matcher adapts Switchblade's MIT-licensed matcher at the pinned revision recorded in that file and in `THIRD_PARTY_NOTICES.md`. Sigil does not import Switchblade's catalog, ranking, or UI.
+- Text matching is `pub fn match_score(query: str, text: str) -> Option<i64>` in `core/matcher.blood`. It returns `.None` for a miss, `.Some(0)` for a blank query, and a positive score otherwise. The matcher adapts Switchblade's MIT-licensed matcher at the pinned revision recorded in that file. Sigil does not import Switchblade's catalog, ranking, or UI.
 - The matcher tries a contiguous match first, then acronyms, then tight fuzzy matches. It folds case and accents, so composed and decomposed forms meet. It never splits a UTF-8 scalar. Multi-term queries match in any order.
 - Approved limits: a contiguous substring matches at any length and any position. A fuzzy or acronym match may miss after byte 64 of the text, or when a term exceeds 32 bytes. Results can therefore differ from a full fuzzy matcher on long names. Sigil scales the text score once, so history boosts can still break near ties.
 - Candidates are suggestions first, then the catalog, deduplicated by `ItemRef`. A suggestion wins a duplicate. Slow suggestion work must not delay catalog hits: deliver catalog hits first or run suggestions in a cancellable latest-wins job, and drop stale replies.

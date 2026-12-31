@@ -151,5 +151,3 @@ Check visual changes in fixture scenes only (synthetic `HOME`, `--scene` / `--se
 python3 scripts/verify-assets.py --refresh   # refuses unpaired source/output edits
 python3 scripts/verify-assets.py             # must pass; commit the refreshed manifest.json too
 ```
-
-See also [third-party notices](THIRD_PARTY_NOTICES.md).
