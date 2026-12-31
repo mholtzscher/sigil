@@ -51,7 +51,8 @@ for the in-app updater, which checks size, SHA-256, and the
 On Apple Silicon with macOS 15 or newer and Clang 16 or newer, run
 `mise install --locked`, then `mise exec -- bash` from the repo root.
 Mise uses `mise.toml` and `mise.lock` to install the same Blood and Go
-versions as CI. Build a local package into a temporary directory:
+versions as CI. The host uses Blood's `std.crypto` for SHA-256 hashing
+and Ed25519 verification. Build a local package into a temporary directory:
 
 ```sh
 OUT=$(mktemp -d)
@@ -61,7 +62,7 @@ codesign --verify --deep --strict "$OUT/mac/Sigil.app"
 (cd "$OUT/mac" && shasum -a 256 -c SHA256SUMS)
 ```
 
-The script builds the pinned libsodium and Go age archive, signs the app
+The script builds the pinned Go age archive, signs the app
 ad hoc, and writes a ZIP and checksum. It does not install, launch,
 notarize, or publish. To run the CI checks locally or use synthetic
 fixtures, follow [the agent instructions](../AGENTS.md#run-the-checks).

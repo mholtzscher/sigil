@@ -5,11 +5,11 @@
 #   prepare_native_deps        # no args, at the checkout root
 #   prepare_build "$WORK"      # WORK: absolute, existing, empty dir
 #
-# prepare_native_deps: require blood 0.0.28, verify assets, let
-# prepare-sodium.sh validate/build the pinned libsodium, and
+# prepare_native_deps: require blood 0.0.28, verify assets, and
 # freshly build the Go age archive. prepare_build does the same
 # inside an isolated copy of the workspace under WORK/src (release
-# identity generated there; sodium/age never copied from the checkout).
+# identity generated there; the age archive is never copied from
+# the checkout).
 # Bash 3.2 compatible; functions return non-zero on failure.
 
 _sigil_root() {
@@ -56,7 +56,6 @@ prepare_native_deps() {
     repo=$(_sigil_root) || return 1
     _sigil_require_blood_028 || return 1
     python3 "$repo/scripts/verify-assets.py" || return 1
-    bash "$repo/scripts/prepare-sodium.sh" || return 1
     _sigil_build_age "$repo" || return 1
 }
 
@@ -75,8 +74,10 @@ prepare_build() {
         export MACOSX_DEPLOYMENT_TARGET=15.0
     fi
     # Isolated workspace copy under $work/src. Explicit top-level
-    # list only: never .git, docs/specs, dist/staging output, or
-    # the generated sodium tree / age archive (rebuilt below).
+    # list only: never .git, docs/specs, dist/staging output, the
+    # age archive (rebuilt below), or a legacy host/sodium tree
+    # left in the checkout by earlier preparation. The host no
+    # longer uses that tree.
     # assets/generated is checked-in prebuilt data and stays.
     local src="$work/src"
     mkdir -p "$src" || return 1
@@ -89,8 +90,8 @@ prepare_build() {
     tar -xf "$work/.src-copy.tar" -C "$src" || return 1
     rm -f "$work/.src-copy.tar" || return 1
     # Belt and braces if a tar variant ignores an exclude above:
-    # sodium and the age archive are rebuilt in WORK, never
-    # reused from the checkout.
+    # the age archive is rebuilt in WORK, never reused from the
+    # checkout, and no legacy host/sodium tree is copied in.
     rm -f "$src/message/libsigil_age.a" "$src/message/libsigil_age.h" || return 1
     rm -rf "$src/host/sodium" || return 1
     [ -z "$(find "$src/assets/generated" -type l 2>/dev/null | head -n 1)" ] || {
@@ -100,6 +101,5 @@ prepare_build() {
     # Via temp: release-identity.py reads the dev const it replaces.
     python3 "$src/scripts/release-identity.py" > "$work/.build_identity.blood" || return 1
     mv "$work/.build_identity.blood" "$src/app/build_identity.blood" || return 1
-    bash "$src/scripts/prepare-sodium.sh" || return 1
     _sigil_build_age "$src" || return 1
 }
