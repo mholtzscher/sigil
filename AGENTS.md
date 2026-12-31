@@ -4,7 +4,7 @@
 
 ## Run the checks
 
-Use `mise install --locked` and `mise exec -- bash` for the pinned Blood and Go toolchains. The workspace is `workspace.blood`, pinned to stock Blood 0.0.28. Require `blood --version` to report 0.0.28 (`$BLOOD_BIN` may name the binary; Clang 16+ is required). Run Blood commands from the repo root with `--frozen` so the lockfile cannot drift. CI (.github/workflows/ci.yml) is the source of truth.
+Use `mise install --locked` and `mise exec -- bash` for the pinned Blood and Go toolchains; `mise.toml` and `mise.lock` pin the installed versions, and `workspace.blood` declares the workspace's Blood toolchain pin. Require `blood --version` to match the `toolchain` pin in `workspace.blood` (`$BLOOD_BIN` may name the binary; Clang 16+ is required). Run Blood commands from the repo root with `--frozen` so the lockfile cannot drift. CI (.github/workflows/ci.yml) is the source of truth.
 
 Prepare the pinned native dependencies from the repo root first (verifies assets and builds the fresh Go age archive; `prepare_build` in the same script does this in an isolated copy for `scripts/stage-macos.sh`). Source `prepare-build.sh` in Bash: the default zsh fails because the script uses `BASH_SOURCE` and version splitting.
 
