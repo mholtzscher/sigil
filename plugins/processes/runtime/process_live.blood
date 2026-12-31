@@ -11,27 +11,21 @@ priv const PROCESS_RECHECK_NS: u64 = sigil_processes.FEEDBACK_DELAY_MS * 1000000
 // Deadlines append in non-decreasing due order (the runner clock
 // is monotonic and the offset is fixed), so the front is earliest.
 priv fn process_recheck_due(s: Panel) -> Option<u64> {
-    match s.plugins.processes.rechecks.front() {
-        .Some(item) => .Some(item.due_ns)
-        .None => .None
-    }
+    s.plugins.processes.rechecks.front().map({ move item => item.due_ns })
 }
 
-// Retire the installed host's frames and recheck deadlines. The
-// deferred hotkey ticket is the caller's to drop or keep.
-priv fn process_retire_host(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move old: sigil_core.launcher.Host) needs { ui.WindowHost } {
+// A replacement keeps the deferred hotkey ticket for the new host.
+priv fn process_clear_host(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     s.plugins.processes.rechecks.clear()
-    let (popped, refresh) = retire_on_panel(mut s, old)
-    provider_pop_focus(mut s, mut r, popped, move refresh)
+    if s.plugins.processes.host.take() is .Some(h) {
+        let (popped, refresh) = retire_on_panel(mut s, h)
+        provider_pop_focus(mut s, mut r, popped, move refresh)
+    }
 }
 
 priv fn process_retire(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     let _dropped: bool = drop_provider_global(mut s, .Processes)
-    let old: Option<sigil_core.launcher.Host> = std.mem.replace(mut s.plugins.processes.host, .None)
-    match move old {
-        .Some(h) => process_retire_host(mut s, mut r, h)
-        .None => s.plugins.processes.rechecks.clear()
-    }
+    process_clear_host(mut s, mut r)
 }
 
 // Fail closed: no host, no frames, no rechecks, desired reset so a
@@ -64,10 +58,8 @@ priv fn configure_processes(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink
     }
 }
 
-// Consume one SetProcessesDone: superseded acks drop while another
-// is outstanding; only the final ack installs (while still
-// desired), fails closed, or clears. Returns (installed,
-// settings_changed); the caller replays the hotkey ticket.
+// Ignore superseded replies. The final reply tells the caller whether to replay
+// a deferred hotkey (installed) or refresh Settings after a failure.
 priv fn apply_processes_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move ready: Option<sigil_core.launcher.Host>, failed: bool) -> (bool, bool) needs { ui.WindowHost } {
     reply_received(mut s)
     if s.plugins.processes.pending > 0u64 {
@@ -76,41 +68,29 @@ priv fn apply_processes_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move
     if s.plugins.processes.pending > 0u64 {
         return (false, false)
     }
-    if failed {
-        process_fail_closed(mut s, mut r)
-        enroll_refresh(mut s)
-        return (false, true)
-    }
-    match move ready {
-        .Some(h) => {
-            if !s.plugins.processes.desired {
-                let _dropped: bool = drop_provider_global(mut s, .Processes)
-                enroll_refresh(mut s)
-                return (false, false)
-            }
-            let old: Option<sigil_core.launcher.Host> = s.plugins.processes.host.clone()
-            match move old {
-                .Some(oh) => if oh != h {
-                    s.plugins.processes.host = .None
-                    process_retire_host(mut s, mut r, oh)
-                }
-                .None => {}
-            }
-            s.plugins.processes.host = .Some(h)
-            enroll_refresh(mut s)
-            (true, false)
+    let installed = match move ready {
+        _ if failed => {
+            process_fail_closed(mut s, mut r)
+            false
         }
         .None => {
+            process_retire(mut s, mut r)
+            false
+        }
+        .Some(_) if !s.plugins.processes.desired => {
             let _dropped: bool = drop_provider_global(mut s, .Processes)
-            let old: Option<sigil_core.launcher.Host> = std.mem.replace(mut s.plugins.processes.host, .None)
-            match move old {
-                .Some(oh) => process_retire_host(mut s, mut r, oh)
-                .None => {}
+            false
+        }
+        .Some(h) => {
+            if s.plugins.processes.host is .Some(old) && old != h {
+                process_clear_host(mut s, mut r)
             }
-            enroll_refresh(mut s)
-            (false, false)
+            s.plugins.processes.host = .Some(h)
+            true
         }
     }
+    enroll_refresh(mut s)
+    (installed, failed)
 }
 
 // Consume one ProcessesDone. Stale hosts are counted and ignored;
@@ -118,11 +98,8 @@ priv fn apply_processes_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move
 // recheck one feedback delay out, Feedback is a non-hiding HUD.
 priv fn process_apply_done(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, host: sigil_core.launcher.Host, move result: ProcessResult) -> bool needs { ui.WindowHost } {
     reply_received(mut s)
-    let current: bool = match s.plugins.processes.host {
-        .Some(h) => h == host,
-        .None => false
-    }
-    if !current {
+    let .Some(installed) = s.plugins.processes.host else { return false }
+    if installed != host {
         return false
     }
     match move result {
@@ -161,33 +138,26 @@ priv fn process_fire_due_rechecks(mut s: Panel, sink: std.sync.Sink<WorkerReques
 // rechecks fire. Anything not due sends nothing and polls nothing.
 priv fn process_postturn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>) -> bool needs { ui.WindowHost } {
     let changed: bool = false
-    match take_process_confirm(mut s) {
-        .Some((host, c)) => {
-            match sink.send(.Processes { host: host, job: .Signal(c) }) {
-                .Ok(()) => s.expected_replies += 1u64
-                .Err(_) => feedback(mut s, "Could not signal the process", false, std.perf.now_ns())
-            }
-            close_activation(mut s, mut r)
-            changed = true
+    if take_process_confirm(mut s) is .Some((host, c)) {
+        match sink.send(.Processes { host: host, job: .Signal(c) }) {
+            .Ok(()) => s.expected_replies += 1u64
+            .Err(_) => feedback(mut s, "Could not signal the process", false, std.perf.now_ns())
         }
-        .None => {}
+        close_activation(mut s, mut r)
+        changed = true
     }
-    match claim_process_scan(mut s) {
-        .Some((host, frame)) => {
-            match sink.send(.Processes { host: host.clone(), job: .Scan { frame: frame } }) {
-                .Ok(()) => s.expected_replies += 1u64
-                // A scan that never started must not strand the
-                // frame in Loading: land the safe Failed view.
-                .Err(_) => {
-                    let _failed: bool = apply_process_scan(mut s, host, frame, .Err("Could not scan processes"))
-                }
+    if claim_process_scan(mut s) is .Some((host, frame)) {
+        match sink.send(.Processes { host: host.clone(), job: .Scan { frame: frame } }) {
+            .Ok(()) => s.expected_replies += 1u64
+            // A scan that never started must not strand the
+            // frame in Loading: land the safe Failed view.
+            .Err(_) => {
+                let _failed: bool = apply_process_scan(mut s, host, frame, .Err("Could not scan processes"))
             }
-            changed = true
         }
-        .None => {}
+        changed = true
     }
-    changed = process_fire_due_rechecks(mut s, sink, r.now_ns()) || changed
-    changed
+    process_fire_due_rechecks(mut s, sink, r.now_ns()) || changed
 }
 
 // One sent signal awaiting its delayed live recheck.
