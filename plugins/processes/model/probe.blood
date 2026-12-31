@@ -4,12 +4,11 @@ namespace sigil_processes
 // libproc/sysctl, linux.c via raw /proc file reads) assembled here
 // in Blood. scan() keeps its exact signature for the shell:
 // Result<Vec<Row>, str> needs { Probe }. Ownership (uid) is
-// checked in Blood before any name/exe/cmd read for a pid, self
-// and dead/foreign processes are excluded, and the raw command
-// line stays on Row only (never in items). No state between calls.
+// checked in Blood before exe/argv reads for a pid, and the raw
+// command line stays on Row for command search only (never in
+// items). No state between calls.
 
 pub shareable extern service Probe {
-    fn platform() -> i64 = "sigil_process_platform"
     fn own_pid() -> i64 = "sigil_process_own_pid"
     fn own_uid() -> i64 = "sigil_process_own_uid"
     fn pids(mut out: [u8]) -> i64 = "sigil_process_pids"
@@ -38,20 +37,26 @@ priv fn decode_field(bytes: [u8], n: i64) -> Option<str> {
     if len > bytes.len() {
         return .None
     }
-    match try std.text.from_utf8_slice(bytes[0..len]) {
-        .Ok(s) => .Some(s.clone())
-        .Err(_) => .None
-    }
+    let decoded: Option<str> = try std.text.from_utf8_slice(bytes[0..len])
+    decoded
 }
 
-priv fn field_text(pid: u32, kind: u64) -> Option<str> needs { Probe } {
+@derive(Copy)
+priv enum TextField {
+    Name
+    Exe
+    Cmd
+    Ports
+}
+
+priv fn field_text(pid: u32, field: TextField) -> Option<str> needs { Probe } {
     let buf = Vec.filled<u8>(MAX_TEXT_BYTES, 0u8)
     defer buf.zeroize()
-    let n: i64 = match kind {
-        0u64 => Probe.name(pid, mut buf)
-        1u64 => Probe.exe(pid, mut buf)
-        2u64 => Probe.cmd(pid, mut buf)
-        _ => Probe.ports(pid, mut buf)
+    let n: i64 = match field {
+        .Name => Probe.name(pid, mut buf)
+        .Exe => Probe.exe(pid, mut buf)
+        .Cmd => Probe.cmd(pid, mut buf)
+        .Ports => Probe.ports(pid, mut buf)
     }
     decode_field(buf.view_of(), n)
 }
@@ -66,9 +71,7 @@ pub fn parse_pid_snapshot(bytes: [u8], n: i64) -> Option<Vec<u32>> {
     }
     let pids: Vec<u32> = []
     for i in 0..len / 4u64 {
-        let at: u64 = i * 4u64
-        let pid: u32 = bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32)
-        pids.push(pid)
+        pids.push(std.bytes.load_u32_le(bytes, i * 4u64))
     }
     .Some(pids)
 }
@@ -84,22 +87,9 @@ priv fn own_process(pid: i64, self_pid: i64, uid: i64, own_uid: i64) -> bool {
     pid > 0i64 && pid != self_pid && uid >= 0i64 && uid == own_uid
 }
 
-priv fn resolve_executable(exe: str, command: str, name: str) -> str {
+priv fn resolve_executable(exe: str, name: str) -> str {
     if !exe.is_empty() {
         return exe.clone()
-    }
-    match try command.find(" ") {
-        .Ok(i) => {
-            let first: str = command[0..i]
-            if !first.is_empty() {
-                return first.clone()
-            }
-            return name.clone()
-        }
-        .Err(_) => {}
-    }
-    if !command.is_empty() {
-        return command.clone()
     }
     name.clone()
 }
@@ -127,25 +117,14 @@ priv fn mac_scan() -> Result<Vec<Row>, str> needs { Probe } {
         if start < 0i64 {
             continue
         }
-        let .Some(name) = field_text(pid, 0u64) else { continue }
-        let exe: str = match field_text(pid, 1u64) {
-            .Some(s) => s
-            .None => ""
-        }
-        let command: str = match field_text(pid, 2u64) {
-            .Some(s) => s
-            .None => ""
-        }
-        let ports_text: str = match field_text(pid, 3u64) {
-            .Some(s) => s
-            .None => ""
-        }
+        let .Some(name) = field_text(pid, .Name) else { continue }
+        let exe: str = field_text(pid, .Exe) ?? ""
+        let command: str = field_text(pid, .Cmd) ?? ""
+        let ports_text: str = field_text(pid, .Ports) ?? ""
         let ports: Vec<u16> = parse_port_list(ports_text)
-        ports.sort()
-        ports.dedup()
         let mem: i64 = Probe.memory(pid)
         let memory: u64 = if mem < 0i64 { 0u64 } else { mem.to_u64() }
-        let executable: str = resolve_executable(exe, command, name)
+        let executable: str = resolve_executable(exe, name)
         rows.push(Row {
             pid: pid
             start: start.to_u64()
@@ -160,10 +139,10 @@ priv fn mac_scan() -> Result<Vec<Row>, str> needs { Probe } {
 }
 
 pub fn scan() -> Result<Vec<Row>, str> needs { Probe } {
-    match Probe.platform() {
-        1i64 => linux_scan()
-        0i64 => mac_scan()
-        _ => .Err(UNAVAILABLE)
+    match std.os.target() {
+        .Linux => linux_scan()
+        .MacOs => mac_scan()
+        .Windows | .Wasm => .Err(UNAVAILABLE)
     }
 }
 

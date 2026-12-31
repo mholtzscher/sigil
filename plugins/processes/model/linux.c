@@ -88,7 +88,6 @@ static void proc_path(char *dst, size_t cap, uint32_t pid, const char *file) {
     snprintf(dst, cap, "/proc/%u/%s", pid, file);
 }
 
-int64_t sigil_process_platform(void) { return 1; }
 int64_t sigil_process_own_pid(void) { return (int64_t)getpid(); }
 int64_t sigil_process_own_uid(void) { return (int64_t)getuid(); }
 
