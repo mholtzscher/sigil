@@ -1,10 +1,8 @@
 namespace sigil_github
 
-// Plugin-owned refresh scheduler state machine: cache-load and
-// fetch timing decisions as pure transitions returning effects.
-// Shell owns the Panel, sinks, and session; its pump adapter
-// executes SyncEffect values (worker load requests, fetch jobs,
-// session loading/complete) and restores the sync after each step.
+// Pure refresh scheduler model. The runtime pump owns the Panel,
+// sinks, and session: it applies caller gates, executes Sync.step
+// decisions, and restores sync state after each step.
 
 @derive(Copy, Eq)
 pub enum SyncPhase { NeedLoad, Reading, Due, Fetching, Idle }
@@ -17,13 +15,12 @@ pub struct Sync {
     pub phase: SyncPhase = .NeedLoad
 }
 
-// One thing the shell pump must do after a step. Effects are
-// executed in order; a failed StartFetch send skips the rest and
-// the adapter completes the session as a network failure instead.
-pub enum SyncEffect {
-    LoadCatalog { host: sigil_core.launcher.Host }
-    StartFetch { host: sigil_core.launcher.Host, token: std.Redacted<str>, orgs: Vec<str> }
-    ShowLoading { only_failed: bool }
+/// What the runtime pump should execute after Sync.step.
+@derive(Copy, Eq)
+pub enum SyncDecision {
+    Nothing
+    LoadCatalog
+    StartFetch
 }
 
 // Effective runtime, or None when disabled, unconfigured, or tokenless.
@@ -62,23 +59,6 @@ pub fn Sync.transition(mut s: Sync, from: SyncPhase, to: SyncPhase) -> bool {
     ok
 }
 
-// Why a fetch is wanted, named so forced and due cannot transpose.
-@derive(Copy, Eq)
-pub enum SyncWant {
-    Forced
-    Due
-    Quiet
-}
-
-// Open wants a fetch when forced or the session is due (caller
-// computes refresh_due); Idle only.
-pub fn Sync.want(mut s: Sync, want: SyncWant) -> bool {
-    match want {
-        .Quiet => false
-        .Forced | .Due => s.transition(.Idle, .Due)
-    }
-}
-
 // Exact-host cache-load receipt gate: Reading -> Due.
 pub fn Sync.mark_loaded(mut s: Sync, host_matches: bool) -> bool {
     if host_matches {
@@ -90,32 +70,32 @@ pub fn Sync.mark_loaded(mut s: Sync, host_matches: bool) -> bool {
 
 // One scheduler step: advance the expiry cadence, then decide by
 // phase. `tokenless` is the session state's NoToken (or no
-// session), computed by the caller. The returned effects are
-// executed by the caller's pump in order.
-pub fn Sync.step(mut s: Sync, host: sigil_core.launcher.Host, tokenless: bool, now_ns: u64) -> Vec<SyncEffect> {
+// session), computed by the caller. The caller's pump executes the
+// returned decision with the session host, token, and orgs.
+pub fn Sync.step(mut s: Sync, tokenless: bool, now_ns: u64) -> SyncDecision {
     let expired: bool = s.next_ns > 0u64 && now_ns >= s.next_ns
     if expired {
         let periods: u64 = (now_ns - s.next_ns) / s.interval_ns + 1u64
         s.next_ns = std.u64.saturating_add(s.next_ns, std.u64.saturating_mul(periods, s.interval_ns))
     }
     match s.phase {
-        .Reading | .Fetching => []
+        .Reading | .Fetching => .Nothing
         .NeedLoad => {
             s.phase = .Reading
-            [.LoadCatalog { host: host.clone() }, .ShowLoading { only_failed: false }]
+            .LoadCatalog
         }
-        .Idle if !expired => []
+        .Idle if !expired => .Nothing
         .Idle | .Due => {
             if tokenless {
                 s.phase = .NeedLoad
                 s.next_ns = 0u64
-                []
+                .Nothing
             } else {
                 if s.next_ns == 0u64 {
                     s.next_ns = std.u64.saturating_add(now_ns, s.interval_ns)
                 }
                 s.phase = .Fetching
-                [.StartFetch { host: host.clone(), token: s.token.clone(), orgs: s.orgs.clone() }, .ShowLoading { only_failed: true }]
+                .StartFetch
             }
         }
     }

@@ -32,15 +32,19 @@ priv fn sess_repo(name: str) -> Repo {
     }
 }
 
+priv fn sess_snapshot(login: str, fetched_at: u64) -> Snapshot {
+    Snapshot {
+        version: 1u32
+        login: login.clone()
+        fetched_at: fetched_at
+        repos: [sess_repo("acme/alpha"), sess_repo("acme/beta")]
+        prs: PrGroups { review_requested: [], mine: [], assigned: [] }
+    }
+}
+
 priv fn sess_ready(error: Option<Error>) -> State {
     .Ready {
-        snapshot: Snapshot {
-            version: 1u32
-            login: "tester"
-            fetched_at: 0u64
-            repos: [sess_repo("acme/alpha"), sess_repo("acme/beta")]
-            prs: PrGroups { review_requested: [], mine: [], assigned: [] }
-        }
+        snapshot: sess_snapshot("tester", 0u64)
         error: error.clone()
     }
 }
@@ -90,12 +94,39 @@ test "session activate retries only real error rows" {
     assert tokenless.activate("repos", "retry", "error").is_none()
 }
 
-test "session show_loading honors only_failed" {
+test "session show_loading honors only_failed and keeps unverified hidden" {
     let .Some(host) = sess_host() else { assert false; return }
-    let failed: Session = Session { host: host.clone(), state: .Failed(Error.Network), recent: [] }
+    let candidate = sess_snapshot("ada", 100u64)
+    let failed: Session = Session { host: host.clone(), state: .Failed(Error.Network), unverified: .Some(candidate.clone()), recent: [] }
     assert failed.show_loading(true) && failed.state is .Loading
+    assert failed.unverified == .Some(candidate)
     let ready: Session = Session { host: host.clone(), state: sess_ready(.None), recent: [] }
     assert !ready.show_loading(true) && ready.state is .Ready { .. }
     let tokenless: Session = Session { host: move host, state: .NoToken, recent: [] }
     assert tokenless.show_loading(false) && tokenless.state is .Loading
+}
+
+test "session complete keeps candidate hidden through failure retry and same login warning" {
+    let .Some(host) = sess_host() else { assert false; return }
+    let candidate = sess_snapshot("ada", 100u64)
+    let sess: Session = Session { host: move host, state: .Loading, unverified: .Some(candidate.clone()), recent: [] }
+    assert sess.complete(.None, .Err(Error.Network)) == .Keep
+    assert sess.state == .Failed(Error.Network)
+    assert sess.unverified == .Some(candidate.clone())
+    assert sess.activate("repos", "retry", "error") == .Some(.Retry)
+    assert sess.show_loading(true) && sess.state is .Loading
+    assert sess.unverified == .Some(candidate.clone())
+    assert sess.complete(.Some("ada"), .Err(Error.Decode)) == .Keep
+    assert sess.state == .Ready { snapshot: candidate, error: .Some(Error.Decode) }
+    assert sess.unverified.is_none()
+}
+
+test "session complete never overrides no token" {
+    let .Some(host) = sess_host() else { assert false; return }
+    let candidate = sess_snapshot("ada", 100u64)
+    let sess: Session = Session { host: move host, state: .NoToken, unverified: .Some(candidate), recent: [] }
+    assert sess.complete(.Some("ada"), .Ok(sess_snapshot("ada", 200u64))) == .Keep
+    assert sess.state is .NoToken
+    assert sess.complete(.Some("ada"), .Err(Error.Unauthorized)) == .Keep
+    assert sess.state is .NoToken
 }
