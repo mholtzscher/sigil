@@ -40,6 +40,53 @@ priv fn save_preference(mut p: Preferences, mut bindings: Bindings, file: sigil_
     save_preference_with_opt_in(mut p, mut bindings, file, edit, mut calendar_opt_in)
 }
 
+priv fn save_ssh_order(mut p: Preferences, file: sigil_store.ConfigFile, order: SshOrder) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let .Some(a) = draft_index(p, "devtools", "ssh_key_path") else { return false }
+    let .Some(b) = draft_index(p, "devtools", "ssh_extra_key_paths") else { return false }
+    if p.plugin_drafts[a].revision != order.primary_revision || p.plugin_drafts[b].revision != order.extras_revision {
+        return false
+    }
+    let rows = p.plugin_drafts[b].rows.clone()
+    if rows.is_empty() { return false }
+    let first = p.plugin_drafts[a].text.clone()
+    let previous: Vec<str> = []
+    for r in rows { previous.push(r.text.clone()) }
+    if check_ssh_paths(first, previous, p.ssh_home) is .Err(reason) {
+        return p.fail_with("devtools.ssh_extra_key_paths", reason.clone())
+    }
+    if first.is_empty() { first = sigil_devtools.DEFAULT_SSH_KEY_PATH }
+    match order.up {
+        .None => {
+            first = rows[0u64].text.clone()
+            let _ = rows.try_remove(0u64)
+        }
+        .Some(id) => {
+            let .Some(at) = ssh_row_index(rows.view_of(), id) else { return false }
+            if at == 0u64 {
+                first = std.mem.replace(mut rows[0u64].text, first.clone())
+            } else {
+                let prior = rows[at - 1u64].clone()
+                rows[at - 1u64] = rows[at].clone()
+                rows[at] = prior
+            }
+        }
+    }
+    let paths: Vec<str> = []
+    for r in rows { paths.push(r.text.clone()) }
+    match try save_ssh_paths(file, p.ssh_saved, first, paths) {
+        .Ok(c) => {
+            p.ssh_saved = ssh_snapshot(c)
+            p.plugin_drafts[a].revision += 1u64
+            p.plugin_drafts[b].revision += 1u64
+            p.plugin_drafts[b].rows = rows
+            mark_plugin_field_saved(mut p, "devtools", "ssh_key_path", c)
+            mark_plugin_field_saved(mut p, "devtools", "ssh_extra_key_paths", c)
+            p.succeed(move c)
+        }
+        .Err(e) => p.fail_config(file, "devtools.ssh_extra_key_paths", move e)
+    }
+}
+
 // The workhorse behind save_preference: same success bool, plus the
 // calendar opt-in out-flag for the runner's prompt wiring. The flag
 // starts false on every call (failures included) and is set only by
@@ -86,6 +133,7 @@ priv fn save_preference_with_opt_in(mut p: Preferences, mut bindings: Bindings, 
             .Ok(c) => p.succeed(move c)
             .Err(e) => p.fail_config(file, "updates", move e)
         }
+        .SshOrder(order) => save_ssh_order(mut p, file, order)
         .PluginField { plugin, key, revision } => {
             let ekey: str = "$plugin.$key"
             match draft_index(p, plugin, key) {
@@ -94,9 +142,12 @@ priv fn save_preference_with_opt_in(mut p: Preferences, mut bindings: Bindings, 
                         // Stale or already-saved ticket: never write.
                         false
                     } else {
+                        let ssh = plugin == "devtools" && (key == "ssh_key_path" || key == "ssh_extra_key_paths")
+                        let expected: Option<SshSnapshot> = if ssh { .Some(p.ssh_saved.clone()) } else { .None }
                         match draft_setting_value(p.plugin_drafts[i]) {
-                            .Some(value) => match try save_plugin_field(file, plugin, key, value) {
+                            .Some(value) => match try save_plugin_field_checked(file, plugin, key, value, expected, p.ssh_home) {
                                 .Ok(c) => {
+                                    if ssh { p.ssh_saved = ssh_snapshot(c) }
                                     mark_plugin_field_saved(mut p, plugin, key, c)
                                     p.succeed(move c)
                                 }

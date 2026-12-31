@@ -1,17 +1,15 @@
 namespace runtime
 
 // SSH key acquisition for age messages (the shell host seam): path
-// rules, bounded single-descriptor loading and the passphrase record
-// mirror message/src/crypto.rs exactly. Crypto itself stays in
-// sigil_message; digesting uses the pure Blood
+// rules, bounded single-descriptor loading and digest-bound lookup.
+// Crypto stays in sigil_message; digesting uses the pure Blood
 // sigil_host.sha256_bytes. No
 // settings, network or UI here, and the stored passphrase is reached
 // only through the replaceable StoredPassphrase service below (the
 // ordinary CredentialAccount/Vault seam is deliberately not widened:
 // the SSH account exists only in the keychain allowlist).
 
-/// Where a matching stored passphrase record comes from: one record
-/// text (`hexsha256 + "\n" + passphrase`), redacted, never returned
+/// Source of the redacted singleton or framed collection, never returned
 /// to callers of this module's decrypt entry point.
 pub service StoredPassphrase {
     fn get() -> Option<std.Redacted<str>>;
@@ -23,7 +21,8 @@ pub service StoredPassphrase {
 /// decrypt flow turns into `PassphraseRequired` (ask again).
 pub layer StoredPassphrase.Keychain: StoredPassphrase needs { sigil_host.KeychainStore } {
     fn get() -> Option<std.Redacted<str>> {
-        match sigil_host.KeychainStore.get(std.bytes.of_str("devtools.ssh_passphrase")) {
+        if !std.os.macos() { return .None }
+        match sigil_host.KeychainStore.get(std.bytes.of_str(SSH_ACCOUNT)) {
             .Ok(.Some(bytes)) => {
                 let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes.view_of())
                 bytes.zeroize()
@@ -208,7 +207,7 @@ pub fn passphrase_record(path: str, passphrase: std.Redacted<str>) -> Result<std
     bytes.zeroize()
     match verified {
         .Ok(_) => {
-            let record = std.bytes.Bytes.new()
+            let record = std.bytes.Bytes.with_capacity(65u64 + std.Redacted.expose(passphrase).len())
             record.push_str(hex)
             record.push_byte(10u8)
             record.push_str(std.Redacted.expose(passphrase))
@@ -222,20 +221,13 @@ pub fn passphrase_record(path: str, passphrase: std.Redacted<str>) -> Result<std
     }
 }
 
-priv fn decrypt_stored(armor: str, key_bytes: [u8], hex: str) -> Result<str, sigil_message.Error> needs { sigil_message.Age, StoredPassphrase } {
-    let .Some(record) = StoredPassphrase.get() else { return .Err(.PassphraseRequired) }
-    let raw = std.Redacted.into_inner(move record)
-    // Only the first newline delimits the digest. Keep the passphrase
-    // intact, including any further CRs and newlines, and wipe both owners.
-    let offset = if raw.starts_with("${hex}\n") { hex.len() + 1u64 }
-        else if raw.starts_with("${hex}\r\n") { hex.len() + 2u64 }
-        else {
-            std.text.zeroize(mut raw)
-            return .Err(.PassphraseRequired)
-        }
-    let suffix: str = raw[offset..raw.len()].clone()
+priv fn decrypt_stored(armor: str, key_bytes: [u8], hex: str, mut cached: Option<Option<std.Redacted<str>>>) -> Result<str, sigil_message.Error> needs { sigil_message.Age, StoredPassphrase } {
+    if cached.is_none() { cached = .Some(StoredPassphrase.get()) }
+    let .Some(.Some(record)) = cached else { return .Err(.PassphraseRequired) }
+    let raw = std.Redacted.expose(record)
+    let .Ok(.Some(entry)) = ssh_lookup(raw, hex) else { return .Err(.PassphraseRequired) }
+    let suffix: str = raw[entry.secret..entry.end].clone()
     let pass: Option<std.Redacted<str>> = .Some(std.Redacted.new(move suffix))
-    std.text.zeroize(mut raw)
     let result = sigil_message.decrypt(armor, key_bytes, pass)
     wipe_credential(move pass)
     match move result {
@@ -244,19 +236,20 @@ priv fn decrypt_stored(armor: str, key_bytes: [u8], hex: str) -> Result<str, sig
     }
 }
 
-priv fn decrypt_loaded(armor: str, key_bytes: [u8], hex: str, passphrase: Option<std.Redacted<str>>) -> Result<str, sigil_message.Error> needs { sigil_message.Age, StoredPassphrase } {
-    if passphrase.is_some() {
-        return sigil_message.decrypt(armor, key_bytes, passphrase)
+// Caller preflights once and owns wiping the request-local cache.
+// Some(None) remembers an absent or denied Keychain result.
+priv fn decrypt_candidate(armor: str, key_path: str, mut cached: Option<Option<std.Redacted<str>>>) -> Result<str, sigil_message.Error> needs { std.sys.Fs, std.sys.Env, std.os.Libc, sigil_message.Age, StoredPassphrase } {
+    let loaded = match load_key(key_path) {
+        .Ok(loaded) => loaded
+        .Err(e) => return .Err(e)
     }
-    let attempted = sigil_message.decrypt(armor, key_bytes, .None)
-    if attempted.is_ok() {
-        return attempted
+    let LoadedKey { bytes, hex } = loaded
+    let result = match move sigil_message.decrypt(armor, bytes, .None) {
+        .Err(.PassphraseRequired) => decrypt_stored(armor, bytes, hex, mut cached)
+        other => other
     }
-    match move attempted {
-        .Err(.PassphraseRequired) => decrypt_stored(armor, key_bytes, hex)
-        .Err(e) => .Err(e.clone())
-        .Ok(_) => .Err(key_failed("Couldn't decrypt that text; it may be corrupted"))
-    }
+    bytes.zeroize()
+    result
 }
 
 /// Explicit decrypt of `armor` using the key at `key_path`. The
@@ -271,12 +264,21 @@ pub fn decrypt_message(armor: str, key_path: str, passphrase: Option<std.Redacte
         .Ok(_) => {}
         .Err(e) => return .Err(e)
     }
+    if passphrase.is_none() {
+        let cached: Option<Option<std.Redacted<str>>> = .None
+        let result = decrypt_candidate(armor, key_path, mut cached)
+        match move cached {
+            .Some(record) => wipe_credential(move record)
+            .None => {}
+        }
+        return result
+    }
     let loaded = match load_key(key_path) {
         .Ok(loaded) => loaded
         .Err(e) => return .Err(e)
     }
-    let LoadedKey { bytes, hex } = loaded
-    let result = decrypt_loaded(armor, bytes, hex, passphrase)
+    let LoadedKey { bytes, hex: _ } = loaded
+    let result = sigil_message.decrypt(armor, bytes, passphrase)
     bytes.zeroize()
     result
 }

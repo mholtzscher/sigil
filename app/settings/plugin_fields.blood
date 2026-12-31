@@ -13,6 +13,14 @@ pub struct ListRow {
     pub text: str
 }
 
+@derive(Copy, Eq)
+pub struct SshOrder {
+    pub primary_revision: u64
+    pub extras_revision: u64
+    // None removes the primary. Some moves that extra up one place.
+    pub up: Option<u64>
+}
+
 @derive(Eq)
 pub struct ActiveField {
     pub plugin: str
@@ -99,6 +107,7 @@ priv fn plugin_field_draft(entries: [toml.Entry], plugin: str, field: sigil_core
             _ => {}
         }
         _ => match value {
+            .String(s) if plugin == "devtools" && field.key == "ssh_key_path" && s.is_empty() => d.text = sigil_devtools.DEFAULT_SSH_KEY_PATH
             .String(s) => d.text = s
             _ => {}
         }
@@ -153,7 +162,7 @@ priv fn draft_setting_value(d: PluginFieldDraft) -> Option<sigil_core.settings.S
         .List => {
             let items: Vec<str> = []
             for r in d.rows {
-                if !r.text.is_empty() {
+                if !r.text.is_empty() || (d.plugin == "devtools" && d.key == "ssh_extra_key_paths") {
                     items.push(r.text.clone())
                 }
             }
@@ -187,6 +196,7 @@ pub struct PluginBrowseRequest {
     pub revision: u64
     pub session: u64
     pub start_directory: str
+    pub row: Option<u64> = .None
 }
 
 pub enum PluginBrowseResult {
@@ -229,7 +239,9 @@ priv fn plugin_browse(mut p: Preferences, plugin: str, key: str) -> Option<EditI
                 _ => false
             }
             if is_file {
+                let clean = p.plugin_drafts[i].revision == p.plugin_drafts[i].saved_revision
                 p.plugin_drafts[i].revision += 1u64
+                if clean { p.plugin_drafts[i].saved_revision = p.plugin_drafts[i].revision }
                 p.browse_session += 1u64
                 let fallback: str = match schema_default(plugin, key) {
                     .String(s) => s
@@ -248,6 +260,89 @@ priv fn plugin_browse(mut p: Preferences, plugin: str, key: str) -> Option<EditI
     .None
 }
 
+// Only a successful Add allocates a row. The list revision fences moves,
+// deletions and edits while a chooser is open.
+priv fn ssh_browse(mut p: Preferences, row: Option<u64>) -> Option<EditIntent> {
+    if p.plugin_browse.is_some() { return .None }
+    let .Some(i) = draft_index(p, "devtools", "ssh_extra_key_paths") else { return .None }
+    let current = ""
+    if row is .Some(id) {
+        let .Some(at) = ssh_row_index(p.plugin_drafts[i].rows.view_of(), id) else { return .None }
+        current = p.plugin_drafts[i].rows[at].text.clone()
+    } else if p.plugin_drafts[i].rows.len() >= 15u64 {
+        return .None
+    }
+    p.browse_session += 1u64
+    p.plugin_browse = .Some(PluginBrowseRequest {
+        plugin: "devtools"
+        key: "ssh_extra_key_paths"
+        row: row
+        revision: p.plugin_drafts[i].revision
+        session: p.browse_session
+        start_directory: browse_start_directory(current, sigil_devtools.DEFAULT_SSH_KEY_PATH)
+    })
+    .None
+}
+
+priv fn ssh_row_index(rows: [ListRow], id: u64) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+// Compare ~/ and absolute spellings without changing the saved text.
+priv fn check_ssh_paths(first: str, paths: Vec<str>, home: Option<str>) -> Result<sigil_devtools.Settings, str> {
+    let values = Map.new<str, sigil_core.settings.SettingValue>()
+    let primary = if first.is_empty() { sigil_devtools.DEFAULT_SSH_KEY_PATH } else { first.clone() }
+    let extras: Vec<str> = []
+    for item in paths { extras.push(ssh_comparison_path(home, item)) }
+    values.insert("ssh_key_path", .String(ssh_comparison_path(home, primary)))
+    values.insert("ssh_extra_key_paths", .List(extras))
+    sigil_devtools.Settings.from_values(values)
+}
+
+priv fn ssh_comparison_path(home: Option<str>, path: str) -> str {
+    if home is .Some(dir) && path.starts_with("~/") && path.len() > 2u64 {
+        let relative: view str = path[2..]
+        return std.path.join(dir, relative.to_owned())
+    }
+    path.clone()
+}
+
+// Validate a candidate before changing any draft or allocating a row.
+priv fn ssh_chosen(mut p: Preferences, request: PluginBrowseRequest, path: str, home: Option<str>) -> Option<EditIntent> {
+    let .Some(a) = draft_index(p, "devtools", "ssh_key_path") else { return .None }
+    let .Some(b) = draft_index(p, "devtools", "ssh_extra_key_paths") else { return .None }
+    let primary = request.key == "ssh_key_path"
+    let first = if primary { path.clone() } else { p.plugin_drafts[a].text.clone() }
+    let paths: Vec<str> = []
+    for r in p.plugin_drafts[b].rows { paths.push(r.text.clone()) }
+    if !primary {
+        if request.row is .Some(id) {
+            let .Some(at) = ssh_row_index(p.plugin_drafts[b].rows.view_of(), id) else { return .None }
+            paths[at] = path.clone()
+        } else {
+            paths.push(path.clone())
+        }
+    }
+    if check_ssh_paths(first, paths, home) is .Err(reason) {
+        p.error = .Some(FieldError { key: "devtools.${request.key}", message: reason.clone() })
+        return .None
+    }
+    if primary {
+        let _ = plugin_field_text(mut p, request.plugin, request.key, path)
+    } else if request.row is .Some(id) {
+        let _ = plugin_list_row_text(mut p, request.plugin, request.key, id, path)
+    } else {
+        let id = p.plugin_drafts[b].next_row
+        p.plugin_drafts[b].rows.push(ListRow { id: id, text: path.clone() })
+        p.plugin_drafts[b].next_row += 1u64
+        p.plugin_drafts[b].revision += 1u64
+    }
+    plugin_field_ticket(p, request.plugin, request.key)
+}
+
 // Pending picker request for the caller; taking clears the transient.
 pub fn Preferences.take_plugin_browse(mut p: Preferences) -> Option<PluginBrowseRequest> {
     std.mem.replace(mut p.plugin_browse, .None)
@@ -256,6 +351,11 @@ pub fn Preferences.take_plugin_browse(mut p: Preferences) -> Option<PluginBrowse
 // Stale/off-page/replayed answers change nothing; a valid answer consumes
 // the session, and Chosen saves at once via plugin_field_text + ticket.
 pub fn Preferences.complete_plugin_browse(mut p: Preferences, request: PluginBrowseRequest, move result: PluginBrowseResult) -> Option<EditIntent> {
+    let home = p.ssh_home.clone()
+    complete_browse_at_home(mut p, request, move result, home)
+}
+
+priv fn complete_browse_at_home(mut p: Preferences, request: PluginBrowseRequest, move result: PluginBrowseResult, home: Option<str>) -> Option<EditIntent> {
     let on_page: bool = match p.page {
         .Plugin(id) => id == request.plugin
         _ => false
@@ -268,7 +368,8 @@ pub fn Preferences.complete_plugin_browse(mut p: Preferences, request: PluginBro
         .File => true
         _ => false
     }
-    if !is_file || p.plugin_drafts[i].revision != request.revision {
+    let extras = request.plugin == "devtools" && request.key == "ssh_extra_key_paths"
+    if (!is_file && !extras) || p.plugin_drafts[i].revision != request.revision {
         return .None
     }
     p.browse_session += 1u64
@@ -287,6 +388,9 @@ pub fn Preferences.complete_plugin_browse(mut p: Preferences, request: PluginBro
             if path.is_empty() {
                 p.error = .Some(FieldError { key: "${request.plugin}.${request.key}", message: "Chosen path is not valid text. Type the path instead." })
                 return .None
+            }
+            if extras || (request.plugin == "devtools" && request.key == "ssh_key_path") {
+                return ssh_chosen(mut p, request, path, home)
             }
             let _ = plugin_field_text(mut p, request.plugin, request.key, path)
             plugin_field_ticket(p, request.plugin, request.key)
@@ -392,6 +496,10 @@ priv fn plugin_list_add(mut p: Preferences, plugin: str, key: str) -> Option<Edi
     let added: Option<u64> = .None
     for d in mut p.plugin_drafts {
         if d.plugin == plugin && d.key == key && draft_is_list(d) {
+            if plugin == "devtools" && key == "ssh_extra_key_paths" {
+                if d.rows.len() >= 15u64 { return .None }
+                d.revision += 1u64
+            }
             let id: u64 = d.next_row
             d.rows.push(ListRow { id: id, text: "" })
             d.next_row += 1u64

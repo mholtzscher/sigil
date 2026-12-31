@@ -1,0 +1,111 @@
+namespace runtime
+
+// Singletons retain the original digest LF passphrase bytes (also accept
+// CRLF). Multiple records: magic, decimal count plus ':', then each
+// decimal byte length plus ':' and the exact singleton bytes. Index only
+// digests and offsets so parsing never allocates copies of passphrases.
+priv const SSH_MAGIC: str = "sigil-ssh-v1\n"
+priv const SSH_INVALID: str = "Invalid SSH passphrase data in Keychain."
+priv const SSH_TOO_LARGE: str = "SSH passphrases exceed the Keychain size limit."
+
+priv struct SshEntry {
+    pub digest: str
+    pub start: u64
+    pub secret: u64
+    pub end: u64
+}
+
+priv fn ssh_number(raw: [u8], mut at: u64) -> Option<u64> {
+    let n: u64 = 0
+    while at < raw.len() {
+        let b = raw[at]
+        at += 1
+        if b == 58u8 && n > 0u64 { return .Some(n) }
+        if b < 48u8 || b > 57u8 { return .None }
+        n = n * 10u64 + (b - 48u8).to_u64()
+        if n == 0u64 || n > sigil_host.KEYCHAIN_MAX_VALUE_BYTES { return .None }
+    }
+    .None
+}
+
+priv fn ssh_entries(raw: [u8]) -> Option<Vec<SshEntry>> {
+    if raw.len() > sigil_host.KEYCHAIN_MAX_VALUE_BYTES { return .None }
+    let framed = std.bytes.starts_with(raw, SSH_MAGIC)
+    let at: u64 = 0
+    let count: u64 = 1
+    if framed {
+        at = SSH_MAGIC.len()
+        let .Some(n) = ssh_number(raw, mut at) else { return .None }
+        if n < 2u64 { return .None }
+        count = n
+    }
+    let seen = Map.new<str, bool>()
+    let entries: Vec<SshEntry> = []
+    for _ in 0..count {
+        let size = if framed {
+            let .Some(n) = ssh_number(raw, mut at) else { return .None }
+            n
+        } else { raw.len() }
+        let end = at + size
+        if end > raw.len() || size < 66u64 { return .None }
+        for b in raw[at..at + 64u64] {
+            if !(b >= 48u8 && b <= 57u8 || b >= 97u8 && b <= 102u8) { return .None }
+        }
+        let digest = match try std.text.from_utf8_slice(raw[at..at + 64u64]) {
+            .Ok(s) => s
+            .Err(_) => return .None
+        }
+        if seen.contains(digest) { return .None }
+        seen.insert(digest.clone(), true)
+        let lf = at + if raw[at + 64u64] == 13u8 { 65u64 } else { 64u64 }
+        let secret = lf + 1u64
+        if raw[lf] != 10u8 || secret >= end || !std.bytes.is_valid_utf8(raw[secret..end]) { return .None }
+        entries.push(SshEntry { digest: digest, start: at, secret: secret, end: end })
+        at = end
+    }
+    if at == raw.len() { .Some(entries) } else { .None }
+}
+
+priv fn ssh_lookup(raw: [u8], digest: str) -> Result<Option<SshEntry>, str> {
+    let .Some(entries) = ssh_entries(raw) else { return .Err(SSH_INVALID) }
+    for entry in move entries {
+        if entry.digest == digest { return .Ok(.Some(entry)) }
+    }
+    .Ok(.None)
+}
+
+priv fn ssh_append(mut out: Vec<u8>, bytes: [u8]) {
+    for b in bytes { out.push(b) }
+}
+
+// An empty replacement removes only the given digest. Empty raw means
+// a missing account; callers reject a present but empty value.
+priv fn ssh_update(raw: [u8], digest: str, replacement: [u8]) -> Result<Option<Vec<u8>>, str> {
+    let keep: Vec<SshEntry> = []
+    if raw.len() > 0u64 {
+        let .Some(entries) = ssh_entries(raw) else { return .Err(SSH_INVALID) }
+        for entry in move entries {
+            if entry.digest != digest { keep.push(entry) }
+        }
+    }
+    let count = keep.len() + if replacement.len() > 0u64 { 1u64 } else { 0u64 }
+    if count == 0u64 { return .Ok(.None) }
+    let header = if count > 1u64 { "${SSH_MAGIC}${count}:" } else { "" }
+    let last = if count > 1u64 && replacement.len() > 0u64 { "${replacement.len()}:" } else { "" }
+    let size = header.len() + last.len() + replacement.len()
+    for entry in keep.view_of() {
+        let n = entry.end - entry.start
+        size += n
+        if count > 1u64 { size += "${n}:".len() }
+    }
+    if size > sigil_host.KEYCHAIN_MAX_VALUE_BYTES { return .Err(SSH_TOO_LARGE) }
+    let out = Vec.with_capacity<u8>(size)
+    ssh_append(mut out, header)
+    for entry in keep.view_of() {
+        if count > 1u64 { ssh_append(mut out, "${entry.end - entry.start}:") }
+        ssh_append(mut out, raw[entry.start..entry.end])
+    }
+    ssh_append(mut out, last)
+    ssh_append(mut out, replacement)
+    .Ok(.Some(out))
+}

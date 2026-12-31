@@ -2,8 +2,20 @@ namespace runtime
 
 // Worker tests: fake sigil_https.Transport and fake StoredPassphrase
 // vault (shared with the key tests), real canonicalize/sha256/age
-// adapters, and synthetic ssh-keygen keys in a marked TempDir home.
+// adapters, and synthetic keys in a marked TempDir home.
 // No network, real keychain or user key material is touched.
+
+// Test-only OpenSSH fixtures from Go's ssh.MarshalPrivateKey[WithPassphrase].
+// Ed25519 seeds are 32 repeated bytes: 1 (pw-one), 2 (plain), 3 (pw-two).
+priv const MW_ENC_PUBLIC: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29c"
+priv const MW_ENC: str = "b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAf8MIqVPySghjvNfXqUd2gAAAAEAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29cAAAAkEXo9tH4jvS9Ov9YpBZiXBZPH9k1MKWIiUn7msy6C5X+I7z/8KpNayGuCs+1Jtcjlk3n0GaIJumEBrI3s9LsIGlq2bb7YxeejVGl9xtsBa1POLu5oiW8yjWR6WqYohfWmH9+jZOgB7x190L/kn9Ss62BAGS/xH6d4Cz8fEZ0o3wdtJwXNFHrliMYbct8yoS48A=="
+priv const MW_PLAIN_PUBLIC: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOU"
+priv const MW_PLAIN: str = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZWQyNTUxOQAAACCBOXcOqH0XX1ajVGbDTH7My42KkbTuN6Jd9g9bj8mzlAAAAIhIOztgSDs7YAAAAAtzc2gtZWQyNTUxOQAAACCBOXcOqH0XX1ajVGbDTH7My42KkbTuN6Jd9g9bj8mzlAAAAEACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAoE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUAAAAAAECAwQF"
+priv const MW_OTHER: str = "b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABDg3qyznFWWaZ4ZQX0BRMZ6AAAAEAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIO1JKMYo0cLG6ukDOJBZlWEpWSc6XGP5NjbBRhSshzfRAAAAkCq42kaVzHvAuXGgOB8BBoWg1IZuFT4zs3GhFQWUHalyQPRx8z6mX6ZCR/cWuny4K7NJmu0lrRi9LQpMMOQhyWKw79FJHp95tWGYwCDR6PJNqJTPf6JPkKo0TbSUJjH4bIQ5C6qZKBMbM5QBXBensoTQ2sTC2ENw7D4hrikbLS/t6NRBT27eLpBSoA3VofsacA=="
+
+priv fn mw_write_key(home: str, name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(home, name), "-----BEGIN OPENSSH PRIVATE KEY-----\n$body\n-----END OPENSSH PRIVATE KEY-----\n")?
+}
 
 priv fn mw_recv(replies: std.sync.Channel<MessageReply>) -> Option<MessageReply> {
     match try replies.recv() {
@@ -31,16 +43,19 @@ test "worker tickets round-trip lookup encrypt decrypt and stop" {
     defer std.sync.Shared.release_mutex(move vault)
     let rc_layer = rc.share()
     let vault_layer = vault.share()
-    provide { sigil_message.Age, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, FakeRcTransport(move rc_layer), FakeMkStored(move vault_layer), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { sigil_message.Age, std.os.Libc, std.sys.SystemFs, FakeRcTransport(move rc_layer), FakeMkStored(move vault_layer), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("sigil-msgw-")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
         let home: str = mk_home(dir, "home")?
         fixture_use_home(home)
-        let key = mk_gen_key(home, "id_enc", "ed25519", "pw-one")?
+        mw_write_key(home, "id_enc", MW_ENC)?
+        mw_write_key(home, "plain", MW_PLAIN)?
+        mw_write_key(home, "other", MW_OTHER)?
+        let plain_armor = mk_armor_for(MW_PLAIN_PUBLIC, "later success")?
         let record = passphrase_record("~/id_enc", std.Redacted.new("pw-one"))?
         let record_text: str = std.Redacted.expose(record).to_owned()
-        rc_reply(rc, 0, 200u32, std.bytes.of_str("${key.public.trim()}\n"))
+        rc_reply(rc, 0, 200u32, std.bytes.of_str("$MW_ENC_PUBLIC\n"))
         let host: sigil_core.launcher.Host = mw_host()
         let t1: MessageTicket = MessageTicket { host: host.clone(), frame: 7u64, revision: 9u64 }
         let t2: MessageTicket = MessageTicket { host: host.clone(), frame: 8u64, revision: 10u64 }
@@ -85,6 +100,51 @@ test "worker tickets round-trip lookup encrypt decrypt and stop" {
                 _ => assert false
             }
             assert mk_calls(vault) == 0u64
+            assert message_send_job(job_sink, .ConfiguredDecrypt { ticket: t3.clone(), armor: "invalid", primary: "~/id_enc", extras: ["~/other"] })
+            match mw_recv(replies) {
+                .Some(.Decrypt { ticket, result: .Err(e) }) => {
+                    assert ticket == t3
+                    assert sigil_message.preflight("invalid") == .Err(e)
+                }
+                _ => assert false
+            }
+            assert message_send_job(job_sink, .ConfiguredDecrypt { ticket: t3.clone(), armor: armor.clone(), primary: "~/missing", extras: ["~/plain"] })
+            match mw_recv(replies) {
+                .Some(.Decrypt { ticket, result: .Err(.Failed(message)) }) => {
+                    assert ticket == t3
+                    assert message.contains("not found")
+                }
+                _ => assert false
+            }
+            assert mk_calls(vault) == 0u64
+            assert message_send_job(job_sink, .ConfiguredDecrypt { ticket: t3.clone(), armor: plain_armor.clone(), primary: "~/plain", extras: ["~/id_enc"] })
+            match mw_recv(replies) {
+                .Some(.Decrypt { ticket, result: .Ok(text) }) => {
+                    assert ticket == t3
+                    assert std.Redacted.expose(text) == "later success"
+                }
+                _ => assert false
+            }
+            assert mk_calls(vault) == 0u64
+            assert message_send_job(job_sink, .ConfiguredDecrypt { ticket: t3.clone(), armor: plain_armor, primary: "~/id_enc", extras: ["~/missing", "~/plain"] })
+            match mw_recv(replies) {
+                .Some(.Decrypt { ticket, result: .Ok(text) }) => {
+                    assert ticket == t3
+                    assert std.Redacted.expose(text) == "later success"
+                }
+                _ => assert false
+            }
+            assert mk_calls(vault) == 1u64
+            assert message_send_job(job_sink, .ConfiguredDecrypt { ticket: t3.clone(), armor: armor.clone(), primary: "~/missing", extras: ["~/plain", "~/other", "~/id_enc"] })
+            match mw_recv(replies) {
+                .Some(.Locked { ticket, path }) => {
+                    assert ticket == t3
+                    assert path == "~/other"
+                }
+                _ => assert false
+            }
+            // Both locked candidates share the same absent or denied record.
+            assert mk_calls(vault) == 2u64
             mk_seed(vault, .Some(record_text.clone()))
             assert message_send_job(job_sink, .Decrypt { ticket: t3.clone(), armor: armor.clone(), key_path: "~/id_enc", typed: .None })
             match mw_recv(replies) {
@@ -94,7 +154,17 @@ test "worker tickets round-trip lookup encrypt decrypt and stop" {
                 }
                 _ => assert false
             }
-            assert mk_calls(vault) == 1u64
+            assert mk_calls(vault) == 3u64
+            assert message_send_job(job_sink, .ConfiguredDecrypt { ticket: t3.clone(), armor: armor.clone(), primary: "~/other", extras: ["~/plain", "~/id_enc"] })
+            match mw_recv(replies) {
+                .Some(.Decrypt { ticket, result: .Ok(text) }) => {
+                    assert ticket == t3
+                    assert std.Redacted.expose(text) == "hello worker"
+                }
+                _ => assert false
+            }
+            // One new read for the job, even though the second locked key matches.
+            assert mk_calls(vault) == 4u64
             assert message_send_job(job_sink, .Decrypt { ticket: t3.clone(), armor: armor.clone(), key_path: "~/id_enc", typed: .Some(std.Redacted.new("wrong")) })
             match mw_recv(replies) {
                 .Some(.Decrypt { ticket: ticket, result: .Err(e) }) => {
