@@ -1,273 +1,65 @@
 # Sigil design contract
 
-Sigil is a keyboard-driven launcher written in Blood. This file is the contract for writers. Deviations need approval. The contract describes the current application in full, so it does not depend on any other specification.
+Sigil is a keyboard-driven launcher written in Blood. This document and the topic specs under [`docs/design/`](design/) are the behavioral contract for writers; deviations need approval.
+
+## Document map
+
+Read the spec for the area you change before writing code:
+
+| Area | Spec |
+| --- | --- |
+| Architecture, package boundaries, core types | This file (`docs/design.md`) |
+| Search, frecency, privacy / streamer mode, dates | [`docs/design/search-and-privacy.md`](design/search-and-privacy.md) |
+| Shell panel, views, Settings, secrets, themes, icons | [`docs/design/shell-and-settings.md`](design/shell-and-settings.md) |
+| All 11 plugins, encrypted messages, adding a plugin | [`docs/design/plugins.md`](design/plugins.md) |
+| HTTPS / TLS 1.3, update verification, auto-updates | [`docs/design/network-and-updates.md`](design/network-and-updates.md) |
+| Retained (paused) Linux behavior | [`docs/design/linux.md`](design/linux.md) |
+
+Related guides: [testing.md](testing.md), [ui-screenshots.md](ui-screenshots.md), [releasing.md](releasing.md).
 
 ## Product and platforms
 
-- Sigil has 11 plugins: Apps, AWS Environments, Calendar, Clipboard History, Dev Tools, Emoji, GIF Search, GitHub, Processes, Quicklinks, and Scripts. The shell also provides built-in items such as Quit Sigil, streamer mode, Settings, updates, and launch at login.
-- Sigil supports macOS 15 or newer on Apple Silicon. Linux support, CI and packaging are paused. The Linux behavior documented below describes the retained code for future work.
-- Calendar is macOS only. Linux returns no meetings.
-- Linux is X11-native. Wayland shortcuts use the portal. If a Linux grab or portal fails, Sigil loses only the shortcut and manual launch still works. Linux paste is copy-only.
-- On macOS, a failed hotkey registration leaves the panel hidden and Sigil reports the failure.
+- **Built-in plugins (11):** Apps, AWS Environments, Calendar, Clipboard History, Dev Tools, Emoji, GIF Search, GitHub, Processes, Quicklinks, and Scripts. The shell also provides built-in items (Quit Sigil, streamer mode, Settings, updates, launch at login, and celebrations).
+- **Supported platform:** macOS 15 or newer on Apple Silicon.
+- **Linux (paused):** Linux support, CI, and packaging are paused; retained Linux behavior is documented in [`docs/design/linux.md`](design/linux.md).
 
 ## Layout and boundaries
 
-- The workspace is `workspace.blood`, which declares the stock Blood toolchain; `mise.toml` pins that toolchain, and `package.lock` records the Blood package revisions.
-- `core` (`sigil_core`) holds the data types, registry, search, frecency, settings schema, and privacy policy. It has no user-interface dependency.
-- `core/store` (`sigil_store`) holds config, history, streamer persistence, and atomic private writes.
-- `shell` (`sigil`) owns the two program entry points, window drawing and headless rendering. It depends on the runtime and shared services. It has no plugin package dependencies and cannot read private instance or frame storage.
-- The root package (`runtime`) compiles `app/`, `plugins/dispatch/` and the `plugins/<name>/runtime/` adapters together. `app/` owns the application loop, worker lifetimes, effect execution, window state, hotkeys, config and Settings. The shell supplies the draw callback. Only tests in the runtime depend on the shell, to exercise real rendering.
-- `host` (`sigil_host`) holds narrow C and Objective-C bindings for platform calls. `https` (`sigil_https`) holds the provider-facing transport contract and its live layer. `message` (`sigil_message`) holds encrypted-text operations over a pinned reference age library. It is not a plugin: it registers no commands, publishes no items, and owns no catalog slot.
-- Each plugin lives in `plugins/<name>/`. Its `model/` is a separate Blood package returning data, never drawn elements. Its `runtime/` owns the live adapter, including plugin-specific jobs, settings decoding, input handlers and synthetic fixture builders. A plugin writes only its own catalog slot. The core registry merges catalogs at search time.
-- Keep platform and library calls behind host services. Add a thin native binding only for a capability that stock Blood lacks. Unsupported capabilities fail closed with the existing HUD or error text.
-- The shell consumes prebuilt asset data under `assets`. The app does not regenerate artwork on every build.
+- **Workspace:** `workspace.blood` declares the Blood toolchain; `mise.toml` and `mise.lock` pin Blood and Go; `package.lock` records Blood package revisions.
+- **`core/` (`sigil_core`):** Data types, registry, search, frecency, settings schema, and privacy policy. No UI dependencies.
+- **`core/store/` (`sigil_store`):** Config, history, streamer persistence, and atomic private writes.
+- **`shell/` (`sigil`):** The two program entry points, window drawing, and headless rendering. Depends on the runtime and shared services; has no plugin package dependencies and cannot read private instance or frame storage.
+- **Root package (`runtime`):** Compiles `app/`, `plugins/dispatch/`, and `plugins/<name>/runtime/` together. `app/` owns the application loop, worker lifetimes, effect execution, window state, hotkeys, config, and Settings. The shell supplies the draw callback. Only runtime tests depend on `shell/` to exercise real rendering.
+- **`host/` (`sigil_host`):** Narrow C and Objective-C bindings for platform calls. Keep platform and library calls behind host services; add a thin native binding only for a capability stock Blood lacks. Unsupported capabilities fail closed with the existing HUD or error text.
+- **`https/` (`sigil_https`):** Provider-facing transport contract and live TLS 1.3 layer.
+- **`message/` (`sigil_message`):** Encrypted-text operations over a pinned reference `age` library. It is **not** a plugin: it registers no commands, publishes no items, and owns no catalog slot.
+- **`plugins/<name>/`:**
+  - `model/` is a separate pure-Blood package returning data, never drawn elements.
+  - `runtime/` owns the live adapter (plugin-specific jobs, settings decoding, input handlers, synthetic fixture builders). A plugin writes only its own catalog slot; the core registry merges catalogs at search time.
+- **`assets/`:** Prebuilt asset data consumed by the shell; builds never regenerate artwork.
 
 ## Core data contract
 
-The types below are the real Blood types in `core`. Writers may add private helpers. Writers may not add public surface without approval.
+These are the real Blood types in `core/`. Writers may add private helpers, not public surface, without approval.
 
-- `ItemRef { plugin: str, key: str }` identifies an item. Its wire form is `plugin/key`, split on the first slash. `CommandRef { plugin: str, command: str }` identifies a command. `Run` is an effect or an opaque plugin payload string.
-- `Item` has an id, title, optional subtitle, keywords, an icon, accessories, optional attention, inline arguments, and a non-empty `Actions` value. The primary action is always first. `Item.sensitive` holds an optional stand-in label. A sensitive item shows that label, not its title, in streamer mode.
-- `Effect` covers `Open`, `OpenUrl`, `Reveal`, `Copy`, `Paste`, `OpenCommand`, `Hud`, `SensitiveHud { text, masked }`, `Close`, `Pop`, `EditInput`, and `ToggleStreamerMode`. `SensitiveHud` shows `text` normally and `masked` in streamer mode.
-- `Clip` carries text, HTML, PNG bytes, files, a URL, custom byte types, a source app, and a concealed flag.
-- `Icon` covers `None`, `App`, `File`, `Themed`, `Emoji`, `Image`, `Favicon`, and `Symbol`. `ImageSrc` covers a URL, a file, or in-memory `Bytes { id, data }`, where `id` is a stable content hash.
-- `Screen` is a list, a grid, a detail, or a form. `Detail` holds markdown, an optional image, and `Metadata` rows. A sensitive metadata row keeps its key and masks its value in streamer mode.
-- `Manifest` holds the plugin id, name, commands, and subscriptions. Subscriptions are `Clipboard` and `PanelShown`. Events are `ClipboardChanged(Clip)` and `PanelShown`. The registry publishes each command as a root item in its own slot, so a plugin publish never erases its commands.
-- Item keys that start with `command/` are reserved for registry command items. The registry drops plugin publishes and suggestions that use such a key.
-- Plugins return `Outcome.Done(effects)` or `Outcome.Push(ViewRequest)`. An empty `Done` means do nothing. It does not hide the panel.
-- A `Host` carries the owning plugin id. `Registry.publish` replaces only that plugin's catalog and wakes the shell. A host for a retired (replaced) plugin instance is inert: it cannot publish or emit.
-- The registry has no duplicate plugin ids. During replacement the registry routes nothing to the retiring instance. Actions return a "try again" HUD, events queue for the new instance, and views bound to the replaced plugin close when replacement completes. Effects are plain data, so executing a cached effect action stays allowed.
-- Root search accepts inline argument values. A plugin validates count, required values, and dropdown choices before it acts. Argument values never enter frecency history. Only gated root search text may enter it.
+### Identity and items
+- **`ItemRef { plugin: str, key: str }`**: Wire form `plugin/key`, split on the first slash. Keys starting with `command/` are reserved for registry command items; the registry drops plugin publishes and suggestions that use such a key.
+- **`CommandRef { plugin: str, command: str }`**: Identifies a command.
+- **`Item`**: `id`, `title`, optional `subtitle`, `keywords`, `icon`, `accessories`, optional `attention`, inline `arguments`, and non-empty `Actions` (primary action is always first). `Item.sensitive` holds an optional stand-in label shown instead of `title` in streamer mode.
+- **`Run`**: Either an `Effect` or an opaque plugin payload string.
 
-The core ranking types are `Query`, `Hit { item, stratum, score }`, and `Stratum`, ordered from lowest to highest as Typo, Normal, Latched, and Suggested. Stratum is a non-compensable tier.
+### Effects, clips, icons, and screens
+- **`Effect`**: `Open`, `OpenUrl`, `Reveal`, `Copy`, `Paste`, `OpenCommand`, `Hud`, `SensitiveHud { text, masked }`, `Close`, `Pop`, `EditInput`, and `ToggleStreamerMode`. `SensitiveHud` shows `text` normally and `masked` in streamer mode.
+- **`Clip`**: Text, HTML, PNG bytes, files, a URL, custom byte types, source app, and a `concealed` flag.
+- **`Icon`**: `None`, `App`, `File`, `Themed`, `Emoji`, `Image`, `Favicon`, and `Symbol`. `ImageSrc` is a URL, a file, or in-memory `Bytes { id, data }` where `id` is a stable content hash.
+- **`Screen`**: List, grid, detail, or form. `Detail` holds markdown, an optional image, and `Metadata` rows (a sensitive metadata row keeps its key and masks its value in streamer mode).
 
-## Search
+### Registry, manifests, and plugin lifecycle
+- **`Manifest`**: Plugin `id`, `name`, `commands`, and `subscriptions` (`Clipboard`, `PanelShown`). Events are `ClipboardChanged(Clip)` and `PanelShown`. The registry publishes each command as a root item in its own slot, so plugin publishes never erase commands.
+- **`Outcome`**: `Outcome.Done(effects)` or `Outcome.Push(ViewRequest)`. An empty `Done` is a no-op and does not hide the panel.
+- **`Host`**: Carries the owning plugin ID. `Registry.publish` replaces only that plugin's catalog and wakes the shell. A host for a retired (replaced) instance is inert and cannot publish or emit.
+- **Replacement safety**: The registry forbids duplicate plugin IDs. During replacement, nothing routes to the retiring instance: actions return a "try again" HUD, events queue for the new instance, and views bound to the replaced plugin close when replacement completes. Cached effect actions remain executable because effects are plain data.
+- **Inline arguments**: Root search accepts inline argument values; plugins validate count, required values, and dropdown choices before acting. Argument values never enter frecency history (only gated root search text may).
 
-- Text matching is `pub fn match_score(query: str, text: str) -> Option<i64>` in `core/matcher.blood`. It returns `.None` for a miss, `.Some(0)` for a blank query, and a positive score otherwise. The matcher adapts Switchblade's MIT-licensed matcher at the pinned revision recorded in that file. Sigil does not import Switchblade's catalog, ranking, or UI.
-- The matcher tries a contiguous match first, then acronyms, then tight fuzzy matches. It folds case and accents, so composed and decomposed forms meet. It never splits a UTF-8 scalar. Multi-term queries match in any order.
-- Approved limits: a contiguous substring matches at any length and any position. A fuzzy or acronym match may miss after byte 64 of the text, or when a term exceeds 32 bytes. Results can therefore differ from a full fuzzy matcher on long names. Sigil scales the text score once, so history boosts can still break near ties.
-- Candidates are suggestions first, then the catalog, deduplicated by `ItemRef`. A suggestion wins a duplicate. Slow suggestion work must not delay catalog hits: deliver catalog hits first or run suggestions in a cancellable latest-wins job, and drop stale replies.
-- Keywords match at half weight. Attention changes nothing in ranking.
-- Sensitive items rank with usage and affinity of zero. They never latch, boost, or lead an empty query.
-- An empty query returns every unique item in `Normal` stratum with score `round(usage * 1000)`. Order is usage descending, title ascending, plugin id, then key. Used items lead. Unused items follow by title.
-- A non-empty query orders by stratum (Suggested, then Latched, then Normal, then Typo), score descending, title character count, title, plugin id, then key. The result count is capped at the caller's limit.
-- Boosts use the matcher scale. Frecency adds `clamp(round(12 * log2(1 + usage)), 0, 48)`, and zero when usage is at most 0.001. Affinity adds `clamp(round(36 * log2(1 + effective)), 0, 60)`, and zero when effective affinity is at most 0.01. The shell resolves affinities once per query.
-- Suggested hits are always kept. Their score is the match score plus the frecency boost, with no affinity boost.
-- Latched and Normal hits need a matcher hit. A hit is Latched when effective affinity is at least 1.85. Its score is match plus frecency boost plus affinity boost.
-- Typo rescue applies only when no higher stratum produced a hit. A one-term query of five or more characters may match an adjacent transposition of the lowercased title prefix, in Normal stratum, with both boosts applied. A one-term query of four or more characters may match at edit distance one against the title, a length-adjusted prefix, or an alphanumeric word, in Typo stratum, with the frecency boost only. Typo results are capped at two.
-- Identical inputs give identical output.
-
-## Frecency history
-
-- `Frecency` stores global usage and per-query affinity. It writes `frecency.json` in the data directory. A missing, corrupt, or unknown-version file gives empty history. Loading never panics and never migrates old data.
-- Global usage decays with a 10-day half-life before each increment. Affinity decays with a 30-day half-life and is capped at 8.0 per item.
-- The shell records affinity only for a trimmed, lowercased query of 2 to 32 characters. When an item is chosen, competing items under the same query, or under a longer stored query that starts with it, decay to now and multiply by `2^-1.5` before the increment. Shorter stored queries stay untouched. Scores at or below zero, non-finite scores, and empty maps are pruned.
-- A prefix query of three or more characters also receives credit from longer stored queries that start with it: the stored score times `2^-extra` times `0.5`, taking the maximum per item.
-- In-memory and persisted maps hold at most 1,024 usage entries and 2,048 affinity pairs. Eviction keeps the highest decayed values and breaks ties on the key.
-- History writes are private. On Unix the file mode is `0600` before any byte is written. Writes go through an atomic sibling-temp, sync, and rename path, off the UI thread, and the newest write wins.
-- Scores depend only on the supplied time. A clock rollback gives age zero. A shared snapshot is cached per 60-second bucket and invalidated by each record.
-- Recording gates: a sensitive hit records nothing. A streamer-mode or suggested hit records global usage only, with no query. A view activation records nothing. Calendar hits, update hits, login hits, quit hits, and synthetic config-error rows record nothing. The shell stores eligible queries only in `frecency.json`.
-
-## Privacy and streamer mode
-
-- Streamer mode hides sensitive content on screen, for example while streaming. The shell owns the mode. Plugins only mark items and metadata sensitive.
-- The mode persists in the shell data directory and survives restarts until the user turns it off. A built-in "Turn Streamer Mode On/Off" item toggles it. A successful toggle shows no HUD; the footer badge is enough. If the save fails, the mode still turns on in memory and shows a HUD that says it was not saved.
-- While streamer mode is on, a sensitive item shows its stand-in label followed by bullets. The subtitle and accessories stay, so plugins must not put sensitive content there. The icon becomes a generic symbol tile with no thumbnails. The detail pane shows a fixed hidden message instead of content. Sensitive metadata values are masked.
-- Search stays enabled in streamer mode. Queries still filter sensitive items, and matches stay masked. The shell omits Calendar rows, the calendar picker, and the meeting reminder popup.
-- In a view that contains sensitive items, the search field renders one bullet per typed character. Editing still works and the real text reaches the plugin. Root search text stays visible.
-- Hold-to-preview: pressing and holding Alt alone (Option on macOS) shows only the selected sensitive item's hidden preview, including sensitive metadata. The hold needs a fresh physical press. Alt held as part of the opening shortcut never starts a preview. Release, other input, navigation, a selection or mode change, hiding the panel, or focus loss ends the hold. Pointer presses and wheel scrolling outside the preview end it. Passive pointer movement, and scrolling inside the preview, keep it active.
-- Actions such as Copy and Paste still work on masked items.
-- Clipboard History items are all sensitive, with the stand-in label set by kind: Text, Image, Link, or Files. The Dev Tools message field and decrypted text are sensitive readable text. Streamer mode masks both, and the user can still request a copy while masked.
-
-## Shell behaviour
-
-- Config lives at `~/.config/sigil/config.toml` on macOS and at `$XDG_CONFIG_HOME/sigil/config.toml` on Linux. The main hotkey defaults to `alt+space`. A missing file gives defaults. Each section parses separately: an error in one section does not reset the others, and the shell reports it as an error item. Unknown `[plugins.<id>]` sections are errors.
-- Data and cache directories follow the platform convention: macOS uses `~/Library/Application Support/sigil` and `~/Library/Caches/sigil`; Linux uses `$XDG_DATA_HOME/sigil` and `$XDG_CACHE_HOME/sigil`. Each plugin receives a subdirectory named by its id, created on demand.
-- The panel is a windowless accessory on macOS (menu-bar icon, no Dock icon) and a hidden borderless transparent window on Linux. The global shortcut toggles it and places it near the top centre of the display under the pointer. On macOS the panel centres horizontally in the usable area, with one third of the leftover vertical space above it and two thirds below. If it does not fit on an axis, the panel uses the visible origin on that axis. Typing never moves the panel.
-- Showing the panel focuses the search field without activating Sigil. Escape and blur hide it without activating Sigil, and opening an app never forces focus back. Escape closes an open action panel first, then pops a view, then hides. Backspace on an empty view query also pops the view. Hiding the panel resets the view stack to root, unless the panel opened from a command hotkey.
-- The macOS menu-bar menu is Show Sigil (with the current main shortcut when one is available), Settings, Show in Finder (the bundle the running process came from), and Quit Sigil. Closing Settings hides it; Sigil keeps running. A manual Finder or Spotlight open starts Sigil. Launch-at-login and update relaunches start quietly.
-- Root search keeps selection by `ItemRef`, so selection survives refreshes. Up and Down move it. Enter runs the primary action. Cmd+K toggles the action list for the selected item. Each action's own shortcut also triggers it while the panel is open. While the action menu is open, the footer names the highlighted action, not the primary action.
-- Attention is display-only: gold for Important, blue for TimeSensitive, and red for Critical. Badges stay still on the opaque window colour in every theme. Row backgrounds sweep on one synced two-second cycle at the theme's peak alpha: 6 percent, except Classic at 3.5 percent and Blood at 2 percent to keep text legible. With reduced motion, every theme shows a static tint and no sweep.
-- Views sit on a stack above root search. Each view owns its query, placeholder, and selection by item key. Root and views share one selection, navigation, and action-execution path. A view action that needs its plugin runs in that plugin, not in the root registry. Frecency records root hits only.
-- A detail pane shows when the selected item returns one. It holds wrapped text, an image, and metadata rows. JSON text gets syntax highlighting and line wrapping. Highlighting and wrapping never change copied or pasted text. Masked previews are always plain text.
-- Multiline inputs collapse into an inline chip in the fixed 60 px command bar. The chip shows line count and size, plus the source of clipboard or pasted input. Typing replaces the chip with single-line text. Backspace, Delete, or the close control clears it. Cmd+C copies and Cmd+X cuts an unmasked buffer. Cmd+E opens a scrollable monospace editor in the detail pane while the list updates live. In the editor, Enter inserts a newline and Escape, Cmd+E, or Cmd+Enter returns to results.
-- Inline arguments appear as pills beside the query. Tab and Shift+Tab cycle focus through the query and pills. Backspace on an empty pill steps back. Escape from a pill clears values and focuses the query. Enter on an empty required pill marks it and focuses the first missing one. Secondary actions skip argument validation. A catalog refresh preserves values and focus only for the same item with equal argument descriptors. Password arguments are masked and stay out of accessibility text.
-- Effect dismissal is decided once over the whole effect list from one action. The strongest dismissal wins: Open, OpenUrl, Reveal, Paste, and Close hide now; Copy hides after its HUD; Hud and OpenCommand stay. The last HUD message wins, and replacing a HUD keeps the strongest pending dismissal. The shell also tracks an action generation: a user hide or show invalidates pending non-HUD worker effects, while a hide caused by the action itself does not.
-- Worker effects run on the UI thread through the same dismissal policy. A HUD while the panel is hidden shows in a small non-activating toast for about 1.5 seconds, and disappears when the panel shows. If the platform offers no overlay, Sigil drops the toast.
-- Search and suggestion work run off the UI thread. Each query edit or catalog refresh takes a fresh generation. Stale or hidden replies drop. An edit defers a pending Enter or shortcut intent to the next current reply; a catalog refresh does not. The displayed query is never rewritten by a reply.
-- Paste on macOS writes the clipboard, hides the panel, rechecks the destination app and clipboard revision, and only then posts Cmd+V. Any change cancels the paste. Sigil never falls back to a global paste and never reactivates the old process to force focus. Without Accessibility permission, Sigil copies and shows a HUD. Linux paste is copy plus HUD.
-- Headless scenes use synthetic fixtures only. A scene registers fixed fake items and must never scan the real machine, read real clipboard history, or show real credentials, app lists, paths, or usernames.
-
-## Clipboard History
-
-- The plugin subscribes to clipboard changes only when Clipboard History is enabled. Turning the plugin off stops capture.
-- The shell reads text, HTML, PNG image bytes, files, a URL, and offered types into a `Clip`. It sets `concealed` for concealed, transient, and auto-generated types, and for a password-manager hint of `secret`. On macOS the source app is the frontmost app's bundle id. On Linux it is none. HTML over 1 MiB is dropped.
-- Sigil suppresses its own Copy and Paste actions by recording the clipboard revision and ignoring change events at or below it. A write superseded by a newer write is not a failure; only the final write decides feedback.
-- In Clipboard History, drag to select preview text or double-click a word and press Command+C. Search keeps focus and the panel stays open. The selected snippet goes through normal clipboard capture. Changing entries clears the selection. Streamer mode disables selection even during temporary reveal.
-- Capture skips concealed entries, entries from ignored apps, and empty entries. Text over 1 MiB and images over 25 MiB are skipped.
-- Identity is content only. Text deduplicates on exact bytes. Images deduplicate on decoded pixels plus width and height. Files deduplicate on the ordered path list. URLs deduplicate on the string. A repeat copy updates the existing entry's last-used time and moves it to the top. Using an entry from history also bumps it, and a bump never moves a timestamp backwards. When a clip carries several forms, precedence is image, then files, then URL, then text, with text kept for search and preview.
-- Storage is SQLite in the plugin data directory, with PNG images as files named by content hash. The data directory is `0700`, the database and image files are `0600`, and SQLite runs with `secure_delete` on. Image writes are atomic. Retention prunes by age (default 30 days) and by count when set, whichever hits first, and deletes orphaned image and thumbnail files. One prune path runs at start, after capture, and on panel show. The optional count of zero means no limit. Incognito entries are bounded by the same age and count.
-- Incognito mode is a persisted plugin flag with a command, a menu toggle, and an optional hotkey. While it is on, new entries are held in memory only, marked as incognito, and never written to disk. Saved entries are not touched, not even their last-used time. An incognito copy that matches a saved entry becomes a separate in-memory entry, deduplicated only against other incognito entries. Turning incognito off, or quitting Sigil, discards all incognito entries. A clipboard read that finishes after the toggle is stored under the new mode; this accepted race needs a panel open and a menu choice, which takes far longer than a read.
-- The history view lists incognito entries first (newest first), then saved entries by last-used time. Query filtering is a case-insensitive substring over text, URL, and file names. Images match the word "image". Titles are the first line of text, an image size, file names, or the URL. Subtitles are relative times. Saving a long text keeps a compact preview in memory and loads full text off the UI thread.
-- Actions are Paste (primary), Copy, Delete, and Delete All History. Delete and Delete All stay in the view and refresh it. Text and URL entries also carry one contextual action: Encrypt for GitHub User for plaintext, or Decrypt Message when the full entry text is an armored age message. That action uses the full text, never the truncated preview. It makes no clipboard write before a result is ready, and it does not bump last-used time.
-- Image entries keep filenames private. A detail pane shows a Filename row only when the capture carried a usable file basename, and it marks that row sensitive. It never shows directories and never invents a name. Saved rows use thumbnails up to 96 px from a cache built in the background; a row falls back to the original image until its thumbnail validates. Detail previews always use the original. Copy and Paste of a saved image read the PNG on a worker.
-- At a fixed window size, short and long entries keep the same preview bounds and metadata position, masked or not. Overflow scrolls inside the preview, images scale to fit, and the layout reserves room for four metadata rows.
-
-## Plugins
-
-### Adding a plugin
-
-Built-in plugins use compile-time metadata and explicit typed dispatch. Registration reserves a catalog slot and describes Settings. The adapter controls when the slot becomes active and what it publishes.
-
-1. Put the model, manifest, optional settings schema and tests in `plugins/<name>/model/`. Add its package to `workspace.blood` and the root `package.blood`, granting only the capabilities it uses.
-2. In `plugins/dispatch/registration.blood`, add a `registration(id)` case and include the same ID in `registrations()` in worker slot order. Use the manifest ID. Set `settings_order` for a sidebar page, `switch_only` for a section that accepts only `enabled`, and `default_enabled: false` for opt-in plugins. Settings omits the switch when it matches the registered default. Keep manifest and schema factories free of I/O.
-3. For a catalog whose actions use built-in effects such as Copy, add a typed request in `worker_protocol.blood`. Send it from `configure_sessions` in `config.blood` at startup and on reconfiguration. In `worker.blood`, route it to an adapter in `plugins/<name>/runtime/` under `namespace runtime`. Call `manifest_toggle` to enable or retire the slot and `worker_publish` with the ready host on success. The shared launcher already handles effect activation. See the Apps enable → search → Copy Path → disable test in `app/worker_tests.blood`.
-4. Add state, hotkey routing, custom activation and reply handlers in `plugins/dispatch/` only as needed. Keep host and generation checks in the adapter. Register new native service groups in `services.blood`. A dedicated concurrent worker needs lifetime wiring in `app/live.blood`. Plugins using existing views and effects require no changes in `shell/`.
-5. Test the adapter beside its implementation. For new screens, register synthetic scenes in `app/fixtures/` and keep plugin-specific setup in the adapter. Run the registration tests and the workspace checks.
-
-### Apps
-
-- Start scans on a background worker and publishes. The plugin rescans on panel show when the last scan is older than 60 seconds.
-- macOS scans `*.app` bundles in /Applications, /Applications/Utilities, /System/Applications, /System/Applications/Utilities, /System/Library/CoreServices/Applications, and ~/Applications, plus Finder.app explicitly. The scanner never descends into a bundle and never scans the CoreServices directory itself. The title is the bundle folder stem, the key is the bundle path, and the primary action opens the path. Extra actions reveal in Finder and copy the path.
-- Linux reads XDG `applications/` directories. Earlier directories shadow later desktop ids. The parser requires `Type=Application`, skips `NoDisplay` and `Hidden` entries, and uses `Name` as the title and `GenericName` as the subtitle. Keywords come from `Keywords` and the `Exec` basename. The key is the desktop file id. Activation validates the desktop path, closes the panel at once, launches on a worker with `gio launch` (fallback `gtk-launch`), and shows a HUD only if every helper fails.
-- Duplicate titles are allowed. Deduplication is by key only.
-
-### AWS Environments
-
-- The plugin lists assigned accounts and roles. A case-insensitive `aws <terms>` prefix in root search opens the list with the terms filled in.
-- Settings accept `start_url`, `region`, and `default_console_region`. Blank values count as unset. Sync needs an HTTPS portal URL and a region. The URL excludes credentials, query, and fragment, and trailing slashes are removed. Regions must match the AWS naming pattern and fit in 32 characters.
-- Manual sync uses the OIDC device flow on `oidc.{region}.amazonaws.com`, then pages Portal assignments on `portal.sso.{region}.amazonaws.com`. China regions use the `.amazonaws.com.cn` hosts. Client secrets, device codes, and tokens live only in memory for that sync. Cancellation and plugin replacement invalidate pending work.
-- A successful sync atomically replaces the versioned cache in the cache directory and publishes one item per distinct account and role. A repeated page token, page-limit exhaustion, or cache-write failure fails the sync. A failed sync keeps the previous catalog under a warning and shows no success HUD.
-- Open and Copy build the console URL from the start URL with encoded account, role, and optional regional destination.
-
-### Calendar
-
-- Only an explicit enable in Settings → Calendar can prompt for access. macOS 13 needs calendar access. macOS 14 and newer need full access to read events. A blocked state points to System Settings → Privacy & Security → Calendars.
-- A serial worker checks access before it reads, at startup and on panel show. While enabled it refreshes every 60 seconds, even with the panel hidden. The shell updates the root list only while the panel is visible, coalesces reads, and discards stale completions. Denial, failure, disable, or stop clears the in-memory snapshot.
-- The shell prepends meetings to the root display without changing ranking or result limits. Ongoing meetings come before meetings that start within 30 minutes. A meeting that starts within five minutes carries TimeSensitive attention. Each occurrence gets one row, whatever its destinations. The displayed query filters the occurrence by substring on the title or any provider.
-- The first meeting is the initial selection. A late first read may select it only before user interaction. Refresh preserves selection by opaque key and falls back to the first row.
-- Enter with one destination opens it. Enter with several opens a picker. Up and Down move the highlight. Enter opens the highlighted link. Escape dismisses the picker without clearing the query. Opening rechecks view, streamer mode, active instance, access, destination key, and time, and opens exactly once. Failure shows only "Couldn't open meeting".
-- A reminder popup shows only while the panel is hidden, by default 60 seconds before a meeting. Settings offer Off, At start, and 30 seconds to 10 minutes. The popup takes no focus, shows one meeting at a time, and stays joinable until the earlier of the meeting end and five minutes after its start. Showing the launcher hides the popup without dismissing the occurrence. Dismiss suppresses only that occurrence.
-- Sigil never logs event data and never records meeting usage. Invalid reminder settings fail closed: no rows and no popup.
-
-### Dev Tools
-
-- One plugin, `devtools`. The `[plugins.devtools]` section holds `enabled` plus one boolean per tool: `uuid`, `jwt`, `timestamp`, `url`, `json`, `base64`, `case`, and `message`. Every switch defaults to true. Disabling a tool removes all of its commands. Every command carries the `dev` keyword.
-- UUID generates v4 (random) or v7 (time-ordered), fresh on each action, lowercase and hyphenated. Enter pastes. Cmd+Enter copies.
-- Six live commands inspect input as the user types: Inspect JWT, Convert Timestamp, Inspect URL, JSON, Base64, and Convert Case. The message command is separate (below). Every result has a detail pane. Copy and Paste use the exact value. On an input error the primary action is Edit Input, which opens the multiline editor and preserves view and input.
-- Live views accept up to 64 KiB of multiline input. On open, a view preloads clipboard text only when the user has not typed and the text meets that tool's criteria: a valid JWT, a timestamp shape, a URL with a host, JSON starting with `{`, `[`, or `"`, Base64 of at least four characters that decodes to clean UTF-8, or a single case-conversion line of at most 100 bytes with a letter.
-- JSON validates up to 64 nesting levels. Scalars show only Minified JSON, preceded by Unstringified text for strings. Objects and arrays show Formatted JSON (2 spaces), Minified JSON, Formatted JSON (4 spaces), Formatted JSON (tabs), Sorted keys, and Stringified JSON, in that order. Sorted keys is omitted when it equals the two-space result. Rows over 256 KiB are omitted, but Minified JSON is always present. Formatting changes only whitespace outside strings. It preserves numeric spelling, string escapes, duplicate keys, and key order.
-- Base64 shows Decoded text first when nonblank input decodes to clean, nonempty UTF-8. It encodes the input as Standard, Standard (unpadded), URL-safe, and URL-safe (unpadded).
-- JWT inspection decodes locally and never verifies the signature. Sections are labelled "signature not verified". The `exp`, `iat`, and `nbf` claim previews show dates, and `exp` also shows expiry status. Copy uses the raw number.
-- Inline titles use fixed labels such as UTC, Standard, or Decoded header as the stand-in. Input rows use `key: value` titles with no subtitle. Streamer mode masks titles with fixed labels only.
-
-### Encrypted messages
-
-- Encrypt or Decrypt Text combines a GitHub username field and a multiline message field. Plaintext is at most 1 MiB. Pasted armored text is at most 4 MiB. Clipboard History keeps its 1 MiB text capture cap.
-- Submitting armored age text decrypts locally at once. It needs no username and makes no GitHub lookup. Submitting plaintext fetches that user's public `login.keys` with no token, lists every supported RSA and Ed25519 key with fingerprints, and encrypts only after the user confirms the full list. Sigil offers no per-key selector. The armored result is copied.
-- Decryption happens only on an explicit action: the exact `decrypt` root query with armored clipboard text, submitting pasted armor, or Clipboard History's Decrypt Message. Passive selection and copying ciphertext never decrypt.
-- Every explicit decrypt first tries the configured `ssh_key_path` with no extra confirmation. The default is `~/.ssh/id_ed25519`. On macOS, a stored Settings passphrase is used only when its bound digest matches the exact key file. A missing, denied, stale, different-key, or rejected stored passphrase falls back to a manual prompt. A passphrase-protected key prompts in a masked field with a path override, and a wrong passphrase retries that prompt. A missing or unreadable key, or a key that does not decrypt the message, opens an editable key-path field with the configured path and an inline error. Manual overrides are temporary and never auto-save. For passphrase-protected OpenSSH private keys, the supported ciphers are `aes256-ctr` and `aes256-cbc` (Go `ssh`); a key encrypted with any other cipher shows an unsupported-encryption error rather than retrying the passphrase prompt. RSA and Ed25519 keys remain supported.
-- These flows save no messages and auto-save no passphrases. Only an explicit Settings Save stores an SSH passphrase, in the Keychain (see Settings).
-- The message binding preflights armor before it touches any key. It works on borrowed buffers in process, with no CLI, paths, vault access, or policy in the binding, and it wipes owned secrets and failed output. Secrets never pass through arguments, files, environment, or logs. Sigil does not implement cryptography itself.
-
-### Emoji
-
-- The view is a 12-column grid with a Recent section (up to 24, persisted in the plugin data directory) and one section per Unicode group. A query filters by name, shortcode, and keywords with all words matching. Exact name or shortcode matches rank first, then prefix, then contains.
-- Skin tone is a setting: default, light, medium-light, medium, medium-dark, or dark. The item key is the emoji with the tone applied. Paste is primary. Copy and Copy Name are secondary. Use records recency.
-- Root search suggests up to eight emoji for a query that starts with `:` or ends with ` emoji`.
-
-### GIF Search
-
-- The provider is Klipy only, behind the HTTPS transport contract. Tests use a fake provider. No other provider exists now.
-- Settings hold an optional API key (config value, else the `KLIPY_API_KEY` environment variable), a content filter (default medium), an optional ISO alpha-2 locale, and a cache size in MiB (default 200 MB). With no key, the view shows one item that copies the config snippet and the plugin makes no network calls.
-- `customer_id` is a random UUID generated once and stored in the plugin data dir. Sigil makes no share or report tracking calls.
-- An empty query shows Recent (up to 50, persisted) then Trending. A non-empty query shows Results. Pages hold 24 items, deduplicated by slug. Selection near the end loads the next page. A failed later page keeps existing sections and offers a retry. Requests debounce for 300 ms on workers, stale replies drop, and an in-memory cache holds about 50 queries.
-- Previews download the smallest animated variant, at most six at a time, and arrive without blocking the UI. The detail pane shows a larger preview. Selecting a row loads at most one large preview at a time. A GIF larger than the whole cache budget fails its download with a HUD.
-- Paste and Copy download the full GIF on a worker into an LRU cache bounded by size, then emit the paste or copy. Failure shows a HUD. A successful use records the GIF in Recent. The view shows "Powered by KLIPY" attribution.
-- GIFs are not sensitive in streamer mode. Linux copies only.
-
-### GitHub
-
-- Search Repositories and Pull Requests open lists. Both commands carry the `github` keyword. In root search, `gh <terms>` and `gh pr <terms>` suggest one action each, ignoring case and requiring terms. Repositories and pull requests stay out of the root catalog.
-- Settings accept `token`, `orgs`, and `refresh_minutes` (5 to 1440, default 15). Organization names are trimmed, blanks dropped, and duplicates removed case-insensitively, keeping first spelling and order. The token resolves from the Keychain first, then config. Sigil ignores `GITHUB_TOKEN`, never runs `gh`, and sends the token only in the `Authorization` header.
-- A refresh reads the viewer login, then pages the viewer's repositories and each organization's repositories: up to 50 pages of 100 per source, newest push first. Each repository and PR number appears in one group only, in the order Review Requested, Created by Me, Assigned to Me.
-- A versioned snapshot in the cache directory holds login, fetch time, repositories, and PR groups. Sync writes it atomically only after every request succeeds, and ignores unreadable or incompatible snapshots. On startup and reconfiguration, a disk snapshot stays hidden until a refresh verifies the viewer login. Opening a view refreshes when the snapshot is missing or older than 60 seconds. Only one refresh runs per instance. Stop flags the instance and waits out catalog writes; workers check the flag before requests, writes, and rescheduling.
-- Without a token the plugin leaves the snapshot untouched and makes no requests. HTTP 401 gives Unauthorized. Rate-limit signals (HTTP 429, GraphQL `RATE_LIMITED`, or HTTP 403 with rate-limit markers) give RateLimited. A null or failed organization gives OrgUnavailable and stops the refresh. Other HTTP failures, transport failures, and decode failures keep distinct errors. Partial responses are accepted only when every remaining GraphQL error is `FORBIDDEN`.
-- Unauthorized or a failed refresh under a different login clears the results and attempts to remove the snapshot. A failed save or removal is reported without private data. After the viewer login is confirmed, cached rows survive later failures only when that login matches the snapshot login. Ordinary warm failures keep verified rows under a warning, including a matching disk snapshot. If the first login check fails, Sigil shows the error and Retry without cached rows from memory or disk. Retry bypasses the age check.
-- Enter opens the item in a browser. Cmd+Shift+C copies its URL. Repository rows show `owner/name`, description, and Private and Fork tags. Opening a repository moves it to the front of Recent (50 names, persisted atomically). PR rows show number, title, repository, branch, latest check state, review decision, and draft status. Ranking uses the best match across those fields, including the displayed review and draft labels and check symbols (`✓`, `✗`, `●`).
-
-### Processes
-
-- The plugin lists running processes with their ports and actions to inspect and terminate. `scan()` returns rows. `live_check(pid)` rechecks one process before an action.
-- The scan uses Blood with Linux procfs and a narrow macOS `libproc` and `sysctl` binding. It excludes Sigil itself, dead processes, and processes owned by other users.
-- Sigil checks ownership before it reads arguments. It never displays or copies a command line. Before it signals a PID, it rechecks ownership and start time, so a reused PID is never signalled by mistake.
-
-### Quicklinks
-
-- Two sources both appear, even with equal names: read-only config links from `[plugins.quicklinks]`, tagged Config, and app-created links in the plugin data directory. Config links are keyed by index.
-- A link URL is a template. `{query}` substitutes the query, percent-encoded. Placeholders use braces. `{argument name="x" default="..."}` is one form field per distinct name, in first-appearance order; repeats share a value. `{clipboard}` reads clipboard text and never a concealed, transient, or password-manager clipboard. `{date}`, `{time}`, and `{datetime}` take an optional `format="..."` and use local time. `{uuid}` inserts a fresh v4 per expansion. A `| raw` suffix inserts a value unencoded. Unknown placeholders and malformed braces are validation errors. A config link with a bad template shows an error item instead of vanishing.
-- A root item opens its URL. With a `{query}` and no argument, Enter opens a form for the query first. A `<keyword> <text>` (or `<name> <text>`) suggestion returns the link with the text substituted. Extra actions copy the URL. App-created links also edit and delete. Edit and Delete work for config links too: the plugin re-reads `config.toml`, confirms the entry at the loaded index still has the same name and URL, preserves comments, formatting, and line endings, re-parses the staged output, and only then writes atomically. A changed file stops the write with a HUD instead.
-- Create and Edit use a form. Validation needs a nonempty name, a URL that parses as http(s) (or any scheme with `://`) after a sample substitution, and a keyword with no spaces that is unique across links. The optional icon field accepts one extended grapheme cluster. Editing never moves a link between stores. Create and Duplicate offer a "Save to" choice.
-- Manage Quicklinks lists a Create row first when the query is empty or nothing matches, then saved links in id order, then config links in file order. Empty sections hide. Duplicate (Cmd+D) opens Create prefilled with "<name> copy", the same URL and icon, and no keyword. Saving from Manage shows "Quicklink saved" and pops back to the list. Delete asks for confirmation first.
-- A template that uses an unsupported date directive fails validation, shows the error, and leaves the saved template text intact. See Dates.
-
-### Scripts
-
-- Script directories are `~/.config/sigil/scripts` (scanned only if it exists, never created) plus configured extra directories. The plugin rescans on panel show when the last scan is older than 30 seconds. Only executable regular files count, following symlinks.
-- Metadata comes from `@raycast.<key>` or `@sigil.<key>` comment lines in the first 64 lines. `@sigil` wins on conflict. A script needs a title (`title`); scripts without one are skipped and logged. Keys cover mode, packageName, icon, description, `argument1` to `argument3`, `needsConfirmation`, `currentDirectoryPath`, and `refreshTime` for inline mode (minimum 10 seconds). A legacy `"secure": true` text argument means a password argument.
-- `argument1` to `argument3` become inline root arguments, in order. Before launch the plugin rejects a count mismatch, an empty required value, or an unknown dropdown value. Values marked percent-encoded are encoded. Empty optional slots stay in place in `$1` to `$3`.
-- Enter launches at once, unless `needsConfirmation` is true. Then a confirmation form holds the prepared arguments and runs only on submit. The process runs with stdin closed, in `currentDirectoryPath` or the script's directory, with a 60-second timeout. Timeout kills the whole process group. Output is capped.
-- Modes: `silent` and `compact` close at once and show the last nonempty stdout line in a HUD on finish. `fullOutput` streams stdout and stderr into a detail view, keeping the last 256 KiB with a truncation marker. `inline` shows the first output line as the root subtitle, refreshed while the app runs, for argument-less scripts only. `list` reads a JSON items document into a list view; invalid JSON shows the parse error with the raw output.
-- Manual runs revalidate the file, header, and content fingerprint at activation, at confirmation, and on the worker right before spawn. A changed script cancels the run, republishes the catalog, and shows "Script changed — run it again". Inline timers revalidate before each run and stop when the file changes or needs confirmation. The root item also offers Show Script in Finder and Copy Path.
-- Any HUD that contains script output uses `SensitiveHud`, so streamer mode masks it.
-
-## Dates
-
-- Date and timestamp handling uses Blood's `std.time` (`Timestamp`, `parse_rfc3339`, `format_civil`, and `Clock.zone_offset`). The nanosecond range is roughly 1677 to 2262. Dates outside that range are unavailable. Signs, Unix seconds and milliseconds, negative values, and a space separator instead of `T` all stay supported.
-- Approved change: `2016-12-31T23:59:60Z` becomes `2017-01-01T00:00:00Z`. Fractional seconds can lose trailing zeros, never precision.
-- The same range check serves the timestamp converter, clipboard suggestions, JWT claim previews, and date previews. Unit conversions check for overflow.
-- Local time resolves the zone offset at the requested instant. If the clock fails, Sigil reports the local-zone error. It never assumes UTC.
-- Quicklink custom formats accept only `%Y %y %m %d %e %H %M %S %N %a %A %b %B %F %T %%`, plus `%z` and `%:z` for the numeric offset. Any other directive, an unsupported one such as `%Z` or `%V`, and a trailing `%` fail validation before formatting, without a clock. Expansion still needs local time. Template output stays capped at 1 MiB.
-
-## Settings, themes, and icons
-
-- A separate Settings window lists General, Hotkeys, Updates, Appearance, and one page per configurable plugin, including Apps, Processes, and Dev Tools. Cmd+, opens it from the panel. Closing Settings hides the window.
-- General holds the main hotkey recorder, the streamer toggle, and launch at login where the platform offers it. Hotkeys lists every command shortcut. Click, press keys, and the binding saves. Backspace clears a command binding to disabled. Escape cancels. The main hotkey cannot be cleared. A conflict, including with the main hotkey or a disabled plugin's command, shows inline and does not save. Registration happens before text is written; a failed registration keeps the old binding and writes nothing.
-- Plugin pages come from each plugin's settings schema: text, number, toggle, choice, secret, list, folder, file, hotkey, and validated-text fields. Toggles and choices save at once. Text, number, list, folder, and file fields save on Enter or blur. Invalid values show an inline error and are not written. A broken section shows its parse error at the top of its page with fields at defaults, and saving a valid field rewrites that section. Empty text, secret, and list values remove the key. A number of zero for optional limits means no limit. Lists edit as one row per entry.
-- Every plugin page starts with an Enabled switch. The built-in `sigil` plugin stays enabled. `enabled = false` in `[plugins.<id>]` turns a plugin off at once: the registry installs an empty placeholder, open views close, and the plugin contributes no results, commands, hotkeys, or background work. Turning Clipboard off also stops capture. Direct file edits apply at the next launch. A missing key enables every plugin except Calendar. Calendar needs an explicit `enabled = true`; a missing, invalid, or reset value leaves it off. The other settings stay visible and editable while a plugin is off, and they apply when it starts again. The exception is Dev Tools `ssh_key_path`, which Clipboard History uses even while Dev Tools is off.
-- Changing a plugin setting replaces the plugin instance. The old instance stops its timers and workers, the new instance republishes its catalog and commands, and hotkeys reconcile. Changing Clipboard settings drops in-memory incognito entries, but the latest requested incognito state survives replacement. Emoji flushes pending recents before a replacement loads.
-- Secrets resolve in the order Keychain, config value, environment. Only the GIF API key uses the environment fallback (`KLIPY_API_KEY`). Secrets never go to `config.toml`, logs, or HUDs. The Keychain service is `sigil`. Accounts are `github.token`, `gif.api_key`, and `devtools.ssh_passphrase`. Value bytes are capped at 1 MiB. A missing value and an unavailable Keychain are distinct results. On Linux the Keychain uses Secret Service (libsecret) behind the same `get`, `set`, and `delete` operations. The macOS binding is unchanged. A secret field shows "Stored in Keychain" with Reveal, Replace, and Remove actions, is masked in streamer mode, and on failure shows an inline error and falls back to config or environment.
-- The SSH passphrase is the exception. It exists on macOS only, with Set, Replace, and Remove and no Reveal. No config or environment value feeds it. Saving verifies it against the key at `ssh_key_path`, preserves whitespace exactly, and binds it to a digest of the exact key file bytes. The stored value lives only in Keychain account `devtools.ssh_passphrase`.
-- Themes use named colours and geometry. In Blood, selected rows and popover items use `#0A0A0A` text on `#D94A5E` (4.80:1), and filled accent controls use white text on `#DC1F3A` (4.88:1). All text, including secondary text and text on filled accent controls, requires at least 4.5:1 contrast, even on hover and with attention overlays. Indicators require at least 3:1. The search field stays usable at narrow sizes, and decoration never covers query text, arguments, or focus. Blood uses monospaced result metadata and a red header droplet. Header decorations appear only in a truly empty, wide root search with no arguments. A small dark droplet sits before the icon on a selected Blood result and on the active Settings sidebar item. The active hotkey recorder uses the shared selected colours.
-- The settings store saves optional `theme` and `icon_set` strings under `[appearance]`, using the same 14 ids: `blood`, `arcane`, `astral`, `classic`, `cut-glass`, `graphite`, `industrial`, `miniatures`, `mon`, `occult`, `origami`, `risograph`, `sigils`, and `swiss`. Blood is the default and appears first in the theme gallery and immediately after Match theme in the icon list. Upgrades preserve explicitly saved themes and icon sets. Reset appearance restores Blood with matching icons. An absent icon override follows the theme. An explicit override stays pinned, even when it names the current theme. An invalid value warns and uses its default without discarding a valid sibling. Applying a saved appearance changes all windows at once, without restarting plugins, clearing the query, or resetting overlay lifetimes. A failed write leaves the last saved choice active.
-- The built-in `sigil` plugin provides eight celebration effects, each with its own command and hotkey.
-- Icons: a `Symbol` name maps to a prebuilt RGBA icon in the effective set, fitted in a 28 pt slot. Classic uses coloured tiles with 18 pt glyphs. Unknown names keep the letter fallback. Every command and every non-content item sets a Symbol icon; no built-in item uses `Icon.None`. App, file, themed, and image loads are asynchronous: the row shows a fallback while loading and re-renders when the image arrives, and never blocks the UI thread.
-- Favicons come only from the link's own origin: `/favicon.ico` first, then a `link rel=icon` or `apple-touch-icon` in the page head. Sigil never uses a third-party favicon service. The disk cache keys by host, refetches after 30 days, and caches failures for one day. Resolution is bounded to two in-flight fetches and 32 pending origins.
-
-## HTTPS
-
-- All network traffic uses HTTPS with TLS 1.3 only. A server that offers only TLS 1.2 fails to connect. There is no fallback and no cleartext path. The live layer supplies pinned Mozilla root bytes and fails closed when roots are missing. It verifies the peer, hostname, and dates before any request body flows.
-- Sigil validates URLs and headers before dialing. It never redirects an authenticated request, never sends a secret to another origin, and never downgrades to HTTP. It revalidates each allowed redirect. It reads headers before the bounded body, preserves status and rate-limit flags on a read failure, and closes every response.
-- Provider requests take the caller's body limit (up to 25 MiB), the existing timeouts, and the existing redirect policy. HTTP errors are responses, not transport failures.
-- Favicon fetches allow five seconds and no redirects. Icons over 256 KiB are rejected. An HTML page returns only the first 256 KiB.
-- Update feeds allow 30 seconds, five redirects, a 1 MiB body, and an 8 KiB ETag. Bodies on 304 and 404 are skipped.
-- Update artifacts allow 30 seconds to connect and 600 seconds in total, with five redirects. Sigil requires HTTP 200 and exactly the expected size, between 1 byte and 256 MiB.
-- `UpdateTransport.stop()` cancels only updates and rejects later update requests. The unavailable implementation and the test fakes implement it without network I/O.
-- The live TLS client is a development candidate. Stock Blood warns against production use of its TLS stack, so Sigil keeps this candidate behind a separate production review. Development and fixture paths stay offline.
-
-## Verification and credentials
-
-- Update downloads verify in order: exact size, SHA-256, then a strict detached Ed25519 signature over the unchanged `sigil.update.v1` payload under the fixed public key. Sigil hashes a borrowed regular file from offset zero, so the caller's cursor never changes, and it rejects a size change mid-hash. A failed check never stages a download. The host does the hashing and verification with Blood's `std.crypto` (`sha256_file` and `sha256_bytes` for SHA-256, and strict `verify_ed25519` for Ed25519). No signing, key embedding, or update policy lives in those host functions.
-- Processes and the Keychain sit behind the host services described above. Tests fake these services. Tests never touch the network, the real Keychain, or a real user's processes.
-- Tests use synthetic fixtures and synthetic homes only. A skipped test or a zero-trial run is not a pass. Planted faults run only in disposable copies and replay from the minimized counterexample.
-
-## Updates and releases
-
-- The version source is `app/build_identity.blood`. `sigil --version` prints the version before the app starts.
-- Checks start 10 seconds after launch, then repeat hourly on stable and every ten minutes on dev. A feed 404 means no release exists yet. Failures retry after one minute, doubling to an hour. `check = false` in `[updates]` stops automatic checks and leaves manual checks available. Debug builds, fixtures, headless scenes, and `SIGIL_DISABLE_UPDATES=1` skip all checks.
-- A failed check or download preserves the last offer. Starting a restart takes the staged offer, so a failed restart does not restore it, and a fresh fetch is rescheduled instead.
-- On macOS, script installs prefer a writable, free `/Applications/Sigil.app`, otherwise `~/Applications/Sigil.app`. The installer never prompts for administrator rights and never knowingly overwrites an unrelated app. Updates are per-account: Sigil updates itself only when its path matches the account's install receipt, and self-updates stay at that path. Rerunning the installer may migrate a validated, receipt-backed `~/Applications/Sigil.app` to `/Applications/Sigil.app` with no duplicate and no overwrite; settings are preserved, the receipt updates, Launch at Login is restored if it was on, and a failure rolls back. Older downloads install in place. Other copies point at the release page.
-- On Linux, Sigil switches `current` and relies on systemd to restart only when the service's `MainPID` matches Sigil.
-- When updates are enabled and an update is staged, "Restart to Update Sigil (vX)" is pinned once above recent items for an empty or whitespace-only query. It is the default selection unless a meeting shows above it. A typed query removes the pin. The item carries Important attention, which changes neither the pinning nor the default selection.
-- The Updates settings page shows on every build, after Hotkeys. It shows the installed version, the release channel (Stable or Dev), and the automatic-check toggle, applied live on save and on reload. Switching channels drops the old offer, even if staged, clears the ETag, and stops an in-flight check from publishing its result. Automatic checks resume on the new channel after 10 seconds when enabled. Channel, streamer, and launch-at-login controls share one catalog slot, and disabling updates leaves the login controls available.
-- Every push to `main` publishes a Dev build after CI passes. Merging the release-please PR also creates a version tag and publishes Stable from that tag. Dev updates the `dev` prerelease and never becomes latest. The newest Stable release becomes latest and serves the Stable update feed. Both channels publish Developer ID-signed, notarized macOS builds and signed update feeds.
+### Ranking types
+- **`Query`**, **`Hit { item, stratum, score }`**, and **`Stratum`** ordered lowest to highest: `Typo` < `Normal` < `Latched` < `Suggested`. `Stratum` is a non-compensable tier.
