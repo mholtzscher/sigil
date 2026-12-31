@@ -17,52 +17,37 @@ priv fn gpl_counts(s: Panel, expected: u64, pending: u64) {
 }
 
 priv fn gpl_receipt(mut s: Panel, replies: std.sync.Channel<WorkerReply>, host: sigil_core.launcher.Host, move expect: Option<sigil_github.Snapshot>) needs { std.sys.Stdio } {
-    match ghw_loaded(replies) {
-        .Some((h, snapshot, recent)) => {
-            assert h == host
-            assert snapshot == expect
-            assert recent.is_empty()
-            github_reply(mut s, h, .GithubLoaded { snapshot: snapshot, recent: recent })
-        }
-        _ => assert false
-    }
+    let .Some((h, snapshot, recent)) = ghw_loaded(replies) else { assert false; return }
+    gpl_counts(s, 1u64, 0u64)
+    assert h == host
+    assert snapshot == expect
+    assert recent.is_empty()
+    github_reply(mut s, h, .GithubLoaded { snapshot: snapshot, recent: recent })
+    gpl_counts(s, 0u64, 0u64)
 }
 
 priv fn gpl_cache_receipt(mut s: Panel, replies: std.sync.Channel<WorkerReply>, host: sigil_core.launcher.Host) needs { std.sys.Stdio } {
-    let .Some((h, failed)) = ghw_cache_done(replies) else { assert false; return }
-    assert h == host
-    assert !failed
-    github_reply(mut s, h, .GithubCacheDone { failed: failed })
+    gpl_counts(s, 1u64, 0u64)
+    assert ghw_cache_done(replies) == .Some((host.clone(), false))
+    github_reply(mut s, host.clone(), .GithubCacheDone { failed: false })
+    gpl_counts(s, 0u64, 0u64)
 }
 
 priv fn gpl_finish_fetch(out: std.sync.Channel<sigil_github.GitHubCompletion>, mut s: Panel, sink: std.sync.Sink<WorkerRequest>, host: sigil_core.launcher.Host) -> sigil_github.Snapshot needs { std.sys.Stdio } {
-    match github_fetch_recv(out) {
-        .Some(c) => {
-            assert c.host == host
-            assert c.viewer == .Some("ada")
-            match move c.result {
-                .Ok(snapshot) => {
-                    let saved: sigil_github.Snapshot = snapshot.clone()
-                    let _done: bool = github_finish(mut s, sink, sigil_github.GitHubCompletion { host: host.clone(), viewer: .Some("ada"), result: .Ok(snapshot) })
-                    saved
-                }
-                .Err(_) => { assert false; gsy_snapshot("ada", 0u64) }
-            }
-        }
-        .None => { assert false; gsy_snapshot("ada", 0u64) }
+    let .Some(c) = github_fetch_recv(out) else { assert false; return gsy_snapshot("ada", 0u64) }
+    assert c.host == host
+    assert c.viewer == .Some("ada")
+    let saved: sigil_github.Snapshot = match c.result {
+        .Ok(snapshot) => snapshot.clone(),
+        .Err(_) => { assert false; gsy_snapshot("ada", 0u64) }
     }
+    let _done: bool = github_finish(mut s, sink, move c)
+    saved
 }
 
 priv fn gpl_fifo_load(sink: std.sync.Sink<WorkerRequest>, replies: std.sync.Channel<WorkerReply>, host: sigil_core.launcher.Host, expect: sigil_github.Snapshot, catalog_path: str) needs { std.sys.Fs } {
     let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = sink.send(.PluginJob { host: host.clone(), job: .GithubLoad })
-    match ghw_loaded(replies) {
-        .Some((h, snapshot, recent)) => {
-            assert h == host
-            assert snapshot == .Some(expect.clone())
-            assert recent.is_empty()
-        }
-        _ => assert false
-    }
+    assert ghw_loaded(replies) == .Some((host.clone(), .Some(expect.clone()), []))
     assert sigil_github.decode_snapshot(ghw_read_or_empty(catalog_path)) == .Some(expect.clone())
 }
 
@@ -111,9 +96,7 @@ test "github pipeline worker scheduler fetch cache and retirement" {
                 let _ack: bool = apply_provider_ack(mut panel, mut r, request_sink, .Github, .Some(host.clone()), false)
                 gpl_counts(panel, 0u64, 0u64)
                 let _inv0: bool = github_pump(mut panel, request_sink, job_sink, 1000u64)
-                gpl_counts(panel, 1u64, 0u64)
                 gpl_receipt(mut panel, replies, host, .None)
-                gpl_counts(panel, 0u64, 0u64)
                 let _inv1: bool = github_pump(mut panel, request_sink, job_sink, 2000u64)
                 assert gsy_phase(panel) == .Some(.Fetching)
                 let snap1: sigil_github.Snapshot = gpl_finish_fetch(out, mut panel, request_sink, host)
@@ -122,9 +105,7 @@ test "github pipeline worker scheduler fetch cache and retirement" {
                 assert snap1.repos[1u64].name_with_owner == "ada/beta"
                 assert snap1.repos[2u64].name_with_owner == "ada/alpha"
                 assert gsy_phase(panel) == .Some(.Idle)
-                gpl_counts(panel, 1u64, 0u64)
                 gpl_cache_receipt(mut panel, replies, host)
-                gpl_counts(panel, 0u64, 0u64)
                 assert github_fetch_snapshot(box).calls == 4u64
                 gpl_fifo_load(request_sink, replies, host, snap1, catalog_path)
                 assert github_configure(mut panel, gsy_disabled_config(), .None)
@@ -155,9 +136,7 @@ test "github pipeline worker scheduler fetch cache and retirement" {
                 assert snap2.repos[0u64].name_with_owner == "acme/widgets"
                 assert snap2.repos[1u64].name_with_owner == "ada/gamma"
                 assert gsy_phase(panel) == .Some(.Idle)
-                gpl_counts(panel, 1u64, 0u64)
                 gpl_cache_receipt(mut panel, replies, host2)
-                gpl_counts(panel, 0u64, 0u64)
                 gpl_fifo_load(request_sink, replies, host2, snap2, catalog_path)
                 assert worker_no_extra(replies)
                 assert github_fetch_snapshot(box).calls == 8u64
