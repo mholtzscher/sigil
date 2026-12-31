@@ -119,23 +119,16 @@ refresh_minutes = 30
 
 Install [mise](https://mise.jdx.dev/) and Clang 16 or newer. Run `mise install --locked` in the checkout to install the same Blood and Go toolchains as CI, pinned in `mise.toml` and `mise.lock`. The build uses CGO for the age binding. The host uses Blood's `std.crypto` for SHA-256 and Ed25519 verification, so preparation builds no separate crypto library.
 
-From the repository root, start a Bash shell with the project tools on `PATH` and build into an empty temporary directory:
+From the repository root, run the `mise` tasks to prepare dependencies, check, test, and build into a temporary directory outside the checkout:
 
 ```sh
-mise exec -- bash
-OUT=$(mktemp -d)
-blood --version
-. scripts/prepare-build.sh
-prepare_native_deps
-blood pkg fetch
-git diff --exit-code -- package.lock
-blood --frozen check
-blood --frozen lint
-blood test --frozen --engine native --all-reaching --timeout 60
-blood build --frozen --release sigil.main -o "$OUT/sigil"
+mise run sigil:prepare
+mise run sigil:check
+mise run sigil:test
+mise run sigil:build
 ```
 
-To stage a local candidate, run `scripts/stage-macos.sh "$OUT/mac"`. See [Releasing](docs/releasing.md).
+Or run the full PR check suite in one command with `mise run sigil:ci`. To stage a local candidate, run `mise run sigil:stage-macos "$(mktemp -d)/mac"`. See [Documentation](docs/README.md) and [Releasing](docs/guides/releasing.md).
 
 ### Updating assets
 
@@ -148,6 +141,6 @@ Standard builds use the checked-in files under `assets/generated/`. No asset gen
 Check visual changes in fixture scenes only (synthetic `HOME`, `--scene` / `--settings-fixture`), never the live app or desktop. From the repository root:
 
 ```sh
-python3 scripts/verify-assets.py --refresh   # refuses unpaired source/output edits
-python3 scripts/verify-assets.py             # must pass; commit the refreshed manifest.json too
+mise run sigil:verify-assets -- --refresh   # refuses unpaired source/output edits
+mise run sigil:verify-assets                # must pass; commit the refreshed manifest.json too
 ```
