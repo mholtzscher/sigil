@@ -28,7 +28,14 @@ priv fn timing_github_panel() -> Panel {
     ghv_shown(host, ghv_repos_state([]), [])
 }
 
-test "plugin deadlines share one earliest wake across timed plugins" {
+priv fn timing_script_runtime(at_ns: u64) -> ScriptRuntime {
+    let script: ScriptFile = sched_script("/scripts/inline", sched_inline_text("10s"), 1u8, 10u64)
+    let rt: ScriptRuntime = ScriptRuntime.new(sched_host())
+    assert rt.session.catalog.apply([script], at_ns)
+    rt
+}
+
+test "plugin deadlines share one earliest wake across all timed plugins" {
     let .Some((host, _other)) = calr_hosts() else { assert false; return }
     let (box, layer_box, jobs, job_sink, replies, reply_sink, state) = calr_setup(.Readable, [])
     let panel: Panel = timing_github_panel()
@@ -65,14 +72,29 @@ test "plugin deadlines share one earliest wake across timed plugins" {
         panel.plugins.calendar.reminder_deadline_ns = .Some(0u64)
         timing_expect_wake(panel, 0u64)
 
+        // Clipboard paste + capture, GIF media, Processes recheck, and Scripts inline all share plugin-wake.
         panel.plugins.github.sync = gsy_sync("synthetic-token", .Idle, 10_000_000_000u64)
         panel.plugins.calendar.reminder_deadline_ns = .Some(20_000_000_000u64)
         panel.paste_ticket = .Some(ClipboardPasteTicket { seq: 1u64, pid: 42i32, revision: 0u64, due_ns: 5_000_000_000u64 })
-        let sh: ui.app.Shell<WinId, Msg> = timing_shell(panel)
-        assert sh.ats.len() == 2u64
-        assert timing_at(sh, "plugin-wake") == .Some(10_000_000_000u64)
-        assert timing_at(sh, "clipboard-paste") == .Some(5_000_000_000u64)
+        timing_expect_wake(panel, 5_000_000_000u64)
 
+        panel.capture_watch = .Watching(1u64)
+        panel.capture_next_ns = 4_000_000_000u64
+        timing_expect_wake(panel, 4_000_000_000u64)
+
+        panel.plugins.gif.media_deadline_ms = .Some(3_000u64)
+        timing_expect_wake(panel, 3_000_000_000u64)
+
+        panel.plugins.processes.rechecks.push_back(ProcessRecheck { due_ns: 2_000_000_000u64, confirm: propl_confirm(42u32, .Terminate) })
+        timing_expect_wake(panel, 2_000_000_000u64)
+
+        panel.plugins.scripts.runtime = .Some(timing_script_runtime(1_000_000_000u64))
+        timing_expect_wake(panel, 1_000_000_000u64)
+
+        panel.plugins.scripts.runtime = .None
+        panel.plugins.processes.rechecks.clear()
+        panel.plugins.gif.media_deadline_ms = .None
+        panel.capture_watch = .Off
         panel.paste_ticket = .None
         panel.plugins.github.sync = gsy_sync("synthetic-token", .Idle, 10_000_000_000u64)
         panel.plugins.github.session = .None
@@ -86,7 +108,6 @@ test "plugin deadlines share one earliest wake across timed plugins" {
 
         panel.plugins.calendar.reminder_deadline_ns = .None
         panel.plugins.calendar.state = CalendarState.new()
-        panel.paste_ticket = .None
         let empty: ui.app.Shell<WinId, Msg> = timing_shell(panel)
         assert empty.ats.is_empty()
     }
@@ -102,20 +123,59 @@ test "generated timed plugin deadlines choose the earliest single shell wake" (s
     let reminder_at: u64 = times[seed % times.len()]
     let cal_now: u64 = cal_nows[(seed / 6u64) % cal_nows.len()]
     let github_at: u64 = times[(seed / 18u64) % times.len()]
+    let cal_desired: bool = (seed / 108u64) % 2u64 == 0u64
+    let has_reminder: bool = (seed / 216u64) % 2u64 == 0u64
+    let gh_ready: bool = (seed / 432u64) % 2u64 == 0u64
+    let extra_mask: u64 = (seed.wrapping_mul(2654435761u64) >> 16u64) % 32u64
     let cal_at: u64 = cal_now + 60_000_000_000u64
-    let expected: u64 = if github_at == 0u64 {
-        std.num.min(cal_at, reminder_at)
-    } else {
-        std.num.min(github_at, std.num.min(cal_at, reminder_at))
+    let expected: Option<u64> = .None
+    if cal_desired {
+        expected = .Some(if has_reminder { std.num.min(cal_at, reminder_at) } else { cal_at })
+    }
+    if gh_ready && github_at > 0u64 {
+        expected = earliest_deadline(expected, .Some(github_at))
+    }
+    if (extra_mask & 1u64) != 0u64 {
+        let paste_at: u64 = times[(seed + 1u64) % times.len()]
+        panel.paste_ticket = .Some(ClipboardPasteTicket { seq: 1u64, pid: 42i32, revision: 0u64, due_ns: paste_at })
+        expected = earliest_deadline(expected, .Some(paste_at))
+    }
+    if (extra_mask & 2u64) != 0u64 {
+        let cap_at: u64 = times[(seed + 4u64) % times.len()]
+        panel.capture_watch = .Watching(1u64)
+        panel.capture_next_ns = cap_at
+        expected = earliest_deadline(expected, .Some(cap_at))
+    }
+    if (extra_mask & 4u64) != 0u64 {
+        let media_ms: u64 = (seed % 5u64) * 1000u64
+        panel.plugins.gif.media_deadline_ms = .Some(media_ms)
+        expected = earliest_deadline(expected, .Some(media_ms * 1_000_000u64))
+    }
+    if (extra_mask & 8u64) != 0u64 {
+        let proc_at: u64 = times[(seed + 2u64) % times.len()]
+        panel.plugins.processes.rechecks.push_back(ProcessRecheck { due_ns: proc_at, confirm: propl_confirm(42u32, .Terminate) })
+        expected = earliest_deadline(expected, .Some(proc_at))
+    }
+    if (extra_mask & 16u64) != 0u64 {
+        let script_at: u64 = times[(seed + 3u64) % times.len()]
+        panel.plugins.scripts.runtime = .Some(timing_script_runtime(script_at))
+        expected = earliest_deadline(expected, .Some(script_at))
     }
     provide { FakeCalrCalendar(move layer_box) } {
         let installed: bool = state.install(host, job_sink, cal_now)
         assert installed
         panel.plugins.calendar.state = move state
-        panel.plugins.calendar.desired = true
+        panel.plugins.calendar.desired = cal_desired
+        panel.plugins.calendar.reminder_deadline_ns = if has_reminder { .Some(reminder_at) } else { .None }
         panel.plugins.github.sync = gsy_sync("synthetic-token", .Idle, github_at)
-        panel.plugins.calendar.reminder_deadline_ns = .Some(reminder_at)
-        timing_expect_wake(panel, expected)
+        panel.plugins.github.read_outstanding = !gh_ready
+        match expected {
+            .Some(deadline) => timing_expect_wake(panel, deadline)
+            .None => {
+                let sh: ui.app.Shell<WinId, Msg> = timing_shell(panel)
+                assert sh.ats.is_empty()
+            }
+        }
     }
     calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
 }

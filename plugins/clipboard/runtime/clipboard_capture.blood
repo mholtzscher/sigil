@@ -144,14 +144,6 @@ pub fn Panel.capture_reconcile(mut p: Panel, cfg: Config, manifests: [sigil_core
     }
 }
 
-/// Keyed-timer deadline: None only while Off (0 is legitimate).
-priv fn capture_deadline(s: Panel) -> Option<u64> {
-    match s.capture_watch {
-        .Off => .None
-        _ => .Some(s.capture_next_ns)
-    }
-}
-
 /// If due, consume one beat (phase-preserved), sample, and
 /// silently enqueue a fresh revision. True iff enqueued.
 pub fn Panel.capture_sample_due(mut p: Panel, sink: std.sync.Sink<WorkerRequest>, now_ns: u64) -> bool needs { sigil_host.Capture } {
@@ -162,15 +154,29 @@ pub fn Panel.capture_sample_due(mut p: Panel, sink: std.sync.Sink<WorkerRequest>
         }
         _ => {}
     }
-    let due_ns: u64 = p.capture_next_ns
-    if now_ns < due_ns {
-        return false
+    let due: Vec<Timer<ClipboardTimer>> = due_timers(clipboard_timers(p), now_ns)
+    let enqueued: bool = false
+    for i in 0..due.len() {
+        if p.capture_watch is .Off {
+            p.capture_disarm()
+            break
+        }
+        if !timer_still_due(clipboard_timers(p), due[i], now_ns) {
+            continue
+        }
+        match due[i].name {
+            .Paste => {}
+            .Capture => {
+                let due_ns: u64 = due[i].at_ns
+                let periods: u64 = (now_ns - due_ns) / CAPTURE_INTERVAL_NS + 1u64
+                p.capture_next_ns = std.u64.saturating_add(due_ns, std.u64.saturating_mul(periods, CAPTURE_INTERVAL_NS))
+                let .Some((revision, source)) = p.capture_watch.sample(p.own_clipboard_revision) else { continue }
+                enqueued = match sink.send(.ClipboardChanged { revision: revision, source: source }) {
+                    .Ok(()) => true
+                    .Err(_) => false
+                }
+            }
+        }
     }
-    let periods: u64 = (now_ns - due_ns) / CAPTURE_INTERVAL_NS + 1u64
-    p.capture_next_ns = std.u64.saturating_add(due_ns, std.u64.saturating_mul(periods, CAPTURE_INTERVAL_NS))
-    let .Some((revision, source)) = p.capture_watch.sample(p.own_clipboard_revision) else { return false }
-    match sink.send(.ClipboardChanged { revision: revision, source: source }) {
-        .Ok(()) => true
-        .Err(_) => false
-    }
+    enqueued
 }

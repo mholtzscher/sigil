@@ -8,12 +8,6 @@ namespace runtime
 
 priv const PROCESS_RECHECK_NS: u64 = sigil_processes.FEEDBACK_DELAY_MS * 1000000u64
 
-// Deadlines append in non-decreasing due order (the runner clock
-// is monotonic and the offset is fixed), so the front is earliest.
-priv fn process_recheck_due(s: Panel) -> Option<u64> {
-    s.plugins.processes.rechecks.front().map({ move item => item.due_ns })
-}
-
 // A replacement keeps the deferred hotkey ticket for the new host.
 priv fn process_clear_host(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     s.plugins.processes.rechecks.clear()
@@ -120,15 +114,30 @@ priv fn process_apply_done(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, host:
 // receiver closed; a missing host still consumes its deadline.
 priv fn process_fire_due_rechecks(mut s: Panel, sink: std.sync.Sink<WorkerRequest>, now: u64) -> bool {
     let changed: bool = false
-    while process_recheck_due(s) is .Some(due) && due <= now {
-        let .Some(item) = s.plugins.processes.rechecks.pop_front() else { break }
-        let ProcessRecheck { due_ns: _, confirm: c } = move item
-        let .Some(host) = s.plugins.processes.host.clone() else { continue }
-        match sink.send(.Processes { host: host, job: .Recheck(c) }) {
-            .Ok(()) => s.expected_replies += 1u64
-            .Err(_) => feedback(mut s, "Could not recheck the process", false, std.perf.now_ns())
+    while true {
+        let due: Vec<Timer<ProcessTimer>> = due_timers(s.plugins.processes, now)
+        let progressed: bool = false
+        for i in 0..due.len() {
+            if !timer_still_due(s.plugins.processes, due[i], now) {
+                continue
+            }
+            match due[i].name {
+                .Recheck => {
+                    let .Some(item) = s.plugins.processes.rechecks.pop_front() else { continue }
+                    progressed = true
+                    let ProcessRecheck { due_ns: _, confirm: c } = move item
+                    let .Some(host) = s.plugins.processes.host.clone() else { continue }
+                    match sink.send(.Processes { host: host, job: .Recheck(c) }) {
+                        .Ok(()) => s.expected_replies += 1u64
+                        .Err(_) => feedback(mut s, "Could not recheck the process", false, std.perf.now_ns())
+                    }
+                    changed = true
+                }
+            }
         }
-        changed = true
+        if !progressed {
+            break
+        }
     }
     changed
 }
@@ -175,4 +184,16 @@ priv struct ProcessInstance {
     pub pending: u64 = 0u64
     pub desired: bool = false
     pub rechecks: std.VecDeque<ProcessRecheck> = std.VecDeque.new<ProcessRecheck>()
+}
+
+@derive(Copy, Eq)
+priv enum ProcessTimer { Recheck }
+
+// Deadlines append in non-decreasing due order (the runner clock
+// is monotonic and the offset is fixed), so the front is earliest.
+impl Timed<ProcessTimer> for ProcessInstance {
+    fn timers(s: Self) -> Vec<Timer<ProcessTimer>> {
+        let .Some(item) = s.rechecks.front() else { return [] }
+        [Timer { name: .Recheck, at_ns: item.due_ns }]
+    }
 }

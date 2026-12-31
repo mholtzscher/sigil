@@ -11,69 +11,55 @@ priv fn timer_at(name: Tick, at_ns: u64) -> Timer<Tick> { Timer { name: name, at
 
 priv struct Probe {
     declared: Vec<Timer<Tick>>
-    next: Option<Vec<Timer<Tick>>>
-    fired: Vec<Tick>
 }
 
-impl TimedPlugin<Tick, u64> for Probe {
+impl Timed<Tick> for Probe {
     fn timers(s: Probe) -> Vec<Timer<Tick>> { s.declared.clone() }
-    fn on_timer(mut s: Probe, name: Tick, now_ns: u64) -> u64 {
-        s.fired.push(name)
-        if s.next is .Some(next) { s.declared = next.clone() }
-        now_ns
-    }
 }
 
-priv fn probe(declared: Vec<Timer<Tick>>, next: Option<Vec<Timer<Tick>>>) -> Probe {
-    Probe { declared: declared.clone(), next: next.clone(), fired: [] }
+priv fn probe(declared: Vec<Timer<Tick>>) -> Probe {
+    Probe { declared: declared.clone() }
 }
 
 test "timer deadline is none without timers and the earliest deadline otherwise" {
-    assert timer_deadline(probe([], .None)).is_none()
-    let many = probe([timer_at(.Second, 30u64), timer_at(.First, 7u64), timer_at(.Second, 7u64), timer_at(.Third, std.u64.MAX)], .None)
+    assert timer_deadline(probe([])).is_none()
+    let many = probe([timer_at(.Second, 30u64), timer_at(.First, 7u64), timer_at(.Second, 7u64), timer_at(.Third, std.u64.MAX)])
     assert timer_deadline(many) == .Some(7u64)
-    assert timer_deadline(probe([timer_at(.First, 0u64)], .None)) == .Some(0u64)
+    assert timer_deadline(probe([timer_at(.First, 0u64)])) == .Some(0u64)
 }
 
-test "due timers respect boundary late order duplicates and real dispatch once" {
-    let p = probe([timer_at(.First, 20u64), timer_at(.Second, 10u64), timer_at(.First, 9u64), timer_at(.Third, 21u64)], .None)
+test "due timers respect boundary late order duplicates and still-due recheck" {
+    let p = probe([timer_at(.First, 20u64), timer_at(.Second, 10u64), timer_at(.First, 9u64), timer_at(.Third, 21u64)])
     let early = due_timers(p, 19u64)
-    assert early.len() == 2u64
-    assert early[0u64].name == .Second && early[0u64].at_ns == 10u64
-    assert early[1u64].name == .First && early[1u64].at_ns == 9u64
+    assert early == [timer_at(.Second, 10u64), timer_at(.First, 9u64)]
+    assert timer_still_due(p, timer_at(.First, 9u64), 19u64)
+    assert !timer_still_due(p, timer_at(.First, 20u64), 19u64)
+
     let due = due_timers(p, 20u64)
-    assert due.len() == 2u64
-    assert due[0u64].name == .First && due[0u64].at_ns == 20u64
-    assert due[1u64].name == .Second && due[1u64].at_ns == 10u64
+    assert due == [timer_at(.First, 20u64), timer_at(.Second, 10u64)]
+    for i in 0..due.len() {
+        assert timer_still_due(p, due[i], 20u64)
+    }
+    assert !timer_still_due(p, timer_at(.First, 9u64), 20u64)
+    assert !timer_still_due(p, timer_at(.Third, 21u64), 20u64)
+
     let late = due_timers(p, 100u64)
-    assert late.len() == 3u64
-    assert late[0u64].name == .First && late[1u64].name == .Second
-    assert late[2u64].name == .Third && late[2u64].at_ns == 21u64
-    for i in 0..due.len() { assert deliver_timer(mut p, due[i], 20u64) == .Some(20u64) }
-    assert p.fired == [.First, .Second]
-    assert deliver_timer(mut p, timer_at(.First, 9u64), 20u64).is_none()
+    assert late == [timer_at(.First, 20u64), timer_at(.Second, 10u64), timer_at(.Third, 21u64)]
 }
 
-test "first handler replaces or cancels second declaration and rejects stale work" {
+test "replacing or cancelling a declaration invalidates its snapshot entry" {
     let later = timer_at(.Second, 300u64)
-    let cases: Vec<(Option<Vec<Timer<Tick>>>, bool)> = [(.Some([later]), true), (.Some([]), false)]
+    let cases: Vec<(Vec<Timer<Tick>>, bool)> = [([later], true), ([], false)]
     for case in cases {
         let (next, rescheduled) = case
-        let p = probe([timer_at(.First, 10u64), timer_at(.Second, 20u64)], next)
+        let p = probe([timer_at(.First, 10u64), timer_at(.Second, 20u64)])
         let snapshot = due_timers(p, 20u64)
-        assert snapshot.len() == 2u64
-        assert deliver_timer(mut p, snapshot[0u64], 20u64) == .Some(20u64)
-        assert p.fired == [.First]
+        assert snapshot == [timer_at(.First, 10u64), timer_at(.Second, 20u64)]
+        assert timer_still_due(p, snapshot[0u64], 20u64)
+        p.declared = next.clone()
         assert due_timers(p, 20u64).is_empty()
-        assert deliver_timer(mut p, snapshot[1u64], 20u64).is_none()
-        assert p.fired == [.First]
-        if rescheduled {
-            assert deliver_timer(mut p, later, 300u64) == .Some(300u64)
-            assert p.fired == [.First, .Second]
-        } else {
-            assert deliver_timer(mut p, later, 300u64).is_none()
-            assert p.fired == [.First]
-        }
+        assert !timer_still_due(p, snapshot[1u64], 20u64)
+        assert timer_still_due(p, later, 300u64) == rescheduled
     }
 }
 
@@ -86,12 +72,14 @@ test "generated two-name schedules keep unique ordered due timers and exact mini
     let dup: bool = seed % 2u64 == 0u64
     let declared: Vec<Timer<Tick>> = [timer_at(.First, t1), timer_at(.Second, t2)]
     if dup { declared.push(timer_at(.First, t3)) }
-    let p = probe(declared, .None)
+    let p = probe(declared)
     let due = due_timers(p, now)
     let firsts: u64 = 0u64
     let seconds: u64 = 0u64
     for d in due.view_of() {
         assert d.at_ns <= now
+        assert timer_still_due(p, d, now)
+        assert !timer_still_due(p, timer_at(d.name, d.at_ns + 1u64), now)
         if d.name == .First {
             firsts += 1u64
             assert d.at_ns == (if t1 <= now { t1 } else { t3 })
@@ -101,6 +89,7 @@ test "generated two-name schedules keep unique ordered due timers and exact mini
             seconds += 1u64
         }
     }
+    assert !timer_still_due(p, timer_at(.Third, 0u64), now)
     assert firsts <= 1u64
     assert seconds <= 1u64
     assert firsts == (if t1 <= now || (dup && t3 <= now) { 1u64 } else { 0u64 })

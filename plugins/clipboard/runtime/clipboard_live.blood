@@ -86,11 +86,45 @@ pub fn Panel.clipboard_paste(mut p: Panel, clip: sigil_core.launcher.Clip, now_n
     }
 }
 
-/// The pending paste deadline for one-shot scheduling, if any.
-pub fn clipboard_paste_deadline(s: Panel) -> Option<u64> {
-    match s.paste_ticket {
-        .Some(ticket) => .Some(ticket.due_ns),
+@derive(Copy, Eq)
+priv enum ClipboardTimer {
+    Paste
+    Capture
+}
+
+@derive(Copy, Eq)
+priv struct ClipboardTimers {
+    pub paste_due_ns: Option<u64>
+    pub capture_due_ns: Option<u64>
+}
+
+impl Timed<ClipboardTimer> for ClipboardTimers {
+    fn timers(s: Self) -> Vec<Timer<ClipboardTimer>> {
+        let out: Vec<Timer<ClipboardTimer>> = []
+        if s.paste_due_ns is .Some(t) {
+            out.push(Timer { name: .Paste, at_ns: t })
+        }
+        if s.capture_due_ns is .Some(t) {
+            out.push(Timer { name: .Capture, at_ns: t })
+        }
+        out
+    }
+}
+
+/// Named clipboard deadlines: pending paste ticket, plus capture
+/// cadence while armed (None only while Off; 0 is legitimate).
+priv fn clipboard_timers(s: Panel) -> ClipboardTimers {
+    let paste_due_ns: Option<u64> = match s.paste_ticket {
+        .Some(ticket) => .Some(ticket.due_ns)
         .None => .None
+    }
+    let capture_due_ns: Option<u64> = match s.capture_watch {
+        .Off => .None
+        _ => .Some(s.capture_next_ns)
+    }
+    ClipboardTimers {
+        paste_due_ns: paste_due_ns
+        capture_due_ns: capture_due_ns
     }
 }
 
@@ -99,24 +133,34 @@ pub fn clipboard_paste_deadline(s: Panel) -> Option<u64> {
 /// and clipboard revision all still match and trust still holds
 /// (post_paste rechecks natively as well).
 pub fn Panel.clipboard_paste_fire(mut p: Panel, now_ns: u64) -> bool needs { sigil_host.Clipboard } {
-    let .Some(ticket) = p.paste_ticket else { return false }
-    if now_ns < ticket.due_ns {
-        return false
+    let due: Vec<Timer<ClipboardTimer>> = due_timers(clipboard_timers(p), now_ns)
+    let posted: bool = false
+    for i in 0..due.len() {
+        if !timer_still_due(clipboard_timers(p), due[i], now_ns) {
+            continue
+        }
+        match due[i].name {
+            .Paste => {
+                let .Some(ticket) = p.paste_ticket else { continue }
+                p.paste_ticket = .None
+                if ticket.seq != p.clipboard_target_seq {
+                    continue
+                }
+                if sigil_host.frontmost_pid() != ticket.pid {
+                    continue
+                }
+                if sigil_host.change_count() != ticket.revision {
+                    continue
+                }
+                if !sigil_host.ax_trusted(false) {
+                    continue
+                }
+                posted = sigil_host.post_paste(ticket.pid, ticket.revision)
+            }
+            .Capture => {}
+        }
     }
-    p.paste_ticket = .None
-    if ticket.seq != p.clipboard_target_seq {
-        return false
-    }
-    if sigil_host.frontmost_pid() != ticket.pid {
-        return false
-    }
-    if sigil_host.change_count() != ticket.revision {
-        return false
-    }
-    if !sigil_host.ax_trusted(false) {
-        return false
-    }
-    sigil_host.post_paste(ticket.pid, ticket.revision)
+    posted
 }
 
 priv fn clipboard_copy_effect(mut r: ui.app.Runner<WinId, Msg>, mut p: Panel, move clip: sigil_core.launcher.Clip) needs { sigil_host.Clipboard, ui.WindowHost } {
