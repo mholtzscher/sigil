@@ -41,10 +41,11 @@ Restrict these GitHub Actions environments to `main`:
   key matches the checked-in `packaging/release-key.bin`. Do not rotate this
   key as part of a normal release: installed builds trust the current key.
 
-The build job has no signing credentials. The Apple signing job
-notarizes and staples the app. The publish job signs the final archive
-for the in-app updater, which checks size, SHA-256, and the
-`sigil.update.v1` signature.
+One macOS runner runs the release checks and builds both packages on a
+release-please merge. Only the signing step receives Apple credentials;
+it signs, notarizes, and staples the apps on that same runner. A separate
+Ubuntu job signs the final archive for the in-app updater and publishes
+it. The updater checks size, SHA-256, and the `sigil.update.v1` signature.
 
 ## Build locally
 
