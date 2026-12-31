@@ -153,14 +153,24 @@ priv fn calendar_shutdown(mut s: Panel, sink: std.sync.Sink<CalendarJob>) needs 
 // queued stale reply can neither install nor reach the provider),
 // then drain read replies, consume a still-desired staged ack,
 // send only a necessary SetCalendar toggle, and run the one
-// opt-in prompt (or poll it) plus the 60-second tick. Projection
-// and Preferences sync happen once at the end, from a single
-// before/after snapshot comparison covering install, prompt
-// completion and a tick whose job send failed (closed sink).
-// Returns (launcher_changed, settings_changed); idle is false.
-priv fn calendar_turn(mut s: Panel, worker_sink: std.sync.Sink<WorkerRequest>, sink: std.sync.Sink<CalendarJob>, replies: std.sync.Channel<CalendarReply>, now_ns: u64) -> (bool, bool) needs { sigil_host.Calendar } {
+// opt-in prompt (or poll it) plus due Refresh then Reminder
+// timers for the current exact host. A host change drops the old
+// reminder wake/deadline. Projection and Preferences sync happen
+// once at the end, from a single before/after snapshot comparison
+// covering install, prompt completion and a tick whose job send
+// failed (closed sink); idle is false.
+@derive(Copy)
+priv struct CalendarTurn {
+    pub changed: bool
+    pub settings_changed: bool
+    pub reminder_fired: bool
+}
+
+priv fn calendar_turn(mut s: Panel, worker_sink: std.sync.Sink<WorkerRequest>, sink: std.sync.Sink<CalendarJob>, replies: std.sync.Channel<CalendarReply>, now_ns: u64) -> CalendarTurn needs { sigil_host.Calendar } {
     let changed: bool = false
     let settings_changed: bool = false
+    let reminder_fired: bool = false
+    let host_before: Option<sigil_core.launcher.Host> = s.plugins.calendar.state.host()
     if !s.plugins.calendar.desired {
         s.plugins.calendar.opt_in = false
         let _discarded: Option<CalendarAck> = std.mem.replace(mut s.plugins.calendar.ack, .None)
@@ -221,6 +231,10 @@ priv fn calendar_turn(mut s: Panel, worker_sink: std.sync.Sink<WorkerRequest>, s
             }
         }
     }
+    if s.plugins.calendar.state.host() != host_before || !s.plugins.calendar.desired {
+        s.plugins.calendar.reminder_wake = .None
+        s.plugins.calendar.reminder_deadline_ns = .None
+    }
     if s.plugins.calendar.desired {
         let installed: Option<sigil_core.launcher.Host> = s.plugins.calendar.state.host()
         match move installed {
@@ -238,9 +252,13 @@ priv fn calendar_turn(mut s: Panel, worker_sink: std.sync.Sink<WorkerRequest>, s
                         let _requested: CalendarPrompt = s.plugins.calendar.state.request_access(host, sink)
                     }
                 }
-                match s.plugins.calendar.state.due_ns() {
-                    .Some(due) => {
-                        if now_ns >= due {
+                let due: Vec<Timer<CalendarTimer>> = due_timers(s.plugins.calendar, now_ns)
+                for i in 0..due.len() {
+                    if !calendar_host_is(s.plugins.calendar.state, host) {
+                        break
+                    }
+                    match deliver_timer(mut s.plugins.calendar, due[i], now_ns) {
+                        .Some(.Tick) => {
                             // tick advances the deadline and
                             // coalesces into any in-flight read; a
                             // failed job send (closed sink) clears
@@ -248,8 +266,11 @@ priv fn calendar_turn(mut s: Panel, worker_sink: std.sync.Sink<WorkerRequest>, s
                             // comparison below.
                             let _queued: bool = s.plugins.calendar.state.tick(sink, now_ns)
                         }
+                        .Some(.RecheckReminder) => {
+                            reminder_fired = true
+                        }
+                        .None => {}
                     }
-                    .None => {}
                 }
             }
             .None => {}
@@ -261,7 +282,7 @@ priv fn calendar_turn(mut s: Panel, worker_sink: std.sync.Sink<WorkerRequest>, s
     if calendar_sync_prefs(mut s) {
         settings_changed = true
     }
-    (changed, settings_changed)
+    CalendarTurn { changed: changed, settings_changed: settings_changed, reminder_fired: reminder_fired }
 }
 
 // One staged SetCalendarDone outcome: the last FIFO ack's exact
@@ -344,4 +365,34 @@ priv struct CalendarInstance {
     pub reminder_wake: Option<i64> = .None
     pub reminder_deadline_ns: Option<u64> = .None
     pub reminder_clock: Option<(i64, str, str)> = .None
+}
+
+@derive(Copy, Eq)
+priv enum CalendarTimer { Refresh, Reminder }
+
+// Payload-free work; the live turn applies it in delivery order.
+@derive(Copy, Eq)
+priv enum CalendarWork { Tick, RecheckReminder }
+
+impl TimedPlugin<CalendarTimer, CalendarWork> for CalendarInstance {
+    fn timers(s: Self) -> Vec<Timer<CalendarTimer>> {
+        let out: Vec<Timer<CalendarTimer>> = []
+        if !s.desired || s.state.host.is_none() {
+            return out
+        }
+        if s.state.due_ns() is .Some(t) {
+            out.push(Timer { name: .Refresh, at_ns: t })
+        }
+        if s.reminder_deadline_ns is .Some(t) {
+            out.push(Timer { name: .Reminder, at_ns: t })
+        }
+        out
+    }
+
+    fn on_timer(mut _s: Self, name: CalendarTimer, _now_ns: u64) -> CalendarWork {
+        match name {
+            .Refresh => .Tick
+            .Reminder => .RecheckReminder
+        }
+    }
 }

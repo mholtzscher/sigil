@@ -1,0 +1,121 @@
+namespace runtime
+
+priv fn timing_shell(s: Panel) -> ui.app.Shell<WinId, Msg> {
+    let sh: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+    plugin_deadlines(s, mut sh)
+    sh
+}
+
+priv fn timing_at(sh: ui.app.Shell<WinId, Msg>, name: str) -> Option<u64> {
+    for i in 0..sh.ats.len() {
+        let at = sh.ats[i]
+        if std.bytes.eq(name, sh.name_bytes.slice(at.name_off, at.name_off + at.name_len)) {
+            return .Some(at.deadline_ns)
+        }
+    }
+    .None
+}
+
+priv fn timing_expect_wake(s: Panel, deadline: u64) {
+    let sh: ui.app.Shell<WinId, Msg> = timing_shell(s)
+    assert sh.ats.len() == 1u64
+    assert timing_at(sh, "plugin-wake") == .Some(deadline)
+}
+
+priv fn timing_github_panel() -> Panel {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return Panel.new() }
+    ghv_shown(host, ghv_repos_state([]), [])
+}
+
+test "plugin deadlines share one earliest wake across timed plugins" {
+    let .Some((host, _other)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, state) = calr_setup(.Readable, [])
+    let panel: Panel = timing_github_panel()
+    provide { FakeCalrCalendar(move layer_box) } {
+        let installed: bool = state.install(host, job_sink, 1_000_000_000u64)
+        assert installed
+        assert state.due_ns() == .Some(61_000_000_000u64)
+        panel.plugins.calendar.state = move state
+        panel.plugins.calendar.desired = true
+
+        timing_expect_wake(panel, 61_000_000_000u64)
+
+        panel.plugins.github.sync = gsy_sync("synthetic-token", .Idle, 30_000_000_000u64)
+        timing_expect_wake(panel, 30_000_000_000u64)
+
+        panel.plugins.calendar.reminder_deadline_ns = .Some(20_000_000_000u64)
+        timing_expect_wake(panel, 20_000_000_000u64)
+
+        panel.plugins.github.sync = gsy_sync("synthetic-token", .Idle, 10_000_000_000u64)
+        timing_expect_wake(panel, 10_000_000_000u64)
+
+        panel.plugins.github.read_outstanding = true
+        timing_expect_wake(panel, 20_000_000_000u64)
+        panel.plugins.github.read_outstanding = false
+        panel.credential_reads_pending = [.Github]
+        timing_expect_wake(panel, 20_000_000_000u64)
+        panel.credential_reads_pending = []
+        timing_expect_wake(panel, 10_000_000_000u64)
+
+        panel.plugins.github.sync = gsy_sync("synthetic-token", .Idle, 61_000_000_000u64)
+        panel.plugins.calendar.reminder_deadline_ns = .None
+        timing_expect_wake(panel, 61_000_000_000u64)
+
+        panel.plugins.calendar.reminder_deadline_ns = .Some(0u64)
+        timing_expect_wake(panel, 0u64)
+
+        panel.plugins.github.sync = gsy_sync("synthetic-token", .Idle, 10_000_000_000u64)
+        panel.plugins.calendar.reminder_deadline_ns = .Some(20_000_000_000u64)
+        panel.paste_ticket = .Some(ClipboardPasteTicket { seq: 1u64, pid: 42i32, revision: 0u64, due_ns: 5_000_000_000u64 })
+        let sh: ui.app.Shell<WinId, Msg> = timing_shell(panel)
+        assert sh.ats.len() == 2u64
+        assert timing_at(sh, "plugin-wake") == .Some(10_000_000_000u64)
+        assert timing_at(sh, "clipboard-paste") == .Some(5_000_000_000u64)
+
+        panel.paste_ticket = .None
+        panel.plugins.github.sync = gsy_sync("synthetic-token", .Idle, 10_000_000_000u64)
+        panel.plugins.github.session = .None
+        timing_expect_wake(panel, 20_000_000_000u64)
+
+        panel.plugins.github.sync = .None
+        panel.plugins.calendar.reminder_deadline_ns = .Some(20_000_000_000u64)
+        panel.plugins.calendar.desired = false
+        let disabled: ui.app.Shell<WinId, Msg> = timing_shell(panel)
+        assert disabled.ats.is_empty()
+
+        panel.plugins.calendar.reminder_deadline_ns = .None
+        panel.plugins.calendar.state = CalendarState.new()
+        panel.paste_ticket = .None
+        let empty: ui.app.Shell<WinId, Msg> = timing_shell(panel)
+        assert empty.ats.is_empty()
+    }
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
+}
+
+test "generated timed plugin deadlines choose the earliest single shell wake" (seed: u64) {
+    let .Some((host, _other)) = calr_hosts() else { assert false; return }
+    let (box, layer_box, jobs, job_sink, replies, reply_sink, state) = calr_setup(.Readable, [])
+    let panel: Panel = timing_github_panel()
+    let times: Vec<u64> = [0u64, 1u64, 10u64, 60_000_000_000u64, 60_000_000_001u64, 120_000_000_000u64]
+    let cal_nows: Vec<u64> = [0u64, 1u64, 10u64]
+    let reminder_at: u64 = times[seed % times.len()]
+    let cal_now: u64 = cal_nows[(seed / 6u64) % cal_nows.len()]
+    let github_at: u64 = times[(seed / 18u64) % times.len()]
+    let cal_at: u64 = cal_now + 60_000_000_000u64
+    let expected: u64 = if github_at == 0u64 {
+        std.num.min(cal_at, reminder_at)
+    } else {
+        std.num.min(github_at, std.num.min(cal_at, reminder_at))
+    }
+    provide { FakeCalrCalendar(move layer_box) } {
+        let installed: bool = state.install(host, job_sink, cal_now)
+        assert installed
+        panel.plugins.calendar.state = move state
+        panel.plugins.calendar.desired = true
+        panel.plugins.github.sync = gsy_sync("synthetic-token", .Idle, github_at)
+        panel.plugins.calendar.reminder_deadline_ns = .Some(reminder_at)
+        timing_expect_wake(panel, expected)
+    }
+    calr_finish(move box, move jobs, move job_sink, move replies, move reply_sink)
+}
