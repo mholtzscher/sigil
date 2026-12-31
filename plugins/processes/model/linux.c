@@ -1,8 +1,4 @@
-// Thin Linux bindings for probe.blood: /proc enumeration, raw file
-// reads (stat/status/cmdline/statm contents returned unparsed for
-// Blood's procfs parsers), the exe symlink, and the single-pid
-// start lookup used by live_check (ownership checked there before
-// any start value is revealed). No filtering or row assembly here.
+// Blood parses procfs for both scans and live checks. This binding only reads bytes.
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -113,86 +109,11 @@ int64_t sigil_process_pids(unsigned char *out, uint64_t cap) {
 }
 
 int64_t sigil_process_page_size(void) {
-    long ps = sysconf(_SC_PAGESIZE);
-    return ps > 0 ? (int64_t)ps : 4096;
+    return (int64_t)sysconf(_SC_PAGESIZE);
 }
 
+// macOS-only queries share the Probe ABI.
 int64_t sigil_process_start(uint32_t pid) {
-    if (pid == 0) {
-        return -3;
-    }
-    char path[64];
-    unsigned char buf[4096];
-    proc_path(path, sizeof(path), pid, "stat");
-    int64_t n = read_path(path, buf, sizeof(buf) - 1);
-    if (n < 0) {
-        return -3;
-    }
-    buf[n] = '\0';
-    char *close_paren = strrchr((const char *)buf, ')');
-    if (close_paren == NULL || close_paren[1] == '\0') {
-        return -1;
-    }
-    char *save = NULL;
-    char *tok = strtok_r(close_paren + 2, " \n", &save);
-    if (tok == NULL) {
-        return -1;
-    }
-    if (tok[0] == 'Z' || tok[0] == 'X' || tok[0] == 'x') {
-        return -3;
-    }
-    char *start_tok = NULL;
-    for (int field = 3; field <= 22; field++) {
-        if (field > 3) {
-            tok = strtok_r(NULL, " \n", &save);
-            if (tok == NULL) {
-                return -1;
-            }
-        }
-        if (field == 22) {
-            start_tok = tok;
-        }
-    }
-    if (start_tok == NULL) {
-        return -1;
-    }
-    char *end = NULL;
-    unsigned long long start = strtoull(start_tok, &end, 10);
-    if (end == start_tok || *end != '\0') {
-        return -1;
-    }
-    unsigned char sbuf[16384];
-    proc_path(path, sizeof(path), pid, "status");
-    int64_t sn = read_path(path, sbuf, sizeof(sbuf) - 1);
-    if (sn < 0) {
-        return -3;
-    }
-    sbuf[sn] = '\0';
-    const char *p = (const char *)sbuf;
-    const char *uid_line = NULL;
-    while ((p = strstr(p, "Uid:")) != NULL) {
-        if (p == (const char *)sbuf || p[-1] == '\n') {
-            uid_line = p;
-            break;
-        }
-        p += 4;
-    }
-    if (uid_line == NULL) {
-        return -1;
-    }
-    unsigned long uid = strtoul(uid_line + 4, NULL, 10);
-    if ((uid_t)uid != getuid()) {
-        return -2;
-    }
-    return (int64_t)start;
-}
-
-int64_t sigil_process_uid_of(uint32_t pid) {
-    (void)pid;
-    return -1;
-}
-
-int64_t sigil_process_alive(uint32_t pid) {
     (void)pid;
     return -1;
 }

@@ -29,10 +29,7 @@ static int64_t copy_out(const char *text, unsigned char *out, uint64_t cap) {
 }
 
 static int own_bsdinfo(uint32_t pid, struct proc_bsdinfo *info) {
-    if (proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, info, sizeof(*info)) != (int)sizeof(*info)) {
-        return 0;
-    }
-    return 1;
+    return pid != 0 && proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, info, sizeof(*info)) == (int)sizeof(*info);
 }
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
@@ -58,22 +55,6 @@ int64_t sigil_process_own_uid(void) { return (int64_t)getuid(); }
 int64_t sigil_process_page_size(void) {
     long ps = sysconf(_SC_PAGESIZE);
     return ps > 0 ? (int64_t)ps : 4096;
-}
-
-int64_t sigil_process_uid_of(uint32_t pid) {
-    struct proc_bsdinfo info;
-    if (!own_bsdinfo(pid, &info)) {
-        return -1;
-    }
-    return (int64_t)info.pbi_uid;
-}
-
-int64_t sigil_process_alive(uint32_t pid) {
-    struct proc_bsdinfo info;
-    if (!own_bsdinfo(pid, &info)) {
-        return 0;
-    }
-    return info.pbi_status == SZOMB ? 0 : 1;
 }
 
 int64_t sigil_process_start(uint32_t pid) {

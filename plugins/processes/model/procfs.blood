@@ -1,11 +1,5 @@
 namespace sigil_processes
 
-// Linux procfs: pure parsers for /proc/<pid>/{stat,status,statm,
-// cmdline} text (synthetic-tested, no files read here) plus the
-// Linux scan assembled over Probe.raw, which returns raw file
-// contents only. Blood owns every parsing/filtering decision;
-// linux.c only opens, reads and returns bytes.
-
 @derive(Eq)
 pub struct ProcStat {
     pub name: str
@@ -16,17 +10,18 @@ pub struct ProcStat {
 pub fn parse_stat(text: str) -> Option<ProcStat> {
     let .Ok(open) = try text.find("(") else { return .None }
     let .Ok(close) = try std.text.rfind(text, ")") else { return .None }
-    if close <= open {
+    if close <= open || !text[close + 1u64..text.len()].starts_with(" ") {
         return .None
     }
     let name: str = text[open + 1u64..close].clone()
     let rest: str = text[close + 1u64..text.len()]
     let fields: Vec<str> = std.text.split_whitespace(rest)
-    if fields.len() < 20u64 {
+    if fields.len() < 20u64 || fields[0u64].len() != 1u64 {
         return .None
     }
     let state: str = fields[0u64].clone()
     let .Some(start) = decimal(fields[19u64]) else { return .None }
+    if start > std.i64.MAX.to_u64() { return .None }
     .Some(ProcStat { name: name, state: state, start: start })
 }
 
@@ -56,19 +51,12 @@ pub fn parse_statm_memory(text: str, page_size: u64) -> Option<u64> {
         return .None
     }
     let .Some(pages) = decimal(fields[1u64]) else { return .None }
-    let .Ok(memory) = try std.u64.checked_mul(pages, page_size) else { return .None }
-    .Some(memory)
+    let memory: Option<u64> = try std.u64.checked_mul(pages, page_size)
+    memory
 }
 
 pub fn parse_cmdline(bytes: [u8]) -> str {
-    let copy: Vec<u8> = bytes.to_vec()
-    for i in 0..copy.len() {
-        if copy[i] == 0u8 {
-            copy[i] = 32u8
-        }
-    }
-    let text: str = std.text.from_utf8_lossy(copy.view_of())
-    text.trim().clone()
+    std.text.from_utf8_lossy(bytes).replace("\u{0}", " ").trim().clone()
 }
 
 @derive(Copy)
@@ -79,75 +67,32 @@ priv enum RawField {
     Statm
 }
 
-priv fn raw_field(pid: u32, field: RawField, cap: u64) -> Option<Vec<u8>> needs { Probe } {
-    let kind: u64 = match field {
-        .Stat => 0u64
-        .Status => 1u64
-        .Cmdline => 2u64
-        .Statm => 3u64
+priv fn proc_field(pid: u32, field: RawField) -> Option<str> needs { Probe } {
+    let (kind, cap) = match field {
+        .Stat => (0u64, 4096u64)
+        .Status => (1u64, MAX_TEXT_BYTES)
+        .Cmdline => (2u64, 32768u64)
+        .Statm => (3u64, 256u64)
     }
     let buf = Vec.filled<u8>(cap, 0u8)
     defer buf.zeroize()
-    let n: i64 = Probe.raw(pid, kind, mut buf)
-    if n < 0i64 {
-        return .None
-    }
-    let len: u64 = n.to_u64()
-    if len > cap {
-        return .None
-    }
-    .Some(buf[0..len].to_vec())
+    let n = Probe.raw(pid, kind, mut buf)
+    if n < 0i64 || n.to_u64() > cap { return .None }
+    let bytes = buf[0..n.to_u64()]
+    .Some(if field is .Cmdline { parse_cmdline(bytes) } else { std.text.from_utf8_lossy(bytes) })
 }
 
-pub fn linux_scan() -> Result<Vec<Row>, str> needs { Probe } {
-    let self_pid: i64 = Probe.own_pid()
-    let own_uid: i64 = Probe.own_uid()
-    if self_pid < 0i64 || own_uid < 0i64 {
-        return .Err(UNAVAILABLE)
-    }
-    let ps: i64 = Probe.page_size()
-    let page_size: u64 = if ps > 0i64 { ps.to_u64() } else { 4096u64 }
-    let .Some(pids) = pid_snapshot() else { return .Err(UNAVAILABLE) }
-    let rows: Vec<Row> = []
-    for pid in pids {
-        let pid64: i64 = pid.to_u64().to_i64()
-        if pid == 0u32 || pid64 == self_pid {
-            continue
-        }
-        let .Some(stat_raw) = raw_field(pid, .Stat, 4096u64) else { continue }
-        let stat_text: str = std.text.from_utf8_lossy(stat_raw.view_of())
-        let .Some(stat) = parse_stat(stat_text) else { continue }
-        if proc_is_dead(stat.state) {
-            continue
-        }
-        let .Some(status_raw) = raw_field(pid, .Status, MAX_TEXT_BYTES) else { continue }
-        let status_text: str = std.text.from_utf8_lossy(status_raw.view_of())
-        let .Some(uid) = parse_status_uid(status_text) else { continue }
-        if uid != own_uid.to_u64() {
-            continue
-        }
-        let command: str = match raw_field(pid, .Cmdline, 32768u64) {
-            .Some(cmd_raw) => parse_cmdline(cmd_raw.view_of())
-            .None => ""
-        }
-        let exe: str = field_text(pid, .Exe) ?? ""
-        let memory: u64 = match raw_field(pid, .Statm, 256u64) {
-            .Some(statm_raw) => {
-                let statm_text: str = std.text.from_utf8_lossy(statm_raw.view_of())
-                parse_statm_memory(statm_text, page_size) ?? 0u64
-            }
-            .None => 0u64
-        }
-        let executable: str = resolve_executable(exe, stat.name)
-        rows.push(Row {
-            pid: pid
-            start: stat.start
-            name: stat.name
-            executable: executable
-            command: command
-            ports: []
-            memory: memory
-        })
-    }
-    .Ok(rows)
+priv fn linux_identity(pid: u32, own_uid: u64) -> Result<ProcStat, LiveCheck> needs { Probe } {
+    owned_stat(proc_field(pid, .Stat), own_uid, { => proc_field(pid, .Status) })
+}
+
+// Read status only for a live PID. A vanished file is not a malformed one.
+priv fn owned_stat(text: Option<str>, own_uid: u64, status: () -> Option<str>) -> Result<ProcStat, LiveCheck> {
+    let line = text ?? return .Err(.Missing)
+    let stat = parse_stat(line) ?? return .Err(.Failed(UNAVAILABLE))
+    if proc_is_dead(stat.state) { return .Err(.Missing) }
+    let info = status() ?? return .Err(.Missing)
+    let uid = parse_status_uid(info) ?? return .Err(.Failed(UNAVAILABLE))
+    if uid != own_uid { return .Err(.Denied) }
+    .Ok(stat)
 }
