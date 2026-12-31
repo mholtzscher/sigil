@@ -67,7 +67,7 @@ bool sigil_clipboard_stage_png(const uint8_t *bytes, uint64_t len);
 bool sigil_clipboard_stage_file_url(const uint8_t *bytes, uint64_t len);
 bool sigil_clipboard_stage_url(const uint8_t *bytes, uint64_t len);
 bool sigil_clipboard_stage_custom(const uint8_t *kind, uint64_t kind_len, const uint8_t *bytes, uint64_t len);
-uint64_t sigil_clipboard_commit(void);
+uint64_t sigil_clipboard_commit(bool mark_own);
 bool sigil_clipboard_abort(void);
 uint64_t sigil_clipboard_change_count(void);
 uint64_t sigil_capture_read(uint64_t expected, uint8_t *buf, uint64_t cap);

@@ -207,7 +207,8 @@ bool sigil_clipboard_abort(void) {
     staging_active = false;
     return true;
 }
-uint64_t sigil_clipboard_commit(void) {
+uint64_t sigil_clipboard_commit(bool mark_own) {
+    (void)mark_own; // No private pasteboard marker on Linux.
     if (!staging_active) return 0;
     staging_active = false;
     size_t total = 0;
