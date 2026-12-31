@@ -9,12 +9,11 @@
 # OUTPUT_DIR defaults to <repo>/dist. An explicit OUTPUT_DIR must
 # be absolute and new (missing or empty). Existing staged assets in
 # the output dir (Sigil.app, the versioned zip, SHA256SUMS) are
-# never clobbered. The build happens in a unique mktemp tree via
-# prepare_build (removed on exit); only the finished bundle, zip,
-# and SHA256SUMS are published. No install, notarization, publish,
-# or live launch. Assets come from the verified
-# assets/generated tree in the isolated copy. Requires
-# blood 0.0.28 (PATH or $BLOOD_BIN).
+# never clobbered. The build happens in a unique mktemp tree
+# (removed on exit); only the finished bundle, zip, and SHA256SUMS
+# are published. No install, notarization, publish, or live launch.
+# Assets come from the verified assets/generated tree in the
+# isolated copy. Requires blood 0.0.28 (PATH or $BLOOD_BIN).
 set -euo pipefail
 
 if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
@@ -24,13 +23,14 @@ fi
 
 repo=${MISE_PROJECT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 blood_bin=${BLOOD_BIN:-blood}
+explicit_out=${1:-}
+out=${explicit_out:-"$repo/dist"}
 
-out=${1:-"$repo/dist"}
 case $out in
     /*) ;;
     *) echo "stage-macos: output dir must be absolute: $out" >&2; exit 1 ;;
 esac
-if [ -n "${1:-}" ]; then
+if [ -n "$explicit_out" ]; then
     if [ -L "$out" ]; then
         echo "stage-macos: refusing symlink output dir: $out" >&2
         exit 1
@@ -41,21 +41,88 @@ if [ -n "${1:-}" ]; then
     fi
 fi
 
+"$blood_bin" --version 2>/dev/null | grep -qF 'blood 0.0.28 ' || {
+    echo "stage-macos: need blood 0.0.28" >&2
+    exit 1
+}
+
 work=$(mktemp -d "${TMPDIR:-/tmp}/sigil-stage.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-# shellcheck disable=SC1091
-. "$repo/scripts/prepare-build.sh"
-prepare_build "$work"
-
 export MACOSX_DEPLOYMENT_TARGET=15.0
-(cd "$work/src" && "$blood_bin" --frozen build --release sigil.main -o "$work/sigil-bin")
+
+# Isolated workspace copy under $work/src. Explicit top-level list only:
+# never .git, docs, dist/staging output, the age archive (rebuilt below),
+# or any legacy host/sodium tree left in the checkout.
+src="$work/src"
+mkdir -p "$src"
+tar -cf "$work/.src-copy.tar" -C "$repo" \
+    --exclude 'host/sodium' --exclude 'host/sodium/*' \
+    --exclude 'message/libsigil_age.a' --exclude 'message/libsigil_age.h' \
+    --exclude 'target' --exclude '*/target' \
+    app assets core host https message packaging plugins shell \
+    package.blood package.lock workspace.blood
+tar -xf "$work/.src-copy.tar" -C "$src"
+rm -f "$work/.src-copy.tar" "$src/message/libsigil_age.a" "$src/message/libsigil_age.h"
+rm -rf "$src/host/sodium"
+[ -z "$(find "$src/assets/generated" -type l 2>/dev/null | head -n 1)" ] || {
+    echo "stage-macos: symlink in prepared assets" >&2
+    exit 1
+}
+
+"$repo/.mise/tasks/verify-assets" --root "$src"
+
+# Generate release build identity (validates semver and 32-byte non-zero release key).
+python3 - "$src" > "$work/.build_identity.blood" <<'PY'
+import os, re, sys
+from pathlib import Path
+
+SEMVER = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
+    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$",
+    re.ASCII,
+)
+U64_MAX = 2**64 - 1
+root = Path(sys.argv[1])
+
+def fail(msg):
+    raise SystemExit(f"release-identity: {msg}")
+
+version = os.environ.get("SIGIL_VERSION", "")
+if not version:
+    identity = root / "app" / "build_identity.blood"
+    m = re.search(r'BUILD_VERSION: str = "([^"]+)"', identity.read_text())
+    if not m:
+        fail(f"BUILD_VERSION not found in {identity}")
+    version = m.group(1)
+
+match = SEMVER.fullmatch(version)
+if match is None or any(int(part) > U64_MAX for part in match.groups()[:3]):
+    fail(f"invalid version: {version!r}")
+
+key = (root / "packaging" / "release-key.bin").read_bytes()
+if len(key) != 32:
+    fail(f"release key must be exactly 32 bytes, got {len(key)}")
+if key == bytes(32):
+    fail("release key is all zeroes")
+
+print("namespace runtime")
+print("priv const RELEASE_BUILD: bool = true")
+print(f'priv const BUILD_VERSION: str = "{version}"')
+print(f'priv const RELEASE_KEY_HEX: str = "{key.hex()}"')
+PY
+mv "$work/.build_identity.blood" "$src/app/build_identity.blood"
+
+"$repo/.mise/tasks/build-age" "$src"
+
+(cd "$src" && "$blood_bin" --frozen build --release sigil.main -o "$work/sigil-bin")
 
 home="$work/home"
 mkdir -p "$home"
 : > "$home/.sigil-fixture"
 version_out=$(HOME="$home" "$work/sigil-bin" --version)
-version=$(sed -n 's/^priv const BUILD_VERSION: str = "\(.*\)"$/\1/p' "$work/src/app/build_identity.blood")
+version=$(sed -n 's/^priv const BUILD_VERSION: str = "\(.*\)"$/\1/p' "$src/app/build_identity.blood")
 if [ -z "$version" ] || [ "$version_out" != "sigil $version" ]; then
     echo "stage-macos: --version output '$version_out' does not match generated BUILD_VERSION '$version'" >&2
     exit 1
@@ -64,19 +131,19 @@ fi
 bundle="$work/stage/Sigil.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/assets" "$bundle/Contents/Resources/assets/lucide"
 install -m 755 "$work/sigil-bin" "$bundle/Contents/MacOS/sigil"
-install -m 644 "$work/src/assets/icon/sigil.icns" "$bundle/Contents/Resources/sigil.icns"
+install -m 644 "$src/assets/icon/sigil.icns" "$bundle/Contents/Resources/sigil.icns"
 cp "$repo/packaging/macos/Info.plist" "$bundle/Contents/Info.plist"
 plist="$bundle/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER:-1}" "$plist"
-cp -R "$work/src/assets/generated/." "$bundle/Contents/Resources/assets/"
+cp -R "$src/assets/generated/." "$bundle/Contents/Resources/assets/"
 # macOS uses the generated Metal shaders; drop only their WGSL counterparts.
 for shader in confetti fireworks snow spell fire blood wasted rage; do
     rm -f "$bundle/Contents/Resources/assets/celebration/$shader.wgsl"
 done
-install -m 644 "$work/src/assets/icon/sigil.png" "$bundle/Contents/Resources/assets/sigil.png"
-install -m 644 "$work/src/assets/meeting/LICENSE" "$bundle/Contents/Resources/assets/meeting/LICENSE"
-install -m 644 "$work/src/assets/lucide/LICENSE" "$bundle/Contents/Resources/assets/lucide/LICENSE"
+install -m 644 "$src/assets/icon/sigil.png" "$bundle/Contents/Resources/assets/sigil.png"
+install -m 644 "$src/assets/meeting/LICENSE" "$bundle/Contents/Resources/assets/meeting/LICENSE"
+install -m 644 "$src/assets/lucide/LICENSE" "$bundle/Contents/Resources/assets/lucide/LICENSE"
 
 codesign --force --deep --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"

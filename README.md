@@ -141,6 +141,6 @@ Standard builds use the checked-in files under `assets/generated/`. No asset gen
 Check visual changes in fixture scenes only (synthetic `HOME`, `--scene` / `--settings-fixture`), never the live app or desktop. From the repository root:
 
 ```sh
-python3 scripts/verify-assets.py --refresh   # refuses unpaired source/output edits
-python3 scripts/verify-assets.py             # must pass; commit the refreshed manifest.json too
+mise run verify-assets -- --refresh   # refuses unpaired source/output edits
+mise run verify-assets                # must pass; commit the refreshed manifest.json too
 ```
