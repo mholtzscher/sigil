@@ -1,10 +1,11 @@
 # Releasing Sigil
 
-CI checks pull requests on macOS. Every push to `main` also runs CI and
-publishes a new build to the rolling [Dev prerelease](https://github.com/mholtzscher/sigil/releases/tag/dev)
-when the checks pass. Dev builds use the next patch version plus
-`-dev.<run number>`, for example `0.6.1-dev.42`. They do not become
-GitHub's latest release.
+CI checks pull requests on macOS. Every push to `main` also runs CI.
+After CI, signing, and notarization succeed, the workflow moves the `dev`
+tag to that commit and updates the [Dev prerelease](https://github.com/mholtzscher/sigil/releases/tag/dev)
+and its `dev.json` feed. Dev builds use the next patch after
+`BUILD_VERSION` plus `-dev.<run number>`, for example `0.6.1-dev.42`.
+They do not become GitHub's latest release.
 
 ## Publish Stable
 
@@ -13,10 +14,11 @@ GitHub's latest release.
 2. Merge the PR. Release-please creates the `v<version>` tag and a draft
    GitHub release. Actions builds Stable from that tagged commit, alongside
    the regular Dev build.
-3. Once the macOS ZIP is signed and notarized, the workflow attaches the ZIP,
-   `SHA256SUMS`, and `stable.json` and publishes the draft. The newest Stable
-   release becomes GitHub's latest release and serves the in-app Stable
-   update feed. The Dev prerelease serves `dev.json`.
+3. After the workflow signs, notarizes, and staples the app, it packages it
+   as a ZIP and signs the ZIP for the updater. It attaches the ZIP,
+   `SHA256SUMS`, and `stable.json` to the draft, then publishes it. The newest
+   Stable release becomes GitHub's latest release and serves the Stable
+   update feed.
 
 Use `feat:`, `fix:`, and `perf:` Conventional Commits for changes that
 belong in release notes. If a run fails for a transient reason, rerun the
@@ -48,10 +50,11 @@ for the in-app updater, which checks size, SHA-256, and the
 
 On Apple Silicon with macOS 15 or newer and Clang 16 or newer, run
 `mise install --locked`, then `mise exec -- bash` from the repo root.
-Mise selects the pinned Blood and Go versions. Build a local package
-into an empty absolute directory outside the checkout:
+Mise uses `mise.toml` and `mise.lock` to install the same Blood and Go
+versions as CI. Build a local package into a temporary directory:
 
 ```sh
+OUT=$(mktemp -d)
 blood pkg fetch
 scripts/stage-macos.sh "$OUT/mac"
 codesign --verify --deep --strict "$OUT/mac/Sigil.app"
