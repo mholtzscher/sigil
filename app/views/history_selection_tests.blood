@@ -1,0 +1,147 @@
+namespace runtime
+
+test "history preview snippet reaches the visible list through passive capture" {
+    provide { HsFake, sigil_clipboard.SqliteSys, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("sigil-preview-capture")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (session, reg, host, nav, fid) = ht_setup(std.r#test.TempDir.path(td))?
+        defer HistorySession.close(move session)
+        let (nav, banana, _) = ht_apply(mut session, mut reg, host, move nav, fid)
+        let .Some(detail) = hv_detail_of(mut session, mut reg, host, banana, 1300i64) else { assert false; return }
+        let .Some(id) = nav.launcher.selected_id() else { assert false; return }
+        assert nav.set_preview(fid, id, move detail)
+        let selection = PreviewSelection { anchor: 7, caret: 12 }
+        handle(mut nav, .SelectPreview(fid, selection))
+        let (box, writer) = clipx_setup()
+        provide { FakeClipboardExec(move writer) } {
+            assert resolve_preview_copy(mut nav, fid, selection)
+        }
+        let seen = clipx_snapshot(box)
+        std.sync.Shared.release_mutex(move box)
+        assert seen.staged == ["text:bread"]
+        // mac/capture.m refuses any item carrying the private own-write UTI.
+        let (capture, reader) = capw_setup()
+        provide { FakeCaptureWatch(move reader) } {
+            let clip: Option<sigil_core.launcher.Clip> = if seen.marked { .None } else { .Some(capw_clip(seen.staged[0][5..].clone())) }
+            capw_set(capture, seen.change, "", clip, false)
+            nav.capture_watch = .Watching(seen.change - 1u64)
+            let (requests, sink) = ht_channels()
+            let captured = nav.capture_sample_due(sink, 1u64)
+            assert captured
+            capw_expect(requests, seen.change, .None)
+            history_on_clip_change(mut session, mut reg, seen.change, .None, 1400i64)
+            assert history_postturn(mut nav, sink, .Some(host.clone()), captured)
+            let action = ht_request(requests, host, fid, nav.action_generation)
+            let rows = ha_rows(history_action(mut session, mut reg, host, action, 1500i64))
+            assert history_snapshot_finished(mut nav, host, fid)
+            assert apply_history_rows(mut nav, host, fid, move rows, 1500i64)
+            ht_close(move requests, move sink)
+        }
+        std.sync.Shared.release_mutex(move capture)
+        assert hv_titles(nav) == ["bread", "banana bread", "apple pie"]
+    }
+}
+
+priv fn selection_scene(text: str, width: f32) -> (ui.Scene<Msg>, Panel, ui.FakeShell, ui.Rect) {
+    let panel = nav_shown(false, [nav_root_hit("a", "A")])
+    assert push_body_screen(mut panel, "clipboard", nav_list_screen([nav_sensitive_item("clipboard", "s", "Entry"), nav_sensitive_item("clipboard", "b", "Other")]))
+    let id = sigil_core.launcher.ItemRef.new("clipboard", "s")
+    assert panel.set_preview(panel.frames[0].id, id, sigil_core.launcher.Detail { markdown: text.clone(), metadata: [] })
+    let (w, s, sh) = qe_open(move panel, width, 560.0)
+    let pane = ui.key("panel").child("base").child("results").child("split").child("preview")
+    let r = must_rect(w, pane.child("detail").child("history-wrap").child("history-card").child("detail-body").child("body-col"))
+    assert s.history_selection().is_some()
+    assert r.h > 6.0
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Tab })
+    (move w, move s, move sh, r)
+}
+
+test "history preview copies a mouse selection" {
+    let (w, s, sh, r) = selection_scene("Résumé\nsecond line", 720.0)
+    let y = r.y + 6.0
+    send_live(mut w, mut s, mut sh, ui.Input.Down { x: r.x + 1.0, y: y })
+    assert s.frames[0].preview_selection.dragging
+    send_live(mut w, mut s, mut sh, ui.Input.Move { x: r.x + 150.0, y: y })
+    assert s.frames[0].preview_selection.caret == "Résumé".len()
+    send_live(mut w, mut s, mut sh, ui.Input.Up { x: r.x + 150.0, y: y })
+    assert s.frames[0].preview_selection.caret == "Résumé".len()
+    assert w.focused() == launcher_focus_id(s)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+    let .Some(.CopyPreview(frame, selection)) = s.desktop_requests.get_cloned(0) else { assert false; return }
+    let (box, layer_box) = clipx_setup()
+    provide { FakeClipboardExec(move layer_box) } {
+        assert resolve_preview_copy(mut s, frame, selection)
+    }
+    assert clipx_snapshot(box).staged == ["text:Résumé"]
+    let revision = clipx_snapshot(box).change
+    std.sync.Shared.release_mutex(move box)
+    assert s.own_clipboard_revision == 0u64
+    assert s.launcher.visible()
+    let (watch, watcher) = capw_setup()
+    provide { FakeCaptureWatch(move watcher) } {
+        capw_set(watch, revision, "", .Some(capw_clip("Résumé")), false)
+        s.capture_watch = .Watching(revision - 1u64)
+        assert s.capture_watch.sample(s.own_clipboard_revision) == .Some((revision, .None))
+    }
+    std.sync.Shared.release_mutex(move watch)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'e' } })
+    assert s.launcher.query() == "e"
+    assert s.frames[0].preview_selection == PreviewSelection {}
+}
+
+test "history preview drag and word selection preserve focus and clear on navigation" (seed: u64) {
+    let word = seed % 3u64 == 0u64
+    let backwards = seed % 2u64 == 0u64
+    let text = if word { "env RUSTUP_TOOLCHAIN cargo" } else { "Résumé\nsecond line" }
+    let (w, s, sh, r) = selection_scene(text, 540.0 + (seed % 181u64).to_f32())
+    let y = r.y + 6.0
+    let left = r.x + 1.0
+    let right = r.x + 141.0
+    let start = if backwards { right } else { left }
+    let stop = if backwards { left } else { right }
+    if word {
+        for _ in 0..2 {
+            send_live(mut w, mut s, mut sh, ui.Input.Down { x: left + 65.0, y: y })
+            send_live(mut w, mut s, mut sh, ui.Input.Up { x: left + 65.0, y: y })
+        }
+    } else {
+        send_live(mut w, mut s, mut sh, ui.Input.Down { x: start, y: y })
+        send_live(mut w, mut s, mut sh, ui.Input.Move { x: stop, y: y })
+        send_live(mut w, mut s, mut sh, ui.Input.Up { x: stop, y: y })
+    }
+    assert w.focused() == launcher_focus_id(s)
+    send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+    let .Some(.CopyPreview(frame, selection)) = s.desktop_requests.get_cloned(0) else { assert false; return }
+    let (box, layer_box) = clipx_setup()
+    provide { FakeClipboardExec(move layer_box) } {
+        assert resolve_preview_copy(mut s, frame, selection)
+        let expected = if word { "text:RUSTUP_TOOLCHAIN" } else { "text:Résumé" }
+        assert clipx_snapshot(box).staged == [expected]
+        send_live(mut w, mut s, mut sh, ui.Input.Key { key: ui.KeyIn.Down })
+        assert s.frames[0].preview_selection == PreviewSelection {}
+        assert !resolve_preview_copy(mut s, frame, selection)
+        assert clipx_snapshot(box).commits == 1u64
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "history preview scrolls and streamer mode revokes queued copy" {
+    let (w, s, sh, r) = selection_scene(clipboard_long_text(), 540.0)
+    let y = r.y + 7.0
+    send_live(mut w, mut s, mut sh, ui.Input.Wheel { x: r.x + 4.0, y: y, dy: 44.0 })
+    assert s.frames[0].preview_selection.scroll == 44.0
+    send_live(mut w, mut s, mut sh, ui.Input.Down { x: r.x + 1.0, y: y })
+    send_live(mut w, mut s, mut sh, ui.Input.Up { x: r.x + 130.0, y: y + 22.0 })
+    let selection = s.frames[0].preview_selection
+    assert selection.anchor > 0u64 && selection.caret > selection.anchor
+    s.set_streamer(true)
+    assert s.history_selection().is_none()
+    let (box, layer_box) = clipx_setup()
+    provide { FakeClipboardExec(move layer_box) } {
+        assert !resolve_preview_copy(mut s, s.frames[0].id, selection)
+        assert clipx_snapshot(box).begins == 0u64
+    }
+    std.sync.Shared.release_mutex(move box)
+    s.set_streamer(false)
+    assert s.frames[0].preview_selection == PreviewSelection {}
+}

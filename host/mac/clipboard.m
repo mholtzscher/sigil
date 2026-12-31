@@ -115,7 +115,7 @@ bool sigil_clipboard_stage_custom(const uint8_t *kind, uint64_t kind_len,
     return [sigil_clipboard_main() setData:data forType:uti];
 }
 
-uint64_t sigil_clipboard_commit(void) {
+uint64_t sigil_clipboard_commit(bool mark_own) {
     NSArray<NSPasteboardItem *> *items = [sigil_clipboard_items copy];
     sigil_clipboard_reset();
     if (!items || items.count == 0) return 0;
@@ -130,10 +130,8 @@ uint64_t sigil_clipboard_commit(void) {
     // Own-write marker (private UTI; the Rune MIME spelling is not
     // a valid UTI on AppKit), added before clearing so captures
     // can recognize and skip our own writes. Aborts untouched.
-    NSPasteboardItem *sigil_marker_item = items.firstObject;
-    if (!sigil_marker_item
-        || ![sigil_marker_item setData:[@"1" dataUsingEncoding:NSUTF8StringEncoding]
-                              forType:@"com.mholtzscher.sigil.clipboard-write"]) {
+    if (mark_own && ![items.firstObject setData:[@"1" dataUsingEncoding:NSUTF8StringEncoding]
+                                        forType:@"com.mholtzscher.sigil.clipboard-write"]) {
         return 0;
     }
     NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
