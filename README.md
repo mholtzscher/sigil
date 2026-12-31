@@ -122,13 +122,13 @@ Install [mise](https://mise.jdx.dev/) and Clang 16 or newer. Run `mise install -
 From the repository root, run the `mise` tasks to prepare dependencies, check, test, and build into a temporary directory outside the checkout:
 
 ```sh
-mise run prepare
-mise run check
-mise run test
-mise run build
+mise run sigil:prepare
+mise run sigil:check
+mise run sigil:test
+mise run sigil:build
 ```
 
-Or run the full PR check suite in one command with `mise run ci`. To stage a local candidate, run `mise run stage-macos "$(mktemp -d)/mac"`. See [Releasing](docs/releasing.md).
+Or run the full PR check suite in one command with `mise run sigil:ci`. To stage a local candidate, run `mise run sigil:stage-macos "$(mktemp -d)/mac"`. See [Releasing](docs/releasing.md).
 
 ### Updating assets
 
@@ -141,6 +141,6 @@ Standard builds use the checked-in files under `assets/generated/`. No asset gen
 Check visual changes in fixture scenes only (synthetic `HOME`, `--scene` / `--settings-fixture`), never the live app or desktop. From the repository root:
 
 ```sh
-mise run verify-assets -- --refresh   # refuses unpaired source/output edits
-mise run verify-assets                # must pass; commit the refreshed manifest.json too
+mise run sigil:verify-assets -- --refresh   # refuses unpaired source/output edits
+mise run sigil:verify-assets                # must pass; commit the refreshed manifest.json too
 ```

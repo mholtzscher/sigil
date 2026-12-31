@@ -57,8 +57,8 @@ and Ed25519 verification. Build a local package into a temporary directory:
 
 ```sh
 OUT=$(mktemp -d)
-mise run prepare
-mise run stage-macos "$OUT/mac"
+mise run sigil:prepare
+mise run sigil:stage-macos "$OUT/mac"
 codesign --verify --deep --strict "$OUT/mac/Sigil.app"
 (cd "$OUT/mac" && shasum -a 256 -c SHA256SUMS)
 ```
