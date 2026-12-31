@@ -50,15 +50,15 @@ it. The updater checks size, SHA-256, and the `sigil.update.v1` signature.
 ## Build locally
 
 On Apple Silicon with macOS 15 or newer and Clang 16 or newer, run
-`mise install --locked`, then `mise exec -- bash` from the repo root.
+`mise install --locked` from the repo root.
 Mise uses `mise.toml` and `mise.lock` to install the same Blood and Go
 versions as CI. The host uses Blood's `std.crypto` for SHA-256 hashing
 and Ed25519 verification. Build a local package into a temporary directory:
 
 ```sh
 OUT=$(mktemp -d)
-blood pkg fetch
-scripts/stage-macos.sh "$OUT/mac"
+mise run prepare
+mise run stage-macos "$OUT/mac"
 codesign --verify --deep --strict "$OUT/mac/Sigil.app"
 (cd "$OUT/mac" && shasum -a 256 -c SHA256SUMS)
 ```

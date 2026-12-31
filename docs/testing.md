@@ -6,7 +6,7 @@ Write plain `test` blocks in `*_tests.blood` for single examples and boundaries.
 
 - **Property (`test "..." (seed: u64)`)**: for a rule that holds across all inputs (decoding, validation, mapping, ranking, round trips), drawing generated values from `seed`.
 - **Model (`test "..." (seed: u64, mut t: std.Tape)`)**: for stateful code with history, running generated action sequences against the real handlers and checking invariants after every step. Include stop/replace, job reordering, and failures from fakes.
-  - Do not force an engine for tape/model tests: some touch host effects and refuse `--engine vm` (for example `driver state model holds`). Let `scripts/test-seeded.sh` or default engine selection pick, or verify the exact command for that test first.
+  - Do not force an engine for tape/model tests: some touch host effects and refuse `--engine vm` (for example `driver state model holds`). Let `mise run test-seeded` or default engine selection pick, or verify the exact command for that test first.
 - **Check the whole contract**, not one symptom. Assert facts the real code exposes; do not re-implement the logic under test to compute expected values.
 - **Keep generator ranges small** so collisions and boundary conditions occur frequently (a few names, integers near limits, short lists).
 - **Fake only external services** through Blood test layers: `std.sys.MemFs` or `std.r#test.TempDir` for files, `std.sys.Clock.Test` / `Env.Test` for time and config, `std.sys.Stdio.Capture` for output. Tests run offline in synthetic homes only (an empty `.sigil-fixture` marker is required for driver/fixture paths) and must never touch the network, real keychain, real processes, or real clipboard.
@@ -17,7 +17,7 @@ Write plain `test` blocks in `*_tests.blood` for single examples and boundaries.
 Run the full seeded gate from the repo root (also run by nightly CI; properties run at 1,000 seeds, `*_model_tests.blood` at 200, and zero-pick fails):
 
 ```sh
-scripts/test-seeded.sh
+mise run test-seeded
 ```
 
 For targeted iteration, run one test from the repo root with an explicit seed budget and no engine override:
@@ -29,7 +29,7 @@ blood test --frozen -k 'NAME' --seeds 0:1000 --timeout 'FULL TEST NAME=120'
 
 Notes on Blood test flags:
 - `--seeds START:COUNT` sweeps `COUNT` seeds from `START` (without a sweep, a seeded test runs only seeds 0–7).
-- With `--seed`, `--seeds`, `--fuzz`, `--replay`, or `--trace`, a bare `--timeout SEC` is refused — use `--timeout 'FULL TEST NAME=SEC'` (the full test name, not a `-k` substring; `scripts/test-seeded.sh` uses 120s, or 300s for clipboard properties). Bare `--timeout SEC` is only for unseeded runs such as CI's `--all-reaching` smoke test.
+- With `--seed`, `--seeds`, `--fuzz`, `--replay`, or `--trace`, a bare `--timeout SEC` is refused — use `--timeout 'FULL TEST NAME=SEC'` (the full test name, not a `-k` substring; `.mise/tasks/test-seeded` uses 120s, or 300s for clipboard properties). Bare `--timeout SEC` is only for unseeded runs such as CI's `--all-reaching` smoke test.
 - A skipped test, a zero-trial run, or exit 2 (no match for `-k`) is not a pass.
 
 ## Proving a property or model can fail

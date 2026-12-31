@@ -16,13 +16,12 @@ Fixture scenes are required for public PR evidence: every capture runs with a sy
 
 3. **Build and capture in each worktree** (`WHEN` = `before` for base, `after` for PR). Save every PNG outside both worktrees; never commit screenshots.
 
-   ```bash
+   ```sh
    shots="${TMPDIR:-/tmp}/sigil-shots"
    OUT="$shots/<when>"   # empty dir outside both worktrees, per worktree
    mkdir -p "$shots" "$OUT/assets"
-   . scripts/prepare-build.sh
-   prepare_native_deps
-   blood build --frozen --release sigil.main -o "$OUT/sigil"
+   mise run prepare-native
+   mise exec -- blood build --frozen --release sigil.main -o "$OUT/sigil"
    cp -R assets/generated/. "$OUT/assets/"
    cp -R assets/fixtures "$OUT/assets/"
    home=$(mktemp -d "$shots/home.XXXXXX")

@@ -12,29 +12,18 @@
 
 ## Run the checks
 
-Use `mise install --locked` and `mise exec -- bash` for the pinned Blood and Go toolchains (`mise.toml`, `mise.lock`, and `workspace.blood`; Clang 16+ required). Run Blood commands from the repo root with `--frozen`. `.github/workflows/ci.yml` is the source of truth.
-
-Prepare native dependencies first in **bash** (not zsh — `prepare-build.sh` uses `BASH_SOURCE` and bash array splitting):
-
-```bash
-. scripts/prepare-build.sh
-prepare_native_deps
-```
-
-Then from the repo root (`$OUT` must be an empty absolute directory outside the worktree):
+Install the pinned Blood and Go toolchains (`mise.toml`, `mise.lock`, `workspace.blood`; Clang 16+ required) with `mise install --locked`. Run checks via `mise` tasks from the repo root (`.github/workflows/ci.yml` is the source of truth):
 
 ```sh
-blood pkg fetch
-git diff --exit-code -- package.lock
-blood --frozen check
-blood --frozen lint
-blood build --frozen --release sigil.main -o "$OUT/sigil"
-blood build --frozen --release sigil.driver.main -o "$OUT/sigil-driver"
-blood test --frozen --engine native --all-reaching --timeout 60
-scripts/test-seeded.sh
+mise run prepare        # verify assets, build Go age archive, fetch Blood packages
+mise run check          # blood --frozen check + lint
+mise run build          # release binaries built into a temp dir outside the worktree
+mise run test           # native smoke/unit suite
+mise run test-seeded    # seeded property and model gate
+mise run ci             # full PR suite (prepare, check, build, test)
 ```
 
-To verify macOS packaging locally, run `scripts/stage-macos.sh "$OUT/mac"` (ad-hoc signing only).
+To verify macOS packaging locally, run `mise run stage-macos "$OUT/mac"` (ad-hoc signing only; `$OUT/mac` must be an absolute, new path outside the worktree). When running ad-hoc `blood` commands directly, use `mise exec -- blood --frozen ...` after `mise run prepare-native`.
 
 ## Safety boundaries
 
