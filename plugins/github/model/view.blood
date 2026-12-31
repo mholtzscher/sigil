@@ -1,10 +1,9 @@
 namespace sigil_github
 
-// Pure projection of GitHub snapshot state to a launcher screen,
-// mirroring plugins/github/src/view.rs: status row first (counting
-// toward the 200-row cap), then Recent/Repositories or the three PR
-// groups, empty sections hidden. Callers own query and recent; rows
-// borrow the snapshot instead of cloning it.
+// Pure projection of GitHub snapshot state to a launcher screen. The
+// optional status row counts toward the 200-row cap; empty sections and
+// groups are omitted, and rows never exceed the cap. Callers own query
+// and recent; rows borrow the snapshot instead of cloning it.
 
 priv const VIEW_LIMIT: u64 = 200u64
 
@@ -59,10 +58,6 @@ priv fn push_section(title: str, move items: Vec<sigil_core.launcher.Item>, mut 
     sections.push(sigil_core.launcher.Section { title: .Some(title.clone()), items: items })
 }
 
-priv fn score_of(query: str, text: str) -> Option<i64> {
-    sigil_core.launcher.match_score(query, text)
-}
-
 priv fn best_score(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     match a {
         .Some(x) => match b {
@@ -71,6 +66,43 @@ priv fn best_score(a: Option<i64>, b: Option<i64>) -> Option<i64> {
         }
         .None => b
     }
+}
+
+priv fn sort_hits(mut hits: Vec<Scored>) {
+    hits.sort_by_key({ (h: Scored) -> (i64, u64, u64) => (0i64 - h.score, h.rank, h.idx) })
+}
+
+// Shared display and matching text for pull request statuses.
+priv fn checks_text(checks: Checks) -> str {
+    match checks {
+        .Passing => "✓"
+        .Failing => "✗"
+        .Pending => "●"
+        .None => ""
+    }
+}
+
+priv fn review_text(review: Review) -> str {
+    match review {
+        .Approved => "Approved"
+        .ChangesRequested => "Changes requested"
+        .Required => "Review required"
+        .None => ""
+    }
+}
+
+priv fn draft_text(draft: bool) -> str {
+    if draft { "Draft" } else { "" }
+}
+
+priv fn pr_match_score(query: str, pr: Pr) -> Option<i64> {
+    let best: Option<i64> = sigil_core.launcher.match_score(query, "#${pr.number}")
+    best = best_score(best, sigil_core.launcher.match_score(query, pr.title))
+    best = best_score(best, sigil_core.launcher.match_score(query, pr.repo))
+    best = best_score(best, sigil_core.launcher.match_score(query, pr.branch))
+    best = best_score(best, sigil_core.launcher.match_score(query, checks_text(pr.checks)))
+    best = best_score(best, sigil_core.launcher.match_score(query, review_text(pr.review)))
+    best_score(best, sigil_core.launcher.match_score(query, draft_text(pr.draft)))
 }
 
 // The Rust collector builds a HashMap from recent, so a later duplicate
@@ -127,20 +159,7 @@ priv fn pr_item(pr: Pr) -> sigil_core.launcher.Item {
         "Copy Checkout Command",
         .Effect(.Copy(sigil_core.launcher.Clip.text("gh pr checkout ${pr.number} -R ${pr.repo}"))),
     ))
-    let checks: str = match pr.checks {
-        .Passing => "✓"
-        .Failing => "✗"
-        .Pending => "●"
-        .None => ""
-    }
-    let review: str = match pr.review {
-        .Approved => "Approved"
-        .ChangesRequested => "Changes requested"
-        .Required => "Review required"
-        .None => ""
-    }
-    let draft: str = if pr.draft { "Draft" } else { "" }
-    for tag in [checks, review, draft] {
+    for tag in [checks_text(pr.checks), review_text(pr.review), draft_text(pr.draft)] {
         if !tag.is_empty() {
             item.accessories.push(.Tag(tag.clone()))
         }
@@ -157,12 +176,7 @@ priv fn add_repositories(snapshot: Snapshot, recent: [str], query: str, mut sect
                 opened.push(Scored { idx: i, score: 0i64, rank: rank })
             }
         }
-        opened.sort_by({ (a: Scored, b: Scored) -> std.Ordering =>
-            if a.rank != b.rank { if a.rank < b.rank { std.Ordering.Less } else { std.Ordering.Greater } }
-            else if a.idx < b.idx { std.Ordering.Less }
-            else if a.idx > b.idx { std.Ordering.Greater }
-            else { std.Ordering.Equal }
-        })
+        sort_hits(mut opened)
         let limit: u64 = remaining(used)
         let recent_items: Vec<sigil_core.launcher.Item> = []
         for hit in opened {
@@ -183,18 +197,12 @@ priv fn add_repositories(snapshot: Snapshot, recent: [str], query: str, mut sect
     }
     let hits: Vec<Scored> = []
     for i in 0..snapshot.repos.len() {
-        match score_of(query, snapshot.repos[i].name_with_owner) {
+        match sigil_core.launcher.match_score(query, snapshot.repos[i].name_with_owner) {
             .Some(score) => hits.push(Scored { idx: i, score: score, rank: recent_rank(snapshot.repos[i].name_with_owner, recent) })
             .None => {}
         }
     }
-    hits.sort_by({ (a: Scored, b: Scored) -> std.Ordering =>
-        if a.score != b.score { if a.score > b.score { std.Ordering.Less } else { std.Ordering.Greater } }
-        else if a.rank != b.rank { if a.rank < b.rank { std.Ordering.Less } else { std.Ordering.Greater } }
-        else if a.idx < b.idx { std.Ordering.Less }
-        else if a.idx > b.idx { std.Ordering.Greater }
-        else { std.Ordering.Equal }
-    })
+    sort_hits(mut hits)
     let limit: u64 = remaining(used)
     let items: Vec<sigil_core.launcher.Item> = []
     for hit in hits {
@@ -220,22 +228,12 @@ priv fn add_pr_group(group: [Pr], title: str, query: str, mut sections: Vec<sigi
     } else {
         let hits: Vec<Scored> = []
         for i in 0..group.len() {
-            let number: str = "#${group[i].number}"
-            let best: Option<i64> = score_of(query, number)
-            best = best_score(best, score_of(query, group[i].title))
-            best = best_score(best, score_of(query, group[i].repo))
-            best = best_score(best, score_of(query, group[i].branch))
-            match best {
-                .Some(score) => { hits.push(Scored { idx: i, score: score, rank: 0u64 }) }
+            match pr_match_score(query, group[i]) {
+                .Some(score) => hits.push(Scored { idx: i, score: score, rank: 0u64 })
                 .None => {}
             }
         }
-        hits.sort_by({ (a: Scored, b: Scored) -> std.Ordering =>
-            if a.score != b.score { if a.score > b.score { std.Ordering.Less } else { std.Ordering.Greater } }
-            else if a.idx < b.idx { std.Ordering.Less }
-            else if a.idx > b.idx { std.Ordering.Greater }
-            else { std.Ordering.Equal }
-        })
+        sort_hits(mut hits)
         for hit in hits {
             if items.len() < left {
                 items.push(pr_item(group[hit.idx]))

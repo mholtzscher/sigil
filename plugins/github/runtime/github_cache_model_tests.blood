@@ -1,0 +1,95 @@
+namespace runtime
+
+// Simulate a snapshot that survived a failed deletion, even across a restart.
+test "github disk rows require the current viewer after every replacement" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Stdio.Capture } {
+        let reg = sigil_core.launcher.Registry.new()
+        let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+        let panel = ghv_shown(host.clone(), .Loading, [])
+        let (requests, sink, jobs, job_sink) = gsy_channels()
+        defer gsy_close(move requests, move sink, move jobs, move job_sink)
+        let disk = gsy_snapshot("ada", seed)
+        disk.repos.push(ghv_repo("ada/private"))
+        for step in 0u64..5u64 {
+            let retired = host.clone()
+            let _ = apply_provider_ready(mut panel, .Github, .None)
+            let .Some(next) = ghv_replace_host(mut reg) else { assert false; return }
+            host = next
+            let _ = apply_provider_ready(mut panel, .Github, .Some(host.clone()))
+            panel.plugins.github.sync = gsy_sync("synthetic", .Reading, 0u64)
+            assert open_github(mut panel, "repos", "")
+            assert github_loaded(mut panel, host)
+            assert apply_github_loaded(mut panel, host.clone(), .Some(disk.clone()), [])
+            assert ghv_titles(panel) == ["Loading from GitHub…"]
+
+            // A login outage may precede the final attempt. Old replies can race either one.
+            let retries = t.pick(3u64)
+            let stopped: bool = false
+            for attempt in 0u64..=retries {
+                let _ = github_pump(mut panel, sink, job_sink, step + attempt)
+                match gsy_job(jobs) {
+                    .Some(.Run { host: run_host, .. }) => assert run_host == host,
+                    _ => assert false,
+                }
+                // A stop while fetching drops the hidden candidate. The next
+                // iteration installs and replaces hosts for the retry.
+                if t.pick(2u64) == 0u64 {
+                    assert gsy_phase(panel) == .Some(.Fetching)
+                    let _ = apply_provider_ready(mut panel, .Github, .None)
+                    assert panel.plugins.github.session.is_none()
+                    assert !github_finish(mut panel, sink, gsy_ok_completion(host, "ada", seed))
+                    assert panel.plugins.github.session.is_none()
+                    assert gsy_no_req(requests)
+                    stopped = true
+                    break
+                }
+                if t.pick(2u64) == 0u64 {
+                    assert !github_finish(mut panel, sink, gsy_ok_completion(retired, "ada", seed))
+                    assert gsy_phase(panel) == .Some(.Fetching)
+                    assert gsy_no_req(requests)
+                    assert ghv_titles(panel) == ["Loading from GitHub…"]
+                }
+                if attempt < retries {
+                    assert github_finish(mut panel, sink, sigil_github.GitHubCompletion {
+                        host: host.clone(), viewer: .None, result: .Err(.Network)
+                    })
+                    assert ghv_titles(panel) == ["Can't reach GitHub"]
+                    assert gsy_no_req(requests)
+                    assert github_want(mut panel, true, 0u64)
+                }
+            }
+            if stopped { continue }
+            let outcome = t.pick(4u64)
+            let done: sigil_github.GitHubCompletion = match outcome {
+                0u64 => gsy_ok_completion(host, "bob", step)
+                1u64 => sigil_github.GitHubCompletion { host: host.clone(), viewer: .None, result: .Err(.Unauthorized) }
+                _ => sigil_github.GitHubCompletion { host: host.clone(), viewer: .Some(if outcome == 2u64 { "bob" } else { "ada" }), result: .Err(.Network) }
+            }
+            assert github_finish(mut panel, sink, move done)
+            assert gsy_phase(panel) == .Some(.Idle)
+            match outcome {
+                0u64 => {
+                    assert ghv_titles(panel).is_empty()
+                    let .Some(.PluginJob { host: h, job: .GithubCache(.Save(snap)) }) = gsy_req(requests) else { assert false; return }
+                    assert h == host && snap == gsy_snapshot("bob", step)
+                }
+                1u64 | 2u64 => {
+                    assert gsy_state_is_failed(panel)
+                    let .Some(.PluginJob { host: h, job: .GithubCache(.Remove) }) = gsy_req(requests) else { assert false; return }
+                    assert h == host
+                }
+                _ => assert ghv_titles(panel) == ["Couldn't refresh: Can't reach GitHub", "ada/private"]
+            }
+            assert panel.expected_replies == if outcome < 3u64 { 1u64 } else { 0u64 }
+            if outcome < 3u64 {
+                github_reply(mut panel, host.clone(), .GithubCacheDone { failed: false })
+            }
+            assert panel.expected_replies == 0u64
+            assert gsy_no_req(requests)
+            match panel.plugins.github.session {
+                .Some(sess) => assert sess.unverified.is_none(),
+                .None => assert false,
+            }
+        }
+    }
+}

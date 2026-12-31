@@ -1,11 +1,7 @@
 namespace runtime
 
-// UI-thread GitHub scheduler adapter over sigil_github.Sync:
-// Panel gates (pending replacement, credential precedence, cancel
-// on reconfigure) plus SyncEffect execution into worker requests,
-// fetch jobs, and the session. The plugin owns the phase machine
-// and all timing decisions; session, registry, and disk writes
-// stay with their owners.
+// The model owns refresh timing. The UI thread gates each decision on the active
+// host and credential, then shows loading only after the send succeeds.
 
 priv fn github_effective(cfg: Config, vault: Option<str>) -> Option<sigil_github.Sync> {
     sigil_github.Sync.effective(cfg.enabled("github"), cfg.github_settings(), vault)
@@ -64,15 +60,7 @@ priv fn github_want(mut s: Panel, force: bool, now_secs: u64) -> bool {
         .Some(sess) => sess.state.refresh_due(now_secs, 60u64)
         .None => false
     }
-    let want: sigil_github.SyncWant = if force { .Forced } else if session_due { .Due } else { .Quiet }
-    match s.plugins.github.sync.take() {
-        .Some(sync) => {
-            let ok: bool = sync.want(want)
-            s.plugins.github.sync = .Some(sync)
-            ok
-        }
-        .None => false
-    }
+    (force || session_due) && github_transition(mut s, .Idle, .Due)
 }
 
 // Exact-host receipt gate, Reading -> Due; caller then applies it.
@@ -91,23 +79,7 @@ priv fn github_loaded(mut s: Panel, host: sigil_core.launcher.Host) -> bool {
     }
 }
 
-// Show Loading in the session (always, or only from Failed).
-priv fn github_show_loading(mut s: Panel, only_failed: bool) -> bool {
-    match s.plugins.github.session.take() {
-        .Some(sess) => {
-            let show: bool = sess.show_loading(only_failed)
-            s.plugins.github.session = .Some(sess)
-            show
-        }
-        .None => false
-    }
-}
-
-/// One step: cancel first (even disabled), then work only for the
-/// active session with no pending replacement. Executes the sync
-/// machine's effects in order; a failed load/fetch send reverts
-/// the phase (and completes the session as Network for fetches).
-/// True = invalidate.
+// Cancellation must reach the worker even if the replacement disables GitHub.
 priv fn github_pump(mut s: Panel, requests: std.sync.Sink<WorkerRequest>, jobs: std.sync.Sink<sigil_github.GitHubJob>, now_ns: u64) -> bool {
     if s.plugins.github.cancel_pending {
         s.plugins.github.cancel_pending = false
@@ -121,101 +93,60 @@ priv fn github_pump(mut s: Panel, requests: std.sync.Sink<WorkerRequest>, jobs: 
     if !s.github_token_ready() {
         return false
     }
-    let host: sigil_core.launcher.Host = match s.plugins.github.session {
-        .Some(sess) => {
-            if sigil_core.launcher.Host.plugin(sess.host) != "github" {
-                return false
-            }
-            sess.host.clone()
-        }
-        .None => return false
-    }
-    let tokenless: bool = match s.plugins.github.session {
-        .Some(sess) => sess.state is .NoToken
-        .None => true
-    }
-    let refresh_view: bool = false
-    let failed: bool = false
-    match s.plugins.github.sync.take() {
-        .Some(sync) => {
-            let effects: Vec<sigil_github.SyncEffect> = sync.step(host, tokenless, now_ns)
-            for effect in effects.view_of() {
-                if !failed {
-                    match effect {
-                        .LoadCatalog { host: ehost } => match requests.send(.PluginJob { host: ehost.clone(), job: .GithubLoad }) {
-                            .Ok(()) => {
-                                s.expected_replies += 1u64
-                            }
-                            .Err(_) => {
-                                sync.phase = .Idle
-                                sync.next_ns = 0u64
-                                failed = true
-                            }
-                        }
-                        .StartFetch { host: ehost, token, orgs } => match jobs.send(.Run { host: ehost.clone(), token: token.clone(), orgs: orgs.clone() }) {
-                            .Ok(()) => {}
-                            .Err(_) => {
-                                sync.phase = .Idle
-                                sync.next_ns = std.u64.saturating_add(now_ns, sync.interval_ns)
-                                failed = true
-                                // Closed sink: complete as Network (Loading ->
-                                // Failed, Ready keeps rows with a warning).
-                                let changed: bool = match s.plugins.github.session.take() {
-                                    .Some(sess2) => {
-                                        let _action: sigil_github.CacheAction = sess2.state.complete(.None, .Err(sigil_github.Error.Network))
-                                        s.plugins.github.session = .Some(sess2)
-                                        true
-                                    }
-                                    .None => false
-                                }
-                                if changed {
-                                    refresh_view = true
-                                }
-                            }
-                        }
-                        .ShowLoading { only_failed } => {
-                            refresh_view = github_show_loading(mut s, only_failed)
-                        }
-                    }
-                }
-            }
-            s.plugins.github.sync = .Some(sync)
-        }
-        .None => {}
-    }
-    if refresh_view {
-        refresh_github(mut s)
-    } else {
-        false
-    }
-}
-
-/// Completion: reject stale/disabled/not-Fetching; else complete, enqueue
-/// Save/Remove only (clone only for Save), go Idle, refresh in place.
-priv fn github_finish(mut s: Panel, requests: std.sync.Sink<WorkerRequest>, move completion: sigil_github.GitHubCompletion) -> bool {
-    let fetching: bool = match s.plugins.github.sync {
-        .Some(sync) => sync.phase is .Fetching
-        .None => false
-    }
-    if !fetching {
+    let .Some(sync) = s.plugins.github.sync.take() else { return false }
+    let .Some(active) = s.plugins.github.session.take() else {
+        s.plugins.github.sync = .Some(sync)
         return false
     }
-    let host: sigil_core.launcher.Host = completion.host.clone()
-    match s.plugins.github.session.take() {
-        .Some(sess) => {
-            if sess.host != host {
-                s.plugins.github.session = .Some(sess)
-                return false
-            }
-            let action: sigil_github.CacheAction = sess.state.complete(completion.viewer, move completion.result)
-            let state: sigil_github.State = if action == .Save { sess.state.clone() } else { .Loading }
-            s.plugins.github.session = .Some(sess)
-            let _idle: bool = github_transition(mut s, .Fetching, .Idle)
-            if action != .Keep {
-                let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = requests.send(.PluginJob { host: host, job: .GithubCache { action: action, state: state } })
-            }
-            refresh_github(mut s)
-        }
-        .None => false
+    let decision: sigil_github.SyncDecision = if sigil_core.launcher.Host.plugin(active.host) == "github" {
+        sync.step(active.state is .NoToken, now_ns)
+    } else {
+        .Nothing
     }
+    let refresh_view: bool = match decision {
+        .Nothing => false
+        .LoadCatalog => {
+            if requests.send(.PluginJob { host: active.host.clone(), job: .GithubLoad }).is_ok() {
+                s.expected_replies += 1u64
+                active.show_loading(false)
+            } else {
+                sync.phase = .Idle
+                sync.next_ns = 0u64
+                false
+            }
+        }
+        .StartFetch => {
+            if jobs.send(.Run { host: active.host.clone(), token: sync.token.clone(), orgs: sync.orgs.clone() }).is_ok() {
+                active.show_loading(true)
+            } else {
+                sync.phase = .Idle
+                sync.next_ns = std.u64.saturating_add(now_ns, sync.interval_ns)
+                let _ = active.complete(.None, .Err(.Network))
+                true
+            }
+        }
+    }
+    s.plugins.github.sync = .Some(sync)
+    s.plugins.github.session = .Some(active)
+    refresh_view && refresh_github(mut s)
+}
+
+/// Only a completion for the exact fetching host can update the session or disk.
+/// A non-Keep cache send counts one reply; a closed sink reports on stderr.
+priv fn github_finish(mut s: Panel, requests: std.sync.Sink<WorkerRequest>, move completion: sigil_github.GitHubCompletion) -> bool needs { std.sys.Stdio } {
+    let .Some(sess) = s.plugins.github.session.take() else { return false }
+    if sess.host != completion.host || !github_transition(mut s, .Fetching, .Idle) {
+        s.plugins.github.session = .Some(sess)
+        return false
+    }
+    let action = sess.complete(completion.viewer, move completion.result)
+    s.plugins.github.session = .Some(sess)
+    if !(action is .Keep) {
+        if requests.send(.PluginJob { host: completion.host, job: .GithubCache(action) }).is_ok() {
+            s.expected_replies += 1u64
+        } else {
+            std.sys.Stdio.eprintln("sigil: could not update the GitHub cache")
+        }
+    }
+    refresh_github(mut s)
 }

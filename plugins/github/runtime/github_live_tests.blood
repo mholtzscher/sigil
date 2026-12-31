@@ -12,7 +12,8 @@ test "live github route loads guards stale ack finishes and arms the timer" {
     let state: sigil_github.State = ghv_repos_state([ghv_repo("acme/alpha"), ghv_repo("acme/beta")])
     let s: Panel = ghv_shown(host.clone(), move state, [])
     let (requests, request_sink, jobs, job_sink) = gsy_channels()
-            assert open_github(mut s, "repos", "")
+    provide { std.sys.Stdio.Capture } {
+        assert open_github(mut s, "repos", "")
         assert github_configure(mut s, gsy_token_config(), .None)
         assert gsy_phase(s) == .Some(.NeedLoad)
         assert github_deadline(s) == .None
@@ -26,11 +27,8 @@ test "live github route loads guards stale ack finishes and arms the timer" {
         assert !github_loaded(mut s, other)
         assert gsy_phase(s) == .Some(.Reading)
         // The actual GithubLoaded receipt route from run_live.
-        reply_received(mut s)
+        github_reply(mut s, host.clone(), .GithubLoaded { snapshot: .Some(gsy_snapshot("ada", 4000u64)), recent: [] })
         assert s.expected_replies == 0u64
-        if github_loaded(mut s, host) {
-            let _refreshed: bool = apply_github_loaded(mut s, host.clone(), .Some(gsy_snapshot("ada", 4000u64)), [])
-        }
         assert gsy_phase(s) == .Some(.Due)
         assert !github_loaded(mut s, host)
         let _inv2: bool = github_pump(mut s, request_sink, job_sink, 2000u64)
@@ -44,14 +42,20 @@ test "live github route loads guards stale ack finishes and arms the timer" {
             _ => assert false
         }
         let _done: bool = github_finish(mut s, request_sink, gsy_ok_completion(host, "ada", 4000u64))
+        assert s.expected_replies == 1u64
         assert gsy_phase(s) == .Some(.Idle)
         match gsy_req(requests) {
-            .Some(.PluginJob { host: h, job: .GithubCache { action: act, .. } }) => {
+            .Some(.PluginJob { host: h, job: .GithubCache(.Save(snapshot)) }) => {
                 assert h == host
-                assert act == .Save
+                assert snapshot == gsy_snapshot("ada", 4000u64)
             }
             _ => assert false
         }
+        let sh_pending: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
+        live_shell(s, mut sh_pending)
+        assert sh_pending.everies.len() == 1u64
+        github_reply(mut s, host.clone(), .GithubCacheDone { failed: false })
+        assert s.expected_replies == 0u64
         assert github_deadline(s) == .Some(300_000_002_000u64)
         // Parked Idle: the shell arms the one-shot at the deadline.
         let sh: ui.app.Shell<WinId, Msg> = ui.app.Shell.new<WinId, Msg>()
@@ -79,8 +83,37 @@ test "live github route loads guards stale ack finishes and arms the timer" {
         live_shell(bare, mut sh3)
         assert sh3.ats.is_empty()
         assert sh3.everies.is_empty()
+    }
 
     gsy_close(requests, request_sink, jobs, job_sink)
+}
+
+test "github cache enqueue failure and failed receipt report stderr with counted replies" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
+    let .Some(other) = ghv_replace_host(mut reg) else { assert false; return }
+    let state: sigil_github.State = .Ready { snapshot: gsy_snapshot("ada", 1000u64), error: .None }
+    let s: Panel = ghv_shown(host.clone(), move state, [])
+    s.plugins.github.sync = gsy_sync("synthetic-token", .Fetching, 0u64)
+    s.expected_replies = 2u64
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    std.sync.Channel.release(move requests)
+    defer std.sync.Sink.release(move request_sink)
+    provide { std.sys.Stdio.Capture } {
+        let _done: bool = github_finish(mut s, request_sink, gsy_ok_completion(host, "ada", 2000u64))
+        assert gsy_phase(s) == .Some(.Idle)
+        assert s.expected_replies == 2u64
+        assert std.sys.Stdio.Capture.stderr_text()? == "sigil: could not update the GitHub cache\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        github_reply(mut s, other, .GithubCacheDone { failed: true })
+        assert s.expected_replies == 1u64
+        assert std.sys.Stdio.Capture.stderr_text()? == "sigil: could not update the GitHub cache\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        github_reply(mut s, host, .GithubCacheDone { failed: false })
+        assert s.expected_replies == 0u64
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
 }
 
 test "live github view open queues recent and retry wants a fetch" {
