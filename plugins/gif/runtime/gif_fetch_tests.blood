@@ -20,7 +20,7 @@ priv fn gif_wire_text(xs: [u8]) -> str {
     }
 }
 
-priv layer FakeGifTransport(move box: std.sync.Shared<std.sync.Mutex<GifFetchSeen>>, move cancel: std.sync.Shared<std.sync.Mutex<BgEpochs>>): sigil_https.Transport {
+priv layer FakeGifTransport(move box: std.sync.Shared<std.sync.Mutex<GifFetchSeen>>, move cancel: std.sync.Shared<std.sync.Mutex<BgCancel>>): sigil_https.Transport {
     fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> sigil_https.Raw {
         let agent: str = gif_wire_text(user_agent)
         let text_url: str = gif_wire_text(url)
@@ -39,7 +39,7 @@ priv layer FakeGifTransport(move box: std.sync.Shared<std.sync.Mutex<GifFetchSee
             (do_cancel, raw)
         })
         if should_cancel {
-            let _ = bg_bump_gif(cancel)
+            let _ = bg_bump(cancel, .Gif)
         }
         raw
     }
@@ -89,12 +89,11 @@ priv fn gif_page_body(slug: str, has_next: bool) -> str {
 test "gif fetch search publishes one page completion through bg pool" {
     let .Some((first, _second)) = gif_fetch_hosts() else { assert false; return }
     let (box, layer_box, bg) = gif_setup([gif_page_body("cat-one", true)], 0u64, 0u64)
-    let panel = Panel.new()
     let tcancel = bg.cancel.share()
     provide { FakeGifTransport(move layer_box, move tcancel), std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         scope {
             let worker = fork { bg_pool_loop(bg.jobs.ch, bg.sink1, bg.cancel1) }
-            let epoch = bg_bump_gif(bg.cancel)
+            let epoch = bg_bump(bg.cancel, .Gif)
             assert bg.jobs.sink.send(.GifFetch { epoch: epoch, host: first.clone(), request: gif_request("cats", 1u64), settings: gif_settings(), customer_id: "customer-test" }).is_ok()
             let c: GifCompletion = gif_bg_recv_fetch(bg.results)
             assert c.host == first
@@ -115,7 +114,7 @@ test "gif fetch search publishes one page completion through bg pool" {
             assert seen.urls[0u64].contains("q=cats")
             assert seen.urls[0u64].contains("page=1")
             assert seen.user_agents == ["sigil/0.1.0"]
-            begin_bg_shutdown(bg, mut panel)
+            begin_bg_shutdown(bg)
             std.tasks.Task.join_ok(move worker)
             release_bg_bus(move bg)
         }
@@ -128,8 +127,8 @@ test "gif fetch empty query goes to trending" {
     let (box, layer_box, bg) = gif_setup([gif_page_body("trend-one", false)], 0u64, 0u64)
     let tcancel = bg.cancel.share()
     provide { FakeGifTransport(move layer_box, move tcancel) } {
-        let epoch = bg_bump_gif(bg.cancel)
-        let .Some(c) = gif_run_epoch(bg.cancel, epoch, first.clone(), gif_request("", 2u64), gif_settings(), "customer-test") else { assert false; return }
+        let epoch = bg_bump(bg.cancel, .Gif)
+        let .Some(c) = gif_run(first.clone(), gif_request("", 2u64), gif_settings(), "customer-test", { => bg_cancelled(bg.cancel, .Gif, epoch) }) else { assert false; return }
         assert c.request.page == 2u64
         match move c.result {
             .Ok(page) => {
@@ -153,8 +152,8 @@ test "gif fetch failures are sanitized and a missing key makes no request" {
     let (box, layer_box, bg) = gif_setup([], 1u64, 0u64)
     let tcancel = bg.cancel.share()
     provide { FakeGifTransport(move layer_box, move tcancel) } {
-        let epoch = bg_bump_gif(bg.cancel)
-        let .Some(c1) = gif_run_epoch(bg.cancel, epoch, first.clone(), gif_request("cats", 1u64), gif_settings(), "customer-test") else { assert false; return }
+        let epoch = bg_bump(bg.cancel, .Gif)
+        let .Some(c1) = gif_run(first.clone(), gif_request("cats", 1u64), gif_settings(), "customer-test", { => bg_cancelled(bg.cancel, .Gif, epoch) }) else { assert false; return }
         match move c1.result {
             .Err(e) => {
                 assert e == sigil_gif.ERROR
@@ -166,7 +165,7 @@ test "gif fetch failures are sanitized and a missing key makes no request" {
         }
         assert gif_fetch_snapshot(box).calls == 1u64
         let no_key = sigil_gif.Settings { api_key: .None, content_filter: .Medium, locale: .None, cache_max_mb: 200u64 }
-        let .Some(c2) = gif_run_epoch(bg.cancel, epoch, first.clone(), gif_request("cats", 1u64), no_key, "customer-test") else { assert false; return }
+        let .Some(c2) = gif_run(first.clone(), gif_request("cats", 1u64), no_key, "customer-test", { => bg_cancelled(bg.cancel, .Gif, epoch) }) else { assert false; return }
         assert c2.result == .Err(sigil_gif.ERROR)
         assert gif_fetch_snapshot(box).calls == 1u64
         release_bg_bus(move bg)
@@ -179,10 +178,10 @@ test "gif fetch epoch bump during a request discards the superseded reply" {
     let (box, layer_box, bg) = gif_setup([gif_page_body("cat-one", false), gif_page_body("dog-one", false)], 0u64, 1u64)
     let tcancel = bg.cancel.share()
     provide { FakeGifTransport(move layer_box, move tcancel) } {
-        let epoch1 = bg_bump_gif(bg.cancel)
-        assert gif_run_epoch(bg.cancel, epoch1, first.clone(), gif_request("cats", 1u64), gif_settings(), "customer-test").is_none()
-        let epoch2 = bg_bump_gif(bg.cancel)
-        let .Some(c) = gif_run_epoch(bg.cancel, epoch2, second.clone(), gif_request("dogs", 1u64), gif_settings(), "customer-test") else { assert false; return }
+        let epoch1 = bg_bump(bg.cancel, .Gif)
+        assert gif_run(first.clone(), gif_request("cats", 1u64), gif_settings(), "customer-test", { => bg_cancelled(bg.cancel, .Gif, epoch1) }).is_none()
+        let epoch2 = bg_bump(bg.cancel, .Gif)
+        let .Some(c) = gif_run(second.clone(), gif_request("dogs", 1u64), gif_settings(), "customer-test", { => bg_cancelled(bg.cancel, .Gif, epoch2) }) else { assert false; return }
         assert c.host == second
         assert c.request.query == "dogs"
         match move c.result {
@@ -200,9 +199,9 @@ test "gif fetch pre-cancelled epoch makes no network request" {
     let (box, layer_box, bg) = gif_setup([gif_page_body("cat-one", false)], 0u64, 0u64)
     let tcancel = bg.cancel.share()
     provide { FakeGifTransport(move layer_box, move tcancel) } {
-        let stale_epoch = bg_bump_gif(bg.cancel)
-        let _newer = bg_bump_gif(bg.cancel)
-        assert gif_run_epoch(bg.cancel, stale_epoch, first.clone(), gif_request("cats", 1u64), gif_settings(), "customer-test").is_none()
+        let stale_epoch = bg_bump(bg.cancel, .Gif)
+        let _newer = bg_bump(bg.cancel, .Gif)
+        assert gif_run(first.clone(), gif_request("cats", 1u64), gif_settings(), "customer-test", { => bg_cancelled(bg.cancel, .Gif, stale_epoch) }).is_none()
         assert gif_fetch_snapshot(box).calls == 0u64
         release_bg_bus(move bg)
     }
@@ -212,10 +211,9 @@ test "gif fetch pre-cancelled epoch makes no network request" {
 test "gif bg pool shutdown discards queued fetches without any request" {
     let .Some((first, _second)) = gif_fetch_hosts() else { assert false; return }
     let (box, layer_box, bg) = gif_setup([gif_page_body("cat-one", false)], 0u64, 0u64)
-    let panel = Panel.new()
-    let epoch = bg_bump_gif(bg.cancel)
+    let epoch = bg_bump(bg.cancel, .Gif)
     assert bg.jobs.sink.send(.GifFetch { epoch: epoch, host: first.clone(), request: gif_request("cats", 1u64), settings: gif_settings(), customer_id: "customer-test" }).is_ok()
-    begin_bg_shutdown(bg, mut panel)
+    begin_bg_shutdown(bg)
     let tcancel = bg.cancel.share()
     provide { FakeGifTransport(move layer_box, move tcancel), std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         scope {
