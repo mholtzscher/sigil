@@ -1,0 +1,169 @@
+namespace runtime
+
+// Shared background worker pool for short-lived, stateless or
+// epoch-cancellable I/O and decode tasks: preview decode, favicon
+// resolution, GitHub refresh, GIF search, and GIF download.
+// Replaces 6 single-purpose permanent worker threads with 3 pooled
+// workers, one unified job/result bus, and generic PluginId-keyed
+// cooperative cancellation.
+
+priv struct BgCancel {
+    pub seq: u64 = 0u64
+    pub epochs: Map<PluginId, u64> = Map.new()
+}
+
+priv fn bg_bump(gate: std.sync.Shared<std.sync.Mutex<BgCancel>>, plugin: PluginId) -> u64 {
+    std.sync.Shared.with_mutex<BgCancel, u64>(gate, |mut c: BgCancel| {
+        let next: u64 = c.seq.wrapping_add(1u64)
+        let epoch: u64 = if next == 0u64 { 1u64 } else { next }
+        c.seq = epoch
+        c.epochs.insert(plugin, epoch)
+        epoch
+    })
+}
+
+priv fn bg_cancelled(gate: std.sync.Shared<std.sync.Mutex<BgCancel>>, plugin: PluginId, epoch: u64) -> bool {
+    std.sync.Shared.with_mutex<BgCancel, bool>(gate, |mut c: BgCancel| {
+        c.epochs.lookup(plugin) != .Some(epoch)
+    })
+}
+
+priv fn bg_cancel_all(gate: std.sync.Shared<std.sync.Mutex<BgCancel>>) {
+    std.sync.Shared.with_mutex<BgCancel, ()>(gate, |mut c: BgCancel| {
+        c.epochs.clear()
+    })
+}
+
+priv enum BgJob {
+    Preview { key: PreviewKey, src: sigil_core.launcher.ImageSrc }
+    Favicon(str)
+    Github { epoch: u64, host: sigil_core.launcher.Host, token: std.Redacted<str>, orgs: Vec<str> }
+    GifFetch { epoch: u64, host: sigil_core.launcher.Host, request: sigil_gif.GridRequest, settings: sigil_gif.Settings, customer_id: str }
+    GifDownload { host: sigil_core.launcher.Host, id: u64, item: sigil_gif.GifItem }
+}
+
+priv enum BgDone {
+    Preview(PreviewResult)
+    Favicon(FaviconReply)
+    Github(sigil_github.GitHubCompletion)
+    GifFetch(GifCompletion)
+    GifDownload(GifDownloadDone)
+}
+
+priv fn bg_wipe_job(move job: BgJob) {
+    match move job {
+        .GifFetch { settings, .. } => wipe_settings(mut settings)
+        _ => {}
+    }
+}
+
+priv struct BgBus {
+    pub jobs: Pipe<BgJob>
+    pub results: std.sync.Channel<BgDone>
+    pub sink1: std.sync.Sink<BgDone>
+    pub sink2: std.sync.Sink<BgDone>
+    pub sink3: std.sync.Sink<BgDone>
+    pub cancel: std.sync.Shared<std.sync.Mutex<BgCancel>>
+    pub cancel1: std.sync.Shared<std.sync.Mutex<BgCancel>>
+    pub cancel2: std.sync.Shared<std.sync.Mutex<BgCancel>>
+    pub cancel3: std.sync.Shared<std.sync.Mutex<BgCancel>>
+}
+
+priv fn open_bg_bus() -> BgBus {
+    let results: std.sync.Channel<BgDone> = std.sync.Channel.unbounded()
+    let sink1 = results.sink()
+    let sink2 = results.sink()
+    let sink3 = results.sink()
+    let cancel = std.sync.Shared.new_mutex<BgCancel>(BgCancel {})
+    let cancel1 = cancel.share()
+    let cancel2 = cancel.share()
+    let cancel3 = cancel.share()
+    BgBus {
+        jobs: pipe_unbounded<BgJob>()
+        results: results
+        sink1: sink1
+        sink2: sink2
+        sink3: sink3
+        cancel: cancel
+        cancel1: cancel1
+        cancel2: cancel2
+        cancel3: cancel3
+    }
+}
+
+// Cancel in-flight fetches, close the job sink, and drop & wipe any
+// queued jobs immediately so pooled workers exit after their current item.
+priv fn begin_bg_shutdown(bg: BgBus) {
+    bg_cancel_all(bg.cancel)
+    std.sync.Sink.close(bg.jobs.sink)
+    loop {
+        match bg.jobs.ch.try_recv() {
+            .Ok(job) => bg_wipe_job(move job)
+            .Err(_) => break ()
+        }
+    }
+}
+
+priv fn release_bg_bus(move bg: BgBus) {
+    let BgBus { jobs, results, sink1, sink2, sink3, cancel, cancel1, cancel2, cancel3 } = move bg
+    std.sync.Sink.release(move sink1)
+    std.sync.Sink.release(move sink2)
+    std.sync.Sink.release(move sink3)
+    std.sync.Shared.release_mutex(move cancel1)
+    std.sync.Shared.release_mutex(move cancel2)
+    std.sync.Shared.release_mutex(move cancel3)
+    let Pipe { ch: job_ch, sink: job_sink } = move jobs
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.close_drain(move job_ch, { move job => bg_wipe_job(move job) })
+    std.sync.Channel.release(move results)
+    std.sync.Shared.release_mutex(move cancel)
+}
+
+priv fn bg_pool_loop(jobs: std.sync.Channel<BgJob>, out: std.sync.Sink<BgDone>, cancel: std.sync.Shared<std.sync.Mutex<BgCancel>>) needs { sigil_https.Transport, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    loop {
+        let .Ok(job) = try jobs.recv() else { break }
+        let done: Option<BgDone> = match move job {
+            .Preview { key, src } => {
+                let decoded = decode_preview_image(src, key.edge())
+                .Some(.Preview(PreviewResult { key: key, decoded: decoded }))
+            }
+            .Favicon(origin) => {
+                let resolved = resolve_favicon(origin)
+                .Some(.Favicon(FaviconReply { origin: origin, result: resolved }))
+            }
+            .Github { epoch, host, token, orgs } => {
+                match sigil_github.run_refresh(move host, move token, move orgs, { => bg_cancelled(cancel, .Github, epoch) }) {
+                    .Some(comp) => .Some(.Github(move comp))
+                    .None => .None
+                }
+            }
+            .GifFetch { epoch, host, request, settings, customer_id } => {
+                match gif_run(move host, move request, move settings, customer_id, { => bg_cancelled(cancel, .Gif, epoch) }) {
+                    .Some(comp) => .Some(.GifFetch(move comp))
+                    .None => .None
+                }
+            }
+            .GifDownload { host, id, item } => {
+                let result = sigil_gif.fetch(item.gif, sigil_gif.LIMIT, GIF_USER_AGENT)
+                .Some(.GifDownload(GifDownloadDone { host: host, id: id, result: result }))
+            }
+        }
+        match move done {
+            .Some(reply) => if out.send(move reply).is_err() { break }
+            .None => {}
+        }
+    }
+}
+
+// Dispatch plugin-owned BgDone completions on the UI thread.
+priv fn bg_apply_plugin_done(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, worker: std.sync.Sink<WorkerRequest>, move done: BgDone) -> bool needs { ui.WindowHost, sigil_host.Clipboard, sigil_host.Desktop, std.sys.Stdio } {
+    match move done {
+        .Github(comp) => github_finish(mut panel, worker, move comp)
+        .GifFetch(comp) => panel.gif_accept(move comp)
+        .GifDownload(dl) => {
+            let effect = panel.gif_download_accept(move dl, worker, gif_budget_bytes(panel))
+            clipboard_feedback_effect(mut panel, mut r, move effect)
+        }
+        .Preview(_) | .Favicon(_) => false
+    }
+}

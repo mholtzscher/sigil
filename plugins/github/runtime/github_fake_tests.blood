@@ -2,9 +2,7 @@ namespace runtime
 
 // Scripted fake sigil_https.Transport for the shell-side GitHub
 // pipeline tests: records requests, replies from a body queue, and
-// can fail or inject one typed job per chosen call. Plugin fetch
-// tests carry their own copy (priv helpers are package-private);
-// keep the two in sync when the fake's shape changes.
+// can fail a chosen call.
 
 priv struct GitHubFetchSeen {
     pub calls: u64 = 0
@@ -13,8 +11,6 @@ priv struct GitHubFetchSeen {
     pub payloads: Vec<str> = []
     pub bodies: Vec<str> = []
     pub fail_call: u64 = 0
-    pub inject_call: u64 = 0
-    pub inject: Option<sigil_github.GitHubJob> = .None
 }
 
 priv fn github_wire_text(xs: [u8]) -> str {
@@ -24,7 +20,7 @@ priv fn github_wire_text(xs: [u8]) -> str {
     }
 }
 
-priv layer FakeGitHubTransport(move box: std.sync.Shared<std.sync.Mutex<GitHubFetchSeen>>, inject: std.sync.Sink<sigil_github.GitHubJob>): sigil_https.Transport {
+priv layer FakeGitHubTransport(move box: std.sync.Shared<std.sync.Mutex<GitHubFetchSeen>>): sigil_https.Transport {
     fn request(method: u32, url: [u8], user_agent: [u8], auth_name: [u8], auth_value: [u8], payload: [u8], timeout_secs: u64, redirects: u32, body_limit: u64) -> sigil_https.Raw {
         let agent: str = github_wire_text(user_agent)
         let auth: str = github_wire_text(auth_value)
@@ -34,14 +30,6 @@ priv layer FakeGitHubTransport(move box: std.sync.Shared<std.sync.Mutex<GitHubFe
             s.user_agents.push(agent.clone())
             s.auth_values.push(auth.clone())
             s.payloads.push(body_text.clone())
-            if s.inject_call == s.calls {
-                match std.mem.take(mut s.inject) {
-                    .Some(job) => {
-                        let _sent: std.Result<(), std.sync.SendError<sigil_github.GitHubJob>> = inject.send(move job)
-                    }
-                    .None => {}
-                }
-            }
             if s.fail_call == s.calls {
                 sigil_https.Raw { code: 3, status: 0, rate: 0, body: [] }
             } else {
@@ -53,38 +41,22 @@ priv layer FakeGitHubTransport(move box: std.sync.Shared<std.sync.Mutex<GitHubFe
     }
 }
 
-priv fn github_fake(move bodies: Vec<str>, fail_call: u64, inject_call: u64, move inject: Option<sigil_github.GitHubJob>) -> std.sync.Shared<std.sync.Mutex<GitHubFetchSeen>> {
-    std.sync.Shared.new_mutex<GitHubFetchSeen>(GitHubFetchSeen { calls: 0, bodies: bodies, fail_call: fail_call, inject_call: inject_call, inject: inject })
-}
-
-priv fn github_channels() -> (std.sync.Channel<sigil_github.GitHubJob>, std.sync.Sink<sigil_github.GitHubJob>, std.sync.Sink<sigil_github.GitHubJob>, std.sync.Channel<sigil_github.GitHubCompletion>, std.sync.Sink<sigil_github.GitHubCompletion>) {
-    let jobs: std.sync.Channel<sigil_github.GitHubJob> = std.sync.Channel.unbounded()
-    let job_sink: std.sync.Sink<sigil_github.GitHubJob> = jobs.sink()
-    let inject_sink: std.sync.Sink<sigil_github.GitHubJob> = std.sync.Sink.share(job_sink)
-    let out: std.sync.Channel<sigil_github.GitHubCompletion> = std.sync.Channel.unbounded()
-    let out_sink: std.sync.Sink<sigil_github.GitHubCompletion> = out.sink()
-    (move jobs, move job_sink, move inject_sink, move out, move out_sink)
-}
-
-priv fn github_close_channels(move jobs: std.sync.Channel<sigil_github.GitHubJob>, move job_sink: std.sync.Sink<sigil_github.GitHubJob>, move out: std.sync.Channel<sigil_github.GitHubCompletion>, move out_sink: std.sync.Sink<sigil_github.GitHubCompletion>) {
-    std.sync.Sink.release(move job_sink)
-    std.sync.Channel.release(move jobs)
-    std.sync.Sink.release(move out_sink)
-    std.sync.Channel.release(move out)
+priv fn github_fake(move bodies: Vec<str>, fail_call: u64) -> std.sync.Shared<std.sync.Mutex<GitHubFetchSeen>> {
+    std.sync.Shared.new_mutex<GitHubFetchSeen>(GitHubFetchSeen { calls: 0, bodies: bodies, fail_call: fail_call })
 }
 
 priv fn github_fetch_snapshot(box: std.sync.Shared<std.sync.Mutex<GitHubFetchSeen>>) -> GitHubFetchSeen {
     std.sync.Shared.with_mutex<GitHubFetchSeen, GitHubFetchSeen>(box, |mut s: GitHubFetchSeen| s.clone())
 }
 
-priv fn github_fetch_recv(rx: std.sync.Channel<sigil_github.GitHubCompletion>) -> Option<sigil_github.GitHubCompletion> {
+priv fn github_bg_recv(rx: std.sync.Channel<BgDone>) -> Option<sigil_github.GitHubCompletion> {
     match try rx.recv() {
-        .Ok(c) => .Some(move c)
-        .Err(_) => .None
+        .Ok(.Github(c)) => .Some(move c)
+        _ => .None
     }
 }
 
-priv fn github_fetch_no_extra(rx: std.sync.Channel<sigil_github.GitHubCompletion>) -> bool {
+priv fn github_bg_no_extra(rx: std.sync.Channel<BgDone>) -> bool {
     match rx.try_recv() {
         .Err(std.sync.TryRecvError.Empty) => true
         _ => false

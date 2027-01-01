@@ -15,9 +15,8 @@ priv fn gif_activation_is_gif(a: sigil_core.launcher.Activation) -> bool {
 }
 
 // The grid owns the one issued request, including its generation.
-// A superseding Run interrupts the old fetch; its late completion
-// cannot consume the newer request or switch off its heartbeat.
-priv fn gif_dispatch_fetch(mut s: Panel, jobs: std.sync.Sink<GifJob>, move request: sigil_gif.GridRequest) -> bool {
+// Bumping the shared gif epoch cancels any superseded in-flight fetch.
+priv fn gif_dispatch_fetch(mut s: Panel, bg: BgBus, move request: sigil_gif.GridRequest) -> bool {
     let (host, customer) = match s.plugins.gif.session {
         .Some(sess) => (sess.host.clone(), sess.customer_id.clone())
         .None => return false
@@ -28,22 +27,18 @@ priv fn gif_dispatch_fetch(mut s: Panel, jobs: std.sync.Sink<GifJob>, move reque
     let .Some(settings) = s.gif_dispatch_settings() else {
         return s.gif_accept(GifCompletion { host: host, request: request, result: .Err("GIF search unavailable") })
     }
-    let sent = jobs.try_send(.Run { host: host.clone(), request: request.clone(), settings: settings, customer_id: customer_id })
-    let rejected = match move sent {
+    let epoch = bg_bump(bg.cancel, .Gif)
+    match move bg.jobs.sink.try_send(.GifFetch { epoch: epoch, host: host.clone(), request: request.clone(), settings: move settings, customer_id: move customer_id }) {
         .Ok(()) => return true
-        .Err(.Full { item }) => item
-        .Err(.Closed { item }) => item
-    }
-    match move rejected {
-        .Run { settings: failed, .. } => wipe_settings(mut failed)
-        _ => {}
+        .Err(.Full { item }) => bg_wipe_job(move item)
+        .Err(.Closed { item }) => bg_wipe_job(move item)
     }
     s.gif_accept(GifCompletion { host: host, request: request, result: .Err("GIF search failed") })
 }
 
-priv fn gif_dispatch_action(mut s: Panel, jobs: std.sync.Sink<GifJob>, move action: sigil_gif.GridAction) -> bool {
+priv fn gif_dispatch_action(mut s: Panel, bg: BgBus, move action: sigil_gif.GridAction) -> bool {
     match move action {
-        .Fetch(request) => gif_dispatch_fetch(mut s, jobs, request)
+        .Fetch(request) => gif_dispatch_fetch(mut s, bg, request)
         .CacheHit => true
         _ => false
     }
@@ -58,12 +53,12 @@ priv fn gif_ready(s: Panel) -> bool {
 
 // Consume More and Retry here, before passing clipboard actions to
 // the disk worker. A request returned by activate is already issued.
-priv fn gif_activate(mut s: Panel, a: sigil_core.launcher.Activation, now_ms: u64, jobs: std.sync.Sink<GifJob>, disk: std.sync.Sink<WorkerRequest>) -> Option<sigil_core.launcher.Effect> {
+priv fn gif_activate(mut s: Panel, a: sigil_core.launcher.Activation, now_ms: u64, bg: BgBus, disk: std.sync.Sink<WorkerRequest>) -> Option<sigil_core.launcher.Effect> {
     if !gif_ready(s) { return .None }
     let action = s.gif_view_action(a, now_ms)
     match move action {
         .Fetch(request) => {
-            let _sent = gif_dispatch_fetch(mut s, jobs, request)
+            let _sent = gif_dispatch_fetch(mut s, bg, request)
             .None
         }
         other => s.gif_perform(move other, disk)
@@ -92,10 +87,10 @@ priv fn gif_sync_debounce_timer(mut s: Panel) {
     s.timers.sync(.Plugin(host), .Gif(.Debounce), due)
 }
 
-priv fn gif_pump(mut s: Panel, jobs: std.sync.Sink<GifJob>, now_ms: u64) -> bool {
+priv fn gif_pump(mut s: Panel, bg: BgBus, now_ms: u64) -> bool {
     if s.plugins.gif.cancel_pending {
         s.plugins.gif.cancel_pending = false
-        let _sent = jobs.try_send(.Cancel)
+        let _ = bg_bump(bg.cancel, .Gif)
     }
     gif_sync_debounce_timer(mut s)
     if !gif_ready(s) {
@@ -113,7 +108,7 @@ priv fn gif_pump(mut s: Panel, jobs: std.sync.Sink<GifJob>, now_ms: u64) -> bool
     }
     if moved && !show_more {
         let action = s.gif_selected(now_ms)
-        if gif_dispatch_action(mut s, jobs, move action) {
+        if gif_dispatch_action(mut s, bg, move action) {
             gif_sync_debounce_timer(mut s)
             return true
         }
@@ -124,54 +119,10 @@ priv fn gif_pump(mut s: Panel, jobs: std.sync.Sink<GifJob>, now_ms: u64) -> bool
     }
     let changed: bool = if due_ok {
         let ticked = s.gif_tick(now_ms)
-        gif_dispatch_action(mut s, jobs, move ticked)
+        gif_dispatch_action(mut s, bg, move ticked)
     } else {
         false
     }
     gif_sync_debounce_timer(mut s)
-    changed
-}
-
-priv fn gif_drain_fetches(mut s: Panel, rx: std.sync.Channel<GifCompletion>) -> bool {
-    let changed = false
-    loop {
-        match move rx.try_recv() {
-            .Ok(done) => {
-                if s.gif_accept(move done) { changed = true }
-            }
-            .Err(_) => break ()
-        }
-    }
-    changed
-}
-
-priv fn gif_drain_downloads(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, rx: std.sync.Channel<GifDownloadDone>, disk: std.sync.Sink<WorkerRequest>) -> bool needs { ui.WindowHost, sigil_host.Clipboard } {
-    let changed = false
-    loop {
-        match move rx.try_recv() {
-            .Ok(done) => {
-                let budget = gif_budget_bytes(s)
-                let effect = s.gif_download_accept(move done, disk, budget)
-                if clipboard_feedback_effect(mut s, mut r, move effect) { changed = true }
-            }
-            .Err(_) => break ()
-        }
-    }
-    changed
-}
-
-priv fn gif_postturn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, request_sink: std.sync.Sink<WorkerRequest>, gif_job_sink: std.sync.Sink<GifJob>, gif_completions: std.sync.Channel<GifCompletion>, gif_download_completions: std.sync.Channel<GifDownloadDone>) -> bool needs { ui.WindowHost, sigil_host.Clipboard } {
-    let changed = false
-    let gif_now_turn: u64 = r.now_ns() / 1000000u64
-    if gif_drain_fetches(mut panel, gif_completions) {
-        changed = true
-    }
-    if gif_pump(mut panel, gif_job_sink, gif_now_turn) {
-        changed = true
-    }
-    if gif_drain_downloads(mut panel, mut r, gif_download_completions, request_sink) {
-        changed = true
-    }
-
     changed
 }

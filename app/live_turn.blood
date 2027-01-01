@@ -202,7 +202,7 @@ priv fn turn_dispatch_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, M
                     } else {
                         dispatch_plugin(mut panel, mut r, move a, payload, now_ms,
                             w.worker.req.sink, w.message.req.sink, sb.jobs.sink, sb.scans.sink,
-                            w.gif.req.sink)
+                            w.bg)
                     }
                 }
                 .Effect(.OpenCommand(cmdref)) => {
@@ -316,42 +316,60 @@ priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut st
         state.saw_focus = false
     }
 
-    // 2. Worker FIFO replies, GitHub completions, preview/favicon uploads, HUD expiry.
+    // 2. Worker FIFO replies, background pool completions, preview/favicon uploads, HUD expiry.
     loop {
         match w.worker.rep.ch.try_recv() {
             .Ok(reply) => {
                 changed = true
                 if dispatch_reply(mut panel, mut r, move reply, mut on_show,
-                    w.worker.req.sink, sb.gate, sb.scans.sink, w.message.req.sink, w.calendar.req.sink, w.gif_download.req.sink) {
+                    w.worker.req.sink, sb.gate, sb.scans.sink, w.message.req.sink, w.calendar.req.sink, w.bg.jobs.sink) {
                     settings_changed = true
                 }
             }
             .Err(_) => break (),
         }
     }
-    if github_drain(mut panel, w.worker.req.sink, w.github.req.sink, w.github.rep.ch, r.now_ns()) { changed = true }
+    github_advance_busy(mut panel, w.worker.req.sink, w.bg, r.now_ns())
+    let preview_done: Vec<PreviewResult> = []
+    let favicon_done: Vec<FaviconReply> = []
+    loop {
+        match w.bg.results.try_recv() {
+            .Ok(.Preview(res)) => preview_done.push(move res)
+            .Ok(.Favicon(rep)) => favicon_done.push(move rep)
+            .Ok(other) => if bg_apply_plugin_done(mut panel, mut r, w.worker.req.sink, move other) { changed = true }
+            .Err(std.sync.TryRecvError.Closed) => {
+                panel.favicons.close_lane()
+                break ()
+            }
+            .Err(_) => break (),
+        }
+    }
     let (vp_w, vp_h): (f32, f32) = match r.window(.Launcher) {
         .Some(info) => (info.w, info.h)
         .None => (PANEL_W, PANEL_H)
     }
     let fav_now_ms: u64 = r.now_ns() / 1000000u64
     let pdemand: Vec<PreviewKey> = panel.preview_demand(vp_h)
+    let fdemand: Vec<str> = panel.favicon_demand(vp_w, vp_h)
     let preview_changed: bool = false
     let _pw: bool = r.with_window(.Launcher, { mut win =>
         panel.previews.drain_releases(mut win)
-        match w.preview.rep.ch.try_recv() {
-            .Ok(res) => if panel.ingest_preview(mut win, move res, vp_h) { preview_changed = true }
-            .Err(_) => {}
+        for res in move preview_done {
+            if panel.ingest_preview(mut win, move res, vp_h) { preview_changed = true }
         }
-        if favicon_beat(mut panel, mut win, w.favicon_jobs.sink, w.favicon_results, vp_w, vp_h, fav_now_ms) {
+        for rep in move favicon_done {
+            if panel.favicons.ingest(mut win, rep, fav_now_ms) { preview_changed = true }
+        }
+        if panel.favicons.pump(fdemand.view_of(), w.bg.jobs.sink, fav_now_ms) > 0u64 {
             preview_changed = true
         }
+        panel.favicons.drain_releases(mut win)
     })
     if preview_changed { changed = true }
     if panel.launcher.visible() {
         match panel.next_preview_job(vp_h, pdemand.view_of()) {
             .Some((pkey, psrc)) => {
-                match w.preview.req.sink.try_send(.Decode { key: preview_key_clone(pkey), src: psrc }) {
+                match w.bg.jobs.sink.try_send(.Preview { key: preview_key_clone(pkey), src: psrc }) {
                     .Ok(()) => {
                         panel.preview_pending = .Some(pkey)
                         changed = true
@@ -469,10 +487,10 @@ priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut st
     if panel.probe_disabled_credential(mut state.last_probed, w.credential.req.sink, session_file) {
         settings_changed = true
     }
-    if gif_postturn(mut panel, mut r, w.worker.req.sink, w.gif.req.sink, w.gif.rep.ch, w.gif_download.rep.ch) { changed = true }
-    if aws_pump(mut panel, w.aws.req.sink) { changed = true }
     let now_ns = r.now_ns()
-    if github_pump(mut panel, w.worker.req.sink, w.github.req.sink, now_ns) { changed = true }
+    if gif_pump(mut panel, w.bg, now_ns / 1000000u64) { changed = true }
+    if aws_pump(mut panel, w.aws.req.sink) { changed = true }
+    if github_pump(mut panel, w.worker.req.sink, w.bg, now_ns) { changed = true }
     if gif_media_turn(mut panel, mut r, mb.rep.ch, mb.req.sink, now_ns) { changed = true }
     sync_model_timers(mut panel)
     let overlay_changed: bool = rem_changed || toast_changed || cel_changed

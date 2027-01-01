@@ -1,0 +1,84 @@
+namespace runtime
+
+// Unit and seeded property tests for the shared background worker pool
+// (BgBus, generic PluginId-keyed BgCancel, and shutdown draining/wiping).
+
+test "bg pool cooperative cancel epochs isolate plugins and cancel_all clears all lanes" {
+    let cancel = std.sync.Shared.new_mutex<BgCancel>(BgCancel {})
+    let g1 = bg_bump(cancel, .Github)
+    let f1 = bg_bump(cancel, .Gif)
+    let a1 = bg_bump(cancel, .Aws)
+    assert !bg_cancelled(cancel, .Github, g1)
+    assert !bg_cancelled(cancel, .Gif, f1)
+    assert !bg_cancelled(cancel, .Aws, a1)
+    assert bg_cancelled(cancel, .Github, f1)
+
+    let g2 = bg_bump(cancel, .Github)
+    assert bg_cancelled(cancel, .Github, g1)
+    assert !bg_cancelled(cancel, .Github, g2)
+    assert !bg_cancelled(cancel, .Gif, f1)
+    assert !bg_cancelled(cancel, .Aws, a1)
+
+    bg_cancel_all(cancel)
+    assert bg_cancelled(cancel, .Github, g2)
+    assert bg_cancelled(cancel, .Gif, f1)
+    assert bg_cancelled(cancel, .Aws, a1)
+
+    // Subsequent bumps get fresh epochs that never collide with pre-cancel epochs.
+    let g3 = bg_bump(cancel, .Github)
+    assert !bg_cancelled(cancel, .Github, g3)
+    assert bg_cancelled(cancel, .Github, g1)
+    assert bg_cancelled(cancel, .Github, g2)
+    std.sync.Shared.release_mutex(move cancel)
+}
+
+test "bg pool shutdown drops queued jobs and releases cleanly" {
+    let bg = open_bg_bus()
+    let host = sched_host()
+    let settings = sigil_gif.Settings {
+        api_key: .Some("synthetic-secret-key")
+        content_filter: .Medium
+        locale: .None
+        cache_max_mb: 200u64
+    }
+    assert bg.jobs.sink.send(.GifFetch {
+        epoch: 1u64
+        host: host
+        request: sigil_gif.GridRequest { generation: 1u64, query: "cats", page: 1u64 }
+        settings: settings
+        customer_id: "cust-1"
+    }).is_ok()
+    assert bg.jobs.sink.send(.Favicon("https://example.test")).is_ok()
+
+    begin_bg_shutdown(bg)
+    assert bg.jobs.ch.try_recv().is_err()
+    assert bg.jobs.sink.send(.Favicon("https://after.test")).is_err()
+    release_bg_bus(move bg)
+}
+
+test "generated bg epoch sequences cancel every superseded epoch without cross-plugin leakage" (seed: u64, mut t: std.Tape) {
+    let cancel = std.sync.Shared.new_mutex<BgCancel>(BgCancel {})
+    let lanes: Vec<PluginId> = [.Github, .Gif, .Aws]
+    let active: Vec<Option<u64>> = [.None, .None, .None]
+    let seen: Vec<Vec<u64>> = [[], [], []]
+
+    for _step in 0..24 {
+        let choice = t.pick(4u64)
+        if choice < 3u64 {
+            let ep = bg_bump(cancel, lanes[choice])
+            active[choice] = .Some(ep)
+            seen[choice].push(ep)
+        } else {
+            bg_cancel_all(cancel)
+            active[0u64] = .None
+            active[1u64] = .None
+            active[2u64] = .None
+        }
+        for i in 0u64..3u64 {
+            for e in seen[i].view_of() {
+                assert bg_cancelled(cancel, lanes[i], e) == (active[i] != .Some(e))
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move cancel)
+}
