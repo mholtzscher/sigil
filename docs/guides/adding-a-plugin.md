@@ -26,19 +26,21 @@ Built-in plugins use compile-time metadata and explicit typed dispatch. Registra
 
 Keep `run_live` in `app/live.blood` as a thin top-level lifecycle coordinator — do not inline channel setup, turn phases, or release boilerplate into `run_live`:
 
-- **Channel & bus lifecycle (`app/live_workers.blood`)**: Group channels and sinks in `LiveWorkers` (or a dedicated `*Bus` struct when the worker has an independent early-shutdown stage). Non-`Shareable` session handles (such as `Option<ConfigFile>`) must be passed to worker forks via one-shot handoff channels (`send_session_handoff`) and drained with `Channel.close_drain` on release.
+- **Channel & bus lifecycle (`app/live_workers.blood`)**: Use the generic `Pipe<T>` / `Duplex<Req, Rep>` helpers inside `LiveWorkers` (or a dedicated `*Bus` struct when a worker has shared gates or multiple reply sinks). Non-`Shareable` session handles (such as `Option<ConfigFile>`) must be passed to worker forks via `SessionHandoff` (`open_session_handoff` / `release_session_handoff`) so unconsumed shares are drained with `Channel.close_drain` on release.
 - **Lexical `scope` / `fork` and teardown order (`app/live.blood`)**: Keep `fork` and `Task.join_ok` lexically inside `run_live`'s `scope` block so task lifetimes stay statically bounded. Preserve the exact shutdown sequence:
-  1. Celebration worker (cap-1 channels: close sink, join, drain replies, release).
+  1. Celebration worker (cap-1 `Duplex`: close sink, join, `drain_and_release_celebration`).
   2. Update workers (`begin_update_shutdown` stops transport and closes sinks, join fetch/restart workers, then `finish_update_quit` installs/retires stages).
   3. Bounded/blocking pre-join closes (`close_pre_join` closes message sinks, script lanes, favicon lanes, desktop sink, and disarms/stops Calendar) **before** joining script, calendar, desktop, message, and favicon workers — preventing bounded-channel deadlocks — followed by `wipe_message_queues`.
-  4. GIF media pool close/join, then release script and media buses.
+  4. GIF media pool close/join, then release `ScriptBus` and the media `Duplex`.
   5. Discard Quicklinks pending state, send `.Stop` and join registry/preview/GitHub/AWS/credential/GIF workers, wiping credential (`wipe_credential_queues`) and queued GIF secrets (`gif_discard_queued`).
   6. `release_live_workers` releases every remaining sink and channel (wiping undelivered clipboard/history replies via `qo_wipe_reply` and releasing any unconsumed `ConfigFile` handoffs), followed post-scope by `release_window_caches`.
-- **Turn orchestration (`app/live_turn.blood`)**: Add per-turn plugin drains, post-turns, or pumps to the matching phase helper (`turn_pump_host`, `turn_drain_replies_and_media`, `turn_dispatch_activation`, `turn_plugin_postturns`, `turn_credentials_and_desktop`, `turn_updates`, `turn_overlays_and_pumps`, `turn_flush_and_invalidate`) rather than expanding the `while cont` loop in `app/live.blood`.
+- **Turn orchestration (`app/live_turn.blood`)**: Add per-turn plugin drains, post-turns, or pumps to the matching numbered phase inside `run_live_turn` (or `turn_dispatch_activation` for activation effects) rather than expanding the loop in `app/live.blood`.
 
 ## Plugin lifecycle and host retirement (`PluginSlot`)
 
-Do not hand-roll raw `pending: u64` counters, ad-hoc FIFO ack guards, or manual `retire_on_panel` + focus boilerplate in new plugins. Use the shared lifecycle primitives in `plugins/dispatch/slot.blood`:
+Do not hand-roll raw `pending: u64` counters, ad-hoc FIFO ack guards, or manual `retire_on_panel` + focus boilerplate in new plugins. Use the shared lifecycle primitives in `plugins/dispatch/slot.blood` and unified manifest toggles in `plugins/dispatch/worker_protocol.blood`:
+
+- **Unified manifest toggles**: Manifest-only enable/disable/restart toggles share `WorkerRequest.SetToggle { plugin: TogglePlugin, enabled, restart }` and `WorkerReply.SetToggleDone { plugin, ready, failed }`, routed through a single `manifest_toggle` arm in `worker.blood` and `finish_slot_ack` in `replies.blood`. Only plugins that pass settings payloads or return custom worker sessions need dedicated `Set*` variants.
 
 - **FIFO registration slot**: Store `pub slot: PluginSlot = PluginSlot {}` on the plugin's `*Instance` struct.
   - Send registration toggles through `slot.send(mut s.expected_replies, sink, req)` so `slot.pending` and `Panel.expected_replies` advance together only on a successful send.

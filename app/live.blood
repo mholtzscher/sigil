@@ -325,58 +325,55 @@ pub fn run_live(update_relaunch: bool, render: (WinId, Panel, mut ui.View<Msg>) 
     scope {
         let w = open_live_workers(session_file)
         let sb = open_script_bus()
-        let ub = open_update_bus()
-        let mb = open_media_bus()
-        let cb = open_celebration_bus()
-        publish_updates(panel, w.request_sink)
+        let mb = duplex_unbounded<GifMediaJob, GifMediaCompletion>()
+        let cb = duplex_bounded<CelebrationJob, CelebrationReply>(1u64, 1u64)
+        publish_updates(panel, w.worker.req.sink)
 
         // All forks remain lexically inside `scope` so their lifetimes
         // are statically bound to this block.
-        let script_scan_worker = fork { provide { std.sys.FsSys } { script_scan_loop(sb.scans, sb.ev_sink_scan, sb.gate_scan) } }
-        let script_exec_worker1 = fork { provide { std.sys.FsSys, std.sys.ProcSys } { script_exec_loop(sb.jobs, sb.ev_sink_exec1, sb.gate_exec1) } }
-        let script_exec_worker2 = fork { provide { std.sys.FsSys, std.sys.ProcSys } { script_exec_loop(sb.jobs, sb.ev_sink_exec2, sb.gate_exec2) } }
+        let script_scan_worker = fork { provide { std.sys.FsSys } { script_scan_loop(sb.scans.ch, sb.ev_sink_scan, sb.gate_scan) } }
+        let script_exec_worker1 = fork { provide { std.sys.FsSys, std.sys.ProcSys } { script_exec_loop(sb.jobs.ch, sb.ev_sink_exec1, sb.gate_exec1) } }
+        let script_exec_worker2 = fork { provide { std.sys.FsSys, std.sys.ProcSys } { script_exec_loop(sb.jobs.ch, sb.ev_sink_exec2, sb.gate_exec2) } }
         let worker = fork { provide { sigil_host.Capture.Live, sigil_host.ExplicitText.Live, ProcessAccess.Live, sigil_clipboard.SqliteSys } {
-            let initial: Option<sigil_store.ConfigFile> = try { w.quicklinks_handoff.recv()? } catch { std.sync.ChannelClosed {} => .None }
-            registry_loop(w.requests, w.reply_sink, apps_enabled, move initial)
+            let initial: Option<sigil_store.ConfigFile> = try { w.quicklinks_handoff.ch.recv()? } catch { std.sync.ChannelClosed {} => .None }
+            registry_loop(w.worker.req.ch, w.worker.rep.sink, apps_enabled, move initial)
         } }
-        let preview_worker = fork { preview_decode_loop(w.preview_jobs, w.preview_result_sink) }
-        let favicon_worker1 = fork { favicon_worker_loop(w.favicon_jobs, w.favicon_reply_sink1) }
-        let favicon_worker2 = fork { favicon_worker_loop(w.favicon_jobs, w.favicon_reply_sink2) }
-        let github_worker = fork { sigil_github.fetch_loop(w.github_jobs, w.github_completion_sink) }
-        let aws_worker = fork { aws_fetch_loop(w.aws_jobs, w.aws_completion_sink) }
-        let update_fetch_worker = fork { update_fetch_loop(ub.checks, ub.event_sink_fetch) }
-        let update_restart_worker = fork { update_restart_loop(ub.restarts, ub.event_sink_restart) }
-        let media_worker = fork { gif_media_pool(mb.jobs, mb.out) }
-        let gif_worker = fork { gif_fetch_loop(w.gif_jobs, w.gif_completion_sink) }
-        let gif_download_worker = fork { gif_download_loop(w.gif_downloads, w.gif_download_completion_sink) }
+        let preview_worker = fork { preview_decode_loop(w.preview.req.ch, w.preview.rep.sink) }
+        let favicon_worker1 = fork { favicon_worker_loop(w.favicon_jobs.ch, w.favicon_reply_sink1) }
+        let favicon_worker2 = fork { favicon_worker_loop(w.favicon_jobs.ch, w.favicon_reply_sink2) }
+        let github_worker = fork { sigil_github.fetch_loop(w.github.req.ch, w.github.rep.sink) }
+        let aws_worker = fork { aws_fetch_loop(w.aws.req.ch, w.aws.rep.sink) }
+        let update_fetch_worker = fork { update_fetch_loop(w.updates.checks.ch, w.updates.event_sink_fetch) }
+        let update_restart_worker = fork { update_restart_loop(w.updates.restarts.ch, w.updates.event_sink_restart) }
+        let media_worker = fork { gif_media_pool(mb.req.ch, mb.rep.sink) }
+        let gif_worker = fork { gif_fetch_loop(w.gif.req.ch, w.gif.rep.sink) }
+        let gif_download_worker = fork { gif_download_loop(w.gif_download.req.ch, w.gif_download.rep.sink) }
         let credential_worker = fork { provide { sigil_message.Age } {
-            let initial: Option<sigil_store.ConfigFile> = try { w.credential_handoff.recv()? } catch { std.sync.ChannelClosed {} => .None }
+            let initial: Option<sigil_store.ConfigFile> = try { w.credential_handoff.ch.recv()? } catch { std.sync.ChannelClosed {} => .None }
             match move initial {
                 .Some(shared) => {
-                    credential_loop(w.credential_jobs, w.credential_reply_sink, shared)
+                    credential_loop(w.credential.req.ch, w.credential.rep.sink, shared)
                     release_session_config(.Some(shared))
                 }
                 .None => {}
             }
         } }
-        let message_worker = fork { provide { sigil_message.Age, StoredPassphrase.Keychain } { message_loop(w.message_jobs, w.message_reply_sink) } }
-        let calendar_worker = fork { provide { sigil_host.Calendar.Live } { calendar_loop(w.calendar_jobs, w.calendar_reply_sink) } }
-        let celebration_worker = fork { provide { sigil_host.CelebrationNative, std.sys.FsSys } { celebration_loop(cb.jobs, cb.reply_sink) } }
+        let message_worker = fork { provide { sigil_message.Age, StoredPassphrase.Keychain } { message_loop(w.message.req.ch, w.message.rep.sink) } }
+        let calendar_worker = fork { provide { sigil_host.Calendar.Live } { calendar_loop(w.calendar.req.ch, w.calendar.rep.sink) } }
+        let celebration_worker = fork { provide { sigil_host.CelebrationNative, std.sys.FsSys } { celebration_loop(cb.req.ch, cb.rep.sink) } }
         let desktop_worker = fork {
             if std.os.linux() {
-                desktop_loop(w.desktop_jobs, w.desktop_reply_sink)
+                desktop_loop(w.desktop.req.ch, w.desktop.rep.sink)
             } else {}
         }
 
         let login: LoginState = login_state()
         if login.supported() {
-            let _sent0: std.Result<(), std.sync.SendError<WorkerRequest>> = w.request_sink.send(.SetLogin { state: login })
+            let _sent0: std.Result<(), std.sync.SendError<WorkerRequest>> = w.worker.req.sink.send(.SetLogin { state: login })
         }
-        // Retain disabled credential accounts before queuing startup reads,
-        // then start all plugins and clear any immediately retired script gate.
         panel.downgrade_disabled_credentials(config)
-        let _cred_queued_boot: u64 = panel.queue_live_credential_reads(w.credential_job_sink, config, session_file)
-        start_plugins(mut panel, mut r, w.request_sink, config)
+        let _cred_queued_boot: u64 = panel.queue_live_credential_reads(w.credential.req.sink, config, session_file)
+        start_plugins(mut panel, mut r, w.worker.req.sink, config)
         let _scr_gate_boot: bool = script_clear_retired_gate(mut panel, sb.gate)
 
         let state = TurnState {
@@ -389,30 +386,21 @@ pub fn run_live(update_relaunch: bool, render: (WinId, Panel, mut ui.View<Msg>) 
         let cont: bool = true
         r.wake_now()
         while cont {
-            let (flags, snap) = turn_pump_host(mut panel, mut r, mut state, w, render)
-            turn_drain_replies_and_media(mut panel, mut r, mut state, mut flags, w, sb)
-            turn_dispatch_activation(mut panel, mut r, mut state, mut flags, w, sb, ub)
-            turn_plugin_postturns(mut panel, mut r, mut flags, w, sb)
-            turn_credentials_and_desktop(mut panel, mut r, mut state, mut flags, w, sb, session_file)
-            turn_updates(mut panel, r, mut flags, w, ub)
-            let overlay_changed = turn_overlays_and_pumps(mut panel, mut r, mut state, mut flags, snap, w, cb, mb, session_file)
-            turn_flush_and_invalidate(mut panel, mut r, mut state, mut flags, w, overlay_changed)
-            cont = flags.cont
+            cont = run_live_turn(mut panel, mut r, mut state, w, sb, cb, mb, session_file, render)
         }
 
         // Shutdown order is load-bearing to avoid bounded-channel deadlocks,
         // ensure staged updates install/retire cleanly, and wipe all secrets:
         // 1. Celebration renderer (cap-1 channels).
-        std.sync.Sink.close(cb.job_sink)
+        std.sync.Sink.close(cb.req.sink)
         std.tasks.Task.join_ok(move celebration_worker)
         drain_and_release_celebration(move cb)
         // 2. Updates: stop transport, close sinks, join, install-on-quit, retire stages.
-        begin_update_shutdown(ub)
+        begin_update_shutdown(w.updates)
         let owned_stages: Vec<OwnedStage> = std.tasks.Task.join_ok(move update_fetch_worker)
         std.tasks.Task.join_ok(move update_restart_worker)
         finish_update_quit(mut panel.updates, move owned_stages)
-        // 3. Pre-join closes for bounded/blocking workers (message, scripts, favicon,
-        //    desktop, calendar), then join in safe order and wipe message queues.
+        // 3. Pre-join closes for bounded/blocking workers, then join and wipe messages.
         close_pre_join(w, mut panel, sb)
         std.tasks.Task.join_ok(move script_scan_worker)
         std.tasks.Task.join_ok(move script_exec_worker1)
@@ -424,32 +412,32 @@ pub fn run_live(update_relaunch: bool, render: (WinId, Panel, mut ui.View<Msg>) 
         std.tasks.Task.join_ok(move favicon_worker2)
         wipe_message_queues(w)
         // 4. GIF media pool, then release script & media buses.
-        mb.jobs.close()
+        mb.req.ch.close()
         std.tasks.Task.join_ok(move media_worker)
         release_script_bus(move sb)
-        release_media_bus(move mb)
-        // 5. Discard quicklinks pending payload, then stop & join remaining workers
+        duplex_release(move mb)
+        // 5. Discard quicklinks pending payload, stop & join remaining workers,
         //    and wipe credential and GIF secret queues.
         discard_quicklink_pending(mut panel.plugins.quicklinks.action)
-        let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = w.request_sink.send(.Stop)
+        let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = w.worker.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move worker)
-        let _pstop: std.Result<(), std.sync.SendError<PreviewJob>> = w.preview_job_sink.send(.Stop)
+        let _pstop: std.Result<(), std.sync.SendError<PreviewJob>> = w.preview.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move preview_worker)
-        let _gstop: std.Result<(), std.sync.SendError<sigil_github.GitHubJob>> = w.github_job_sink.send(.Stop)
+        let _gstop: std.Result<(), std.sync.SendError<sigil_github.GitHubJob>> = w.github.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move github_worker)
-        let _astop: std.Result<(), std.sync.SendError<AwsJob>> = w.aws_job_sink.send(.Stop)
+        let _astop: std.Result<(), std.sync.SendError<AwsJob>> = w.aws.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move aws_worker)
-        let _cstop: std.Result<(), std.sync.SendError<CredentialJob>> = w.credential_job_sink.send(.Stop)
+        let _cstop: std.Result<(), std.sync.SendError<CredentialJob>> = w.credential.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move credential_worker)
         wipe_credential_queues(w, mut panel)
-        let _gifstop: std.Result<(), std.sync.SendError<GifJob>> = w.gif_job_sink.send(.Stop)
+        let _gifstop: std.Result<(), std.sync.SendError<GifJob>> = w.gif.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move gif_worker)
-        gif_discard_queued(w.gif_jobs)
-        let _gifdstop: std.Result<(), std.sync.SendError<GifDownloadJob>> = w.gif_download_sink.send(.Stop)
+        gif_discard_queued(w.gif.req.ch)
+        let _gifdstop: std.Result<(), std.sync.SendError<GifDownloadJob>> = w.gif_download.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move gif_download_worker)
         // 6. Release all remaining channels/sinks (wiping any undelivered replies
         //    and releasing any unconsumed ConfigFile handoff shares).
-        release_live_workers(move w, move ub)
+        release_live_workers(move w)
     }
     release_window_caches(mut panel, mut r)
     0u8

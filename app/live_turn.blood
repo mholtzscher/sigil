@@ -1,7 +1,7 @@
 namespace runtime
 
-// Live loop boot helpers and single-turn orchestration phases extracted
-// from app/live.blood so run_live stays a concise top-level lifecycle loop.
+// Live loop boot helpers and single-turn orchestration extracted from
+// app/live.blood so run_live stays a concise top-level lifecycle loop.
 
 priv struct TurnState {
     pub saw_focus: bool = false
@@ -15,23 +15,6 @@ priv struct TurnState {
     pub preview_installed: bool = false
     pub startup_warn: bool = false
     pub update_relaunch: bool = false
-}
-
-@derive(Copy, Eq)
-priv struct TurnSnapshot {
-    pub theme: ThemeId
-    pub lead: Option<u64>
-    pub visible: bool
-    pub streamer: bool
-    pub calendar_desired: bool
-}
-
-@derive(Copy, Eq)
-priv struct TurnFlags {
-    pub cont: bool = true
-    pub changed: bool = false
-    pub settings_changed: bool = false
-    pub on_show: bool = false
 }
 
 // Open the floating launcher panel window, hide the Dock icon, and return
@@ -92,10 +75,8 @@ priv fn boot_panel_config(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, ho
     panel.theme = config.appearance.theme
     panel.icon_set = config.appearance.icon_set
     panel.set_streamer(read_streamer())
-    // Boot intent only: a valid enabled calendar queues its
-    // toggle on the first turn; a malformed boot config or an
-    // invalid calendar section stays disarmed, and no opt-in
-    // fact exists at boot, so nothing ever prompts here.
+    // Boot intent only: a valid enabled calendar queues its toggle on the
+    // first turn; a malformed boot config or invalid section stays disarmed.
     calendar_desire(mut panel, config.errors.is_empty() && config.enabled("calendar") && config.section_errors.lookup("calendar").is_none(), config.calendar_reminder_seconds)
     match asset_root() {
         .Some(root) => {
@@ -124,232 +105,32 @@ priv fn release_window_caches(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>
     })
 }
 
-// Phase 1: pump host events, sync preview hold / reduced motion / browse /
-// cold-open / Settings symbols, handle fresh show or refocus, paste ticks,
-// and blur guard.
-priv fn turn_pump_host(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, w: LiveWorkers, render: (WinId, Panel, mut ui.View<Msg>) -> ()) -> (TurnFlags, TurnSnapshot) needs { ui.WindowHost, PortalHost, BrowseHost, sigil_host.Desktop, sigil_host.Clipboard, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
-    // A missing key panel must cancel an existing reveal, not
-    // look like a quiet batch of events with Option still held.
-    let preview_before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = if !std.os.linux() && state.preview_installed && preview_eligible_now(panel) &&
-        sigil_host.Desktop.preview_begin(true, state.preview_area.x.to_f64(), state.preview_area.y.to_f64(), state.preview_area.w.to_f64(), state.preview_area.h.to_f64()) {
-        .Some(preview_identity(panel))
-    } else {
-        .None
-    }
-    let snap = TurnSnapshot {
-        theme: panel.theme
-        lead: panel.plugins.calendar.lead
-        visible: panel.launcher.visible()
-        streamer: panel.streamer
-        calendar_desired: panel.plugins.calendar.desired
-    }
-    let (turn_cont, ps_changed) = pump_turn(mut r, mut panel, render)
-    panel.plugins.calendar.now = wall_secs().to_i64()
-    let flags = TurnFlags { cont: turn_cont, changed: ps_changed }
-    if panel.launcher.visible() || panel.celebration.active.is_some() {
-        let rm: bool = sigil_host.Desktop.reduce_motion()
-        if rm != panel.reduced_motion {
-            panel.reduced_motion = rm
-            flags.changed = true
-        }
-    }
-    if std.os.linux() {
-        if panel.poll_browse() {
-            flags.settings_changed = true
-        }
-    } else if live_browse_pending(mut panel) {
-        flags.settings_changed = true
-    }
-    // Linux: never finish with an unavailable status here -- a
-    // quiet Poll turn must preserve a PreviewInput hold; handle
-    // cancels it on Blur, hide, selection and other input.
-    if !std.os.linux() {
-        let preview_status: u32 = if preview_before.is_some() { sigil_host.Desktop.preview_end() } else { 2u32 }
-        if finish_preview_turn(mut panel, preview_before, preview_status) {
-            flags.changed = true
-        }
-    }
-    // Manual cold launch opens once, after the first host
-    // turn (DidFinishLaunching has fired by then); the
-    // update-relaunch arg stays quiet.
-    if state.cold_open {
-        state.cold_open = false
-        if !state.update_relaunch && sigil_host.Desktop.manual_launch() {
-            flags.changed = r.send(mut panel, .Launcher, .Open, live_on)
-            if state.startup_warn && panel.launcher.visible() {
-                feedback(mut panel, "Global shortcut unavailable", false, std.perf.now_ns())
-                flags.changed = true
-            }
-        }
-    }
-    if !state.settings_symbols_loaded && panel.preferences is .Some(_) && r.is_open(.Settings) {
-        if load_settings_symbols(mut panel, mut r) {
-            state.settings_symbols_loaded = true
-            flags.settings_changed = true
-        }
-    }
-    if panel.preferences is .None {
-        state.settings_symbols_loaded = false
-    }
-    // Capture the show before clearing place_pending: the pending
-    // search consumed below is this show's PanelShown search.
-    flags.on_show = panel.place_pending
-    if flags.on_show {
-        panel.place_pending = false
-        panel.clipboard_capture_target()
-        if !place_panel(mut r) {
-            std.sys.Stdio.eprintln("sigil: could not place panel")
-        }
-        state.saw_focus = false
-        // One real PanelShown through the worker FIFO per
-        // fresh show (never on refocus): the dispatch ack
-        // rechecks access for the exact recipient before
-        // any cached snapshot is presented by the search
-        // reply behind it in the same FIFO.
-        match w.request_sink.send(.PanelShown) {
-            .Ok(()) => {
-                panel.expected_replies += 1u64
-            }
-            .Err(_) => {}
-        }
-        flags.changed = true
-    }
-    // Visible reopen refocuses and replaces only: no fresh-show
-    // placement turn, no PanelShown rescan.
-    if panel.refocus_pending {
-        panel.refocus_pending = false
-        panel.clipboard_capture_target()
-        if !place_panel(mut r) {
-            std.sys.Stdio.eprintln("sigil: could not place panel")
-        }
-        let _shown: bool = r.with_window(.Launcher, { mut win => win.set_visible(true) })
-        flags.changed = true
-    }
-    let _paste_posted: bool = panel.clipboard_paste_fire(r.now_ns())
-    // Blur guard. panel_has_key_focus reads true while the window
-    // is physically hidden, so never arm or judge it on the
-    // placement turn; afterwards, losing focus hides.
-    if !flags.on_show && panel.launcher.visible() {
-        let focused: bool = false
-        let probed: bool = r.with_window(.Launcher, { mut win =>
-            focused = win.panel_has_key_focus()
-        })
-        if probed {
-            if focused {
-                state.saw_focus = true
-            } else if state.saw_focus {
-                handle(mut panel, .Blur)
-                state.saw_focus = false
-                flags.changed = true
-            }
-        }
-    }
-    if !panel.launcher.visible() {
-        state.saw_focus = false
-    }
-    (flags, snap)
-}
-
-// Phase 2: drain FIFO worker replies, desktop & GitHub completions,
-// preview/favicon uploads, and HUD expiry.
-priv fn turn_drain_replies_and_media(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, mut flags: TurnFlags, w: LiveWorkers, sb: ScriptBus) needs { ui.WindowHost, sigil_host.Calendar, sigil_host.Clipboard, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
-    let draining: bool = true
-    while draining {
-        match w.replies.try_recv() {
-            .Ok(reply) => {
-                flags.changed = true
-                if dispatch_reply(mut panel, mut r, move reply, mut state.desktop_apps_host, mut flags.on_show,
-                    w.request_sink, sb.gate, sb.scan_sink, w.message_job_sink, w.calendar_job_sink, w.gif_download_sink) {
-                    flags.settings_changed = true
-                }
-            }
-            .Err(_) => {
-                draining = false
-            }
-        }
-    }
-    if desktop_drain(mut panel, state.desktop_apps_host, w.desktop_replies) { flags.changed = true }
-    if github_drain(mut panel, w.request_sink, w.github_job_sink, w.github_completions, r.now_ns()) { flags.changed = true }
-    // At most one preview decode in flight, off this thread.
-    // Ingest uploads only a completion that still matches the
-    // pending key and current demand at the actual launcher
-    // height; anything else is discarded without waking.
-    let (vp_w, vp_h): (f32, f32) = match r.window(.Launcher) {
-        .Some(info) => (info.w, info.h)
-        .None => (PANEL_W, PANEL_H)
-    }
-    let fav_now_ms: u64 = r.now_ns() / 1000000u64
-    let pdemand: Vec<PreviewKey> = panel.preview_demand(vp_h)
-    let preview_changed: bool = false
-    let _pw: bool = r.with_window(.Launcher, { mut win =>
-        panel.previews.drain_releases(mut win)
-        match w.preview_results.try_recv() {
-            .Ok(res) => {
-                if panel.ingest_preview(mut win, move res, vp_h) {
-                    preview_changed = true
-                }
-            }
-            .Err(_) => {}
-        }
-        if favicon_beat(mut panel, mut win, w.favicon_job_sink, w.favicon_results, vp_w, vp_h, fav_now_ms) {
-            preview_changed = true
-        }
-    })
-    if preview_changed {
-        flags.changed = true
-    }
-    if panel.launcher.visible() {
-        match panel.next_preview_job(vp_h, pdemand.view_of()) {
-            .Some((pkey, psrc)) => {
-                match w.preview_job_sink.try_send(.Decode { key: preview_key_clone(pkey), src: psrc }) {
-                    .Ok(()) => {
-                        panel.preview_pending = .Some(pkey)
-                        flags.changed = true
-                    }
-                    .Err(_) => {}
-                }
-            }
-            .None => {}
-        }
-    }
-    if expire_hud(mut panel, std.perf.now_ns()) {
-        flags.changed = true
-        if !panel.launcher.visible() {
-            hide_host(mut r)
-        }
-    }
-}
-
-// Phase 3: consume and execute one pending activation (authorization,
-// frecency recording, celebration/provider roots, and built-in/plugin effects).
-priv fn turn_dispatch_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, mut flags: TurnFlags, w: LiveWorkers, sb: ScriptBus, ub: UpdateBus) needs { ui.WindowHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+// Consume and execute one pending activation (authorization, frecency
+// recording, celebration/provider roots, and built-in/plugin effects).
+priv fn turn_dispatch_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, w: LiveWorkers, sb: ScriptBus, mut cont: bool, mut changed: bool, mut settings_changed: bool) needs { ui.WindowHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let act = panel.take_activation()
     match move act {
         // An authorized row can be retired while it waits for dispatch.
         // Check once before either recording or executing any effect.
         .Some(a) if !plugin_dispatch_ok(panel, a) => {}
         .Some(a) => {
-            flags.changed = true
+            changed = true
             match record_activation(a, panel.streamer) {
                 .Some(rec) => {
-                    let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = w.request_sink.send(move rec)
+                    let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = w.worker.req.sink.send(move rec)
                 }
                 .None => {}
             }
             let quit_now: bool = false
-            // All routes share the same captured run.
             let chosen: sigil_core.launcher.Run = a.run()
             let now_ms: u64 = r.now_ns() / 1000000u64
-            // Celebration root route, after the authorized
-            // take and recording above: never a provider
-            // and never the Settings queue below.
             let celebration_open: bool = match chosen {
                 .Effect(.OpenCommand(cmdref)) => celebration_root(mut panel, a, sigil_core.launcher.CommandRef { plugin: cmdref.plugin.clone(), command: cmdref.command.clone() }),
                 _ => false
             }
             if celebration_open {
                 hide_host(mut r)
-                flags.changed = true
+                changed = true
             }
             let provider_open = !celebration_open && open_plugin_root(mut panel, a, chosen, now_ms)
             if provider_open {
@@ -380,12 +161,8 @@ priv fn turn_dispatch_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, M
                     }
                     open_url_activation(mut panel, mut r, url)
                 }
-                .Effect(.Hud(title)) => {
-                    feedback(mut panel, title, false, std.perf.now_ns())
-                }
-                .Effect(.SensitiveHud { text, masked }) => {
-                    hud_sensitive(mut panel, text, masked, std.perf.now_ns())
-                }
+                .Effect(.Hud(title)) => feedback(mut panel, title, false, std.perf.now_ns())
+                .Effect(.SensitiveHud { text, masked }) => hud_sensitive(mut panel, text, masked, std.perf.now_ns())
                 .Effect(.Pop) => {
                     let (popped, refresh) = pop_originating(mut panel, a.frame)
                     if popped {
@@ -395,25 +172,19 @@ priv fn turn_dispatch_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, M
                         let _foc: bool = r.send(mut panel, .Launcher, .Poll, focus_only)
                     }
                 }
-                .Effect(.Close) => {
-                    close_activation(mut panel, mut r)
-                }
-                .Effect(.Copy(clip)) => {
-                    clipboard_copy_effect(mut r, mut panel, move clip)
-                }
-                .Effect(.Paste(clip)) => {
-                    clipboard_paste_effect(mut r, mut panel, move clip)
-                }
+                .Effect(.Close) => close_activation(mut panel, mut r)
+                .Effect(.Copy(clip)) => clipboard_copy_effect(mut r, mut panel, move clip)
+                .Effect(.Paste(clip)) => clipboard_paste_effect(mut r, mut panel, move clip)
                 .Effect(.ToggleStreamerMode) => {
                     let next: bool = !panel.streamer
                     if !persist_streamer(next) {
                         let msg: str = if next { "Streamer mode on (not saved)" } else { "Streamer mode off (not saved)" }
                         feedback(mut panel, msg, false, std.perf.now_ns())
                     }
-                    apply_streamer(mut panel, w.request_sink, next)
+                    apply_streamer(mut panel, w.worker.req.sink, next)
                     sync_open_prefs(mut panel, state.login)
                     if panel.preferences is .Some(_) {
-                        flags.settings_changed = true
+                        settings_changed = true
                     }
                 }
                 .Plugin(payload) => {
@@ -421,28 +192,28 @@ priv fn turn_dispatch_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, M
                         if payload == "\0sigil/quit" {
                             quit_now = true
                         } else if payload == UPDATE_CHECK_PAYLOAD {
-                            flags.changed = true
+                            changed = true
                             let update_actions: Vec<UpdateAction> = panel.updates.request_manual()
-                            if apply_update_actions(mut panel, move update_actions, w.request_sink, ub.check_sink, ub.restart_sink, std.perf.now_ns()) {
+                            if apply_update_actions(mut panel, move update_actions, w.worker.req.sink, w.updates.checks.sink, w.updates.restarts.sink, std.perf.now_ns()) {
                                 quit_now = true
                             }
                         } else if payload == UPDATE_RESTART_PAYLOAD {
-                            flags.changed = true
+                            changed = true
                             let update_actions: Vec<UpdateAction> = panel.updates.restart()
-                            if apply_update_actions(mut panel, move update_actions, w.request_sink, ub.check_sink, ub.restart_sink, std.perf.now_ns()) {
+                            if apply_update_actions(mut panel, move update_actions, w.worker.req.sink, w.updates.checks.sink, w.updates.restarts.sink, std.perf.now_ns()) {
                                 quit_now = true
                             }
                         } else {
-                            state.login = apply_login_toggle(mut panel, w.request_sink, state.login)
+                            state.login = apply_login_toggle(mut panel, w.worker.req.sink, state.login)
                             sync_open_prefs(mut panel, state.login)
                             if panel.preferences is .Some(_) {
-                                flags.settings_changed = true
+                                settings_changed = true
                             }
                         }
                     } else {
                         dispatch_plugin(mut panel, mut r, move a, payload, now_ms, provider_open,
-                            w.request_sink, w.message_job_sink, sb.job_sink, sb.scan_sink,
-                            w.gif_job_sink, state.desktop_apps_host, w.desktop_job_sink)
+                            w.worker.req.sink, w.message.req.sink, sb.jobs.sink, sb.scans.sink,
+                            w.gif.req.sink, state.desktop_apps_host, w.desktop.req.sink)
                     }
                 }
                 .Effect(.OpenCommand(cmdref)) => {
@@ -453,224 +224,298 @@ priv fn turn_dispatch_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, M
                 _ => {}
             }
             if quit_now {
-                flags.cont = false
+                cont = false
             }
         }
         .None => {}
     }
 }
 
-// Phase 4: per-turn plugin post-turns (clipboard capture/history,
-// quicklinks submit, processes scans/rechecks, scripts lanes/confirm, devtools).
-priv fn turn_plugin_postturns(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut flags: TurnFlags, w: LiveWorkers, sb: ScriptBus) needs { ui.WindowHost, sigil_host.Clipboard, sigil_host.Capture, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
-    let captured: bool = panel.capture_sample_due(w.request_sink, r.now_ns())
-    if history_postturn(mut panel, w.request_sink, panel.plugins.clipboard.host, captured) {
-        flags.changed = true
+// Execute one live UI turn in fixed phase order:
+// 1. Host events, preview hold, browse, cold-open, placement/refocus, paste, blur.
+// 2. Worker FIFO replies, desktop/GitHub completions, preview/favicon uploads, HUD expiry.
+// 3. Authorized activation dispatch.
+// 4. Plugin post-turns (clipboard, quicklinks, processes, scripts, devtools).
+// 5. Credential editor, desktop requests, and retired script-gate clear.
+// 6. Update event drain and due check.
+// 7. Overlays (Calendar/Reminder/Toast/Celebration), credential flushes, pumps, timer sync.
+// 8. Pending root search dispatch, window invalidation/wake, and focus sync.
+priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, w: LiveWorkers, sb: ScriptBus, cb: Duplex<CelebrationJob, CelebrationReply>, mb: Duplex<GifMediaJob, GifMediaCompletion>, session_file: Option<sigil_store.ConfigFile>, render: (WinId, Panel, mut ui.View<Msg>) -> ()) -> bool needs { ui.WindowHost, ui.WaylandHost, BindingHost, PortalHost, BrowseHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, sigil_host.X11Hud, sigil_host.ShortcutPortal, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    // 1. Host events, preview hold, browse, cold-open, placement/refocus, paste, blur.
+    let preview_before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = if !std.os.linux() && state.preview_installed && preview_eligible_now(panel) &&
+        sigil_host.Desktop.preview_begin(true, state.preview_area.x.to_f64(), state.preview_area.y.to_f64(), state.preview_area.w.to_f64(), state.preview_area.h.to_f64()) {
+        .Some(preview_identity(panel))
+    } else {
+        .None
     }
-    if quicklink_postturn(mut panel, mut r, w.request_sink) {
-        flags.changed = true
-    }
-    if process_postturn(mut panel, mut r, w.request_sink) {
-        flags.changed = true
-    }
-    if script_turn_due(mut panel, mut r, sb.job_sink) {
-        flags.changed = true
-    }
-    if script_turn_events(mut panel, mut r, sb.gate, w.request_sink, sb.events) {
-        flags.changed = true
-    }
-    if script_turn_confirm(mut panel, mut r, w.request_sink, sb.job_sink, sb.scan_sink) {
-        flags.changed = true
-    }
-    if devtools_postturn(mut panel, mut r, w.request_sink, w.message_job_sink, w.message_jobs, w.message_replies) {
-        flags.changed = true
-    }
-}
+    let snap_theme = panel.theme
+    let snap_lead = panel.plugins.calendar.lead
+    let snap_visible = panel.launcher.visible()
+    let snap_streamer = panel.streamer
+    let snap_calendar_desired = panel.plugins.calendar.desired
 
-// Phase 5: credential editor dispatch/replies (with session-gated config
-// reload), desktop request drain, and synchronous script retired-gate clear.
-priv fn turn_credentials_and_desktop(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, mut flags: TurnFlags, w: LiveWorkers, sb: ScriptBus, session_file: Option<sigil_store.ConfigFile>) needs { ui.WindowHost, BindingHost, PortalHost, sigil_host.Desktop, sigil_host.Clipboard, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let (cont, changed) = pump_turn(mut r, mut panel, render)
+    panel.plugins.calendar.now = wall_secs().to_i64()
+    let settings_changed: bool = false
+    if panel.launcher.visible() || panel.celebration.active.is_some() {
+        let rm: bool = sigil_host.Desktop.reduce_motion()
+        if rm != panel.reduced_motion {
+            panel.reduced_motion = rm
+            changed = true
+        }
+    }
+    if std.os.linux() {
+        if panel.poll_browse() { settings_changed = true }
+    } else if live_browse_pending(mut panel) {
+        settings_changed = true
+    }
+    if !std.os.linux() {
+        let preview_status: u32 = if preview_before.is_some() { sigil_host.Desktop.preview_end() } else { 2u32 }
+        if finish_preview_turn(mut panel, preview_before, preview_status) {
+            changed = true
+        }
+    }
+    if state.cold_open {
+        state.cold_open = false
+        if !state.update_relaunch && sigil_host.Desktop.manual_launch() {
+            changed = r.send(mut panel, .Launcher, .Open, live_on)
+            if state.startup_warn && panel.launcher.visible() {
+                feedback(mut panel, "Global shortcut unavailable", false, std.perf.now_ns())
+                changed = true
+            }
+        }
+    }
+    if !state.settings_symbols_loaded && panel.preferences is .Some(_) && r.is_open(.Settings) {
+        if load_settings_symbols(mut panel, mut r) {
+            state.settings_symbols_loaded = true
+            settings_changed = true
+        }
+    }
+    if panel.preferences is .None {
+        state.settings_symbols_loaded = false
+    }
+    let on_show: bool = panel.place_pending
+    if on_show {
+        panel.place_pending = false
+        panel.clipboard_capture_target()
+        if !place_panel(mut r) {
+            std.sys.Stdio.eprintln("sigil: could not place panel")
+        }
+        state.saw_focus = false
+        match w.worker.req.sink.send(.PanelShown) {
+            .Ok(()) => panel.expected_replies += 1u64
+            .Err(_) => {}
+        }
+        changed = true
+    }
+    if panel.refocus_pending {
+        panel.refocus_pending = false
+        panel.clipboard_capture_target()
+        if !place_panel(mut r) {
+            std.sys.Stdio.eprintln("sigil: could not place panel")
+        }
+        let _shown: bool = r.with_window(.Launcher, { mut win => win.set_visible(true) })
+        changed = true
+    }
+    let _paste_posted: bool = panel.clipboard_paste_fire(r.now_ns())
+    if !on_show && panel.launcher.visible() {
+        let focused: bool = false
+        let probed: bool = r.with_window(.Launcher, { mut win => focused = win.panel_has_key_focus() })
+        if probed {
+            if focused {
+                state.saw_focus = true
+            } else if state.saw_focus {
+                handle(mut panel, .Blur)
+                state.saw_focus = false
+                changed = true
+            }
+        }
+    }
+    if !panel.launcher.visible() {
+        state.saw_focus = false
+    }
+
+    // 2. Worker FIFO replies, desktop/GitHub completions, preview/favicon uploads, HUD expiry.
+    loop {
+        match w.worker.rep.ch.try_recv() {
+            .Ok(reply) => {
+                changed = true
+                if dispatch_reply(mut panel, mut r, move reply, mut state.desktop_apps_host, mut on_show,
+                    w.worker.req.sink, sb.gate, sb.scans.sink, w.message.req.sink, w.calendar.req.sink, w.gif_download.req.sink) {
+                    settings_changed = true
+                }
+            }
+            .Err(_) => break (),
+        }
+    }
+    if desktop_drain(mut panel, state.desktop_apps_host, w.desktop.rep.ch) { changed = true }
+    if github_drain(mut panel, w.worker.req.sink, w.github.req.sink, w.github.rep.ch, r.now_ns()) { changed = true }
+    let (vp_w, vp_h): (f32, f32) = match r.window(.Launcher) {
+        .Some(info) => (info.w, info.h)
+        .None => (PANEL_W, PANEL_H)
+    }
+    let fav_now_ms: u64 = r.now_ns() / 1000000u64
+    let pdemand: Vec<PreviewKey> = panel.preview_demand(vp_h)
+    let preview_changed: bool = false
+    let _pw: bool = r.with_window(.Launcher, { mut win =>
+        panel.previews.drain_releases(mut win)
+        match w.preview.rep.ch.try_recv() {
+            .Ok(res) => if panel.ingest_preview(mut win, move res, vp_h) { preview_changed = true }
+            .Err(_) => {}
+        }
+        if favicon_beat(mut panel, mut win, w.favicon_jobs.sink, w.favicon_results, vp_w, vp_h, fav_now_ms) {
+            preview_changed = true
+        }
+    })
+    if preview_changed { changed = true }
+    if panel.launcher.visible() {
+        match panel.next_preview_job(vp_h, pdemand.view_of()) {
+            .Some((pkey, psrc)) => {
+                match w.preview.req.sink.try_send(.Decode { key: preview_key_clone(pkey), src: psrc }) {
+                    .Ok(()) => {
+                        panel.preview_pending = .Some(pkey)
+                        changed = true
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if expire_hud(mut panel, std.perf.now_ns()) {
+        changed = true
+        if !panel.launcher.visible() {
+            hide_host(mut r)
+        }
+    }
+
+    // 3. Authorized activation dispatch.
+    turn_dispatch_activation(mut panel, mut r, mut state, w, sb, mut cont, mut changed, mut settings_changed)
+
+    // 4. Plugin post-turns.
+    let captured: bool = panel.capture_sample_due(w.worker.req.sink, r.now_ns())
+    if history_postturn(mut panel, w.worker.req.sink, panel.plugins.clipboard.host, captured) { changed = true }
+    if quicklink_postturn(mut panel, mut r, w.worker.req.sink) { changed = true }
+    if process_postturn(mut panel, mut r, w.worker.req.sink) { changed = true }
+    if script_turn_due(mut panel, mut r, sb.jobs.sink) { changed = true }
+    if script_turn_events(mut panel, mut r, sb.gate, w.worker.req.sink, sb.events) { changed = true }
+    if script_turn_confirm(mut panel, mut r, w.worker.req.sink, sb.jobs.sink, sb.scans.sink) { changed = true }
+    if devtools_postturn(mut panel, mut r, w.worker.req.sink, w.message.req.sink, w.message.req.ch, w.message.rep.ch) { changed = true }
+
+    // 5. Credential editor, desktop requests, and retired script-gate clear.
     if panel.credential_pending.is_some() {
         if credential_session_ok(session_file) {
-            if panel.drain_credential_request(w.credential_job_sink) {
-                flags.settings_changed = true
-            }
+            if panel.drain_credential_request(w.credential.req.sink) { settings_changed = true }
         } else if panel.refuse_pending_credential() {
-            flags.settings_changed = true
+            settings_changed = true
         }
     }
     if panel.ssh_pending.is_some() {
         if credential_session_ok(session_file) {
-            if panel.drain_ssh_request(w.credential_job_sink) {
-                flags.settings_changed = true
-            }
+            if panel.drain_ssh_request(w.credential.req.sink) { settings_changed = true }
         } else if panel.refuse_pending_ssh() {
-            flags.settings_changed = true
+            settings_changed = true
         }
     }
     let cred_expected_before: u64 = panel.credential_expected
-    let cred_changed: bool = panel.drain_credential_replies(w.credential_replies)
+    let cred_changed: bool = panel.drain_credential_replies(w.credential.rep.ch)
     if panel.credential_expected != cred_expected_before {
-        flags.settings_changed = true
+        settings_changed = true
     }
     if cred_changed {
-        flags.changed = true
+        changed = true
         match session_reload_config(session_file) {
             .Some(fresh) => {
                 if panel.preferences.is_some() {
                     panel.replace_open_config(fresh.clone())
-                    flags.settings_changed = true
+                    settings_changed = true
                 }
-                apply_config(mut panel, mut r, w.request_sink, fresh)
+                apply_config(mut panel, mut r, w.worker.req.sink, fresh)
             }
             .None => calendar_disarm_data(mut panel)
         }
     }
-    let (desk_launcher, desk_settings, desk_quit, login_next) = drain_desktop_requests_with_config(mut panel, mut r, w.request_sink, state.login, session_file)
+    let (desk_launcher, desk_settings, desk_quit, login_next) = drain_desktop_requests_with_config(mut panel, mut r, w.worker.req.sink, state.login, session_file)
     state.login = login_next
     let _scr_gate: bool = script_clear_retired_gate(mut panel, sb.gate)
-    if desk_launcher {
-        flags.changed = true
-    }
-    if desk_settings {
-        flags.settings_changed = true
-    }
-    if desk_quit {
-        flags.cont = false
-    }
-}
+    if desk_launcher { changed = true }
+    if desk_settings { settings_changed = true }
+    if desk_quit { cont = false }
 
-// Phase 6: drain update events first, then admit one due check while running.
-priv fn turn_updates(mut panel: Panel, r: ui.app.Runner<WinId, Msg>, mut flags: TurnFlags, w: LiveWorkers, ub: UpdateBus) needs { ui.WindowHost } {
-    if !flags.cont {
-        return
-    }
-    let draining: bool = true
-    while draining {
-        match ub.events.try_recv() {
-            .Ok(event) => {
-                let event_actions: Vec<UpdateAction> = panel.updates.on_event(move event, r.now_ns() / 1000000u64)
-                if !event_actions.is_empty() {
-                    flags.changed = true
+    // 6. Update event drain and due check.
+    if cont {
+        loop {
+            match w.updates.events.try_recv() {
+                .Ok(event) => {
+                    let event_actions: Vec<UpdateAction> = panel.updates.on_event(move event, r.now_ns() / 1000000u64)
+                    if !event_actions.is_empty() { changed = true }
+                    if apply_update_actions(mut panel, move event_actions, w.worker.req.sink, w.updates.checks.sink, w.updates.restarts.sink, r.now_ns()) {
+                        cont = false
+                    }
                 }
-                if apply_update_actions(mut panel, move event_actions, w.request_sink, ub.check_sink, ub.restart_sink, r.now_ns()) {
-                    flags.cont = false
-                }
+                .Err(_) => break (),
             }
-            .Err(_) => {
-                draining = false
+        }
+        if cont {
+            let due_actions: Vec<UpdateAction> = panel.updates.request_due(r.now_ns() / 1000000u64)
+            if !due_actions.is_empty() { changed = true }
+            if apply_update_actions(mut panel, move due_actions, w.worker.req.sink, w.updates.checks.sink, w.updates.restarts.sink, r.now_ns()) {
+                cont = false
             }
         }
     }
-    if flags.cont {
-        let due_actions: Vec<UpdateAction> = panel.updates.request_due(r.now_ns() / 1000000u64)
-        if !due_actions.is_empty() {
-            flags.changed = true
-        }
-        if apply_update_actions(mut panel, move due_actions, w.request_sink, ub.check_sink, ub.restart_sink, r.now_ns()) {
-            flags.cont = false
-        }
-    }
-}
 
-// Phase 7: AWS drain, Calendar/Reminder/Toast/Celebration turns, credential
-// read flushes & disabled probes, GIF/AWS/GitHub/media pumps, and timer sync.
-// Returns whether any overlay window invalidated (Reminder, Toast, Celebration).
-priv fn turn_overlays_and_pumps(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, mut flags: TurnFlags, snap: TurnSnapshot, w: LiveWorkers, cb: CelebrationBus, mb: MediaBus, session_file: Option<sigil_store.ConfigFile>) -> bool needs { ui.WindowHost, ui.WaylandHost, sigil_host.Desktop, sigil_host.Calendar, sigil_host.MeetingOpener, sigil_host.Clipboard, sigil_host.X11Hud, sigil_host.ShortcutPortal, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    if aws_drain(mut panel, mut r, w.request_sink, w.aws_completions) {
-        flags.changed = true
-    }
-    // Calendar reconcile on the live turn: staged acks,
-    // immediate disarm, necessary toggles, the one opt-in
-    // prompt, read replies and the 60s tick. Runs after
-    // every Panel-data setter above, never inside them.
-    let cal = calendar_turn(mut panel, w.request_sink, w.calendar_job_sink, w.calendar_replies, r.now_ns())
-    if cal.changed {
-        flags.changed = true
-    }
-    if cal.settings_changed {
-        flags.settings_changed = true
-    }
-    let theme_changed: bool = panel.theme != snap.theme
-    let rem_refresh: bool = cal.changed || cal.reminder_fired || theme_changed || panel.plugins.calendar.lead != snap.lead || panel.launcher.visible() != snap.visible || panel.streamer != snap.streamer || panel.plugins.calendar.desired != snap.calendar_desired
+    // 7. Overlays, credential flushes, background pumps, and model timer sync.
+    if aws_drain(mut panel, mut r, w.worker.req.sink, w.aws.rep.ch) { changed = true }
+    let cal = calendar_turn(mut panel, w.worker.req.sink, w.calendar.req.sink, w.calendar.rep.ch, r.now_ns())
+    if cal.changed { changed = true }
+    if cal.settings_changed { settings_changed = true }
+    let theme_changed: bool = panel.theme != snap_theme
+    let rem_refresh: bool = cal.changed || cal.reminder_fired || theme_changed || panel.plugins.calendar.lead != snap_lead || panel.launcher.visible() != snap_visible || panel.streamer != snap_streamer || panel.plugins.calendar.desired != snap_calendar_desired
     let rem_changed: bool = reminder_turn(mut panel, mut r, r.now_ns(), rem_refresh, place_reminder) || theme_changed
-    if rem_changed {
-        r.invalidate(.Reminder)
-    }
+    if rem_changed { r.invalidate(.Reminder) }
     let toast_changed: bool = toast_turn(mut panel, mut r)
-    if toast_changed {
-        r.invalidate(.Toast)
-    }
-    let cel_changed: bool = celebration_turn(mut panel, mut r, cb.job_sink, cb.replies)
+    if toast_changed { r.invalidate(.Toast) }
+    let cel_changed: bool = celebration_turn(mut panel, mut r, cb.req.sink, cb.rep.ch)
     if cel_changed {
         match celebration_id(panel) {
             .Some(id) => r.invalidate(id)
             .None => {}
         }
     }
-    // Flush reads marked at successful Settings open/reload
-    // or newly-enabling saves (before any pump this turn).
-    let cred_flushed: u64 = panel.flush_credential_read_marks(w.credential_job_sink)
-    if cred_flushed > 0u64 {
-        flags.settings_changed = true
+    if panel.flush_credential_read_marks(w.credential.req.sink) > 0u64 {
+        settings_changed = true
     }
-    // Single-shot status probe for a disabled account's
-    // open Settings page: after the desktop-request drain
-    // and the read-mark flush above, so real runtime reads
-    // win the queue. A queued probe arms the poll.
-    if panel.probe_disabled_credential(mut state.last_probed, w.credential_job_sink, session_file) {
-        flags.settings_changed = true
+    if panel.probe_disabled_credential(mut state.last_probed, w.credential.req.sink, session_file) {
+        settings_changed = true
     }
-    if gif_postturn(mut panel, mut r, w.request_sink, w.gif_job_sink, w.gif_completions, w.gif_download_completions) {
-        flags.changed = true
-    }
-    if aws_pump(mut panel, w.aws_job_sink) {
-        flags.changed = true
-    }
+    if gif_postturn(mut panel, mut r, w.worker.req.sink, w.gif.req.sink, w.gif.rep.ch, w.gif_download.rep.ch) { changed = true }
+    if aws_pump(mut panel, w.aws.req.sink) { changed = true }
     let now_ns = r.now_ns()
-    if github_pump(mut panel, w.request_sink, w.github_job_sink, now_ns) {
-        flags.changed = true
-    }
-    if gif_media_turn(mut panel, mut r, mb.results, mb.sink, now_ns) {
-        flags.changed = true
-    }
+    if github_pump(mut panel, w.worker.req.sink, w.github.req.sink, now_ns) { changed = true }
+    if gif_media_turn(mut panel, mut r, mb.rep.ch, mb.req.sink, now_ns) { changed = true }
     sync_model_timers(mut panel)
-    rem_changed || toast_changed || cel_changed
-}
+    let overlay_changed: bool = rem_changed || toast_changed || cel_changed
 
-// Phase 8: dispatch any pending root search, invalidate dirty windows,
-// wake the host runner, and restore keyboard focus across secure/plain flips.
-priv fn turn_flush_and_invalidate(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, mut flags: TurnFlags, w: LiveWorkers, overlay_changed: bool) needs { ui.WindowHost } {
+    // 8. Pending root search dispatch, window invalidation/wake, and focus sync.
     let pending: Option<sigil_core.launcher.SearchRequest> = std.mem.replace(mut panel.pending, .None)
     match move pending {
         .Some(req) => {
-            match w.request_sink.send(.Search { generation: req.generation, query: req.query.clone(), on_show: flags.on_show }) {
-                .Ok(()) => {
-                    panel.expected_replies += 1u64
-                }
-                .Err(_) => {
-                    panel.error = .Some("Search worker stopped")
-                }
+            match w.worker.req.sink.send(.Search { generation: req.generation, query: req.query.clone(), on_show: on_show }) {
+                .Ok(()) => panel.expected_replies += 1u64
+                .Err(_) => panel.error = .Some("Search worker stopped")
             }
-            flags.changed = true
+            changed = true
         }
         .None => {}
     }
-    if flags.changed {
-        r.invalidate(.Launcher)
-    }
-    if flags.settings_changed {
-        r.invalidate(.Settings)
-    }
-    if flags.changed || flags.settings_changed || overlay_changed {
-        r.wake_now()
-    }
-    // A secure/plain identity flip outside a launcher message
-    // (streamer-toggle drain, settings mirror) strands keyboard
-    // focus on the unmounted twin; re-request the current target.
+    if changed { r.invalidate(.Launcher) }
+    if settings_changed { r.invalidate(.Settings) }
+    if changed || settings_changed || overlay_changed { r.wake_now() }
     let focus_id_now: ui.Id = launcher_focus_id(panel)
     if panel.launcher.visible() && !state.focus_id_prev.is_none() && focus_id_now != state.focus_id_prev {
         let _foc: bool = r.send(mut panel, .Launcher, .Poll, focus_only)
     }
     state.focus_id_prev = focus_id_now
+    cont
 }
