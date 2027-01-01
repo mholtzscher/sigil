@@ -16,19 +16,17 @@ namespace runtime
 // the exact old host from scripts_retired before scheduling more work.
 priv fn script_retire_session(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     s.plugins.scripts.root = .None
-    let old = std.mem.replace(mut s.plugins.scripts.runtime, .None)
-    if old is .Some(rt) {
-        let host = rt.session.host.clone()
+    if s.plugins.scripts.runtime.take() is .Some(rt) {
+        let host = rt.session.host
         s.plugins.scripts.retired = .Some(host.clone())
-        let (popped, refresh) = retire_on_panel(mut s, host)
-        provider_pop_focus(mut s, mut r, popped, move refresh)
+        let _ = retire_host_on_panel(mut s, mut r, host)
     }
 }
 
 priv fn script_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     script_retire_session(mut s, mut r)
     s.plugins.scripts.desired = .None
-    set_prefs_error(mut s, "scripts", "Could not update the Scripts plugin")
+    slot_fail_closed(mut s, .None, "scripts", "Scripts")
 }
 
 // The one SetScripts send path. While a send is outstanding,
@@ -47,7 +45,7 @@ priv fn configure_scripts(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: 
         }
         .None => false
     }
-    if s.plugins.scripts.pending == 0u64 {
+    if s.plugins.scripts.slot.is_settled() {
         let unchanged: bool = match want {
             .Some(_) => s.plugins.scripts.runtime.is_some() && s.plugins.scripts.desired == want,
             .None => s.plugins.scripts.runtime.is_none() && s.plugins.scripts.desired.is_none()
@@ -58,17 +56,12 @@ priv fn configure_scripts(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: 
     }
     let replacing: bool = s.plugins.scripts.runtime.is_some() && (disabling || restart)
     s.plugins.scripts.desired = want
-    match sink.send(.SetScripts { enabled: !disabling, restart: restart }) {
-        .Ok(()) => {
-            s.expected_replies += 1u64
-            s.plugins.scripts.pending += 1u64
-            if replacing {
-                script_retire_session(mut s, mut r)
-            }
+    if s.plugins.scripts.slot.send(mut s.expected_replies, sink, .SetToggle { plugin: .Scripts, enabled: !disabling, restart: restart }) {
+        if replacing {
+            script_retire_session(mut s, mut r)
         }
-        .Err(_) => {
-            script_fail_closed(mut s, mut r)
-        }
+    } else {
+        script_fail_closed(mut s, mut r)
     }
 }
 
@@ -109,47 +102,44 @@ priv fn script_scan_shown(mut s: Panel, scan_sink: std.sync.Sink<ScriptLaneReque
 // retires the old host's frames first. Returns (installed,
 // settings_changed); the caller owns gate clearing for hosts
 // retired outside this helper via Panel.scripts_retired.
-priv fn apply_scripts_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>, scan_sink: std.sync.Sink<ScriptLaneRequest>, move ready: Option<sigil_core.launcher.Host>, failed: bool) -> (bool, bool) needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
-    if s.plugins.scripts.pending == 0u64 {
-        return (false, false)
-    }
-    reply_received(mut s)
-    s.plugins.scripts.pending -= 1u64
-    if s.plugins.scripts.pending > 0u64 {
-        return (false, false)
-    }
-    // Intermediate acknowledgments never install a generation. A
-    // configuration replay is not a PanelShown event or a fresh start.
-    if !failed && s.plugins.scripts.desired.is_none() {
-        script_retire_session(mut s, mut r)
-        script_clear_retired_gate(mut s, gate)
-        enroll_refresh(mut s)
-        return (false, false)
-    }
-    if !failed && s.plugins.scripts.desired.is_some() && session_home().is_some() {
-        if ready is .Some(host) {
-            if sigil_core.launcher.Host.plugin(host) == sigil_scripts.ID {
-                if s.plugins.scripts.runtime is .Some(rt) {
-                    if rt.session.host == host {
-                        enroll_refresh(mut s)
-                        return (true, false)
-                    }
-                }
-                script_retire_session(mut s, mut r)
-                script_clear_retired_gate(mut s, gate)
-                s.plugins.scripts.runtime = .Some(ScriptRuntime.new(host))
-                script_host_set(gate, host)
-                if script_scan_shown(mut s, scan_sink, r.now_ns()) {
-                    enroll_refresh(mut s)
-                    return (true, false)
-                }
-            }
-        }
-    }
+priv fn script_fail_closed_gate(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>) -> (bool, bool) needs { ui.WindowHost } {
     script_fail_closed(mut s, mut r)
-    script_clear_retired_gate(mut s, gate)
-    enroll_refresh(mut s)
+    let _ = script_clear_retired_gate(mut s, gate)
     (false, true)
+}
+
+priv fn apply_scripts_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>, scan_sink: std.sync.Sink<ScriptLaneRequest>, move ready: Option<sigil_core.launcher.Host>, failed: bool) -> (bool, bool) needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    if s.plugins.scripts.slot.receive_ack(mut s.expected_replies, .Strict) != .Final {
+        return (false, false)
+    }
+    let current_host: Option<sigil_core.launcher.Host> = match s.plugins.scripts.runtime {
+        .Some(rt) => .Some(rt.session.host.clone())
+        .None => .None
+    }
+    let out: (bool, bool) = match slot_decide(current_host, s.plugins.scripts.desired.is_some(), sigil_scripts.ID, move ready, failed, .RequireReady) {
+        .Disable => {
+            script_retire_session(mut s, mut r)
+            let _ = script_clear_retired_gate(mut s, gate)
+            (false, false)
+        }
+        .Keep(_) => if session_home().is_some() { (true, false) } else { script_fail_closed_gate(mut s, mut r, gate) }
+        .Install(host) => if session_home().is_some() {
+            script_retire_session(mut s, mut r)
+            let _ = script_clear_retired_gate(mut s, gate)
+            s.plugins.scripts.runtime = .Some(ScriptRuntime.new(host))
+            script_host_set(gate, host)
+            if script_scan_shown(mut s, scan_sink, r.now_ns()) {
+                (true, false)
+            } else {
+                script_fail_closed_gate(mut s, mut r, gate)
+            }
+        } else {
+            script_fail_closed_gate(mut s, mut r, gate)
+        }
+        .FailClosed => script_fail_closed_gate(mut s, mut r, gate)
+    }
+    enroll_refresh(mut s)
+    out
 }
 
 // Publish the installed catalog to the worker's Ready host and
@@ -190,26 +180,24 @@ pub fn script_clear_retired_gate(mut s: Panel, gate: std.sync.Shared<std.sync.Mu
 // reply with a missing or conflicting stamp clears the prior
 // binding, and a rejected reply leaves it untouched.
 priv fn script_bind_root(mut s: Panel, move stamp: Option<sigil_core.launcher.Host>, generation: u64) {
-    if generation != s.launcher.generation() || !s.launcher.visible() || !s.frames.is_empty() {
+    if !root_reply_accepted(s, generation) {
         return
     }
-    let bound: bool = false
-    if stamp is .Some(h) {
-        if s.plugins.scripts.runtime is .Some(rt) {
-            bound = s.plugins.scripts.pending == 0u64 && rt.session.host == h
-        }
+    let installed: Option<sigil_core.launcher.Host> = match s.plugins.scripts.runtime {
+        .Some(rt) => .Some(rt.session.host.clone())
+        .None => .None
     }
-    s.plugins.scripts.root = if bound { stamp } else { .None }
+    s.plugins.scripts.root = s.plugins.scripts.slot.bind_root(installed, move stamp)
 }
 
 priv struct ScriptInstance {
     // Scripts: installed runtime, desired settings (None =
-    // disabled), outstanding SetScripts count, the accepted root
+    // disabled), FIFO registration slot, the accepted root
     // host stamp, and the last retired host awaiting the
     // runner's synchronous gate clear after the config turn.
     pub runtime: Option<ScriptRuntime> = .None
     pub desired: Option<sigil_scripts.Settings> = .None
-    pub pending: u64 = 0u64
+    pub slot: PluginSlot = PluginSlot {}
     pub root: Option<sigil_core.launcher.Host> = .None
     pub retired: Option<sigil_core.launcher.Host> = .None
 }

@@ -298,26 +298,7 @@ pub fn run_live(update_relaunch: bool, render: (WinId, Panel, mut ui.View<Msg>) 
     defer r.close()
     r.set_quit_policy(.Explicit)
 
-    r.sh.window_with(.Launcher, "Sigil", panel_spec(false))
-    r.reconcile_windows()
-    if !r.is_open(.Launcher) {
-        std.sys.Stdio.eprintln("sigil: could not open launcher panel")
-        return 1u8
-    }
-    let host_handle: u64 = 0u64
-    let dock_ok: bool = false
-    let booted: bool = r.with_window(.Launcher, { mut w =>
-        dock_ok = w.set_dock_icon_visible(false)
-        host_handle = w.host_handle()
-    })
-    if !booted {
-        std.sys.Stdio.eprintln("sigil: could not open launcher panel")
-        return 1u8
-    }
-    if !dock_ok {
-        std.sys.Stdio.eprintln("sigil: could not hide Dock icon")
-    }
-
+    let .Some(host_handle) = open_launcher_window(mut r) else { return 1u8 }
     let panel: Panel = Panel.new()
     panel.bindings = Bindings.new(host_handle)
     if PortalHost.wayland() {
@@ -331,817 +312,96 @@ pub fn run_live(update_relaunch: bool, render: (WinId, Panel, mut ui.View<Msg>) 
         }
         let _desk: (bool, bool) = teardown_desktop()
     }
-    let config: Config = load_boot_config()
-    panel.set_config_errors(config)
-    panel.start_updates(config.updates.clone(), r.now_ns() / 1000000u64)
-    let desired: Vec<DesiredBinding> = config.desired(shell_manifests_for(config).view_of())
-    let has_main: bool = desired_has_main(desired.view_of())
-    let startup_warn: bool = false
-    let boot_result: Result<(), str> = if panel.portal.is_some() {
-        panel.portal_reconcile(desired.view_of())
-    } else {
-        Bindings.reconcile(mut panel.bindings, move desired)
-    }
-    match boot_result {
-        .Err(e) => {
-            std.sys.Stdio.eprintln("sigil: $e")
-            if has_main && panel.bindings.main_spec() is .None {
-                if !std.os.linux() {
-                    return 1u8
-                }
-                startup_warn = true
-            }
-        }
-        .Ok(()) => {}
-    }
-    let desk_ok: (bool, bool) = install_desktop(host_handle, ui.engine.EV_HOTKEY, panel.bindings)
-    if !desk_ok.0 || !desk_ok.1 {
-        std.sys.Stdio.eprintln("sigil: could not install desktop menu/reopen")
-    }
-    panel.theme = config.appearance.theme
-    panel.icon_set = config.appearance.icon_set
-    panel.set_streamer(read_streamer())
+    let .Some((config, startup_warn)) = boot_panel_config(mut panel, mut r, host_handle) else { return 1u8 }
     let apps_enabled: bool = Config.enabled(config, "apps")
-    // Boot intent only: a valid enabled calendar queues its
-    // toggle on the first turn; a malformed boot config or an
-    // invalid calendar section stays disarmed, and no opt-in
-    // fact exists at boot, so nothing ever prompts here.
-    calendar_desire(mut panel, config.errors.is_empty() && config.enabled("calendar") && config.section_errors.lookup("calendar").is_none(), config.calendar_reminder_seconds)
-    match asset_root() {
-        .Some(root) => {
-            let _old: SymbolCache = std.mem.replace(mut panel.symbols, SymbolCache.new(root))
-            let set: ThemeId = panel.appearance().icons()
-            let _prob: bool = r.with_window(.Launcher, { mut w =>
-                let _n: u64 = panel.symbols.load_set(mut w, set)
-            })
-        }
-        .None => {}
-    }
     // One session ConfigFile for the whole run, opened before the
     // worker forks below: UI saves borrow it per turn (never
-    // re-opened or cloned); a later credential worker will share
-    // it with f.share() inside its own fork. Released on every
-    // exit after this point.
+    // re-opened or cloned); worker forks share it via one-shot
+    // handoff channels. Released on every exit after this point.
     let session_file: Option<sigil_store.ConfigFile> = session_config_file()
     defer release_session_config(move session_file)
     gif_boot(mut panel)
+
     scope {
-        let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
-        let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
-        let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
-        let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
-        publish_updates(panel, request_sink)
-        let saw_focus: bool = false
-        let desktop_apps_host: Option<sigil_core.launcher.Host> = .None
-        // The registry worker's Quicklinks session share, handed
-        // over the same one-shot pattern as the credential worker
-        // below and released by the loop after it exits.
-        let quicklinks_handoff: std.sync.Channel<Option<sigil_store.ConfigFile>> = std.sync.Channel.unbounded()
-        let quicklinks_handoff_sink: std.sync.Sink<Option<sigil_store.ConfigFile>> = quicklinks_handoff.sink()
-        let ql_initial: Option<sigil_store.ConfigFile> = credential_shared_file(session_file)
-        match quicklinks_handoff_sink.send(move ql_initial) {
-            .Ok(()) => {}
-            .Err(std.sync.SendError.Full { item }) => release_session_config(move item)
-            .Err(std.sync.SendError.Closed { item }) => release_session_config(move item)
-        }
-        let script_gate = script_host_gate(.None)
-        let script_scans: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.new(16u64)
-        let script_scan_sink: std.sync.Sink<ScriptLaneRequest> = script_scans.sink()
-        let script_jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.new(32u64)
-        let script_job_sink: std.sync.Sink<ScriptJob> = script_jobs.sink()
-        let script_events: std.sync.Channel<ScriptEvent> = std.sync.Channel.new(64u64)
-        let script_gate_scan = script_gate.share()
-        let script_gate_exec1 = script_gate.share()
-        let script_gate_exec2 = script_gate.share()
-        let script_ev_sink_scan: std.sync.Sink<ScriptEvent> = script_events.sink()
-        let script_ev_sink_exec1: std.sync.Sink<ScriptEvent> = script_events.sink()
-        let script_ev_sink_exec2: std.sync.Sink<ScriptEvent> = script_events.sink()
-        let script_scan_worker = fork { provide { std.sys.FsSys } { script_scan_loop(script_scans, script_ev_sink_scan, script_gate_scan) } }
-        let script_exec_worker1 = fork { provide { std.sys.FsSys, std.sys.ProcSys } { script_exec_loop(script_jobs, script_ev_sink_exec1, script_gate_exec1) } }
-        let script_exec_worker2 = fork { provide { std.sys.FsSys, std.sys.ProcSys } { script_exec_loop(script_jobs, script_ev_sink_exec2, script_gate_exec2) } }
+        let w = open_live_workers(session_file)
+        let sb = open_script_bus()
+        let mb = duplex_unbounded<GifMediaJob, GifMediaCompletion>()
+        let cb = duplex_bounded<CelebrationJob, CelebrationReply>(1u64, 1u64)
+        publish_updates(panel, w.worker.req.sink)
+
+        // All forks remain lexically inside `scope` so their lifetimes
+        // are statically bound to this block.
+        let script_scan_worker = fork { provide { std.sys.FsSys } { script_scan_loop(sb.scans.ch, sb.ev_sink_scan, sb.gate_scan) } }
+        let script_exec_worker1 = fork { provide { std.sys.FsSys, std.sys.ProcSys } { script_exec_loop(sb.jobs.ch, sb.ev_sink_exec1, sb.gate_exec1) } }
+        let script_exec_worker2 = fork { provide { std.sys.FsSys, std.sys.ProcSys } { script_exec_loop(sb.jobs.ch, sb.ev_sink_exec2, sb.gate_exec2) } }
         let worker = fork { provide { sigil_host.Capture.Live, sigil_host.ExplicitText.Live, ProcessAccess.Live, sigil_clipboard.SqliteSys } {
-            let initial: Option<sigil_store.ConfigFile> = try { quicklinks_handoff.recv()? } catch { std.sync.ChannelClosed {} => .None }
-            registry_loop(requests, reply_sink, apps_enabled, move initial)
+            let initial: Option<sigil_store.ConfigFile> = try { w.quicklinks_handoff.ch.recv()? } catch { std.sync.ChannelClosed {} => .None }
+            registry_loop(w.worker.req.ch, w.worker.rep.sink, apps_enabled, move initial)
         } }
-        let preview_jobs: std.sync.Channel<PreviewJob> = std.sync.Channel.new(1u64)
-        let preview_job_sink: std.sync.Sink<PreviewJob> = preview_jobs.sink()
-        let preview_results: std.sync.Channel<PreviewResult> = std.sync.Channel.new(1u64)
-        let preview_result_sink: std.sync.Sink<PreviewResult> = preview_results.sink()
-        let preview_worker = fork { preview_decode_loop(preview_jobs, preview_result_sink) }
-        let favicon_jobs: std.sync.Channel<str> = std.sync.Channel.new(FAVICON_MAX_INFLIGHT)
-        let favicon_job_sink: std.sync.Sink<str> = favicon_jobs.sink()
-        let favicon_results: std.sync.Channel<FaviconReply> = std.sync.Channel.new(FAVICON_MAX_INFLIGHT)
-        let favicon_reply_sink1: std.sync.Sink<FaviconReply> = favicon_results.sink()
-        let favicon_reply_sink2: std.sync.Sink<FaviconReply> = favicon_results.sink()
-        let favicon_worker1 = fork { favicon_worker_loop(favicon_jobs, favicon_reply_sink1) }
-        let favicon_worker2 = fork { favicon_worker_loop(favicon_jobs, favicon_reply_sink2) }
-        let github_jobs: std.sync.Channel<sigil_github.GitHubJob> = std.sync.Channel.unbounded()
-        let github_job_sink: std.sync.Sink<sigil_github.GitHubJob> = github_jobs.sink()
-        let github_completions: std.sync.Channel<sigil_github.GitHubCompletion> = std.sync.Channel.unbounded()
-        let github_completion_sink: std.sync.Sink<sigil_github.GitHubCompletion> = github_completions.sink()
-        let github_worker = fork { sigil_github.fetch_loop(github_jobs, github_completion_sink) }
-        let aws_jobs: std.sync.Channel<AwsJob> = std.sync.Channel.unbounded()
-        let aws_job_sink: std.sync.Sink<AwsJob> = aws_jobs.sink()
-        let aws_completions: std.sync.Channel<AwsCompletion> = std.sync.Channel.unbounded()
-        let aws_completion_sink: std.sync.Sink<AwsCompletion> = aws_completions.sink()
-        let aws_worker = fork { aws_fetch_loop(aws_jobs, aws_completion_sink) }
-        let update_checks: std.sync.Channel<UpdateCheck> = std.sync.Channel.new(1u64)
-        let update_check_sink: std.sync.Sink<UpdateCheck> = update_checks.sink()
-        let update_restarts: std.sync.Channel<UpdateRestart> = std.sync.Channel.new(1u64)
-        let update_restart_sink: std.sync.Sink<UpdateRestart> = update_restarts.sink()
-        let update_events: std.sync.Channel<UpdateEvent> = std.sync.Channel.unbounded()
-        let update_event_sink_fetch: std.sync.Sink<UpdateEvent> = update_events.sink()
-        let update_event_sink_restart: std.sync.Sink<UpdateEvent> = update_events.sink()
-        let update_fetch_worker = fork { update_fetch_loop(update_checks, update_event_sink_fetch) }
-        let update_restart_worker = fork { update_restart_loop(update_restarts, update_event_sink_restart) }
-        let media_jobs: std.sync.Channel<GifMediaJob> = std.sync.Channel.unbounded()
-        let media_sink = media_jobs.sink()
-        let media_results: std.sync.Channel<GifMediaCompletion> = std.sync.Channel.unbounded()
-        let media_out = media_results.sink()
-        let media_worker = fork { gif_media_pool(media_jobs, media_out) }
-        let gif_jobs: std.sync.Channel<GifJob> = std.sync.Channel.unbounded()
-        let gif_job_sink: std.sync.Sink<GifJob> = gif_jobs.sink()
-        let gif_completions: std.sync.Channel<GifCompletion> = std.sync.Channel.unbounded()
-        let gif_completion_sink: std.sync.Sink<GifCompletion> = gif_completions.sink()
-        let gif_worker = fork { gif_fetch_loop(gif_jobs, gif_completion_sink) }
-        let gif_downloads: std.sync.Channel<GifDownloadJob> = std.sync.Channel.unbounded()
-        let gif_download_sink: std.sync.Sink<GifDownloadJob> = gif_downloads.sink()
-        let gif_download_completions: std.sync.Channel<GifDownloadDone> = std.sync.Channel.unbounded()
-        let gif_download_completion_sink: std.sync.Sink<GifDownloadDone> = gif_download_completions.sink()
-        let gif_download_worker = fork { gif_download_loop(gif_downloads, gif_download_completion_sink) }
-        let credential_jobs: std.sync.Channel<CredentialJob> = std.sync.Channel.unbounded()
-        let credential_job_sink: std.sync.Sink<CredentialJob> = credential_jobs.sink()
-        let credential_replies: std.sync.Channel<CredentialReply> = std.sync.Channel.unbounded()
-        let credential_reply_sink: std.sync.Sink<CredentialReply> = credential_replies.sink()
-        // The session handle cannot be captured into the fork
-        // (Option<ConfigFile> is not Shareable, and match-arm/helper
-        // forks escape their scope), so the worker's share is handed
-        // over a one-shot channel and released by the fork after the
-        // loop exits. No file: the fork returns immediately and the
-        // session gates ensure no jobs are ever queued.
-        let credential_handoff: std.sync.Channel<Option<sigil_store.ConfigFile>> = std.sync.Channel.unbounded()
-        let credential_handoff_sink: std.sync.Sink<Option<sigil_store.ConfigFile>> = credential_handoff.sink()
-        let cred_initial: Option<sigil_store.ConfigFile> = credential_shared_file(session_file)
-        match credential_handoff_sink.send(move cred_initial) {
-            .Ok(()) => {}
-            .Err(std.sync.SendError.Full { item }) => release_session_config(move item)
-            .Err(std.sync.SendError.Closed { item }) => release_session_config(move item)
-        }
+        let preview_worker = fork { preview_decode_loop(w.preview.req.ch, w.preview.rep.sink) }
+        let favicon_worker1 = fork { favicon_worker_loop(w.favicon_jobs.ch, w.favicon_reply_sink1) }
+        let favicon_worker2 = fork { favicon_worker_loop(w.favicon_jobs.ch, w.favicon_reply_sink2) }
+        let github_worker = fork { sigil_github.fetch_loop(w.github.req.ch, w.github.rep.sink) }
+        let aws_worker = fork { aws_fetch_loop(w.aws.req.ch, w.aws.rep.sink) }
+        let update_fetch_worker = fork { update_fetch_loop(w.updates.checks.ch, w.updates.event_sink_fetch) }
+        let update_restart_worker = fork { update_restart_loop(w.updates.restarts.ch, w.updates.event_sink_restart) }
+        let media_worker = fork { gif_media_pool(mb.req.ch, mb.rep.sink) }
+        let gif_worker = fork { gif_fetch_loop(w.gif.req.ch, w.gif.rep.sink) }
+        let gif_download_worker = fork { gif_download_loop(w.gif_download.req.ch, w.gif_download.rep.sink) }
         let credential_worker = fork { provide { sigil_message.Age } {
-            let initial: Option<sigil_store.ConfigFile> = try { credential_handoff.recv()? } catch { std.sync.ChannelClosed {} => .None }
+            let initial: Option<sigil_store.ConfigFile> = try { w.credential_handoff.ch.recv()? } catch { std.sync.ChannelClosed {} => .None }
             match move initial {
                 .Some(shared) => {
-                    credential_loop(credential_jobs, credential_reply_sink, shared)
+                    credential_loop(w.credential.req.ch, w.credential.rep.sink, shared)
                     release_session_config(.Some(shared))
                 }
                 .None => {}
             }
         } }
-        let message_jobs: std.sync.Channel<MessageJob> = std.sync.Channel.new(1u64)
-        let message_job_sink: std.sync.Sink<MessageJob> = message_jobs.sink()
-        let message_replies: std.sync.Channel<MessageReply> = std.sync.Channel.unbounded()
-        let message_reply_sink: std.sync.Sink<MessageReply> = message_replies.sink()
-        let message_worker = fork { provide { sigil_message.Age, StoredPassphrase.Keychain } { message_loop(message_jobs, message_reply_sink) } }
-        // Serial Calendar worker: Calendar.Live in this fork
-        // only (CalendarNative is supplied by the main provide);
-        // reads never run on the UI thread and never prompt.
-        let calendar_jobs: std.sync.Channel<CalendarJob> = std.sync.Channel.unbounded()
-        let calendar_job_sink: std.sync.Sink<CalendarJob> = calendar_jobs.sink()
-        let calendar_replies: std.sync.Channel<CalendarReply> = std.sync.Channel.unbounded()
-        let calendar_reply_sink: std.sync.Sink<CalendarReply> = calendar_replies.sink()
-        let calendar_worker = fork { provide { sigil_host.Calendar.Live } { calendar_loop(calendar_jobs, calendar_reply_sink) } }
-        // The one celebration renderer worker: cap-1 channels,
-        // native renderer and filesystem confined to its fork.
-        let celebration_jobs: std.sync.Channel<CelebrationJob> = std.sync.Channel.new(1u64)
-        let celebration_job_sink: std.sync.Sink<CelebrationJob> = celebration_jobs.sink()
-        let celebration_replies: std.sync.Channel<CelebrationReply> = std.sync.Channel.new(1u64)
-        let celebration_reply_sink: std.sync.Sink<CelebrationReply> = celebration_replies.sink()
-        let celebration_worker = fork { provide { sigil_host.CelebrationNative, std.sys.FsSys } { celebration_loop(celebration_jobs, celebration_reply_sink) } }
-        // Linux desktop launches run on their own serial worker;
-        // off Linux the fork returns at once and no job is queued.
-        let desktop_jobs: std.sync.Channel<DesktopJob> = std.sync.Channel.unbounded()
-        let desktop_job_sink: std.sync.Sink<DesktopJob> = desktop_jobs.sink()
-        let desktop_replies: std.sync.Channel<DesktopDone> = std.sync.Channel.unbounded()
-        let desktop_reply_sink: std.sync.Sink<DesktopDone> = desktop_replies.sink()
+        let message_worker = fork { provide { sigil_message.Age, StoredPassphrase.Keychain } { message_loop(w.message.req.ch, w.message.rep.sink) } }
+        let calendar_worker = fork { provide { sigil_host.Calendar.Live } { calendar_loop(w.calendar.req.ch, w.calendar.rep.sink) } }
+        let celebration_worker = fork { provide { sigil_host.CelebrationNative, std.sys.FsSys } { celebration_loop(cb.req.ch, cb.rep.sink) } }
         let desktop_worker = fork {
             if std.os.linux() {
-                desktop_loop(desktop_jobs, desktop_reply_sink)
+                desktop_loop(w.desktop.req.ch, w.desktop.rep.sink)
             } else {}
         }
+
         let login: LoginState = login_state()
         if login.supported() {
-            let _sent0: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.SetLogin { state: login })
+            let _sent0: std.Result<(), std.sync.SendError<WorkerRequest>> = w.worker.req.sink.send(.SetLogin { state: login })
         }
-        // Retain the boot config's disabled credential accounts
-        // before any read is queued, so the sole writer can
-        // enforce status-only records for them from the start.
         panel.downgrade_disabled_credentials(config)
-        // Startup credential precedence: queue enabled-account
-        // reads on a current session first, and gate the GitHub
-        // token runtime until the answer lands (the ack batch in
-        // the loop then applies it). Unmarked/stale: no jobs are
-        // queued and the boot-config path runs as before.
-        let _cred_queued_boot: u64 = panel.queue_live_credential_reads(credential_job_sink, config, session_file)
-        start_plugins(mut panel, mut r, request_sink, config)
-        let _scr_gate_boot: bool = script_clear_retired_gate(mut panel, script_gate)
+        let _cred_queued_boot: u64 = panel.queue_live_credential_reads(w.credential.req.sink, config, session_file)
+        start_plugins(mut panel, mut r, w.worker.req.sink, config)
+        let _scr_gate_boot: bool = script_clear_retired_gate(mut panel, sb.gate)
 
+        let state = TurnState {
+            login: login
+            preview_area: preview_rect(PANEL_W, PANEL_H)
+            preview_installed: preview_installed
+            startup_warn: startup_warn
+            update_relaunch: update_relaunch
+        }
         let cont: bool = true
-        let preview_area: ui.Rect = preview_rect(PANEL_W, PANEL_H)
-        let cold_open: bool = true
-        // Single-shot disabled-credential probe latch (see
-        // Panel.probe_disabled_credential in credential_live).
-        let last_probed: Option<CredentialAccount> = .None
-        let settings_symbols_loaded: bool = false
-        let focus_id_prev: ui.Id = ui.Id.none()
         r.wake_now()
         while cont {
-            // A missing key panel must cancel an existing reveal, not
-            // look like a quiet batch of events with Option still held.
-            let preview_before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = if !std.os.linux() && preview_installed && preview_eligible_now(panel) &&
-                sigil_host.Desktop.preview_begin(true, preview_area.x.to_f64(), preview_area.y.to_f64(), preview_area.w.to_f64(), preview_area.h.to_f64()) {
-                .Some(preview_identity(panel))
-            } else {
-                .None
-            }
-            let theme_before: ThemeId = panel.theme
-            let lead_before: Option<u64> = panel.plugins.calendar.lead
-            let visible_before: bool = panel.launcher.visible()
-            let streamer_before: bool = panel.streamer
-            let desired_before: bool = panel.plugins.calendar.desired
-            let (turn_cont, ps_changed) = pump_turn(mut r, mut panel, render)
-            panel.plugins.calendar.now = wall_secs().to_i64()
-            cont = turn_cont
-            let changed: bool = false
-            if ps_changed {
-                changed = true
-            }
-            if panel.launcher.visible() || panel.celebration.active.is_some() {
-                let rm: bool = sigil_host.Desktop.reduce_motion()
-                if rm != panel.reduced_motion {
-                    panel.reduced_motion = rm
-                    changed = true
-                }
-            }
-            let settings_changed: bool = false
-            if std.os.linux() {
-                if panel.poll_browse() {
-                    settings_changed = true
-                }
-            } else if live_browse_pending(mut panel) {
-                settings_changed = true
-            }
-            // Linux: never finish with an unavailable status here -- a
-            // quiet Poll turn must preserve a PreviewInput hold; handle
-            // cancels it on Blur, hide, selection and other input.
-            if !std.os.linux() {
-                let preview_status: u32 = if preview_before.is_some() { sigil_host.Desktop.preview_end() } else { 2u32 }
-                if finish_preview_turn(mut panel, preview_before, preview_status) {
-                    changed = true
-                }
-            }
-
-            // Manual cold launch opens once, after the first host
-            // turn (DidFinishLaunching has fired by then); the
-            // update-relaunch arg stays quiet.
-            if cold_open {
-                cold_open = false
-                if !update_relaunch && sigil_host.Desktop.manual_launch() {
-                    changed = r.send(mut panel, .Launcher, .Open, live_on)
-                    if startup_warn && panel.launcher.visible() {
-                        feedback(mut panel, "Global shortcut unavailable", false, std.perf.now_ns())
-                        changed = true
-                    }
-                }
-            }
-
-            if !settings_symbols_loaded && panel.preferences is .Some(_) && r.is_open(.Settings) {
-                if load_settings_symbols(mut panel, mut r) {
-                    settings_symbols_loaded = true
-                    settings_changed = true
-                }
-            }
-            if panel.preferences is .None {
-                settings_symbols_loaded = false
-            }
-
-            // Capture the show before clearing place_pending: the pending
-            // search consumed below is this show's PanelShown search.
-            let on_show: bool = panel.place_pending
-            if on_show {
-                panel.place_pending = false
-                panel.clipboard_capture_target()
-                if !place_panel(mut r) {
-                    std.sys.Stdio.eprintln("sigil: could not place panel")
-                }
-                saw_focus = false
-                // One real PanelShown through the worker FIFO per
-                // fresh show (never on refocus): the dispatch ack
-                // rechecks access for the exact recipient before
-                // any cached snapshot is presented by the search
-                // reply behind it in the same FIFO.
-                match request_sink.send(.PanelShown) {
-                    .Ok(()) => {
-                        panel.expected_replies += 1u64
-                    }
-                    .Err(_) => {}
-                }
-                changed = true
-            }
-
-            // Visible reopen refocuses and replaces only: no fresh-show
-            // placement turn, no PanelShown rescan.
-            if panel.refocus_pending {
-                panel.refocus_pending = false
-                panel.clipboard_capture_target()
-                if !place_panel(mut r) {
-                    std.sys.Stdio.eprintln("sigil: could not place panel")
-                }
-                let _shown: bool = r.with_window(.Launcher, { mut w => w.set_visible(true) })
-                changed = true
-            }
-
-            let _paste_posted: bool = panel.clipboard_paste_fire(r.now_ns())
-            // Blur guard. panel_has_key_focus reads true while the window
-            // is physically hidden, so never arm or judge it on the
-            // placement turn; afterwards, losing focus hides.
-            if !on_show && panel.launcher.visible() {
-                let focused: bool = false
-                let probed: bool = r.with_window(.Launcher, { mut w =>
-                    focused = w.panel_has_key_focus()
-                })
-                if probed {
-                    if focused {
-                        saw_focus = true
-                    } else if saw_focus {
-                        handle(mut panel, .Blur)
-                        saw_focus = false
-                        changed = true
-                    }
-                }
-            }
-            if !panel.launcher.visible() {
-                saw_focus = false
-            }
-
-            // Drain every reply in order; receive() drops stale generations.
-            let draining: bool = true
-            while draining {
-                match replies.try_recv() {
-                    .Ok(reply) => {
-                        changed = true
-                        if dispatch_reply(mut panel, mut r, move reply, mut desktop_apps_host, mut on_show,
-                            request_sink, script_gate, script_scan_sink, message_job_sink, calendar_job_sink, gif_download_sink) {
-                            settings_changed = true
-                        }
-                    }
-                    .Err(_) => {
-                        draining = false
-                    }
-                }
-            }
-
-            if desktop_drain(mut panel, desktop_apps_host, desktop_replies) { changed = true }
-
-            if github_drain(mut panel, request_sink, github_job_sink, github_completions, r.now_ns()) { changed = true }
-
-            // At most one preview decode in flight, off this thread.
-            // Ingest uploads only a completion that still matches the
-            // pending key and current demand at the actual launcher
-            // height; anything else is discarded without waking.
-            let (vp_w, vp_h): (f32, f32) = match r.window(.Launcher) {
-                .Some(info) => (info.w, info.h)
-                .None => (PANEL_W, PANEL_H)
-            }
-            let fav_now_ms: u64 = r.now_ns() / 1000000u64
-            let pdemand: Vec<PreviewKey> = panel.preview_demand(vp_h)
-            let preview_changed: bool = false
-            let _pw: bool = r.with_window(.Launcher, { mut w =>
-                panel.previews.drain_releases(mut w)
-                match preview_results.try_recv() {
-                    .Ok(res) => {
-                        if panel.ingest_preview(mut w, move res, vp_h) {
-                            preview_changed = true
-                        }
-                    }
-                    .Err(_) => {}
-                }
-                if favicon_beat(mut panel, mut w, favicon_job_sink, favicon_results, vp_w, vp_h, fav_now_ms) {
-                    preview_changed = true
-                }
-            })
-            if preview_changed {
-                changed = true
-            }
-            if panel.launcher.visible() {
-                match panel.next_preview_job(vp_h, pdemand.view_of()) {
-                    .Some((pkey, psrc)) => {
-                        match preview_job_sink.try_send(.Decode { key: preview_key_clone(pkey), src: psrc }) {
-                            .Ok(()) => {
-                                panel.preview_pending = .Some(pkey)
-                                changed = true
-                            }
-                            .Err(_) => {}
-                        }
-                    }
-                    .None => {}
-                }
-            }
-
-
-            if expire_hud(mut panel, std.perf.now_ns()) {
-                changed = true
-                if !panel.launcher.visible() {
-                    hide_host(mut r)
-                }
-            }
-
-            let act = panel.take_activation()
-            match move act {
-                // An authorized row can be retired while it waits for dispatch.
-                // Check once before either recording or executing any effect.
-                .Some(a) if !plugin_dispatch_ok(panel, a) => {}
-                .Some(a) => {
-                    changed = true
-                    match record_activation(a, panel.streamer) {
-                        .Some(rec) => {
-                            let _sent: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(move rec)
-                        }
-                        .None => {}
-                    }
-                    let quit_now: bool = false
-                    // All routes share the same captured run.
-                    let chosen: sigil_core.launcher.Run = a.run()
-                    let now_ms: u64 = r.now_ns() / 1000000u64
-                    // Celebration root route, after the authorized
-                    // take and recording above: never a provider
-                    // and never the Settings queue below.
-                    let celebration_open: bool = match chosen {
-                        .Effect(.OpenCommand(cmdref)) => celebration_root(mut panel, a, sigil_core.launcher.CommandRef { plugin: cmdref.plugin.clone(), command: cmdref.command.clone() }),
-                        _ => false
-                    }
-                    if celebration_open {
-                        hide_host(mut r)
-                        changed = true
-                    }
-                    let provider_open = !celebration_open && open_plugin_root(mut panel, a, chosen, now_ms)
-                    if provider_open {
-                        let _foc: bool = r.send(mut panel, .Launcher, .Poll, focus_only)
-                    }
-                    match move chosen {
-                        .Effect(.Open(path)) => {
-                            hide_host(mut r)
-                            if sigil_host.open_app(path) {
-                                panel.error = .None
-                            } else {
-                                panel.error = .Some("Could not open the selected app")
-                                std.sys.Stdio.eprintln("sigil: could not open the selected app")
-                            }
-                        }
-                        .Effect(.Reveal(path)) => {
-                            hide_host(mut r)
-                            if sigil_host.reveal_path(path) {
-                                panel.error = .None
-                            } else {
-                                panel.error = .Some("Could not reveal the selected item")
-                                std.sys.Stdio.eprintln("sigil: could not reveal the selected item")
-                            }
-                        }
-                        .Effect(.OpenUrl(url)) => {
-                            if a.hit.item.id.plugin == sigil_quicklinks.ID {
-                                discard_quicklink_read(mut panel.plugins.quicklinks.action.read)
-                            }
-                            open_url_activation(mut panel, mut r, url)
-                        }
-                        .Effect(.Hud(title)) => {
-                            feedback(mut panel, title, false, std.perf.now_ns())
-                        }
-                        .Effect(.SensitiveHud { text, masked }) => {
-                            hud_sensitive(mut panel, text, masked, std.perf.now_ns())
-                        }
-                        .Effect(.Pop) => {
-                            let (popped, refresh) = pop_originating(mut panel, a.frame)
-                            if popped {
-                                if panel.pending.is_none() {
-                                    panel.pending = refresh
-                                }
-                                let _foc: bool = r.send(mut panel, .Launcher, .Poll, focus_only)
-                            }
-                        }
-                        .Effect(.Close) => {
-                            close_activation(mut panel, mut r)
-                        }
-                        .Effect(.Copy(clip)) => {
-                            clipboard_copy_effect(mut r, mut panel, move clip)
-                        }
-                        .Effect(.Paste(clip)) => {
-                            clipboard_paste_effect(mut r, mut panel, move clip)
-                        }
-                        .Effect(.ToggleStreamerMode) => {
-                            let next: bool = !panel.streamer
-                            if !persist_streamer(next) {
-                                let msg: str = if next { "Streamer mode on (not saved)" } else { "Streamer mode off (not saved)" }
-                                feedback(mut panel, msg, false, std.perf.now_ns())
-                            }
-                            apply_streamer(mut panel, request_sink, next)
-                            sync_open_prefs(mut panel, login)
-                            if panel.preferences is .Some(_) {
-                                settings_changed = true
-                            }
-                        }
-                        .Plugin(payload) => {
-                            if !provider_open && root_reserved(a, payload) {
-                                if payload == "\0sigil/quit" {
-                                    quit_now = true
-                                } else if payload == UPDATE_CHECK_PAYLOAD {
-                                    changed = true
-                                    let update_actions: Vec<UpdateAction> = panel.updates.request_manual()
-                                    if apply_update_actions(mut panel, move update_actions, request_sink, update_check_sink, update_restart_sink, std.perf.now_ns()) {
-                                        quit_now = true
-                                    }
-                                } else if payload == UPDATE_RESTART_PAYLOAD {
-                                    changed = true
-                                    let update_actions: Vec<UpdateAction> = panel.updates.restart()
-                                    if apply_update_actions(mut panel, move update_actions, request_sink, update_check_sink, update_restart_sink, std.perf.now_ns()) {
-                                        quit_now = true
-                                    }
-                                } else {
-                                    login = apply_login_toggle(mut panel, request_sink, login)
-                                    sync_open_prefs(mut panel, login)
-                                    if panel.preferences is .Some(_) {
-                                        settings_changed = true
-                                    }
-                                }
-                            } else {
-                                dispatch_plugin(mut panel, mut r, move a, payload, now_ms, provider_open,
-                                    request_sink, message_job_sink, script_job_sink, script_scan_sink,
-                                    gif_job_sink, desktop_apps_host, desktop_job_sink)
-                            }
-                        }
-                        .Effect(.OpenCommand(cmdref)) => {
-                            if !provider_open && !celebration_open {
-                                let _queued: bool = queue_settings_open(mut panel, .Effect(.OpenCommand(cmdref)))
-                            }
-                        }
-                        _ => {}
-                    }
-                    if quit_now {
-                        cont = false
-                    }
-                }
-                .None => {}
-            }
-
-            let captured: bool = panel.capture_sample_due(request_sink, r.now_ns())
-            if history_postturn(mut panel, request_sink, panel.plugins.clipboard.host, captured) {
-                changed = true
-            }
-
-            if quicklink_postturn(mut panel, mut r, request_sink) { changed = true }
-
-            // Processes postturn: claim the one scan for a fresh
-            // picker, queue a confirmed signal and close at once,
-            // and fire due rechecks. Idle turns send nothing.
-            if process_postturn(mut panel, mut r, request_sink) {
-                changed = true
-            }
-            if script_turn_due(mut panel, mut r, script_job_sink) {
-                changed = true
-            }
-            if script_turn_events(mut panel, mut r, script_gate, request_sink, script_events) {
-                changed = true
-            }
-            if script_turn_confirm(mut panel, mut r, request_sink, script_job_sink, script_scan_sink) {
-                changed = true
-            }
-            if devtools_postturn(mut panel, mut r, request_sink, message_job_sink, message_jobs, message_replies) { changed = true }
-
-            // Credential editor dispatch (session-gated) plus the
-            // nonblocking reply drain. A changed batch reloads the
-            // latest valid config into the runtime and any open
-            // Preferences (drafts/errors preserved); a late ack
-            // never opens or changes Settings.
-            if panel.credential_pending.is_some() {
-                if credential_session_ok(session_file) {
-                    if panel.drain_credential_request(credential_job_sink) {
-                        settings_changed = true
-                    }
-                } else if panel.refuse_pending_credential() {
-                    settings_changed = true
-                }
-            }
-            if panel.ssh_pending.is_some() {
-                if credential_session_ok(session_file) {
-                    if panel.drain_ssh_request(credential_job_sink) {
-                        settings_changed = true
-                    }
-                } else if panel.refuse_pending_ssh() {
-                    settings_changed = true
-                }
-            }
-            let cred_expected_before: u64 = panel.credential_expected
-            let cred_changed: bool = panel.drain_credential_replies(credential_replies)
-            if panel.credential_expected != cred_expected_before {
-                settings_changed = true
-            }
-            if cred_changed {
-                changed = true
-                match session_reload_config(session_file) {
-                    .Some(fresh) => {
-                        if panel.preferences.is_some() {
-                            panel.replace_open_config(fresh.clone())
-                            settings_changed = true
-                        }
-                        apply_config(mut panel, mut r, request_sink, fresh)
-                    }
-                    .None => calendar_disarm_data(mut panel)
-                }
-            }
-
-            let (desk_launcher, desk_settings, desk_quit, login_next) = drain_desktop_requests_with_config(mut panel, mut r, request_sink, login, session_file)
-            login = login_next
-            let _scr_gate: bool = script_clear_retired_gate(mut panel, script_gate)
-            if desk_launcher {
-                changed = true
-            }
-            if desk_settings {
-                settings_changed = true
-            }
-            if desk_quit {
-                cont = false
-            }
-            // Updates: drain worker events first, then admit one
-            // due check; a completed restart quits the turn. No
-            // new checks are admitted once cont is false.
-            if cont {
-                let upd_draining: bool = true
-                while upd_draining {
-                    match update_events.try_recv() {
-                        .Ok(event) => {
-                            let event_actions: Vec<UpdateAction> = panel.updates.on_event(move event, r.now_ns() / 1000000u64)
-                            if !event_actions.is_empty() {
-                                changed = true
-                            }
-                            if apply_update_actions(mut panel, move event_actions, request_sink, update_check_sink, update_restart_sink, r.now_ns()) {
-                                cont = false
-                            }
-                        }
-                        .Err(_) => {
-                            upd_draining = false
-                        }
-                    }
-                }
-                if cont {
-                    let due_actions: Vec<UpdateAction> = panel.updates.request_due(r.now_ns() / 1000000u64)
-                    if !due_actions.is_empty() {
-                        changed = true
-                    }
-                    if apply_update_actions(mut panel, move due_actions, request_sink, update_check_sink, update_restart_sink, r.now_ns()) {
-                        cont = false
-                    }
-                }
-            }
-            if aws_drain(mut panel, mut r, request_sink, aws_completions) { changed = true }
-
-            // Calendar reconcile on the live turn: staged acks,
-            // immediate disarm, necessary toggles, the one opt-in
-            // prompt, read replies and the 60s tick. Runs after
-            // every Panel-data setter above, never inside them.
-            let cal = calendar_turn(mut panel, request_sink, calendar_job_sink, calendar_replies, r.now_ns())
-            if cal.changed {
-                changed = true
-            }
-            if cal.settings_changed {
-                settings_changed = true
-            }
-            let theme_changed: bool = panel.theme != theme_before
-            let rem_refresh: bool = cal.changed || cal.reminder_fired || theme_changed || panel.plugins.calendar.lead != lead_before || panel.launcher.visible() != visible_before || panel.streamer != streamer_before || panel.plugins.calendar.desired != desired_before
-            let rem_changed: bool = reminder_turn(mut panel, mut r, r.now_ns(), rem_refresh, place_reminder) || theme_changed
-            if rem_changed {
-                r.invalidate(.Reminder)
-            }
-            let toast_changed: bool = toast_turn(mut panel, mut r)
-            if toast_changed {
-                r.invalidate(.Toast)
-            }
-
-            // Celebration pump: latest staged request first, then
-            // placement, replies, presentation and one tick. Its
-            // services are rooted once in main (see main.blood).
-            let cel_changed: bool = celebration_turn(mut panel, mut r, celebration_job_sink, celebration_replies)
-            if cel_changed {
-                match celebration_id(panel) {
-                    .Some(id) => r.invalidate(id)
-                    .None => {}
-                }
-            }
-
-            // Flush reads marked at successful Settings open/reload
-            // or newly-enabling saves (before any pump this turn).
-            let cred_flushed: u64 = panel.flush_credential_read_marks(credential_job_sink)
-            if cred_flushed > 0u64 {
-                settings_changed = true
-            }
-            // Single-shot status probe for a disabled account's
-            // open Settings page: after the desktop-request drain
-            // and the read-mark flush above, so real runtime reads
-            // win the queue. A queued probe arms the poll.
-            if panel.probe_disabled_credential(mut last_probed, credential_job_sink, session_file) {
-                settings_changed = true
-            }
-
-            if gif_postturn(mut panel, mut r, request_sink, gif_job_sink, gif_completions, gif_download_completions) { changed = true }
-
-            if aws_pump(mut panel, aws_job_sink) {
-                changed = true
-            }
-
-            let now_ns = r.now_ns()
-            if github_pump(mut panel, request_sink, github_job_sink, now_ns) {
-                changed = true
-            }
-
-            if gif_media_turn(mut panel, mut r, media_results, media_sink, now_ns) { changed = true }
-
-            sync_model_timers(mut panel)
-
-            let pending: Option<sigil_core.launcher.SearchRequest> = std.mem.replace(mut panel.pending, .None)
-            match move pending {
-                .Some(req) => {
-                    match request_sink.send(.Search { generation: req.generation, query: req.query.clone(), on_show: on_show }) {
-                        .Ok(()) => {
-                            panel.expected_replies += 1u64
-                        }
-                        .Err(_) => {
-                            panel.error = .Some("Search worker stopped")
-                        }
-                    }
-                    changed = true
-                }
-                .None => {}
-            }
-
-            if changed {
-                r.invalidate(.Launcher)
-            }
-            if settings_changed {
-                r.invalidate(.Settings)
-            }
-            if changed || settings_changed || rem_changed || toast_changed || cel_changed {
-                r.wake_now()
-            }
-            // A secure/plain identity flip outside a launcher message
-            // (streamer-toggle drain, settings mirror) strands keyboard
-            // focus on the unmounted twin; re-request the current target.
-            let focus_id_now: ui.Id = launcher_focus_id(panel)
-            if panel.launcher.visible() && !focus_id_prev.is_none() && focus_id_now != focus_id_prev {
-                let _foc: bool = r.send(mut panel, .Launcher, .Poll, focus_only)
-            }
-            focus_id_prev = focus_id_now
+            cont = run_live_turn(mut panel, mut r, mut state, w, sb, cb, mb, session_file, render)
         }
 
-        // Celebration shutdown: close the job sink so the worker
-        // exits (releasing its renderer), join it, drain any last
-        // reply, then release both channels.
-        std.sync.Sink.close(celebration_job_sink)
+        // Shutdown order is load-bearing to avoid bounded-channel deadlocks,
+        // ensure staged updates install/retire cleanly, and wipe all secrets:
+        // 1. Celebration renderer (cap-1 channels).
+        std.sync.Sink.close(cb.req.sink)
         std.tasks.Task.join_ok(move celebration_worker)
-        let cel_draining: bool = true
-        while cel_draining {
-            match celebration_replies.try_recv() {
-                .Ok(reply) => {
-                    let CelebrationReply { effect: _, pixels: _ } = move reply
-                }
-                .Err(_) => {
-                    cel_draining = false
-                }
-            }
-        }
-        std.sync.Sink.release(move celebration_job_sink)
-        std.sync.Channel.release(move celebration_jobs)
-        std.sync.Sink.release(move celebration_reply_sink)
-        std.sync.Channel.release(move celebration_replies)
-        sigil_https.UpdateTransport.stop()
-        std.sync.Sink.close(update_check_sink)
-        std.sync.Sink.close(update_restart_sink)
+        drain_and_release_celebration(move cb)
+        // 2. Updates: stop transport, close sinks, join, install-on-quit, retire stages.
+        begin_update_shutdown(w.updates)
         let owned_stages: Vec<OwnedStage> = std.tasks.Task.join_ok(move update_fetch_worker)
         std.tasks.Task.join_ok(move update_restart_worker)
-        match install_for_quit(mut panel.updates) {
-            .Ok(()) => {}
-            .Err(e) => std.sys.Stdio.eprintln("sigil: Update failed: $e")
-        }
-        let _retired_stages: Vec<OwnedStage> = retire_stages(move owned_stages, .None)
-        std.sync.Sink.close(message_job_sink)
-        std.sync.Sink.close(message_reply_sink)
-        script_shutdown_lanes(mut panel, script_gate, script_scan_sink, script_job_sink, script_events)
-        favicon_shutdown_lanes(mut panel, favicon_job_sink, favicon_results)
-        // Close desktop jobs before any join below: a pending
-        // Calendar read must not keep the serial launch loop
-        // working through queued launches after quit. The desktop
-        // worker itself is joined after Calendar. Script lanes
-        // are already closed above, so no join can deadlock on a
-        // lane blocked sending to the full events channel.
-        std.sync.Sink.close(desktop_job_sink)
-        calendar_shutdown(mut panel, calendar_job_sink)
-        let _calstop: std.Result<(), std.sync.SendError<CalendarJob>> = calendar_job_sink.send(.Stop)
+        finish_update_quit(mut panel.updates, move owned_stages)
+        // 3. Pre-join closes for bounded/blocking workers, then join and wipe messages.
+        close_pre_join(w, mut panel, sb)
         std.tasks.Task.join_ok(move script_scan_worker)
         std.tasks.Task.join_ok(move script_exec_worker1)
         std.tasks.Task.join_ok(move script_exec_worker2)
@@ -1150,128 +410,35 @@ pub fn run_live(update_relaunch: bool, render: (WinId, Panel, mut ui.View<Msg>) 
         std.tasks.Task.join_ok(move message_worker)
         std.tasks.Task.join_ok(move favicon_worker1)
         std.tasks.Task.join_ok(move favicon_worker2)
-        let _msg_drained: u64 = mw_drain_jobs(message_jobs)
-        loop {
-            match message_replies.try_recv() {
-                .Ok(rep) => mw_wipe_reply(move rep),
-                .Err(_) => break (),
-            }
-        }
-        media_jobs.close()
+        wipe_message_queues(w)
+        // 4. GIF media pool, then release script & media buses.
+        mb.req.ch.close()
         std.tasks.Task.join_ok(move media_worker)
-        std.sync.Sink.release(move script_ev_sink_scan)
-        std.sync.Sink.release(move script_ev_sink_exec1)
-        std.sync.Sink.release(move script_ev_sink_exec2)
-        std.sync.Shared.release_mutex(move script_gate_scan)
-        std.sync.Shared.release_mutex(move script_gate_exec1)
-        std.sync.Shared.release_mutex(move script_gate_exec2)
-        let scr_draining: bool = true
-        while scr_draining {
-            match script_events.try_recv() {
-                .Ok(_event) => {}
-                .Err(_) => { scr_draining = false }
-            }
-        }
-        std.sync.Sink.release(move script_scan_sink)
-        std.sync.Channel.release(move script_scans)
-        std.sync.Sink.release(move script_job_sink)
-        std.sync.Channel.release(move script_jobs)
-        std.sync.Channel.release(move script_events)
-        std.sync.Shared.release_mutex(move script_gate)
-        std.sync.Sink.release(move media_sink)
-        std.sync.Channel.release(move media_jobs)
-        std.sync.Sink.release(move media_out)
-        std.sync.Channel.release(move media_results)
+        release_script_bus(move sb)
+        duplex_release(move mb)
+        // 5. Discard quicklinks pending payload, stop & join remaining workers,
+        //    and wipe credential and GIF secret queues.
         discard_quicklink_pending(mut panel.plugins.quicklinks.action)
-        let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
+        let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = w.worker.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move worker)
-        let _pstop: std.Result<(), std.sync.SendError<PreviewJob>> = preview_job_sink.send(.Stop)
+        let _pstop: std.Result<(), std.sync.SendError<PreviewJob>> = w.preview.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move preview_worker)
-        let _gstop: std.Result<(), std.sync.SendError<sigil_github.GitHubJob>> = github_job_sink.send(.Stop)
+        let _gstop: std.Result<(), std.sync.SendError<sigil_github.GitHubJob>> = w.github.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move github_worker)
-        let _astop: std.Result<(), std.sync.SendError<AwsJob>> = aws_job_sink.send(.Stop)
+        let _astop: std.Result<(), std.sync.SendError<AwsJob>> = w.aws.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move aws_worker)
-        let _cstop: std.Result<(), std.sync.SendError<CredentialJob>> = credential_job_sink.send(.Stop)
+        let _cstop: std.Result<(), std.sync.SendError<CredentialJob>> = w.credential.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move credential_worker)
-        let cred_draining: bool = true
-        while cred_draining {
-            match credential_replies.try_recv() {
-                .Ok(rep) => wipe_reply(move rep)
-                .Err(_) => { cred_draining = false }
-            }
-        }
-        panel.wipe_credential_records()
-        let _gifstop: std.Result<(), std.sync.SendError<GifJob>> = gif_job_sink.send(.Stop)
+        wipe_credential_queues(w, mut panel)
+        let _gifstop: std.Result<(), std.sync.SendError<GifJob>> = w.gif.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move gif_worker)
-        gif_discard_queued(gif_jobs)
-        let _gifdstop: std.Result<(), std.sync.SendError<GifDownloadJob>> = gif_download_sink.send(.Stop)
+        gif_discard_queued(w.gif.req.ch)
+        let _gifdstop: std.Result<(), std.sync.SendError<GifDownloadJob>> = w.gif_download.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move gif_download_worker)
-        std.sync.Sink.release(move preview_job_sink)
-        std.sync.Channel.release(move preview_jobs)
-        std.sync.Sink.release(move preview_result_sink)
-        std.sync.Channel.release(move preview_results)
-        std.sync.Sink.release(move favicon_job_sink)
-        std.sync.Channel.release(move favicon_jobs)
-        std.sync.Sink.release(move favicon_reply_sink1)
-        std.sync.Sink.release(move favicon_reply_sink2)
-        std.sync.Channel.release(move favicon_results)
-        std.sync.Sink.release(move github_job_sink)
-        std.sync.Channel.release(move github_jobs)
-        std.sync.Sink.release(move github_completion_sink)
-        std.sync.Channel.release(move github_completions)
-        std.sync.Sink.release(move update_check_sink)
-        std.sync.Channel.release(move update_checks)
-        std.sync.Sink.release(move update_restart_sink)
-        std.sync.Channel.release(move update_restarts)
-        std.sync.Sink.release(move update_event_sink_fetch)
-        std.sync.Sink.release(move update_event_sink_restart)
-        std.sync.Channel.release(move update_events)
-        std.sync.Sink.release(move aws_job_sink)
-        std.sync.Channel.release(move aws_jobs)
-        std.sync.Sink.release(move aws_completion_sink)
-        std.sync.Channel.release(move aws_completions)
-        std.sync.Sink.release(move credential_job_sink)
-        std.sync.Channel.release(move credential_jobs)
-        std.sync.Sink.release(move credential_reply_sink)
-        std.sync.Channel.release(move credential_replies)
-        std.sync.Sink.release(move credential_handoff_sink)
-        std.sync.Channel.close_drain(move credential_handoff, { move item => release_session_config(move item) })
-        std.sync.Sink.release(move quicklinks_handoff_sink)
-        std.sync.Channel.close_drain(move quicklinks_handoff, { move item => release_session_config(move item) })
-        std.sync.Sink.release(move gif_job_sink)
-        std.sync.Channel.release(move gif_jobs)
-        std.sync.Sink.release(move gif_completion_sink)
-        std.sync.Channel.release(move gif_completions)
-        std.sync.Sink.release(move gif_download_sink)
-        std.sync.Channel.release(move gif_downloads)
-        std.sync.Sink.release(move gif_download_completion_sink)
-        std.sync.Channel.release(move gif_download_completions)
-        std.sync.Sink.release(move message_job_sink)
-        std.sync.Channel.release(move message_jobs)
-        std.sync.Sink.release(move message_reply_sink)
-        std.sync.Channel.release(move message_replies)
-        std.sync.Sink.release(move calendar_job_sink)
-        std.sync.Channel.release(move calendar_jobs)
-        std.sync.Sink.release(move calendar_reply_sink)
-        std.sync.Channel.release(move calendar_replies)
-        std.sync.Sink.release(move desktop_job_sink)
-        std.sync.Channel.release(move desktop_jobs)
-        std.sync.Sink.release(move desktop_reply_sink)
-        std.sync.Channel.release(move desktop_replies)
-        std.sync.Sink.release(move request_sink)
-        std.sync.Channel.release(move requests)
-        std.sync.Sink.release(move reply_sink)
-        std.sync.Channel.close_drain(move replies, { move item => qo_wipe_reply(move item) })
+        // 6. Release all remaining channels/sinks (wiping any undelivered replies
+        //    and releasing any unconsumed ConfigFile handoff shares).
+        release_live_workers(move w)
     }
-    celebration_shutdown(mut panel, mut r)
-    panel.cancel_browse()
-    let _rem_gone: bool = r.with_window(.Reminder, { mut w =>
-        panel.plugins.calendar.reminder_icons.release(mut w)
-    })
-    let _gone: bool = r.with_window(.Launcher, { mut w =>
-        panel.symbols.release_all(mut w)
-        panel.previews.release_all(mut w)
-        panel.favicons.release_all(mut w)
-    })
+    release_window_caches(mut panel, mut r)
     0u8
 }
