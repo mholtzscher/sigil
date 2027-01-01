@@ -1,7 +1,63 @@
 namespace runtime
 
-// Per-turn plugin lifecycle hooks called by app/live_turn.blood so
-// app/ stays plugin-agnostic and adding a plugin never edits live_turn.
+// Plugin lifecycle, event, overlay, and per-turn hooks called by
+// app/live.blood, app/live_turn.blood, and app/events.blood so app/
+// stays plugin-agnostic.
+
+@derive(Copy, Eq)
+priv struct PluginTurnSnapshot {
+    pub calendar_lead: Option<u64>
+    pub calendar_desired: bool
+}
+
+priv fn plugins_boot_intent(mut panel: Panel, config: Config) {
+    calendar_desire(mut panel, config.errors.is_empty() && config.enabled("calendar") && config.section_errors.lookup("calendar").is_none(), config.calendar_reminder_seconds())
+}
+
+priv fn plugins_declare_overlays(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
+    if reminder_due_now(s) {
+        sh.window_with(.Reminder, "Reminder", reminder_window_spec(s.plugins.calendar.reminder_placed))
+    }
+}
+
+priv fn plugins_release_overlay_caches(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    let _rem_gone: bool = r.with_window(.Reminder, { mut w =>
+        panel.plugins.calendar.reminder_icons.release(mut w)
+    })
+}
+
+priv fn plugins_before_stop(mut panel: Panel) {
+    discard_quicklink_pending(mut panel.plugins.quicklinks.action)
+}
+
+priv fn plugins_on_root_query(mut s: Panel) {
+    s.plugins.calendar.interacted = true
+}
+
+priv fn plugins_on_msg(mut s: Panel, msg: Msg) {
+    if calendar_interaction(s, msg) {
+        s.plugins.calendar.interacted = true
+    }
+}
+
+priv fn plugins_on_reminder_action(mut s: Panel, move action: ReminderAction) {
+    s.plugins.calendar.reminder_action = .Some(move action)
+}
+
+priv fn plugins_on_show(mut s: Panel) {
+    s.plugins.calendar.interacted = s.streamer
+}
+
+priv fn plugins_snapshot_turn(panel: Panel) -> PluginTurnSnapshot {
+    PluginTurnSnapshot {
+        calendar_lead: panel.plugins.calendar.lead
+        calendar_desired: panel.plugins.calendar.desired
+    }
+}
+
+priv fn plugins_turn_begin(mut panel: Panel) needs { std.sys.Clock } {
+    panel.plugins.calendar.now = wall_secs().to_i64()
+}
 
 priv fn plugins_before_open_url(mut panel: Panel, a: sigil_core.launcher.Activation) {
     if a.hit.item.id.plugin == sigil_quicklinks.ID {
@@ -19,6 +75,17 @@ priv fn plugins_post_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, w:
     if script_turn_confirm(mut panel, mut r, w.worker.req.sink, sb.jobs.sink, sb.scans.sink) { changed = true }
     if devtools_postturn(mut panel, mut r, w.worker.req.sink, w.message.req.sink, w.message.req.ch, w.message.rep.ch) { changed = true }
     changed
+}
+
+priv fn plugins_overlay_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, w: LiveWorkers, snap: PluginTurnSnapshot, theme_changed: bool, snap_visible: bool, snap_streamer: bool, mut changed: bool, mut settings_changed: bool) -> bool needs { ui.WindowHost, sigil_host.Desktop, sigil_host.Calendar, sigil_host.MeetingOpener, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if aws_drain(mut panel, mut r, w.worker.req.sink, w.aws.rep.ch) { changed = true }
+    let cal = calendar_turn(mut panel, w.worker.req.sink, w.calendar.req.sink, w.calendar.rep.ch, r.now_ns())
+    if cal.changed { changed = true }
+    if cal.settings_changed { settings_changed = true }
+    let rem_refresh: bool = cal.changed || cal.reminder_fired || theme_changed || panel.plugins.calendar.lead != snap.calendar_lead || panel.launcher.visible() != snap_visible || panel.streamer != snap_streamer || panel.plugins.calendar.desired != snap.calendar_desired
+    let rem_changed: bool = reminder_turn(mut panel, mut r, r.now_ns(), rem_refresh, place_reminder) || theme_changed
+    if rem_changed { r.invalidate(.Reminder) }
+    rem_changed
 }
 
 priv fn plugins_pump(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, w: LiveWorkers, mb: Duplex<GifMediaJob, GifMediaCompletion>, now_ns: u64) -> bool needs { ui.WindowHost, sigil_host.Desktop } {
