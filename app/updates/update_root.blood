@@ -1,13 +1,12 @@
 namespace runtime
 
-// Self-update root gate mirroring Rune shell/src/update receipt,
-// macos and linux modules: Sigil may update itself only at the
-// exact path its script-install receipt recorded for this account.
-// The receipt root comes from update_receipt_root (marked synthetic
-// profile only, no release bypass); it is canonicalized here and
-// must stay within the marked home, and the running executable
-// must canonicalize to the exact installed path. Every effect
-// (resolve, stat, dirfd opens, plutil) stays inside that gate.
+// Self-update root gate on macOS: Sigil may update itself only at
+// the exact path its script-install receipt recorded for this
+// account. The receipt root comes from update_receipt_root (marked
+// synthetic profile only, no release bypass); it is canonicalized
+// here and must stay within the marked home, and the running
+// executable must canonicalize to the exact installed path. Every
+// effect (resolve, stat, dirfd opens, plutil) stays inside that gate.
 
 priv const UPDATE_BUNDLE_ID: str = "com.mholtzscher.sigil"
 
@@ -30,22 +29,6 @@ priv fn update_canonical_root(receipt_root: str) -> Option<str> needs { std.sys.
 priv fn update_is_file(path: str) -> bool needs { std.sys.Fs } {
     let .Ok(st) = try std.sys.Fs.stat(path) else { return false }
     st.kind is .File
-}
-
-// Owner uid of any path, via a root dirfd (Fs.stat carries no uid).
-priv fn update_file_uid(path: str) -> Option<u32> needs { std.os.Libc } {
-    let .Ok(dir) = try std.os.DirFd.open_dir("/") else { return .None }
-    if !path.starts_with("/") {
-        std.os.DirFd.close_quiet(move dir)
-        return .None
-    }
-    let .Ok(st) = try std.os.DirFd.fstatat(dir, path[1..path.len()], 0i32) else {
-        std.os.DirFd.close_quiet(move dir)
-        return .None
-    }
-    let uid: u32 = std.sys.stat_uid(st)
-    std.os.DirFd.close_quiet(move dir)
-    .Some(uid)
 }
 
 priv fn update_parent_writable(parent: str) -> bool needs { std.os.Libc } {
@@ -100,48 +83,6 @@ pub fn update_plist_matches(app: str, field: str, expected: str) -> bool needs {
     }
 }
 
-priv fn update_linux_root(receipt_root: str, exe_path: str, proc_owner_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
-    let .Some(root) = update_canonical_root(receipt_root) else { return .None }
-    let .Ok(exe) = try std.sys.Fs.resolve(exe_path) else { return .None }
-    let .Ok(current) = try std.sys.Fs.resolve(std.path.join(std.path.join(root, "current"), "sigil")) else { return .None }
-    if exe != current {
-        return .None
-    }
-    match std.path.file_name_view(exe) {
-        .Some(name) => {
-            if name != "sigil" {
-                return .None
-            }
-        }
-        .None => return .None
-    }
-    // Containment before any stat/uid effect: a current symlink
-    // resolving outside this root is refused on path shape alone.
-    let .Some(dir) = parent_of(exe) else { return .None }
-    let .Some(versions) = parent_of(dir) else { return .None }
-    if versions != std.path.join(root, "versions") {
-        return .None
-    }
-    match std.path.file_name_view(dir) {
-        .Some(name) => {
-            match try semver.Version.parse(name.to_owned()) {
-                .Ok(_) => {}
-                .Err(_) => return .None
-            }
-        }
-        .None => return .None
-    }
-    if !update_is_file(exe) {
-        return .None
-    }
-    let .Some(exe_uid) = update_file_uid(exe) else { return .None }
-    let .Some(proc_uid) = update_file_uid(proc_owner_path) else { return .None }
-    if exe_uid != proc_uid {
-        return .None
-    }
-    .Some(root)
-}
-
 priv fn update_macos_root(receipt_root: str, exe_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } {
     let .Some(root) = update_canonical_root(receipt_root) else { return .None }
     match std.path.file_name_view(root) {
@@ -176,18 +117,10 @@ priv fn update_macos_root(receipt_root: str, exe_path: str) -> Option<str> needs
 
 /// The canonical install root Sigil may self-update at, or None.
 /// The receipt root and the running executable must agree exactly:
-/// on Linux the canonical exe is root/current/sigil under a
-/// semver versions dir owned by this process uid; on macOS
-/// it is root.app/Contents/MacOS/sigil with the production
-/// bundle id and a writable parent directory.
+/// root.app/Contents/MacOS/sigil with the production bundle id
+/// and a writable parent directory.
 pub fn self_update_root() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } {
     let .Some(receipt_root) = update_receipt_root() else { return .None }
     let .Ok(exe) = try std.sys.Process.self_path() else { return .None }
-    if std.os.macos() {
-        update_macos_root(receipt_root, exe)
-    } else if std.os.linux() {
-        update_linux_root(receipt_root, exe, "/proc/self")
-    } else {
-        .None
-    }
+    update_macos_root(receipt_root, exe)
 }

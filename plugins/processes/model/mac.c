@@ -4,7 +4,7 @@
 // (pbi_uid vs getuid) before exe/argv reads. ports() lists one
 // owned pid's TCP listeners via proc_pidinfo(PROC_PIDLISTFDS) +
 // proc_pidfdinfo(PROC_PIDFDSOCKETINFO); any failure yields no
-// ports. Linux ports are filled by Blood from procfs in the shell.
+// ports.
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -50,12 +50,6 @@ int64_t sigil_process_pids(unsigned char *out, uint64_t cap) {
 }
 
 int64_t sigil_process_own_pid(void) { return (int64_t)getpid(); }
-int64_t sigil_process_own_uid(void) { return (int64_t)getuid(); }
-
-int64_t sigil_process_page_size(void) {
-    long ps = sysconf(_SC_PAGESIZE);
-    return ps > 0 ? (int64_t)ps : 4096;
-}
 
 int64_t sigil_process_start(uint32_t pid) {
     if (pid == 0) {
@@ -252,12 +246,4 @@ int64_t sigil_process_ports(uint32_t pid, unsigned char *out, uint64_t cap) {
     }
     free(fds);
     return written;
-}
-
-int64_t sigil_process_raw(uint32_t pid, uint64_t kind, unsigned char *out, uint64_t cap) {
-    (void)pid;
-    (void)kind;
-    (void)out;
-    (void)cap;
-    return -1;
 }

@@ -3,11 +3,9 @@ namespace runtime
 // Live celebration pump: the one worker fork renders frames, this
 // turn owns presentation. Order per turn: take the latest staged
 // request first (a stale in-flight reply then only drains), place
-// a fresh stock window hidden, drain replies, upload or present
-// the frame, then tick the overlay. Stock windows reveal only
-// once placed with a first frame uploaded; Linux on X11 never
-// shows one and presents through sigil_host.X11Hud instead, and
-// Wayland reveals only a layer-shell surface (xdg fails closed).
+// a fresh overlay window hidden, drain replies, upload the frame,
+// then tick the overlay. Overlay windows reveal only once placed
+// with a first frame uploaded.
 
 /// Keyed window for the active effect: a replacement starts a
 /// new key, so the runner closes the old window and resizes the
@@ -20,10 +18,9 @@ priv fn celebration_id(s: Panel) -> Option<WinId> {
     }
 }
 
-/// Whether the stock overlay window should be declared: an
-/// effect is active and the X11 path is not in use.
+/// Whether the overlay window should be declared.
 priv fn celebration_stock_due(s: Panel) -> bool {
-    s.celebration.active.is_some() && !s.celebration_x11
+    s.celebration.active.is_some()
 }
 
 /// Fullscreen click-through overlay at the fitted display frame,
@@ -44,116 +41,61 @@ priv fn celebration_window_spec(s: Panel) -> ui.app.WindowSpec {
     }
 }
 
-/// The celebration image stretched over the whole window. A
-/// stable helper so future fixtures draw exactly what live draws.
-priv fn celebration_close_hud(mut s: Panel) needs { sigil_host.X11Hud } {
-    if std.os.linux() {
-        match std.mem.replace(mut s.celebration_hud, .None) {
-            .Some(handle) => sigil_host.X11Hud.close(handle)
-            .None => {}
-        }
-    } else {
-        s.celebration_hud = .None
-    }
-}
-
-priv fn celebration_hud_create(mut s: Panel, x: i32, y: i32, w: u64, h: u64) -> bool needs { sigil_host.X11Hud } {
-    if std.os.linux() {
-        let handle: u64 = sigil_host.X11Hud.create(x, y, w, h)
-        if handle != 0u64 {
-            s.celebration_hud = .Some(handle)
-            return true
-        }
-    }
-    false
-}
-
-priv fn celebration_hud_present(s: Panel, px: [u8], w: u64, h: u64) -> bool needs { sigil_host.X11Hud } {
-    if std.os.linux() {
-        match s.celebration_hud {
-            .Some(handle) => return sigil_host.X11Hud.present(handle, px, w, h)
-            .None => {}
-        }
-    }
-    false
-}
-
-/// The one presentation reset: release a stock image in its
-/// window, close the X11 HUD, and drop any held frame and
-/// placement claim. Callers cancel the overlay itself separately
-/// where their path owns that.
-priv fn celebration_cleanup(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, start_ns: u64, id: ui.ImageId) needs { ui.WindowHost, sigil_host.X11Hud } {
+/// The one presentation reset: release an overlay image in its
+/// window and drop any held frame and placement claim. Callers
+/// cancel the overlay itself separately where their path owns that.
+priv fn celebration_cleanup(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, start_ns: u64, id: ui.ImageId) needs { ui.WindowHost } {
     celebration_release_image(mut r, start_ns, id)
-    celebration_close_hud(mut s)
     s.celebration_frame = .None
     s.celebration_placed = false
 }
 
-priv fn celebration_cleanup_current(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost, sigil_host.X11Hud } {
+priv fn celebration_cleanup_current(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     match s.celebration.active {
         .Some(a) => celebration_cleanup(mut s, mut r, a.effect.start_ns, s.celebration.image)
         .None => celebration_cleanup(mut s, mut r, 0u64, ui.ImageId.none())
     }
 }
 
-// The pointer display frame and backing scale, read through the
-// launcher window (which exists hidden or shown).
-priv fn celebration_display(mut r: ui.app.Runner<WinId, Msg>) -> Option<(ui.Rect, f32)> needs { ui.WindowHost } {
+// The pointer display frame, read through the launcher window
+// (which exists hidden or shown).
+priv fn celebration_display(mut r: ui.app.Runner<WinId, Msg>) -> Option<ui.Rect> needs { ui.WindowHost } {
     let frame: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
-    let scale: f32 = 0.0
     let found: bool = r.with_window(.Launcher, { mut w =>
         match w.display_at_pointer() {
             .Some(dm) => {
                 frame = dm.frame_rect()
-                scale = dm.scale
             }
             .None => {}
         }
     })
     if found && frame.w > 0.0 && frame.h > 0.0 {
-        .Some((frame, scale))
+        .Some(frame)
     } else {
         .None
     }
 }
 
 // Take the latest staged request: tear the old presentation down
-// first, then start the new effect over the pointer display. On
-// X11 the frame is physical pixels and its HUD window opens now;
-// any failure fails closed with no active effect.
-priv fn celebration_take_request(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) -> bool needs { ui.WindowHost, sigil_host.X11Hud, sigil_host.ShortcutPortal } {
+// first, then start the new effect over the pointer display.
+priv fn celebration_take_request(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) -> bool needs { ui.WindowHost } {
     let kind: CelebrationKind = match std.mem.replace(mut s.celebration_request, .None) {
         .Some(k) => k
         .None => return false
     }
     celebration_cleanup_current(mut s, mut r)
-    let x11: bool = std.os.linux() && !sigil_host.ShortcutPortal.wayland()
-    s.celebration_x11 = x11
-    let (frame, scale): (ui.Rect, f32) = match celebration_display(mut r) {
+    let frame: ui.Rect = match celebration_display(mut r) {
         .Some(v) => v
         .None => return true
-    }
-    if x11 {
-        if scale <= 0.0 {
-            return true
-        }
-        let phys: ui.Rect = ui.Rect.new(frame.x * scale, frame.y * scale, frame.w * scale, frame.h * scale)
-        CelebrationOverlay.start(mut s.celebration, kind, r.now_ns(), phys)
-        if !celebration_hud_create(mut s, phys.x.to_i32(), phys.y.to_i32(), phys.w.to_u64(), phys.h.to_u64()) {
-            CelebrationOverlay.cancel(mut s.celebration)
-            celebration_close_hud(mut s)
-        }
-        return true
     }
     CelebrationOverlay.start(mut s.celebration, kind, r.now_ns(), frame)
     true
 }
 
-// Hidden-first stock placement: macOS origins the hidden window
-// at the display frame corner; Wayland never origins and allows
-// only a live layer-shell surface. Failure fails closed.
-priv fn celebration_place(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) -> bool needs { ui.WindowHost, ui.WaylandHost, sigil_host.X11Hud } {
-    if s.celebration_x11 || s.celebration_placed {
+// Hidden-first placement: origins the hidden window at the display
+// frame corner. Failure fails closed.
+priv fn celebration_place(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) -> bool needs { ui.WindowHost } {
+    if s.celebration_placed {
         return false
     }
     let active: CelebrationActive = match s.celebration.active {
@@ -170,13 +112,9 @@ priv fn celebration_place(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) -> boo
     }
     let ok: bool = false
     let found: bool = r.with_window(.Celebration(active.effect.start_ns), { mut w =>
-        if std.os.linux() {
-            ok = w.uses_layer_shell()
-        } else {
-            // The frame recorded at start, never a fresh pointer
-            // sample: the pointer may have moved displays since.
-            ok = w.set_panel_origin(active.frame.x, active.frame.y)
-        }
+        // The frame recorded at start, never a fresh pointer
+        // sample: the pointer may have moved displays since.
+        ok = w.set_panel_origin(active.frame.x, active.frame.y)
     })
     if found && ok {
         s.celebration_placed = true
@@ -189,8 +127,8 @@ priv fn celebration_place(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) -> boo
 
 // Drain every queued reply through the overlay gate. A reply
 // that resets the overlay (expiry or renderer failure) releases
-// the image it displaced and closes the X11 HUD.
-priv fn celebration_drain(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, replies: std.sync.Channel<CelebrationReply>) -> bool needs { ui.WindowHost, sigil_host.X11Hud } {
+// the image it displaced.
+priv fn celebration_drain(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, replies: std.sync.Channel<CelebrationReply>) -> bool needs { ui.WindowHost } {
     let changed: bool = false
     let draining: bool = true
     while draining {
@@ -221,11 +159,10 @@ priv fn celebration_drain(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, replie
     changed
 }
 
-// Present the held frame: straight to the X11 HUD, or uploaded
-// into the stock window (first frame uploads, later frames
-// replace in place) once that window is open. Any presentation
-// failure cancels the effect and closes the HUD.
-priv fn celebration_flush_frame(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) -> bool needs { ui.WindowHost, sigil_host.X11Hud } {
+// Present the held frame uploaded into the overlay window (first
+// frame uploads, later frames replace in place) once that window
+// is open. Any presentation failure cancels the effect.
+priv fn celebration_flush_frame(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) -> bool needs { ui.WindowHost } {
     let px: Vec<u8> = match std.mem.replace(mut s.celebration_frame, .None) {
         .Some(px) => px
         .None => return false
@@ -233,13 +170,6 @@ priv fn celebration_flush_frame(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) 
     let active: CelebrationActive = match s.celebration.active {
         .Some(a) => a
         .None => return true
-    }
-    if s.celebration_x11 {
-        if !celebration_hud_present(s, px.view_of(), active.width, active.height) {
-            celebration_cleanup_current(mut s, mut r)
-            CelebrationOverlay.cancel(mut s.celebration)
-        }
-        return true
     }
     let wid: WinId = .Celebration(active.effect.start_ns)
     if !r.is_open(wid) {
@@ -263,12 +193,12 @@ priv fn celebration_flush_frame(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) 
     true
 }
 
-// One overlay tick, gated so a stock effect sends no job until
-// its hidden window is placed (its first frame then lands before
+// One overlay tick, gated so an effect sends no job until its
+// hidden window is placed (its first frame then lands before
 // reveal). Expiry releasing the active effect releases the
-// snapshotted image and closes the X11 HUD.
-priv fn celebration_tick(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, jobs: std.sync.Sink<CelebrationJob>) -> bool needs { ui.WindowHost, sigil_host.X11Hud } {
-    if !s.celebration_x11 && !s.celebration_placed && s.celebration.active.is_some() {
+// snapshotted image.
+priv fn celebration_tick(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, jobs: std.sync.Sink<CelebrationJob>) -> bool needs { ui.WindowHost } {
+    if !s.celebration_placed && s.celebration.active.is_some() {
         return false
     }
     let had_active: bool = s.celebration.active.is_some()
@@ -285,7 +215,7 @@ priv fn celebration_tick(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, jobs: s
 }
 
 // The one celebration pump step for the live turn.
-priv fn celebration_turn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, jobs: std.sync.Sink<CelebrationJob>, replies: std.sync.Channel<CelebrationReply>) -> bool needs { ui.WindowHost, sigil_host.X11Hud, ui.WaylandHost, sigil_host.ShortcutPortal } {
+priv fn celebration_turn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, jobs: std.sync.Sink<CelebrationJob>, replies: std.sync.Channel<CelebrationReply>) -> bool needs { ui.WindowHost } {
     // Idle fast path: nothing staged, nothing active, and no
     // worker state owed a job — no drain, no tick, and no
     // asset-root clone turning a quiet poll into work.
@@ -311,9 +241,9 @@ priv fn celebration_turn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, jobs: s
     changed
 }
 
-// Shutdown: release the stock image in its window and close the
-// X11 HUD before the runner goes away.
-priv fn celebration_shutdown(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost, sigil_host.X11Hud } {
+// Shutdown: release the overlay image in its window before the
+// runner goes away.
+priv fn celebration_shutdown(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     celebration_cleanup_current(mut s, mut r)
 }
 

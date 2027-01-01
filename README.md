@@ -1,6 +1,6 @@
 # Sigil
 
-Sigil is a keyboard-driven app launcher for Apple Silicon Macs running macOS 15 or newer. Linux support is paused.
+Sigil is a keyboard-driven app launcher for Apple Silicon Macs running macOS 15 or newer.
 
 ## What changed in the Blood port
 

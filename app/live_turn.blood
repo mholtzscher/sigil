@@ -3,9 +3,9 @@ namespace runtime
 // Live loop boot helpers and single-turn orchestration extracted from
 // app/live.blood so run_live stays a concise top-level lifecycle loop.
 
+@derive(Copy)
 priv struct TurnState {
     pub saw_focus: bool = false
-    pub desktop_apps_host: Option<sigil_core.launcher.Host> = .None
     pub login: LoginState = .Unsupported
     pub cold_open: bool = true
     pub last_probed: Option<CredentialAccount> = .None
@@ -13,7 +13,6 @@ priv struct TurnState {
     pub focus_id_prev: ui.Id = ui.Id.none()
     pub preview_area: ui.Rect
     pub preview_installed: bool = false
-    pub startup_warn: bool = false
     pub update_relaunch: bool = false
 }
 
@@ -42,28 +41,19 @@ priv fn open_launcher_window(mut r: ui.app.Runner<WinId, Msg>) -> Option<u64> ne
     .Some(host_handle)
 }
 
-// Load boot config, reconcile hotkeys/portal, install desktop menu/reopen,
+// Load boot config, reconcile hotkeys, install desktop menu/reopen,
 // apply appearance/streamer/calendar boot intent, and load symbol assets.
-priv fn boot_panel_config(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, host_handle: u64) -> Option<(Config, bool)> needs { ui.WindowHost, BindingHost, PortalHost, sigil_host.Desktop, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn boot_panel_config(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, host_handle: u64) -> Option<Config> needs { ui.WindowHost, BindingHost, sigil_host.Desktop, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let config: Config = load_boot_config()
     panel.set_config_errors(config)
     panel.start_updates(config.updates.clone(), r.now_ns() / 1000000u64)
     let desired: Vec<DesiredBinding> = config.desired(shell_manifests_for(config).view_of())
     let has_main: bool = desired_has_main(desired.view_of())
-    let startup_warn: bool = false
-    let boot_result: Result<(), str> = if panel.portal.is_some() {
-        panel.portal_reconcile(desired.view_of())
-    } else {
-        Bindings.reconcile(mut panel.bindings, move desired)
-    }
-    match boot_result {
+    match Bindings.reconcile(mut panel.bindings, move desired) {
         .Err(e) => {
             std.sys.Stdio.eprintln("sigil: $e")
             if has_main && panel.bindings.main_spec() is .None {
-                if !std.os.linux() {
-                    return .None
-                }
-                startup_warn = true
+                return .None
             }
         }
         .Ok(()) => {}
@@ -88,13 +78,12 @@ priv fn boot_panel_config(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, ho
         }
         .None => {}
     }
-    .Some((config, startup_warn))
+    .Some(config)
 }
 
-// Release UI/GPU caches and cancel any open browse dialog after worker scope exits.
-priv fn release_window_caches(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost, BrowseHost, sigil_host.X11Hud } {
+// Release UI/GPU caches after worker scope exits.
+priv fn release_window_caches(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     celebration_shutdown(mut panel, mut r)
-    panel.cancel_browse()
     let _rem_gone: bool = r.with_window(.Reminder, { mut w =>
         panel.plugins.calendar.reminder_icons.release(mut w)
     })
@@ -211,9 +200,9 @@ priv fn turn_dispatch_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, M
                             }
                         }
                     } else {
-                        dispatch_plugin(mut panel, mut r, move a, payload, now_ms, provider_open,
+                        dispatch_plugin(mut panel, mut r, move a, payload, now_ms,
                             w.worker.req.sink, w.message.req.sink, sb.jobs.sink, sb.scans.sink,
-                            w.gif.req.sink, state.desktop_apps_host, w.desktop.req.sink)
+                            w.gif.req.sink)
                     }
                 }
                 .Effect(.OpenCommand(cmdref)) => {
@@ -240,9 +229,9 @@ priv fn turn_dispatch_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, M
 // 6. Update event drain and due check.
 // 7. Overlays (Calendar/Reminder/Toast/Celebration), credential flushes, pumps, timer sync.
 // 8. Pending root search dispatch, window invalidation/wake, and focus sync.
-priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, w: LiveWorkers, sb: ScriptBus, cb: Duplex<CelebrationJob, CelebrationReply>, mb: Duplex<GifMediaJob, GifMediaCompletion>, session_file: Option<sigil_store.ConfigFile>, render: (WinId, Panel, mut ui.View<Msg>) -> ()) -> bool needs { ui.WindowHost, ui.WaylandHost, BindingHost, PortalHost, BrowseHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, sigil_host.X11Hud, sigil_host.ShortcutPortal, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, w: LiveWorkers, sb: ScriptBus, cb: Duplex<CelebrationJob, CelebrationReply>, mb: Duplex<GifMediaJob, GifMediaCompletion>, session_file: Option<sigil_store.ConfigFile>, render: (WinId, Panel, mut ui.View<Msg>) -> ()) -> bool needs { ui.WindowHost, BindingHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     // 1. Host events, preview hold, browse, cold-open, placement/refocus, paste, blur.
-    let preview_before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = if !std.os.linux() && state.preview_installed && preview_eligible_now(panel) &&
+    let preview_before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = if state.preview_installed && preview_eligible_now(panel) &&
         sigil_host.Desktop.preview_begin(true, state.preview_area.x.to_f64(), state.preview_area.y.to_f64(), state.preview_area.w.to_f64(), state.preview_area.h.to_f64()) {
         .Some(preview_identity(panel))
     } else {
@@ -264,25 +253,17 @@ priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut st
             changed = true
         }
     }
-    if std.os.linux() {
-        if panel.poll_browse() { settings_changed = true }
-    } else if live_browse_pending(mut panel) {
+    if live_browse_pending(mut panel) {
         settings_changed = true
     }
-    if !std.os.linux() {
-        let preview_status: u32 = if preview_before.is_some() { sigil_host.Desktop.preview_end() } else { 2u32 }
-        if finish_preview_turn(mut panel, preview_before, preview_status) {
-            changed = true
-        }
+    let preview_status: u32 = if preview_before.is_some() { sigil_host.Desktop.preview_end() } else { 2u32 }
+    if finish_preview_turn(mut panel, preview_before, preview_status) {
+        changed = true
     }
     if state.cold_open {
         state.cold_open = false
         if !state.update_relaunch && sigil_host.Desktop.manual_launch() {
             changed = r.send(mut panel, .Launcher, .Open, live_on)
-            if state.startup_warn && panel.launcher.visible() {
-                feedback(mut panel, "Global shortcut unavailable", false, std.perf.now_ns())
-                changed = true
-            }
         }
     }
     if !state.settings_symbols_loaded && panel.preferences is .Some(_) && r.is_open(.Settings) {
@@ -335,12 +316,12 @@ priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut st
         state.saw_focus = false
     }
 
-    // 2. Worker FIFO replies, desktop/GitHub completions, preview/favicon uploads, HUD expiry.
+    // 2. Worker FIFO replies, GitHub completions, preview/favicon uploads, HUD expiry.
     loop {
         match w.worker.rep.ch.try_recv() {
             .Ok(reply) => {
                 changed = true
-                if dispatch_reply(mut panel, mut r, move reply, mut state.desktop_apps_host, mut on_show,
+                if dispatch_reply(mut panel, mut r, move reply, mut on_show,
                     w.worker.req.sink, sb.gate, sb.scans.sink, w.message.req.sink, w.calendar.req.sink, w.gif_download.req.sink) {
                     settings_changed = true
                 }
@@ -348,7 +329,6 @@ priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut st
             .Err(_) => break (),
         }
     }
-    if desktop_drain(mut panel, state.desktop_apps_host, w.desktop.rep.ch) { changed = true }
     if github_drain(mut panel, w.worker.req.sink, w.github.req.sink, w.github.rep.ch, r.now_ns()) { changed = true }
     let (vp_w, vp_h): (f32, f32) = match r.window(.Launcher) {
         .Some(info) => (info.w, info.h)

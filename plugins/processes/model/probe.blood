@@ -1,18 +1,15 @@
 namespace sigil_processes
 
-// Both platforms check ownership before reading argv. Only Row keeps command text.
+// macOS process probe; checks ownership before reading argv. Only Row keeps command text.
 pub shareable extern service Probe {
     fn own_pid() -> i64 = "sigil_process_own_pid"
-    fn own_uid() -> i64 = "sigil_process_own_uid"
     fn pids(mut out: [u8]) -> i64 = "sigil_process_pids"
-    fn page_size() -> i64 = "sigil_process_page_size"
     fn start(pid: u32) -> i64 = "sigil_process_start"
     fn memory(pid: u32) -> i64 = "sigil_process_memory"
     fn name(pid: u32, mut out: [u8]) -> i64 = "sigil_process_name"
     fn exe(pid: u32, mut out: [u8]) -> i64 = "sigil_process_exe"
     fn cmd(pid: u32, mut out: [u8]) -> i64 = "sigil_process_cmd"
     fn ports(pid: u32, mut out: [u8]) -> i64 = "sigil_process_ports"
-    fn raw(pid: u32, kind: u64, mut out: [u8]) -> i64 = "sigil_process_raw"
 }
 
 pub const MAX_TEXT_BYTES: u64 = 16384u64
@@ -82,23 +79,7 @@ priv fn resolve_executable(exe: str, name: str) -> str {
     if exe.is_empty() { name.clone() } else { exe.clone() }
 }
 
-@derive(Copy)
-priv enum ScanSource {
-    MacOs
-    Procfs { uid: u64, page_size: u64 }
-}
-
 pub fn scan() -> Result<Vec<Row>, str> needs { Probe } {
-    let source: ScanSource = match std.os.target() {
-        .MacOs => .MacOs
-        .Linux => {
-            let uid = Probe.own_uid()
-            if uid < 0i64 { return .Err(UNAVAILABLE) }
-            let ps = Probe.page_size()
-            .Procfs { uid: uid.to_u64(), page_size: if ps > 0i64 { ps.to_u64() } else { 4096u64 } }
-        }
-        .Windows | .Wasm => return .Err(UNAVAILABLE)
-    }
     let self_pid = Probe.own_pid()
     if self_pid < 0i64 { return .Err(UNAVAILABLE) }
     let pids = pid_snapshot() ?? return .Err(UNAVAILABLE)
@@ -107,25 +88,13 @@ pub fn scan() -> Result<Vec<Row>, str> needs { Probe } {
         if !scan_candidate(pid, self_pid) {
             continue
         }
-        let (name, start, command, memory, ports) = match source {
-            .Procfs { uid, page_size } => {
-                let .Ok(stat) = linux_identity(pid, uid) else { continue }
-                let command = proc_field(pid, .Cmdline) ?? ""
-                let statm = proc_field(pid, .Statm) ?? ""
-                let memory = parse_statm_memory(statm, page_size) ?? 0u64
-                (stat.name, stat.start, command, memory, Vec.new<u16>())
-            }
-            .MacOs => {
-                // One BSD info snapshot supplies ownership, liveness and start time.
-                let .Present(start) = live_from_code(Probe.start(pid)) else { continue }
-                let .Some(name) = field_text(pid, .Name) else { continue }
-                let command = field_text(pid, .Cmd) ?? ""
-                let ports = parse_port_list(field_text(pid, .Ports) ?? "")
-                let mem = Probe.memory(pid)
-                let memory = if mem < 0i64 { 0u64 } else { mem.to_u64() }
-                (name, start, command, memory, ports)
-            }
-        }
+        // One BSD info snapshot supplies ownership, liveness and start time.
+        let .Present(start) = live_from_code(Probe.start(pid)) else { continue }
+        let .Some(name) = field_text(pid, .Name) else { continue }
+        let command = field_text(pid, .Cmd) ?? ""
+        let ports = parse_port_list(field_text(pid, .Ports) ?? "")
+        let mem = Probe.memory(pid)
+        let memory = if mem < 0i64 { 0u64 } else { mem.to_u64() }
         let executable = resolve_executable(field_text(pid, .Exe) ?? "", name)
         rows.push(Row {
             pid: pid, start: start, name: name, executable: executable
@@ -150,13 +119,5 @@ priv fn live_from_code(code: i64) -> LiveCheck {
 
 pub fn live_check(pid: u32) -> LiveCheck needs { Probe } {
     if pid == 0u32 { return .Missing }
-    if std.os.target() == .Linux {
-        let uid = Probe.own_uid()
-        if uid < 0i64 { return .Failed(UNAVAILABLE) }
-        return match linux_identity(pid, uid.to_u64()) {
-            .Ok(stat) => .Present(stat.start)
-            .Err(error) => error
-        }
-    }
     live_from_code(Probe.start(pid))
 }

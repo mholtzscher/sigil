@@ -1,6 +1,6 @@
 # HTTPS, verification, and updates
 
-Back to [Docs](../README.md). For CI/release publishing mechanics, see [releasing.md](../guides/releasing.md). For paused Linux update restart behavior, see [linux.md](linux.md).
+Back to [Docs](../README.md). For CI/release publishing mechanics, see [releasing.md](../guides/releasing.md).
 
 ## HTTPS
 

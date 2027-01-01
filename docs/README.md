@@ -16,7 +16,6 @@ Read the spec for the area you change before writing code:
 | Shell panel, views, Settings, Keychain, themes, icons | [`design/shell-and-settings.md`](design/shell-and-settings.md) |
 | Built-in plugins & encrypted messages | [`design/plugins.md`](design/plugins.md) |
 | HTTPS / TLS 1.3, update verification, auto-updates | [`design/network-and-updates.md`](design/network-and-updates.md) |
-| Retained (paused) Linux behavior | [`design/linux.md`](design/linux.md) |
 
 ## Contributor guides
 

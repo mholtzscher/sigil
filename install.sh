@@ -100,55 +100,6 @@ select_macos_root() {
   printf '%s\n' "$root"
 }
 
-install_linux() {
-  root="$HOME/.local/share/sigil"
-  unit_dir="$HOME/.config/systemd/user"
-  mkdir -p "$root/versions/$version" "$HOME/.local/bin" "$unit_dir"
-  tar -xzf "$tmp/archive" -C "$tmp" sigil
-  stage=$(mktemp -d "$root/.install.XXXXXXXX")
-  install -m 755 "$tmp/sigil" "$stage/sigil"
-  mv -Tf "$stage/sigil" "$root/versions/$version/sigil"
-  ln -s "versions/$version" "$stage/current"
-  mv -Tf "$stage/current" "$root/current"
-  rmdir "$stage"
-  ln -sfnT "$root/current/sigil" "$HOME/.local/bin/sigil"
-  receipt "${XDG_DATA_HOME:-$HOME/.local/share}/sigil"
-  cat > "$unit_dir/sigil.service" <<'UNIT'
-[Unit]
-Description=Sigil
-PartOf=graphical-session.target
-After=graphical-session.target
-
-[Service]
-ExecStart=%h/.local/share/sigil/current/sigil
-Restart=on-failure
-
-[Install]
-WantedBy=graphical-session.target
-UNIT
-  if [ "${SIGIL_INSTALL_NO_START:-0}" = 1 ] ||
-     ! command -v systemctl >/dev/null ||
-     ! systemctl --user daemon-reload; then
-    echo "Start Sigil manually with: ~/.local/bin/sigil"
-    return
-  fi
-  if ! systemctl --user show-environment | grep -E '^(WAYLAND_DISPLAY|DISPLAY)=.+' >/dev/null; then
-    systemctl --user enable sigil.service
-    echo 'Sigil enabled. The systemd user manager has no display, so the installer skipped startup.'
-    echo 'From your graphical session, run:'
-    echo '  systemctl --user import-environment WAYLAND_DISPLAY DISPLAY'
-    echo '  systemctl --user restart sigil.service'
-    echo "Or start ~/.local/bin/sigil from your compositor's autostart."
-  elif systemctl --user is-active --quiet sigil.service; then
-    systemctl --user enable sigil.service
-    systemctl --user restart sigil.service
-    echo 'Sigil enabled and restarted.'
-  else
-    systemctl --user enable --now sigil.service
-    echo 'Sigil enabled and started.'
-  fi
-}
-
 login_helper() {
   env -u RUNE_LOGIN_ITEM "$1/Contents/MacOS/sigil" --installer-login "$2"
 }
@@ -308,8 +259,7 @@ main() {
   platform="$(uname -s)-$(uname -m)"
   case "$platform" in
     Darwin-arm64) target=macos-arm64 ;;
-    Linux-x86_64) target=linux-x64 ;;
-    *) fail "Unsupported $platform; requires macOS arm64 or Linux x86_64" ;;
+    *) fail "Unsupported $platform; requires macOS arm64" ;;
   esac
   case "$HOME" in /*) ;; *) fail 'HOME must be absolute' ;; esac
   if printf '%s' "$HOME" | LC_ALL=C grep '[[:cntrl:]]' >/dev/null; then fail 'Invalid HOME'; fi
@@ -346,15 +296,9 @@ main() {
   esac
   curl -fsSL --proto '=https,file' --proto-redir '=https' --max-filesize "$size" -o "$tmp/archive" "$url"
   [ "$(wc -c < "$tmp/archive")" -eq "$size" ] || fail 'Size mismatch'
-  case "$target" in
-    macos-arm64) actual=$(shasum -a 256 "$tmp/archive") ;;
-    linux-x64) actual=$(sha256sum "$tmp/archive") ;;
-  esac
+  actual=$(shasum -a 256 "$tmp/archive")
   [ "${actual%% *}" = "$hash" ] || fail 'SHA-256 mismatch'
-  case "$target" in
-    macos-arm64) install_macos /Applications/Sigil.app ;;
-    linux-x64) install_linux ;;
-  esac
+  install_macos /Applications/Sigil.app
 }
 
 main

@@ -1,7 +1,7 @@
 namespace sigil_host
 
 // Clipboard capture snapshot alongside the rich-write Clipboard
-// service (both platforms): the caller samples Capture.revision() and
+// service on macOS: the caller samples Capture.revision() and
 // Capture.frontmost_bundle() on the main thread, then
 // capture_snapshot reads that exact revision (on whatever thread
 // the caller runs it; no main-thread round trip) and rechecks
@@ -32,16 +32,13 @@ pub service ExplicitText {
     fn read(revision: u64) -> Option<str>;
 }
 
-/// The native binding (mac/capture.m on macOS, linux/clipboard.c
-/// on Linux), shareable for fork injection: the C read keeps no
-/// mutable state, so one registry worker may call it while the
-/// main thread commits; the exact revision checks abort any
-/// interleaving. read packs the exact revision into buf: u32le
-/// header (text, html, png, url lengths, file count), per-file
-/// u32le length + path bytes, then text, html, png, url bytes.
-/// On Linux the URL slot instead carries the raw text/uri-list
-/// bytes with a zero file count and Capture.Live converts it
-/// (cap_uri_list) after cap_parse. It returns the packed length,
+/// The native binding (mac/capture.m on macOS), shareable for
+/// fork injection: the C read keeps no mutable state, so one
+/// registry worker may call it while the main thread commits;
+/// the exact revision checks abort any interleaving. read packs
+/// the exact revision into buf: u32le header (text, html, png,
+/// url lengths, file count), per-file u32le length + path bytes,
+/// then text, html, png, url bytes. It returns the packed length,
 /// or 0 on abort; when buf is too small it returns the exact
 /// required length (copying nothing) for one bounded retry.
 pub shareable extern service CaptureNative {
@@ -141,85 +138,6 @@ priv fn cap_parse(buf: [u8]) -> Option<sigil_core.launcher.Clip> {
     })
 }
 
-/// Linux uri-list conversion for the raw URL slot (zero file
-/// count from the Linux native read): file URIs become paths,
-/// the first ordinary URL wins, comments/blanks are skipped,
-/// and any malformed line (bad or truncated escape, invalid
-/// UTF-8, control byte, raw query/fragment in a file path,
-/// nonlocal file authority, relative path, or invalid URL)
-/// rejects the whole list.
-priv const CAP_URI_MAX_FILES: u64 = 16384u64
-
-priv fn cap_uri_list(raw: str) -> Option<(Vec<str>, Option<str>)> {
-    let bytes: [u8] = raw
-    let files: Vec<str> = []
-    let url: Option<str> = .None
-    let start: u64 = 0u64
-    loop {
-        let end: u64 = start
-        while end < bytes.len() && bytes[end] != 10u8 {
-            end += 1u64
-        }
-        let line_end: u64 = if end > start && bytes[end - 1u64] == 13u8 { end - 1u64 } else { end }
-        let line: view str = raw[start..line_end]
-        if !line.is_empty() && !line.starts_with("#") {
-            let lb: [u8] = line
-            for b in lb {
-                if b <= 32u8 || b == 127u8 {
-                    return .None
-                }
-            }
-            if line.len() >= 7u64 && line.is_char_boundary(7u64) && std.text.eq_ignore_ascii_case(line[0..7u64], "file://") {
-                if files.len() >= CAP_URI_MAX_FILES {
-                    return .None
-                }
-                let rest: view str = line[7u64..]
-                let enc: view str = rest
-                if !rest.starts_with("/") {
-                    if rest.len() < 10u64 || !rest.is_char_boundary(10u64) || !std.text.eq_ignore_ascii_case(rest[0..10u64], "localhost/") {
-                        return .None
-                    }
-                    enc = rest[9u64..]
-                }
-                // Raw query/fragment markers in a file path are
-                // ambiguous; they must arrive percent-escaped.
-                if enc.contains("?") || enc.contains("#") {
-                    return .None
-                }
-                let path: str = ""
-                match try std.url.decode_segment(enc, mut path) {
-                    .Ok(()) => {}
-                    .Err(_) => return .None
-                }
-                let pb: [u8] = path
-                for c in pb {
-                    if c < 32u8 || c == 127u8 {
-                        return .None
-                    }
-                }
-                files.push(path)
-            } else {
-                match try std.url.parse_view(line) {
-                    .Ok(view) => {
-                        if view.scheme.is_empty() || view.host.is_empty() {
-                            return .None
-                        }
-                        if url.is_none() {
-                            url = .Some(line.to_owned())
-                        }
-                    }
-                    .Err(_) => return .None
-                }
-            }
-        }
-        if end >= bytes.len() {
-            break
-        }
-        start = end + 1u64
-    }
-    .Some((files, url))
-}
-
 pub layer Capture.Live: Capture needs { CaptureNative } {
     fn revision() -> u64 {
         CaptureNative.revision()
@@ -258,20 +176,7 @@ pub layer Capture.Live: Capture needs { CaptureNative } {
         } else {
             parsed = cap_parse(buf[0..written])
         }
-        let .Some(clip) = parsed else { return .None }
-        if std.os.linux() && clip.files.is_empty() {
-            match move std.mem.replace(mut clip.url, .None) {
-                .Some(slot) => {
-                    let converted = cap_uri_list(slot)
-                    std.text.zeroize(mut slot)
-                    let .Some((files, url)) = converted else { return .None }
-                    clip.files = files
-                    clip.url = url
-                }
-                .None => {}
-            }
-        }
-        .Some(clip)
+        parsed
     }
 }
 
