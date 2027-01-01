@@ -25,7 +25,6 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
     }
     // Apps publishes synchronously at startup. All other slots remain
     // inert until their settings have been applied.
-    let providers: Vec<ProviderId> = [.Github, .Aws, .Gif]
     for entry in registrations() {
         if entry.id == "apps" { continue }
         let build = entry.manifest
@@ -71,7 +70,7 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
         .None => .None
     }
     // The single HistoryStore session lives here on the worker
-    // thread; disabled until SetHistory opens it. Closed after
+    // thread; disabled until Configure(.History) opens it. Closed after
     // the loop below on every shutdown path.
     let history_session: HistorySession = HistorySession.new(sigil_clipboard.Settings.default())
     let save_failed: bool = false
@@ -112,44 +111,10 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                 }
                 worker_publish(mut reg, sigil_host, sigil_items(streamer, login_state, updates_enabled, updates_offer))
             }
-            .SetToggle { plugin, enabled, restart } => {
-                if plugin == .Apps {
-                    if !apps_worker_set(mut reg, reply, mut apps_host, mut scanned_at, enabled) { done = true }
-                } else {
-                    // Exactly one ack per request, for no-op, restart and
-                    // failure alike: ready carries the plugin's exact Ready
-                    // host, or None when disabled (never a non-Ready host).
-                    let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = if plugin.registration().uses_set_toggle {
-                        manifest_toggle(mut reg, plugin.manifest(), enabled, restart)
-                    } else {
-                        (.None, true)
-                    }
-                    if reply.send(.SetSlotDone { plugin: plugin, ready: ready, failed: failed }).is_err() {
-                        done = true
-                    }
-                }
-            }
-            .SetQuicklinks { links } => {
-                if !quicklinks_worker_set(mut reg, reply, mut quicklinks_session, quicklinks_file, move links) { done = true }
-            }
-            .SetHistory { settings } => {
-                // Exactly one ack per request. history_set replaces
-                // the registration, reconfigures the session store,
-                // publishes the toggle, and readies only on success;
-                // failure neutralizes the registration disabled.
-                let ready_failed: (Option<sigil_core.launcher.Host>, bool) = history_set(mut history_session, mut reg, move settings, wall_secs().to_i64())
-                if reply.send(.SetSlotDone { plugin: .History, ready: ready_failed.0, failed: ready_failed.1 }).is_err() {
+            .Configure(cfg) => {
+                if !worker_dispatch_configure(mut reg, reply, mut apps_host, mut scanned_at, mut quicklinks_session, quicklinks_file, mut history_session, mut emoji_cat, mut emoji_pending_recent, move cfg) {
                     done = true
                 }
-            }
-            .SetDevtools { settings } => {
-                if !devtools_worker_set(mut reg, reply, settings) { done = true }
-            }
-            .MessageRead { ticket, clipboard_revision } => {
-                message_worker_read(reg, reply, ticket, clipboard_revision)
-            }
-            .SetEmoji { tone, assets } => {
-                if !emoji_worker_set(mut reg, reply, mut emoji_cat, mut emoji_pending_recent, tone, assets) { done = true }
             }
             .PanelShown => {
                 // The real dispatch, in FIFO order: Ready
@@ -162,69 +127,9 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                     done = true
                 }
             }
-            .PluginJob { host, job } => match move job {
-                .GithubLoad => {
-                    if !github_worker_job(reg, reply, move host, .GithubLoad) { done = true }
-                }
-                .GithubCache(action) => {
-                    if !github_worker_job(reg, reply, move host, .GithubCache(action)) { done = true }
-                }
-                .GithubRecent { names } => {
-                    if !github_worker_job(reg, reply, move host, .GithubRecent { names: names }) { done = true }
-                }
-                .AwsLoad { portal } => {
-                    if !aws_worker_load(mut reg, reply, move host, portal) { done = true }
-                }
-                .AwsCommit { portal, id, catalog } => {
-                    if !aws_worker_commit(mut reg, reply, move host, portal, id, move catalog) { done = true }
-                }
-                .GifDisk(disk_job) => {
-                    let result: GifDiskResult = gif_disk_result(reg, host, disk_job)
-                    if reply.send(.PluginReply { host: host, reply: .GifDiskDone(result) }).is_err() {
-                        done = true
-                    }
-                }
-                .Processes(pjob) => {
-                    let result: ProcessResult = process_job_result(reg, host, pjob)
-                    if reply.send(.PluginReply { host: host, reply: .ProcessesDone(result) }).is_err() {
-                        done = true
-                    }
-                }
-                .EmojiRecent { names } => {
-                    emoji_worker_recent(reg, mut emoji_pending_recent, host, move names)
-                }
-                .ScriptsPublish { items } => {
-                    match sigil_core.launcher.Registry.ready_host(reg, sigil_scripts.ID) {
-                        .Some(current) => {
-                            if current == host {
-                                let _published: bool = sigil_core.launcher.Registry.publish(mut reg, host, move items)
-                            }
-                        }
-                        .None => {}
-                    }
-                }
-                .QuicklinksCommit { revision, frame, change } => {
-                    if !quicklinks_worker_commit(mut reg, reply, mut quicklinks_session, quicklinks_file, move host, revision, frame, move change) { done = true }
-                }
-                .QuicklinksRead { revision, generation, clipboard_revision } => {
-                    quicklinks_worker_read(reg, reply, quicklinks_session, move host, revision, generation, clipboard_revision)
-                }
-                .DevtoolsRead { frame, ticket, clipboard_revision } => {
-                    devtools_worker_read(reg, reply, move host, frame, ticket, clipboard_revision)
-                }
-                .History { frame, generation, action } => {
-                    let result: HistoryResult = history_action(mut history_session, mut reg, host, action, wall_secs().to_i64())
-                    match reply.send(.PluginReply { host: host, reply: .HistoryDone { frame: frame, generation: generation, action: action, result: result } }) {
-                        .Ok(()) => {}
-                        .Err(std.sync.SendError.Full { item }) => {
-                            qo_wipe_reply(move item)
-                            done = true
-                        }
-                        .Err(std.sync.SendError.Closed { item }) => {
-                            qo_wipe_reply(move item)
-                            done = true
-                        }
-                    }
+            .PluginJob { host, job } => {
+                if !worker_dispatch_plugin_job(mut reg, reply, mut quicklinks_session, quicklinks_file, mut history_session, mut emoji_pending_recent, move host, move job) {
+                    done = true
                 }
             }
             .SetLogin { state } => {
@@ -250,26 +155,7 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                 // Ready provider, ranked once below; disabled
                 // providers have no Ready host and are skipped.
                 let parsed_query: sigil_core.launcher.Query = sigil_core.launcher.Query.new(query)
-                let provider_suggestions: Vec<sigil_core.launcher.Item> = []
-                for i in 0..providers.len() {
-                    let provider: ProviderId = providers[i]
-                    match sigil_core.launcher.Registry.ready_host(reg, provider.id()) {
-                        .Some(h) => {
-                            let accepted: Vec<sigil_core.launcher.Item> = sigil_core.launcher.Registry.accept_suggestions(reg, h, provider.suggest(parsed_query))
-                            provider_suggestions.append_move(move accepted)
-                        }
-                        .None => {}
-                    }
-                }
-                match sigil_core.launcher.Registry.ready_host(reg, sigil_emoji.ID) {
-                    .Some(h) => {
-                        let accepted: Vec<sigil_core.launcher.Item> = emoji_suggestions(reg, h, emoji_cat, parsed_query)
-                        provider_suggestions.append_move(move accepted)
-                    }
-                    .None => {}
-                }
-                let quicklinks_accepted: Vec<sigil_core.launcher.Item> = quicklinks_suggestions(reg, quicklinks_session, parsed_query)
-                provider_suggestions.append_move(move quicklinks_accepted)
+                let provider_suggestions: Vec<sigil_core.launcher.Item> = worker_suggestions(reg, emoji_cat, quicklinks_session, parsed_query)
                 let stepped3: (Option<sigil_store.History>, Vec<sigil_core.launcher.Hit>) = rank_with_hist(move hist, catalog.view_of(), provider_suggestions.view_of(), query, wall_secs())
                 hist = stepped3.0
                 let hits: Vec<sigil_core.launcher.Hit> = stepped3.1
@@ -318,6 +204,148 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
         .None => {}
     }
     }
+}
+
+priv fn worker_dispatch_configure(
+    mut reg: sigil_core.launcher.Registry,
+    reply: std.sync.Sink<WorkerReply>,
+    mut apps_host: Option<sigil_core.launcher.Host>,
+    mut scanned_at: u64,
+    mut quicklinks_session: Option<QuicklinksSession>,
+    quicklinks_file: Option<sigil_store.ConfigFile>,
+    mut history_session: HistorySession,
+    mut emoji_cat: Option<sigil_emoji.Catalog>,
+    mut emoji_pending_recent: Option<Vec<str>>,
+    move cfg: PluginConfigure,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_clipboard.CaptureCodec, sigil_clipboard.SqliteSys } {
+    match move cfg {
+        .Toggle { plugin, enabled, restart } => {
+            if plugin == .Apps {
+                apps_worker_set(mut reg, reply, mut apps_host, mut scanned_at, enabled)
+            } else {
+                // Exactly one ack per request, for no-op, restart and
+                // failure alike: ready carries the plugin's exact Ready
+                // host, or None when disabled (never a non-Ready host).
+                let (ready, failed): (Option<sigil_core.launcher.Host>, bool) = if plugin.registration().uses_set_toggle {
+                    manifest_toggle(mut reg, plugin.manifest(), enabled, restart)
+                } else {
+                    (.None, true)
+                }
+                reply.send(.Configured(.Slot { plugin: plugin, ready: ready, failed: failed })).is_ok()
+            }
+        }
+        .Quicklinks { links } => {
+            quicklinks_worker_set(mut reg, reply, mut quicklinks_session, quicklinks_file, move links)
+        }
+        .History { settings } => {
+            // Exactly one ack per request. history_set replaces
+            // the registration, reconfigures the session store,
+            // publishes the toggle, and readies only on success;
+            // failure neutralizes the registration disabled.
+            let ready_failed: (Option<sigil_core.launcher.Host>, bool) = history_set(mut history_session, mut reg, move settings, wall_secs().to_i64())
+            reply.send(.Configured(.Slot { plugin: .History, ready: ready_failed.0, failed: ready_failed.1 })).is_ok()
+        }
+        .Devtools { settings } => {
+            devtools_worker_set(mut reg, reply, settings)
+        }
+        .Emoji { tone, assets } => {
+            emoji_worker_set(mut reg, reply, mut emoji_cat, mut emoji_pending_recent, tone, assets)
+        }
+    }
+}
+
+priv fn worker_dispatch_plugin_job(
+    mut reg: sigil_core.launcher.Registry,
+    reply: std.sync.Sink<WorkerReply>,
+    mut quicklinks_session: Option<QuicklinksSession>,
+    quicklinks_file: Option<sigil_store.ConfigFile>,
+    mut history_session: HistorySession,
+    mut emoji_pending_recent: Option<Vec<str>>,
+    move host: sigil_core.launcher.Host,
+    move job: PluginJobKind,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, sigil_host.Capture, ProcessAccess, sigil_host.ExplicitText, sigil_clipboard.CaptureCodec, sigil_clipboard.SqliteSys } {
+    match move job {
+        .GithubLoad => github_worker_job(reg, reply, move host, .GithubLoad)
+        .GithubCache(action) => github_worker_job(reg, reply, move host, .GithubCache(action))
+        .GithubRecent { names } => github_worker_job(reg, reply, move host, .GithubRecent { names: names })
+        .AwsLoad { portal } => aws_worker_load(mut reg, reply, move host, portal)
+        .AwsCommit { portal, id, catalog } => aws_worker_commit(mut reg, reply, move host, portal, id, move catalog)
+        .GifDisk(disk_job) => {
+            let result: GifDiskResult = gif_disk_result(reg, host, disk_job)
+            reply.send(.PluginReply { host: host, reply: .GifDiskDone(result) }).is_ok()
+        }
+        .Processes(pjob) => {
+            let result: ProcessResult = process_job_result(reg, host, pjob)
+            reply.send(.PluginReply { host: host, reply: .ProcessesDone(result) }).is_ok()
+        }
+        .EmojiRecent { names } => {
+            emoji_worker_recent(reg, mut emoji_pending_recent, host, move names)
+            true
+        }
+        .ScriptsPublish { items } => {
+            match sigil_core.launcher.Registry.ready_host(reg, sigil_scripts.ID) {
+                .Some(current) => {
+                    if current == host {
+                        let _published: bool = sigil_core.launcher.Registry.publish(mut reg, host, move items)
+                    }
+                }
+                .None => {}
+            }
+            true
+        }
+        .QuicklinksCommit { revision, frame, change } => {
+            quicklinks_worker_commit(mut reg, reply, mut quicklinks_session, quicklinks_file, move host, revision, frame, move change)
+        }
+        .QuicklinksRead { revision, generation, clipboard_revision } => {
+            quicklinks_worker_read(reg, reply, quicklinks_session, move host, revision, generation, clipboard_revision)
+            true
+        }
+        .DevtoolsRead { frame, ticket, clipboard_revision } => {
+            devtools_worker_read(reg, reply, move host, frame, ticket, clipboard_revision)
+            true
+        }
+        .MessageRead { frame, revision, clipboard_revision } => {
+            message_worker_read(reg, reply, MessageTicket { host: move host, frame: frame, revision: revision }, clipboard_revision)
+            true
+        }
+        .History { frame, generation, action } => {
+            let result: HistoryResult = history_action(mut history_session, mut reg, host, action, wall_secs().to_i64())
+            match reply.send(.PluginReply { host: host, reply: .HistoryDone { frame: frame, generation: generation, action: action, result: result } }) {
+                .Ok(()) => true
+                .Err(std.sync.SendError.Full { item }) => {
+                    qo_wipe_reply(move item)
+                    false
+                }
+                .Err(std.sync.SendError.Closed { item }) => {
+                    qo_wipe_reply(move item)
+                    false
+                }
+            }
+        }
+    }
+}
+
+priv fn worker_suggestions(reg: sigil_core.launcher.Registry, emoji_cat: Option<sigil_emoji.Catalog>, quicklinks_session: Option<QuicklinksSession>, parsed_query: sigil_core.launcher.Query) -> Vec<sigil_core.launcher.Item> needs { std.sys.Clock } {
+    let provider_suggestions: Vec<sigil_core.launcher.Item> = []
+    for provider in [ProviderId.Github, .Aws, .Gif] {
+        match sigil_core.launcher.Registry.ready_host(reg, provider.id()) {
+            .Some(h) => {
+                let accepted: Vec<sigil_core.launcher.Item> = sigil_core.launcher.Registry.accept_suggestions(reg, h, provider.suggest(parsed_query))
+                provider_suggestions.append_move(move accepted)
+            }
+            .None => {}
+        }
+    }
+    match sigil_core.launcher.Registry.ready_host(reg, sigil_emoji.ID) {
+        .Some(h) => {
+            let accepted: Vec<sigil_core.launcher.Item> = emoji_suggestions(reg, h, emoji_cat, parsed_query)
+            provider_suggestions.append_move(move accepted)
+        }
+        .None => {}
+    }
+    let quicklinks_accepted: Vec<sigil_core.launcher.Item> = quicklinks_suggestions(reg, quicklinks_session, parsed_query)
+    provider_suggestions.append_move(move quicklinks_accepted)
+    provider_suggestions
 }
 
 priv fn worker_root_stamps(reg: sigil_core.launcher.Registry, quicklinks_session: Option<QuicklinksSession>) -> RootStamps {
