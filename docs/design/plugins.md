@@ -1,6 +1,6 @@
 # Plugins
 
-Back to [Docs](../README.md). To wire a new built-in plugin, see [adding-a-plugin.md](../guides/adding-a-plugin.md). For retained Linux plugin behavior, see [linux.md](linux.md).
+Back to [Docs](../README.md). To wire a new built-in plugin, see [adding-a-plugin.md](../guides/adding-a-plugin.md).
 
 ## Plugin overview
 
