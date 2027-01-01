@@ -12,19 +12,13 @@ namespace runtime
 // components of the target below home are lstat-ed top-down, the
 // walk stops at the first missing component, and any symlink or
 // non-directory on the way is rejected. Ancestors at and above home
-// are never inspected. Linux layout: $XDG_DATA_HOME/sigil,
-// $XDG_CACHE_HOME/sigil, $XDG_CONFIG_HOME/sigil/config.toml, each
-// absolute override honored only inside the marked home (an outside
-// override, prefix spoof or dotdot included, fails closed with None
-// instead of falling back); empty or relative overrides fall back to
-// the default under HOME. macOS layout is unchanged. Inspection
+// are never inspected. macOS layout: ~/Library/Application Support/sigil,
+// ~/Library/Caches/sigil, ~/.config/sigil/config.toml. Inspection
 // never creates anything.
 //
 // Release builds (compile-time RELEASE_BUILD only, never a
-// runtime env switch) may instead use any absolute clean HOME
-// and absolute XDG data/config/cache bases outside HOME; walks
-// then anchor at each distinct configured base. The strict
-// marker gate above stays for synthetic builds and the driver.
+// runtime env switch) may instead use any absolute clean HOME.
+// The strict marker gate above stays for synthetic builds and the driver.
 
 priv const PROFILE_DIR_MODE: u32 = 448u32
 priv const PROFILE_PARENT_MODE: u32 = 493u32
@@ -84,71 +78,6 @@ pub fn session_home() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     clean_abs(raw)
 }
 
-// An absolute XDG override is honored inside the gated home in
-// synthetic builds. Release builds may anchor at the configured
-// base itself, wherever it lives (each of data/config/cache keeps
-// its own base); chain and escape walks then anchor there instead
-// of HOME. Empty or relative values still fall back under HOME.
-priv fn xdg_base(home: str, var_name: str, fallback: str) -> Option<str> needs { std.sys.Env } {
-    let .Some(v) = std.sys.Env.var(var_name) else { return .Some(fallback.clone()) }
-    if v.is_empty() || !v.starts_with("/") {
-        return .Some(fallback.clone())
-    }
-    let .Some(c) = clean_abs(v) else { return .Some(fallback.clone()) }
-    if RELEASE_BUILD {
-        if c == "/" {
-            .None
-        } else {
-            .Some(c)
-        }
-    } else if within_dir(home, c) {
-        .Some(c)
-    } else {
-        .None
-    }
-}
-
-// The anchor a chain walk starts from: the gated home, or the
-// distinct configured base itself when a release build honors an
-// XDG root outside home. Ancestors at/above the anchor are never
-// inspected, exactly as home ancestors never were.
-priv fn profile_anchor(home: str, base: str) -> str {
-    if RELEASE_BUILD && !within_dir(home, base) {
-        base.clone()
-    } else {
-        home.clone()
-    }
-}
-
-priv fn profile_env_base(var_name: str) -> Option<str> needs { std.sys.Env } {
-    let .Some(v) = std.sys.Env.var(var_name) else { return .None }
-    if v.is_empty() || !v.starts_with("/") {
-        return .None
-    }
-    let .Some(c) = clean_abs(v) else { return .None }
-    if c == "/" {
-        .None
-    } else {
-        .Some(c)
-    }
-}
-
-// The known anchor for an outside-HOME release target: the actual
-// configured XDG base whose sigil subtree contains the target.
-// Arbitrary external paths have no anchor and are refused.
-priv fn profile_external_anchor(target: str) -> Option<str> needs { std.sys.Env } {
-    if !RELEASE_BUILD {
-        return .None
-    }
-    for var_name in ["XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"] {
-        let .Some(base) = profile_env_base(var_name) else { continue }
-        if within_dir(std.path.join(base, "sigil"), target) {
-            return .Some(base)
-        }
-    }
-    .None
-}
-
 // The components of target below home as prefixes, top-down.
 // None when target is not under home.
 priv fn relative_prefixes(home: str, target: str) -> Option<Vec<str>> {
@@ -202,29 +131,17 @@ priv fn chain_state(home: str, target: str) -> CacheState needs { std.sys.Fs } {
     .Clear
 }
 
-priv fn data_dir_for(home: str, linux: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let (dir, anchor): (str, str) = if linux {
-        let fallback: str = std.path.join(std.path.join(home, ".local"), "share")
-        let .Some(base) = xdg_base(home, "XDG_DATA_HOME", fallback) else { return .None }
-        (std.path.join(base, "sigil"), profile_anchor(home, base))
-    } else {
-        (std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "sigil"), home.clone())
-    }
-    match chain_state(anchor, dir) {
+priv fn data_dir_for(home: str) -> Option<str> needs { std.sys.Fs } {
+    let dir: str = std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "sigil")
+    match chain_state(home, dir) {
         .Blocked => .None
         _ => .Some(dir)
     }
 }
 
-priv fn cache_dir_for(home: str, linux: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let (dir, anchor): (str, str) = if linux {
-        let fallback: str = std.path.join(home, ".cache")
-        let .Some(base) = xdg_base(home, "XDG_CACHE_HOME", fallback) else { return .None }
-        (std.path.join(base, "sigil"), profile_anchor(home, base))
-    } else {
-        (std.path.join(std.path.join(std.path.join(home, "Library"), "Caches"), "sigil"), home.clone())
-    }
-    match chain_state(anchor, dir) {
+priv fn cache_dir_for(home: str) -> Option<str> needs { std.sys.Fs } {
+    let dir: str = std.path.join(std.path.join(std.path.join(home, "Library"), "Caches"), "sigil")
+    match chain_state(home, dir) {
         .Blocked => .None
         _ => .Some(dir)
     }
@@ -233,13 +150,13 @@ priv fn cache_dir_for(home: str, linux: bool) -> Option<str> needs { std.sys.Fs,
 /// The shell data dir inside the gated home.
 pub fn profile_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let .Some(home) = session_home() else { return .None }
-    data_dir_for(home, std.os.linux())
+    data_dir_for(home)
 }
 
 /// The shell cache dir inside the gated home.
 pub fn profile_cache_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let .Some(home) = session_home() else { return .None }
-    cache_dir_for(home, std.os.linux())
+    cache_dir_for(home)
 }
 
 @derive(Copy)
@@ -255,17 +172,11 @@ pub enum CacheState {
 // cache path outside the marked home. A same-user writer swapping
 // a component after this check is outside the trust boundary;
 // callers serialize their own calls.
-priv fn cache_state_for(home: str, cache: str) -> CacheState needs { std.sys.Fs, std.sys.Env } {
+priv fn cache_state_for(home: str, cache: str) -> CacheState needs { std.sys.Fs } {
     if within_dir(home, cache) {
         return chain_state(home, cache)
     }
-    if !RELEASE_BUILD {
-        return .Blocked
-    }
-    match profile_external_anchor(cache) {
-        .Some(anchor) => chain_state(anchor, cache)
-        .None => .Blocked
-    }
+    .Blocked
 }
 
 /// State of the cache components under the marked home. Blocked
@@ -299,18 +210,12 @@ priv fn within_either(home: str, canonical: str) -> bool needs { std.sys.Fs } {
 // symlink to an existing target inside home is supported, a
 // dangling symlink is left for ConfigFile to refuse, and an escape
 // to an existing or missing outside target rejects.
-priv fn config_escapes(home: str, candidate: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+priv fn config_escapes(home: str, candidate: str) -> bool needs { std.sys.Fs } {
     let .Some(parent) = parent_of(candidate) else { return false }
-    let anchor: str = if within_dir(home, parent) {
-        home.clone()
-    } else if RELEASE_BUILD {
-        match profile_external_anchor(parent) {
-            .Some(a) => a
-            .None => return true
-        }
-    } else {
+    if !within_dir(home, parent) {
         return true
     }
+    let anchor: str = home.clone()
     let prefixes: Vec<str> = match relative_prefixes(anchor, parent) {
         .Some(p) => p
         .None => return true
@@ -364,26 +269,18 @@ priv fn config_escapes(home: str, candidate: str) -> bool needs { std.sys.Fs, st
     }
 }
 
-priv fn config_path_for(home: str, linux: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let candidate: str = if linux {
-        let fallback: str = std.path.join(home, ".config")
-        let .Some(base) = xdg_base(home, "XDG_CONFIG_HOME", fallback) else { return .None }
-        std.path.join(std.path.join(base, "sigil"), "config.toml")
-    } else {
-        std.path.join(std.path.join(std.path.join(home, ".config"), "sigil"), "config.toml")
-    }
+priv fn config_path_for(home: str) -> Option<str> needs { std.sys.Fs } {
+    let candidate: str = std.path.join(std.path.join(std.path.join(home, ".config"), "sigil"), "config.toml")
     if config_escapes(home, candidate) {
         return .None
     }
     .Some(candidate)
 }
 
-/// The config path inside the gated home: $HOME/.config/sigil/
-/// config.toml, with a valid absolute XDG_CONFIG_HOME inside the
-/// marked home overriding the base on Linux.
+/// The config path inside the gated home: $HOME/.config/sigil/config.toml.
 pub fn profile_config_path() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let .Some(home) = session_home() else { return .None }
-    config_path_for(home, std.os.linux())
+    config_path_for(home)
 }
 
 priv fn tighten_dir(prefix: str) -> bool needs { std.sys.Fs } {
@@ -409,21 +306,11 @@ priv fn tighten_dir(prefix: str) -> bool needs { std.sys.Fs } {
 // any component exists as a non-directory, including a symlink, or
 // when dir is not under home. Parents are created 0755 and never
 // chmodded.
-// Release builds may ensure dirs under an external XDG sigil
-// subtree; the walk anchors at that configured base, so nested
-// plugin dirs are checked from the base and globals are never
-// created or chmodded above the final directory chain.
-priv fn ensure_for(home: str, dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+priv fn ensure_for(home: str, dir: str) -> bool needs { std.sys.Fs } {
     if within_dir(home, dir) {
         return ensure_for_anchor(home, dir)
     }
-    if !RELEASE_BUILD {
-        return false
-    }
-    match profile_external_anchor(dir) {
-        .Some(a) => ensure_for_anchor(a, dir)
-        .None => false
-    }
+    false
 }
 
 priv fn ensure_for_anchor(anchor: str, dir: str) -> bool needs { std.sys.Fs } {
@@ -494,8 +381,8 @@ priv fn streamer_at(dir: str) -> bool needs { std.sys.Fs } {
 
 // Streamer for an already-gated home: a blocked or escaping data
 // path fails closed (on), never silently off.
-priv fn streamer_for_home(home: str, linux: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
-    match data_dir_for(home, linux) {
+priv fn streamer_for_home(home: str) -> bool needs { std.sys.Fs } {
+    match data_dir_for(home) {
         .Some(dir) => streamer_at(dir)
         .None => true
     }
@@ -507,7 +394,7 @@ priv fn streamer_for_home(home: str, linux: bool) -> bool needs { std.sys.Fs, st
 /// gate there is no profile, so this is false and touches nothing.
 pub fn read_streamer() -> bool needs { std.sys.Fs, std.sys.Env } {
     let .Some(home) = session_home() else { return false }
-    streamer_for_home(home, std.os.linux())
+    streamer_for_home(home)
 }
 
 /// Persists the streamer flag (exactly "on"/"off") through the store,

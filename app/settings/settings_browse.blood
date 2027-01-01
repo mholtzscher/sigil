@@ -1,42 +1,11 @@
 namespace runtime
 
-// Settings file picker for pending .File browse requests: the
-// synchronous stock path (browse_pending, macOS) plus the async
-// Linux chooser driven through BrowseHost (Panel.poll_browse).
-// Start and chosen paths resolve through resolve_key_path against
-// the session home (session_home(): marked fixture home in dev,
-// real HOME in release), matching Rune: absolute choices outside
-// the home and through symlinks save as chosen. Never called from
-// renderer code.
-
-/// Async single-file chooser surface for pending .File browse
-/// requests on Linux; tests fake it. The Live layer gates every
-/// FileChooser call under std.os.linux(), so macOS builds
-/// reference no chooser symbols and refuse inertly.
-pub service BrowseHost {
-    fn begin(title: [u8], directory: [u8]) -> u64;
-    fn poll(token: u64, mut uri: [u8]) -> i64;
-    fn cancel(token: u64) -> bool;
-}
-
-pub layer BrowseHost.Live: BrowseHost needs { sigil_host.FileChooser } {
-    fn begin(title: [u8], directory: [u8]) -> u64 {
-        if std.os.linux() { sigil_host.FileChooser.begin(title, directory) } else { 0u64 }
-    }
-    fn poll(token: u64, mut uri: [u8]) -> i64 {
-        if std.os.linux() { sigil_host.FileChooser.poll(token, mut uri) } else { -1i64 }
-    }
-    fn cancel(token: u64) -> bool {
-        if std.os.linux() { sigil_host.FileChooser.cancel(token) } else { false }
-    }
-}
-
-/// The one in-flight async browse dialog: the chooser token and
-/// the exact request it was opened for.
-pub struct BrowseInflight {
-    pub token: u64
-    pub request: PluginBrowseRequest
-}
+// Settings file picker for pending .File browse requests on macOS
+// (browse_pending). Start and chosen paths resolve through
+// resolve_key_path against the session home (session_home(): marked
+// fixture home in dev, real HOME in release), matching Rune:
+// absolute choices outside the home and through symlinks save as
+// chosen. Never called from renderer code.
 
 priv fn browse_dir_or_home(start_directory: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let home: str = match session_home() {
@@ -83,9 +52,8 @@ priv fn browse_title(plugin: str, key: str) -> str {
     "Choose file"
 }
 
-/// Shared chosen-path resolution for the synchronous and async
-/// pickers: resolvable absolute/tilde paths save as chosen
-/// (Rune parity, symlinks followed at load), anything else
+/// Chosen-path resolution: resolvable absolute/tilde paths save as
+/// chosen (Rune parity, symlinks followed at load), anything else
 /// (relative, malformed, no session home) is an inline rejection.
 priv fn browse_resolve(chosen: str) -> PluginBrowseResult needs { std.sys.Fs, std.sys.Env } {
     match resolve_key_path(chosen) {
@@ -126,138 +94,6 @@ pub fn Preferences.browse_pending(mut p: Preferences) -> Option<EditIntent> need
             let chosen: str = paths[0u64].clone()
             let result: PluginBrowseResult = browse_resolve(chosen)
             p.complete_plugin_browse(req, result)
-        }
-    }
-}
-
-/// Apply one terminal browse answer to the held Preferences and
-/// queue its save intent FIFO, like live_browse_pending. True iff
-/// Preferences were held (the answer was drained); stale answers
-/// change nothing inside complete_plugin_browse.
-priv fn browse_apply_completion(mut s: Panel, request: PluginBrowseRequest, move result: PluginBrowseResult) -> bool {
-    let taken: Option<Preferences> = std.mem.replace(mut s.preferences, .None)
-    match move taken {
-        .Some(p) => {
-            let intent: Option<EditIntent> = p.complete_plugin_browse(request, move result)
-            match move intent {
-                .Some(i) => s.desktop_requests.push(.Edit(i))
-                .None => {}
-            }
-            s.preferences = .Some(p)
-            true
-        }
-        .None => false
-    }
-}
-
-/// Map one terminal poll outcome to a browse result: -2 is a
-/// cancel, any other negative or oversize count is unavailable,
-/// and a positive count is one URI decoded by chosen_file_path
-/// and resolved like a synchronous pick. (0 pending is handled
-/// by the caller and never reaches here.)
-priv fn browse_poll_result(n: i64, buf: [u8]) -> PluginBrowseResult needs { std.sys.Fs, std.sys.Env } {
-    if n == -2i64 {
-        return .Cancelled
-    }
-    if n < 0i64 || n > 16384i64 {
-        return .Unavailable
-    }
-    let count: u64 = n.to_u64()
-    if count == 0u64 {
-        return .Cancelled
-    }
-    let uri: str = match try std.text.from_utf8_slice(buf[0..count]) {
-        .Ok(u) => u
-        .Err(_) => return .Unavailable
-    }
-    match sigil_host.chosen_file_path(uri) {
-        .Some(path) => browse_resolve(path)
-        .None => .Unavailable
-    }
-}
-
-/// True while an async browse dialog is in flight (one at a time).
-pub fn Panel.browse_busy(s: Panel) -> bool {
-    s.browse_inflight.is_some()
-}
-
-/// Discard the in-flight dialog, if any (the caller invokes this
-/// when Settings closes or reopens): the chooser is cancelled by
-/// token and no answer is ever applied for it afterwards.
-pub fn Panel.cancel_browse(mut s: Panel) needs { BrowseHost } {
-    match std.mem.replace(mut s.browse_inflight, .None) {
-        .Some(inflight) => {
-            let _cancelled: bool = BrowseHost.cancel(inflight.token)
-        }
-        .None => {}
-    }
-}
-
-/// One async browse beat: poll the in-flight dialog, or drain a
-/// pending request and open it at the guarded start directory.
-/// True when a terminal answer was drained (chosen, cancelled,
-/// or unavailable) so Settings should redraw and its queued
-/// intent, if any, joins the Edit FIFO. Idle and still-pending
-/// beats return false. A queued OpenSettings or CloseSettings
-/// ahead of the drain cancels any in-flight dialog before
-/// polling (and so does dropped Preferences, e.g. an implicit
-/// close), so even an identically reopened editor can never
-/// accept a previous request's answer.
-pub fn Panel.poll_browse(mut s: Panel) -> bool needs { BrowseHost, std.sys.Fs, std.sys.Env } {
-    for req in s.desktop_requests {
-        if req is .OpenSettings || req is .CloseSettings {
-            s.cancel_browse()
-            return false
-        }
-    }
-    if s.preferences.is_none() {
-        s.cancel_browse()
-        return false
-    }
-    match move std.mem.replace(mut s.browse_inflight, .None) {
-        .Some(inflight) => {
-            let buf = Vec.filled<u8>(16384u64, 0u8)
-            let n: i64 = BrowseHost.poll(inflight.token, mut buf)
-            if n == 0i64 {
-                s.browse_inflight = .Some(inflight)
-                return false
-            }
-            let result: PluginBrowseResult = browse_poll_result(n, buf.view_of())
-            browse_apply_completion(mut s, inflight.request, move result)
-        }
-        .None => {
-            let pending: bool = match s.preferences {
-                .Some(p) => p.plugin_browse.is_some()
-                .None => false
-            }
-            if !pending {
-                return false
-            }
-            let taken: Option<Preferences> = std.mem.replace(mut s.preferences, .None)
-            match move taken {
-                .Some(p) => {
-                    let request: Option<PluginBrowseRequest> = p.take_plugin_browse()
-                    s.preferences = .Some(p)
-                    match move request {
-                        .Some(req) => {
-                            match browse_dir_or_home(req.start_directory) {
-                                .Some(start) => {
-                                    let token: u64 = BrowseHost.begin(browse_title(req.plugin, req.key), start)
-                                    if token == 0u64 {
-                                        browse_apply_completion(mut s, req, .Unavailable)
-                                    } else {
-                                        s.browse_inflight = .Some(BrowseInflight { token: token, request: req })
-                                        false
-                                    }
-                                }
-                                .None => browse_apply_completion(mut s, req, .Unavailable)
-                            }
-                        }
-                        .None => false
-                    }
-                }
-                .None => false
-            }
         }
     }
 }
