@@ -5,13 +5,13 @@ Back to [Docs](../README.md). See [Plugins contract](../design/plugins.md) and [
 Built-in plugins use compile-time metadata and explicit typed dispatch. Registration reserves a catalog slot and describes Settings; the adapter controls when the slot becomes active and what it publishes.
 
 1. **Create the model package** in `plugins/<name>/model/` (model, manifest, optional settings schema, and tests). Add the package to `workspace.blood` and root `package.blood`, granting only the capabilities it uses.
-2. **Register it** in `plugins/dispatch/registration.blood`:
-   - Add a `registration(id)` case and include the same ID (matching the manifest ID) in `registrations()` in worker slot order.
-   - Set `settings_order` for a sidebar page, `switch_only` for a section accepting only `enabled`, and `default_enabled: false` for opt-in plugins.
-   - Keep manifest and schema factories free of I/O.
+2. **Register it** in `plugins/dispatch/worker_providers.blood` and `plugins/dispatch/registration.blood`:
+   - Add its variant to `PluginId` (`id` / `from_id`) and its descriptor to `PluginId.registration(plugin)` (also list it in `registrations()` in worker slot order).
+   - Set `settings_order` for a sidebar page, `switch_only` for a section accepting only `enabled`, `uses_set_toggle` for manifest-driven `SetToggle` slots, `credential` for vault-backed tokens, and `default_enabled: false` for opt-in plugins.
+   - Keep manifest and schema factories free of I/O; `PluginId.manifest`, `plugin_schema`, `has_global_command`, and `credential_account` derive directly from `Registration`.
 3. **Wire catalog & worker requests** (for catalogs using built-in effects such as Copy):
-   - Add a typed request in `worker_protocol.blood` and send it from `configure_sessions` in `config.blood` at startup and on reconfiguration.
-   - Route it in `worker.blood` to an adapter in `plugins/<name>/runtime/` under `namespace runtime`.
+   - Use `WorkerRequest.SetToggle { plugin, enabled, restart }` for manifest toggles and add host-scoped worker RPCs as variants on `PluginJobKind` / `PluginReplyKind` in `plugins/dispatch/worker_protocol.blood` (routed through `.PluginJob` / `.PluginReply` in `worker.blood` and `replies.blood`).
+   - Send configuration from `configure_sessions` in `config.blood` at startup and on reconfiguration.
    - Call `manifest_toggle` to enable or retire the slot and `worker_publish` with the ready host on success (see `app/worker_tests.blood` for an end-to-end example).
 4. **Add custom dispatch only as needed**:
    - Wire state, hotkey routing, custom activation, and reply handlers in `plugins/dispatch/`.
@@ -34,20 +34,20 @@ Keep `run_live` in `app/live.blood` as a thin top-level lifecycle coordinator â€
   4. GIF media pool close/join, then release `ScriptBus` and the media `Duplex`.
   5. Discard Quicklinks pending state, send `.Stop` and join registry, AWS, and credential workers, wiping credential queues (`wipe_credential_queues`).
   6. `release_live_workers` releases every remaining sink and channel (including `release_bg_bus` defense-in-depth job wipe, `qo_wipe_reply`, and unconsumed `ConfigFile` handoffs), followed post-scope by `release_window_caches`.
-- **Turn orchestration (`app/live_turn.blood`)**: Add per-turn plugin drains, post-turns, or pumps to the matching numbered phase inside `run_live_turn` (or `turn_dispatch_activation` for activation effects) rather than expanding the loop in `app/live.blood`.
+- **Turn orchestration (`app/live_turn.blood`, `plugins/dispatch/turn.blood`)**: Keep `app/live_turn.blood` plugin-agnostic; add per-turn plugin post-turns, pumps, or pre-URL hooks to `plugins/dispatch/turn.blood` (`plugins_post_turn`, `plugins_pump`, `plugins_before_open_url`) rather than expanding `app/live.blood` or `app/live_turn.blood`.
 
 ## Plugin lifecycle and host retirement (`PluginSlot`)
 
 Do not hand-roll raw `pending: u64` counters, ad-hoc FIFO ack guards, or manual `retire_on_panel` + focus boilerplate in new plugins. Use the shared lifecycle primitives in `plugins/dispatch/slot.blood`, canonical `PluginId` in `plugins/dispatch/worker_providers.blood`, and unified worker slots in `plugins/dispatch/worker_protocol.blood`:
 
-- **Canonical `PluginId` & `SetToggle`/`SetSlotDone`**: All built-in plugins share one `PluginId` enum (`Apps`, `Github`, `Aws`, `Gif`, `Calendar`, `Emoji`, `Processes`, `Quicklinks`, `Scripts`, `Devtools`, `History`). Manifest-only enable/disable/restart toggles send `WorkerRequest.SetToggle { plugin: PluginId, enabled, restart }`, and every `Host`-returning slot replies with `WorkerReply.SetSlotDone { plugin, ready, failed }`, handled via `finish_slot_ack` in `replies.blood`. Only plugins returning custom worker sessions (`Quicklinks`, `Emoji`) need dedicated reply variants.
+- **Canonical `PluginId`, `SetToggle`/`SetSlotDone`, and `PluginJob`/`PluginReply`**: All built-in plugins share one `PluginId` enum (`Apps`, `Github`, `Aws`, `Gif`, `Calendar`, `Emoji`, `Processes`, `Quicklinks`, `Scripts`, `Devtools`, `History`). Manifest-only enable/disable/restart toggles send `WorkerRequest.SetToggle { plugin: PluginId, enabled, restart }`, host-scoped worker RPCs travel inside `WorkerRequest.PluginJob` / `WorkerReply.PluginReply`, and every `Host`-returning slot replies with `WorkerReply.SetSlotDone { plugin, ready, failed }` handled via `finish_slot_ack` in `replies.blood`. Only plugins returning custom worker sessions (`Quicklinks`, `Emoji`) or `Apps` retirement need dedicated reply variants.
 - **Per-frame state (`PluginView`)**: Store per-frame plugin state as one variant of `enum PluginView` in `plugins/dispatch/plugins.blood` (never add parallel `Option` fields on frames).
 
-- **FIFO registration slot**: Store `pub slot: PluginSlot = PluginSlot {}` on the plugin's `*Instance` struct.
+- **FIFO registration slot, root stamps, and activation guards**: Store `pub slot: PluginSlot = PluginSlot {}` on the plugin's `*Instance` struct.
   - Send registration toggles through `slot.send(mut s.expected_replies, sink, req)` so `slot.pending` and `Panel.expected_replies` advance together only on a successful send.
-  - Consume worker acks through `slot.receive_ack(mut s.expected_replies, mode)` with `AckMode.Strict` (ignore unsolicited acks when `pending == 0` before touching `expected_replies`) or `AckMode.Counted` (always account `expected_replies` and saturate `pending` at 0). Only `.Final` may install, disable, or fail closed; `.Superseded` acks must return without mutating session state.
-  - Resolve final acks with `slot_decide(current_host, desired, expected_plugin_id, ready, failed, policy)` (`ReadyPolicy.RequireReady` vs `ReadyPolicy.AllowDisable`) to handle fail-closed, disable, wrong-plugin, unchanged-host (`.Keep`), and host-replacement (`.Install`) uniformly.
-  - Bind root-search host stamps with `root_reply_accepted(s, generation)` + `slot.bind_root(installed, stamp)`.
+  - Consume worker acks through `slot_step_ack(mut slot, mut s.expected_replies, mode, current_host, desired, plugin, ready, failed, policy)` (combining `slot.receive_ack` with `slot_decide`). `AckMode.Strict` ignores unsolicited acks when `pending == 0` before touching `expected_replies`; `AckMode.Counted` always accounts `expected_replies` and saturates `pending` at 0. Only `.Some(decision)` (the final ack) may install, disable, or fail closed.
+  - Root-search host stamps travel in `WorkerReply.Results.stamps` (`RootStamps`) and bind uniformly into `Panel.plugins.roots` via `bind_root_stamps` / `bind_plugin_root` (cleared automatically on `retire_host_on_panel`).
+  - Authorize activations through the shared guards in `slot.blood` (`slot_root_activation_ok`, `slot_pre_view_ok`, `slot_dispatch_view_ok`) instead of duplicating visibility, settled-slot, bound-root, or frame-host checks per plugin.
 - **Centralized host retirement**: Always retire hosts through `retire_host_on_panel` / `retire_optional_host` (or `retire_on_panel` + `provider_pop_focus` when a pure panel helper returns `(popped, refresh)`). `retire_on_panel` automatically calls `s.timers.retire(host)`, cancels pending activations from the retired host or its descendant frames, pops its frame stack, and preserves any root refresh. (Plugins with no view frames, such as Calendar, must still call `s.timers.retire(host)` directly on disarm or replacement.)
 - **Global hotkey routing (`plugins/dispatch/plugin_commands.blood`)**: Hotkey-routable plugins register on `PluginId` (`slot`, `requires_settled`, `installed_host`, `has_global_command`) so `open_provider_fresh`, `provider_global_command`, `provider_session_installed`, `provider_startup_pending`, and `replay_provider_global` all share one definition.
 - **Fail-closed reporting**: Use `slot_fail_closed(mut s, global_target, id, label)` to drop any deferred global hotkey ticket and record the standard Settings error message.
