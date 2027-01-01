@@ -34,40 +34,10 @@ pub struct GifDiskAck {
     pub result: GifDiskResult
 }
 
-priv enum GifDownloadJob {
-    Run { host: sigil_core.launcher.Host, id: u64, item: sigil_gif.GifItem }
-    Cancel
-    Stop
-}
-
 pub struct GifDownloadDone {
     pub host: sigil_core.launcher.Host
     pub id: u64
     pub result: Result<Vec<u8>, str>
-}
-
-// Strict FIFO: each queued Run is fetched and answered in queue
-// order before the next job is read, so independent actions are
-// never abandoned for a newer one. Stop exits after draining the
-// runs queued ahead of it (the caller rejects any completion for
-// a retired host when accepting).
-priv fn gif_download_loop(rx: std.sync.Channel<GifDownloadJob>, out: std.sync.Sink<GifDownloadDone>) needs { sigil_https.Transport } {
-    loop (job: GifDownloadJob = .Cancel) {
-        match move job {
-            .Stop => break ()
-            .Cancel => {
-                let received: GifDownloadJob = try { rx.recv()? } catch { std.sync.ChannelClosed {} => GifDownloadJob.Stop }
-                continue(received)
-            }
-            .Run { host, id, item } => {
-                let result: Result<Vec<u8>, str> = sigil_gif.fetch(item.gif, sigil_gif.LIMIT, GIF_USER_AGENT)
-                match out.send(GifDownloadDone { host: host, id: id, result: result }) {
-                    .Ok(()) => continue(.Cancel)
-                    .Err(_) => break ()
-                }
-            }
-        }
-    }
 }
 
 priv fn gif_next_action_id(mut sess: GifSession) -> u64 {
@@ -188,15 +158,7 @@ pub fn Panel.gif_perform(mut p: Panel, move action: sigil_gif.GridAction, disk: 
 /// the failure Hud and consumes without recording. Recorded and
 /// Prepared only refresh session state. Stale, duplicated, or
 /// foreign acks send and emit nothing.
-priv fn gif_disk_accept(mut p: Panel, move done: GifDiskAck, download: std.sync.Sink<GifDownloadJob>) -> Option<sigil_core.launcher.Effect> {
-    gif_disk_accept_with(mut p, move done, { move host, id, move item => download.send(.Run { host: move host, id: id, item: move item }).is_ok() })
-}
-
-priv fn gif_disk_accept_bg(mut p: Panel, move done: GifDiskAck, bg_jobs: std.sync.Sink<BgJob>) -> Option<sigil_core.launcher.Effect> {
-    gif_disk_accept_with(mut p, move done, { move host, id, move item => bg_jobs.send(.GifDownload { host: move host, id: id, item: move item }).is_ok() })
-}
-
-priv fn gif_disk_accept_with(mut p: Panel, move done: GifDiskAck, send_download: (move sigil_core.launcher.Host, u64, move sigil_gif.GifItem) -> bool) -> Option<sigil_core.launcher.Effect> {
+pub fn Panel.gif_disk_accept(mut p: Panel, move done: GifDiskAck, bg_jobs: std.sync.Sink<BgJob>) -> Option<sigil_core.launcher.Effect> {
     let taken: Option<GifSession> = std.mem.replace(mut p.plugins.gif.session, .None)
     match move taken {
         .Some(owned) => {
@@ -231,7 +193,7 @@ priv fn gif_disk_accept_with(mut p: Panel, move done: GifDiskAck, send_download:
                             owned.pending_actions.push(pending.clone())
                             let item: sigil_gif.GifItem = pending.item.clone()
                             let host: sigil_core.launcher.Host = owned.host.clone()
-                            if send_download(move host, id, move item) {
+                            if bg_jobs.send(.GifDownload { host: move host, id: id, item: move item }).is_ok() {
                                 p.plugins.gif.session = .Some(owned)
                                 .None
                             } else {

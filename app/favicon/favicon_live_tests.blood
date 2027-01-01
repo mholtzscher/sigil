@@ -1,9 +1,7 @@
 namespace runtime
 
-// Live favicon lane over the real worker loop: headless window,
-// bounded channels, fake Transport (no network), marked temp
-// HOME. Reuses FavFakeTransport/fav_setup/fav_calls/fav_home_setup
-// from favicon_store_tests and fav_item from favicons_tests.
+// Live favicon lane over the shared BgPool: headless window,
+// fake Transport (no network), marked temp HOME.
 
 priv fn flive_park(tick: std.sync.Channel<u64>) {
     let _ignored = tick.recv_timeout(10000000u64)
@@ -13,7 +11,25 @@ priv fn flive_cached_both(p: Panel) -> bool {
     p.favicons.cached("https://docs.example/page").is_some() && p.favicons.cached("https://other.example/").is_some()
 }
 
-test "live favicon beat resolves visible demand ingests caches and teardown releases" {
+priv fn flive_beat(mut p: Panel, mut sh: ui.Window, bg: BgBus, now_ms: u64) -> bool needs { ui.WindowHost } {
+    let changed: bool = false
+    loop {
+        match bg.results.try_recv() {
+            .Ok(.Favicon(reply)) => if p.favicons.ingest(mut sh, reply, now_ms) { changed = true }
+            .Ok(_) => {}
+            .Err(std.sync.TryRecvError.Closed) => { p.favicons.close_lane(); break () }
+            .Err(_) => break ()
+        }
+    }
+    let demand: Vec<str> = p.favicon_demand(720.0, 560.0)
+    if p.favicons.pump(demand.view_of(), bg.jobs.sink, now_ms) > 0u64 {
+        changed = true
+    }
+    p.favicons.drain_releases(mut sh)
+    changed
+}
+
+test "live favicon beat over bg pool resolves visible demand ingests caches and teardown releases" {
     provide { ui.WindowHost, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("sigil-favicon-live")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -31,16 +47,12 @@ test "live favicon beat resolves visible demand ingests caches and teardown rele
                 sigil_core.launcher.Hit.new(fav_item("d", "https://docs.example/page")),
                 sigil_core.launcher.Hit.new(fav_item("o", "https://other.example/")),
             ])
-            let jobs: std.sync.Channel<str> = std.sync.Channel.new(FAVICON_MAX_INFLIGHT)
-            let job_sink: std.sync.Sink<str> = jobs.sink()
-            let results: std.sync.Channel<FaviconReply> = std.sync.Channel.new(FAVICON_MAX_INFLIGHT)
-            let reply_sink1: std.sync.Sink<FaviconReply> = results.sink()
-            let reply_sink2: std.sync.Sink<FaviconReply> = results.sink()
+            let bg = open_bg_bus()
             let tick: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
             scope {
-                let worker1 = fork { favicon_worker_loop(jobs, reply_sink1) }
-                let worker2 = fork { favicon_worker_loop(jobs, reply_sink2) }
-                let _first: bool = favicon_beat(mut panel, mut sh, job_sink, results, 720.0, 560.0, 1000u64)
+                let worker1 = fork { bg_pool_loop(bg.jobs.ch, bg.sink1, bg.cancel1) }
+                let worker2 = fork { bg_pool_loop(bg.jobs.ch, bg.sink2, bg.cancel2) }
+                let _first: bool = flive_beat(mut panel, mut sh, bg, 1000u64)
                 let spins: u64 = 0u64
                 while spins < 500u64 && fav_calls(box).len() < 2u64 {
                     flive_park(tick)
@@ -48,40 +60,35 @@ test "live favicon beat resolves visible demand ingests caches and teardown rele
                 }
                 let tries: u64 = 0u64
                 while tries < 500u64 && !flive_cached_both(panel) {
-                    let _changed: bool = favicon_beat(mut panel, mut sh, job_sink, results, 720.0, 560.0, 1000u64)
+                    let _changed: bool = flive_beat(mut panel, mut sh, bg, 1000u64)
                     flive_park(tick)
                     tries += 1u64
                 }
                 assert flive_cached_both(panel)
-                let pi = panel.favicons.cached("https://docs.example/page")
-                match pi {
+                match panel.favicons.cached("https://docs.example/page") {
                     .Some(img) => assert img.w == 2u32 && img.h == 1u32
                     .None => assert false
                 }
                 let calls: Vec<(u32, str, u64)> = fav_calls(box)
                 assert calls.len() == 2u64
                 assert (calls[0u64].1 == "https://docs.example/favicon.ico" && calls[1u64].1 == "https://other.example/favicon.ico") || (calls[0u64].1 == "https://other.example/favicon.ico" && calls[1u64].1 == "https://docs.example/favicon.ico")
-                favicon_shutdown_lanes(mut panel, job_sink, results)
+                begin_bg_shutdown(bg, mut panel)
                 std.tasks.Task.join_ok(move worker1)
                 std.tasks.Task.join_ok(move worker2)
                 panel.favicons.release_all(mut sh)
                 assert panel.favicons.cached("https://docs.example/page").is_none()
                 assert panel.favicons.cached("https://other.example/").is_none()
                 assert !panel.favicons.busy() && panel.favicons.closed
-                std.sync.Sink.release(move job_sink)
-                std.sync.Channel.release(move jobs)
-                std.sync.Sink.release(move reply_sink1)
-                std.sync.Sink.release(move reply_sink2)
-                std.sync.Channel.release(move results)
+                release_bg_bus(move bg)
                 std.sync.Channel.release(move tick)
             }
         }
     }
 }
 
-test "live favicon saturated results shutdown closes lanes before join" {
+test "live favicon bg pool shutdown cancels queued work before join" {
     provide { ui.WindowHost, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let td = std.r#test.TempDir.with_prefix("sigil-favicon-live-saturated")?
+        let td = std.r#test.TempDir.with_prefix("sigil-favicon-live-shutdown")?
         defer std.r#test.TempDir.close_quiet(move td)
         let home: str = std.r#test.TempDir.path(td)
         std.sys.Env.Test.set("HOME", home)
@@ -96,33 +103,25 @@ test "live favicon saturated results shutdown closes lanes before join" {
                 sigil_core.launcher.Hit.new(fav_item("d", "https://docs.example/page")),
                 sigil_core.launcher.Hit.new(fav_item("o", "https://other.example/")),
             ])
-            let jobs: std.sync.Channel<str> = std.sync.Channel.new(FAVICON_MAX_INFLIGHT)
-            let job_sink: std.sync.Sink<str> = jobs.sink()
-            let results: std.sync.Channel<FaviconReply> = std.sync.Channel.new(1u64)
-            let reply_sink1: std.sync.Sink<FaviconReply> = results.sink()
-            let reply_sink2: std.sync.Sink<FaviconReply> = results.sink()
+            let bg = open_bg_bus()
             let tick: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
             scope {
-                let worker1 = fork { favicon_worker_loop(jobs, reply_sink1) }
-                let worker2 = fork { favicon_worker_loop(jobs, reply_sink2) }
-                let _changed: bool = favicon_beat(mut panel, mut sh, job_sink, results, 720.0, 560.0, 1000u64)
+                let worker1 = fork { bg_pool_loop(bg.jobs.ch, bg.sink1, bg.cancel1) }
+                let worker2 = fork { bg_pool_loop(bg.jobs.ch, bg.sink2, bg.cancel2) }
+                let _changed: bool = flive_beat(mut panel, mut sh, bg, 1000u64)
                 let spins: u64 = 0u64
                 while spins < 500u64 && fav_calls(box).len() < 2u64 {
                     flive_park(tick)
                     spins += 1u64
                 }
                 assert fav_calls(box).len() == 2u64
-                favicon_shutdown_lanes(mut panel, job_sink, results)
+                begin_bg_shutdown(bg, mut panel)
                 std.tasks.Task.join_ok(move worker1)
                 std.tasks.Task.join_ok(move worker2)
                 panel.favicons.release_all(mut sh)
                 assert panel.favicons.cached("https://docs.example/page").is_none()
                 assert !panel.favicons.busy() && panel.favicons.closed
-                std.sync.Sink.release(move job_sink)
-                std.sync.Channel.release(move jobs)
-                std.sync.Sink.release(move reply_sink1)
-                std.sync.Sink.release(move reply_sink2)
-                std.sync.Channel.release(move results)
+                release_bg_bus(move bg)
                 std.sync.Channel.release(move tick)
             }
         }

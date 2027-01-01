@@ -15,36 +15,8 @@ priv fn gif_activation_is_gif(a: sigil_core.launcher.Activation) -> bool {
 }
 
 // The grid owns the one issued request, including its generation.
-// A superseding Run interrupts the old fetch; its late completion
-// cannot consume the newer request or switch off its heartbeat.
-priv fn gif_dispatch_fetch(mut s: Panel, jobs: std.sync.Sink<GifJob>, move request: sigil_gif.GridRequest) -> bool {
-    gif_dispatch_fetch_with(mut s, move request, { move host, move req, move settings, move customer_id =>
-        match move jobs.try_send(.Run { host: move host, request: move req, settings: move settings, customer_id: move customer_id }) {
-            .Ok(()) => true
-            .Err(.Full { item }) => {
-                if move item is .Run { settings: failed, .. } { wipe_settings(mut failed) }
-                false
-            }
-            .Err(.Closed { item }) => {
-                if move item is .Run { settings: failed, .. } { wipe_settings(mut failed) }
-                false
-            }
-        }
-    })
-}
-
-priv fn gif_dispatch_fetch_bg(mut s: Panel, bg: BgBus, move request: sigil_gif.GridRequest) -> bool {
-    gif_dispatch_fetch_with(mut s, move request, { move host, move req, move settings, move customer_id =>
-        let epoch = bg_bump_gif(bg.cancel)
-        match move bg.jobs.sink.try_send(.GifFetch { epoch: epoch, host: move host, request: move req, settings: move settings, customer_id: move customer_id }) {
-            .Ok(()) => true
-            .Err(.Full { item }) => { bg_wipe_job(move item); false }
-            .Err(.Closed { item }) => { bg_wipe_job(move item); false }
-        }
-    })
-}
-
-priv fn gif_dispatch_fetch_with(mut s: Panel, move request: sigil_gif.GridRequest, send: (move sigil_core.launcher.Host, move sigil_gif.GridRequest, move sigil_gif.Settings, move str) -> bool) -> bool {
+// Bumping the shared gif epoch cancels any superseded in-flight fetch.
+priv fn gif_dispatch_fetch(mut s: Panel, bg: BgBus, move request: sigil_gif.GridRequest) -> bool {
     let (host, customer) = match s.plugins.gif.session {
         .Some(sess) => (sess.host.clone(), sess.customer_id.clone())
         .None => return false
@@ -55,23 +27,18 @@ priv fn gif_dispatch_fetch_with(mut s: Panel, move request: sigil_gif.GridReques
     let .Some(settings) = s.gif_dispatch_settings() else {
         return s.gif_accept(GifCompletion { host: host, request: request, result: .Err("GIF search unavailable") })
     }
-    if send(host.clone(), request.clone(), move settings, move customer_id) {
-        return true
+    let epoch = bg_bump_gif(bg.cancel)
+    match move bg.jobs.sink.try_send(.GifFetch { epoch: epoch, host: host.clone(), request: request.clone(), settings: move settings, customer_id: move customer_id }) {
+        .Ok(()) => return true
+        .Err(.Full { item }) => bg_wipe_job(move item)
+        .Err(.Closed { item }) => bg_wipe_job(move item)
     }
     s.gif_accept(GifCompletion { host: host, request: request, result: .Err("GIF search failed") })
 }
 
-priv fn gif_dispatch_action(mut s: Panel, jobs: std.sync.Sink<GifJob>, move action: sigil_gif.GridAction) -> bool {
+priv fn gif_dispatch_action(mut s: Panel, bg: BgBus, move action: sigil_gif.GridAction) -> bool {
     match move action {
-        .Fetch(request) => gif_dispatch_fetch(mut s, jobs, request)
-        .CacheHit => true
-        _ => false
-    }
-}
-
-priv fn gif_dispatch_action_bg(mut s: Panel, bg: BgBus, move action: sigil_gif.GridAction) -> bool {
-    match move action {
-        .Fetch(request) => gif_dispatch_fetch_bg(mut s, bg, request)
+        .Fetch(request) => gif_dispatch_fetch(mut s, bg, request)
         .CacheHit => true
         _ => false
     }
@@ -86,24 +53,12 @@ priv fn gif_ready(s: Panel) -> bool {
 
 // Consume More and Retry here, before passing clipboard actions to
 // the disk worker. A request returned by activate is already issued.
-priv fn gif_activate(mut s: Panel, a: sigil_core.launcher.Activation, now_ms: u64, jobs: std.sync.Sink<GifJob>, disk: std.sync.Sink<WorkerRequest>) -> Option<sigil_core.launcher.Effect> {
+priv fn gif_activate(mut s: Panel, a: sigil_core.launcher.Activation, now_ms: u64, bg: BgBus, disk: std.sync.Sink<WorkerRequest>) -> Option<sigil_core.launcher.Effect> {
     if !gif_ready(s) { return .None }
     let action = s.gif_view_action(a, now_ms)
     match move action {
         .Fetch(request) => {
-            let _sent = gif_dispatch_fetch(mut s, jobs, request)
-            .None
-        }
-        other => s.gif_perform(move other, disk)
-    }
-}
-
-priv fn gif_activate_bg(mut s: Panel, a: sigil_core.launcher.Activation, now_ms: u64, bg: BgBus, disk: std.sync.Sink<WorkerRequest>) -> Option<sigil_core.launcher.Effect> {
-    if !gif_ready(s) { return .None }
-    let action = s.gif_view_action(a, now_ms)
-    match move action {
-        .Fetch(request) => {
-            let _sent = gif_dispatch_fetch_bg(mut s, bg, request)
+            let _sent = gif_dispatch_fetch(mut s, bg, request)
             .None
         }
         other => s.gif_perform(move other, disk)
@@ -132,23 +87,11 @@ priv fn gif_sync_debounce_timer(mut s: Panel) {
     s.timers.sync(.Plugin(host), .Gif(.Debounce), due)
 }
 
-priv fn gif_pump(mut s: Panel, jobs: std.sync.Sink<GifJob>, now_ms: u64) -> bool {
-    if s.plugins.gif.cancel_pending {
-        s.plugins.gif.cancel_pending = false
-        let _sent = jobs.try_send(.Cancel)
-    }
-    gif_pump_body(mut s, now_ms, { mut p, move act => gif_dispatch_action(mut p, jobs, move act) })
-}
-
-priv fn gif_pump_bg(mut s: Panel, bg: BgBus, now_ms: u64) -> bool {
+priv fn gif_pump(mut s: Panel, bg: BgBus, now_ms: u64) -> bool {
     if s.plugins.gif.cancel_pending {
         s.plugins.gif.cancel_pending = false
         let _ = bg_bump_gif(bg.cancel)
     }
-    gif_pump_body(mut s, now_ms, { mut p, move act => gif_dispatch_action_bg(mut p, bg, move act) })
-}
-
-priv fn gif_pump_body(mut s: Panel, now_ms: u64, dispatch: (mut Panel, move sigil_gif.GridAction) -> bool) -> bool {
     gif_sync_debounce_timer(mut s)
     if !gif_ready(s) {
         s.plugins.gif.last_selected = .None
@@ -165,7 +108,7 @@ priv fn gif_pump_body(mut s: Panel, now_ms: u64, dispatch: (mut Panel, move sigi
     }
     if moved && !show_more {
         let action = s.gif_selected(now_ms)
-        if dispatch(mut s, move action) {
+        if gif_dispatch_action(mut s, bg, move action) {
             gif_sync_debounce_timer(mut s)
             return true
         }
@@ -176,23 +119,10 @@ priv fn gif_pump_body(mut s: Panel, now_ms: u64, dispatch: (mut Panel, move sigi
     }
     let changed: bool = if due_ok {
         let ticked = s.gif_tick(now_ms)
-        dispatch(mut s, move ticked)
+        gif_dispatch_action(mut s, bg, move ticked)
     } else {
         false
     }
     gif_sync_debounce_timer(mut s)
-    changed
-}
-
-priv fn gif_drain_fetches(mut s: Panel, rx: std.sync.Channel<GifCompletion>) -> bool {
-    let changed = false
-    loop {
-        match move rx.try_recv() {
-            .Ok(done) => {
-                if s.gif_accept(move done) { changed = true }
-            }
-            .Err(_) => break ()
-        }
-    }
     changed
 }

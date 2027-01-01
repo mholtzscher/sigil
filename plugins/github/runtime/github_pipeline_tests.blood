@@ -1,7 +1,7 @@
 namespace runtime
 
 // Combined GitHub pipeline over one marked TempDir home: the real
-// worker_loop and github_fetch_loop (fake Transport fixtures only, no
+// worker_loop and bg_pool_loop (fake Transport fixtures only, no
 // live traffic) behind the real scheduler/receipt/finish path.
 
 priv fn gpl_host(move reply: Option<(Option<sigil_core.launcher.Host>, bool)>, fallback: sigil_core.launcher.Host) -> sigil_core.launcher.Host {
@@ -33,8 +33,8 @@ priv fn gpl_cache_receipt(mut s: Panel, replies: std.sync.Channel<WorkerReply>, 
     gpl_counts(s, 0u64, 0u64)
 }
 
-priv fn gpl_finish_fetch(out: std.sync.Channel<sigil_github.GitHubCompletion>, mut s: Panel, sink: std.sync.Sink<WorkerRequest>, host: sigil_core.launcher.Host) -> sigil_github.Snapshot needs { std.sys.Stdio } {
-    let .Some(c) = github_fetch_recv(out) else { assert false; return gsy_snapshot("ada", 0u64) }
+priv fn gpl_finish_fetch(out: std.sync.Channel<BgDone>, mut s: Panel, sink: std.sync.Sink<WorkerRequest>, host: sigil_core.launcher.Host) -> sigil_github.Snapshot needs { std.sys.Stdio } {
+    let .Some(c) = github_bg_recv(out) else { assert false; return gsy_snapshot("ada", 0u64) }
     assert c.host == host
     assert c.viewer == .Some("ada")
     let saved: sigil_github.Snapshot = match c.result {
@@ -71,10 +71,10 @@ test "github pipeline worker scheduler fetch cache and retirement" {
         let box = github_fake([
             github_viewer_body("ada"), github_repos_body(.None, ["ada/alpha", "ada/beta"], 2u64), github_org_body("acme/widgets"), GITHUB_PRS_BODY,
             github_viewer_body("ada"), github_repos_body(.None, ["ada/gamma"], 2u64), github_org_body("acme/widgets"), GITHUB_PRS_BODY,
-        ], 0u64, 0u64, .None)
+        ], 0u64)
         let layer_box = box.share()
-        let (jobs, job_sink, inject_sink, out, out_sink) = github_channels()
-        provide { FakeGitHubTransport(move layer_box, inject_sink), BindingHost.Fake(state) } {
+        let bg = open_bg_bus()
+        provide { FakeGitHubTransport(move layer_box), BindingHost.Fake(state) } {
             let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
             let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
             let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
@@ -87,7 +87,7 @@ test "github pipeline worker scheduler fetch cache and retirement" {
             let _boot: bool = r.next(mut panel, live_shell, sigil.live_draw, live_on)
             scope {
                 let worker = fork { worker_loop(requests, reply_sink, false) }
-                let fetch = fork { sigil_github.fetch_loop(jobs, out_sink) }
+                let fetch = fork { bg_pool_loop(bg.jobs.ch, bg.sink1, bg.cancel1) }
                 assert github_configure(mut panel, gsy_token_config(), .None)
                 assert gsy_phase(panel) == .Some(.NeedLoad)
                 request_provider(mut panel, mut r, request_sink, .Github, true)
@@ -95,11 +95,11 @@ test "github pipeline worker scheduler fetch cache and retirement" {
                 let host: sigil_core.launcher.Host = gpl_host(ghw_ack(replies), spare)
                 let _ack: bool = apply_provider_ack(mut panel, mut r, request_sink, .Github, .Some(host.clone()), false)
                 gpl_counts(panel, 0u64, 0u64)
-                let _inv0: bool = github_pump(mut panel, request_sink, job_sink, 1000u64)
+                let _inv0: bool = github_pump(mut panel, request_sink, bg, 1000u64)
                 gpl_receipt(mut panel, replies, host, .None)
-                let _inv1: bool = github_pump(mut panel, request_sink, job_sink, 2000u64)
+                let _inv1: bool = github_pump(mut panel, request_sink, bg, 2000u64)
                 assert gsy_phase(panel) == .Some(.Fetching)
-                let snap1: sigil_github.Snapshot = gpl_finish_fetch(out, mut panel, request_sink, host)
+                let snap1: sigil_github.Snapshot = gpl_finish_fetch(bg.results, mut panel, request_sink, host)
                 assert snap1.login == "ada"
                 assert snap1.repos[0u64].name_with_owner == "acme/widgets"
                 assert snap1.repos[1u64].name_with_owner == "ada/beta"
@@ -120,18 +120,18 @@ test "github pipeline worker scheduler fetch cache and retirement" {
                 let host2: sigil_core.launcher.Host = gpl_host(ghw_ack(replies), spare)
                 assert host2 != host
                 let _ack3: bool = apply_provider_ack(mut panel, mut r, request_sink, .Github, .Some(host2.clone()), false)
-                let _inv3: bool = github_pump(mut panel, request_sink, job_sink, 3000u64)
+                let _inv3: bool = github_pump(mut panel, request_sink, bg, 3000u64)
                 gpl_receipt(mut panel, replies, host2, .Some(snap1.clone()))
                 match panel.plugins.github.session {
                     .Some(sess) => assert sess.state is .Loading
                     .None => assert false
                 }
-                let _inv2: bool = github_pump(mut panel, request_sink, job_sink, 4000u64)
+                let _inv2: bool = github_pump(mut panel, request_sink, bg, 4000u64)
                 assert gsy_phase(panel) == .Some(.Fetching)
                 assert !github_finish(mut panel, request_sink, gsy_ok_completion(host, "mallory", 9999u64))
                 assert gsy_phase(panel) == .Some(.Fetching)
                 gpl_fifo_load(request_sink, replies, host2, snap1, catalog_path)
-                let snap2: sigil_github.Snapshot = gpl_finish_fetch(out, mut panel, request_sink, host2)
+                let snap2: sigil_github.Snapshot = gpl_finish_fetch(bg.results, mut panel, request_sink, host2)
                 assert snap2.login == "ada"
                 assert snap2.repos[0u64].name_with_owner == "acme/widgets"
                 assert snap2.repos[1u64].name_with_owner == "ada/gamma"
@@ -141,10 +141,10 @@ test "github pipeline worker scheduler fetch cache and retirement" {
                 assert worker_no_extra(replies)
                 assert github_fetch_snapshot(box).calls == 8u64
                 assert github_fetch_snapshot(box).auth_values[7u64] == "bearer synthetic-token"
-                assert github_fetch_no_extra(out)
+                assert github_bg_no_extra(bg.results)
                 assert github_configure(mut panel, gsy_absent_config(), .None)
                 assert panel.plugins.github.sync.is_none()
-                assert !github_pump(mut panel, request_sink, job_sink, 5000u64)
+                assert !github_pump(mut panel, request_sink, bg, 5000u64)
                 gpl_counts(panel, 0u64, 0u64)
                 assert worker_no_extra(replies)
                 assert github_fetch_snapshot(box).calls == 8u64
@@ -156,19 +156,18 @@ test "github pipeline worker scheduler fetch cache and retirement" {
                 let _ack4: bool = apply_provider_ack(mut panel, mut r, request_sink, .Github, .None, false)
                 gpl_counts(panel, 0u64, 0u64)
                 assert panel.plugins.github.session.is_none()
-                let _stopf: std.Result<(), std.sync.SendError<sigil_github.GitHubJob>> = job_sink.send(.Stop)
+                begin_bg_shutdown(bg, mut panel)
                 std.tasks.Task.join_ok(move fetch)
-                assert github_fetch_no_extra(out)
+                assert github_bg_no_extra(bg.results)
                 let _stopw: std.Result<(), std.sync.SendError<WorkerRequest>> = request_sink.send(.Stop)
                 std.tasks.Task.join_ok(move worker)
                 assert worker_no_extra(replies)
-                github_close_channels(move jobs, move job_sink, out, move out_sink)
+                release_bg_bus(move bg)
                 std.sync.Sink.release(move request_sink)
                 std.sync.Channel.release(move requests)
                 std.sync.Sink.release(move reply_sink)
                 std.sync.Channel.release(move replies)
             }
-            std.sync.Sink.release(move inject_sink)
             std.sync.Shared.release_mutex(move box)
             std.sync.Shared.release_mutex(move state)
         }
