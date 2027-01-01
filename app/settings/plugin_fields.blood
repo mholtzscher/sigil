@@ -98,6 +98,14 @@ priv fn plugin_field_draft(entries: [toml.Entry], plugin: str, field: sigil_core
             .Bool(b) => d.text = if b { "true" } else { "false" }
             _ => {}
         }
+        .File => match value {
+            .String(s) if s.is_empty() => match field.default {
+                .String(def) => d.text = def.clone()
+                _ => {}
+            }
+            .String(s) => d.text = s
+            _ => {}
+        }
         _ => match value {
             .String(s) => d.text = s
             _ => {}
@@ -153,7 +161,7 @@ priv fn draft_setting_value(d: PluginFieldDraft) -> Option<sigil_core.settings.S
         .List => {
             let items: Vec<str> = []
             for r in d.rows {
-                if !r.text.is_empty() {
+                if !r.text.is_empty() || plugin_list_keeps_empty(d.plugin, d.key) {
                     items.push(r.text.clone())
                 }
             }
@@ -187,6 +195,7 @@ pub struct PluginBrowseRequest {
     pub revision: u64
     pub session: u64
     pub start_directory: str
+    pub row: Option<u64> = .None
 }
 
 pub enum PluginBrowseResult {
@@ -229,7 +238,9 @@ priv fn plugin_browse(mut p: Preferences, plugin: str, key: str) -> Option<EditI
                 _ => false
             }
             if is_file {
+                let clean = p.plugin_drafts[i].revision == p.plugin_drafts[i].saved_revision
                 p.plugin_drafts[i].revision += 1u64
+                if clean { p.plugin_drafts[i].saved_revision = p.plugin_drafts[i].revision }
                 p.browse_session += 1u64
                 let fallback: str = match schema_default(plugin, key) {
                     .String(s) => s
@@ -256,6 +267,11 @@ pub fn Preferences.take_plugin_browse(mut p: Preferences) -> Option<PluginBrowse
 // Stale/off-page/replayed answers change nothing; a valid answer consumes
 // the session, and Chosen saves at once via plugin_field_text + ticket.
 pub fn Preferences.complete_plugin_browse(mut p: Preferences, request: PluginBrowseRequest, move result: PluginBrowseResult) -> Option<EditIntent> {
+    let home = p.ssh_home.clone()
+    complete_browse_at_home(mut p, request, move result, home)
+}
+
+priv fn complete_browse_at_home(mut p: Preferences, request: PluginBrowseRequest, move result: PluginBrowseResult, home: Option<str>) -> Option<EditIntent> {
     let on_page: bool = match p.page {
         .Plugin(id) => id == request.plugin
         _ => false
@@ -268,7 +284,8 @@ pub fn Preferences.complete_plugin_browse(mut p: Preferences, request: PluginBro
         .File => true
         _ => false
     }
-    if !is_file || p.plugin_drafts[i].revision != request.revision {
+    let list_browse = plugin_browse_supports_list(request.plugin, request.key)
+    if (!is_file && !list_browse) || p.plugin_drafts[i].revision != request.revision {
         return .None
     }
     p.browse_session += 1u64
@@ -287,6 +304,9 @@ pub fn Preferences.complete_plugin_browse(mut p: Preferences, request: PluginBro
             if path.is_empty() {
                 p.error = .Some(FieldError { key: "${request.plugin}.${request.key}", message: "Chosen path is not valid text. Type the path instead." })
                 return .None
+            }
+            if plugin_complete_browse_chosen(mut p, request, path, home) is .Some(intent) {
+                return intent
             }
             let _ = plugin_field_text(mut p, request.plugin, request.key, path)
             plugin_field_ticket(p, request.plugin, request.key)
@@ -392,6 +412,10 @@ priv fn plugin_list_add(mut p: Preferences, plugin: str, key: str) -> Option<Edi
     let added: Option<u64> = .None
     for d in mut p.plugin_drafts {
         if d.plugin == plugin && d.key == key && draft_is_list(d) {
+            if plugin_list_max_rows(plugin, key) is .Some(max_rows) {
+                if d.rows.len() >= max_rows { return .None }
+                d.revision += 1u64
+            }
             let id: u64 = d.next_row
             d.rows.push(ListRow { id: id, text: "" })
             d.next_row += 1u64

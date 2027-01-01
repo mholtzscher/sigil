@@ -459,9 +459,19 @@ priv fn field_flags(schema: sigil_core.settings.SettingsSchema, key: str, value:
     .None
 }
 
+priv fn apply_plugin_field(text: str, plugin: str, schema: sigil_core.settings.SettingsSchema, key: str, value: sigil_core.settings.SettingValue, unset: bool) -> Result<str, sigil_store.ConfigError> {
+    if unset {
+        return try sigil_store.apply_ops(text, [toml.EditOp.Del { path: path_of(["plugins", plugin.clone(), key.clone()]), if_exists: true }])
+    }
+    match sigil_store.apply_setting(text, ["plugins", plugin.clone()], schema, key, value, { ck, cv => plugin_check(plugin.clone(), ck, cv) }) {
+        .Ok(e) => .Ok(e)
+        .Err(m) => .Err(sigil_store.ConfigError.Refused { message: m })
+    }
+}
+
 priv fn plugin_field_edit_text(text: str, plugin: str, schema: sigil_core.settings.SettingsSchema, key: str, value: sigil_core.settings.SettingValue, unset: bool) -> Result<str, sigil_store.ConfigError> {
     let current: Config = Config.parse(text)
-    let edited: str = if current.section_errors.lookup(plugin).is_some() {
+    let base: str = if current.section_errors.lookup(plugin).is_some() {
         // Preserve an explicit off after repair, including Calendar's
         // fail-closed state. An opt-in also needs an explicit true.
         let ops: Vec<toml.EditOp> = [toml.EditOp.Del { path: path_of(["plugins", plugin.clone()]), if_exists: true }]
@@ -470,32 +480,19 @@ priv fn plugin_field_edit_text(text: str, plugin: str, schema: sigil_core.settin
             ops.push(toml.EditOp.Set { path: path_of(["plugins", plugin.clone(), "enabled"]), raw_value: bool_raw(on), as_string: false })
         }
         match try sigil_store.apply_ops(text, ops) {
-            .Ok(base) => {
-                if unset {
-                    base
-                } else {
-                    match sigil_store.apply_setting(base, ["plugins", plugin.clone()], schema, key, value, { ck, cv => plugin_check(plugin.clone(), ck, cv) }) {
-                        .Ok(e) => e
-                        .Err(m) => return .Err(sigil_store.ConfigError.Refused { message: m })
-                    }
-                }
-            }
-            .Err(e) => return .Err(e)
-        }
-    } else if unset {
-        match try sigil_store.apply_ops(text, [toml.EditOp.Del { path: path_of(["plugins", plugin.clone(), key.clone()]), if_exists: true }]) {
             .Ok(e) => e
             .Err(e) => return .Err(e)
         }
     } else {
-        match sigil_store.apply_setting(text, ["plugins", plugin.clone()], schema, key, value, { ck, cv => plugin_check(plugin.clone(), ck, cv) }) {
-            .Ok(e) => e
-            .Err(m) => return .Err(sigil_store.ConfigError.Refused { message: m })
-        }
+        text.clone()
     }
-    let staged: Config = Config.parse(edited.clone())
+    let edited = match apply_plugin_field(base, plugin, schema, key, value, unset) {
+        .Ok(e) => e
+        .Err(e) => return .Err(e)
+    }
+    let staged: Config = Config.parse(edited)
     match staged.section_errors.lookup(plugin) {
-        .Some(msg) => .Err(sigil_store.ConfigError.Refused { message: msg.clone() })
+        .Some(msg) => .Err(sigil_store.ConfigError.Refused { message: plugin_field_section_error(staged, plugin, key, msg) })
         .None => .Ok(edited)
     }
 }
@@ -507,6 +504,10 @@ priv fn plugin_field_edit_text(text: str, plugin: str, schema: sigil_core.settin
 /// refuses them) never reach config.toml here. Validated fields
 /// pass through the owning plugin's check (see plugin_check).
 priv fn save_plugin_field(file: sigil_store.ConfigFile, plugin: str, key: str, value: sigil_core.settings.SettingValue) -> Config needs { std.sys.Fs, std.os.Libc } fails { sigil_store.ConfigError } {
+    save_plugin_field_checked(file, plugin, key, value, .None, .None)?
+}
+
+priv fn save_plugin_field_checked(file: sigil_store.ConfigFile, plugin: str, key: str, value: sigil_core.settings.SettingValue, expected: Option<SshSnapshot>, home: Option<str>) -> Config needs { std.sys.Fs, std.os.Libc } fails { sigil_store.ConfigError } {
     if key == "enabled" {
         fail sigil_store.ConfigError.Refused { message: "Use the enable switch" }
     }
@@ -532,9 +533,18 @@ priv fn save_plugin_field(file: sigil_store.ConfigFile, plugin: str, key: str, v
     let path: str = sigil_store.ConfigFile.path(file)
     let staged: Option<Config> = .None
     file.edit { text =>
+        if expected is .Some(snapshot) && ssh_snapshot(Config.parse(text)) != snapshot {
+            return .Err(sigil_store.ConfigError.Changed)
+        }
         match plugin_field_edit_text(text, plugin, schema, key, value, unset) {
             .Ok(edited) => {
-                staged = .Some(staged_config(path, edited))
+                let c = staged_config(path, edited)
+                if expected.is_some() {
+                    if plugin_field_check_staged(c, plugin, key, home) is .Err(reason) {
+                        return .Err(sigil_store.ConfigError.Refused { message: reason })
+                    }
+                }
+                staged = .Some(c)
                 .Ok(edited)
             }
             .Err(e) => .Err(e)

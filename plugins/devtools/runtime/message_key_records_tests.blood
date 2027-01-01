@@ -1,0 +1,38 @@
+namespace runtime
+
+test "ssh records isolate exact passphrase bytes by digest" (seed: u64) {
+    let a = std.text.repeat("a", 64u64)
+    let b = std.text.repeat("b", 64u64)
+    let pass = " ${seed}\r\n${std.text.repeat("é:", seed % 12u64)}\n${b}\n x "
+    let first = "${a}\r\n${pass}"
+    let second = "${b}\n${seed}:β\n"
+    let .Ok(.Some(raw)) = ssh_update(first, b, second) else { assert false }
+    let .Ok(.Some(one)) = ssh_lookup(raw, a) else { assert false }
+    let .Ok(.Some(two)) = ssh_lookup(raw, b) else { assert false }
+    assert std.text.from_utf8_slice(raw[one.secret..one.end])? == pass
+    assert std.text.from_utf8_slice(raw[two.secret..two.end])? == "${seed}:β\n"
+    let .Ok(.None) = ssh_lookup(raw, std.text.repeat("c", 64u64)) else { assert false }
+    let .Ok(.Some(changed)) = ssh_update(raw, a, "${a}\nnew") else { assert false }
+    assert ssh_update(changed, b, []) == .Ok(.Some(std.bytes.of_str("${a}\nnew")))
+    assert ssh_update(raw, b, []) == .Ok(.Some(std.bytes.of_str(first)))
+    assert ssh_entries(raw[0..seed % raw.len()]).is_none()
+}
+
+test "ssh records reject malformed framing and enforce aggregate cap" {
+    let a = std.text.repeat("a", 64u64)
+    let b = std.text.repeat("b", 64u64)
+    let first = "${a}\nx"
+    let second = "${b}\ny"
+    for bad in ["", "${a}\n", "sigil-ssh-v2\n2:66:${first}66:${second}", "${SSH_MAGIC}1:66:${first}", "${SSH_MAGIC}2:66:${first}66:${first}", "${SSH_MAGIC}2:66:${first}066:${second}", "${SSH_MAGIC}2:66:${first}66:${second}x", "${SSH_MAGIC}2:66:${first}99999999999999999:${second}"] {
+        assert ssh_entries(bad).is_none()
+    }
+    let invalid = std.bytes.of_str(first)
+    invalid.push(255u8)
+    assert ssh_entries(invalid).is_none()
+    let overhead = "${SSH_MAGIC}2:66:${first}1048576:${b}\n".len()
+    let large = "${b}\n${std.text.repeat("x", sigil_host.KEYCHAIN_MAX_VALUE_BYTES - overhead)}"
+    let .Ok(.Some(full)) = ssh_update(first, b, large) else { assert false }
+    assert full.len() == sigil_host.KEYCHAIN_MAX_VALUE_BYTES
+    assert ssh_entries(full).is_some()
+    assert ssh_update(first, b, "${large}x") == .Err(SSH_TOO_LARGE)
+}
