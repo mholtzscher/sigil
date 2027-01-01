@@ -127,10 +127,40 @@ priv fn slot_decide(current: Option<sigil_core.launcher.Host>, desired: bool, ex
     }
 }
 
-// Combine FIFO ack receipt with final-ack decision: returns None for
-// unsolicited/superseded acks and Some(SlotDecision) for the final ack.
-priv fn slot_step_ack(mut slot: PluginSlot, mut expected_replies: u64, mode: AckMode, current: Option<sigil_core.launcher.Host>, desired: bool, plugin: PluginId, move ready: Option<sigil_core.launcher.Host>, failed: bool, policy: ReadyPolicy) -> Option<SlotDecision> {
-    if slot.receive_ack(mut expected_replies, mode) != .Final {
+priv fn Panel.store_slot(mut s: Panel, plugin: PluginId, slot: PluginSlot) {
+    if slot.is_settled() {
+        let _ = s.plugins.slots.remove(plugin)
+    } else {
+        s.plugins.slots.insert(plugin, slot)
+    }
+}
+
+priv fn set_slot_pending(mut s: Panel, plugin: PluginId, pending: u64) {
+    s.store_slot(plugin, PluginSlot { pending: pending })
+}
+
+// Send one counted FIFO registration request through Panel.plugins.slots.
+pub fn Panel.slot_send(mut s: Panel, plugin: PluginId, sink: std.sync.Sink<WorkerRequest>, move req: WorkerRequest) -> bool {
+    let slot: PluginSlot = plugin.slot(s)
+    let sent: bool = slot.send(mut s.expected_replies, sink, move req)
+    if sent {
+        s.store_slot(plugin, slot)
+    }
+    sent
+}
+
+// Consume one FIFO registration ack on Panel.plugins.slots according to `mode`.
+pub fn Panel.slot_receive_ack(mut s: Panel, plugin: PluginId, mode: AckMode) -> AckReceipt {
+    let slot: PluginSlot = plugin.slot(s)
+    let receipt: AckReceipt = slot.receive_ack(mut s.expected_replies, mode)
+    s.store_slot(plugin, slot)
+    receipt
+}
+
+// Combine FIFO ack receipt on Panel.plugins.slots with final-ack decision:
+// returns None for unsolicited/superseded acks and Some(SlotDecision) for the final ack.
+priv fn slot_step_ack(mut s: Panel, plugin: PluginId, mode: AckMode, current: Option<sigil_core.launcher.Host>, desired: bool, move ready: Option<sigil_core.launcher.Host>, failed: bool, policy: ReadyPolicy) -> Option<SlotDecision> {
+    if s.slot_receive_ack(plugin, mode) != .Final {
         return .None
     }
     .Some(slot_decide(current, desired, plugin.id(), move ready, failed, policy))
@@ -255,11 +285,12 @@ priv fn retire_optional_host(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, mov
     }
 }
 
-// Centralized fail-closed notification: drop any deferred hotkey for
-// the plugin and surface its standard Settings error message.
-priv fn slot_fail_closed(mut s: Panel, global: Option<PluginId>, id: str, label: str) {
-    if global is .Some(target) {
-        let _dropped: bool = drop_provider_global(mut s, target)
+// Centralized fail-closed notification driven by Registration: drop any
+// deferred hotkey when configured and surface the standard Settings error.
+pub fn PluginId.fail_closed(plugin: PluginId, mut s: Panel) {
+    let reg = plugin.registration()
+    if reg.drops_global_on_fail {
+        let _dropped: bool = drop_provider_global(mut s, plugin)
     }
-    set_prefs_error(mut s, id, "Could not update the $label plugin")
+    set_prefs_error(mut s, reg.id, "Could not update the ${reg.label} plugin")
 }
