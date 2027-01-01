@@ -11,30 +11,22 @@ namespace runtime
 // against the one Panel-held QuicklinkPending.
 
 priv fn quicklinks_retire_session(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
-    let old_host: Option<sigil_core.launcher.Host> = match s.plugins.quicklinks.ui {
-        .Some(ui) => .Some(ui.session.host.clone()),
+    discard_quicklink_pending(mut s.plugins.quicklinks.action)
+    s.plugins.quicklinks.root = .None
+    let old_host: Option<sigil_core.launcher.Host> = match s.plugins.quicklinks.ui.take() {
+        .Some(ui) => .Some(ui.session.host)
         .None => .None
     }
-    discard_quicklink_pending(mut s.plugins.quicklinks.action)
-    s.plugins.quicklinks.ui = .None
-    s.plugins.quicklinks.root = .None
-    match old_host {
-        .Some(h) => {
-            let (popped, refresh) = retire_on_panel(mut s, h)
-            provider_pop_focus(mut s, mut r, popped, move refresh)
-        }
-        .None => {}
-    }
+    let _ = retire_optional_host(mut s, mut r, move old_host)
 }
 
 // Fail closed: no session, no bound root, no deferred press, and
 // the desired bit reset so a later configure retries and a queued
 // ack cannot resurrect the session.
 priv fn quicklinks_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
-    let _dropped: bool = drop_provider_global(mut s, .Quicklinks)
     quicklinks_retire_session(mut s, mut r)
     s.plugins.quicklinks.desired = false
-    set_prefs_error(mut s, "quicklinks", "Could not update the Quicklinks plugin")
+    slot_fail_closed(mut s, .Some(.Quicklinks), "quicklinks", "Quicklinks")
 }
 
 // The one SetQuicklinks send path (boot and apply_config). A
@@ -53,7 +45,7 @@ priv fn quicklinks_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) n
 priv fn configure_quicklinks(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, cfg: Config) needs { ui.WindowHost } {
     let want: Option<Vec<sigil_quicklinks.LinkSpec>> = if cfg.enabled("quicklinks") { cfg.quicklinks() } else { .None }
     let disabling: bool = want.is_none()
-    if s.plugins.quicklinks.pending == 0u64 {
+    if s.plugins.quicklinks.slot.is_settled() {
         let unchanged: bool = match want {
             .Some(w) => match s.plugins.quicklinks.ui {
                 .Some(ui) => ui.session.catalog.config == w,
@@ -69,15 +61,12 @@ priv fn configure_quicklinks(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sin
         let _dropped: bool = drop_provider_global(mut s, .Quicklinks)
     }
     s.plugins.quicklinks.desired = !disabling
-    match sink.send(.SetQuicklinks { links: want }) {
-        .Ok(()) => {
-            s.expected_replies += 1u64
-            s.plugins.quicklinks.pending += 1u64
-            if disabling {
-                quicklinks_retire_session(mut s, mut r)
-            }
+    if s.plugins.quicklinks.slot.send(mut s.expected_replies, sink, .SetQuicklinks { links: want }) {
+        if disabling {
+            quicklinks_retire_session(mut s, mut r)
         }
-        .Err(_) => quicklinks_fail_closed(mut s, mut r)
+    } else {
+        quicklinks_fail_closed(mut s, mut r)
     }
 }
 
@@ -92,63 +81,57 @@ priv fn configure_quicklinks(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sin
 // (installed, settings_changed); the caller replays the hotkey
 // ticket only when installed.
 priv fn apply_quicklinks_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move session: Option<QuicklinksSession>, failed: bool) -> (bool, bool) needs { ui.WindowHost, std.sys.Clock } {
-    if s.plugins.quicklinks.pending == 0u64 {
+    if s.plugins.quicklinks.slot.receive_ack(mut s.expected_replies, .Strict) != .Final {
         return (false, false)
     }
-    reply_received(mut s)
-    s.plugins.quicklinks.pending -= 1u64
-    if s.plugins.quicklinks.pending > 0u64 {
-        return (false, false)
+    let old_host: Option<sigil_core.launcher.Host> = match s.plugins.quicklinks.ui {
+        .Some(ui) => .Some(ui.session.host.clone())
+        .None => .None
     }
-    if failed {
-        quicklinks_fail_closed(mut s, mut r)
-        enroll_refresh(mut s)
-        return (false, true)
+    let ready_host: Option<sigil_core.launcher.Host> = match session {
+        .Some(sess) => .Some(sess.host.clone())
+        .None => .None
     }
-    match move session {
-        .Some(sess) => {
-            if !s.plugins.quicklinks.desired {
-                let _dropped: bool = drop_provider_global(mut s, .Quicklinks)
-                enroll_refresh(mut s)
-                return (false, false)
-            }
-            if sigil_core.launcher.Host.plugin(sess.host) != sigil_quicklinks.ID {
-                quicklinks_fail_closed(mut s, mut r)
-                enroll_refresh(mut s)
-                return (false, true)
-            }
-            let preserve: bool = match s.plugins.quicklinks.ui {
-                .Some(ui) => ui.session.host == sess.host && ui.session.catalog.revision == sess.catalog.revision && ui.session.catalog.config == sess.catalog.config && ui.session.catalog.config_writable == sess.catalog.config_writable && ui.session.catalog.read_error == sess.catalog.read_error,
-                .None => false
-            }
-            if preserve {
-                enroll_refresh(mut s)
-                return (true, false)
-            }
-            let old_host: Option<sigil_core.launcher.Host> = match s.plugins.quicklinks.ui {
-                .Some(ui) => .Some(ui.session.host.clone()),
-                .None => .None
-            }
-            match old_host.clone() {
-                .Some(oh) => if oh != sess.host {
-                    quicklinks_retire_session(mut s, mut r)
-                }
-                .None => {}
-            }
-            s.plugins.quicklinks.root = .None
-            discard_quicklink_pending(mut s.plugins.quicklinks.action)
-            s.plugins.quicklinks.ui = .Some(prepare_quicklinks(move sess))
-            let _refreshed: bool = refresh_quicklinks(mut s)
-            enroll_refresh(mut s)
-            (true, false)
+    let out: (bool, bool) = match slot_decide(old_host, s.plugins.quicklinks.desired, sigil_quicklinks.ID, move ready_host, failed, .AllowDisable) {
+        .FailClosed => {
+            quicklinks_fail_closed(mut s, mut r)
+            (false, true)
         }
-        .None => {
+        .Disable => {
             let _dropped: bool = drop_provider_global(mut s, .Quicklinks)
-            quicklinks_retire_session(mut s, mut r)
-            enroll_refresh(mut s)
+            if session.is_none() {
+                quicklinks_retire_session(mut s, mut r)
+            }
             (false, false)
         }
+        .Keep(_) => match move session {
+            .Some(sess) => {
+                let preserve: bool = match s.plugins.quicklinks.ui {
+                    .Some(ui) => ui.session.host == sess.host && ui.session.catalog.revision == sess.catalog.revision && ui.session.catalog.config == sess.catalog.config && ui.session.catalog.config_writable == sess.catalog.config_writable && ui.session.catalog.read_error == sess.catalog.read_error,
+                    .None => false
+                }
+                if !preserve {
+                    s.plugins.quicklinks.root = .None
+                    discard_quicklink_pending(mut s.plugins.quicklinks.action)
+                    s.plugins.quicklinks.ui = .Some(prepare_quicklinks(move sess))
+                    let _refreshed: bool = refresh_quicklinks(mut s)
+                }
+                (true, false)
+            }
+            .None => (false, false)
+        }
+        .Install(_) => match move session {
+            .Some(sess) => {
+                quicklinks_retire_session(mut s, mut r)
+                s.plugins.quicklinks.ui = .Some(prepare_quicklinks(move sess))
+                let _refreshed: bool = refresh_quicklinks(mut s)
+                (true, false)
+            }
+            .None => (false, false)
+        }
     }
+    enroll_refresh(mut s)
+    out
 }
 
 // The one Panel-held pending slot, moved out briefly for each
@@ -212,7 +195,7 @@ priv fn quicklink_dispatch_stamp_ok(s: Panel, a: sigil_core.launcher.Activation)
     if a.hit.item.id.plugin != sigil_quicklinks.ID {
         return true
     }
-    if s.plugins.quicklinks.pending > 0u64 {
+    if s.plugins.quicklinks.slot.is_pending() {
         return false
     }
     let .Some((stamp_host, stamp_rev)) = qld_stamp(s) else { return false }
@@ -325,7 +308,7 @@ priv struct QuicklinksInstance {
     // outstanding SetQuicklinks count, desired enable bit, and the
     // exact (host, catalog revision) bound to the displayed root.
     pub ui: Option<QuicklinksUi> = .None
-    pub pending: u64 = 0u64
+    pub slot: PluginSlot = PluginSlot {}
     pub desired: bool = false
     pub root: Option<(sigil_core.launcher.Host, u64)> = .None
     // The one UI-owned Quicklinks pending slot (sole clipboard

@@ -15,18 +15,13 @@ namespace runtime
 // the root stamp and pop the exact host's frames.
 priv fn devtools_retire_session(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     s.plugins.devtools.root = .None
-    let old = std.mem.replace(mut s.plugins.devtools.host, .None)
-    if old is .Some(host) {
-        let (popped, refresh) = retire_on_panel(mut s, host)
-        provider_pop_focus(mut s, mut r, popped, move refresh)
-    }
+    let _ = retire_optional_host(mut s, mut r, s.plugins.devtools.host.take())
 }
 
 priv fn devtools_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     devtools_retire_session(mut s, mut r)
     s.plugins.devtools.desired = .None
-    let _dropped: bool = drop_provider_global(mut s, .Devtools)
-    set_prefs_error(mut s, "devtools", "Could not update the Dev Tools plugin")
+    slot_fail_closed(mut s, .Some(.Devtools), "devtools", "Dev Tools")
 }
 
 // The one SetDevtools send path. Desired equality is the
@@ -49,17 +44,12 @@ priv fn configure_devtools(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink:
     }
     let payload: Option<sigil_devtools.Settings> = want.clone()
     s.plugins.devtools.desired = want
-    match sink.send(.SetDevtools { settings: payload }) {
-        .Ok(()) => {
-            s.expected_replies += 1u64
-            s.plugins.devtools.pending += 1u64
-            if s.plugins.devtools.host.is_some() {
-                devtools_retire_session(mut s, mut r)
-            }
+    if s.plugins.devtools.slot.send(mut s.expected_replies, sink, .SetDevtools { settings: payload }) {
+        if s.plugins.devtools.host.is_some() {
+            devtools_retire_session(mut s, mut r)
         }
-        .Err(_) => {
-            devtools_fail_closed(mut s, mut r)
-        }
+    } else {
+        devtools_fail_closed(mut s, mut r)
     }
 }
 
@@ -70,37 +60,28 @@ priv fn configure_devtools(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink:
 // retires the old host's frames first. Returns (installed,
 // settings_changed) for the caller's changed flags.
 priv fn apply_devtools_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move ready: Option<sigil_core.launcher.Host>, failed: bool) -> (bool, bool) needs { ui.WindowHost } {
-    if s.plugins.devtools.pending == 0u64 {
+    if s.plugins.devtools.slot.receive_ack(mut s.expected_replies, .Strict) != .Final {
         return (false, false)
     }
-    reply_received(mut s)
-    s.plugins.devtools.pending -= 1u64
-    if s.plugins.devtools.pending > 0u64 {
-        return (false, false)
-    }
-    if !failed && s.plugins.devtools.desired.is_none() {
-        devtools_retire_session(mut s, mut r)
-        let _dropped: bool = drop_provider_global(mut s, .Devtools)
-        enroll_refresh(mut s)
-        return (false, false)
-    }
-    if !failed && s.plugins.devtools.desired.is_some() {
-        if ready is .Some(host) {
-            if sigil_core.launcher.Host.plugin(host) == sigil_devtools.ID {
-                if s.plugins.devtools.host == .Some(host.clone()) {
-                    enroll_refresh(mut s)
-                    return (true, false)
-                }
-                devtools_retire_session(mut s, mut r)
-                s.plugins.devtools.host = .Some(host)
-                enroll_refresh(mut s)
-                return (true, false)
-            }
+    let out: (bool, bool) = match slot_decide(s.plugins.devtools.host, s.plugins.devtools.desired.is_some(), sigil_devtools.ID, move ready, failed, .RequireReady) {
+        .Disable => {
+            devtools_retire_session(mut s, mut r)
+            let _dropped: bool = drop_provider_global(mut s, .Devtools)
+            (false, false)
+        }
+        .Keep(_) => (true, false)
+        .Install(host) => {
+            devtools_retire_session(mut s, mut r)
+            s.plugins.devtools.host = .Some(host)
+            (true, false)
+        }
+        .FailClosed => {
+            devtools_fail_closed(mut s, mut r)
+            (false, true)
         }
     }
-    devtools_fail_closed(mut s, mut r)
     enroll_refresh(mut s)
-    (false, true)
+    out
 }
 
 // Bind the accepted root reply's exact devtools host stamp
@@ -110,11 +91,10 @@ priv fn apply_devtools_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move 
 // with a missing or conflicting stamp clears the prior
 // binding, and a rejected reply leaves it untouched.
 priv fn devtools_bind_root(mut s: Panel, move stamp: Option<sigil_core.launcher.Host>, generation: u64) {
-    if generation != s.launcher.generation() || !s.launcher.visible() || !s.frames.is_empty() {
+    if !root_reply_accepted(s, generation) {
         return
     }
-    let bound: bool = s.plugins.devtools.pending == 0u64 && stamp == s.plugins.devtools.host
-    s.plugins.devtools.root = if bound { stamp } else { .None }
+    s.plugins.devtools.root = s.plugins.devtools.slot.bind_root(s.plugins.devtools.host, move stamp)
 }
 
 // Authorization for one DevTools activation, checked once
@@ -141,7 +121,7 @@ priv fn devtools_root_ok(s: Panel, a: sigil_core.launcher.Activation) -> bool {
     if !s.launcher.visible() || !s.frames.is_empty() || a.frame != 0u64 {
         return false
     }
-    if s.plugins.devtools.pending != 0u64 {
+    if s.plugins.devtools.slot.is_pending() {
         return false
     }
     if s.plugins.devtools.host.is_none() || s.plugins.devtools.host != s.plugins.devtools.root {
@@ -176,7 +156,7 @@ priv fn devtools_root_ok(s: Panel, a: sigil_core.launcher.Activation) -> bool {
 }
 
 priv fn devtools_view_ok(s: Panel, a: sigil_core.launcher.Activation, origin: sigil_core.launcher.Host) -> bool {
-    if s.plugins.devtools.pending != 0u64 {
+    if s.plugins.devtools.slot.is_pending() {
         return false
     }
     let .Some(installed) = s.plugins.devtools.host else { return false }
@@ -253,11 +233,11 @@ priv struct DevtoolsInstance {
     // its equality skip; None when the section is broken/missing.
     // The UI submit path reads only this field, never the disk.
     pub message_key_path: Option<str> = .None
-    // DevTools: installed exact host, outstanding SetDevtools
-    // count, desired settings (None = disabled), and the root
+    // DevTools: installed exact host, FIFO registration slot,
+    // desired settings (None = disabled), and the root
     // host stamp bound by the last accepted Results reply.
     pub host: Option<sigil_core.launcher.Host> = .None
-    pub pending: u64 = 0u64
+    pub slot: PluginSlot = PluginSlot {}
     pub desired: Option<sigil_devtools.Settings> = .None
     pub root: Option<sigil_core.launcher.Host> = .None
 }

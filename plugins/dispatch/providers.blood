@@ -3,11 +3,11 @@ namespace runtime
 // The serial worker acknowledges provider registrations in FIFO order.
 // Only the last outstanding receipt installs the current session.
 
-priv fn provider_pending_count(s: Panel, provider: ProviderId) -> u64 {
+priv fn provider_is_pending(s: Panel, provider: ProviderId) -> bool {
     match provider {
-        .Github => s.plugins.github.pending
-        .Aws => s.plugins.aws.pending
-        .Gif => s.plugins.gif.pending
+        .Github => s.plugins.github.slot.is_pending()
+        .Aws => s.plugins.aws.slot.is_pending()
+        .Gif => s.plugins.gif.slot.is_pending()
     }
 }
 
@@ -75,13 +75,6 @@ priv fn apply_provider_ready(mut s: Panel, provider: ProviderId, move ready: Opt
     (popped, refresh)
 }
 
-priv fn provider_pop_focus(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, popped: bool, move refresh: Option<sigil_core.launcher.SearchRequest>) needs { ui.WindowHost } {
-    if popped {
-        if s.pending.is_none() { s.pending = move refresh }
-        let _foc: bool = r.send(mut s, .Launcher, .Poll, focus_only)
-    }
-}
-
 // Retire the live session exactly once: drop any queued hotkey
 // ticket for that provider only, cancel an active AWS job, pop
 // its frame (root refresh preserved), and refocus when the pop
@@ -134,25 +127,24 @@ priv fn fail_provider_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, pro
 // session immediately, so no stale row can open while its ack is
 // in flight.
 priv fn send_provider(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, provider: ProviderId, enabled: bool, restart: bool) needs { ui.WindowHost } {
-    match sink.send(.SetProvider { provider: provider, enabled: enabled, restart: restart }) {
-        .Ok(()) => {
-            s.expected_replies += 1u64
-            match provider {
-                .Github => s.plugins.github.pending += 1u64
-                .Aws => s.plugins.aws.pending += 1u64
-                .Gif => s.plugins.gif.pending += 1u64
-            }
-            if !enabled || restart {
-                retire_provider_session(mut s, mut r, provider)
-            }
+    let req: WorkerRequest = .SetProvider { provider: provider, enabled: enabled, restart: restart }
+    let sent: bool = match provider {
+        .Github => s.plugins.github.slot.send(mut s.expected_replies, sink, move req)
+        .Aws => s.plugins.aws.slot.send(mut s.expected_replies, sink, move req)
+        .Gif => s.plugins.gif.slot.send(mut s.expected_replies, sink, move req)
+    }
+    if sent {
+        if !enabled || restart {
+            retire_provider_session(mut s, mut r, provider)
         }
-        .Err(_) => fail_provider_closed(mut s, mut r, provider)
+    } else {
+        fail_provider_closed(mut s, mut r, provider)
     }
 }
 
 priv fn request_provider(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, provider: ProviderId, enabled: bool) needs { ui.WindowHost } {
     let installed: bool = provider_session_installed(s, global_target(provider))
-    if provider_pending_count(s, provider) == 0u64 && enabled == installed {
+    if !provider_is_pending(s, provider) && enabled == installed {
         return
     }
     send_provider(mut s, mut r, sink, provider, enabled, false)
@@ -167,25 +159,12 @@ priv fn request_provider(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: s
 // (counted) before the hotkey replay. Returns whether Settings
 // changed.
 priv fn apply_provider_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, provider: ProviderId, move ready: Option<sigil_core.launcher.Host>, failed: bool) -> bool needs { ui.WindowHost } {
-    reply_received(mut s)
-    match provider {
-        .Github => {
-            if s.plugins.github.pending > 0u64 {
-                s.plugins.github.pending -= 1u64
-            }
-        }
-        .Aws => {
-            if s.plugins.aws.pending > 0u64 {
-                s.plugins.aws.pending -= 1u64
-            }
-        }
-        .Gif => {
-            if s.plugins.gif.pending > 0u64 {
-                s.plugins.gif.pending -= 1u64
-            }
-        }
+    let receipt: AckReceipt = match provider {
+        .Github => s.plugins.github.slot.receive_ack(mut s.expected_replies, .Counted)
+        .Aws => s.plugins.aws.slot.receive_ack(mut s.expected_replies, .Counted)
+        .Gif => s.plugins.gif.slot.receive_ack(mut s.expected_replies, .Counted)
     }
-    if provider_pending_count(s, provider) > 0u64 {
+    if receipt != .Final {
         return false
     }
     if failed {

@@ -11,10 +11,7 @@ priv const PROCESS_RECHECK_NS: u64 = sigil_processes.FEEDBACK_DELAY_MS * 1000000
 // A replacement keeps the deferred hotkey ticket for the new host.
 priv fn process_clear_host(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     s.plugins.processes.rechecks.clear()
-    if s.plugins.processes.host.take() is .Some(h) {
-        let (popped, refresh) = retire_on_panel(mut s, h)
-        provider_pop_focus(mut s, mut r, popped, move refresh)
-    }
+    let _ = retire_optional_host(mut s, mut r, s.plugins.processes.host.take())
 }
 
 priv fn process_retire(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
@@ -25,9 +22,9 @@ priv fn process_retire(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { u
 // Fail closed: no host, no frames, no rechecks, desired reset so a
 // later configure retries and a queued ack cannot resurrect it.
 priv fn process_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
-    process_retire(mut s, mut r)
+    process_clear_host(mut s, mut r)
     s.plugins.processes.desired = false
-    set_prefs_error(mut s, "processes", "Could not update the Processes plugin")
+    slot_fail_closed(mut s, .Some(.Processes), "processes", "Processes")
 }
 
 // The one SetProcesses send path (boot and apply_config). Skips
@@ -36,55 +33,42 @@ priv fn process_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) need
 priv fn configure_processes(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, cfg: Config) needs { ui.WindowHost } {
     let enabled: bool = cfg.enabled("processes")
     let installed: bool = s.plugins.processes.host.is_some()
-    if s.plugins.processes.desired == enabled && (s.plugins.processes.pending > 0u64 || installed == enabled) {
+    if s.plugins.processes.desired == enabled && (s.plugins.processes.slot.is_pending() || installed == enabled) {
         return
     }
     s.plugins.processes.desired = enabled
     if !enabled {
         process_retire(mut s, mut r)
     }
-    match sink.send(.SetProcesses { enabled: enabled }) {
-        .Ok(()) => {
-            s.expected_replies += 1u64
-            s.plugins.processes.pending += 1u64
-        }
-        .Err(_) => process_fail_closed(mut s, mut r)
+    if !s.plugins.processes.slot.send(mut s.expected_replies, sink, .SetProcesses { enabled: enabled }) {
+        process_fail_closed(mut s, mut r)
     }
 }
 
 // Ignore superseded replies. The final reply tells the caller whether to replay
 // a deferred hotkey (installed) or refresh Settings after a failure.
 priv fn apply_processes_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move ready: Option<sigil_core.launcher.Host>, failed: bool) -> (bool, bool) needs { ui.WindowHost } {
-    reply_received(mut s)
-    if s.plugins.processes.pending > 0u64 {
-        s.plugins.processes.pending -= 1u64
-    }
-    if s.plugins.processes.pending > 0u64 {
+    if s.plugins.processes.slot.receive_ack(mut s.expected_replies, .Counted) != .Final {
         return (false, false)
     }
-    let installed = match move ready {
-        _ if failed => {
+    let out: (bool, bool) = match slot_decide(s.plugins.processes.host, s.plugins.processes.desired, sigil_processes.ID, move ready, failed, .AllowDisable) {
+        .FailClosed => {
             process_fail_closed(mut s, mut r)
-            false
+            (false, true)
         }
-        .None => {
+        .Disable => {
             process_retire(mut s, mut r)
-            false
+            (false, false)
         }
-        .Some(_) if !s.plugins.processes.desired => {
-            let _dropped: bool = drop_provider_global(mut s, .Processes)
-            false
-        }
-        .Some(h) => {
-            if s.plugins.processes.host is .Some(old) && old != h {
-                process_clear_host(mut s, mut r)
-            }
+        .Keep(_) => (true, false)
+        .Install(h) => {
+            process_clear_host(mut s, mut r)
             s.plugins.processes.host = .Some(h)
-            true
+            (true, false)
         }
     }
     enroll_refresh(mut s)
-    (installed, failed)
+    out
 }
 
 priv fn process_schedule_recheck(mut s: Panel, host: sigil_core.launcher.Host, c: sigil_processes.Confirm, due_ns: u64) {
@@ -190,7 +174,7 @@ priv struct ProcessInstance {
     // installs it), its outstanding SetProcesses count, the desired
     // enable bit, and pending sent signals keyed by recheck id.
     pub host: Option<sigil_core.launcher.Host> = .None
-    pub pending: u64 = 0u64
+    pub slot: PluginSlot = PluginSlot {}
     pub desired: bool = false
     pub next_recheck_id: u64 = 1u64
     pub rechecks: Vec<ProcessRecheck> = []

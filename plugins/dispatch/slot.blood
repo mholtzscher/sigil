@@ -1,0 +1,164 @@
+namespace runtime
+
+// Unified FIFO registration slot and host-retirement helpers shared across
+// built-in plugins. Tracks outstanding Set* worker toggles in FIFO order so
+// superseded acks never install stale hosts or resurrect disabled plugins,
+// and centralizes ready-host decisions, root stamp binding, host retirement,
+// and fail-closed reporting.
+
+@derive(Copy, Eq)
+pub enum AckMode {
+    // Reject unsolicited acks when pending == 0 without accounting expected_replies.
+    Strict
+    // Always account expected_replies and saturate pending at 0.
+    Counted
+}
+
+@derive(Copy, Eq)
+pub enum ReadyPolicy {
+    // A missing ready host while desired fails closed.
+    RequireReady
+    // A missing ready host while desired cleanly disables the slot.
+    AllowDisable
+}
+
+@derive(Copy, Eq)
+pub enum AckReceipt {
+    // Strict slot received an ack with pending == 0: ignored before
+    // accounting expected_replies.
+    Unsolicited
+    // Intermediate FIFO ack while newer sends are still in flight:
+    // expected_replies was accounted, caller must not install or retire.
+    Superseded
+    // Final authoritative FIFO ack (pending reached 0).
+    Final
+}
+
+@derive(Eq)
+pub enum SlotDecision {
+    // Failed ack, wrong plugin ID, or missing ready host when required.
+    FailClosed
+    // Clean disable (desired false, or ready None when permitted).
+    Disable
+    // Exact same Host is already installed: preserve session untouched.
+    Keep(sigil_core.launcher.Host)
+    // Install a new Host (retiring any different installed Host).
+    Install(sigil_core.launcher.Host)
+}
+
+@derive(Copy, Eq)
+pub struct PluginSlot {
+    pub pending: u64 = 0u64
+}
+
+pub fn PluginSlot.is_pending(slot: PluginSlot) -> bool {
+    slot.pending > 0u64
+}
+
+pub fn PluginSlot.is_settled(slot: PluginSlot) -> bool {
+    slot.pending == 0u64
+}
+
+// Send one counted FIFO registration request: increments both
+// expected_replies and slot.pending only when the sink accepts it.
+pub fn PluginSlot.send(mut slot: PluginSlot, mut expected_replies: u64, sink: std.sync.Sink<WorkerRequest>, move req: WorkerRequest) -> bool {
+    match sink.send(move req) {
+        .Ok(()) => {
+            expected_replies += 1u64
+            slot.pending += 1u64
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+// Consume one FIFO registration ack according to `mode`.
+pub fn PluginSlot.receive_ack(mut slot: PluginSlot, mut expected_replies: u64, mode: AckMode) -> AckReceipt {
+    if mode == .Strict && slot.pending == 0u64 {
+        return .Unsolicited
+    }
+    if expected_replies > 0u64 {
+        expected_replies -= 1u64
+    }
+    if slot.pending > 0u64 {
+        slot.pending -= 1u64
+    }
+    if slot.pending > 0u64 {
+        .Superseded
+    } else {
+        .Final
+    }
+}
+
+// Bind one accepted root-search host stamp only while settled and
+// matching the exact installed host.
+pub fn PluginSlot.bind_root(slot: PluginSlot, installed: Option<sigil_core.launcher.Host>, move stamp: Option<sigil_core.launcher.Host>) -> Option<sigil_core.launcher.Host> {
+    if slot.is_settled() && stamp.is_some() && stamp == installed {
+        stamp
+    } else {
+        .None
+    }
+}
+
+// Pure final-ack decision shared across plugins: resolves failed,
+// disabled, wrong-plugin, unchanged-host, and replacement cases.
+priv fn slot_decide(current: Option<sigil_core.launcher.Host>, desired: bool, expected_plugin: str, move ready: Option<sigil_core.launcher.Host>, failed: bool, policy: ReadyPolicy) -> SlotDecision {
+    if failed {
+        return .FailClosed
+    }
+    if !desired {
+        return .Disable
+    }
+    match move ready {
+        .None => match policy {
+            .RequireReady => .FailClosed
+            .AllowDisable => .Disable
+        }
+        .Some(host) => {
+            if !expected_plugin.is_empty() && sigil_core.launcher.Host.plugin(host) != expected_plugin {
+                return .FailClosed
+            }
+            if current == .Some(host.clone()) {
+                .Keep(host)
+            } else {
+                .Install(host)
+            }
+        }
+    }
+}
+
+priv fn root_reply_accepted(s: Panel, generation: u64) -> bool {
+    generation == s.launcher.generation() && s.launcher.visible() && s.frames.is_empty()
+}
+
+priv fn provider_pop_focus(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, popped: bool, move refresh: Option<sigil_core.launcher.SearchRequest>) needs { ui.WindowHost } {
+    if popped {
+        if s.pending.is_none() { s.pending = move refresh }
+        let _foc: bool = r.send(mut s, .Launcher, .Poll, focus_only)
+    }
+}
+
+// Retire one exact host from the panel: drop its timers, cancel any
+// pending activation from that host or a descendant frame, pop its
+// frame stack, preserve any root refresh, and refocus when popped.
+priv fn retire_host_on_panel(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, host: sigil_core.launcher.Host) -> bool needs { ui.WindowHost } {
+    let (popped, refresh) = retire_on_panel(mut s, host)
+    provider_pop_focus(mut s, mut r, popped, move refresh)
+    popped
+}
+
+priv fn retire_optional_host(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move host: Option<sigil_core.launcher.Host>) -> bool needs { ui.WindowHost } {
+    match move host {
+        .Some(h) => retire_host_on_panel(mut s, mut r, h)
+        .None => false
+    }
+}
+
+// Centralized fail-closed notification: drop any deferred hotkey for
+// the plugin and surface its standard Settings error message.
+priv fn slot_fail_closed(mut s: Panel, global: Option<GlobalTarget>, id: str, label: str) {
+    if global is .Some(target) {
+        let _dropped: bool = drop_provider_global(mut s, target)
+    }
+    set_prefs_error(mut s, id, "Could not update the $label plugin")
+}

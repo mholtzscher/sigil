@@ -22,6 +22,24 @@ Built-in plugins use compile-time metadata and explicit typed dispatch. Registra
    - For new screens, register synthetic scenes in `app/fixtures/` and keep plugin-specific setup in the adapter (see [ui-screenshots.md](ui-screenshots.md)).
    - Run `mise run sigil:ci`.
 
+## Plugin lifecycle and host retirement (`PluginSlot`)
+
+Do not hand-roll raw `pending: u64` counters, ad-hoc FIFO ack guards, or manual `retire_on_panel` + focus boilerplate in new plugins. Use the shared lifecycle primitives in `plugins/dispatch/slot.blood`:
+
+- **FIFO registration slot**: Store `pub slot: PluginSlot = PluginSlot {}` on the plugin's `*Instance` struct.
+  - Send registration toggles through `slot.send(mut s.expected_replies, sink, req)` so `slot.pending` and `Panel.expected_replies` advance together only on a successful send.
+  - Consume worker acks through `slot.receive_ack(mut s.expected_replies, mode)` with `AckMode.Strict` (ignore unsolicited acks when `pending == 0` before touching `expected_replies`) or `AckMode.Counted` (always account `expected_replies` and saturate `pending` at 0). Only `.Final` may install, disable, or fail closed; `.Superseded` acks must return without mutating session state.
+  - Resolve final acks with `slot_decide(current_host, desired, expected_plugin_id, ready, failed, policy)` (`ReadyPolicy.RequireReady` vs `ReadyPolicy.AllowDisable`) to handle fail-closed, disable, wrong-plugin, unchanged-host (`.Keep`), and host-replacement (`.Install`) uniformly.
+  - Bind root-search host stamps with `root_reply_accepted(s, generation)` + `slot.bind_root(installed, stamp)`.
+- **Centralized host retirement**: Always retire hosts through `retire_host_on_panel` / `retire_optional_host` (or `retire_on_panel` + `provider_pop_focus` when a pure panel helper returns `(popped, refresh)`). `retire_on_panel` automatically calls `s.timers.retire(host)`, cancels pending activations from the retired host or its descendant frames, pops its frame stack, and preserves any root refresh. (Plugins with no view frames, such as Calendar, must still call `s.timers.retire(host)` directly on disarm or replacement.)
+- **Fail-closed reporting**: Use `slot_fail_closed(mut s, global_target, id, label)` to drop any deferred global hotkey ticket and record the standard Settings error message.
+
 ## Timed plugins
 
-Timed plugins declare their own `Copy + Eq` timer enum (wrapped by one variant in `TimerKey` in `plugins/dispatch/timer.blood`) and arm/cancel deadlines on `Panel.timers` (`TimerQueue`) keyed by `(TimerOwner, TimerKey)` on the host monotonic clock. `TimerQueue.take_due_one` / `take_due_for` remove fired entries on pop so no stale deadline can stall other plugins; `TimerQueue.retire(host)` (called automatically by `retire_on_panel` and on Calendar disarm/replacement) drops every timer for a retired `Host`. `timing.blood` declares one `plugin-wake` shell alarm at `Panel.timers.next_deadline()` with zero per-frame allocations.
+Timed plugins must route all monotonic deadlines through `Panel.timers` (`TimerQueue` in `plugins/dispatch/timer.blood`):
+
+- Declare a plugin-owned `Copy + Eq` timer enum and wrap it in one variant of `TimerKey` in `plugins/dispatch/timer.blood`.
+- Arm, update, and cancel deadlines with `Panel.timers.arm` / `sync` / `cancel` keyed by `(TimerOwner.Plugin(host), TimerKey)` (or `TimerOwner.Shell` only for shell-wide timers). Do **not** add raw `*_deadline_ns` / `*_next_ns` fields on `Panel` or plugin instances, and do **not** add per-plugin `sh.at(...)` alarms in `timing.blood`.
+- Fire due timers via `TimerQueue.take_due_one` / `take_due_for`, which remove fired entries on pop so no stale deadline can stall other plugins or pin the shared wake alarm.
+- `TimerQueue.retire(host)` (called automatically by `retire_on_panel` and on Calendar disarm/replacement) drops every timer for a retired `Host`.
+- `timing.blood` declares a single `plugin-wake` shell alarm at `Panel.timers.next_deadline()` with zero per-frame allocations.

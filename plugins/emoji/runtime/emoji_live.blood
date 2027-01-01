@@ -6,26 +6,18 @@ namespace runtime
 // Panel holds the installed session from the last ack.
 
 priv fn emoji_retire_session(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
-    let old_host: Option<sigil_core.launcher.Host> = match s.plugins.emoji.session {
-        .Some(sess) => .Some(sess.host.clone()),
+    let old_host: Option<sigil_core.launcher.Host> = match s.plugins.emoji.session.take() {
+        .Some(sess) => .Some(sess.host)
         .None => .None
     }
-    s.plugins.emoji.session = .None
-    match old_host {
-        .Some(h) => {
-            let (popped, refresh) = retire_on_panel(mut s, h)
-            provider_pop_focus(mut s, mut r, popped, move refresh)
-        }
-        .None => {}
-    }
+    let _ = retire_optional_host(mut s, mut r, move old_host)
 }
 
 // Fail closed and reset the desired tone, so a later configure retries.
 priv fn emoji_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
-    let _dropped: bool = drop_provider_global(mut s, .Emoji)
     emoji_retire_session(mut s, mut r)
     s.plugins.emoji.tone = .None
-    set_prefs_error(mut s, "emoji", "Could not update the Emoji plugin")
+    slot_fail_closed(mut s, .Some(.Emoji), "emoji", "Emoji")
 }
 
 // The one SetEmoji send path. Skips when the same tone is already
@@ -33,7 +25,7 @@ priv fn emoji_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs 
 // success and retires any installed session at send time.
 priv fn emoji_configure(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, tone: Option<sigil_emoji.SkinTone>, assets: str) needs { ui.WindowHost } {
     let installed: bool = s.plugins.emoji.session.is_some()
-    if s.plugins.emoji.tone == tone && (s.plugins.emoji.pending > 0u64 || installed == tone.is_some()) {
+    if s.plugins.emoji.tone == tone && (s.plugins.emoji.slot.is_pending() || installed == tone.is_some()) {
         return
     }
     // A non-skipped send is an effective disable or tone change
@@ -43,15 +35,12 @@ priv fn emoji_configure(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: st
     // does a later install ack.
     let _dropped: bool = drop_provider_global(mut s, .Emoji)
     s.plugins.emoji.tone = tone
-    match sink.send(.SetEmoji { tone: tone, assets: assets.clone() }) {
-        .Ok(()) => {
-            s.expected_replies += 1u64
-            s.plugins.emoji.pending += 1u64
-            if installed {
-                emoji_retire_session(mut s, mut r)
-            }
+    if s.plugins.emoji.slot.send(mut s.expected_replies, sink, .SetEmoji { tone: tone, assets: assets.clone() }) {
+        if installed {
+            emoji_retire_session(mut s, mut r)
         }
-        .Err(_) => emoji_fail_closed(mut s, mut r)
+    } else {
+        emoji_fail_closed(mut s, mut r)
     }
 }
 
@@ -61,43 +50,39 @@ priv fn emoji_configure(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: st
 // queued ack must not resurrect the session. Returns (installed,
 // settings_changed).
 priv fn apply_emoji_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move session: Option<EmojiSession>, failed: bool) -> (bool, bool) needs { ui.WindowHost } {
-    reply_received(mut s)
-    if s.plugins.emoji.pending > 0u64 {
-        s.plugins.emoji.pending -= 1u64
-    }
-    if s.plugins.emoji.pending > 0u64 {
+    if s.plugins.emoji.slot.receive_ack(mut s.expected_replies, .Counted) != .Final {
         return (false, false)
     }
-    if failed {
-        emoji_fail_closed(mut s, mut r)
-        enroll_refresh(mut s)
-        return (false, true)
+    let current_host: Option<sigil_core.launcher.Host> = match s.plugins.emoji.session {
+        .Some(old) => .Some(old.host.clone())
+        .None => .None
     }
-    match move session {
-        .Some(sess) => {
-            if s.plugins.emoji.tone.is_none() {
-                let _dropped: bool = drop_provider_global(mut s, .Emoji)
-                enroll_refresh(mut s)
-                return (false, false)
-            }
-            let same_host: bool = match s.plugins.emoji.session {
-                .Some(old) => old.host == sess.host,
-                .None => false
-            }
-            if s.plugins.emoji.session.is_some() && !same_host {
-                emoji_retire_session(mut s, mut r)
-            }
-            s.plugins.emoji.session = .Some(move sess)
-            enroll_refresh(mut s)
-            (true, false)
+    let ready_host: Option<sigil_core.launcher.Host> = match session {
+        .Some(sess) => .Some(sess.host.clone())
+        .None => .None
+    }
+    let out: (bool, bool) = match slot_decide(current_host, s.plugins.emoji.tone.is_some(), sigil_emoji.ID, move ready_host, failed, .AllowDisable) {
+        .FailClosed => {
+            emoji_fail_closed(mut s, mut r)
+            (false, true)
         }
-        .None => {
+        .Disable => {
             let _dropped: bool = drop_provider_global(mut s, .Emoji)
             emoji_retire_session(mut s, mut r)
-            enroll_refresh(mut s)
             (false, false)
         }
+        .Keep(_) => {
+            s.plugins.emoji.session = move session
+            (true, false)
+        }
+        .Install(_) => {
+            emoji_retire_session(mut s, mut r)
+            s.plugins.emoji.session = move session
+            (true, false)
+        }
     }
+    enroll_refresh(mut s)
+    out
 }
 
 // Desired-config step for Emoji, from apply_config after AWS:
@@ -112,8 +97,8 @@ priv fn configure_emoji(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: st
 }
 
 priv struct EmojiInstance {
-    // Emoji: installed session, outstanding SetEmoji count, desired tone (None = disabled).
+    // Emoji: installed session, FIFO registration slot, desired tone (None = disabled).
     pub session: Option<EmojiSession> = .None
-    pub pending: u64 = 0u64
+    pub slot: PluginSlot = PluginSlot {}
     pub tone: Option<sigil_emoji.SkinTone> = .None
 }

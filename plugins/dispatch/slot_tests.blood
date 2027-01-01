@@ -1,0 +1,238 @@
+namespace runtime
+
+priv fn slot_test_hosts() -> (sigil_core.launcher.Host, sigil_core.launcher.Host, sigil_core.launcher.Host) {
+    let reg = sigil_core.launcher.Registry.new()
+    let .Ok(.Some(a)) = reg.begin_start(sigil_devtools.manifest(sigil_devtools.Settings.default()), true) else {
+        assert false
+        return (sched_host(), sched_host(), sched_host())
+    }
+    let _ = reg.ready(a)
+    let .Ok(.Some(b)) = reg.replace(sigil_devtools.manifest(sigil_devtools.Settings.default()), true) else {
+        assert false
+        return (sched_host(), sched_host(), sched_host())
+    }
+    let _ = reg.ready(b)
+    let .Ok(.Some(other)) = reg.begin_start(sigil_processes.manifest(), true) else {
+        assert false
+        return (sched_host(), sched_host(), sched_host())
+    }
+    let _ = reg.ready(other)
+    (a, b, other)
+}
+
+test "plugin slot FIFO send, strict vs counted acks, and closed sink" {
+    let ch: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink = ch.sink()
+    let closed_ch: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let dead_sink = closed_ch.sink()
+    std.sync.Channel.release(move closed_ch)
+
+    let slot: PluginSlot = PluginSlot {}
+    let expected: u64 = 0u64
+    assert slot.is_settled()
+    assert !slot.is_pending()
+
+    // Closed sink fails without moving either count.
+    assert !slot.send(mut expected, dead_sink, .SetProcesses { enabled: true })
+    assert slot.pending == 0u64
+    assert expected == 0u64
+
+    // Strict mode ignores unsolicited acks without touching expected_replies.
+    let extra_expected: u64 = 3u64
+    assert slot.receive_ack(mut extra_expected, .Strict) == .Unsolicited
+    assert extra_expected == 3u64
+    assert slot.pending == 0u64
+
+    // Counted mode still accounts expected_replies and saturates pending at 0.
+    assert slot.receive_ack(mut extra_expected, .Counted) == .Final
+    assert extra_expected == 2u64
+    assert slot.pending == 0u64
+
+    // Two queued sends: first ack is Superseded, second ack is Final.
+    assert slot.send(mut expected, sink, .SetProcesses { enabled: true })
+    assert slot.send(mut expected, sink, .SetProcesses { enabled: false })
+    assert slot.pending == 2u64
+    assert expected == 2u64
+    assert slot.is_pending()
+
+    assert slot.receive_ack(mut expected, .Strict) == .Superseded
+    assert slot.pending == 1u64
+    assert expected == 1u64
+    assert slot.is_pending()
+
+    assert slot.receive_ack(mut expected, .Strict) == .Final
+    assert slot.pending == 0u64
+    assert expected == 0u64
+    assert slot.is_settled()
+
+    std.sync.Sink.release(move dead_sink)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move ch)
+}
+
+test "slot_decide covers fail-closed, disable, wrong-plugin, keep, and replace" {
+    let (host_a, host_b, foreign) = slot_test_hosts()
+
+    assert slot_decide(.Some(host_a.clone()), true, sigil_devtools.ID, .Some(host_a.clone()), true, .RequireReady) == .FailClosed
+    assert slot_decide(.None, false, sigil_devtools.ID, .None, true, .AllowDisable) == .FailClosed
+    assert slot_decide(.Some(host_a.clone()), false, sigil_devtools.ID, .Some(host_b.clone()), false, .RequireReady) == .Disable
+    assert slot_decide(.None, true, sigil_devtools.ID, .None, false, .RequireReady) == .FailClosed
+    assert slot_decide(.None, true, sigil_devtools.ID, .None, false, .AllowDisable) == .Disable
+    assert slot_decide(.None, true, sigil_devtools.ID, .Some(foreign.clone()), false, .AllowDisable) == .FailClosed
+    assert slot_decide(.Some(host_a.clone()), true, sigil_devtools.ID, .Some(host_a.clone()), false, .RequireReady) == .Keep(host_a.clone())
+    assert slot_decide(.Some(host_a.clone()), true, sigil_devtools.ID, .Some(host_b.clone()), false, .RequireReady) == .Install(host_b.clone())
+    assert slot_decide(.None, true, sigil_devtools.ID, .Some(host_a.clone()), false, .AllowDisable) == .Install(host_a.clone())
+}
+
+test "plugin slot bind_root and retire_host_on_panel drop timers and frames" {
+    let (host_a, host_b, foreign) = slot_test_hosts()
+    let settled: PluginSlot = PluginSlot {}
+    let busy: PluginSlot = PluginSlot { pending: 1u64 }
+
+    assert settled.bind_root(.Some(host_a.clone()), .Some(host_a.clone())) == .Some(host_a.clone())
+    assert settled.bind_root(.Some(host_a.clone()), .Some(host_b.clone())).is_none()
+    assert settled.bind_root(.None, .Some(host_a.clone())).is_none()
+    assert settled.bind_root(.None, .None).is_none()
+    assert busy.bind_root(.Some(host_a.clone()), .Some(host_a.clone())).is_none()
+
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        show_panel(mut panel)
+        assert panel.push_view(host_a, "Dev", "Search", "", .List { sections: [] }, false)
+        panel.timers.arm(.Plugin(host_a.clone()), .Github(.Refresh), 100u64)
+        panel.timers.arm(.Plugin(foreign.clone()), .Processes(1u64), 200u64)
+
+        assert !retire_optional_host(mut panel, mut r, .None)
+        assert panel.depth() == 1u64
+
+        assert retire_host_on_panel(mut panel, mut r, host_a)
+        assert panel.depth() == 0u64
+        assert panel.timers.deadline_for(.Plugin(host_a.clone()), .Github(.Refresh)).is_none()
+        assert panel.timers.deadline_for(.Plugin(foreign.clone()), .Processes(1u64)) == .Some(200u64)
+        assert panel.pending.is_some()
+    }
+}
+
+test "generated slot_decide inputs satisfy fail-closed, disable, plugin-id, and host-identity invariants" (seed: u64) {
+    let (host_a, host_b, foreign) = slot_test_hosts()
+    let current: Option<sigil_core.launcher.Host> = match seed % 3u64 {
+        0u64 => .None
+        1u64 => .Some(host_a.clone())
+        _ => .Some(host_b.clone())
+    }
+    let ready: Option<sigil_core.launcher.Host> = match (seed / 3u64) % 4u64 {
+        0u64 => .None
+        1u64 => .Some(host_a.clone())
+        2u64 => .Some(host_b.clone())
+        _ => .Some(foreign.clone())
+    }
+    let desired: bool = ((seed / 12u64) % 2u64) == 1u64
+    let failed: bool = ((seed / 24u64) % 2u64) == 1u64
+    let policy: ReadyPolicy = if ((seed / 48u64) % 2u64) == 1u64 { .RequireReady } else { .AllowDisable }
+
+    let decision = slot_decide(current, desired, sigil_devtools.ID, ready.clone(), failed, policy)
+    if failed {
+        assert decision == .FailClosed
+    } else if !desired {
+        assert decision == .Disable
+    } else {
+        match ready {
+            .None => match policy {
+                .RequireReady => assert decision == .FailClosed
+                .AllowDisable => assert decision == .Disable
+            }
+            .Some(h) => {
+                if sigil_core.launcher.Host.plugin(h) != sigil_devtools.ID {
+                    assert decision == .FailClosed
+                } else if current == .Some(h.clone()) {
+                    assert decision == .Keep(h)
+                } else {
+                    assert decision == .Install(h)
+                }
+            }
+        }
+    }
+}
+
+test "plugin slot FIFO model tracks pending counts, expected_replies, and final-only installation" (seed: u64, mut t: std.Tape) {
+    let (host_a, host_b, _) = slot_test_hosts()
+    let ch: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let sink = ch.sink()
+    let closed_ch: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let dead_sink = closed_ch.sink()
+    std.sync.Channel.release(move closed_ch)
+
+    let slot: PluginSlot = PluginSlot {}
+    let expected: u64 = 0u64
+    let model_pending: u64 = 0u64
+    let model_expected: u64 = 0u64
+    let installed: Option<sigil_core.launcher.Host> = .None
+
+    for _step in 0..24 {
+        match t.pick(6) {
+            0 | 1 => {
+                // Open send increments both counters in lockstep.
+                assert slot.send(mut expected, sink, .SetProcesses { enabled: t.pick(2) == 1 })
+                model_pending += 1u64
+                model_expected += 1u64
+            }
+            2 => {
+                // Closed send never moves counts.
+                assert !slot.send(mut expected, dead_sink, .SetProcesses { enabled: false })
+            }
+            3 => {
+                // Strict ack: unsolicited when idle, superseded until final.
+                let receipt = slot.receive_ack(mut expected, .Strict)
+                if model_pending == 0u64 {
+                    assert receipt == .Unsolicited
+                } else {
+                    model_pending -= 1u64
+                    if model_expected > 0u64 { model_expected -= 1u64 }
+                    if model_pending > 0u64 {
+                        assert receipt == .Superseded
+                    } else {
+                        assert receipt == .Final
+                        installed = if t.pick(2) == 0 { .Some(host_a.clone()) } else { .Some(host_b.clone()) }
+                    }
+                }
+            }
+            4 => {
+                // Counted ack: always decrements expected_replies and saturates pending.
+                let receipt = slot.receive_ack(mut expected, .Counted)
+                if model_expected > 0u64 { model_expected -= 1u64 }
+                if model_pending > 0u64 { model_pending -= 1u64 }
+                if model_pending > 0u64 {
+                    assert receipt == .Superseded
+                } else {
+                    assert receipt == .Final
+                    if t.pick(2) == 0 { installed = .None } else { installed = .Some(host_a.clone()) }
+                }
+            }
+            _ => {
+                // Root binding succeeds iff settled and exact installed host matches.
+                let stamp: Option<sigil_core.launcher.Host> = match t.pick(3) {
+                    0 => .None
+                    1 => .Some(host_a.clone())
+                    _ => .Some(host_b.clone())
+                }
+                let bound = slot.bind_root(installed, stamp.clone())
+                if model_pending == 0u64 && stamp.is_some() && stamp == installed {
+                    assert bound == stamp
+                } else {
+                    assert bound.is_none()
+                }
+            }
+        }
+        assert slot.pending == model_pending
+        assert expected == model_expected
+        assert slot.is_pending() == (model_pending > 0u64)
+        assert slot.is_settled() == (model_pending == 0u64)
+    }
+
+    std.sync.Sink.release(move dead_sink)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move ch)
+}
