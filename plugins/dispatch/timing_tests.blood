@@ -16,7 +16,8 @@ priv fn timing_at(sh: ui.app.Shell<WinId, Msg>, name: str) -> Option<u64> {
     .None
 }
 
-priv fn timing_expect_wake(s: Panel, deadline: u64) {
+priv fn timing_expect_wake(mut s: Panel, deadline: u64) {
+    sync_model_timers(mut s)
     let sh: ui.app.Shell<WinId, Msg> = timing_shell(s)
     assert sh.ats.len() == 1u64
     assert timing_at(sh, "plugin-wake") == .Some(deadline)
@@ -35,10 +36,21 @@ priv fn timing_script_runtime(at_ns: u64) -> ScriptRuntime {
     rt
 }
 
+priv fn timing_min(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y))
+        (.Some(x), .None) => .Some(x)
+        (.None, .Some(y)) => .Some(y)
+        (.None, .None) => .None
+    }
+}
+
 test "plugin deadlines share one earliest wake across all timed plugins" {
     let .Some((host, _other)) = calr_hosts() else { assert false; return }
     let (box, layer_box, jobs, job_sink, replies, reply_sink, state) = calr_setup(.Readable, [])
     let panel: Panel = timing_github_panel()
+    let .Some(gh_host) = provider_session_host(panel, .Github) else { assert false; return }
+    let .Some((proc_host, _proc_other)) = procv_hosts() else { assert false; return }
     provide { FakeCalrCalendar(move layer_box) } {
         let installed: bool = state.install(host, job_sink, 1_000_000_000u64)
         assert installed
@@ -46,67 +58,72 @@ test "plugin deadlines share one earliest wake across all timed plugins" {
         panel.plugins.calendar.state = move state
         panel.plugins.calendar.desired = true
 
-        timing_expect_wake(panel, 61_000_000_000u64)
+        timing_expect_wake(mut panel, 61_000_000_000u64)
 
         panel.plugins.github.sync = gsy_sync("synthetic-token", .Idle, 30_000_000_000u64)
-        timing_expect_wake(panel, 30_000_000_000u64)
+        timing_expect_wake(mut panel, 30_000_000_000u64)
 
-        panel.plugins.calendar.reminder_deadline_ns = .Some(20_000_000_000u64)
-        timing_expect_wake(panel, 20_000_000_000u64)
+        panel.timers.arm(.Plugin(host.clone()), .Calendar(.Reminder), 20_000_000_000u64)
+        timing_expect_wake(mut panel, 20_000_000_000u64)
 
         panel.plugins.github.sync = gsy_sync("synthetic-token", .Idle, 10_000_000_000u64)
-        timing_expect_wake(panel, 10_000_000_000u64)
+        timing_expect_wake(mut panel, 10_000_000_000u64)
 
         panel.plugins.github.read_outstanding = true
-        timing_expect_wake(panel, 20_000_000_000u64)
+        timing_expect_wake(mut panel, 20_000_000_000u64)
         panel.plugins.github.read_outstanding = false
         panel.credential_reads_pending = [.Github]
-        timing_expect_wake(panel, 20_000_000_000u64)
+        timing_expect_wake(mut panel, 20_000_000_000u64)
         panel.credential_reads_pending = []
-        timing_expect_wake(panel, 10_000_000_000u64)
+        timing_expect_wake(mut panel, 10_000_000_000u64)
 
         panel.plugins.github.sync = gsy_sync("synthetic-token", .Idle, 61_000_000_000u64)
-        panel.plugins.calendar.reminder_deadline_ns = .None
-        timing_expect_wake(panel, 61_000_000_000u64)
+        let _c = panel.timers.cancel(.Plugin(host.clone()), .Calendar(.Reminder))
+        timing_expect_wake(mut panel, 61_000_000_000u64)
 
-        panel.plugins.calendar.reminder_deadline_ns = .Some(0u64)
-        timing_expect_wake(panel, 0u64)
+        panel.timers.arm(.Plugin(host.clone()), .Calendar(.Reminder), 0u64)
+        timing_expect_wake(mut panel, 0u64)
 
         // Clipboard paste + capture, GIF media, Processes recheck, and Scripts inline all share plugin-wake.
         panel.plugins.github.sync = gsy_sync("synthetic-token", .Idle, 10_000_000_000u64)
-        panel.plugins.calendar.reminder_deadline_ns = .Some(20_000_000_000u64)
-        panel.paste_ticket = .Some(ClipboardPasteTicket { seq: 1u64, pid: 42i32, revision: 0u64, due_ns: 5_000_000_000u64 })
-        timing_expect_wake(panel, 5_000_000_000u64)
+        panel.timers.arm(.Plugin(host.clone()), .Calendar(.Reminder), 20_000_000_000u64)
+        panel.timers.arm(.Shell, .Clipboard(.Paste), 5_000_000_000u64)
+        timing_expect_wake(mut panel, 5_000_000_000u64)
 
         panel.capture_watch = .Watching(1u64)
-        panel.capture_next_ns = 4_000_000_000u64
-        timing_expect_wake(panel, 4_000_000_000u64)
+        panel.timers.arm(.Shell, .Clipboard(.Capture), 4_000_000_000u64)
+        timing_expect_wake(mut panel, 4_000_000_000u64)
 
-        panel.plugins.gif.media_deadline_ms = .Some(3_000u64)
-        timing_expect_wake(panel, 3_000_000_000u64)
+        panel.timers.arm(.Shell, .Gif(.Media), 3_000_000_000u64)
+        timing_expect_wake(mut panel, 3_000_000_000u64)
 
-        panel.plugins.processes.rechecks.push_back(ProcessRecheck { due_ns: 2_000_000_000u64, confirm: propl_confirm(42u32, .Terminate) })
-        timing_expect_wake(panel, 2_000_000_000u64)
+        process_schedule_recheck(mut panel, proc_host, propl_confirm(42u32, .Terminate), 2_000_000_000u64)
+        timing_expect_wake(mut panel, 2_000_000_000u64)
 
-        panel.plugins.scripts.runtime = .Some(timing_script_runtime(1_000_000_000u64))
-        timing_expect_wake(panel, 1_000_000_000u64)
+        let scr_rt = timing_script_runtime(1_000_000_000u64)
+        let scr_host = scr_rt.session.host.clone()
+        panel.plugins.scripts.runtime = .Some(scr_rt)
+        timing_expect_wake(mut panel, 1_000_000_000u64)
 
+        // Retiring each plugin host drops its timers cleanly.
         panel.plugins.scripts.runtime = .None
+        panel.timers.retire(scr_host)
         panel.plugins.processes.rechecks.clear()
-        panel.plugins.gif.media_deadline_ms = .None
-        panel.capture_watch = .Off
-        panel.paste_ticket = .None
+        panel.timers.retire(proc_host)
+        let _cm = panel.timers.cancel(.Shell, .Gif(.Media))
+        panel.capture_disarm()
+        panel.clear_paste_ticket()
         panel.plugins.github.sync = gsy_sync("synthetic-token", .Idle, 10_000_000_000u64)
         panel.plugins.github.session = .None
-        timing_expect_wake(panel, 20_000_000_000u64)
+        panel.timers.retire(gh_host)
+        timing_expect_wake(mut panel, 20_000_000_000u64)
 
         panel.plugins.github.sync = .None
-        panel.plugins.calendar.reminder_deadline_ns = .Some(20_000_000_000u64)
         panel.plugins.calendar.desired = false
+        sync_model_timers(mut panel)
         let disabled: ui.app.Shell<WinId, Msg> = timing_shell(panel)
         assert disabled.ats.is_empty()
 
-        panel.plugins.calendar.reminder_deadline_ns = .None
         panel.plugins.calendar.state = CalendarState.new()
         let empty: ui.app.Shell<WinId, Msg> = timing_shell(panel)
         assert empty.ats.is_empty()
@@ -118,6 +135,7 @@ test "generated timed plugin deadlines choose the earliest single shell wake" (s
     let .Some((host, _other)) = calr_hosts() else { assert false; return }
     let (box, layer_box, jobs, job_sink, replies, reply_sink, state) = calr_setup(.Readable, [])
     let panel: Panel = timing_github_panel()
+    let .Some((proc_host, _proc_other)) = procv_hosts() else { assert false; return }
     let times: Vec<u64> = [0u64, 1u64, 10u64, 60_000_000_000u64, 60_000_000_001u64, 120_000_000_000u64]
     let cal_nows: Vec<u64> = [0u64, 1u64, 10u64]
     let reminder_at: u64 = times[seed % times.len()]
@@ -133,44 +151,47 @@ test "generated timed plugin deadlines choose the earliest single shell wake" (s
         expected = .Some(if has_reminder { std.num.min(cal_at, reminder_at) } else { cal_at })
     }
     if gh_ready && github_at > 0u64 {
-        expected = earliest_deadline(expected, .Some(github_at))
+        expected = timing_min(expected, .Some(github_at))
     }
     if (extra_mask & 1u64) != 0u64 {
         let paste_at: u64 = times[(seed + 1u64) % times.len()]
-        panel.paste_ticket = .Some(ClipboardPasteTicket { seq: 1u64, pid: 42i32, revision: 0u64, due_ns: paste_at })
-        expected = earliest_deadline(expected, .Some(paste_at))
+        panel.timers.arm(.Shell, .Clipboard(.Paste), paste_at)
+        expected = timing_min(expected, .Some(paste_at))
     }
     if (extra_mask & 2u64) != 0u64 {
         let cap_at: u64 = times[(seed + 4u64) % times.len()]
         panel.capture_watch = .Watching(1u64)
-        panel.capture_next_ns = cap_at
-        expected = earliest_deadline(expected, .Some(cap_at))
+        panel.timers.arm(.Shell, .Clipboard(.Capture), cap_at)
+        expected = timing_min(expected, .Some(cap_at))
     }
     if (extra_mask & 4u64) != 0u64 {
         let media_ms: u64 = (seed % 5u64) * 1000u64
-        panel.plugins.gif.media_deadline_ms = .Some(media_ms)
-        expected = earliest_deadline(expected, .Some(media_ms * 1_000_000u64))
+        panel.timers.arm(.Shell, .Gif(.Media), media_ms * 1_000_000u64)
+        expected = timing_min(expected, .Some(media_ms * 1_000_000u64))
     }
     if (extra_mask & 8u64) != 0u64 {
         let proc_at: u64 = times[(seed + 2u64) % times.len()]
-        panel.plugins.processes.rechecks.push_back(ProcessRecheck { due_ns: proc_at, confirm: propl_confirm(42u32, .Terminate) })
-        expected = earliest_deadline(expected, .Some(proc_at))
+        process_schedule_recheck(mut panel, proc_host, propl_confirm(42u32, .Terminate), proc_at)
+        expected = timing_min(expected, .Some(proc_at))
     }
     if (extra_mask & 16u64) != 0u64 {
         let script_at: u64 = times[(seed + 3u64) % times.len()]
         panel.plugins.scripts.runtime = .Some(timing_script_runtime(script_at))
-        expected = earliest_deadline(expected, .Some(script_at))
+        expected = timing_min(expected, .Some(script_at))
     }
     provide { FakeCalrCalendar(move layer_box) } {
         let installed: bool = state.install(host, job_sink, cal_now)
         assert installed
         panel.plugins.calendar.state = move state
         panel.plugins.calendar.desired = cal_desired
-        panel.plugins.calendar.reminder_deadline_ns = if has_reminder { .Some(reminder_at) } else { .None }
+        if cal_desired && has_reminder {
+            panel.timers.arm(.Plugin(host), .Calendar(.Reminder), reminder_at)
+        }
         panel.plugins.github.sync = gsy_sync("synthetic-token", .Idle, github_at)
         panel.plugins.github.read_outstanding = !gh_ready
+        sync_model_timers(mut panel)
         match expected {
-            .Some(deadline) => timing_expect_wake(panel, deadline)
+            .Some(deadline) => timing_expect_wake(mut panel, deadline)
             .None => {
                 let sh: ui.app.Shell<WinId, Msg> = timing_shell(panel)
                 assert sh.ats.is_empty()

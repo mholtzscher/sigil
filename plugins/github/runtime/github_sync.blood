@@ -26,6 +26,7 @@ priv fn github_configure(mut s: Panel, cfg: Config, vault: Option<str>) -> bool 
         s.plugins.github.cancel_pending = true
     }
     s.plugins.github.sync = next
+    github_sync_timer(mut s)
     true
 }
 
@@ -37,14 +38,16 @@ priv fn github_running(s: Panel) -> bool {
 }
 
 priv fn github_transition(mut s: Panel, from: sigil_github.SyncPhase, to: sigil_github.SyncPhase) -> bool {
-    match s.plugins.github.sync.take() {
+    let ok: bool = match s.plugins.github.sync.take() {
         .Some(sync) => {
-            let ok: bool = sync.transition(from, to)
+            let moved: bool = sync.transition(from, to)
             s.plugins.github.sync = .Some(sync)
-            ok
+            moved
         }
         .None => false
     }
+    github_sync_timer(mut s)
+    ok
 }
 
 // Exact-host receipt gate, Reading -> Due; caller then applies it.
@@ -53,14 +56,16 @@ priv fn github_loaded(mut s: Panel, host: sigil_core.launcher.Host) -> bool {
         .Some(sess) => sess.host == host
         .None => false
     }
-    match s.plugins.github.sync.take() {
+    let ok: bool = match s.plugins.github.sync.take() {
         .Some(sync) => {
-            let ok: bool = sync.mark_loaded(current)
+            let loaded: bool = sync.mark_loaded(current)
             s.plugins.github.sync = .Some(sync)
-            ok
+            loaded
         }
         .None => false
     }
+    github_sync_timer(mut s)
+    ok
 }
 
 priv fn GitHubInstance.timer_eligible(s: GitHubInstance) -> bool {
@@ -81,15 +86,22 @@ priv fn GitHubInstance.step(mut s: GitHubInstance, now_ns: u64) -> sigil_github.
 }
 
 @derive(Copy, Eq)
-priv enum GitHubTimer { Refresh }
+pub enum GitHubTimer { Refresh }
 
-impl Timed<GitHubTimer> for GitHubInstance {
-    fn timers(s: Self) -> Vec<Timer<GitHubTimer>> {
-        if !s.timer_eligible() { return [] }
-        let .Some(sync) = s.sync else { return [] }
-        let .Some(t) = sync.deadline() else { return [] }
-        [Timer { name: .Refresh, at_ns: t }]
+priv fn github_sync_timer(mut s: Panel) {
+    let .Some(host) = match s.plugins.github.session {
+        .Some(sess) => .Some(sess.host.clone())
+        .None => .None
+    } else { return }
+    let due: Option<u64> = if s.github_token_ready() && s.plugins.github.timer_eligible() {
+        match s.plugins.github.sync {
+            .Some(sync) => sync.deadline()
+            .None => .None
+        }
+    } else {
+        .None
     }
+    s.timers.sync(.Plugin(host), .Github(.Refresh), due)
 }
 
 // Cancellation must reach the worker even if the replacement disables GitHub.
@@ -98,12 +110,8 @@ priv fn github_pump(mut s: Panel, requests: std.sync.Sink<WorkerRequest>, jobs: 
         s.plugins.github.cancel_pending = false
         let _sent: std.Result<(), std.sync.SendError<sigil_github.GitHubJob>> = jobs.send(.Cancel)
     }
-    if !s.plugins.github.timer_eligible() {
-        return false
-    }
-    // Never fetch ahead of the credential precedence check: while a
-    // vault read is outstanding without a stored value, hold.
-    if !s.github_token_ready() {
+    github_sync_timer(mut s)
+    if !s.plugins.github.timer_eligible() || !s.github_token_ready() {
         return false
     }
     let phase: Option<sigil_github.SyncPhase> = match s.plugins.github.sync {
@@ -112,32 +120,26 @@ priv fn github_pump(mut s: Panel, requests: std.sync.Sink<WorkerRequest>, jobs: 
     }
     let decision: sigil_github.SyncDecision = match phase {
         .Some(.Idle) => {
-            let due: Vec<Timer<GitHubTimer>> = due_timers(s.plugins.github, now_ns)
-            let decided: sigil_github.SyncDecision = .Nothing
-            for i in 0..due.len() {
-                if !s.plugins.github.timer_eligible() {
-                    break
-                }
-                if !timer_still_due(s.plugins.github, due[i], now_ns) {
-                    continue
-                }
-                match due[i].name {
-                    .Refresh => {
-                        decided = s.plugins.github.step(now_ns)
-                    }
-                }
+            let due_ok: bool = match s.plugins.github.session {
+                .Some(sess) => s.timers.take_due_one(.Plugin(sess.host.clone()), .Github(.Refresh), now_ns).is_some()
+                .None => false
             }
-            decided
+            if due_ok { s.plugins.github.step(now_ns) } else { .Nothing }
         }
         .Some(_) => s.plugins.github.step(now_ns)
         .None => .Nothing
     }
     if decision is .Nothing {
+        github_sync_timer(mut s)
         return false
     }
-    let .Some(sync) = s.plugins.github.sync.take() else { return false }
+    let .Some(sync) = s.plugins.github.sync.take() else {
+        github_sync_timer(mut s)
+        return false
+    }
     let .Some(active) = s.plugins.github.session.take() else {
         s.plugins.github.sync = .Some(sync)
+        github_sync_timer(mut s)
         return false
     }
     let refresh_view: bool = match decision {
@@ -165,6 +167,7 @@ priv fn github_pump(mut s: Panel, requests: std.sync.Sink<WorkerRequest>, jobs: 
     }
     s.plugins.github.sync = .Some(sync)
     s.plugins.github.session = .Some(active)
+    github_sync_timer(mut s)
     refresh_view && refresh_github(mut s)
 }
 
@@ -178,6 +181,7 @@ priv fn github_finish(mut s: Panel, requests: std.sync.Sink<WorkerRequest>, move
     }
     let action = sess.complete(completion.viewer, move completion.result)
     s.plugins.github.session = .Some(sess)
+    github_sync_timer(mut s)
     if !(action is .Keep) {
         if requests.send(.PluginJob { host: completion.host, job: .GithubCache(action) }).is_ok() {
             s.expected_replies += 1u64

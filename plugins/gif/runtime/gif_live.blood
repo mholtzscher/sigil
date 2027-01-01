@@ -71,43 +71,25 @@ priv fn gif_activate(mut s: Panel, a: sigil_core.launcher.Activation, now_ms: u6
 }
 
 @derive(Copy, Eq)
-priv enum GifTimer {
+pub enum GifTimer {
     Media
     Debounce
 }
 
-@derive(Copy, Eq)
-priv struct GifTimers {
-    pub media_deadline_ms: Option<u64>
-    pub debounce_deadline_ms: Option<u64>
-}
-
-impl Timed<GifTimer> for GifTimers {
-    fn timers(s: Self) -> Vec<Timer<GifTimer>> {
-        let out: Vec<Timer<GifTimer>> = []
-        if s.media_deadline_ms is .Some(ms) {
-            out.push(Timer { name: .Media, at_ns: std.u64.saturating_mul(ms, 1000000u64) })
-        }
-        if s.debounce_deadline_ms is .Some(ms) {
-            out.push(Timer { name: .Debounce, at_ns: std.u64.saturating_mul(ms, 1000000u64) })
-        }
-        out
-    }
-}
-
-priv fn gif_timers(s: Panel) -> GifTimers {
-    let debounce: Option<u64> = if gif_ready(s) {
+priv fn gif_sync_debounce_timer(mut s: Panel) {
+    let .Some(host) = match s.plugins.gif.session {
+        .Some(sess) => .Some(sess.host.clone())
+        .None => .None
+    } else { return }
+    let due: Option<u64> = if gif_ready(s) {
         match s.plugins.gif.session {
-            .Some(sess) => sess.grid.deadline_ms()
+            .Some(sess) => sess.grid.deadline_ms().map({ move ms => std.u64.saturating_mul(ms, 1000000u64) })
             .None => .None
         }
     } else {
         .None
     }
-    GifTimers {
-        media_deadline_ms: s.plugins.gif.media_deadline_ms
-        debounce_deadline_ms: debounce
-    }
+    s.timers.sync(.Plugin(host), .Gif(.Debounce), due)
 }
 
 priv fn gif_pump(mut s: Panel, jobs: std.sync.Sink<GifJob>, now_ms: u64) -> bool {
@@ -115,6 +97,7 @@ priv fn gif_pump(mut s: Panel, jobs: std.sync.Sink<GifJob>, now_ms: u64) -> bool
         s.plugins.gif.cancel_pending = false
         let _sent = jobs.try_send(.Cancel)
     }
+    gif_sync_debounce_timer(mut s)
     if !gif_ready(s) {
         s.plugins.gif.last_selected = .None
         return false
@@ -130,28 +113,22 @@ priv fn gif_pump(mut s: Panel, jobs: std.sync.Sink<GifJob>, now_ms: u64) -> bool
     }
     if moved && !show_more {
         let action = s.gif_selected(now_ms)
-        if gif_dispatch_action(mut s, jobs, move action) { return true }
-    }
-    let now_ns: u64 = std.u64.saturating_mul(now_ms, 1000000u64)
-    let due: Vec<Timer<GifTimer>> = due_timers(gif_timers(s), now_ns)
-    let changed: bool = false
-    for i in 0..due.len() {
-        if !gif_ready(s) {
-            break
-        }
-        if !timer_still_due(gif_timers(s), due[i], now_ns) {
-            continue
-        }
-        match due[i].name {
-            .Media => {}
-            .Debounce => {
-                let ticked = s.gif_tick(now_ms)
-                if gif_dispatch_action(mut s, jobs, move ticked) {
-                    changed = true
-                }
-            }
+        if gif_dispatch_action(mut s, jobs, move action) {
+            gif_sync_debounce_timer(mut s)
+            return true
         }
     }
+    let due_ok: bool = match s.plugins.gif.session {
+        .Some(sess) => s.timers.take_due_one(.Plugin(sess.host.clone()), .Gif(.Debounce), std.u64.saturating_mul(now_ms, 1000000u64)).is_some()
+        .None => false
+    }
+    let changed: bool = if due_ok {
+        let ticked = s.gif_tick(now_ms)
+        gif_dispatch_action(mut s, jobs, move ticked)
+    } else {
+        false
+    }
+    gif_sync_debounce_timer(mut s)
     changed
 }
 

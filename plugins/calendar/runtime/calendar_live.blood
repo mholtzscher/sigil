@@ -66,10 +66,20 @@ priv fn calendar_disarm_host(mut s: Panel, sink: std.sync.Sink<CalendarJob>) -> 
     let .Some(host) = s.plugins.calendar.state.host() else { return false }
     let stopped: bool = s.plugins.calendar.state.stop(host)
     if stopped {
+        s.timers.retire(host)
         let _sent: std.Result<(), std.sync.SendError<CalendarJob>> = sink.send(.Cancel)
         project_calendar(mut s)
     }
     stopped
+}
+
+priv fn calendar_sync_refresh_timer(mut s: Panel) {
+    let .Some(host) = s.plugins.calendar.state.host() else { return }
+    if !s.plugins.calendar.desired {
+        s.timers.retire(host)
+        return
+    }
+    s.timers.sync(.Plugin(host), .Calendar(.Refresh), s.plugins.calendar.state.due_ns())
 }
 
 // One real PanelShown dispatch outcome: act only for the exact
@@ -232,8 +242,15 @@ priv fn calendar_turn(mut s: Panel, worker_sink: std.sync.Sink<WorkerRequest>, s
         }
     }
     if s.plugins.calendar.state.host() != host_before || !s.plugins.calendar.desired {
+        if host_before is .Some(old) {
+            s.timers.retire(old)
+        }
+        if !s.plugins.calendar.desired {
+            if s.plugins.calendar.state.host() is .Some(cur) {
+                s.timers.retire(cur)
+            }
+        }
         s.plugins.calendar.reminder_wake = .None
-        s.plugins.calendar.reminder_deadline_ns = .None
     }
     if s.plugins.calendar.desired {
         let installed: Option<sigil_core.launcher.Host> = s.plugins.calendar.state.host()
@@ -252,27 +269,26 @@ priv fn calendar_turn(mut s: Panel, worker_sink: std.sync.Sink<WorkerRequest>, s
                         let _requested: CalendarPrompt = s.plugins.calendar.state.request_access(host, sink)
                     }
                 }
-                let due: Vec<Timer<CalendarTimer>> = due_timers(s.plugins.calendar, now_ns)
+                calendar_sync_refresh_timer(mut s)
+                let due: Vec<(TimerKey, u64)> = s.timers.take_due_for(.Plugin(host.clone()), now_ns)
                 for i in 0..due.len() {
                     if !calendar_host_is(s.plugins.calendar.state, host) {
                         break
                     }
-                    if !timer_still_due(s.plugins.calendar, due[i], now_ns) {
-                        continue
-                    }
-                    match due[i].name {
-                        .Refresh => {
+                    match due[i].0 {
+                        .Calendar(.Refresh) => {
                             // tick advances the deadline and
                             // coalesces into any in-flight read; a
                             // failed job send (closed sink) clears
                             // the snapshot, caught by the single
                             // comparison below.
                             let _queued: bool = s.plugins.calendar.state.tick(sink, now_ns)
+                            calendar_sync_refresh_timer(mut s)
                         }
-                        .Reminder => {
-                            s.plugins.calendar.reminder_deadline_ns = .None
+                        .Calendar(.Reminder) => {
                             reminder_fired = true
                         }
+                        _ => {}
                     }
                 }
             }
@@ -362,29 +378,12 @@ priv struct CalendarInstance {
     pub reminder_icons: MeetingIcons = MeetingIcons.new()
     pub reminder_action: Option<ReminderAction> = .None
     // Reminder popup (see reminder_live): placed flag, evaluate
-    // wake + monotonic deadline, clock cached as (start, text,
-    // ampm) so frames never recompute the card.
+    // wake, clock cached as (start, text, ampm) so frames never
+    // recompute the card. Monotonic deadline lives in Panel.timers.
     pub reminder_placed: bool = false
     pub reminder_wake: Option<i64> = .None
-    pub reminder_deadline_ns: Option<u64> = .None
     pub reminder_clock: Option<(i64, str, str)> = .None
 }
 
 @derive(Copy, Eq)
-priv enum CalendarTimer { Refresh, Reminder }
-
-impl Timed<CalendarTimer> for CalendarInstance {
-    fn timers(s: Self) -> Vec<Timer<CalendarTimer>> {
-        let out: Vec<Timer<CalendarTimer>> = []
-        if !s.desired || s.state.host.is_none() {
-            return out
-        }
-        if s.state.due_ns() is .Some(t) {
-            out.push(Timer { name: .Refresh, at_ns: t })
-        }
-        if s.reminder_deadline_ns is .Some(t) {
-            out.push(Timer { name: .Reminder, at_ns: t })
-        }
-        out
-    }
-}
+pub enum CalendarTimer { Refresh, Reminder }

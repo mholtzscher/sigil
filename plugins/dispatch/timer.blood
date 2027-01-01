@@ -1,51 +1,126 @@
 namespace runtime
 
-// One named deadline on the host-supplied monotonic clock.
+// Host-scoped monotonic timer queue shared across plugins and shell
+// clipboard timers. Each plugin owns its own Copy+Eq key enum;
+// TimerKey wraps one variant per timed plugin. Retiring a Host
+// automatically drops all timers owned by that instance, and
+// take_due_* removes fired timers on pop so no stale deadline can
+// stall the shared plugin-wake alarm.
+
+@derive(Eq)
+pub enum TimerOwner {
+    Shell
+    Plugin(sigil_core.launcher.Host)
+}
+
 @derive(Copy, Eq)
-pub struct Timer<Name> {
-    pub name: Name
+pub enum TimerKey {
+    Github(GitHubTimer)
+    Calendar(CalendarTimer)
+    Clipboard(ClipboardTimer)
+    Gif(GifTimer)
+    Processes(u64)
+    Scripts(ScriptTimer)
+}
+
+@derive(Eq)
+pub struct TimerEntry {
+    pub owner: TimerOwner
+    pub key: TimerKey
     pub at_ns: u64
 }
 
-pub trait Timed<Name> {
-    fn timers(s: Self) -> Vec<Timer<Name>> from {}
+pub struct TimerQueue {
+    priv entries: Vec<TimerEntry> = []
 }
 
-// Fixed snapshot of due timers in declaration order, at most once per name.
-pub fn due_timers<Name: Copy + Eq, P: Timed<Name>>(plugin: P, now_ns: u64) -> Vec<Timer<Name>> {
-    let out: Vec<Timer<Name>> = []
-    for current in plugin.timers() {
-        if current.at_ns > now_ns { continue }
-        let seen = for i in 0..out.len() {
-            if out[i].name == current.name { break true }
-        } else { false }
-        if !seen { out.push(current.clone()) }
+pub fn TimerQueue.new() -> TimerQueue {
+    TimerQueue {}
+}
+
+// Upsert (owner, key) at at_ns, preserving slot order on update.
+pub fn TimerQueue.arm(mut q: TimerQueue, owner: TimerOwner, key: TimerKey, at_ns: u64) {
+    for i in 0..q.entries.len() {
+        if q.entries[i].key == key && q.entries[i].owner == owner {
+            q.entries[i].at_ns = at_ns
+            return
+        }
     }
-    out
+    q.entries.push(TimerEntry { owner: owner.clone(), key: key, at_ns: at_ns })
 }
 
-// The adapter owns host gates; this SDK only rechecks that the deadline
-// still matches the first currently due declaration for this name.
-pub fn timer_still_due<Name: Copy + Eq, P: Timed<Name>>(plugin: P, due: Timer<Name>, now_ns: u64) -> bool {
-    if due.at_ns > now_ns { return false }
-    for current in plugin.timers() {
-        if current.at_ns > now_ns { continue }
-        if current.name == due.name {
-            return current.at_ns == due.at_ns
+// Remove (owner, key), returning true if an entry was cancelled.
+pub fn TimerQueue.cancel(mut q: TimerQueue, owner: TimerOwner, key: TimerKey) -> bool {
+    for i in 0..q.entries.len() {
+        if q.entries[i].key == key && q.entries[i].owner == owner {
+            let _removed = try q.entries.remove(i)
+            return true
         }
     }
     false
 }
 
-// Earliest declared deadline, if any.
-pub fn timer_deadline<Name, P: Timed<Name>>(plugin: P) -> Option<u64> {
+pub fn TimerQueue.sync(mut q: TimerQueue, owner: TimerOwner, key: TimerKey, deadline: Option<u64>) {
+    match deadline {
+        .Some(at_ns) => q.arm(owner, key, at_ns)
+        .None => {
+            let _cancelled = q.cancel(owner, key)
+        }
+    }
+}
+
+// Drop every timer belonging to the retired plugin host.
+pub fn TimerQueue.retire(mut q: TimerQueue, host: sigil_core.launcher.Host) {
+    let target: TimerOwner = .Plugin(host.clone())
+    q.entries.retain({ entry => entry.owner != target })
+}
+
+pub fn TimerQueue.deadline_for(q: TimerQueue, owner: TimerOwner, key: TimerKey) -> Option<u64> {
+    for entry in q.entries.view_of() {
+        if entry.key == key && entry.owner == owner {
+            return .Some(entry.at_ns)
+        }
+    }
+    .None
+}
+
+// Earliest armed deadline across all owners (0 allocations).
+pub fn TimerQueue.next_deadline(q: TimerQueue) -> Option<u64> {
     let min: Option<u64> = .None
-    for current in plugin.timers() {
+    for entry in q.entries.view_of() {
         if min is .Some(at) {
-            if current.at_ns < at { min = .Some(current.at_ns) }
+            if entry.at_ns < at { min = .Some(entry.at_ns) }
         } else {
-            min = .Some(current.at_ns)
+            min = .Some(entry.at_ns)
         }
     }
     min
+}
+
+// Pop one specific timer iff it is due at now_ns (0 allocations).
+pub fn TimerQueue.take_due_one(mut q: TimerQueue, owner: TimerOwner, key: TimerKey, now_ns: u64) -> Option<u64> {
+    for i in 0..q.entries.len() {
+        if q.entries[i].key == key && q.entries[i].owner == owner {
+            if q.entries[i].at_ns > now_ns { return .None }
+            let at_ns: u64 = q.entries[i].at_ns
+            let _removed = try q.entries.remove(i)
+            return .Some(at_ns)
+        }
+    }
+    .None
+}
+
+// Pop all due timers for one owner in arm order.
+pub fn TimerQueue.take_due_for(mut q: TimerQueue, owner: TimerOwner, now_ns: u64) -> Vec<(TimerKey, u64)> {
+    let out: Vec<(TimerKey, u64)> = []
+    let i: u64 = 0u64
+    while i < q.entries.len() {
+        if q.entries[i].owner == owner && q.entries[i].at_ns <= now_ns {
+            out.push((q.entries[i].key, q.entries[i].at_ns))
+            let _removed = try q.entries.remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+    out
 }

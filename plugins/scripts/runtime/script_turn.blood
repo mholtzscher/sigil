@@ -42,17 +42,14 @@ priv fn script_turn_profile_lost(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>,
     }
 }
 
-// Earliest armed inline deadline for the scheduler, and whether
+// Earliest armed inline deadline synced into Panel.timers, and whether
 // any script work is active enough to justify the 25ms poll.
 @derive(Copy, Eq)
-priv enum ScriptTimer { InlineRefresh }
+pub enum ScriptTimer { InlineRefresh }
 
-impl Timed<ScriptTimer> for ScriptInstance {
-    fn timers(s: Self) -> Vec<Timer<ScriptTimer>> {
-        let .Some(rt) = s.runtime else { return [] }
-        let .Some(t) = rt.due() else { return [] }
-        [Timer { name: .InlineRefresh, at_ns: t }]
-    }
+priv fn script_sync_timer(mut s: Panel) {
+    let .Some(rt) = s.plugins.scripts.runtime else { return }
+    s.timers.sync(.Plugin(rt.session.host.clone()), .Scripts(.InlineRefresh), rt.due())
 }
 
 priv fn script_active(s: Panel) -> bool {
@@ -65,29 +62,25 @@ priv fn script_active(s: Panel) -> bool {
 
 // Claim one due inline job into the job lane, if any is due.
 priv fn script_turn_due(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, job_sink: std.sync.Sink<ScriptJob>) -> bool needs { ui.WindowHost } {
+    script_sync_timer(mut s)
+    let .Some(host) = match s.plugins.scripts.runtime {
+        .Some(rt) => .Some(rt.session.host.clone())
+        .None => .None
+    } else { return false }
     let now_ns: u64 = r.now_ns()
-    let due: Vec<Timer<ScriptTimer>> = due_timers(s.plugins.scripts, now_ns)
-    let changed: bool = false
-    for i in 0..due.len() {
-        if !timer_still_due(s.plugins.scripts, due[i], now_ns) {
-            continue
-        }
-        match due[i].name {
-            .InlineRefresh => {
-                let taken: Option<ScriptRuntime> = std.mem.replace(mut s.plugins.scripts.runtime, .None)
-                match move taken {
-                    .Some(rt) => {
-                        let admitted: Option<u64> = rt.admit_due_auto(job_sink, now_ns)
-                        s.plugins.scripts.runtime = .Some(rt)
-                        if admitted.is_some() {
-                            changed = true
-                        }
-                    }
-                    .None => {}
-                }
-            }
-        }
+    if s.timers.take_due_one(.Plugin(host), .Scripts(.InlineRefresh), now_ns).is_none() {
+        return false
     }
+    let taken: Option<ScriptRuntime> = std.mem.replace(mut s.plugins.scripts.runtime, .None)
+    let changed: bool = match move taken {
+        .Some(rt) => {
+            let admitted: Option<u64> = rt.admit_due_auto(job_sink, now_ns)
+            s.plugins.scripts.runtime = .Some(rt)
+            admitted.is_some()
+        }
+        .None => false
+    }
+    script_sync_timer(mut s)
     changed
 }
 
@@ -149,6 +142,7 @@ priv fn script_turn_events(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, gate:
             }
         }
     }
+    script_sync_timer(mut s)
     changed
 }
 
