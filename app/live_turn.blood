@@ -94,7 +94,7 @@ priv fn release_window_caches(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>
 
 // Consume and execute one pending activation (authorization, frecency
 // recording, celebration/provider roots, and built-in/plugin effects).
-priv fn turn_dispatch_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, w: LiveWorkers, sb: ScriptBus, mut cont: bool, mut changed: bool, mut settings_changed: bool) needs { ui.WindowHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+priv fn turn_dispatch_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, w: LiveWorkers, pb: PluginBuses, mut cont: bool, mut changed: bool, mut settings_changed: bool) needs { ui.WindowHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let act = panel.take_activation()
     match move act {
         // An authorized row can be retired while it waits for dispatch.
@@ -196,9 +196,7 @@ priv fn turn_dispatch_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, M
                             }
                         }
                     } else {
-                        dispatch_plugin(mut panel, mut r, move a, payload, now_ms,
-                            w.worker.req.sink, w.message.req.sink, sb.jobs.sink, sb.scans.sink,
-                            w.bg)
+                        dispatch_plugin_activation(mut panel, mut r, move a, payload, now_ms, w, pb)
                     }
                 }
                 .Effect(.OpenCommand(cmdref)) => {
@@ -225,7 +223,7 @@ priv fn turn_dispatch_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, M
 // 6. Update event drain and due check.
 // 7. Overlays (Calendar/Reminder/Toast/Celebration), credential flushes, pumps, timer sync.
 // 8. Pending root search dispatch, window invalidation/wake, and focus sync.
-priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, w: LiveWorkers, sb: ScriptBus, cb: Duplex<CelebrationJob, CelebrationReply>, session_file: Option<sigil_store.ConfigFile>, render: (WinId, Panel, mut ui.View<Msg>) -> ()) -> bool needs { ui.WindowHost, BindingHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, w: LiveWorkers, pb: PluginBuses, cb: Duplex<CelebrationJob, CelebrationReply>, session_file: Option<sigil_store.ConfigFile>, render: (WinId, Panel, mut ui.View<Msg>) -> ()) -> bool needs { ui.WindowHost, BindingHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     // 1. Host events, preview hold, browse, cold-open, placement/refocus, paste, blur.
     let preview_before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = if state.preview_installed && preview_eligible_now(panel) &&
         sigil_host.Desktop.preview_begin(true, state.preview_area.x.to_f64(), state.preview_area.y.to_f64(), state.preview_area.w.to_f64(), state.preview_area.h.to_f64()) {
@@ -316,8 +314,7 @@ priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut st
         match w.worker.rep.ch.try_recv() {
             .Ok(reply) => {
                 changed = true
-                if dispatch_reply(mut panel, mut r, move reply, mut on_show,
-                    w.worker.req.sink, sb.gate, sb.scans.sink, w.message.req.sink, w.calendar.req.sink, w.bg.jobs.sink) {
+                if dispatch_worker_reply(mut panel, mut r, move reply, mut on_show, w, pb) {
                     settings_changed = true
                 }
             }
@@ -392,11 +389,11 @@ priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut st
     }
 
     // 3. Authorized activation dispatch.
-    turn_dispatch_activation(mut panel, mut r, mut state, w, sb, mut cont, mut changed, mut settings_changed)
+    turn_dispatch_activation(mut panel, mut r, mut state, w, pb, mut cont, mut changed, mut settings_changed)
 
     // 4. Plugin post-turns.
     let captured: bool = panel.capture_sample_due(w.worker.req.sink, r.now_ns())
-    if plugins_post_turn(mut panel, mut r, w, sb, captured) { changed = true }
+    if plugins_post_turn(mut panel, mut r, w, pb, captured) { changed = true }
 
     // 5. Credential editor, desktop requests, and retired script-gate clear.
     if panel.credential_pending.is_some() {
@@ -433,7 +430,7 @@ priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut st
     }
     let (desk_launcher, desk_settings, desk_quit, login_next) = drain_desktop_requests_with_config(mut panel, mut r, w.worker.req.sink, state.login, session_file)
     state.login = login_next
-    plugins_clear_retired_gates(mut panel, sb)
+    plugins_clear_retired_gates(mut panel, pb)
     if desk_launcher { changed = true }
     if desk_settings { settings_changed = true }
     if desk_quit { cont = false }
@@ -463,7 +460,7 @@ priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut st
 
     // 7. Overlays, credential flushes, background pumps, and model timer sync.
     let theme_changed: bool = panel.theme != snap_theme
-    let rem_changed: bool = plugins_overlay_turn(mut panel, mut r, w, plugin_snap, theme_changed, snap_visible, snap_streamer, mut changed, mut settings_changed)
+    let rem_changed: bool = plugins_overlay_turn(mut panel, mut r, w, pb, plugin_snap, theme_changed, snap_visible, snap_streamer, mut changed, mut settings_changed)
     let toast_changed: bool = toast_turn(mut panel, mut r)
     if toast_changed { r.invalidate(.Toast) }
     let cel_changed: bool = celebration_turn(mut panel, mut r, cb.req.sink, cb.rep.ch)
@@ -480,7 +477,7 @@ priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut st
         settings_changed = true
     }
     let now_ns = r.now_ns()
-    if plugins_pump(mut panel, mut r, w, now_ns) { changed = true }
+    if plugins_pump(mut panel, mut r, w, pb, now_ns) { changed = true }
     let overlay_changed: bool = rem_changed || toast_changed || cel_changed
 
     // 8. Pending root search dispatch, window invalidation/wake, and focus sync.

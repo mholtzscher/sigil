@@ -119,25 +119,56 @@ priv fn plugins_on_config_reload_failed(mut panel: Panel) {
     calendar_disarm_data(mut panel)
 }
 
-priv fn plugins_clear_retired_gates(mut panel: Panel, sb: ScriptBus) {
-    let _cleared: bool = script_clear_retired_gate(mut panel, sb.gate)
+priv fn sync_model_timers(mut s: Panel) {
+    github_sync_timer(mut s)
+    calendar_sync_refresh_timer(mut s)
+    gif_sync_debounce_timer(mut s)
+    script_sync_timer(mut s)
 }
 
-priv fn plugins_post_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, w: LiveWorkers, sb: ScriptBus, captured: bool) -> bool needs { ui.WindowHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+priv fn plugin_deadlines(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
+    if s.timers.next_deadline() is .Some(deadline) {
+        sh.at("plugin-wake", deadline, Msg.Poll)
+    }
+}
+
+priv fn plugins_busy(s: Panel) -> bool {
+    s.plugins.devtools.message_expected > 0u64 || s.gif_fetch_in_flight() || s.gif_download_pending() ||
+        !s.plugins.gif.media.inflight.is_empty() || github_running(s) || aws_running(s) ||
+        script_active(s) || s.plugins.calendar.state.pending() || s.plugins.calendar.state.prompt() is .Pending(_)
+}
+
+priv fn dispatch_worker_reply(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, move receipt: WorkerReply, mut on_show: bool, w: LiveWorkers, pb: PluginBuses) -> bool needs { ui.WindowHost, sigil_host.Calendar, sigil_host.Clipboard, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    dispatch_reply(mut panel, mut r, move receipt, mut on_show,
+        w.worker.req.sink, pb.scripts.gate, pb.scripts.scans.sink,
+        pb.message.req.sink, pb.calendar.req.sink, w.bg.jobs.sink)
+}
+
+priv fn dispatch_plugin_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, move a: sigil_core.launcher.Activation, payload: str, now_ms: u64, w: LiveWorkers, pb: PluginBuses) needs { ui.WindowHost, sigil_host.Capture, sigil_host.Clipboard, sigil_host.Calendar, sigil_host.MeetingOpener, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    dispatch_plugin(mut panel, mut r, move a, payload, now_ms,
+        w.worker.req.sink, pb.message.req.sink, pb.scripts.jobs.sink,
+        pb.scripts.scans.sink, w.bg)
+}
+
+priv fn plugins_clear_retired_gates(mut panel: Panel, pb: PluginBuses) {
+    let _cleared: bool = script_clear_retired_gate(mut panel, pb.scripts.gate)
+}
+
+priv fn plugins_post_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, w: LiveWorkers, pb: PluginBuses, captured: bool) -> bool needs { ui.WindowHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let changed: bool = false
     if history_postturn(mut panel, w.worker.req.sink, panel.plugins.clipboard.host, captured) { changed = true }
     if quicklink_postturn(mut panel, mut r, w.worker.req.sink) { changed = true }
     if process_postturn(mut panel, mut r, w.worker.req.sink) { changed = true }
-    if script_turn_due(mut panel, mut r, sb.jobs.sink) { changed = true }
-    if script_turn_events(mut panel, mut r, sb.gate, w.worker.req.sink, sb.events) { changed = true }
-    if script_turn_confirm(mut panel, mut r, w.worker.req.sink, sb.jobs.sink, sb.scans.sink) { changed = true }
-    if devtools_postturn(mut panel, mut r, w.worker.req.sink, w.message.req.sink, w.message.req.ch, w.message.rep.ch) { changed = true }
+    if script_turn_due(mut panel, mut r, pb.scripts.jobs.sink) { changed = true }
+    if script_turn_events(mut panel, mut r, pb.scripts.gate, w.worker.req.sink, pb.scripts.events) { changed = true }
+    if script_turn_confirm(mut panel, mut r, w.worker.req.sink, pb.scripts.jobs.sink, pb.scripts.scans.sink) { changed = true }
+    if devtools_postturn(mut panel, mut r, w.worker.req.sink, pb.message.req.sink, pb.message.req.ch, pb.message.rep.ch) { changed = true }
     changed
 }
 
-priv fn plugins_overlay_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, w: LiveWorkers, snap: PluginTurnSnapshot, theme_changed: bool, snap_visible: bool, snap_streamer: bool, mut changed: bool, mut settings_changed: bool) -> bool needs { ui.WindowHost, sigil_host.Desktop, sigil_host.Calendar, sigil_host.MeetingOpener, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    if aws_drain(mut panel, mut r, w.worker.req.sink, w.aws.rep.ch) { changed = true }
-    let cal = calendar_turn(mut panel, w.worker.req.sink, w.calendar.req.sink, w.calendar.rep.ch, r.now_ns())
+priv fn plugins_overlay_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, w: LiveWorkers, pb: PluginBuses, snap: PluginTurnSnapshot, theme_changed: bool, snap_visible: bool, snap_streamer: bool, mut changed: bool, mut settings_changed: bool) -> bool needs { ui.WindowHost, sigil_host.Desktop, sigil_host.Calendar, sigil_host.MeetingOpener, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if aws_drain(mut panel, mut r, w.worker.req.sink, pb.aws.rep.ch) { changed = true }
+    let cal = calendar_turn(mut panel, w.worker.req.sink, pb.calendar.req.sink, pb.calendar.rep.ch, r.now_ns())
     if cal.changed { changed = true }
     if cal.settings_changed { settings_changed = true }
     let rem_refresh: bool = cal.changed || cal.reminder_fired || theme_changed || panel.plugins.calendar.lead != snap.calendar_lead || panel.launcher.visible() != snap_visible || panel.streamer != snap_streamer || panel.plugins.calendar.desired != snap.calendar_desired
@@ -146,10 +177,10 @@ priv fn plugins_overlay_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>,
     rem_changed
 }
 
-priv fn plugins_pump(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, w: LiveWorkers, now_ns: u64) -> bool needs { ui.WindowHost, sigil_host.Desktop } {
+priv fn plugins_pump(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, w: LiveWorkers, pb: PluginBuses, now_ns: u64) -> bool needs { ui.WindowHost, sigil_host.Desktop } {
     let changed: bool = false
     if gif_pump(mut panel, w.bg, now_ns / 1000000u64) { changed = true }
-    if aws_pump(mut panel, w.aws.req.sink) { changed = true }
+    if aws_pump(mut panel, pb.aws.req.sink) { changed = true }
     if github_pump(mut panel, w.worker.req.sink, w.bg, now_ns) { changed = true }
     if gif_media_turn(mut panel, mut r, w.bg.jobs.sink, now_ns) { changed = true }
     sync_model_timers(mut panel)
