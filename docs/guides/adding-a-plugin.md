@@ -15,12 +15,26 @@ Built-in plugins use compile-time metadata and explicit typed dispatch. Registra
    - Call `manifest_toggle` to enable or retire the slot and `worker_publish` with the ready host on success (see `app/worker_tests.blood` for an end-to-end example).
 4. **Add custom dispatch only as needed**:
    - Wire state, hotkey routing, custom activation, and reply handlers in `plugins/dispatch/`.
-   - Keep host and generation checks in the adapter; register native service groups in `services.blood`; wire dedicated concurrent workers in `app/live.blood`.
+   - Keep host and generation checks in the adapter; register native service groups in `services.blood`; wire dedicated concurrent workers through `app/live_workers.blood`, `app/live_turn.blood`, and the `scope` block in `app/live.blood`.
    - Plugins using existing views and effects require no changes in `shell/`.
 5. **Test & verify**:
    - Test the adapter beside its implementation (see [testing.md](testing.md)).
    - For new screens, register synthetic scenes in `app/fixtures/` and keep plugin-specific setup in the adapter (see [ui-screenshots.md](ui-screenshots.md)).
    - Run `mise run sigil:ci`.
+
+## Dedicated workers and live turn orchestration
+
+Keep `run_live` in `app/live.blood` as a thin top-level lifecycle coordinator — do not inline channel setup, turn phases, or release boilerplate into `run_live`:
+
+- **Channel & bus lifecycle (`app/live_workers.blood`)**: Group channels and sinks in `LiveWorkers` (or a dedicated `*Bus` struct when the worker has an independent early-shutdown stage). Non-`Shareable` session handles (such as `Option<ConfigFile>`) must be passed to worker forks via one-shot handoff channels (`send_session_handoff`) and drained with `Channel.close_drain` on release.
+- **Lexical `scope` / `fork` and teardown order (`app/live.blood`)**: Keep `fork` and `Task.join_ok` lexically inside `run_live`'s `scope` block so task lifetimes stay statically bounded. Preserve the exact shutdown sequence:
+  1. Celebration worker (cap-1 channels: close sink, join, drain replies, release).
+  2. Update workers (`begin_update_shutdown` stops transport and closes sinks, join fetch/restart workers, then `finish_update_quit` installs/retires stages).
+  3. Bounded/blocking pre-join closes (`close_pre_join` closes message sinks, script lanes, favicon lanes, desktop sink, and disarms/stops Calendar) **before** joining script, calendar, desktop, message, and favicon workers — preventing bounded-channel deadlocks — followed by `wipe_message_queues`.
+  4. GIF media pool close/join, then release script and media buses.
+  5. Discard Quicklinks pending state, send `.Stop` and join registry/preview/GitHub/AWS/credential/GIF workers, wiping credential (`wipe_credential_queues`) and queued GIF secrets (`gif_discard_queued`).
+  6. `release_live_workers` releases every remaining sink and channel (wiping undelivered clipboard/history replies via `qo_wipe_reply` and releasing any unconsumed `ConfigFile` handoffs), followed post-scope by `release_window_caches`.
+- **Turn orchestration (`app/live_turn.blood`)**: Add per-turn plugin drains, post-turns, or pumps to the matching phase helper (`turn_pump_host`, `turn_drain_replies_and_media`, `turn_dispatch_activation`, `turn_plugin_postturns`, `turn_credentials_and_desktop`, `turn_updates`, `turn_overlays_and_pumps`, `turn_flush_and_invalidate`) rather than expanding the `while cont` loop in `app/live.blood`.
 
 ## Plugin lifecycle and host retirement (`PluginSlot`)
 

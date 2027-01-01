@@ -1,0 +1,461 @@
+namespace runtime
+
+// Worker channel/sink bundles and shutdown helpers for run_live.
+// All `fork` and `Task.join_ok` calls remain lexically inside `scope`
+// in app/live.blood (Blood scope/fork rules forbid returning forked
+// tasks out of helpers), while channel creation, one-shot ConfigFile
+// handoffs, bounded-channel pre-join closes, secret wiping, and
+// resource releases live here.
+
+priv fn send_session_handoff(sink: std.sync.Sink<Option<sigil_store.ConfigFile>>, session_file: Option<sigil_store.ConfigFile>) {
+    let initial: Option<sigil_store.ConfigFile> = credential_shared_file(session_file)
+    match sink.send(move initial) {
+        .Ok(()) => {}
+        .Err(std.sync.SendError.Full { item }) => release_session_config(move item)
+        .Err(std.sync.SendError.Closed { item }) => release_session_config(move item)
+    }
+}
+
+priv struct CelebrationBus {
+    pub jobs: std.sync.Channel<CelebrationJob>
+    pub job_sink: std.sync.Sink<CelebrationJob>
+    pub replies: std.sync.Channel<CelebrationReply>
+    pub reply_sink: std.sync.Sink<CelebrationReply>
+}
+
+priv fn open_celebration_bus() -> CelebrationBus {
+    let jobs: std.sync.Channel<CelebrationJob> = std.sync.Channel.new(1u64)
+    let job_sink: std.sync.Sink<CelebrationJob> = jobs.sink()
+    let replies: std.sync.Channel<CelebrationReply> = std.sync.Channel.new(1u64)
+    let reply_sink: std.sync.Sink<CelebrationReply> = replies.sink()
+    CelebrationBus { jobs: jobs, job_sink: job_sink, replies: replies, reply_sink: reply_sink }
+}
+
+priv fn drain_and_release_celebration(move bus: CelebrationBus) {
+    let CelebrationBus { jobs, job_sink, replies, reply_sink } = move bus
+    let draining: bool = true
+    while draining {
+        match replies.try_recv() {
+            .Ok(reply) => {
+                let CelebrationReply { effect: _, pixels: _ } = move reply
+            }
+            .Err(_) => {
+                draining = false
+            }
+        }
+    }
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+    std.sync.Sink.release(move reply_sink)
+    std.sync.Channel.release(move replies)
+}
+
+priv struct UpdateBus {
+    pub checks: std.sync.Channel<UpdateCheck>
+    pub check_sink: std.sync.Sink<UpdateCheck>
+    pub restarts: std.sync.Channel<UpdateRestart>
+    pub restart_sink: std.sync.Sink<UpdateRestart>
+    pub events: std.sync.Channel<UpdateEvent>
+    pub event_sink_fetch: std.sync.Sink<UpdateEvent>
+    pub event_sink_restart: std.sync.Sink<UpdateEvent>
+}
+
+priv fn open_update_bus() -> UpdateBus {
+    let checks: std.sync.Channel<UpdateCheck> = std.sync.Channel.new(1u64)
+    let check_sink: std.sync.Sink<UpdateCheck> = checks.sink()
+    let restarts: std.sync.Channel<UpdateRestart> = std.sync.Channel.new(1u64)
+    let restart_sink: std.sync.Sink<UpdateRestart> = restarts.sink()
+    let events: std.sync.Channel<UpdateEvent> = std.sync.Channel.unbounded()
+    let event_sink_fetch: std.sync.Sink<UpdateEvent> = events.sink()
+    let event_sink_restart: std.sync.Sink<UpdateEvent> = events.sink()
+    UpdateBus {
+        checks: checks
+        check_sink: check_sink
+        restarts: restarts
+        restart_sink: restart_sink
+        events: events
+        event_sink_fetch: event_sink_fetch
+        event_sink_restart: event_sink_restart
+    }
+}
+
+priv fn begin_update_shutdown(bus: UpdateBus) needs { sigil_https.UpdateTransport } {
+    sigil_https.UpdateTransport.stop()
+    std.sync.Sink.close(bus.check_sink)
+    std.sync.Sink.close(bus.restart_sink)
+}
+
+priv fn finish_update_quit(mut updates: Updates, move owned_stages: Vec<OwnedStage>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    match install_for_quit(mut updates) {
+        .Ok(()) => {}
+        .Err(e) => std.sys.Stdio.eprintln("sigil: Update failed: $e")
+    }
+    let _retired_stages: Vec<OwnedStage> = retire_stages(move owned_stages, .None)
+}
+
+priv fn release_update_bus(move bus: UpdateBus) {
+    let UpdateBus { checks, check_sink, restarts, restart_sink, events, event_sink_fetch, event_sink_restart } = move bus
+    std.sync.Sink.release(move check_sink)
+    std.sync.Channel.release(move checks)
+    std.sync.Sink.release(move restart_sink)
+    std.sync.Channel.release(move restarts)
+    std.sync.Sink.release(move event_sink_fetch)
+    std.sync.Sink.release(move event_sink_restart)
+    std.sync.Channel.release(move events)
+}
+
+priv struct ScriptBus {
+    pub gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>
+    pub gate_scan: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>
+    pub gate_exec1: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>
+    pub gate_exec2: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>
+    pub scans: std.sync.Channel<ScriptLaneRequest>
+    pub scan_sink: std.sync.Sink<ScriptLaneRequest>
+    pub jobs: std.sync.Channel<ScriptJob>
+    pub job_sink: std.sync.Sink<ScriptJob>
+    pub events: std.sync.Channel<ScriptEvent>
+    pub ev_sink_scan: std.sync.Sink<ScriptEvent>
+    pub ev_sink_exec1: std.sync.Sink<ScriptEvent>
+    pub ev_sink_exec2: std.sync.Sink<ScriptEvent>
+}
+
+priv fn open_script_bus() -> ScriptBus {
+    let gate = script_host_gate(.None)
+    let scans: std.sync.Channel<ScriptLaneRequest> = std.sync.Channel.new(16u64)
+    let scan_sink: std.sync.Sink<ScriptLaneRequest> = scans.sink()
+    let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.new(32u64)
+    let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+    let events: std.sync.Channel<ScriptEvent> = std.sync.Channel.new(64u64)
+    let gate_scan = gate.share()
+    let gate_exec1 = gate.share()
+    let gate_exec2 = gate.share()
+    let ev_sink_scan: std.sync.Sink<ScriptEvent> = events.sink()
+    let ev_sink_exec1: std.sync.Sink<ScriptEvent> = events.sink()
+    let ev_sink_exec2: std.sync.Sink<ScriptEvent> = events.sink()
+    ScriptBus {
+        gate: gate
+        gate_scan: gate_scan
+        gate_exec1: gate_exec1
+        gate_exec2: gate_exec2
+        scans: scans
+        scan_sink: scan_sink
+        jobs: jobs
+        job_sink: job_sink
+        events: events
+        ev_sink_scan: ev_sink_scan
+        ev_sink_exec1: ev_sink_exec1
+        ev_sink_exec2: ev_sink_exec2
+    }
+}
+
+priv fn release_script_bus(move bus: ScriptBus) {
+    let ScriptBus { gate, gate_scan, gate_exec1, gate_exec2, scans, scan_sink, jobs, job_sink, events, ev_sink_scan, ev_sink_exec1, ev_sink_exec2 } = move bus
+    std.sync.Sink.release(move ev_sink_scan)
+    std.sync.Sink.release(move ev_sink_exec1)
+    std.sync.Sink.release(move ev_sink_exec2)
+    std.sync.Shared.release_mutex(move gate_scan)
+    std.sync.Shared.release_mutex(move gate_exec1)
+    std.sync.Shared.release_mutex(move gate_exec2)
+    let draining: bool = true
+    while draining {
+        match events.try_recv() {
+            .Ok(_event) => {}
+            .Err(_) => { draining = false }
+        }
+    }
+    std.sync.Sink.release(move scan_sink)
+    std.sync.Channel.release(move scans)
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move events)
+    std.sync.Shared.release_mutex(move gate)
+}
+
+priv struct MediaBus {
+    pub jobs: std.sync.Channel<GifMediaJob>
+    pub sink: std.sync.Sink<GifMediaJob>
+    pub results: std.sync.Channel<GifMediaCompletion>
+    pub out: std.sync.Sink<GifMediaCompletion>
+}
+
+priv fn open_media_bus() -> MediaBus {
+    let jobs: std.sync.Channel<GifMediaJob> = std.sync.Channel.unbounded()
+    let sink = jobs.sink()
+    let results: std.sync.Channel<GifMediaCompletion> = std.sync.Channel.unbounded()
+    let out = results.sink()
+    MediaBus { jobs: jobs, sink: sink, results: results, out: out }
+}
+
+priv fn release_media_bus(move bus: MediaBus) {
+    let MediaBus { jobs, sink, results, out } = move bus
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move jobs)
+    std.sync.Sink.release(move out)
+    std.sync.Channel.release(move results)
+}
+
+priv struct LiveWorkers {
+    pub requests: std.sync.Channel<WorkerRequest>
+    pub request_sink: std.sync.Sink<WorkerRequest>
+    pub replies: std.sync.Channel<WorkerReply>
+    pub reply_sink: std.sync.Sink<WorkerReply>
+    pub quicklinks_handoff: std.sync.Channel<Option<sigil_store.ConfigFile>>
+    pub quicklinks_handoff_sink: std.sync.Sink<Option<sigil_store.ConfigFile>>
+    pub preview_jobs: std.sync.Channel<PreviewJob>
+    pub preview_job_sink: std.sync.Sink<PreviewJob>
+    pub preview_results: std.sync.Channel<PreviewResult>
+    pub preview_result_sink: std.sync.Sink<PreviewResult>
+    pub favicon_jobs: std.sync.Channel<str>
+    pub favicon_job_sink: std.sync.Sink<str>
+    pub favicon_results: std.sync.Channel<FaviconReply>
+    pub favicon_reply_sink1: std.sync.Sink<FaviconReply>
+    pub favicon_reply_sink2: std.sync.Sink<FaviconReply>
+    pub github_jobs: std.sync.Channel<sigil_github.GitHubJob>
+    pub github_job_sink: std.sync.Sink<sigil_github.GitHubJob>
+    pub github_completions: std.sync.Channel<sigil_github.GitHubCompletion>
+    pub github_completion_sink: std.sync.Sink<sigil_github.GitHubCompletion>
+    pub aws_jobs: std.sync.Channel<AwsJob>
+    pub aws_job_sink: std.sync.Sink<AwsJob>
+    pub aws_completions: std.sync.Channel<AwsCompletion>
+    pub aws_completion_sink: std.sync.Sink<AwsCompletion>
+    pub gif_jobs: std.sync.Channel<GifJob>
+    pub gif_job_sink: std.sync.Sink<GifJob>
+    pub gif_completions: std.sync.Channel<GifCompletion>
+    pub gif_completion_sink: std.sync.Sink<GifCompletion>
+    pub gif_downloads: std.sync.Channel<GifDownloadJob>
+    pub gif_download_sink: std.sync.Sink<GifDownloadJob>
+    pub gif_download_completions: std.sync.Channel<GifDownloadDone>
+    pub gif_download_completion_sink: std.sync.Sink<GifDownloadDone>
+    pub credential_jobs: std.sync.Channel<CredentialJob>
+    pub credential_job_sink: std.sync.Sink<CredentialJob>
+    pub credential_replies: std.sync.Channel<CredentialReply>
+    pub credential_reply_sink: std.sync.Sink<CredentialReply>
+    pub credential_handoff: std.sync.Channel<Option<sigil_store.ConfigFile>>
+    pub credential_handoff_sink: std.sync.Sink<Option<sigil_store.ConfigFile>>
+    pub message_jobs: std.sync.Channel<MessageJob>
+    pub message_job_sink: std.sync.Sink<MessageJob>
+    pub message_replies: std.sync.Channel<MessageReply>
+    pub message_reply_sink: std.sync.Sink<MessageReply>
+    pub calendar_jobs: std.sync.Channel<CalendarJob>
+    pub calendar_job_sink: std.sync.Sink<CalendarJob>
+    pub calendar_replies: std.sync.Channel<CalendarReply>
+    pub calendar_reply_sink: std.sync.Sink<CalendarReply>
+    pub desktop_jobs: std.sync.Channel<DesktopJob>
+    pub desktop_job_sink: std.sync.Sink<DesktopJob>
+    pub desktop_replies: std.sync.Channel<DesktopDone>
+    pub desktop_reply_sink: std.sync.Sink<DesktopDone>
+}
+
+priv fn open_live_workers(session_file: Option<sigil_store.ConfigFile>) -> LiveWorkers {
+    let requests: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+    let request_sink: std.sync.Sink<WorkerRequest> = requests.sink()
+    let replies: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded()
+    let reply_sink: std.sync.Sink<WorkerReply> = replies.sink()
+    // The registry worker's Quicklinks session share and the credential
+    // worker's session share both travel over one-shot channels because
+    // Option<ConfigFile> is not Shareable and cannot be captured directly
+    // into a fork; each worker releases its share after its loop exits.
+    let quicklinks_handoff: std.sync.Channel<Option<sigil_store.ConfigFile>> = std.sync.Channel.unbounded()
+    let quicklinks_handoff_sink: std.sync.Sink<Option<sigil_store.ConfigFile>> = quicklinks_handoff.sink()
+    send_session_handoff(quicklinks_handoff_sink, session_file)
+    let preview_jobs: std.sync.Channel<PreviewJob> = std.sync.Channel.new(1u64)
+    let preview_job_sink: std.sync.Sink<PreviewJob> = preview_jobs.sink()
+    let preview_results: std.sync.Channel<PreviewResult> = std.sync.Channel.new(1u64)
+    let preview_result_sink: std.sync.Sink<PreviewResult> = preview_results.sink()
+    let favicon_jobs: std.sync.Channel<str> = std.sync.Channel.new(FAVICON_MAX_INFLIGHT)
+    let favicon_job_sink: std.sync.Sink<str> = favicon_jobs.sink()
+    let favicon_results: std.sync.Channel<FaviconReply> = std.sync.Channel.new(FAVICON_MAX_INFLIGHT)
+    let favicon_reply_sink1: std.sync.Sink<FaviconReply> = favicon_results.sink()
+    let favicon_reply_sink2: std.sync.Sink<FaviconReply> = favicon_results.sink()
+    let github_jobs: std.sync.Channel<sigil_github.GitHubJob> = std.sync.Channel.unbounded()
+    let github_job_sink: std.sync.Sink<sigil_github.GitHubJob> = github_jobs.sink()
+    let github_completions: std.sync.Channel<sigil_github.GitHubCompletion> = std.sync.Channel.unbounded()
+    let github_completion_sink: std.sync.Sink<sigil_github.GitHubCompletion> = github_completions.sink()
+    let aws_jobs: std.sync.Channel<AwsJob> = std.sync.Channel.unbounded()
+    let aws_job_sink: std.sync.Sink<AwsJob> = aws_jobs.sink()
+    let aws_completions: std.sync.Channel<AwsCompletion> = std.sync.Channel.unbounded()
+    let aws_completion_sink: std.sync.Sink<AwsCompletion> = aws_completions.sink()
+    let gif_jobs: std.sync.Channel<GifJob> = std.sync.Channel.unbounded()
+    let gif_job_sink: std.sync.Sink<GifJob> = gif_jobs.sink()
+    let gif_completions: std.sync.Channel<GifCompletion> = std.sync.Channel.unbounded()
+    let gif_completion_sink: std.sync.Sink<GifCompletion> = gif_completions.sink()
+    let gif_downloads: std.sync.Channel<GifDownloadJob> = std.sync.Channel.unbounded()
+    let gif_download_sink: std.sync.Sink<GifDownloadJob> = gif_downloads.sink()
+    let gif_download_completions: std.sync.Channel<GifDownloadDone> = std.sync.Channel.unbounded()
+    let gif_download_completion_sink: std.sync.Sink<GifDownloadDone> = gif_download_completions.sink()
+    let credential_jobs: std.sync.Channel<CredentialJob> = std.sync.Channel.unbounded()
+    let credential_job_sink: std.sync.Sink<CredentialJob> = credential_jobs.sink()
+    let credential_replies: std.sync.Channel<CredentialReply> = std.sync.Channel.unbounded()
+    let credential_reply_sink: std.sync.Sink<CredentialReply> = credential_replies.sink()
+    let credential_handoff: std.sync.Channel<Option<sigil_store.ConfigFile>> = std.sync.Channel.unbounded()
+    let credential_handoff_sink: std.sync.Sink<Option<sigil_store.ConfigFile>> = credential_handoff.sink()
+    send_session_handoff(credential_handoff_sink, session_file)
+    let message_jobs: std.sync.Channel<MessageJob> = std.sync.Channel.new(1u64)
+    let message_job_sink: std.sync.Sink<MessageJob> = message_jobs.sink()
+    let message_replies: std.sync.Channel<MessageReply> = std.sync.Channel.unbounded()
+    let message_reply_sink: std.sync.Sink<MessageReply> = message_replies.sink()
+    let calendar_jobs: std.sync.Channel<CalendarJob> = std.sync.Channel.unbounded()
+    let calendar_job_sink: std.sync.Sink<CalendarJob> = calendar_jobs.sink()
+    let calendar_replies: std.sync.Channel<CalendarReply> = std.sync.Channel.unbounded()
+    let calendar_reply_sink: std.sync.Sink<CalendarReply> = calendar_replies.sink()
+    let desktop_jobs: std.sync.Channel<DesktopJob> = std.sync.Channel.unbounded()
+    let desktop_job_sink: std.sync.Sink<DesktopJob> = desktop_jobs.sink()
+    let desktop_replies: std.sync.Channel<DesktopDone> = std.sync.Channel.unbounded()
+    let desktop_reply_sink: std.sync.Sink<DesktopDone> = desktop_replies.sink()
+    LiveWorkers {
+        requests: requests
+        request_sink: request_sink
+        replies: replies
+        reply_sink: reply_sink
+        quicklinks_handoff: quicklinks_handoff
+        quicklinks_handoff_sink: quicklinks_handoff_sink
+        preview_jobs: preview_jobs
+        preview_job_sink: preview_job_sink
+        preview_results: preview_results
+        preview_result_sink: preview_result_sink
+        favicon_jobs: favicon_jobs
+        favicon_job_sink: favicon_job_sink
+        favicon_results: favicon_results
+        favicon_reply_sink1: favicon_reply_sink1
+        favicon_reply_sink2: favicon_reply_sink2
+        github_jobs: github_jobs
+        github_job_sink: github_job_sink
+        github_completions: github_completions
+        github_completion_sink: github_completion_sink
+        aws_jobs: aws_jobs
+        aws_job_sink: aws_job_sink
+        aws_completions: aws_completions
+        aws_completion_sink: aws_completion_sink
+        gif_jobs: gif_jobs
+        gif_job_sink: gif_job_sink
+        gif_completions: gif_completions
+        gif_completion_sink: gif_completion_sink
+        gif_downloads: gif_downloads
+        gif_download_sink: gif_download_sink
+        gif_download_completions: gif_download_completions
+        gif_download_completion_sink: gif_download_completion_sink
+        credential_jobs: credential_jobs
+        credential_job_sink: credential_job_sink
+        credential_replies: credential_replies
+        credential_reply_sink: credential_reply_sink
+        credential_handoff: credential_handoff
+        credential_handoff_sink: credential_handoff_sink
+        message_jobs: message_jobs
+        message_job_sink: message_job_sink
+        message_replies: message_replies
+        message_reply_sink: message_reply_sink
+        calendar_jobs: calendar_jobs
+        calendar_job_sink: calendar_job_sink
+        calendar_replies: calendar_replies
+        calendar_reply_sink: calendar_reply_sink
+        desktop_jobs: desktop_jobs
+        desktop_job_sink: desktop_job_sink
+        desktop_replies: desktop_replies
+        desktop_reply_sink: desktop_reply_sink
+    }
+}
+
+// Close bounded and blocking sinks before joining script, calendar,
+// desktop, message, and favicon workers so no worker can deadlock
+// trying to send into a full channel during quit.
+priv fn close_pre_join(w: LiveWorkers, mut panel: Panel, sb: ScriptBus) needs { sigil_host.Calendar } {
+    std.sync.Sink.close(w.message_job_sink)
+    std.sync.Sink.close(w.message_reply_sink)
+    script_shutdown_lanes(mut panel, sb.gate, sb.scan_sink, sb.job_sink, sb.events)
+    favicon_shutdown_lanes(mut panel, w.favicon_job_sink, w.favicon_results)
+    // Close desktop jobs before any join: a pending Calendar read
+    // must not keep the serial launch loop working through queued
+    // launches after quit.
+    std.sync.Sink.close(w.desktop_job_sink)
+    calendar_shutdown(mut panel, w.calendar_job_sink)
+    let _calstop: std.Result<(), std.sync.SendError<CalendarJob>> = w.calendar_job_sink.send(.Stop)
+}
+
+priv fn wipe_message_queues(w: LiveWorkers) {
+    let _msg_drained: u64 = mw_drain_jobs(w.message_jobs)
+    loop {
+        match w.message_replies.try_recv() {
+            .Ok(rep) => mw_wipe_reply(move rep),
+            .Err(_) => break (),
+        }
+    }
+}
+
+priv fn wipe_credential_queues(w: LiveWorkers, mut panel: Panel) {
+    let draining: bool = true
+    while draining {
+        match w.credential_replies.try_recv() {
+            .Ok(rep) => wipe_reply(move rep)
+            .Err(_) => { draining = false }
+        }
+    }
+    panel.wipe_credential_records()
+}
+
+priv fn release_live_workers(move w: LiveWorkers, move ub: UpdateBus) {
+    let LiveWorkers {
+        requests, request_sink, replies, reply_sink,
+        quicklinks_handoff, quicklinks_handoff_sink,
+        preview_jobs, preview_job_sink, preview_results, preview_result_sink,
+        favicon_jobs, favicon_job_sink, favicon_results, favicon_reply_sink1, favicon_reply_sink2,
+        github_jobs, github_job_sink, github_completions, github_completion_sink,
+        aws_jobs, aws_job_sink, aws_completions, aws_completion_sink,
+        gif_jobs, gif_job_sink, gif_completions, gif_completion_sink,
+        gif_downloads, gif_download_sink, gif_download_completions, gif_download_completion_sink,
+        credential_jobs, credential_job_sink, credential_replies, credential_reply_sink,
+        credential_handoff, credential_handoff_sink,
+        message_jobs, message_job_sink, message_replies, message_reply_sink,
+        calendar_jobs, calendar_job_sink, calendar_replies, calendar_reply_sink,
+        desktop_jobs, desktop_job_sink, desktop_replies, desktop_reply_sink
+    } = move w
+    std.sync.Sink.release(move preview_job_sink)
+    std.sync.Channel.release(move preview_jobs)
+    std.sync.Sink.release(move preview_result_sink)
+    std.sync.Channel.release(move preview_results)
+    std.sync.Sink.release(move favicon_job_sink)
+    std.sync.Channel.release(move favicon_jobs)
+    std.sync.Sink.release(move favicon_reply_sink1)
+    std.sync.Sink.release(move favicon_reply_sink2)
+    std.sync.Channel.release(move favicon_results)
+    std.sync.Sink.release(move github_job_sink)
+    std.sync.Channel.release(move github_jobs)
+    std.sync.Sink.release(move github_completion_sink)
+    std.sync.Channel.release(move github_completions)
+    release_update_bus(move ub)
+    std.sync.Sink.release(move aws_job_sink)
+    std.sync.Channel.release(move aws_jobs)
+    std.sync.Sink.release(move aws_completion_sink)
+    std.sync.Channel.release(move aws_completions)
+    std.sync.Sink.release(move credential_job_sink)
+    std.sync.Channel.release(move credential_jobs)
+    std.sync.Sink.release(move credential_reply_sink)
+    std.sync.Channel.release(move credential_replies)
+    std.sync.Sink.release(move credential_handoff_sink)
+    std.sync.Channel.close_drain(move credential_handoff, { move item => release_session_config(move item) })
+    std.sync.Sink.release(move quicklinks_handoff_sink)
+    std.sync.Channel.close_drain(move quicklinks_handoff, { move item => release_session_config(move item) })
+    std.sync.Sink.release(move gif_job_sink)
+    std.sync.Channel.release(move gif_jobs)
+    std.sync.Sink.release(move gif_completion_sink)
+    std.sync.Channel.release(move gif_completions)
+    std.sync.Sink.release(move gif_download_sink)
+    std.sync.Channel.release(move gif_downloads)
+    std.sync.Sink.release(move gif_download_completion_sink)
+    std.sync.Channel.release(move gif_download_completions)
+    std.sync.Sink.release(move message_job_sink)
+    std.sync.Channel.release(move message_jobs)
+    std.sync.Sink.release(move message_reply_sink)
+    std.sync.Channel.release(move message_replies)
+    std.sync.Sink.release(move calendar_job_sink)
+    std.sync.Channel.release(move calendar_jobs)
+    std.sync.Sink.release(move calendar_reply_sink)
+    std.sync.Channel.release(move calendar_replies)
+    std.sync.Sink.release(move desktop_job_sink)
+    std.sync.Channel.release(move desktop_jobs)
+    std.sync.Sink.release(move desktop_reply_sink)
+    std.sync.Channel.release(move desktop_replies)
+    std.sync.Sink.release(move request_sink)
+    std.sync.Channel.release(move requests)
+    std.sync.Sink.release(move reply_sink)
+    std.sync.Channel.close_drain(move replies, { move item => qo_wipe_reply(move item) })
+}
