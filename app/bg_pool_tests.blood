@@ -1,0 +1,81 @@
+namespace runtime
+
+// Unit and seeded property tests for the shared background worker pool
+// (BgBus, BgEpochs cooperative cancellation, and shutdown draining/wiping).
+
+test "bg pool cooperative cancel epochs isolate github and gif and cancel_all bumps both" {
+    let cancel = std.sync.Shared.new_mutex<BgEpochs>(BgEpochs {})
+    let g1 = bg_bump_github(cancel)
+    let f1 = bg_bump_gif(cancel)
+    assert !bg_github_cancelled(cancel, g1)
+    assert !bg_gif_cancelled(cancel, f1)
+
+    let g2 = bg_bump_github(cancel)
+    assert bg_github_cancelled(cancel, g1)
+    assert !bg_github_cancelled(cancel, g2)
+    assert !bg_gif_cancelled(cancel, f1)
+
+    bg_cancel_all(cancel)
+    assert bg_github_cancelled(cancel, g2)
+    assert bg_gif_cancelled(cancel, f1)
+    std.sync.Shared.release_mutex(move cancel)
+}
+
+test "bg pool shutdown drops queued jobs and releases cleanly" {
+    let bg = open_bg_bus()
+    let panel = Panel.new()
+    let host = sched_host()
+    let settings = sigil_gif.Settings {
+        api_key: .Some("synthetic-secret-key")
+        content_filter: .Medium
+        locale: .None
+        cache_max_mb: 200u64
+    }
+    assert bg.jobs.sink.send(.GifFetch {
+        epoch: 1u64
+        host: host
+        request: sigil_gif.GridRequest { generation: 1u64, query: "cats", page: 1u64 }
+        settings: settings
+        customer_id: "cust-1"
+    }).is_ok()
+    assert bg.jobs.sink.send(.Favicon("https://example.test")).is_ok()
+
+    begin_bg_shutdown(bg, mut panel)
+    assert panel.favicons.closed
+    assert bg.jobs.ch.try_recv().is_err()
+    assert bg.jobs.sink.send(.Favicon("https://after.test")).is_err()
+    release_bg_bus(move bg)
+}
+
+test "generated bg epoch sequences cancel every superseded epoch without cross-plugin leakage" (seed: u64, mut t: std.Tape) {
+    let cancel = std.sync.Shared.new_mutex<BgEpochs>(BgEpochs {})
+    let gh_latest: u64 = 0u64
+    let gif_latest: u64 = 0u64
+    let gh_seen: Vec<u64> = []
+    let gif_seen: Vec<u64> = []
+
+    for _step in 0..24 {
+        match t.pick(3) {
+            0 => {
+                gh_latest = bg_bump_github(cancel)
+                gh_seen.push(gh_latest)
+            }
+            1 => {
+                gif_latest = bg_bump_gif(cancel)
+                gif_seen.push(gif_latest)
+            }
+            _ => {
+                bg_cancel_all(cancel)
+                gh_latest = gh_latest.wrapping_add(1u64)
+                gif_latest = gif_latest.wrapping_add(1u64)
+            }
+        }
+        for e in gh_seen.view_of() {
+            assert bg_github_cancelled(cancel, e) == (e != gh_latest)
+        }
+        for e in gif_seen.view_of() {
+            assert bg_gif_cancelled(cancel, e) == (e != gif_latest)
+        }
+    }
+    std.sync.Shared.release_mutex(move cancel)
+}

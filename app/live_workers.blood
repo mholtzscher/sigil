@@ -49,33 +49,6 @@ priv fn duplex_release<Req, Rep>(move d: Duplex<Req, Rep>) {
     pipe_release(move rep)
 }
 
-priv struct FanIn2<T> {
-    pub ch: std.sync.Channel<T>
-    pub sink1: std.sync.Sink<T>
-    pub sink2: std.sync.Sink<T>
-}
-
-priv fn fanin2_unbounded<T>() -> FanIn2<T> {
-    let ch: std.sync.Channel<T> = std.sync.Channel.unbounded()
-    let sink1 = ch.sink()
-    let sink2 = ch.sink()
-    FanIn2 { ch: ch, sink1: sink1, sink2: sink2 }
-}
-
-priv fn fanin2_bounded<T>(cap: u64) -> FanIn2<T> {
-    let ch: std.sync.Channel<T> = std.sync.Channel.new(cap)
-    let sink1 = ch.sink()
-    let sink2 = ch.sink()
-    FanIn2 { ch: ch, sink1: sink1, sink2: sink2 }
-}
-
-priv fn fanin2_release<T>(move f: FanIn2<T>) {
-    let FanIn2 { ch, sink1, sink2 } = move f
-    std.sync.Sink.release(move sink1)
-    std.sync.Sink.release(move sink2)
-    std.sync.Channel.release(move ch)
-}
-
 priv struct SessionHandoff {
     pub ch: std.sync.Channel<Option<sigil_store.ConfigFile>>
     pub sink: std.sync.Sink<Option<sigil_store.ConfigFile>>
@@ -112,14 +85,21 @@ priv fn drain_and_release_celebration(move cb: Duplex<CelebrationJob, Celebratio
 priv struct UpdateBus {
     pub checks: Pipe<UpdateCheck>
     pub restarts: Pipe<UpdateRestart>
-    pub events: FanIn2<UpdateEvent>
+    pub events: std.sync.Channel<UpdateEvent>
+    pub event_sink_fetch: std.sync.Sink<UpdateEvent>
+    pub event_sink_restart: std.sync.Sink<UpdateEvent>
 }
 
 priv fn open_update_bus() -> UpdateBus {
+    let events: std.sync.Channel<UpdateEvent> = std.sync.Channel.unbounded()
+    let event_sink_fetch = events.sink()
+    let event_sink_restart = events.sink()
     UpdateBus {
         checks: pipe_bounded<UpdateCheck>(1u64)
         restarts: pipe_bounded<UpdateRestart>(1u64)
-        events: fanin2_unbounded<UpdateEvent>()
+        events: events
+        event_sink_fetch: event_sink_fetch
+        event_sink_restart: event_sink_restart
     }
 }
 
@@ -138,10 +118,12 @@ priv fn finish_update_quit(mut updates: Updates, move owned_stages: Vec<OwnedSta
 }
 
 priv fn release_update_bus(move bus: UpdateBus) {
-    let UpdateBus { checks, restarts, events } = move bus
+    let UpdateBus { checks, restarts, events, event_sink_fetch, event_sink_restart } = move bus
     pipe_release(move checks)
     pipe_release(move restarts)
-    fanin2_release(move events)
+    std.sync.Sink.release(move event_sink_fetch)
+    std.sync.Sink.release(move event_sink_restart)
+    std.sync.Channel.release(move events)
 }
 
 priv struct ScriptBus {
@@ -197,13 +179,8 @@ priv fn release_script_bus(move bus: ScriptBus) {
 priv struct LiveWorkers {
     pub worker: Duplex<WorkerRequest, WorkerReply>
     pub quicklinks_handoff: SessionHandoff
-    pub preview: Duplex<PreviewJob, PreviewResult>
-    pub favicon_jobs: Pipe<str>
-    pub favicon_results: FanIn2<FaviconReply>
-    pub github: Duplex<sigil_github.GitHubJob, sigil_github.GitHubCompletion>
+    pub bg: BgBus
     pub aws: Duplex<AwsJob, AwsCompletion>
-    pub gif: Duplex<GifJob, GifCompletion>
-    pub gif_download: Duplex<GifDownloadJob, GifDownloadDone>
     pub credential: Duplex<CredentialJob, CredentialReply>
     pub credential_handoff: SessionHandoff
     pub message: Duplex<MessageJob, MessageReply>
@@ -219,13 +196,8 @@ priv fn open_live_workers(session_file: Option<sigil_store.ConfigFile>) -> LiveW
     LiveWorkers {
         worker: duplex_unbounded<WorkerRequest, WorkerReply>()
         quicklinks_handoff: open_session_handoff(session_file)
-        preview: duplex_bounded<PreviewJob, PreviewResult>(1u64, 1u64)
-        favicon_jobs: pipe_bounded<str>(FAVICON_MAX_INFLIGHT)
-        favicon_results: fanin2_bounded<FaviconReply>(FAVICON_MAX_INFLIGHT)
-        github: duplex_unbounded<sigil_github.GitHubJob, sigil_github.GitHubCompletion>()
+        bg: open_bg_bus()
         aws: duplex_unbounded<AwsJob, AwsCompletion>()
-        gif: duplex_unbounded<GifJob, GifCompletion>()
-        gif_download: duplex_unbounded<GifDownloadJob, GifDownloadDone>()
         credential: duplex_unbounded<CredentialJob, CredentialReply>()
         credential_handoff: open_session_handoff(session_file)
         message: Duplex { req: pipe_bounded<MessageJob>(1u64), rep: pipe_unbounded<MessageReply>() }
@@ -235,13 +207,13 @@ priv fn open_live_workers(session_file: Option<sigil_store.ConfigFile>) -> LiveW
 }
 
 // Close bounded and blocking sinks before joining script, calendar,
-// message, and favicon workers so no worker can deadlock
-// trying to send into a full channel during quit.
+// message, and background pool workers so no worker can deadlock
+// or start queued work during quit.
 priv fn close_pre_join(w: LiveWorkers, mut panel: Panel, sb: ScriptBus) needs { sigil_host.Calendar } {
     std.sync.Sink.close(w.message.req.sink)
     std.sync.Sink.close(w.message.rep.sink)
     script_shutdown_lanes(mut panel, sb.gate, sb.scans.sink, sb.jobs.sink, sb.events)
-    favicon_shutdown_lanes(mut panel, w.favicon_jobs.sink, w.favicon_results.ch)
+    begin_bg_shutdown(w.bg, mut panel)
     calendar_shutdown(mut panel, w.calendar.req.sink)
     let _calstop: std.Result<(), std.sync.SendError<CalendarJob>> = w.calendar.req.sink.send(.Stop)
 }
@@ -268,23 +240,16 @@ priv fn wipe_credential_queues(w: LiveWorkers, mut panel: Panel) {
 
 priv fn release_live_workers(move w: LiveWorkers) {
     let LiveWorkers {
-        worker, quicklinks_handoff, preview,
-        favicon_jobs, favicon_results,
-        github, aws, gif, gif_download,
+        worker, quicklinks_handoff, bg, aws,
         credential, credential_handoff,
         message, calendar, updates
     } = move w
-    duplex_release(move preview)
-    pipe_release(move favicon_jobs)
-    fanin2_release(move favicon_results)
-    duplex_release(move github)
+    release_bg_bus(move bg)
     release_update_bus(move updates)
     duplex_release(move aws)
     duplex_release(move credential)
     release_session_handoff(move credential_handoff)
     release_session_handoff(move quicklinks_handoff)
-    duplex_release(move gif)
-    duplex_release(move gif_download)
     duplex_release(move message)
     duplex_release(move calendar)
     let Duplex { req: worker_req, rep: worker_rep } = move worker

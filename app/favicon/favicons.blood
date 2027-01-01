@@ -155,20 +155,42 @@ priv fn favicon_reserve(mut c: Favicons, origin: str, demand: [str]) {
     }
 }
 
-priv fn favicon_dispatch(mut c: Favicons, jobs: std.sync.Sink<str>) -> u64 {
+@derive(Copy)
+priv enum FaviconSend { Ok, Full, Closed }
+
+priv fn favicon_dispatch_with(mut c: Favicons, send: (move str) -> FaviconSend) -> u64 {
     let sent: u64 = 0u64
     while favicon_count(c, .Inflight) < FAVICON_MAX_INFLIGHT {
         let .Some(at) = favicon_first(c, .Queued) else { break }
-        match jobs.try_send(c.entries[at].origin.clone()) {
-            .Ok(()) => {
+        match send(c.entries[at].origin.clone()) {
+            .Ok => {
                 c.entries[at].state = .Inflight
                 sent += 1u64
             }
-            .Err(std.sync.SendError.Full { item: _item }) => break
-            .Err(std.sync.SendError.Closed { item: _item }) => {
+            .Full => break
+            .Closed => {
                 c.close_lane()
                 break
             }
+        }
+    }
+    sent
+}
+
+priv fn favicon_pump_with(mut c: Favicons, demand: [str], now_ms: u64, send: (move str) -> FaviconSend) -> u64 {
+    if c.closed {
+        return 0u64
+    }
+    favicon_sweep(mut c, now_ms, demand)
+    let sent: u64 = 0u64
+    for i in 0..demand.len() {
+        if c.closed {
+            break
+        }
+        let origin: str = demand[i]
+        if !origin.is_empty() {
+            favicon_reserve(mut c, origin, demand)
+            sent += favicon_dispatch_with(mut c, send)
         }
     }
     sent
@@ -197,22 +219,23 @@ pub fn Favicons.close_lane(mut c: Favicons) {
 /// first. A full lane keeps its queue for the next pump. Returns
 /// the number of jobs dispatched by this call.
 pub fn Favicons.pump(mut c: Favicons, demand: [str], jobs: std.sync.Sink<str>, now_ms: u64) -> u64 {
-    if c.closed {
-        return 0u64
-    }
-    favicon_sweep(mut c, now_ms, demand)
-    let sent: u64 = 0u64
-    for i in 0..demand.len() {
-        if c.closed {
-            break
+    favicon_pump_with(mut c, demand, now_ms, { move origin =>
+        match jobs.try_send(move origin) {
+            .Ok(()) => .Ok
+            .Err(std.sync.SendError.Full { item: _ }) => .Full
+            .Err(std.sync.SendError.Closed { item: _ }) => .Closed
         }
-        let origin: str = demand[i]
-        if !origin.is_empty() {
-            favicon_reserve(mut c, origin, demand)
-            sent += favicon_dispatch(mut c, jobs)
+    })
+}
+
+priv fn favicon_pump_bg(mut c: Favicons, demand: [str], jobs: std.sync.Sink<BgJob>, now_ms: u64) -> u64 {
+    favicon_pump_with(mut c, demand, now_ms, { move origin =>
+        match jobs.try_send(.Favicon(move origin)) {
+            .Ok(()) => .Ok
+            .Err(std.sync.SendError.Full { item: _ }) => .Full
+            .Err(std.sync.SendError.Closed { item: _ }) => .Closed
         }
-    }
-    sent
+    })
 }
 
 pub fn Favicons.cached(c: Favicons, url: str) -> Option<PreviewImage> {

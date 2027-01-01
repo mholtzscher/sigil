@@ -30,79 +30,41 @@ priv fn refresh_active_view(mut s: Panel) {
     }
 }
 
-// One hotkey target for a provider Global press. Emoji, Processes,
-// Quicklinks, DevTools, and Clipboard History join GitHub/AWS/GIF here;
-// credential ProviderId is unchanged.
-@derive(Eq, Copy)
-pub enum GlobalTarget { Github, Aws, Gif, Emoji, Processes, Quicklinks, Devtools, History }
-
 // One provider hotkey press deferred until its startup ack,
 // stamped with the counters an intervening edit or dismissal
 // would move. Latest press wins the single slot.
 @derive(Eq, Copy)
 pub struct ProviderGlobalPending {
-    pub provider: GlobalTarget
+    pub provider: PluginId
     pub id: u32
     pub generation: u64
     pub revision: u64
 }
 
-priv fn global_target(provider: ProviderId) -> GlobalTarget {
-    match provider {
-        .Github => .Github
-        .Aws => .Aws
-        .Gif => .Gif
-    }
-}
-
-pub fn GlobalTarget.plugin_id(target: GlobalTarget) -> str {
-    match target {
-        .Github => "github"
-        .Aws => "aws"
-        .Gif => "gif"
-        .Emoji => "emoji"
-        .Processes => sigil_processes.ID
-        .Quicklinks => sigil_quicklinks.ID
-        .Devtools => sigil_devtools.ID
-        .History => sigil_clipboard.ID
-    }
-}
-
-pub fn GlobalTarget.from_plugin_id(id: str) -> Option<GlobalTarget> {
-    match id {
-        "github" => .Some(.Github)
-        "aws" => .Some(.Aws)
-        "gif" => .Some(.Gif)
-        "emoji" => .Some(.Emoji)
-        "processes" => .Some(.Processes)
-        "quicklinks" => .Some(.Quicklinks)
-        "devtools" => .Some(.Devtools)
-        "clipboard" => .Some(.History)
-        _ => .None
-    }
-}
-
-pub fn GlobalTarget.slot(target: GlobalTarget, s: Panel) -> PluginSlot {
+pub fn PluginId.slot(target: PluginId, s: Panel) -> PluginSlot {
     match target {
         .Github => s.plugins.github.slot
         .Aws => s.plugins.aws.slot
         .Gif => s.plugins.gif.slot
+        .Calendar => s.plugins.calendar.slot
         .Emoji => s.plugins.emoji.slot
         .Processes => s.plugins.processes.slot
         .Quicklinks => s.plugins.quicklinks.slot
+        .Scripts => s.plugins.scripts.slot
         .Devtools => s.plugins.devtools.slot
         .History => s.plugins.clipboard.slot
+        .Apps => PluginSlot {}
     }
 }
 
-pub fn GlobalTarget.requires_settled(target: GlobalTarget) -> bool {
+pub fn PluginId.requires_settled(target: PluginId) -> bool {
     match target {
         .Quicklinks | .Devtools | .History => true
         _ => false
     }
 }
 
-pub fn GlobalTarget.installed_host(target: GlobalTarget, s: Panel) -> Option<sigil_core.launcher.Host> {
+pub fn PluginId.installed_host(target: PluginId, s: Panel) -> Option<sigil_core.launcher.Host> {
     match target {
         .Github => if s.plugins.github.session is .Some(sess) { .Some(sess.host.clone()) } else { .None }
         .Aws => if s.plugins.aws.session is .Some(sess) { .Some(sess.host.clone()) } else { .None }
@@ -110,8 +72,11 @@ pub fn GlobalTarget.installed_host(target: GlobalTarget, s: Panel) -> Option<sig
         .Emoji => if s.plugins.emoji.session is .Some(sess) { .Some(sess.host.clone()) } else { .None }
         .Processes => s.plugins.processes.host.clone()
         .Quicklinks => if s.plugins.quicklinks.ui is .Some(ui) { .Some(ui.session.host.clone()) } else { .None }
+        .Scripts => if s.plugins.scripts.runtime is .Some(rt) { .Some(rt.session.host.clone()) } else { .None }
         .Devtools => s.plugins.devtools.host.clone()
         .History => s.plugins.clipboard.host.clone()
+        .Calendar => s.plugins.calendar.state.host()
+        .Apps => .None
     }
 }
 
@@ -124,7 +89,7 @@ priv fn manifest_has_command(manifest: sigil_core.launcher.Manifest, command: st
     false
 }
 
-priv fn GlobalTarget.has_command(target: GlobalTarget, s: Panel, command: str) -> bool {
+priv fn PluginId.has_global_command(target: PluginId, s: Panel, command: str) -> bool {
     match target {
         .Github => sigil_github.Session.title(command).is_some()
         .Aws => aws_title(command).is_some()
@@ -140,16 +105,17 @@ priv fn GlobalTarget.has_command(target: GlobalTarget, s: Panel, command: str) -
             .None => false
         }
         .History => command == "history"
+        _ => false
     }
 }
 
 // Fresh open above a clean root; untouched panel when it cannot open.
-priv fn open_provider_fresh(mut s: Panel, provider: GlobalTarget, command: str) -> bool {
+priv fn open_provider_fresh(mut s: Panel, provider: PluginId, command: str) -> bool {
     let .Some(host) = provider.installed_host(s) else { return false }
     if provider.requires_settled() && provider.slot(s).is_pending() {
         return false
     }
-    if sigil_core.launcher.Host.plugin(host) != provider.plugin_id() || !provider.has_command(s, command) {
+    if sigil_core.launcher.Host.plugin(host) != provider.id() || !provider.has_global_command(s, command) {
         return false
     }
     advance_action_generation(mut s)
@@ -165,25 +131,26 @@ priv fn open_provider_fresh(mut s: Panel, provider: GlobalTarget, command: str) 
         .Quicklinks => open_quicklinks(mut s, command)
         .Devtools => devtools_open_command(mut s, command)
         .History => history_open_command(mut s, command)
+        _ => false
     }
 }
 
-priv fn provider_global_command(s: Panel, id: u32) -> Option<(GlobalTarget, str)> {
+priv fn provider_global_command(s: Panel, id: u32) -> Option<(PluginId, str)> {
     let .Some(active) = s.bindings.binding_for_id(id) else { return .None }
     let .Some(cmd) = active.owner else { return .None }
-    let .Some(target) = GlobalTarget.from_plugin_id(cmd.plugin) else { return .None }
-    if target.has_command(s, cmd.command) {
+    let .Some(target) = PluginId.from_id(cmd.plugin) else { return .None }
+    if target.has_global_command(s, cmd.command) {
         .Some((target, cmd.command.clone()))
     } else {
         .None
     }
 }
 
-priv fn provider_session_installed(s: Panel, provider: GlobalTarget) -> bool {
+priv fn provider_session_installed(s: Panel, provider: PluginId) -> bool {
     provider.installed_host(s).is_some() && (!provider.requires_settled() || provider.slot(s).is_settled())
 }
 
-priv fn provider_startup_pending(s: Panel, provider: GlobalTarget) -> bool {
+priv fn provider_startup_pending(s: Panel, provider: PluginId) -> bool {
     provider.slot(s).is_pending() || (provider == .Gif && !s.gif_token_ready())
 }
 
@@ -204,7 +171,7 @@ priv fn route_provider_global(mut s: Panel, id: u32, mut cmds: ui.Cmds<Msg>) -> 
 
 // Drops the deferred ticket only when it belongs to `provider`;
 // another provider's ack or retirement never clears it.
-priv fn drop_provider_global(mut s: Panel, provider: GlobalTarget) -> bool {
+priv fn drop_provider_global(mut s: Panel, provider: PluginId) -> bool {
     let .Some(ticket) = s.plugins.provider_global_pending else { return false }
     if ticket.provider != provider {
         return false
@@ -217,7 +184,7 @@ priv fn drop_provider_global(mut s: Panel, provider: GlobalTarget) -> bool {
 // the session. Another provider's ack leaves the ticket untouched;
 // the owning ack consumes it whatever the verdict, resolving the
 // current binding so a rebind or intervening edit rejects.
-priv fn replay_provider_global(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, provider: GlobalTarget) -> bool needs { ui.WindowHost } {
+priv fn replay_provider_global(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, provider: PluginId) -> bool needs { ui.WindowHost } {
     let .Some(ticket) = s.plugins.provider_global_pending else { return false }
     if ticket.provider != provider {
         return false
