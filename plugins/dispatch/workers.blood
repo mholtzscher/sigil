@@ -1,0 +1,110 @@
+namespace runtime
+
+// Plugin-owned worker channel/sink bundles and shutdown helpers for run_live.
+// All `fork` and `Task.join_ok` calls remain lexically inside `scope`
+// in app/live.blood (Blood scope/fork rules forbid returning forked
+// tasks out of helpers), while plugin channel creation, one-shot
+// Quicklinks ConfigFile handoff, pre-join bounded-channel closes,
+// message queue wiping, and resource releases live here.
+
+priv struct ScriptBus {
+    pub gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>
+    pub gate_scan: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>
+    pub gate_exec1: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>
+    pub gate_exec2: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>
+    pub scans: Pipe<ScriptLaneRequest>
+    pub jobs: Pipe<ScriptJob>
+    pub events: std.sync.Channel<ScriptEvent>
+    pub ev_sink_scan: std.sync.Sink<ScriptEvent>
+    pub ev_sink_exec1: std.sync.Sink<ScriptEvent>
+    pub ev_sink_exec2: std.sync.Sink<ScriptEvent>
+}
+
+priv fn open_script_bus() -> ScriptBus {
+    let gate = script_host_gate(.None)
+    let events: std.sync.Channel<ScriptEvent> = std.sync.Channel.new(64u64)
+    let gate_scan = gate.share()
+    let gate_exec1 = gate.share()
+    let gate_exec2 = gate.share()
+    let ev_sink_scan = events.sink()
+    let ev_sink_exec1 = events.sink()
+    let ev_sink_exec2 = events.sink()
+    ScriptBus {
+        gate: gate
+        gate_scan: gate_scan
+        gate_exec1: gate_exec1
+        gate_exec2: gate_exec2
+        scans: pipe_bounded<ScriptLaneRequest>(16u64)
+        jobs: pipe_bounded<ScriptJob>(32u64)
+        events: events
+        ev_sink_scan: ev_sink_scan
+        ev_sink_exec1: ev_sink_exec1
+        ev_sink_exec2: ev_sink_exec2
+    }
+}
+
+priv fn release_script_bus(move bus: ScriptBus) {
+    let ScriptBus { gate, gate_scan, gate_exec1, gate_exec2, scans, jobs, events, ev_sink_scan, ev_sink_exec1, ev_sink_exec2 } = move bus
+    std.sync.Sink.release(move ev_sink_scan)
+    std.sync.Sink.release(move ev_sink_exec1)
+    std.sync.Sink.release(move ev_sink_exec2)
+    std.sync.Shared.release_mutex(move gate_scan)
+    std.sync.Shared.release_mutex(move gate_exec1)
+    std.sync.Shared.release_mutex(move gate_exec2)
+    std.sync.Channel.close_drain(move events, { move _event => {} })
+    pipe_release(move scans)
+    pipe_release(move jobs)
+    std.sync.Shared.release_mutex(move gate)
+}
+
+priv struct PluginBuses {
+    pub quicklinks_handoff: SessionHandoff
+    pub scripts: ScriptBus
+    pub aws: Duplex<AwsJob, AwsCompletion>
+    pub message: Duplex<MessageJob, MessageReply>
+    pub calendar: Duplex<CalendarJob, CalendarReply>
+}
+
+priv fn open_plugin_buses(session_file: Option<sigil_store.ConfigFile>) -> PluginBuses {
+    // The registry worker's Quicklinks session share travels over a
+    // one-shot channel because Option<ConfigFile> is not Shareable
+    // and cannot be captured directly into a fork; the worker releases
+    // its share after its loop exits.
+    PluginBuses {
+        quicklinks_handoff: open_session_handoff(session_file)
+        scripts: open_script_bus()
+        aws: duplex_unbounded<AwsJob, AwsCompletion>()
+        message: Duplex { req: pipe_bounded<MessageJob>(1u64), rep: pipe_unbounded<MessageReply>() }
+        calendar: duplex_unbounded<CalendarJob, CalendarReply>()
+    }
+}
+
+// Close plugin bounded and blocking sinks before joining script,
+// calendar, and message workers so no worker can deadlock or start
+// queued work during quit.
+priv fn close_plugin_buses_pre_join(pb: PluginBuses, mut panel: Panel) needs { sigil_host.Calendar } {
+    std.sync.Sink.close(pb.message.req.sink)
+    std.sync.Sink.close(pb.message.rep.sink)
+    script_shutdown_lanes(mut panel, pb.scripts.gate, pb.scripts.scans.sink, pb.scripts.jobs.sink, pb.scripts.events)
+    calendar_shutdown(mut panel, pb.calendar.req.sink)
+    let _calstop: std.Result<(), std.sync.SendError<CalendarJob>> = pb.calendar.req.sink.send(.Stop)
+}
+
+priv fn wipe_plugin_queues(pb: PluginBuses) {
+    let _msg_drained: u64 = mw_drain_jobs(pb.message.req.ch)
+    loop {
+        match pb.message.rep.ch.try_recv() {
+            .Ok(rep) => mw_wipe_reply(move rep),
+            .Err(_) => break (),
+        }
+    }
+}
+
+priv fn release_plugin_buses(move pb: PluginBuses) {
+    let PluginBuses { quicklinks_handoff, scripts, aws, message, calendar } = move pb
+    release_script_bus(move scripts)
+    duplex_release(move aws)
+    release_session_handoff(move quicklinks_handoff)
+    duplex_release(move message)
+    duplex_release(move calendar)
+}

@@ -1,6 +1,6 @@
 namespace runtime
 
-// The worker pool fetches and decodes .Remote preview keys; the UI
+// The shared BgPool fetches and decodes .Remote preview keys; the UI
 // side enforces the cap. The queue is scoped to the whole runner
 // (not one host generation): inflight tracks exact (host, key)
 // pairs under one global cap across host replacements, and a
@@ -9,11 +9,6 @@ namespace runtime
 pub const GIF_MEDIA_MAX_PENDING: u64 = 6u64
 
 priv const GIF_MEDIA_USER_AGENT: str = "sigil/0.1.0"
-
-pub enum GifMediaJob {
-    Run { host: sigil_core.launcher.Host, key: PreviewKey }
-    Stop
-}
 
 pub struct GifMediaCompletion {
     pub host: sigil_core.launcher.Host
@@ -126,28 +121,6 @@ priv fn gif_media_decode(move key: PreviewKey) -> Option<GifAnimation> needs { s
     }
 }
 
-// One sequential loop: blocking recv, then match the owned job.
-// Queued jobs run in order; a send failure stops the loop.
-pub fn gif_media_loop(rx: std.sync.Channel<GifMediaJob>, out: std.sync.Sink<GifMediaCompletion>) needs { sigil_https.Transport } {
-    loop {
-        let received: GifMediaJob = try { rx.recv()? } catch { std.sync.ChannelClosed {} => GifMediaJob.Stop }
-        match move received {
-            .Stop => break ()
-            .Run { host, key } => {
-                if sigil_core.launcher.Host.plugin(host) != "gif" {
-                    continue
-                }
-                let anim: Option<GifAnimation> = gif_media_decode(key.clone())
-                match out.send(GifMediaCompletion { host: host, key: key, anim: anim }) {
-                    .Ok(()) => {}
-                    .Err(std.sync.SendError.Full { item: _item }) => break ()
-                    .Err(std.sync.SendError.Closed { item: _item }) => break ()
-                }
-            }
-        }
-    }
-}
-
 // UI-side queue state for the whole runner: exact (host, key)
 // inflight pairs under one global cap across host replacements.
 pub struct GifMediaQueue {
@@ -177,7 +150,7 @@ priv fn gif_media_forget(mut q: GifMediaQueue, host: sigil_core.launcher.Host, k
     q.inflight = kept
 }
 
-priv fn gif_media_try_dispatch(mut q: GifMediaQueue, sink: std.sync.Sink<GifMediaJob>, host: sigil_core.launcher.Host, key: PreviewKey, cache: PreviewCache) -> bool {
+priv fn gif_media_try_dispatch(mut q: GifMediaQueue, sink: std.sync.Sink<BgJob>, host: sigil_core.launcher.Host, key: PreviewKey, cache: PreviewCache) -> bool {
     if q.inflight.len() >= GIF_MEDIA_MAX_PENDING {
         return false
     }
@@ -188,7 +161,7 @@ priv fn gif_media_try_dispatch(mut q: GifMediaQueue, sink: std.sync.Sink<GifMedi
     if gif_media_tracked(q, host, key) || cache.has(key) {
         return false
     }
-    match sink.try_send(.Run { host: host.clone(), key: preview_key_clone(key) }) {
+    match sink.try_send(.GifMedia { host: host.clone(), key: preview_key_clone(key) }) {
         .Ok(()) => {
             q.inflight.push((host.clone(), preview_key_clone(key)))
             true
@@ -200,7 +173,7 @@ priv fn gif_media_try_dispatch(mut q: GifMediaQueue, sink: std.sync.Sink<GifMedi
 // Dispatch priority-ordered demand up to the global cap. The
 // current host is offered per call: None (no live session) or a
 // non-GIF host dispatches nothing. Returns dispatched count.
-pub fn GifMediaQueue.pump(mut q: GifMediaQueue, sink: std.sync.Sink<GifMediaJob>, demand: [PreviewKey], cache: PreviewCache, current_host: Option<sigil_core.launcher.Host>) -> u64 {
+pub fn GifMediaQueue.pump(mut q: GifMediaQueue, sink: std.sync.Sink<BgJob>, demand: [PreviewKey], cache: PreviewCache, current_host: Option<sigil_core.launcher.Host>) -> u64 {
     let host: sigil_core.launcher.Host = match current_host {
         .Some(h) => h
         .None => return 0u64
@@ -217,92 +190,78 @@ pub fn GifMediaQueue.pump(mut q: GifMediaQueue, sink: std.sync.Sink<GifMediaJob>
     dispatched
 }
 
-// Drain completions without waiting. Every completion frees its
-// exact (host, key) pair; only a pair for the current host whose
-// key is still visible installs. A closed receiver clears all
-// inflight pairs. Returns installed count.
-pub fn GifMediaQueue.apply_completions(mut q: GifMediaQueue, mut cache: PreviewCache, mut window: ui.Window, rx: std.sync.Channel<GifMediaCompletion>, visible: [PreviewKey], current_host: Option<sigil_core.launcher.Host>, now_ms: u64) -> u64 needs { ui.WindowHost } {
+// Apply drained completions. Every completion frees its exact
+// (host, key) pair; only a pair for the current host whose key is
+// still visible installs. Returns installed count.
+pub fn GifMediaQueue.apply_completions(mut q: GifMediaQueue, mut cache: PreviewCache, mut window: ui.Window, move completions: Vec<GifMediaCompletion>, visible: [PreviewKey], current_host: Option<sigil_core.launcher.Host>, now_ms: u64) -> u64 needs { ui.WindowHost } {
     let applied: u64 = 0u64
-    loop {
-        let received: Result<GifMediaCompletion, std.sync.TryRecvError> = rx.try_recv()
-        match move received {
-            .Ok(GifMediaCompletion { host: chost, key: ckey, anim: canim }) => {
-                let tracked: bool = gif_media_tracked(q, chost, ckey)
-                if tracked {
-                    gif_media_forget(mut q, chost, ckey)
-                }
-                let current: bool = match current_host {
-                    .Some(h) => h == chost
-                    .None => false
-                }
-                if !tracked || !current || !preview_key_listed(visible, ckey) {
-                    continue
-                }
-                match move canim {
-                    .Some(anim) => {
-                        if cache.put_animation(mut window, ckey, move anim, visible, now_ms) {
-                            applied += 1u64
-                        }
-                    }
-                    .None => {
-                        cache.put_failed(ckey, visible)
-                    }
+    for comp in move completions {
+        let GifMediaCompletion { host: chost, key: ckey, anim: canim } = move comp
+        let tracked: bool = gif_media_tracked(q, chost, ckey)
+        if tracked {
+            gif_media_forget(mut q, chost, ckey)
+        }
+        let current: bool = match current_host {
+            .Some(h) => h == chost
+            .None => false
+        }
+        if !tracked || !current || !preview_key_listed(visible, ckey) {
+            continue
+        }
+        match move canim {
+            .Some(anim) => {
+                if cache.put_animation(mut window, ckey, move anim, visible, now_ms) {
+                    applied += 1u64
                 }
             }
-            .Err(std.sync.TryRecvError.Empty) => break
-            .Err(std.sync.TryRecvError.Closed) => {
-                q.inflight = []
-                break
+            .None => {
+                cache.put_failed(ckey, visible)
             }
         }
     }
     applied
 }
 
-// No-window retired drain (hidden panels, unavailable window):
-// frees inflight pairs for arriving completions without
-// installing, and clears every inflight pair on Closed.
-pub fn Panel.drain_gif_media_retired(mut p: Panel, rx: std.sync.Channel<GifMediaCompletion>) {
-    loop {
-        let received: Result<GifMediaCompletion, std.sync.TryRecvError> = rx.try_recv()
-        match move received {
-            .Ok(GifMediaCompletion { host: chost, key: ckey, anim: _canim }) => {
-                if gif_media_tracked(p.plugins.gif.media, chost, ckey) {
-                    gif_media_forget(mut p.plugins.gif.media, chost, ckey)
-                }
-            }
-            .Err(std.sync.TryRecvError.Empty) => break
-            .Err(std.sync.TryRecvError.Closed) => {
-                p.plugins.gif.media.inflight = []
-                break
-            }
+// Clear all inflight pairs and cancel the media animation timer
+// when the shared BgPool results channel closes.
+pub fn gif_media_clear_inflight(mut p: Panel) {
+    p.plugins.gif.media.inflight = []
+    let _cancelled: bool = p.timers.cancel(.Shell, .Gif(.Media))
+}
+
+// No-window retired drain (unavailable window): frees inflight
+// pairs for drained completions without installing and cancels
+// the media animation timer.
+pub fn Panel.drain_gif_media_retired(mut p: Panel, move completions: Vec<GifMediaCompletion>) {
+    for comp in move completions {
+        let GifMediaCompletion { host: chost, key: ckey, anim: _canim } = move comp
+        if gif_media_tracked(p.plugins.gif.media, chost, ckey) {
+            gif_media_forget(mut p.plugins.gif.media, chost, ckey)
         }
     }
     let _cancelled: bool = p.timers.cancel(.Shell, .Gif(.Media))
 }
 
-// All workers borrow one channel. Its close wakes idle receivers at
-// shutdown; the queue limits outstanding media across all generations.
-priv fn gif_media_pool(jobs: std.sync.Channel<GifMediaJob>, replies: std.sync.Sink<GifMediaCompletion>) needs { sigil_https.Transport, std.tasks.Tasks } {
-    scope {
-        let a = fork { gif_media_loop(jobs, replies) }
-        let b = fork { gif_media_loop(jobs, replies) }
-        let c = fork { gif_media_loop(jobs, replies) }
-        let d = fork { gif_media_loop(jobs, replies) }
-        let e = fork { gif_media_loop(jobs, replies) }
-        gif_media_loop(jobs, replies)
-        std.tasks.Task.join_ok(move a)
-        std.tasks.Task.join_ok(move b)
-        std.tasks.Task.join_ok(move c)
-        std.tasks.Task.join_ok(move d)
-        std.tasks.Task.join_ok(move e)
+// Apply drained GIF media completions against the launcher window.
+// Frees retired or hidden pairs without installing; returns true
+// when at least one visible animation was installed.
+pub fn Panel.apply_gif_media_completions(mut p: Panel, mut window: ui.Window, move completions: Vec<GifMediaCompletion>, vp: ui.Size, now_ms: u64) -> bool needs { ui.WindowHost } {
+    if completions.is_empty() {
+        return false
     }
-}
-
-pub fn Panel.pump_gif_media_turn(mut p: Panel, mut window: ui.Window, replies: std.sync.Channel<GifMediaCompletion>, jobs: std.sync.Sink<GifMediaJob>, vp: ui.Size, now_ms: u64) -> bool needs { ui.WindowHost } {
     let demand = p.gif_demand(vp.w, vp.h)
     let host: Option<sigil_core.launcher.Host> = if demand.is_empty() { .None } else { provider_session_host(p, .Gif) }
-    let installed = p.plugins.gif.media.apply_completions(mut p.previews, mut window, replies, demand.view_of(), host, now_ms)
+    let installed = p.plugins.gif.media.apply_completions(mut p.previews, mut window, move completions, demand.view_of(), host, now_ms)
+    if demand.is_empty() {
+        let _cancelled: bool = p.timers.cancel(.Shell, .Gif(.Media))
+        return false
+    }
+    installed > 0u64
+}
+
+pub fn Panel.pump_gif_media_turn(mut p: Panel, mut window: ui.Window, jobs: std.sync.Sink<BgJob>, vp: ui.Size, now_ms: u64) -> bool needs { ui.WindowHost } {
+    let demand = p.gif_demand(vp.w, vp.h)
+    let host: Option<sigil_core.launcher.Host> = if demand.is_empty() { .None } else { provider_session_host(p, .Gif) }
     if demand.is_empty() {
         let _cancelled: bool = p.timers.cancel(.Shell, .Gif(.Media))
         return false
@@ -310,10 +269,10 @@ pub fn Panel.pump_gif_media_turn(mut p: Panel, mut window: ui.Window, replies: s
     let (changed, next) = p.previews.tick_visible(mut window, demand.view_of(), now_ms)
     p.timers.sync(.Shell, .Gif(.Media), next.map({ move ms => std.u64.saturating_mul(ms, 1000000u64) }))
     let _sent = p.plugins.gif.media.pump(jobs, demand.view_of(), p.previews, host)
-    installed > 0u64 || changed
+    changed
 }
 
-priv fn gif_media_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, media_results: std.sync.Channel<GifMediaCompletion>, media_sink: std.sync.Sink<GifMediaJob>, now_ns: u64) -> bool needs { ui.WindowHost } {
+priv fn gif_media_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, jobs: std.sync.Sink<BgJob>, now_ns: u64) -> bool needs { ui.WindowHost } {
     let changed = false
     if gif_session_matches(panel) || !panel.plugins.gif.media.inflight.is_empty() || panel.timers.deadline_for(.Shell, .Gif(.Media)).is_some() {
         let vp = match r.window(.Launcher) {
@@ -322,10 +281,10 @@ priv fn gif_media_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, media
         }
         let painted: bool = false
         let probed = r.with_window(.Launcher, { mut w =>
-            painted = panel.pump_gif_media_turn(mut w, media_results, media_sink, vp, now_ns / 1000000u64)
+            painted = panel.pump_gif_media_turn(mut w, jobs, vp, now_ns / 1000000u64)
         })
         if !probed {
-            panel.drain_gif_media_retired(media_results)
+            let _cancelled: bool = panel.timers.cancel(.Shell, .Gif(.Media))
         }
         if painted { changed = true }
     }

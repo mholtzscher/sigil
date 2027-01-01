@@ -60,7 +60,7 @@ priv fn qld_open_url(mut s: Panel, mut pending: QuicklinkPending, sink: std.sync
     discard_quicklink_read(mut pending.read)
     let generation: u64 = s.action_generation
     let clipboard_revision: u64 = sigil_host.Capture.revision()
-    match sink.send(.QuicklinksRead { host: host.clone(), revision: revision, generation: generation, clipboard_revision: clipboard_revision }) {
+    match sink.send(.PluginJob { host: host.clone(), job: .QuicklinksRead { revision: revision, generation: generation, clipboard_revision: clipboard_revision } }) {
         .Ok(()) => {
             s.expected_replies += 1u64
             pending.read = .Some(QuicklinkRead { host: host.clone(), revision: revision, generation: generation, clipboard_revision: clipboard_revision, open: open })
@@ -78,22 +78,11 @@ priv fn qld_open_url(mut s: Panel, mut pending: QuicklinkPending, sink: std.sync
 /// pending, so a press can never land on a session that is about
 /// to be replaced. True iff open_quicklinks pushed its frame.
 priv fn quicklink_root(mut s: Panel, a: sigil_core.launcher.Activation) -> bool {
-    if s.plugins.quicklinks.slot.is_pending() {
+    if PluginId.Quicklinks.slot(s).is_pending() {
         return false
     }
-    if !s.launcher.visible() || !s.frames.is_empty() || a.origin.is_some() || a.frame != 0u64 || a.hit.item.id.plugin != sigil_quicklinks.ID {
-        return false
-    }
-    match a.run() {
-        .Effect(.OpenCommand(cmd)) => {
-            if cmd.plugin == sigil_quicklinks.ID && (cmd.command == "create" || cmd.command == "manage") && a.hit.item.id.key == "command/${cmd.command}" {
-                open_quicklinks(mut s, cmd.command)
-            } else {
-                false
-            }
-        }
-        _ => false
-    }
+    let .Some(command) = root_open_command(s, a, .Quicklinks) else { return false }
+    (command == "create" || command == "manage") && open_quicklinks(mut s, command)
 }
 
 /// Plugin dispatch for one handed-in activation against the
@@ -102,7 +91,7 @@ priv fn quicklink_root(mut s: Panel, a: sigil_core.launcher.Activation) -> bool 
 /// returns its URL, and a clipboard open sends one
 /// QuicklinksRead and returns None until its reply is finished.
 priv fn quicklink_plugin_action(mut s: Panel, mut pending: QuicklinkPending, a: sigil_core.launcher.Activation, sink: std.sync.Sink<WorkerRequest>) -> Option<str> needs { sigil_host.Capture, std.sys.Clock, std.sys.Random } {
-    if s.plugins.quicklinks.slot.is_pending() {
+    if PluginId.Quicklinks.slot(s).is_pending() {
         return .None
     }
     let .Some((host, revision)) = qld_stamp(s) else { return .None }
@@ -127,7 +116,7 @@ priv fn quicklink_plugin_action(mut s: Panel, mut pending: QuicklinkPending, a: 
 /// applies with no session installed. The returned URL is for
 /// the caller to open.
 priv fn finish_quicklink_reply(mut s: Panel, mut pending: QuicklinkPending, host: sigil_core.launcher.Host, generation: u64, move text: Option<str>) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
-    if s.plugins.quicklinks.slot.is_pending() {
+    if PluginId.Quicklinks.slot(s).is_pending() {
         discard_quicklink_read(mut pending.read)
         qo_wipe_text(move text)
         return .None
@@ -166,7 +155,7 @@ priv fn quicklink_submit_turn(mut s: Panel, mut pending: QuicklinkPending, sink:
     if !armed {
         return .None
     }
-    let saving: bool = pending.save.is_some() || s.plugins.quicklinks.slot.is_pending()
+    let saving: bool = pending.save.is_some() || PluginId.Quicklinks.slot(s).is_pending()
     let .Some((host, revision)) = qld_stamp(s) else { return .None }
     let (session_arg, manage) = match std.mem.replace(mut s.plugins.quicklinks.ui, .None) {
         .Some(ui) => qld_split_ui(move ui)
@@ -183,7 +172,7 @@ priv fn quicklink_submit_turn(mut s: Panel, mut pending: QuicklinkPending, sink:
                 _ => false
             }
             let generation: u64 = s.action_generation
-            match sink.send(.QuicklinksCommit { host: host.clone(), revision: rev, frame: frame, change: change }) {
+            match sink.send(.PluginJob { host: host.clone(), job: .QuicklinksCommit { revision: rev, frame: frame, change: change } }) {
                 .Ok(()) => {
                     s.expected_replies += 1u64
                     pending.save = .Some(QuicklinkSave { host: host.clone(), frame: frame, origin: origin, deleted: deleted, generation: generation })
@@ -220,42 +209,17 @@ priv fn quicklinks_activation_ok(s: Panel, act: sigil_core.launcher.Activation) 
     if act.hit.item.id.plugin != sigil_quicklinks.ID {
         return true
     }
-    if !s.launcher.visible() || s.plugins.quicklinks.slot.is_pending() {
-        return false
-    }
-    if s.plugins.quicklinks.ui is .Some(ui) {
+    if panel_top(s).is_none() {
+        if !s.launcher.visible() || PluginId.Quicklinks.slot(s).is_pending() || act.origin.is_some() || act.frame != 0u64 {
+            return false
+        }
+        let .Some(ui) = s.plugins.quicklinks.ui else { return false }
         if sigil_core.launcher.Host.plugin(ui.session.host) != sigil_quicklinks.ID {
             return false
         }
-        match panel_top(s) {
-            .None => {
-                if act.origin.is_some() || act.frame != 0u64 {
-                    return false
-                }
-                match s.plugins.quicklinks.root {
-                    .Some((host, revision)) => host == ui.session.host && revision == ui.session.catalog.revision
-                    .None => false
-                }
-            }
-            .Some(i) => {
-                if s.frames[i].host != ui.session.host {
-                    return false
-                }
-                match s.frames[i].plugin_view {
-                    .Quicklink(.Manage) => {}
-                    _ => return false
-                }
-                if s.launcher.selected_id() != .Some(act.hit.item.id.clone()) {
-                    return false
-                }
-                let origin_ok: bool = match act.origin {
-                    .None => true
-                    .Some(o) => o == s.frames[i].host
-                }
-                origin_ok && (act.frame == 0u64 || act.frame == s.frames[i].id)
-            }
-        }
+        s.plugins.quicklinks.root == .Some((ui.session.host.clone(), ui.session.catalog.revision))
     } else {
-        false
+        let .Some(i) = slot_pre_view_ok(s, .Quicklinks, act) else { return false }
+        s.frames[i].plugin_view is .Quicklink(.Manage)
     }
 }

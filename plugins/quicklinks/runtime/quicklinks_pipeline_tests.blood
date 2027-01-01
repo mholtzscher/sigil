@@ -9,14 +9,14 @@ namespace runtime
 
 priv fn qlp_ack(replies: std.sync.Channel<WorkerReply>) -> Option<(Option<QuicklinksSession>, bool)> {
     match worker_recv(replies) {
-        .Some(.SetQuicklinksDone { session, failed }) => .Some((session, failed)),
+        .Some(.Configured(.Quicklinks { session, failed })) => .Some((session, failed)),
         _ => .None
     }
 }
 
 priv fn qlp_commit_done(replies: std.sync.Channel<WorkerReply>) -> Option<(sigil_core.launcher.Host, u64, Result<sigil_quicklinks.Catalog, str>)> {
     match worker_recv(replies) {
-        .Some(.QuicklinksCommitDone { host, frame, result }) => .Some((host, frame, result)),
+        .Some(.PluginReply { host, reply: .QuicklinksCommitDone { frame, result } }) => .Some((host, frame, result)),
         _ => .None
     }
 }
@@ -24,13 +24,13 @@ priv fn qlp_commit_done(replies: std.sync.Channel<WorkerReply>) -> Option<(sigil
 priv fn qlp_search(request_sink: std.sync.Sink<WorkerRequest>, replies: std.sync.Channel<WorkerReply>, generation: u64, query: str) -> (Vec<str>, Option<(sigil_core.launcher.Host, u64)>) {
     pw_send(request_sink, .Search { generation: generation, query: query.clone(), on_show: false })
     match worker_recv(replies) {
-        .Some(.Results { generation: gen, hits, quicklinks, .. }) => {
+        .Some(.Results { generation: gen, hits, stamps, .. }) => {
             assert gen == generation
             let titles: Vec<str> = []
             for i in 0..hits.len() {
                 titles.push(hits[i].item.title.clone())
             }
-            (titles, quicklinks)
+            (titles, stamps.quicklinks())
         }
         _ => {
             assert false
@@ -52,7 +52,7 @@ test "quicklinks pipeline enable search suggest commit and queued reload" {
             let (before_titles, before_id) = qlp_search(request_sink, replies, 1u64, "onekw")
             assert before_titles.is_empty()
             assert before_id.is_none()
-            pw_send(request_sink, .SetQuicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) })
+            pw_send(request_sink, .Configure(.Quicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) }))
             let ack1 = qlp_ack(replies)
             let .Some((session1, failed1)) = ack1 else { assert false; return }
             assert !failed1
@@ -63,7 +63,7 @@ test "quicklinks pipeline enable search suggest commit and queued reload" {
             let (titles1, id1) = qlp_search(request_sink, replies, 2u64, "onekw")
             assert qlw_has(titles1, "One")
             assert id1 == .Some((host1.clone(), 0u64))
-            pw_send(request_sink, .QuicklinksCommit { host: host1.clone(), revision: 0u64, frame: 42u64, change: .CreateSaved(qlw_spec("SavedOne", "https://saved.test")) })
+            pw_send(request_sink, .PluginJob { host: host1.clone(), job: .QuicklinksCommit { revision: 0u64, frame: 42u64, change: .CreateSaved(qlw_spec("SavedOne", "https://saved.test")) } })
             let commit1 = qlp_commit_done(replies)
             let .Some((commit_host1, commit_frame1, commit_result1)) = commit1 else { assert false; return }
             assert commit_host1 == host1.clone()
@@ -75,14 +75,14 @@ test "quicklinks pipeline enable search suggest commit and queued reload" {
                 }
                 .Err(_) => assert false
             }
-            pw_send(request_sink, .SetQuicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) })
+            pw_send(request_sink, .Configure(.Quicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) }))
             let ack2 = qlp_ack(replies)
             let .Some((session2, failed2)) = ack2 else { assert false; return }
             assert !failed2
             let .Some(active2) = session2 else { assert false; return }
             assert active2.host == host1.clone()
             assert active2.catalog.revision == 1u64
-            pw_send(request_sink, .QuicklinksCommit { host: host1.clone(), revision: 1u64, frame: 43u64, change: .CreateSaved(qlw_spec("SavedTwo", "https://saved2.test")) })
+            pw_send(request_sink, .PluginJob { host: host1.clone(), job: .QuicklinksCommit { revision: 1u64, frame: 43u64, change: .CreateSaved(qlw_spec("SavedTwo", "https://saved2.test")) } })
             let commit2 = qlp_commit_done(replies)
             let .Some((_, commit_frame2, commit_result2)) = commit2 else { assert false; return }
             assert commit_frame2 == 43u64
@@ -93,7 +93,7 @@ test "quicklinks pipeline enable search suggest commit and queued reload" {
                 }
                 .Err(_) => assert false
             }
-            pw_send(request_sink, .QuicklinksCommit { host: host1.clone(), revision: 1u64, frame: 44u64, change: .CreateSaved(qlw_spec("StaleOne", "https://stale.test")) })
+            pw_send(request_sink, .PluginJob { host: host1.clone(), job: .QuicklinksCommit { revision: 1u64, frame: 44u64, change: .CreateSaved(qlw_spec("StaleOne", "https://stale.test")) } })
             let commit3 = qlp_commit_done(replies)
             let .Some((_, commit_frame3, commit_result3)) = commit3 else { assert false; return }
             assert commit_frame3 == 44u64
@@ -123,13 +123,13 @@ test "quicklinks pipeline stale host and after-disable commits are rejected" {
         let (requests, request_sink, replies, reply_sink) = pw_channels()
         scope {
             let worker = fork { worker_loop(requests, reply_sink, false) }
-            pw_send(request_sink, .SetQuicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) })
+            pw_send(request_sink, .Configure(.Quicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) }))
             let ack1 = qlp_ack(replies)
             let .Some((session1, failed1)) = ack1 else { assert false; return }
             assert !failed1
             let .Some(active1) = session1 else { assert false; return }
             let host1: sigil_core.launcher.Host = active1.host.clone()
-            pw_send(request_sink, .SetQuicklinks { links: .None })
+            pw_send(request_sink, .Configure(.Quicklinks { links: .None }))
             let ack2 = qlp_ack(replies)
             let .Some((session2, failed2)) = ack2 else { assert false; return }
             assert session2.is_none()
@@ -137,7 +137,7 @@ test "quicklinks pipeline stale host and after-disable commits are rejected" {
             let (titles1, id1) = qlp_search(request_sink, replies, 1u64, "onekw")
             assert titles1.is_empty()
             assert id1.is_none()
-            pw_send(request_sink, .QuicklinksCommit { host: host1.clone(), revision: 0u64, frame: 9u64, change: .CreateSaved(qlw_spec("Nope", "https://nope.test")) })
+            pw_send(request_sink, .PluginJob { host: host1.clone(), job: .QuicklinksCommit { revision: 0u64, frame: 9u64, change: .CreateSaved(qlw_spec("Nope", "https://nope.test")) } })
             let commit1 = qlp_commit_done(replies)
             let .Some((_, commit_frame1, commit_result1)) = commit1 else { assert false; return }
             assert commit_frame1 == 9u64
@@ -145,14 +145,14 @@ test "quicklinks pipeline stale host and after-disable commits are rejected" {
                 .Ok(_) => assert false
                 .Err(_) => {}
             }
-            pw_send(request_sink, .SetQuicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) })
+            pw_send(request_sink, .Configure(.Quicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) }))
             let ack3 = qlp_ack(replies)
             let .Some((session3, failed3)) = ack3 else { assert false; return }
             assert !failed3
             let .Some(active3) = session3 else { assert false; return }
             let host2: sigil_core.launcher.Host = active3.host.clone()
             assert host2 != host1
-            pw_send(request_sink, .QuicklinksCommit { host: host1.clone(), revision: 0u64, frame: 10u64, change: .CreateSaved(qlw_spec("StaleHost", "https://stale.test")) })
+            pw_send(request_sink, .PluginJob { host: host1.clone(), job: .QuicklinksCommit { revision: 0u64, frame: 10u64, change: .CreateSaved(qlw_spec("StaleHost", "https://stale.test")) } })
             let commit2 = qlp_commit_done(replies)
             let .Some((_, commit_frame2, commit_result2)) = commit2 else { assert false; return }
             assert commit_frame2 == 10u64
@@ -160,7 +160,7 @@ test "quicklinks pipeline stale host and after-disable commits are rejected" {
                 .Ok(_) => assert false
                 .Err(_) => {}
             }
-            pw_send(request_sink, .QuicklinksCommit { host: host2.clone(), revision: 0u64, frame: 11u64, change: .CreateSaved(qlw_spec("SavedOne", "https://saved.test")) })
+            pw_send(request_sink, .PluginJob { host: host2.clone(), job: .QuicklinksCommit { revision: 0u64, frame: 11u64, change: .CreateSaved(qlw_spec("SavedOne", "https://saved.test")) } })
             let commit3 = qlp_commit_done(replies)
             let .Some((_, commit_frame3, commit_result3)) = commit3 else { assert false; return }
             assert commit_frame3 == 11u64
@@ -213,7 +213,7 @@ test "quicklinks pipeline real config append and queued stale set reloads latest
         }
         scope {
             let worker = fork { qlp_loop_file(requests, reply_sink, handoff) }
-            pw_send(request_sink, .SetQuicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) })
+            pw_send(request_sink, .Configure(.Quicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) }))
             let ack1 = qlp_ack(replies)
             let .Some((session1, failed1)) = ack1 else { assert false; return }
             assert !failed1
@@ -221,7 +221,7 @@ test "quicklinks pipeline real config append and queued stale set reloads latest
             assert active1.catalog.config_writable
             assert active1.catalog.config == [qlw_spec_kw("One", "https://one.test", "onekw")]
             let host1: sigil_core.launcher.Host = active1.host.clone()
-            pw_send(request_sink, .QuicklinksCommit { host: host1.clone(), revision: 0u64, frame: 5u64, change: .AppendConfig(qlw_spec("Two", "https://two.test")) })
+            pw_send(request_sink, .PluginJob { host: host1.clone(), job: .QuicklinksCommit { revision: 0u64, frame: 5u64, change: .AppendConfig(qlw_spec("Two", "https://two.test")) } })
             let commit1 = qlp_commit_done(replies)
             let .Some((_, commit_frame1, commit_result1)) = commit1 else { assert false; return }
             assert commit_frame1 == 5u64
@@ -238,7 +238,7 @@ test "quicklinks pipeline real config append and queued stale set reloads latest
             }
             assert disk1.contains("Two")
             qlw_write(config_path, "[plugins.quicklinks]\nlinks = [{ name = \"One\", url = \"https://one.test\", keyword = \"onekw\" }, { name = \"Three\", url = \"https://three.test\" }]\n")
-            pw_send(request_sink, .SetQuicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) })
+            pw_send(request_sink, .Configure(.Quicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) }))
             let ack2 = qlp_ack(replies)
             let .Some((session2, failed2)) = ack2 else { assert false; return }
             assert !failed2
@@ -247,7 +247,7 @@ test "quicklinks pipeline real config append and queued stale set reloads latest
             assert active2.catalog.revision == 0u64
             assert active2.catalog.config == [qlw_spec_kw("One", "https://one.test", "onekw"), qlw_spec("Three", "https://three.test")]
             let host2: sigil_core.launcher.Host = active2.host.clone()
-            pw_send(request_sink, .QuicklinksCommit { host: host1.clone(), revision: 0u64, frame: 6u64, change: .CreateSaved(qlw_spec("StaleHost", "https://stale.test")) })
+            pw_send(request_sink, .PluginJob { host: host1.clone(), job: .QuicklinksCommit { revision: 0u64, frame: 6u64, change: .CreateSaved(qlw_spec("StaleHost", "https://stale.test")) } })
             let commit2 = qlp_commit_done(replies)
             let .Some((_, commit_frame2, commit_result2)) = commit2 else { assert false; return }
             assert commit_frame2 == 6u64
@@ -255,7 +255,7 @@ test "quicklinks pipeline real config append and queued stale set reloads latest
                 .Ok(_) => assert false
                 .Err(_) => {}
             }
-            pw_send(request_sink, .QuicklinksCommit { host: host2.clone(), revision: 0u64, frame: 7u64, change: .AppendConfig(qlw_spec("Four", "https://four.test")) })
+            pw_send(request_sink, .PluginJob { host: host2.clone(), job: .QuicklinksCommit { revision: 0u64, frame: 7u64, change: .AppendConfig(qlw_spec("Four", "https://four.test")) } })
             let commit3 = qlp_commit_done(replies)
             let .Some((_, commit_frame3, commit_result3)) = commit3 else { assert false; return }
             assert commit_frame3 == 7u64
@@ -356,7 +356,7 @@ priv fn qlp_loop_clip(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
 
 priv fn qlp_read_done(replies: std.sync.Channel<WorkerReply>) -> Option<(sigil_core.launcher.Host, u64, Option<str>)> {
     match worker_recv(replies) {
-        .Some(.QuicklinksReadDone { host, generation, text }) => .Some((host, generation, text)),
+        .Some(.PluginReply { host, reply: .QuicklinksReadDone { generation, text } }) => .Some((host, generation, text)),
         _ => .None
     }
 }
@@ -372,13 +372,13 @@ test "quicklinks pipeline read gates stale host revision and changed clipboard" 
         let (requests, request_sink, replies, reply_sink) = pw_channels()
         scope {
             let worker = fork { qlp_loop_clip(requests, reply_sink, cap_box.share(), exp_box.share()) }
-            pw_send(request_sink, .SetQuicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) })
+            pw_send(request_sink, .Configure(.Quicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) }))
             let ack1 = qlp_ack(replies)
             let .Some((session1, failed1)) = ack1 else { assert false; return }
             assert !failed1
             let .Some(active1) = session1 else { assert false; return }
             let host1: sigil_core.launcher.Host = active1.host.clone()
-            pw_send(request_sink, .QuicklinksRead { host: host1.clone(), revision: 0u64, generation: 5u64, clipboard_revision: 777u64 })
+            pw_send(request_sink, .PluginJob { host: host1.clone(), job: .QuicklinksRead { revision: 0u64, generation: 5u64, clipboard_revision: 777u64 } })
             let read1 = qlp_read_done(replies)
             let .Some((read_host1, read_gen1, read_text1)) = read1 else { assert false; return }
             assert read_host1 == host1.clone()
@@ -387,7 +387,7 @@ test "quicklinks pipeline read gates stale host revision and changed clipboard" 
             let seen1: QlpClipSeen = qlp_clip_seen(box)
             assert seen1.explicit_calls == 1u64
             assert seen1.explicit_revisions == [777u64]
-            pw_send(request_sink, .QuicklinksRead { host: host1.clone(), revision: 99u64, generation: 6u64, clipboard_revision: 777u64 })
+            pw_send(request_sink, .PluginJob { host: host1.clone(), job: .QuicklinksRead { revision: 99u64, generation: 6u64, clipboard_revision: 777u64 } })
             let read2 = qlp_read_done(replies)
             let .Some((_, read_gen2, read_text2)) = read2 else { assert false; return }
             assert read_gen2 == 6u64
@@ -395,19 +395,19 @@ test "quicklinks pipeline read gates stale host revision and changed clipboard" 
             let seen2: QlpClipSeen = qlp_clip_seen(box)
             assert seen2.explicit_calls == seen1.explicit_calls
             assert seen2.capture_calls == seen1.capture_calls
-            pw_send(request_sink, .SetQuicklinks { links: .None })
+            pw_send(request_sink, .Configure(.Quicklinks { links: .None }))
             let ack2 = qlp_ack(replies)
             let .Some((session2, failed2)) = ack2 else { assert false; return }
             assert session2.is_none()
             assert !failed2
-            pw_send(request_sink, .SetQuicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) })
+            pw_send(request_sink, .Configure(.Quicklinks { links: .Some([qlw_spec_kw("One", "https://one.test", "onekw")]) }))
             let ack3 = qlp_ack(replies)
             let .Some((session3, failed3)) = ack3 else { assert false; return }
             assert !failed3
             let .Some(active3) = session3 else { assert false; return }
             let host2: sigil_core.launcher.Host = active3.host.clone()
             assert host2 != host1
-            pw_send(request_sink, .QuicklinksRead { host: host1.clone(), revision: 0u64, generation: 7u64, clipboard_revision: 777u64 })
+            pw_send(request_sink, .PluginJob { host: host1.clone(), job: .QuicklinksRead { revision: 0u64, generation: 7u64, clipboard_revision: 777u64 } })
             let read3 = qlp_read_done(replies)
             let .Some((_, _, read_text3)) = read3 else { assert false; return }
             assert read_text3.is_none()
@@ -415,7 +415,7 @@ test "quicklinks pipeline read gates stale host revision and changed clipboard" 
             assert seen3.explicit_calls == seen1.explicit_calls
             assert seen3.capture_calls == seen1.capture_calls
             qlp_set_clip_revision(box, 778u64)
-            pw_send(request_sink, .QuicklinksRead { host: host2.clone(), revision: 0u64, generation: 8u64, clipboard_revision: 777u64 })
+            pw_send(request_sink, .PluginJob { host: host2.clone(), job: .QuicklinksRead { revision: 0u64, generation: 8u64, clipboard_revision: 777u64 } })
             let read4 = qlp_read_done(replies)
             let .Some((_, _, read_text4)) = read4 else { assert false; return }
             assert read_text4.is_none()
@@ -423,7 +423,7 @@ test "quicklinks pipeline read gates stale host revision and changed clipboard" 
             assert seen4.explicit_calls == seen1.explicit_calls
             qlp_set_clip_revision(box, 777u64)
             qlp_set_advance(box, true)
-            pw_send(request_sink, .QuicklinksRead { host: host2.clone(), revision: 0u64, generation: 9u64, clipboard_revision: 777u64 })
+            pw_send(request_sink, .PluginJob { host: host2.clone(), job: .QuicklinksRead { revision: 0u64, generation: 9u64, clipboard_revision: 777u64 } })
             let read5 = qlp_read_done(replies)
             let .Some((_, _, read_text5)) = read5 else { assert false; return }
             assert read_text5.is_none()

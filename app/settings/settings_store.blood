@@ -263,10 +263,6 @@ pub fn save_shortcut(file: sigil_store.ConfigFile, mut bindings: Bindings, manif
     }
 }
 
-priv fn switch_only_plugin(id: str) -> bool {
-    registration(id) is .Some(entry) && entry.switch_only
-}
-
 priv fn section_msg(c: Config, id: str) -> Option<str> {
     match c.section_errors.lookup(id) {
         .Some(m) => .Some(m.clone())
@@ -303,7 +299,7 @@ priv fn enabled_edit_text(text: str, plugin: str, on: bool) -> Result<(str, bool
         .None => false
     }
     let ops: Vec<toml.EditOp> = []
-    if before.is_some() && (switch_only_plugin(plugin) || plugin == "calendar" || !section_table) {
+    if before.is_some() && ((registration(plugin) is .Some(entry) && !entry.reject_broken) || !section_table) {
         ops.push(toml.EditOp.Del { path: path_of(["plugins", plugin.clone()]), if_exists: true })
     }
     if on == default_enabled(plugin) {
@@ -314,23 +310,22 @@ priv fn enabled_edit_text(text: str, plugin: str, on: bool) -> Result<(str, bool
     match try sigil_store.apply_ops(text, ops) {
         .Ok(edited) => {
             let staged: Config = Config.parse(edited.clone())
-            // The one calendar prompt signal, mirroring Rune: a real
-            // disabled-to-enabled transition, measured against the
-            // latest parse above (current), not any stale snapshot,
+            // A real disabled-to-enabled transition, measured against
+            // the latest parse above (current), not any stale snapshot,
             // and only when the staged result is enabled too.
-            let opt_in: bool = plugin == "calendar" && on && !current.enabled(plugin) && staged.enabled(plugin)
+            let newly_enabled: bool = on && !current.enabled(plugin) && staged.enabled(plugin)
             match section_msg(staged, plugin) {
                 .Some(msg) => match before {
                     .Some(old) => {
                         if msg == old {
-                            .Ok((edited, opt_in))
+                            .Ok((edited, newly_enabled))
                         } else {
                             .Err(sigil_store.ConfigError.Refused { message: msg })
                         }
                     }
                     .None => .Err(sigil_store.ConfigError.Refused { message: msg })
                 }
-                .None => .Ok((edited, opt_in))
+                .None => .Ok((edited, newly_enabled))
             }
         }
         .Err(e) => .Err(e)
@@ -340,27 +335,27 @@ priv fn enabled_edit_text(text: str, plugin: str, on: bool) -> Result<(str, bool
 /// Saves one plugin enable switch, mirroring Rune Store.save for the
 /// enabled field: writing only "enabled" (removed when it equals the
 /// registered default), preserving siblings and comments.
-/// The bool is the calendar opt-in signal: true only for a successful
-/// Calendar disabled-to-enabled transition against the latest config.
-/// A broken Apps/Processes or Calendar section, or a non-table section,
+/// The bool is true only for a real disabled-to-enabled transition
+/// against the latest config (on, previously disabled, staged enabled).
+/// A broken section with `reject_broken: false`, or a non-table section,
 /// is rewritten dropping unsupported keys; a broken regular table is
 /// kept, and toggling it with the identical section error still saves.
 pub fn save_enabled(file: sigil_store.ConfigFile, plugin: str, on: bool) -> (Config, bool) needs { std.sys.Fs, std.os.Libc } fails { sigil_store.ConfigError } {
     let path: str = sigil_store.ConfigFile.path(file)
     let staged: Option<Config> = .None
-    let opt_in: bool = false
+    let newly_enabled: bool = false
     file.edit { text =>
         match enabled_edit_text(text, plugin, on) {
             .Ok(pair) => {
                 staged = .Some(staged_config(path, pair.0))
-                opt_in = pair.1
+                newly_enabled = pair.1
                 .Ok(pair.0)
             }
             .Err(e) => .Err(e)
         }
     }?
     match move staged {
-        .Some(c) => (c, opt_in)
+        .Some(c) => (c, newly_enabled)
         .None => fail sigil_store.ConfigError.Refused { message: "enabled edit did not stage" }
     }
 }
@@ -626,9 +621,10 @@ pub fn save_credential(file: sigil_store.ConfigFile, plugin: str, key: str, move
             raw_secret = .Some(r)
         }
     }
-    let schema: Option<sigil_core.settings.SettingsSchema> = match plugin {
-        "github" | "gif" => .Some(plugin_schema(plugin))
-        _ => .None
+    let schema: Option<sigil_core.settings.SettingsSchema> = if registration(plugin) is .Some(entry) && entry.credential.is_some() {
+        .Some(plugin_schema(plugin))
+    } else {
+        .None
     }
     let schema: sigil_core.settings.SettingsSchema = match move schema {
         .Some(s) => s

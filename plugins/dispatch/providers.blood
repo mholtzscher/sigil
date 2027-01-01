@@ -7,14 +7,6 @@ priv fn provider_session_host(s: Panel, provider: ProviderId) -> Option<sigil_co
     provider.plugin().installed_host(s)
 }
 
-priv fn note_provider_failed(mut s: Panel, provider: ProviderId) {
-    match provider {
-        .Github => note_github_failed(mut s)
-        .Aws => note_aws_failed(mut s)
-        .Gif => note_gif_failed(mut s)
-    }
-}
-
 // Apply one changed Ready ack for a provider: retire the old exact
 // session host (if any) and hand back any root refresh, then assign
 // the new session or clear it. An unchanged exact host preserves the
@@ -90,19 +82,15 @@ priv fn fail_provider_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, pro
         .Aws => {}
     }
     retire_provider_session(mut s, mut r, provider)
-    note_provider_failed(mut s, provider)
+    provider.plugin().fail_closed(mut s)
 }
 
-// The one SetToggle send path for providers (boot and apply_config):
+// The one Configure(.Toggle) send path for providers (boot and apply_config):
 // pending counts move only on a successful send; a disable or forced
 // restart retires the old session immediately so no stale row can open.
 priv fn send_provider(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, provider: ProviderId, enabled: bool, restart: bool) needs { ui.WindowHost } {
-    let req: WorkerRequest = .SetToggle { plugin: provider.plugin(), enabled: enabled, restart: restart }
-    let sent: bool = match provider {
-        .Github => s.plugins.github.slot.send(mut s.expected_replies, sink, move req)
-        .Aws => s.plugins.aws.slot.send(mut s.expected_replies, sink, move req)
-        .Gif => s.plugins.gif.slot.send(mut s.expected_replies, sink, move req)
-    }
+    let req: WorkerRequest = .Configure(.Toggle { plugin: provider.plugin(), enabled: enabled, restart: restart })
+    let sent: bool = s.slot_send(provider.plugin(), sink, move req)
     if sent {
         if !enabled || restart {
             retire_provider_session(mut s, mut r, provider)
@@ -124,7 +112,7 @@ priv fn provider_post_install(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, si
     let .Some(h) = provider_session_host(s, provider) else { return true }
     let job: Option<WorkerRequest> = match provider {
         .Aws => match s.plugins.aws.portal {
-            .Some(portal) => .Some(.AwsLoad { host: h, portal: portal.clone() })
+            .Some(portal) => .Some(.PluginJob { host: h, job: .AwsLoad { portal: portal.clone() } })
             .None => .None
         }
         .Gif => if gif_keyed(s) {
@@ -132,7 +120,7 @@ priv fn provider_post_install(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, si
                 .Some(rt) => std.u64.saturating_mul(rt.budget_mb, 1048576u64)
                 .None => 200u64 * 1048576u64
             }
-            .Some(.GifDisk { host: h, job: .Prepare { budget: budget, candidate: s.plugins.gif.customer_candidate.clone() } })
+            .Some(.PluginJob { host: h, job: .GifDisk(.Prepare { budget: budget, candidate: s.plugins.gif.customer_candidate.clone() }) })
         } else {
             .None
         }
@@ -157,11 +145,7 @@ priv fn provider_post_install(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, si
 // applies its decision via slot_decide, runs any startup worker load,
 // and replays a deferred startup hotkey. Returns whether Settings changed.
 priv fn apply_provider_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, provider: ProviderId, move ready: Option<sigil_core.launcher.Host>, failed: bool) -> bool needs { ui.WindowHost } {
-    let receipt: AckReceipt = match provider {
-        .Github => s.plugins.github.slot.receive_ack(mut s.expected_replies, .Counted)
-        .Aws => s.plugins.aws.slot.receive_ack(mut s.expected_replies, .Counted)
-        .Gif => s.plugins.gif.slot.receive_ack(mut s.expected_replies, .Counted)
-    }
+    let receipt: AckReceipt = s.slot_receive_ack(provider.plugin(), .Counted)
     if receipt != .Final {
         return false
     }

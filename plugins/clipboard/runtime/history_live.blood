@@ -13,7 +13,7 @@ namespace runtime
 // Retire before returning from a configuration turn: clear
 // the root stamp and pop the exact host's frames.
 priv fn history_retire_session(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
-    s.plugins.clipboard.root = .None
+    let _ = s.plugins.roots.remove(.History)
     let _ = retire_optional_host(mut s, mut r, s.plugins.clipboard.host.take())
 }
 
@@ -21,7 +21,7 @@ priv fn history_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) need
     history_retire_session(mut s, mut r)
     s.plugins.clipboard.desired = .None
     s.capture_disarm()
-    slot_fail_closed(mut s, .Some(.History), "clipboard", "Clipboard History")
+    PluginId.History.fail_closed(mut s)
 }
 
 // The one SetHistory send path. Desired equality is the
@@ -45,7 +45,7 @@ priv fn configure_history(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: 
     let replacing: bool = s.plugins.clipboard.host.is_some() && (want.is_none() || restart)
     let payload: Option<sigil_clipboard.Settings> = want.clone()
     s.plugins.clipboard.desired = want
-    if s.plugins.clipboard.slot.send(mut s.expected_replies, sink, .SetHistory { settings: payload }) {
+    if s.slot_send(.History, sink, .Configure(.History { settings: payload })) {
         if replacing {
             history_retire_session(mut s, mut r)
             s.capture_disarm()
@@ -65,13 +65,13 @@ priv fn configure_history(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: 
 // nothing). The next valid reload retries from None even
 // for settings identical to the invalidated ones.
 priv fn history_disarm_runtime(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>) needs { ui.WindowHost } {
-    let was_active: bool = s.plugins.clipboard.desired.is_some() || s.plugins.clipboard.slot.is_pending() || s.plugins.clipboard.host.is_some()
+    let was_active: bool = s.plugins.clipboard.desired.is_some() || PluginId.History.slot(s).is_pending() || s.plugins.clipboard.host.is_some()
     s.plugins.clipboard.desired = .None
     history_retire_session(mut s, mut r)
     s.capture_disarm()
     let _dropped: bool = drop_provider_global(mut s, .History)
     if was_active {
-        let _sent: bool = s.plugins.clipboard.slot.send(mut s.expected_replies, sink, .SetHistory { settings: .None })
+        let _sent: bool = s.slot_send(.History, sink, .Configure(.History { settings: .None }))
     }
 }
 
@@ -86,10 +86,10 @@ priv fn history_disarm_runtime(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, s
 // failure clears desired, so the next successful reload
 // retries the send.
 priv fn apply_history_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move ready: Option<sigil_core.launcher.Host>, failed: bool) -> (bool, bool) needs { ui.WindowHost } {
-    if s.plugins.clipboard.slot.receive_ack(mut s.expected_replies, .Strict) != .Final {
+    let .Some(decision) = slot_step_ack(mut s, .History, .Strict, s.plugins.clipboard.host, s.plugins.clipboard.desired.is_some(), move ready, failed, .RequireReady) else {
         return (false, false)
     }
-    let out: (bool, bool) = match slot_decide(s.plugins.clipboard.host, s.plugins.clipboard.desired.is_some(), sigil_clipboard.ID, move ready, failed, .RequireReady) {
+    let out: (bool, bool) = match decision {
         .Disable => {
             history_retire_session(mut s, mut r)
             s.capture_disarm()
@@ -113,19 +113,6 @@ priv fn apply_history_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move r
     out
 }
 
-// Bind the accepted root reply's exact history host stamp
-// before receive/apply_reply: only an accepted reply (exact
-// generation, visible, no frames) with the installed exact
-// host and no registration pending binds; an accepted reply
-// with a missing or conflicting stamp clears the prior
-// binding, and a rejected reply leaves it untouched.
-priv fn history_bind_root(mut s: Panel, move stamp: Option<sigil_core.launcher.Host>, generation: u64) {
-    if !root_reply_accepted(s, generation) {
-        return
-    }
-    s.plugins.clipboard.root = s.plugins.clipboard.slot.bind_root(s.plugins.clipboard.host, move stamp)
-}
-
 // The guarded history command open shared by the global
 // hotkey route (fresh) and root dispatch: the exact
 // "history" command, desired settings present, settled
@@ -139,7 +126,7 @@ priv fn history_open_command(mut s: Panel, command: str) -> bool {
     if s.plugins.clipboard.desired.is_none() {
         return false
     }
-    if s.plugins.clipboard.slot.is_pending() {
+    if PluginId.History.slot(s).is_pending() {
         return false
     }
     let .Some(host) = s.plugins.clipboard.host.clone() else { return false }
@@ -167,16 +154,7 @@ priv fn history_dispatch_ok(s: Panel, a: sigil_core.launcher.Activation) -> bool
 }
 
 priv fn history_root_ok(s: Panel, a: sigil_core.launcher.Activation) -> bool {
-    if !s.launcher.visible() || !s.frames.is_empty() || a.frame != 0u64 {
-        return false
-    }
-    if s.plugins.clipboard.slot.is_pending() {
-        return false
-    }
-    if s.plugins.clipboard.host.is_none() || s.plugins.clipboard.host != s.plugins.clipboard.root {
-        return false
-    }
-    if s.plugins.clipboard.desired.is_none() {
+    if !slot_root_activation_ok(s, .History, a) || s.plugins.clipboard.desired.is_none() {
         return false
     }
     match a.run_view() {
@@ -187,17 +165,7 @@ priv fn history_root_ok(s: Panel, a: sigil_core.launcher.Activation) -> bool {
 }
 
 priv fn history_view_ok(s: Panel, a: sigil_core.launcher.Activation, origin: sigil_core.launcher.Host) -> bool {
-    if s.plugins.clipboard.slot.is_pending() {
-        return false
-    }
-    let .Some(installed) = s.plugins.clipboard.host else { return false }
-    if installed != origin {
-        return false
-    }
-    let .Some(idx) = panel_top(s) else { return false }
-    if s.frames[idx].host != origin || s.frames[idx].id != a.frame {
-        return false
-    }
+    let .Some(idx) = slot_dispatch_view_ok(s, .History, a, origin) else { return false }
     match a.run_view() {
         .Effect(.EditInput) => return true
         .Plugin(_) => {}
@@ -210,11 +178,8 @@ priv fn history_view_ok(s: Panel, a: sigil_core.launcher.Activation, origin: sig
 }
 
 priv struct HistoryInstance {
-    // Clipboard History: installed exact host, FIFO registration
-    // slot, desired settings (None = disabled), and the root host
-    // stamp bound by the last accepted Results reply.
+    // Clipboard History: installed exact host and desired
+    // settings (None = disabled).
     pub host: Option<sigil_core.launcher.Host> = .None
-    pub slot: PluginSlot = PluginSlot {}
     pub desired: Option<sigil_clipboard.Settings> = .None
-    pub root: Option<sigil_core.launcher.Host> = .None
 }

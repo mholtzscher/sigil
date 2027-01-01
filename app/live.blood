@@ -13,9 +13,7 @@ priv fn live_shell(s: Panel, mut sh: ui.app.Shell<WinId, Msg>) {
     // placement + icon load happen hidden in reminder_turn).
     // FloatingPanel with NoKey focus in the spec: it never
     // becomes key and launcher focus handling is untouched.
-    if reminder_due_now(s) {
-        sh.window_with(.Reminder, "Reminder", reminder_window_spec(s.plugins.calendar.reminder_placed))
-    }
+    plugins_declare_overlays(s, mut sh)
     // Toast: declared only while due, visible only once placed
     // (hidden-first placement in toast_turn), after the Reminder
     // and with no close binding of its own, so the Launcher and
@@ -299,31 +297,29 @@ pub fn run_live(update_relaunch: bool, render: (WinId, Panel, mut ui.View<Msg>) 
     // handoff channels. Released on every exit after this point.
     let session_file: Option<sigil_store.ConfigFile> = session_config_file()
     defer release_session_config(move session_file)
-    gif_boot(mut panel)
+    plugins_boot(mut panel)
 
     scope {
         let w = open_live_workers(session_file)
-        let sb = open_script_bus()
-        let mb = duplex_unbounded<GifMediaJob, GifMediaCompletion>()
+        let pb = open_plugin_buses(session_file)
         let cb = duplex_bounded<CelebrationJob, CelebrationReply>(1u64, 1u64)
         publish_updates(panel, w.worker.req.sink)
 
         // All forks remain lexically inside `scope` so their lifetimes
         // are statically bound to this block.
-        let script_scan_worker = fork { provide { std.sys.FsSys } { script_scan_loop(sb.scans.ch, sb.ev_sink_scan, sb.gate_scan) } }
-        let script_exec_worker1 = fork { provide { std.sys.FsSys, std.sys.ProcSys } { script_exec_loop(sb.jobs.ch, sb.ev_sink_exec1, sb.gate_exec1) } }
-        let script_exec_worker2 = fork { provide { std.sys.FsSys, std.sys.ProcSys } { script_exec_loop(sb.jobs.ch, sb.ev_sink_exec2, sb.gate_exec2) } }
+        let script_scan_worker = fork { provide { std.sys.FsSys } { script_scan_loop(pb.scripts.scans.ch, pb.scripts.ev_sink_scan, pb.scripts.gate_scan) } }
+        let script_exec_worker1 = fork { provide { std.sys.FsSys, std.sys.ProcSys } { script_exec_loop(pb.scripts.jobs.ch, pb.scripts.ev_sink_exec1, pb.scripts.gate_exec1) } }
+        let script_exec_worker2 = fork { provide { std.sys.FsSys, std.sys.ProcSys } { script_exec_loop(pb.scripts.jobs.ch, pb.scripts.ev_sink_exec2, pb.scripts.gate_exec2) } }
         let worker = fork { provide { sigil_host.Capture.Live, sigil_host.ExplicitText.Live, ProcessAccess.Live, sigil_clipboard.SqliteSys } {
-            let initial: Option<sigil_store.ConfigFile> = try { w.quicklinks_handoff.ch.recv()? } catch { std.sync.ChannelClosed {} => .None }
+            let initial: Option<sigil_store.ConfigFile> = try { pb.quicklinks_handoff.ch.recv()? } catch { std.sync.ChannelClosed {} => .None }
             registry_loop(w.worker.req.ch, w.worker.rep.sink, apps_enabled, move initial)
         } }
         let bg_worker1 = fork { bg_pool_loop(w.bg.jobs.ch, w.bg.sink1, w.bg.cancel1) }
         let bg_worker2 = fork { bg_pool_loop(w.bg.jobs.ch, w.bg.sink2, w.bg.cancel2) }
         let bg_worker3 = fork { bg_pool_loop(w.bg.jobs.ch, w.bg.sink3, w.bg.cancel3) }
-        let aws_worker = fork { aws_fetch_loop(w.aws.req.ch, w.aws.rep.sink) }
+        let aws_worker = fork { aws_fetch_loop(pb.aws.req.ch, pb.aws.rep.sink) }
         let update_fetch_worker = fork { update_fetch_loop(w.updates.checks.ch, w.updates.event_sink_fetch) }
         let update_restart_worker = fork { update_restart_loop(w.updates.restarts.ch, w.updates.event_sink_restart) }
-        let media_worker = fork { gif_media_pool(mb.req.ch, mb.rep.sink) }
         let credential_worker = fork { provide { sigil_message.Age } {
             let initial: Option<sigil_store.ConfigFile> = try { w.credential_handoff.ch.recv()? } catch { std.sync.ChannelClosed {} => .None }
             match move initial {
@@ -334,8 +330,8 @@ pub fn run_live(update_relaunch: bool, render: (WinId, Panel, mut ui.View<Msg>) 
                 .None => {}
             }
         } }
-        let message_worker = fork { provide { sigil_message.Age, StoredPassphrase.Keychain } { message_loop(w.message.req.ch, w.message.rep.sink) } }
-        let calendar_worker = fork { provide { sigil_host.Calendar.Live } { calendar_loop(w.calendar.req.ch, w.calendar.rep.sink) } }
+        let message_worker = fork { provide { sigil_message.Age, StoredPassphrase.Keychain } { message_loop(pb.message.req.ch, pb.message.rep.sink) } }
+        let calendar_worker = fork { provide { sigil_host.Calendar.Live } { calendar_loop(pb.calendar.req.ch, pb.calendar.rep.sink) } }
         let celebration_worker = fork { provide { sigil_host.CelebrationNative, std.sys.FsSys } { celebration_loop(cb.req.ch, cb.rep.sink) } }
 
         let login: LoginState = login_state()
@@ -345,7 +341,7 @@ pub fn run_live(update_relaunch: bool, render: (WinId, Panel, mut ui.View<Msg>) 
         panel.downgrade_disabled_credentials(config)
         let _cred_queued_boot: u64 = panel.queue_live_credential_reads(w.credential.req.sink, config, session_file)
         start_plugins(mut panel, mut r, w.worker.req.sink, config)
-        let _scr_gate_boot: bool = script_clear_retired_gate(mut panel, sb.gate)
+        plugins_clear_retired_gates(mut panel, pb)
 
         let state = TurnState {
             login: login
@@ -356,7 +352,7 @@ pub fn run_live(update_relaunch: bool, render: (WinId, Panel, mut ui.View<Msg>) 
         let cont: bool = true
         r.wake_now()
         while cont {
-            cont = run_live_turn(mut panel, mut r, mut state, w, sb, cb, mb, session_file, render)
+            cont = run_live_turn(mut panel, mut r, mut state, w, pb, cb, session_file, render)
         }
 
         // Shutdown order is load-bearing to avoid bounded-channel deadlocks,
@@ -370,9 +366,10 @@ pub fn run_live(update_relaunch: bool, render: (WinId, Panel, mut ui.View<Msg>) 
         let owned_stages: Vec<OwnedStage> = std.tasks.Task.join_ok(move update_fetch_worker)
         std.tasks.Task.join_ok(move update_restart_worker)
         finish_update_quit(mut panel.updates, move owned_stages)
-        // 3. Pre-join closes (message, scripts, bg pool cancel/drain, calendar),
-        //    then join and wipe message queues.
-        close_pre_join(w, mut panel, sb)
+        // 3. Pre-join closes (message, scripts, calendar, bg pool cancel/drain),
+        //    then join and wipe plugin message queues.
+        close_plugin_buses_pre_join(pb, mut panel)
+        close_pre_join(w, mut panel)
         std.tasks.Task.join_ok(move script_scan_worker)
         std.tasks.Task.join_ok(move script_exec_worker1)
         std.tasks.Task.join_ok(move script_exec_worker2)
@@ -381,24 +378,20 @@ pub fn run_live(update_relaunch: bool, render: (WinId, Panel, mut ui.View<Msg>) 
         std.tasks.Task.join_ok(move bg_worker1)
         std.tasks.Task.join_ok(move bg_worker2)
         std.tasks.Task.join_ok(move bg_worker3)
-        wipe_message_queues(w)
-        // 4. GIF media pool, then release script & media buses.
-        mb.req.ch.close()
-        std.tasks.Task.join_ok(move media_worker)
-        release_script_bus(move sb)
-        duplex_release(move mb)
-        // 5. Discard quicklinks pending payload, stop & join remaining workers,
+        wipe_plugin_queues(pb)
+        // 4. Discard quicklinks pending payload, stop & join remaining workers,
         //    and wipe credential queues.
-        discard_quicklink_pending(mut panel.plugins.quicklinks.action)
+        plugins_before_stop(mut panel)
         let _stop: std.Result<(), std.sync.SendError<WorkerRequest>> = w.worker.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move worker)
-        let _astop: std.Result<(), std.sync.SendError<AwsJob>> = w.aws.req.sink.send(.Stop)
+        let _astop: std.Result<(), std.sync.SendError<AwsJob>> = pb.aws.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move aws_worker)
         let _cstop: std.Result<(), std.sync.SendError<CredentialJob>> = w.credential.req.sink.send(.Stop)
         std.tasks.Task.join_ok(move credential_worker)
         wipe_credential_queues(w, mut panel)
-        // 6. Release all remaining channels/sinks (wiping any undelivered replies
+        // 5. Release all remaining channels/sinks (wiping any undelivered replies
         //    and releasing any unconsumed ConfigFile handoff shares).
+        release_plugin_buses(move pb)
         release_live_workers(move w)
     }
     release_window_caches(mut panel, mut r)

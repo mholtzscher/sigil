@@ -1,8 +1,8 @@
 namespace runtime
 
-// Synthetic GIF media tests: bounded pump over real channels, the
-// sequential loop against a fake Transport (GIF + animated/still
-// WebP bodies), host-replacement pair tracking, stale/closed drain
+// Synthetic GIF media tests: bounded pump over shared BgJob channels,
+// bg_pool_loop against a fake Transport (GIF + animated/still WebP
+// bodies), host-replacement pair tracking, retired/closed drain
 // discards, and negative caching. No network, disk, or live media.
 
 priv struct GifMediaSeen {
@@ -51,7 +51,7 @@ priv fn gm_replaced(mut reg: sigil_core.launcher.Registry) -> Option<sigil_core.
 }
 
 priv fn gm_key(i: u64) -> PreviewKey {
-    match preview_gif_remote_key("https://media.example/u$i.gif", 96u64) {
+    match preview_remote_key("https://media.example/u$i.gif", 96u64) {
         .Some(k) => k
         .None => .Bytes { id: 0u64, edge: 96u64 }
     }
@@ -81,23 +81,35 @@ priv fn gm_still_webp() -> Vec<u8> {
     }
 }
 
+priv fn gm_drain_media(ch: std.sync.Channel<BgDone>) -> Vec<GifMediaCompletion> {
+    let out: Vec<GifMediaCompletion> = []
+    loop {
+        match ch.try_recv() {
+            .Ok(.GifMedia(comp)) => out.push(move comp)
+            .Ok(_) => {}
+            .Err(_) => break
+        }
+    }
+    out
+}
+
 test "pump caps at six in demand order, dedups, skips cached non-remote and hostless" {
     let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
     let .Some(host) = gm_host(mut reg) else { assert false; return }
-    let jobs: std.sync.Channel<GifMediaJob> = std.sync.Channel.unbounded()
-    let sink: std.sync.Sink<GifMediaJob> = jobs.sink()
+    let jobs: std.sync.Channel<BgJob> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<BgJob> = jobs.sink()
     let cache: PreviewCache = PreviewCache.new()
     let q: GifMediaQueue = GifMediaQueue.new()
     let demand: Vec<PreviewKey> = gm_keys(9u64)
     assert q.pump(sink, demand.view_of(), cache, .Some(host.clone())) == 6u64
     match jobs.try_recv() {
-        .Ok(.Run { key, .. }) => assert key == gm_key(0u64)
+        .Ok(.GifMedia { key, .. }) => assert key == gm_key(0u64)
         _ => assert false
     }
     let rest: u64 = 0u64
     loop {
         match jobs.try_recv() {
-            .Ok(.Run { .. }) => {
+            .Ok(.GifMedia { .. }) => {
                 rest += 1u64
             }
             .Ok(_) => {}
@@ -123,10 +135,8 @@ test "global cap spans host replacement and retired pair frees without installin
         if ui.host_capabilities().is_empty() { return }
         let sh = ui.Window.open(64.0, 64.0, "gif-media-replace", .Dark, .Headless {})
         defer sh.close()
-        let jobs: std.sync.Channel<GifMediaJob> = std.sync.Channel.unbounded()
-        let sink: std.sync.Sink<GifMediaJob> = jobs.sink()
-        let replies: std.sync.Channel<GifMediaCompletion> = std.sync.Channel.unbounded()
-        let reply_sink: std.sync.Sink<GifMediaCompletion> = replies.sink()
+        let jobs: std.sync.Channel<BgJob> = std.sync.Channel.unbounded()
+        let sink: std.sync.Sink<BgJob> = jobs.sink()
         let cache: PreviewCache = PreviewCache.new()
         let q: GifMediaQueue = GifMediaQueue.new()
         let demand: Vec<PreviewKey> = gm_keys(6u64)
@@ -135,16 +145,14 @@ test "global cap spans host replacement and retired pair frees without installin
         assert q.pump(sink, demand.view_of(), cache, .Some(host2.clone())) == 3u64
         assert q.inflight.len() == 6u64
         let anim: GifAnimation = GifAnimation { frames: [GifAnimFrame { delay_ms: 100u64, pixels: Vec.filled<u8>(16u64, 7u8) }], plays: .Some(1u64), width: 2u32, height: 2u32, decoded_bytes: 16u64 }
-        let _sent: std.Result<(), std.sync.SendError<GifMediaCompletion>> = reply_sink.send(GifMediaCompletion { host: host1.clone(), key: gm_key(0u64), anim: .Some(anim) })
-        assert q.apply_completions(mut cache, mut sh, replies, demand.view_of(), .Some(host2.clone()), 1000u64) == 0u64
+        let done: Vec<GifMediaCompletion> = [GifMediaCompletion { host: host1.clone(), key: gm_key(0u64), anim: .Some(anim) }]
+        assert q.apply_completions(mut cache, mut sh, move done, demand.view_of(), .Some(host2.clone()), 1000u64) == 0u64
         assert q.inflight.len() == 5u64
         assert cache.has(gm_key(0u64)) == false
         assert q.pump(sink, demand.view_of(), cache, .Some(host2.clone())) == 1u64
         assert q.inflight.len() == 6u64
         std.sync.Sink.release(move sink)
         std.sync.Channel.release(move jobs)
-        std.sync.Sink.release(move reply_sink)
-        std.sync.Channel.release(move replies)
     }
 }
 
@@ -154,22 +162,22 @@ test "loop fetches gif and webp, caches successes and failures" {
     let seen: std.sync.Shared<std.sync.Mutex<GifMediaSeen>> = gm_seen([gat_two(.Some(1u32), 5u32, 10u32), gm_anim_webp(), gm_still_webp()], 4u64)
     defer std.sync.Shared.release_mutex(move seen)
     let layer_box = seen.share()
-    provide { ui.WindowHost, std.sys.MemFs, FakeGifMediaTransport(move layer_box), std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { ui.WindowHost, std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, FakeGifMediaTransport(move layer_box), std.tasks.Tasks = std.tasks.PoolTasks } {
         if ui.host_capabilities().is_empty() { return }
         let sh = ui.Window.open(64.0, 64.0, "gif-media-loop", .Dark, .Headless {})
         defer sh.close()
-        let jobs: std.sync.Channel<GifMediaJob> = std.sync.Channel.unbounded()
-        let job_sink: std.sync.Sink<GifMediaJob> = jobs.sink()
-        let replies: std.sync.Channel<GifMediaCompletion> = std.sync.Channel.unbounded()
-        let reply_sink: std.sync.Sink<GifMediaCompletion> = replies.sink()
+        let bg = open_bg_bus()
         let cache: PreviewCache = PreviewCache.new()
         let q: GifMediaQueue = GifMediaQueue.new()
         let demand: Vec<PreviewKey> = [gm_key(1u64), gm_key(2u64), gm_key(3u64), gm_key(4u64)]
         scope {
-            let worker = fork { gif_media_loop(jobs, reply_sink) }
-            assert q.pump(job_sink, demand.view_of(), cache, .Some(host.clone())) == 4u64
+            let worker = fork { bg_pool_loop(bg.jobs.ch, bg.sink1, bg.cancel1) }
+            assert q.pump(bg.jobs.sink, demand.view_of(), cache, .Some(host.clone())) == 4u64
             loop (attempts: u64 = 0u64) {
-                let _applied: u64 = q.apply_completions(mut cache, mut sh, replies, demand.view_of(), .Some(host.clone()), 1000u64)
+                let batch = gm_drain_media(bg.results)
+                if !batch.is_empty() {
+                    let _applied: u64 = q.apply_completions(mut cache, mut sh, move batch, demand.view_of(), .Some(host.clone()), 1000u64)
+                }
                 if cache.has(gm_key(1u64)) && cache.has(gm_key(2u64)) && cache.has(gm_key(3u64)) && cache.has(gm_key(4u64)) {
                     break
                 }
@@ -184,14 +192,11 @@ test "loop fetches gif and webp, caches successes and failures" {
             assert cache.has(gm_key(4u64))
             assert cache.cached(gm_key(4u64)).is_none()
             assert q.inflight.is_empty()
-            assert q.pump(job_sink, demand.view_of(), cache, .Some(host.clone())) == 0u64
-            let _stop: std.Result<(), std.sync.SendError<GifMediaJob>> = job_sink.send(.Stop)
+            assert q.pump(bg.jobs.sink, demand.view_of(), cache, .Some(host.clone())) == 0u64
+            begin_bg_shutdown(bg)
             std.tasks.Task.join_ok(move worker)
         }
-        std.sync.Sink.release(move job_sink)
-        std.sync.Channel.release(move jobs)
-        std.sync.Sink.release(move reply_sink)
-        std.sync.Channel.release(move replies)
+        release_bg_bus(move bg)
     }
 }
 
@@ -202,20 +207,37 @@ test "apply on closed replies clears inflight and installs nothing" {
         if ui.host_capabilities().is_empty() { return }
         let sh = ui.Window.open(64.0, 64.0, "gif-media-closed", .Dark, .Headless {})
         defer sh.close()
-        let jobs: std.sync.Channel<GifMediaJob> = std.sync.Channel.unbounded()
-        let job_sink: std.sync.Sink<GifMediaJob> = jobs.sink()
-        let replies: std.sync.Channel<GifMediaCompletion> = std.sync.Channel.unbounded()
-        let reply_sink2: std.sync.Sink<GifMediaCompletion> = replies.sink()
-        std.sync.Sink.release(move reply_sink2)
-        let cache: PreviewCache = PreviewCache.new()
-        let q: GifMediaQueue = GifMediaQueue.new()
-        assert q.pump(job_sink, gm_keys(2u64).view_of(), cache, .Some(host.clone())) == 2u64
-        assert q.apply_completions(mut cache, mut sh, replies, gm_keys(2u64).view_of(), .Some(host.clone()), 1000u64) == 0u64
-        assert q.inflight.is_empty()
-        std.sync.Sink.release(move job_sink)
-        std.sync.Channel.release(move jobs)
-        std.sync.Channel.release(move replies)
+        let bg = open_bg_bus()
+        let s = gv_shown(host.clone(), true, "cats")
+        assert s.plugins.gif.media.pump(bg.jobs.sink, gm_keys(2u64).view_of(), s.previews, .Some(host.clone())) == 2u64
+        s.timers.sync(.Shell, .Gif(.Media), .Some(1500000000u64))
+        gif_media_clear_inflight(mut s)
+        assert s.plugins.gif.media.inflight.is_empty()
+        assert s.timers.deadline_for(.Shell, .Gif(.Media)).is_none()
+        let anim: GifAnimation = GifAnimation { frames: [GifAnimFrame { delay_ms: 100u64, pixels: Vec.filled<u8>(16u64, 7u8) }], plays: .Some(1u64), width: 2u32, height: 2u32, decoded_bytes: 16u64 }
+        let late: Vec<GifMediaCompletion> = [GifMediaCompletion { host: host.clone(), key: gm_key(0u64), anim: .Some(anim) }]
+        assert s.plugins.gif.media.apply_completions(mut s.previews, mut sh, move late, gm_keys(2u64).view_of(), .Some(host.clone()), 1000u64) == 0u64
+        assert !s.previews.has(gm_key(0u64))
+        begin_bg_shutdown(bg)
+        release_bg_bus(move bg)
     }
+}
+
+test "retired drain frees tracked pairs without installing and cancels timer" {
+    let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
+    let .Some(host) = gm_host(mut reg) else { assert false; return }
+    let bg = open_bg_bus()
+    let s = gv_shown(host.clone(), true, "cats")
+    assert s.plugins.gif.media.pump(bg.jobs.sink, gm_keys(2u64).view_of(), s.previews, .Some(host.clone())) == 2u64
+    s.timers.sync(.Shell, .Gif(.Media), .Some(1500000000u64))
+    let anim: GifAnimation = GifAnimation { frames: [GifAnimFrame { delay_ms: 100u64, pixels: Vec.filled<u8>(16u64, 7u8) }], plays: .Some(1u64), width: 2u32, height: 2u32, decoded_bytes: 16u64 }
+    let done: Vec<GifMediaCompletion> = [GifMediaCompletion { host: host.clone(), key: gm_key(0u64), anim: .Some(anim) }]
+    s.drain_gif_media_retired(move done)
+    assert s.plugins.gif.media.inflight.len() == 1u64
+    assert !s.previews.has(gm_key(0u64))
+    assert s.timers.deadline_for(.Shell, .Gif(.Media)).is_none()
+    begin_bg_shutdown(bg)
+    release_bg_bus(move bg)
 }
 
 test "media turn holds hidden jobs against the cap and parks playback until visible" {
@@ -224,7 +246,7 @@ test "media turn holds hidden jobs against the cap and parks playback until visi
     let seen = gm_seen([gat_two(.Some(1u32), 5u32, 10u32)], 0u64)
     defer std.sync.Shared.release_mutex(move seen)
     let layer_box = seen.share()
-    provide { ui.WindowHost, std.sys.MemFs, FakeGifMediaTransport(move layer_box), std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { ui.WindowHost, std.os.Libc, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, FakeGifMediaTransport(move layer_box), std.tasks.Tasks = std.tasks.PoolTasks } {
         if ui.host_capabilities().is_empty() { return }
         let vp = ui.Size.new(520.0, 420.0)
         let sh = ui.Window.open(vp.w, vp.h, "media-turn", .Dark, .Headless {})
@@ -235,33 +257,30 @@ test "media turn holds hidden jobs against the cap and parks playback until visi
         assert s.gif_accept(GifCompletion { host: host, request: req, result: .Ok(gv_page([gv_item("a"), gv_item("b")], false)) })
         let keys = s.gif_demand(vp.w, vp.h)
         assert keys.len() == 3u64
-        let jobs: std.sync.Channel<GifMediaJob> = std.sync.Channel.unbounded()
-        let sink = jobs.sink()
-        let replies: std.sync.Channel<GifMediaCompletion> = std.sync.Channel.unbounded()
-        let out = replies.sink()
-        let _sent = s.pump_gif_media_turn(mut sh, replies, sink, vp, 1000u64)
+        let bg = open_bg_bus()
+        let _sent = s.pump_gif_media_turn(mut sh, bg.jobs.sink, vp, 1000u64)
         assert s.plugins.gif.media.inflight.len() == 3u64
         let _popped = s.pop_view()
-        let _retired = s.pump_gif_media_turn(mut sh, replies, sink, vp, 1001u64)
+        let _retired = s.pump_gif_media_turn(mut sh, bg.jobs.sink, vp, 1001u64)
         assert s.plugins.gif.media.inflight.len() == 3u64
         assert open_gif(mut s, "search", "cats", 1002u64)
         let _cached = s.gif_tick(1302u64)
-        let _reopened = s.pump_gif_media_turn(mut sh, replies, sink, vp, 1302u64)
-        jobs.close()
-        gif_media_pool(jobs, out)
-        assert s.pump_gif_media_turn(mut sh, replies, sink, vp, 1400u64)
+        let _reopened = s.pump_gif_media_turn(mut sh, bg.jobs.sink, vp, 1302u64)
+        std.sync.Sink.close(bg.jobs.sink)
+        bg_pool_loop(bg.jobs.ch, bg.sink1, bg.cancel1)
+        let batch = gm_drain_media(bg.results)
+        assert batch.len() == 3u64
+        assert s.apply_gif_media_completions(mut sh, move batch, vp, 1400u64)
         assert s.plugins.gif.media.inflight.is_empty()
+        assert !s.pump_gif_media_turn(mut sh, bg.jobs.sink, vp, 1400u64)
         assert s.timers.deadline_for(.Shell, .Gif(.Media)) == .Some(1450000000u64)
         for key in keys.view_of() {
             assert s.previews.cached(key).is_some()
         }
-        assert s.pump_gif_media_turn(mut sh, replies, sink, vp, 1450u64)
+        assert s.pump_gif_media_turn(mut sh, bg.jobs.sink, vp, 1450u64)
         s.launcher.hide()
-        assert !s.pump_gif_media_turn(mut sh, replies, sink, vp, 1451u64)
+        assert !s.pump_gif_media_turn(mut sh, bg.jobs.sink, vp, 1451u64)
         assert s.timers.deadline_for(.Shell, .Gif(.Media)).is_none()
-        std.sync.Sink.release(move out)
-        std.sync.Channel.release(move replies)
-        std.sync.Sink.release(move sink)
-        std.sync.Channel.release(move jobs)
+        release_bg_bus(move bg)
     }
 }

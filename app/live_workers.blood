@@ -126,107 +126,33 @@ priv fn release_update_bus(move bus: UpdateBus) {
     std.sync.Channel.release(move events)
 }
 
-priv struct ScriptBus {
-    pub gate: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>
-    pub gate_scan: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>
-    pub gate_exec1: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>
-    pub gate_exec2: std.sync.Shared<std.sync.Mutex<Option<sigil_core.launcher.Host>>>
-    pub scans: Pipe<ScriptLaneRequest>
-    pub jobs: Pipe<ScriptJob>
-    pub events: std.sync.Channel<ScriptEvent>
-    pub ev_sink_scan: std.sync.Sink<ScriptEvent>
-    pub ev_sink_exec1: std.sync.Sink<ScriptEvent>
-    pub ev_sink_exec2: std.sync.Sink<ScriptEvent>
-}
-
-priv fn open_script_bus() -> ScriptBus {
-    let gate = script_host_gate(.None)
-    let events: std.sync.Channel<ScriptEvent> = std.sync.Channel.new(64u64)
-    let gate_scan = gate.share()
-    let gate_exec1 = gate.share()
-    let gate_exec2 = gate.share()
-    let ev_sink_scan = events.sink()
-    let ev_sink_exec1 = events.sink()
-    let ev_sink_exec2 = events.sink()
-    ScriptBus {
-        gate: gate
-        gate_scan: gate_scan
-        gate_exec1: gate_exec1
-        gate_exec2: gate_exec2
-        scans: pipe_bounded<ScriptLaneRequest>(16u64)
-        jobs: pipe_bounded<ScriptJob>(32u64)
-        events: events
-        ev_sink_scan: ev_sink_scan
-        ev_sink_exec1: ev_sink_exec1
-        ev_sink_exec2: ev_sink_exec2
-    }
-}
-
-priv fn release_script_bus(move bus: ScriptBus) {
-    let ScriptBus { gate, gate_scan, gate_exec1, gate_exec2, scans, jobs, events, ev_sink_scan, ev_sink_exec1, ev_sink_exec2 } = move bus
-    std.sync.Sink.release(move ev_sink_scan)
-    std.sync.Sink.release(move ev_sink_exec1)
-    std.sync.Sink.release(move ev_sink_exec2)
-    std.sync.Shared.release_mutex(move gate_scan)
-    std.sync.Shared.release_mutex(move gate_exec1)
-    std.sync.Shared.release_mutex(move gate_exec2)
-    std.sync.Channel.close_drain(move events, { move _event => {} })
-    pipe_release(move scans)
-    pipe_release(move jobs)
-    std.sync.Shared.release_mutex(move gate)
-}
-
 priv struct LiveWorkers {
     pub worker: Duplex<WorkerRequest, WorkerReply>
-    pub quicklinks_handoff: SessionHandoff
     pub bg: BgBus
-    pub aws: Duplex<AwsJob, AwsCompletion>
     pub credential: Duplex<CredentialJob, CredentialReply>
     pub credential_handoff: SessionHandoff
-    pub message: Duplex<MessageJob, MessageReply>
-    pub calendar: Duplex<CalendarJob, CalendarReply>
     pub updates: UpdateBus
 }
 
 priv fn open_live_workers(session_file: Option<sigil_store.ConfigFile>) -> LiveWorkers {
-    // The registry worker's Quicklinks session share and the credential
-    // worker's session share both travel over one-shot channels because
-    // Option<ConfigFile> is not Shareable and cannot be captured directly
-    // into a fork; each worker releases its share after its loop exits.
+    // The credential worker's session share travels over a one-shot
+    // channel because Option<ConfigFile> is not Shareable and cannot
+    // be captured directly into a fork; the worker releases its share
+    // after its loop exits.
     LiveWorkers {
         worker: duplex_unbounded<WorkerRequest, WorkerReply>()
-        quicklinks_handoff: open_session_handoff(session_file)
         bg: open_bg_bus()
-        aws: duplex_unbounded<AwsJob, AwsCompletion>()
         credential: duplex_unbounded<CredentialJob, CredentialReply>()
         credential_handoff: open_session_handoff(session_file)
-        message: Duplex { req: pipe_bounded<MessageJob>(1u64), rep: pipe_unbounded<MessageReply>() }
-        calendar: duplex_unbounded<CalendarJob, CalendarReply>()
         updates: open_update_bus()
     }
 }
 
-// Close bounded and blocking sinks before joining script, calendar,
-// message, and background pool workers so no worker can deadlock
-// or start queued work during quit.
-priv fn close_pre_join(w: LiveWorkers, mut panel: Panel, sb: ScriptBus) needs { sigil_host.Calendar } {
-    std.sync.Sink.close(w.message.req.sink)
-    std.sync.Sink.close(w.message.rep.sink)
-    script_shutdown_lanes(mut panel, sb.gate, sb.scans.sink, sb.jobs.sink, sb.events)
+// Cancel and drain app-owned background pool lanes before joining
+// workers so no worker can start queued work during quit.
+priv fn close_pre_join(w: LiveWorkers, mut panel: Panel) {
     begin_bg_shutdown(w.bg)
     panel.favicons.close_lane()
-    calendar_shutdown(mut panel, w.calendar.req.sink)
-    let _calstop: std.Result<(), std.sync.SendError<CalendarJob>> = w.calendar.req.sink.send(.Stop)
-}
-
-priv fn wipe_message_queues(w: LiveWorkers) {
-    let _msg_drained: u64 = mw_drain_jobs(w.message.req.ch)
-    loop {
-        match w.message.rep.ch.try_recv() {
-            .Ok(rep) => mw_wipe_reply(move rep),
-            .Err(_) => break (),
-        }
-    }
 }
 
 priv fn wipe_credential_queues(w: LiveWorkers, mut panel: Panel) {
@@ -241,18 +167,14 @@ priv fn wipe_credential_queues(w: LiveWorkers, mut panel: Panel) {
 
 priv fn release_live_workers(move w: LiveWorkers) {
     let LiveWorkers {
-        worker, quicklinks_handoff, bg, aws,
+        worker, bg,
         credential, credential_handoff,
-        message, calendar, updates
+        updates
     } = move w
     release_bg_bus(move bg)
     release_update_bus(move updates)
-    duplex_release(move aws)
     duplex_release(move credential)
     release_session_handoff(move credential_handoff)
-    release_session_handoff(move quicklinks_handoff)
-    duplex_release(move message)
-    duplex_release(move calendar)
     let Duplex { req: worker_req, rep: worker_rep } = move worker
     pipe_release(move worker_req)
     let Pipe { ch: replies, sink: reply_sink } = move worker_rep
