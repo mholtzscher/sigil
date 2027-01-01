@@ -131,6 +131,93 @@ priv fn root_reply_accepted(s: Panel, generation: u64) -> bool {
     generation == s.launcher.generation() && s.launcher.visible() && s.frames.is_empty()
 }
 
+// Bind one accepted root-search host stamp for `plugin` into Panel.plugins.roots:
+// accepted replies with a missing/mismatched stamp or pending slot clear the prior
+// binding; rejected replies leave the prior binding untouched.
+priv fn bind_plugin_root(mut s: Panel, plugin: PluginId, move stamp: Option<sigil_core.launcher.Host>, generation: u64) {
+    if !root_reply_accepted(s, generation) {
+        return
+    }
+    let bound: Option<sigil_core.launcher.Host> = plugin.slot(s).bind_root(plugin.installed_host(s), move stamp)
+    match move bound {
+        .Some(h) => s.plugins.roots.insert(plugin, move h)
+        .None => { let _ = s.plugins.roots.remove(plugin) }
+    }
+}
+
+priv fn bind_root_stamps(mut s: Panel, move stamps: RootStamps, generation: u64) {
+    if !root_reply_accepted(s, generation) {
+        return
+    }
+    bind_quicklinks_root(mut s, stamps.quicklinks(), generation)
+    for plugin in [PluginId.Scripts, .Devtools, .History] {
+        bind_plugin_root(mut s, plugin, stamps.host(plugin), generation)
+    }
+}
+
+// Shared root-activation guard: visible root frame, settled slot, installed exact
+// host matching the bound root stamp.
+priv fn slot_root_activation_ok(s: Panel, plugin: PluginId, a: sigil_core.launcher.Activation) -> bool {
+    if !s.launcher.visible() || !s.frames.is_empty() || a.origin.is_some() || a.frame != 0u64 {
+        return false
+    }
+    if plugin.slot(s).is_pending() {
+        return false
+    }
+    let .Some(installed) = plugin.installed_host(s) else { return false }
+    if sigil_core.launcher.Host.plugin(installed) != plugin.id() {
+        return false
+    }
+    s.plugins.roots.lookup(plugin) == .Some(installed)
+}
+
+// Shared pre-activate view guard (called before activate() stamps origin/frame):
+// visible panel, settled slot, installed exact host owns the top frame, selected
+// item matches, and any pre-stamped origin/frame matches. Returns the top frame index.
+priv fn slot_pre_view_ok(s: Panel, plugin: PluginId, act: sigil_core.launcher.Activation) -> Option<u64> {
+    if !s.launcher.visible() || plugin.slot(s).is_pending() {
+        return .None
+    }
+    let .Some(installed) = plugin.installed_host(s) else { return .None }
+    if sigil_core.launcher.Host.plugin(installed) != plugin.id() {
+        return .None
+    }
+    let .Some(i) = panel_top(s) else { return .None }
+    if s.frames[i].host != installed {
+        return .None
+    }
+    if s.launcher.selected_id() != .Some(act.hit.item.id.clone()) {
+        return .None
+    }
+    let origin_ok: bool = match act.origin {
+        .None => true
+        .Some(o) => o == s.frames[i].host
+    }
+    if origin_ok && (act.frame == 0u64 || act.frame == s.frames[i].id) {
+        .Some(i)
+    } else {
+        .None
+    }
+}
+
+// Shared post-activate view dispatch guard: settled slot, installed exact host
+// equals the activation origin and owns the top frame, and frame id matches.
+priv fn slot_dispatch_view_ok(s: Panel, plugin: PluginId, a: sigil_core.launcher.Activation, origin: sigil_core.launcher.Host) -> Option<u64> {
+    if plugin.slot(s).is_pending() {
+        return .None
+    }
+    let .Some(installed) = plugin.installed_host(s) else { return .None }
+    if installed != origin {
+        return .None
+    }
+    let .Some(idx) = panel_top(s) else { return .None }
+    if s.frames[idx].host == origin && s.frames[idx].id == a.frame {
+        .Some(idx)
+    } else {
+        .None
+    }
+}
+
 priv fn provider_pop_focus(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, popped: bool, move refresh: Option<sigil_core.launcher.SearchRequest>) needs { ui.WindowHost } {
     if popped {
         if s.pending.is_none() { s.pending = move refresh }
@@ -142,6 +229,11 @@ priv fn provider_pop_focus(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, poppe
 // pending activation from that host or a descendant frame, pop its
 // frame stack, preserve any root refresh, and refocus when popped.
 priv fn retire_host_on_panel(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, host: sigil_core.launcher.Host) -> bool needs { ui.WindowHost } {
+    if PluginId.from_id(sigil_core.launcher.Host.plugin(host)) is .Some(plugin) {
+        if s.plugins.roots.lookup(plugin) == .Some(host.clone()) {
+            let _ = s.plugins.roots.remove(plugin)
+        }
+    }
     let (popped, refresh) = retire_on_panel(mut s, host)
     provider_pop_focus(mut s, mut r, popped, move refresh)
     popped
