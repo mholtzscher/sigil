@@ -128,39 +128,8 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                     done = true
                 }
             }
-            .Processes { host, job } => {
-                // Serialized with every other request; always one
-                // ack: process_job_result gates on the exact Ready
-                // processes host before any access, so a stale or
-                // foreign host is one Stale ack and no service call.
-                let result: ProcessResult = process_job_result(reg, host, job)
-                if reply.send(.ProcessesDone { host: host, result: result }).is_err() {
-                    done = true
-                }
-            }
             .SetQuicklinks { links } => {
                 if !quicklinks_worker_set(mut reg, reply, mut quicklinks_session, quicklinks_file, move links) { done = true }
-            }
-            .QuicklinksCommit { host, revision, frame, change } => {
-                if !quicklinks_worker_commit(mut reg, reply, mut quicklinks_session, quicklinks_file, move host, revision, frame, move change) { done = true }
-            }
-            .QuicklinksRead { host, revision, generation, clipboard_revision } => {
-                quicklinks_worker_read(reg, reply, quicklinks_session, move host, revision, generation, clipboard_revision)
-            }
-            .PublishScripts { host, items } => {
-                // Silent in FIFO order, like Record: publish only
-                // when the exact Ready Scripts host matches, so a
-                // stale or retired host can never overwrite the
-                // current catalog. The caller enqueues its search
-                // refresh after this publish in the same FIFO.
-                match sigil_core.launcher.Registry.ready_host(reg, sigil_scripts.ID) {
-                    .Some(current) => {
-                        if current == host {
-                            let _published: bool = sigil_core.launcher.Registry.publish(mut reg, host, move items)
-                        }
-                    }
-                    .None => {}
-                }
             }
             .SetHistory { settings } => {
                 // Exactly one ack per request. history_set replaces
@@ -172,37 +141,14 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                     done = true
                 }
             }
-            .History { host, frame, generation, action } => {
-                // Exactly one ack per call, FIFO ordered. The
-                // session guard inside history_action refuses
-                // stale hosts before any read or mutation.
-                let result: HistoryResult = history_action(mut history_session, mut reg, host, action, wall_secs().to_i64())
-                match reply.send(.HistoryDone { host: host, frame: frame, generation: generation, action: action, result: result }) {
-                    .Ok(()) => {}
-                    .Err(std.sync.SendError.Full { item }) => {
-                        qo_wipe_reply(move item)
-                        done = true
-                    }
-                    .Err(std.sync.SendError.Closed { item }) => {
-                        qo_wipe_reply(move item)
-                        done = true
-                    }
-                }
-            }
             .SetDevtools { settings } => {
                 if !devtools_worker_set(mut reg, reply, settings) { done = true }
             }
             .MessageRead { ticket, clipboard_revision } => {
                 message_worker_read(reg, reply, ticket, clipboard_revision)
             }
-            .DevtoolsRead { host, frame, ticket, clipboard_revision } => {
-                devtools_worker_read(reg, reply, move host, frame, ticket, clipboard_revision)
-            }
             .SetEmoji { tone, assets } => {
                 if !emoji_worker_set(mut reg, reply, mut emoji_cat, mut emoji_pending_recent, tone, assets) { done = true }
-            }
-            .EmojiRecent { host, names } => {
-                emoji_worker_recent(reg, mut emoji_pending_recent, host, move names)
             }
             .PanelShown => {
                 // The real dispatch, in FIFO order: Ready
@@ -215,19 +161,69 @@ priv fn registry_loop(rx: std.sync.Channel<WorkerRequest>, reply: std.sync.Sink<
                     done = true
                 }
             }
-            .PluginJob { host, job } => {
-                if !github_worker_job(reg, reply, move host, move job) { done = true }
-            }
-            .AwsLoad { host, portal } => {
-                if !aws_worker_load(mut reg, reply, move host, portal) { done = true }
-            }
-            .AwsCommit { host, portal, id, catalog } => {
-                if !aws_worker_commit(mut reg, reply, move host, portal, id, move catalog) { done = true }
-            }
-            .GifDisk { host, job } => {
-                let result: GifDiskResult = gif_disk_result(reg, host, job)
-                if reply.send(.GifDiskDone { host: host, result: result }).is_err() {
-                    done = true
+            .PluginJob { host, job } => match move job {
+                .GithubLoad => {
+                    if !github_worker_job(reg, reply, move host, .GithubLoad) { done = true }
+                }
+                .GithubCache(action) => {
+                    if !github_worker_job(reg, reply, move host, .GithubCache(action)) { done = true }
+                }
+                .GithubRecent { names } => {
+                    if !github_worker_job(reg, reply, move host, .GithubRecent { names: names }) { done = true }
+                }
+                .AwsLoad { portal } => {
+                    if !aws_worker_load(mut reg, reply, move host, portal) { done = true }
+                }
+                .AwsCommit { portal, id, catalog } => {
+                    if !aws_worker_commit(mut reg, reply, move host, portal, id, move catalog) { done = true }
+                }
+                .GifDisk(disk_job) => {
+                    let result: GifDiskResult = gif_disk_result(reg, host, disk_job)
+                    if reply.send(.PluginReply { host: host, reply: .GifDiskDone(result) }).is_err() {
+                        done = true
+                    }
+                }
+                .Processes(pjob) => {
+                    let result: ProcessResult = process_job_result(reg, host, pjob)
+                    if reply.send(.PluginReply { host: host, reply: .ProcessesDone(result) }).is_err() {
+                        done = true
+                    }
+                }
+                .EmojiRecent { names } => {
+                    emoji_worker_recent(reg, mut emoji_pending_recent, host, move names)
+                }
+                .ScriptsPublish { items } => {
+                    match sigil_core.launcher.Registry.ready_host(reg, sigil_scripts.ID) {
+                        .Some(current) => {
+                            if current == host {
+                                let _published: bool = sigil_core.launcher.Registry.publish(mut reg, host, move items)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .QuicklinksCommit { revision, frame, change } => {
+                    if !quicklinks_worker_commit(mut reg, reply, mut quicklinks_session, quicklinks_file, move host, revision, frame, move change) { done = true }
+                }
+                .QuicklinksRead { revision, generation, clipboard_revision } => {
+                    quicklinks_worker_read(reg, reply, quicklinks_session, move host, revision, generation, clipboard_revision)
+                }
+                .DevtoolsRead { frame, ticket, clipboard_revision } => {
+                    devtools_worker_read(reg, reply, move host, frame, ticket, clipboard_revision)
+                }
+                .History { frame, generation, action } => {
+                    let result: HistoryResult = history_action(mut history_session, mut reg, host, action, wall_secs().to_i64())
+                    match reply.send(.PluginReply { host: host, reply: .HistoryDone { frame: frame, generation: generation, action: action, result: result } }) {
+                        .Ok(()) => {}
+                        .Err(std.sync.SendError.Full { item }) => {
+                            qo_wipe_reply(move item)
+                            done = true
+                        }
+                        .Err(std.sync.SendError.Closed { item }) => {
+                            qo_wipe_reply(move item)
+                            done = true
+                        }
+                    }
                 }
             }
             .SetLogin { state } => {
