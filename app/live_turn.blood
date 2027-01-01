@@ -225,7 +225,7 @@ priv fn turn_dispatch_activation(mut panel: Panel, mut r: ui.app.Runner<WinId, M
 // 6. Update event drain and due check.
 // 7. Overlays (Calendar/Reminder/Toast/Celebration), credential flushes, pumps, timer sync.
 // 8. Pending root search dispatch, window invalidation/wake, and focus sync.
-priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, w: LiveWorkers, sb: ScriptBus, cb: Duplex<CelebrationJob, CelebrationReply>, mb: Duplex<GifMediaJob, GifMediaCompletion>, session_file: Option<sigil_store.ConfigFile>, render: (WinId, Panel, mut ui.View<Msg>) -> ()) -> bool needs { ui.WindowHost, BindingHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut state: TurnState, w: LiveWorkers, sb: ScriptBus, cb: Duplex<CelebrationJob, CelebrationReply>, session_file: Option<sigil_store.ConfigFile>, render: (WinId, Panel, mut ui.View<Msg>) -> ()) -> bool needs { ui.WindowHost, BindingHost, sigil_host.Desktop, sigil_host.Clipboard, sigil_host.Capture, sigil_host.Calendar, sigil_host.MeetingOpener, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     // 1. Host events, preview hold, browse, cold-open, placement/refocus, paste, blur.
     let preview_before: Option<(u64, Option<sigil_core.launcher.ItemRef>)> = if state.preview_installed && preview_eligible_now(panel) &&
         sigil_host.Desktop.preview_begin(true, state.preview_area.x.to_f64(), state.preview_area.y.to_f64(), state.preview_area.w.to_f64(), state.preview_area.h.to_f64()) {
@@ -327,13 +327,16 @@ priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut st
     plugins_before_bg_drain(mut panel, w, r.now_ns())
     let preview_done: Vec<PreviewResult> = []
     let favicon_done: Vec<FaviconReply> = []
+    let gif_media_done: Vec<GifMediaCompletion> = []
     loop {
         match w.bg.results.try_recv() {
             .Ok(.Preview(res)) => preview_done.push(move res)
             .Ok(.Favicon(rep)) => favicon_done.push(move rep)
+            .Ok(.GifMedia(comp)) => gif_media_done.push(move comp)
             .Ok(other) => if bg_apply_plugin_done(mut panel, mut r, w.worker.req.sink, move other) { changed = true }
             .Err(std.sync.TryRecvError.Closed) => {
                 panel.favicons.close_lane()
+                gif_media_clear_inflight(mut panel)
                 break ()
             }
             .Err(_) => break (),
@@ -347,7 +350,7 @@ priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut st
     let pdemand: Vec<PreviewKey> = panel.preview_demand(vp_h)
     let fdemand: Vec<str> = panel.favicon_demand(vp_w, vp_h)
     let preview_changed: bool = false
-    let _pw: bool = r.with_window(.Launcher, { mut win =>
+    let probed: bool = r.with_window(.Launcher, { mut win =>
         panel.previews.drain_releases(mut win)
         for res in move preview_done {
             if panel.ingest_preview(mut win, move res, vp_h) { preview_changed = true }
@@ -355,11 +358,20 @@ priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut st
         for rep in move favicon_done {
             if panel.favicons.ingest(mut win, rep, fav_now_ms) { preview_changed = true }
         }
+        let gm_batch: Vec<GifMediaCompletion> = std.mem.replace(mut gif_media_done, [])
+        if !gm_batch.is_empty() {
+            if panel.apply_gif_media_completions(mut win, move gm_batch, ui.Size.new(vp_w, vp_h), fav_now_ms) {
+                preview_changed = true
+            }
+        }
         if panel.favicons.pump(fdemand.view_of(), w.bg.jobs.sink, fav_now_ms) > 0u64 {
             preview_changed = true
         }
         panel.favicons.drain_releases(mut win)
     })
+    if !probed && !gif_media_done.is_empty() {
+        panel.drain_gif_media_retired(move gif_media_done)
+    }
     if preview_changed { changed = true }
     if panel.launcher.visible() {
         match panel.next_preview_job(vp_h, pdemand.view_of()) {
@@ -471,7 +483,7 @@ priv fn run_live_turn(mut panel: Panel, mut r: ui.app.Runner<WinId, Msg>, mut st
         settings_changed = true
     }
     let now_ns = r.now_ns()
-    if plugins_pump(mut panel, mut r, w, mb, now_ns) { changed = true }
+    if plugins_pump(mut panel, mut r, w, now_ns) { changed = true }
     let overlay_changed: bool = rem_changed || toast_changed || cel_changed
 
     // 8. Pending root search dispatch, window invalidation/wake, and focus sync.
