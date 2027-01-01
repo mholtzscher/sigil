@@ -437,3 +437,48 @@ test "script profile loss queues a FIFO disable so a later enable cannot reinsta
         std.sync.Shared.release_mutex(move gate)
     }
 }
+
+test "script turn exposes armed inline deadline through TimerQueue and claims due jobs" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let panel: Panel = Panel.new()
+        assert panel.timers.next_deadline() == .None
+        let jobs: std.sync.Channel<ScriptJob> = std.sync.Channel.unbounded()
+        let job_sink: std.sync.Sink<ScriptJob> = jobs.sink()
+        assert !script_turn_due(mut panel, mut r, job_sink)
+
+        let script: ScriptFile = sched_script("/scripts/inline", sched_inline_text("10s"), 1u8, 10u64)
+        let future_host: sigil_core.launcher.Host = sched_host()
+        let future_rt: ScriptRuntime = ScriptRuntime.new(future_host)
+        let future_ns: u64 = std.u64.saturating_add(r.now_ns(), 60_000_000_000u64)
+        assert future_rt.session.catalog.apply([script.clone()], future_ns)
+        panel.plugins.scripts.runtime = .Some(future_rt)
+        script_sync_timer(mut panel)
+        assert panel.timers.deadline_for(.Plugin(future_host.clone()), .Scripts(.InlineRefresh)) == .Some(future_ns)
+        assert !script_turn_due(mut panel, mut r, job_sink)
+        match jobs.try_recv() {
+            .Ok(_) => assert false,
+            .Err(_) => {}
+        }
+
+        panel.timers.retire(future_host)
+        let due_host: sigil_core.launcher.Host = sched_host()
+        let due_rt: ScriptRuntime = ScriptRuntime.new(due_host)
+        let due_ns: u64 = r.now_ns()
+        assert due_rt.session.catalog.apply([script], due_ns)
+        panel.plugins.scripts.runtime = .Some(due_rt)
+        script_sync_timer(mut panel)
+        assert panel.timers.deadline_for(.Plugin(due_host.clone()), .Scripts(.InlineRefresh)) == .Some(due_ns)
+        assert script_turn_due(mut panel, mut r, job_sink)
+        assert panel.timers.deadline_for(.Plugin(due_host), .Scripts(.InlineRefresh)) == .None
+        assert !script_turn_due(mut panel, mut r, job_sink)
+        match jobs.try_recv() {
+            .Ok(job) => assert job.id == 1u64 && job.target == .Inline,
+            .Err(_) => assert false,
+        }
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.release(move jobs)
+    }
+}

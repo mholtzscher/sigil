@@ -8,12 +8,6 @@ namespace runtime
 
 priv const PROCESS_RECHECK_NS: u64 = sigil_processes.FEEDBACK_DELAY_MS * 1000000u64
 
-// Deadlines append in non-decreasing due order (the runner clock
-// is monotonic and the offset is fixed), so the front is earliest.
-priv fn process_recheck_due(s: Panel) -> Option<u64> {
-    s.plugins.processes.rechecks.front().map({ move item => item.due_ns })
-}
-
 // A replacement keeps the deferred hotkey ticket for the new host.
 priv fn process_clear_host(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     s.plugins.processes.rechecks.clear()
@@ -93,6 +87,25 @@ priv fn apply_processes_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move
     (installed, failed)
 }
 
+priv fn process_schedule_recheck(mut s: Panel, host: sigil_core.launcher.Host, c: sigil_processes.Confirm, due_ns: u64) {
+    let id: u64 = s.plugins.processes.next_recheck_id
+    s.plugins.processes.next_recheck_id = id.wrapping_add(1u64)
+    s.plugins.processes.rechecks.push(ProcessRecheck { id: id, confirm: c.clone() })
+    s.timers.arm(.Plugin(host.clone()), .Processes(id), due_ns)
+}
+
+priv fn process_take_recheck(mut items: Vec<ProcessRecheck>, id: u64) -> Option<sigil_processes.Confirm> {
+    for i in 0..items.len() {
+        if items[i].id == id {
+            return match try items.remove(i) {
+                .Ok(item) => .Some(item.confirm)
+                .Err(_) => .None
+            }
+        }
+    }
+    .None
+}
+
 // Consume one ProcessesDone. Stale hosts are counted and ignored;
 // Rows apply through the exact-frame path, Sent schedules its own
 // recheck one feedback delay out, Feedback is a non-hiding HUD.
@@ -105,7 +118,7 @@ priv fn process_apply_done(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, host:
     match move result {
         .Rows { frame, rows } => apply_process_scan(mut s, host, frame, move rows)
         .Sent(c) => {
-            s.plugins.processes.rechecks.push_back(ProcessRecheck { due_ns: std.u64.saturating_add(r.now_ns(), PROCESS_RECHECK_NS), confirm: c })
+            process_schedule_recheck(mut s, host, c, std.u64.saturating_add(r.now_ns(), PROCESS_RECHECK_NS))
             true
         }
         .Feedback(message) => {
@@ -119,12 +132,16 @@ priv fn process_apply_done(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, host:
 // Fire each deadline at or before now exactly once, even if the
 // receiver closed; a missing host still consumes its deadline.
 priv fn process_fire_due_rechecks(mut s: Panel, sink: std.sync.Sink<WorkerRequest>, now: u64) -> bool {
+    let .Some(host) = s.plugins.processes.host.clone() else {
+        s.plugins.processes.rechecks.clear()
+        return false
+    }
+    let due: Vec<(TimerKey, u64)> = s.timers.take_due_for(.Plugin(host.clone()), now)
     let changed: bool = false
-    while process_recheck_due(s) is .Some(due) && due <= now {
-        let .Some(item) = s.plugins.processes.rechecks.pop_front() else { break }
-        let ProcessRecheck { due_ns: _, confirm: c } = move item
-        let .Some(host) = s.plugins.processes.host.clone() else { continue }
-        match sink.send(.Processes { host: host, job: .Recheck(c) }) {
+    for i in 0..due.len() {
+        let .Processes(id) = due[i].0 else { continue }
+        let .Some(c) = process_take_recheck(mut s.plugins.processes.rechecks, id) else { continue }
+        match sink.send(.Processes { host: host.clone(), job: .Recheck(c) }) {
             .Ok(()) => s.expected_replies += 1u64
             .Err(_) => feedback(mut s, "Could not recheck the process", false, std.perf.now_ns())
         }
@@ -160,19 +177,21 @@ priv fn process_postturn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: s
     process_fire_due_rechecks(mut s, sink, r.now_ns()) || changed
 }
 
-// One sent signal awaiting its delayed live recheck.
+// One sent signal awaiting its delayed live recheck; its monotonic
+// deadline lives in Panel.timers under .Processes(id).
 @derive(Eq)
 pub struct ProcessRecheck {
-    pub due_ns: u64
+    pub id: u64
     pub confirm: sigil_processes.Confirm
 }
 
 priv struct ProcessInstance {
     // Processes: the installed direct host (the final toggle ack
     // installs it), its outstanding SetProcesses count, the desired
-    // enable bit, and one recheck deadline per sent signal.
+    // enable bit, and pending sent signals keyed by recheck id.
     pub host: Option<sigil_core.launcher.Host> = .None
     pub pending: u64 = 0u64
     pub desired: bool = false
-    pub rechecks: std.VecDeque<ProcessRecheck> = std.VecDeque.new<ProcessRecheck>()
+    pub next_recheck_id: u64 = 1u64
+    pub rechecks: Vec<ProcessRecheck> = []
 }

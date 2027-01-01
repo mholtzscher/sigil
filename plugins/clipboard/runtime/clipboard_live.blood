@@ -26,10 +26,16 @@ priv fn clipboard_is_empty(clip: sigil_core.launcher.Clip) -> bool {
     clip.text.is_none() && clip.html.is_none() && clip.image_png.is_none() && clip.files.is_empty() && clip.url.is_none() && clip.custom.is_empty()
 }
 
+/// Drop any pending paste ticket and cancel its timer.
+pub fn Panel.clear_paste_ticket(mut p: Panel) {
+    p.paste_ticket = .None
+    let _cancelled: bool = p.timers.cancel(.Shell, .Clipboard(.Paste))
+}
+
 /// Capture the exact external destination at panel show and
 /// invalidate any paste ticket from an earlier showing.
 pub fn Panel.clipboard_capture_target(mut p: Panel) needs { sigil_host.Clipboard } {
-    p.paste_ticket = .None
+    p.clear_paste_ticket()
     p.clipboard_target_seq += 1u64
     p.clipboard_target_pid = sigil_host.frontmost_pid()
 }
@@ -49,7 +55,7 @@ priv fn clipboard_write_inner(mut p: Panel, clip: sigil_core.launcher.Clip) -> C
 
 /// Copy executor: a newer copy supersedes any pending paste.
 pub fn Panel.clipboard_copy(mut p: Panel, clip: sigil_core.launcher.Clip) -> ClipboardWriteOutcome needs { sigil_host.Clipboard } {
-    p.paste_ticket = .None
+    p.clear_paste_ticket()
     clipboard_write_inner(mut p, clip)
 }
 
@@ -59,7 +65,7 @@ pub fn Panel.clipboard_copy(mut p: Panel, clip: sigil_core.launcher.Clip) -> Cli
 /// the caller's (runner) clock. No captured target is a plain
 /// Copied outcome, never an Accessibility prompt.
 pub fn Panel.clipboard_paste(mut p: Panel, clip: sigil_core.launcher.Clip, now_ns: u64) -> ClipboardPasteResult needs { sigil_host.Clipboard } {
-    p.paste_ticket = .None
+    p.clear_paste_ticket()
     match clipboard_write_inner(mut p, clip) {
         .Copied { revision } => {
             let target: i32 = p.clipboard_target_pid
@@ -77,8 +83,8 @@ pub fn Panel.clipboard_paste(mut p: Panel, clip: sigil_core.launcher.Clip, now_n
                 seq: p.clipboard_target_seq
                 pid: target
                 revision: revision
-                due_ns: now_ns + CLIPBOARD_PASTE_DELAY_NS
             })
+            p.timers.arm(.Shell, .Clipboard(.Paste), now_ns + CLIPBOARD_PASTE_DELAY_NS)
             .Posted { revision: revision }
         }
         .Empty => .Empty
@@ -86,12 +92,10 @@ pub fn Panel.clipboard_paste(mut p: Panel, clip: sigil_core.launcher.Clip, now_n
     }
 }
 
-/// The pending paste deadline for one-shot scheduling, if any.
-pub fn clipboard_paste_deadline(s: Panel) -> Option<u64> {
-    match s.paste_ticket {
-        .Some(ticket) => .Some(ticket.due_ns),
-        .None => .None
-    }
+@derive(Copy, Eq)
+pub enum ClipboardTimer {
+    Paste
+    Capture
 }
 
 /// Fire a due paste ticket once. The ticket is consumed either
@@ -99,11 +103,8 @@ pub fn clipboard_paste_deadline(s: Panel) -> Option<u64> {
 /// and clipboard revision all still match and trust still holds
 /// (post_paste rechecks natively as well).
 pub fn Panel.clipboard_paste_fire(mut p: Panel, now_ns: u64) -> bool needs { sigil_host.Clipboard } {
-    let .Some(ticket) = p.paste_ticket else { return false }
-    if now_ns < ticket.due_ns {
-        return false
-    }
-    p.paste_ticket = .None
+    let .Some(_due) = p.timers.take_due_one(.Shell, .Clipboard(.Paste), now_ns) else { return false }
+    let .Some(ticket) = p.paste_ticket.take() else { return false }
     if ticket.seq != p.clipboard_target_seq {
         return false
     }

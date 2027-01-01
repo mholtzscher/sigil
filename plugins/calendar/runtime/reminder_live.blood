@@ -38,22 +38,21 @@ priv fn reminder_evaluate(mut s: Panel, now: i64) -> bool needs { std.sys.Clock 
     changed
 }
 
-// Monotonic deadline for the wake from real wall nanos. A past
-// wake (suppressed popup) parks no timer: no idle wake loop.
-priv fn reminder_schedule(mut s: Panel, now_ns: u64) needs { std.sys.Clock } {
-    match s.plugins.calendar.reminder_wake {
-        .Some(wake) => {
-            if wake > wall_secs().to_i64() {
-                let wall_ns: i64 = std.sys.Clock.wall().ns
-                s.plugins.calendar.reminder_deadline_ns = .Some(reminder_deadline(wake, wall_ns, now_ns))
-            } else {
-                s.plugins.calendar.reminder_deadline_ns = .None
-            }
-        }
-        .None => {
-            s.plugins.calendar.reminder_deadline_ns = .None
-        }
+// Monotonic deadline for the wake from one sampled wall reading.
+// A non-future wake parks no timer: no idle wake loop and no clamp
+// back onto a just-fired shared wake deadline.
+priv fn reminder_schedule(mut s: Panel, wall_ns: i64, now_ns: u64) {
+    let .Some(host) = s.plugins.calendar.state.host() else { return }
+    if !s.plugins.calendar.desired {
+        let _cancelled: bool = s.timers.cancel(.Plugin(host), .Calendar(.Reminder))
+        return
     }
+    let now: i64 = if wall_ns <= 0i64 { 0i64 } else { wall_ns / 1000000000i64 }
+    let deadline: Option<u64> = match s.plugins.calendar.reminder_wake {
+        .Some(wake) if wake > now => .Some(reminder_deadline(wake, wall_ns, now_ns))
+        _ => .None
+    }
+    s.timers.sync(.Plugin(host), .Calendar(.Reminder), deadline)
 }
 
 priv fn reminder_release_window(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) -> bool needs { ui.WindowHost } {
@@ -94,7 +93,8 @@ priv fn reminder_place_window(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, pl
 // failed join returns false yet marks the card Failed. Access
 // is rechecked before placing a new/returning popup.
 priv fn reminder_turn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, now_ns: u64, refresh: bool, place: |mut ui.Window| -> bool) -> bool needs { sigil_host.Calendar, sigil_host.MeetingOpener, std.sys.Clock, std.sys.Fs, sigil_host.Desktop, ui.WindowHost } {
-    let now: i64 = wall_secs().to_i64()
+    let wall_ns: i64 = std.sys.Clock.wall().ns
+    let now: i64 = if wall_ns <= 0i64 { 0i64 } else { wall_ns / 1000000000i64 }
     let changed: bool = false
     let has_action: bool = s.plugins.calendar.reminder_action.is_some()
     let timer_due: bool = match s.plugins.calendar.reminder_wake {
@@ -117,7 +117,7 @@ priv fn reminder_turn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, now_ns: u6
         .None => {}
     }
     if evaluate_now {
-        reminder_schedule(mut s, now_ns)
+        reminder_schedule(mut s, wall_ns, now_ns)
     }
     if reminder_due_now(s) && !s.plugins.calendar.reminder_placed {
         if !s.plugins.calendar.state.recheck_access() {
@@ -126,7 +126,7 @@ priv fn reminder_turn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, now_ns: u6
             if reminder_evaluate(mut s, now) {
                 changed = true
             }
-            reminder_schedule(mut s, now_ns)
+            reminder_schedule(mut s, wall_ns, now_ns)
         }
     }
     if reminder_due_now(s) {

@@ -21,3 +21,7 @@ Built-in plugins use compile-time metadata and explicit typed dispatch. Registra
    - Test the adapter beside its implementation (see [testing.md](testing.md)).
    - For new screens, register synthetic scenes in `app/fixtures/` and keep plugin-specific setup in the adapter (see [ui-screenshots.md](ui-screenshots.md)).
    - Run `mise run sigil:ci`.
+
+## Timed plugins
+
+Timed plugins declare their own `Copy + Eq` timer enum (wrapped by one variant in `TimerKey` in `plugins/dispatch/timer.blood`) and arm/cancel deadlines on `Panel.timers` (`TimerQueue`) keyed by `(TimerOwner, TimerKey)` on the host monotonic clock. `TimerQueue.take_due_one` / `take_due_for` remove fired entries on pop so no stale deadline can stall other plugins; `TimerQueue.retire(host)` (called automatically by `retire_on_panel` and on Calendar disarm/replacement) drops every timer for a retired `Host`. `timing.blood` declares one `plugin-wake` shell alarm at `Panel.timers.next_deadline()` with zero per-frame allocations.

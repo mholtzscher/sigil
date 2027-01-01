@@ -1,0 +1,122 @@
+namespace runtime
+
+priv fn tq_hosts() -> (sigil_core.launcher.Host, sigil_core.launcher.Host) {
+    let .Some((first, second)) = calr_hosts() else { assert false; return (sched_host(), sched_host()) }
+    (first, second)
+}
+
+priv fn tq_deadline_for_host(q: TimerQueue, host: sigil_core.launcher.Host) -> Option<u64> {
+    let target: TimerOwner = .Plugin(host.clone())
+    let min: Option<u64> = .None
+    for entry in q.entries.view_of() {
+        if entry.owner != target { continue }
+        if min is .Some(at) {
+            if entry.at_ns < at { min = .Some(entry.at_ns) }
+        } else {
+            min = .Some(entry.at_ns)
+        }
+    }
+    min
+}
+
+test "timer queue arm upsert cancel retire and earliest deadline" {
+    let (host_a, host_b) = tq_hosts()
+    let q: TimerQueue = TimerQueue.new()
+    assert q.entries.is_empty()
+    assert q.next_deadline().is_none()
+
+    q.arm(.Plugin(host_a.clone()), .Calendar(.Refresh), 30u64)
+    q.arm(.Plugin(host_a.clone()), .Calendar(.Reminder), 10u64)
+    q.arm(.Shell, .Clipboard(.Paste), 20u64)
+    assert q.entries.len() == 3u64
+    assert q.next_deadline() == .Some(10u64)
+    assert tq_deadline_for_host(q, host_a) == .Some(10u64)
+    assert q.deadline_for(.Plugin(host_a.clone()), .Calendar(.Reminder)) == .Some(10u64)
+
+    // Re-arming updates in place without duplicating entries.
+    q.arm(.Plugin(host_a.clone()), .Calendar(.Reminder), 40u64)
+    assert q.entries.len() == 3u64
+    assert q.deadline_for(.Plugin(host_a.clone()), .Calendar(.Reminder)) == .Some(40u64)
+    assert q.next_deadline() == .Some(20u64)
+
+    // Another host shares the same key independently.
+    q.arm(.Plugin(host_b.clone()), .Calendar(.Refresh), 5u64)
+    assert q.entries.len() == 4u64
+    assert q.next_deadline() == .Some(5u64)
+
+    // Retiring host_a drops only host_a's entries; host_b and Shell stay armed.
+    q.retire(host_a)
+    assert q.entries.len() == 2u64
+    assert tq_deadline_for_host(q, host_a).is_none()
+    assert q.deadline_for(.Plugin(host_b.clone()), .Calendar(.Refresh)) == .Some(5u64)
+    assert q.deadline_for(.Shell, .Clipboard(.Paste)) == .Some(20u64)
+
+    assert q.cancel(.Shell, .Clipboard(.Paste))
+    assert !q.cancel(.Shell, .Clipboard(.Paste))
+    assert q.next_deadline() == .Some(5u64)
+
+    q.sync(.Plugin(host_b.clone()), .Calendar(.Refresh), .None)
+    assert q.entries.is_empty()
+    assert q.next_deadline().is_none()
+}
+
+test "timer queue take_due pops in arm order and auto-disarms fired entries" {
+    let (host_a, host_b) = tq_hosts()
+    let q: TimerQueue = TimerQueue.new()
+    q.arm(.Plugin(host_a.clone()), .Calendar(.Refresh), 20u64)
+    q.arm(.Plugin(host_a.clone()), .Calendar(.Reminder), 10u64)
+    q.arm(.Plugin(host_a.clone()), .Processes(1u64), 21u64)
+    q.arm(.Plugin(host_b.clone()), .Github(.Refresh), 10u64)
+    q.arm(.Shell, .Clipboard(.Capture), 15u64)
+
+    // take_due_one respects boundary and pops once.
+    assert q.take_due_one(.Shell, .Clipboard(.Capture), 14u64).is_none()
+    assert q.take_due_one(.Shell, .Clipboard(.Capture), 15u64) == .Some(15u64)
+    assert q.take_due_one(.Shell, .Clipboard(.Capture), 15u64).is_none()
+
+    // take_due_for returns due timers for host_a only, in arm order.
+    let due_a = q.take_due_for(.Plugin(host_a.clone()), 20u64)
+    assert due_a == [(.Calendar(.Refresh), 20u64), (.Calendar(.Reminder), 10u64)]
+    assert q.take_due_for(.Plugin(host_a.clone()), 20u64).is_empty()
+    assert q.deadline_for(.Plugin(host_a.clone()), .Processes(1u64)) == .Some(21u64)
+    assert q.deadline_for(.Plugin(host_b.clone()), .Github(.Refresh)) == .Some(10u64)
+
+    assert q.take_due_for(.Plugin(host_a.clone()), 21u64) == [(.Processes(1u64), 21u64)]
+    assert q.take_due_one(.Plugin(host_b.clone()), .Github(.Refresh), 21u64) == .Some(10u64)
+    assert q.entries.is_empty()
+}
+
+test "generated timer queue schedules preserve exact minimum, retirement, and one-shot firing" (seed: u64) {
+    let (host_a, host_b) = tq_hosts()
+    let times: Vec<u64> = [0u64, 5u64, 10u64, 20u64, 21u64]
+    let now: u64 = times[seed % 5u64]
+    let t1: u64 = times[(seed / 5u64) % 5u64]
+    let t2: u64 = times[(seed / 25u64) % 5u64]
+    let t3: u64 = times[(seed / 125u64) % 5u64]
+    let t4: u64 = times[(seed.wrapping_mul(2654435761u64) >> 16u64) % 5u64]
+    let q: TimerQueue = TimerQueue.new()
+    q.arm(.Plugin(host_a.clone()), .Calendar(.Refresh), t1)
+    q.arm(.Plugin(host_a.clone()), .Calendar(.Reminder), t2)
+    q.arm(.Plugin(host_b.clone()), .Github(.Refresh), t3)
+    q.arm(.Shell, .Clipboard(.Paste), t4)
+    let .Some(minimum) = q.next_deadline() else { assert false; return }
+    assert minimum == std.num.min(std.num.min(t1, t2), std.num.min(t3, t4))
+
+    let due_a = q.take_due_for(.Plugin(host_a.clone()), now)
+    let expected_a: u64 = (if t1 <= now { 1u64 } else { 0u64 }) + (if t2 <= now { 1u64 } else { 0u64 })
+    assert due_a.len() == expected_a
+    if expected_a == 2u64 {
+        assert due_a[0u64] == (.Calendar(.Refresh), t1)
+        assert due_a[1u64] == (.Calendar(.Reminder), t2)
+    }
+    assert q.take_due_for(.Plugin(host_a.clone()), now).is_empty()
+
+    q.retire(host_a)
+    assert tq_deadline_for_host(q, host_a).is_none()
+    assert q.next_deadline() == .Some(std.num.min(t3, t4))
+
+    q.retire(host_b)
+    assert q.next_deadline() == .Some(t4)
+    assert q.take_due_one(.Shell, .Clipboard(.Paste), now) == (if t4 <= now { .Some(t4) } else { .None })
+    assert q.entries.is_empty() == (t4 <= now)
+}

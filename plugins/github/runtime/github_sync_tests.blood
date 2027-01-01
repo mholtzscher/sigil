@@ -124,7 +124,7 @@ test "github configure tracks effective access and vault precedence" {
         assert github_configure(mut s, gsy_token_config(), .None)
         assert gsy_phase(s) == .Some(.NeedLoad)
         assert github_running(s)
-        assert github_deadline(s) == .None
+        assert s.timers.next_deadline() == .None
         // Unchanged effective access replaces nothing.
         assert !github_configure(mut s, gsy_token_config(), .None)
         assert gsy_phase(s) == .Some(.NeedLoad)
@@ -207,7 +207,7 @@ test "github loaded gates the exact host, fetch runs once, current finish saves"
         assert s.expected_replies == before + 1u64
         assert gsy_phase(s) == .Some(.Idle)
         assert !github_running(s)
-        assert github_deadline(s) == .Some(300_000_002_000u64)
+        assert s.timers.next_deadline() == .Some(300_000_002_000u64)
         match gsy_req(requests) {
             .Some(.PluginJob { host: h, job: .GithubCache(.Save(snapshot)) }) => {
                 assert h == host
@@ -337,6 +337,19 @@ test "github pump waits for a pending replacement and parks on closed channels" 
     let reg: sigil_core.launcher.Registry = sigil_core.launcher.Registry.new()
     let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
     let s: Panel = ghv_shown(host.clone(), .Loading, [])
+    s.plugins.github.sync = gsy_sync("synthetic-token", .Idle, 500_000_000_000u64)
+    github_sync_timer(mut s)
+    assert s.timers.next_deadline() == .Some(500_000_000_000u64)
+    let held: Option<sigil_github.Session> = s.plugins.github.session.take()
+    s.timers.retire(host)
+    assert s.timers.next_deadline() == .None
+    s.plugins.github.session = held
+    s.plugins.github.pending = 1u64
+    github_sync_timer(mut s)
+    assert s.timers.next_deadline() == .None
+    s.plugins.github.pending = 0u64
+    github_sync_timer(mut s)
+    assert s.timers.next_deadline() == .Some(500_000_000_000u64)
     s.plugins.github.sync = gsy_sync("synthetic-token", .Due, 0u64)
     let (requests, request_sink, jobs, job_sink) = gsy_channels()
             // A pending replacement blocks the fetch entirely.
@@ -364,9 +377,14 @@ test "github manual due at its deadline advances the timer and a fast finish can
     let .Some(host) = ghv_host(mut reg, sigil_github.manifest()) else { assert false; return }
     let state: sigil_github.State = .Ready { snapshot: gsy_snapshot("ada", 1000u64), error: .None }
     let s: Panel = ghv_shown(host.clone(), move state, [])
-    s.plugins.github.sync = gsy_sync("synthetic-token", .Due, 500_000_000_000u64)
+    s.plugins.github.sync = gsy_sync("synthetic-token", .Idle, 500_000_000_000u64)
+    github_sync_timer(mut s)
     let (requests, request_sink, jobs, job_sink) = gsy_channels()
     provide { std.sys.Stdio.Capture } {
+        assert s.timers.next_deadline() == .Some(500_000_000_000u64)
+        // Manual retry at expiry moves Idle to Due and disarms the timer.
+        assert github_transition(mut s, .Idle, .Due)
+        assert s.timers.next_deadline() == .None
         let _inv: bool = github_pump(mut s, request_sink, job_sink, 500_000_000_000u64)
         assert gsy_phase(s) == .Some(.Fetching)
         assert gsy_next(s) == .Some(800_000_000_000u64)
@@ -410,7 +428,7 @@ test "github closed load parks deadline free and never fetches for NoToken" {
         let _inv: bool = github_pump(mut s, request_sink, job_sink, 1000u64)
         assert gsy_phase(s) == .Some(.Idle)
         assert gsy_next(s) == .Some(0u64)
-        assert github_deadline(s) == .None
+        assert s.timers.next_deadline() == .None
         assert !github_running(s)
         assert s.expected_replies == 0u64
         // No timer: a much later pump still sends no fetch.
@@ -425,7 +443,7 @@ test "github closed load parks deadline free and never fetches for NoToken" {
         // The load retry parks deadline-free again on the closed channel.
         let _inv4: bool = github_pump(mut s, request_sink, job_sink, 1_000_000_000_000u64)
         assert gsy_phase(s) == .Some(.Idle)
-        assert github_deadline(s) == .None
+        assert s.timers.next_deadline() == .None
         assert gsy_no_job(jobs)
 
     std.sync.Sink.release(move request_sink)

@@ -158,7 +158,7 @@ test "panel capture off unsubscribed and disabled read nothing, subscribed enque
         p.capture_reconcile(capw_disabled(), sub.view_of(), 1000u64)
         assert !p.capture_sample_due(sink, 1000u64)
         assert p.capture_watch == .Off
-        assert capture_deadline(p).is_none()
+        assert p.timers.deadline_for(.Shell, .Clipboard(.Capture)).is_none()
         assert capw_calls(box) == (0u64, 0u64, 0u64)
         assert capw_no_request(requests)
         // Subscribed: unrelated turns before the beat read
@@ -258,7 +258,7 @@ test "panel capture disabled gap is never recovered, re-enable keeps baseline ac
         assert !p.capture_sample_due(sink, 1000u64)
         p.capture_reconcile(capw_disabled(), sub.view_of(), 2000u64)
         assert p.capture_watch == .Off
-        assert capture_deadline(p).is_none()
+        assert p.timers.deadline_for(.Shell, .Clipboard(.Capture)).is_none()
         capw_set(box, 9u64, "com.example.app", .Some(capw_clip("while off")), false)
         assert !p.capture_sample_due(sink, 2000u64)
         assert !p.capture_sample_due(sink, 2000u64 + 10u64 * CAPTURE_INTERVAL_NS)
@@ -283,7 +283,7 @@ test "panel capture disabled gap is never recovered, re-enable keeps baseline ac
         let unsub: Vec<sigil_core.launcher.Manifest> = [capw_manifest("other", false)]
         p.capture_reconcile(capw_enabled(), unsub.view_of(), 7000u64)
         assert p.capture_watch == .Off
-        assert capture_deadline(p).is_none()
+        assert p.timers.deadline_for(.Shell, .Clipboard(.Capture)).is_none()
         capw_set(box, 11u64, "com.example.app", .Some(capw_clip("hello")), false)
         assert !p.capture_sample_due(sink, 5000u64 + 2u64 * CAPTURE_INTERVAL_NS)
         assert capw_calls(box) == (3u64, 1u64, 0u64)
@@ -300,11 +300,11 @@ test "panel capture zero is a legitimate deadline and missed beats keep phase" {
         let (p, requests, sink) = capw_panel_setup()
         let sub: Vec<sigil_core.launcher.Manifest> = capw_subscribed()
         p.capture_reconcile(capw_enabled(), sub.view_of(), 0u64)
-        assert capture_deadline(p) == .Some(0u64)
+        assert p.timers.deadline_for(.Shell, .Clipboard(.Capture)) == .Some(0u64)
         // A later reconcile does not reset the zero deadline:
         // sampling at 0 still baselines.
         p.capture_reconcile(capw_enabled(), sub.view_of(), 500u64)
-        assert p.capture_next_ns == 0u64
+        assert p.timers.deadline_for(.Shell, .Clipboard(.Capture)) == .Some(0u64)
         assert !p.capture_sample_due(sink, 0u64)
         assert p.capture_watch == .Watching(5u64)
         assert capw_calls(box) == (1u64, 0u64, 0u64)
@@ -314,7 +314,7 @@ test "panel capture zero is a legitimate deadline and missed beats keep phase" {
         capw_set(box, 6u64, "com.example.app", .Some(capw_clip("hello")), false)
         assert p.capture_sample_due(sink, 3u64 * CAPTURE_INTERVAL_NS + 5u64)
         capw_expect(requests, 6u64, .Some("com.example.app"))
-        assert capture_deadline(p) == .Some(4u64 * CAPTURE_INTERVAL_NS)
+        assert p.timers.deadline_for(.Shell, .Clipboard(.Capture)) == .Some(4u64 * CAPTURE_INTERVAL_NS)
         assert capw_calls(box) == (2u64, 1u64, 0u64)
         capw_set(box, 7u64, "com.example.app", .Some(capw_clip("hello")), false)
         assert !p.capture_sample_due(sink, 4u64 * CAPTURE_INTERVAL_NS - 1u64)
@@ -350,12 +350,45 @@ test "panel capture malformed configs fail closed and drop the baseline, unrelat
             assert p.capture_watch == .Off
             assert !p.capture_sample_due(sink, 3000u64)
         }
-        assert capture_deadline(p).is_none()
+        assert p.timers.deadline_for(.Shell, .Clipboard(.Capture)).is_none()
         assert capw_calls(box) == (2u64, 1u64, 0u64)
         assert capw_no_request(requests)
         capw_close(move requests, move sink)
     }
     std.sync.Shared.release_mutex(move box)
+}
+
+test "clipboard timers declare paste and capture independently and each fires only its own timer" {
+    let (cap_box, cap_layer) = capw_setup()
+    let (clip_box, clip_layer) = clipx_setup()
+    provide { FakeCaptureWatch(move cap_layer), FakeClipboardExec(move clip_layer) } {
+        capw_set(cap_box, 5u64, "com.example.app", .Some(capw_clip("hello")), false)
+        let (p, requests, sink) = capw_panel_setup()
+        let sub: Vec<sigil_core.launcher.Manifest> = capw_subscribed()
+        assert p.timers.next_deadline().is_none()
+
+        p.capture_reconcile(capw_enabled(), sub.view_of(), 1000u64)
+        p.clipboard_capture_target()
+        assert p.clipboard_paste(capw_clip("hi"), 100u64) == .Posted { revision: 77u64 }
+        assert p.timers.deadline_for(.Shell, .Clipboard(.Paste)) == .Some(60000100u64)
+        assert p.timers.deadline_for(.Shell, .Clipboard(.Capture)) == .Some(1000u64)
+        assert p.timers.next_deadline() == .Some(1000u64)
+
+        assert !p.clipboard_paste_fire(1000u64)
+        assert p.paste_ticket.is_some()
+        assert !p.capture_sample_due(sink, 1000u64)
+        assert p.capture_watch == .Watching(5u64)
+        assert p.paste_ticket.is_some()
+        assert p.timers.next_deadline() == .Some(60000100u64)
+
+        assert p.clipboard_paste_fire(60000100u64)
+        assert p.paste_ticket.is_none()
+        assert clipx_snapshot(clip_box).post_calls == 1u64
+        assert p.timers.next_deadline() == .Some(1000u64 + CAPTURE_INTERVAL_NS)
+        capw_close(move requests, move sink)
+    }
+    std.sync.Shared.release_mutex(move clip_box)
+    std.sync.Shared.release_mutex(move cap_box)
 }
 
 test "dispatch_capture refuses before any read for absent starting disabled and unsubscribed registries" {
