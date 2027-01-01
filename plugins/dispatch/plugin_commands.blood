@@ -19,8 +19,7 @@ priv fn live_input(mut s: Panel, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 // the post-input hook, before dispatching the next message.
 priv fn refresh_active_view(mut s: Panel) {
     let .Some(i) = panel_top(s) else { return }
-    let owner = s.frames[i].host.plugin()
-    match owner {
+    match s.frames[i].host.plugin() {
         "scripts" => script_list_live_refresh(mut s)
         "github" => { let _ = refresh_github(mut s) }
         "aws" => { let _ = refresh_aws(mut s) }
@@ -31,66 +30,126 @@ priv fn refresh_active_view(mut s: Panel) {
     }
 }
 
-// Fresh open above a clean root; untouched panel when it cannot open.
-priv fn open_provider_fresh(mut s: Panel, provider: GlobalTarget, command: str) -> bool  {
-    let ready: bool = false
+// One hotkey target for a provider Global press. Emoji, Processes,
+// Quicklinks, DevTools, and Clipboard History join GitHub/AWS/GIF here;
+// credential ProviderId is unchanged.
+@derive(Eq, Copy)
+pub enum GlobalTarget { Github, Aws, Gif, Emoji, Processes, Quicklinks, Devtools, History }
+
+// One provider hotkey press deferred until its startup ack,
+// stamped with the counters an intervening edit or dismissal
+// would move. Latest press wins the single slot.
+@derive(Eq, Copy)
+pub struct ProviderGlobalPending {
+    pub provider: GlobalTarget
+    pub id: u32
+    pub generation: u64
+    pub revision: u64
+}
+
+priv fn global_target(provider: ProviderId) -> GlobalTarget {
     match provider {
-        .Github => {
-            if s.plugins.github.session is .Some(session) {
-                if sigil_core.launcher.Host.plugin(session.host) == "github" && sigil_github.Session.title(command).is_some() {
-                    ready = true
-                }
-            }
-        }
-        .Aws => {
-            if s.plugins.aws.session is .Some(session) {
-                if sigil_core.launcher.Host.plugin(session.host) == "aws" && aws_title(command).is_some() {
-                    ready = true
-                }
-            }
-        }
-        .Gif => {
-            if s.plugins.gif.session is .Some(session) {
-                if sigil_core.launcher.Host.plugin(session.host) == "gif" && gif_title(command).is_some() {
-                    ready = true
-                }
-            }
-        }
-        .Emoji => {
-            if s.plugins.emoji.session is .Some(session) {
-                if sigil_core.launcher.Host.plugin(session.host) == "emoji" && emoji_title(command).is_some() {
-                    ready = true
-                }
-            }
-        }
-        .Processes => {
-            if s.plugins.processes.host is .Some(host) {
-                ready = sigil_core.launcher.Host.plugin(host) == sigil_processes.ID && command == "kill"
-            }
-        }
-        .Quicklinks => {
-            if s.plugins.quicklinks.ui is .Some(ui) {
-                if s.plugins.quicklinks.slot.is_settled() && sigil_core.launcher.Host.plugin(ui.session.host) == sigil_quicklinks.ID && quicklinks_title(command).is_some() {
-                    ready = true
-                }
-            }
-        }
-        .Devtools => {
-            if s.plugins.devtools.host is .Some(host) {
-                if s.plugins.devtools.slot.is_settled() && sigil_core.launcher.Host.plugin(host) == sigil_devtools.ID && devtools_title(s, command).is_some() {
-                    ready = true
-                }
-            }
-        }
-        .History => {
-            if s.plugins.clipboard.host is .Some(host) {
-                if s.plugins.clipboard.slot.is_settled() && sigil_core.launcher.Host.plugin(host) == sigil_clipboard.ID && command == "history" {
-                    ready = true
-                }
-            }
+        .Github => .Github
+        .Aws => .Aws
+        .Gif => .Gif
+    }
+}
+
+pub fn GlobalTarget.plugin_id(target: GlobalTarget) -> str {
+    match target {
+        .Github => "github"
+        .Aws => "aws"
+        .Gif => "gif"
+        .Emoji => "emoji"
+        .Processes => sigil_processes.ID
+        .Quicklinks => sigil_quicklinks.ID
+        .Devtools => sigil_devtools.ID
+        .History => sigil_clipboard.ID
+    }
+}
+
+pub fn GlobalTarget.from_plugin_id(id: str) -> Option<GlobalTarget> {
+    match id {
+        "github" => .Some(.Github)
+        "aws" => .Some(.Aws)
+        "gif" => .Some(.Gif)
+        "emoji" => .Some(.Emoji)
+        "processes" => .Some(.Processes)
+        "quicklinks" => .Some(.Quicklinks)
+        "devtools" => .Some(.Devtools)
+        "clipboard" => .Some(.History)
+        _ => .None
+    }
+}
+
+pub fn GlobalTarget.slot(target: GlobalTarget, s: Panel) -> PluginSlot {
+    match target {
+        .Github => s.plugins.github.slot
+        .Aws => s.plugins.aws.slot
+        .Gif => s.plugins.gif.slot
+        .Emoji => s.plugins.emoji.slot
+        .Processes => s.plugins.processes.slot
+        .Quicklinks => s.plugins.quicklinks.slot
+        .Devtools => s.plugins.devtools.slot
+        .History => s.plugins.clipboard.slot
+    }
+}
+
+pub fn GlobalTarget.requires_settled(target: GlobalTarget) -> bool {
+    match target {
+        .Quicklinks | .Devtools | .History => true
+        _ => false
+    }
+}
+
+pub fn GlobalTarget.installed_host(target: GlobalTarget, s: Panel) -> Option<sigil_core.launcher.Host> {
+    match target {
+        .Github => if s.plugins.github.session is .Some(sess) { .Some(sess.host.clone()) } else { .None }
+        .Aws => if s.plugins.aws.session is .Some(sess) { .Some(sess.host.clone()) } else { .None }
+        .Gif => if s.plugins.gif.session is .Some(sess) { .Some(sess.host.clone()) } else { .None }
+        .Emoji => if s.plugins.emoji.session is .Some(sess) { .Some(sess.host.clone()) } else { .None }
+        .Processes => s.plugins.processes.host.clone()
+        .Quicklinks => if s.plugins.quicklinks.ui is .Some(ui) { .Some(ui.session.host.clone()) } else { .None }
+        .Devtools => s.plugins.devtools.host.clone()
+        .History => s.plugins.clipboard.host.clone()
+    }
+}
+
+priv fn manifest_has_command(manifest: sigil_core.launcher.Manifest, command: str) -> bool {
+    for i in 0..manifest.commands.len() {
+        if manifest.commands[i].id == command {
+            return true
         }
     }
-    if !ready {
+    false
+}
+
+priv fn GlobalTarget.has_command(target: GlobalTarget, s: Panel, command: str) -> bool {
+    match target {
+        .Github => sigil_github.Session.title(command).is_some()
+        .Aws => aws_title(command).is_some()
+        .Gif => gif_title(command).is_some()
+        .Emoji => manifest_has_command(sigil_emoji.manifest(), command)
+        .Processes => command == "kill"
+        .Quicklinks => manifest_has_command(sigil_quicklinks.manifest(), command)
+        .Devtools => match sigil_devtools.Tool.from_id(command) {
+            .Some(tool) => match s.plugins.devtools.desired {
+                .Some(settings) => settings.enabled(tool)
+                .None => false
+            }
+            .None => false
+        }
+        .History => command == "history"
+    }
+}
+
+// Fresh open above a clean root; untouched panel when it cannot open.
+priv fn open_provider_fresh(mut s: Panel, provider: GlobalTarget, command: str) -> bool {
+    let .Some(host) = provider.installed_host(s) else { return false }
+    if provider.requires_settled() && provider.slot(s).is_pending() {
+        return false
+    }
+    if sigil_core.launcher.Host.plugin(host) != provider.plugin_id() || !provider.has_command(s, command) {
         return false
     }
     advance_action_generation(mut s)
@@ -108,122 +167,30 @@ priv fn open_provider_fresh(mut s: Panel, provider: GlobalTarget, command: str) 
         .History => history_open_command(mut s, command)
     }
 }
-// Command existence without building a manifest: the
-// command must name a tool the desired settings have
-// enabled (Message included, gated by its own switch).
-// Unsupported or toggled-off presses reject here, before
-// any panel change, leaving the current view untouched.
-priv fn devtools_title(s: Panel, command: str) -> Option<str> {
-    let .Some(tool) = sigil_devtools.Tool.from_id(command) else { return .None }
-    match s.plugins.devtools.desired {
-        .Some(settings) => {
-            if settings.enabled(tool) {
-                .Some(sigil_devtools.Tool.title(tool))
-            } else {
-                .None
-            }
-        }
-        .None => .None
-    }
-}
-
-priv fn quicklinks_title(command: str) -> Option<str> {
-    let manifest: sigil_core.launcher.Manifest = sigil_quicklinks.manifest()
-    for i in 0..manifest.commands.len() {
-        if manifest.commands[i].id == command {
-            return .Some(manifest.commands[i].title.clone())
-        }
-    }
-    .None
-}
-
-priv fn emoji_title(command: str) -> Option<str> {
-    let manifest: sigil_core.launcher.Manifest = sigil_emoji.manifest()
-    for i in 0..manifest.commands.len() {
-        if manifest.commands[i].id == command {
-            return .Some(manifest.commands[i].title.clone())
-        }
-    }
-    .None
-}
-
-// The one exhaustive conversion from the credential ProviderId
-// to a hotkey GlobalTarget; live_settings converts at its
-// drop, installed-check, and replay calls, with no Emoji
-// credential variant added.
-priv fn global_target(provider: ProviderId) -> GlobalTarget {
-    match provider {
-        .Github => .Github
-        .Aws => .Aws
-        .Gif => .Gif
-    }
-}
 
 priv fn provider_global_command(s: Panel, id: u32) -> Option<(GlobalTarget, str)> {
     let .Some(active) = s.bindings.binding_for_id(id) else { return .None }
-    match active.owner {
-        .Some(cmd) => {
-            if cmd.plugin == "github" && sigil_github.Session.title(cmd.command).is_some() {
-                return .Some((.Github, cmd.command.clone()))
-            }
-            if cmd.plugin == "aws" && aws_title(cmd.command).is_some() {
-                return .Some((.Aws, cmd.command.clone()))
-            }
-            if cmd.plugin == "gif" && gif_title(cmd.command).is_some() {
-                return .Some((.Gif, cmd.command.clone()))
-            }
-            if cmd.plugin == "emoji" && emoji_title(cmd.command).is_some() {
-                return .Some((.Emoji, cmd.command.clone()))
-            }
-            if cmd.plugin == sigil_processes.ID && cmd.command == "kill" {
-                return .Some((.Processes, cmd.command.clone()))
-            }
-            if cmd.plugin == sigil_quicklinks.ID && quicklinks_title(cmd.command).is_some() {
-                return .Some((.Quicklinks, cmd.command.clone()))
-            }
-            if cmd.plugin == sigil_devtools.ID && devtools_title(s, cmd.command).is_some() {
-                return .Some((.Devtools, cmd.command.clone()))
-            }
-            if cmd.plugin == sigil_clipboard.ID && cmd.command == "history" {
-                return .Some((.History, cmd.command.clone()))
-            }
-            .None
-        }
-        .None => .None
+    let .Some(cmd) = active.owner else { return .None }
+    let .Some(target) = GlobalTarget.from_plugin_id(cmd.plugin) else { return .None }
+    if target.has_command(s, cmd.command) {
+        .Some((target, cmd.command.clone()))
+    } else {
+        .None
     }
 }
 
 priv fn provider_session_installed(s: Panel, provider: GlobalTarget) -> bool {
-    match provider {
-        .Github => s.plugins.github.session.is_some()
-        .Aws => s.plugins.aws.session.is_some()
-        .Gif => s.plugins.gif.session.is_some()
-        .Emoji => s.plugins.emoji.session.is_some()
-        .Processes => s.plugins.processes.host.is_some()
-        .Quicklinks => s.plugins.quicklinks.ui.is_some() && s.plugins.quicklinks.slot.is_settled()
-        .Devtools => s.plugins.devtools.host.is_some() && s.plugins.devtools.slot.is_settled()
-        .History => s.plugins.clipboard.host.is_some() && s.plugins.clipboard.slot.is_settled()
-    }
+    provider.installed_host(s).is_some() && (!provider.requires_settled() || provider.slot(s).is_settled())
 }
 
 priv fn provider_startup_pending(s: Panel, provider: GlobalTarget) -> bool {
-    match provider {
-        .Github => s.plugins.github.slot.is_pending()
-        .Aws => s.plugins.aws.slot.is_pending()
-        .Gif => s.plugins.gif.slot.is_pending() || !s.gif_token_ready()
-        .Emoji => s.plugins.emoji.slot.is_pending()
-        .Processes => s.plugins.processes.slot.is_pending()
-        .Quicklinks => s.plugins.quicklinks.slot.is_pending()
-        .Devtools => s.plugins.devtools.slot.is_pending()
-        .History => s.plugins.clipboard.slot.is_pending()
-    }
+    provider.slot(s).is_pending() || (provider == .Gif && !s.gif_token_ready())
 }
 
-// True only for a live provider manifest-command binding:
-// open now when that provider's session is installed,
-// else stamp the press for its startup ack. The one ticket slot
-// holds the latest routed press.
-priv fn route_provider_global(mut s: Panel, id: u32, mut cmds: ui.Cmds<Msg>) -> bool  {
+// True only for a live provider manifest-command binding: open now when
+// that provider's session is installed, else stamp the press for its
+// startup ack. The one ticket slot holds the latest routed press.
+priv fn route_provider_global(mut s: Panel, id: u32, mut cmds: ui.Cmds<Msg>) -> bool {
     let .Some((provider, command)) = provider_global_command(s, id) else { return false }
     if provider_session_installed(s, provider) {
         s.plugins.provider_global_pending = .None
@@ -255,13 +222,7 @@ priv fn replay_provider_global(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, p
     if ticket.provider != provider {
         return false
     }
-    if provider == .Quicklinks && s.plugins.quicklinks.slot.is_pending() {
-        return false
-    }
-    if provider == .Devtools && s.plugins.devtools.slot.is_pending() {
-        return false
-    }
-    if provider == .History && s.plugins.clipboard.slot.is_pending() {
+    if provider.requires_settled() && provider.slot(s).is_pending() {
         return false
     }
     let .Some(ticket) = std.mem.replace(mut s.plugins.provider_global_pending, .None) else { return false }
@@ -277,24 +238,6 @@ priv fn replay_provider_global(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, p
     }
     let _foc: bool = r.send(mut s, .Launcher, .Poll, focus_only)
     true
-}
-
-// One hotkey target for a provider Global press. Emoji,
-// Processes and Quicklinks join GitHub/AWS/GIF here only;
-// credential ProviderId is unchanged.
-// Existing .Github/.Aws/.Gif spellings resolve to this type.
-@derive(Eq, Copy)
-pub enum GlobalTarget { Github, Aws, Gif, Emoji, Processes, Quicklinks, Devtools, History }
-
-// One provider hotkey press deferred until its startup ack,
-// stamped with the counters an intervening edit or dismissal
-// would move. Latest press wins the single slot.
-@derive(Eq, Copy)
-pub struct ProviderGlobalPending {
-    pub provider: GlobalTarget
-    pub id: u32
-    pub generation: u64
-    pub revision: u64
 }
 
 pub fn Panel.grid_detail_image(p: Panel) -> Option<PreviewImage> {

@@ -26,11 +26,11 @@ Built-in plugins use compile-time metadata and explicit typed dispatch. Registra
 
 Keep `run_live` in `app/live.blood` as a thin top-level lifecycle coordinator — do not inline channel setup, turn phases, or release boilerplate into `run_live`:
 
-- **Channel & bus lifecycle (`app/live_workers.blood`)**: Use the generic `Pipe<T>` / `Duplex<Req, Rep>` helpers inside `LiveWorkers` (or a dedicated `*Bus` struct when a worker has shared gates or multiple reply sinks). Non-`Shareable` session handles (such as `Option<ConfigFile>`) must be passed to worker forks via `SessionHandoff` (`open_session_handoff` / `release_session_handoff`) so unconsumed shares are drained with `Channel.close_drain` on release.
+- **Channel & bus lifecycle (`app/live_workers.blood`)**: Use the generic `Pipe<T>`, `Duplex<Req, Rep>`, and `FanIn2<T>` helpers inside `LiveWorkers` (or a dedicated `*Bus` struct when a worker has shared gates or 3+ producers). Non-`Shareable` session handles (such as `Option<ConfigFile>`) must be passed to worker forks via `SessionHandoff` (`open_session_handoff` / `release_session_handoff`) so unconsumed shares are drained with `Channel.close_drain` on release.
 - **Lexical `scope` / `fork` and teardown order (`app/live.blood`)**: Keep `fork` and `Task.join_ok` lexically inside `run_live`'s `scope` block so task lifetimes stay statically bounded. Preserve the exact shutdown sequence:
   1. Celebration worker (cap-1 `Duplex`: close sink, join, `drain_and_release_celebration`).
   2. Update workers (`begin_update_shutdown` stops transport and closes sinks, join fetch/restart workers, then `finish_update_quit` installs/retires stages).
-  3. Bounded/blocking pre-join closes (`close_pre_join` closes message sinks, script lanes, favicon lanes, desktop sink, and disarms/stops Calendar) **before** joining script, calendar, desktop, message, and favicon workers — preventing bounded-channel deadlocks — followed by `wipe_message_queues`.
+  3. Bounded/blocking pre-join closes (`close_pre_join` closes message sinks, script lanes, favicon lanes, and disarms/stops Calendar) **before** joining script, calendar, message, and favicon workers — preventing bounded-channel deadlocks — followed by `wipe_message_queues`.
   4. GIF media pool close/join, then release `ScriptBus` and the media `Duplex`.
   5. Discard Quicklinks pending state, send `.Stop` and join registry/preview/GitHub/AWS/credential/GIF workers, wiping credential (`wipe_credential_queues`) and queued GIF secrets (`gif_discard_queued`).
   6. `release_live_workers` releases every remaining sink and channel (wiping undelivered clipboard/history replies via `qo_wipe_reply` and releasing any unconsumed `ConfigFile` handoffs), followed post-scope by `release_window_caches`.
@@ -48,6 +48,7 @@ Do not hand-roll raw `pending: u64` counters, ad-hoc FIFO ack guards, or manual 
   - Resolve final acks with `slot_decide(current_host, desired, expected_plugin_id, ready, failed, policy)` (`ReadyPolicy.RequireReady` vs `ReadyPolicy.AllowDisable`) to handle fail-closed, disable, wrong-plugin, unchanged-host (`.Keep`), and host-replacement (`.Install`) uniformly.
   - Bind root-search host stamps with `root_reply_accepted(s, generation)` + `slot.bind_root(installed, stamp)`.
 - **Centralized host retirement**: Always retire hosts through `retire_host_on_panel` / `retire_optional_host` (or `retire_on_panel` + `provider_pop_focus` when a pure panel helper returns `(popped, refresh)`). `retire_on_panel` automatically calls `s.timers.retire(host)`, cancels pending activations from the retired host or its descendant frames, pops its frame stack, and preserves any root refresh. (Plugins with no view frames, such as Calendar, must still call `s.timers.retire(host)` directly on disarm or replacement.)
+- **Global hotkey routing (`plugins/dispatch/plugin_commands.blood`)**: Hotkey-routable plugins register in `GlobalTarget` (`plugin_id`, `from_plugin_id`, `slot`, `requires_settled`, `installed_host`, `has_command`) so `open_provider_fresh`, `provider_global_command`, `provider_session_installed`, `provider_startup_pending`, and `replay_provider_global` all share one definition.
 - **Fail-closed reporting**: Use `slot_fail_closed(mut s, global_target, id, label)` to drop any deferred global hotkey ticket and record the standard Settings error message.
 
 ## Timed plugins
