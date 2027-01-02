@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.7.0](https://github.com/mholtzscher/sigil/compare/v0.6.0...v0.7.0) (2027-01-02)
+
+
+### Features
+
+* **appearance:** make Blood the default theme and add matching icons ([#72](https://github.com/mholtzscher/sigil/issues/72)) ([798eb1b](https://github.com/mholtzscher/sigil/commit/798eb1be57a8872202673b44d4ef79b448f32ec7))
+* **calendar:** center reminders one-third down the screen ([#62](https://github.com/mholtzscher/sigil/issues/62)) ([01eeee4](https://github.com/mholtzscher/sigil/commit/01eeee4f0995376dbd2e40eeb20ed99fe3fcdf77))
+* **calendar:** put the start time first in meeting reminders ([#64](https://github.com/mholtzscher/sigil/issues/64)) ([6a94600](https://github.com/mholtzscher/sigil/commit/6a94600c0d23487752314bc5f217964727d76d24))
+* **clipboard:** allow selecting and copying text from history previews ([#59](https://github.com/mholtzscher/sigil/issues/59)) ([2d8f74f](https://github.com/mholtzscher/sigil/commit/2d8f74f5b33d733bdbdd5be153612681f27dba14))
+* **clipboard:** show site favicons for copied URLs ([#87](https://github.com/mholtzscher/sigil/issues/87)) ([b62a24c](https://github.com/mholtzscher/sigil/commit/b62a24c8d2d4b76fdb2a24b86439658704748001))
+* **devtools:** support multiple SSH keys for message decryption ([#99](https://github.com/mholtzscher/sigil/issues/99)) ([93f716d](https://github.com/mholtzscher/sigil/commit/93f716d94a5bdcfc6eec67b6d8dd28019e7de4a9))
+* encrypt and decrypt text in Dev Tools and Clipboard History ([#63](https://github.com/mholtzscher/sigil/issues/63)) ([4cabc07](https://github.com/mholtzscher/sigil/commit/4cabc07dc21dbeae27f69d70ea060710d6aa3c40))
+* **macos:** make Sigil easier to find and reopen ([#65](https://github.com/mholtzscher/sigil/issues/65)) ([63569fc](https://github.com/mholtzscher/sigil/commit/63569fc925fec446422a46fa634bdc2a76853986))
+* **plugins:** route plugin timers through host-scoped TimerQueue and shared plugin-wake ([#92](https://github.com/mholtzscher/sigil/issues/92)) ([f94db4a](https://github.com/mholtzscher/sigil/commit/f94db4a815e0df80be244eaac27bcecd0f07bc8d))
+* **search:** learn root query preferences and recover from typos ([#58](https://github.com/mholtzscher/sigil/issues/58)) ([1ba17c8](https://github.com/mholtzscher/sigil/commit/1ba17c85ed1428d708ed59629c1b4bc9ab39a873))
+* **shell:** add a native Blood launcher alongside Rune ([#69](https://github.com/mholtzscher/sigil/issues/69)) ([d7a415b](https://github.com/mholtzscher/sigil/commit/d7a415b1a024664cdb448a9b5216054890ba552d))
+* **shell:** add twelve themes and selectable icon sets ([#61](https://github.com/mholtzscher/sigil/issues/61)) ([e6f4177](https://github.com/mholtzscher/sigil/commit/e6f417741e6203e7cbcebb25fef402d6f92f9dcf))
+* **theme:** share selection rendering and mark Blood rows with droplets ([#84](https://github.com/mholtzscher/sigil/issues/84)) ([fbb022e](https://github.com/mholtzscher/sigil/commit/fbb022e082d5bfba11cfe927ecc98c8ff84efa16))
+
+
+### Bug Fixes
+
+* **clipboard:** keep the preview pane in place during navigation ([#83](https://github.com/mholtzscher/sigil/issues/83)) ([5e4b5f8](https://github.com/mholtzscher/sigil/commit/5e4b5f80201b6e5c362cd444c6e1e8eb81d643bd))
+* **clipboard:** restore copying selected text from history previews ([#88](https://github.com/mholtzscher/sigil/issues/88)) ([c8115ee](https://github.com/mholtzscher/sigil/commit/c8115eec9aca09d36648f19ddb4c86ad939c688f))
+* **github:** stop refreshing when search opens ([#91](https://github.com/mholtzscher/sigil/issues/91)) ([eab5795](https://github.com/mholtzscher/sigil/commit/eab5795f661c7d8936b855710dceea1e97749766))
+* **github:** verify cached results and search visible PR status tags ([#86](https://github.com/mholtzscher/sigil/issues/86)) ([40e0398](https://github.com/mholtzscher/sigil/commit/40e03982fb826e435e74c2de0bb5f26d629fe51a))
+* **launcher:** give badges room and restore the selected-row sweep ([#85](https://github.com/mholtzscher/sigil/issues/85)) ([29121ec](https://github.com/mholtzscher/sigil/commit/29121eccc905fe01c988c919bf23c0fb5de3b8e6))
+* **launcher:** go back on backspace in an empty view search ([#89](https://github.com/mholtzscher/sigil/issues/89)) ([9ecfc4b](https://github.com/mholtzscher/sigil/commit/9ecfc4b07000b4752058aa8e457efb02ab0bb7b3))
+* **macos:** register the release keychain before signing ([#68](https://github.com/mholtzscher/sigil/issues/68)) ([b1d7b10](https://github.com/mholtzscher/sigil/commit/b1d7b1079713f10daf33db2636e5ee59a45fd7a0))
+* **macos:** sign and notarize releases with a stable Developer ID ([#67](https://github.com/mholtzscher/sigil/issues/67)) ([b71062e](https://github.com/mholtzscher/sigil/commit/b71062e549aa969cd5c6d6b63bb64adc8589beed))
+* **processes:** keep macOS listeners and correct argument search and PID checks ([#82](https://github.com/mholtzscher/sigil/issues/82)) ([8bfb6f2](https://github.com/mholtzscher/sigil/commit/8bfb6f2a2410e838a951aaf89de08b88e56d2ae6))
+* **release:** bind signing environments to direct jobs ([#78](https://github.com/mholtzscher/sigil/issues/78)) ([a8b6309](https://github.com/mholtzscher/sigil/commit/a8b63099990a82ff437f0645814d48a62d909f77))
+* Restore Retina sharpness and refine all eight celebration effects ([#100](https://github.com/mholtzscher/sigil/issues/100)) ([5f43a18](https://github.com/mholtzscher/sigil/commit/5f43a18d58001d34278002b5790ffbd03578a8f0))
+* **theme:** soften Blood selections for better text contrast ([#80](https://github.com/mholtzscher/sigil/issues/80)) ([3336b85](https://github.com/mholtzscher/sigil/commit/3336b8537b4a922d17b070df2e4e302735e0500a))
+* **themes:** polish all 14 themes, gradient rendering, and control contrast ([#106](https://github.com/mholtzscher/sigil/issues/106)) ([b1a1a58](https://github.com/mholtzscher/sigil/commit/b1a1a58a3448f2cd9503af69d6be5a2d230b8e7a))
+
 ## [0.6.0](https://github.com/mholtzscher/sigil/compare/v0.5.0...v0.6.0) (2026-12-29)
 
 
