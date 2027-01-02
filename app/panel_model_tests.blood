@@ -1,0 +1,336 @@
+namespace runtime
+
+// Stateful panel model: generated action sequences over the real shared
+// panel handlers (handle, receive, expire_hud, refresh, take_activation).
+// Seeded tape draws shrink on failure; replay one case with --seeds, or
+// a shrunk failure with --replay.
+
+@derive(Copy, Eq)
+priv enum PanelModelState {
+    Hidden
+    Waiting
+    Current
+}
+
+priv struct PanelModelSnap {
+    state: PanelModelState
+    generation: u64
+    selected: Option<str>
+    query: str
+}
+
+priv enum PanelModelStep {
+    Toggle
+    Type(str)
+    Accept
+    Escape
+    Up
+    Down
+    Refresh
+    Reply(u64)
+    ToggleActions
+    Tick(u64)
+    Blur
+}
+
+priv fn pm_catalog() -> Vec<sigil_core.launcher.Item> {
+    [
+        sigil_apps.app_item("/fixtures/Calendar.app", "Calendar")
+        sigil_apps.app_item("/fixtures/Calculator.app", "Calculator")
+    ]
+}
+
+priv fn pm_take_pending(mut panel: Panel, mut store: Vec<sigil_core.launcher.SearchRequest>) {
+    match std.mem.replace(mut panel.pending, .None) {
+        .Some(req) => store.push(move req)
+        .None => {}
+    }
+}
+
+priv fn pm_snap(panel: Panel) -> PanelModelSnap {
+    let state: PanelModelState = if !panel.launcher.visible() {
+        .Hidden
+    } else if panel.launcher.is_current() {
+        .Current
+    } else {
+        .Waiting
+    }
+    let selected: Option<str> = match panel.launcher.selected_path() {
+        .Some(path) => .Some("apps/${path}")
+        .None => .None
+    }
+    PanelModelSnap {
+        state: state
+        generation: panel.launcher.generation()
+        selected: selected
+        query: panel.launcher.query()
+    }
+}
+
+priv fn pm_type_text(pick: u64) -> str {
+    match pick {
+        1u64 => "term"
+        2u64 => "calc"
+        3u64 => "xyz"
+        _ => ""
+    }
+}
+
+priv fn pm_step(mut panel: Panel, mut store: Vec<sigil_core.launcher.SearchRequest>, catalog: [sigil_core.launcher.Item], step: PanelModelStep, now_ns: u64) -> bool {
+    let was_visible: bool = panel.launcher.visible()
+    let is_tick: bool = false
+    let hid_on_escape: bool = false
+    match step {
+        .Toggle => handle(mut panel, .Toggle)
+        .Type(text) => handle(mut panel, .Edit(text.clone()))
+        .Accept => handle(mut panel, .Accept)
+        .Escape => {
+            handle(mut panel, .Escape)
+            hid_on_escape = was_visible && !panel.launcher.visible()
+        }
+        .Up => handle(mut panel, .Up)
+        .Down => handle(mut panel, .Down)
+        .Refresh => {
+            match panel.launcher.refresh() {
+                .Some(req) => store.push(move req)
+                .None => {}
+            }
+        }
+        .Reply(gen) => {
+            let found: Option<u64> = .None
+            for i in 0..store.len() {
+                if found.is_none() && store[i].generation == gen {
+                    found = .Some(i)
+                }
+            }
+            if found is .Some(at) {
+                let query: str = store[at].query.clone()
+                let hits: Vec<sigil_core.launcher.Hit> = sigil_core.launcher.search(catalog, query)
+                let kept: Vec<sigil_core.launcher.SearchRequest> = []
+                for j in 0..store.len() {
+                    if j != at {
+                        kept.push(sigil_core.launcher.SearchRequest { generation: store[j].generation, query: store[j].query.clone() })
+                    }
+                }
+                store = kept
+                receive(mut panel, gen, move hits)
+            }
+        }
+        .ToggleActions => handle(mut panel, .ToggleActions)
+        .Tick(ts) => {
+            is_tick = true
+            let _ = expire_hud(mut panel, ts)
+        }
+        .Blur => handle(mut panel, .Blur)
+    }
+    if !is_tick {
+        let _ = expire_hud(mut panel, now_ns)
+    }
+    pm_take_pending(mut panel, mut store)
+    hid_on_escape
+}
+
+priv fn pm_open_panel(mut panel: Panel, mut store: Vec<sigil_core.launcher.SearchRequest>, catalog: [sigil_core.launcher.Item]) {
+    handle(mut panel, .Toggle)
+    let gen: u64 = match panel.pending.clone() {
+        .Some(req) => req.generation
+        .None => 0u64
+    }
+    pm_take_pending(mut panel, mut store)
+    if gen > 0u64 {
+        let _ = pm_step(mut panel, mut store, catalog, .Reply(gen), 0u64)
+    }
+}
+
+test "panel state model holds over generated sequences" (seed: u64, mut t: std.Tape) {
+    let catalog: Vec<sigil_core.launcher.Item> = pm_catalog()
+    let panel: Panel = Panel.new()
+    let store: Vec<sigil_core.launcher.SearchRequest> = []
+    pm_open_panel(mut panel, mut store, catalog.view_of())
+    let clock: u64 = 0u64
+    let gen_floor: u64 = panel.launcher.generation()
+    let pending_accept: bool = false
+    let launches: u64 = 0u64
+    for _step in 0..14u64 {
+        let before = pm_snap(panel)
+        let menu_before: bool = panel.launcher.menu_open()
+        let act: u64 = t.pick(12)
+        let step: PanelModelStep = match act {
+            0u64 => .Toggle
+            1u64 => .Type(pm_type_text(t.pick(4)))
+            2u64 => .Accept
+            3u64 => .Escape
+            4u64 => .Up
+            5u64 => .Down
+            6u64 => .Refresh
+            7u64 => .Reply(panel.launcher.generation())
+            8u64 => {
+                let stale_gen: u64 = panel.launcher.generation() + 999u64
+                let found_stale: u64 = stale_gen
+                for i in 0..store.len() {
+                    if store[i].generation != panel.launcher.generation() && found_stale == stale_gen {
+                        found_stale = store[i].generation
+                    }
+                }
+                .Reply(found_stale)
+            }
+            9u64 => .ToggleActions
+            10u64 => .Tick(clock + 1000000000u64 + t.pick(3) * 1000000000u64)
+            _ => .Blur
+        }
+        if step is .Tick(ts) && ts > clock {
+            clock = ts
+        }
+        if act == 2u64 && before.state == .Waiting {
+            pending_accept = true
+        }
+        if act == 1u64 && before.state != .Hidden {
+            pending_accept = false
+        }
+        if act == 0u64 || act == 3u64 || act == 11u64 {
+            pending_accept = false
+        }
+        let reply_in_store: bool = true
+        if step is .Reply(gen) {
+            reply_in_store = false
+            for i in 0..store.len() {
+                if store[i].generation == gen {
+                    reply_in_store = true
+                }
+            }
+        }
+        let hid_on_escape = pm_step(mut panel, mut store, catalog.view_of(), step, clock)
+        let taken: Vec<str> = []
+        match panel.take_activation() {
+            .Some(activation) => {
+                match move activation.run() {
+                    .Effect(.Open(path)) => taken.push(path)
+                    .Effect(.Reveal(path)) => taken.push(path)
+                    .Effect(.Copy(clip)) => {
+                        match move clip.text {
+                            .Some(text) => taken.push(text)
+                            .None => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .None => {}
+        }
+        // exactly-once: a second take in the same step must be empty
+        assert panel.take_activation().is_none()
+        let after = pm_snap(panel)
+        assert launches + taken.len() >= launches
+        if taken.len() > 0u64 {
+            launches += 1u64
+            assert taken.len() == 1u64
+        }
+        // generation never goes backwards
+        assert after.generation >= before.generation
+        assert after.generation >= gen_floor
+        gen_floor = after.generation
+        // hidden stays hidden unless Toggle shows the panel
+        if before.state == .Hidden && !(step is .Toggle) {
+            assert after.state == .Hidden
+            assert taken.len() == 0u64
+        }
+        // stale or duplicate replies are no-ops on the observable triple
+        if step is .Reply(gen) {
+            let stale: bool = gen != before.generation
+            if stale || !reply_in_store {
+                assert after.state == before.state
+                assert after.generation == before.generation
+                assert after.selected == before.selected
+                assert after.query == before.query
+                assert taken.len() == 0u64
+            }
+        }
+        // an accept while waiting defers: no launch that step
+        if act == 2u64 && before.state == .Waiting {
+            assert taken.len() == 0u64
+            assert after.state == .Waiting
+        }
+        // an accept on a current selection launches once and hides
+        if act == 2u64 && before.state == .Current && before.selected.is_some() && !menu_before {
+            assert taken.len() == 1u64
+            assert after.state == .Hidden
+        }
+        // a reply may only launch a deferred pending accept
+        if step is .Reply(_) && taken.len() > 0u64 {
+            assert pending_accept
+        }
+        if step is .Reply(_) && before.state == .Waiting && pending_accept {
+            pending_accept = false
+        }
+        // refresh on a visible panel always issues a newer generation
+        if step is .Refresh && before.state != .Hidden {
+            assert after.generation > before.generation
+        }
+        // escape: closes an open menu, otherwise hides
+        if step is .Escape && before.state != .Hidden {
+            if menu_before {
+                assert after.state == before.state
+                assert panel.launcher.menu_open() == false
+                assert !hid_on_escape
+            } else {
+                assert after.state == .Hidden
+                assert hid_on_escape
+            }
+            assert taken.len() == 0u64
+        }
+        // edits land in waiting; navigation never launches or regenerates
+        if step is .Type(text) && before.state != .Hidden && text != before.query {
+            assert after.state == .Waiting
+            assert taken.len() == 0u64
+        }
+        if step is .Up || step is .Down {
+            assert taken.len() == 0u64
+            assert after.generation == before.generation
+            assert after.state == before.state
+        }
+        // hide-on-escape only fires on Escape
+        if !(step is .Escape) {
+            assert !hid_on_escape
+        }
+    }
+}
+
+test "panel state model pinned reordered replies launch latest once" {
+    let catalog: Vec<sigil_core.launcher.Item> = pm_catalog()
+    let panel: Panel = Panel.new()
+    let store: Vec<sigil_core.launcher.SearchRequest> = []
+    pm_open_panel(mut panel, mut store, catalog.view_of())
+    let s1 = pm_snap(panel)
+    assert s1.state == .Current
+    assert s1.selected.is_some()
+    let _ = pm_step(mut panel, mut store, catalog.view_of(), .Type(""), 0u64)
+    let s2 = pm_snap(panel)
+    assert s2.state == .Waiting
+    let old_gen: u64 = s1.generation
+    let new_gen: u64 = s2.generation
+    let _ = pm_step(mut panel, mut store, catalog.view_of(), .Type("calc"), 0u64)
+    let _ = pm_step(mut panel, mut store, catalog.view_of(), .Accept, 0u64)
+    assert panel.pending_activation.is_none()
+    // stale reply for the calc edit: still waiting, no launch
+    let _ = pm_step(mut panel, mut store, catalog.view_of(), .Reply(new_gen), 0u64)
+    assert pm_snap(panel).state == .Waiting
+    assert panel.pending_activation.is_none()
+    // current reply: deferred accept launches the latest selection once
+    let cur_gen: u64 = panel.launcher.generation()
+    let _ = pm_step(mut panel, mut store, catalog.view_of(), .Reply(cur_gen), 0u64)
+    match panel.take_activation() {
+        .Some(activation) => {
+            match move activation.run() {
+                .Effect(.Open(path)) => assert path == "/fixtures/Calculator.app"
+                _ => assert false
+            }
+        }
+        .None => assert false
+    }
+    assert panel.take_activation().is_none()
+    assert pm_snap(panel).state == .Hidden
+    // duplicate late reply after launch: hidden no-op, never a second launch
+    let _ = pm_step(mut panel, mut store, catalog.view_of(), .Reply(old_gen), 0u64)
+    assert panel.take_activation().is_none()
+    assert pm_snap(panel).state == .Hidden
+}

@@ -1,13 +1,26 @@
 namespace runtime
 
-// Seeded D8 replacements for the Rust tear-pbt gaps with no direct
-// Blood coverage: quicklinks "links_are_editor_only" (schema_props)
-// and driver-registry wire sequences (stale hosts after replace,
-// disable or stop). Pure in-process checks against the real
-// plugin_schema/quicklinks_decode and handle_registry_event paths.
+// Seeded properties for quicklinks schema ("links" is editor-only) and
+// registry host lifecycle sequences (stale hosts never route or publish
+// after replace, disable, or stop).
 
 priv fn repl_ok(_k: str, _v: str) -> Result<(), str> {
     .Ok(())
+}
+
+priv fn repl_manifest() -> sigil_core.launcher.Manifest {
+    let m = sigil_core.launcher.Manifest.new("fixture", "Fixture")
+    m.add_command(sigil_core.launcher.Command.view("open", "Open"))
+    m.add_subscription(.PanelShown)
+    m
+}
+
+priv fn repl_item(key: str, title: str) -> sigil_core.launcher.Item {
+    sigil_core.launcher.Item.new_with(
+        sigil_core.launcher.ItemRef.new("fixture", key),
+        title,
+        sigil_core.launcher.Action.new("Open", .Plugin(key.clone())),
+    )
 }
 
 test "property: quicklinks links are editor-only in schema and config" (seed: u64, mut t: std.Tape) {
@@ -44,28 +57,67 @@ test "property: quicklinks links are editor-only in schema and config" (seed: u6
     }
 }
 
-test "property: registry wire sequences never route stale hosts" (seed: u64, mut t: std.Tape) {
-    let pool: Vec<str> = ["start", "replace", "disable", "ready", "publish", "stale_publish", "panel", "drain", "stop"]
+test "property: registry lifecycle sequences never route stale hosts" (seed: u64, mut t: std.Tape) {
     let n: u64 = 1u64 + t.pick(8u64)
-    let actions: Vec<str> = []
+    let r = sigil_core.launcher.Registry.new()
+    let current: Option<sigil_core.launcher.Host> = .None
+    let previous: Option<sigil_core.launcher.Host> = .None
     for _ in 0..n {
-        actions.push(pool[t.pick(9u64)].clone())
-    }
-    let line: str = "{\"event\":\"registry\",\"actions\":${std.json.encode(actions.clone())}}"
-    match try std.json.decode<RegistryOutput>(handle_registry_event(line)) {
-        .Ok(out) => {
-            assert out.steps.len() == actions.len()
-            for i in 0..actions.len() {
-                let step: RegistryStepOutput = out.steps[i].clone()
-                assert step.stale_routable == false
-                if actions[i] == "stale_publish" {
-                    assert step.accepted == false
+        let action: u64 = t.pick(9u64)
+        let accepted: bool = false
+        match action {
+            0u64 => match r.begin_start(repl_manifest(), true) {
+                .Ok(.Some(h)) => {
+                    accepted = true
+                    if current.clone() is .Some(old) { previous = .Some(old) }
+                    current = .Some(h)
                 }
-                for item in step.items.clone() {
-                    assert item != "fixture/retired"
+                _ => {}
+            }
+            1u64 => match r.replace(repl_manifest(), true) {
+                .Ok(.Some(h)) => {
+                    accepted = true
+                    if current.clone() is .Some(old) { previous = .Some(old) }
+                    current = .Some(h)
+                }
+                _ => {}
+            }
+            2u64 => match r.replace(repl_manifest(), false) {
+                .Ok(.None) => {
+                    accepted = true
+                    if current.clone() is .Some(old) { previous = .Some(old) }
+                    current = .None
+                }
+                _ => {}
+            }
+            3u64 => if current.clone() is .Some(h) { accepted = r.ready(h) }
+            4u64 => if current.clone() is .Some(h) { accepted = r.publish(h, [repl_item("live", "Live"), repl_item("command/fake", "Fake")]) }
+            5u64 => if previous.clone() is .Some(h) { accepted = r.publish(h, [repl_item("retired", "Retired"), repl_item("command/fake", "Fake")]) }
+            6u64 => {
+                let _ = r.dispatch(.PanelShown)
+            }
+            7u64 => if current.clone() is .Some(h) {
+                let _ = r.drain(h)
+            }
+            _ => if current.clone() is .Some(h) {
+                accepted = r.stop(h)
+                if accepted {
+                    previous = .Some(h.clone())
+                    current = .None
                 }
             }
         }
-        .Err(_) => assert false
+        let stale_routable: bool = match previous.clone() {
+            .Some(h) => r.action_routable(h, sigil_core.launcher.ItemRef.new("fixture", "live")) || r.command_routable(h, "open")
+            .None => false
+        }
+        assert stale_routable == false
+        if action == 5u64 {
+            assert accepted == false
+        }
+        for it in r.snapshot() {
+            assert it.id.wire() != "fixture/retired"
+            assert it.id.wire() != "fixture/command/fake"
+        }
     }
 }
