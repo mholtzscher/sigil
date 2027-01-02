@@ -275,6 +275,16 @@ test "letterbox starts idle, syncs menu bar, and handles presets, drags, sharing
             assert lb_snapshot(state_log).share_switches == 2u64
             assert lb_snapshot(state_log).last_copy_deskpad
 
+            // Unrelated config reconciliation with unchanged defaults preserves the live
+            // Virtual Display & Copy DeskPad selection instead of tearing down sharing.
+            configure_letterbox(mut panel, mut r, sink, Config.default())
+            let _c_noop: bool = letterbox_turn(mut panel, mut r, 6350u64)
+            assert panel.plugins.letterbox.settings.output == .VirtualDisplay
+            assert panel.plugins.letterbox.settings.copy_deskpad_display
+            assert panel.plugins.letterbox.sharing == .Some(2u64)
+            assert lb_snapshot(state_log).share_switches == 2u64
+            assert lb_snapshot(state_log).last_mode == .VirtualDisplay
+
             lb_push_event(state_log, .OverlayHideFrame)
             assert letterbox_turn(mut panel, mut r, 6400u64)
             assert !panel.plugins.letterbox.frame_visible
@@ -365,6 +375,78 @@ test "letterbox global hotkeys toggle quietly while presets opens the launcher v
     assert panel.frames[0u64].plugin_view is .Letterbox(.Presets)
 }
 
+test "letterbox output controls persist to config.toml and sync open Settings" {
+    let state_log = std.sync.Shared.new(std.sync.Mutex.new(FakeLetterboxLog {
+        displays: [fake_wide_display()]
+    }))
+
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.Env = std.sys.Env.Snapshot, std.os.Libc, FakeLetterbox(state_log), sigil_host.Desktop } {
+        let dir_res = try std.r#test.TempDir.with_prefix("sigil-lb-persist")
+        let .Ok(dir) = move dir_res else { assert false; return }
+        let home: str = dir.path().clone()
+        let _mk = try std.sys.Fs.write(std.path.join(home, ".sigil-fixture"), [])
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", std.path.join(home, ".config"))
+            let session_file: Option<sigil_store.ConfigFile> = session_config_file()
+            assert session_file.is_some()
+            defer release_session_config(move session_file)
+
+            let r = ui.app.Runner.open_headless<WinId, Msg>()
+            defer r.close()
+            let panel = Panel.new()
+            let rx: std.sync.Channel<WorkerRequest> = std.sync.Channel.unbounded()
+            let sink: std.sync.Sink<WorkerRequest> = rx.sink()
+            defer {
+                std.sync.Sink.release(move sink)
+                std.sync.Channel.release(move rx)
+            }
+            let .Some(host) = lb_test_host() else { assert false; return }
+            configure_letterbox(mut panel, mut r, sink, Config.default())
+            let _ack = apply_letterbox_ack(mut panel, mut r, .Some(host), false)
+            let prefs = Preferences.new(Config.default(), shell_manifests_for(Config.default()), "", SystemToggles { streamer: false, login: false })
+            panel.preferences = .Some(prefs)
+
+            let settings_changed: bool = false
+            handle(mut panel, .Global(MENU_LETTERBOX_OUTPUT_VIRTUAL_ID))
+            assert letterbox_turn_with_config(mut panel, mut r, 1000u64, session_file, mut settings_changed)
+            assert settings_changed
+
+            settings_changed = false
+            handle(mut panel, .Global(MENU_LETTERBOX_COPY_DESKPAD_ID))
+            assert letterbox_turn_with_config(mut panel, mut r, 2000u64, session_file, mut settings_changed)
+            assert settings_changed
+
+            // Reloading from disk reflects both persisted changes and keeps them across configure_letterbox.
+            let .Some(reloaded) = session_reload_config(session_file) else { assert false; return }
+            let .Some(loaded_lb) = reloaded.letterbox() else { assert false; return }
+            assert loaded_lb.output == .VirtualDisplay
+            assert loaded_lb.copy_deskpad_display
+
+            configure_letterbox(mut panel, mut r, sink, reloaded)
+            assert panel.plugins.letterbox.settings.output == .VirtualDisplay
+            assert panel.plugins.letterbox.settings.copy_deskpad_display
+
+            // Open Preferences draft text matches the persisted values.
+            let .Some(open_prefs) = panel.preferences else { assert false; return }
+            let .Some(out_idx) = draft_index(open_prefs, sigil_letterbox.ID, "output") else { assert false; return }
+            let .Some(dp_idx) = draft_index(open_prefs, sigil_letterbox.ID, "copy_deskpad_display") else { assert false; return }
+            assert open_prefs.plugin_drafts[out_idx].text == "virtual_display"
+            assert open_prefs.plugin_drafts[dp_idx].text == "true"
+
+            // Explicit Settings change back to Mirror still applies live.
+            let back_mirror = Config.parse("[plugins.letterbox]\noutput = \"mirror\"\ncopy_deskpad_display = true\n")
+            configure_letterbox(mut panel, mut r, sink, back_mirror)
+            assert panel.plugins.letterbox.settings.output == .Mirror
+            assert panel.plugins.letterbox.settings.copy_deskpad_display
+        }
+        let _closed = try dir.close()
+    }
+
+    std.sync.Shared.release_mutex(move state_log)
+}
+
 test "letterbox controller model preserves invariants across actions and events" (seed: u64, mut t: std.Tape) {
     let state_log = std.sync.Shared.new(std.sync.Mutex.new(FakeLetterboxLog {
         displays: [fake_wide_display(), fake_laptop_display()]
@@ -390,7 +472,7 @@ test "letterbox controller model preserves invariants across actions and events"
 
         let presets: Vec<sigil_letterbox.Preset> = sigil_letterbox.Preset.all()
         for _step in 0..24u64 {
-            let op: u64 = t.pick(12u64)
+            let op: u64 = t.pick(13u64)
             now += 1_000_000_000u64
             if op == 0u64 {
                 panel.plugins.letterbox.pending.push(.ToggleSharing)
@@ -420,6 +502,16 @@ test "letterbox controller model preserves invariants across actions and events"
             } else if op == 10u64 {
                 let sid: u64 = panel.plugins.letterbox.last_session
                 lb_push_event(state_log, .SinkFailed { session: sid, error: "vd timeout" })
+            } else if op == 11u64 {
+                // Unrelated config reconciliation with unchanged defaults must not reset live overrides.
+                let before_settings = panel.plugins.letterbox.settings
+                if panel.plugins.letterbox.config_settings.is_none() {
+                    panel.plugins.letterbox.config_settings = .Some(sigil_letterbox.Settings.default())
+                }
+                if panel.plugins.letterbox.desired {
+                    configure_letterbox(mut panel, mut r, sink, Config.default())
+                    assert panel.plugins.letterbox.settings == before_settings
+                }
             } else {
                 if panel.plugins.letterbox.desired {
                     configure_letterbox(mut panel, mut r, sink, Config.parse("[plugins.letterbox]\nenabled = false\n"))

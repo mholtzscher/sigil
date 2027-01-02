@@ -953,6 +953,7 @@ static SigilLetterboxFrameController *g_lb_frame = nil;
 }
 - (void)attachLayer:(CALayer *)layer;
 - (void)detach;
+- (void)detachForReattach;
 - (void)pushPixelBuffer:(CVPixelBufferRef)pixelBuffer;
 @end
 
@@ -1003,6 +1004,26 @@ static SigilLetterboxFrameController *g_lb_frame = nil;
     if (_shownBuffer) {
         CVPixelBufferRelease(_shownBuffer);
         _shownBuffer = NULL;
+    }
+    if (_shownSurface) {
+        CFRelease(_shownSurface);
+        _shownSurface = NULL;
+    }
+}
+
+- (void)detachForReattach {
+    _layer = nil;
+    if (_shownBuffer) {
+        os_unfair_lock_lock(&_lock);
+        if (!_pendingBuffer) {
+            _pendingBuffer = _shownBuffer;
+            _shownBuffer = NULL;
+        }
+        os_unfair_lock_unlock(&_lock);
+        if (_shownBuffer) {
+            CVPixelBufferRelease(_shownBuffer);
+            _shownBuffer = NULL;
+        }
     }
     if (_shownSurface) {
         CFRelease(_shownSurface);
@@ -1284,6 +1305,8 @@ static BOOL lb_cg_configure(CGError (^block)(CGDisplayConfigRef cfg)) {
     double _sourceHeightPts;
     uint32_t _targetPxW;
     uint32_t _targetPxH;
+    uint32_t _minCapacityPxW;
+    uint32_t _minCapacityPxH;
     uint32_t _maxPxW;
     uint32_t _maxPxH;
     BOOL _copyDeskPad;
@@ -1356,6 +1379,83 @@ static uint32_t g_lb_vd_serial = 1u;
     return [_display applySettings:settings];
 }
 
+- (BOOL)createVirtualDisplayWithError:(NSString * _Nullable * _Nullable)outError {
+    Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
+    Class dispCls = NSClassFromString(@"CGVirtualDisplay");
+    if (!descCls || !dispCls) {
+        if (outError) *outError = @"This macOS version does not expose CGVirtualDisplay";
+        return NO;
+    }
+    uint32_t maxW = 0, maxH = 0;
+    NSArray<CGVirtualDisplayMode *> *modes = [self buildModesWithMaxW:&maxW maxH:&maxH];
+    if (!modes || modes.count == 0) {
+        if (outError) *outError = @"Could not build virtual display modes";
+        return NO;
+    }
+    if (_minCapacityPxW > maxW) maxW = _minCapacityPxW;
+    if (_minCapacityPxH > maxH) maxH = _minCapacityPxH;
+    if (_targetPxW > maxW) maxW = _targetPxW;
+    if (_targetPxH > maxH) maxH = _targetPxH;
+    _maxPxW = maxW;
+    _maxPxH = maxH;
+
+    CGVirtualDisplayDescriptor *desc = [[descCls alloc] init];
+    desc.dispatchQueue = dispatch_get_main_queue();
+    desc.name = @"Letterbox";
+    desc.maxPixelsWide = _maxPxW;
+    desc.maxPixelsHigh = _maxPxH;
+    desc.sizeInMillimeters = CGSizeMake(1600.0, 1000.0);
+    desc.vendorID = SIGIL_LB_VIRTUAL_VENDOR_ID;
+    desc.productID = 0x0001u;
+    desc.serialNum = g_lb_vd_serial++;
+
+    CGVirtualDisplay *vd = [[dispCls alloc] initWithDescriptor:desc];
+    if (!vd) {
+        if (outError) *outError = @"macOS refused to create a virtual display";
+        return NO;
+    }
+    _display = vd;
+    _vdId = vd.displayID;
+    if (![self applyProfileSettings]) {
+        _display = nil;
+        _vdId = 0u;
+        if (outError) *outError = @"macOS rejected the virtual display settings";
+        return NO;
+    }
+    _modeDone = NO;
+    _modeWaits = 0u;
+    _unmirrorAttempts = 0u;
+    _unmirrorDone = NO;
+    _moved = NO;
+    _tries = 0u;
+    [self startPolling];
+    return YES;
+}
+
+- (void)retireCurrentDisplayForClose:(BOOL)forClose {
+    [self cancelPolling];
+    if (forClose) {
+        [_slot detach];
+    } else {
+        [_slot detachForReattach];
+    }
+    if (_window) {
+        [_window orderOut:nil];
+        [_window close];
+        _window = nil;
+    }
+    _layer = nil;
+    CGVirtualDisplay *retiring = _display;
+    _display = nil;
+    _vdId = 0u;
+    if (retiring) {
+        // Let WindowServer finish closing the window before removing the virtual display.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            (void)retiring;
+        });
+    }
+}
+
 - (instancetype)initWithSession:(uint64_t)session
                 sourceDisplayId:(uint32_t)sourceDisplayId
                   sourceOriginX:(double)ox
@@ -1377,47 +1477,14 @@ static uint32_t g_lb_vd_serial = 1u;
     _sourceHeightPts = sh;
     _targetPxW = lb_even_px(rw, scale);
     _targetPxH = lb_even_px(rh, scale);
+    _minCapacityPxW = lb_even_px(sw, scale);
+    _minCapacityPxH = lb_even_px(sh, scale);
     _copyDeskPad = copyDeskPad;
     _slot = [[SigilLetterboxLayerSlot alloc] init];
 
-    Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
-    Class dispCls = NSClassFromString(@"CGVirtualDisplay");
-    if (!descCls || !dispCls) {
-        if (outError) *outError = @"This macOS version does not expose CGVirtualDisplay";
+    if (![self createVirtualDisplayWithError:outError]) {
         return nil;
     }
-    uint32_t maxW = 0, maxH = 0;
-    NSArray<CGVirtualDisplayMode *> *modes = [self buildModesWithMaxW:&maxW maxH:&maxH];
-    if (!modes || modes.count == 0) {
-        if (outError) *outError = @"Could not build virtual display modes";
-        return nil;
-    }
-    _maxPxW = maxW;
-    _maxPxH = maxH;
-
-    CGVirtualDisplayDescriptor *desc = [[descCls alloc] init];
-    desc.dispatchQueue = dispatch_get_main_queue();
-    desc.name = @"Letterbox";
-    desc.maxPixelsWide = _maxPxW;
-    desc.maxPixelsHigh = _maxPxH;
-    desc.sizeInMillimeters = CGSizeMake(1600.0, 1000.0);
-    desc.vendorID = SIGIL_LB_VIRTUAL_VENDOR_ID;
-    desc.productID = 0x0001u;
-    desc.serialNum = g_lb_vd_serial++;
-
-    CGVirtualDisplay *vd = [[dispCls alloc] initWithDescriptor:desc];
-    if (!vd) {
-        if (outError) *outError = @"macOS refused to create a virtual display";
-        return nil;
-    }
-    _display = vd;
-    _vdId = vd.displayID;
-    if (![self applyProfileSettings]) {
-        _display = nil;
-        if (outError) *outError = @"macOS rejected the virtual display settings";
-        return nil;
-    }
-    [self startPolling];
     return self;
 }
 
@@ -1607,28 +1674,26 @@ static uint32_t g_lb_vd_serial = 1u;
         _modeWaits = 0u;
         _tries = 0u;
         [self startPolling];
+        return;
+    }
+    // Region exceeded the descriptor's initial max capacity (or applySettings
+    // rejected the update): recreate the virtual display with larger bounds.
+    [self retireCurrentDisplayForClose:NO];
+    NSString *err = nil;
+    if (![self createVirtualDisplayWithError:&err]) {
+        uint64_t sid = _session;
+        lb_enqueue_dict(@{
+            @"kind": @"sink_failed",
+            @"session": @(sid),
+            @"error": (err ?: @"Could not resize the virtual display"),
+        }, false);
     }
 }
 
 - (void)close {
     if (_closed) return;
     _closed = YES;
-    [self cancelPolling];
-    [_slot detach];
-    if (_window) {
-        [_window orderOut:nil];
-        [_window close];
-        _window = nil;
-    }
-    _layer = nil;
-    CGVirtualDisplay *retiring = _display;
-    _display = nil;
-    if (retiring) {
-        // Let WindowServer finish closing the window before removing the virtual display.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            (void)retiring;
-        });
-    }
+    [self retireCurrentDisplayForClose:YES];
 }
 
 @end
