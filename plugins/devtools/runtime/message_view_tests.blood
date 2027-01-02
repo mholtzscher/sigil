@@ -157,6 +157,66 @@ test "change-username restores draft into the form" {
     std.sync.Channel.release(move jobs)
 }
 
+test "configured decrypt snapshots ordered paths and binds only the matching prompt" (seed: u64) {
+    let p = mv_shown_panel()
+    let host = mw_host()
+    let jobs: std.sync.Channel<MessageJob> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    let sink = jobs.sink()
+    defer std.sync.Sink.release(move sink)
+    let route = seed % 3u64
+    if route == 0u64 {
+        assert p.open_message_history(host)
+    } else {
+        assert p.open_message(host, if route == 1u64 { "decrypt" } else { "encrypt" })
+    }
+    let paths: Vec<str> = ["~/primary"]
+    for i in 0u64..(1u64 + (seed / 3u64) % 15u64) {
+        paths.push("~/id_$i")
+    }
+    p.plugins.devtools.message_key_paths = paths.clone()
+    if route == 0u64 {
+        assert p.apply_message_history(sink, .Some(mv_armor()), .Some("~/primary"))
+    } else if route == 1u64 {
+        assert p.apply_message_clipboard(sink, .Some(mv_armor()), .Some("~/primary"))
+    } else {
+        p.message_set_draft("", mv_armor())
+        assert p.message_submit(sink, .Some("~/primary"))
+    }
+    p.plugins.devtools.message_key_paths = ["~/changed", "~/changed2"]
+    let ticket = match jobs.try_recv() {
+        .Ok(.ConfiguredDecrypt { ticket, armor, key_paths }) => {
+            assert key_paths == paths
+            assert armor == mv_armor()
+            ticket
+        }
+        _ => {
+            assert false
+            return
+        }
+    }
+    let stale = ticket.clone()
+    stale.revision += 1u64
+    assert p.apply_message_reply(sink, .Locked { ticket: stale, path: "~/stale" }).is_none()
+    assert p.message_pending_ticket() == .Some(ticket.clone())
+    let path = paths[1u64 + seed % (paths.len() - 1u64)].clone()
+    assert p.apply_message_reply(sink, .Locked { ticket: ticket, path: path.clone() }).is_none()
+    let form = mv_form_or_empty(p)
+    assert form.fields[0].kind == .Password
+    assert form.fields[1].value == path
+    let idx = panel_top(p).unwrap_or(0u64)
+    mv_set_field(mut p.frames[idx], "passphrase", "typed")
+    assert p.message_submit(sink, .Some("~/changed"))
+    match jobs.try_recv() {
+        .Ok(.Decrypt { key_path, typed: .Some(pass), .. }) => {
+            assert key_path == path
+            assert std.Redacted.expose(pass) == "typed"
+            wipe_credential(.Some(move pass))
+        }
+        _ => assert false
+    }
+}
+
 test "history decrypt flow presents path form, retries passphrase, copies only on action" {
     let p: Panel = mv_shown_panel()
     let host: sigil_core.launcher.Host = mw_host()
@@ -392,7 +452,8 @@ test "integration history encrypt then decrypt through the real worker loop" {
             assert mv_hit_titles(p) == ["Encrypted message"]
             let _popped: Option<sigil_core.launcher.SearchRequest> = p.pop_view()
             assert p.open_message_history(host)
-            assert p.apply_message_history(job_sink, .Some(armor_text), .Some("~/id_enc"))
+            p.plugins.devtools.message_key_paths = ["~/missing", "~/id_enc"]
+            assert p.apply_message_history(job_sink, .Some(armor_text), .Some("~/missing"))
             let decrypt_reply: MessageReply = match mw_recv(replies) {
                 .Some(reply) => reply
                 .None => {

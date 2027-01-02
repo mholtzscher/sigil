@@ -78,9 +78,12 @@ priv fn draft_is_list(d: PluginFieldDraft) -> bool {
     }
 }
 
-priv fn plugin_field_draft(entries: [toml.Entry], plugin: str, field: sigil_core.settings.SettingField) -> PluginFieldDraft {
+priv fn plugin_field_draft(c: Config, entries: [toml.Entry], plugin: str, field: sigil_core.settings.SettingField) -> PluginFieldDraft {
     let d: PluginFieldDraft = PluginFieldDraft { plugin: plugin.clone(), key: field.key.clone(), kind: field.kind.clone() }
-    let value: sigil_core.settings.SettingValue = entry_setting(entries, field.key, field.default)
+    let value: sigil_core.settings.SettingValue = match plugin_field_initial_list(c, plugin, field.key) {
+        .Some(items) => .List(items)
+        .None => entry_setting(entries, field.key, field.default)
+    }
     match field.kind.clone() {
         .List => match value {
             .List(items) => {
@@ -96,6 +99,14 @@ priv fn plugin_field_draft(entries: [toml.Entry], plugin: str, field: sigil_core
         }
         .Toggle => match value {
             .Bool(b) => d.text = if b { "true" } else { "false" }
+            _ => {}
+        }
+        .File => match value {
+            .String(s) if s.is_empty() => match field.default {
+                .String(def) => d.text = def.clone()
+                _ => {}
+            }
+            .String(s) => d.text = s
             _ => {}
         }
         _ => match value {
@@ -114,7 +125,7 @@ priv fn provider_plugin_drafts(c: Config) -> Vec<PluginFieldDraft> {
         let entries = c.section_entries(plugin).unwrap_or([])
         for field in build().fields {
             if draft_supported(field.kind) {
-                out.push(plugin_field_draft(entries.view_of(), plugin, field))
+                out.push(plugin_field_draft(c, entries.view_of(), plugin, field))
             }
         }
     }
@@ -135,7 +146,11 @@ priv fn mark_plugin_field_saved(mut p: Preferences, plugin: str, key: str, c: Co
         .Some(i) => {
             p.plugin_drafts[i].saved_revision = p.plugin_drafts[i].revision
             match p.plugin_drafts[i].kind.clone() {
-                .List => {}
+                .List => if plugin_is_ssh_keys(plugin, key) && p.plugin_drafts[i].rows.len() == 1u64 && p.plugin_drafts[i].rows[0u64].text.is_empty() {
+                    if plugin_field_initial_list(c, plugin, key) is .Some(items) && !items.is_empty() {
+                        p.plugin_drafts[i].rows[0u64].text = items[0u64].clone()
+                    }
+                }
                 _ => match entry_setting(c.section_entries(plugin).unwrap_or([]).view_of(), key, schema_default(plugin, key)) {
                     .String(s) => p.plugin_drafts[i].text = s
                     .Integer(n) => p.plugin_drafts[i].text = "$n"
@@ -151,6 +166,14 @@ priv fn mark_plugin_field_saved(mut p: Preferences, plugin: str, key: str, c: Co
 priv fn draft_setting_value(d: PluginFieldDraft) -> Option<sigil_core.settings.SettingValue> {
     match d.kind.clone() {
         .List => {
+            if plugin_is_ssh_keys(d.plugin, d.key) {
+                if d.rows.len() == 1u64 && d.rows[0u64].text.is_empty() {
+                    return .Some(.List([]))
+                }
+                let items: Vec<str> = []
+                for r in d.rows { items.push(r.text.clone()) }
+                return .Some(.List(items))
+            }
             let items: Vec<str> = []
             for r in d.rows {
                 if !r.text.is_empty() {
@@ -187,6 +210,7 @@ pub struct PluginBrowseRequest {
     pub revision: u64
     pub session: u64
     pub start_directory: str
+    pub row: Option<u64> = .None
 }
 
 pub enum PluginBrowseResult {
@@ -217,33 +241,54 @@ priv fn browse_start_directory(current: str, fallback: str) -> str {
     }
 }
 
-// A still-pending (untaken) browse blocks a second; begin bumps the revision token.
-priv fn plugin_browse(mut p: Preferences, plugin: str, key: str) -> Option<EditIntent> {
+// A still-pending (untaken) browse blocks a second; .File bumps revision,
+// while SSH list browse keeps revision so edits/removes fence late replies.
+priv fn plugin_browse(mut p: Preferences, plugin: str, key: str, row: Option<u64>) -> Option<EditIntent> {
     if p.plugin_browse.is_some() {
         return .None
     }
-    for i in 0..p.plugin_drafts.len() {
-        if p.plugin_drafts[i].plugin == plugin && p.plugin_drafts[i].key == key {
-            let is_file: bool = match p.plugin_drafts[i].kind.clone() {
-                .File => true
-                _ => false
+    let .Some(i) = draft_index(p, plugin, key) else { return .None }
+    match p.plugin_drafts[i].kind.clone() {
+        .File => {
+            let clean = p.plugin_drafts[i].revision == p.plugin_drafts[i].saved_revision
+            p.plugin_drafts[i].revision += 1u64
+            if clean { p.plugin_drafts[i].saved_revision = p.plugin_drafts[i].revision }
+            p.browse_session += 1u64
+            let fallback: str = match schema_default(plugin, key) {
+                .String(s) => s
+                _ => ""
             }
-            if is_file {
-                p.plugin_drafts[i].revision += 1u64
-                p.browse_session += 1u64
-                let fallback: str = match schema_default(plugin, key) {
-                    .String(s) => s
-                    _ => ""
-                }
-                p.plugin_browse = .Some(PluginBrowseRequest {
-                    plugin: plugin.clone()
-                    key: key.clone()
-                    revision: p.plugin_drafts[i].revision
-                    session: p.browse_session
-                    start_directory: browse_start_directory(p.plugin_drafts[i].text.clone(), fallback)
-                })
-            }
+            p.plugin_browse = .Some(PluginBrowseRequest {
+                plugin: plugin.clone()
+                key: key.clone()
+                revision: p.plugin_drafts[i].revision
+                session: p.browse_session
+                start_directory: browse_start_directory(p.plugin_drafts[i].text.clone(), fallback)
+            })
         }
+        .List if plugin_is_ssh_keys(plugin, key) => {
+            let current: str = ""
+            if row is .Some(id) {
+                let .Some(at) = list_row_index(p.plugin_drafts[i].rows.view_of(), id) else { return .None }
+                current = p.plugin_drafts[i].rows[at].text.clone()
+            } else if p.plugin_drafts[i].rows.len() >= plugin_ssh_keys_max() {
+                return .None
+            }
+            let fallback: str = match schema_default(plugin, key) {
+                .List(items) if !items.is_empty() => items[0u64].clone()
+                _ => ""
+            }
+            p.browse_session += 1u64
+            p.plugin_browse = .Some(PluginBrowseRequest {
+                plugin: plugin.clone()
+                key: key.clone()
+                row: row
+                revision: p.plugin_drafts[i].revision
+                session: p.browse_session
+                start_directory: browse_start_directory(current, fallback)
+            })
+        }
+        _ => {}
     }
     .None
 }
@@ -256,6 +301,11 @@ pub fn Preferences.take_plugin_browse(mut p: Preferences) -> Option<PluginBrowse
 // Stale/off-page/replayed answers change nothing; a valid answer consumes
 // the session, and Chosen saves at once via plugin_field_text + ticket.
 pub fn Preferences.complete_plugin_browse(mut p: Preferences, request: PluginBrowseRequest, move result: PluginBrowseResult) -> Option<EditIntent> {
+    let home = p.ssh_home.clone()
+    complete_browse_at_home(mut p, request, move result, home)
+}
+
+priv fn complete_browse_at_home(mut p: Preferences, request: PluginBrowseRequest, move result: PluginBrowseResult, home: Option<str>) -> Option<EditIntent> {
     let on_page: bool = match p.page {
         .Plugin(id) => id == request.plugin
         _ => false
@@ -268,7 +318,8 @@ pub fn Preferences.complete_plugin_browse(mut p: Preferences, request: PluginBro
         .File => true
         _ => false
     }
-    if !is_file || p.plugin_drafts[i].revision != request.revision {
+    let list_browse = plugin_is_ssh_keys(request.plugin, request.key)
+    if (!is_file && !list_browse) || p.plugin_drafts[i].revision != request.revision {
         return .None
     }
     p.browse_session += 1u64
@@ -287,6 +338,9 @@ pub fn Preferences.complete_plugin_browse(mut p: Preferences, request: PluginBro
             if path.is_empty() {
                 p.error = .Some(FieldError { key: "${request.plugin}.${request.key}", message: "Chosen path is not valid text. Type the path instead." })
                 return .None
+            }
+            if plugin_complete_browse_chosen(mut p, request, path, home) is .Some(intent) {
+                return intent
             }
             let _ = plugin_field_text(mut p, request.plugin, request.key, path)
             plugin_field_ticket(p, request.plugin, request.key)
@@ -392,6 +446,10 @@ priv fn plugin_list_add(mut p: Preferences, plugin: str, key: str) -> Option<Edi
     let added: Option<u64> = .None
     for d in mut p.plugin_drafts {
         if d.plugin == plugin && d.key == key && draft_is_list(d) {
+            if plugin_is_ssh_keys(plugin, key) {
+                if d.rows.len() >= plugin_ssh_keys_max() { return .None }
+                d.revision += 1u64
+            }
             let id: u64 = d.next_row
             d.rows.push(ListRow { id: id, text: "" })
             d.next_row += 1u64
@@ -409,6 +467,9 @@ priv fn plugin_list_remove(mut p: Preferences, plugin: str, key: str, row: u64) 
     let removed: bool = false
     for d in mut p.plugin_drafts {
         if d.plugin == plugin && d.key == key && draft_is_list(d) {
+            if plugin_is_ssh_keys(plugin, key) && d.rows.len() <= 1u64 {
+                return .None
+            }
             let at: Option<u64> = .None
             for j in 0..d.rows.len() {
                 if d.rows[j].id == row {
