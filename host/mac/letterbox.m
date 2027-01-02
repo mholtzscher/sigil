@@ -932,24 +932,163 @@ typedef enum {
 static SigilLetterboxFrameController *g_lb_frame = nil;
 
 // ---------------------------------------------------------------------------
-// Abstract capture sink + Mirror Window sink (ready for future VD sink)
+// Abstract capture sink, shared IOSurface->CALayer slot, Mirror Window sink,
+// and Virtual Display sink (private CoreGraphics CGVirtualDisplay API).
 // ---------------------------------------------------------------------------
 
 @protocol SigilLetterboxSink <NSObject>
 - (void)deliverPixelBuffer:(CVPixelBufferRef)pixelBuffer;
-- (void)reshapeForRegionWidth:(double)w height:(double)h;
+- (void)reshapeForRegionWidth:(double)w height:(double)h scale:(double)scale;
 - (void)close;
+@end
+
+/// Thread-safe latest-frame presentation slot shared by Mirror and Virtual Display.
+@interface SigilLetterboxLayerSlot : NSObject {
+    os_unfair_lock _lock;
+    CALayer *_layer;
+    CVPixelBufferRef _pendingBuffer;
+    BOOL _scheduled;
+    CVPixelBufferRef _shownBuffer;
+    IOSurfaceRef _shownSurface;
+}
+- (void)attachLayer:(CALayer *)layer;
+- (void)detach;
+- (void)pushPixelBuffer:(CVPixelBufferRef)pixelBuffer;
+@end
+
+@implementation SigilLetterboxLayerSlot
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    os_unfair_lock_lock(&_lock);
+    if (_pendingBuffer) {
+        CVPixelBufferRelease(_pendingBuffer);
+        _pendingBuffer = NULL;
+    }
+    os_unfair_lock_unlock(&_lock);
+    if (_shownBuffer) {
+        CVPixelBufferRelease(_shownBuffer);
+        _shownBuffer = NULL;
+    }
+    if (_shownSurface) {
+        CFRelease(_shownSurface);
+        _shownSurface = NULL;
+    }
+}
+
+- (void)attachLayer:(CALayer *)layer {
+    _layer = layer;
+    // Present any buffered frame immediately once the layer is ready.
+    if (_layer) {
+        [self presentLatestOnMain];
+    }
+}
+
+- (void)detach {
+    _layer = nil;
+    os_unfair_lock_lock(&_lock);
+    if (_pendingBuffer) {
+        CVPixelBufferRelease(_pendingBuffer);
+        _pendingBuffer = NULL;
+    }
+    _scheduled = NO;
+    os_unfair_lock_unlock(&_lock);
+    if (_shownBuffer) {
+        CVPixelBufferRelease(_shownBuffer);
+        _shownBuffer = NULL;
+    }
+    if (_shownSurface) {
+        CFRelease(_shownSurface);
+        _shownSurface = NULL;
+    }
+}
+
+- (void)pushPixelBuffer:(CVPixelBufferRef)pixelBuffer {
+    if (!pixelBuffer) return;
+    CVPixelBufferRetain(pixelBuffer);
+    BOOL shouldWake = NO;
+    os_unfair_lock_lock(&_lock);
+    if (_pendingBuffer) {
+        CVPixelBufferRelease(_pendingBuffer);
+    }
+    _pendingBuffer = pixelBuffer;
+    if (!_scheduled) {
+        _scheduled = YES;
+        shouldWake = YES;
+    }
+    os_unfair_lock_unlock(&_lock);
+    if (shouldWake) {
+        __weak SigilLetterboxLayerSlot *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf presentLatestOnMain];
+        });
+    }
+}
+
+- (void)presentLatestOnMain {
+    CVPixelBufferRef pixels = NULL;
+    os_unfair_lock_lock(&_lock);
+    pixels = _pendingBuffer;
+    _pendingBuffer = NULL;
+    _scheduled = NO;
+    os_unfair_lock_unlock(&_lock);
+    if (!pixels) return;
+    if (!_layer) {
+        // Hold onto the newest frame until the virtual display window attaches its layer.
+        os_unfair_lock_lock(&_lock);
+        if (!_pendingBuffer) {
+            _pendingBuffer = pixels;
+            pixels = NULL;
+        }
+        os_unfair_lock_unlock(&_lock);
+        if (pixels) CVPixelBufferRelease(pixels);
+        return;
+    }
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixels);
+    if (!surface) {
+        CVPixelBufferRelease(pixels);
+        return;
+    }
+    CFRetain(surface);
+    BOOL same = (_shownSurface == surface);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (same) {
+        SEL changedSel = NSSelectorFromString(@"setContentsChanged");
+        if ([_layer respondsToSelector:changedSel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+            [_layer performSelector:changedSel];
+#pragma clang diagnostic pop
+        } else {
+            _layer.contents = nil;
+            _layer.contents = (__bridge id)surface;
+        }
+    } else {
+        _layer.contents = (__bridge id)surface;
+    }
+    [CATransaction commit];
+
+    if (_shownBuffer) CVPixelBufferRelease(_shownBuffer);
+    if (_shownSurface) CFRelease(_shownSurface);
+    _shownBuffer = pixels;
+    _shownSurface = surface;
+}
+
 @end
 
 @interface SigilLetterboxMirrorSink : NSObject <SigilLetterboxSink, NSWindowDelegate> {
     uint64_t _session;
     NSWindow *_window;
     CALayer *_layer;
-    os_unfair_lock _slotLock;
-    CVPixelBufferRef _pendingBuffer;
-    BOOL _scheduled;
-    CVPixelBufferRef _shownBuffer;
-    IOSurfaceRef _shownSurface;
+    SigilLetterboxLayerSlot *_slot;
     double _shapeW;
     double _shapeH;
     BOOL _closingProgrammatically;
@@ -974,7 +1113,7 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
     self = [super init];
     if (!self) return nil;
     _session = session;
-    _slotLock = OS_UNFAIR_LOCK_INIT;
+    _slot = [[SigilLetterboxLayerSlot alloc] init];
     _shapeW = fmax(2.0, rw);
     _shapeH = fmax(2.0, rh);
 
@@ -1017,92 +1156,17 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
 
     _window = win;
     _layer = layer;
+    [_slot attachLayer:layer];
     [win orderFrontRegardless];
     return self;
 }
 
-- (void)dealloc {
-    os_unfair_lock_lock(&_slotLock);
-    if (_pendingBuffer) {
-        CVPixelBufferRelease(_pendingBuffer);
-        _pendingBuffer = NULL;
-    }
-    os_unfair_lock_unlock(&_slotLock);
-    if (_shownBuffer) {
-        CVPixelBufferRelease(_shownBuffer);
-        _shownBuffer = NULL;
-    }
-    if (_shownSurface) {
-        CFRelease(_shownSurface);
-        _shownSurface = NULL;
-    }
-}
-
 - (void)deliverPixelBuffer:(CVPixelBufferRef)pixelBuffer {
-    if (!pixelBuffer) return;
-    CVPixelBufferRetain(pixelBuffer);
-    BOOL shouldWake = NO;
-    os_unfair_lock_lock(&_slotLock);
-    if (_pendingBuffer) {
-        CVPixelBufferRelease(_pendingBuffer);
-    }
-    _pendingBuffer = pixelBuffer;
-    if (!_scheduled) {
-        _scheduled = YES;
-        shouldWake = YES;
-    }
-    os_unfair_lock_unlock(&_slotLock);
-    if (shouldWake) {
-        __weak SigilLetterboxMirrorSink *weakSelf = self;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf presentLatestOnMain];
-        });
-    }
+    [_slot pushPixelBuffer:pixelBuffer];
 }
 
-- (void)presentLatestOnMain {
-    CVPixelBufferRef pixels = NULL;
-    os_unfair_lock_lock(&_slotLock);
-    pixels = _pendingBuffer;
-    _pendingBuffer = NULL;
-    _scheduled = NO;
-    os_unfair_lock_unlock(&_slotLock);
-    if (!pixels || !_layer) {
-        if (pixels) CVPixelBufferRelease(pixels);
-        return;
-    }
-    IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixels);
-    if (!surface) {
-        CVPixelBufferRelease(pixels);
-        return;
-    }
-    CFRetain(surface);
-    BOOL same = (_shownSurface == surface);
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    if (same) {
-        SEL changedSel = NSSelectorFromString(@"setContentsChanged");
-        if ([_layer respondsToSelector:changedSel]) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-            [_layer performSelector:changedSel];
-#pragma clang diagnostic pop
-        } else {
-            _layer.contents = nil;
-            _layer.contents = (__bridge id)surface;
-        }
-    } else {
-        _layer.contents = (__bridge id)surface;
-    }
-    [CATransaction commit];
-
-    if (_shownBuffer) CVPixelBufferRelease(_shownBuffer);
-    if (_shownSurface) CFRelease(_shownSurface);
-    _shownBuffer = pixels;
-    _shownSurface = surface;
-}
-
-- (void)reshapeForRegionWidth:(double)w height:(double)h {
+- (void)reshapeForRegionWidth:(double)w height:(double)h scale:(double)scale {
+    (void)scale;
     if (!_window || w <= 0.0 || h <= 0.0) return;
     if (fabs(w - _shapeW) < 0.5 && fabs(h - _shapeH) < 0.5) return;
     _shapeW = w;
@@ -1128,6 +1192,7 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
 
 - (void)close {
     _closingProgrammatically = YES;
+    [_slot detach];
     if (_window) {
         _window.delegate = nil;
         [_window orderOut:nil];
@@ -1135,20 +1200,6 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
         _window = nil;
     }
     _layer = nil;
-    os_unfair_lock_lock(&_slotLock);
-    if (_pendingBuffer) {
-        CVPixelBufferRelease(_pendingBuffer);
-        _pendingBuffer = NULL;
-    }
-    os_unfair_lock_unlock(&_slotLock);
-    if (_shownBuffer) {
-        CVPixelBufferRelease(_shownBuffer);
-        _shownBuffer = NULL;
-    }
-    if (_shownSurface) {
-        CFRelease(_shownSurface);
-        _shownSurface = NULL;
-    }
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
@@ -1162,6 +1213,421 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
     NSWindow *win = notification.object;
     if ([win isKindOfClass:[NSWindow class]] && _layer) {
         _layer.contentsScale = win.backingScaleFactor > 0.0 ? win.backingScaleFactor : 1.0;
+    }
+}
+
+@end
+
+// ---------------------------------------------------------------------------
+// Private CoreGraphics CGVirtualDisplay declarations (runtime-checked)
+// ---------------------------------------------------------------------------
+
+@interface CGVirtualDisplayMode : NSObject
+- (instancetype)initWithWidth:(NSUInteger)width height:(NSUInteger)height refreshRate:(CGFloat)refreshRate;
+@end
+
+@interface CGVirtualDisplaySettings : NSObject
+@property(nonatomic, assign) unsigned int hiDPI;
+@property(nonatomic, strong) NSArray<CGVirtualDisplayMode *> *modes;
+@end
+
+@interface CGVirtualDisplayDescriptor : NSObject
+@property(nonatomic, strong) dispatch_queue_t dispatchQueue;
+@property(nonatomic, copy) NSString *name;
+@property(nonatomic, assign) unsigned int maxPixelsWide;
+@property(nonatomic, assign) unsigned int maxPixelsHigh;
+@property(nonatomic, assign) CGSize sizeInMillimeters;
+@property(nonatomic, assign) unsigned int vendorID;
+@property(nonatomic, assign) unsigned int productID;
+@property(nonatomic, assign) unsigned int serialNum;
+@end
+
+@interface CGVirtualDisplay : NSObject
+@property(nonatomic, readonly) CGDirectDisplayID displayID;
+- (instancetype)initWithDescriptor:(CGVirtualDisplayDescriptor *)descriptor;
+- (BOOL)applySettings:(CGVirtualDisplaySettings *)settings;
+@end
+
+// ---------------------------------------------------------------------------
+// Virtual Display sink (HiDPI CGVirtualDisplay + fullscreen CALayer window)
+// ---------------------------------------------------------------------------
+
+static const uint32_t kLbDeskpadModes[15][2] = {
+    {5120, 1440},
+    {5120, 2160}, {3840, 1600}, {3440, 1440},
+    {3840, 2160}, {2560, 1440}, {1920, 1080}, {1600, 900}, {1366, 768}, {1280, 720},
+    {2560, 1600}, {1920, 1200}, {1680, 1050}, {1440, 900}, {1280, 800},
+};
+
+static uint32_t lb_even_px(double pts, double scale) {
+    uint32_t px = (uint32_t)fmax(2.0, round(pts * (scale > 0.0 ? scale : 1.0)));
+    px &= ~1u;
+    return px < 2u ? 2u : px;
+}
+
+static BOOL lb_cg_configure(CGError (^block)(CGDisplayConfigRef cfg)) {
+    CGDisplayConfigRef cfg = NULL;
+    if (CGBeginDisplayConfiguration(&cfg) != kCGErrorSuccess || !cfg) return NO;
+    if (block(cfg) != kCGErrorSuccess) {
+        CGCancelDisplayConfiguration(cfg);
+        return NO;
+    }
+    return CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession) == kCGErrorSuccess;
+}
+
+@interface SigilLetterboxVirtualDisplaySink : NSObject <SigilLetterboxSink> {
+    uint64_t _session;
+    uint32_t _sourceDisplayId;
+    double _sourceOriginX;
+    double _sourceOriginY;
+    double _sourceWidthPts;
+    double _sourceHeightPts;
+    uint32_t _targetPxW;
+    uint32_t _targetPxH;
+    uint32_t _maxPxW;
+    uint32_t _maxPxH;
+    BOOL _copyDeskPad;
+    CGVirtualDisplay *_display;
+    CGDirectDisplayID _vdId;
+    NSWindow *_window;
+    CALayer *_layer;
+    SigilLetterboxLayerSlot *_slot;
+    dispatch_source_t _pollTimer;
+    uint32_t _tries;
+    uint32_t _modeWaits;
+    BOOL _modeDone;
+    uint32_t _unmirrorAttempts;
+    BOOL _unmirrorDone;
+    BOOL _moved;
+    BOOL _closed;
+}
+- (instancetype)initWithSession:(uint64_t)session
+                sourceDisplayId:(uint32_t)sourceDisplayId
+                  sourceOriginX:(double)ox
+                  sourceOriginY:(double)oy
+                 sourceWidthPts:(double)sw
+                sourceHeightPts:(double)sh
+                    regionWidth:(double)rw
+                   regionHeight:(double)rh
+                          scale:(double)scale
+                    copyDeskPad:(BOOL)copyDeskPad
+                          error:(NSString * _Nullable * _Nullable)outError;
+@end
+
+@implementation SigilLetterboxVirtualDisplaySink
+
+static uint32_t g_lb_vd_serial = 1u;
+
+- (NSArray<CGVirtualDisplayMode *> *)buildModesWithMaxW:(uint32_t *)outMaxW maxH:(uint32_t *)outMaxH {
+    Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
+    if (!modeCls) return nil;
+    NSMutableArray<CGVirtualDisplayMode *> *modes = [NSMutableArray arrayWithCapacity:16];
+    uint32_t maxW = 0, maxH = 0;
+    uint32_t ptW = _targetPxW / 2u;
+    uint32_t ptH = _targetPxH / 2u;
+    if (!_copyDeskPad) {
+        CGVirtualDisplayMode *m = [[modeCls alloc] initWithWidth:ptW height:ptH refreshRate:60.0];
+        if (m) [modes addObject:m];
+        if (ptW > maxW) maxW = ptW;
+        if (ptH > maxH) maxH = ptH;
+    }
+    for (int i = 0; i < 15; i++) {
+        uint32_t w = kLbDeskpadModes[i][0];
+        uint32_t h = kLbDeskpadModes[i][1];
+        if (!_copyDeskPad && w == ptW && h == ptH) continue;
+        CGVirtualDisplayMode *m = [[modeCls alloc] initWithWidth:w height:h refreshRate:60.0];
+        if (m) [modes addObject:m];
+        if (w > maxW) maxW = w;
+        if (h > maxH) maxH = h;
+    }
+    if (outMaxW) *outMaxW = maxW * 2u;
+    if (outMaxH) *outMaxH = maxH * 2u;
+    return modes;
+}
+
+- (BOOL)applyProfileSettings {
+    Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
+    if (!settingsCls || !_display) return NO;
+    NSArray<CGVirtualDisplayMode *> *modes = [self buildModesWithMaxW:NULL maxH:NULL];
+    if (!modes || modes.count == 0) return NO;
+    CGVirtualDisplaySettings *settings = [[settingsCls alloc] init];
+    settings.hiDPI = 1u;
+    settings.modes = modes;
+    return [_display applySettings:settings];
+}
+
+- (instancetype)initWithSession:(uint64_t)session
+                sourceDisplayId:(uint32_t)sourceDisplayId
+                  sourceOriginX:(double)ox
+                  sourceOriginY:(double)oy
+                 sourceWidthPts:(double)sw
+                sourceHeightPts:(double)sh
+                    regionWidth:(double)rw
+                   regionHeight:(double)rh
+                          scale:(double)scale
+                    copyDeskPad:(BOOL)copyDeskPad
+                          error:(NSString * _Nullable * _Nullable)outError {
+    self = [super init];
+    if (!self) return nil;
+    _session = session;
+    _sourceDisplayId = sourceDisplayId;
+    _sourceOriginX = ox;
+    _sourceOriginY = oy;
+    _sourceWidthPts = sw;
+    _sourceHeightPts = sh;
+    _targetPxW = lb_even_px(rw, scale);
+    _targetPxH = lb_even_px(rh, scale);
+    _copyDeskPad = copyDeskPad;
+    _slot = [[SigilLetterboxLayerSlot alloc] init];
+
+    Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
+    Class dispCls = NSClassFromString(@"CGVirtualDisplay");
+    if (!descCls || !dispCls) {
+        if (outError) *outError = @"This macOS version does not expose CGVirtualDisplay";
+        return nil;
+    }
+    uint32_t maxW = 0, maxH = 0;
+    NSArray<CGVirtualDisplayMode *> *modes = [self buildModesWithMaxW:&maxW maxH:&maxH];
+    if (!modes || modes.count == 0) {
+        if (outError) *outError = @"Could not build virtual display modes";
+        return nil;
+    }
+    _maxPxW = maxW;
+    _maxPxH = maxH;
+
+    CGVirtualDisplayDescriptor *desc = [[descCls alloc] init];
+    desc.dispatchQueue = dispatch_get_main_queue();
+    desc.name = @"Letterbox";
+    desc.maxPixelsWide = _maxPxW;
+    desc.maxPixelsHigh = _maxPxH;
+    desc.sizeInMillimeters = CGSizeMake(1600.0, 1000.0);
+    desc.vendorID = SIGIL_LB_VIRTUAL_VENDOR_ID;
+    desc.productID = 0x0001u;
+    desc.serialNum = g_lb_vd_serial++;
+
+    CGVirtualDisplay *vd = [[dispCls alloc] initWithDescriptor:desc];
+    if (!vd) {
+        if (outError) *outError = @"macOS refused to create a virtual display";
+        return nil;
+    }
+    _display = vd;
+    _vdId = vd.displayID;
+    if (![self applyProfileSettings]) {
+        _display = nil;
+        if (outError) *outError = @"macOS rejected the virtual display settings";
+        return nil;
+    }
+    [self startPolling];
+    return self;
+}
+
+- (void)startPolling {
+    [self cancelPolling];
+    __weak SigilLetterboxVirtualDisplaySink *weakSelf = self;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)),
+                              (uint64_t)(100 * NSEC_PER_MSEC), (uint64_t)(20 * NSEC_PER_MSEC));
+    dispatch_source_set_event_handler(timer, ^{
+        [weakSelf pollTick];
+    });
+    _pollTimer = timer;
+    dispatch_resume(timer);
+}
+
+- (void)cancelPolling {
+    if (_pollTimer) {
+        dispatch_source_cancel(_pollTimer);
+        _pollTimer = nil;
+    }
+}
+
+- (NSScreen *)virtualScreen {
+    for (NSScreen *s in [NSScreen screens]) {
+        NSNumber *num = s.deviceDescription[@"NSScreenNumber"];
+        if (num && num.unsignedIntValue == _vdId) {
+            return s;
+        }
+    }
+    return nil;
+}
+
+- (BOOL)trySelectRetinaMode {
+    if (_modeDone) return YES;
+    if (_copyDeskPad) {
+        _modeDone = YES;
+        return YES;
+    }
+    NSDictionary *opts = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(_vdId, (__bridge CFDictionaryRef)opts);
+    CGDisplayModeRef match = NULL;
+    uint32_t wantPtW = _targetPxW / 2u;
+    uint32_t wantPtH = _targetPxH / 2u;
+    if (modes) {
+        CFIndex n = CFArrayGetCount(modes);
+        for (CFIndex i = 0; i < n; i++) {
+            CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+            if ((uint32_t)CGDisplayModeGetWidth(m) == wantPtW &&
+                (uint32_t)CGDisplayModeGetHeight(m) == wantPtH &&
+                (uint32_t)CGDisplayModeGetPixelWidth(m) == _targetPxW &&
+                (uint32_t)CGDisplayModeGetPixelHeight(m) == _targetPxH) {
+                match = m;
+                break;
+            }
+        }
+    }
+    if (!match && _modeWaits < 10u) {
+        _modeWaits += 1u;
+        if (modes) CFRelease(modes);
+        return NO;
+    }
+    _modeDone = YES;
+    BOOL switched = NO;
+    if (match) {
+        CGDisplayModeRef cur = CGDisplayCopyDisplayMode(_vdId);
+        BOOL already = cur &&
+            (uint32_t)CGDisplayModeGetWidth(cur) == wantPtW &&
+            (uint32_t)CGDisplayModeGetHeight(cur) == wantPtH &&
+            (uint32_t)CGDisplayModeGetPixelWidth(cur) == _targetPxW &&
+            (uint32_t)CGDisplayModeGetPixelHeight(cur) == _targetPxH;
+        if (cur) CGDisplayModeRelease(cur);
+        if (!already) {
+            switched = lb_cg_configure(^CGError(CGDisplayConfigRef cfg) {
+                return CGConfigureDisplayWithDisplayMode(cfg, self->_vdId, match, NULL);
+            });
+        }
+    }
+    if (modes) CFRelease(modes);
+    // Wait one tick after switching modes so NSScreen reports the updated frame.
+    return !switched;
+}
+
+- (void)moveToCornerOnce {
+    if (_moved) return;
+    _moved = YES;
+    int32_t tx = (int32_t)llround(_sourceOriginX + _sourceWidthPts);
+    int32_t ty = (int32_t)llround(_sourceOriginY + _sourceHeightPts);
+    CGRect cur = CGDisplayBounds(_vdId);
+    if ((int32_t)llround(cur.origin.x) == tx && (int32_t)llround(cur.origin.y) == ty) {
+        return;
+    }
+    (void)lb_cg_configure(^CGError(CGDisplayConfigRef cfg) {
+        return CGConfigureDisplayOrigin(cfg, self->_vdId, tx, ty);
+    });
+}
+
+- (void)ensureFullscreenWindowOnScreen:(NSScreen *)screen {
+    NSRect frame = screen.frame;
+    if (_window) {
+        [_window setFrame:frame display:YES];
+        if (_layer) {
+            _layer.contentsScale = screen.backingScaleFactor > 0.0 ? screen.backingScaleFactor : 2.0;
+        }
+        [_window orderFrontRegardless];
+        return;
+    }
+    SigilLetterboxFrameWindow *win = [[SigilLetterboxFrameWindow alloc]
+        initWithContentRect:frame
+                  styleMask:NSWindowStyleMaskBorderless
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    win.title = @"Letterbox";
+    win.opaque = YES;
+    win.backgroundColor = [NSColor blackColor];
+    win.hasShadow = NO;
+    win.level = NSStatusWindowLevel + 1;
+    win.sharingType = NSWindowSharingReadOnly;
+    win.ignoresMouseEvents = YES;
+    win.releasedWhenClosed = NO;
+    win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                             NSWindowCollectionBehaviorFullScreenAuxiliary |
+                             NSWindowCollectionBehaviorStationary;
+
+    NSView *content = win.contentView;
+    content.wantsLayer = YES;
+    CALayer *layer = content.layer;
+    if (!layer) {
+        layer = [CALayer layer];
+        content.layer = layer;
+    }
+    layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+    layer.contentsGravity = kCAGravityResizeAspect;
+    layer.contentsScale = screen.backingScaleFactor > 0.0 ? screen.backingScaleFactor : 2.0;
+
+    _window = win;
+    _layer = layer;
+    [_slot attachLayer:layer];
+    [win orderFrontRegardless];
+}
+
+- (void)pollTick {
+    if (_closed || !_display) {
+        [self cancelPolling];
+        return;
+    }
+    _tries += 1u;
+    if (CGDisplayIsInMirrorSet(_vdId) && !_unmirrorDone && _unmirrorAttempts < 3u) {
+        _unmirrorAttempts += 1u;
+        if (lb_cg_configure(^CGError(CGDisplayConfigRef cfg) {
+            return CGConfigureDisplayMirrorOfDisplay(cfg, self->_vdId, kCGNullDirectDisplay);
+        })) {
+            _unmirrorDone = YES;
+        }
+    }
+    NSScreen *screen = [self virtualScreen];
+    if (screen && [self trySelectRetinaMode]) {
+        [self ensureFullscreenWindowOnScreen:screen];
+        [self moveToCornerOnce];
+        [self cancelPolling];
+        return;
+    }
+    if (_tries >= 100u) {
+        [self cancelPolling];
+        uint64_t sid = _session;
+        lb_enqueue_dict(@{
+            @"kind": @"sink_failed",
+            @"session": @(sid),
+            @"error": @"The virtual display did not appear",
+        }, false);
+    }
+}
+
+- (void)deliverPixelBuffer:(CVPixelBufferRef)pixelBuffer {
+    [_slot pushPixelBuffer:pixelBuffer];
+}
+
+- (void)reshapeForRegionWidth:(double)w height:(double)h scale:(double)scale {
+    if (_closed || _copyDeskPad) return;
+    uint32_t nw = lb_even_px(w, scale);
+    uint32_t nh = lb_even_px(h, scale);
+    if (nw == _targetPxW && nh == _targetPxH) return;
+    _targetPxW = nw;
+    _targetPxH = nh;
+    if (nw <= _maxPxW && nh <= _maxPxH && [self applyProfileSettings]) {
+        _modeDone = NO;
+        _modeWaits = 0u;
+        _tries = 0u;
+        [self startPolling];
+    }
+}
+
+- (void)close {
+    if (_closed) return;
+    _closed = YES;
+    [self cancelPolling];
+    [_slot detach];
+    if (_window) {
+        [_window orderOut:nil];
+        [_window close];
+        _window = nil;
+    }
+    _layer = nil;
+    CGVirtualDisplay *retiring = _display;
+    _display = nil;
+    if (retiring) {
+        // Let WindowServer finish closing the window before removing the virtual display.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            (void)retiring;
+        });
     }
 }
 
@@ -1185,6 +1651,7 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
     uint64_t _activeSession;
     SCStream *_activeStream;
     id<SigilLetterboxSink> _sink;
+    CVPixelBufferRef _lastBuffer;
     int _startPhase; // 0 starting, 1 started, 2 failed
     NSString *_heldError;
 }
@@ -1194,6 +1661,7 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
               region:(CGRect)region
                scale:(double)scale
                 sink:(id<SigilLetterboxSink>)sink;
+- (void)replaceSink:(id<SigilLetterboxSink>)sink;
 - (void)updateSession:(uint64_t)session
             displayId:(uint32_t)displayId
                region:(CGRect)region
@@ -1272,6 +1740,10 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
     _heldError = nil;
     id<SigilLetterboxSink> oldSink = _sink;
     _sink = sink;
+    if (_lastBuffer) {
+        CVPixelBufferRelease(_lastBuffer);
+        _lastBuffer = NULL;
+    }
     os_unfair_lock_unlock(&_routeLock);
     if (oldSink && oldSink != sink) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1415,6 +1887,31 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
     }, false);
 }
 
+- (void)replaceSink:(id<SigilLetterboxSink>)sink {
+    CVPixelBufferRef replay = NULL;
+    os_unfair_lock_lock(&_routeLock);
+    id<SigilLetterboxSink> oldSink = _sink;
+    _sink = sink;
+    if (_lastBuffer) {
+        replay = _lastBuffer;
+        CVPixelBufferRetain(replay);
+    }
+    os_unfair_lock_unlock(&_routeLock);
+    if (oldSink && oldSink != sink) {
+        if ([NSThread isMainThread]) {
+            [oldSink close];
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [oldSink close];
+            });
+        }
+    }
+    if (replay) {
+        [sink deliverPixelBuffer:replay];
+        CVPixelBufferRelease(replay);
+    }
+}
+
 - (void)updateSession:(uint64_t)session
             displayId:(uint32_t)displayId
                region:(CGRect)region
@@ -1424,7 +1921,7 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
     os_unfair_lock_unlock(&_routeLock);
     if (sink) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [sink reshapeForRegionWidth:region.size.width height:region.size.height];
+            [sink reshapeForRegionWidth:region.size.width height:region.size.height scale:scale];
         });
     }
     dispatch_async(_controlQueue, ^{
@@ -1466,6 +1963,10 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
     _activeStream = nil;
     id<SigilLetterboxSink> oldSink = _sink;
     _sink = nil;
+    if (_lastBuffer) {
+        CVPixelBufferRelease(_lastBuffer);
+        _lastBuffer = NULL;
+    }
     _startPhase = 2;
     _heldError = nil;
     os_unfair_lock_unlock(&_routeLock);
@@ -1501,11 +2002,18 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
     }
     CVImageBufferRef img = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!img) return;
+    CVPixelBufferRef pb = (CVPixelBufferRef)img;
     os_unfair_lock_lock(&_routeLock);
-    id<SigilLetterboxSink> sink = (stream == _activeStream) ? _sink : nil;
+    id<SigilLetterboxSink> sink = nil;
+    if (stream == _activeStream) {
+        if (_lastBuffer) CVPixelBufferRelease(_lastBuffer);
+        _lastBuffer = pb;
+        CVPixelBufferRetain(_lastBuffer);
+        sink = _sink;
+    }
     os_unfair_lock_unlock(&_routeLock);
     if (sink) {
-        [sink deliverPixelBuffer:(CVPixelBufferRef)img];
+        [sink deliverPixelBuffer:pb];
     }
 }
 
@@ -1678,28 +2186,70 @@ bool sigil_letterbox_frame_hide(void) {
     }
 }
 
+static id<SigilLetterboxSink> lb_make_sink(uint64_t session, uint32_t display_id,
+                                           double origin_x, double origin_y,
+                                           double disp_w, double disp_h, double scale,
+                                           double w, double h, uint32_t mode, bool copy_deskpad) {
+    if (mode == 0u) {
+        return [[SigilLetterboxMirrorSink alloc] initWithSession:session
+                                                       displayId:display_id
+                                                     regionWidth:w
+                                                    regionHeight:h];
+    }
+    if (mode == 1u) {
+        NSString *err = nil;
+        SigilLetterboxVirtualDisplaySink *vd = [[SigilLetterboxVirtualDisplaySink alloc]
+            initWithSession:session
+            sourceDisplayId:display_id
+              sourceOriginX:origin_x
+              sourceOriginY:origin_y
+             sourceWidthPts:disp_w
+            sourceHeightPts:disp_h
+                regionWidth:w
+               regionHeight:h
+                      scale:scale
+                copyDeskPad:(copy_deskpad ? YES : NO)
+                      error:&err];
+        if (!vd && err) {
+            lb_enqueue_dict(@{@"kind": @"sink_failed", @"session": @(session), @"error": err}, false);
+        }
+        return vd;
+    }
+    return nil;
+}
+
 bool sigil_letterbox_share_start(uint64_t session, uint32_t display_id,
                                  double origin_x, double origin_y,
                                  double disp_w, double disp_h, double scale,
-                                 double x, double y, double w, double h, uint32_t mode) {
-    (void)origin_x;
-    (void)origin_y;
-    (void)disp_w;
-    (void)disp_h;
+                                 double x, double y, double w, double h,
+                                 uint32_t mode, bool copy_deskpad) {
     if (![NSThread isMainThread] || session == 0u || w <= 0.0 || h <= 0.0) return false;
-    if (mode != 0u) return false; // v1 supports Mirror window (0); Virtual Display plugs in here later.
     @autoreleasepool {
-        SigilLetterboxMirrorSink *sink = [[SigilLetterboxMirrorSink alloc]
-            initWithSession:session
-                  displayId:display_id
-                regionWidth:w
-               regionHeight:h];
+        id<SigilLetterboxSink> sink = lb_make_sink(session, display_id, origin_x, origin_y,
+                                                   disp_w, disp_h, scale, w, h, mode, copy_deskpad);
         if (!sink) return false;
         [[SigilLetterboxCapture shared] startSession:session
                                            displayId:display_id
                                               region:CGRectMake(x, y, w, h)
                                                scale:scale
                                                 sink:sink];
+        return true;
+    }
+}
+
+bool sigil_letterbox_share_switch_output(uint64_t session, uint32_t display_id,
+                                         double origin_x, double origin_y,
+                                         double disp_w, double disp_h, double scale,
+                                         double x, double y, double w, double h,
+                                         uint32_t mode, bool copy_deskpad) {
+    (void)x;
+    (void)y;
+    if (![NSThread isMainThread] || session == 0u || w <= 0.0 || h <= 0.0) return false;
+    @autoreleasepool {
+        id<SigilLetterboxSink> sink = lb_make_sink(session, display_id, origin_x, origin_y,
+                                                   disp_w, disp_h, scale, w, h, mode, copy_deskpad);
+        if (!sink) return false;
+        [[SigilLetterboxCapture shared] replaceSink:sink];
         return true;
     }
 }
