@@ -182,10 +182,13 @@ static NSMenuItem *sigil_tagged_menu_item(NSString *title, uint32_t tag_id, id t
 }
 
 bool sigil_desktop_set_letterbox_menu(bool enabled, bool sharing, bool frame_visible,
+                                      uint32_t output_mode, bool copy_deskpad,
                                       uint32_t id_sharing, uint32_t id_frame,
                                       uint32_t id_p1080, uint32_t id_p720,
                                       uint32_t id_pleft, uint32_t id_pmiddle,
-                                      uint32_t id_pcenter_half, uint32_t id_pright) {
+                                      uint32_t id_pcenter_half, uint32_t id_pright,
+                                      uint32_t id_out_mirror, uint32_t id_out_virtual,
+                                      uint32_t id_copy_deskpad) {
     if (![NSThread isMainThread] || !sigil_status_item || !sigil_status_item.menu || !sigil_settings_item || !sigil_desktop_target) {
         return false;
     }
@@ -218,6 +221,20 @@ bool sigil_desktop_set_letterbox_menu(bool enabled, bool sharing, bool frame_vis
         NSMenuItem *sizeRoot = [[NSMenuItem alloc] initWithTitle:@"Frame Size" action:nil keyEquivalent:@""];
         sizeRoot.submenu = sizeMenu;
 
+        NSMenuItem *outMirror = sigil_tagged_menu_item(@"Mirror window", id_out_mirror, sigil_desktop_target);
+        outMirror.state = (output_mode == 0u) ? NSControlStateValueOn : NSControlStateValueOff;
+        NSMenuItem *outVirtual = sigil_tagged_menu_item(@"Virtual display", id_out_virtual, sigil_desktop_target);
+        outVirtual.state = (output_mode == 1u) ? NSControlStateValueOn : NSControlStateValueOff;
+        NSMenuItem *outDeskpad = sigil_tagged_menu_item(@"Copy DeskPad display settings", id_copy_deskpad, sigil_desktop_target);
+        outDeskpad.state = copy_deskpad ? NSControlStateValueOn : NSControlStateValueOff;
+        NSMenu *outputMenu = [[NSMenu alloc] initWithTitle:@"Output"];
+        [outputMenu addItem:outMirror];
+        [outputMenu addItem:outVirtual];
+        [outputMenu addItem:[NSMenuItem separatorItem]];
+        [outputMenu addItem:outDeskpad];
+        NSMenuItem *outputRoot = [[NSMenuItem alloc] initWithTitle:@"Output" action:nil keyEquivalent:@""];
+        outputRoot.submenu = outputMenu;
+
         NSMenuItem *header = [[NSMenuItem alloc] initWithTitle:(sharing ? @"Letterbox (Sharing)" : @"Letterbox") action:nil keyEquivalent:@""];
         header.enabled = NO;
 
@@ -227,6 +244,7 @@ bool sigil_desktop_set_letterbox_menu(bool enabled, bool sharing, bool frame_vis
             sigil_tagged_menu_item(sharing ? @"Stop Sharing" : @"Start Sharing", id_sharing, sigil_desktop_target),
             sigil_tagged_menu_item(frame_visible ? @"Hide Frame" : @"Show Frame", id_frame, sigil_desktop_target),
             sizeRoot,
+            outputRoot,
         ];
         NSInteger insertAt = anchor + 1;
         for (NSMenuItem *entry in items) {

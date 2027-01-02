@@ -1,0 +1,231 @@
+namespace sigil_letterbox
+
+// Pure virtual display profile, Retina mode calculation, unmirror
+// policy, and retry state machine ported from Letterbox's output/vd.rs.
+
+pub const VD_MAX_TRIES: u32 = 100u32
+pub const VD_MAX_MODE_WAITS: u32 = 10u32
+pub const VD_MAX_UNMIRRORS: u32 = 3u32
+pub const VD_SIZE_MM_W: f64 = 1600.0
+pub const VD_SIZE_MM_H: f64 = 1000.0
+pub const VD_REFRESH_HZ: f64 = 60.0
+
+/// DeskPad's 15 modes in exact order (`ScreenViewController.swift`).
+pub fn deskpad_modes() -> Vec<(u32, u32)> {
+    [
+        // 32:9
+        (5120u32, 1440u32)
+        // 21:9
+        (5120u32, 2160u32)
+        (3840u32, 1600u32)
+        (3440u32, 1440u32)
+        // 16:9
+        (3840u32, 2160u32)
+        (2560u32, 1440u32)
+        (1920u32, 1080u32)
+        (1600u32, 900u32)
+        (1366u32, 768u32)
+        (1280u32, 720u32)
+        // 16:10
+        (2560u32, 1600u32)
+        (1920u32, 1200u32)
+        (1680u32, 1050u32)
+        (1440u32, 900u32)
+        (1280u32, 800u32)
+    ]
+}
+
+@derive(Copy, Eq)
+pub struct ModeSize {
+    pub points_w: u32
+    pub points_h: u32
+    pub pixels_w: u32
+    pub pixels_h: u32
+}
+
+/// The 2x HiDPI mode for a region of `(w, h)` output pixels, rounded
+/// down to even pixel dimensions (minimum 2).
+pub fn ModeSize.retina(w: u32, h: u32) -> ModeSize {
+    let (ew, eh) = even_pixels(w, h)
+    ModeSize {
+        points_w: ew / 2u32
+        points_h: eh / 2u32
+        pixels_w: ew
+        pixels_h: eh
+    }
+}
+
+pub fn ModeSize.label(m: ModeSize) -> str {
+    "${m.points_w}x${m.points_h}pt/${m.pixels_w}x${m.pixels_h}px"
+}
+
+@derive(Eq)
+pub struct VdProfile {
+    pub name: str
+    pub max_w: u32
+    pub max_h: u32
+    pub size_mm_w: f64
+    pub size_mm_h: f64
+    pub hi_dpi: u32
+    pub modes: Vec<(u32, u32)>
+}
+
+priv fn hidpi_profile(name: str, move modes: Vec<(u32, u32)>) -> VdProfile {
+    let max_w: u32 = 0u32
+    let max_h: u32 = 0u32
+    for (w, h) in modes.view_of() {
+        if w > max_w { max_w = w }
+        if h > max_h { max_h = h }
+    }
+    VdProfile {
+        name: name.clone()
+        max_w: max_w.saturating_mul(2u32)
+        max_h: max_h.saturating_mul(2u32)
+        size_mm_w: VD_SIZE_MM_W
+        size_mm_h: VD_SIZE_MM_H
+        hi_dpi: 1u32
+        modes: move modes
+    }
+}
+
+/// Standard profile: puts the region's exact 2x Retina mode first,
+/// followed by DeskPad's remaining modes without duplicates.
+pub fn VdProfile.standard(pixel_w: u32, pixel_h: u32) -> VdProfile {
+    let mode: ModeSize = ModeSize.retina(pixel_w, pixel_h)
+    let first: (u32, u32) = (mode.points_w, mode.points_h)
+    let modes: Vec<(u32, u32)> = [first]
+    for m in deskpad_modes() {
+        if m != first {
+            modes.push(m)
+        }
+    }
+    hidpi_profile("standard", move modes)
+}
+
+/// DeskPad copy profile: offers only DeskPad's 15 modes.
+pub fn VdProfile.deskpad() -> VdProfile {
+    hidpi_profile("DeskPad copy", deskpad_modes())
+}
+
+pub fn VdProfile.fits(p: VdProfile, pixel_w: u32, pixel_h: u32) -> bool {
+    pixel_w <= p.max_w && pixel_h <= p.max_h
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModeStep {
+    Done
+    Wait
+    Select
+    GiveUp
+}
+
+@derive(Copy, Eq)
+pub struct ModeChoice {
+    pub done: bool = false
+    pub waits: u32 = 0u32
+}
+
+pub fn ModeChoice.pending(c: ModeChoice) -> bool {
+    !c.done
+}
+
+pub fn ModeChoice.reset(mut c: ModeChoice) {
+    c.done = false
+    c.waits = 0u32
+}
+
+pub fn ModeChoice.step(mut c: ModeChoice, listed: bool) -> ModeStep {
+    if c.done {
+        return .Done
+    }
+    if !listed && c.waits < VD_MAX_MODE_WAITS {
+        c.waits += 1u32
+        return .Wait
+    }
+    c.done = true
+    if listed { .Select } else { .GiveUp }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VdStep {
+    Shown
+    Again
+    TimedOut
+}
+
+@derive(Copy, Eq)
+pub struct Unmirror {
+    pub attempts: u32 = 0u32
+    pub done: bool = false
+}
+
+pub fn Unmirror.claim(mut u: Unmirror, mirrored: bool) -> Option<u32> {
+    if !mirrored || u.done || u.attempts >= VD_MAX_UNMIRRORS {
+        return .None
+    }
+    u.attempts += 1u32
+    .Some(u.attempts)
+}
+
+pub fn Unmirror.succeeded(mut u: Unmirror) {
+    u.done = true
+}
+
+@derive(Copy, Eq)
+pub struct VdRetry {
+    pub tries: u32 = 0u32
+    pub polling: bool = false
+    pub generation: u64 = 0u64
+    pub replaced: bool = false
+}
+
+pub fn VdRetry.claim(mut r: VdRetry) -> bool {
+    if r.polling {
+        return false
+    }
+    r.polling = true
+    true
+}
+
+pub fn VdRetry.reset(mut r: VdRetry) {
+    r.tries = 0u32
+    r.replaced = false
+    r.generation += 1u64
+}
+
+pub fn VdRetry.new_window(mut r: VdRetry) {
+    r.generation += 1u64
+}
+
+pub fn VdRetry.replace(mut r: VdRetry) -> bool {
+    if r.replaced || r.tries + 2u32 > VD_MAX_TRIES {
+        return false
+    }
+    r.replaced = true
+    r.generation += 1u64
+    true
+}
+
+pub fn VdRetry.begin_try(mut r: VdRetry) -> u32 {
+    r.tries += 1u32
+    r.tries
+}
+
+pub fn VdRetry.end_try(mut r: VdRetry, shown: bool) -> VdStep {
+    let step: VdStep = if shown {
+        .Shown
+    } else if r.tries < VD_MAX_TRIES {
+        .Again
+    } else {
+        .TimedOut
+    }
+    r.polling = step == .Again
+    step
+}
+
+pub fn vd_size_changed(window_made_for: Option<(f64, f64)>, now_w: f64, now_h: f64) -> bool {
+    match window_made_for {
+        .Some((w, h)) => w != now_w || h != now_h
+        .None => false
+    }
+}

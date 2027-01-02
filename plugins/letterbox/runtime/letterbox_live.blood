@@ -15,20 +15,33 @@ priv fn letterbox_arm_watchdog(mut s: Panel, now_ns: u64) {
     s.timers.arm(.Plugin(h), .Letterbox(.StartWatchdog), std.u64.saturating_add(now_ns, sigil_letterbox.START_WATCHDOG_NS))
 }
 
+priv fn letterbox_output_code(mode: sigil_letterbox.OutputMode) -> u32 {
+    match mode {
+        .Mirror => 0u32
+        .VirtualDisplay => 1u32
+    }
+}
+
 priv fn letterbox_sync_menu(mut s: Panel) needs { sigil_host.Desktop } {
     let enabled: bool = s.plugins.letterbox.host.is_some() && s.plugins.letterbox.desired
     let sharing: bool = enabled && s.plugins.letterbox.sharing.is_some()
     let frame_visible: bool = enabled && s.plugins.letterbox.frame_visible
+    let output: sigil_letterbox.OutputMode = s.plugins.letterbox.settings.output
+    let copy_deskpad: bool = s.plugins.letterbox.settings.copy_deskpad_display
     if s.plugins.letterbox.menu_initialized &&
         s.plugins.letterbox.menu_enabled == enabled &&
         s.plugins.letterbox.menu_sharing == sharing &&
-        s.plugins.letterbox.menu_frame == frame_visible {
+        s.plugins.letterbox.menu_frame == frame_visible &&
+        s.plugins.letterbox.menu_output == output &&
+        s.plugins.letterbox.menu_copy_deskpad == copy_deskpad {
         return
     }
     let _ok: bool = sigil_host.Desktop.set_letterbox_menu(
         enabled,
         sharing,
         frame_visible,
+        letterbox_output_code(output),
+        copy_deskpad,
         MENU_LETTERBOX_TOGGLE_SHARING_ID,
         MENU_LETTERBOX_TOGGLE_FRAME_ID,
         MENU_LETTERBOX_PRESET_1080_ID,
@@ -37,11 +50,16 @@ priv fn letterbox_sync_menu(mut s: Panel) needs { sigil_host.Desktop } {
         MENU_LETTERBOX_PRESET_MIDDLE_ID,
         MENU_LETTERBOX_PRESET_CENTER_HALF_ID,
         MENU_LETTERBOX_PRESET_RIGHT_ID,
+        MENU_LETTERBOX_OUTPUT_MIRROR_ID,
+        MENU_LETTERBOX_OUTPUT_VIRTUAL_ID,
+        MENU_LETTERBOX_COPY_DESKPAD_ID,
     )
     s.plugins.letterbox.menu_initialized = true
     s.plugins.letterbox.menu_enabled = enabled
     s.plugins.letterbox.menu_sharing = sharing
     s.plugins.letterbox.menu_frame = frame_visible
+    s.plugins.letterbox.menu_output = output
+    s.plugins.letterbox.menu_copy_deskpad = copy_deskpad
 }
 
 priv fn letterbox_mark_stopped(mut s: Panel) {
@@ -89,10 +107,27 @@ priv fn letterbox_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) ne
 
 priv fn configure_letterbox(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, cfg: Config) needs { ui.WindowHost } {
     let enabled: bool = cfg.enabled(sigil_letterbox.ID)
-    let next_settings: sigil_letterbox.Settings = cfg.letterbox() ?? sigil_letterbox.Settings.default()
+    let next_cfg_settings: sigil_letterbox.Settings = cfg.letterbox() ?? sigil_letterbox.Settings.default()
+    let prev_cfg_settings: Option<sigil_letterbox.Settings> = s.plugins.letterbox.config_settings
+    s.plugins.letterbox.config_settings = .Some(next_cfg_settings)
     let installed: bool = s.plugins.letterbox.host.is_some()
-    let settings_changed: bool = s.plugins.letterbox.settings != next_settings
+    let prev_settings: sigil_letterbox.Settings = s.plugins.letterbox.settings
+    let next_settings: sigil_letterbox.Settings = match prev_cfg_settings {
+        .None => next_cfg_settings
+        .Some(prev_cfg) => sigil_letterbox.Settings {
+            output: if next_cfg_settings.output != prev_cfg.output { next_cfg_settings.output } else { prev_settings.output }
+            copy_deskpad_display: if next_cfg_settings.copy_deskpad_display != prev_cfg.copy_deskpad_display { next_cfg_settings.copy_deskpad_display } else { prev_settings.copy_deskpad_display }
+        }
+    }
+    let settings_changed: bool = prev_settings != next_settings
     s.plugins.letterbox.settings = next_settings
+    if enabled && settings_changed && s.plugins.letterbox.sharing.is_some() {
+        let affects_live: bool = prev_settings.output != next_settings.output ||
+            (next_settings.output == .VirtualDisplay && prev_settings.copy_deskpad_display != next_settings.copy_deskpad_display)
+        if affects_live {
+            s.plugins.letterbox.needs_switch_output = true
+        }
+    }
     if s.plugins.letterbox.desired == enabled && !settings_changed && (PluginId.Letterbox.slot(s).is_pending() || installed == enabled) {
         return
     }
@@ -176,7 +211,7 @@ priv fn letterbox_start_sharing(mut s: Panel, now_ns: u64) -> bool needs { sigil
         s.plugins.letterbox.last_session = 1u64
     }
     let session: u64 = s.plugins.letterbox.last_session
-    if !sigil_host.Letterbox.share_start(session, disp, sel.rect, s.plugins.letterbox.settings.output) {
+    if !sigil_host.Letterbox.share_start(session, disp, sel.rect, s.plugins.letterbox.settings.output, s.plugins.letterbox.settings.copy_deskpad_display) {
         feedback(mut s, "Could not start Letterbox sharing", false, std.perf.now_ns())
         return true
     }
@@ -212,6 +247,21 @@ priv fn letterbox_toggle_frame(mut s: Panel) -> bool needs { sigil_host.Letterbo
     }
     s.plugins.letterbox.frame_visible = true
     let _shown: bool = sigil_host.Letterbox.frame_set(disp, sel.rect, s.plugins.letterbox.sharing.is_some())
+    true
+}
+
+priv fn letterbox_switch_active_output(mut s: Panel) -> bool needs { sigil_host.Letterbox, std.sys.Fs, std.sys.Env } {
+    let .Some(session) = s.plugins.letterbox.sharing else { return false }
+    let .Some((disp, sel)) = letterbox_ensure_ready_region(mut s) else {
+        let _stopped: bool = letterbox_stop_sharing(mut s)
+        feedback(mut s, "No display available to share", false, std.perf.now_ns())
+        return true
+    }
+    if !sigil_host.Letterbox.share_switch_output(session, disp, sel.rect, s.plugins.letterbox.settings.output, s.plugins.letterbox.settings.copy_deskpad_display) {
+        let _stopped: bool = letterbox_stop_sharing(mut s)
+        feedback(mut s, "Could not switch Letterbox output", false, std.perf.now_ns())
+        return true
+    }
     true
 }
 
@@ -296,6 +346,14 @@ priv fn letterbox_apply_event(mut s: Panel, move ev: sigil_host.LetterboxEvent, 
             }
             letterbox_stop_sharing(mut s)
         }
+        .SinkFailed { session, error } => {
+            if s.plugins.letterbox.sharing != .Some(session) {
+                return false
+            }
+            let _stopped: bool = letterbox_stop_sharing(mut s)
+            feedback(mut s, "Letterbox output failed: $error", false, std.perf.now_ns())
+            true
+        }
         .DisplaysChanged => {
             if s.plugins.letterbox.host.is_none() {
                 return false
@@ -345,10 +403,39 @@ priv fn letterbox_apply_event(mut s: Panel, move ev: sigil_host.LetterboxEvent, 
     }
 }
 
+priv fn letterbox_persist_field(mut s: Panel, file: Option<sigil_store.ConfigFile>, key: str, value: sigil_core.settings.SettingValue, draft_text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let .Some(f) = file else { return false }
+    if !session_config_current(f) {
+        return false
+    }
+    match try save_plugin_field(f, sigil_letterbox.ID, key, value) {
+        .Ok(staged) => {
+            s.plugins.letterbox.config_settings = .Some(staged.letterbox() ?? s.plugins.letterbox.settings)
+            let taken: Option<Preferences> = std.mem.replace(mut s.preferences, .None)
+            match move taken {
+                .Some(p) => {
+                    p.config = staged
+                    if draft_index(p, sigil_letterbox.ID, key) is .Some(i) {
+                        p.plugin_drafts[i].text = draft_text.clone()
+                        p.plugin_drafts[i].revision += 1u64
+                        p.plugin_drafts[i].saved_revision = p.plugin_drafts[i].revision
+                    }
+                    s.preferences = .Some(p)
+                    true
+                }
+                .None => false
+            }
+        }
+        .Err(_) => false
+    }
+}
+
 /// Per-turn Letterbox coordinator: drains native events, fires the start
 /// watchdog if due, runs queued commands (from launcher/hotkey/menu bar),
-/// keeps the status-bar section synced, and refreshes any open presets view.
-priv fn letterbox_turn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, now_ns: u64) -> bool needs { ui.WindowHost, sigil_host.Letterbox, sigil_host.Desktop, std.sys.Fs, std.sys.Env, std.os.Libc } {
+/// persists output-setting toggles through the shared config file when
+/// available, keeps the status-bar section synced, and refreshes any open
+/// presets view.
+priv fn letterbox_turn_with_config(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, now_ns: u64, session_file: Option<sigil_store.ConfigFile>, mut settings_changed: bool) -> bool needs { ui.WindowHost, sigil_host.Letterbox, sigil_host.Desktop, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let changed: bool = false
     if s.plugins.letterbox.needs_stop {
         letterbox_stop_runtime(mut s)
@@ -357,6 +444,12 @@ priv fn letterbox_turn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, now_ns: u
     if s.plugins.letterbox.needs_refresh {
         s.plugins.letterbox.needs_refresh = false
         letterbox_refresh_displays(mut s)
+    }
+    if s.plugins.letterbox.needs_switch_output {
+        s.plugins.letterbox.needs_switch_output = false
+        if letterbox_switch_active_output(mut s) {
+            changed = true
+        }
     }
     loop {
         match sigil_host.Letterbox.poll_event() {
@@ -390,6 +483,33 @@ priv fn letterbox_turn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, now_ns: u
             }
             .ToggleFrame => letterbox_toggle_frame(mut s)
             .ApplyPreset(preset) => letterbox_apply_preset(mut s, preset)
+            .SetOutput(mode) => {
+                if s.plugins.letterbox.settings.output != mode {
+                    s.plugins.letterbox.settings.output = mode
+                    let raw: str = mode.id()
+                    if letterbox_persist_field(mut s, session_file, "output", .String(raw.clone()), raw) {
+                        settings_changed = true
+                    }
+                    if s.plugins.letterbox.sharing.is_some() {
+                        let _sw: bool = letterbox_switch_active_output(mut s)
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            .ToggleCopyDeskPad => {
+                let next_copy: bool = !s.plugins.letterbox.settings.copy_deskpad_display
+                s.plugins.letterbox.settings.copy_deskpad_display = next_copy
+                let raw: str = if next_copy { "true" } else { "false" }
+                if letterbox_persist_field(mut s, session_file, "copy_deskpad_display", .Bool(next_copy), raw) {
+                    settings_changed = true
+                }
+                if s.plugins.letterbox.sharing.is_some() && s.plugins.letterbox.settings.output == .VirtualDisplay {
+                    let _sw: bool = letterbox_switch_active_output(mut s)
+                }
+                true
+            }
             .OpenPermissions => {
                 if !sigil_host.Letterbox.open_permission_settings() {
                     feedback(mut s, sigil_letterbox.permission_hud_message(), false, std.perf.now_ns())
@@ -408,6 +528,14 @@ priv fn letterbox_turn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, now_ns: u
         let _refreshed: bool = refresh_letterbox(mut s)
     }
     letterbox_sync_menu(mut s)
+    changed
+}
+
+priv fn letterbox_turn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, now_ns: u64) -> bool needs { ui.WindowHost, sigil_host.Letterbox, sigil_host.Desktop, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let settings_changed: bool = false
+    let no_file: Option<sigil_store.ConfigFile> = .None
+    let changed: bool = letterbox_turn_with_config(mut s, mut r, now_ns, no_file, mut settings_changed)
+    release_session_config(move no_file)
     changed
 }
 
