@@ -151,6 +151,11 @@ fn rg_printer(p: vec2<f32>, t: f32) -> vec4<f32> {
         c = mix(c, c * 1.18, printer_fill(vent - 0.002));
         c = mix(c, c * (0.26 + 36.0 * ridge), printer_fill(vent));
     }
+    // Contact shade beneath the overhanging lid and a cool edge on the moulding.
+    let recess = max(y - 0.641, 0.0);
+    let occlusion = smoothstep(0.638, 0.644, y) * exp(-recess * 96.0);
+    let bevel = exp(-abs(shell_d + 0.003) * 510.0) * side;
+    c = c * (1.0 - 0.22 * occlusion) + vec3<f32>(0.12, 0.15, 0.19) * bevel;
     let joint = abs(y - 0.797);
     c *= 0.98 - 0.5 * printer_fill(joint - 0.002) - 0.25 * (1.0 - smoothstep(0.0, 0.017, joint));
     if (crush > 0.0) {

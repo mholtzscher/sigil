@@ -219,7 +219,12 @@ float4 rg_printer(float2 p, float t, constant RuneShaderUniforms& u_rune) {
             }
         }
     }
-    const auto joint = abs((y - 0.797f));
+    // Contact shade beneath the overhanging lid and a cool edge on the moulding.
+    const auto recess = max(y - 0.641f, 0.0f);
+    const auto occlusion = smoothstep(0.638f, 0.644f, y) * exp(-recess * 96.0f);
+    const auto bevel = exp(-abs(shell_d + 0.003f) * 510.0f) * side;
+    c = c * (1.0f - 0.22f * occlusion) + float3(0.12f, 0.15f, 0.19f) * bevel;
+    const auto joint = abs(y - 0.797f);
     c *= ((0.98f - (0.5f * printer_fill((joint - 0.002f), u_rune))) - (0.25f * (1.0f - smoothstep(0.0f, 0.017f, joint))));
     if ((crush > 0.0f)) {
         const auto zig = ((abs((fract((13.0f * y)) - 0.5f)) * 0.037f) + (abs((fract((31.0f * y)) - 0.5f)) * 0.015f));
@@ -267,9 +272,10 @@ float3 paper_print(float2 uv, float aa) {
             const auto lines = min((rule * 0.08f), column);
             auto density = (0.4f * (1.0f - smoothstep(0.002f, (0.005f + aa), lines)));
             const auto word = fract(((uv.x * 8.0f) + (floor(row) * 0.37f)));
-            if (((word < 0.78f) && (abs((fract(row) - 0.51f)) < 0.095f))) {
-                density = (0.27f + (0.38f * fract((uv.x * 89.0f))));
-            }
+            // Filter the print in page coordinates as the folds compress it.
+            const auto text_edge = max((abs(word - 0.39f) - 0.39f) / 8.0f, (abs(fract(row) - 0.51f) - 0.095f) * 0.08f);
+            const auto strokes = sin(uv.x * 559.2f) * (1.0f - smoothstep(0.002f, 0.006f, aa));
+            density = mix(density, 0.46f + 0.15f * strokes, 1.0f - smoothstep(-aa, aa, text_edge));
             if (((abs((uv.y - 0.278f)) < 0.012f) || (uv.y > 0.914f))) {
                 density = 0.89f;
             }
@@ -308,7 +314,7 @@ float4 paper_sheet(float2 delta, float height, float angle, float phase, float l
     if ((edge > aa)) {
         return shadow;
     }
-    const auto tint = paper_print((float2(x, y) + float2(0.5f)), aa);
+    const auto tint = paper_print(float2(x, y) + float2(0.5f), aa * (1.0f + 0.62f * jam + 2.0f * landed));
     const auto ridge = ((0.16f * cos(bend)) - ((0.17f * x) * roll));
     const auto crease = (jam * (((0.27f * pleat) - (0.28f * smoothstep(0.47f, 0.53f, fold))) - (0.26f * y)));
     const auto light = ((((0.884f - (0.115f * y)) - (0.085f * x)) + ridge) + crease);

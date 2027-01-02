@@ -44,7 +44,7 @@ float3 shell(float r, float angle, float tau, float reach, float count, float se
     }
     const auto local = (fract(sector) - 0.5f);
     const auto lateral = ((((local + (0.73f * (jitter - 0.5f))) * 6.2831853f) * r) / count);
-    const auto edge = (1.0f - smoothstep(0.4f, 0.5f, abs(local)));
+    const auto edge = 1.0f - smoothstep(0.30f, 0.50f, abs(local));
     const auto age = (max(behind, 0.0f) / max(tail, 0.001f));
     const auto burn = (1.0f - smoothstep((0.53f + (heat * 0.74f)), 1.56f, tau));
     const auto light = (((edge * burn) * (0.55f + (heat * 0.65f))) * (0.87f + (0.13f * sin(((31.0f * tau) + id)))));
@@ -53,7 +53,10 @@ float3 shell(float r, float angle, float tau, float reach, float count, float se
     const auto core = exp(((-d2) / 0.0000038f));
     const auto halo = ((0.88f * exp(((-d2) / 0.000024f))) + (0.23f * exp(((-d2) / 0.00016f))));
     const auto cell = (((r / (0.006f + (jitter * 0.006f))) - (tau * (3.0f + (5.0f * speed)))) + heat);
-    const auto grain = hash1(((floor(cell) * 3.73f) + id));
+    // Keep the filament continuous across cinder cells.
+    const auto index = floor(cell - 0.5f);
+    const auto grain = mix(hash1(index * 3.73f + id), hash1((index + 1.0f) * 3.73f + id),
+        smoothstep(0.0f, 1.0f, fract(cell - 0.5f)));
     const auto offset = (lateral + (((grain - 0.5f) * min(age, 1.0f)) * 0.012f));
     const auto gap = (fract(cell) - 0.5f);
     const auto fleck = exp(((((-gap) * gap) * 18.0f) - ((offset * offset) / 0.0000024f)));
@@ -91,7 +94,14 @@ float3 burst(float2 p, float t, float burst_t, float2 ctr, float3 tint, float3 i
     const auto ignition = exp(((-tau) * 8.0f));
     const auto flash = (((float3(1.0f, 0.93f, 0.76f) * 2.6f) * exp(((-r) / 0.013f))) + ((inner_tint * 0.86f) * exp(((-r) / (0.029f + (0.13f * tau))))));
     const auto life_fade = (1.0f - smoothstep(0.95f, life, tau));
-    return ((((outer + (middle * 0.83f)) + inner) + (flash * ignition)) * life_fade);
+    // Residual smoke catches the burst, drifting upward as the sparks fall.
+    const auto cloud = pos + float2(0.026f, 0.058f) * tau;
+    const auto swirl = sin(53.0f * cloud.y + seed + 2.3f * sin(32.0f * cloud.x + tau));
+    const auto billow = 0.66f + 0.19f * swirl + 0.15f * sin(67.0f * cloud.x + 2.6f * swirl);
+    const auto span = 0.025f + 0.29f * reach;
+    const auto scatter = exp(-dot(cloud, cloud) / (span * span)) * billow * smoothstep(0.0f, 0.16f, tau);
+    const auto smoke = mix(tint, inner_tint, 0.35f) * scatter * 0.24f * exp(-1.26f * tau);
+    return (outer + middle * 0.83f + inner + flash * ignition + smoke) * life_fade;
 }
 
 float3 rocket(float2 p, float t, float launch_t, float burst_t, float from_x, float2 ctr, float seed) {

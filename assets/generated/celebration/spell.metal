@@ -39,7 +39,9 @@ float falloff(float x) {
 
 float plasma(float d, float w, float heat) {
     const auto x = (d / w);
-    return (((falloff(x) * (0.86f + (0.6f * heat))) + ((falloff((x / (2.4f + (1.8f * heat)))) * 0.38f) * heat)) + ((falloff((x * 0.074f)) * 0.105f) * heat));
+    return falloff(x * 1.36f) * (1.10f + 0.72f * heat)
+        + falloff(x / (2.4f + 1.8f * heat)) * 0.31f * heat
+        + falloff(x * 0.074f) * 0.085f * heat;
 }
 
 float embers(float turn, float r, float time, float count) {

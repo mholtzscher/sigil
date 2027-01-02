@@ -34,9 +34,10 @@ fn paper_print(uv: vec2<f32>, aa: f32) -> vec3<f32> {
         let lines = min(rule * 0.08, column);
         var density = 0.4 * (1.0 - smoothstep(0.002, 0.005 + aa, lines));
         let word = fract(uv.x * 8.0 + floor(row) * 0.37);
-        if (word < 0.78 && abs(fract(row) - 0.51) < 0.095) {
-            density = 0.27 + 0.38 * fract(uv.x * 89.0);
-        }
+        // Filter the print in page coordinates as the folds compress it.
+        let text_edge = max((abs(word - 0.39) - 0.39) / 8.0, (abs(fract(row) - 0.51) - 0.095) * 0.08);
+        let strokes = sin(uv.x * 559.2) * (1.0 - smoothstep(0.002, 0.006, aa));
+        density = mix(density, 0.46 + 0.15 * strokes, 1.0 - smoothstep(-aa, aa, text_edge));
         if (abs(uv.y - 0.278) < 0.012 || uv.y > 0.914) { density = 0.89; }
         stock = mix(stock, navy, density);
         // Slightly crooked rubber rejection stamp.
@@ -73,7 +74,7 @@ fn paper_sheet(delta: vec2<f32>, height: f32, angle: f32, phase: f32,
     let shadow = rg_ink(vec3<f32>(0.07, 0.055, 0.045),
                         (0.16 + 0.32 * landed) * (1.0 - smoothstep(-0.01, 0.054, edge)));
     if (edge > aa) { return shadow; }
-    let tint = paper_print(vec2<f32>(x, y) + vec2<f32>(0.5), aa);
+    let tint = paper_print(vec2<f32>(x, y) + vec2<f32>(0.5), aa * (1.0 + 0.62 * jam + 2.0 * landed));
     let ridge = 0.16 * cos(bend) - 0.17 * x * roll;
     let crease = jam * (0.27 * pleat - 0.28 * smoothstep(0.47, 0.53, fold) - 0.26 * y);
     let light = 0.884 - 0.115 * y - 0.085 * x + ridge + crease;

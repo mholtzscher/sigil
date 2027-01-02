@@ -135,8 +135,12 @@ float4 eval_piece(uint id, float sx, float ox, int a, int b, float t, float2 q, 
                     const auto base = mix(pigment, float3(1.0f, 0.94f, 0.88f), (0.04f + ((0.22f * h3) * h3)));
                     const auto fill = (float3(0.54f, 0.56f, 0.66f) - float3((0.16f * foil)));
                     const auto body = (base * (fill + (float3(0.54f, 0.51f, 0.43f) * diffuse)));
-                    const auto shine = ((mix(0.12f, 0.84f, foil) * streak) + (foil * ((0.29f * sheen) + (0.19f * rim))));
-                    const auto col = (body + (mix(base, float3(1.0f, 0.986f, 0.95f), 0.68f) * shine));
+                    // The foil catches a second, cool strip light as it turns away from the key.
+                    const auto reflected = 2.0f * normal.z * normal.xy;
+                    const auto band = reflected.x * sr + reflected.y * cr - 0.62f;
+                    const auto kicker = exp(-90.0f * band * band) * foil;
+                    const auto shine = mix(0.12f, 0.84f, foil) * streak + foil * (0.29f * sheen + 0.19f * rim);
+                    const auto col = body + mix(base, float3(1.0f, 0.986f, 0.95f), 0.68f) * shine + float3(0.41f, 0.56f, 0.74f) * kicker;
                     result = float4(min(col, float3(1.0f)), cov);
                 }
             }
@@ -223,10 +227,8 @@ fragment float4 fs_main(RuneShaderIn in [[stage_in]], constant RuneShaderUniform
             const auto q = float2((uv.x * aspect), uv.y);
             const auto c0 = eval_cannon(0u, t, q, aspect, aa);
             const auto c1 = eval_cannon(1u, t, q, aspect, aa);
-            const auto m0 = float4((c0.rgb * fade), (c0.a * fade));
-            const auto m1 = float4((c1.rgb * fade), (c1.a * fade));
-            const auto w = (m1.a * (1.0f - m0.a));
-            const auto over = float4((m0.rgb + (m1.rgb * w)), (m0.a + w));
+            // Both cannons already carry premultiplied coverage. Fade the composite once.
+            const auto over = (c0 + c1 * (1.0f - c0.a)) * fade;
             if ((over.a > 0.001f)) {
                 const auto straight = clamp((over.rgb / over.a), float3(0.0f), float3(1.0f));
                 out_col = rune_from_srgb(float4(straight, over.a));

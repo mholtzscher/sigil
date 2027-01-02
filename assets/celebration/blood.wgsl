@@ -131,7 +131,10 @@ fn blood_light(film: vec4<f32>) -> vec4<f32> {
     let key = exp(-strip * strip * 103.0) * (1.0 - smoothstep(0.1, 0.66, ny));
     let soft = exp(-strip * strip * 12.0);
     let lip = exp(-abs(ny - 0.79 + nx * nx * 0.55) * 22.0);
-    let spec = (key * 0.83 + soft * 0.18 + lip * 0.28) * film.w;
+    // A narrow cool reflection on the opposite wall follows the liquid normal.
+    let rim_axis = nx - 0.79 + 0.24 * ny;
+    let rim_light = exp(-rim_axis * rim_axis * 185.0) * smoothstep(0.18, 0.83, depth);
+    let spec = min(1.0, (key * 0.83 + soft * 0.18 + lip * 0.28 + rim_light * 0.43) * film.w);
     let col = mix(red + vec3<f32>(0.30, 0.019, 0.016) * bounce,
         vec3<f32>(1.0, 0.89, 0.84), spec);
     return vec4<f32>(col * alpha, alpha);

@@ -73,8 +73,11 @@ fn fire_plume(x: f32, y: f32, t: f32) -> vec4<f32> {
     let sheet = 0.31 + 0.38 * fuel + 1.08 * front + 0.48 * rear - 3.95 * y;
     let fold = 1.0 - smoothstep(0.0, 0.063, abs(sheet - 0.035));
     let filament = fold * smoothstep(-0.17, 0.24, plume + 0.13);
-    let density = max(plume * 0.78, sheet) + 0.078 * filament;
-    let heat = clamp(1.43 * density + 0.30 * front + 0.19 * filament + 0.11, 0.0, 1.0);
+    // Advect fine hot ribbons with the same distortion as the broad flame.
+    let curl = fire_noise(vec2<f32>(p.x * 143.0 + 3.1 * front, p.y * 41.0 - t * 13.0));
+    let ribbon = (curl - 0.5) * smoothstep(0.0, 0.09, y);
+    let density = max(plume * 0.78, sheet) + 0.078 * filament + 0.079 * ribbon;
+    let heat = clamp(1.43 * density + 0.30 * front + 0.19 * filament + 0.11 + 0.21 * ribbon, 0.0, 1.0);
     let flame = vec3<f32>(
         0.63 + 0.37 * (1.0 - exp(-8.0 * heat)),
         0.022 + heat * (1.36 - 0.39 * heat),

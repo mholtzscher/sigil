@@ -85,8 +85,11 @@ float4 fire_plume(float x, float y, float t) {
     const auto sheet = ((((0.31f + (0.38f * fuel)) + (1.08f * front)) + (0.48f * rear)) - (3.95f * y));
     const auto fold = (1.0f - smoothstep(0.0f, 0.063f, abs((sheet - 0.035f))));
     const auto filament = (fold * smoothstep((-0.17f), 0.24f, (plume + 0.13f)));
-    const auto density = (max((plume * 0.78f), sheet) + (0.078f * filament));
-    const auto heat = clamp(((((1.43f * density) + (0.3f * front)) + (0.19f * filament)) + 0.11f), 0.0f, 1.0f);
+    // Advect fine hot ribbons with the same distortion as the broad flame.
+    const auto curl = fire_noise(float2(p.x * 143.0f + 3.1f * front, p.y * 41.0f - t * 13.0f));
+    const auto ribbon = (curl - 0.5f) * smoothstep(0.0f, 0.09f, y);
+    const auto density = max(plume * 0.78f, sheet) + 0.078f * filament + 0.079f * ribbon;
+    const auto heat = clamp(1.43f * density + 0.30f * front + 0.19f * filament + 0.11f + 0.21f * ribbon, 0.0f, 1.0f);
     const auto flame = float3((0.63f + (0.37f * (1.0f - exp(((-8.0f) * heat))))), (0.022f + (heat * (1.36f - (0.39f * heat)))), (0.012f + ((heat * heat) * (0.16f + ((0.68f * heat) * heat)))));
     const auto edge = (1.0f - smoothstep(0.19f, 0.285f, y));
     const auto body = (smoothstep((-0.094f), 0.18f, density) * edge);

@@ -69,7 +69,7 @@ fn shell(
     }
     let local = fract(sector) - 0.5;
     let lateral = (local + 0.73 * (jitter - 0.5)) * 6.2831853 * r / count;
-    let edge = 1.0 - smoothstep(0.40, 0.50, abs(local));
+    let edge = 1.0 - smoothstep(0.30, 0.50, abs(local));
     let age = max(behind, 0.0) / max(tail, 0.001);
     let burn = 1.0 - smoothstep(0.53 + heat * 0.74, 1.56, tau);
     let light = edge * burn * (0.55 + heat * 0.65)
@@ -83,7 +83,10 @@ fn shell(
 
     // Cinders drift outward more slowly than the burning star.
     let cell = r / (0.006 + jitter * 0.006) - tau * (3.0 + 5.0 * speed) + heat;
-    let grain = hash1(floor(cell) * 3.73 + id);
+    // Keep the filament continuous across cinder cells.
+    let index = floor(cell - 0.5);
+    let grain = mix(hash1(index * 3.73 + id), hash1((index + 1.0) * 3.73 + id),
+        smoothstep(0.0, 1.0, fract(cell - 0.5)));
     let offset = lateral + (grain - 0.5) * min(age, 1.0) * 0.012;
     let gap = fract(cell) - 0.5;
     let fleck = exp(-gap * gap * 18.0 - offset * offset / 0.0000024);
@@ -136,7 +139,14 @@ fn burst(
     let flash = vec3<f32>(1.0, 0.93, 0.76) * 2.6 * exp(-r / 0.013)
         + inner_tint * 0.86 * exp(-r / (0.029 + 0.13 * tau));
     let life_fade = 1.0 - smoothstep(0.95, life, tau);
-    return (outer + middle * 0.83 + inner + flash * ignition) * life_fade;
+    // Residual smoke catches the burst, drifting upward as the sparks fall.
+    let cloud = pos + vec2<f32>(0.026, 0.058) * tau;
+    let swirl = sin(53.0 * cloud.y + seed + 2.3 * sin(32.0 * cloud.x + tau));
+    let billow = 0.66 + 0.19 * swirl + 0.15 * sin(67.0 * cloud.x + 2.6 * swirl);
+    let span = 0.025 + 0.29 * reach;
+    let scatter = exp(-dot(cloud, cloud) / (span * span)) * billow * smoothstep(0.0, 0.16, tau);
+    let smoke = mix(tint, inner_tint, 0.35) * scatter * 0.24 * exp(-1.26 * tau);
+    return (outer + middle * 0.83 + inner + flash * ignition + smoke) * life_fade;
 }
 
 // Evaluate the launch path at each spark's height so the trail stays
