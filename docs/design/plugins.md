@@ -14,6 +14,7 @@ Back to [Docs](../README.md). To wire a new built-in plugin, see [adding-a-plugi
 | Emoji | `emoji` | Yes | 12-column grid, recents, skin tones |
 | GIF Search | `gif` | Yes | Klipy provider, LRU disk cache |
 | GitHub | `github` | Yes | Repos + PRs via GraphQL, disk snapshot |
+| Letterbox | `letterbox` | Yes | Screen region sharing via Mirror window (ScreenCaptureKit) |
 | Processes | `processes` | Yes | Ports, inspect, safe PID termination |
 | Quicklinks | `quicklinks` | Yes | Config + saved templates |
 | Scripts | `scripts` | Yes | `@sigil` / `@raycast` script runner |
@@ -109,6 +110,15 @@ Exposed via Dev Tools (`message`) and Clipboard History, backed by `sigil_messag
   - HTTP 401 → `Unauthorized`; HTTP 429 / GraphQL `RATE_LIMITED` / HTTP 403 with rate-limit markers → `RateLimited`; null/failed org → `OrgUnavailable` (stops refresh); other HTTP/transport/decode failures stay distinct. Partial responses accepted only when all remaining GraphQL errors are `FORBIDDEN`.
   - `Unauthorized` or failed refresh under a different login clears results and attempts snapshot removal (save/remove failures reported without private data). After viewer login is confirmed, cached rows survive ordinary warm failures under a warning only when logins match; if the first login check fails, shows error + Retry with no cached rows. Retry requests a refresh only when the scheduler is idle.
 - **Display & actions**: Enter opens in browser; `Cmd+Shift+C` copies URL. Repo rows show `owner/name`, description, `Private`/`Fork` tags (opening bumps Recent, up to 50 persisted atomically). PR rows show number, title, repo, branch, latest check state, review decision, and draft status; ranking matches across all fields including displayed review/draft labels and check symbols (`✓`, `✗`, `●`).
+
+## Letterbox
+
+- **Purpose & idle behavior**: Shares a chosen region of a macOS display via ScreenCaptureKit into a plain AppKit mirror window (`"Letterbox"`) so meeting apps (Google Meet, Slack huddles) can share just that region. Enabled by default (`default_enabled: true`), completely idle until used: the region frame starts hidden and Screen Recording is never requested until sharing starts.
+- **Commands & hotkeys**: Exposes *Start/Stop Letterbox Sharing* (`toggle_sharing`), *Show/Hide Letterbox Frame* (`toggle_frame`), and *Letterbox Frame Size* (`presets` list view with `1920×1080 centered`, `1280×720 centered`, `Left third`, `Middle third`, `Center half`, and `Right third`, plus a start/stop sharing row). All commands are bindable to global hotkeys.
+- **Frame overlay**: Click-through transparent borderless overlay (`NSWindowSharingNone`) outlining the selected region — dashed orange (`#FF9F0A`) with output pixel size while idle, solid red (`#FF453A`) with `"● Sharing W×H"` while active. Edges move the region; corners resize it; interior clicks pass through; a compact floating pill inside the top-left offers *Start/Stop Sharing* and *Hide* buttons (excluded from capture); region clamps to display bounds (minimum 160×90 pt).
+- **Capture & mirror window**: Captures the chosen `sourceRect` at 30 fps via `SCStream` excluding Sigil's own process (preventing recursive capture of both the frame overlay and Sigil's own windows) and delivers `IOSurface` frames straight to the `"Letterbox"` window's `CALayer` so covered windows keep updating. Closing the mirror window stops sharing. Output architecture separates capture from the sink so a Virtual Display sink can be added in a follow-up.
+- **Permissions & errors**: Attempts capture without pre-gating; if capture fails or remains unanswered past the 5 s watchdog while `CGPreflightScreenCaptureAccess()` is false, requests Screen Recording access once and shows an error HUD directing the user to System Settings → Privacy & Security → Screen & System Audio Recording.
+- **Persistence & teardown**: `[plugins.letterbox]` holds `enabled` and `output` (`mirror`, default). The last chosen region (`display_id`, `x`, `y`, `width`, `height`) persists atomically under `~/Library/Application Support/sigil/letterbox/region.json` (on first run defaults to `1920×1080 centered` on the widest display, tie-breaking on main). Disabling Letterbox or quitting Sigil stops capture, closes the mirror window, hides the frame, cancels the watchdog timer, and removes the Letterbox menu-bar section.
 
 ## Processes
 

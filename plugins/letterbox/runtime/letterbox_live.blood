@@ -1,0 +1,422 @@
+namespace runtime
+
+// Live Letterbox controller:
+// - Standard PluginSlot registration/retirement (configure_letterbox / apply_letterbox_ack)
+// - Native host installation, display/region resolution, frame overlay updates,
+//   mirror window sharing, 5s start watchdog on Panel.timers, and menu-bar sync.
+
+priv fn letterbox_clear_watchdog(mut s: Panel) {
+    let .Some(h) = s.plugins.letterbox.host.clone() else { return }
+    let _cancelled: bool = s.timers.cancel(.Plugin(h), .Letterbox(.StartWatchdog))
+}
+
+priv fn letterbox_arm_watchdog(mut s: Panel, now_ns: u64) {
+    let .Some(h) = s.plugins.letterbox.host.clone() else { return }
+    s.timers.arm(.Plugin(h), .Letterbox(.StartWatchdog), std.u64.saturating_add(now_ns, sigil_letterbox.START_WATCHDOG_NS))
+}
+
+priv fn letterbox_sync_menu(mut s: Panel) needs { sigil_host.Desktop } {
+    let enabled: bool = s.plugins.letterbox.host.is_some() && s.plugins.letterbox.desired
+    let sharing: bool = enabled && s.plugins.letterbox.sharing.is_some()
+    let frame_visible: bool = enabled && s.plugins.letterbox.frame_visible
+    if s.plugins.letterbox.menu_initialized &&
+        s.plugins.letterbox.menu_enabled == enabled &&
+        s.plugins.letterbox.menu_sharing == sharing &&
+        s.plugins.letterbox.menu_frame == frame_visible {
+        return
+    }
+    let _ok: bool = sigil_host.Desktop.set_letterbox_menu(
+        enabled,
+        sharing,
+        frame_visible,
+        MENU_LETTERBOX_TOGGLE_SHARING_ID,
+        MENU_LETTERBOX_TOGGLE_FRAME_ID,
+        MENU_LETTERBOX_PRESET_1080_ID,
+        MENU_LETTERBOX_PRESET_720_ID,
+        MENU_LETTERBOX_PRESET_LEFT_ID,
+        MENU_LETTERBOX_PRESET_MIDDLE_ID,
+        MENU_LETTERBOX_PRESET_CENTER_HALF_ID,
+        MENU_LETTERBOX_PRESET_RIGHT_ID,
+    )
+    s.plugins.letterbox.menu_initialized = true
+    s.plugins.letterbox.menu_enabled = enabled
+    s.plugins.letterbox.menu_sharing = sharing
+    s.plugins.letterbox.menu_frame = frame_visible
+}
+
+priv fn letterbox_mark_stopped(mut s: Panel) {
+    letterbox_clear_watchdog(mut s)
+    if s.plugins.letterbox.sharing.is_some() || s.plugins.letterbox.frame_visible {
+        s.plugins.letterbox.needs_stop = true
+    }
+    s.plugins.letterbox.sharing = .None
+    s.plugins.letterbox.capture_started = .None
+    s.plugins.letterbox.frame_visible = false
+    s.plugins.letterbox.pending.clear()
+}
+
+priv fn letterbox_stop_runtime(mut s: Panel) needs { sigil_host.Letterbox } {
+    letterbox_clear_watchdog(mut s)
+    if s.plugins.letterbox.sharing.is_some() || s.plugins.letterbox.needs_stop {
+        let _stopped: bool = sigil_host.Letterbox.share_stop()
+    }
+    if s.plugins.letterbox.frame_visible || s.plugins.letterbox.needs_stop {
+        let _hidden: bool = sigil_host.Letterbox.frame_hide()
+    }
+    s.plugins.letterbox.sharing = .None
+    s.plugins.letterbox.capture_started = .None
+    s.plugins.letterbox.frame_visible = false
+    s.plugins.letterbox.needs_stop = false
+    s.plugins.letterbox.pending.clear()
+}
+
+priv fn letterbox_clear_host(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    let _ = retire_optional_host(mut s, mut r, s.plugins.letterbox.host.take())
+}
+
+priv fn letterbox_retire(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    let _dropped: bool = drop_provider_global(mut s, .Letterbox)
+    letterbox_mark_stopped(mut s)
+    letterbox_clear_host(mut s, mut r)
+}
+
+priv fn letterbox_fail_closed(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    letterbox_mark_stopped(mut s)
+    letterbox_clear_host(mut s, mut r)
+    s.plugins.letterbox.desired = false
+    PluginId.Letterbox.fail_closed(mut s)
+}
+
+priv fn configure_letterbox(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, sink: std.sync.Sink<WorkerRequest>, cfg: Config) needs { ui.WindowHost } {
+    let enabled: bool = cfg.enabled(sigil_letterbox.ID)
+    let next_settings: sigil_letterbox.Settings = cfg.letterbox() ?? sigil_letterbox.Settings.default()
+    let installed: bool = s.plugins.letterbox.host.is_some()
+    let settings_changed: bool = s.plugins.letterbox.settings != next_settings
+    s.plugins.letterbox.settings = next_settings
+    if s.plugins.letterbox.desired == enabled && !settings_changed && (PluginId.Letterbox.slot(s).is_pending() || installed == enabled) {
+        return
+    }
+    s.plugins.letterbox.desired = enabled
+    if !enabled {
+        letterbox_retire(mut s, mut r)
+    }
+    if !s.slot_send(.Letterbox, sink, .Configure(.Toggle { plugin: .Letterbox, enabled: enabled, restart: false })) {
+        letterbox_fail_closed(mut s, mut r)
+    }
+}
+
+priv fn apply_letterbox_ack(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, move ready: Option<sigil_core.launcher.Host>, failed: bool) -> (bool, bool) needs { ui.WindowHost } {
+    let .Some(decision) = slot_step_ack(mut s, .Letterbox, .Counted, s.plugins.letterbox.host, s.plugins.letterbox.desired, move ready, failed, .AllowDisable) else {
+        return (false, false)
+    }
+    let out: (bool, bool) = match decision {
+        .FailClosed => {
+            letterbox_fail_closed(mut s, mut r)
+            (false, true)
+        }
+        .Disable => {
+            letterbox_retire(mut s, mut r)
+            (false, false)
+        }
+        .Keep(_) => (true, false)
+        .Install(h) => {
+            letterbox_clear_host(mut s, mut r)
+            s.plugins.letterbox.host = .Some(h)
+            s.plugins.letterbox.needs_refresh = true
+            (true, false)
+        }
+    }
+    enroll_refresh(mut s)
+    out
+}
+
+priv fn letterbox_refresh_displays(mut s: Panel) needs { sigil_host.Letterbox, std.sys.Fs, std.sys.Env } {
+    let displays: Vec<sigil_letterbox.DisplayGeom> = sigil_host.Letterbox.displays()
+    s.plugins.letterbox.displays = displays
+    let seed: Option<sigil_letterbox.Region> = match s.plugins.letterbox.selected {
+        .Some(cur) => .Some(cur)
+        .None => load_letterbox_region()
+    }
+    s.plugins.letterbox.selected = sigil_letterbox.resolve(seed, s.plugins.letterbox.displays.view_of())
+}
+
+priv fn letterbox_push_frame(s: Panel) needs { sigil_host.Letterbox } {
+    if !s.plugins.letterbox.frame_visible {
+        let _hidden: bool = sigil_host.Letterbox.frame_hide()
+        return
+    }
+    let .Some(sel) = s.plugins.letterbox.selected else { return }
+    let .Some(disp) = letterbox_find_display(s.plugins.letterbox, sel.display_id) else { return }
+    let _shown: bool = sigil_host.Letterbox.frame_set(disp, sel.rect, s.plugins.letterbox.sharing.is_some())
+}
+
+priv fn letterbox_ensure_ready_region(mut s: Panel) -> Option<(sigil_letterbox.DisplayGeom, sigil_letterbox.Region)> needs { sigil_host.Letterbox, std.sys.Fs, std.sys.Env } {
+    if s.plugins.letterbox.displays.is_empty() || s.plugins.letterbox.selected.is_none() {
+        letterbox_refresh_displays(mut s)
+    }
+    let .Some(sel) = s.plugins.letterbox.selected else { return .None }
+    match letterbox_find_display(s.plugins.letterbox, sel.display_id) {
+        .Some(d) => .Some((d, sel))
+        .None => {
+            letterbox_refresh_displays(mut s)
+            let .Some(next) = s.plugins.letterbox.selected else { return .None }
+            let .Some(d) = letterbox_find_display(s.plugins.letterbox, next.display_id) else { return .None }
+            .Some((d, next))
+        }
+    }
+}
+
+priv fn letterbox_start_sharing(mut s: Panel, now_ns: u64) -> bool needs { sigil_host.Letterbox, std.sys.Fs, std.sys.Env } {
+    let .Some((disp, sel)) = letterbox_ensure_ready_region(mut s) else {
+        feedback(mut s, "No display available to share", false, std.perf.now_ns())
+        return true
+    }
+    s.plugins.letterbox.last_session = s.plugins.letterbox.last_session.wrapping_add(1u64)
+    if s.plugins.letterbox.last_session == 0u64 {
+        s.plugins.letterbox.last_session = 1u64
+    }
+    let session: u64 = s.plugins.letterbox.last_session
+    if !sigil_host.Letterbox.share_start(session, disp, sel.rect, s.plugins.letterbox.settings.output) {
+        feedback(mut s, "Could not start Letterbox sharing", false, std.perf.now_ns())
+        return true
+    }
+    s.plugins.letterbox.sharing = .Some(session)
+    s.plugins.letterbox.capture_started = .None
+    s.plugins.letterbox.frame_visible = true
+    letterbox_arm_watchdog(mut s, now_ns)
+    letterbox_push_frame(s)
+    true
+}
+
+priv fn letterbox_stop_sharing(mut s: Panel) -> bool needs { sigil_host.Letterbox } {
+    if s.plugins.letterbox.sharing.is_none() {
+        return false
+    }
+    letterbox_clear_watchdog(mut s)
+    let _stopped: bool = sigil_host.Letterbox.share_stop()
+    s.plugins.letterbox.sharing = .None
+    s.plugins.letterbox.capture_started = .None
+    letterbox_push_frame(s)
+    true
+}
+
+priv fn letterbox_toggle_frame(mut s: Panel) -> bool needs { sigil_host.Letterbox, std.sys.Fs, std.sys.Env } {
+    if s.plugins.letterbox.frame_visible {
+        s.plugins.letterbox.frame_visible = false
+        let _hidden: bool = sigil_host.Letterbox.frame_hide()
+        return true
+    }
+    let .Some((disp, sel)) = letterbox_ensure_ready_region(mut s) else {
+        feedback(mut s, "No display available for Letterbox frame", false, std.perf.now_ns())
+        return true
+    }
+    s.plugins.letterbox.frame_visible = true
+    let _shown: bool = sigil_host.Letterbox.frame_set(disp, sel.rect, s.plugins.letterbox.sharing.is_some())
+    true
+}
+
+priv fn letterbox_apply_preset(mut s: Panel, preset: sigil_letterbox.Preset) -> bool needs { sigil_host.Letterbox, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let .Some((disp, _cur)) = letterbox_ensure_ready_region(mut s) else {
+        feedback(mut s, "No display available for Letterbox preset", false, std.perf.now_ns())
+        return true
+    }
+    let next_rect: sigil_letterbox.RectPts = sigil_letterbox.preset_rect(preset, disp)
+    let next = sigil_letterbox.Region { display_id: disp.id, rect: next_rect }
+    s.plugins.letterbox.selected = .Some(next)
+    let _saved: bool = save_letterbox_region(next)
+    if !s.plugins.letterbox.frame_visible {
+        s.plugins.letterbox.frame_visible = true
+    }
+    letterbox_push_frame(s)
+    if s.plugins.letterbox.sharing is .Some(session) {
+        let _upd: bool = sigil_host.Letterbox.share_update(session, disp, next_rect)
+    }
+    true
+}
+
+priv fn letterbox_handle_start_problem(mut s: Panel, problem: sigil_letterbox.StartProblem) -> bool needs { sigil_host.Letterbox } {
+    let granted: bool = sigil_host.Letterbox.permission_granted()
+    let .Some(notice) = sigil_letterbox.notice_for_start(granted, problem) else { return false }
+    let _stopped: bool = letterbox_stop_sharing(mut s)
+    match notice {
+        .PermissionNeeded => {
+            s.plugins.letterbox.permission_needed = true
+            let _req: bool = sigil_host.Letterbox.request_permission()
+            feedback(mut s, sigil_letterbox.permission_hud_message(), false, std.perf.now_ns())
+        }
+        .Failed(msg) => {
+            feedback(mut s, "Letterbox sharing failed: $msg", false, std.perf.now_ns())
+        }
+    }
+    true
+}
+
+priv fn letterbox_apply_event(mut s: Panel, move ev: sigil_host.LetterboxEvent, now_ns: u64) -> bool needs { sigil_host.Letterbox, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    match move ev {
+        .FrameDragged { display_id, x, y, width, height, done } => {
+            let .Some(disp) = letterbox_find_display(s.plugins.letterbox, display_id) else { return false }
+            let clamped: sigil_letterbox.RectPts = sigil_letterbox.clamp(
+                sigil_letterbox.RectPts { x: x, y: y, width: width, height: height },
+                disp,
+            )
+            let next = sigil_letterbox.Region { display_id: display_id, rect: clamped }
+            s.plugins.letterbox.selected = .Some(next)
+            if s.plugins.letterbox.sharing is .Some(session) {
+                let _upd: bool = sigil_host.Letterbox.share_update(session, disp, clamped)
+            }
+            if done {
+                let _saved: bool = save_letterbox_region(next)
+            }
+            true
+        }
+        .CaptureStarted { session } => {
+            if s.plugins.letterbox.sharing != .Some(session) {
+                return false
+            }
+            s.plugins.letterbox.capture_started = .Some(session)
+            s.plugins.letterbox.permission_needed = false
+            letterbox_clear_watchdog(mut s)
+            true
+        }
+        .CaptureFailed { session, at_start, error } => {
+            if s.plugins.letterbox.sharing != .Some(session) {
+                return false
+            }
+            if at_start {
+                letterbox_handle_start_problem(mut s, .Failed(error))
+            } else {
+                let _stopped: bool = letterbox_stop_sharing(mut s)
+                feedback(mut s, "Letterbox sharing stopped: $error", false, std.perf.now_ns())
+                true
+            }
+        }
+        .MirrorClosed { session } => {
+            if s.plugins.letterbox.sharing != .Some(session) {
+                return false
+            }
+            letterbox_stop_sharing(mut s)
+        }
+        .DisplaysChanged => {
+            if s.plugins.letterbox.host.is_none() {
+                return false
+            }
+            let prev: Option<sigil_letterbox.Region> = s.plugins.letterbox.selected
+            letterbox_refresh_displays(mut s)
+            match s.plugins.letterbox.selected {
+                .Some(sel) => {
+                    letterbox_push_frame(s)
+                    if s.plugins.letterbox.sharing is .Some(session) {
+                        if letterbox_find_display(s.plugins.letterbox, sel.display_id) is .Some(disp) {
+                            let _upd: bool = sigil_host.Letterbox.share_update(session, disp, sel.rect)
+                        } else {
+                            let _stopped: bool = letterbox_stop_sharing(mut s)
+                        }
+                    }
+                    prev != s.plugins.letterbox.selected
+                }
+                .None => {
+                    let _stopped: bool = letterbox_stop_sharing(mut s)
+                    if s.plugins.letterbox.frame_visible {
+                        s.plugins.letterbox.frame_visible = false
+                        let _hidden: bool = sigil_host.Letterbox.frame_hide()
+                    }
+                    true
+                }
+            }
+        }
+        .OverlayToggleSharing => {
+            if s.plugins.letterbox.host.is_none() || !s.plugins.letterbox.desired {
+                return false
+            }
+            if s.plugins.letterbox.sharing.is_some() {
+                letterbox_stop_sharing(mut s)
+            } else {
+                letterbox_start_sharing(mut s, now_ns)
+            }
+        }
+        .OverlayHideFrame => {
+            if !s.plugins.letterbox.frame_visible {
+                return false
+            }
+            s.plugins.letterbox.frame_visible = false
+            let _hidden: bool = sigil_host.Letterbox.frame_hide()
+            true
+        }
+    }
+}
+
+/// Per-turn Letterbox coordinator: drains native events, fires the start
+/// watchdog if due, runs queued commands (from launcher/hotkey/menu bar),
+/// keeps the status-bar section synced, and refreshes any open presets view.
+priv fn letterbox_turn(mut s: Panel, mut r: ui.app.Runner<WinId, Msg>, now_ns: u64) -> bool needs { ui.WindowHost, sigil_host.Letterbox, sigil_host.Desktop, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let changed: bool = false
+    if s.plugins.letterbox.needs_stop {
+        letterbox_stop_runtime(mut s)
+        changed = true
+    }
+    if s.plugins.letterbox.needs_refresh {
+        s.plugins.letterbox.needs_refresh = false
+        letterbox_refresh_displays(mut s)
+    }
+    loop {
+        match sigil_host.Letterbox.poll_event() {
+            .Some(ev) => {
+                if letterbox_apply_event(mut s, move ev, now_ns) {
+                    changed = true
+                }
+            }
+            .None => break ()
+        }
+    }
+    if s.plugins.letterbox.host.clone() is .Some(h) {
+        if s.timers.take_due_one(.Plugin(h), .Letterbox(.StartWatchdog), now_ns).is_some() {
+            if s.plugins.letterbox.sharing is .Some(session) && s.plugins.letterbox.capture_started != .Some(session) {
+                if letterbox_handle_start_problem(mut s, .NoAnswer) {
+                    changed = true
+                }
+            }
+        }
+    }
+    let queued: Vec<LetterboxAction> = std.mem.replace(mut s.plugins.letterbox.pending, [])
+    for action in queued {
+        if s.plugins.letterbox.host.is_none() || !s.plugins.letterbox.desired {
+            continue
+        }
+        let did: bool = match action {
+            .ToggleSharing => if s.plugins.letterbox.sharing.is_some() {
+                letterbox_stop_sharing(mut s)
+            } else {
+                letterbox_start_sharing(mut s, now_ns)
+            }
+            .ToggleFrame => letterbox_toggle_frame(mut s)
+            .ApplyPreset(preset) => letterbox_apply_preset(mut s, preset)
+            .OpenPermissions => {
+                if !sigil_host.Letterbox.open_permission_settings() {
+                    feedback(mut s, sigil_letterbox.permission_hud_message(), false, std.perf.now_ns())
+                }
+                true
+            }
+        }
+        if did {
+            changed = true
+        }
+    }
+    if changed {
+        if !s.launcher.visible() {
+            hide_host(mut r)
+        }
+        let _refreshed: bool = refresh_letterbox(mut s)
+    }
+    letterbox_sync_menu(mut s)
+    changed
+}
+
+priv fn letterbox_install_native(host_handle: u64) needs { sigil_host.Letterbox } {
+    let _installed: bool = sigil_host.Letterbox.install(host_handle, ui.engine.EV_HOTKEY, MENU_LETTERBOX_WAKE_ID)
+}
+
+priv fn letterbox_teardown_native(mut s: Panel) needs { sigil_host.Letterbox, sigil_host.Desktop } {
+    letterbox_stop_runtime(mut s)
+    letterbox_sync_menu(mut s)
+    let _gone: bool = sigil_host.Letterbox.teardown()
+}
