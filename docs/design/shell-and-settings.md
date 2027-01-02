@@ -49,7 +49,7 @@ Back to [Docs](../README.md).
 - **Enabled switches and instance replacement**:
   - Every plugin page starts with an Enabled switch (built-in `sigil` stays enabled). `enabled = false` immediately installs an empty placeholder, closes open views, and stops results, commands, hotkeys, and background work (and clipboard capture for Clipboard History). Direct file edits apply on next launch.
   - Missing `enabled` defaults to enabled for every plugin **except Calendar**, which requires explicit `enabled = true`.
-  - Other settings stay editable while a plugin is off and apply when re-enabled. Exception: Clipboard History uses both Dev Tools `ssh_key_path` and `ssh_extra_key_paths` even when Dev Tools is off.
+  - Other settings stay editable while a plugin is off and apply when re-enabled. Exception: Clipboard History uses Dev Tools `ssh_key_paths` (and legacy `ssh_key_path`) even when Dev Tools is off.
   - Changing a plugin setting replaces the plugin instance: old timers/workers stop, the new instance republishes catalog/commands, and hotkeys reconcile. Clipboard settings changes drop in-memory incognito entries while preserving the latest requested incognito state. Emoji flushes pending recents before replacement loads.
 
 ### Secrets and Keychain
@@ -64,7 +64,7 @@ Back to [Docs](../README.md).
 
 - Secret fields display "Stored in Keychain", are masked in streamer mode, and on failure show an inline error and fall back to config/env.
 - **SSH private keys & passphrases**:
-  - Dev Tools shows **SSH private keys** in insertion order with no reorder controls. *+ Add SSH key* opens the file picker; each row supports typing a path or browsing for a replacement, and any key can be removed while at least one other key remains. Duplicate paths are rejected inline while keeping the saved order intact. The first row maps to `ssh_key_path` and the rest to `ssh_extra_key_paths`.
+  - Dev Tools shows **SSH private keys** (`ssh_key_paths`) in insertion order with no reorder controls. *+ Add SSH key* opens the file picker; each row supports typing a path or browsing for a replacement, and any key can be removed while at least one other key remains. Duplicate paths are rejected inline while keeping the saved order intact. Legacy `ssh_key_path` configs load as a single row and migrate to `ssh_key_paths` on edit.
   - Each row has its own passphrase status and Set, Replace, and Remove actions (no Reveal), with only one masked editor open at a time and no config or env fallback. Saving verifies the passphrase against that row's committed key, preserves whitespace exactly, and binds it to a digest of the exact key file bytes; removal checks the displayed digest. Records share Keychain account `devtools.ssh_passphrase` (existing single-key records remain readable). Changing the path list leaves saved passphrases intact; remove a passphrase before retiring its key, or delete that account in Keychain Access to clear all Sigil SSH passphrases.
 
 ### Themes and appearance

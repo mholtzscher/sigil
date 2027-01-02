@@ -78,9 +78,12 @@ priv fn draft_is_list(d: PluginFieldDraft) -> bool {
     }
 }
 
-priv fn plugin_field_draft(entries: [toml.Entry], plugin: str, field: sigil_core.settings.SettingField) -> PluginFieldDraft {
+priv fn plugin_field_draft(c: Config, entries: [toml.Entry], plugin: str, field: sigil_core.settings.SettingField) -> PluginFieldDraft {
     let d: PluginFieldDraft = PluginFieldDraft { plugin: plugin.clone(), key: field.key.clone(), kind: field.kind.clone() }
-    let value: sigil_core.settings.SettingValue = entry_setting(entries, field.key, field.default)
+    let value: sigil_core.settings.SettingValue = match plugin_field_initial_list(c, plugin, field.key) {
+        .Some(items) => .List(items)
+        .None => entry_setting(entries, field.key, field.default)
+    }
     match field.kind.clone() {
         .List => match value {
             .List(items) => {
@@ -122,7 +125,7 @@ priv fn provider_plugin_drafts(c: Config) -> Vec<PluginFieldDraft> {
         let entries = c.section_entries(plugin).unwrap_or([])
         for field in build().fields {
             if draft_supported(field.kind) {
-                out.push(plugin_field_draft(entries.view_of(), plugin, field))
+                out.push(plugin_field_draft(c, entries.view_of(), plugin, field))
             }
         }
     }
@@ -143,7 +146,11 @@ priv fn mark_plugin_field_saved(mut p: Preferences, plugin: str, key: str, c: Co
         .Some(i) => {
             p.plugin_drafts[i].saved_revision = p.plugin_drafts[i].revision
             match p.plugin_drafts[i].kind.clone() {
-                .List => {}
+                .List => if plugin_is_ssh_keys(plugin, key) && p.plugin_drafts[i].rows.len() == 1u64 && p.plugin_drafts[i].rows[0u64].text.is_empty() {
+                    if plugin_field_initial_list(c, plugin, key) is .Some(items) && !items.is_empty() {
+                        p.plugin_drafts[i].rows[0u64].text = items[0u64].clone()
+                    }
+                }
                 _ => match entry_setting(c.section_entries(plugin).unwrap_or([]).view_of(), key, schema_default(plugin, key)) {
                     .String(s) => p.plugin_drafts[i].text = s
                     .Integer(n) => p.plugin_drafts[i].text = "$n"
@@ -159,9 +166,17 @@ priv fn mark_plugin_field_saved(mut p: Preferences, plugin: str, key: str, c: Co
 priv fn draft_setting_value(d: PluginFieldDraft) -> Option<sigil_core.settings.SettingValue> {
     match d.kind.clone() {
         .List => {
+            if plugin_is_ssh_keys(d.plugin, d.key) {
+                if d.rows.len() == 1u64 && d.rows[0u64].text.is_empty() {
+                    return .Some(.List([]))
+                }
+                let items: Vec<str> = []
+                for r in d.rows { items.push(r.text.clone()) }
+                return .Some(.List(items))
+            }
             let items: Vec<str> = []
             for r in d.rows {
-                if !r.text.is_empty() || plugin_list_keeps_empty(d.plugin, d.key) {
+                if !r.text.is_empty() {
                     items.push(r.text.clone())
                 }
             }
@@ -226,35 +241,54 @@ priv fn browse_start_directory(current: str, fallback: str) -> str {
     }
 }
 
-// A still-pending (untaken) browse blocks a second; begin bumps the revision token.
-priv fn plugin_browse(mut p: Preferences, plugin: str, key: str) -> Option<EditIntent> {
+// A still-pending (untaken) browse blocks a second; .File bumps revision,
+// while SSH list browse keeps revision so edits/removes fence late replies.
+priv fn plugin_browse(mut p: Preferences, plugin: str, key: str, row: Option<u64>) -> Option<EditIntent> {
     if p.plugin_browse.is_some() {
         return .None
     }
-    for i in 0..p.plugin_drafts.len() {
-        if p.plugin_drafts[i].plugin == plugin && p.plugin_drafts[i].key == key {
-            let is_file: bool = match p.plugin_drafts[i].kind.clone() {
-                .File => true
-                _ => false
+    let .Some(i) = draft_index(p, plugin, key) else { return .None }
+    match p.plugin_drafts[i].kind.clone() {
+        .File => {
+            let clean = p.plugin_drafts[i].revision == p.plugin_drafts[i].saved_revision
+            p.plugin_drafts[i].revision += 1u64
+            if clean { p.plugin_drafts[i].saved_revision = p.plugin_drafts[i].revision }
+            p.browse_session += 1u64
+            let fallback: str = match schema_default(plugin, key) {
+                .String(s) => s
+                _ => ""
             }
-            if is_file {
-                let clean = p.plugin_drafts[i].revision == p.plugin_drafts[i].saved_revision
-                p.plugin_drafts[i].revision += 1u64
-                if clean { p.plugin_drafts[i].saved_revision = p.plugin_drafts[i].revision }
-                p.browse_session += 1u64
-                let fallback: str = match schema_default(plugin, key) {
-                    .String(s) => s
-                    _ => ""
-                }
-                p.plugin_browse = .Some(PluginBrowseRequest {
-                    plugin: plugin.clone()
-                    key: key.clone()
-                    revision: p.plugin_drafts[i].revision
-                    session: p.browse_session
-                    start_directory: browse_start_directory(p.plugin_drafts[i].text.clone(), fallback)
-                })
-            }
+            p.plugin_browse = .Some(PluginBrowseRequest {
+                plugin: plugin.clone()
+                key: key.clone()
+                revision: p.plugin_drafts[i].revision
+                session: p.browse_session
+                start_directory: browse_start_directory(p.plugin_drafts[i].text.clone(), fallback)
+            })
         }
+        .List if plugin_is_ssh_keys(plugin, key) => {
+            let current: str = ""
+            if row is .Some(id) {
+                let .Some(at) = list_row_index(p.plugin_drafts[i].rows.view_of(), id) else { return .None }
+                current = p.plugin_drafts[i].rows[at].text.clone()
+            } else if p.plugin_drafts[i].rows.len() >= plugin_ssh_keys_max() {
+                return .None
+            }
+            let fallback: str = match schema_default(plugin, key) {
+                .List(items) if !items.is_empty() => items[0u64].clone()
+                _ => ""
+            }
+            p.browse_session += 1u64
+            p.plugin_browse = .Some(PluginBrowseRequest {
+                plugin: plugin.clone()
+                key: key.clone()
+                row: row
+                revision: p.plugin_drafts[i].revision
+                session: p.browse_session
+                start_directory: browse_start_directory(current, fallback)
+            })
+        }
+        _ => {}
     }
     .None
 }
@@ -284,7 +318,7 @@ priv fn complete_browse_at_home(mut p: Preferences, request: PluginBrowseRequest
         .File => true
         _ => false
     }
-    let list_browse = plugin_browse_supports_list(request.plugin, request.key)
+    let list_browse = plugin_is_ssh_keys(request.plugin, request.key)
     if (!is_file && !list_browse) || p.plugin_drafts[i].revision != request.revision {
         return .None
     }
@@ -412,8 +446,8 @@ priv fn plugin_list_add(mut p: Preferences, plugin: str, key: str) -> Option<Edi
     let added: Option<u64> = .None
     for d in mut p.plugin_drafts {
         if d.plugin == plugin && d.key == key && draft_is_list(d) {
-            if plugin_list_max_rows(plugin, key) is .Some(max_rows) {
-                if d.rows.len() >= max_rows { return .None }
+            if plugin_is_ssh_keys(plugin, key) {
+                if d.rows.len() >= plugin_ssh_keys_max() { return .None }
                 d.revision += 1u64
             }
             let id: u64 = d.next_row
@@ -433,6 +467,9 @@ priv fn plugin_list_remove(mut p: Preferences, plugin: str, key: str, row: u64) 
     let removed: bool = false
     for d in mut p.plugin_drafts {
         if d.plugin == plugin && d.key == key && draft_is_list(d) {
+            if plugin_is_ssh_keys(plugin, key) && d.rows.len() <= 1u64 {
+                return .None
+            }
             let at: Option<u64> = .None
             for j in 0..d.rows.len() {
                 if d.rows[j].id == row {

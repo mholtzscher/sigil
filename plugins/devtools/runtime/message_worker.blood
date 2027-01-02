@@ -28,7 +28,7 @@ pub enum MessageJob {
     Lookup(MessageTicket, str)
     Encrypt { ticket: MessageTicket, reviewed: Recipients, plaintext: std.Redacted<str> }
     Decrypt { ticket: MessageTicket, armor: str, key_path: str, typed: Option<std.Redacted<str>> }
-    ConfiguredDecrypt { ticket: MessageTicket, armor: str, primary: str, extras: Vec<str> }
+    ConfiguredDecrypt { ticket: MessageTicket, armor: str, key_paths: Vec<str> }
 }
 
 pub enum MessageReply {
@@ -106,10 +106,13 @@ pub fn message_send_job(sink: std.sync.Sink<MessageJob>, move job: MessageJob) -
 
 // A locked key may belong to another recipient. Defer the first
 // prompt until every later configured key has had a chance to open it.
-priv fn mw_configured_decrypt(move ticket: MessageTicket, armor: str, primary: str, extras: Vec<str>) -> MessageReply needs { sigil_message.Age, std.sys.Fs, std.sys.Env, std.os.Libc, StoredPassphrase } {
+priv fn mw_configured_decrypt(move ticket: MessageTicket, armor: str, key_paths: Vec<str>) -> MessageReply needs { sigil_message.Age, std.sys.Fs, std.sys.Env, std.os.Libc, StoredPassphrase } {
     match sigil_message.preflight(armor) {
         .Err(e) => return .Decrypt { ticket: ticket, result: .Err(e) }
         .Ok(_) => {}
+    }
+    if key_paths.is_empty() {
+        return .Decrypt { ticket: ticket, result: .Err(.Failed("Configure an SSH private key in Settings")) }
     }
     // Cache negative lookups too: a denied Keychain prompt must not repeat per key.
     let cached: Option<Option<std.Redacted<str>>> = .None
@@ -119,29 +122,28 @@ priv fn mw_configured_decrypt(move ticket: MessageTicket, armor: str, primary: s
             .None => {}
         }
     }
-    let first_error = match move decrypt_candidate(armor, primary, mut cached) {
-        .Ok(text) => return .Decrypt { ticket: ticket, result: .Ok(std.Redacted.new(move text)) }
-        .Err(e) => e
-    }
-    let locked: Option<str> = if first_error is .PassphraseRequired { .Some(primary.clone()) } else { .None }
-    for path in extras {
+    let first_error: Option<sigil_message.Error> = .None
+    let locked: Option<str> = .None
+    for path in key_paths {
         match move decrypt_candidate(armor, path, mut cached) {
             .Ok(text) => {
                 // Detach the result from the loop's borrowed path without copying plaintext.
                 let owned = std.mem.replace(mut text, "")
                 return .Decrypt { ticket: ticket, result: .Ok(std.Redacted.new(move owned)) }
             }
-            .Err(.PassphraseRequired) => {
-                if locked.is_none() {
+            .Err(e) => {
+                if e is .PassphraseRequired && locked.is_none() {
                     locked = .Some(path.clone())
                 }
+                if first_error.is_none() {
+                    first_error = .Some(e)
+                }
             }
-            .Err(_) => {}
         }
     }
     match locked {
         .Some(path) => .Locked { ticket: ticket, path: path }
-        .None => .Decrypt { ticket: ticket, result: .Err(first_error) }
+        .None => .Decrypt { ticket: ticket, result: .Err(first_error ?? .Failed("Couldn't decrypt message")) }
     }
 }
 
@@ -177,8 +179,8 @@ pub fn message_loop(rx: std.sync.Channel<MessageJob>, out: std.sync.Sink<Message
                             break ()
                         }
                     }
-                    .ConfiguredDecrypt { ticket, armor, primary, extras } => {
-                        let reply = mw_configured_decrypt(move ticket, armor, primary, extras)
+                    .ConfiguredDecrypt { ticket, armor, key_paths } => {
+                        let reply = mw_configured_decrypt(move ticket, armor, key_paths)
                         if !message_send_reply(out, move reply) {
                             let _drained: u64 = mw_drain_jobs(rx)
                             break ()

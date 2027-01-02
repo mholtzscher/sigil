@@ -1,54 +1,27 @@
 namespace runtime
 
-// Dev Tools SSH private-key Settings logic: ordered path lists,
-// ~/ and absolute duplicate detection, picker validation, conflict
-// snapshots, and atomic primary/extra path promotion or removal.
+// Dev Tools SSH private-key Settings logic: ordered path list,
+// ~/ and absolute duplicate detection, and picker validation.
 // Wired into app/settings/ and shell/settings/ via plugins/dispatch/settings.blood.
 
-pub const SSH_EXTRA_KEYS_MAX: u64 = 15u64
-
-@derive(Copy, Eq)
-pub struct SshOrder {
-    pub primary_revision: u64
-    pub extras_revision: u64
-    // None removes the primary. Some moves that extra up one place.
-    pub up: Option<u64>
-}
-
-@derive(Eq)
-priv enum SshSnapshot {
-    Paths { first: str, extras: Vec<str> }
-    Broken(str)
-}
-
-priv fn ssh_snapshot(c: Config) -> SshSnapshot {
-    if c.devtools() is .Some(keys) {
-        return .Paths { first: keys.ssh_key_path.clone(), extras: keys.ssh_extra_key_paths.clone() }
-    }
-    // A repair replaces the entire broken section. Fence it against
-    // concurrent changes to that section, including a repair elsewhere.
-    let raw = c.sections.get_cloned(sigil_devtools.ID).unwrap_or(.Table([]))
-    .Broken(toml.encode_json(raw, true))
-}
-
 priv fn ssh_config_paths(config: Config) -> Vec<str> {
-    let .Some(settings) = config.devtools() else { return [] }
-    let paths: Vec<str> = [settings.ssh_key_path]
-    for extra in settings.ssh_extra_key_paths { paths.push(extra.clone()) }
-    paths
+    match config.devtools() {
+        .Some(settings) => settings.ssh_key_paths.clone()
+        .None => []
+    }
 }
 
 priv fn ssh_draft_paths(prefs: Preferences) -> Vec<str> {
-    let .Some(i) = draft_index(prefs, sigil_devtools.ID, "ssh_key_path") else { return [] }
-    let .Some(j) = draft_index(prefs, sigil_devtools.ID, "ssh_extra_key_paths") else { return [] }
-    let draft = prefs.plugin_drafts[i].text.clone()
-    let shown = if draft.is_empty() { sigil_devtools.DEFAULT_SSH_KEY_PATH } else { draft }
-    let drafts: Vec<str> = [shown]
-    for row in prefs.plugin_drafts[j].rows { drafts.push(row.text.clone()) }
+    let .Some(i) = draft_index(prefs, sigil_devtools.ID, "ssh_key_paths") else { return [] }
+    let drafts: Vec<str> = []
+    for row in prefs.plugin_drafts[i].rows { drafts.push(row.text.clone()) }
+    if drafts.len() == 1u64 && drafts[0u64].is_empty() {
+        return [sigil_devtools.DEFAULT_SSH_KEY_PATH]
+    }
     drafts
 }
 
-priv fn ssh_row_index(rows: [ListRow], id: u64) -> Option<u64> {
+priv fn list_row_index(rows: [ListRow], id: u64) -> Option<u64> {
     for i in 0..rows.len() {
         if rows[i].id == id { return .Some(i) }
     }
@@ -56,13 +29,11 @@ priv fn ssh_row_index(rows: [ListRow], id: u64) -> Option<u64> {
 }
 
 // Compare ~/ and absolute spellings without changing the saved text.
-priv fn check_ssh_paths(first: str, paths: Vec<str>, home: Option<str>) -> Result<sigil_devtools.Settings, str> {
+priv fn check_ssh_paths(paths: Vec<str>, home: Option<str>) -> Result<sigil_devtools.Settings, str> {
     let values = Map.new<str, sigil_core.settings.SettingValue>()
-    let primary = if first.is_empty() { sigil_devtools.DEFAULT_SSH_KEY_PATH } else { first.clone() }
-    let extras: Vec<str> = []
-    for item in paths { extras.push(ssh_comparison_path(home, item)) }
-    values.insert("ssh_key_path", .String(ssh_comparison_path(home, primary)))
-    values.insert("ssh_extra_key_paths", .List(extras))
+    let normalized: Vec<str> = []
+    for item in paths { normalized.push(ssh_comparison_path(home, item)) }
+    values.insert("ssh_key_paths", .List(normalized))
     sigil_devtools.Settings.from_values(values)
 }
 
@@ -83,156 +54,28 @@ priv fn ssh_comparison_path(home: Option<str>, path: str) -> str {
     }
 }
 
-// Only a successful Add allocates a row. The list revision fences moves,
-// deletions and edits while a chooser is open.
-priv fn ssh_browse(mut p: Preferences, row: Option<u64>) -> Option<EditIntent> {
-    if p.plugin_browse.is_some() { return .None }
-    let .Some(i) = draft_index(p, sigil_devtools.ID, "ssh_extra_key_paths") else { return .None }
-    let current = ""
-    if row is .Some(id) {
-        let .Some(at) = ssh_row_index(p.plugin_drafts[i].rows.view_of(), id) else { return .None }
-        current = p.plugin_drafts[i].rows[at].text.clone()
-    } else if p.plugin_drafts[i].rows.len() >= SSH_EXTRA_KEYS_MAX {
-        return .None
-    }
-    p.browse_session += 1u64
-    p.plugin_browse = .Some(PluginBrowseRequest {
-        plugin: sigil_devtools.ID
-        key: "ssh_extra_key_paths"
-        row: row
-        revision: p.plugin_drafts[i].revision
-        session: p.browse_session
-        start_directory: browse_start_directory(current, sigil_devtools.DEFAULT_SSH_KEY_PATH)
-    })
-    .None
-}
-
-// Validate a candidate before changing any draft or allocating a row.
+// Validate a picked file before changing any draft or allocating a row.
 priv fn ssh_chosen(mut p: Preferences, request: PluginBrowseRequest, path: str, home: Option<str>) -> Option<EditIntent> {
-    let .Some(a) = draft_index(p, sigil_devtools.ID, "ssh_key_path") else { return .None }
-    let .Some(b) = draft_index(p, sigil_devtools.ID, "ssh_extra_key_paths") else { return .None }
-    let primary = request.key == "ssh_key_path"
-    let first = if primary { path.clone() } else { p.plugin_drafts[a].text.clone() }
+    let .Some(i) = draft_index(p, sigil_devtools.ID, "ssh_key_paths") else { return .None }
     let paths: Vec<str> = []
-    for r in p.plugin_drafts[b].rows { paths.push(r.text.clone()) }
-    if !primary {
-        if request.row is .Some(id) {
-            let .Some(at) = ssh_row_index(p.plugin_drafts[b].rows.view_of(), id) else { return .None }
-            paths[at] = path.clone()
-        } else {
-            paths.push(path.clone())
-        }
+    for r in p.plugin_drafts[i].rows { paths.push(r.text.clone()) }
+    if request.row is .Some(id) {
+        let .Some(at) = list_row_index(p.plugin_drafts[i].rows.view_of(), id) else { return .None }
+        paths[at] = path.clone()
+    } else {
+        paths.push(path.clone())
     }
-    if check_ssh_paths(first, paths, home) is .Err(reason) {
+    if check_ssh_paths(paths, home) is .Err(reason) {
         p.error = .Some(FieldError { key: "${sigil_devtools.ID}.${request.key}", message: reason.clone() })
         return .None
     }
-    if primary {
-        let _ = plugin_field_text(mut p, request.plugin, request.key, path)
-    } else if request.row is .Some(id) {
+    if request.row is .Some(id) {
         let _ = plugin_list_row_text(mut p, request.plugin, request.key, id, path)
     } else {
-        let id = p.plugin_drafts[b].next_row
-        p.plugin_drafts[b].rows.push(ListRow { id: id, text: path.clone() })
-        p.plugin_drafts[b].next_row += 1u64
-        p.plugin_drafts[b].revision += 1u64
+        let id = p.plugin_drafts[i].next_row
+        p.plugin_drafts[i].rows.push(ListRow { id: id, text: path.clone() })
+        p.plugin_drafts[i].next_row += 1u64
+        p.plugin_drafts[i].revision += 1u64
     }
     plugin_field_ticket(p, request.plugin, request.key)
-}
-
-// A promotion can temporarily duplicate the primary. Validate the pair only
-// after both CST edits, under one lock, against the last committed order.
-priv fn save_ssh_paths(file: sigil_store.ConfigFile, expected: SshSnapshot, first: str, paths: Vec<str>) -> Config needs { std.sys.Fs, std.os.Libc } fails { sigil_store.ConfigError } {
-    let schema = plugin_schema(sigil_devtools.ID)
-    let staged: Option<Config> = .None
-    let path = sigil_store.ConfigFile.path(file)
-    file.edit { text =>
-        let parsed = Config.parse(text)
-        let current = ssh_snapshot(parsed)
-        if current != expected {
-            return .Err(sigil_store.ConfigError.Changed)
-        }
-        let base = match current {
-            .Paths { .. } => text.clone()
-            .Broken(_) => {
-                // Repair a broken devtools section on deliberate edit,
-                // preserving an explicit enabled=false.
-                let ops: Vec<toml.EditOp> = [toml.EditOp.Del { path: path_of(["plugins", sigil_devtools.ID]), if_exists: true }]
-                let on = parsed.switch_on(sigil_devtools.ID)
-                if !on || !default_enabled(sigil_devtools.ID) {
-                    ops.push(toml.EditOp.Set { path: path_of(["plugins", sigil_devtools.ID, "enabled"]), raw_value: bool_raw(on), as_string: false })
-                }
-                match try sigil_store.apply_ops(text, ops) {
-                    .Ok(t) => t
-                    .Err(e) => return .Err(e)
-                }
-            }
-        }
-        let edited = match current {
-            .Paths { first: old_first, .. } if first == old_first => base
-            _ => match apply_plugin_field(base, sigil_devtools.ID, schema, "ssh_key_path", .String(first.clone()), false) {
-                .Ok(t) => t
-                .Err(e) => return .Err(e)
-            }
-        }
-        let final_text = match apply_plugin_field(edited, sigil_devtools.ID, schema, "ssh_extra_key_paths", .List(paths.clone()), paths.is_empty()) {
-            .Ok(t) => t
-            .Err(e) => return .Err(e)
-        }
-        let c = staged_config(path, final_text)
-        if c.devtools().is_none() {
-            return .Err(sigil_store.ConfigError.Refused { message: "Check the SSH private key paths." })
-        }
-        staged = .Some(c)
-        .Ok(final_text)
-    }?
-    let .Some(c) = move staged else { fail sigil_store.ConfigError.Refused { message: "SSH key edit did not stage" } }
-    c
-}
-
-priv fn save_ssh_order(mut p: Preferences, file: sigil_store.ConfigFile, order: SshOrder) -> bool needs { std.sys.Fs, std.os.Libc } {
-    let .Some(a) = draft_index(p, sigil_devtools.ID, "ssh_key_path") else { return false }
-    let .Some(b) = draft_index(p, sigil_devtools.ID, "ssh_extra_key_paths") else { return false }
-    if p.plugin_drafts[a].revision != order.primary_revision || p.plugin_drafts[b].revision != order.extras_revision {
-        return false
-    }
-    let rows = p.plugin_drafts[b].rows.clone()
-    if rows.is_empty() { return false }
-    let first = p.plugin_drafts[a].text.clone()
-    let previous: Vec<str> = []
-    for r in rows { previous.push(r.text.clone()) }
-    if check_ssh_paths(first, previous, p.ssh_home) is .Err(reason) {
-        return pref_fail_with(mut p, "${sigil_devtools.ID}.ssh_extra_key_paths", reason.clone())
-    }
-    if first.is_empty() { first = sigil_devtools.DEFAULT_SSH_KEY_PATH }
-    match order.up {
-        .None => {
-            first = rows[0u64].text.clone()
-            let _ = rows.try_remove(0u64)
-        }
-        .Some(id) => {
-            let .Some(at) = ssh_row_index(rows.view_of(), id) else { return false }
-            if at == 0u64 {
-                first = std.mem.replace(mut rows[0u64].text, first.clone())
-            } else {
-                let prior = rows[at - 1u64].clone()
-                rows[at - 1u64] = rows[at].clone()
-                rows[at] = prior
-            }
-        }
-    }
-    let paths: Vec<str> = []
-    for r in rows { paths.push(r.text.clone()) }
-    match try save_ssh_paths(file, p.ssh_saved, first, paths) {
-        .Ok(c) => {
-            p.ssh_saved = ssh_snapshot(c)
-            p.plugin_drafts[a].revision += 1u64
-            p.plugin_drafts[b].revision += 1u64
-            p.plugin_drafts[b].rows = rows
-            mark_plugin_field_saved(mut p, sigil_devtools.ID, "ssh_key_path", c)
-            mark_plugin_field_saved(mut p, sigil_devtools.ID, "ssh_extra_key_paths", c)
-            pref_succeed(mut p, move c)
-        }
-        .Err(e) => pref_fail_config(mut p, file, "${sigil_devtools.ID}.ssh_extra_key_paths", move e)
-    }
 }

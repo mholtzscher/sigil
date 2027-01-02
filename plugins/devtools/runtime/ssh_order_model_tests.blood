@@ -4,114 +4,93 @@ test "SSH picker model keeps stable rows and rejects duplicate and late answers"
     let state = fake()
     defer std.sync.Shared.release_mutex(move state)
     provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
-        let text = "# keep\n[plugins.devtools]\njwt=false\nssh_key_path='/a'\nssh_extra_key_paths=['/b','/c']\n"
+        let text = "# keep\n[plugins.devtools]\njwt=false\nssh_key_paths=['/a','/b','/c']\n"
         let bridge = seeded_bridge(text)?
         defer seeded_close(move bridge)
         let p = open_bridge(bridge.path, text, bridge.dir)?
         p.page = .Plugin("devtools")
         let b = Bindings.new(0u64)
-        let model: Vec<str> = ["/b", "/c"]
+        let model: Vec<str> = ["/a", "/b", "/c"]
         for step in 0..6u64 {
             let before = disk_text(bridge.path)
-            let extras = draft_of(p, "ssh_extra_key_paths")
+            let draft = draft_of(p, "ssh_key_paths")
             let at = t.pick(model.len() + 1u64)
-            let row: Option<u64> = if at == model.len() { .None } else { .Some(extras.rows[at].id) }
-            let _ = Preferences.handle(mut p, .SshBrowse(row))
+            let row: Option<u64> = if at == model.len() { .None } else { .Some(draft.rows[at].id) }
+            let _ = Preferences.handle(mut p, .PluginBrowse { plugin: "devtools", key: "ssh_key_paths", row: row })
             let .Some(req) = p.take_plugin_browse() else { assert false; return }
-            let action = t.pick(6u64)
-            if action == 0u64 {
-                let up = EditIntent.SshOrder(SshOrder { primary_revision: draft_of(p, "ssh_key_path").revision, extras_revision: extras.revision, up: .Some(extras.rows[1u64].id) })
-                assert save_preference(mut p, mut b, bridge.file, up)
-                let prior = model[0u64].clone()
-                model[0u64] = model[1u64].clone()
-                model[1u64] = prior
+            let action = t.pick(5u64)
+            if action == 0u64 && model.len() > 1u64 {
+                let remove_at = t.pick(model.len())
+                let .Some(rem) = Preferences.handle(mut p, .PluginListRemove { plugin: "devtools", key: "ssh_key_paths", row: draft.rows[remove_at].id }) else { assert false; return }
+                assert save_preference(mut p, mut b, bridge.file, rem)
+                let _ = model.try_remove(remove_at)
             } else if action < 4u64 {
+                let can_dup = at == model.len() || model.len() > 1u64
+                let dup_idx = if at < model.len() { (at + 1u64) % model.len() } else { 0u64 }
                 let result: PluginBrowseResult = match action {
                     1u64 => .Cancelled
                     2u64 => .Unavailable
-                    _ => .Chosen("/a")
+                    _ => if can_dup { .Chosen(model[dup_idx].clone()) } else { .Rejected }
                 }
                 assert p.complete_plugin_browse(req, move result).is_none()
                 assert disk_text(bridge.path) == before
-                assert draft_of(p, "ssh_extra_key_paths").rows == extras.rows
-                if action == 3u64 {
-                    assert p.error == .Some(FieldError { key: "devtools.ssh_extra_key_paths", message: "This SSH key is already configured." })
+                assert draft_of(p, "ssh_key_paths").rows == draft.rows
+                if action == 3u64 && can_dup {
+                    assert p.error == .Some(FieldError { key: "devtools.ssh_key_paths", message: "This SSH key is already configured." })
                 }
             } else {
                 let path = "/picked/$step"
                 let .Some(intent) = p.complete_plugin_browse(req, .Chosen(path.clone())) else { assert false; return }
-                if action == 5u64 {
-                    let changed = "[plugins.devtools]\nssh_key_path='/external'\n"
-                    sigil_store.write_private(bridge.path, std.bytes.of_str(changed))?
-                    assert !save_preference(mut p, mut b, bridge.file, intent)
-                    assert disk_text(bridge.path) == changed
-                    assert draft_of(p, "ssh_extra_key_paths").rows[at].text == path
-                    sigil_store.write_private(bridge.path, std.bytes.of_str(before))?
-                }
                 assert save_preference(mut p, mut b, bridge.file, intent)
                 if at == model.len() {
                     model.push(path.clone())
                 } else {
                     model[at] = path.clone()
-                    assert draft_of(p, "ssh_extra_key_paths").rows[at].id == extras.rows[at].id
+                    assert draft_of(p, "ssh_key_paths").rows[at].id == draft.rows[at].id
                 }
             }
             assert p.complete_plugin_browse(req, .Chosen("/late")).is_none()
             let saved = disk_text(bridge.path)
             assert saved.contains("# keep")
             let .Some(keys) = Config.parse(saved).devtools() else { assert false; return }
-            assert !keys.jwt && keys.ssh_key_path == "/a"
-            assert keys.ssh_extra_key_paths == model
-            assert row_texts(draft_of(p, "ssh_extra_key_paths")) == model
+            assert !keys.jwt
+            assert keys.ssh_key_paths == model
+            assert row_texts(draft_of(p, "ssh_key_paths")) == model
         }
     }
 }
 
-test "SSH order model keeps drafts and disk in sync and rejects replay" (seed: u64, mut t: std.Tape) {
+test "SSH list model keeps drafts and disk in sync across removals and rejects replay" (seed: u64, mut t: std.Tape) {
     let state = fake()
     defer std.sync.Shared.release_mutex(move state)
     provide { BindingHost.Fake(state), std.sys.Host, std.os.Libc } {
-        let text = "# keep\n[plugins.devtools]\nenabled=false\njwt=false\nssh_key_path='/a'\nssh_extra_key_paths=['/b','/c','~/d']\n"
+        let text = "# keep\n[plugins.devtools]\nenabled=false\njwt=false\nssh_key_paths=['/a','/b','/c','~/d']\n"
         let bridge = seeded_bridge(text)?
         defer seeded_close(move bridge)
         let p = open_bridge(bridge.path, text, bridge.dir)?
         let b = Bindings.new(0u64)
         let model: Vec<str> = ["/a", "/b", "/c", "~/d"]
         for _step in 0..6u64 {
-            let first = draft_of(p, "ssh_key_path")
-            let extras = draft_of(p, "ssh_extra_key_paths")
+            let draft = draft_of(p, "ssh_key_paths")
             let i = t.pick(model.len())
-            let up: Option<u64> = if i == 0u64 { .None } else { .Some(extras.rows[i - 1u64].id) }
-            let order = SshOrder { primary_revision: first.revision, extras_revision: extras.revision, up: up }
-            let .Some(intent) = Preferences.handle(mut p, .SshOrder(order)) else { assert false; return }
+            let intent = Preferences.handle(mut p, .PluginListRemove { plugin: "devtools", key: "ssh_key_paths", row: draft.rows[i].id })
             let before = disk_text(bridge.path)
             if model.len() == 1u64 {
-                assert !save_preference(mut p, mut b, bridge.file, intent)
+                assert intent.is_none()
                 assert disk_text(bridge.path) == before
                 break
             }
-            assert save_preference(mut p, mut b, bridge.file, intent)
-            if i == 0u64 {
-                let _ = model.try_remove(0u64)
-            } else {
-                let item = model[i].clone()
-                model[i] = model[i - 1u64].clone()
-                model[i - 1u64] = item
-            }
+            let .Some(edit) = intent else { assert false; return }
+            assert save_preference(mut p, mut b, bridge.file, edit)
+            let _ = model.try_remove(i)
             let saved = disk_text(bridge.path)
-            assert !save_preference(mut p, mut b, bridge.file, intent)
+            assert !save_preference(mut p, mut b, bridge.file, edit)
             assert disk_text(bridge.path) == saved
             assert saved.contains("# keep")
-            assert saved.contains("ssh_extra_key_paths") == (model.len() > 1u64)
             let .Some(keys) = Config.parse(saved).devtools() else { assert false; return }
             assert !keys.jwt && !p.config.switch_on("devtools")
-            assert keys.ssh_key_path == model[0u64]
-            assert keys.ssh_extra_key_paths.len() + 1u64 == model.len()
-            for j in 1u64..model.len() {
-                assert keys.ssh_extra_key_paths[j - 1u64] == model[j]
-            }
-            assert draft_of(p, "ssh_key_path").text == keys.ssh_key_path
-            assert row_texts(draft_of(p, "ssh_extra_key_paths")) == keys.ssh_extra_key_paths
+            assert keys.ssh_key_paths == model
+            assert row_texts(draft_of(p, "ssh_key_paths")) == model
         }
     }
 }
