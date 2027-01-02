@@ -28,7 +28,7 @@ To verify macOS packaging locally, run `mise run sigil:stage-macos "$OUT/mac"` (
 
 ## Safety boundaries
 
-- **Synthetic, offline tests only**: tests and fixture scenes must use a synthetic `HOME` containing an empty `.sigil-fixture` marker and never touch the network, real keychain, real processes, or real clipboard.
+- **Synthetic, offline tests only**: unit and store tests must use a synthetic `HOME` containing an empty `.sigil-fixture` marker; headless fixture captures run via the offline `sigil.fixture.main` binary (which has no `Env`/profile, network, keychain, process, or clipboard access).
 - **No live app or installs**: never launch, install, notarize, or publish Sigil, and never take desktop/live captures without explicit user authorization (see `docs/guides/ui-screenshots.md` for the scoped live-test exception).
 
 ## Task-specific guides

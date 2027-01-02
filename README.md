@@ -138,7 +138,7 @@ Standard builds use the checked-in files under `assets/generated/`. No asset gen
 - **Celebrations:** edit the shader body or prelude under `assets/celebration/` **and both** generated counterparts, `.wgsl` and `.metal`, under `assets/generated/celebration/`.
 - **Curated files** have no counterpart and change alone: `assets/generated/emoji.json`, `assets/icon/`, `assets/fixtures/`, and the licenses under `assets/lucide/` and `assets/meeting/`.
 
-Check visual changes in fixture scenes only (synthetic `HOME`, `--scene` / `--settings-fixture`), never the live app or desktop. From the repository root:
+Check visual changes in offline fixture scenes only (`sigil-fixture` with `--scene` / `--settings-fixture`, see `docs/guides/ui-screenshots.md`), never the live app or desktop. From the repository root:
 
 ```sh
 mise run sigil:verify-assets -- --refresh   # refuses unpaired source/output edits
