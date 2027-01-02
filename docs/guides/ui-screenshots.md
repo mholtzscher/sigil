@@ -9,7 +9,7 @@ Fixture scenes are required for public PR evidence: every capture runs with a sy
 ## Fixture capture workflow
 
 1. **Add missing scenes**:
-   - Launcher scenes: `scene_list()` / `scene_known()` in `app/fixtures/fixture.blood` (shared setup in `app/fixtures/`, plugin-specific setup in `plugins/<name>/runtime/`).
+   - Launcher scenes: `launcher_scenes()` in `app/fixtures/fixture.blood` (shared setup in `app/fixtures/`, plugin-specific setup in `plugins/<name>/runtime/`).
    - Settings scenes: `settings_scenes()` in `app/fixtures/settings_fixture.blood`.
 
 2. **Prepare a base-branch worktree** (for existing screens):
@@ -34,7 +34,7 @@ Fixture scenes are required for public PR evidence: every capture runs with a sy
    HOME="$home" "$OUT/sigil" --settings-fixture --scene NAME --snap "$shots/settings-NAME-WHEN.png"
    ```
 
-   To render a Settings scene in another theme, add `--theme SLUG` to the capture command. For example, `--scene gif-streamer --theme graphite` uses the existing GIF streamer state with the Graphite theme.
+   To render either a launcher scene or a Settings scene in another theme or icon set, add `--theme SLUG` and/or `--icons SLUG` to the capture command. For example, `--scene theme --theme swiss --icons graphite` renders the theme reference rows with the Swiss theme and Graphite icons, `--scene toast --theme swiss` renders the Swiss toast, and `--settings-fixture --scene gif-streamer --theme graphite` uses the existing GIF streamer state with the Graphite theme.
 
    The asset copy is required because a bare executable resolves its asset root to `$OUT/assets` next to the binary.
 
