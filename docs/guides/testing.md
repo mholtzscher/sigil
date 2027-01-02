@@ -8,11 +8,11 @@ Write plain `test` blocks in `*_tests.blood` for single examples and boundaries.
 
 - **Property (`test "..." (seed: u64)`)**: For rules that hold across all inputs (decoding, validation, mapping, ranking, round trips), drawing generated values from `seed`.
 - **Model (`test "..." (seed: u64, mut t: std.Tape)`)**: For stateful code with history, running generated action sequences against real handlers and checking invariants after every step (include stop/replace, job reordering, and fake failures).
-  - Do not force an engine for tape/model tests: some touch host effects and refuse `--engine vm` (e.g. `driver state model holds`). Use default engine selection or verify the exact command for that test first.
+  - Do not force an engine for tape/model tests: some touch host effects and refuse `--engine vm` (e.g. `panel state model holds`). Use default engine selection or verify the exact command for that test first.
 - **Check the whole contract**, not one symptom. Assert facts exposed by the real code rather than re-implementing the logic under test.
 - **Keep generator ranges small** so collisions and boundaries occur frequently (a few names, integers near limits, short lists).
 - **Fake only external services** via Blood test layers: `std.sys.MemFs` or `std.r#test.TempDir` for files, `std.sys.Clock.Test` / `Env.Test` for time and config, `std.sys.Stdio.Capture` for output.
-  - Tests run **offline in synthetic homes only** (driver/fixture paths require an empty `.sigil-fixture` marker) and must never touch the network, real Keychain, real processes, or real clipboard.
+  - Tests run **offline in synthetic homes only** (test/fixture paths require an empty `.sigil-fixture` marker) and must never touch the network, real Keychain, real processes, or real clipboard.
 - **`pkg/verify` drivers**: Current suites use native seeded/tape tests. Add `pkg/verify` only when warranted and already authorized in the manifests; check `blood map --sig 'verify.*'` instead of guessing signatures.
 
 ## Running tests
